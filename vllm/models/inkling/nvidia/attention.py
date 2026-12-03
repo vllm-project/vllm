@@ -24,10 +24,7 @@ from vllm.utils.torch_utils import (
     kv_cache_dtype_str_to_dtype,
 )
 from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.attention.backends.flash_attn import (
-    FlashAttentionBackend,
-    FlashAttentionMetadata,
-)
+from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
@@ -41,7 +38,7 @@ from .ops.fa4_rel_attention import (
     inkling_fa4_num_splits,
 )
 from .ops.qkvr_prep import fused_qkvr_prep
-from .sconv_swa_attn import _K, _V, InklingConvState, InklingSconvMetadata
+from .sconv_swa_attn import _K, _V, InklingConvState, InklingSconvBackend
 from .short_conv import InklingShortConv
 
 
@@ -229,8 +226,8 @@ class InklingAttention(nn.Module, AttentionLayerBase):
         else:
             conv_meta = attn_metadata[self.conv_owner.prefix]
             md = attn_metadata[self.prefix]
-            assert isinstance(conv_meta, InklingSconvMetadata)
-            fa_md = cast(FlashAttentionMetadata, md)
+            assert isinstance(conv_meta, InklingSconvBackend)
+            fa_md = cast(FlashAttentionBackend, md)
             assert self.kv_cache.numel() > 0
             assert self.conv_owner.kv_cache.numel() > 0
             # One launch: K/V sconv (conv-cache insert + conv + residual),
@@ -281,7 +278,7 @@ class InklingAttention(nn.Module, AttentionLayerBase):
     ) -> None:
         attn_metadata = get_forward_context().attn_metadata
         assert isinstance(attn_metadata, dict)
-        md = cast(FlashAttentionMetadata, attn_metadata[self.prefix])
+        md = cast(FlashAttentionBackend, attn_metadata[self.prefix])
 
         nt = md.num_actual_tokens
         key_cache, value_cache = self._split_kv_cache()

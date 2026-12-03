@@ -37,7 +37,7 @@ from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 from vllm.utils.torch_utils import direct_register_custom_op, get_kv_cache_torch_dtype
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
@@ -430,7 +430,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             if isinstance(context_metadata, dict)
             else context_metadata
         )
-        if not isinstance(metadata, GDNAttentionMetadata):
+        if not isinstance(metadata, GDNAttentionBackend):
             # Profile and warmup runs carry no mamba metadata.
             return
         attn_metadata = metadata
@@ -545,7 +545,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
 
     def _spec_branch(
         self,
-        attn_metadata: GDNAttentionMetadata,
+        attn_metadata: GDNAttentionBackend,
         mixed_vkq: torch.Tensor,
         b: torch.Tensor,
         a: torch.Tensor,
@@ -654,7 +654,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
 
     def _non_spec_branch(
         self,
-        attn_metadata: GDNAttentionMetadata,
+        attn_metadata: GDNAttentionBackend,
         mixed_vkq: torch.Tensor,
         b: torch.Tensor,
         a: torch.Tensor,

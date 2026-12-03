@@ -48,7 +48,7 @@ from vllm.v1.attention.ops.shardq import shard_q, unshard_out
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
 if TYPE_CHECKING:
-    from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
+    from vllm.model_executor.layers.attention.mla_attention import MLACommonBackend
     from vllm.v1.attention.backends.mla.index_group import (
         SparseMLAIndexGroupBuilder,
     )
@@ -303,7 +303,7 @@ class DeepseekV32Attention(MLAAttention):
 
     def _should_prepare_mqa_query(
         self,
-        attn_metadata: "MLACommonMetadata | None",
+        attn_metadata: "MLACommonBackend | None",
         cudagraph_runtime_mode: CUDAGraphMode,
     ) -> bool:
         return (
@@ -597,7 +597,7 @@ class DeepseekV32Attention(MLAAttention):
         if attn_metadata is None:
             output.zero_()
             return
-        attn_metadata = cast("MLACommonMetadata", attn_metadata)
+        attn_metadata = cast("MLACommonBackend", attn_metadata)
         self.impl.prepare_for_batch(attn_metadata)
 
         if self.use_pcp:
@@ -682,13 +682,9 @@ class DeepseekV32Attention(MLAAttention):
                 decode_q, mqa_q_arg = shard_q(mqa_q_arg, shardq)
                 if decode_q.shape[0]:
                     # Decode tokens attend head-sharded.
-                    decode_out, _ = self.impl.forward_mqa(  # type: ignore[attr-defined]
-                        decode_q, kv_cache, attn_metadata, self
-                    )
+                    decode_out, _ = self._forward_mqa(decode_q, kv_cache, attn_metadata)
             mqa_metadata = shardq.attn_metadata
-        attn_out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
-            mqa_q_arg, kv_cache, mqa_metadata, self
-        )
+        attn_out, lse = self._forward_mqa(mqa_q_arg, kv_cache, mqa_metadata)
         if shardq is not None:
             attn_out = unshard_out(attn_out, shardq, decode_out)
 

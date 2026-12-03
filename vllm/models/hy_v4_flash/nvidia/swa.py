@@ -7,30 +7,20 @@ from typing import Any
 from torch import nn
 
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseBackend
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
-from vllm.v1.attention.backend import AttentionCGSupport
-from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseMetadataBuilder
-
-
-class FlashSparseMetadataBuilder(FlashMLASparseMetadataBuilder):
-    _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
-
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        layer = vllm_config.compilation_config.static_forward_context[layer_names[0]]
-        assert layer.topk_buffer_width is not None
-        self.topk_tokens = layer.topk_buffer_width
-        self.topk_tokens_tensor.fill_(self.topk_tokens)
-        # The direct paged kernel never gathers evicted SWA history.
-        self.fp8_use_mixed_batch = True
 
 
 class FlashSparseBackend(HYV4FlashMLASparseBackend):
-    @staticmethod
-    def get_builder_cls():
-        return FlashSparseMetadataBuilder
+    def _topk_tokens(self, layer: MLAAttention) -> int:
+        assert layer.topk_buffer_width is not None
+        return layer.topk_buffer_width
+
+    def _fp8_mixed_batch(self) -> bool:
+        # The direct paged kernel never gathers evicted SWA history.
+        return True
 
     @classmethod
     def supports_pcp(cls):

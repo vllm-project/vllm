@@ -45,7 +45,7 @@ from vllm.models.deepseek_v41.common.ops.fused_layout import (
 from vllm.models.deepseek_v41.common.ops.query_quant import can_fuse_query_quant
 from vllm.models.deepseek_v41.nvidia.flashmla import DeepseekV4FlashMLAAttention
 from vllm.models.deepseek_v41.sparse_mla import (
-    DeepseekV4FlashMLAMetadata,
+    DeepseekV4SparseMLABackend,
     FlashMLAMegaAttnBackend,
 )
 from vllm.platforms import current_platform
@@ -56,7 +56,7 @@ from vllm.v1.attention.ops.flashmla import is_flashmla_sparse_supported
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
-    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
+    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWABackend
 
 _HEAD_DIM_V = 512
 _ROPE_DIM = 64
@@ -351,13 +351,13 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
         # _fused_qnorm_rope_kv_insert zero-padded q to the kernel's head count.
         assert q.shape[1] == self.padded_heads
         flashmla_metadata = cast(
-            DeepseekV4FlashMLAMetadata | None,
+            DeepseekV4SparseMLABackend | None,
             attn_metadata.get(self.compressed_cache_prefix)
             if self.compressed_cache_prefix is not None
             else None,
         )
         swa_metadata = cast(
-            "DeepseekSparseSWAMetadata", attn_metadata[self.swa_cache_layer.prefix]
+            "DeepseekSparseSWABackend", attn_metadata[self.swa_cache_layer.prefix]
         )
         num_decode_tokens = swa_metadata.num_decode_tokens
 
@@ -406,8 +406,8 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
 
     def _decode_compressed_kv_and_topk(
         self,
-        flashmla_metadata: DeepseekV4FlashMLAMetadata | None,
-        swa_metadata: "DeepseekSparseSWAMetadata",
+        flashmla_metadata: DeepseekV4SparseMLABackend | None,
+        swa_metadata: "DeepseekSparseSWABackend",
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         """The compressed cache and its `[n, topk]` slot indices / lengths."""
         if self.compress_ratio == 0:
@@ -429,8 +429,8 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
         self,
         q: torch.Tensor,
         positions: torch.Tensor,
-        flashmla_metadata: DeepseekV4FlashMLAMetadata | None,
-        swa_metadata: "DeepseekSparseSWAMetadata",
+        flashmla_metadata: DeepseekV4SparseMLABackend | None,
+        swa_metadata: "DeepseekSparseSWABackend",
         out: QuantizedActivation,
     ) -> None:
         """Mega attention over the paged quantized caches, in place into `out`.
@@ -503,8 +503,8 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
         self,
         q: torch.Tensor,
         positions: torch.Tensor,
-        flashmla_metadata: DeepseekV4FlashMLAMetadata | None,
-        swa_metadata: "DeepseekSparseSWAMetadata",
+        flashmla_metadata: DeepseekV4SparseMLABackend | None,
+        swa_metadata: "DeepseekSparseSWABackend",
         out: QuantizedActivation,
         token_base: int,
     ) -> None:

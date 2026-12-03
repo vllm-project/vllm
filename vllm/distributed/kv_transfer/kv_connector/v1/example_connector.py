@@ -15,7 +15,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
 )
 from vllm.logger import init_logger
-from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
+from vllm.model_executor.layers.attention.mla_attention import MLACommonBackend
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.hashing import safe_hash
 from vllm.utils.torch_utils import token_ids_to_tensor
@@ -180,7 +180,7 @@ class ExampleConnector(KVConnectorBase_V1):
                 slot_mapping = slot_mapping.to(
                     dst_kv_cache_layer.device, non_blocking=True
                 )
-            if isinstance(attn_metadata, MLACommonMetadata):
+            if isinstance(attn_metadata, MLACommonBackend):
                 # [B, 1, N, C] -> [B * N, C]; slot_mapping indexes B * N slots.
                 dst_kv_cache_layer = dst_kv_cache_layer.reshape(
                     -1, dst_kv_cache_layer.shape[-1]
@@ -275,7 +275,7 @@ class ExampleConnector(KVConnectorBase_V1):
             # Deliberate bulk transfer in this reference connector.
             with gpu_sync_allowed():
                 slot_mapping = slot_mapping.to(layer.device, non_blocking=True)
-            if isinstance(attn_metadata, MLACommonMetadata):
+            if isinstance(attn_metadata, MLACommonBackend):
                 # [B, 1, N, C] -> [B * N, C]; slot_mapping indexes B * N slots.
                 return layer.reshape(-1, layer.shape[-1])[slot_mapping, ...]
             block_idxs = slot_mapping // self._block_size

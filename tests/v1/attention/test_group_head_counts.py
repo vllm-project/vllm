@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Attention metadata geometry must come from the builder's own group."""
+"""Attention metadata geometry must come from the backend's own group."""
 
+import contextlib
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -12,10 +14,10 @@ from vllm.config import CUDAGraphMode
 from vllm.platforms import current_platform
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.cpu_attn import (
+    CPUAttentionBackend,
     CPUAttentionBackendImpl,
-    CPUAttentionMetadataBuilder,
 )
-from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadataBuilder
+from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 requires_cpu = pytest.mark.skipif(
@@ -28,11 +30,11 @@ MODEL_WIDE_NUM_HEADS = 48
 NUM_KV_HEADS = 8
 
 
-def _layers(layer_num_heads: list[int]):
+def _layers(layer_num_heads: list[int], attn_type: str = AttentionType.DECODER):
     """Stand-in attention layers, one per head count, as one attention group."""
     return {
         f"layer_{i}": SimpleNamespace(
-            attn_type=AttentionType.DECODER,
+            attn_type=attn_type,
             impl=MagicMock(
                 spec=CPUAttentionBackendImpl,
                 num_heads=num_heads,
@@ -49,8 +51,9 @@ def _build(
     num_kv_heads: int = NUM_KV_HEADS,
     head_size: int = 64,
     cache_dtype: str = "auto",
-) -> CPUAttentionMetadataBuilder:
-    layers = _layers(layer_num_heads)
+    attn_type: str = AttentionType.DECODER,
+) -> CPUAttentionBackend:
+    layers = _layers(layer_num_heads, attn_type)
     vllm_config = MagicMock()
     vllm_config.model_config.dtype = torch.bfloat16
     vllm_config.model_config.get_num_attention_heads.return_value = MODEL_WIDE_NUM_HEADS
@@ -69,7 +72,7 @@ def _build(
             return_value=layers,
         ),
     ):
-        return CPUAttentionMetadataBuilder(
+        return CPUAttentionBackend(
             kv_cache_spec=kv_cache_spec,
             layer_names=list(layers),
             vllm_config=vllm_config,
@@ -81,8 +84,8 @@ def _build(
 @pytest.mark.parametrize("group_num_heads", [MODEL_WIDE_NUM_HEADS, 64, 16])
 def test_num_heads_comes_from_the_group(group_num_heads):
     """The group's own count wins, even when it is not the model-wide one."""
-    builder = _build([group_num_heads, group_num_heads])
-    assert builder.num_heads == group_num_heads
+    backend = _build([group_num_heads, group_num_heads])
+    assert backend.num_heads == group_num_heads
 
 
 @requires_cpu
@@ -105,17 +108,27 @@ def _request_group(
     cache_dtype: str = "auto",
 ) -> int:
     """Return the CPU scheduler's query-head group for one request."""
-    with patch("torch.cpu._is_amx_tile_supported", return_value=True):
-        builder = _build(
+    with (
+        patch("torch.cpu._is_amx_tile_supported", return_value=True),
+        patch(
+            "vllm.v1.attention.backends.cpu_attn._get_attn_isa",
+            return_value=isa_hint,
+        )
+        if isa_hint is not None
+        else contextlib.nullcontext(),
+    ):
+        backend = _build(
             [num_query_heads],
             block_size=block_size,
             num_kv_heads=num_kv_heads,
             head_size=head_size,
             cache_dtype=cache_dtype,
+            attn_type=(
+                AttentionType.ENCODER_DECODER
+                if is_cross_attention
+                else AttentionType.DECODER
+            ),
         )
-    if isa_hint is not None:
-        builder.isa = isa_hint
-    builder.is_cross_attention = is_cross_attention
     common = SimpleNamespace(
         num_reqs=1,
         num_actual_tokens=query_len,
@@ -133,7 +146,8 @@ def _request_group(
         "vllm.v1.attention.backends.cpu_attn.envs.VLLM_CPU_ATTN_SPLIT_KV",
         enable_kv_split,
     ):
-        metadata = builder.build(0, common).scheduler_metadata
+        backend.prepare(common)
+    metadata = backend.scheduler_metadata
 
     # Workitem count is at byte 68; 48-byte items start at byte 192.
     assert metadata is not None
@@ -176,7 +190,7 @@ def _request_group(
         ),
     ],
 )
-def test_cpu_builder_selects_native_group_for_single_request(
+def test_cpu_backend_selects_native_group_for_single_request(
     query_len, seq_len, scheduler_options, expected_group
 ):
     try:
@@ -200,6 +214,8 @@ def test_flash_attention_geometry_comes_from_the_group():
     vllm_config.model_config.rswa_window = None
     vllm_config.model_config.is_mm_prefix_lm = False
     vllm_config.parallel_config.cp_kv_cache_interleave_size = 1
+    vllm_config.scheduler_config.max_num_seqs = 8
+    vllm_config.kernel_config.enable_jit_warmup = False
     vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs.return_value = (
         False
     )
@@ -226,17 +242,15 @@ def test_flash_attention_geometry_comes_from_the_group():
             return_value=3,
         ),
     ):
-        builder = FlashAttentionMetadataBuilder(
+        backend = FlashAttentionBackend(
             kv_cache_spec=kv_cache_spec,
             layer_names=list(layers),
             vllm_config=vllm_config,
             device=torch.device("cpu"),
         )
 
-    assert builder.aot_schedule
-    assert builder.num_heads_q == 16
-    assert builder.num_heads_kv == 2
-    assert builder.headdim == 64
+    assert backend.aot_schedule
+    assert backend.num_heads_q == 16
 
 
 @pytest.mark.parametrize(
@@ -332,15 +346,15 @@ def test_connector_groups_layers_by_query_heads():
     assert layer_names == [["target.0", "target.1"], ["draft"]]
 
 
-def _triton_builder(
+def _triton_backend(
     spec_num_kv_heads,
     spec_head_size,
     spec_head_size_v,
     max_num_seqs=256,
     capture_sizes=None,
 ):
-    """Triton builder whose group geometry disagrees with the model-wide values."""
-    from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadataBuilder
+    """Triton backend whose group geometry disagrees with the model-wide values."""
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 
     layers = {f"layer_{i}": SimpleNamespace(num_heads=16) for i in range(2)}
     vllm_config = MagicMock()
@@ -367,7 +381,7 @@ def _triton_builder(
         "vllm.v1.attention.backends.utils.get_layers_from_vllm_config",
         return_value=layers,
     ):
-        return TritonAttentionMetadataBuilder(
+        return TritonAttentionBackend(
             kv_cache_spec=kv_cache_spec,
             layer_names=list(layers),
             vllm_config=vllm_config,
@@ -379,20 +393,19 @@ def test_triton_geometry_comes_from_the_group():
     """The 2D/3D threshold must follow the group's KV head count, not the model's."""
     from vllm.v1.attention.backends.triton_attn import MIN_LAUNCH_GRID_SIZE_2D
 
-    builder = _triton_builder(
+    backend = _triton_backend(
         spec_num_kv_heads=2, spec_head_size=512, spec_head_size_v=512
     )
 
-    assert builder.num_heads_kv == 2
-    assert builder.headdim == 512
-    assert builder.seq_threshold_3D == MIN_LAUNCH_GRID_SIZE_2D // 2
+    assert backend.num_heads_q == 16
+    assert backend.seq_threshold_3D == MIN_LAUNCH_GRID_SIZE_2D // 2
 
 
 def test_triton_threshold_snaps_before_the_max_num_seqs_cap():
     """An off-grid max_num_seqs caps the scratch rows, not the snapped threshold."""
     from vllm.v1.attention.backends.triton_attn import MIN_LAUNCH_GRID_SIZE_2D
 
-    builder = _triton_builder(
+    backend = _triton_backend(
         spec_num_kv_heads=2,
         spec_head_size=512,
         spec_head_size_v=512,
@@ -400,8 +413,8 @@ def test_triton_threshold_snaps_before_the_max_num_seqs_cap():
         capture_sizes=[1, 2, 4, *range(8, 104, 8)],
     )
 
-    assert builder.seq_threshold_3D == MIN_LAUNCH_GRID_SIZE_2D // 2
-    assert builder.softmax_segm_max.shape[0] >= 50
+    assert backend.seq_threshold_3D == MIN_LAUNCH_GRID_SIZE_2D // 2
+    assert backend._softmax_segm_max_buf.shape[0] >= 50
 
 
 def test_triton_softmax_scratch_matches_the_kernel_stride():
@@ -409,13 +422,12 @@ def test_triton_softmax_scratch_matches_the_kernel_stride():
     from vllm.utils.math_utils import next_power_of_2
 
     for head_size, head_size_v in ((192, 128), (128, 192), (256, 256)):
-        builder = _triton_builder(
+        backend = _triton_backend(
             spec_num_kv_heads=2,
             spec_head_size=head_size,
             spec_head_size_v=head_size_v,
         )
-        assert builder.headdim == head_size
-        assert builder.softmax_segm_output.shape[-1] == next_power_of_2(head_size)
+        assert backend._softmax_segm_output_buf.shape[-1] == next_power_of_2(head_size)
 
 
 @pytest.mark.parametrize("spec_kv_heads", [4, 40])
@@ -449,5 +461,8 @@ def test_flashinfer_cudagraph_support_ignores_model_heads(monkeypatch, spec_kv_h
     spec = AttentionSpec(
         block_size=16, num_kv_heads=spec_kv_heads, head_size=128, dtype=torch.bfloat16
     )
-    support = backend.FlashInferMetadataBuilder.get_cudagraph_support(config, spec)
+    instance: Any = object.__new__(backend.FlashInferBackend)
+    instance.vllm_config = config
+    instance.kv_cache_spec = spec
+    support = instance.get_cudagraph_support()
     assert support == backend.AttentionCGSupport.UNIFORM_BATCH

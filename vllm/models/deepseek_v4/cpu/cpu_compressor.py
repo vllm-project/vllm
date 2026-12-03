@@ -21,7 +21,7 @@ from vllm._cpu_ops import (
     save_partial_states_cpu,
 )
 from vllm.forward_context import get_forward_context
-from vllm.models.deepseek_v4.compressor import CompressorMetadata, DeepseekCompressor
+from vllm.models.deepseek_v4.compressor import CompressorBackend, DeepseekCompressor
 from vllm.models.deepseek_v4.cpu.cpu_utils import map_local_to_global_slots_cpu
 
 
@@ -60,9 +60,8 @@ class DeepseekV4CPUCompressor(DeepseekCompressor):
             return
 
         state_metadata = attn_metadata[self.state_cache.prefix]
-        assert isinstance(state_metadata, CompressorMetadata)
+        assert isinstance(state_metadata, CompressorBackend)
         token_to_req_indices = state_metadata.token_to_req_indices
-        assert token_to_req_indices is not None
         slot_mapping = state_metadata.slot_mapping
         num_actual = slot_mapping.shape[0]
         block_table = state_metadata.block_table

@@ -463,7 +463,7 @@ def test_extend_warmup_registers_when_enabled(monkeypatch, enable_jit_warmup):
             attn_backend=rocm_aiter_fa.AiterFlashAttentionBackend,
         )
         with registry.activate():
-            rocm_aiter_fa.AiterFlashAttentionMetadataBuilder(
+            rocm_aiter_fa.AiterFlashAttentionBackend(
                 create_standard_kv_cache_spec(config),
                 ["layer"],
                 config,
@@ -801,10 +801,7 @@ def test_aiter_fa_shared_kv_matches_reference(
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.config import set_current_vllm_config
     from vllm.model_executor.layers.attention import Attention
-    from vllm.v1.attention.backends.rocm_aiter_fa import (
-        AiterFlashAttentionBackend,
-        AiterFlashAttentionMetadataBuilder,
-    )
+    from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
 
     _assert_aiter_supported()
     monkeypatch.setattr(rocm_aiter_ops, "_SHUFFLE_KV_CACHE_ENABLED", shuffle)
@@ -846,7 +843,7 @@ def test_aiter_fa_shared_kv_matches_reference(
             prefix="shared",
             attn_backend=AiterFlashAttentionBackend,
         )
-        builder = AiterFlashAttentionMetadataBuilder(
+        backend = AiterFlashAttentionBackend(
             create_standard_kv_cache_spec(config),
             ["target", "shared"],
             config,
@@ -895,7 +892,7 @@ def test_aiter_fa_shared_kv_matches_reference(
             (value / v_scale).to(cache_dtype).to(value.dtype) * v_scale
         ).reshape(32, BLOCK_SIZE, num_kv_heads, head_size)
         with torch.device("cpu"):
-            metadata = builder.build(0, common)
+            backend.prepare(common)
         cache_before = kv_cache.view(torch.uint8).clone()
         query = torch.randn(
             batch_spec.compute_num_tokens(),
@@ -904,7 +901,7 @@ def test_aiter_fa_shared_kv_matches_reference(
             dtype=torch.bfloat16,
         )
         output = torch.empty_like(query)
-        layer.impl.forward(layer, query, None, None, kv_cache, metadata, output)
+        backend.forward(layer, layer.impl, query, None, None, output)
         expected = ref_paged_attn(
             query,
             key_cache.contiguous(),
@@ -915,7 +912,7 @@ def test_aiter_fa_shared_kv_matches_reference(
             scale,
             sliding_window,
         )
-        num_decode_tokens = metadata.num_decode_tokens
+        num_decode_tokens = backend.num_decode_tokens
         if kv_cache_dtype == "fp8" and num_decode_tokens:
             # Use the established FP8 decode tolerance; gathered prefill and
             # extend tokens must still satisfy the tighter BF16 tolerance.
@@ -950,7 +947,6 @@ def test_aiter_fa_chunked_extend_with_sinks_matches_reference(monkeypatch, use_s
     from vllm.v1.attention.backends.rocm_aiter_fa import (
         AiterFlashAttentionBackend,
         AiterFlashAttentionImpl,
-        AiterFlashAttentionMetadataBuilder,
     )
 
     _assert_aiter_supported()
@@ -985,7 +981,7 @@ def test_aiter_fa_chunked_extend_with_sinks_matches_reference(monkeypatch, use_s
             attn_backend=AiterFlashAttentionBackend,
             sinks=sinks,
         )
-        builder = AiterFlashAttentionMetadataBuilder(
+        backend = AiterFlashAttentionBackend(
             create_standard_kv_cache_spec(config),
             ["layer"],
             config,
@@ -995,11 +991,11 @@ def test_aiter_fa_chunked_extend_with_sinks_matches_reference(monkeypatch, use_s
             batch_spec, BLOCK_SIZE, torch.device("cuda"), max_block_idx=num_blocks
         )
         with torch.device("cpu"):
-            metadata = builder.build(0, common)
+            backend.prepare(common)
     assert isinstance(layer.impl, AiterFlashAttentionImpl)
-    assert metadata.num_extends == 3
-    assert metadata.extend_metadata is not None
-    assert metadata.extend_metadata.chunk_context_metadata.num_chunks == 4
+    assert backend.num_extends == 3
+    assert backend.extend_metadata is not None
+    assert backend.extend_metadata.chunk_context_metadata.num_chunks == 4
 
     kv_cache = torch.empty(
         num_blocks, num_kv_heads, BLOCK_SIZE, 2 * head_size, dtype=torch.bfloat16
@@ -1022,8 +1018,9 @@ def test_aiter_fa_chunked_extend_with_sinks_matches_reference(monkeypatch, use_s
         batch_spec.compute_num_tokens(), num_heads, head_size, dtype=torch.bfloat16
     )
     output = torch.empty_like(query)
-    layer.impl.forward(
-        layer, query, torch.cat(keys), torch.cat(values), kv_cache, metadata, output
+    layer.kv_cache = kv_cache
+    backend.forward(
+        layer, layer.impl, query, torch.cat(keys), torch.cat(values), output
     )
     expected = ref_paged_attn(
         query,
@@ -1246,7 +1243,7 @@ def test_aiter_mha_varlen_fp8_kv(dtype):
 def test_aiter_paged_decode_over_window_trimmed_block_table_matches_reference():
     """Sliding-window decode on the paged kernel, fed the trimmed block table.
 
-    The metadata builder keeps only the blocks that overlap the window and
+    The backend keeps only the blocks that overlap the window and
     rebases the sequence lengths onto the first kept block. That must give the
     same attention as the full table, for contexts below, at and above the
     window, including a window start that falls inside a block.
@@ -1256,9 +1253,7 @@ def test_aiter_paged_decode_over_window_trimmed_block_table_matches_reference():
 
     import aiter  # noqa: F401
 
-    from vllm.v1.attention.backends.rocm_aiter_fa import (
-        AiterFlashAttentionMetadataBuilder,
-    )
+    from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
 
     set_random_seed(0)
     device, dtype = "cuda", torch.bfloat16
@@ -1281,7 +1276,7 @@ def test_aiter_paged_decode_over_window_trimmed_block_table_matches_reference():
     scale = head_size**-0.5
 
     num_window_blocks = (window + block_size - 1) // block_size + 1
-    builder = SimpleNamespace(
+    backend = SimpleNamespace(
         aot_sliding_window=(window - 1, 0),
         block_size=block_size,
         _swa_block_table=torch.zeros(
@@ -1293,8 +1288,8 @@ def test_aiter_paged_decode_over_window_trimmed_block_table_matches_reference():
         ),
     )
     swa_table, swa_lens, swa_max_len = (
-        AiterFlashAttentionMetadataBuilder._build_swa_decode_tables(
-            builder, block_table, seq_lens, num_seqs, max(seq_lens_list)
+        AiterFlashAttentionBackend._build_swa_decode_tables(
+            backend, block_table, seq_lens, num_seqs, max(seq_lens_list)
         )
     )
     assert swa_table is not None and swa_lens is not None
@@ -1356,11 +1351,11 @@ def test_aiter_paged_decode_over_window_trimmed_block_table_matches_reference():
     torch.testing.assert_close(output, ref, atol=1.5e-2, rtol=1e-2)
 
 
-def test_asm_kv_scale_tables_shared_across_builders():
-    """Builders share one AsmKvScaleTables; equal (shape, scale) requests must
+def test_asm_kv_scale_tables_shared_across_backends():
+    """Backend instances share one AsmKvScaleTables; equal (shape, scale) requests must
     return the same dense table, a different scale a different one."""
     from vllm.v1.attention.backends.rocm_aiter_fa import (
-        AiterFlashAttentionMetadataBuilder,
+        AiterFlashAttentionBackend,
         AsmKvScaleTables,
     )
 
@@ -1372,7 +1367,5 @@ def test_asm_kv_scale_tables_shared_across_builders():
     assert table.shape == (8, 2, 16)
     assert table.dtype == torch.float32
     assert torch.all(table == 0.5)
-    # The builder class holds the single process-wide instance.
-    assert isinstance(
-        AiterFlashAttentionMetadataBuilder.asm_kv_scale_tables, AsmKvScaleTables
-    )
+    # The backend class holds the single process-wide instance.
+    assert isinstance(AiterFlashAttentionBackend.asm_kv_scale_tables, AsmKvScaleTables)

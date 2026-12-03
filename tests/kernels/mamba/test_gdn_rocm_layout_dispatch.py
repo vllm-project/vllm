@@ -22,12 +22,12 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from tests.v1.attention.test_gdn_metadata_builder import make_gdn_step_state
 from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
 )
 from vllm.platforms import current_platform
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_rocm(), reason="ROCm-specific tests"
@@ -48,7 +48,7 @@ def _make_metadata(
     **fields,
 ):
     """Only the fields the dispatch condition reads carry meaningful values."""
-    return GDNAttentionMetadata(
+    return make_gdn_step_state(
         num_prefills=num_prefills,
         num_prefill_tokens=num_prefills,
         num_decodes=num_decodes,

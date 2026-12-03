@@ -372,9 +372,9 @@ def test_o_proj_mxfp8_handoff_is_decode_only(
 
     from vllm.config import CUDAGraphMode
     from vllm.models.minimax_m3.amd import model
-    from vllm.models.minimax_m3.common.sparse_attention import MiniMaxM3SparseMetadata
+    from vllm.models.minimax_m3.common.sparse_attention import MiniMaxM3SparseBackend
 
-    md = object.__new__(MiniMaxM3SparseMetadata)
+    md = object.__new__(MiniMaxM3SparseBackend)
     md.num_prefills, md.num_decodes = prefills, decodes
     ctx = SimpleNamespace(
         cudagraph_runtime_mode=CUDAGraphMode[mode], attn_metadata={"layer": md}

@@ -360,8 +360,7 @@ class MonoDecodeLayer:
         ):
             why = "SWA decode metadata missing"
         elif (
-            attn.compress_ratio == HCA
-            and getattr(comp, "c128a_global_decode_topk_indices", None) is None
+            attn.compress_ratio == HCA and comp.c128a_global_decode_topk_indices is None
         ):
             why = "C128A decode metadata missing"
         return why, swa, comp

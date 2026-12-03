@@ -12,10 +12,9 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import (
     AttentionBackend,
-    AttentionMetadata,
     AttentionType,
     CommonAttentionMetadata,
-    subclass_attention_backend_with_overrides,
+    subclass_attention_backend,
 )
 from vllm.v1.attention.selector import get_attn_backend
 from vllm.v1.core.single_type_kv_cache_manager import CrossAttentionManager
@@ -74,114 +73,73 @@ def _get_cross_slot_mapping(
 def create_cross_attention_backend(
     underlying_attn_backend: type[AttentionBackend],
 ) -> type[AttentionBackend]:
-    prefix = "CrossAttention_"
-    underlying_builder = underlying_attn_backend.get_builder_cls()
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs,
+    ) -> None:
+        cm = copy(common_attn_metadata)
+        cm.causal = False
+        assert cm.encoder_seq_lens_cpu is not None
+        cm.max_seq_len = int(cm.encoder_seq_lens_cpu.max())
+        # Any computed tokens indicates decode step>1 (no chunked prefill).
+        # The upper bound is exact for this `> 0` test - prefill rows have
+        # num_computed == 0 and decode rows have num_computed > 0.
+        query_lens_cpu = cm.query_start_loc_cpu[1:] - cm.query_start_loc_cpu[:-1]
+        assert cm.seq_lens_cpu_upper_bound is not None
+        num_computed_tokens_cpu = (cm.seq_lens_cpu_upper_bound - query_lens_cpu).numpy()
+        # The cross-attention KV cache is written on the first decoder step only.
+        encoder_seq_lens_cpu = np.where(
+            num_computed_tokens_cpu > 0, 0, cm.encoder_seq_lens_cpu
+        )
+        cm.seq_lens = common_attn_metadata.encoder_seq_lens
+        cm.seq_lens_cpu_upper_bound = torch.from_numpy(
+            common_attn_metadata.encoder_seq_lens_cpu
+        )
+        underlying_attn_backend.prepare(self, cm, for_cudagraph_capture, **kwargs)
+        self.forward_context_entry.slot_mapping = _get_cross_slot_mapping(
+            encoder_seq_lens_cpu, cm.block_table_tensor, self.kv_cache_spec, self.device
+        )
+
+    def write_kv_cache(impl, layer, key, value, slot_mapping) -> None:
+        if (
+            not underlying_attn_backend.forward_includes_kv_cache_update
+            and layer.kv_sharing_target_layer_name is None
+            and key is not None
+            and value is not None
+        ):
+            impl.do_kv_cache_update(layer, key, value, layer.kv_cache, slot_mapping)
+
+    def forward(self, layer, impl, query, key, value, output, *args) -> None:
+        write_kv_cache(impl, layer, key, value, self.slot_mapping)
+        underlying_attn_backend.forward(
+            self, layer, impl, query, key, value, output, *args
+        )
+
     underlying_impl = underlying_attn_backend.get_impl_cls()
 
-    class CrossAttentionBuilder(underlying_builder):  # type: ignore
-        def build(
-            self,
-            common_prefix_len: int,
-            common_attn_metadata: CommonAttentionMetadata,
-            fast_build: bool = False,
-        ) -> AttentionMetadata:
-            new_metadata = copy(common_attn_metadata)
-            new_metadata.causal = False
-            assert new_metadata.encoder_seq_lens_cpu is not None
-            max_encoder_len = int(new_metadata.encoder_seq_lens_cpu.max())
-            new_metadata.max_seq_len = max_encoder_len
-            # Any computed tokens indicates decode step>1 (no chunked prefill).
-            # The upper bound is exact for this `> 0` test - prefill rows have
-            # num_computed == 0 and decode rows have num_computed > 0.
-            query_lens_cpu = (
-                common_attn_metadata.query_start_loc_cpu[1:]
-                - common_attn_metadata.query_start_loc_cpu[:-1]
-            )
-            assert common_attn_metadata.seq_lens_cpu_upper_bound is not None
-            num_computed_tokens_cpu = (
-                common_attn_metadata.seq_lens_cpu_upper_bound - query_lens_cpu
-            )
-            num_cache_decodes = (num_computed_tokens_cpu > 0).sum().item()
-            if num_cache_decodes > 0:
-                # CrossAttn KV cache has already been populated on first decoder step,
-                # skip slot_mapping calculation for requests that do not need
-                # reshape_and_cache.
-                num_tokens = num_computed_tokens_cpu.numpy()
-                new_metadata.encoder_seq_lens_cpu = np.where(
-                    num_tokens > 0, 0, new_metadata.encoder_seq_lens_cpu
-                )
-
-            # seq_lens is provided by model runner: initial encoder input length is
-            # needed here to know how many tokens to attend to from the cached
-            # cross-attention KV cache.
-            new_metadata.seq_lens = common_attn_metadata.encoder_seq_lens
-            new_metadata.seq_lens_cpu_upper_bound = torch.from_numpy(
-                common_attn_metadata.encoder_seq_lens_cpu
-            )
-
-            # NOTE (NickLucche) use `new_metadata` instead of `common_*` (initial) here
-            slot_mapping = _get_cross_slot_mapping(
-                new_metadata.encoder_seq_lens_cpu,
-                new_metadata.block_table_tensor,
-                self.kv_cache_spec,
-                self.device,
-            )
-            attn_metadata = super().build(common_prefix_len, new_metadata, fast_build)
-            attn_metadata.slot_mapping = slot_mapping  # type: ignore[attr-defined]
-            return attn_metadata
-
-    # Use the slot mapping computed by CrossAttentionBuilder.
     class CrossAttentionImpl(underlying_impl):  # type: ignore[valid-type,misc]
-        def forward(
-            self,
-            layer: torch.nn.Module,
-            query: torch.Tensor,
-            key: torch.Tensor,
-            value: torch.Tensor,
-            kv_cache: torch.Tensor,
-            attn_metadata: AttentionMetadata,
-            output: torch.Tensor,
-            output_scale: torch.Tensor | None = None,
-            output_block_scale: torch.Tensor | None = None,
-        ) -> torch.Tensor:
-            if (
-                not underlying_attn_backend.forward_includes_kv_cache_update
-                and attn_metadata is not None
-                and layer.kv_sharing_target_layer_name is None
-                and key is not None
-                and value is not None
-            ):
-                self.do_kv_cache_update(  # type: ignore[attr-defined]
-                    layer,
-                    key,
-                    value,
-                    kv_cache,
-                    attn_metadata.slot_mapping,  # type: ignore[attr-defined]
-                )
+        """Deprecated: the legacy path for an underlying backend that
+        dispatches through its metadata."""
 
+        def forward(self, layer, query, key, value, kv_cache, attn_metadata, *args):
+            if attn_metadata is not None:
+                write_kv_cache(self, layer, key, value, attn_metadata.slot_mapping)
             return super().forward(
-                layer,
-                query,
-                key,
-                value,
-                kv_cache,
-                attn_metadata,
-                output,
-                output_scale,
-                output_block_scale,
+                layer, query, key, value, kv_cache, attn_metadata, *args
             )
 
-    attn_backend = subclass_attention_backend_with_overrides(
-        name_prefix=prefix,
-        attention_backend_cls=underlying_attn_backend,
-        overrides={
-            "get_builder_cls": lambda: CrossAttentionBuilder,
-            "get_impl_cls": lambda: CrossAttentionImpl,
+    return subclass_attention_backend(
+        "CrossAttention_",
+        underlying_attn_backend,
+        {
+            "prepare": prepare,
+            "forward": forward,
+            "get_impl_cls": staticmethod(lambda: CrossAttentionImpl),
             "forward_includes_kv_cache_update": True,
         },
     )
-
-    return attn_backend
 
 
 class CrossAttention(Attention):

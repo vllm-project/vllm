@@ -30,7 +30,7 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionMetadata
+from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionBackend
 
 
 # --8<-- [start:short_conv]
@@ -120,7 +120,7 @@ class ShortConv(MambaBase, PluggableLayer):
             assert isinstance(attn_metadata_raw, dict)
             attn_metadata = attn_metadata_raw.get(self.prefix)
             assert attn_metadata is None or isinstance(
-                attn_metadata, ShortConvAttentionMetadata
+                attn_metadata, ShortConvAttentionBackend
             )
 
         BCx, _ = self.in_proj(hidden_states)
@@ -223,7 +223,7 @@ class ShortConv(MambaBase, PluggableLayer):
         output: torch.Tensor,
     ):
         forward_context = get_forward_context()
-        # ShortConvAttentionMetadata contains metadata necessary for the
+        # ShortConvAttentionBackend holds the step state necessary for the
         # short_conv triton kernels to operate in continuous batching and in
         # chunked prefill modes; they are computed at top-level model forward
         # since they stay the same and reused for all mamba layers in the same
@@ -234,7 +234,7 @@ class ShortConv(MambaBase, PluggableLayer):
             assert isinstance(attn_metadata_raw, dict)
             attn_metadata = attn_metadata_raw.get(self.prefix)
         if attn_metadata is not None:
-            assert isinstance(attn_metadata, ShortConvAttentionMetadata)
+            assert isinstance(attn_metadata, ShortConvAttentionBackend)
             conv_state = (
                 self.kv_cache[0]
                 if is_conv_state_dim_first()

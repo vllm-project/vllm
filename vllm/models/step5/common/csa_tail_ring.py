@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Per-request ring of the open CSA region's raw indexer rows."""
 
-from dataclasses import dataclass
-from typing import Any, ClassVar, cast
+from typing import Any, Final, cast
 
 import torch
 from torch import nn
@@ -15,7 +14,6 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
-    AttentionMetadataBuilder,
     CommonAttentionMetadata,
     MultipleOf,
 )
@@ -37,15 +35,6 @@ def _minimum_tail_ring_block_size(
         if page % _ROW_BYTES == 0 and page // _ROW_BYTES >= required_rows:
             return None if candidate == block_size else candidate
     return _TAIL_RING_BLOCK_SIZES[-1]
-
-
-@dataclass
-class Step5CSATailRingMetadata:
-    # [num_tokens] first ring row of the token's request block, or -1.
-    base: torch.Tensor
-    # [num_tokens] ring row this step stores the token in, or -1 when no later
-    # step can replay it.
-    slot_mapping: torch.Tensor
 
 
 @triton.jit
@@ -87,59 +76,14 @@ def _ring_metadata_kernel(
     )
 
 
-class Step5CSATailRingMetadataBuilder(AttentionMetadataBuilder):
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        spec = cast(AttentionSpec, self.kv_cache_spec)
-        self.capacity = spec.page_size_bytes // _ROW_BYTES
-        context = self.vllm_config.compilation_config.static_forward_context
-        self.layers = [cast("Step5CSATailRing", context[n]) for n in self.layer_names]
-        tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
-        self.token_to_req = torch.zeros(tokens, dtype=torch.int32, device=self.device)
-        self.base = torch.empty(tokens, dtype=torch.int64, device=self.device)
-        self.slot_mapping = torch.empty(tokens, dtype=torch.int64, device=self.device)
-
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> Step5CSATailRingMetadata:
-        num_tokens = common_attn_metadata.slot_mapping.numel()
-        positions = common_attn_metadata.positions
-        assert positions is not None
-        block_table = common_attn_metadata.block_table_tensor
-        _ring_metadata_kernel[(triton.cdiv(num_tokens, 256),)](
-            self.base,
-            self.slot_mapping,
-            block_table,
-            block_table.stride(0),
-            common_attn_metadata.token_to_req_indices(self.token_to_req),
-            positions,
-            common_attn_metadata.seq_lens,
-            common_attn_metadata.query_start_loc,
-            common_attn_metadata.num_reqs,
-            common_attn_metadata.num_actual_tokens,
-            num_tokens,
-            CAPACITY=self.capacity,
-            ROWS_PER_BLOCK=self.layers[0].rows_per_block,
-            BLOCK=256,
-        )
-        return Step5CSATailRingMetadata(
-            base=self.base[:num_tokens], slot_mapping=self.slot_mapping[:num_tokens]
-        )
-
-
 class Step5CSATailRingBackend(AttentionBackend):
+    """Per token: `base`, the first ring row of its request block, or -1; and
+    `slot_mapping`, the ring row this step stores it in, or -1 when no later
+    step can replay it."""
+
     @staticmethod
     def get_name() -> str:
         return "STEP5_CSA_TAIL_RING"
-
-    @staticmethod
-    def get_builder_cls() -> type[Step5CSATailRingMetadataBuilder]:
-        return Step5CSATailRingMetadataBuilder
 
     @classmethod
     def get_supported_kernel_block_sizes(
@@ -149,6 +93,61 @@ class Step5CSATailRingBackend(AttentionBackend):
         if minimum is None:
             return super().get_supported_kernel_block_sizes(kv_cache_spec)
         return [MultipleOf(minimum)]
+
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self.capacity: Final = kv_cache_spec.page_size_bytes // _ROW_BYTES
+        context = vllm_config.compilation_config.static_forward_context
+        self._layers: Final = [
+            cast("Step5CSATailRing", context[n]) for n in layer_names
+        ]
+        tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        self._token_to_req_buf: Final = torch.zeros(
+            tokens, dtype=torch.int32, device=device
+        )
+        self._base_buf: Final = torch.empty(tokens, dtype=torch.int64, device=device)
+        self._slot_mapping_buf: Final = torch.empty(
+            tokens, dtype=torch.int64, device=device
+        )
+
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        return AttentionCGSupport.ALWAYS
+
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        num_tokens = common_attn_metadata.slot_mapping.numel()
+        positions = common_attn_metadata.positions
+        assert positions is not None
+        block_table = common_attn_metadata.block_table_tensor
+        _ring_metadata_kernel[(triton.cdiv(num_tokens, 256),)](
+            self._base_buf,
+            self._slot_mapping_buf,
+            block_table,
+            block_table.stride(0),
+            common_attn_metadata.token_to_req_indices(self._token_to_req_buf),
+            positions,
+            common_attn_metadata.seq_lens,
+            common_attn_metadata.query_start_loc,
+            common_attn_metadata.num_reqs,
+            common_attn_metadata.num_actual_tokens,
+            num_tokens,
+            CAPACITY=self.capacity,
+            ROWS_PER_BLOCK=self._layers[0].rows_per_block,
+            BLOCK=256,
+        )
+        self.base = self._base_buf[:num_tokens]
+        self.slot_mapping = self._slot_mapping_buf[:num_tokens]
 
 
 class Step5CSATailRing(nn.Module, AttentionLayerBase):
@@ -228,10 +227,10 @@ class Step5CSATailRing(nn.Module, AttentionLayerBase):
             (_ROW_ELEMENTS, 1),
         )
 
-    def metadata(self) -> Step5CSATailRingMetadata:
+    def metadata(self) -> Step5CSATailRingBackend:
         attn_metadata = get_forward_context().attn_metadata
         assert isinstance(attn_metadata, dict)
-        return cast(Step5CSATailRingMetadata, attn_metadata[self.layer_name])
+        return cast(Step5CSATailRingBackend, attn_metadata[self.layer_name])
 
 
 def _configured_tail_ring_block_size() -> int | None:

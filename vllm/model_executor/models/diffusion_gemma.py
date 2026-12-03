@@ -741,7 +741,7 @@ class DiffusionGemmaModelState(ModelState):
 
         # Persistent buffer for per-request causal flags, updated in-place
         # so FULL CUDA graph replay sees the latest values. Must be int32:
-        # FlashAttentionMetadataBuilder.build() rejects other dtypes, since
+        # FlashAttentionBackend.prepare() rejects other dtypes, since
         # an out-of-place cast there would detach the captured graph from
         # this buffer and freeze replay at the capture-time snapshot.
         self._causal_buf = torch.zeros(

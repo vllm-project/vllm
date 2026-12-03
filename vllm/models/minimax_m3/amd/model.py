@@ -154,7 +154,6 @@ from vllm.models.minimax_m3.common.mm_preprocess import (
 from vllm.models.minimax_m3.common.sparse_attention import (
     MiniMaxM3SparseBackend,
     MiniMaxM3SparseImpl,
-    MiniMaxM3SparseMetadata,
     minimax_m3_rebase_slots_to_page16,
     minimax_m3_use_aiter_sparse_pa,
     select_main_backend_and_impl_cls,
@@ -863,9 +862,9 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         # The attend gate further down needs this too: an emitted table is what
         # lets it serve more than one KV head per rank.
         self.indexer_emits_table = msa_indexer_impl_cls is not None
-        # The backend names the metadata builder, which for the MSA path is
-        # the one that rebases the block table the indexer's top-k resolves
-        # through, so both have to come from the same selection.
+        # The backend, which for the MSA path is the one that rebases the
+        # block table the indexer's top-k resolves through, has to come from
+        # the same selection as the impl.
         self.attn_backend, main_impl_cls = select_main_backend_and_impl_cls(
             topk_blocks=config.index_topk_blocks,
             kv_cache_dtype=self.kv_cache_dtype,
@@ -1037,7 +1036,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         page16_slot_mapping = None
         if isinstance(attn_metadata, dict):
             main_md = attn_metadata[self.layer_name]
-            assert isinstance(main_md, MiniMaxM3SparseMetadata)
+            assert isinstance(main_md, MiniMaxM3SparseBackend)
             page16_slot_mapping = main_md.page16_slot_mapping
         if (
             page16_slot_mapping is None
@@ -1407,7 +1406,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         all_md = ctx.attn_metadata
         md = all_md.get(self.layer_name) if isinstance(all_md, dict) else None
         return (
-            isinstance(md, MiniMaxM3SparseMetadata)
+            isinstance(md, MiniMaxM3SparseBackend)
             and md.num_prefills == 0
             and md.num_decodes > 0
         )
@@ -1439,8 +1438,8 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 decode_page16 = prefill_page16 = None
                 if isinstance(attn_metadata, dict):
                     main_md = attn_metadata[self.layer_name]
-                    assert isinstance(main_md, MiniMaxM3SparseMetadata)
-                    # Rebased once per step by the AITER attend's builder, which
+                    assert isinstance(main_md, MiniMaxM3SparseBackend)
+                    # Rebased once per step by the AITER attend's backend, which
                     # this path selected along with the impl.
                     d, p = main_md.decode, main_md.prefill
                     if d is not None:
@@ -1458,7 +1457,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 attn_metadata = get_forward_context().attn_metadata
                 if self.use_aiter_sparse_pa and isinstance(attn_metadata, dict):
                     main_md = attn_metadata[self.layer_name]
-                    assert isinstance(main_md, MiniMaxM3SparseMetadata)
+                    assert isinstance(main_md, MiniMaxM3SparseBackend)
                     if main_md.num_decodes > 0:
                         d = main_md.decode
                         assert d is not None

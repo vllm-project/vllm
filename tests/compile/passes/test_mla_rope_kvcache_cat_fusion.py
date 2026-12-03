@@ -27,6 +27,7 @@ from vllm.config import (
 from vllm.config.cache import CacheDType
 from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.model_executor.layers.attention import MLAAttention
+from vllm.model_executor.layers.attention.mla_attention import MLACommonBackend
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.rotary_embedding import (
     DeepseekScalingRotaryEmbedding,
@@ -34,10 +35,6 @@ from vllm.model_executor.layers.rotary_embedding import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import _encode_layer_name
-from vllm.v1.attention.backend import (
-    AttentionBackend,
-    CommonAttentionMetadata,
-)
 from vllm.v1.attention.backends.fa_utils import flash_attn_supports_mla
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -137,7 +134,9 @@ class MLARoPEKVCacheCatTestModel(torch.nn.Module):
             prefix=prefix,
             attn_backend=attn_backend.get_class(),
         )
-        self.attn_backend: type[AttentionBackend] = self.mla_attn.get_attn_backend()
+        attn_backend_cls = self.mla_attn.get_attn_backend()
+        assert issubclass(attn_backend_cls, MLACommonBackend)
+        self.attn_backend = attn_backend_cls
         self.mla_attn._k_scale = self.mla_attn._k_scale.to(device)
         self.mla_attn._v_scale = self.mla_attn._v_scale.to(device)
 
@@ -147,17 +146,15 @@ class MLARoPEKVCacheCatTestModel(torch.nn.Module):
             FP8_DTYPE if self.kv_cache_dtype_str.startswith("fp8") else self.dtype
         )
 
-        # Initialize attn MetadataBuilder
-        self.builder = self.attn_backend.get_builder_cls()(
+        self.backend = self.attn_backend(
             kv_cache_spec=self.mla_attn.get_kv_cache_config(vllm_config).spec,
             layer_names=[self.mla_attn.layer_name],
             vllm_config=vllm_config,
             device=device,
         )
 
-    def build_attn_metadata(self, batch_size: int) -> CommonAttentionMetadata:
-        """Initialize attention metadata."""
-        # Create common attn metadata
+    def build_attn_metadata(self, batch_size: int) -> MLACommonBackend:
+        """Prepare the attention backend for a decode batch."""
         batch_spec = BatchSpec(seq_lens=[1] * batch_size, query_lens=[1] * batch_size)
         common_attn_metadata = create_common_attn_metadata(
             batch_spec, self.block_size, self.device, arange_block_indices=True
@@ -175,12 +172,8 @@ class MLARoPEKVCacheCatTestModel(torch.nn.Module):
 
         self.mla_attn.bind_kv_cache(kv_cache)
 
-        # Build attn metadata
-        attn_metadata = self.builder.build(
-            common_prefix_len=0, common_attn_metadata=common_attn_metadata
-        )
-
-        return attn_metadata
+        self.backend.prepare(common_attn_metadata)
+        return self.backend
 
     def forward(
         self, qkv_lora: torch.Tensor, positions: torch.Tensor

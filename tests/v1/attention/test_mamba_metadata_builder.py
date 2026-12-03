@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for BaseMambaAttentionMetadataBuilder batch classification."""
+"""Tests for MambaCommonBackend batch classification."""
 
 from types import SimpleNamespace
 
-from tests.v1.attention.utils import MockMambaBuilder
+from tests.v1.attention.utils import MockMambaBackend
 from vllm.config.compilation import CUDAGraphMode
 
 
@@ -48,7 +48,7 @@ def _make_vllm_config(
 def test_mamba_single_token_prompt_runs_as_prefill():
     seq_lens = [8, 9, 1]
     config = _make_vllm_config(256, len(seq_lens), block_size=16)
-    metadata = MockMambaBuilder.build_mamba_metadata(
+    metadata = MockMambaBackend.build_mamba_metadata(
         config,
         seq_lens=seq_lens,
         query_lens=[1] * len(seq_lens),

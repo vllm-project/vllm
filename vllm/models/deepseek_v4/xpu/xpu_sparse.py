@@ -7,11 +7,10 @@ Triton kernels for decode (FP8 dequant + BF16 attention) and prefill
 (BF16 gathered KV + sparse attention).
 """
 
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 import torch
 
-from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.models.deepseek_v4.attention import DeepseekV4Attention
 from vllm.models.deepseek_v4.common.ops import (
@@ -19,44 +18,22 @@ from vllm.models.deepseek_v4.common.ops import (
     compute_global_topk_indices_and_lens,
     dequantize_and_gather_k_cache,
 )
-from vllm.models.deepseek_v4.sparse_mla import (
-    DeepseekV4FlashMLAMetadata,
-    DeepseekV4SparseMLABackend,
-    DeepseekV4SparseMLAMetadataBuilder,
-)
+from vllm.models.deepseek_v4.sparse_mla import DeepseekV4SparseMLABackend
 from vllm.models.deepseek_v4.xpu.xpu_sparse_decode_fp8 import (
     xpu_sparse_decode_fp8,
 )
 from vllm.v1.attention.backend import AttentionCGSupport
-from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
+from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWABackend
 from vllm.v1.attention.ops.xpu_mla_sparse import triton_bf16_mla_sparse_interface
-from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm.v1.worker.workspace import current_workspace_manager
 
-if TYPE_CHECKING:
-    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 
-
-class DeepseekV4XPUSparseMLAMetadataBuilder(DeepseekV4SparseMLAMetadataBuilder):
-    @classmethod
-    def get_cudagraph_support(
-        cls, vllm_config: VllmConfig, kv_cache_spec: KVCacheSpec
-    ) -> AttentionCGSupport:
-        spec_config = vllm_config.speculative_config
+class DeepseekV4XPUSparseSWABackend(DeepseekSparseSWABackend):
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        spec_config = self.vllm_config.speculative_config
         if spec_config is not None and spec_config.enable_adaptive_verification:
             return AttentionCGSupport.ALWAYS
-        return super().get_cudagraph_support(vllm_config, kv_cache_spec)
-
-
-class DeepseekV4XPUSparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
-    @classmethod
-    def get_cudagraph_support(
-        cls, vllm_config: VllmConfig, kv_cache_spec: KVCacheSpec
-    ) -> AttentionCGSupport:
-        spec_config = vllm_config.speculative_config
-        if spec_config is not None and spec_config.enable_adaptive_verification:
-            return AttentionCGSupport.ALWAYS
-        return super().get_cudagraph_support(vllm_config, kv_cache_spec)
+        return super().get_cudagraph_support()
 
 
 class DeepseekV4XPUSparseBackend(DeepseekV4SparseMLABackend):
@@ -64,15 +41,18 @@ class DeepseekV4XPUSparseBackend(DeepseekV4SparseMLABackend):
     def get_name() -> str:
         return "XPU_V4_MLA_SPARSE"
 
-    @staticmethod
-    def get_builder_cls() -> type[DeepseekV4XPUSparseMLAMetadataBuilder]:
-        return DeepseekV4XPUSparseMLAMetadataBuilder
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        spec_config = self.vllm_config.speculative_config
+        if spec_config is not None and spec_config.enable_adaptive_verification:
+            return AttentionCGSupport.ALWAYS
+        return super().get_cudagraph_support()
 
 
 class DeepseekV4XPUAttention(DeepseekV4Attention):
     """XPU sparse MLA attention layer for DeepSeek V4."""
 
     backend_cls = DeepseekV4XPUSparseBackend
+    swa_backend_cls = DeepseekV4XPUSparseSWABackend
     use_flashmla_fp8_layout = True
 
     def __init__(self, *args, **kwargs) -> None:
@@ -94,7 +74,7 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
             return q
 
         swa_metadata = cast(
-            "DeepseekSparseSWAMetadata | None",
+            DeepseekSparseSWABackend | None,
             attn_metadata.get(self.swa_cache_layer.prefix),
         )
         assert swa_metadata is not None
@@ -152,6 +132,19 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
 
         return self.wo_b(z.transpose(0, 1).flatten(1))
 
+    def reserve_workspace(self) -> None:
+        """Reserve the bf16 gather workspace `_forward_prefill` uses."""
+        swa_only = self.compress_ratio <= 1
+        N = (
+            0
+            if swa_only
+            else (self.max_model_len + self.compress_ratio - 1) // self.compress_ratio
+        )
+        M = N + self.window_size + self.max_num_batched_tokens
+        current_workspace_manager().get_simultaneous(
+            ((self.PREFILL_CHUNK_SIZE, M, self.head_dim), torch.bfloat16),
+        )
+
     def forward_mqa(
         self,
         q: torch.Tensor,
@@ -171,26 +164,16 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
 
         if attn_metadata is None:
             # Warmup dummy run: reserve workspace, skip actual kernels.
-            swa_only = self.compress_ratio <= 1
-            N = (
-                0
-                if swa_only
-                else (self.max_model_len + self.compress_ratio - 1)
-                // self.compress_ratio
-            )
-            M = N + self.window_size + self.max_num_batched_tokens
-            current_workspace_manager().get_simultaneous(
-                ((self.PREFILL_CHUNK_SIZE, M, q.shape[-1]), torch.bfloat16),
-            )
+            self.reserve_workspace()
             output.zero_()
             return
 
         assert isinstance(attn_metadata, dict)
         flashmla_metadata = cast(
-            DeepseekV4FlashMLAMetadata | None, attn_metadata.get(self.prefix)
+            DeepseekV4SparseMLABackend | None, attn_metadata.get(self.prefix)
         )
         swa_metadata = cast(
-            "DeepseekSparseSWAMetadata | None",
+            DeepseekSparseSWABackend | None,
             attn_metadata.get(self.swa_cache_layer.prefix),
         )
         assert swa_metadata is not None
@@ -228,8 +211,8 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
         self,
         q: torch.Tensor,
         kv_cache: torch.Tensor | None,
-        swa_metadata: "DeepseekSparseSWAMetadata",
-        attn_metadata: DeepseekV4FlashMLAMetadata | None,
+        swa_metadata: DeepseekSparseSWABackend,
+        attn_metadata: DeepseekV4SparseMLABackend | None,
         swa_only: bool,
         output: torch.Tensor,
     ) -> None:
@@ -287,8 +270,8 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
         compressed_k_cache: torch.Tensor | None,
         swa_k_cache: torch.Tensor,
         output: torch.Tensor,
-        attn_metadata: DeepseekV4FlashMLAMetadata | None,
-        swa_metadata: "DeepseekSparseSWAMetadata",
+        attn_metadata: DeepseekV4SparseMLABackend | None,
+        swa_metadata: DeepseekSparseSWABackend,
     ) -> None:
         swa_only = attn_metadata is None
 

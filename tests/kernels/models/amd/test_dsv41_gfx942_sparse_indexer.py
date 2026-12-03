@@ -100,8 +100,8 @@ def _use_metadata(monkeypatch, lens: torch.Tensor, tables: torch.Tensor) -> None
     from vllm.config import CUDAGraphMode
     from vllm.models.deepseek_v41.amd.ops import sparse_indexer
     from vllm.v1.attention.backends.mla.indexer import (
+        DeepseekV32IndexerBackend,
         DeepSeekV32IndexerDecodeMetadata,
-        DeepseekV32IndexerMetadata,
     )
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse
 
@@ -112,7 +112,8 @@ def _use_metadata(monkeypatch, lens: torch.Tensor, tables: torch.Tensor) -> None
         requires_padding=False,
         schedule_metadata=torch.empty(0, dtype=torch.int32, device="cuda"),
     )
-    meta = DeepseekV32IndexerMetadata(
+    meta = object.__new__(DeepseekV32IndexerBackend)
+    vars(meta).update(
         seq_lens=lens,
         max_seq_len=int(lens.max()),
         slot_mapping=torch.empty(0, dtype=torch.int64, device="cuda"),
@@ -121,6 +122,8 @@ def _use_metadata(monkeypatch, lens: torch.Tensor, tables: torch.Tensor) -> None
         num_prefills=0,
         num_prefill_tokens=0,
         decode=decode,
+        prefill=None,
+        block_table=None,
     )
     context = SimpleNamespace(
         attn_metadata={PREFIX: meta}, cudagraph_runtime_mode=CUDAGraphMode.NONE

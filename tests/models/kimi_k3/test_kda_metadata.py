@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import fields
 from types import SimpleNamespace
 from typing import TypeVar
 from unittest.mock import Mock, patch
@@ -20,19 +19,15 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.models.kimi_k3.nvidia.kda import KimiK3DeltaAttention
 from vllm.models.kimi_k3.nvidia.kda_metadata import (
     KimiK3KDAAttentionBackend,
-    KimiK3KDAMetadata,
-    KimiK3KDAMetadataBuilder,
     stage_spec_decode_metadata,
 )
 from vllm.models.kimi_k3.nvidia.model import KimiLinearForCausalLM
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
-from vllm.v1.attention.backends.gdn_attn import (
-    GDNAttentionBackend,
-    GDNAttentionMetadata,
-    GDNAttentionMetadataBuilder,
-)
+from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadata
+from vllm.v1.attention.backends.gdn_attn import _STEP_FIELDS, GDNAttentionBackend
 from vllm.v1.attention.backends.recoverssm_metadata import (
+    RecoverSSMMetadata,
     RecoverSSMPostprocessMetadata,
 )
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
@@ -63,22 +58,32 @@ PRUNED_METADATA_FIELDS = {
     "flashinfer_prefill_seq_order",
 }
 
-_BuilderT = TypeVar("_BuilderT", bound=GDNAttentionMetadataBuilder)
+_BackendT = TypeVar("_BackendT", bound=GDNAttentionBackend)
+
+
+def _prepare(
+    backend: _BackendT,
+    common_attn_metadata: CommonAttentionMetadata,
+    for_cudagraph_capture: bool = False,
+    **kwargs,
+) -> _BackendT:
+    backend.prepare(common_attn_metadata, for_cudagraph_capture, **kwargs)
+    return backend
 
 
 def _assert_matches_shared_gdn(
-    reference: GDNAttentionMetadata, actual: KimiK3KDAMetadata
+    reference: GDNAttentionBackend, actual: KimiK3KDAAttentionBackend
 ):
     assert actual.recoverssm_commit is None
     assert actual.recoverssm_context is None
-    for field in fields(GDNAttentionMetadata):
-        actual_value = getattr(actual, field.name)
-        if field.name in PRUNED_METADATA_FIELDS:
+    for name in _STEP_FIELDS:
+        actual_value = getattr(actual, name)
+        if name in PRUNED_METADATA_FIELDS:
             assert actual_value is None
             continue
-        expected_value = getattr(reference, field.name)
+        expected_value = getattr(reference, name)
         if (
-            field.name in {"spec_token_indx", "non_spec_token_indx"}
+            name in {"spec_token_indx", "non_spec_token_indx"}
             and actual.num_spec_decodes > 0
             and actual.num_prefills == 0
             and actual.num_decodes == 0
@@ -87,7 +92,7 @@ def _assert_matches_shared_gdn(
             continue
         if isinstance(actual_value, torch.Tensor):
             torch.testing.assert_close(actual_value, expected_value)
-        elif field.name == "nums_dict":
+        elif name == "nums_dict":
             assert (actual_value is None) == (expected_value is None)
             if actual_value is not None:
                 assert actual_value[8]["tot"] == expected_value[8]["tot"]
@@ -98,8 +103,8 @@ def _assert_matches_shared_gdn(
             assert actual_value == expected_value
 
 
-def _make_builder(
-    builder_cls: type[_BuilderT],
+def _make_backend(
+    backend_cls: type[_BackendT],
     num_speculative_tokens: int,
     full_cuda_graph: bool,
     device: torch.device = DEVICE,
@@ -112,7 +117,7 @@ def _make_builder(
     cache_hit_alignment_tokens: int | None = None,
     hash_block_size: int | None = None,
     num_hash_lookahead_tokens: int = 0,
-) -> _BuilderT:
+) -> _BackendT:
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B",
         block_size=BLOCK_SIZE,
@@ -140,7 +145,7 @@ def _make_builder(
     register_mamba_layers(
         vllm_config, ["layer.0"], 16 if num_prefill_checkpoint_blocks > 0 else None
     )
-    builder = builder_cls(
+    backend = backend_cls(
         kv_cache_spec=MambaSpec(
             block_size=mamba_block_size,
             shapes=((16, 64),),
@@ -151,9 +156,9 @@ def _make_builder(
         device=device,
     )
     if use_recoverssm:
-        assert isinstance(builder, KimiK3KDAMetadataBuilder)
-        builder.recoverssm_context = Mock()
-    return builder
+        assert isinstance(backend, KimiK3KDAAttentionBackend)
+        backend.recoverssm_commit_context = Mock()
+    return backend
 
 
 def test_kda_recoverssm_startup_metadata_flow_without_model(monkeypatch):
@@ -228,13 +233,13 @@ def test_kda_recoverssm_startup_metadata_flow_without_model(monkeypatch):
         num_hash_lookahead_tokens=0,
     )
     register_mamba_layers(builder_config, ["layer.0"], 16)
-    builder = KimiK3KDAMetadataBuilder(
+    backend = KimiK3KDAAttentionBackend(
         kv_cache_spec=kv_cache_spec,
         layer_names=["layer.0"],
         vllm_config=builder_config,
         device=DEVICE,
     )
-    assert not builder.use_replayssm
+    assert not backend.use_replayssm
     builder_config.cache_config.hash_block_size = BLOCK_SIZE
     builder_config.cache_config.cache_hit_alignment_tokens = BLOCK_SIZE
 
@@ -246,28 +251,29 @@ def test_kda_recoverssm_startup_metadata_flow_without_model(monkeypatch):
         DEVICE,
         arange_block_indices=True,
     ).replace(is_prefilling=torch.tensor([True]))
-    builder.mamba_aligned_state_indices = mamba_get_block_table_tensor(
+    aligned_state_indices = mamba_get_block_table_tensor(
         prefill_common.block_table_tensor,
         prefill_common.seq_lens,
         kv_cache_spec,
         True,
-        builder.num_speculative_blocks,
+        backend.num_speculative_blocks,
     )
-    prefill_metadata = builder.build(
-        0,
+    prefill_metadata = _prepare(
+        backend,
         prefill_common,
         num_decode_draft_tokens_cpu=torch.tensor([-1], dtype=torch.int32),
         num_accepted_tokens=torch.ones(1, dtype=torch.int32),
+        aligned_state_indices=aligned_state_indices,
     )
     assert prefill_metadata.num_prefills == 1
     assert prefill_metadata.num_spec_decodes == 0
     assert prefill_metadata.checkpoint is not None
 
     # Creating the commit context is the first metadata path that consumes the
-    # builder's layer_names. Mock only the GPU-cache-dependent constructor.
-    builder.recoverssm_context = None
+    # backend's layer_names. Mock only the GPU-cache-dependent constructor.
+    backend.recoverssm_commit_context = None
     forward_layer = Mock(recoverssm_backend="triton")
-    builder.vllm_config.compilation_config.static_forward_context["layer.0"] = (
+    backend.vllm_config.compilation_config.static_forward_context["layer.0"] = (
         forward_layer
     )
     spec_common = create_common_attn_metadata(
@@ -276,23 +282,24 @@ def test_kda_recoverssm_startup_metadata_flow_without_model(monkeypatch):
         DEVICE,
         arange_block_indices=True,
     ).replace(is_prefilling=torch.tensor([False]))
-    builder.mamba_aligned_state_indices = mamba_get_block_table_tensor(
+    aligned_state_indices = mamba_get_block_table_tensor(
         spec_common.block_table_tensor,
         spec_common.seq_lens,
         kv_cache_spec,
         True,
-        builder.num_speculative_blocks,
+        backend.num_speculative_blocks,
     )
     recoverssm_context = Mock()
     with patch(
         "vllm.models.kimi_k3.nvidia.ops.recoverssm.KDARecoverSSMCommitContext.create",
         return_value=recoverssm_context,
     ) as create_context:
-        spec_metadata = builder.build(
-            0,
+        spec_metadata = _prepare(
+            backend,
             spec_common,
             num_decode_draft_tokens_cpu=torch.tensor([2], dtype=torch.int32),
             num_accepted_tokens=torch.ones(1, dtype=torch.int32),
+            aligned_state_indices=aligned_state_indices,
         )
 
     assert spec_metadata.num_spec_decodes == 1
@@ -301,7 +308,7 @@ def test_kda_recoverssm_startup_metadata_flow_without_model(monkeypatch):
     create_context.assert_called_once_with(
         [forward_layer],
         spec_query_len=3,
-        max_num_reqs=builder.vllm_config.scheduler_config.max_num_seqs,
+        max_num_reqs=backend.vllm_config.scheduler_config.max_num_seqs,
         backend="triton",
     )
 
@@ -337,8 +344,8 @@ def test_internal_checkpoint_metadata_targets_last_aligned_boundary(
     common_attn_metadata = create_common_attn_metadata(
         batch, BLOCK_SIZE, device, arange_block_indices=True
     ).replace(is_prefilling=torch.tensor([True] * len(batch.seq_lens)))
-    builder = _make_builder(
-        KimiK3KDAMetadataBuilder,
+    backend = _make_backend(
+        KimiK3KDAAttentionBackend,
         num_speculative_tokens=0,
         full_cuda_graph=False,
         enable_prefix_caching=True,
@@ -348,15 +355,17 @@ def test_internal_checkpoint_metadata_targets_last_aligned_boundary(
         hash_block_size=16,
         device=device,
     )
-    assert isinstance(builder, KimiK3KDAMetadataBuilder)
-    builder.mamba_aligned_state_indices = mamba_get_block_table_tensor(
+    assert isinstance(backend, KimiK3KDAAttentionBackend)
+    aligned_state_indices = mamba_get_block_table_tensor(
         common_attn_metadata.block_table_tensor,
         common_attn_metadata.seq_lens,
-        builder.kv_cache_spec,
+        backend.kv_cache_spec,
         True,
-        builder.num_speculative_blocks,
+        backend.num_speculative_blocks,
     )
-    actual = builder.build(0, common_attn_metadata)
+    actual = _prepare(
+        backend, common_attn_metadata, aligned_state_indices=aligned_state_indices
+    )
 
     assert actual.checkpoint is not None
     torch.testing.assert_close(
@@ -400,8 +409,8 @@ def test_spec_internal_checkpoint_metadata_targets_replay_boundary(
         is_prefilling=torch.tensor([True]),
         block_table_tensor=common_attn_metadata.block_table_tensor + 1,
     )
-    builder = _make_builder(
-        KimiK3KDAMetadataBuilder,
+    backend = _make_backend(
+        KimiK3KDAAttentionBackend,
         num_speculative_tokens=3,
         full_cuda_graph=False,
         enable_prefix_caching=True,
@@ -412,15 +421,17 @@ def test_spec_internal_checkpoint_metadata_targets_replay_boundary(
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         device=device,
     )
-    assert isinstance(builder, KimiK3KDAMetadataBuilder)
-    builder.mamba_aligned_state_indices = mamba_get_block_table_tensor(
+    assert isinstance(backend, KimiK3KDAAttentionBackend)
+    aligned_state_indices = mamba_get_block_table_tensor(
         common_attn_metadata.block_table_tensor,
         common_attn_metadata.seq_lens,
-        builder.kv_cache_spec,
+        backend.kv_cache_spec,
         True,
-        builder.num_speculative_blocks,
+        backend.num_speculative_blocks,
     )
-    actual = builder.build(0, common_attn_metadata)
+    actual = _prepare(
+        backend, common_attn_metadata, aligned_state_indices=aligned_state_indices
+    )
 
     if expected_offset is None:
         assert actual.checkpoint is None
@@ -445,8 +456,8 @@ def test_internal_checkpoint_metadata_skips_unaligned_offset():
     common_attn_metadata = create_common_attn_metadata(
         batch, BLOCK_SIZE, device, arange_block_indices=True
     ).replace(is_prefilling=torch.tensor([True]))
-    builder = _make_builder(
-        KimiK3KDAMetadataBuilder,
+    backend = _make_backend(
+        KimiK3KDAAttentionBackend,
         num_speculative_tokens=0,
         full_cuda_graph=False,
         enable_prefix_caching=True,
@@ -454,15 +465,17 @@ def test_internal_checkpoint_metadata_skips_unaligned_offset():
         prefix_match_unit=16,
         device=device,
     )
-    assert isinstance(builder, KimiK3KDAMetadataBuilder)
-    builder.mamba_aligned_state_indices = mamba_get_block_table_tensor(
+    assert isinstance(backend, KimiK3KDAAttentionBackend)
+    aligned_state_indices = mamba_get_block_table_tensor(
         common_attn_metadata.block_table_tensor,
         common_attn_metadata.seq_lens,
-        builder.kv_cache_spec,
+        backend.kv_cache_spec,
         True,
-        builder.num_speculative_blocks,
+        backend.num_speculative_blocks,
     )
-    actual = builder.build(0, common_attn_metadata)
+    actual = _prepare(
+        backend, common_attn_metadata, aligned_state_indices=aligned_state_indices
+    )
 
     assert actual.checkpoint is None
 
@@ -546,22 +559,25 @@ def test_kimi_k3_kda_metadata_matches_shared_gdn(
     common_attn_metadata = create_common_attn_metadata(
         batch, BLOCK_SIZE, DEVICE
     ).replace(is_prefilling=torch.tensor(is_prefilling, dtype=torch.bool))
-    reference = _make_builder(
-        GDNAttentionMetadataBuilder,
-        num_speculative_tokens,
-        full_cuda_graph,
-    ).build(
-        0,
+    reference = _prepare(
+        _make_backend(
+            GDNAttentionBackend,
+            num_speculative_tokens,
+            full_cuda_graph,
+        ),
         common_attn_metadata,
         **kwargs,
     )
-    actual = _make_builder(
-        KimiK3KDAMetadataBuilder,
-        num_speculative_tokens,
-        full_cuda_graph,
-    ).build(0, common_attn_metadata, **kwargs)
+    actual = _prepare(
+        _make_backend(
+            KimiK3KDAAttentionBackend,
+            num_speculative_tokens,
+            full_cuda_graph,
+        ),
+        common_attn_metadata,
+        **kwargs,
+    )
 
-    assert isinstance(actual, KimiK3KDAMetadata)
     _assert_matches_shared_gdn(reference, actual)
     assert (
         reference.uniform_spec_sequence_length == expected_uniform_spec_sequence_length
@@ -573,12 +589,12 @@ def test_mixed_regular_and_spec_decode_uses_packed_decode_metadata():
     common_attn_metadata = create_common_attn_metadata(
         batch, BLOCK_SIZE, DEVICE
     ).replace(is_prefilling=torch.tensor([False, False, False]))
-    actual = _make_builder(
-        KimiK3KDAMetadataBuilder,
-        num_speculative_tokens=2,
-        full_cuda_graph=False,
-    ).build(
-        0,
+    actual = _prepare(
+        _make_backend(
+            KimiK3KDAAttentionBackend,
+            num_speculative_tokens=2,
+            full_cuda_graph=False,
+        ),
         common_attn_metadata,
         num_decode_draft_tokens_cpu=torch.tensor([-1, -1, 2], dtype=torch.int32),
         num_accepted_tokens=torch.ones(3, dtype=torch.int32, device=DEVICE),
@@ -608,12 +624,12 @@ def test_mixed_regular_and_spec_decode_excludes_request_padding():
     common_attn_metadata = create_common_attn_metadata(
         batch, BLOCK_SIZE, DEVICE
     ).replace(is_prefilling=torch.tensor([False, False, False]))
-    actual = _make_builder(
-        KimiK3KDAMetadataBuilder,
-        num_speculative_tokens=2,
-        full_cuda_graph=False,
-    ).build(
-        0,
+    actual = _prepare(
+        _make_backend(
+            KimiK3KDAAttentionBackend,
+            num_speculative_tokens=2,
+            full_cuda_graph=False,
+        ),
         common_attn_metadata,
         num_decode_draft_tokens_cpu=torch.tensor([-1, -1, 2], dtype=torch.int32),
         num_accepted_tokens=torch.ones(3, dtype=torch.int32, device=DEVICE),
@@ -641,32 +657,34 @@ def test_recoverssm_spec_uses_one_state_slot_and_current_window(
     common_attn_metadata = create_common_attn_metadata(
         batch, BLOCK_SIZE, device
     ).replace(is_prefilling=torch.tensor([True, True, False]))
-    builder = _make_builder(
-        KimiK3KDAMetadataBuilder,
+    backend = _make_backend(
+        KimiK3KDAAttentionBackend,
         num_speculative_tokens=2,
         full_cuda_graph=False,
         device=device,
         enable_prefix_caching=enable_prefix_caching,
         use_recoverssm=True,
     )
-    assert isinstance(builder, KimiK3KDAMetadataBuilder)
+    assert isinstance(backend, KimiK3KDAAttentionBackend)
+    aligned_state_indices = None
     if enable_prefix_caching:
-        builder.mamba_aligned_state_indices = mamba_get_block_table_tensor(
+        aligned_state_indices = mamba_get_block_table_tensor(
             common_attn_metadata.block_table_tensor,
             common_attn_metadata.seq_lens,
-            builder.kv_cache_spec,
+            backend.kv_cache_spec,
             enable_prefix_caching,
-            builder.num_speculative_blocks,
+            backend.num_speculative_blocks,
         )
-    context = builder.recoverssm_context
+    context = backend.recoverssm_commit_context
     assert context is not None
     commit = context.commit
     assert isinstance(commit, Mock)
-    actual = builder.build(
-        0,
+    actual = _prepare(
+        backend,
         common_attn_metadata,
         num_decode_draft_tokens_cpu=torch.tensor([-1, -1, 2], dtype=torch.int32),
         num_accepted_tokens=torch.tensor([3, 2, 2], dtype=torch.int32, device=device),
+        aligned_state_indices=aligned_state_indices,
     )
 
     assert actual.spec_state_indices_tensor is not None
@@ -710,13 +728,13 @@ def test_recoverssm_distinguishes_draftless_decode_from_one_token_prefill():
     common_attn_metadata = create_common_attn_metadata(
         batch, BLOCK_SIZE, DEVICE
     ).replace(is_prefilling=torch.tensor([False, True]))
-    actual = _make_builder(
-        KimiK3KDAMetadataBuilder,
-        num_speculative_tokens=2,
-        full_cuda_graph=False,
-        use_recoverssm=True,
-    ).build(
-        0,
+    actual = _prepare(
+        _make_backend(
+            KimiK3KDAAttentionBackend,
+            num_speculative_tokens=2,
+            full_cuda_graph=False,
+            use_recoverssm=True,
+        ),
         common_attn_metadata,
         num_decode_draft_tokens_cpu=torch.full((2,), -1, dtype=torch.int32),
         num_accepted_tokens=torch.ones(2, dtype=torch.int32),
@@ -754,13 +772,13 @@ def test_recoverssm_routes_rows_wider_than_verify_to_non_spec(
         batch, BLOCK_SIZE, DEVICE
     ).replace(is_prefilling=torch.zeros(num_reqs, dtype=torch.bool))
     draft_tokens = [0 if row in expected_spec_rows else -1 for row in range(num_reqs)]
-    actual = _make_builder(
-        KimiK3KDAMetadataBuilder,
-        num_speculative_tokens=2,
-        full_cuda_graph=False,
-        use_recoverssm=True,
-    ).build(
-        0,
+    actual = _prepare(
+        _make_backend(
+            KimiK3KDAAttentionBackend,
+            num_speculative_tokens=2,
+            full_cuda_graph=False,
+            use_recoverssm=True,
+        ),
         common_attn_metadata,
         num_decode_draft_tokens_cpu=torch.tensor(draft_tokens, dtype=torch.int32),
         num_accepted_tokens=torch.ones(num_reqs, dtype=torch.int32),
@@ -804,12 +822,12 @@ def test_mixed_one_token_prefill_and_spec_decode_uses_prefill_metadata(
     common_attn_metadata = create_common_attn_metadata(
         batch, BLOCK_SIZE, DEVICE
     ).replace(is_prefilling=torch.tensor([True, False]))
-    actual = _make_builder(
-        KimiK3KDAMetadataBuilder,
-        num_speculative_tokens=2,
-        full_cuda_graph=False,
-    ).build(
-        0,
+    actual = _prepare(
+        _make_backend(
+            KimiK3KDAAttentionBackend,
+            num_speculative_tokens=2,
+            full_cuda_graph=False,
+        ),
         common_attn_metadata,
         num_decode_draft_tokens_cpu=torch.tensor([-1, 2], dtype=torch.int32),
         num_accepted_tokens=torch.ones(2, dtype=torch.int32, device=DEVICE),
@@ -835,38 +853,45 @@ def test_kimi_k3_kda_cudagraph_capture_matches_shared_gdn():
     common_attn_metadata = create_common_attn_metadata(
         batch, BLOCK_SIZE, device
     ).replace(is_prefilling=torch.tensor([False, False]))
-    reference = _make_builder(
-        GDNAttentionMetadataBuilder,
-        num_speculative_tokens=2,
-        full_cuda_graph=True,
-        device=device,
-    ).build_for_cudagraph_capture(common_attn_metadata)
-    actual = _make_builder(
-        KimiK3KDAMetadataBuilder,
-        num_speculative_tokens=2,
-        full_cuda_graph=True,
-        device=device,
-    ).build_for_cudagraph_capture(common_attn_metadata)
+    reference = _prepare(
+        _make_backend(
+            GDNAttentionBackend,
+            num_speculative_tokens=2,
+            full_cuda_graph=True,
+            device=device,
+        ),
+        common_attn_metadata,
+        for_cudagraph_capture=True,
+    )
+    actual = _prepare(
+        _make_backend(
+            KimiK3KDAAttentionBackend,
+            num_speculative_tokens=2,
+            full_cuda_graph=True,
+            device=device,
+        ),
+        common_attn_metadata,
+        for_cudagraph_capture=True,
+    )
 
-    assert isinstance(actual, KimiK3KDAMetadata)
     _assert_matches_shared_gdn(reference, actual)
 
 
 @pytest.mark.parametrize(
-    "builder_cls",
+    "backend_cls",
     [
-        GDNAttentionMetadataBuilder,
-        # The Kimi-K3 builder stages spec-decode state indices on the device.
+        GDNAttentionBackend,
+        # The Kimi-K3 backend stages spec-decode state indices on the device.
         pytest.param(
-            KimiK3KDAMetadataBuilder,
+            KimiK3KDAAttentionBackend,
             marks=requires_gpu,
         ),
     ],
 )
 def test_cudagraph_capture_metadata_avoids_device_to_host_copy(
-    builder_cls: type[GDNAttentionMetadataBuilder], monkeypatch: pytest.MonkeyPatch
+    backend_cls: type[GDNAttentionBackend], monkeypatch: pytest.MonkeyPatch
 ):
-    """`build_for_cudagraph_capture` is not capture-only: a DP rank with nothing
+    """Capture preparation is not capture-only: a DP rank with nothing
     scheduled re-stages its FULL-graph metadata through it on every dummy step,
     so it must not synchronize the device. The host-side draft counts have to
     come from `query_start_loc_cpu` and match the device-derived values."""
@@ -876,8 +901,8 @@ def test_cudagraph_capture_metadata_avoids_device_to_host_copy(
     common_attn_metadata = create_common_attn_metadata(
         batch, BLOCK_SIZE, device
     ).replace(is_prefilling=torch.zeros(batch.batch_size, dtype=torch.bool))
-    builder = _make_builder(
-        builder_cls, num_speculative_tokens, full_cuda_graph=True, device=device
+    backend = _make_backend(
+        backend_cls, num_speculative_tokens, full_cuda_graph=True, device=device
     )
 
     device_to_host_copies: list[torch.Size] = []
@@ -888,28 +913,27 @@ def test_cudagraph_capture_metadata_avoids_device_to_host_copy(
         return original_cpu(self, *args, **kwargs)
 
     monkeypatch.setattr(torch.Tensor, "cpu", counting_cpu)
-    actual = builder.build_for_cudagraph_capture(common_attn_metadata)
+    backend.prepare(common_attn_metadata, for_cudagraph_capture=True)
     monkeypatch.undo()
 
     assert not device_to_host_copies, device_to_host_copies
+    assert backend.num_spec_decodes == batch.batch_size
+    assert backend.num_decodes == 0
+    assert backend.num_prefills == 0
+    actual = dict(vars(backend))
 
     num_accepted_tokens = torch.diff(common_attn_metadata.query_start_loc)
-    reference = builder.build(
-        0,
+    backend.prepare(
         common_attn_metadata,
-        num_accepted_tokens,
-        (num_accepted_tokens - 1).cpu(),
+        num_accepted_tokens=num_accepted_tokens,
+        num_decode_draft_tokens_cpu=(num_accepted_tokens - 1).cpu(),
     )
-    assert actual.num_spec_decodes == batch.batch_size
-    assert actual.num_decodes == 0
-    assert actual.num_prefills == 0
-    for field in fields(type(actual)):
-        actual_value = getattr(actual, field.name)
-        reference_value = getattr(reference, field.name)
+    for name, reference_value in vars(backend).items():
+        actual_value = actual[name]
         if isinstance(actual_value, torch.Tensor):
             torch.testing.assert_close(actual_value, reference_value)
         else:
-            assert actual_value == reference_value, field.name
+            assert actual_value == reference_value, name
 
 
 @requires_gpu
@@ -919,19 +943,19 @@ def test_recoverssm_spec_cudagraph_stages_one_checkpoint_per_request():
     common_attn_metadata = create_common_attn_metadata(
         batch, BLOCK_SIZE, device
     ).replace(is_prefilling=torch.tensor([False, False]))
-    builder = _make_builder(
-        KimiK3KDAMetadataBuilder,
+    backend = _make_backend(
+        KimiK3KDAAttentionBackend,
         num_speculative_tokens=2,
         full_cuda_graph=True,
         device=device,
         use_recoverssm=True,
     )
-    assert isinstance(builder, KimiK3KDAMetadataBuilder)
-    assert builder.spec_state_indices_tensor.shape == (
-        builder.vllm_config.scheduler_config.max_num_seqs,
+    assert isinstance(backend, KimiK3KDAAttentionBackend)
+    assert backend._spec_state_staging_buf.shape == (
+        backend.vllm_config.scheduler_config.max_num_seqs,
         1,
     )
-    actual = builder.build_for_cudagraph_capture(common_attn_metadata)
+    actual = _prepare(backend, common_attn_metadata, for_cudagraph_capture=True)
 
     assert actual.spec_state_indices_tensor is not None
     assert actual.spec_state_indices_tensor.shape == (batch.batch_size, 1)
@@ -944,12 +968,16 @@ def test_recoverssm_spec_cudagraph_stages_one_checkpoint_per_request():
     assert actual.recoverssm_commit.request_indices is None
 
 
-def test_kimi_k3_kda_backend_uses_private_metadata_builder():
-    assert KimiK3KDAAttentionBackend.get_builder_cls() is KimiK3KDAMetadataBuilder
-    assert KimiK3KDAAttentionBackend.is_ssm()
-    assert issubclass(KimiK3KDAAttentionBackend, GDNAttentionBackend)
-    assert issubclass(KimiK3KDAMetadata, GDNAttentionMetadata)
-    assert issubclass(KimiK3KDAMetadataBuilder, GDNAttentionMetadataBuilder)
+def test_kimi_k3_kda_backend_contract():
+    """The runner commits RecoverSSM through `RecoverSSMMetadata`, hands
+    aligned state indices only to backends that ask, and must not bound KDA's
+    FULL graphs to GDN's uniform decode width."""
+    assert issubclass(KimiK3KDAAttentionBackend, RecoverSSMMetadata)
+    backend = _make_backend(
+        KimiK3KDAAttentionBackend, num_speculative_tokens=2, full_cuda_graph=True
+    )
+    assert backend.uses_aligned_state_indices
+    assert backend.get_cudagraph_support() == AttentionCGSupport.ALWAYS
 
 
 def test_kimi_k3_metadata_uses_precomputed_aligned_state_indices():
@@ -957,13 +985,13 @@ def test_kimi_k3_metadata_uses_precomputed_aligned_state_indices():
     common_attn_metadata = create_common_attn_metadata(
         batch, BLOCK_SIZE, DEVICE
     ).replace(is_prefilling=torch.tensor([False, False]))
-    builder = _make_builder(
-        KimiK3KDAMetadataBuilder,
+    backend = _make_backend(
+        KimiK3KDAAttentionBackend,
         num_speculative_tokens=2,
         full_cuda_graph=False,
         enable_prefix_caching=True,
     )
-    assert isinstance(builder, KimiK3KDAMetadataBuilder)
+    assert isinstance(backend, KimiK3KDAAttentionBackend)
     precomputed_indices = torch.tensor(
         [
             [101, 102, 103],
@@ -972,9 +1000,10 @@ def test_kimi_k3_metadata_uses_precomputed_aligned_state_indices():
         ],
         dtype=torch.int32,
     )
-    builder.mamba_aligned_state_indices = precomputed_indices
 
-    metadata = builder.build(0, common_attn_metadata)
+    metadata = _prepare(
+        backend, common_attn_metadata, aligned_state_indices=precomputed_indices
+    )
 
     torch.testing.assert_close(
         metadata.non_spec_state_indices_tensor,
@@ -1049,12 +1078,12 @@ def _build_non_spec(batch, is_prefilling, full_cuda_graph=False):
         if is_prefilling is None
         else torch.tensor(is_prefilling, dtype=torch.bool)
     )
-    builder = _make_builder(
-        KimiK3KDAMetadataBuilder,
+    backend = _make_backend(
+        KimiK3KDAAttentionBackend,
         num_speculative_tokens=0,
         full_cuda_graph=full_cuda_graph,
     )
-    return builder, common_attn_metadata, builder.build(0, common_attn_metadata)
+    return backend, common_attn_metadata, _prepare(backend, common_attn_metadata)
 
 
 def test_one_token_first_chunk_excludes_padding():
@@ -1067,10 +1096,10 @@ def test_one_token_first_chunk_excludes_padding():
         is_prefilling=torch.tensor([False, True, False, False], dtype=torch.bool),
         num_actual_tokens=4,
     )
-    builder = _make_builder(
-        KimiK3KDAMetadataBuilder, num_speculative_tokens=0, full_cuda_graph=False
+    backend = _make_backend(
+        KimiK3KDAAttentionBackend, num_speculative_tokens=0, full_cuda_graph=False
     )
-    actual = builder.build(0, common)
+    actual = _prepare(backend, common)
 
     assert actual.num_decodes == 1
     assert actual.num_prefills == 1
@@ -1113,19 +1142,19 @@ def test_cudagraph_capture_batch_stays_decode_only():
     common_attn_metadata = create_common_attn_metadata(
         batch, BLOCK_SIZE, DEVICE
     ).replace(is_prefilling=torch.zeros(4, dtype=torch.bool))
-    builder = _make_builder(
-        KimiK3KDAMetadataBuilder,
+    backend = _make_backend(
+        KimiK3KDAAttentionBackend,
         num_speculative_tokens=0,
         full_cuda_graph=True,
     )
-    actual = builder.build_for_cudagraph_capture(common_attn_metadata)
+    actual = _prepare(backend, common_attn_metadata, for_cudagraph_capture=True)
 
     assert actual.num_prefills == 0
     assert actual.num_decodes == 4
     assert actual.has_initial_state is None
     staged = actual.non_spec_state_indices_tensor
     assert staged is not None
-    assert staged.data_ptr() == builder.non_spec_state_indices_tensor.data_ptr()
+    assert staged.data_ptr() == backend._non_spec_state_indices_tensor_buf.data_ptr()
     torch.testing.assert_close(staged, common_attn_metadata.block_table_tensor[:, 0])
 
 
@@ -1175,7 +1204,7 @@ def test_recoverssm_layer_keeps_records_outside_kv_cache(
 
 @requires_gpu
 def test_flashinfer_kda_checkpoint_plan():
-    """KimiK3KDAMetadataBuilder plans 32-aligned FlashInfer KDA checkpoints."""
+    """KimiK3KDAAttentionBackend plans 32-aligned FlashInfer KDA checkpoints."""
     device = GPU_DEVICE
     block_size = 32
     vllm_config = create_vllm_config(
@@ -1187,7 +1216,7 @@ def test_flashinfer_kda_checkpoint_plan():
     vllm_config.cache_config.hash_block_size = block_size
     vllm_config.cache_config.cache_hit_alignment_tokens = block_size
     register_mamba_layers(vllm_config, ["layer.0"], 32)
-    builder = KimiK3KDAMetadataBuilder(
+    backend = KimiK3KDAAttentionBackend(
         kv_cache_spec=MambaSpec(
             block_size=block_size, shapes=((16, 64),), dtypes=(torch.float16,)
         ),
@@ -1195,7 +1224,7 @@ def test_flashinfer_kda_checkpoint_plan():
         vllm_config=vllm_config,
         device=device,
     )
-    assert builder.use_flashinfer_prefill and builder.plan_flashinfer_kda_checkpoints
+    assert backend.use_flashinfer_prefill and backend.plan_flashinfer_kda_checkpoints
     batch = BatchSpec(seq_lens=[40, 100, 130, 25], query_lens=[1, 100, 130, 25])
     common = create_common_attn_metadata(
         batch, block_size, device, arange_block_indices=True
@@ -1204,15 +1233,15 @@ def test_flashinfer_kda_checkpoint_plan():
         block_table_tensor=common.block_table_tensor + 1,
         is_prefilling=torch.tensor([False, True, True, True]),
     )
-    builder.mamba_aligned_state_indices = mamba_get_block_table_tensor(
+    aligned_state_indices = mamba_get_block_table_tensor(
         common.block_table_tensor,
         common.seq_lens,
-        builder.kv_cache_spec,
+        backend.kv_cache_spec,
         True,
-        builder.num_speculative_blocks,
+        backend.num_speculative_blocks,
     )
 
-    actual = builder.build(0, common)
+    actual = _prepare(backend, common, aligned_state_indices=aligned_state_indices)
 
     assert actual.flashinfer_prefill_query_start_loc is not None
     plan = actual.flashinfer_checkpoint_plan

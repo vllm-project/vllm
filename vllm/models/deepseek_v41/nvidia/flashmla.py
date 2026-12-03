@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import TYPE_CHECKING, ClassVar, cast
+from typing import cast
 
 import torch
 
-from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.models.deepseek_v4.nvidia.ops.o_proj import compute_fp8_einsum_recipe
 from vllm.models.deepseek_v41.attention import DeepseekV4Attention
@@ -20,48 +19,29 @@ from vllm.models.deepseek_v41.nvidia.ops.o_proj import (
 )
 from vllm.models.deepseek_v41.sparse_mla import (
     DeepseekV4FlashMLABackend,
-    DeepseekV4FlashMLAMetadata,
-    DeepseekV41SparseSWAMetadataBuilder,
+    DeepseekV41SparseSWABackend,
 )
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
-from vllm.v1.attention.backend import AttentionCGSupport, max_decode_query_len
-from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWABackend
+from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.attention.ops.flashmla import (
     flash_mla_sparse_fwd,
     flash_mla_with_kvcache,
 )
-from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm.v1.worker.workspace import current_workspace_manager
 
-if TYPE_CHECKING:
-    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 
+class DeepseekSparseSWAFlashMLABackend(DeepseekV41SparseSWABackend):
+    """SWA state for the FlashMLA decode path, which allows varlen decode."""
 
-class DeepseekSparseSWAFlashMLAMetadataBuilder(DeepseekV41SparseSWAMetadataBuilder):
-    """SWA metadata for the FlashMLA decode path, which allows varlen decode."""
-
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
-
-    @classmethod
-    def get_varlen_cudagraph_max_query_len(
-        cls,
-        vllm_config: VllmConfig,
-        kv_cache_spec: KVCacheSpec,
-    ) -> int | None:
-        # Decode replays use device request boundaries; prefill metadata is
-        # not graph-safe.
-        return max_decode_query_len(vllm_config)
-
-
-class DeepseekSparseSWAFlashMLABackend(DeepseekSparseSWABackend):
     @classmethod
     def supports_pcp(cls) -> bool:
         return True
 
-    @staticmethod
-    def get_builder_cls() -> type[DeepseekSparseSWAFlashMLAMetadataBuilder]:
-        return DeepseekSparseSWAFlashMLAMetadataBuilder
+    def get_varlen_cudagraph_max_query_len(self) -> int | None:
+        # Decode replays use device request boundaries; prefill state is not
+        # graph-safe.
+        return max_decode_query_len(self.vllm_config)
 
 
 class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
@@ -147,13 +127,13 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         # Compressed-cache metadata lives on the kv-source layer's prefix;
         # consumers share that cache and its block table.
         flashmla_metadata = cast(
-            DeepseekV4FlashMLAMetadata | None,
+            DeepseekV4FlashMLABackend | None,
             attn_metadata.get(self.compressed_cache_prefix)
             if self.compressed_cache_prefix is not None
             else None,
         )
         swa_metadata = cast(
-            "DeepseekSparseSWAMetadata | None",
+            DeepseekV41SparseSWABackend | None,
             attn_metadata.get(self.swa_cache_layer.prefix),
         )
         assert swa_metadata is not None
@@ -201,8 +181,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         self,
         q: torch.Tensor,
         kv_cache: torch.Tensor | None,  # None for SWA-only layers
-        swa_metadata: "DeepseekSparseSWAMetadata",
-        attn_metadata: DeepseekV4FlashMLAMetadata | None,
+        swa_metadata: DeepseekV41SparseSWABackend,
+        attn_metadata: DeepseekV4FlashMLABackend | None,
         swa_only: bool,
         output: torch.Tensor,
     ) -> None:
@@ -256,7 +236,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         assert tile_metadata is not None, (
             "swa_metadata missing tile_sched entry for "
             f"compress_ratio={self.compress_ratio}; "
-            "DeepseekSparseSWAMetadataBuilder.build_tile_scheduler did not "
+            "DeepseekSparseSWABackend.build_tile_scheduler did not "
             "allocate one for this layer type."
         )
 
@@ -285,8 +265,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         compressed_k_cache: torch.Tensor | None,  # None for SWA-only layers
         swa_k_cache: torch.Tensor,
         output: torch.Tensor,
-        attn_metadata: DeepseekV4FlashMLAMetadata | None,
-        swa_metadata: "DeepseekSparseSWAMetadata",
+        attn_metadata: DeepseekV4FlashMLABackend | None,
+        swa_metadata: DeepseekV41SparseSWABackend,
     ) -> None:
         swa_only = self.compress_ratio == 0
 

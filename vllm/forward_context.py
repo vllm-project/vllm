@@ -13,7 +13,6 @@ import vllm.envs as envs
 from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
 from vllm.v1.worker.ubatch_utils import UBatchSlices
 
@@ -137,13 +136,13 @@ class DPMetadata:
 class ForwardContext:
     # copy from vllm_config.compilation_config.static_forward_context
     no_compile_layers: dict[str, Any]
-    attn_metadata: dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]]
+    attn_metadata: dict[str, Any] | list[dict[str, Any]]
     slot_mapping: dict[str, torch.Tensor] | list[dict[str, torch.Tensor]]
     """
-    Type Dict[str, AttentionMetadata] for v1, map from layer_name of each
-    attention layer to its attention metadata
-    Type List[Dict[str, AttentionMetadata]] for DBO. List of size two, one
-    for each microbatch.
+    Map from layer_name of each attention layer to its group's
+    `AttentionBackend.forward_context_entry`: the backend instance holding this
+    step's state, or the metadata of a legacy backend.
+    A list of two such maps under DBO, one for each microbatch.
     Set dynamically for each forward pass
     """
     # set dynamically for each forward pass

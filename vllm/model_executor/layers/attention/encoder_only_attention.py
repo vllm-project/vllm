@@ -11,7 +11,6 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.v1.attention.backend import (
     AttentionBackend,
-    AttentionMetadata,
     AttentionType,
     CommonAttentionMetadata,
     subclass_attention_backend,
@@ -26,29 +25,21 @@ logger = init_logger(__name__)
 def create_encoder_only_attention_backend(
     underlying_attn_backend: type[AttentionBackend],
 ) -> type[AttentionBackend]:
-    prefix = "EncoderOnlyAttention_"
-    underlying_builder = underlying_attn_backend.get_builder_cls()
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs,
+    ) -> None:
+        bidirectional = copy(common_attn_metadata)
+        bidirectional.causal = False
+        underlying_attn_backend.prepare(
+            self, bidirectional, for_cudagraph_capture, **kwargs
+        )
 
-    class EncoderOnlyAttentionBuilder(underlying_builder):  # type: ignore
-        def build(
-            self,
-            common_prefix_len: int,
-            common_attn_metadata: CommonAttentionMetadata,
-            fast_build: bool = False,
-        ) -> AttentionMetadata:
-            new_common_attn_metadata = copy(common_attn_metadata)
-            new_common_attn_metadata.causal = False
-            return super().build(
-                common_prefix_len, new_common_attn_metadata, fast_build
-            )
-
-    attn_backend = subclass_attention_backend(
-        name_prefix=prefix,
-        attention_backend_cls=underlying_attn_backend,
-        builder_cls=EncoderOnlyAttentionBuilder,
+    return subclass_attention_backend(
+        "EncoderOnlyAttention_", underlying_attn_backend, {"prepare": prepare}
     )
-
-    return attn_backend
 
 
 def _warn_given_attn_backend(attn_backend: type[AttentionBackend]) -> None:

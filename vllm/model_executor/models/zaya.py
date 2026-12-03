@@ -35,7 +35,7 @@ from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid
 from vllm.model_executor.models.utils import maybe_prefix, sequence_parallel_chunk
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionMetadata
+from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionBackend
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 
@@ -132,7 +132,7 @@ class ZayaCCA(MambaBase, nn.Module):
             conv_out = self._conv(F.pad(qk.T[None], (self.history_len, 0)))[0].T
             delayed_prev = delayed
         else:
-            assert isinstance(metadata, ShortConvAttentionMetadata)
+            assert isinstance(metadata, ShortConvAttentionBackend)
             conv_out, delayed_prev = self._mix_with_state(
                 metadata, qk, delayed, delayed_init
             )
@@ -152,7 +152,7 @@ class ZayaCCA(MambaBase, nn.Module):
 
     def _mix_with_state(
         self,
-        metadata: ShortConvAttentionMetadata,
+        metadata: ShortConvAttentionBackend,
         qk: torch.Tensor,
         delayed: torch.Tensor,
         delayed_init: torch.Tensor,

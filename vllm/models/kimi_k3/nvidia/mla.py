@@ -113,7 +113,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 if TYPE_CHECKING:
-    from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
+    from vllm.model_executor.layers.attention.mla_attention import MLACommonBackend
 
 logger = init_logger(__name__)
 
@@ -655,7 +655,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             return
         assert isinstance(attn_metadata_by_layer, dict)
         attn_metadata = cast(
-            "MLACommonMetadata", attn_metadata_by_layer[self.layer_name]
+            "MLACommonBackend", attn_metadata_by_layer[self.layer_name]
         )
 
         num_actual_toks = attn_metadata.num_actual_tokens
@@ -825,7 +825,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
     def _compute_prefill_context(
         self,
         q: torch.Tensor,
-        attn_metadata: "MLACommonMetadata",
+        attn_metadata: "MLACommonBackend",
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Chunked-context prefill, K3-fused. Replaces the impl's version.
 

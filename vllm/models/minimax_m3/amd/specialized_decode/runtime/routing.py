@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import torch
 
 from vllm.config import CUDAGraphMode
-from vllm.models.minimax_m3.common.sparse_attention import MiniMaxM3SparseMetadata
+from vllm.models.minimax_m3.common.sparse_attention import MiniMaxM3SparseBackend
 
 from .spec import DecodeConfig
 
@@ -32,7 +32,7 @@ def decide_step(
     # mixed steps, so it stays stock.
     if graph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL):
         return StepDecision(False, f"{graph_mode.name} graph step")
-    if not isinstance(metadata, MiniMaxM3SparseMetadata):
+    if not isinstance(metadata, MiniMaxM3SparseBackend):
         return StepDecision(False, "sparse attention metadata missing")
     if metadata.decode is None or metadata.num_decodes == 0:
         return StepDecision(False, "not a decode step")

@@ -358,7 +358,9 @@ def _reset_index_epochs():
 
 
 def _make_metadata():
-    return SimpleNamespace(
+    """A backend instance holding only the step state forward_mqa reads."""
+    backend = object.__new__(sparse_mod.ROCMAiterMLASparseBackend)
+    backend.__dict__.update(
         num_actual_tokens=NUM_TOKENS,
         req_id_per_token=torch.zeros(NUM_TOKENS, dtype=torch.int32, device="cpu"),
         block_table=torch.arange(16, dtype=torch.int32, device="cpu").view(2, 8),
@@ -372,6 +374,7 @@ def _make_metadata():
         remapped_buf=None,
         remapped_epoch=-1,
     )
+    return backend
 
 
 def _patch_init_deps(monkeypatch, *, speculative: bool = False):
@@ -467,11 +470,11 @@ def _patch_forward_deps(monkeypatch, impl, remap_calls):
 
 
 def _run_forward(impl, metadata):
-    return impl.forward_mqa(
+    return metadata.forward_mqa(
+        SimpleNamespace(_q_scale=None, _k_scale=None),
+        impl,
         torch.zeros(NUM_TOKENS, NUM_HEADS, HEAD_SIZE, device="cpu"),
         torch.zeros(4, 1, HEAD_SIZE, device="cpu"),
-        metadata,
-        SimpleNamespace(_q_scale=None, _k_scale=None),
     )
 
 

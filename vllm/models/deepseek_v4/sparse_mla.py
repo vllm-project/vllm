@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""DeepSeek-V4 FlashMLA sparse backend, metadata, and metadata builder."""
+"""DeepSeek-V4 FlashMLA sparse backend."""
 
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Final
 
 import torch
 
@@ -18,14 +18,13 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.triton_utils import tl, triton
-from vllm.utils.math_utils import cdiv
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
-    AttentionMetadata,
-    AttentionMetadataBuilder,
     CommonAttentionMetadata,
     MultipleOf,
+    decode_threshold,
 )
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
@@ -40,13 +39,14 @@ _C128A_TOPK_ALIGNMENT = 128
 
 
 class DeepseekV4SparseMLABackend(AttentionBackend):
-    """DeepSeek-V4 sparse-MLA backend base.
+    """DeepSeek-V4 sparse-MLA backend base: the compressed KV cache's per-step
+    state.
 
     Subclasses `AttentionBackend` directly (not the V3.2
     `FlashMLASparseBackend`): DeepSeek-V4 runs its own attention layer
-    (`DeepseekV4Attention`), so it does not reuse the V3.2 builder or impl, and
-    only needs to declare its own metadata builder, KV-cache layout, and the
-    sparse-MLA capability flags.
+    (`DeepseekV4Attention`), which reads this state together with its SWA
+    cache's, so this backend only declares its KV-cache layout, the sparse-MLA
+    capability flags and the state it prepares.
     """
 
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
@@ -59,10 +59,6 @@ class DeepseekV4SparseMLABackend(AttentionBackend):
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
         return [256]
-
-    @staticmethod
-    def get_builder_cls() -> type["DeepseekV4SparseMLAMetadataBuilder"]:
-        return DeepseekV4SparseMLAMetadataBuilder
 
     @staticmethod
     def get_impl_cls() -> type[Any]:
@@ -95,101 +91,77 @@ class DeepseekV4SparseMLABackend(AttentionBackend):
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
         return capability.major in [9, 10]
 
-
-@dataclass
-class DeepseekV4FlashMLAMetadata(AttentionMetadata):
-    num_reqs: int
-    max_query_len: int
-    max_seq_len: int
-
-    num_actual_tokens: int  # Number of tokens excluding padding.
-    query_start_loc: torch.Tensor
-    slot_mapping: torch.Tensor
-
-    block_table: torch.Tensor
-    req_id_per_token: torch.Tensor
-    block_size: int
-    topk_tokens: int
-
-    # Pre-computed C128A metadata (compress_ratio == 128 only).
-    # Decode: global slot ids + valid-entry counts (fused from positions).
-    c128a_global_decode_topk_indices: torch.Tensor | None = None
-    c128a_decode_topk_lens: torch.Tensor | None = None
-    # Prefill: local topk indices (used by combine_topk_swa_indices).
-    c128a_prefill_topk_indices: torch.Tensor | None = None
-
-
-class DeepseekV4SparseMLAMetadataBuilder(
-    AttentionMetadataBuilder[DeepseekV4FlashMLAMetadata]
-):
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
-
     def __init__(
         self,
         kv_cache_spec: AttentionSpec,
         layer_names: list[str],
         vllm_config: VllmConfig,
         device: torch.device,
+        block_table_width: int | None = None,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self.model_config = vllm_config.model_config
-        # Classify single-token queries (plus num_speculative_tokens via
-        # supports_spec_as_decode=True) as decodes; longer queries go to prefill.
-        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
-        self.topk_tokens = self.model_config.hf_config.index_topk
+        model_config = vllm_config.model_config
+        assert isinstance(kv_cache_spec.tokens_per_state, int)
+        compress_ratio = kv_cache_spec.tokens_per_state
+        self.compress_ratio: Final = compress_ratio
+        self.block_size: Final = kv_cache_spec.block_size
+        self.topk_tokens: Final = model_config.hf_config.index_topk
+        # Single-token queries (plus num_speculative_tokens) are decodes; longer
+        # queries go to prefill.
+        threshold = decode_threshold(
+            vllm_config, kv_cache_spec, 1, supports_spec_as_decode=True
+        )
+        assert threshold is not None
+        self.decode_threshold: Final = threshold
 
-        max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-        self.req_id_per_token_buffer = torch.empty(
-            (max_num_batched_tokens,), dtype=torch.int32, device=device
+        max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        self._req_id_per_token_buf: Final = torch.empty(
+            (max_tokens,), dtype=torch.int32, device=device
+        )
+        self._compressed_slot_mapping_buf: Final = (
+            torch.empty(max_tokens, dtype=torch.int64, device=device)
+            if compress_ratio > 1
+            else None
         )
 
-        assert isinstance(self.kv_cache_spec.tokens_per_state, int)
-        self.compress_ratio = self.kv_cache_spec.tokens_per_state
+        # C128A topk buffers, padded so the kernel's max_compressed_tokens
+        # matches their stride. Otherwise the kernel's default 8192 iterates
+        # past the row width and spills writes into adjacent rows.
+        is_c128a = compress_ratio == 128
+        self.c128a_max_compressed: Final = (
+            round_up(
+                cdiv(model_config.max_model_len, compress_ratio), _C128A_TOPK_ALIGNMENT
+            )
+            if is_c128a
+            else 0
+        )
 
-        # Pre-allocate compressed slot mapping buffer for CUDA graph address
-        # stability when compress_ratio > 1.
-        if self.compress_ratio > 1:
-            self.compressed_slot_mapping_buffer = torch.empty(
-                max_num_batched_tokens, dtype=torch.int64, device=device
-            )
-
-        # Pre-allocate C128A topk buffers for CUDA graph address stability.
-        if self.compress_ratio == 128:
-            c128a_max_compressed = cdiv(
-                self.model_config.max_model_len, self.compress_ratio
-            )
-            c128a_max_compressed = (
-                cdiv(c128a_max_compressed, _C128A_TOPK_ALIGNMENT)
-                * _C128A_TOPK_ALIGNMENT
-            )
-            # Stored so _build_c128a_metadata passes it as the kernel's
-            # max_compressed_tokens, matching the buffer stride. Otherwise the
-            # kernel's default 8192 iterates past row width and spills writes
-            # into adjacent rows (present in both decode and prefill branches of
-            # _build_c128a_topk_metadata_kernel).
-            self.c128a_max_compressed = c128a_max_compressed
-            self.c128a_global_decode_buffer = torch.empty(
-                (max_num_batched_tokens, c128a_max_compressed),
-                dtype=torch.int32,
-                device=device,
-            )
-            self.c128a_decode_lens_buffer = torch.empty(
-                max_num_batched_tokens, dtype=torch.int32, device=device
-            )
-            self.c128a_prefill_buffer = torch.empty(
-                (max_num_batched_tokens, c128a_max_compressed),
-                dtype=torch.int32,
-                device=device,
+        def c128a_buffer(*shape: int) -> torch.Tensor | None:
+            return (
+                torch.empty(shape, dtype=torch.int32, device=device)
+                if is_c128a
+                else None
             )
 
-    def build(
+        self._c128a_global_decode_buf: Final = c128a_buffer(
+            max_tokens, self.c128a_max_compressed
+        )
+        self._c128a_decode_lens_buf: Final = c128a_buffer(max_tokens)
+        self._c128a_prefill_buf: Final = c128a_buffer(
+            max_tokens, self.c128a_max_compressed
+        )
+
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        return AttentionCGSupport.UNIFORM_BATCH
+
+    def prepare(
         self,
-        common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> DeepseekV4FlashMLAMetadata:
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
         cm = common_attn_metadata
-        req_id_per_token = cm.token_to_req_indices(self.req_id_per_token_buffer)
+        req_id_per_token = cm.token_to_req_indices(self._req_id_per_token_buf)
 
         slot_mapping = cm.slot_mapping
         if self.compress_ratio > 1:
@@ -201,55 +173,54 @@ class DeepseekV4SparseMLAMetadataBuilder(
                 cm.block_table_tensor.clamp_(min=0),
                 int(self.kv_cache_spec.num_states),
                 self.compress_ratio,
-                out=self.compressed_slot_mapping_buffer,
+                out=self._compressed_slot_mapping_buf,
             )
 
-        c128a_fields: dict[str, torch.Tensor | None] = {}
-        if self.compress_ratio == 128:
-            c128a_fields = self._build_c128a_metadata(cm, req_id_per_token)
-
-        return DeepseekV4FlashMLAMetadata(
-            num_reqs=cm.num_reqs,
-            max_query_len=cm.max_query_len,
-            max_seq_len=cm.max_seq_len,
-            num_actual_tokens=cm.num_actual_tokens,
-            query_start_loc=cm.query_start_loc,
-            slot_mapping=slot_mapping,
-            block_table=cm.block_table_tensor,
-            req_id_per_token=req_id_per_token,
-            block_size=self.kv_cache_spec.block_size,
-            topk_tokens=self.topk_tokens,
-            c128a_global_decode_topk_indices=c128a_fields.get(
-                "c128a_global_decode_topk_indices"
-            ),
-            c128a_decode_topk_lens=c128a_fields.get("c128a_decode_topk_lens"),
-            c128a_prefill_topk_indices=c128a_fields.get("c128a_prefill_topk_indices"),
+        self.num_reqs = cm.num_reqs
+        self.max_query_len = cm.max_query_len
+        self.max_seq_len = cm.max_seq_len
+        self.num_actual_tokens = cm.num_actual_tokens
+        self.query_start_loc = cm.query_start_loc
+        self.slot_mapping = slot_mapping
+        self.block_table = cm.block_table_tensor
+        self.req_id_per_token = req_id_per_token
+        # C128A topk (compress_ratio == 128 only). Decode: global slot ids and
+        # valid-entry counts. Prefill: local topk indices (combined with the
+        # SWA indices by combine_topk_swa_indices).
+        (
+            self.c128a_global_decode_topk_indices,
+            self.c128a_decode_topk_lens,
+            self.c128a_prefill_topk_indices,
+        ) = (
+            self._build_c128a(cm, req_id_per_token)
+            if self.compress_ratio == 128
+            else (None, None, None)
         )
 
-    def _build_c128a_metadata(
+    def _build_c128a(
         self,
         cm: CommonAttentionMetadata,
         req_id_per_token: torch.Tensor,
-    ) -> dict[str, torch.Tensor | None]:
-        """Pre-compute C128A topk indices for DeepseekV4 (compress_ratio >= 128)."""
-        # Must match SWA's decode split (no `require_uniform=True`) so
-        # `c128a_global_decode_topk_indices.shape[0]` lines up with q in
-        # `_forward_decode`. The per-token C128A kernel handles non-uniform
-        # query lengths.
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """This step's C128A (global decode topk, decode topk lens, prefill
+        local topk), each None when the step has no such tokens."""
+        # Must match SWA's decode split (no `require_uniform=True`) so the
+        # global decode topk's rows line up with q in `_forward_decode`. The
+        # per-token C128A kernel handles non-uniform query lengths.
         (num_decodes, _, num_decode_tokens, num_prefill_tokens) = (
-            split_decodes_and_prefills(
-                cm,
-                decode_threshold=self.reorder_batch_threshold or 1,
-            )
+            split_decodes_and_prefills(cm, decode_threshold=self.decode_threshold)
         )
 
         num_total = num_decode_tokens + num_prefill_tokens
         if num_total == 0:
-            return {}
+            return None, None, None
 
         assert cm.positions is not None, (
             "positions is required for C128A metadata build"
         )
+        assert self._c128a_global_decode_buf is not None
+        assert self._c128a_decode_lens_buf is not None
+        assert self._c128a_prefill_buf is not None
         active_topk_width = min(
             max(
                 triton.next_power_of_2(max(cm.max_seq_len // self.compress_ratio, 1)),
@@ -259,34 +230,23 @@ class DeepseekV4SparseMLAMetadataBuilder(
         )
         assert active_topk_width >= cm.max_seq_len // self.compress_ratio
         assert active_topk_width % _C128A_TOPK_ALIGNMENT == 0
-        block_size = self.kv_cache_spec.block_size // self.compress_ratio
         global_decode, decode_lens, prefill_local = build_c128a_topk_metadata(
             cm.positions[:num_total],
             self.compress_ratio,
             num_decode_tokens,
             req_id_per_token,
             cm.block_table_tensor[:num_decodes],
-            block_size,
+            self.block_size // self.compress_ratio,
             cm.slot_mapping,
-            self.c128a_global_decode_buffer,
-            self.c128a_decode_lens_buffer,
-            self.c128a_prefill_buffer,
+            self._c128a_global_decode_buf,
+            self._c128a_decode_lens_buf,
+            self._c128a_prefill_buf,
             max_compressed_tokens=active_topk_width,
         )
-
-        result: dict[str, torch.Tensor | None] = {}
-        if num_decode_tokens > 0:
-            result["c128a_global_decode_topk_indices"] = global_decode.view(
-                num_decode_tokens, 1, -1
-            )
-            result["c128a_decode_topk_lens"] = decode_lens
-        if num_prefill_tokens > 0:
-            result["c128a_prefill_topk_indices"] = prefill_local
-        return result
-
-
-class DeepseekV4FlashMLAMetadataBuilder(DeepseekV4SparseMLAMetadataBuilder):
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
+        prefill = prefill_local if num_prefill_tokens > 0 else None
+        if num_decode_tokens == 0:
+            return None, None, prefill
+        return global_decode.view(num_decode_tokens, 1, -1), decode_lens, prefill
 
 
 class DeepseekV4FlashMLABackend(DeepseekV4SparseMLABackend):
@@ -294,9 +254,8 @@ class DeepseekV4FlashMLABackend(DeepseekV4SparseMLABackend):
     def get_name() -> str:
         return "FLASHMLA_SPARSE_DSV4"
 
-    @staticmethod
-    def get_builder_cls() -> type[DeepseekV4FlashMLAMetadataBuilder]:
-        return DeepseekV4FlashMLAMetadataBuilder
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        return AttentionCGSupport.ALWAYS
 
 
 def build_c128a_topk_metadata(

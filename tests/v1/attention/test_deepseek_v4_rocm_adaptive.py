@@ -7,18 +7,18 @@ import pytest
 import torch
 
 from vllm.models.deepseek_v4.amd.rocm import (
-    DeepseekV4ROCMAiterMLASparseMetadataBuilder,
-    DeepseekV4ROCMAiterSparseSWAMetadataBuilder,
+    DeepseekV4ROCMAiterMLASparseBackend,
+    DeepseekV4ROCMAiterSparseSWABackend,
 )
-from vllm.models.deepseek_v41.amd import rocm as v41_rocm
 from vllm.models.deepseek_v41.amd.rocm import (
-    DeepseekV41ROCMAiterMLASparseMetadataBuilder,
+    DeepseekV41ROCMAiterMLASparseBackend,
+    DeepseekV41ROCMAiterSparseSWABackend,
 )
-from vllm.v1.attention.backend import AttentionCGSupport
+from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport
 from vllm.v1.attention.backends.mla import indexer
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV4IndexerBackend,
-    DeepseekV32IndexerMetadataBuilder,
+    DeepseekV32IndexerBackend,
     DeepseekV41IndexerBackend,
 )
 
@@ -39,23 +39,38 @@ def _mock_rocm_platform(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(indexer.current_platform, "is_rocm", lambda: True)
 
 
-def _make_indexer_builder(*, adaptive: bool, capacity: int = 12):
-    builder = DeepseekV32IndexerMetadataBuilder.__new__(
-        DeepseekV32IndexerMetadataBuilder
+def _make_indexer_backend(*, adaptive: bool, capacity: int = 12):
+    backend = object.__new__(DeepseekV32IndexerBackend)
+    vars(backend).update(
+        use_adaptive_verification=adaptive,
+        supports_varlen=False,
+        decode_seq_lens_buffer=torch.zeros(capacity, dtype=torch.int32),
+        expanded_block_table_buffer=torch.zeros((capacity, 2), dtype=torch.int32),
+        decode_lens_buffer=torch.zeros(capacity, dtype=torch.int32),
+        arange_buffer=torch.arange(capacity, dtype=torch.int32),
     )
-    builder.vllm_config = SimpleNamespace(
-        speculative_config=SimpleNamespace(enable_adaptive_verification=adaptive)
+    return backend
+
+
+def _indexer_cudagraph_support(vllm_config) -> AttentionCGSupport:
+    backend = object.__new__(DeepseekV32IndexerBackend)
+    vars(backend)["vllm_config"] = vllm_config
+    vars(backend).update(
+        supports_varlen=indexer._supports_varlen_paged_mqa_logits(),
+        use_flattening=backend._uses_flattening(),
     )
-    builder.supports_varlen = False
-    builder.decode_seq_lens_buffer = torch.zeros(capacity, dtype=torch.int32)
-    builder.expanded_block_table_buffer = torch.zeros((capacity, 2), dtype=torch.int32)
-    builder.decode_lens_buffer = torch.zeros(capacity, dtype=torch.int32)
-    builder.arange_buffer = torch.arange(capacity, dtype=torch.int32)
-    return builder
+    return backend.get_cudagraph_support()
+
+
+def _cudagraph_support(cls: type[AttentionBackend], vllm_config) -> AttentionCGSupport:
+    """The CUDA graph support of a `cls` instance under `vllm_config`."""
+    backend = object.__new__(cls)
+    vars(backend)["vllm_config"] = vllm_config
+    return backend.get_cudagraph_support()
 
 
 @pytest.mark.cpu_test
-def test_deepseek_rocm_adaptive_builders_support_varlen_full_graphs():
+def test_deepseek_rocm_adaptive_backends_support_varlen_full_graphs():
     adaptive_config = SimpleNamespace(
         speculative_config=SimpleNamespace(enable_adaptive_verification=True)
     )
@@ -63,18 +78,18 @@ def test_deepseek_rocm_adaptive_builders_support_varlen_full_graphs():
         speculative_config=SimpleNamespace(enable_adaptive_verification=False)
     )
 
-    for builder_cls in (
-        DeepseekV4ROCMAiterMLASparseMetadataBuilder,
-        DeepseekV4ROCMAiterSparseSWAMetadataBuilder,
-        DeepseekV41ROCMAiterMLASparseMetadataBuilder,
-        v41_rocm.DeepseekV41ROCMAiterSparseSWAMetadataBuilder,
+    for backend_cls in (
+        DeepseekV4ROCMAiterMLASparseBackend,
+        DeepseekV4ROCMAiterSparseSWABackend,
+        DeepseekV41ROCMAiterMLASparseBackend,
+        DeepseekV41ROCMAiterSparseSWABackend,
     ):
         assert (
-            builder_cls.get_cudagraph_support(adaptive_config, SimpleNamespace())
+            _cudagraph_support(backend_cls, adaptive_config)
             == AttentionCGSupport.ALWAYS
         )
         assert (
-            builder_cls.get_cudagraph_support(fixed_config, SimpleNamespace())
+            _cudagraph_support(backend_cls, fixed_config)
             == AttentionCGSupport.UNIFORM_BATCH
         )
 
@@ -98,21 +113,11 @@ def test_deepseek_rocm_adaptive_indexer_support(
 
     assert backend_cls.supports_device_cpu_query_lens_mismatch()
     assert indexer._supports_deepseek_v4_flattened_device_query_lens(adaptive_config)
-    assert backend_cls.get_builder_cls() is DeepseekV32IndexerMetadataBuilder
+    assert backend_cls.prepare is DeepseekV32IndexerBackend.prepare
     assert indexer._use_flattening(adaptive_config)
-    assert (
-        DeepseekV32IndexerMetadataBuilder.get_cudagraph_support(
-            adaptive_config, SimpleNamespace()
-        )
-        == AttentionCGSupport.ALWAYS
-    )
+    assert _indexer_cudagraph_support(adaptive_config) == AttentionCGSupport.ALWAYS
     assert not indexer._use_flattening(fixed_config)
-    assert (
-        DeepseekV32IndexerMetadataBuilder.get_cudagraph_support(
-            fixed_config, SimpleNamespace()
-        )
-        == AttentionCGSupport.UNIFORM_BATCH
-    )
+    assert _indexer_cudagraph_support(fixed_config) == AttentionCGSupport.UNIFORM_BATCH
 
 
 @pytest.mark.cpu_test
@@ -124,22 +129,17 @@ def test_deepseek_v41_rocm_fixed_k_path_is_unchanged(
         architecture="DeepseekV41ForCausalLM", adaptive=False
     )
 
-    for builder_cls in (
-        DeepseekV41ROCMAiterMLASparseMetadataBuilder,
-        v41_rocm.DeepseekV41ROCMAiterSparseSWAMetadataBuilder,
+    for backend_cls in (
+        DeepseekV41ROCMAiterMLASparseBackend,
+        DeepseekV41ROCMAiterSparseSWABackend,
     ):
         assert (
-            builder_cls.get_cudagraph_support(fixed_config, SimpleNamespace())
+            _cudagraph_support(backend_cls, fixed_config)
             == AttentionCGSupport.UNIFORM_BATCH
         )
 
     assert not indexer._use_flattening(fixed_config)
-    assert (
-        DeepseekV32IndexerMetadataBuilder.get_cudagraph_support(
-            fixed_config, SimpleNamespace()
-        )
-        == AttentionCGSupport.UNIFORM_BATCH
-    )
+    assert _indexer_cudagraph_support(fixed_config) == AttentionCGSupport.UNIFORM_BATCH
 
 
 @pytest.mark.cpu_test
@@ -159,10 +159,7 @@ def test_rocm_adaptive_indexer_flattening_rejects_other_architectures(
     )
     assert not indexer._use_flattening(adaptive_config)
     assert (
-        DeepseekV32IndexerMetadataBuilder.get_cudagraph_support(
-            adaptive_config, SimpleNamespace()
-        )
-        == AttentionCGSupport.UNIFORM_BATCH
+        _indexer_cudagraph_support(adaptive_config) == AttentionCGSupport.UNIFORM_BATCH
     )
 
 
@@ -170,7 +167,7 @@ def test_rocm_adaptive_indexer_flattening_rejects_other_architectures(
 def test_rocm_adaptive_indexer_preserves_single_request_uniform_path(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    builder = _make_indexer_builder(adaptive=True, capacity=8)
+    backend = _make_indexer_backend(adaptive=True, capacity=8)
 
     class FakeUniformKernel:
         called = False
@@ -200,7 +197,7 @@ def test_rocm_adaptive_indexer_preserves_single_request_uniform_path(
     monkeypatch.setattr(indexer, "_PREPARE_UNIFORM_DECODE_KERNEL", fake_kernel)
 
     seq_lens, block_table, decode_lens, batch_size, requires_padding = (
-        builder._prepare_decode_tensors(
+        backend._prepare_decode_tensors(
             seq_lens=torch.tensor([10], dtype=torch.int32),
             block_table=torch.tensor([[1, 2]], dtype=torch.int32),
             decode_lens=torch.tensor([4], dtype=torch.int32),
@@ -227,16 +224,16 @@ def test_rocm_adaptive_indexer_preserves_single_request_uniform_path(
 
 @pytest.mark.cpu_test
 def test_rocm_adaptive_indexer_replays_changed_allocations_with_stable_buffers():
-    builder = _make_indexer_builder(adaptive=True)
+    backend = _make_indexer_backend(adaptive=True)
     buffer_ptrs = (
-        builder.decode_seq_lens_buffer.data_ptr(),
-        builder.expanded_block_table_buffer.data_ptr(),
-        builder.decode_lens_buffer.data_ptr(),
+        backend.decode_seq_lens_buffer.data_ptr(),
+        backend.expanded_block_table_buffer.data_ptr(),
+        backend.decode_lens_buffer.data_ptr(),
     )
     block_table = torch.tensor([[1, 2], [3, 4], [5, 6]], dtype=torch.int32)
     decode_lens_cpu = torch.tensor([4, 4, 0], dtype=torch.int32)
 
-    first = builder._prepare_decode_tensors(
+    first = backend._prepare_decode_tensors(
         seq_lens=torch.tensor([20, 20, 0], dtype=torch.int32),
         block_table=block_table,
         decode_lens=torch.tensor([7, 1, 0], dtype=torch.int32),
@@ -257,7 +254,7 @@ def test_rocm_adaptive_indexer_replays_changed_allocations_with_stable_buffers()
         torch.tensor([1, 1, 1, 1, 1, 1, 1, 3, 0, 0], dtype=torch.int32),
     )
 
-    second = builder._prepare_decode_tensors(
+    second = backend._prepare_decode_tensors(
         seq_lens=torch.tensor([20, 20, 0], dtype=torch.int32),
         block_table=block_table,
         decode_lens=torch.tensor([1, 7, 0], dtype=torch.int32),
@@ -280,7 +277,7 @@ def test_rocm_adaptive_indexer_replays_changed_allocations_with_stable_buffers()
     torch.testing.assert_close(second[2], torch.ones(10, dtype=torch.int32))
     assert second[3:] == (10, False)
     assert buffer_ptrs == (
-        builder.decode_seq_lens_buffer.data_ptr(),
-        builder.expanded_block_table_buffer.data_ptr(),
-        builder.decode_lens_buffer.data_ptr(),
+        backend.decode_seq_lens_buffer.data_ptr(),
+        backend.expanded_block_table_buffer.data_ptr(),
+        backend.decode_lens_buffer.data_ptr(),
     )

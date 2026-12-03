@@ -9,7 +9,7 @@ import torch
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.forward_context import get_forward_context
-from vllm.models.step5.amd.csa_cache import Step5CSAMetadata
+from vllm.models.step5.amd.csa_cache import Step5CSABackend
 from vllm.models.step5.amd.ops.csa_paged import sparse_attention_paged
 from vllm.models.step5.common.ops.sparse_decode_attention import (
     sparse_decode_attention,
@@ -30,7 +30,7 @@ from vllm.utils.torch_utils import (
     _resolve_layer_name,
     direct_register_custom_op,
 )
-from vllm.v1.attention.backends.rocm_attn import RocmAttentionMetadata
+from vllm.v1.attention.backends.rocm_attn import RocmAttentionBackend
 
 if TYPE_CHECKING:
     from vllm.models.step5.amd.model import Step5Attention
@@ -62,8 +62,8 @@ def step5_csa_attention(
         return
     md = metadata[layer.sparse_summary_cache.layer_name]
     main_md = metadata[layer.attn.layer_name]
-    assert isinstance(md, Step5CSAMetadata)
-    assert isinstance(main_md, RocmAttentionMetadata)
+    assert isinstance(md, Step5CSABackend)
+    assert isinstance(main_md, RocmAttentionBackend)
     n = md.num_actual_tokens
     output[n:].zero_()
     if n == 0:

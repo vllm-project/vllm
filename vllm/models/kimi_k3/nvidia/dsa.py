@@ -312,7 +312,7 @@ class KimiK3DSAIndexer(nn.Module):
         if not isinstance(attn_metadata, dict) or kv_cache.numel() == 0:
             return
         metadata = attn_metadata[self.k_cache.prefix]
-        assert isinstance(metadata, v32_indexer.DeepseekV32IndexerMetadata)
+        assert isinstance(metadata, v32_indexer.DeepseekV32IndexerBackend)
         assert self.topk_indices_buffer is not None
         norm = cast(KimiK3DSAIndexerKNorm, self.k_index_norm)
         insert = indexer_k_norm_quant_insert
@@ -800,7 +800,7 @@ class KimiK3DSAAttention(nn.Module):
             assert isinstance(forward_context.slot_mapping, dict)
             has_prefills = cast(Any, attn_metadata[attn.layer_name]).num_prefills > 0
             index_metadata = attn_metadata[indexer.k_cache.prefix]
-            assert isinstance(index_metadata, v32_indexer.DeepseekV32IndexerMetadata)
+            assert isinstance(index_metadata, v32_indexer.DeepseekV32IndexerBackend)
             caches = (
                 attn.kv_cache,
                 forward_context.slot_mapping[attn.layer_name],

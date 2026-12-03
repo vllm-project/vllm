@@ -14,8 +14,8 @@ RoPE.
 FlashMLA's decode kernel was the only reason to pad the queries to 64 heads:
 its sparse prefill takes 8, 16 or 32 heads on SM90 as they are. For those
 head counts the queries are no longer padded; otherwise the decode kernel
-reads the padded queries' first `n_local_heads` heads. The SWA metadata
-builder skips FlashMLA's decode tile scheduler, which nothing here reads.
+reads the padded queries' first `n_local_heads` heads. The SWA backend
+skips FlashMLA's decode tile scheduler, which nothing here reads.
 The layer's indexer is `indexer.py`'s, whose candidate consumers score only
 their candidate keys on decode steps. Prefill context parallelism keeps the
 stock layer (the model selects it).
@@ -32,39 +32,31 @@ from vllm.models.deepseek_v41.attention import (
 from vllm.models.deepseek_v41.common.ops import compute_global_topk_indices_and_lens
 from vllm.models.deepseek_v41.nvidia.flashmla import (
     DeepseekSparseSWAFlashMLABackend,
-    DeepseekSparseSWAFlashMLAMetadataBuilder,
     DeepseekV4FlashMLAAttention,
 )
-from vllm.models.deepseek_v41.sparse_mla import DeepseekV4FlashMLAMetadata
+from vllm.models.deepseek_v41.sparse_mla import DeepseekV4SparseMLABackend
 
 from ..ampere.sparse_mla import sparse_mla
 from .indexer import HopperIndexer, HopperIndexerCache
 
 if TYPE_CHECKING:
-    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
+    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWABackend
 
 # Query heads per rank that FlashMLA's SM90 sparse prefill takes unpadded.
 UNPADDED_PREFILL_HEADS = (8, 16, 32)
 
 
-class HopperSWAMetadataBuilder(DeepseekSparseSWAFlashMLAMetadataBuilder):
-    """SWA metadata without FlashMLA's decode tile-scheduler plans."""
-
-    def build_tile_scheduler(self, num_decode_tokens: int) -> dict[str, Any]:
-        """No plans: the base builds none for a step without decode tokens."""
-        return super().build_tile_scheduler(0)
-
-
 class HopperSWABackend(DeepseekSparseSWAFlashMLABackend):
-    """The SWA cache backend of the SM90 layer."""
+    """The SWA cache backend of the SM90 layer, without FlashMLA's decode
+    tile-scheduler plans."""
 
     @classmethod
     def supports_pcp(cls) -> bool:
         return False
 
-    @staticmethod
-    def get_builder_cls() -> type[HopperSWAMetadataBuilder]:
-        return HopperSWAMetadataBuilder
+    def build_tile_scheduler(self, num_decode_tokens: int) -> dict[str, Any]:
+        """No plans: the base builds none for a step without decode tokens."""
+        return super().build_tile_scheduler(0)
 
 
 class DeepseekV41HopperAttention(DeepseekV4FlashMLAAttention):
@@ -94,8 +86,8 @@ class DeepseekV41HopperAttention(DeepseekV4FlashMLAAttention):
         self,
         q: torch.Tensor,
         kv_cache: torch.Tensor | None,
-        swa_metadata: "DeepseekSparseSWAMetadata",
-        attn_metadata: DeepseekV4FlashMLAMetadata | None,
+        swa_metadata: "DeepseekSparseSWABackend",
+        attn_metadata: DeepseekV4SparseMLABackend | None,
         swa_only: bool,
         output: torch.Tensor,
     ) -> None:

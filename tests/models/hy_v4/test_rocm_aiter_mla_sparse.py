@@ -8,7 +8,7 @@ The real AITER kernels must then match sink-softmax attention over each row's
 live keys, and the ROCm attention layer must bind a sink-capable backend.
 """
 
-import dataclasses
+import copy
 from types import SimpleNamespace
 
 import pytest
@@ -31,8 +31,8 @@ from vllm.models.hy_v4.amd.model import HYV4ForCausalLM as AMDHYV4ForCausalLM
 from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+    ROCMAiterMLASparseBackend,
     ROCMAiterMLASparseImpl,
-    ROCMAiterMLASparseMetadata,
 )
 
 DEVICE = "cuda"
@@ -71,7 +71,7 @@ def hyv4_vllm_config(tmp_path, dist_init, workspace_init):
 def _impl(num_heads, topk_indices_buffer, sinks=None):
     """The DFly draft impl: its rows come from DFly, so it owns no indexer."""
     extra = {} if sinks is None else {"sinks": sinks}
-    return aiter_mla_sparse.HYV4AiterMLASparseImpl(
+    return ROCMAiterMLASparseImpl(
         num_heads=num_heads,
         head_size=HEAD_DIM,
         scale=HEAD_DIM**-0.5,
@@ -95,10 +95,12 @@ def _impl(num_heads, topk_indices_buffer, sinks=None):
 
 
 def _decode_metadata(req_ids, seq_lens, block_table, width):
-    """Decode-only sparse MLA metadata with one query token per row."""
+    """The DFly draft backend's decode-only step state, one query token per row."""
     num_tokens = len(req_ids)
     starts = torch.arange(num_tokens + 1, dtype=torch.int32, device=DEVICE)
-    return ROCMAiterMLASparseMetadata(
+    backend_cls = aiter_mla_sparse.HYV4AiterMLASparseBackend
+    backend = backend_cls.__new__(backend_cls)
+    backend.__dict__.update(
         num_reqs=num_tokens,
         max_query_len=1,
         max_seq_len=max(seq_lens),
@@ -110,8 +112,13 @@ def _decode_metadata(req_ids, seq_lens, block_table, width):
         block_size=BLOCK_SIZE,
         topk_tokens=width,
         num_decodes=num_tokens,
+        num_prefills=0,
         num_decode_tokens=num_tokens,
         decode_max_query_len=1,
+        prefill=None,
+        prefill_max_seq_len=0,
+        topk_start=0,
+        cp_kv_cache_interleave_size=1,
         qo_indptr=starts,
         paged_kv_last_page_len=torch.ones(num_tokens, dtype=torch.int32, device=DEVICE),
         paged_kv_indices=torch.zeros(
@@ -119,7 +126,12 @@ def _decode_metadata(req_ids, seq_lens, block_table, width):
         ),
         paged_kv_indptr=torch.zeros(num_tokens + 1, dtype=torch.int32, device=DEVICE),
         attn_out_dtype=torch.bfloat16,
+        work_meta_data=None,
+        remapped_buf=None,
+        remapped_epoch=-1,
+        _dcp_token_pages=None,
     )
+    return backend
 
 
 def _assert_front_packed(rows: torch.Tensor, counts: torch.Tensor) -> None:
@@ -156,9 +168,9 @@ def test_pack_live_indices_is_stable_compaction(width):
     torch.testing.assert_close(storage[:, width:], original[:, width:], rtol=0, atol=0)
 
 
-def test_packed_impl_rebuilds_indptr_from_live_counts(monkeypatch, hyv4_vllm_config):
+def test_packed_backend_rebuilds_indptr_from_live_counts(monkeypatch, hyv4_vllm_config):
     monkeypatch.setattr(
-        ROCMAiterMLASparseImpl, "forward_mqa", lambda *args: "forwarded"
+        ROCMAiterMLASparseBackend, "forward_mqa", lambda *args: "forwarded"
     )
     torch.manual_seed(0)
     buffer = torch.randint(0, 4096, (8, 256), device=DEVICE).int()
@@ -175,7 +187,7 @@ def test_packed_impl_rebuilds_indptr_from_live_counts(monkeypatch, hyv4_vllm_con
     indptr[0] = 0
     q = torch.empty(num_tokens, 16, HEAD_DIM, device=DEVICE)
 
-    result = impl.forward_mqa(q, None, metadata, None)
+    result = metadata.forward_mqa(None, impl, q, None)
 
     assert result == "forwarded"
     counts = (original[:num_tokens] >= 0).sum(-1).int()
@@ -319,7 +331,7 @@ def test_triton_sparse_mla_matches_torch_reference(
     spare = impl.topk_indices_buffer[q.shape[0] :].clone()
     assert impl.use_aiter_sparse_mla
 
-    out, lse = impl.forward_mqa(q, kv_cache, metadata, layer)
+    out, lse = metadata.forward_mqa(layer, impl, q, kv_cache)
 
     assert lse is None
     torch.testing.assert_close(out.float().cpu(), reference(rows, q), **BF16_TOL)
@@ -339,11 +351,11 @@ def test_triton_sparse_mla_graph_replay_follows_new_rows(
     num_tokens = q.shape[0]
     rows = impl.topk_indices_buffer[:num_tokens]
     # Warm up on a copy: each step's metadata starts unremapped, as built.
-    impl.forward_mqa(q, kv_cache, dataclasses.replace(metadata), layer)
+    copy.copy(metadata).forward_mqa(layer, impl, q, kv_cache)
     torch.accelerator.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out, _ = impl.forward_mqa(q, kv_cache, metadata, layer)
+        out, _ = metadata.forward_mqa(layer, impl, q, kv_cache)
 
     gen = torch.Generator().manual_seed(1)
     for live_fraction in (0.9, 0.1):
@@ -395,7 +407,7 @@ def test_triton_sparse_mla_reads_dfly_reuse_rows(triton_sparse_mla, hyv4_vllm_co
         16, width, 3, rows=rows, seq_lens=seq_lens
     )
 
-    out, _ = impl.forward_mqa(q, kv_cache, metadata, layer)
+    out, _ = metadata.forward_mqa(layer, impl, q, kv_cache)
 
     torch.testing.assert_close(out.float().cpu(), reference(rows, q), **BF16_TOL)
     assert not out[8:].any()
@@ -416,7 +428,7 @@ def test_default_sparse_mla_matches_torch_reference(
     rows = impl.topk_indices_buffer[: q.shape[0]].clone()
     assert not impl.use_aiter_sparse_mla
 
-    out, _ = impl.forward_mqa(q, kv_cache, metadata, layer)
+    out, _ = metadata.forward_mqa(layer, impl, q, kv_cache)
 
     torch.testing.assert_close(out.float().cpu(), reference(rows, q), **BF16_TOL)
     assert not out[1].any()

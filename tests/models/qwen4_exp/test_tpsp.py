@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Multi-GPU equivalence tests for Qwen4Exp HC and MoE sequence parallelism."""
 
-from dataclasses import MISSING, fields
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -18,6 +17,7 @@ if not current_platform.is_cuda_alike():
     pytest.skip("Qwen4Exp SP requires CUDA or ROCm", allow_module_level=True)
 
 from tests.utils import multi_gpu_test
+from tests.v1.attention.utils import make_mamba_step_state
 from vllm.config import (
     EngramConfig,
     ParallelConfig,
@@ -39,7 +39,7 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_shard,
 )
 from vllm.utils.network_utils import get_open_port
-from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionMetadata
+from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionBackend
 from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
 
 from .test_ple import _ConvBatchCase, _make_conv_metadata
@@ -152,12 +152,7 @@ def _check_decoder_ple(rank: int) -> None:
         _ConvBatchCase(num_decodes=1),
     ):
         layout, num_tokens = _make_conv_metadata(case, torch.device("cuda", rank))
-        metadata_args = {
-            f.name: None
-            for f in fields(PleShortConvAttentionMetadata)
-            if f.default is MISSING and f.default_factory is MISSING
-        }
-        metadata = PleShortConvAttentionMetadata(**(metadata_args | vars(layout)))
+        metadata = make_mamba_step_state(PleShortConvAttentionBackend, **vars(layout))
         ids = torch.randint(0, 128, (num_tokens,))
         positions = torch.arange(num_tokens).expand(3, -1)
         qsl = torch.tensor([0, num_tokens], dtype=torch.int32)

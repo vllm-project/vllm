@@ -751,7 +751,6 @@ class Step:
             arange_block_indices=True,
         )
         num_blocks = int(self.common.block_table_tensor.max()) + 1
-        builder_cls = AiterFlashAttentionBackend.get_builder_cls()
         self.names = [layer.self_attn.attn.layer_name for layer in tiny.layers]
         self.metadata: dict[str, Any] = {}
         self.kv_caches: dict[str, torch.Tensor] = {}
@@ -762,8 +761,8 @@ class Step:
                 if (layer.self_attn.attn.impl.sliding_window == (2047, 0))
                 == (kind == "swa")
             ]
-            builder = builder_cls(spec, names, tiny.vllm_config, device)
-            metadata = builder.build(0, self.common)
+            metadata = AiterFlashAttentionBackend(spec, names, tiny.vllm_config, device)
+            metadata.prepare(self.common)
             for name in names:
                 raw = torch.zeros(
                     num_blocks * spec.page_size_bytes, dtype=torch.int8, device=device

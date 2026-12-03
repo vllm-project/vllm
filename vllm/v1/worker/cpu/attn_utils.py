@@ -325,18 +325,16 @@ def build_attn_metadata(
                 attn_group.kv_cache_spec, MambaSpec
             ):
                 reuse_key = (attn_group.kv_cache_spec, type(instance))
+            kwargs = (
+                model_specific_attn_metadata.get_extra_attn_kwargs(instance, num_reqs)
+                if model_specific_attn_metadata is not None
+                else {}
+            )
             if reuse_key in sources:
                 metadata = attn_group.prepare_from(
-                    sources[reuse_key], block_table, slot_mapping
+                    sources[reuse_key], block_table, slot_mapping, **kwargs
                 )
             else:
-                kwargs = (
-                    model_specific_attn_metadata.get_extra_attn_kwargs(
-                        instance, num_reqs
-                    )
-                    if model_specific_attn_metadata is not None
-                    else {}
-                )
                 metadata = attn_group.prepare(common_attn_metadata, **kwargs)
                 if reuse_key is not None:
                     sources[reuse_key] = attn_group

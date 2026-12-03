@@ -49,7 +49,7 @@ if TYPE_CHECKING:
     )
     from vllm.v1.attention.backends.mla.rocm_paged_mxfp4_indexer import (
         RocmMxfp4GatherLaunch,
-        RocmMxfp4IndexerMetadata,
+        RocmMxfp4IndexerBackend,
         RocmMxfp4NativeDecode,
         RocmMxfp4PrefillPlan,
     )
@@ -534,7 +534,7 @@ def _remap_compact_topk(
 class _Layer:
     """One indexer layer's inputs and outputs for this step."""
 
-    metadata: "RocmMxfp4IndexerMetadata"
+    metadata: "RocmMxfp4IndexerBackend"
     kv: torch.Tensor
     q: torch.Tensor
     q_scale: torch.Tensor
@@ -586,15 +586,15 @@ def _layer(
     candidate_block_size: int,
 ) -> _Layer:
     from vllm.v1.attention.backends.mla.rocm_paged_mxfp4_indexer import (
-        RocmMxfp4IndexerMetadata,
+        RocmMxfp4IndexerBackend,
     )
 
     forward_context = get_forward_context()
     attn_metadata = forward_context.attn_metadata
     assert isinstance(attn_metadata, dict)
     metadata = attn_metadata[k_cache_prefix]
-    assert isinstance(metadata, RocmMxfp4IndexerMetadata), (
-        "the ROCm MXFP4 indexer needs RocmMxfp4IndexerMetadataBuilder metadata"
+    assert isinstance(metadata, RocmMxfp4IndexerBackend), (
+        "the ROCm MXFP4 indexer needs a RocmMxfp4IndexerBackend"
     )
     kv = _kv_view(kv_cache, head_dim)
     num_heads = q_values.shape[1]
@@ -818,7 +818,7 @@ def _gather_decode(layer: _Layer, num_cols: int) -> None:
     _remap_compact_topk(out, gather["positions"], layer.block)
 
 
-def _decode_step_rows(metadata: "RocmMxfp4IndexerMetadata", rows: int) -> int:
+def _decode_step_rows(metadata: "RocmMxfp4IndexerBackend", rows: int) -> int:
     shard = metadata.decode_shard
     return rows if shard is None else shard.num_rows
 

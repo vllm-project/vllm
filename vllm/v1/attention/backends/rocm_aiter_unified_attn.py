@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Attention layer with PagedAttention and Triton prefix prefill."""
 
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import torch
 
@@ -25,8 +25,6 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.rocm_attn import (
     RocmAttentionBackend,
     RocmAttentionImpl,
-    RocmAttentionMetadata,
-    RocmAttentionMetadataBuilder,
 )
 from vllm.v1.attention.backends.utils import set_triton_ptr_range
 from vllm.v1.kv_cache_interface import (
@@ -46,23 +44,6 @@ def _kv_connector_enabled() -> bool:
         return False
     kv_transfer_config = vllm_config.kv_transfer_config
     return kv_transfer_config is not None and kv_transfer_config.is_kv_transfer_instance
-
-
-class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
-    # Step-dependent fields reference persistent input buffers directly.
-    supports_draft_decode_metadata_update = True
-
-    def update_draft_decode_metadata(self, _metadata: RocmAttentionMetadata) -> None:
-        pass
-
-    def build_for_cudagraph_capture(
-        self, common_attn_metadata: CommonAttentionMetadata
-    ) -> RocmAttentionMetadata:
-        attn_metadata = self.build(0, common_attn_metadata)
-        # Avoid capturing the real maximum sequence length while preserving
-        # query_start_loc, which unified attention consumes during replay.
-        attn_metadata.seq_lens.fill_(1)
-        return attn_metadata
 
 
 class RocmAiterUnifiedAttentionBackend(RocmAttentionBackend):
@@ -148,10 +129,6 @@ class RocmAiterUnifiedAttentionBackend(RocmAttentionBackend):
             return (KVCacheLayout.LBHNC,)
         return (KVCacheLayout.LBHNC, KVCacheLayout.LHBNC)
 
-    @staticmethod
-    def get_builder_cls() -> type["RocmAiterUnifiedAttentionMetadataBuilder"]:
-        return RocmAiterUnifiedAttentionMetadataBuilder
-
     @classmethod
     def supports_attn_type(cls, attn_type: str) -> bool:
         """RocmAiterUnifiedAttention supports all attention types."""
@@ -160,6 +137,126 @@ class RocmAiterUnifiedAttentionBackend(RocmAttentionBackend):
             AttentionType.ENCODER,
             AttentionType.ENCODER_ONLY,
             AttentionType.ENCODER_DECODER,
+        )
+
+    # Step-dependent state references persistent input buffers directly.
+    @property
+    def supports_draft_decode_update(self) -> bool:
+        return True
+
+    def update_draft_decode(self) -> None:
+        pass
+
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        super().prepare(common_attn_metadata)
+        if for_cudagraph_capture:
+            # Avoid capturing the real maximum sequence length while preserving
+            # query_start_loc, which unified attention consumes during replay.
+            self.seq_lens.fill_(1)
+
+    def forward(
+        self,
+        layer: torch.nn.Module,
+        impl: "RocmAiterUnifiedAttentionImpl",
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        output: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+        output_block_scale: torch.Tensor | None = None,
+    ) -> None:
+        if output_block_scale is not None:
+            raise NotImplementedError(
+                "fused block_scale output quantization is not yet supported"
+                " for RocmAttentionImpl"
+            )
+
+        # NOTE(woosuk): With piecewise CUDA graphs this runs in eager mode, where
+        # even views and slices cost measurable CPU time. Keep the op count low
+        # and benchmark any change.
+        num_actual_tokens = self.num_actual_tokens
+
+        if impl.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER):
+            self._forward_encoder(
+                impl,
+                query[:num_actual_tokens],
+                key[:num_actual_tokens],
+                value[:num_actual_tokens],
+                output[:num_actual_tokens],
+            )
+            return
+
+        kv_cache = layer.kv_cache
+        key_cache, value_cache = impl._split_kv_cache(kv_cache)
+
+        if is_quantized_kv_cache(impl.kv_cache_dtype):
+            key_cache = key_cache.view(impl.fp8_dtype)
+            value_cache = value_cache.view(impl.fp8_dtype)
+
+        if impl._use_shuffle_kv:
+            key_cache, value_cache = impl._shuffle_kv_views(key_cache, value_cache)
+
+        cu_seqlens_q = self.query_start_loc
+        q_descale = layer._q_scale if query.dtype == impl.fp8_dtype else None
+        if self.causal:
+            impl.unified_attention(
+                q=query[:num_actual_tokens],
+                k=key_cache,
+                v=value_cache,
+                out=output[:num_actual_tokens],
+                cu_seqlens_q=cu_seqlens_q,
+                max_seqlen_q=self.max_query_len,
+                seqused_k=self.seq_lens,
+                max_seqlen_k=self.max_seq_len,
+                softmax_scale=impl.scale,
+                causal=True,
+                alibi_slopes=impl.alibi_slopes,
+                window_size=impl.sliding_window,
+                block_table=self.block_table,
+                softcap=impl.logits_soft_cap,
+                q_descale=q_descale,
+                k_descale=layer._k_scale,
+                v_descale=layer._v_scale,
+                sinks=impl.sinks,
+                output_scale=output_scale,
+                shuffled_kv_cache=impl._use_shuffle_kv,
+            )
+            return
+
+        # The aiter kernel is causal-only. Non-causal cross-attention
+        # (ENCODER_DECODER, e.g. Whisper) falls back to the vLLM Triton
+        # unified kernel, which shares this layout and honors the flag.
+        from vllm.v1.attention.ops.triton_unified_attention import (
+            unified_attention as triton_unified_attention,
+        )
+
+        set_triton_ptr_range(kv_cache, key_cache, value_cache)
+        descale_shape = (cu_seqlens_q.shape[0] - 1, key_cache.shape[2])
+        triton_unified_attention(
+            q=query[:num_actual_tokens],
+            k=key_cache,
+            v=value_cache,
+            out=output[:num_actual_tokens],
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=self.max_query_len,
+            seqused_k=self.seq_lens,
+            max_seqlen_k=self.max_seq_len,
+            softmax_scale=impl.scale,
+            causal=self.causal,
+            alibi_slopes=impl.alibi_slopes,
+            window_size=impl.sliding_window,
+            block_table=self.block_table,
+            softcap=impl.logits_soft_cap,
+            q_descale=q_descale,
+            k_descale=layer._k_scale.expand(descale_shape),
+            v_descale=layer._v_scale.expand(descale_shape),
+            sinks=impl.sinks,
+            output_scale=output_scale,
         )
 
 
@@ -232,144 +329,6 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         kc = key_cache.reshape(nb, nkv, hd // x, bs, x)
         vc = value_cache.reshape(nb, nkv, bs // x, hd, x)
         return kc, vc
-
-    def forward(
-        self,
-        layer: torch.nn.Module,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        kv_cache: torch.Tensor,
-        attn_metadata: RocmAttentionMetadata,
-        output: torch.Tensor,
-        output_scale: torch.Tensor | None = None,
-        output_block_scale: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Forward pass with FlashAttention.
-
-        Args:
-            layer: The attention layer, providing the q/k/v quantization scales.
-            query: shape = [num_tokens, num_heads, head_size]
-            key: shape = [num_tokens, num_kv_heads, head_size]
-            value: shape = [num_tokens, num_kv_heads, head_size]
-            kv_cache: shape =
-                [num_blocks, 2, block_size, num_kv_heads, head_size]
-            attn_metadata: Metadata for attention.
-            output: Tensor that the attention result is written into.
-            output_scale: Scale for fused output quantization.
-            output_block_scale: Block scale for fused output quantization;
-                not supported by this backend.
-
-        Returns:
-            shape = [num_tokens, num_heads * head_size]
-
-        """
-        if output_block_scale is not None:
-            raise NotImplementedError(
-                "fused block_scale output quantization is not yet supported"
-                " for RocmAttentionImpl"
-            )
-
-        if attn_metadata is None:
-            # Profiling run.
-            return output.fill_(0)
-
-        # IMPORTANT!
-        # NOTE(woosuk): With piece-wise CUDA graphs, this method is executed in
-        # eager-mode PyTorch. Thus, we need to be careful about any CPU overhead
-        # in this method. For example, `view` and `slice` (or `[:n]`) operations
-        # are surprisingly slow even in the case they do not invoke any GPU ops.
-        # Minimize the PyTorch ops in this method as much as possible.
-        # Whenever making a change in this method, please benchmark the
-        # performance to make sure it does not introduce any overhead.
-
-        num_actual_tokens = attn_metadata.num_actual_tokens
-
-        # Handle encoder attention differently - no KV cache needed
-        if self.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER):
-            # For encoder attention,
-            # we use direct Q, K, V tensors without caching
-            return self._forward_encoder_attention(
-                query[:num_actual_tokens],
-                key[:num_actual_tokens],
-                value[:num_actual_tokens],
-                output[:num_actual_tokens],
-                attn_metadata,
-                layer,
-            )
-
-        key_cache, value_cache = self._split_kv_cache(kv_cache)
-
-        softmax_scale = self.scale
-        if is_quantized_kv_cache(self.kv_cache_dtype):
-            key_cache = key_cache.view(self.fp8_dtype)
-            value_cache = value_cache.view(self.fp8_dtype)
-
-        if self._use_shuffle_kv:
-            key_cache, value_cache = self._shuffle_kv_views(key_cache, value_cache)
-
-        cu_seqlens_q = attn_metadata.query_start_loc
-        seqused_k = attn_metadata.seq_lens
-        max_seqlen_q = attn_metadata.max_query_len
-        max_seqlen_k = attn_metadata.max_seq_len
-        block_table = attn_metadata.block_table
-
-        if attn_metadata.causal:
-            self.unified_attention(
-                q=query[:num_actual_tokens],
-                k=key_cache,
-                v=value_cache,
-                out=output[:num_actual_tokens],
-                cu_seqlens_q=cu_seqlens_q,
-                max_seqlen_q=max_seqlen_q,
-                seqused_k=seqused_k,
-                max_seqlen_k=max_seqlen_k,
-                softmax_scale=softmax_scale,
-                causal=True,
-                alibi_slopes=self.alibi_slopes,
-                window_size=self.sliding_window,
-                block_table=block_table,
-                softcap=self.logits_soft_cap,
-                q_descale=layer._q_scale if query.dtype == self.fp8_dtype else None,
-                k_descale=layer._k_scale,
-                v_descale=layer._v_scale,
-                sinks=self.sinks,
-                output_scale=output_scale,
-                shuffled_kv_cache=self._use_shuffle_kv,
-            )
-        else:
-            # The aiter kernel is causal-only. Non-causal cross-attention
-            # (ENCODER_DECODER, e.g. Whisper) falls back to the vLLM Triton
-            # unified kernel, which shares this layout and honors the flag.
-            from vllm.v1.attention.ops.triton_unified_attention import (
-                unified_attention as triton_unified_attention,
-            )
-
-            set_triton_ptr_range(kv_cache, key_cache, value_cache)
-            descale_shape = (cu_seqlens_q.shape[0] - 1, key_cache.shape[2])
-            triton_unified_attention(
-                q=query[:num_actual_tokens],
-                k=key_cache,
-                v=value_cache,
-                out=output[:num_actual_tokens],
-                cu_seqlens_q=cu_seqlens_q,
-                max_seqlen_q=max_seqlen_q,
-                seqused_k=seqused_k,
-                max_seqlen_k=max_seqlen_k,
-                softmax_scale=softmax_scale,
-                causal=attn_metadata.causal,
-                alibi_slopes=self.alibi_slopes,
-                window_size=self.sliding_window,
-                block_table=block_table,
-                softcap=self.logits_soft_cap,
-                q_descale=layer._q_scale if query.dtype == self.fp8_dtype else None,
-                k_descale=layer._k_scale.expand(descale_shape),
-                v_descale=layer._v_scale.expand(descale_shape),
-                sinks=self.sinks,
-                output_scale=output_scale,
-            )
-
-        return output
 
     def do_kv_cache_update(
         self,

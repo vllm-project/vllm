@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""FlashInfer GQA builder: reorder threshold under DCP with spec decode."""
+"""FlashInfer GQA backend: decode threshold under DCP with spec decode."""
 
 import pytest
 
@@ -16,8 +16,8 @@ from vllm.config import SpeculativeConfig, set_current_vllm_config
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends import flashinfer as flashinfer_backend
 from vllm.v1.attention.backends.flashinfer import (
+    FlashInferBackend,
     FlashInferDecodeKernel,
-    FlashInferMetadataBuilder,
 )
 from vllm.v1.attention.backends.utils import PerLayerParameters
 from vllm.v1.kv_cache_interface import AttentionSpec
@@ -26,7 +26,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 def test_flashinfer_gqa_dcp_spec_decode_clamps_reorder_threshold(monkeypatch):
     """trtllm-gen decode receives no cp_rank/global-seq-len information, so its
     end-aligned causal mask is wrong for q_len > 1 over the DCP-interleaved
-    local KV shard. The builder must keep reorder_batch_threshold at 1 under
+    local KV shard. The backend must keep decode_threshold at 1 under
     DCP so spec queries take the (DCP-aware) prefill path instead.
     """
     vllm_config = create_vllm_config(max_model_len=1024)
@@ -39,9 +39,9 @@ def test_flashinfer_gqa_dcp_spec_decode_clamps_reorder_threshold(monkeypatch):
         flashinfer_backend, "can_use_trtllm_attention", lambda *args, **kwargs: True
     )
     monkeypatch.setattr(
-        FlashInferMetadataBuilder,
+        flashinfer_backend,
         "_get_flashinfer_trtllm_api_decode_kernel",
-        staticmethod(lambda: FlashInferDecodeKernel.TRTLLM_GEN),
+        lambda: FlashInferDecodeKernel.TRTLLM_GEN,
     )
     monkeypatch.setattr(
         flashinfer_backend,
@@ -62,7 +62,7 @@ def test_flashinfer_gqa_dcp_spec_decode_clamps_reorder_threshold(monkeypatch):
         dtype=vllm_config.model_config.dtype,
     )
     with set_current_vllm_config(vllm_config):
-        builder = FlashInferMetadataBuilder(
+        backend = FlashInferBackend(
             kv_cache_spec,
             ["layer.0"],
             vllm_config,
@@ -71,10 +71,10 @@ def test_flashinfer_gqa_dcp_spec_decode_clamps_reorder_threshold(monkeypatch):
 
     # Guard against passing vacuously with the kernel disabled.
     assert (
-        builder.flashinfer_trtllm_api_decode_kernel == FlashInferDecodeKernel.TRTLLM_GEN
+        backend.flashinfer_trtllm_api_decode_kernel == FlashInferDecodeKernel.TRTLLM_GEN
     )
-    assert builder.reorder_batch_threshold == 1
+    assert backend.decode_threshold == 1
     assert (
-        FlashInferMetadataBuilder.get_cudagraph_support(vllm_config, kv_cache_spec)
+        backend.get_cudagraph_support()
         == AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
     )

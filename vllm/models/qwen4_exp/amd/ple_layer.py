@@ -35,10 +35,7 @@ from vllm.models.common.ops.sequence_parallel import (
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.attention.backends.short_conv_attn import (
-    PleShortConvAttentionBackend,
-    PleShortConvAttentionMetadata,
-)
+from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionBackend
 
 from ..common.ngram_embedding import (
     Qwen4ExpPLEDeviceEmbedding,
@@ -533,7 +530,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         inputs: torch.Tensor,
         residual: torch.Tensor,
         outer_residual: torch.Tensor | None,
-        metadata: PleShortConvAttentionMetadata,
+        metadata: PleShortConvAttentionBackend,
         conv_state: torch.Tensor,
         conv_weights: torch.Tensor,
     ) -> None:
@@ -710,9 +707,9 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             if outer_residual is not None:
                 residual.add_(outer_residual)
             return
-        if not isinstance(layer_attn_metadata, PleShortConvAttentionMetadata):
+        if not isinstance(layer_attn_metadata, PleShortConvAttentionBackend):
             raise TypeError(
-                "Expected PleShortConvAttentionMetadata for layer "
+                "Expected PleShortConvAttentionBackend for layer "
                 f"'{self.prefix}', got "
                 f"{type(layer_attn_metadata).__name__}."
             )

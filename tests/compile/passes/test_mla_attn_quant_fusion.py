@@ -46,7 +46,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Dynamic,
 )
 from vllm.platforms import current_platform
-from vllm.v1.attention.backend import AttentionMetadata
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
@@ -119,8 +119,7 @@ class MLAAttentionQuantPatternModel(torch.nn.Module):
 
         self.block_size = 16
 
-        # Initialize MLA MetadataBuilder
-        self.builder = self.mla_attn.attn_backend.get_builder_cls()(
+        self.backend = self.mla_attn.attn_backend(
             kv_cache_spec=MLAAttentionSpec(
                 block_size=self.block_size,
                 num_kv_heads=1,
@@ -132,8 +131,8 @@ class MLAAttentionQuantPatternModel(torch.nn.Module):
             device=self.device,
         )
 
-    def build_attn_metadata(self, batch_size: int) -> AttentionMetadata:
-        """Initialize MLA attention metadata.
+    def build_attn_metadata(self, batch_size: int) -> AttentionBackend:
+        """Prepare the MLA backend for a decode batch.
 
         NOTE: Uses decode-only batch (query_len=1 per request). The prefill
         (forward_mha) path is not separately tested here because it requires
@@ -159,11 +158,8 @@ class MLAAttentionQuantPatternModel(torch.nn.Module):
 
         self.mla_attn.bind_kv_cache(kv_cache)
 
-        self.attn_metadata = self.builder.build(
-            common_prefix_len=0, common_attn_metadata=common_attn_metadata
-        )
-
-        return self.attn_metadata
+        self.backend.prepare(common_attn_metadata)
+        return self.backend
 
 
 class TestMLAAttentionFp8StaticQuantPatternModel(MLAAttentionQuantPatternModel):

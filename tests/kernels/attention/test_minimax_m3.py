@@ -4,6 +4,7 @@
 
 import sys
 from functools import partial
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -939,12 +940,12 @@ def test_msa_indexer_impl_matches_triton(topk, index_dtype, monkeypatch):
     from vllm.config import set_current_vllm_config
     from vllm.forward_context import set_forward_context
     from vllm.models.minimax_m3.common.indexer import (
+        MiniMaxM3IndexerBackend,
         MiniMaxM3IndexerTritonImpl,
-        MiniMaxM3IndexerTritonMetadataBuilder,
     )
     from vllm.models.minimax_m3.nvidia.indexer_msa import (
+        MiniMaxM3IndexerMSABackend,
         MiniMaxM3IndexerMSAImpl,
-        MiniMaxM3IndexerMSAMetadataBuilder,
     )
 
     torch.manual_seed(0)
@@ -1005,10 +1006,10 @@ def test_msa_indexer_impl_matches_triton(topk, index_dtype, monkeypatch):
     with set_current_vllm_config(vllm_config):
         msa_impl = MiniMaxM3IndexerMSAImpl(prefix="idx_msa", **impl_kwargs)
         triton_impl = MiniMaxM3IndexerTritonImpl(prefix="idx_triton", **impl_kwargs)
-        msa_builder = MiniMaxM3IndexerMSAMetadataBuilder(
+        msa_state = MiniMaxM3IndexerMSABackend(
             spec, [msa_impl.index_cache.prefix], vllm_config, device
         )
-        triton_builder = MiniMaxM3IndexerTritonMetadataBuilder(
+        triton_state = MiniMaxM3IndexerBackend(
             spec, [triton_impl.index_cache.prefix], vllm_config, device
         )
 
@@ -1027,9 +1028,11 @@ def test_msa_indexer_impl_matches_triton(topk, index_dtype, monkeypatch):
         (num_tokens, num_idx_heads, topk), -2, dtype=torch.int32, device=device
     )
 
+    msa_state.prepare(common)
+    triton_state.prepare(common)
     attn_metadata = {
-        msa_impl.index_cache.prefix: msa_builder.build(0, common),
-        triton_impl.index_cache.prefix: triton_builder.build(0, common),
+        msa_impl.index_cache.prefix: msa_state,
+        triton_impl.index_cache.prefix: triton_state,
     }
     with set_forward_context(attn_metadata, vllm_config):
         msa_decode, msa_prefill = msa_impl(index_q)
@@ -1110,8 +1113,8 @@ def test_aiter_indexer_impl_matches_reference(
     from vllm.config import set_current_vllm_config
     from vllm.forward_context import set_forward_context
     from vllm.models.minimax_m3.amd.indexer_msa import (
+        MiniMaxM3IndexerMSABackend,
         MiniMaxM3IndexerMSAImpl,
-        MiniMaxM3IndexerMSAMetadataBuilder,
     )
     from vllm.models.minimax_m3.amd.ops.sparse_pa import (
         PAGES_PER_SPARSE_BLOCK,
@@ -1210,14 +1213,14 @@ def test_aiter_indexer_impl_matches_reference(
             indexer_kv_dtype="fp8",
             topk_indices_buffer=topk_buf,
         )
-        builder = MiniMaxM3IndexerMSAMetadataBuilder(
+        md = MiniMaxM3IndexerMSABackend(
             spec, [impl.index_cache.prefix], vllm_config, device
         )
     impl.index_cache.kv_cache = index_cache
     impl.sparse_bt_buffer = sparse_bt
     impl.sparse_ctx_buffer = sparse_ctx
 
-    md = builder.build(0, common)
+    md.prepare(common)
     nd = md.num_decode_tokens
     assert md.num_decodes == 3 and nd == 3
     with set_forward_context({impl.index_cache.prefix: md}, vllm_config):
@@ -1258,9 +1261,9 @@ def test_aiter_indexer_impl_matches_reference(
 def _run_indexer_impl_pair(
     vllm_config, device, common, index_cache, index_q, impl_kwargs, specs
 ):
-    """Construct, wire, and run indexer impls on the same metadata; each spec
-    is (impl_cls, builder_cls, prefix, topk_indices_buffer). Returns the impls
-    and their forward results, in spec order."""
+    """Construct, wire, and run indexer impls on the same batch; each spec is
+    (impl_cls, backend_cls, prefix, topk_indices_buffer). Returns the impls and
+    their forward results, in spec order."""
     from vllm.config import set_current_vllm_config
     from vllm.forward_context import set_forward_context
 
@@ -1270,19 +1273,20 @@ def _run_indexer_impl_pair(
         head_size=impl_kwargs["index_head_dim"],
         dtype=DTYPE,
     )
-    impls, builders = [], []
+    impls, states = [], []
     with set_current_vllm_config(vllm_config):
-        for impl_cls, builder_cls, prefix, _ in specs:
+        for impl_cls, backend_cls, prefix, _ in specs:
             impl = impl_cls(prefix=prefix, **impl_kwargs)
             impls.append(impl)
-            builders.append(
-                builder_cls(kv_spec, [impl.index_cache.prefix], vllm_config, device)
+            states.append(
+                backend_cls(kv_spec, [impl.index_cache.prefix], vllm_config, device)
             )
     attn_metadata = {}
-    for impl, builder, (_, _, _, buf) in zip(impls, builders, specs):
+    for impl, state, (_, _, _, buf) in zip(impls, states, specs):
         impl.index_cache.kv_cache = index_cache
         impl.topk_indices_buffer = buf
-        attn_metadata[impl.index_cache.prefix] = builder.build(0, common)
+        state.prepare(common)
+        attn_metadata[impl.index_cache.prefix] = state
     with set_forward_context(attn_metadata, vllm_config):
         results = [impl(index_q) for impl in impls]
     return impls, results
@@ -1322,12 +1326,12 @@ def test_flashinfer_indexer_impl_matches_triton(local_blocks, index_dtype, monke
         create_vllm_config,
     )
     from vllm.models.minimax_m3.common.indexer import (
+        MiniMaxM3IndexerBackend,
         MiniMaxM3IndexerTritonImpl,
-        MiniMaxM3IndexerTritonMetadataBuilder,
     )
     from vllm.models.minimax_m3.nvidia.indexer_flashinfer import (
+        MiniMaxM3IndexerFlashInferBackend,
         MiniMaxM3IndexerFlashInferImpl,
-        MiniMaxM3IndexerFlashInferMetadataBuilder,
     )
 
     torch.manual_seed(0)
@@ -1395,7 +1399,7 @@ def test_flashinfer_indexer_impl_matches_triton(local_blocks, index_dtype, monke
         [
             (
                 MiniMaxM3IndexerFlashInferImpl,
-                MiniMaxM3IndexerFlashInferMetadataBuilder,
+                MiniMaxM3IndexerFlashInferBackend,
                 "idx_fi",
                 torch.full(
                     (num_tokens, num_idx_heads, topk),
@@ -1406,7 +1410,7 @@ def test_flashinfer_indexer_impl_matches_triton(local_blocks, index_dtype, monke
             ),
             (
                 MiniMaxM3IndexerTritonImpl,
-                MiniMaxM3IndexerTritonMetadataBuilder,
+                MiniMaxM3IndexerBackend,
                 "idx_triton",
                 torch.full(
                     (num_tokens, num_idx_heads, topk),
@@ -1435,6 +1439,15 @@ _requires_q8_indexer = pytest.mark.skipif(
     ),
     reason="The MSA Q8KV4/Q8KV8 indexers require SM100, SM103 or SM107.",
 )
+
+
+def _set_num_speculative_tokens(vllm_config, num_speculative_tokens: int) -> None:
+    """Spec decode raises the decode threshold to 1 + num_speculative_tokens."""
+    vllm_config.speculative_config = SimpleNamespace(
+        num_speculative_tokens=num_speculative_tokens,
+        enable_adaptive_verification=False,
+        max_num_new_slots_for_drafting=0,
+    )
 
 
 def _random_nvfp4_index_pages(
@@ -1573,14 +1586,17 @@ def test_nvfp4_indexer_impl_matches_reference(
     )
     from vllm.config import set_current_vllm_config
     from vllm.forward_context import set_forward_context
+    from vllm.models.minimax_m3.nvidia import indexer_nvfp4
     from vllm.models.minimax_m3.nvidia.indexer_nvfp4 import (
+        MiniMaxM3IndexerNvfp4Backend,
         MiniMaxM3IndexerNvfp4Impl,
-        MiniMaxM3IndexerNvfp4MetadataBuilder,
     )
 
     torch.manual_seed(0)
     device = torch.device("cuda")
     monkeypatch.setattr(indexer_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+    # Fit the longest request's 21 history pages but not two such requests.
+    monkeypatch.setattr(indexer_nvfp4, "max_gather_pages", lambda _: 30)
     vllm_config = create_vllm_config(
         block_size=BLOCK_SIZE, max_model_len=8192, max_num_batched_tokens=8192
     )
@@ -1623,17 +1639,14 @@ def test_nvfp4_indexer_impl_matches_reference(
     )
     with set_current_vllm_config(vllm_config):
         impl = MiniMaxM3IndexerNvfp4Impl(prefix="idx_nvfp4", **impl_kwargs)
-        builder = MiniMaxM3IndexerNvfp4MetadataBuilder(
+        _set_num_speculative_tokens(vllm_config, decode_query_len - 1)
+        md = MiniMaxM3IndexerNvfp4Backend(
             spec, [impl.index_cache.prefix], vllm_config, device
         )
     index_spec = impl.index_cache.get_kv_cache_config(vllm_config).spec
     assert isinstance(index_spec, MLAAttentionSpec)
     assert index_spec.page_size_bytes == BLOCK_SIZE * _NVFP4_PAGE_WIDTH
     assert index_spec.dtype == torch.uint8
-    # Spec decode would raise the threshold to 1 + num_speculative_tokens.
-    builder.reorder_batch_threshold = decode_query_len
-    # Fit the longest request's 21 history pages but not two such requests.
-    builder.max_gather_pages = 30
     impl.index_cache.kv_cache = index_cache
     impl.topk_indices_buffer = torch.full(
         (num_tokens, num_idx_heads, TOPK), -2, dtype=torch.int32, device=device
@@ -1642,7 +1655,7 @@ def test_nvfp4_indexer_impl_matches_reference(
     # Planning reads only host-side metadata: any device sync is an error.
     torch.cuda.set_sync_debug_mode("error")
     try:
-        md = builder.build(0, common)
+        md.prepare(common)
     finally:
         torch.cuda.set_sync_debug_mode("default")
     assert md.num_decode_tokens == decode_query_len * len(decode_seq_lens)
@@ -1694,8 +1707,8 @@ def test_nvfp4_indexer_decode_cuda_graph_replay(
     from vllm.config import set_current_vllm_config
     from vllm.forward_context import set_forward_context
     from vllm.models.minimax_m3.nvidia.indexer_nvfp4 import (
+        MiniMaxM3IndexerNvfp4Backend,
         MiniMaxM3IndexerNvfp4Impl,
-        MiniMaxM3IndexerNvfp4MetadataBuilder,
     )
 
     torch.manual_seed(0)
@@ -1723,7 +1736,8 @@ def test_nvfp4_indexer_decode_cuda_graph_replay(
             local_blocks=1,
             indexer_kv_dtype="nvfp4",
         )
-        builder = MiniMaxM3IndexerNvfp4MetadataBuilder(
+        _set_num_speculative_tokens(vllm_config, decode_query_len - 1)
+        state = MiniMaxM3IndexerNvfp4Backend(
             MLAAttentionSpec(
                 block_size=BLOCK_SIZE,
                 num_kv_heads=1,
@@ -1734,7 +1748,6 @@ def test_nvfp4_indexer_decode_cuda_graph_replay(
             vllm_config,
             device,
         )
-    builder.reorder_batch_threshold = decode_query_len
     impl.index_cache.kv_cache = index_cache
     impl.topk_indices_buffer = torch.full(
         (num_tokens, num_idx_heads, TOPK), -2, dtype=torch.int32, device=device
@@ -1755,7 +1768,8 @@ def test_nvfp4_indexer_decode_cuda_graph_replay(
                 torch.float8_e4m3fn
             )
         )
-        return common, builder.build(0, common)
+        state.prepare(common)
+        return common, state
 
     # Warm up (compiles), then capture the forward of a full batch.
     common, md = step([2305, 2561, 2944, 700], [decode_query_len] * num_reqs)
@@ -1790,10 +1804,10 @@ def test_nvfp4_indexer_decode_cuda_graph_replay(
         device,
     )
     other.block_table_tensor = common.block_table_tensor[:2].clone()
-    other_md = builder.build(0, other)
-    with set_forward_context({impl.index_cache.prefix: other_md}, vllm_config):
+    state.prepare(other)
+    with set_forward_context({impl.index_cache.prefix: state}, vllm_config):
         impl(index_q[: 2 * decode_query_len])
-    assert len(builder.decode_wrappers) == 2
+    assert len(state.decode_wrappers) == 2
     impl.topk_indices_buffer.fill_(-2)
     graph.replay()
 
@@ -2854,8 +2868,8 @@ def test_main_cache_layout_contract():
         assert set(order) == set(range(len(order)))
 
 
-def test_sparse_metadata_build_does_not_sync():
-    """Building the prefill metadata reads only host-side lengths: it must not
+def test_sparse_prepare_does_not_sync():
+    """Preparing the prefill state reads only host-side lengths: it must not
     wait for queued GPU work (it runs while the previous step executes)."""
     from tests.v1.attention.utils import (
         BatchSpec,
@@ -2863,7 +2877,7 @@ def test_sparse_metadata_build_does_not_sync():
         create_vllm_config,
     )
     from vllm.models.minimax_m3.common.sparse_attention import (
-        MiniMaxM3SparseMetadataBuilder,
+        MiniMaxM3SparseBackend,
     )
 
     device = torch.device(current_platform.device_type)
@@ -2876,13 +2890,13 @@ def test_sparse_metadata_build_does_not_sync():
         head_size=HEAD_DIM,
         dtype=torch.bfloat16,
     )
-    builder = MiniMaxM3SparseMetadataBuilder(spec, ["layer.0"], vllm_config, device)
+    md = MiniMaxM3SparseBackend(spec, ["layer.0"], vllm_config, device)
     batch = BatchSpec(seq_lens=[300, 2000, 129, 4096], query_lens=[1, 1, 129, 700])
     common = create_common_attn_metadata(batch, BLOCK_SIZE, device)
 
     torch.cuda.set_sync_debug_mode("error")
     try:
-        md = builder.build(0, common)
+        md.prepare(common)
     finally:
         torch.cuda.set_sync_debug_mode("default")
 
@@ -2966,8 +2980,8 @@ def test_aiter_sparse_pa_rejects_multiple_kv_heads(monkeypatch):
     assert sparse_attn_mod.minimax_m3_use_aiter_sparse_pa(
         2, emits_sparse_block_table=True
     )
-    # The AITER path carries its own backend: its builder is what rebases the
-    # block table the indexer's top-k resolves through, so selecting the impl
+    # The AITER path carries its own backend: it is what rebases the block
+    # table the indexer's top-k resolves through, so selecting the impl
     # without it would leave that field unset.
     backend, impl_cls = sparse_attn_mod.select_main_backend_and_impl_cls(
         topk_blocks=TOPK,
@@ -2977,7 +2991,6 @@ def test_aiter_sparse_pa_rejects_multiple_kv_heads(monkeypatch):
     )
     assert impl_cls.__name__ == "MiniMaxM3SparseAiterPAImpl"
     assert backend.__name__ == "MiniMaxM3SparseAiterPABackend"
-    assert backend.get_builder_cls().__name__ == "MiniMaxM3SparseAiterPAMetadataBuilder"
 
 
 _SM90_FLASHINFER_MSA_SUPPORTED = dict(

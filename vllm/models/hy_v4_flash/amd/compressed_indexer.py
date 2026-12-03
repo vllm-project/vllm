@@ -13,7 +13,7 @@ from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import rocm_fp8_paged_mqa_logits
 
-from ..common.indexpool_cache import POOL_PAGE_SIZE, IndexPoolCache, IndexPoolMetadata
+from ..common.indexpool_cache import POOL_PAGE_SIZE, IndexPoolBackend, IndexPoolCache
 from .indexpool_ops import (
     INDEX_DIM,
     expand_groups,
@@ -97,9 +97,7 @@ class FlashCompressedIndexer(nn.Module):
             raise TypeError("IndexPool requires per-layer metadata")
         km = metadata[self.k_cache.prefix]
         tm = metadata[self.tail_cache.prefix]
-        if not isinstance(km, IndexPoolMetadata) or not isinstance(
-            tm, IndexPoolMetadata
-        ):
+        if not isinstance(km, IndexPoolBackend) or not isinstance(tm, IndexPoolBackend):
             raise TypeError("IndexPool cache metadata has an incompatible type")
         tokens = km.num_actual_tokens
         if tokens == 0 or km.seq_lens.numel() == 0:

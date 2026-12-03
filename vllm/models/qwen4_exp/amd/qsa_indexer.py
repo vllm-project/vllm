@@ -20,7 +20,7 @@ from vllm.platforms import current_platform
 
 from ..common.qsa_indexer import (
     QSACompressedKeyCache,
-    QSAIndexerMetadata,
+    QSAIndexerBackend,
     QSARawKeyCache,
     canonical_qsa_rope_positions,
 )
@@ -215,24 +215,22 @@ class QSAIndexer(nn.Module):
 
     def _metadata(
         self,
-    ) -> tuple[QSAIndexerMetadata, QSAIndexerMetadata] | None:
+    ) -> tuple[QSAIndexerBackend, QSAIndexerBackend] | None:
         metadata = get_forward_context().attn_metadata
         if isinstance(metadata, list):
             metadata = metadata[0]
         if not isinstance(metadata, dict):
             return None
-        raw = cast(QSAIndexerMetadata, metadata[self.raw_key_cache.prefix])
-        compressed = cast(
-            QSAIndexerMetadata, metadata[self.compressed_key_cache.prefix]
-        )
+        raw = cast(QSAIndexerBackend, metadata[self.raw_key_cache.prefix])
+        compressed = cast(QSAIndexerBackend, metadata[self.compressed_key_cache.prefix])
         return raw, compressed
 
     def _update_and_compress(
         self,
         token_k: torch.Tensor,
         positions: torch.Tensor,
-        raw_metadata: QSAIndexerMetadata,
-        compressed_metadata: QSAIndexerMetadata,
+        raw_metadata: QSAIndexerBackend,
+        compressed_metadata: QSAIndexerBackend,
     ) -> None:
         num_tokens = raw_metadata.num_actual_tokens
         raw_key_cache = self.raw_key_cache.key_cache
@@ -282,8 +280,8 @@ class QSAIndexer(nn.Module):
         projected_q: torch.Tensor,
         raw_keys: torch.Tensor,
         positions: torch.Tensor,
-        raw_metadata: QSAIndexerMetadata,
-        compressed_metadata: QSAIndexerMetadata,
+        raw_metadata: QSAIndexerBackend,
+        compressed_metadata: QSAIndexerBackend,
         attn: Qwen4ExpQSAAttention,
         qkv: torch.Tensor,
         slot_mapping: torch.Tensor,
@@ -352,7 +350,7 @@ class QSAIndexer(nn.Module):
     def _select(
         self,
         q: torch.Tensor,
-        metadata: QSAIndexerMetadata,
+        metadata: QSAIndexerBackend,
         out: torch.Tensor | None,
     ) -> torch.Tensor:
         from .ops.qsa import qsa_select_paged_tokens

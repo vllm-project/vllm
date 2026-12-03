@@ -4,7 +4,7 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import Any, ClassVar, cast
 
 import torch
 import torch.nn as nn
@@ -13,28 +13,6 @@ from transformers import DeepseekV2Config, DeepseekV3Config
 
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.model_executor.layers.linear import (
-    ColumnParallelLinear,
-    MergedColumnParallelLinear,
-    ReplicatedLinear,
-    RowParallelLinear,
-)
-from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
-from vllm.model_executor.model_loader.weight_utils import make_attention_sink
-from vllm.models.common.ops.fused_qk_rmsnorm import (
-    _FUSED_Q_KV_RMSNORM_KERNEL,
-    fused_q_kv_rmsnorm,
-)
-from vllm.models.deepseek_v4.common.ops import (
-    fused_indexer_q_rope_quant,
-)
-from vllm.models.deepseek_v4.common.ops.fused_indexer_q import MXFP4_BLOCK_SIZE
-
-if TYPE_CHECKING:
-    from vllm.v1.attention.backends.mla.sparse_swa import (
-        DeepseekSparseSWAMetadata,
-    )
-
 from vllm.config import (
     CacheConfig,
     VllmConfig,
@@ -46,9 +24,25 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
+    MergedColumnParallelLinear,
+    ReplicatedLinear,
+    RowParallelLinear,
+)
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
+from vllm.model_executor.model_loader.weight_utils import make_attention_sink
 from vllm.model_executor.models.utils import extract_layer_index
+from vllm.models.common.ops.fused_qk_rmsnorm import (
+    _FUSED_Q_KV_RMSNORM_KERNEL,
+    fused_q_kv_rmsnorm,
+)
 from vllm.models.deepseek_v4.common.grouped_wo_a import DeepseekV4GroupedWoA
+from vllm.models.deepseek_v4.common.ops import (
+    fused_indexer_q_rope_quant,
+)
+from vllm.models.deepseek_v4.common.ops.fused_indexer_q import MXFP4_BLOCK_SIZE
 from vllm.models.deepseek_v4.common.rope import build_deepseek_v4_rope
 from vllm.models.deepseek_v4.compressor import (
     DeepseekCompressor,
@@ -66,7 +60,10 @@ from vllm.v1.attention.backends.mla.indexer import (
     dsa_indexer_uses_fp4,
     get_max_prefill_buffer_size,
 )
-from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache
+from vllm.v1.attention.backends.mla.sparse_swa import (
+    DeepseekSparseSWABackend,
+    DeepseekV4SWACache,
+)
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
@@ -148,8 +145,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
     # Provided by the platform subclass.
     backend_cls: ClassVar[type[AttentionBackend]]
-    # Backend for the SWA cache layer; None uses the default SWA backend.
-    swa_backend_cls: ClassVar[type[AttentionBackend] | None] = None
+    # Backend for the SWA cache layer.
+    swa_backend_cls: ClassVar[type[DeepseekSparseSWABackend]] = DeepseekSparseSWABackend
     # KV-cache per-token block format (both layouts are paged). True (default)
     # = fp8_ds_mla (UE8M0 block-scaled fp8 packed as uint8); False = plain
     # bf16 / per-tensor fp8 KV row. Backends can override the instance hook when
@@ -743,7 +740,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             return q
 
         swa_metadata = cast(
-            "DeepseekSparseSWAMetadata | None",
+            DeepseekSparseSWABackend | None,
             attn_metadata.get(self.swa_cache_layer.prefix),
         )
         assert swa_metadata is not None

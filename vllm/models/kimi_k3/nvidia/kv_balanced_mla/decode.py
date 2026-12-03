@@ -26,8 +26,8 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.attention.mla_attention import (
+        MLACommonBackend,
         MLACommonImpl,
-        MLACommonMetadata,
     )
     from vllm.v1.attention.backend import AttentionLayer
 
@@ -137,7 +137,7 @@ class KvBalancedDecode:
         impl: "MLACommonImpl",
         q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: "MLACommonMetadata",
+        attn_metadata: "MLACommonBackend",
         layer: "AttentionLayer",
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """`impl`'s `forward_mqa` on the kernel."""

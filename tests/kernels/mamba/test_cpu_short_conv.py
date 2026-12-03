@@ -7,12 +7,13 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from tests.v1.attention.utils import make_mamba_step_state
 from vllm.config import CompilationConfig, VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.mamba.short_conv import ShortConv
 from vllm.model_executor.layers.utils import dispatch_cpu_unquantized_gemm
 from vllm.platforms import current_platform
-from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionMetadata
+from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionBackend
 
 if not current_platform.is_cpu():
     pytest.skip("skipping CPU-only tests", allow_module_level=True)
@@ -75,8 +76,8 @@ def test_short_conv_forward_native_prefill(vllm_config):
     query_start_loc_p = torch.tensor([0, 5], dtype=torch.int32)
     state_indices_tensor_p = torch.tensor([0], dtype=torch.int32)
 
-    # ShortConvAttentionMetadata
-    attn_metadata = ShortConvAttentionMetadata(
+    attn_metadata = make_mamba_step_state(
+        ShortConvAttentionBackend,
         num_prefills=num_prefills,
         num_prefill_tokens=num_prefill_tokens,
         num_decodes=0,
@@ -128,7 +129,8 @@ def test_short_conv_forward_native_decode(vllm_config):
     num_decodes = 2
     state_indices_tensor_d = torch.tensor([0, 1], dtype=torch.int32)
 
-    attn_metadata = ShortConvAttentionMetadata(
+    attn_metadata = make_mamba_step_state(
+        ShortConvAttentionBackend,
         num_prefills=0,
         num_prefill_tokens=0,
         num_decodes=num_decodes,

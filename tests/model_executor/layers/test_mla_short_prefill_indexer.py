@@ -17,7 +17,7 @@ from vllm.model_executor.layers.attention.mla_attention import (
 from vllm.models.deepseek_v32 import attention as deepseek_v32_attention
 from vllm.models.deepseek_v32.attention import DeepseekV32Attention
 from vllm.v1.attention.backends.mla.indexer import (
-    DeepseekV32IndexerMetadata,
+    DeepseekV32IndexerBackend,
     DeepseekV32IndexerPrefillChunkMetadata,
     DeepseekV32IndexerPrefillMetadata,
 )
@@ -79,7 +79,7 @@ def make_indexer_metadata(
     num_prefills: int = 1,
     num_prefill_tokens: int = 1,
     slot_mapping: torch.Tensor | None = None,
-) -> DeepseekV32IndexerMetadata:
+) -> DeepseekV32IndexerBackend:
     if slot_mapping is None:
         slot_mapping = torch.zeros(num_prefill_tokens, dtype=torch.long)
     prefill = None
@@ -101,7 +101,8 @@ def make_indexer_metadata(
             num_reqs=num_prefills,
         )
         prefill = DeepseekV32IndexerPrefillMetadata(chunks=[chunk])
-    return DeepseekV32IndexerMetadata(
+    metadata = object.__new__(DeepseekV32IndexerBackend)
+    vars(metadata).update(
         seq_lens=torch.empty(0, dtype=torch.int32),
         max_seq_len=2048,
         slot_mapping=slot_mapping,
@@ -110,7 +111,10 @@ def make_indexer_metadata(
         num_prefills=num_prefills,
         num_prefill_tokens=num_prefill_tokens,
         prefill=prefill,
+        decode=None,
+        block_table=None,
     )
+    return metadata
 
 
 def make_mla_metadata(
@@ -384,7 +388,7 @@ def test_rocm_short_prefill_skips_indexer_q_and_scoring(
         _run_indexer=call("run_indexer"),
         forward_impl=call("dense_mha"),
         _build_q_for_attn=call("build_q"),
-        impl=SimpleNamespace(forward_mqa=call("sparse_mqa", (None, None))),
+        _forward_mqa=call("sparse_mqa", (None, None)),
         _compute_uv_out=call("uv_out"),
     )
 
@@ -1416,6 +1420,7 @@ def test_candidate_indexer_matches_dense(
     from vllm.models.deepseek_v41.attention import DeepseekV4IndexerCache
     from vllm.models.deepseek_v41.nvidia.ops.candidate_indexer import (
         CandidateIndexer,
+        CandidateIndexerBackend,
     )
 
     torch.manual_seed(43)
@@ -1495,13 +1500,14 @@ def test_candidate_indexer_matches_dense(
         k_cache.bind_kv_cache(cache.transpose(1, 2))
         spec = k_cache.get_kv_cache_config(config).spec
         indexer = CandidateIndexer(k_cache, 512, 128, 16384, out, candidates, 8)
-        builder = k_cache.get_attn_backend().get_builder_cls()(
+        metadata = k_cache.get_attn_backend()(
             spec, [INDEXER_LAYER], config, device, block_table_width=table.shape[1]
         )
-        metadata = builder.build(0, common)
+        assert isinstance(metadata, CandidateIndexerBackend)
+        metadata.prepare(common)
         context = ForwardContext(
             no_compile_layers=config.compilation_config.static_forward_context,
-            attn_metadata={INDEXER_LAYER: metadata},
+            attn_metadata={INDEXER_LAYER: metadata.forward_context_entry},
             slot_mapping={},
         )
         with override_forward_context(context):

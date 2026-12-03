@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
+from typing import Any
 
 import pytest
 import torch._dynamo
@@ -43,7 +44,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer
-from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.utils import (
     get_supported_kv_cache_layouts,
@@ -93,21 +93,21 @@ class AttentionQuantPatternModel(torch.nn.Module):
 
         self.block_size = block_size
 
-        # Initialize attn MetadataBuilder (match Attention.get_kv_cache_config)
-        self.builder = self.attn.attn_backend.get_builder_cls()(
-            kv_cache_spec=AttentionSpec(
+        # Initialize the backend instance (match Attention.get_kv_cache_config)
+        self.backend = self.attn.attn_backend(
+            AttentionSpec(
                 block_size=self.block_size,
                 num_kv_heads=self.num_kv_heads,
                 head_size=self.head_size,
                 dtype=self.attn.kv_cache_torch_dtype,
                 kv_quant_mode=get_kv_quant_mode(self.attn.kv_cache_dtype),
             ),
-            layer_names=[self.attn.layer_name],
-            vllm_config=self.vllm_config,
-            device=self.device,
+            [self.attn.layer_name],
+            self.vllm_config,
+            self.device,
         )
 
-    def build_attn_metadata(self, batch_size: int) -> AttentionMetadata:
+    def build_attn_metadata(self, batch_size: int) -> Any:
         """Initialize attention metadata."""
         # TODO (Rohan138) reuse utils from vllm/v1/worker/gpu/attn_utils.py
 
@@ -148,11 +148,8 @@ class AttentionQuantPatternModel(torch.nn.Module):
 
         self.attn.kv_cache = kv_cache
 
-        # Build attn metadata
-        self.attn_metadata = self.builder.build(
-            common_prefix_len=0, common_attn_metadata=common_attn_metadata
-        )
-
+        self.backend.prepare(common_attn_metadata)
+        self.attn_metadata = self.backend.forward_context_entry
         return self.attn_metadata
 
 

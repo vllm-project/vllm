@@ -43,7 +43,7 @@ from vllm.models.minimax_m3.amd.ops.indexer_cp_exchange import (
     merge_topk_keys,
 )
 from vllm.models.minimax_m3.common.indexer import (
-    MiniMaxM3IndexerMetadata,
+    MiniMaxM3IndexerBackend,
     MiniMaxM3IndexerTritonImpl,
 )
 from vllm.triton_utils import triton
@@ -274,7 +274,7 @@ class MiniMaxM3IndexerTritonCPImpl(MiniMaxM3IndexerTritonImpl):
             return None, None
 
         index_md = attn_metadata[self.index_cache.prefix]
-        assert isinstance(index_md, MiniMaxM3IndexerMetadata)
+        assert isinstance(index_md, MiniMaxM3IndexerBackend)
         num_tokens = index_md.num_actual_tokens
         nd = index_md.num_decode_tokens
         iq = index_query[:num_tokens].view(

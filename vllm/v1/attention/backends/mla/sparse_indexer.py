@@ -5,13 +5,14 @@
 Candidate-consuming indexer layers score only the candidate blocks published
 by the candidate-source layer (`fp8_fp4_(paged_)sparse_mqa_logits`) instead
 of dense logits over the whole context. This backend extends the dense
-indexer metadata with the per-row scratch that path needs, so the layer op
+indexer state with the per-row scratch that path needs, so the layer op
 allocates nothing per step, and lets all consumer layers of a step share one
 candidate expansion and DeepGEMM schedule (they all read the same candidate
 blocks). Opt in with `AttentionConfig.indexer_sparse_logits`.
 """
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
+from typing import Any, Final
 
 import torch
 
@@ -25,11 +26,7 @@ from vllm.model_executor.kernels.attention.dsa.sparse_mqa_logits import (
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import has_deep_gemm_sparse_mqa
 from vllm.v1.attention.backend import CommonAttentionMetadata
-from vllm.v1.attention.backends.mla.indexer import (
-    DeepseekV32IndexerMetadata,
-    DeepseekV32IndexerMetadataBuilder,
-    DeepseekV41IndexerBackend,
-)
+from vllm.v1.attention.backends.mla.indexer import DeepseekV41IndexerBackend
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 logger = init_logger(__name__)
@@ -38,7 +35,7 @@ logger = init_logger(__name__)
 @dataclass(slots=True)
 class SparseMQARowsMetadata:
     """Per-row state for one sparse-logits call: the decode rows, or one
-    prefill chunk. Buffers are builder-owned views sized to the rows.
+    prefill chunk. Buffers are backend-owned views sized to the rows.
 
     `kernel_metadata` (the DeepGEMM schedule) is filled by the first
     consumer indexer layer of the step together with `sparse_indices` /
@@ -62,30 +59,16 @@ class SparseMQARowsMetadata:
     kernel_metadata: torch.Tensor | None = None
 
 
-@dataclass
-class DeepseekV41SparseIndexerMetadata(DeepseekV32IndexerMetadata):
-    sparse_block_kv: int = 0
-    sparse_decode: SparseMQARowsMetadata | None = None
-    sparse_prefill: list[SparseMQARowsMetadata] | None = None
-    """Parallel to `prefill.chunks`."""
-
-
 class DeepseekV41SparseIndexerBackend(DeepseekV41IndexerBackend):
-    @staticmethod
-    def get_name() -> str:
-        return "DEEPSEEK_V41_SPARSE_INDEXER"
-
-    @staticmethod
-    def get_builder_cls() -> type["DeepseekV41SparseIndexerMetadataBuilder"]:
-        return DeepseekV41SparseIndexerMetadataBuilder
-
-
-class DeepseekV41SparseIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
-    """Dense indexer metadata plus the sparse-logits row scratch.
+    """Dense indexer state plus the sparse-logits row scratch.
 
     Every requirement of the sparse kernels is checked here, at engine start,
     rather than falling back to the dense path per step.
     """
+
+    @staticmethod
+    def get_name() -> str:
+        return "DEEPSEEK_V41_SPARSE_INDEXER"
 
     def __init__(
         self,
@@ -93,9 +76,11 @@ class DeepseekV41SparseIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder)
         layer_names: list[str],
         vllm_config: VllmConfig,
         device: torch.device,
-        **kwargs,
+        block_table_width: int | None = None,
     ) -> None:
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device, **kwargs)
+        super().__init__(
+            kv_cache_spec, layer_names, vllm_config, device, block_table_width
+        )
         hf_config = vllm_config.model_config.hf_text_config
         candidate_block_size = getattr(hf_config, "candidate_block_size", 0)
         candidate_topk_blocks = getattr(hf_config, "candidate_topk_blocks", 0)
@@ -138,42 +123,55 @@ class DeepseekV41SparseIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder)
                 f"kernel_config.sparse_indexer_topk_backend='{topk_backend}' "
                 "is not supported with it."
             )
-        self.sparse_block_kv = pick_sparse_block_kv(candidate_block_size)
-        if kv_cache_spec.block_size % self.sparse_block_kv != 0:
+        sparse_block_kv = pick_sparse_block_kv(candidate_block_size)
+        self.sparse_block_kv: Final = sparse_block_kv
+        if kv_cache_spec.block_size % sparse_block_kv != 0:
             raise ValueError(
                 f"{prefix}: indexer cache pages ({kv_cache_spec.block_size} "
-                f"tokens) must be a multiple of {self.sparse_block_kv} tokens."
+                f"tokens) must be a multiple of {sparse_block_kv} tokens."
             )
-        self.num_sparse_blocks = candidate_topk_blocks * (
-            candidate_block_size // self.sparse_block_kv
+        num_sparse_blocks = candidate_topk_blocks * (
+            candidate_block_size // sparse_block_kv
         )
-        num_sparse_cols = self.num_sparse_blocks * self.sparse_block_kv
+        self.num_sparse_blocks: Final = num_sparse_blocks
+        num_sparse_cols = num_sparse_blocks * sparse_block_kv
         check_deep_select_layout(num_sparse_cols, topk_tokens)
         # Sparse logits are bf16 [rows, num_sparse_cols]; make the prefill
         # chunker (which budgets fp32 [rows, seq_len]) size chunks as if every
         # row were this wide.
-        self.min_split_seq_len = (num_sparse_cols * 2 + 3) // 4
+        self.min_split_seq_len: Final = (num_sparse_cols * 2 + 3) // 4
 
         # Rows are indexed by batch token (decode rows first, then prefill
         # chunks by token range), like ``arange_buffer``.
         max_rows = self.arange_buffer.shape[0]
         int32 = dict(dtype=torch.int32, device=device)
-        self.sparse_indices_buffer = torch.zeros(
-            (max_rows, self.num_sparse_blocks), **int32
+        self.sparse_indices_buffer: Final = torch.zeros(
+            (max_rows, num_sparse_blocks), **int32
         )
-        self.end_buffer = torch.zeros(max_rows, **int32)
-        self.col_indices_buffer = torch.zeros((max_rows, topk_tokens), **int32)
-        self.zero_row_ks = torch.zeros(max_rows, **int32)
+        self.end_buffer: Final = torch.zeros(max_rows, **int32)
+        self.col_indices_buffer: Final = torch.zeros((max_rows, topk_tokens), **int32)
+        self.zero_row_ks: Final = torch.zeros(max_rows, **int32)
         logger.info_once(
             "DeepSeek V4.1 indexer: candidate consumers score only the candidate "
             "blocks with DeepGEMM sparse MQA logits (%d sparse blocks of %d "
             "tokens per row).",
-            self.num_sparse_blocks,
-            self.sparse_block_kv,
+            num_sparse_blocks,
+            sparse_block_kv,
         )
 
-    def _prefill_split_seq_lens(self, seq_lens_cpu: torch.Tensor) -> torch.Tensor:
-        return seq_lens_cpu.clamp(min=self.min_split_seq_len)
+    def _split_prefill_chunks(
+        self,
+        compressed_seq_lens_cpu: torch.Tensor,
+        prefill_query_lens_cpu: torch.Tensor,
+        max_logits_bytes: int,
+        request_offset: int = 0,
+    ) -> list[tuple[slice, slice]]:
+        return super()._split_prefill_chunks(
+            compressed_seq_lens_cpu.clamp(min=self.min_split_seq_len),
+            prefill_query_lens_cpu,
+            max_logits_bytes,
+            request_offset,
+        )
 
     def _rows(self, start: int, end: int, row_ks, row_ke, **kwargs):
         return SparseMQARowsMetadata(
@@ -185,25 +183,23 @@ class DeepseekV41SparseIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder)
             **kwargs,
         )
 
-    def build(
+    def prepare(
         self,
-        common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> DeepseekV41SparseIndexerMetadata:
-        base = super().build(common_prefix_len, common_attn_metadata, fast_build)
-        metadata = DeepseekV41SparseIndexerMetadata(
-            **{f.name: getattr(base, f.name) for f in fields(base)},
-            sparse_block_kv=self.sparse_block_kv,
-        )
-        if base.decode is not None:
-            decode = base.decode
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        super().prepare(common_attn_metadata, for_cudagraph_capture, **kwargs)
+        self.sparse_decode: SparseMQARowsMetadata | None = None
+        # Parallel to `prefill.chunks`.
+        self.sparse_prefill: list[SparseMQARowsMetadata] | None = None
+        if (decode := self.decode) is not None:
             rows = decode.seq_lens.shape[0]
             # The varlen layout flattens every query to one row, so the base
             # decode tensors are already per row.
             assert decode.seq_lens.shape[1] == 1 and not decode.requires_padding
             assert decode.block_table.shape[0] == rows
-            metadata.sparse_decode = self._rows(
+            self.sparse_decode = self._rows(
                 0,
                 rows,
                 row_ks=self.zero_row_ks[:rows],
@@ -215,14 +211,13 @@ class DeepseekV41SparseIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder)
                     else self.arange_buffer[:rows]
                 ),
             )
-        if base.prefill is not None:
-            metadata.sparse_prefill = [
+        if self.prefill is not None:
+            self.sparse_prefill = [
                 self._rows(
                     chunk.token_start,
                     chunk.token_end,
                     row_ks=chunk.cu_seqlen_ks,
                     row_ke=chunk.cu_seqlen_ke,
                 )
-                for chunk in base.prefill.chunks
+                for chunk in self.prefill.chunks
             ]
-        return metadata

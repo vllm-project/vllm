@@ -137,7 +137,7 @@ from .specialized_decode.ampere import is_ampere
 from .specialized_decode.hopper import is_hopper
 
 if typing.TYPE_CHECKING:
-    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
+    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWABackend
 
     from .specialized_decode.runtime.decode import DecodeStep, SpecializedDecode
 
@@ -1251,7 +1251,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             if isinstance(attn_metadata, dict) and self.engram_hash.ensure_cache():
                 assert self.engram_swa_prefix is not None
                 swa_metadata = typing.cast(
-                    "DeepseekSparseSWAMetadata", attn_metadata[self.engram_swa_prefix]
+                    "DeepseekSparseSWABackend", attn_metadata[self.engram_swa_prefix]
                 )
                 # Image-span tokens are dead: they break n-grams (hash op
                 # takes True=dead) and their gate is zeroed (Engram.forward

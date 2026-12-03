@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Attention layer with FlashInfer."""
 
+import functools
 import inspect
 from dataclasses import dataclass, replace
 from enum import Enum
 from functools import partial
-from typing import ClassVar
+from typing import Any, ClassVar, Final
 
 import numpy as np
 import torch
@@ -26,7 +27,6 @@ from flashinfer.utils import (
     get_device_sm_count,
     get_trtllm_gen_multi_ctas_kv_counter_bytes,
 )
-from typing_extensions import override
 
 from vllm import _custom_ops as custom_ops
 from vllm import envs
@@ -72,10 +72,10 @@ from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
     AttentionImpl,
-    AttentionMetadataBuilder,
     AttentionType,
     CommonAttentionMetadata,
     MultipleOf,
+    decode_threshold,
     max_decode_query_len,
 )
 from vllm.v1.attention.backends.utils import (
@@ -663,6 +663,139 @@ def _kernel_block_sizes(
     return [16, 32, 64, 128, 256, 512, 1024]
 
 
+@dataclass(slots=True)
+class FIPrefill:
+    """Metadata for the native FlashInfer prefill pathway (non-TRTLLM)."""
+
+    wrapper: BatchPrefillWithPagedKVCacheWrapper | BatchDCPPrefillWrapper
+
+
+@dataclass(slots=True)
+class FIDecode:
+    """Metadata for the native FlashInfer decode pathway (non-TRTLLM)."""
+
+    wrapper: BatchDecodeWithPagedKVCacheWrapper
+
+
+class FlashInferDecodeKernel(Enum):
+    """Decode kernels selected inside the FlashInfer backend."""
+
+    XQA = "xqa"
+    TRTLLM_GEN = "trtllm-gen"
+
+
+def _is_xqa_head_dim_supported(head_dim: int) -> bool:
+    return 16 <= head_dim <= 256 and head_dim % 16 == 0
+
+
+def _get_flashinfer_trtllm_api_decode_kernel() -> FlashInferDecodeKernel:
+    if current_platform.is_device_capability(
+        90
+    ) or current_platform.is_device_capability_family(120):
+        return FlashInferDecodeKernel.XQA
+    assert current_platform.is_device_capability_family(100)
+    return FlashInferDecodeKernel.TRTLLM_GEN
+
+
+def _uses_trtllm_gen_varlen_decode(
+    vllm_config: VllmConfig,
+    decode_kernel: FlashInferDecodeKernel | None,
+    use_dcp: bool,
+) -> bool:
+    """Whether decode reads per-request query lengths from the device
+    qo_indptr. Adaptive verification trims drafts on device, and only
+    trtllm-gen supports that (the selector already rejects the other
+    configurations)."""
+    speculative_config = vllm_config.speculative_config
+    return (
+        speculative_config is not None
+        and speculative_config.enable_adaptive_verification
+        and decode_kernel == FlashInferDecodeKernel.TRTLLM_GEN
+        and not use_dcp
+    )
+
+
+def _resolve_cache_dtype(vllm_config: VllmConfig, layer_names: list[str]) -> str:
+    cache_dtype = vllm_config.cache_config.cache_dtype
+    if cache_dtype != "auto":
+        return cache_dtype
+    layer_cache_dtype = get_kv_cache_dtype_from_layers(vllm_config, layer_names)
+    if layer_cache_dtype is not None and layer_cache_dtype != "auto":
+        return layer_cache_dtype
+    raise ValueError(
+        "FlashInfer requires a resolved KV cache dtype for quantized "
+        f"attention layers {layer_names}."
+    )
+
+
+@dataclass(slots=True)
+class TRTLLMPrefill:
+    """Metadata for the TRTLLM prefill pathway."""
+
+    block_tables: torch.Tensor
+    """
+    The slice of the block table tensor corresponding *only* to prefill requests.
+    Shape: [num_prefills, max_num_blocks_per_seq]
+    """
+
+    seq_lens: torch.Tensor
+    """
+    The slice of the sequence lengths tensor corresponding *only* to prefill requests.
+    Shape: [num_prefills]
+    """
+
+    cum_seq_lens_q: torch.Tensor
+    cum_seq_lens_kv: torch.Tensor
+
+    max_q_len: int
+    """
+    The maximum query length *among prefill requests*.
+    """
+
+    max_seq_len: int
+    """The maximum sequence length for KV Cache."""
+
+    variable_window_bounds: dict[int, torch.Tensor] | None = None
+    """Per-token KV bounds (rows: starts, ends) by `window_left`; mixed-causal only."""
+
+    token_causal: torch.Tensor | None = None
+    """Per-token causal flags (mixed-causal only)."""
+
+
+@dataclass(slots=True)
+class FlashInferTrtllmAPIDecode:
+    """Metadata for XQA and trtllm-gen decode."""
+
+    kernel: FlashInferDecodeKernel
+
+    block_tables: torch.Tensor
+    """
+    The slice of the block table tensor corresponding *only* to decode requests.
+    Shape: [num_decodes, max_num_blocks_per_seq]
+    """
+
+    seq_lens: torch.Tensor
+    """
+    The slice of the sequence lengths tensor corresponding *only* to decode requests.
+    Shape: [num_decodes]
+    """
+
+    max_seq_len: int
+    """The maximum sequence length for KV Cache."""
+
+    q_len_per_req: int = 1
+    """Query tokens per request for uniform speculative decode."""
+
+    q_cu_seq_lens: torch.Tensor | None = None
+    """Cumulative query lengths for ragged XQA decode."""
+
+    mask: torch.Tensor | None = None
+    """Packed XQA draft mask."""
+
+    dcp_query_start_loc: torch.Tensor | None = None
+    """Decode query boundaries for masking empty DCP shards during reduction."""
+
+
 class FlashInferBackend(AttentionBackend):
     supports_kv_cache_update_bypass: bool = True
 
@@ -770,10 +903,6 @@ class FlashInferBackend(AttentionBackend):
         return FlashInferImpl
 
     @staticmethod
-    def get_builder_cls() -> type["FlashInferMetadataBuilder"]:
-        return FlashInferMetadataBuilder
-
-    @staticmethod
     def get_dtype_for_flashinfer(kv_cache_dtype: str) -> torch.dtype:
         if kv_cache_dtype in ("fp8", "fp8_e4m3"):
             return torch.float8_e4m3fn
@@ -877,279 +1006,116 @@ class FlashInferBackend(AttentionBackend):
 
     forward_includes_kv_cache_update: bool = False
 
-
-@dataclass(slots=True)
-class FIPrefill:
-    """Metadata for the native FlashInfer prefill pathway (non-TRTLLM)."""
-
-    wrapper: BatchPrefillWithPagedKVCacheWrapper | BatchDCPPrefillWrapper
-
-
-@dataclass(slots=True)
-class FIDecode:
-    """Metadata for the native FlashInfer decode pathway (non-TRTLLM)."""
-
-    wrapper: BatchDecodeWithPagedKVCacheWrapper
-
-
-class FlashInferDecodeKernel(Enum):
-    """Decode kernels selected inside the FlashInfer backend."""
-
-    XQA = "xqa"
-    TRTLLM_GEN = "trtllm-gen"
-
-
-def _is_xqa_head_dim_supported(head_dim: int) -> bool:
-    return 16 <= head_dim <= 256 and head_dim % 16 == 0
-
-
-@dataclass(slots=True)
-class TRTLLMPrefill:
-    """Metadata for the TRTLLM prefill pathway."""
-
-    block_tables: torch.Tensor
-    """
-    The slice of the block table tensor corresponding *only* to prefill requests.
-    Shape: [num_prefills, max_num_blocks_per_seq]
-    """
-
-    seq_lens: torch.Tensor
-    """
-    The slice of the sequence lengths tensor corresponding *only* to prefill requests.
-    Shape: [num_prefills]
-    """
-
-    cum_seq_lens_q: torch.Tensor
-    cum_seq_lens_kv: torch.Tensor
-
-    max_q_len: int
-    """
-    The maximum query length *among prefill requests*.
-    """
-
-    max_seq_len: int
-    """The maximum sequence length for KV Cache."""
-
-    variable_window_bounds: dict[int, torch.Tensor] | None = None
-    """Per-token KV bounds (rows: starts, ends) by `window_left`; mixed-causal only."""
-
-    token_causal: torch.Tensor | None = None
-    """Per-token causal flags (mixed-causal only)."""
-
-
-@dataclass(slots=True)
-class FlashInferTrtllmAPIDecode:
-    """Metadata for XQA and trtllm-gen decode."""
-
-    kernel: FlashInferDecodeKernel
-
-    block_tables: torch.Tensor
-    """
-    The slice of the block table tensor corresponding *only* to decode requests.
-    Shape: [num_decodes, max_num_blocks_per_seq]
-    """
-
-    seq_lens: torch.Tensor
-    """
-    The slice of the sequence lengths tensor corresponding *only* to decode requests.
-    Shape: [num_decodes]
-    """
-
-    max_seq_len: int
-    """The maximum sequence length for KV Cache."""
-
-    q_len_per_req: int = 1
-    """Query tokens per request for uniform speculative decode."""
-
-    q_cu_seq_lens: torch.Tensor | None = None
-    """Cumulative query lengths for ragged XQA decode."""
-
-    mask: torch.Tensor | None = None
-    """Packed XQA draft mask."""
-
-    dcp_query_start_loc: torch.Tensor | None = None
-    """Decode query boundaries for masking empty DCP shards during reduction."""
-
-
-@dataclass
-class FlashInferMetadata:
-    kv_cache_layout: KVCacheLayout
-    num_actual_tokens: int
-    """Total number of tokens in the batch (excluding padding)."""
-
-    slot_mapping: torch.Tensor
-    """Tensor for writing K/V to the cache. Shape: [num_actual_tokens]"""
-
-    # The data types of the query for prefill and decode.
-    # On SM90, these two data types may be different.
-    q_data_type_prefill: torch.dtype
-    q_data_type_decode: torch.dtype
-
-    num_decodes: int
-    num_decode_tokens: int
-    num_prefills: int
-    num_prefill_tokens: int
-    causal: bool | torch.Tensor
-
-    prefill: FIPrefill | TRTLLMPrefill | None
-    """
-    Holds the metadata for the prefill portion of the batch.
-    Will be `None` if `num_prefill_tokens == 0`.
-    """
-
-    decode: FIDecode | FlashInferTrtllmAPIDecode | None
-    """
-    Holds the metadata for the decode portion of the batch.
-    Will be `None` if `num_decode_tokens == 0`.
-    """
-
-    # Per scheduled token, the [start, end] of its bidirectional range or
-    # (-1, -1); set only when the batch has ranges. Gemma4 clears it for its
-    # full-attention groups at forward time, so forward() reads it there.
-    mm_prefix_query_range_tensor: torch.Tensor | None = None
-    # mm-prefix wrapper planned beside the causal prefill path.
-    mm_wrapper: BatchPrefillWithCausalBidirectionalRangesWrapper | None = None
-    mm_prefill_ranges: torch.Tensor | None = None
-
-
-class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
-    kv_cache_spec: AttentionSpec
-    reorder_batch_threshold: int = 1
-
     def __init__(
         self,
-        kv_cache_spec: AttentionSpec,
+        kv_cache_spec: KVCacheSpec,
         layer_names: list[str],
         vllm_config: VllmConfig,
         device: torch.device,
-    ):
+        block_table_width: int | None = None,
+    ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self.cache_config = vllm_config.cache_config
-        self.model_config = vllm_config.model_config
-        self.attention_config = vllm_config.attention_config
-        self._num_speculative_tokens = vllm_config.num_speculative_tokens
-        self._workspace_buffer = None
-        self._prefill_wrapper: (
-            BatchPrefillWithPagedKVCacheWrapper | BatchDCPPrefillWrapper | None
-        ) = None  # Wrapper for prefill/append
-        self._noncausal_prefill_wrapper: BatchPrefillWithPagedKVCacheWrapper | None = (
-            None  # Wrapper for non-causal prefill (DFlash)
-        )
-        self._mm_prefill_wrapper: (
-            BatchPrefillWithCausalBidirectionalRangesWrapper | None
-        ) = None
-        self._decode_wrapper = None  # Wrapper for decode (general shape)
+        assert isinstance(kv_cache_spec, AttentionSpec)
+        model_config = vllm_config.model_config
+        scheduler_config = vllm_config.scheduler_config
+        compilation_config = vllm_config.compilation_config
+        max_num_reqs = scheduler_config.max_num_seqs
+        self.max_num_reqs: Final = max_num_reqs
+        self.max_num_batched_tokens: Final = scheduler_config.max_num_batched_tokens
+        self._num_speculative_tokens: Final = vllm_config.num_speculative_tokens
         # plan() fills the wrapper's page-locked buffer and copies it to the
         # GPU asynchronously, so it must not run again before that copy has.
-        self._plan_copied = torch.cuda.Event(blocking=True)
+        self._plan_copied: Final = torch.cuda.Event(blocking=True)
 
-        if envs.VLLM_BATCH_INVARIANT:
-            self.decode_fixed_split_size = 2048
-            self.prefill_fixed_split_size = 4096
-            self.disable_split_kv = True
-        else:
-            self.decode_fixed_split_size = -1
-            self.prefill_fixed_split_size = -1
-            self.disable_split_kv = False
+        batch_invariant = envs.VLLM_BATCH_INVARIANT
+        self.decode_fixed_split_size: Final = 2048 if batch_invariant else -1
+        self.prefill_fixed_split_size: Final = 4096 if batch_invariant else -1
+        self.disable_split_kv: Final = batch_invariant
 
-        self.compilation_config = vllm_config.compilation_config
-        self.max_num_batched_tokens = (
-            vllm_config.scheduler_config.max_num_batched_tokens
-        )
-        max_num_pages_per_req = cdiv(
-            self.model_config.max_model_len, self.kv_cache_spec.block_size
-        )
-        max_num_reqs = vllm_config.scheduler_config.max_num_seqs
-        self.max_num_reqs = max_num_reqs
-        max_num_pages = max_num_reqs * max_num_pages_per_req
         # Persistent uniform masks keep stable addresses for CUDA graphs.
-        self._decode_mask_cache: dict[tuple[int, bool], torch.Tensor] = {}
+        self._decode_mask_cache: Final[dict[tuple[int, bool], torch.Tensor]] = {}
+        self.enable_cuda_graph: Final = (
+            compilation_config.cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
+        )
+        # Full cudagraph capture needs one decode wrapper per batch size and
+        # query length.
+        self._decode_wrappers_cudagraph: Final[
+            dict[tuple[int, int], BatchDecodeWithPagedKVCacheWrapper]
+        ] = {}
         speculative_config = vllm_config.speculative_config
         num_spec_tokens = (
             speculative_config.num_speculative_tokens
             if speculative_config is not None
             else 0
         )
-        self.enable_cuda_graph = (
-            self.compilation_config.cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
-        )
-        if self.enable_cuda_graph:
-            # For full cudagraph capture, one `decode_wrapper` for each batch
-            # size and query length is needed for FlashInfer.
-            self._decode_wrappers_cudagraph: dict[
-                tuple[int, int], BatchDecodeWithPagedKVCacheWrapper
-            ] = {}
-            self._decode_cudagraph_max_bs = (1 + num_spec_tokens) * max_num_reqs
-            if self.compilation_config.max_cudagraph_capture_size is not None:
-                self._decode_cudagraph_max_bs = min(
-                    self._decode_cudagraph_max_bs,
-                    self.compilation_config.max_cudagraph_capture_size,
-                )
-        self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(
+        decode_cudagraph_max_bs = (1 + num_spec_tokens) * max_num_reqs
+        if compilation_config.max_cudagraph_capture_size is not None:
+            decode_cudagraph_max_bs = min(
+                decode_cudagraph_max_bs, compilation_config.max_cudagraph_capture_size
+            )
+        self._decode_cudagraph_max_bs: Final = decode_cudagraph_max_bs
+
+        dcp_world_size, dcp_rank = get_dcp_world_size_and_rank(
             kv_cache_spec.dcp_sharded
         )
-        self.dcp_kv_cache_interleave_size = (
+        self.dcp_world_size: Final = dcp_world_size
+        self.dcp_rank: Final = dcp_rank
+        self.dcp_kv_cache_interleave_size: Final = (
             vllm_config.parallel_config.cp_kv_cache_interleave_size
         )
-        self.use_dcp = self.dcp_world_size > 1
-        self.dcp_a2a = (
+        self.use_dcp: Final = self.dcp_world_size > 1
+        self.dcp_a2a: Final = (
             self.use_dcp and vllm_config.parallel_config.dcp_comm_backend == "a2a"
         )
 
         # Compatible with models with non-uniform per-layer head counts.
-        self.num_qo_heads = get_num_attention_heads_from_layers(
+        self.num_qo_heads: Final = get_num_attention_heads_from_layers(
             vllm_config, layer_names
-        ) or self.model_config.get_num_attention_heads(self.vllm_config.parallel_config)
+        ) or model_config.get_num_attention_heads(vllm_config.parallel_config)
+        self.num_kv_heads: Final = kv_cache_spec.num_kv_heads
+        self.head_dim: Final = kv_cache_spec.head_size
+        self.page_size: Final = kv_cache_spec.block_size
 
-        self.num_kv_heads = self.kv_cache_spec.num_kv_heads
-        self.head_dim = self.kv_cache_spec.head_size
-        self.page_size = self.kv_cache_spec.block_size
+        quantized = kv_cache_spec.kv_quant_mode != KVQuantMode.NONE
+        self.cache_dtype: Final = (
+            _resolve_cache_dtype(vllm_config, layer_names) if quantized else "auto"
+        )
+        self.is_kvcache_nvfp4: Final = self.cache_dtype.startswith("nvfp4")
+        # fa2 plans NVFP4 by its uint8 storage dtype.
+        self.nvfp4_fa2: Final = self.is_kvcache_nvfp4 and _nvfp4_kv_on_fa2()
+        self.nvfp4_trtllm: Final = self.is_kvcache_nvfp4 and not self.nvfp4_fa2
+        if self.nvfp4_fa2 and self.use_dcp:
+            raise NotImplementedError(
+                "The DCP prefill wrapper cannot read NVFP4 block scales."
+            )
+        if self.nvfp4_fa2 and self.head_dim == 64:
+            raise NotImplementedError("fa2 prefill misreads NVFP4 at head_size 64.")
+        if self.nvfp4_trtllm and (
+            force_use_trtllm_attention() is False
+            or not supports_trtllm_attention(is_prefill=True)
+            or not supports_trtllm_attention(is_prefill=False)
+        ):
+            raise ValueError(
+                f"--kv-cache-dtype {self.cache_dtype} requires the SM100 "
+                "trtllm-gen FlashInfer path."
+            )
+        if not quantized:
+            assert kv_cache_spec.dtype == model_config.dtype
+        # The spec's storage dtype may differ from the op dtype (uint8 vs
+        # fp8_e4m3). FlashInfer reads both NVFP4 scale-search variants with
+        # one layout; the search only affects the store kernel.
+        self.kv_cache_dtype: Final[torch.dtype | str] = (
+            kv_cache_spec.dtype
+            if not quantized
+            else "nvfp4"
+            if self.nvfp4_trtllm
+            else FlashInferBackend.get_dtype_for_flashinfer(self.cache_dtype)
+        )
 
-        if self.kv_cache_spec.kv_quant_mode != KVQuantMode.NONE:
-            self.cache_dtype = self._resolve_cache_dtype()
-            # Cannot use self.kv_cache_spec.dtype here because kv_cache_spec
-            # storage dtype may not be the same as the op dtype (uint8 vs fp8_e4m3)
-            self.is_kvcache_nvfp4 = self.cache_dtype.startswith("nvfp4")
-            # fa2 plans NVFP4 by its uint8 storage dtype.
-            self.nvfp4_fa2 = self.is_kvcache_nvfp4 and _nvfp4_kv_on_fa2()
-            self.nvfp4_trtllm = self.is_kvcache_nvfp4 and not self.nvfp4_fa2
-            if self.nvfp4_fa2 and self.use_dcp:
-                raise NotImplementedError(
-                    "The DCP prefill wrapper cannot read NVFP4 block scales."
-                )
-            if self.nvfp4_fa2 and self.head_dim == 64:
-                raise NotImplementedError("fa2 prefill misreads NVFP4 at head_size 64.")
-            if self.nvfp4_trtllm:
-                if (
-                    force_use_trtllm_attention() is False
-                    or not supports_trtllm_attention(is_prefill=True)
-                    or not supports_trtllm_attention(is_prefill=False)
-                ):
-                    raise ValueError(
-                        f"--kv-cache-dtype {self.cache_dtype} requires the "
-                        "SM100 trtllm-gen "
-                        "FlashInfer path."
-                    )
-                # The scale search only affects the store kernel. FlashInfer
-                # reads both variants using the same NVFP4 layout.
-                self.kv_cache_dtype = "nvfp4"
-            else:
-                self.kv_cache_dtype = FlashInferBackend.get_dtype_for_flashinfer(
-                    self.cache_dtype
-                )
-        else:
-            self.cache_dtype = "auto"
-            self.is_kvcache_nvfp4 = False
-            self.nvfp4_fa2 = self.nvfp4_trtllm = False
-            assert self.kv_cache_spec.dtype == self.model_config.dtype
-            self.kv_cache_dtype = self.kv_cache_spec.dtype
-
-        # Compute per-phase Q dtype.  On SM90 (XQA decode), the prefill and
-        # decode phases require different Q dtypes when the KV cache is FP8
-        # (FP8-Q for the FI native prefill, BF16/FP16-Q for XQA decode),
-        # so both values must be tracked independently.
-        self.q_data_type_prefill = self.get_q_data_type(is_prefill=True)
-        self.q_data_type_decode = self.get_q_data_type(is_prefill=False)
+        # On SM90 the prefill and decode phases need different Q dtypes with an
+        # FP8 KV cache (FP8-Q for native prefill, BF16/FP16-Q for XQA decode).
+        self.q_data_type_prefill: Final = self.get_q_data_type(is_prefill=True)
+        self.q_data_type_decode: Final = self.get_q_data_type(is_prefill=False)
 
         # Prefer TRTLLM/XQA for decoding whenever supported. The decode kernel
         # must be selected statically for FULL cudagraph capture.
@@ -1164,59 +1130,43 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             and can_use_xqa_or_trtllm_gen_decode
             and self.num_qo_heads // self.num_kv_heads > 1
         ), f"Unexpected FlashInfer page size {self.page_size} without trtllm-gen GQA"
-        self.use_trtllm_decode_attention = can_use_xqa_or_trtllm_gen_decode
-        self.flashinfer_trtllm_api_decode_kernel: FlashInferDecodeKernel | None = (
-            self._get_flashinfer_trtllm_api_decode_kernel()
+        decode_kernel = (
+            _get_flashinfer_trtllm_api_decode_kernel()
             if can_use_xqa_or_trtllm_gen_decode
             else None
         )
-        # The dedicated FlashInfer XQA API accepts head dimensions in
-        # [16, 256] that are divisible by 16. Some hybrid-attention models
-        # (for example Gemma 4) use XQA-compatible sliding-attention groups
-        # alongside global-attention groups with head_dim=512. Resolve the
-        # backend per KV-cache group so the eligible groups still use XQA and
-        # the wider groups fall back to native FlashInfer decode.
-        if (
-            self.flashinfer_trtllm_api_decode_kernel == FlashInferDecodeKernel.XQA
-            and not _is_xqa_head_dim_supported(self.head_dim)
+        # The FlashInfer XQA API takes head dims in [16, 256] divisible by 16.
+        # Hybrid models (e.g. Gemma 4) mix XQA-compatible sliding groups with
+        # head_dim=512 global groups, so the kernel is chosen per group.
+        if decode_kernel == FlashInferDecodeKernel.XQA and not (
+            _is_xqa_head_dim_supported(self.head_dim)
         ):
             logger.warning_once(
                 "FlashInfer XQA decode does not support head_dim=%d; "
                 "reverting this KV-cache group to native FlashInfer decode.",
                 self.head_dim,
             )
-            self.use_trtllm_decode_attention = False
-            self.flashinfer_trtllm_api_decode_kernel = None
-        if (
-            self.use_dcp
-            and self.flashinfer_trtllm_api_decode_kernel == FlashInferDecodeKernel.XQA
-        ):
+            decode_kernel = None
+        if self.use_dcp and decode_kernel == FlashInferDecodeKernel.XQA:
             logger.warning_once(
                 "FlashInfer XQA decode does not support returning LSE and "
                 "therefore does not support DCP, reverting to native FlashInfer "
                 "decode."
             )
-            self.use_trtllm_decode_attention = False
-            self.flashinfer_trtllm_api_decode_kernel = None
-        self.use_xqa = (
-            self.flashinfer_trtllm_api_decode_kernel == FlashInferDecodeKernel.XQA
+            decode_kernel = None
+        self.flashinfer_trtllm_api_decode_kernel: Final = decode_kernel
+        self.use_trtllm_decode_attention: Final = decode_kernel is not None
+        self.use_xqa: Final = decode_kernel == FlashInferDecodeKernel.XQA
+        self.use_trtllm_gen_varlen_decode: Final = _uses_trtllm_gen_varlen_decode(
+            vllm_config, decode_kernel, self.use_dcp
         )
-        self.use_trtllm_gen_varlen_decode = self._uses_trtllm_gen_varlen_decode(
-            vllm_config, self.flashinfer_trtllm_api_decode_kernel, self.use_dcp
-        )
-        # Fused draft steps advance seq_lens in place and keep block tables fixed,
-        # so one trtllm-gen decode build serves every step (not DCP-local seq_lens).
-        self.supports_draft_decode_metadata_update = (
-            self.flashinfer_trtllm_api_decode_kernel
-            == FlashInferDecodeKernel.TRTLLM_GEN
-            and not self.use_dcp
-        )
-        self.use_fa2_native_decode = _use_fa2_native_decode()
-        self._init_reorder_batch_threshold(
+        self.use_fa2_native_decode: Final = _use_fa2_native_decode()
+        threshold = decode_threshold(
+            vllm_config,
+            kv_cache_spec,
             1,
             supports_spec_as_decode=(
-                self.flashinfer_trtllm_api_decode_kernel is not None
-                or self.use_fa2_native_decode
+                decode_kernel is not None or self.use_fa2_native_decode
             ),
             # trtllm-gen decode receives no cp_rank/global-seq-len information,
             # so its end-aligned causal mask is wrong for q_len > 1 over the
@@ -1227,33 +1177,34 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             # flash_attn_varlen_func's cp_world_size/cp_rank/cp_tot_seqused_k).
             supports_dcp_with_varlen=False,
         )
+        assert threshold is not None
+        self.decode_threshold: Final = threshold
 
         # Global hyperparameters shared by all attention layers
         # TODO: discard this for trtllm-gen backend
         per_layer_parameters = get_per_layer_parameters(
             vllm_config, layer_names, FlashInferImpl
         )
-        self.global_hyperparameters = infer_global_hyperparameters(per_layer_parameters)
-        self.sliding_window_lefts = {
-            p.window_left for p in per_layer_parameters.values() if p.window_left >= 0
-        }
-        self.sm_scale = self.global_hyperparameters.sm_scale
-        self.window_left = self.global_hyperparameters.window_left
-        self.logits_soft_cap = self.global_hyperparameters.logits_soft_cap
+        self.global_hyperparameters: Final = infer_global_hyperparameters(
+            per_layer_parameters
+        )
+        self.sm_scale: Final = self.global_hyperparameters.sm_scale
+        self.window_left: Final = self.global_hyperparameters.window_left
+        self.logits_soft_cap: Final = self.global_hyperparameters.logits_soft_cap
         # The DCP prefill context pass runs on trtllm-gen when available, with
         # an unquantized KV cache and no sliding window or soft-capping.
-        self.use_trtllm_dcp_prefill = (
+        self.use_trtllm_dcp_prefill: Final = (
             self.use_dcp
             and can_use_trtllm_attention(
                 self.num_qo_heads, self.num_kv_heads, is_prefill=True
             )
-            and self.kv_cache_spec.kv_quant_mode == KVQuantMode.NONE
+            and kv_cache_spec.kv_quant_mode == KVQuantMode.NONE
             and self.window_left == -1
             and not self.logits_soft_cap
         )
         if self.use_trtllm_dcp_prefill:
             logger.info_once("Using the trtllm-gen context kernel for DCP prefill.")
-        self.has_sinks = self.global_hyperparameters.has_sinks
+        self.has_sinks: Final = self.global_hyperparameters.has_sinks
         if self.has_sinks and (self.nvfp4_fa2 or not FlashInferBackend.supports_sink()):
             raise NotImplementedError(
                 "FlashInfer backend currently does not support attention "
@@ -1262,15 +1213,15 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             )
 
         # mm-prefix range rows, sized by scheduled tokens.
-        self.mm_prefix_query_ranges = (
+        self.mm_prefix_query_ranges: Final = (
             CpuGpuBuffer(
                 self.max_num_batched_tokens,
                 2,
                 dtype=torch.int32,
-                device=self.device,
+                device=device,
                 pin_memory=False,
             )
-            if _native_mm_prefix(self.vllm_config)
+            if _native_mm_prefix(vllm_config)
             else None
         )
         if self.mm_prefix_query_ranges is not None and (self.logits_soft_cap or 0) > 0:
@@ -1279,82 +1230,60 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             )
         capability = current_platform.get_device_capability()
         arch = f"sm{capability.major}{capability.minor}" if capability else "unknown"
-        decode_backend = (
-            self.flashinfer_trtllm_api_decode_kernel.value
-            if self.flashinfer_trtllm_api_decode_kernel is not None
-            else "flashinfer-native"
-        )
         logger.info_once(
             "FlashInfer resolved query dtypes: prefill=%s, decode=%s, "
             "decode_backend=%s, kv_cache_dtype=%s, arch=%s",
             self.q_data_type_prefill,
             self.q_data_type_decode,
-            decode_backend,
+            decode_kernel.value if decode_kernel is not None else "flashinfer-native",
             self.kv_cache_dtype,
             arch,
         )
-        # Preparing persistent buffers
-        self.paged_kv_indptr = CpuGpuBuffer(
-            max_num_reqs + 1, dtype=torch.int32, device=self.device, pin_memory=False
+
+        max_num_pages = max_num_reqs * cdiv(model_config.max_model_len, self.page_size)
+        self.paged_kv_indptr: Final = CpuGpuBuffer(
+            max_num_reqs + 1, dtype=torch.int32, device=device, pin_memory=False
         )
-        self.paged_kv_indices = torch.zeros(
-            max_num_pages, dtype=torch.int32, device=self.device
+        self.paged_kv_indices: Final = torch.zeros(
+            max_num_pages, dtype=torch.int32, device=device
         )
-        self.paged_kv_last_page_len = CpuGpuBuffer(
-            max_num_reqs, dtype=torch.int32, device=self.device, pin_memory=False
+        self.paged_kv_last_page_len: Final = CpuGpuBuffer(
+            max_num_reqs, dtype=torch.int32, device=device, pin_memory=False
         )
         # Rebased query offsets for TRTLLM prefill. Persistent because a FULL
         # CUDA graph can capture this path (e.g. a draft-model prefill whose
-        # uniform query length exceeds reorder_batch_threshold) and keeps the
+        # uniform query length exceeds decode_threshold) and keeps the
         # address it saw at capture time.
-        self.qo_indptr_prefill = torch.zeros(
-            max_num_reqs + 1, dtype=torch.int32, device=self.device
+        self.qo_indptr_prefill: Final = torch.zeros(
+            max_num_reqs + 1, dtype=torch.int32, device=device
         )
         # Fixed-address mixed-causal metadata for FULL CUDA graph replay. Only
         # block-diffusion models send per-request causal flags.
         mixed_causal = vllm_config.diffusion_config is not None
-        self.variable_window_bounds_buf = {
+        sliding_window_lefts = {
+            p.window_left for p in per_layer_parameters.values() if p.window_left >= 0
+        }
+        self.variable_window_bounds_buf: Final = {
             w: torch.zeros(
-                2, self.max_num_batched_tokens, dtype=torch.int32, device=self.device
+                2, self.max_num_batched_tokens, dtype=torch.int32, device=device
             )
-            for w in self.sliding_window_lefts
+            for w in sliding_window_lefts
             if mixed_causal
         }
-        self.token_causal_buf = (
-            torch.zeros(
-                self.max_num_batched_tokens, dtype=torch.bool, device=self.device
-            )
+        self.token_causal_buf: Final = (
+            torch.zeros(self.max_num_batched_tokens, dtype=torch.bool, device=device)
             if mixed_causal
             and any(p.window_left < 0 for p in per_layer_parameters.values())
             else None
         )
 
-    def _resolve_cache_dtype(self) -> str:
-        cache_dtype = self.cache_config.cache_dtype
-        if cache_dtype != "auto":
-            return cache_dtype
-
-        layer_cache_dtype = get_kv_cache_dtype_from_layers(
-            self.vllm_config, self.layer_names
-        )
-        if layer_cache_dtype is not None and layer_cache_dtype != "auto":
-            return layer_cache_dtype
-
-        raise ValueError(
-            "FlashInfer requires a resolved KV cache dtype for quantized "
-            f"attention layers {self.layer_names}."
-        )
-
-    @property
-    def kv_cache_layout(self) -> KVCacheLayout:
-        return self.cache_config.get_resolved_kv_cache_layout()
-
     # Keep SM90 prefill/decode Q dtype selection in one place.
     def get_q_data_type(self, is_prefill: bool) -> torch.dtype:
+        model_dtype = self.vllm_config.model_config.dtype
         # The user sets --attention-config.disable_flashinfer_q_quantization
         # to 1 explicitly, use model dtype for query.
         if self.vllm_config.attention_config.disable_flashinfer_q_quantization:
-            return self.model_config.dtype
+            return model_dtype
 
         # self.cache_dtype is resolved per KV-cache group: it is "auto" when
         # this group is unquantized (e.g. --kv-cache-dtype-skip-layers), even
@@ -1373,7 +1302,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             and force_use_trtllm_attention() is not False
             and cache_dtype.startswith("fp8")
         ):
-            return self.model_config.dtype
+            return model_dtype
 
         # Otherwise, match Q dtype to the KV cache dtype.
         if cache_dtype.startswith("fp8"):
@@ -1386,26 +1315,21 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 90
             ) or current_platform.is_device_capability_family(100):
                 return FlashInferBackend.get_dtype_for_flashinfer(cache_dtype)
-            return self.model_config.dtype
+            return model_dtype
         if cache_dtype.startswith("nvfp4"):
             if self.nvfp4_fa2:
-                return self.model_config.dtype
+                return model_dtype
             return FlashInferBackend.get_dtype_for_flashinfer("fp8_e4m3")
-        return self.kv_cache_spec.dtype
+        spec = self.kv_cache_spec
+        assert isinstance(spec, AttentionSpec)
+        return spec.dtype
 
-    @override  # type: ignore[misc]
-    @classmethod
-    def get_cudagraph_support(
-        cls: type["FlashInferMetadataBuilder"],
-        vllm_config: VllmConfig,
-        kv_cache_spec: KVCacheSpec,
-    ) -> AttentionCGSupport:
-        """Get the cudagraph support level for FlashInfer attention."""
+    def get_cudagraph_support(self) -> AttentionCGSupport:
         # XQA lacks LSE for DCP; DCP also cannot graph variable-length trtllm-gen.
-        if vllm_config.parallel_config.decode_context_parallel_size > 1:
+        if self.vllm_config.parallel_config.decode_context_parallel_size > 1:
             return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
 
-        use_non_causal = vllm_config.attention_config.use_non_causal
+        use_non_causal = self.vllm_config.attention_config.use_non_causal
         if _use_fa2_native_decode():
             # fa2 decodes uniform causal spec queries.
             if not use_non_causal:
@@ -1418,8 +1342,8 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         # No head-count check: each attention layer asserts that its query heads
         # divide by its KV heads, and the model config holds the target's heads,
         # not a draft layer's.
-        # FlashInfer only applies to attention; this is for type checking.
-        assert isinstance(kv_cache_spec, AttentionSpec)
+        spec = self.kv_cache_spec
+        assert isinstance(spec, AttentionSpec)
         has_uniform_batch_support = (
             force_use_trtllm_attention() is not False
             and supports_trtllm_attention(is_prefill=False)
@@ -1427,10 +1351,10 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 is_xqa_arch
                 and (
                     (
-                        kv_cache_spec.kv_quant_mode.is_nvfp4
+                        spec.kv_quant_mode.is_nvfp4
                         and not current_platform.is_device_capability_family(120)
                     )
-                    or not _is_xqa_head_dim_supported(kv_cache_spec.head_size)
+                    or not _is_xqa_head_dim_supported(spec.head_size)
                 )
             )
         )
@@ -1440,87 +1364,68 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         else:
             return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
 
-    @override  # type: ignore[misc]
-    @classmethod
-    def get_varlen_cudagraph_max_query_len(
-        cls: type["FlashInferMetadataBuilder"],
-        vllm_config: VllmConfig,
-        kv_cache_spec: KVCacheSpec,
-    ) -> int | None:
+    def get_varlen_cudagraph_max_query_len(self) -> int | None:
         # The uniform gate already covers DCP, head geometry, the XQA head-dim
         # limit and causality, and yields None for subclasses that force NEVER.
         # The native fa2 decode wrapper takes only uniform query lengths.
         if (
             _use_fa2_native_decode()
-            or cls.get_cudagraph_support(vllm_config, kv_cache_spec)
-            != AttentionCGSupport.UNIFORM_BATCH
+            or self.get_cudagraph_support() != AttentionCGSupport.UNIFORM_BATCH
         ):
             return None
         # The kernel selector asserts off the trtllm-capable architectures, so
         # call it only past the gate, as get_cudagraph_support does.
-        if not cls._uses_trtllm_gen_varlen_decode(
-            vllm_config,
-            cls._get_flashinfer_trtllm_api_decode_kernel(),
-            use_dcp=vllm_config.parallel_config.decode_context_parallel_size > 1,
+        if not _uses_trtllm_gen_varlen_decode(
+            self.vllm_config,
+            _get_flashinfer_trtllm_api_decode_kernel(),
+            use_dcp=self.vllm_config.parallel_config.decode_context_parallel_size > 1,
         ):
             return None
         # Longer requests are split off as prefills.
-        return max_decode_query_len(vllm_config)
+        return max_decode_query_len(self.vllm_config)
 
-    def _get_workspace_buffer(self):
-        if self._workspace_buffer is None:
-            buffer_size = envs.VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE
-            if envs.VLLM_BATCH_INVARIANT:
-                buffer_size = FLASHINFER_WORKSPACE_BUFFER_SIZE_BATCH_INVARIANT
-            else:
-                # FlashInfer prefill temp buffers (batch_prefill_tmp_v, ...)
-                # scale with the prefill chunk and query-head footprint, NOT
-                # context length. The fixed ~394 MiB default is too small for
-                # wide-head models at the default 8192-token chunk on some
-                # archs (e.g. sm_120), where FlashInfer hard-errors instead of
-                # growing. Size to the batch's head footprint; never shrink
-                # below the configured default.
-                est = (
-                    self.max_num_batched_tokens
-                    * self.num_qo_heads
-                    * self.head_dim
-                    * FLASHINFER_PREFILL_WORKSPACE_BYTES_PER_ELEM
-                )
-                buffer_size = max(buffer_size, est)
-            self._workspace_buffer = torch.zeros(
-                buffer_size, dtype=torch.uint8, device=self.device
-            )
-        return self._workspace_buffer
-
-    def set_workspace_buffer(self, workspace_buffer: torch.Tensor):
-        self._workspace_buffer = workspace_buffer
-
-    @staticmethod
-    def _uses_trtllm_gen_varlen_decode(
-        vllm_config: VllmConfig,
-        decode_kernel: FlashInferDecodeKernel | None,
-        use_dcp: bool,
-    ) -> bool:
-        """Whether decode reads per-request query lengths from the device
-        qo_indptr. Adaptive verification trims drafts on device, and only
-        trtllm-gen supports that (the selector already rejects the other
-        configurations)."""
-        speculative_config = vllm_config.speculative_config
+    @property
+    def supports_draft_decode_update(self) -> bool:
+        # Fused draft steps advance seq_lens in place and keep block tables
+        # fixed, so one trtllm-gen decode state serves every step (not
+        # DCP-local seq_lens).
         return (
-            speculative_config is not None
-            and speculative_config.enable_adaptive_verification
-            and decode_kernel == FlashInferDecodeKernel.TRTLLM_GEN
-            and not use_dcp
+            self.flashinfer_trtllm_api_decode_kernel
+            == FlashInferDecodeKernel.TRTLLM_GEN
+            and not self.use_dcp
         )
 
-    @staticmethod
-    def _get_flashinfer_trtllm_api_decode_kernel() -> FlashInferDecodeKernel:
-        if current_platform.is_device_capability(
-            90
-        ) or current_platform.is_device_capability_family(120):
-            return FlashInferDecodeKernel.XQA
-        assert current_platform.is_device_capability_family(100)
-        return FlashInferDecodeKernel.TRTLLM_GEN
+    def update_draft_decode(self) -> None:
+        pass
+
+    @functools.cached_property
+    def _workspace_buffer(self) -> torch.Tensor:
+        buffer_size = envs.VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE
+        if envs.VLLM_BATCH_INVARIANT:
+            buffer_size = FLASHINFER_WORKSPACE_BUFFER_SIZE_BATCH_INVARIANT
+        else:
+            # FlashInfer prefill temp buffers (batch_prefill_tmp_v, ...)
+            # scale with the prefill chunk and query-head footprint, NOT
+            # context length. The fixed ~394 MiB default is too small for
+            # wide-head models at the default 8192-token chunk on some
+            # archs (e.g. sm_120), where FlashInfer hard-errors instead of
+            # growing. Size to the batch's head footprint; never shrink
+            # below the configured default.
+            est = (
+                self.max_num_batched_tokens
+                * self.num_qo_heads
+                * self.head_dim
+                * FLASHINFER_PREFILL_WORKSPACE_BYTES_PER_ELEM
+            )
+            buffer_size = max(buffer_size, est)
+        return torch.zeros(buffer_size, dtype=torch.uint8, device=self.device)
+
+    def get_workspace_buffer(self) -> torch.Tensor:
+        return self._workspace_buffer
+
+    def set_workspace_buffer(self, buffer: torch.Tensor) -> None:
+        # Called before the first plan, so every wrapper binds the shared buffer.
+        self._workspace_buffer = buffer
 
     def _compute_decode_query_lens(
         self,
@@ -1589,154 +1494,137 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             ragged_q_lens, q_len_per_req, causal, self.device
         )
 
-    def _get_prefill_wrapper(
+    @functools.cached_property
+    def _prefill_wrapper(
         self,
-        causal: bool = True,
-    ) -> BatchPrefillWithPagedKVCacheWrapper | BatchDCPPrefillWrapper:
-        if not causal:
-            if self.use_dcp:
-                raise NotImplementedError(
-                    "FlashInfer non-causal prefill is not supported with DCP yet."
-                )
-            if self.is_kvcache_nvfp4:
-                raise NotImplementedError(
-                    "FlashInfer non-causal attention is not supported with "
-                    "NVFP4 KV cache."
-                )
-            if self._noncausal_prefill_wrapper is None:
-                if self.has_sinks and (
-                    current_platform.is_device_capability(90)
-                    or current_platform.is_device_capability_family(120)
-                ):
-                    self._noncausal_prefill_wrapper = (
-                        BatchAttentionWithAttentionSinkWrapper(
-                            self._get_workspace_buffer(),
-                            get_flashinfer_layout_string(self.kv_cache_layout),
-                            backend="auto",
-                            q_data_type=self.q_data_type_prefill,
-                            kv_data_type=self.kv_cache_dtype,
-                            head_dim_qk=self.head_dim,
-                            head_dim_vo=self.head_dim,
-                            window_left=self.window_left,
-                        )
-                    )
-                else:
-                    self._noncausal_prefill_wrapper = (
-                        BatchPrefillWithPagedKVCacheWrapper(
-                            self._get_workspace_buffer(),
-                            get_flashinfer_layout_string(self.kv_cache_layout),
-                            backend="auto",
-                        )
-                    )
-            return self._noncausal_prefill_wrapper
-
-        if self._prefill_wrapper is None:
-            if self.use_dcp:
-                self._prefill_wrapper = BatchDCPPrefillWrapper(
-                    kv_layout=get_flashinfer_layout_string(self.kv_cache_layout),
-                    workspace_buffer=self._get_workspace_buffer(),
-                    dcp_a2a=self.dcp_a2a,
-                    use_trtllm_context=self.use_trtllm_dcp_prefill,
-                )
-            else:
-                if self.has_sinks and (
-                    current_platform.is_device_capability(90)
-                    or current_platform.is_device_capability_family(120)
-                ):
-                    assert not self.is_kvcache_nvfp4
-                    self._prefill_wrapper = BatchAttentionWithAttentionSinkWrapper(
-                        self._get_workspace_buffer(),
-                        get_flashinfer_layout_string(self.kv_cache_layout),
-                        backend="auto",
-                        q_data_type=self.q_data_type_prefill,
-                        kv_data_type=self.kv_cache_dtype,
-                        head_dim_qk=self.head_dim,
-                        head_dim_vo=self.head_dim,
-                        window_left=self.window_left,
-                    )
-                else:
-                    # NVFP4 KV cache requires the trtllm-gen backend inside
-                    # the wrapper on SM100; SM8x, SM90 and SM12x read it with fa2.
-                    backend = "trtllm-gen" if self.nvfp4_trtllm else "auto"
-                    self._prefill_wrapper = BatchPrefillWithPagedKVCacheWrapper(
-                        self._get_workspace_buffer(),
-                        get_flashinfer_layout_string(self.kv_cache_layout),
-                        backend=backend,
-                    )
-        assert self._prefill_wrapper is not None
-        return self._prefill_wrapper
-
-    def _get_mm_prefill_wrapper(
-        self,
-    ) -> BatchPrefillWithCausalBidirectionalRangesWrapper:
-        if self._mm_prefill_wrapper is None:
-            assert not self.use_dcp
-            dtype = self.model_config.dtype
-            self._mm_prefill_wrapper = BatchPrefillWithCausalBidirectionalRangesWrapper(
-                self._get_workspace_buffer(),
-                get_flashinfer_layout_string(self.kv_cache_layout),
-                q_data_type=dtype,
-                kv_data_type=torch.uint8
-                if self.is_kvcache_nvfp4
-                else self.kv_cache_dtype,
-                o_data_type=dtype,
-                head_dim_qk=self.head_dim,
-                head_dim_vo=self.head_dim,
-                **({"v_sf_swizzled": True} if self.nvfp4_trtllm else {}),
+    ) -> (
+        BatchPrefillWithPagedKVCacheWrapper
+        | BatchAttentionWithAttentionSinkWrapper
+        | BatchDCPPrefillWrapper
+    ):
+        kv_layout = get_flashinfer_layout_string(self.kv_cache_layout)
+        if self.use_dcp:
+            return BatchDCPPrefillWrapper(
+                kv_layout=kv_layout,
+                workspace_buffer=self._workspace_buffer,
+                dcp_a2a=self.dcp_a2a,
+                use_trtllm_context=self.use_trtllm_dcp_prefill,
             )
-        return self._mm_prefill_wrapper
+        if self.has_sinks and (
+            current_platform.is_device_capability(90)
+            or current_platform.is_device_capability_family(120)
+        ):
+            assert not self.is_kvcache_nvfp4
+            return self._new_sink_prefill_wrapper()
+        # NVFP4 KV cache requires the trtllm-gen backend inside the wrapper on
+        # SM100; SM8x, SM90 and SM12x read it with fa2.
+        return BatchPrefillWithPagedKVCacheWrapper(
+            self._workspace_buffer,
+            kv_layout,
+            backend="trtllm-gen" if self.nvfp4_trtllm else "auto",
+        )
+
+    @functools.cached_property
+    def _noncausal_prefill_wrapper(
+        self,
+    ) -> BatchPrefillWithPagedKVCacheWrapper | BatchAttentionWithAttentionSinkWrapper:
+        """The prefill wrapper for non-causal (DFlash) batches."""
+        if self.use_dcp:
+            raise NotImplementedError(
+                "FlashInfer non-causal prefill is not supported with DCP yet."
+            )
+        if self.is_kvcache_nvfp4:
+            raise NotImplementedError(
+                "FlashInfer non-causal attention is not supported with NVFP4 KV cache."
+            )
+        if self.has_sinks and (
+            current_platform.is_device_capability(90)
+            or current_platform.is_device_capability_family(120)
+        ):
+            return self._new_sink_prefill_wrapper()
+        return BatchPrefillWithPagedKVCacheWrapper(
+            self._workspace_buffer,
+            get_flashinfer_layout_string(self.kv_cache_layout),
+            backend="auto",
+        )
+
+    def _new_sink_prefill_wrapper(self) -> BatchAttentionWithAttentionSinkWrapper:
+        return BatchAttentionWithAttentionSinkWrapper(
+            self._workspace_buffer,
+            get_flashinfer_layout_string(self.kv_cache_layout),
+            backend="auto",
+            q_data_type=self.q_data_type_prefill,
+            kv_data_type=self.kv_cache_dtype,
+            head_dim_qk=self.head_dim,
+            head_dim_vo=self.head_dim,
+            window_left=self.window_left,
+        )
+
+    @functools.cached_property
+    def _mm_prefill_wrapper(self) -> BatchPrefillWithCausalBidirectionalRangesWrapper:
+        assert not self.use_dcp
+        dtype = self.vllm_config.model_config.dtype
+        return BatchPrefillWithCausalBidirectionalRangesWrapper(
+            self._workspace_buffer,
+            get_flashinfer_layout_string(self.kv_cache_layout),
+            q_data_type=dtype,
+            kv_data_type=torch.uint8 if self.is_kvcache_nvfp4 else self.kv_cache_dtype,
+            o_data_type=dtype,
+            head_dim_qk=self.head_dim,
+            head_dim_vo=self.head_dim,
+            **({"v_sf_swizzled": True} if self.nvfp4_trtllm else {}),
+        )
+
+    @functools.cached_property
+    def _decode_wrapper(self) -> BatchDecodeWithPagedKVCacheWrapper:
+        """The decode wrapper for batches outside a CUDA graph."""
+        return self._new_decode_wrapper(None)
 
     def _get_decode_wrapper(
-        self, batch_size: int, use_cudagraph: bool = False, q_len_per_req: int = 1
-    ):
-        if use_cudagraph:
-            decode_wrapper = self._decode_wrappers_cudagraph.get(
-                (batch_size, q_len_per_req), None
-            )
-        else:
-            decode_wrapper = self._decode_wrapper
+        self, batch_size: int, use_cudagraph: bool, q_len_per_req: int
+    ) -> BatchDecodeWithPagedKVCacheWrapper:
+        if not use_cudagraph:
+            return self._decode_wrapper
+        key = (batch_size, q_len_per_req)
+        wrapper = self._decode_wrappers_cudagraph.get(key)
+        if wrapper is None:
+            wrapper = self._new_decode_wrapper(batch_size)
+            self._decode_wrappers_cudagraph[key] = wrapper
+        return wrapper
 
-        if decode_wrapper is None:
-            if use_cudagraph:
-                paged_kv_indptr = self.paged_kv_indptr.gpu[: batch_size + 1]
-                paged_kv_indices = self.paged_kv_indices
-                paged_kv_last_page_len = self.paged_kv_last_page_len.gpu[:batch_size]
-            else:
-                paged_kv_indptr = None
-                paged_kv_indices = None
-                paged_kv_last_page_len = None
-            # NVFP4 KV cache requires the trtllm-gen backend inside
-            # the wrapper on SM100; SM8x, SM90 and SM12x read it with fa2.
-            backend = (
-                "trtllm-gen"
-                if self.nvfp4_trtllm
-                else "fa2"
-                if self.use_fa2_native_decode
-                else "auto"
-            )
-            decode_wrapper = BatchDecodeWithPagedKVCacheWrapper(
-                self._get_workspace_buffer(),
-                get_flashinfer_layout_string(self.kv_cache_layout),
-                use_cuda_graph=use_cudagraph,
-                paged_kv_indptr_buffer=paged_kv_indptr,
-                paged_kv_indices_buffer=paged_kv_indices,
-                paged_kv_last_page_len_buffer=paged_kv_last_page_len,
-                # Tensor cores are enabled by default because the perf would be
-                # at least as good as cuda cores for all attention ops in latest
-                # gpus.
-                use_tensor_cores=True,
-                backend=backend,
-            )
-
-            # save the decode wrapper
-            if use_cudagraph:
-                self._decode_wrappers_cudagraph[batch_size, q_len_per_req] = (
-                    decode_wrapper
-                )
-            else:
-                self._decode_wrapper = decode_wrapper
-
-        return decode_wrapper
+    def _new_decode_wrapper(
+        self, cudagraph_batch_size: int | None
+    ) -> BatchDecodeWithPagedKVCacheWrapper:
+        """A decode wrapper, bound to the persistent buffers when it is
+        replayed by a CUDA graph of `cudagraph_batch_size` queries."""
+        paged_kv_indptr = paged_kv_indices = paged_kv_last_page_len = None
+        if cudagraph_batch_size is not None:
+            paged_kv_indptr = self.paged_kv_indptr.gpu[: cudagraph_batch_size + 1]
+            paged_kv_indices = self.paged_kv_indices
+            paged_kv_last_page_len = self.paged_kv_last_page_len.gpu[
+                :cudagraph_batch_size
+            ]
+        # NVFP4 KV cache requires the trtllm-gen backend inside the wrapper on
+        # SM100; SM8x, SM90 and SM12x read it with fa2.
+        backend = (
+            "trtllm-gen"
+            if self.nvfp4_trtllm
+            else "fa2"
+            if self.use_fa2_native_decode
+            else "auto"
+        )
+        return BatchDecodeWithPagedKVCacheWrapper(
+            self._workspace_buffer,
+            get_flashinfer_layout_string(self.kv_cache_layout),
+            use_cuda_graph=cudagraph_batch_size is not None,
+            paged_kv_indptr_buffer=paged_kv_indptr,
+            paged_kv_indices_buffer=paged_kv_indices,
+            paged_kv_last_page_len_buffer=paged_kv_last_page_len,
+            # Tensor cores perform at least as well as CUDA cores for every
+            # attention op on recent GPUs.
+            use_tensor_cores=True,
+            backend=backend,
+        )
 
     def _compute_flashinfer_kv_metadata(
         self,
@@ -1780,12 +1668,12 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         self.paged_kv_last_page_len.copy_to_gpu(num_reqs)
         return paged_kv_indices
 
-    def build(
+    def prepare(
         self,
-        common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> FlashInferMetadata:
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
         num_reqs = common_attn_metadata.num_reqs
         num_actual_tokens = common_attn_metadata.num_actual_tokens
         causal = common_attn_metadata.causal
@@ -1829,7 +1717,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
                 split_decodes_and_prefills(
                     common_attn_metadata,
-                    decode_threshold=self.reorder_batch_threshold,
+                    decode_threshold=self.decode_threshold,
                     require_uniform=not (
                         self.use_xqa or self.use_trtllm_gen_varlen_decode
                     ),
@@ -1854,10 +1742,12 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         # Step 1: Decide which dispatch modes to use:
         # - Prefill (FI native or TRTLLM)
         # - Decode (FI native, XQA, or trtllm-gen)
-        uses_spec_reorder = self.reorder_batch_threshold > 1
+        uses_spec_reorder = self.decode_threshold > 1
         # Page sizes >= 128 must use trtllm-gen; force it for prefill too.
         prefill_force_trtllm = (
-            True if page_size >= 128 else self.attention_config.use_trtllm_attention
+            True
+            if page_size >= 128
+            else self.vllm_config.attention_config.use_trtllm_attention
         )
         prefill_use_trtllm = (dynamic_causal or causal) and use_trtllm_attention(
             self.num_qo_heads,
@@ -1919,23 +1809,27 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 "`sm_scale`."
             )
 
-        # Step 2: Initialize the output metadata
-        # Leave prefill/decode empty, to be populated
-        # case by case depending on the batch contents and backend selection.
-        attn_metadata = FlashInferMetadata(
-            kv_cache_layout=self.kv_cache_layout,
-            num_actual_tokens=num_actual_tokens,
-            slot_mapping=common_attn_metadata.slot_mapping,
-            q_data_type_prefill=self.q_data_type_prefill,
-            q_data_type_decode=self.q_data_type_decode,
-            num_decodes=num_decodes,
-            num_decode_tokens=num_decode_tokens,
-            num_prefills=num_prefills,
-            num_prefill_tokens=num_prefill_tokens,
-            causal=causal,
-            prefill=None,
-            decode=None,
+        # Step 2: Initialize the step state. prefill/decode are populated case
+        # by case depending on the batch contents and backend selection.
+        self.kv_cache_layout = (
+            self.vllm_config.cache_config.get_resolved_kv_cache_layout()
         )
+        self.num_actual_tokens = num_actual_tokens
+        self.slot_mapping = common_attn_metadata.slot_mapping
+        self.num_decodes = num_decodes
+        self.num_decode_tokens = num_decode_tokens
+        self.num_prefills = num_prefills
+        self.num_prefill_tokens = num_prefill_tokens
+        self.causal = causal
+        self.prefill: FIPrefill | TRTLLMPrefill | None = None
+        self.decode: FIDecode | FlashInferTrtllmAPIDecode | None = None
+        # Per scheduled token, the [start, end] of its bidirectional range or
+        # (-1, -1); set only when the batch has ranges. Gemma4 clears it for
+        # its full-attention groups at forward time, so forward() reads it.
+        self.mm_prefix_query_range_tensor: torch.Tensor | None = None
+        # mm-prefix wrapper planned beside the causal prefill path.
+        self.mm_wrapper: BatchPrefillWithCausalBidirectionalRangesWrapper | None = None
+        self.mm_prefill_ranges: torch.Tensor | None = None
 
         # Guard access to seq_lens_cpu, which may not always be needed
         # and can be expensive to retrieve in async mode.
@@ -2094,7 +1988,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                         variable_window_bounds,
                         token_causal,
                     )
-                attn_metadata.prefill = TRTLLMPrefill(
+                self.prefill = TRTLLMPrefill(
                     block_tables=prefill_block_tables,
                     seq_lens=prefill_seq_lens,
                     cum_seq_lens_q=qo_indptr_prefill_gpu,
@@ -2105,7 +1999,9 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     token_causal=token_causal,
                 )
             else:
-                prefill_wrapper = self._get_prefill_wrapper(causal=attn_metadata.causal)
+                prefill_wrapper = (
+                    self._prefill_wrapper if causal else self._noncausal_prefill_wrapper
+                )
                 # Slicing CPU buffers that are only needed for FI native prefills
                 paged_kv_last_page_len_prefill_cpu = self.paged_kv_last_page_len.cpu[
                     prefill_start:num_reqs
@@ -2168,7 +2064,9 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     # use FP8 o_data_type so the wrapper matches the
                     # FP8 output buffer allocated in forward().
                     o_dtype = (
-                        FP8_DTYPE if self.nvfp4_trtllm else self.model_config.dtype
+                        FP8_DTYPE
+                        if self.nvfp4_trtllm
+                        else self.vllm_config.model_config.dtype
                     )
                     prefill_wrapper.plan(
                         qo_indptr=qo_indptr_prefill_cpu,
@@ -2180,7 +2078,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                         num_kv_heads=self.num_kv_heads,
                         head_dim_qk=self.head_dim,
                         page_size=self.page_size,
-                        causal=attn_metadata.causal,
+                        causal=causal,
                         sm_scale=self.sm_scale,
                         window_left=self.window_left,
                         logits_soft_cap=self.logits_soft_cap,
@@ -2190,16 +2088,16 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                         fixed_split_size=self.prefill_fixed_split_size,
                         disable_split_kv=self.disable_split_kv,
                     )
-                attn_metadata.prefill = FIPrefill(wrapper=prefill_wrapper)
+                self.prefill = FIPrefill(wrapper=prefill_wrapper)
 
             if use_mm_prefix:
                 # Planned beside the causal path above, which groups whose
                 # ranges are cleared at forward time still take.
                 assert self.mm_prefix_query_ranges is not None
                 mm_ranges = self.mm_prefix_query_ranges.copy_to_gpu(num_mm_tokens)
-                attn_metadata.mm_prefix_query_range_tensor = mm_ranges
+                self.mm_prefix_query_range_tensor = mm_ranges
                 # A row slice of the row-major buffer stays contiguous.
-                attn_metadata.mm_prefill_ranges = mm_ranges[num_decode_tokens:]
+                self.mm_prefill_ranges = mm_ranges[num_decode_tokens:]
                 mm_kv_indptr_cpu = self.paged_kv_indptr.cpu[
                     prefill_start : num_reqs + 1
                 ]
@@ -2210,13 +2108,13 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     qo_indptr_prefill_cpu = qo_indptr_prefill_cpu.pin_memory()
                     mm_kv_indptr_cpu = mm_kv_indptr_cpu.pin_memory()
                     mm_last_page_len_cpu = mm_last_page_len_cpu.pin_memory()
-                attn_metadata.mm_wrapper = self._get_mm_prefill_wrapper()
+                self.mm_wrapper = self._mm_prefill_wrapper
                 # WORKAROUND: the ranges wrapper takes no seq_lens, so plan()
                 # builds kv_lens in pageable memory and copies them with
                 # non_blocking=True. Drop this once the wrapper accepts pinned
                 # seq_lens.
                 with gpu_sync_allowed():
-                    attn_metadata.mm_wrapper.plan(
+                    self.mm_wrapper.plan(
                         qo_indptr=qo_indptr_prefill_cpu,
                         paged_kv_indptr=mm_kv_indptr_cpu,
                         paged_kv_indices=paged_kv_indices,
@@ -2260,12 +2158,12 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     # CPU placeholders may underestimate query lengths;
                     # use a safe upper bound.
                     q_len_per_req = min(
-                        common_attn_metadata.max_query_len, self.reorder_batch_threshold
+                        common_attn_metadata.max_query_len, self.decode_threshold
                     )
                     # Always pass GPU offsets so a graph captured with uniform
                     # query lengths can replay batches with variable query lengths.
                     q_cu_seq_lens = qo_indptr[: num_decodes + 1]
-                attn_metadata.decode = FlashInferTrtllmAPIDecode(
+                self.decode = FlashInferTrtllmAPIDecode(
                     kernel=self.flashinfer_trtllm_api_decode_kernel,
                     block_tables=block_table_tensor[:num_decodes],
                     seq_lens=seq_lens_decode,
@@ -2300,7 +2198,11 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 # NVFP4 trtllm kernel only supports FP8 output;
                 # use FP8 o_data_type so the wrapper matches the
                 # FP8 output buffer allocated in forward().
-                o_dtype = FP8_DTYPE if self.nvfp4_trtllm else self.model_config.dtype
+                o_dtype = (
+                    FP8_DTYPE
+                    if self.nvfp4_trtllm
+                    else self.vllm_config.model_config.dtype
+                )
                 paged_kv_indptr_cpu = self.paged_kv_indptr.cpu[: num_input_tokens + 1]
                 paged_kv_last_page_len_cpu = self.paged_kv_last_page_len.cpu[
                     :num_input_tokens
@@ -2343,13 +2245,697 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     disable_split_kv=self.disable_split_kv,
                     q_len_per_req=q_len_per_req,
                 )
-                attn_metadata.decode = FIDecode(wrapper=decode_wrapper)
+                self.decode = FIDecode(wrapper=decode_wrapper)
         if needs_paged_kv_indices:
             self._plan_copied.record()
-        return attn_metadata
 
-    def update_draft_decode_metadata(self, _metadata: FlashInferMetadata) -> None:
-        pass
+    def forward(
+        self,
+        layer: torch.nn.Module,
+        impl: "FlashInferImpl",
+        query: torch.Tensor,
+        key: torch.Tensor | None,
+        value: torch.Tensor | None,
+        output: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+        output_block_scale: torch.Tensor | None = None,
+    ) -> None:
+        """`key` and `value` are None for a KV-sharing decoder layer.
+        `output_scale` enables the attention+quantization fusion;
+        `output_block_scale` is required for nvfp4 output and rejected for fp8.
+        """
+        # Only SM100 reads this (TRTLLM prefill, trtllm-gen decode), where
+        # prefill and decode share one query dtype.
+        if impl.bmm1_scale is None:
+            impl.bmm1_scale = impl.scale
+            if is_quantized_kv_cache(impl.kv_cache_dtype):
+                impl.bmm1_scale *= (
+                    impl.get_q_scale(layer, self.q_data_type_prefill)
+                    * layer._k_scale_float
+                )
+
+        if impl.bmm2_scale is None:
+            impl.bmm2_scale = 1.0
+            if is_quantized_kv_cache(impl.kv_cache_dtype):
+                impl.bmm2_scale *= layer._v_scale_float
+
+        prefill_use_trtllm = isinstance(self.prefill, TRTLLMPrefill)
+        decode_kernel = (
+            self.decode.kernel
+            if isinstance(self.decode, FlashInferTrtllmAPIDecode)
+            else None
+        )
+        decode_with_xqa = decode_kernel == FlashInferDecodeKernel.XQA
+        decode_with_trtllm_gen = decode_kernel == FlashInferDecodeKernel.TRTLLM_GEN
+        decode_with_flashinfer_trtllm_api = decode_with_xqa or decode_with_trtllm_gen
+
+        # The attn+quant fusion happens when output_scale is provided.
+        if output_scale is None:
+            assert output_block_scale is None, (
+                "output_block_scale is not supported when fusion has not happened"
+            )
+        else:
+            assert self.q_data_type_prefill == FP8_DTYPE, (
+                "Query must be FP8 when attn+quant fusion happened for prefill."
+            )
+            assert self.q_data_type_decode == FP8_DTYPE, (
+                "Query must be FP8 when attn+quant fusion happened for decode."
+            )
+            assert (self.num_prefills == 0 or prefill_use_trtllm) and (
+                self.num_decodes == 0 or decode_with_trtllm_gen
+            ), "Output quant fusion requires TRTLLM prefill/trtllm-gen decode"
+
+            if output.dtype == FP8_DTYPE:
+                assert output_block_scale is None, (
+                    "output_block_scale should not be provided for fp8 output"
+                )
+            elif output.dtype == FP4_DTYPE:
+                assert output_block_scale is not None, (
+                    "output_block_scale is required for nvfp4 output"
+                )
+            else:
+                raise ValueError(f"Unsupported output dtype: {output.dtype}")
+
+            # TRTLLM attn kernel requires to scale to pass as a host scalar,
+            # store the o scale as a host scalar in warmup run with cuda graph
+            # not enabled
+            if layer._o_scale_float is None:
+                layer._o_scale_float = output_scale.cpu().item()
+                if output.dtype == FP8_DTYPE:
+                    impl.bmm2_scale = impl.bmm2_scale / layer._o_scale_float
+                elif output.dtype == FP4_DTYPE:
+                    impl.o_sf_scale = layer._o_scale_float
+
+        # IMPORTANT!
+        # NOTE(woosuk): With piece-wise CUDA graphs, this method is executed in
+        # eager-mode PyTorch. Thus, we need to be careful about any CPU overhead
+        # in this method. For example, `view` and `slice` (or `[:n]`) operations
+        # are surprisingly slow even in the case they do not invoke any GPU ops.
+        # Minimize the PyTorch ops in this method as much as possible.
+        # Whenever making a change in this method, please benchmark the
+        # performance to make sure it does not introduce any overhead.
+
+        num_actual_tokens = self.num_actual_tokens
+        kv_cache_layout = self.kv_cache_layout
+        kv_cache: torch.Tensor = layer.kv_cache
+
+        # FlashInfer treats uint8 KV cache as NVFP4. vLLM stores FP8 KV cache
+        # as uint8 bytes, so pass FP8 caches with their logical dtype.
+        if not impl.is_kvcache_nvfp4 and kv_cache.dtype == torch.uint8:
+            fp8_view_dtype = None
+            if impl.kv_cache_dtype in ("fp8", "fp8_e4m3", torch.float8_e4m3fn):
+                fp8_view_dtype = torch.float8_e4m3fn
+            elif impl.kv_cache_dtype in ("fp8_e5m2", torch.float8_e5m2):
+                fp8_view_dtype = torch.float8_e5m2
+            if fp8_view_dtype is not None:
+                kv_cache = kv_cache.view(fp8_view_dtype)
+
+        # Inputs and outputs may be padded for CUDA graphs. Keep the original
+        # query for single-token XQA, whose non-ragged API requires one row for
+        # every (including padded) decode request.
+        query_padded = query
+        query = query[:num_actual_tokens]
+        output_padded = output
+        output = output[:num_actual_tokens]
+
+        # When using spec decoding, num_decodes can be < num_decode_tokens
+        # because some decode requests may have more than one query token.
+        num_decode_tokens = self.num_decode_tokens
+        num_prefill_tokens = self.num_prefill_tokens
+
+        stride_order = kv_cache_layout.layer_view_order
+        kv_cache_permute = kv_cache.permute(*stride_order)  # HND and contiguous
+        # Fix degenerate strides on any size-1 dimension (e.g. num_kv_heads=1
+        # with TP=8).  PyTorch permits non-canonical strides on size-1 dims;
+        # CUDA TMA requires ≥16-byte alignment on all non-outermost strides.
+        # canonicalize_singleton_dim_strides patches metadata via as_strided —
+        # zero-copy.  See vllm.utils.torch_utils.
+        fixed = canonicalize_singleton_dim_strides(kv_cache_permute)
+        if fixed is not kv_cache_permute:
+            logger.debug(
+                "Canonicalized degenerate KV cache strides (FlashInfer): "
+                "shape=%s, strides before=%s, strides after=%s",
+                kv_cache_permute.shape,
+                kv_cache_permute.stride(),
+                fixed.stride(),
+            )
+        kv_cache_permute = fixed
+
+        # Split K/V — zero-copy views. NVFP4 stores K/V as separate head
+        # groups; other dtypes pack K/V in the content dim.
+        hs = impl.head_size
+        nvfp4_kv_data = None
+        nvfp4_kv_block_scales = None
+        if impl.is_kvcache_nvfp4:
+            k_cache, v_cache = kv_cache.split(impl.num_kv_heads, dim=1)
+            kv_cache_tuple = (
+                canonicalize_singleton_dim_strides(k_cache.permute(*stride_order)),
+                canonicalize_singleton_dim_strides(v_cache.permute(*stride_order)),
+            )
+            nvfp4_kv_data, nvfp4_kv_block_scales, _ = _nvfp4_kv_views(
+                kv_cache, impl.num_kv_heads
+            )
+        else:
+            kv_cache_tuple = kv_cache_permute.split(hs, dim=-1)
+
+        use_dcp = impl.dcp_world_size > 1
+        if decode_with_xqa:
+            assert not use_dcp
+            assert impl.o_sf_scale is None
+            assert output.dtype != FP4_DTYPE
+
+        # Regular attention (common case).
+        # Decodes are at the front and prefills are at the back.
+        if num_prefill_tokens > 0:
+            prefill_query = query[num_decode_tokens:]
+            assert prefill_query.shape[0] == num_prefill_tokens
+
+            # Chosen at forward time: Gemma4 clears the ranges for its
+            # full-attention groups after the metadata is built.
+            mm_wrapper = (
+                self.mm_wrapper
+                if self.mm_prefix_query_range_tensor is not None
+                else None
+            )
+            if mm_wrapper is None:
+                # Convert query to the expected dtype for prefill if needed.
+                prefill_query = impl.maybe_quant_query(
+                    prefill_query,
+                    self.q_data_type_prefill,
+                    layer._q_scale,
+                )
+
+            if mm_wrapper is not None:
+                assert self.mm_prefill_ranges is not None
+                # causal_window_left takes window_left as is; the range clamp
+                # counts keys (kept while q - kv < N, 0 = off), hence the + 1.
+                clamp_sw = (
+                    impl.window_left + 1
+                    if impl.window_left >= 0
+                    and getattr(layer, "mm_prefix_clamp_sliding_window", False)
+                    else 0
+                )
+                mm_kv_cache, mm_kv_cache_sf = (
+                    (nvfp4_kv_data, nvfp4_kv_block_scales)
+                    if impl.is_kvcache_nvfp4
+                    else (kv_cache_tuple, None)
+                )
+                # fa2 takes no FP8 query or output: an FP8 query goes back to
+                # the model dtype losslessly, and an FP8 output is quantized
+                # after the call.
+                fp8_query = prefill_query.dtype == FP8_DTYPE
+                mm_out = output[num_decode_tokens:]
+                if output.dtype == FP8_DTYPE:
+                    mm_out = torch.empty_like(prefill_query, dtype=layer.dtype)
+                mm_wrapper.run(
+                    prefill_query.to(layer.dtype) if fp8_query else prefill_query,
+                    mm_kv_cache,
+                    self.mm_prefill_ranges,
+                    causal_window_left=impl.window_left,
+                    range_window_left=clamp_sw,
+                    q_scale=layer._q_scale_float if fp8_query else 1.0,
+                    k_scale=layer._k_scale_float,
+                    v_scale=layer._v_scale_float,
+                    out=mm_out,
+                    kv_cache_sf=mm_kv_cache_sf,
+                )
+                if output.dtype == FP8_DTYPE:
+                    custom_ops.scaled_fp8_quant(
+                        mm_out.view(num_prefill_tokens, -1),
+                        output_scale,
+                        output=output[num_decode_tokens:].view(num_prefill_tokens, -1),
+                    )
+            elif not prefill_use_trtllm:
+                assert isinstance(self.prefill, FIPrefill)
+                prefill_wrapper = self.prefill.wrapper
+                assert prefill_wrapper is not None
+                if use_dcp:
+                    if key is None or value is None:
+                        raise NotImplementedError(
+                            "FlashInfer DCP prefill does not support KV-sharing layers"
+                        )
+                    assert isinstance(prefill_wrapper, BatchDCPPrefillWrapper)
+                    assert prefill_wrapper._context._window_left == impl.window_left
+                    assert prefill_wrapper._context._logits_soft_cap == (
+                        impl.logits_soft_cap or 0.0
+                    )
+                    assert prefill_wrapper._context._sm_scale == impl.scale
+                    assert not prefill_wrapper._context._causal
+                    assert prefill_wrapper._new_tokens._window_left == impl.window_left
+                    assert prefill_wrapper._new_tokens._logits_soft_cap == (
+                        impl.logits_soft_cap or 0.0
+                    )
+                    assert prefill_wrapper._new_tokens._sm_scale == impl.scale
+                    assert prefill_wrapper._new_tokens._causal
+
+                    prefill_wrapper.run(
+                        layer,
+                        prefill_query,
+                        kv_cache_tuple,
+                        key[num_decode_tokens:num_actual_tokens],
+                        value[num_decode_tokens:num_actual_tokens],
+                        out=output[num_decode_tokens:],
+                    )
+                else:
+                    assert isinstance(
+                        prefill_wrapper, BatchPrefillWithPagedKVCacheWrapper
+                    )
+                    assert prefill_wrapper._window_left == impl.window_left
+                    assert prefill_wrapper._logits_soft_cap == (
+                        impl.logits_soft_cap or 0.0
+                    )
+                    assert prefill_wrapper._sm_scale == impl.scale
+                    assert prefill_wrapper._causal == self.causal
+
+                    if impl.is_kvcache_nvfp4:
+                        kv_cache_for_fi = nvfp4_kv_data
+                    else:
+                        kv_cache_for_fi = kv_cache_tuple
+                    kv_cache_sf = (
+                        nvfp4_kv_block_scales if impl.is_kvcache_nvfp4 else None
+                    )
+
+                    # NVFP4 trtllm kernel only supports FP8 output.
+                    # Use a pre-allocated FP8 buffer and dequantize
+                    # afterwards.
+                    needs_fp8_out_prefill = (
+                        impl.nvfp4_trtllm and output.dtype != FP8_DTYPE
+                    )
+                    if needs_fp8_out_prefill:
+                        out_prefill = impl._nvfp4_fp8_out[:num_prefill_tokens]
+                    else:
+                        out_prefill = output[num_decode_tokens:]
+
+                    if isinstance(
+                        prefill_wrapper, BatchAttentionWithAttentionSinkWrapper
+                    ):
+                        assert impl.sinks is not None
+                        prefill_wrapper.run(
+                            prefill_query,
+                            kv_cache_for_fi,
+                            impl.sinks,
+                            impl.scale
+                            * impl.get_q_scale(layer, prefill_query.dtype)
+                            * layer._k_scale_float,
+                            v_scale=layer._v_scale_float,
+                            out=out_prefill,
+                        )
+                    else:
+                        prefill_wrapper.run(
+                            prefill_query,
+                            kv_cache_for_fi,
+                            q_scale=impl.get_q_scale(layer, prefill_query.dtype),
+                            k_scale=layer._k_scale_float,
+                            v_scale=layer._v_scale_float,
+                            out=out_prefill,
+                            kv_cache_sf=kv_cache_sf,
+                        )
+
+                    if needs_fp8_out_prefill:
+                        output[
+                            num_decode_tokens : num_decode_tokens + num_prefill_tokens
+                        ].copy_(out_prefill)
+            else:
+                assert isinstance(self.prefill, TRTLLMPrefill)
+                # prefill_query may be non-contiguous or have degenerate strides
+                # on size=1 dims. contiguous() ensures memory layout; then
+                # canonicalize_singleton_dim_strides fixes any remaining
+                # degenerate strides on size=1 dims for TMA alignment.
+                prefill_query = prefill_query.contiguous()
+                prefill_query = canonicalize_singleton_dim_strides(prefill_query)
+                workspace_buffer = _get_trtllm_workspace_buffer()
+                block_tables_prefill = self.prefill.block_tables
+                seq_lens_prefill = self.prefill.seq_lens
+
+                # This path needs to be enabled with VLLM_KV_CACHE_LAYOUT = HND
+                assert get_flashinfer_layout_string(kv_cache_layout) == "HND"
+                assert is_strictly_contiguous(prefill_query)
+                assert is_strictly_contiguous(workspace_buffer)
+                assert is_strictly_contiguous(block_tables_prefill)
+                assert is_strictly_contiguous(seq_lens_prefill)
+
+                if output.dtype == FP4_DTYPE:
+                    assert impl.o_sf_scale is not None
+                    out = FP4Tensor(
+                        data=output[num_decode_tokens:],
+                        scale=output_block_scale,
+                        scale_start_index=num_decode_tokens,
+                        original_shape=prefill_query.shape,
+                    )
+                else:
+                    assert impl.o_sf_scale is None
+                    out = output[num_decode_tokens:]
+
+                # NVFP4 trtllm kernel only supports FP8 output.
+                # Use a pre-allocated FP8 buffer and dequantize afterwards.
+                needs_fp8_out = impl.is_kvcache_nvfp4 and output.dtype != FP8_DTYPE
+                if needs_fp8_out:
+                    out = impl._nvfp4_fp8_out[:num_prefill_tokens]
+
+                prefill_kv_block_scales = None
+                if impl.is_kvcache_nvfp4:
+                    # NVFP4 trtllm-gen kernel requires FP8 query.
+                    assert self.q_data_type_prefill == FP8_DTYPE, (
+                        "NVFP4 KV cache requires FP8 quantized queries for "
+                        "trtllm-gen prefill. Set "
+                        "disable_flashinfer_q_quantization=False."
+                    )
+                    mock_kv_cache = nvfp4_kv_data
+                    mock_block_table = block_tables_prefill
+                    prefill_kv_block_scales = nvfp4_kv_block_scales
+                elif (
+                    self.q_data_type_prefill != FP8_DTYPE
+                    and impl.kv_cache_dtype.startswith("fp8")
+                ):
+                    # TRTLLM prefill attention does not support BF16 Q
+                    # and fp8 kv cache. So to enable prefill attention
+                    # with fp8 kv cache, we can construct a mock block
+                    # and mock kv cache with BF16 KV involved in the prefill.
+                    kv_cache_permute = canonicalize_singleton_dim_strides(
+                        kv_cache_permute
+                    )
+                    kv_strides = kv_cache_permute.stride()
+                    assert (
+                        kv_strides[-1] == 1
+                        and kv_strides[-2] == kv_cache_permute.shape[-1]
+                    ), (
+                        "KV cache inner dims (block_size, head_size) must be "
+                        f"contiguous, got strides {kv_strides}"
+                    )
+                    # fp8 uses (B, H, N, 2*hs); reshape to (B, 2, H, N, hs)
+                    # for the dequant kernel — zero-copy view. The dequant
+                    # kernel handles the interleaved K/V block stride.
+                    B_kv, H_kv, N_kv = kv_cache_permute.shape[:3]
+                    kv_cache_5d = kv_cache_permute.view(B_kv, H_kv, N_kv, 2, hs)
+                    kv_cache_5d = kv_cache_5d.permute(0, 3, 1, 2, 4)
+                    mock_kv_cache, mock_block_table = trtllm_prefill_attn_kvfp8_dequant(
+                        kv_cache_5d,
+                        block_tables_prefill,
+                        layer._k_scale,
+                        layer._v_scale,
+                        self.q_data_type_prefill,
+                    )
+                else:
+                    mock_kv_cache = kv_cache_tuple
+                    mock_block_table = block_tables_prefill
+
+                # Mixed-causal: per-token bounds (sliding) or causal+dense merge (full).
+                variable_window_bounds = self.prefill.variable_window_bounds
+                variable_window_starts = None
+                variable_window_ends = None
+                trtllm_window_left = impl.window_left
+                if variable_window_bounds is not None and impl.window_left >= 0:
+                    variable_window_starts, variable_window_ends = (
+                        variable_window_bounds[impl.window_left]
+                    )
+                    trtllm_window_left = -1
+                token_causal = (
+                    self.prefill.token_causal if impl.window_left < 0 else None
+                )
+                if token_causal is not None and (
+                    isinstance(out, FP4Tensor) or needs_fp8_out
+                ):
+                    raise NotImplementedError(
+                        "FlashInfer mixed causal/bidirectional full attention does "
+                        "not support quantized attention output yet."
+                    )
+
+                run_context = partial(
+                    trtllm_batch_context_with_kv_cache,
+                    query=prefill_query,
+                    kv_cache=mock_kv_cache,
+                    workspace_buffer=workspace_buffer,
+                    block_tables=mock_block_table,
+                    seq_lens=seq_lens_prefill,
+                    max_q_len=self.prefill.max_q_len,
+                    max_kv_len=self.prefill.max_seq_len,
+                    bmm1_scale=impl.bmm1_scale,
+                    bmm2_scale=impl.bmm2_scale,
+                    batch_size=self.num_prefills,
+                    cum_seq_lens_q=self.prefill.cum_seq_lens_q,
+                    cum_seq_lens_kv=self.prefill.cum_seq_lens_kv,
+                    window_left=trtllm_window_left,
+                    sinks=impl.sinks,
+                    o_sf_scale=impl.o_sf_scale,
+                    kv_cache_sf=prefill_kv_block_scales,
+                    multi_ctas_kv_counter_buffer=impl._multi_ctas_kv_counter_buffer,
+                )
+                run_context(
+                    variable_window_token_starts=variable_window_starts,
+                    variable_window_token_ends=variable_window_ends,
+                    out=out,
+                )
+                if token_causal is not None:
+                    assert isinstance(out, torch.Tensor)
+                    dense_out = torch.empty_like(out)
+                    run_context(causal=False, out=dense_out)
+                    causal_rows = token_causal.view(-1, *([1] * (out.dim() - 1)))
+                    out[:num_prefill_tokens].copy_(
+                        torch.where(
+                            causal_rows,
+                            out[:num_prefill_tokens],
+                            dense_out[:num_prefill_tokens],
+                        )
+                    )
+
+                if needs_fp8_out:
+                    output[
+                        num_decode_tokens : num_decode_tokens + num_prefill_tokens
+                    ].copy_(out[:num_prefill_tokens])
+
+        if num_decode_tokens > 0:
+            decode_query_tokens = num_decode_tokens
+            if decode_with_xqa:
+                assert isinstance(self.decode, FlashInferTrtllmAPIDecode)
+                if self.decode.q_len_per_req == 1:
+                    decode_query_tokens = self.num_decodes
+            decode_query = query_padded[:decode_query_tokens]
+            assert decode_query.shape[0] == decode_query_tokens
+
+            # Convert query to the expected dtype for decode if needed.
+            decode_query = impl.maybe_quant_query(
+                decode_query,
+                self.q_data_type_decode,
+                layer._q_scale,
+            )
+
+            if not decode_with_flashinfer_trtllm_api:
+                assert isinstance(self.decode, FIDecode)
+                decode_wrapper = self.decode.wrapper
+                assert decode_wrapper is not None
+                assert decode_wrapper._window_left == impl.window_left
+                assert decode_wrapper._logits_soft_cap == (impl.logits_soft_cap or 0.0)
+                assert decode_wrapper._sm_scale == impl.scale
+
+                if impl.is_kvcache_nvfp4:
+                    kv_cache_for_fi = nvfp4_kv_data
+                else:
+                    kv_cache_for_fi = kv_cache_tuple
+                kv_cache_sf = nvfp4_kv_block_scales if impl.is_kvcache_nvfp4 else None
+
+                # NVFP4 kernel only supports FP8 output.
+                # Use a pre-allocated FP8 buffer and dequantize afterwards.
+                needs_fp8_out = impl.nvfp4_trtllm and output.dtype != FP8_DTYPE
+                if needs_fp8_out:
+                    out_decode = impl._nvfp4_fp8_out[:num_decode_tokens]
+                else:
+                    out_decode = output[:num_decode_tokens]
+
+                if use_dcp:
+                    decode_query = get_dcp_group().all_gather(
+                        decode_query.contiguous(), dim=-2
+                    )
+                    output_tmp = torch.empty_like(decode_query)
+                    lse = torch.empty(
+                        (decode_query.size(0), decode_query.size(1)),
+                        dtype=torch.float32,
+                        device=decode_query.device,
+                    )
+                    decode_wrapper.run(
+                        decode_query,
+                        kv_cache_for_fi,
+                        q_scale=impl.get_q_scale(layer, decode_query.dtype),
+                        k_scale=layer._k_scale_float,
+                        v_scale=layer._v_scale_float,
+                        out=output_tmp,
+                        lse=lse,
+                        return_lse=True,
+                        kv_cache_sf=kv_cache_sf,
+                        sinks=impl.sinks,
+                    )
+                    output[:num_decode_tokens] = impl.dcp_combine(
+                        output_tmp,
+                        lse,
+                        get_dcp_group(),
+                    )
+                else:
+                    decode_wrapper.run(
+                        decode_query,
+                        kv_cache_for_fi,
+                        q_scale=impl.get_q_scale(layer, decode_query.dtype),
+                        k_scale=layer._k_scale_float,
+                        v_scale=layer._v_scale_float,
+                        out=out_decode,
+                        kv_cache_sf=kv_cache_sf,
+                        sinks=impl.sinks,
+                    )
+
+                if needs_fp8_out:
+                    output[:num_decode_tokens].copy_(out_decode)
+            else:
+                assert isinstance(self.decode, FlashInferTrtllmAPIDecode)
+                # decode_query may be non-contiguous or have degenerate strides
+                # on size=1 dims. contiguous() ensures memory layout; then
+                # canonicalize_singleton_dim_strides fixes any remaining
+                # degenerate strides on size=1 dims for TMA alignment.
+                decode_query = decode_query.contiguous()
+                decode_query = canonicalize_singleton_dim_strides(decode_query)
+                workspace_buffer = _get_trtllm_workspace_buffer()
+                block_tables_decode = self.decode.block_tables
+                seq_lens_decode = self.decode.seq_lens
+
+                # trtllm-gen needs HND layout on SM100. XQA is selected
+                # separately on SM90 and does not use this SM100 layout gate.
+                if decode_with_trtllm_gen:
+                    assert get_flashinfer_layout_string(kv_cache_layout) == "HND"
+                else:
+                    assert decode_with_xqa
+                assert is_strictly_contiguous(decode_query)
+                assert is_strictly_contiguous(workspace_buffer)
+                assert is_strictly_contiguous(block_tables_decode)
+                assert is_strictly_contiguous(seq_lens_decode)
+                kv_cache_permute = canonicalize_singleton_dim_strides(kv_cache_permute)
+                kv_strides = kv_cache_permute.stride()
+                assert (
+                    kv_strides[-1] == 1 and kv_strides[-2] == kv_cache_permute.shape[-1]
+                ), (
+                    "KV cache inner dims (block_size, head_size) must be "
+                    f"contiguous, got strides {kv_strides}"
+                )
+
+                if use_dcp:
+                    assert decode_with_trtllm_gen
+                    if output.dtype == FP4_DTYPE:
+                        raise NotImplementedError(
+                            "DCP decode with FlashInfer trtllm-gen does not support "
+                            "FP4 attention output yet."
+                        )
+                    decode_query = get_dcp_group().all_gather(
+                        decode_query.contiguous(), dim=-2
+                    )
+                    decode_query = canonicalize_singleton_dim_strides(decode_query)
+
+                if decode_with_xqa:
+                    bmm1_scale = impl.get_xqa_bmm1_scale(layer, self.q_data_type_decode)
+                    q_len_per_req: int | None = self.decode.q_len_per_req
+
+                    flashinfer_xqa_batch_decode_with_kv_cache(
+                        query=decode_query,
+                        kv_cache=(
+                            nvfp4_kv_data if impl.is_kvcache_nvfp4 else kv_cache_tuple
+                        ),
+                        kv_cache_sf=nvfp4_kv_block_scales,
+                        workspace_buffer=workspace_buffer,
+                        block_tables=block_tables_decode,
+                        seq_lens=seq_lens_decode,
+                        max_seq_len=self.decode.max_seq_len,
+                        bmm1_scale=bmm1_scale,
+                        bmm2_scale=impl.bmm2_scale,
+                        window_left=impl.window_left,
+                        out=output_padded[:decode_query_tokens],
+                        sinks=impl.sinks,
+                        kv_layout=get_flashinfer_layout_string(kv_cache_layout),
+                        q_len_per_req=q_len_per_req,
+                        mask=self.decode.mask,
+                        q_cu_seq_lens=self.decode.q_cu_seq_lens,
+                    )
+                    return
+
+                assert decode_with_trtllm_gen
+                if output.dtype == FP4_DTYPE:
+                    assert impl.o_sf_scale is not None
+                    out = FP4Tensor(
+                        data=output[:num_decode_tokens],
+                        scale=output_block_scale,
+                        scale_start_index=0,
+                        original_shape=decode_query.shape,
+                    )
+                else:
+                    assert impl.o_sf_scale is None
+                    out = output[:num_decode_tokens]
+
+                # NVFP4 trtllm kernel only supports FP8 output.
+                # Use a pre-allocated FP8 buffer and dequantize afterwards.
+                needs_fp8_out = impl.is_kvcache_nvfp4 and output.dtype != FP8_DTYPE
+                if needs_fp8_out:
+                    out = impl._nvfp4_fp8_out[:num_decode_tokens]
+
+                q_cu_seq_lens = self.decode.q_cu_seq_lens
+                max_q_len = None
+                q_len_per_req = None
+                if q_cu_seq_lens is not None:
+                    # q_len_per_req must stay None for the kernel's varlen path.
+                    max_q_len = self.decode.q_len_per_req
+                elif num_decode_tokens % self.num_decodes != 0:
+                    # This gets triggered when the dummy_run forces
+                    # attention to be initialized with q_len = 0
+                    q_len_per_req = 1
+                else:
+                    q_len_per_req = num_decode_tokens // self.num_decodes
+
+                lse = None
+                if use_dcp:
+                    out = torch.empty(
+                        decode_query.shape,
+                        dtype=output.dtype,
+                        device=decode_query.device,
+                    )
+                    lse = torch.empty(
+                        (decode_query.size(0), decode_query.size(1)),
+                        dtype=torch.float32,
+                        device=decode_query.device,
+                    )
+
+                trtllm_batch_decode_with_kv_cache(
+                    query=decode_query,
+                    kv_cache=(
+                        nvfp4_kv_data if impl.is_kvcache_nvfp4 else kv_cache_tuple
+                    ),
+                    workspace_buffer=workspace_buffer,
+                    block_tables=block_tables_decode,
+                    seq_lens=seq_lens_decode,
+                    max_seq_len=self.decode.max_seq_len,
+                    bmm1_scale=impl.bmm1_scale,
+                    bmm2_scale=impl.bmm2_scale,
+                    window_left=impl.window_left,
+                    sinks=impl.sinks,
+                    o_sf_scale=impl.o_sf_scale,
+                    out=out,
+                    kv_layout=get_flashinfer_layout_string(kv_cache_layout),
+                    backend=self.decode.kernel.value,
+                    q_len_per_req=q_len_per_req,
+                    max_q_len=max_q_len,
+                    cum_seq_lens_q=q_cu_seq_lens,
+                    kv_cache_sf=(
+                        nvfp4_kv_block_scales if impl.is_kvcache_nvfp4 else None
+                    ),
+                    lse=lse,
+                    return_lse=impl.need_to_return_lse_for_decode,
+                    multi_ctas_kv_counter_buffer=impl._multi_ctas_kv_counter_buffer,
+                )
+
+                if use_dcp:
+                    assert isinstance(out, torch.Tensor)
+                    assert lse is not None
+                    output[:num_decode_tokens] = impl.dcp_combine(
+                        out,
+                        lse,
+                        get_dcp_group(),
+                        seq_lens=seq_lens_decode,
+                        query_start_loc=self.decode.dcp_query_start_loc,
+                    )
+                elif needs_fp8_out:
+                    output[:num_decode_tokens].copy_(out)
 
 
 class FlashInferImpl(AttentionImpl):
@@ -2537,718 +3123,6 @@ class FlashInferImpl(AttentionImpl):
             return query_quantized.view(num_tokens, num_heads, head_size)
 
         return query
-
-    def forward(
-        self,
-        layer: torch.nn.Module,
-        query: torch.Tensor,
-        key: torch.Tensor | None,
-        value: torch.Tensor | None,
-        kv_cache: torch.Tensor,
-        attn_metadata: FlashInferMetadata,
-        output: torch.Tensor,
-        output_scale: torch.Tensor | None = None,
-        output_block_scale: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Forward pass with FlashInfer.
-
-        Args:
-            layer: The attention layer, providing the q/k/v quantization scales.
-            query: shape = [num_tokens, num_heads, head_size]
-            key: shape = [num_tokens, num_kv_heads, head_size], or None for a
-                KV-sharing decoder layer.
-            value: shape = [num_tokens, num_kv_heads, head_size], or None for a
-                KV-sharing decoder layer.
-            kv_cache: [num_blocks, num_kv_heads, block_size, 2*head_size]
-            attn_metadata: Metadata for attention.
-            output: Tensor that the attention result is written into.
-            output_scale: Scale for fused output quantization. Enables the
-                attention+quantization fusion path when provided.
-            output_block_scale: Block scale for fused output quantization,
-                required for nvfp4 output and rejected for fp8 output.
-
-        Returns:
-            shape = [num_tokens, num_heads * head_size]
-
-        """
-        if attn_metadata is None:
-            # Profiling run.
-            return output.fill_(0)
-
-        # Only SM100 reads this (TRTLLM prefill, trtllm-gen decode), where
-        # prefill and decode share one query dtype.
-        if self.bmm1_scale is None:
-            self.bmm1_scale = self.scale
-            if is_quantized_kv_cache(self.kv_cache_dtype):
-                self.bmm1_scale *= (
-                    self.get_q_scale(layer, attn_metadata.q_data_type_prefill)
-                    * layer._k_scale_float
-                )
-
-        if self.bmm2_scale is None:
-            self.bmm2_scale = 1.0
-            if is_quantized_kv_cache(self.kv_cache_dtype):
-                self.bmm2_scale *= layer._v_scale_float
-
-        prefill_use_trtllm = isinstance(attn_metadata.prefill, TRTLLMPrefill)
-        decode_kernel = (
-            attn_metadata.decode.kernel
-            if isinstance(attn_metadata.decode, FlashInferTrtllmAPIDecode)
-            else None
-        )
-        decode_with_xqa = decode_kernel == FlashInferDecodeKernel.XQA
-        decode_with_trtllm_gen = decode_kernel == FlashInferDecodeKernel.TRTLLM_GEN
-        decode_with_flashinfer_trtllm_api = decode_with_xqa or decode_with_trtllm_gen
-
-        # The attn+quant fusion happens when output_scale is provided.
-        if output_scale is None:
-            assert output_block_scale is None, (
-                "output_block_scale is not supported when fusion has not happened"
-            )
-        else:
-            assert attn_metadata.q_data_type_prefill == FP8_DTYPE, (
-                "Query must be FP8 when attn+quant fusion happened for prefill."
-            )
-            assert attn_metadata.q_data_type_decode == FP8_DTYPE, (
-                "Query must be FP8 when attn+quant fusion happened for decode."
-            )
-            assert (attn_metadata.num_prefills == 0 or prefill_use_trtllm) and (
-                attn_metadata.num_decodes == 0 or decode_with_trtllm_gen
-            ), "Output quant fusion requires TRTLLM prefill/trtllm-gen decode"
-
-            if output.dtype == FP8_DTYPE:
-                assert output_block_scale is None, (
-                    "output_block_scale should not be provided for fp8 output"
-                )
-            elif output.dtype == FP4_DTYPE:
-                assert output_block_scale is not None, (
-                    "output_block_scale is required for nvfp4 output"
-                )
-            else:
-                raise ValueError(f"Unsupported output dtype: {output.dtype}")
-
-            # TRTLLM attn kernel requires to scale to pass as a host scalar,
-            # store the o scale as a host scalar in warmup run with cuda graph
-            # not enabled
-            if layer._o_scale_float is None:
-                layer._o_scale_float = output_scale.cpu().item()
-                if output.dtype == FP8_DTYPE:
-                    self.bmm2_scale = self.bmm2_scale / layer._o_scale_float
-                elif output.dtype == FP4_DTYPE:
-                    self.o_sf_scale = layer._o_scale_float
-
-        # IMPORTANT!
-        # NOTE(woosuk): With piece-wise CUDA graphs, this method is executed in
-        # eager-mode PyTorch. Thus, we need to be careful about any CPU overhead
-        # in this method. For example, `view` and `slice` (or `[:n]`) operations
-        # are surprisingly slow even in the case they do not invoke any GPU ops.
-        # Minimize the PyTorch ops in this method as much as possible.
-        # Whenever making a change in this method, please benchmark the
-        # performance to make sure it does not introduce any overhead.
-
-        num_actual_tokens = attn_metadata.num_actual_tokens
-        kv_cache_layout = attn_metadata.kv_cache_layout
-
-        # FlashInfer treats uint8 KV cache as NVFP4. vLLM stores FP8 KV cache
-        # as uint8 bytes, so pass FP8 caches with their logical dtype.
-        if not self.is_kvcache_nvfp4 and kv_cache.dtype == torch.uint8:
-            fp8_view_dtype = None
-            if self.kv_cache_dtype in ("fp8", "fp8_e4m3", torch.float8_e4m3fn):
-                fp8_view_dtype = torch.float8_e4m3fn
-            elif self.kv_cache_dtype in ("fp8_e5m2", torch.float8_e5m2):
-                fp8_view_dtype = torch.float8_e5m2
-            if fp8_view_dtype is not None:
-                kv_cache = kv_cache.view(fp8_view_dtype)
-
-        # Inputs and outputs may be padded for CUDA graphs. Keep the original
-        # query for single-token XQA, whose non-ragged API requires one row for
-        # every (including padded) decode request.
-        query_padded = query
-        query = query[:num_actual_tokens]
-        output_padded = output
-        output = output[:num_actual_tokens]
-
-        # When using spec decoding, num_decodes can be < num_decode_tokens
-        # because some decode requests may have more than one query token.
-        num_decode_tokens = attn_metadata.num_decode_tokens
-        num_prefill_tokens = attn_metadata.num_prefill_tokens
-
-        stride_order = kv_cache_layout.layer_view_order
-        kv_cache_permute = kv_cache.permute(*stride_order)  # HND and contiguous
-        # Fix degenerate strides on any size-1 dimension (e.g. num_kv_heads=1
-        # with TP=8).  PyTorch permits non-canonical strides on size-1 dims;
-        # CUDA TMA requires ≥16-byte alignment on all non-outermost strides.
-        # canonicalize_singleton_dim_strides patches metadata via as_strided —
-        # zero-copy.  See vllm.utils.torch_utils.
-        fixed = canonicalize_singleton_dim_strides(kv_cache_permute)
-        if fixed is not kv_cache_permute:
-            logger.debug(
-                "Canonicalized degenerate KV cache strides (FlashInfer): "
-                "shape=%s, strides before=%s, strides after=%s",
-                kv_cache_permute.shape,
-                kv_cache_permute.stride(),
-                fixed.stride(),
-            )
-        kv_cache_permute = fixed
-
-        # Split K/V — zero-copy views. NVFP4 stores K/V as separate head
-        # groups; other dtypes pack K/V in the content dim.
-        hs = self.head_size
-        nvfp4_kv_data = None
-        nvfp4_kv_block_scales = None
-        if self.is_kvcache_nvfp4:
-            k_cache, v_cache = kv_cache.split(self.num_kv_heads, dim=1)
-            kv_cache_tuple = (
-                canonicalize_singleton_dim_strides(k_cache.permute(*stride_order)),
-                canonicalize_singleton_dim_strides(v_cache.permute(*stride_order)),
-            )
-            nvfp4_kv_data, nvfp4_kv_block_scales, _ = _nvfp4_kv_views(
-                kv_cache, self.num_kv_heads
-            )
-        else:
-            kv_cache_tuple = kv_cache_permute.split(hs, dim=-1)
-
-        use_dcp = self.dcp_world_size > 1
-        if decode_with_xqa:
-            assert not use_dcp
-            assert self.o_sf_scale is None
-            assert output.dtype != FP4_DTYPE
-
-        # Regular attention (common case).
-        # Decodes are at the front and prefills are at the back.
-        if num_prefill_tokens > 0:
-            prefill_query = query[num_decode_tokens:]
-            assert prefill_query.shape[0] == num_prefill_tokens
-
-            # Chosen at forward time: Gemma4 clears the ranges for its
-            # full-attention groups after the metadata is built.
-            mm_wrapper = (
-                attn_metadata.mm_wrapper
-                if attn_metadata.mm_prefix_query_range_tensor is not None
-                else None
-            )
-            if mm_wrapper is None:
-                # Convert query to the expected dtype for prefill if needed.
-                prefill_query = self.maybe_quant_query(
-                    prefill_query,
-                    attn_metadata.q_data_type_prefill,
-                    layer._q_scale,
-                )
-
-            if mm_wrapper is not None:
-                assert attn_metadata.mm_prefill_ranges is not None
-                # causal_window_left takes window_left as is; the range clamp
-                # counts keys (kept while q - kv < N, 0 = off), hence the + 1.
-                clamp_sw = (
-                    self.window_left + 1
-                    if self.window_left >= 0
-                    and getattr(layer, "mm_prefix_clamp_sliding_window", False)
-                    else 0
-                )
-                mm_kv_cache, mm_kv_cache_sf = (
-                    (nvfp4_kv_data, nvfp4_kv_block_scales)
-                    if self.is_kvcache_nvfp4
-                    else (kv_cache_tuple, None)
-                )
-                # fa2 takes no FP8 query or output: an FP8 query goes back to
-                # the model dtype losslessly, and an FP8 output is quantized
-                # after the call.
-                fp8_query = prefill_query.dtype == FP8_DTYPE
-                mm_out = output[num_decode_tokens:]
-                if output.dtype == FP8_DTYPE:
-                    mm_out = torch.empty_like(prefill_query, dtype=layer.dtype)
-                mm_wrapper.run(
-                    prefill_query.to(layer.dtype) if fp8_query else prefill_query,
-                    mm_kv_cache,
-                    attn_metadata.mm_prefill_ranges,
-                    causal_window_left=self.window_left,
-                    range_window_left=clamp_sw,
-                    q_scale=layer._q_scale_float if fp8_query else 1.0,
-                    k_scale=layer._k_scale_float,
-                    v_scale=layer._v_scale_float,
-                    out=mm_out,
-                    kv_cache_sf=mm_kv_cache_sf,
-                )
-                if output.dtype == FP8_DTYPE:
-                    custom_ops.scaled_fp8_quant(
-                        mm_out.view(num_prefill_tokens, -1),
-                        output_scale,
-                        output=output[num_decode_tokens:].view(num_prefill_tokens, -1),
-                    )
-            elif not prefill_use_trtllm:
-                assert isinstance(attn_metadata.prefill, FIPrefill)
-                prefill_wrapper = attn_metadata.prefill.wrapper
-                assert prefill_wrapper is not None
-                if use_dcp:
-                    if key is None or value is None:
-                        raise NotImplementedError(
-                            "FlashInfer DCP prefill does not support KV-sharing layers"
-                        )
-                    assert isinstance(prefill_wrapper, BatchDCPPrefillWrapper)
-                    assert prefill_wrapper._context._window_left == self.window_left
-                    assert prefill_wrapper._context._logits_soft_cap == (
-                        self.logits_soft_cap or 0.0
-                    )
-                    assert prefill_wrapper._context._sm_scale == self.scale
-                    assert not prefill_wrapper._context._causal
-                    assert prefill_wrapper._new_tokens._window_left == self.window_left
-                    assert prefill_wrapper._new_tokens._logits_soft_cap == (
-                        self.logits_soft_cap or 0.0
-                    )
-                    assert prefill_wrapper._new_tokens._sm_scale == self.scale
-                    assert prefill_wrapper._new_tokens._causal
-
-                    prefill_wrapper.run(
-                        layer,
-                        prefill_query,
-                        kv_cache_tuple,
-                        key[num_decode_tokens:num_actual_tokens],
-                        value[num_decode_tokens:num_actual_tokens],
-                        out=output[num_decode_tokens:],
-                    )
-                else:
-                    assert isinstance(
-                        prefill_wrapper, BatchPrefillWithPagedKVCacheWrapper
-                    )
-                    assert prefill_wrapper._window_left == self.window_left
-                    assert prefill_wrapper._logits_soft_cap == (
-                        self.logits_soft_cap or 0.0
-                    )
-                    assert prefill_wrapper._sm_scale == self.scale
-                    assert prefill_wrapper._causal == attn_metadata.causal
-
-                    if self.is_kvcache_nvfp4:
-                        kv_cache_for_fi = nvfp4_kv_data
-                    else:
-                        kv_cache_for_fi = kv_cache_tuple
-                    kv_cache_sf = (
-                        nvfp4_kv_block_scales if self.is_kvcache_nvfp4 else None
-                    )
-
-                    # NVFP4 trtllm kernel only supports FP8 output.
-                    # Use a pre-allocated FP8 buffer and dequantize
-                    # afterwards.
-                    needs_fp8_out_prefill = (
-                        self.nvfp4_trtllm and output.dtype != FP8_DTYPE
-                    )
-                    if needs_fp8_out_prefill:
-                        out_prefill = self._nvfp4_fp8_out[:num_prefill_tokens]
-                    else:
-                        out_prefill = output[num_decode_tokens:]
-
-                    if isinstance(
-                        prefill_wrapper, BatchAttentionWithAttentionSinkWrapper
-                    ):
-                        assert self.sinks is not None
-                        prefill_wrapper.run(
-                            prefill_query,
-                            kv_cache_for_fi,
-                            self.sinks,
-                            self.scale
-                            * self.get_q_scale(layer, prefill_query.dtype)
-                            * layer._k_scale_float,
-                            v_scale=layer._v_scale_float,
-                            out=out_prefill,
-                        )
-                    else:
-                        prefill_wrapper.run(
-                            prefill_query,
-                            kv_cache_for_fi,
-                            q_scale=self.get_q_scale(layer, prefill_query.dtype),
-                            k_scale=layer._k_scale_float,
-                            v_scale=layer._v_scale_float,
-                            out=out_prefill,
-                            kv_cache_sf=kv_cache_sf,
-                        )
-
-                    if needs_fp8_out_prefill:
-                        output[
-                            num_decode_tokens : num_decode_tokens + num_prefill_tokens
-                        ].copy_(out_prefill)
-            else:
-                assert isinstance(attn_metadata.prefill, TRTLLMPrefill)
-                # prefill_query may be non-contiguous or have degenerate strides
-                # on size=1 dims. contiguous() ensures memory layout; then
-                # canonicalize_singleton_dim_strides fixes any remaining
-                # degenerate strides on size=1 dims for TMA alignment.
-                prefill_query = prefill_query.contiguous()
-                prefill_query = canonicalize_singleton_dim_strides(prefill_query)
-                workspace_buffer = _get_trtllm_workspace_buffer()
-                block_tables_prefill = attn_metadata.prefill.block_tables
-                seq_lens_prefill = attn_metadata.prefill.seq_lens
-
-                # This path needs to be enabled with VLLM_KV_CACHE_LAYOUT = HND
-                assert get_flashinfer_layout_string(kv_cache_layout) == "HND"
-                assert is_strictly_contiguous(prefill_query)
-                assert is_strictly_contiguous(workspace_buffer)
-                assert is_strictly_contiguous(block_tables_prefill)
-                assert is_strictly_contiguous(seq_lens_prefill)
-
-                if output.dtype == FP4_DTYPE:
-                    assert self.o_sf_scale is not None
-                    out = FP4Tensor(
-                        data=output[num_decode_tokens:],
-                        scale=output_block_scale,
-                        scale_start_index=num_decode_tokens,
-                        original_shape=prefill_query.shape,
-                    )
-                else:
-                    assert self.o_sf_scale is None
-                    out = output[num_decode_tokens:]
-
-                # NVFP4 trtllm kernel only supports FP8 output.
-                # Use a pre-allocated FP8 buffer and dequantize afterwards.
-                needs_fp8_out = self.is_kvcache_nvfp4 and output.dtype != FP8_DTYPE
-                if needs_fp8_out:
-                    out = self._nvfp4_fp8_out[:num_prefill_tokens]
-
-                prefill_kv_block_scales = None
-                if self.is_kvcache_nvfp4:
-                    # NVFP4 trtllm-gen kernel requires FP8 query.
-                    assert attn_metadata.q_data_type_prefill == FP8_DTYPE, (
-                        "NVFP4 KV cache requires FP8 quantized queries for "
-                        "trtllm-gen prefill. Set "
-                        "disable_flashinfer_q_quantization=False."
-                    )
-                    mock_kv_cache = nvfp4_kv_data
-                    mock_block_table = block_tables_prefill
-                    prefill_kv_block_scales = nvfp4_kv_block_scales
-                elif (
-                    attn_metadata.q_data_type_prefill != FP8_DTYPE
-                    and self.kv_cache_dtype.startswith("fp8")
-                ):
-                    # TRTLLM prefill attention does not support BF16 Q
-                    # and fp8 kv cache. So to enable prefill attention
-                    # with fp8 kv cache, we can construct a mock block
-                    # and mock kv cache with BF16 KV involved in the prefill.
-                    kv_cache_permute = canonicalize_singleton_dim_strides(
-                        kv_cache_permute
-                    )
-                    kv_strides = kv_cache_permute.stride()
-                    assert (
-                        kv_strides[-1] == 1
-                        and kv_strides[-2] == kv_cache_permute.shape[-1]
-                    ), (
-                        "KV cache inner dims (block_size, head_size) must be "
-                        f"contiguous, got strides {kv_strides}"
-                    )
-                    # fp8 uses (B, H, N, 2*hs); reshape to (B, 2, H, N, hs)
-                    # for the dequant kernel — zero-copy view. The dequant
-                    # kernel handles the interleaved K/V block stride.
-                    B_kv, H_kv, N_kv = kv_cache_permute.shape[:3]
-                    kv_cache_5d = kv_cache_permute.view(B_kv, H_kv, N_kv, 2, hs)
-                    kv_cache_5d = kv_cache_5d.permute(0, 3, 1, 2, 4)
-                    mock_kv_cache, mock_block_table = trtllm_prefill_attn_kvfp8_dequant(
-                        kv_cache_5d,
-                        block_tables_prefill,
-                        layer._k_scale,
-                        layer._v_scale,
-                        attn_metadata.q_data_type_prefill,
-                    )
-                else:
-                    mock_kv_cache = kv_cache_tuple
-                    mock_block_table = block_tables_prefill
-
-                # Mixed-causal: per-token bounds (sliding) or causal+dense merge (full).
-                variable_window_bounds = attn_metadata.prefill.variable_window_bounds
-                variable_window_starts = None
-                variable_window_ends = None
-                trtllm_window_left = self.window_left
-                if variable_window_bounds is not None and self.window_left >= 0:
-                    variable_window_starts, variable_window_ends = (
-                        variable_window_bounds[self.window_left]
-                    )
-                    trtllm_window_left = -1
-                token_causal = (
-                    attn_metadata.prefill.token_causal if self.window_left < 0 else None
-                )
-                if token_causal is not None and (
-                    isinstance(out, FP4Tensor) or needs_fp8_out
-                ):
-                    raise NotImplementedError(
-                        "FlashInfer mixed causal/bidirectional full attention does "
-                        "not support quantized attention output yet."
-                    )
-
-                run_context = partial(
-                    trtllm_batch_context_with_kv_cache,
-                    query=prefill_query,
-                    kv_cache=mock_kv_cache,
-                    workspace_buffer=workspace_buffer,
-                    block_tables=mock_block_table,
-                    seq_lens=seq_lens_prefill,
-                    max_q_len=attn_metadata.prefill.max_q_len,
-                    max_kv_len=attn_metadata.prefill.max_seq_len,
-                    bmm1_scale=self.bmm1_scale,
-                    bmm2_scale=self.bmm2_scale,
-                    batch_size=attn_metadata.num_prefills,
-                    cum_seq_lens_q=attn_metadata.prefill.cum_seq_lens_q,
-                    cum_seq_lens_kv=attn_metadata.prefill.cum_seq_lens_kv,
-                    window_left=trtllm_window_left,
-                    sinks=self.sinks,
-                    o_sf_scale=self.o_sf_scale,
-                    kv_cache_sf=prefill_kv_block_scales,
-                    multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
-                )
-                run_context(
-                    variable_window_token_starts=variable_window_starts,
-                    variable_window_token_ends=variable_window_ends,
-                    out=out,
-                )
-                if token_causal is not None:
-                    assert isinstance(out, torch.Tensor)
-                    dense_out = torch.empty_like(out)
-                    run_context(causal=False, out=dense_out)
-                    causal_rows = token_causal.view(-1, *([1] * (out.dim() - 1)))
-                    out[:num_prefill_tokens].copy_(
-                        torch.where(
-                            causal_rows,
-                            out[:num_prefill_tokens],
-                            dense_out[:num_prefill_tokens],
-                        )
-                    )
-
-                if needs_fp8_out:
-                    output[
-                        num_decode_tokens : num_decode_tokens + num_prefill_tokens
-                    ].copy_(out[:num_prefill_tokens])
-
-        if num_decode_tokens > 0:
-            decode_query_tokens = num_decode_tokens
-            if decode_with_xqa:
-                assert isinstance(attn_metadata.decode, FlashInferTrtllmAPIDecode)
-                if attn_metadata.decode.q_len_per_req == 1:
-                    decode_query_tokens = attn_metadata.num_decodes
-            decode_query = query_padded[:decode_query_tokens]
-            assert decode_query.shape[0] == decode_query_tokens
-
-            # Convert query to the expected dtype for decode if needed.
-            decode_query = self.maybe_quant_query(
-                decode_query,
-                attn_metadata.q_data_type_decode,
-                layer._q_scale,
-            )
-
-            if not decode_with_flashinfer_trtllm_api:
-                assert isinstance(attn_metadata.decode, FIDecode)
-                decode_wrapper = attn_metadata.decode.wrapper
-                assert decode_wrapper is not None
-                assert decode_wrapper._window_left == self.window_left
-                assert decode_wrapper._logits_soft_cap == (self.logits_soft_cap or 0.0)
-                assert decode_wrapper._sm_scale == self.scale
-
-                if self.is_kvcache_nvfp4:
-                    kv_cache_for_fi = nvfp4_kv_data
-                else:
-                    kv_cache_for_fi = kv_cache_tuple
-                kv_cache_sf = nvfp4_kv_block_scales if self.is_kvcache_nvfp4 else None
-
-                # NVFP4 kernel only supports FP8 output.
-                # Use a pre-allocated FP8 buffer and dequantize afterwards.
-                needs_fp8_out = self.nvfp4_trtllm and output.dtype != FP8_DTYPE
-                if needs_fp8_out:
-                    out_decode = self._nvfp4_fp8_out[:num_decode_tokens]
-                else:
-                    out_decode = output[:num_decode_tokens]
-
-                if use_dcp:
-                    decode_query = get_dcp_group().all_gather(
-                        decode_query.contiguous(), dim=-2
-                    )
-                    output_tmp = torch.empty_like(decode_query)
-                    lse = torch.empty(
-                        (decode_query.size(0), decode_query.size(1)),
-                        dtype=torch.float32,
-                        device=decode_query.device,
-                    )
-                    decode_wrapper.run(
-                        decode_query,
-                        kv_cache_for_fi,
-                        q_scale=self.get_q_scale(layer, decode_query.dtype),
-                        k_scale=layer._k_scale_float,
-                        v_scale=layer._v_scale_float,
-                        out=output_tmp,
-                        lse=lse,
-                        return_lse=True,
-                        kv_cache_sf=kv_cache_sf,
-                        sinks=self.sinks,
-                    )
-                    output[:num_decode_tokens] = self.dcp_combine(
-                        output_tmp,
-                        lse,
-                        get_dcp_group(),
-                    )
-                else:
-                    decode_wrapper.run(
-                        decode_query,
-                        kv_cache_for_fi,
-                        q_scale=self.get_q_scale(layer, decode_query.dtype),
-                        k_scale=layer._k_scale_float,
-                        v_scale=layer._v_scale_float,
-                        out=out_decode,
-                        kv_cache_sf=kv_cache_sf,
-                        sinks=self.sinks,
-                    )
-
-                if needs_fp8_out:
-                    output[:num_decode_tokens].copy_(out_decode)
-            else:
-                assert isinstance(attn_metadata.decode, FlashInferTrtllmAPIDecode)
-                # decode_query may be non-contiguous or have degenerate strides
-                # on size=1 dims. contiguous() ensures memory layout; then
-                # canonicalize_singleton_dim_strides fixes any remaining
-                # degenerate strides on size=1 dims for TMA alignment.
-                decode_query = decode_query.contiguous()
-                decode_query = canonicalize_singleton_dim_strides(decode_query)
-                workspace_buffer = _get_trtllm_workspace_buffer()
-                block_tables_decode = attn_metadata.decode.block_tables
-                seq_lens_decode = attn_metadata.decode.seq_lens
-
-                # trtllm-gen needs HND layout on SM100. XQA is selected
-                # separately on SM90 and does not use this SM100 layout gate.
-                if decode_with_trtllm_gen:
-                    assert get_flashinfer_layout_string(kv_cache_layout) == "HND"
-                else:
-                    assert decode_with_xqa
-                assert is_strictly_contiguous(decode_query)
-                assert is_strictly_contiguous(workspace_buffer)
-                assert is_strictly_contiguous(block_tables_decode)
-                assert is_strictly_contiguous(seq_lens_decode)
-                kv_cache_permute = canonicalize_singleton_dim_strides(kv_cache_permute)
-                kv_strides = kv_cache_permute.stride()
-                assert (
-                    kv_strides[-1] == 1 and kv_strides[-2] == kv_cache_permute.shape[-1]
-                ), (
-                    "KV cache inner dims (block_size, head_size) must be "
-                    f"contiguous, got strides {kv_strides}"
-                )
-
-                if use_dcp:
-                    assert decode_with_trtllm_gen
-                    if output.dtype == FP4_DTYPE:
-                        raise NotImplementedError(
-                            "DCP decode with FlashInfer trtllm-gen does not support "
-                            "FP4 attention output yet."
-                        )
-                    decode_query = get_dcp_group().all_gather(
-                        decode_query.contiguous(), dim=-2
-                    )
-                    decode_query = canonicalize_singleton_dim_strides(decode_query)
-
-                if decode_with_xqa:
-                    bmm1_scale = self.get_xqa_bmm1_scale(
-                        layer, attn_metadata.q_data_type_decode
-                    )
-                    q_len_per_req: int | None = attn_metadata.decode.q_len_per_req
-
-                    flashinfer_xqa_batch_decode_with_kv_cache(
-                        query=decode_query,
-                        kv_cache=(
-                            nvfp4_kv_data if self.is_kvcache_nvfp4 else kv_cache_tuple
-                        ),
-                        kv_cache_sf=nvfp4_kv_block_scales,
-                        workspace_buffer=workspace_buffer,
-                        block_tables=block_tables_decode,
-                        seq_lens=seq_lens_decode,
-                        max_seq_len=attn_metadata.decode.max_seq_len,
-                        bmm1_scale=bmm1_scale,
-                        bmm2_scale=self.bmm2_scale,
-                        window_left=self.window_left,
-                        out=output_padded[:decode_query_tokens],
-                        sinks=self.sinks,
-                        kv_layout=get_flashinfer_layout_string(kv_cache_layout),
-                        q_len_per_req=q_len_per_req,
-                        mask=attn_metadata.decode.mask,
-                        q_cu_seq_lens=attn_metadata.decode.q_cu_seq_lens,
-                    )
-                    return output_padded
-
-                assert decode_with_trtllm_gen
-                if output.dtype == FP4_DTYPE:
-                    assert self.o_sf_scale is not None
-                    out = FP4Tensor(
-                        data=output[:num_decode_tokens],
-                        scale=output_block_scale,
-                        scale_start_index=0,
-                        original_shape=decode_query.shape,
-                    )
-                else:
-                    assert self.o_sf_scale is None
-                    out = output[:num_decode_tokens]
-
-                # NVFP4 trtllm kernel only supports FP8 output.
-                # Use a pre-allocated FP8 buffer and dequantize afterwards.
-                needs_fp8_out = self.is_kvcache_nvfp4 and output.dtype != FP8_DTYPE
-                if needs_fp8_out:
-                    out = self._nvfp4_fp8_out[:num_decode_tokens]
-
-                q_cu_seq_lens = attn_metadata.decode.q_cu_seq_lens
-                max_q_len = None
-                q_len_per_req = None
-                if q_cu_seq_lens is not None:
-                    # q_len_per_req must stay None for the kernel's varlen path.
-                    max_q_len = attn_metadata.decode.q_len_per_req
-                elif num_decode_tokens % attn_metadata.num_decodes != 0:
-                    # This gets triggered when the dummy_run forces
-                    # attention to be initialized with q_len = 0
-                    q_len_per_req = 1
-                else:
-                    q_len_per_req = num_decode_tokens // attn_metadata.num_decodes
-
-                lse = None
-                if use_dcp:
-                    out = torch.empty(
-                        decode_query.shape,
-                        dtype=output.dtype,
-                        device=decode_query.device,
-                    )
-                    lse = torch.empty(
-                        (decode_query.size(0), decode_query.size(1)),
-                        dtype=torch.float32,
-                        device=decode_query.device,
-                    )
-
-                trtllm_batch_decode_with_kv_cache(
-                    query=decode_query,
-                    kv_cache=(
-                        nvfp4_kv_data if self.is_kvcache_nvfp4 else kv_cache_tuple
-                    ),
-                    workspace_buffer=workspace_buffer,
-                    block_tables=block_tables_decode,
-                    seq_lens=seq_lens_decode,
-                    max_seq_len=attn_metadata.decode.max_seq_len,
-                    bmm1_scale=self.bmm1_scale,
-                    bmm2_scale=self.bmm2_scale,
-                    window_left=self.window_left,
-                    sinks=self.sinks,
-                    o_sf_scale=self.o_sf_scale,
-                    out=out,
-                    kv_layout=get_flashinfer_layout_string(kv_cache_layout),
-                    backend=attn_metadata.decode.kernel.value,
-                    q_len_per_req=q_len_per_req,
-                    max_q_len=max_q_len,
-                    cum_seq_lens_q=q_cu_seq_lens,
-                    kv_cache_sf=(
-                        nvfp4_kv_block_scales if self.is_kvcache_nvfp4 else None
-                    ),
-                    lse=lse,
-                    return_lse=self.need_to_return_lse_for_decode,
-                    multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
-                )
-
-                if use_dcp:
-                    assert isinstance(out, torch.Tensor)
-                    assert lse is not None
-                    output[:num_decode_tokens] = self.dcp_combine(
-                        out,
-                        lse,
-                        get_dcp_group(),
-                        seq_lens=seq_lens_decode,
-                        query_start_loc=attn_metadata.decode.dcp_query_start_loc,
-                    )
-                elif needs_fp8_out:
-                    output[:num_decode_tokens].copy_(out)
-        return output_padded
 
     def do_kv_cache_update(
         self,

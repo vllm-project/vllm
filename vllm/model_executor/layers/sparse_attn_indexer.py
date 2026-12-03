@@ -40,7 +40,7 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     get_fused_mqa_topk_workspaces,
     use_fused_mqa_topk,
 )
-from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
+from vllm.model_executor.layers.attention.mla_attention import MLACommonBackend
 from vllm.model_executor.layers.indexer_topk import (
     RADIX_TOPK_WORKSPACE_SIZE,
     deep_select_topk,
@@ -78,8 +78,8 @@ from vllm.utils.torch_utils import (
     direct_register_custom_op,
 )
 from vllm.v1.attention.backends.mla.indexer import (
+    DeepseekV32IndexerBackend,
     DeepSeekV32IndexerDecodeMetadata,
-    DeepseekV32IndexerMetadata,
     dense_logits_rows,
 )
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
@@ -587,7 +587,7 @@ def dcp_shardq_context(
     if not mla_layer_name:
         return None
     mla_metadata = forward_context.attn_metadata[mla_layer_name]
-    assert isinstance(mla_metadata, MLACommonMetadata)
+    assert isinstance(mla_metadata, MLACommonBackend)
     gathered_context = mla_metadata.dcp_gathered_context
     if gathered_context is None:
         return None
@@ -779,7 +779,7 @@ def sparse_attn_indexer(
             candidate_write=candidate_write,
         )
     attn_metadata_narrowed = attn_metadata[k_cache_prefix]
-    assert isinstance(attn_metadata_narrowed, DeepseekV32IndexerMetadata)
+    assert isinstance(attn_metadata_narrowed, DeepseekV32IndexerBackend)
     slot_mapping = attn_metadata_narrowed.slot_mapping
     has_decode = attn_metadata_narrowed.num_decodes > 0
     prefill_metadata = attn_metadata_narrowed.prefill
@@ -1633,7 +1633,7 @@ class SparseAttnIndexer(CustomOp):
         eager gather step, no per-request Python loop.
 
         `prefill_metadata.chunks` always has exactly one entry here:
-        `DeepseekV4CPUIndexerMetadataBuilder` overrides the base chunk
+        `DeepseekV4CPUIndexerBackend` overrides the base chunk
         split to always return the whole step's prefill batch as one
         chunk, since the base chunking only bounds CUDA/XPU's dense M*N
         logits tensor and flat K-gather workspace, neither of which this
@@ -1651,10 +1651,10 @@ class SparseAttnIndexer(CustomOp):
 
         forward_context = get_forward_context()
         attn_metadata = forward_context.attn_metadata
-        attn_metadata_narrowed: DeepseekV32IndexerMetadata | None = None
+        attn_metadata_narrowed: DeepseekV32IndexerBackend | None = None
         if isinstance(attn_metadata, dict):
             metadata = attn_metadata[self.k_cache.prefix]
-            assert isinstance(metadata, DeepseekV32IndexerMetadata)
+            assert isinstance(metadata, DeepseekV32IndexerBackend)
             attn_metadata_narrowed = metadata
         if attn_metadata_narrowed is None:
             # Profiling/dummy run: no real metadata to act on.
@@ -1691,9 +1691,9 @@ class SparseAttnIndexer(CustomOp):
             prefill_metadata = attn_metadata_narrowed.prefill
             assert prefill_metadata is not None
             assert len(prefill_metadata.chunks) == 1, (
-                "forward_cpu expects the prefill metadata builder to always "
+                "forward_cpu expects the indexer backend to always "
                 "produce a single chunk -- see "
-                "DeepseekV4CPUIndexerMetadataBuilder._split_indexer_prefill_chunks."
+                "DeepseekV4CPUIndexerBackend._split_prefill_chunks."
             )
             chunk = prefill_metadata.chunks[0]
             # kv_cache is a per-layer view into vLLM's shared multi-layer

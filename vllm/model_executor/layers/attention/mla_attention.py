@@ -206,7 +206,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from enum import Enum
 from math import lcm
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, TypeVar, cast
 
 import numpy as np
 import torch
@@ -282,13 +282,12 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backend import (
     AttentionBackend,
-    AttentionLayer,
     AttentionMetadata,
-    AttentionMetadataBuilder,
     AttentionType,
     CommonAttentionMetadata,
     MLAAttentionImpl,
     MLALayerConfig,
+    decode_threshold,
 )
 from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 from vllm.v1.attention.backends.mla.prefill import (
@@ -943,7 +942,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
     def chunked_prefill_workspace_size(self) -> int:
         if self._chunked_prefill_workspace_size is None:
             self._chunked_prefill_workspace_size = (
-                MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size(
+                MLACommonBackend.determine_chunked_prefill_workspace_size(
                     self._vllm_config
                 )
             )
@@ -955,7 +954,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         k_pe: torch.Tensor,
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor | None,
-        attn_metadata: "MLACommonMetadata | None",
+        attn_metadata: "MLACommonBackend | None",
         kv_cache_dtype: str,
         k_scale: torch.Tensor,
     ) -> None:
@@ -1036,9 +1035,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         out_slot_mapping[:num_rows].copy_(slot_mapping)
         out_slot_mapping[num_rows:].fill_(PAD_SLOT_ID)
 
-    def prepare_kv_cache_update(
-        self, attn_metadata: "MLACommonMetadata | None"
-    ) -> None:
+    def prepare_kv_cache_update(self, attn_metadata: "MLACommonBackend | None") -> None:
         cache = self.hisparse_cache
         if cache is not None and cache.runtime.is_group_leader:
             cache.prepare_group_for_batch(attn_metadata)
@@ -1055,7 +1052,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         if self.use_direct_call:
             forward_context: ForwardContext = get_forward_context()
             attn_metadata_raw = forward_context.attn_metadata
-            attn_metadata: MLACommonMetadata
+            attn_metadata: MLACommonBackend
             if isinstance(attn_metadata_raw, dict):
                 attn_metadata = attn_metadata_raw[self.layer_name]  # type: ignore[assignment]
             elif isinstance(attn_metadata_raw, list):
@@ -1127,7 +1124,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         k_c_normed: torch.Tensor,  # key in unified attn
         k_pe: torch.Tensor,  # value in unified attn
         kv_cache: torch.Tensor,
-        attn_metadata: "MLACommonMetadata",
+        attn_metadata: "MLACommonBackend",
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
@@ -1263,16 +1260,30 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 mha_output = output
                 mha_output_scale = None
 
-            self.impl.forward_mha(  # type: ignore[attr-defined]
+            mha_args = (
                 q[num_mqa_tokens:],
                 k_c_normed[num_mqa_tokens:],
                 k_pe[num_mqa_tokens:],
                 kv_cache,
-                attn_metadata,
-                self._k_scale,
-                output=mha_output[num_mqa_tokens:num_actual_toks],
-                output_scale=mha_output_scale,
             )
+            mha_out = mha_output[num_mqa_tokens:num_actual_toks]
+            if isinstance(attn_metadata, AttentionBackend):
+                attn_metadata.forward_mha(
+                    self,
+                    self.impl,
+                    *mha_args,
+                    k_scale=self._k_scale,
+                    output=mha_out,
+                    output_scale=mha_output_scale,
+                )
+            else:
+                self.impl.forward_mha(
+                    *mha_args,
+                    attn_metadata,
+                    self._k_scale,
+                    output=mha_out,
+                    output_scale=mha_output_scale,
+                )
 
         if num_mqa_tokens > 0:
             has_mla_lora = hasattr(self.kv_b_proj, "apply_mla_absorbed_kv_b_lora")
@@ -1309,9 +1320,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     )
                 elif decode_q.shape[0]:
                     # Decode tokens attend head-sharded.
-                    decode_out, _ = self.impl.forward_mqa(  # type: ignore[attr-defined]
-                        decode_q, kv_cache, attn_metadata, self
-                    )
+                    decode_out, _ = self._forward_mqa(decode_q, kv_cache, attn_metadata)
                 mqa_metadata = shardq.attn_metadata
                 if gathered_context is not None:
                     mqa_kv_cache = gathered_context.mla_view(kv_cache)
@@ -1319,9 +1328,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             # call decode attn
             if not self.impl.is_sparse:
                 assert attn_metadata.decode is not None
-            attn_out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
-                mqa_q, mqa_kv_cache, mqa_metadata, self
-            )
+            attn_out, lse = self._forward_mqa(mqa_q, mqa_kv_cache, mqa_metadata)
             if shardq is not None:
                 attn_out = unshard_out(attn_out, shardq, decode_out)
 
@@ -1426,11 +1433,27 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             output_padded[num_actual_toks:].zero_()
         return output_padded
 
+    def _forward_mqa(
+        self,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_cache: torch.Tensor,
+        attn_metadata: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Decode attention through the step's backend instance, or through the
+        impl for a backend that still dispatches through its metadata."""
+        if isinstance(attn_metadata, AttentionBackend):
+            return attn_metadata.forward_mqa(  # type: ignore[attr-defined]
+                self, self.impl, q, kv_cache
+            )
+        return self.impl.forward_mqa(  # type: ignore[attr-defined]
+            q, kv_cache, attn_metadata, self
+        )
+
     def _forward_dcp_decode(
         self,
         q: torch.Tensor,
         kv_cache: torch.Tensor,
-        attn_metadata: "MLACommonMetadata",
+        attn_metadata: "MLACommonBackend",
         gathered_context: "DcpShardQContext",
     ) -> torch.Tensor:
         """The attention output of a DCP ShardQ step's leading decode tokens
@@ -1439,8 +1462,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         assert self.dcp_manager is not None
         assert self.dcp_manager.query_gather is not None
         num_decodes = gathered_context.num_decodes
-        out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
-            self.dcp_manager.query_gather(q), kv_cache, attn_metadata, self
+        out, lse = self._forward_mqa(
+            self.dcp_manager.query_gather(q), kv_cache, attn_metadata
         )
         assert lse is not None
         return self.dcp_manager.combine(
@@ -1621,7 +1644,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     mqa_q = self.dcp_manager.query_gather(mqa_q)
         return mqa_q
 
-    def _use_sparse_mha(self, attn_metadata: "MLACommonMetadata") -> bool:
+    def _use_sparse_mha(self, attn_metadata: "MLACommonBackend") -> bool:
         prefill = attn_metadata.prefill
         return (
             prefill is not None
@@ -2031,39 +2054,6 @@ class _DecodeConcatQuantFP8(QuantFP8):
     forward_hip = _make_forward(QuantFP8.forward_hip)  # type: ignore[arg-type]
 
 
-class MLACommonBackend(AttentionBackend):
-    @classmethod
-    def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
-        """Per-token-head modes pack an inline fp32 scale pair after the
-        latent data (single-sided: `head_size_v == 0` for MLA)."""
-        spec = super().customize_spec(spec)
-        mode = spec.kv_quant_mode
-        if spec.state_content_bytes is not None or not mode.is_per_token_head:
-            return spec
-        head_size = spec.head_size
-        if mode == KVQuantMode.INT4_PER_TOKEN_HEAD:
-            head_size //= 2
-        scale_bytes = get_dtype_size(torch.float32)
-        content = head_size * get_dtype_size(spec.dtype) + 2 * scale_bytes
-        return replace(spec, state_content_bytes=content)
-
-    @staticmethod
-    def get_name() -> str:
-        return "TRITON_MLA"
-
-    @staticmethod
-    def get_builder_cls() -> type["MLACommonMetadataBuilder"]:
-        return MLACommonMetadataBuilder
-
-    @classmethod
-    def get_supported_head_sizes(cls) -> list[int]:
-        return [320, 512, 576]
-
-    @classmethod
-    def is_mla(cls) -> bool:
-        return True
-
-
 @dataclass
 class MLACommonPrefillMetadata:
     """Prefill Specific Metadata"""
@@ -2129,59 +2119,6 @@ class MLACommonDecodeMetadata:
 D = TypeVar("D", bound=MLACommonDecodeMetadata)
 
 
-@dataclass
-class MLACommonMetadata(AttentionMetadata, Generic[D]):
-    """Metadata for MLACommon.
-
-    NOTE: Please read the comment at the top of the file before trying to
-    understand this class
-    """
-
-    # NOTE(sang): Definition of context_len, query_len, and seq_len.
-    # |---------- N-1 iteration --------|
-    # |---------------- N iteration ---------------------|
-    # |- tokenA -|......................|-- newTokens ---|
-    # |---------- context_len ----------|
-    # |-------------------- seq_len ---------------------|
-    #                                   |-- query_len ---|
-
-    num_reqs: int
-    max_query_len: int
-    max_seq_len: int
-
-    num_actual_tokens: int  # Number of tokens excluding padding.
-    query_start_loc: torch.Tensor
-    slot_mapping: torch.Tensor
-
-    # New for MLA (compared to FlashAttention)
-    # For handling prefill decode split
-    num_decodes: int
-    num_decode_tokens: int
-    num_prefills: int
-
-    causal: bool = True
-
-    # The dimension of the attention heads
-    head_dim: int | None = None
-
-    prefill: MLACommonPrefillMetadata | None = None
-    decode: D | None = None
-    # Set on token-sharded TP prefill steps (see vllm.v1.attention.ops.shardq).
-    shardq: ShardQMetadata | None = None
-
-    @property
-    def dcp_gathered_context(self) -> "DcpShardQContext | None":
-        """The gathered context of a DCP ShardQ step, or None."""
-        return None if self.shardq is None else self.shardq.gathered_context
-
-    def __post_init__(self):
-        if self.head_dim is not None and not MLACommonBackend.supports_head_size(
-            self.head_dim
-        ):
-            raise ValueError(f"Head dimension {self.head_dim} is not supported by MLA.")
-
-
-M = TypeVar("M", bound=MLACommonMetadata)
 A = TypeVar("A", bound=AttentionMetadata)
 
 
@@ -2593,59 +2530,62 @@ def build_mla_chunked_context_metadata(
     )
 
 
-class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
+class MLACommonBackend(AttentionBackend):
     """NOTE: Please read the comment at the top of the file before trying to
     understand this class
     """
-
-    kv_cache_spec: AttentionSpec
 
     # Defines the level of query length support for this backend.
     # - SINGLE_ONLY: Only single-token queries (no spec decode support)
     # - UNIFORM: Supports uniform multi-token queries (spec decode with uniform lengths)
     # - VARLEN: Supports variable-length queries (spec decode with mixed lengths)
-    # If set to UNIFORM or VARLEN, this will increase `reorder_batch_threshold` when
+    # If set to UNIFORM or VARLEN, verification requests are decodes when
     # speculative decoding is enabled.
     query_len_support: ClassVar[QueryLenSupport] = QueryLenSupport.SINGLE_ONLY
 
-    # Whether this builder can flatten a non-causal query block into decode rows.
+    # Whether this backend can flatten a non-causal query block into decode rows.
     supports_non_causal_multi_token_decode: ClassVar[bool] = False
 
-    # Whether can support non-causal multi-token decode with DCP KV cache.
+    # Whether it can support non-causal multi-token decode with DCP KV cache.
     supports_non_causal_multi_token_dcp: ClassVar[bool] = False
 
-    # The threshold for reordering the batch into decode and prefill requests.
-    # If > 1, the batch will be reordered such that requests with
-    # query length <= threshold are classified as decode requests.
-    # Use `query_len_support` (above) to set this automatically
-    # when speculative decoding is enabled.
-    reorder_batch_threshold: int = 1
+    # Whether its decode kernels take variable-length queries under DCP.
+    supports_dcp_with_varlen: ClassVar[bool] = False
 
-    def _validate_dspark_dcp_support(self, supports_dcp_with_varlen: bool) -> None:
-        speculative_config = getattr(self.vllm_config, "speculative_config", None)
-        parallel_config = self.vllm_config.parallel_config
-        if (
-            speculative_config is None
-            or getattr(speculative_config, "method", None) != "dspark"
-            or parallel_config.decode_context_parallel_size <= 1
-            or not self.kv_cache_spec.dcp_sharded
-        ):
-            return
+    # The widest request the decode path takes before speculative decoding
+    # widens it.
+    base_decode_threshold: ClassVar[int] = 1
 
-        if self.non_causal_multi_token_decode:
-            supported = self.supports_non_causal_multi_token_dcp
-            query_mode = "non-causal draft"
-        else:
-            supported = supports_dcp_with_varlen
-            query_mode = "causal multi-token"
+    @classmethod
+    def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
+        """Per-token-head modes pack an inline fp32 scale pair after the
+        latent data (single-sided: `head_size_v == 0` for MLA)."""
+        spec = super().customize_spec(spec)
+        mode = spec.kv_quant_mode
+        if spec.state_content_bytes is not None or not mode.is_per_token_head:
+            return spec
+        head_size = spec.head_size
+        if mode == KVQuantMode.INT4_PER_TOKEN_HEAD:
+            head_size //= 2
+        scale_bytes = get_dtype_size(torch.float32)
+        content = head_size * get_dtype_size(spec.dtype) + 2 * scale_bytes
+        return replace(spec, state_content_bytes=content)
 
-        if not supported:
-            raise ValueError(
-                f"{type(self).__name__} does not support {query_mode} MLA "
-                "attention for DSpark with decode context parallelism. Select "
-                "a backend with explicit DSpark DCP support or set "
-                "decode_context_parallel_size=1."
-            )
+    @staticmethod
+    def get_name() -> str:
+        return "TRITON_MLA"
+
+    @classmethod
+    def get_supported_head_sizes(cls) -> list[int]:
+        return [320, 512, 576]
+
+    @classmethod
+    def is_mla(cls) -> bool:
+        return True
+
+    @classmethod
+    def supports_non_causal_dcp(cls) -> bool:
+        return cls.supports_non_causal_multi_token_dcp
 
     @staticmethod
     def determine_chunked_prefill_workspace_size(vllm_config: VllmConfig) -> int:
@@ -2723,121 +2663,150 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
         layer_names: list[str],
         vllm_config: VllmConfig,
         device: torch.device,
-        metadata_cls: type[M] | None = None,
-        supports_dcp_with_varlen: bool = False,
-    ):
-        self.metadata_cls = (
-            metadata_cls if metadata_cls is not None else MLACommonMetadata
-        )
-        self.kv_cache_spec = kv_cache_spec
-        self.model_config = vllm_config.model_config
+        block_table_width: int | None = None,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        model_config = vllm_config.model_config
         parallel_config = vllm_config.parallel_config
-        self.compilation_config = vllm_config.compilation_config
-        self.vllm_config = vllm_config
-        self.device = device
-        self.use_pcp = parallel_config.prefill_context_parallel_size > 1
-        # Per builder: a KV group can mix target and draft layers.
-        ctx = self.compilation_config.static_forward_context
-        self.non_causal_multi_token_decode = any(
+        self.model_config: Final = model_config
+        self.use_pcp: Final = parallel_config.prefill_context_parallel_size > 1
+        # Per instance: a KV group can mix target and draft layers.
+        ctx = vllm_config.compilation_config.static_forward_context
+        self.non_causal_multi_token_decode: Final = any(
             getattr(ctx[name], "non_causal_multi_token_decode", False)
             for name in layer_names
         )
-        self._validate_dspark_dcp_support(supports_dcp_with_varlen)
+        try:
+            # A replicated cache (e.g. a DCP=1 draft under a DCP target) sees no DCP.
+            dcp_world_size = (
+                get_dcp_group().world_size if kv_cache_spec.dcp_sharded else 1
+            )
+        except AssertionError:
+            # DCP might not be initialized in testing
+            dcp_world_size = 1
+        self.dcp_world_size: Final = dcp_world_size
+        self.decode_threshold: Final = self._decode_threshold()
 
         # A draft cache group can have a different head count from the target.
-        self.num_heads = get_num_attention_heads_from_layers(
+        self.num_heads: Final = get_num_attention_heads_from_layers(
             vllm_config, layer_names
-        ) or self.model_config.get_num_attention_heads(parallel_config)
+        ) or model_config.get_num_attention_heads(parallel_config)
         # Hybrid MLA models may use different latent dimensions per KV group.
-        layer = self.compilation_config.static_forward_context[layer_names[0]]
-        self.mla_dims = MLADims(
+        layer = ctx[layer_names[0]]
+        self.mla_dims: Final = MLADims(
             q_lora_rank=layer.q_lora_rank,
             kv_lora_rank=layer.kv_lora_rank,
             qk_nope_head_dim=layer.qk_nope_head_dim,
             qk_rope_head_dim=layer.qk_rope_head_dim,
             v_head_dim=layer.v_head_dim,
         )
-        self.aot_schedule = current_platform.is_cuda()
-
-        self.kv_cache_spec = kv_cache_spec
-        self.q_data_type = self.determine_prefill_query_data_type(
-            vllm_config, self.model_config.dtype
-        )
-        attention_layer = self.compilation_config.static_forward_context[layer_names[0]]
-
-        try:
-            # A replicated cache (e.g. a DCP=1 draft under a DCP target) sees no DCP.
-            self.dcp_world_size = (
-                get_dcp_group().world_size if kv_cache_spec.dcp_sharded else 1
+        if not self.supports_head_size(model_config.get_head_size()):
+            raise ValueError(
+                f"Head dimension {model_config.get_head_size()} is not supported "
+                "by MLA."
             )
-        except AssertionError:
-            # DCP might not be initialized in testing
-            self.dcp_world_size = 1
-        self.dcp_local_block_size = parallel_config.cp_kv_cache_interleave_size
-        self.dcp_virtual_block_size = self.dcp_local_block_size * self.dcp_world_size
-        self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
-
-        self.page_size = self.kv_cache_spec.block_size
-
-        self.chunked_prefill_workspace_size = (
-            self.determine_chunked_prefill_workspace_size(vllm_config)
+        self.aot_schedule: Final = current_platform.is_cuda()
+        self.q_data_type: Final = self.determine_prefill_query_data_type(
+            vllm_config, model_config.dtype
         )
+        self.dcp_local_block_size: Final = parallel_config.cp_kv_cache_interleave_size
+        self.dcp_virtual_block_size: Final = self.dcp_local_block_size * dcp_world_size
+        self.cp_kv_cache_interleave_size: Final = (
+            parallel_config.cp_kv_cache_interleave_size
+        )
+        self.page_size: Final = kv_cache_spec.block_size
+        workspace_size = self.determine_chunked_prefill_workspace_size(vllm_config)
+        self.chunked_prefill_workspace_size: Final = workspace_size
 
+        workspace_width = self.mla_dims.kv_lora_rank + self.mla_dims.qk_rope_head_dim
         use_packed_fp8_cache = vllm_config.cache_config.cache_dtype == "fp8_ds_mla"
-        self.dcp_manager: MLADCPManager | None = None
-        if self.dcp_world_size > 1:
-            # Note(hc): The local kvcache is incomplete when DCP is triggered,
-            # an additional kvcache allgather across the DCP group is therefore
-            # required, so the workspace has to be enlarged by 1/DCP relative
-            # to the original TP allocation.
-            assert self.chunked_prefill_workspace_size % self.dcp_world_size == 0
-            self.chunked_prefill_workspace = torch.empty(
-                (
-                    self.chunked_prefill_workspace_size
-                    + self.chunked_prefill_workspace_size // self.dcp_world_size,
-                    self.mla_dims.kv_lora_rank + self.mla_dims.qk_rope_head_dim,
-                ),
-                dtype=torch.bfloat16
-                if use_packed_fp8_cache
-                else self.model_config.dtype,
+        dcp_manager = None
+        if dcp_world_size > 1:
+            # The local KV cache is incomplete under DCP, so an extra all-gather
+            # across the DCP group enlarges the workspace by 1/DCP.
+            assert workspace_size % dcp_world_size == 0
+            workspace = torch.empty(
+                (workspace_size + workspace_size // dcp_world_size, workspace_width),
+                dtype=torch.bfloat16 if use_packed_fp8_cache else model_config.dtype,
                 device=device,
             )
-            self.dcp_manager = getattr(attention_layer, "dcp_manager", None)
-            assert isinstance(self.dcp_manager, MLADCPManager)
-            self.dcp_manager.init_kv_gather(
-                self.chunked_prefill_workspace,
-                self.chunked_prefill_workspace_size,
-            )
+            dcp_manager = getattr(layer, "dcp_manager", None)
+            assert isinstance(dcp_manager, MLADCPManager)
+            if layer.prefill_backend is not None:
+                dcp_manager.init_kv_gather(workspace, workspace_size)
         else:
-            self.chunked_prefill_workspace = torch.empty(
-                (
-                    self.chunked_prefill_workspace_size,
-                    self.mla_dims.kv_lora_rank + self.mla_dims.qk_rope_head_dim,
-                ),
+            workspace = torch.empty(
+                (workspace_size, workspace_width),
                 dtype=torch.bfloat16 if use_packed_fp8_cache else self.q_data_type,
                 device=device,
             )
+        self.chunked_prefill_workspace: Final = workspace
+        self.dcp_manager: Final[MLADCPManager | None] = dcp_manager
 
-        # Metadata builders are created per ubatch when DBO is enabled. MLA
-        # prefill backends keep the prepared metadata on the backend object, so
-        # each builder needs its own backend instance to avoid cross-ubatch races.
-        self._prefill_backend = attention_layer.prefill_backend.clone()
+        # One per instance: prefill backends keep the prepared state on
+        # themselves, and microbatches each have their own instance. Only sparse
+        # layers can lack one.
+        prefill_backend = layer.prefill_backend
+        self._prefill_backend: Final[MLAPrefillBackend | None] = (
+            None if prefill_backend is None else prefill_backend.clone()
+        )
 
-        supports_spec_decode = self.query_len_support != QueryLenSupport.SINGLE_ONLY
-        self._init_reorder_batch_threshold(
-            self.reorder_batch_threshold,
-            supports_spec_decode,
-            supports_dcp_with_varlen
+    def _query_len_support(self) -> QueryLenSupport:
+        """This instance's query length support: `query_len_support` unless it
+        depends on the config."""
+        return self.query_len_support
+
+    def _supports_dcp_with_varlen(self) -> bool:
+        """Whether this instance's decode kernels take variable-length queries
+        under DCP: `supports_dcp_with_varlen` unless it depends on the config."""
+        return self.supports_dcp_with_varlen
+
+    def _decode_threshold(self) -> int:
+        """The widest request the decode path takes."""
+        self._validate_dspark_dcp_support()
+        threshold = decode_threshold(
+            self.vllm_config,
+            self.kv_cache_spec,
+            self.base_decode_threshold,
+            self._query_len_support() != QueryLenSupport.SINGLE_ONLY,
+            self._supports_dcp_with_varlen()
             or (
                 self.non_causal_multi_token_decode
                 and self.supports_non_causal_multi_token_dcp
             ),
         )
+        assert threshold is not None
+        if self._query_len_support() == QueryLenSupport.SINGLE_ONLY:
+            assert threshold == 1, (
+                "decode_threshold must be 1 when query_len_support is "
+                f"SINGLE_ONLY, got {threshold}"
+            )
+        return threshold
 
-        if self.query_len_support == QueryLenSupport.SINGLE_ONLY:
-            assert self.reorder_batch_threshold == 1, (
-                f"reorder_batch_threshold must be 1 when query_len_support is "
-                f"SINGLE_ONLY, got {self.reorder_batch_threshold}"
+    def _validate_dspark_dcp_support(self) -> None:
+        speculative_config = getattr(self.vllm_config, "speculative_config", None)
+        parallel_config = self.vllm_config.parallel_config
+        if (
+            speculative_config is None
+            or getattr(speculative_config, "method", None) != "dspark"
+            or parallel_config.decode_context_parallel_size <= 1
+            or not self.kv_cache_spec.dcp_sharded
+        ):
+            return
+
+        if self.non_causal_multi_token_decode:
+            supported = self.supports_non_causal_multi_token_dcp
+            query_mode = "non-causal draft"
+        else:
+            supported = self._supports_dcp_with_varlen()
+            query_mode = "causal multi-token"
+
+        if not supported:
+            raise ValueError(
+                f"{type(self).__name__} does not support {query_mode} MLA "
+                "attention for DSpark with decode context parallelism. Select "
+                "a backend with explicit DSpark DCP support or set "
+                "decode_context_parallel_size=1."
             )
 
     def _build_decode(
@@ -2857,28 +2826,20 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
             dcp_tot_seq_lens=dcp_tot_seq_lens_device,
         )
 
-    def build_for_cudagraph_capture(
-        self, common_attn_metadata: CommonAttentionMetadata
-    ) -> M:
-        """This method builds the metadata for full cudagraph capture.
-        Currently, only decode is supported for full cudagraphs with MLA.
-        """
-        m = common_attn_metadata
-        assert m.num_reqs <= (m.num_actual_tokens * self.reorder_batch_threshold), (
-            "MLA only supports decode-only full CUDAGraph capture. "
-            "Make sure all cudagraph capture sizes <= max_num_seq."
-        )
-
-        assert m.max_query_len <= self.reorder_batch_threshold  # decode only
-
-        return self.build(0, m)
-
-    def build(
+    def prepare(
         self,
-        common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> M:
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        if for_cudagraph_capture:
+            m = common_attn_metadata
+            # Full CUDA graphs capture only decode batches.
+            assert m.num_reqs <= m.num_actual_tokens * self.decode_threshold, (
+                "MLA only supports decode-only full CUDAGraph capture. "
+                "Make sure all cudagraph capture sizes <= max_num_seq."
+            )
+            assert m.max_query_len <= self.decode_threshold
         num_reqs = common_attn_metadata.num_reqs
         num_tokens = common_attn_metadata.num_actual_tokens
         max_query_len = common_attn_metadata.max_query_len
@@ -2937,8 +2898,10 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
             num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
                 split_decodes_and_prefills(
                     common_attn_metadata,
-                    decode_threshold=self.reorder_batch_threshold,
-                    require_uniform=(self.query_len_support != QueryLenSupport.VARLEN),
+                    decode_threshold=self.decode_threshold,
+                    require_uniform=(
+                        self._query_len_support() != QueryLenSupport.VARLEN
+                    ),
                     treat_short_extends_as_decodes=not self.use_pcp,
                 )
             )
@@ -2948,6 +2911,7 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
 
         prefill_metadata = None
         if num_prefills > 0:
+            assert self._prefill_backend is not None
             reqs_start = num_decodes  # prefill_start
 
             # Upper bound is exact for prefill rows (no D2H sync).
@@ -3033,29 +2997,406 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
                 query_start_loc_device=query_start_loc[: num_decodes + 1],
                 num_decode_tokens=num_decode_tokens,
                 max_query_len=min(
-                    common_attn_metadata.max_query_len, self.reorder_batch_threshold
+                    common_attn_metadata.max_query_len, self.decode_threshold
                 ),
                 dcp_tot_seq_lens_device=dcp_tot_seq_lens_device,
             )
 
-        attn_metadata = self.metadata_cls(
-            num_reqs=common_attn_metadata.num_reqs,
-            max_query_len=common_attn_metadata.max_query_len,
-            max_seq_len=max_seq_len,
-            num_actual_tokens=num_tokens,
-            query_start_loc=query_start_loc,
-            slot_mapping=slot_mapping,
-            head_dim=self.model_config.get_head_size(),
-            # MLACommonMetadata Chunk prefill specific
-            num_decodes=num_decodes,
-            num_decode_tokens=num_decode_tokens,
-            num_prefills=num_prefills,
-            causal=not non_causal_decode,
-            prefill=prefill_metadata,
-            decode=decode_metadata,
+        self.num_reqs = num_reqs
+        self.max_query_len = common_attn_metadata.max_query_len
+        self.max_seq_len = max_seq_len
+        self.num_actual_tokens = num_tokens
+        self.query_start_loc = query_start_loc
+        self.slot_mapping = slot_mapping
+        self.num_decodes = num_decodes
+        self.num_decode_tokens = num_decode_tokens
+        self.num_prefills = num_prefills
+        self.causal = not non_causal_decode
+        self.prefill = prefill_metadata
+        self.decode = decode_metadata
+        self.shardq: ShardQMetadata | None = None
+
+    def _compute_prefill_context(
+        self,
+        impl: Any,
+        q: torch.Tensor,
+        kv_c_and_k_pe_cache: torch.Tensor,
+        k_scale: torch.Tensor,
+    ):
+        assert self.prefill is not None
+        prefill_metadata = self.prefill
+        assert prefill_metadata.prefill_backend is not None
+        chunked_context = prefill_metadata.chunked_context
+        assert chunked_context is not None
+
+        use_fp8_prefill = prefill_metadata.q_data_type == current_platform.fp8_dtype()
+        kv_b_proj_input_dtype = _get_kv_b_proj_input_dtype(
+            impl.kv_b_proj, use_fp8_prefill
+        )
+        workspace = chunked_context.workspace
+
+        if use_fp8_prefill:
+            q = q.to(prefill_metadata.q_data_type)
+
+        output = None
+        output_lse = None
+        for chunk in chunked_context.chunks:
+            toks = chunk.num_context_tokens
+            chunk_block_table = prefill_metadata.block_table[chunk.request_slice]
+            if impl.kv_cache_dtype == "fp8_ds_mla":
+                ops.cp_gather_and_upconvert_fp8_kv_cache(
+                    src_cache=kv_c_and_k_pe_cache,
+                    dst=workspace[:toks],
+                    block_table=chunk_block_table,
+                    workspace_starts=chunk.cu_seq_lens,
+                    batch_size=chunk.num_requests,
+                    seq_starts=chunk.starts,
+                )
+            elif impl.kv_cache_dtype == "nvfp4_ds_mla":
+                ops.cp_gather_and_upconvert_nvfp4_kv_cache(
+                    src_cache=kv_c_and_k_pe_cache,
+                    dst=workspace[:toks],
+                    block_table=chunk_block_table,
+                    workspace_starts=chunk.cu_seq_lens,
+                    batch_size=chunk.num_requests,
+                    seq_starts=chunk.starts,
+                )
+            elif current_platform.is_cpu():
+                assert not is_quantized_kv_cache(impl.kv_cache_dtype), (
+                    "CPU MLA context gather fallback only supports "
+                    f"non-quantized KV cache, got {impl.kv_cache_dtype}"
+                )
+                cpu_ops.gather_mla_context_cache_cpu(
+                    src_cache=kv_c_and_k_pe_cache,
+                    dst=workspace[:toks],
+                    block_table=chunk_block_table,
+                    starts=chunk.starts,
+                    cu_seq_lens=chunk.cu_seq_lens,
+                )
+            elif not use_fp8_prefill:
+                ops.gather_and_maybe_dequant_cache(
+                    src_cache=kv_c_and_k_pe_cache,
+                    dst=workspace,
+                    block_table=chunk_block_table,
+                    cu_seq_lens=chunk.cu_seq_lens,
+                    token_to_seq=chunk.token_to_seq,
+                    num_tokens=toks,
+                    kv_cache_dtype=impl.kv_cache_dtype,
+                    scale=k_scale,
+                    seq_starts=chunk.starts,
+                )
+            else:
+                # FP8 path: gather cache without dequantization
+                ops.cp_gather_cache(
+                    src_cache=kv_c_and_k_pe_cache,
+                    dst=workspace[:toks],
+                    block_table=chunk_block_table,
+                    cu_seq_lens=chunk.cu_seq_lens,
+                    batch_size=chunk.num_requests,
+                    seq_starts=chunk.starts,
+                )
+
+            # Extract kv_c_normed from workspace
+            kv_c_normed = workspace[:toks][..., : impl.kv_lora_rank]
+            if kv_b_proj_input_dtype is not None:
+                kv_c_normed = kv_c_normed.to(kv_b_proj_input_dtype)
+
+            k_pe = workspace[:toks][..., impl.kv_lora_rank :].unsqueeze(1)
+            kv_nope = impl.kv_b_proj(kv_c_normed)[0].view(
+                -1, impl.num_heads, impl.qk_nope_head_dim + impl.v_head_dim
+            )
+
+            # To Do: Use epilogue of kv_b_proj to generate fp8 kv_nope.
+            if use_fp8_prefill:
+                kv_nope = kv_nope.to(prefill_metadata.q_data_type)
+                k_pe = k_pe.to(prefill_metadata.q_data_type)
+            k_nope, v = kv_nope.split([impl.qk_nope_head_dim, impl.v_head_dim], dim=-1)
+
+            k = impl._concat_k_nope_k_pe(k_nope, k_pe)
+
+            attn_output, attn_softmax_lse = (
+                prefill_metadata.prefill_backend.run_prefill_context_chunk(
+                    chunk=chunk,
+                    q=q[chunk.token_slice],
+                    k=k,
+                    v=v,
+                )
+            )
+
+            if output is None:
+                if (
+                    len(chunked_context.chunks) == 1
+                    and not chunked_context.empty_token_slices
+                ):
+                    return attn_output, attn_softmax_lse
+                output, output_lse = init_mla_context_partial(
+                    chunked_context,
+                    attn_output,
+                    attn_softmax_lse,
+                    num_tokens=q.shape[0],
+                )
+            accumulate_mla_context_chunk(
+                chunk, attn_output, attn_softmax_lse, output, output_lse
+            )
+
+        return output, output_lse
+
+    def _context_parallel_compute_prefill_context(
+        self,
+        impl: Any,
+        q: torch.Tensor,
+        kv_c_and_k_pe_cache: torch.Tensor,
+        k_scale: torch.Tensor,
+        dcp_world_size: int,
+        fused_mla_kv_concat_fn: Callable[
+            [torch.Tensor, torch.Tensor, bool], tuple[torch.Tensor, torch.Tensor]
+        ]
+        | None = None,
+    ):
+        # fused_mla_kv_concat_fn(kv_nope, k_pe, use_fp8_prefill) -> (k, v) replaces
+        # the per-chunk cast + split + concat below with one fused kernel.
+        assert self.prefill is not None
+        prefill_metadata = self.prefill
+        assert prefill_metadata.prefill_backend is not None
+        chunked_context = prefill_metadata.chunked_context
+        assert chunked_context is not None
+
+        use_fp8_prefill = prefill_metadata.q_data_type == current_platform.fp8_dtype()
+        kv_b_proj_input_dtype = _get_kv_b_proj_input_dtype(
+            impl.kv_b_proj, use_fp8_prefill
+        )
+        output = None
+        output_lse = None
+        workspace = chunked_context.workspace
+
+        for chunk in chunked_context.chunks:
+            assert chunk.padded_local_seq_lens is not None
+            assert chunk.local_context_lens_allranks is not None
+            assert chunk.padded_local_cu_seq_lens is not None
+            assert chunk.padded_local_token_to_seq is not None
+            assert chunk.local_starts is not None
+
+            toks = chunk.num_local_context_tokens
+            padded_local_cu_seq_lens = chunk.padded_local_cu_seq_lens
+            block_table = prefill_metadata.block_table[chunk.request_slice]
+            if impl.kv_cache_dtype == "fp8_ds_mla":
+                ops.cp_gather_and_upconvert_fp8_kv_cache(
+                    src_cache=kv_c_and_k_pe_cache,
+                    dst=workspace[:toks],
+                    block_table=block_table,
+                    workspace_starts=padded_local_cu_seq_lens,
+                    batch_size=chunk.num_requests,
+                    seq_starts=chunk.starts,
+                )
+            elif impl.kv_cache_dtype == "nvfp4_ds_mla":
+                ops.cp_gather_and_upconvert_nvfp4_kv_cache(
+                    src_cache=kv_c_and_k_pe_cache,
+                    dst=workspace[:toks],
+                    block_table=block_table,
+                    workspace_starts=padded_local_cu_seq_lens,
+                    batch_size=chunk.num_requests,
+                    seq_starts=chunk.starts,
+                )
+            elif is_quantized_kv_cache(impl.kv_cache_dtype):
+                assert k_scale is not None
+                ops.gather_and_maybe_dequant_cache(
+                    src_cache=kv_c_and_k_pe_cache,
+                    dst=workspace,
+                    block_table=block_table,
+                    cu_seq_lens=padded_local_cu_seq_lens,
+                    token_to_seq=chunk.padded_local_token_to_seq,
+                    num_tokens=toks,
+                    kv_cache_dtype=impl.kv_cache_dtype,
+                    scale=k_scale,
+                    seq_starts=chunk.starts,
+                )
+            else:
+                ops.cp_gather_cache(
+                    src_cache=kv_c_and_k_pe_cache,
+                    dst=workspace[:toks],
+                    block_table=block_table,
+                    cu_seq_lens=padded_local_cu_seq_lens,
+                    batch_size=chunk.num_requests,
+                    seq_starts=chunk.starts,
+                )
+            # workspace
+            # |------- N tokens --------|--------- N*dcp_size tokens ----------|
+            # |<- use for local_gather ->|<--------- use for allgather -------->|
+            allgather_offset = workspace.shape[0] // (dcp_world_size + 1)
+            assert allgather_offset * (dcp_world_size + 1) == workspace.shape[0]
+            assert toks <= allgather_offset
+            local_gathered_kvcache = workspace[:toks]
+            cur_allgather_workspace = workspace[
+                allgather_offset : allgather_offset * (1 + dcp_world_size)
+            ]
+            assert toks * dcp_world_size <= cur_allgather_workspace.shape[0]
+            cur_allgather_kvcache = cur_allgather_workspace[: toks * dcp_world_size]
+            dcp_manager = cast(MLADCPManager, chunked_context.dcp_manager)
+            dcp_manager.kv_gather(cur_allgather_kvcache, local_gathered_kvcache)
+            assert (
+                cur_allgather_kvcache.shape[-1]
+                == impl.kv_lora_rank + impl.qk_rope_head_dim
+            )
+            allgatered_kv_c_normed, allgatered_k_pe = cur_allgather_kvcache.unsqueeze(
+                1
+            ).split([impl.kv_lora_rank, impl.qk_rope_head_dim], dim=-1)
+
+            kv_c_normed, k_pe = reorg_kvcache(
+                allgatered_kv_c_normed,
+                allgatered_k_pe,
+                padded_local_chunk_seq_lens_lst=chunk.padded_local_seq_lens,
+                local_context_lens_allranks=chunk.local_context_lens_allranks,
+                local_starts=chunk.local_starts,
+                sum_seq_len=chunk.num_context_tokens,
+                max_seq_len=chunk.max_seq_len,
+                toks=toks,
+            )
+            if kv_b_proj_input_dtype is not None:
+                kv_c_normed = kv_c_normed.to(kv_b_proj_input_dtype)
+
+            kv_nope = impl.kv_b_proj(kv_c_normed)[0].view(
+                -1, impl.num_heads, impl.qk_nope_head_dim + impl.v_head_dim
+            )
+            if fused_mla_kv_concat_fn is not None:
+                k, v = fused_mla_kv_concat_fn(kv_nope, k_pe, use_fp8_prefill)
+            else:
+                if use_fp8_prefill:
+                    kv_nope = kv_nope.to(prefill_metadata.q_data_type)
+                    k_pe = k_pe.to(prefill_metadata.q_data_type)
+                k_nope, v = kv_nope.split(
+                    [impl.qk_nope_head_dim, impl.v_head_dim], dim=-1
+                )
+                k = impl._concat_k_nope_k_pe(k_nope, k_pe)
+
+            attn_output, attn_softmax_lse = (
+                prefill_metadata.prefill_backend.run_prefill_context_chunk(
+                    chunk=chunk,
+                    q=q[chunk.token_slice],
+                    k=k,
+                    v=v,
+                )
+            )
+
+            if output is None:
+                if (
+                    len(chunked_context.chunks) == 1
+                    and not chunked_context.empty_token_slices
+                ):
+                    return attn_output, attn_softmax_lse
+                output, output_lse = init_mla_context_partial(
+                    chunked_context,
+                    attn_output,
+                    attn_softmax_lse,
+                    num_tokens=q.shape[0],
+                )
+            accumulate_mla_context_chunk(
+                chunk, attn_output, attn_softmax_lse, output, output_lse
+            )
+
+        return output, output_lse
+
+    def forward_mha(
+        self,
+        layer: "MLAAttention",
+        impl: Any,
+        q: torch.Tensor,
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+        kv_c_and_k_pe_cache: torch.Tensor,
+        k_scale: torch.Tensor,
+        output: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+    ) -> None:
+        assert self.prefill is not None
+        prefill_metadata = self.prefill
+        assert prefill_metadata.prefill_backend is not None
+        use_fp8_prefill = prefill_metadata.q_data_type == current_platform.fp8_dtype()
+
+        # Convert q to FP8 if FP8 prefill attention is enabled
+        if use_fp8_prefill:
+            q = q.to(prefill_metadata.q_data_type)
+
+        has_context = prefill_metadata.chunked_context is not None
+        assert output_scale is None or not has_context, (
+            "Fused FP8 output is only wired for the non-chunked-context path"
         )
 
-        return attn_metadata  # type: ignore[return-value]
+        kv_nope = impl.kv_b_proj(kv_c_normed)[0].view(
+            -1, impl.num_heads, impl.qk_nope_head_dim + impl.v_head_dim
+        )
+        k_nope, v = kv_nope.split([impl.qk_nope_head_dim, impl.v_head_dim], dim=-1)
+        k = impl._concat_k_nope_k_pe(k_nope, k_pe)
+
+        if use_fp8_prefill:
+            k = k.to(prefill_metadata.q_data_type)
+            v = v.to(prefill_metadata.q_data_type)
+
+        output_prefill = prefill_metadata.prefill_backend.run_prefill_new_tokens(
+            q=q,
+            k=k,
+            v=v,
+            return_softmax_lse=has_context,
+            out=(
+                output.view(-1, impl.num_heads, impl.v_head_dim)
+                if output_scale is not None
+                else None
+            ),
+            output_scale=output_scale,
+        )
+
+        if has_context:
+            assert prefill_metadata.chunked_context is not None
+            suffix_output, suffix_lse = output_prefill
+            if impl.dcp_world_size > 1:
+                context_output, context_lse = (
+                    self._context_parallel_compute_prefill_context(
+                        impl,
+                        q,
+                        kv_c_and_k_pe_cache,
+                        k_scale=k_scale,
+                        dcp_world_size=impl.dcp_world_size,
+                    )
+                )
+            else:
+                context_output, context_lse = self._compute_prefill_context(
+                    impl, q, kv_c_and_k_pe_cache, k_scale
+                )
+
+            context_output = context_output[..., : impl.v_head_dim]
+            suffix_output = suffix_output[..., : impl.v_head_dim]
+
+            output = output.view(-1, impl.num_heads, impl.v_head_dim)
+            merge_attn_states(
+                output=output,
+                prefix_output=context_output,
+                prefix_lse=context_lse,
+                suffix_output=suffix_output,
+                suffix_lse=suffix_lse,
+            )
+        elif output_scale is None:
+            # With output_scale set, backend already wrote into `output` in place.
+            assert isinstance(output_prefill, torch.Tensor)
+            output_prefill = output_prefill[..., : impl.v_head_dim]
+            output_prefill = output_prefill.flatten(start_dim=-2)
+            output.copy_(output_prefill)
+
+    @property
+    def dcp_gathered_context(self) -> "DcpShardQContext | None":
+        """The gathered context of a DCP ShardQ step, or None."""
+        return None if self.shardq is None else self.shardq.gathered_context
+
+    @abstractmethod
+    def forward_mqa(
+        self,
+        layer: "MLAAttention",
+        impl: Any,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_c_and_k_pe_cache: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Decode attention (MQA over the latent cache) of `layer`, whose
+        per-layer state is `impl`, on this step's state. Returns the output and,
+        under DCP, its LSE."""
+        raise NotImplementedError
 
 
 def reorg_kvcache(
@@ -3295,371 +3636,8 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
             k[..., k_nope.shape[-1] :] = k_pe
         return k
 
-    def _compute_prefill_context(
-        self,
-        q: torch.Tensor,
-        kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: MLACommonMetadata,
-        k_scale: torch.Tensor,
-    ):
-        assert attn_metadata.prefill is not None
-        prefill_metadata = attn_metadata.prefill
-        assert prefill_metadata.prefill_backend is not None
-        chunked_context = prefill_metadata.chunked_context
-        assert chunked_context is not None
 
-        use_fp8_prefill = prefill_metadata.q_data_type == current_platform.fp8_dtype()
-        kv_b_proj_input_dtype = _get_kv_b_proj_input_dtype(
-            self.kv_b_proj, use_fp8_prefill
-        )
-        workspace = chunked_context.workspace
-
-        if use_fp8_prefill:
-            q = q.to(prefill_metadata.q_data_type)
-
-        output = None
-        output_lse = None
-        for chunk in chunked_context.chunks:
-            toks = chunk.num_context_tokens
-            chunk_block_table = prefill_metadata.block_table[chunk.request_slice]
-            if self.kv_cache_dtype == "fp8_ds_mla":
-                ops.cp_gather_and_upconvert_fp8_kv_cache(
-                    src_cache=kv_c_and_k_pe_cache,
-                    dst=workspace[:toks],
-                    block_table=chunk_block_table,
-                    workspace_starts=chunk.cu_seq_lens,
-                    batch_size=chunk.num_requests,
-                    seq_starts=chunk.starts,
-                )
-            elif self.kv_cache_dtype == "nvfp4_ds_mla":
-                ops.cp_gather_and_upconvert_nvfp4_kv_cache(
-                    src_cache=kv_c_and_k_pe_cache,
-                    dst=workspace[:toks],
-                    block_table=chunk_block_table,
-                    workspace_starts=chunk.cu_seq_lens,
-                    batch_size=chunk.num_requests,
-                    seq_starts=chunk.starts,
-                )
-            elif current_platform.is_cpu():
-                assert not is_quantized_kv_cache(self.kv_cache_dtype), (
-                    "CPU MLA context gather fallback only supports "
-                    f"non-quantized KV cache, got {self.kv_cache_dtype}"
-                )
-                cpu_ops.gather_mla_context_cache_cpu(
-                    src_cache=kv_c_and_k_pe_cache,
-                    dst=workspace[:toks],
-                    block_table=chunk_block_table,
-                    starts=chunk.starts,
-                    cu_seq_lens=chunk.cu_seq_lens,
-                )
-            elif not use_fp8_prefill:
-                ops.gather_and_maybe_dequant_cache(
-                    src_cache=kv_c_and_k_pe_cache,
-                    dst=workspace,
-                    block_table=chunk_block_table,
-                    cu_seq_lens=chunk.cu_seq_lens,
-                    token_to_seq=chunk.token_to_seq,
-                    num_tokens=toks,
-                    kv_cache_dtype=self.kv_cache_dtype,
-                    scale=k_scale,
-                    seq_starts=chunk.starts,
-                )
-            else:
-                # FP8 path: gather cache without dequantization
-                ops.cp_gather_cache(
-                    src_cache=kv_c_and_k_pe_cache,
-                    dst=workspace[:toks],
-                    block_table=chunk_block_table,
-                    cu_seq_lens=chunk.cu_seq_lens,
-                    batch_size=chunk.num_requests,
-                    seq_starts=chunk.starts,
-                )
-
-            # Extract kv_c_normed from workspace
-            kv_c_normed = workspace[:toks][..., : self.kv_lora_rank]
-            if kv_b_proj_input_dtype is not None:
-                kv_c_normed = kv_c_normed.to(kv_b_proj_input_dtype)
-
-            k_pe = workspace[:toks][..., self.kv_lora_rank :].unsqueeze(1)
-            kv_nope = self.kv_b_proj(kv_c_normed)[0].view(
-                -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
-            )
-
-            # To Do: Use epilogue of kv_b_proj to generate fp8 kv_nope.
-            if use_fp8_prefill:
-                kv_nope = kv_nope.to(prefill_metadata.q_data_type)
-                k_pe = k_pe.to(prefill_metadata.q_data_type)
-            k_nope, v = kv_nope.split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
-
-            k = self._concat_k_nope_k_pe(k_nope, k_pe)
-
-            attn_output, attn_softmax_lse = (
-                prefill_metadata.prefill_backend.run_prefill_context_chunk(
-                    chunk=chunk,
-                    q=q[chunk.token_slice],
-                    k=k,
-                    v=v,
-                )
-            )
-
-            if output is None:
-                if (
-                    len(chunked_context.chunks) == 1
-                    and not chunked_context.empty_token_slices
-                ):
-                    return attn_output, attn_softmax_lse
-                output, output_lse = init_mla_context_partial(
-                    chunked_context,
-                    attn_output,
-                    attn_softmax_lse,
-                    num_tokens=q.shape[0],
-                )
-            accumulate_mla_context_chunk(
-                chunk, attn_output, attn_softmax_lse, output, output_lse
-            )
-
-        return output, output_lse
-
-    def _context_parallel_compute_prefill_context(
-        self,
-        q: torch.Tensor,
-        kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: MLACommonMetadata,
-        k_scale: torch.Tensor,
-        dcp_world_size: int,
-        fused_mla_kv_concat_fn: Callable[
-            [torch.Tensor, torch.Tensor, bool], tuple[torch.Tensor, torch.Tensor]
-        ]
-        | None = None,
-    ):
-        # fused_mla_kv_concat_fn(kv_nope, k_pe, use_fp8_prefill) -> (k, v) replaces
-        # the per-chunk cast + split + concat below with one fused kernel.
-        assert attn_metadata.prefill is not None
-        prefill_metadata = attn_metadata.prefill
-        assert prefill_metadata.prefill_backend is not None
-        chunked_context = prefill_metadata.chunked_context
-        assert chunked_context is not None
-
-        use_fp8_prefill = prefill_metadata.q_data_type == current_platform.fp8_dtype()
-        kv_b_proj_input_dtype = _get_kv_b_proj_input_dtype(
-            self.kv_b_proj, use_fp8_prefill
-        )
-        output = None
-        output_lse = None
-        workspace = chunked_context.workspace
-
-        for chunk in chunked_context.chunks:
-            assert chunk.padded_local_seq_lens is not None
-            assert chunk.local_context_lens_allranks is not None
-            assert chunk.padded_local_cu_seq_lens is not None
-            assert chunk.padded_local_token_to_seq is not None
-            assert chunk.local_starts is not None
-
-            toks = chunk.num_local_context_tokens
-            padded_local_cu_seq_lens = chunk.padded_local_cu_seq_lens
-            block_table = prefill_metadata.block_table[chunk.request_slice]
-            if self.kv_cache_dtype == "fp8_ds_mla":
-                ops.cp_gather_and_upconvert_fp8_kv_cache(
-                    src_cache=kv_c_and_k_pe_cache,
-                    dst=workspace[:toks],
-                    block_table=block_table,
-                    workspace_starts=padded_local_cu_seq_lens,
-                    batch_size=chunk.num_requests,
-                    seq_starts=chunk.starts,
-                )
-            elif self.kv_cache_dtype == "nvfp4_ds_mla":
-                ops.cp_gather_and_upconvert_nvfp4_kv_cache(
-                    src_cache=kv_c_and_k_pe_cache,
-                    dst=workspace[:toks],
-                    block_table=block_table,
-                    workspace_starts=padded_local_cu_seq_lens,
-                    batch_size=chunk.num_requests,
-                    seq_starts=chunk.starts,
-                )
-            elif is_quantized_kv_cache(self.kv_cache_dtype):
-                assert k_scale is not None
-                ops.gather_and_maybe_dequant_cache(
-                    src_cache=kv_c_and_k_pe_cache,
-                    dst=workspace,
-                    block_table=block_table,
-                    cu_seq_lens=padded_local_cu_seq_lens,
-                    token_to_seq=chunk.padded_local_token_to_seq,
-                    num_tokens=toks,
-                    kv_cache_dtype=self.kv_cache_dtype,
-                    scale=k_scale,
-                    seq_starts=chunk.starts,
-                )
-            else:
-                ops.cp_gather_cache(
-                    src_cache=kv_c_and_k_pe_cache,
-                    dst=workspace[:toks],
-                    block_table=block_table,
-                    cu_seq_lens=padded_local_cu_seq_lens,
-                    batch_size=chunk.num_requests,
-                    seq_starts=chunk.starts,
-                )
-            # workspace
-            # |------- N tokens --------|--------- N*dcp_size tokens ----------|
-            # |<- use for local_gather ->|<--------- use for allgather -------->|
-            allgather_offset = workspace.shape[0] // (dcp_world_size + 1)
-            assert allgather_offset * (dcp_world_size + 1) == workspace.shape[0]
-            assert toks <= allgather_offset
-            local_gathered_kvcache = workspace[:toks]
-            cur_allgather_workspace = workspace[
-                allgather_offset : allgather_offset * (1 + dcp_world_size)
-            ]
-            assert toks * dcp_world_size <= cur_allgather_workspace.shape[0]
-            cur_allgather_kvcache = cur_allgather_workspace[: toks * dcp_world_size]
-            dcp_manager = cast(MLADCPManager, chunked_context.dcp_manager)
-            dcp_manager.kv_gather(cur_allgather_kvcache, local_gathered_kvcache)
-            assert (
-                cur_allgather_kvcache.shape[-1]
-                == self.kv_lora_rank + self.qk_rope_head_dim
-            )
-            allgatered_kv_c_normed, allgatered_k_pe = cur_allgather_kvcache.unsqueeze(
-                1
-            ).split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
-
-            kv_c_normed, k_pe = reorg_kvcache(
-                allgatered_kv_c_normed,
-                allgatered_k_pe,
-                padded_local_chunk_seq_lens_lst=chunk.padded_local_seq_lens,
-                local_context_lens_allranks=chunk.local_context_lens_allranks,
-                local_starts=chunk.local_starts,
-                sum_seq_len=chunk.num_context_tokens,
-                max_seq_len=chunk.max_seq_len,
-                toks=toks,
-            )
-            if kv_b_proj_input_dtype is not None:
-                kv_c_normed = kv_c_normed.to(kv_b_proj_input_dtype)
-
-            kv_nope = self.kv_b_proj(kv_c_normed)[0].view(
-                -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
-            )
-            if fused_mla_kv_concat_fn is not None:
-                k, v = fused_mla_kv_concat_fn(kv_nope, k_pe, use_fp8_prefill)
-            else:
-                if use_fp8_prefill:
-                    kv_nope = kv_nope.to(prefill_metadata.q_data_type)
-                    k_pe = k_pe.to(prefill_metadata.q_data_type)
-                k_nope, v = kv_nope.split(
-                    [self.qk_nope_head_dim, self.v_head_dim], dim=-1
-                )
-                k = self._concat_k_nope_k_pe(k_nope, k_pe)
-
-            attn_output, attn_softmax_lse = (
-                prefill_metadata.prefill_backend.run_prefill_context_chunk(
-                    chunk=chunk,
-                    q=q[chunk.token_slice],
-                    k=k,
-                    v=v,
-                )
-            )
-
-            if output is None:
-                if (
-                    len(chunked_context.chunks) == 1
-                    and not chunked_context.empty_token_slices
-                ):
-                    return attn_output, attn_softmax_lse
-                output, output_lse = init_mla_context_partial(
-                    chunked_context,
-                    attn_output,
-                    attn_softmax_lse,
-                    num_tokens=q.shape[0],
-                )
-            accumulate_mla_context_chunk(
-                chunk, attn_output, attn_softmax_lse, output, output_lse
-            )
-
-        return output, output_lse
-
-    def forward_mha(  # type: ignore[override]
-        self,
-        q: torch.Tensor,
-        kv_c_normed: torch.Tensor,
-        k_pe: torch.Tensor,
-        kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: MLACommonMetadata,
-        k_scale: torch.Tensor,
-        output: torch.Tensor,
-        output_scale: torch.Tensor | None = None,
-    ) -> None:
-        assert attn_metadata.prefill is not None
-        prefill_metadata = attn_metadata.prefill
-        assert prefill_metadata.prefill_backend is not None
-        use_fp8_prefill = prefill_metadata.q_data_type == current_platform.fp8_dtype()
-
-        # Convert q to FP8 if FP8 prefill attention is enabled
-        if use_fp8_prefill:
-            q = q.to(prefill_metadata.q_data_type)
-
-        has_context = prefill_metadata.chunked_context is not None
-        assert output_scale is None or not has_context, (
-            "Fused FP8 output is only wired for the non-chunked-context path"
-        )
-
-        kv_nope = self.kv_b_proj(kv_c_normed)[0].view(
-            -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
-        )
-        k_nope, v = kv_nope.split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
-        k = self._concat_k_nope_k_pe(k_nope, k_pe)
-
-        if use_fp8_prefill:
-            k = k.to(prefill_metadata.q_data_type)
-            v = v.to(prefill_metadata.q_data_type)
-
-        output_prefill = prefill_metadata.prefill_backend.run_prefill_new_tokens(
-            q=q,
-            k=k,
-            v=v,
-            return_softmax_lse=has_context,
-            out=(
-                output.view(-1, self.num_heads, self.v_head_dim)
-                if output_scale is not None
-                else None
-            ),
-            output_scale=output_scale,
-        )
-
-        if has_context:
-            assert prefill_metadata.chunked_context is not None
-            suffix_output, suffix_lse = output_prefill
-            if self.dcp_world_size > 1:
-                context_output, context_lse = (
-                    self._context_parallel_compute_prefill_context(
-                        q,
-                        kv_c_and_k_pe_cache,
-                        attn_metadata,
-                        k_scale=k_scale,
-                        dcp_world_size=self.dcp_world_size,
-                    )
-                )
-            else:
-                context_output, context_lse = self._compute_prefill_context(
-                    q, kv_c_and_k_pe_cache, attn_metadata, k_scale
-                )
-
-            context_output = context_output[..., : self.v_head_dim]
-            suffix_output = suffix_output[..., : self.v_head_dim]
-
-            output = output.view(-1, self.num_heads, self.v_head_dim)
-            merge_attn_states(
-                output=output,
-                prefix_output=context_output,
-                prefix_lse=context_lse,
-                suffix_output=suffix_output,
-                suffix_lse=suffix_lse,
-            )
-        elif output_scale is None:
-            # With output_scale set, backend already wrote into `output` in place.
-            assert isinstance(output_prefill, torch.Tensor)
-            output_prefill = output_prefill[..., : self.v_head_dim]
-            output_prefill = output_prefill.flatten(start_dim=-2)
-            output.copy_(output_prefill)
-
-
-class MLACommonImpl(MLACommonBaseImpl[M], Generic[M]):
+class MLACommonImpl(MLACommonBaseImpl[A], Generic[A]):
     """NOTE: Please read the comment at the top of the file before trying to
     understand this class
     """
@@ -3733,13 +3711,3 @@ class MLACommonImpl(MLACommonBaseImpl[M], Generic[M]):
         parallel_config = get_current_vllm_config().parallel_config
         # Avoid requiring an initialized DCP group in tests.
         self.dcp_world_size: int = parallel_config.decode_context_parallel_size
-
-    @abstractmethod
-    def forward_mqa(
-        self,
-        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: M,
-        layer: AttentionLayer,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        raise NotImplementedError

@@ -66,7 +66,7 @@ from vllm.utils.flashinfer import (
     has_flashinfer_packed_fused_kda_decode,
     has_flashinfer_recurrent_kda,
 )
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -308,7 +308,7 @@ def _is_flashinfer_kda_prefill_supported(
 
 
 def _int64_cu_seqlens(
-    metadata: GDNAttentionMetadata, cu_seqlens: torch.Tensor
+    metadata: GDNAttentionBackend, cu_seqlens: torch.Tensor
 ) -> torch.Tensor:
     """`cu_seqlens` as int64, converted once per step and shared by every KDA
     layer of the step (cached on the step's metadata). FlashInfer's CuTe DSL
@@ -763,7 +763,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         conv_bias: torch.Tensor | None,
         conv_state: torch.Tensor,
         cache_indices: torch.Tensor,
-        attn_metadata: GDNAttentionMetadata,
+        attn_metadata: GDNAttentionBackend,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """The q|k|v short conv (+ SiLU) of a chunked-prefill step, with the
         conv-state update, as (q, k, v).
@@ -784,7 +784,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         The planar kernel runs only where it pays off (`planar_conv_pays_off`:
         enough prefill tokens for the decode rows that share the step); the
         stock kernel is the fallback. In steps with speculative rows the
-        metadata builder folds plain decode rows into the prefill counts, so
+        GDN backend folds plain decode rows into the prefill counts, so
         they weigh as one prefill token each here instead of six; such steps
         carry few of them.
         """
@@ -893,7 +893,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
     def _flashinfer_decode_rows(
         self,
-        metadata: GDNAttentionMetadata,
+        metadata: GDNAttentionBackend,
         qkv: torch.Tensor,
         g1: torch.Tensor,
         beta: torch.Tensor,
@@ -1005,7 +1005,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         state_indices: torch.Tensor,
         has_initial_state: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        metadata: GDNAttentionMetadata,
+        metadata: GDNAttentionBackend,
         out: torch.Tensor | None,
         checkpoint: MambaPrefillCheckpointMetadata | None = None,
         raw_qkv: torch.Tensor | None = None,
@@ -1114,7 +1114,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         if attn_metadata_narrowed is None:
             # Profile/warmup dummy runs may omit mamba-family metadata.
             return
-        assert isinstance(attn_metadata_narrowed, GDNAttentionMetadata)
+        assert isinstance(attn_metadata_narrowed, GDNAttentionBackend)
         has_initial_state = attn_metadata_narrowed.has_initial_state
         non_spec_query_start_loc = attn_metadata_narrowed.non_spec_query_start_loc
         non_spec_state_indices_tensor = (

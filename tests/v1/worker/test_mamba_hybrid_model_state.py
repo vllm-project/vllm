@@ -11,11 +11,11 @@ import torch
 from tests.v1.attention.test_gdn_metadata_builder import (
     DEVICE,
     _common_attn_metadata,
-    _create_gdn_builder,
+    _create_gdn_backend,
 )
 from tests.v1.attention.utils import (
     BatchSpec,
-    backend_instance,
+    create_common_attn_metadata,
     create_vllm_config,
     register_mamba_layers,
 )
@@ -24,10 +24,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.config.mamba import MambaBackendEnum
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
-from vllm.v1.attention.backends.mamba2_attn import (
-    Mamba2AttentionBackend,
-    Mamba2AttentionMetadataBuilder,
-)
+from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionBackend
 from vllm.v1.attention.backends.recoverssm_metadata import (
     RecoverSSMMetadata,
     RecoverSSMPostprocessMetadata,
@@ -57,10 +54,11 @@ HAS_GPU = current_platform.is_cuda_alike() or current_platform.is_xpu()
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("backend_cls", [Mamba2AttentionBackend, GDNAttentionBackend])
 @pytest.mark.parametrize("num_speculative_tokens", [0, 2])
 @torch.inference_mode()
-def test_prepare_attn_binds_mrv2_inputs_per_mamba2_group(
-    num_speculative_tokens: int,
+def test_prepare_attn_binds_mrv2_inputs_per_mamba_group(
+    num_speculative_tokens: int, backend_cls: type
 ) -> None:
     max_num_reqs = 4
     num_active_reqs = 2
@@ -86,22 +84,15 @@ def test_prepare_attn_binds_mrv2_inputs_per_mamba2_group(
         shapes=((4, 8),),
         dtypes=(torch.float16,),
     )
-    builders = [
-        Mamba2AttentionMetadataBuilder(spec, [name], config, torch.device("cuda"))
-        for name in layer_names
-    ]
+    device = torch.device("cuda")
+    instances = [backend_cls(spec, [name], config, device) for name in layer_names]
     groups = [
         AttentionGroup(
-            Mamba2AttentionBackend,
+            backend_cls,
             [name],
             spec,
             kv_cache_group_id=group_idx,
-            instances=[
-                backend_instance(
-                    Mamba2AttentionBackend,
-                    builders[group_idx],
-                )
-            ],
+            instances=[instances[group_idx]],
         )
         for group_idx, name in enumerate(layer_names)
     ]
@@ -206,6 +197,19 @@ def test_prepare_attn_binds_mrv2_inputs_per_mamba2_group(
         )
         torch.testing.assert_close(ctx.aligned_state_indices[group_idx], expected)
         group_metadata = metadata[name]
+        assert group_metadata is instances[group_idx]
+        if backend_cls is GDNAttentionBackend:
+            # The second group re-gathers via prepare_from, which must also
+            # read its own group's aligned indices.
+            gdn_indices = (
+                group_metadata.spec_state_indices_tensor
+                if num_speculative_tokens
+                else group_metadata.non_spec_state_indices_tensor[:, None]
+            )
+            torch.testing.assert_close(
+                gdn_indices[:num_active_reqs], expected[:num_active_reqs]
+            )
+            continue
         torch.testing.assert_close(group_metadata.state_indices_tensor_d, expected)
         assert (
             group_metadata.state_indices_tensor_d.data_ptr()
@@ -221,15 +225,19 @@ def test_prepare_attn_binds_mrv2_inputs_per_mamba2_group(
             )
             assert group_metadata.num_accepted_tokens.tolist() == [2, 1, 1, 1]
 
-    assert not torch.equal(
-        metadata[layer_names[0]].state_indices_tensor_d,
-        metadata[layer_names[1]].state_indices_tensor_d,
-    )
+    if backend_cls is Mamba2AttentionBackend:
+        assert not torch.equal(
+            metadata[layer_names[0]].state_indices_tensor_d,
+            metadata[layer_names[1]].state_indices_tensor_d,
+        )
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
 @torch.inference_mode()
 def test_mrv2_graph_inputs_keep_state_staging_for_replayssm() -> None:
+    """ReplaySSM's aligned indices omit the per-draft state blocks, so the
+    decode state indices keep their own graph buffer; accepted counts are still
+    read in place from the model state's buffer."""
     config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B",
         block_size=16,
@@ -244,7 +252,7 @@ def test_mrv2_graph_inputs_keep_state_staging_for_replayssm() -> None:
     config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
     config.model_config.hf_text_config.mamba_chunk_size = 16
     register_mamba_layers(config, ["mamba"], None)
-    builder = Mamba2AttentionMetadataBuilder(
+    backend = Mamba2AttentionBackend(
         MambaSpec(
             block_size=16,
             shapes=((4, 8),),
@@ -254,20 +262,25 @@ def test_mrv2_graph_inputs_keep_state_staging_for_replayssm() -> None:
         config,
         torch.device("cuda"),
     )
-    original_state_indices = builder.state_indices_tensor_d
-    aligned = torch.arange(
-        builder.decode_cudagraph_max_bs, dtype=torch.int32, device="cuda"
-    ).unsqueeze(-1)
-    accepted = torch.ones(
-        builder.decode_cudagraph_max_bs, dtype=torch.int32, device="cuda"
+    num_reqs = 2
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[35, 51], query_lens=[3, 3]), 16, torch.device("cuda")
+    ).replace(is_prefilling=torch.zeros(num_reqs, dtype=torch.bool))
+    aligned = torch.arange(4, dtype=torch.int32, device="cuda").unsqueeze(-1)
+    accepted = torch.ones(4, dtype=torch.int32, device="cuda")
+
+    backend.prepare(
+        common,
+        num_accepted_tokens=accepted[:num_reqs],
+        num_decode_draft_tokens_cpu=torch.full((num_reqs,), 2, dtype=torch.int32),
+        aligned_state_indices=aligned[:num_reqs],
+        num_accepted_tokens_buffer=accepted,
     )
 
-    builder.bind_mrv2_graph_inputs(aligned, accepted)
-
-    assert (
-        builder.state_indices_tensor_d.data_ptr() == original_state_indices.data_ptr()
-    )
-    assert builder.decode_num_accepted_tokens.data_ptr() == accepted.data_ptr()
+    assert backend.state_indices_tensor_d.data_ptr() != aligned.data_ptr()
+    assert backend.state_indices_tensor_d[:, 0].tolist() == [0, 1]
+    assert backend.num_accepted_tokens is not None
+    assert backend.num_accepted_tokens.data_ptr() == accepted.data_ptr()
 
 
 def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -275,6 +288,7 @@ def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> Non
     state.vllm_config = SimpleNamespace(num_speculative_tokens=0)
     state.model_config = SimpleNamespace(max_model_len=8192)
     state.prefix_caching = False
+    state._mamba_num_accepted_tokens_batch = None
     state._use_replayssm_trackers = False
     state.recoverssm = None
 
@@ -334,7 +348,7 @@ def test_padded_prompt_tail_builds_as_spec_decode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A one-token prompt tail over prior state, padded with K placeholder
-    drafts (e.g. a P/D decode-node arrival), must reach the GDN builder as a
+    drafts (e.g. a P/D decode-node arrival), must reach the GDN backend as a
     spec-decode row. Built as a prefill, the placeholder tokens are folded into
     the recurrent state and can't be rolled back.
     """
@@ -387,16 +401,11 @@ def test_padded_prompt_tail_builds_as_spec_decode(
         "model_specific_attn_metadata"
     ]
     assert mamba_metadata.is_prefilling.tolist() == [False, False, True]
-    builder = _create_gdn_builder(num_speculative_tokens=k)
+    meta = _create_gdn_backend(num_speculative_tokens=k)
     common = _common_attn_metadata(
-        builder, BatchSpec(seq_lens=seq_lens, query_lens=query_lens)
+        meta, BatchSpec(seq_lens=seq_lens, query_lens=query_lens)
     ).replace(**mamba_metadata.get_extra_common_attn_kwargs(0, 3))
-    meta = builder.build(
-        common_prefix_len=0,
-        common_attn_metadata=common,
-        num_accepted_tokens=mamba_metadata.num_accepted_tokens,
-        num_decode_draft_tokens_cpu=mamba_metadata.num_decode_draft_tokens_cpu,
-    )
+    meta.prepare(common, **mamba_metadata.get_extra_attn_kwargs(meta, num_reqs=3))
 
     # Only the fresh prompt chunk needs the prefill kernels.
     assert meta.num_spec_decodes == 2
@@ -480,44 +489,33 @@ def test_replayssm_uses_built_mamba_decode_split(
     query_lens, seq_lens, prefilling, prompt_tail, for_capture, expected
 ):
     """ReplaySSM uses Mamba's split, including resumed chunks and graph padding."""
-    gdn_builder = _create_gdn_builder(num_speculative_tokens=3, full_cuda_graph=True)
-    config = gdn_builder.vllm_config
+    gdn_backend = _create_gdn_backend(num_speculative_tokens=3, full_cuda_graph=True)
+    config = gdn_backend.vllm_config
     config.model_config.hf_text_config.mamba_chunk_size = 256
-    mamba_builder = Mamba2AttentionMetadataBuilder(
-        gdn_builder.kv_cache_spec, ["mamba"], config, DEVICE
+    mamba_backend = Mamba2AttentionBackend(
+        gdn_backend.kv_cache_spec, ["mamba"], config, DEVICE
     )
-    # Classification uses the provider-independent Mamba builder on CPU.
+    # Classification uses the provider-independent Mamba backend on CPU.
     state_config = create_vllm_config(max_num_seqs=4, max_num_batched_tokens=16)
     state_config.speculative_config = config.speculative_config
     state_config.cache_config.use_replayssm = True
     state_config.cache_config.enable_prefix_caching = False
     state_config.mamba_config.backend = MambaBackendEnum.FLASHINFER
     state = MambaHybridModelState(state_config, torch.nn.Module(), None, DEVICE)
-    # The groups use these backend types without instantiating them.
     groups = [
         AttentionGroup(
             GDNAttentionBackend,
             ["gdn"],
-            gdn_builder.kv_cache_spec,
+            gdn_backend.kv_cache_spec,
             kv_cache_group_id=0,
-            instances=[
-                backend_instance(
-                    GDNAttentionBackend,
-                    gdn_builder,
-                )
-            ],
+            instances=[gdn_backend],
         ),
         AttentionGroup(
             Mamba2AttentionBackend,
             ["mamba"],
-            mamba_builder.kv_cache_spec,
+            mamba_backend.kv_cache_spec,
             kv_cache_group_id=1,
-            instances=[
-                backend_instance(
-                    Mamba2AttentionBackend,
-                    mamba_builder,
-                )
-            ],
+            instances=[mamba_backend],
         ),
     ]
     kv_cache_config = KVCacheConfig(
@@ -620,7 +618,7 @@ def _prepare_attn_metadata(
 def test_prepare_attn_keeps_the_accepted_offset_when_the_batch_drafted_nothing(
     monkeypatch,
 ):
-    """`num_accepted_tokens` must reach the attention builders whenever the
+    """`num_accepted_tokens` must reach the attention backends whenever the
     speculative config is on, even when *this* batch scheduled no draft
     tokens at all. Before the fix, `use_spec_decode` was gated on this step's
     scheduled drafts (`len(scheduled_spec_decode_tokens) > 0` in the V1

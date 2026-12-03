@@ -31,7 +31,7 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 
 from ...linear import (
     ColumnParallelLinear,
@@ -447,7 +447,7 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
         if attn_metadata_narrowed is None:
             # Profile/warmup dummy runs skip mamba-family metadata.
             return
-        assert isinstance(attn_metadata_narrowed, GDNAttentionMetadata)
+        assert isinstance(attn_metadata_narrowed, GDNAttentionBackend)
         m = attn_metadata_narrowed
         has_initial_state = m.has_initial_state
         non_spec_query_start_loc = m.non_spec_query_start_loc

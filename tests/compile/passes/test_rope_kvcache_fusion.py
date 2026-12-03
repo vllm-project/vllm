@@ -166,12 +166,8 @@ class QKRoPEKVCacheTestModel(torch.nn.Module):
             )
         )
 
-        # Initialize attn MetadataBuilder
-        self.builder = self.attn_backend.get_builder_cls()(
-            kv_cache_spec=self.kv_cache_spec,
-            layer_names=[self.attn.layer_name],
-            vllm_config=vllm_config,
-            device=device,
+        self.backend = self.attn_backend(
+            self.kv_cache_spec, [self.attn.layer_name], vllm_config, device
         )
 
     def build_attn_metadata(self, batch_size: int) -> CommonAttentionMetadata:
@@ -205,12 +201,8 @@ class QKRoPEKVCacheTestModel(torch.nn.Module):
             layout=layout,
         )[0]
 
-        # Build attn metadata
-        attn_metadata = self.builder.build(
-            common_prefix_len=0, common_attn_metadata=common_attn_metadata
-        )
-
-        return attn_metadata
+        self.backend.prepare(common_attn_metadata)
+        return common_attn_metadata
 
     def forward(
         self, qkv: torch.Tensor, positions: torch.Tensor

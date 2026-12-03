@@ -17,7 +17,7 @@ from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
 
 from ..common.qsa_indexer import (
     QSACompressedKeyCache,
-    QSAIndexerMetadata,
+    QSAIndexerBackend,
     QSARawKeyCache,
     canonical_qsa_rope_positions,
 )
@@ -212,16 +212,14 @@ class QSAIndexer(nn.Module):
 
     def _metadata(
         self,
-    ) -> tuple[QSAIndexerMetadata, QSAIndexerMetadata] | None:
+    ) -> tuple[QSAIndexerBackend, QSAIndexerBackend] | None:
         metadata = get_forward_context().attn_metadata
         if isinstance(metadata, list):
             metadata = metadata[0]
         if not isinstance(metadata, dict):
             return None
-        raw = cast(QSAIndexerMetadata, metadata[self.raw_key_cache.prefix])
-        compressed = cast(
-            QSAIndexerMetadata, metadata[self.compressed_key_cache.prefix]
-        )
+        raw = cast(QSAIndexerBackend, metadata[self.raw_key_cache.prefix])
+        compressed = cast(QSAIndexerBackend, metadata[self.compressed_key_cache.prefix])
         return raw, compressed
 
     def forward(

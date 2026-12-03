@@ -10,14 +10,11 @@ from tests.v1.attention.utils import (
     create_vllm_config,
     register_mamba_layers,
 )
-from vllm.v1.attention.backends.mamba2_attn import (
-    Mamba2AttentionMetadataBuilder,
-)
-from vllm.v1.attention.backends.mamba_attn import BaseMambaAttentionMetadataBuilder
+from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionBackend
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import MambaSpec
 
-compute_chunk_metadata = BaseMambaAttentionMetadataBuilder._compute_chunk_metadata
+compute_chunk_metadata = Mamba2AttentionBackend._compute_chunk_metadata
 
 
 def test_no_checkpoint_offsets_preserves_legacy_chunking():
@@ -73,11 +70,11 @@ CHUNK_SIZE = 256
 DEVICE = torch.device("cpu")
 
 
-def _create_mamba2_builder(
+def _create_mamba2_backend(
     enable_prefix_caching: bool = True,
     num_prefill_checkpoint_blocks: int = 1,
     prefill_checkpoint_alignment: int | None = 1,
-) -> Mamba2AttentionMetadataBuilder:
+) -> Mamba2AttentionBackend:
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B", block_size=MAMBA_BLOCK_SIZE
     )
@@ -94,7 +91,7 @@ def _create_mamba2_builder(
         ["layer.0"],
         prefill_checkpoint_alignment if num_prefill_checkpoint_blocks else None,
     )
-    builder = Mamba2AttentionMetadataBuilder(
+    backend = Mamba2AttentionBackend(
         kv_cache_spec=spec,
         layer_names=["layer.0"],
         vllm_config=vllm_config,
@@ -102,28 +99,29 @@ def _create_mamba2_builder(
     )
     vllm_config.cache_config.hash_block_size = MAMBA_BLOCK_SIZE
     vllm_config.cache_config.cache_hit_alignment_tokens = MAMBA_BLOCK_SIZE
-    return builder
+    return backend
 
 
-def _build(builder, seq_lens, query_lens):
+def _prepare(backend, seq_lens, query_lens):
     common = create_common_attn_metadata(
         BatchSpec(seq_lens=seq_lens, query_lens=query_lens),
         MAMBA_BLOCK_SIZE,
         DEVICE,
         arange_block_indices=True,
     )
-    # create_common_attn_metadata leaves is_prefilling unset; the builder
+    # create_common_attn_metadata leaves is_prefilling unset; the backend
     # asserts on it. Every row here is a full prefill.
     common = common.replace(is_prefilling=torch.ones(len(seq_lens), dtype=torch.bool))
-    return builder.build(common_prefix_len=0, common_attn_metadata=common)
+    backend.prepare(common)
+    return backend
 
 
-def test_builder_emits_one_checkpoint_entry_per_prefill_row():
+def test_backend_emits_one_checkpoint_entry_per_prefill_row():
     """Declined rows stay in place, masked, and a chunk ends on the checkpoint."""
-    builder = _create_mamba2_builder()
+    backend = _create_mamba2_backend()
     # Row 0 (seq_len 900) checkpoints at 768; row 1 (seq_len 100) is too short
     # for a checkpoint at all.
-    meta = _build(builder, seq_lens=[900, 100], query_lens=[900, 100])
+    meta = _prepare(backend, seq_lens=[900, 100], query_lens=[900, 100])
 
     assert meta.checkpoint_chunk_idx is not None
     assert meta.checkpoint_meta is not None
@@ -139,22 +137,22 @@ def test_builder_emits_one_checkpoint_entry_per_prefill_row():
     assert meta.cu_chunk_seqlen_p[ckpt_chunk + 1].item() == 768
 
 
-def test_update_block_table_regathers_checkpoint_blocks():
-    """Groups sharing a spec reuse one group's metadata via update_block_table.
+def test_prepare_from_regathers_checkpoint_blocks():
+    """Groups sharing a spec reuse one group's state via prepare_from.
 
     Checkpoint destinations are block-table entries, so each group needs its
     own: layers of different groups share physical tensors, and reusing the
     first group's indices writes every group's checkpoint into its blocks.
     """
-    builder = _create_mamba2_builder()
-    meta = _build(builder, seq_lens=[900, 100], query_lens=[900, 100])
+    meta = _prepare(
+        _create_mamba2_backend(), seq_lens=[900, 100], query_lens=[900, 100]
+    )
     assert meta.checkpoint_meta is not None
 
     # A second group's table: same shape as the first, disjoint block ids.
     other_table = torch.arange(1000, 1016, dtype=torch.int32).reshape(2, 8)
-    updated = builder.update_block_table(
-        meta, other_table, torch.zeros(1000, dtype=torch.int64)
-    )
+    updated = _create_mamba2_backend()
+    updated.prepare_from(meta, other_table, torch.zeros(1000, dtype=torch.int64))
 
     # Row 0 checkpoints in column cdiv(900, 256) - 2 == 2; row 1 declined.
     assert updated.checkpoint_meta is not None
@@ -164,8 +162,8 @@ def test_update_block_table_regathers_checkpoint_blocks():
     ]
 
 
-def test_builder_emits_nothing_without_prefix_caching():
-    builder = _create_mamba2_builder(enable_prefix_caching=False)
-    meta = _build(builder, seq_lens=[900], query_lens=[900])
+def test_backend_emits_nothing_without_prefix_caching():
+    backend = _create_mamba2_backend(enable_prefix_caching=False)
+    meta = _prepare(backend, seq_lens=[900], query_lens=[900])
 
     assert meta.checkpoint_chunk_idx is None

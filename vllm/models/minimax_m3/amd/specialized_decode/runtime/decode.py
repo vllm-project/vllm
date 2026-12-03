@@ -12,7 +12,7 @@ import torch
 
 from vllm.distributed import get_tp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
-from vllm.models.minimax_m3.common.sparse_attention import MiniMaxM3SparseMetadata
+from vllm.models.minimax_m3.common.sparse_attention import MiniMaxM3SparseBackend
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
 from .caches import CacheBinding, TensorIdentity, checked_cache_bindings
@@ -159,7 +159,7 @@ class SpecializedDecode:
             raise RuntimeError(
                 "MiniMax specialized-decode executor does not own every sparse layer"
             )
-        assert isinstance(metadata, MiniMaxM3SparseMetadata)
+        assert isinstance(metadata, MiniMaxM3SparseBackend)
         # the kernels take any negative slot for a padded row
         assert PAD_SLOT_ID < 0
         self.executor.begin_step(metadata.slot_mapping[: positions.shape[0]])

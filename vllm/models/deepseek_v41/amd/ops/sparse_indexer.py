@@ -21,7 +21,7 @@ from vllm.model_executor.layers.sparse_attn_indexer import (
     _select_candidate_blocks,
 )
 from vllm.models.deepseek_v41.amd.ops import enabled, topk
-from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
+from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     _apply_candidate_mask_strided,
@@ -108,7 +108,7 @@ def gfx942_sparse_attn_indexer(
         attn_metadata.get(k_cache_prefix) if isinstance(attn_metadata, dict) else None
     )
     if (
-        not isinstance(meta, DeepseekV32IndexerMetadata)
+        not isinstance(meta, DeepseekV32IndexerBackend)
         or meta.num_prefills > 0
         or meta.num_decodes == 0
         or not skip_k_cache_insert
@@ -151,7 +151,7 @@ def gfx942_sparse_attn_indexer(
 
 
 def _decode_step(
-    meta: DeepseekV32IndexerMetadata,
+    meta: DeepseekV32IndexerBackend,
     num_tokens: int,
     kv_cache: torch.Tensor,
     q_fp8: torch.Tensor,
@@ -320,7 +320,7 @@ def _row_bounds(
 
 def _decode_top_k(
     logits: torch.Tensor,
-    meta: DeepseekV32IndexerMetadata,
+    meta: DeepseekV32IndexerBackend,
     next_n: int,
     topk_indices: torch.Tensor,
     topk_tokens: int,

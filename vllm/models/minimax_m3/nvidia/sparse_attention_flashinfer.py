@@ -19,7 +19,6 @@ from vllm.models.minimax_m3.common.ops.sparse_attn import SPARSE_BLOCK_SIZE
 from vllm.models.minimax_m3.common.sparse_attention import (
     MiniMaxM3SparseBackend,
     MiniMaxM3SparseImpl,
-    MiniMaxM3SparseMetadata,
 )
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
@@ -61,7 +60,7 @@ class MiniMaxM3SparseFlashInferImpl(MiniMaxM3SparseImpl):
         if not isinstance(attn_metadata, dict):
             return output  # profiling run; caches unbound
         main_md = attn_metadata[layer.layer_name]  # type: ignore[attr-defined]
-        assert isinstance(main_md, MiniMaxM3SparseMetadata)
+        assert isinstance(main_md, MiniMaxM3SparseBackend)
 
         nd = main_md.num_decode_tokens
         num_tokens = main_md.num_actual_tokens

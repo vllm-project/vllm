@@ -54,7 +54,7 @@ from .mlp import InklingDenseMLP
 from .moe import InklingMoE
 from .ops.lamport import get_lamport_rs_conv, initialize_lamport_rs_conv
 from .ops.norm import add_rmsnorm, embed_rmsnorm
-from .sconv_swa_attn import _ATTN, _MLP, InklingConvState, InklingSconvMetadata
+from .sconv_swa_attn import _ATTN, _MLP, InklingConvState, InklingSconvBackend
 from .short_conv import InklingShortConv
 
 InklingDelta: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
@@ -94,7 +94,7 @@ def _sconv_add_norm(
     mm = get_lamport_rs_conv(hidden.shape[-1], sconv.kernel_size)
     if mm is not None and mm.usable(delta.shape[0]) and m is not None:
         assert cache.numel() > 0
-        assert isinstance(m, InklingSconvMetadata)
+        assert isinstance(m, InklingSconvBackend)
         return mm.rs_sconv_ag_add_norm(
             delta,
             hidden,

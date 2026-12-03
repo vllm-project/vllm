@@ -47,7 +47,7 @@ if TYPE_CHECKING:
         CandidateIndexer,
     )
     from vllm.v1.attention.backends.mla.sparse_swa import (
-        DeepseekSparseSWAMetadata,
+        DeepseekSparseSWABackend,
     )
 
 from vllm.config import (
@@ -73,6 +73,7 @@ from vllm.models.deepseek_v4.common.grouped_wo_a import DeepseekV4GroupedWoA
 from vllm.models.deepseek_v41.common.ops.fused_layout import Q_CHUNK
 from vllm.models.deepseek_v41.common.rope import build_deepseek_v4_rope
 from vllm.models.deepseek_v41.compressor import DeepseekCompressor
+from vllm.models.deepseek_v41.sparse_mla import DeepseekV41SparseSWABackend
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.multi_stream_utils import (
@@ -272,8 +273,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
     """DeepseekV4 MLA attention layer.
 
     The platform-specific sparse-MLA forward (`forward_mqa` /
-    `get_padded_num_q_heads` / `_o_proj` / `backend_cls`) is provided by a
-    subclass — `DeepseekV4FlashMLAAttention` /
+    `get_padded_num_q_heads` / `_o_proj` / `backend_cls` / `swa_backend_cls`) is
+    provided by a subclass — `DeepseekV4FlashMLAAttention` /
     `DeepseekV4FlashInferSM120Attention` /
     `DeepseekV4FlashInferMLAAttention` (CUDA) or
     `DeepseekV41ROCMAiterMLAAttention` (ROCm) — selected by the platform-specific
@@ -282,8 +283,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
     # Provided by the platform subclass.
     backend_cls: ClassVar[type[AttentionBackend]]
-    # Backend for the SWA cache layer; None uses the default SWA backend.
-    swa_backend_cls: ClassVar[type[AttentionBackend] | None] = None
+    # Backend for the SWA cache layer, which holds the v4.1 SWA state.
+    swa_backend_cls: ClassVar[type[DeepseekV41SparseSWABackend]]
     # KV-cache per-token block format (both layouts are paged). True (default)
     # = fp8_ds_mla (UE8M0 block-scaled fp8 packed as uint8); False = plain
     # bf16 / per-tensor fp8 KV row. Backends can override the instance hook when
@@ -814,7 +815,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             # the unused query; same as dspark's _insert_context_kv.
             cache = self.swa_cache_layer.kv_cache
             swa_metadata = cast(
-                "DeepseekSparseSWAMetadata", attn_metadata[self.swa_cache_layer.prefix]
+                "DeepseekSparseSWABackend", attn_metadata[self.swa_cache_layer.prefix]
             )
             cache_kv, slot_mapping = kv, swa_metadata.slot_mapping
             if self.use_pcp:
@@ -989,7 +990,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         if self.use_pcp and latent is not None:
             assert isinstance(attn_metadata, dict)
             swa_metadata = cast(
-                "DeepseekSparseSWAMetadata", attn_metadata[self.swa_cache_layer.prefix]
+                "DeepseekSparseSWABackend", attn_metadata[self.swa_cache_layer.prefix]
             )
             assert swa_metadata.cache_positions is not None
             cache_latent = get_pcp_group().all_gather(latent, dim=0)
@@ -1164,7 +1165,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             )
 
         swa_metadata = cast(
-            "DeepseekSparseSWAMetadata | None",
+            "DeepseekSparseSWABackend | None",
             attn_metadata.get(self.swa_cache_layer.prefix),
         )
         assert swa_metadata is not None

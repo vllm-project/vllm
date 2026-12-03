@@ -20,7 +20,6 @@ from vllm.models.minimax_m3.amd.indexer_msa import (
     MSA_SPARSE_BLOCK_SIZE,
     MSA_TOPK_BLOCKS,
     MiniMaxM3IndexerMSABackend,
-    MiniMaxM3IndexerMSAMetadata,
     _score_width,
 )
 from vllm.models.minimax_m3.common.indexer import (
@@ -115,7 +114,7 @@ def init_rocm_nvfp4_indexer_decode_cp(max_model_len: int) -> bool:
 class MiniMaxM3IndexerRocmNvfp4Impl(MiniMaxM3IndexerImpl):
     """FlyDSL NVFP4 index scores + top-k block ids for prefill and decode."""
 
-    # Its builder materializes the prefill rows' block counts.
+    # Its backend materializes the prefill rows' block counts.
     indexer_backend_cls = MiniMaxM3IndexerMSABackend
 
     def __init__(self, **kwargs) -> None:
@@ -181,7 +180,7 @@ class MiniMaxM3IndexerRocmNvfp4Impl(MiniMaxM3IndexerImpl):
         if not isinstance(attn_metadata, dict):
             return None, None  # profiling run; caches unbound
         md = attn_metadata[self.index_cache.prefix]
-        assert isinstance(md, MiniMaxM3IndexerMSAMetadata)
+        assert isinstance(md, MiniMaxM3IndexerMSABackend)
         num_tokens = md.num_actual_tokens
         nd = md.num_decode_tokens
         iq = index_query[:num_tokens].view(

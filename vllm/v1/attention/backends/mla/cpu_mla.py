@@ -12,7 +12,7 @@ path forwards to the existing CPU decode kernel
 Key design points:
 
 * We inherit the shared MLA scaffolding (`MLACommonBackend`,
-  `MLACommonImpl`, `MLACommonMetadata`) so that the same
+  `MLACommonImpl`) so that the same
   `forward_impl` in `MLAAttention` orchestrates weight-absorbed
   decode (MQA) and non-absorbed prefill (MHA) for us.
 * The parent `MLACommonImpl.__init__` tries to pick a GPU prefill
@@ -34,12 +34,11 @@ from vllm import _cpu_ops as ops
 from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.mla_attention import (
+    MLAAttention,
     MLACommonBackend,
     MLACommonImpl,
-    MLACommonMetadata,
 )
 from vllm.v1.attention.backend import (
-    AttentionLayer,
     AttentionType,
     MultipleOf,
 )
@@ -79,8 +78,44 @@ class CPUMLABackend(MLACommonBackend):
     def get_impl_cls() -> type["CPUMLAImpl"]:
         return CPUMLAImpl
 
+    def forward_mqa(
+        self,
+        layer: MLAAttention,
+        impl: "CPUMLAImpl",
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_c_and_k_pe_cache: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        assert self.decode is not None
+        # The parent hands us either a tuple (q_nope, q_pe) or a single
+        # tensor already concatenated. CPU decode kernel wants a single
+        # (bs, num_heads, head_dim=kv_lora_rank+rope) contiguous tensor.
+        if isinstance(q, tuple):
+            q = torch.cat(q, dim=-1)
+        q = q.contiguous()
 
-class CPUMLAImpl(MLACommonImpl[MLACommonMetadata]):
+        bs, num_heads, _ = q.shape
+        out = torch.zeros(
+            bs, num_heads, impl.kv_lora_rank, dtype=q.dtype, device=q.device
+        )
+
+        # The CPU kernel is templated on int32 block_tables / seq_lens.
+        block_table = self.decode.block_table.to(torch.int32)
+        seq_lens = self.decode.seq_lens.to(torch.int32)
+
+        ops.mla_decode_kvcache_cpu(
+            out,
+            q,
+            kv_c_and_k_pe_cache,
+            impl.scale,
+            block_table,
+            seq_lens,
+        )
+        # The parent only consumes the LSE when DCP is active, which we
+        # disable, so returning None here is safe.
+        return out, None
+
+
+class CPUMLAImpl(MLACommonImpl):
     """CPU implementation of MLA attention.
 
     See module docstring for the overall design. This class only
@@ -151,45 +186,6 @@ class CPUMLAImpl(MLACommonImpl[MLACommonMetadata]):
         # Distributed / context-parallel bookkeeping expected by the parent.
         self.dcp_world_size = 1
         self.cp_kv_cache_interleave_size = 1
-
-    # ------------------------------------------------------------------
-    # Decode (MQA)
-    # ------------------------------------------------------------------
-    def forward_mqa(
-        self,
-        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: MLACommonMetadata,
-        layer: AttentionLayer,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        assert attn_metadata.decode is not None
-        # The parent hands us either a tuple (q_nope, q_pe) or a single
-        # tensor already concatenated. CPU decode kernel wants a single
-        # (bs, num_heads, head_dim=kv_lora_rank+rope) contiguous tensor.
-        if isinstance(q, tuple):
-            q = torch.cat(q, dim=-1)
-        q = q.contiguous()
-
-        bs, num_heads, _ = q.shape
-        out = torch.zeros(
-            bs, num_heads, self.kv_lora_rank, dtype=q.dtype, device=q.device
-        )
-
-        # The CPU kernel is templated on int32 block_tables / seq_lens.
-        block_table = attn_metadata.decode.block_table.to(torch.int32)
-        seq_lens = attn_metadata.decode.seq_lens.to(torch.int32)
-
-        ops.mla_decode_kvcache_cpu(
-            out,
-            q,
-            kv_c_and_k_pe_cache,
-            self.scale,
-            block_table,
-            seq_lens,
-        )
-        # The parent only consumes the LSE when DCP is active, which we
-        # disable, so returning None here is safe.
-        return out, None
 
     # ------------------------------------------------------------------
     # KV cache write

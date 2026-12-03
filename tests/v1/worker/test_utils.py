@@ -25,9 +25,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import (
     _select_written_row_mirrors,
     _SlotMappingStaging,
 )
-from vllm.model_executor.layers.attention.sparse_mla_attention import (
-    SparseMLACommonMetadata,
-)
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
@@ -89,7 +86,7 @@ def test_hisparse_resident_gather_preserves_stride_and_payload(packed_bytes):
 def test_hisparse_group_prefetch_requires_bounded_decode_only(
     tokens, decode_tokens, requests, query_len, max_rows, expected
 ):
-    metadata = SparseMLACommonMetadata(
+    metadata = SimpleNamespace(
         num_reqs=requests,
         max_query_len=query_len,
         max_seq_len=128,

@@ -42,7 +42,7 @@ from vllm.models.kimi_k3.nvidia.kda import (
     is_fused_kda_decode_supported,
     resolve_kda_spec_decode_backend,
 )
-from vllm.models.kimi_k3.nvidia.kda_metadata import KimiK3KDAMetadata
+from vllm.models.kimi_k3.nvidia.kda_metadata import KimiK3KDAAttentionBackend
 from vllm.models.kimi_k3.nvidia.model import KimiLinearForCausalLM
 from vllm.models.kimi_k3.nvidia.ops import recoverssm as recoverssm_ops
 from vllm.models.kimi_k3.nvidia.ops.recoverssm import (
@@ -65,7 +65,10 @@ from vllm.third_party.flash_linear_attention.ops.kda import chunk_kda as fla_chu
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 from vllm.triton_utils.allocation import set_triton_allocator
 from vllm.utils.flashinfer import flashinfer_fused_kda_decode
-from vllm.v1.attention.backends.gdn_attn import build_flashinfer_kda_checkpoint_plan
+from vllm.v1.attention.backends.gdn_attn import (
+    _STEP_FIELDS,
+    build_flashinfer_kda_checkpoint_plan,
+)
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 DEVICE = current_platform.device_type
@@ -85,6 +88,22 @@ SPEC_DECODE_IMPLS: dict[str, Callable[..., tuple[torch.Tensor, torch.Tensor]]] =
     "nvidia": fused_recurrent_kda_nvidia,
     "amd": fused_recurrent_kda_amd,
 }
+
+
+def _kda_step_state(**fields) -> KimiK3KDAAttentionBackend:
+    """A KDA backend holding only the per-step state `fields`, the rest unset."""
+    state = KimiK3KDAAttentionBackend.__new__(KimiK3KDAAttentionBackend)
+    names = (
+        *_STEP_FIELDS,
+        "spec_token_start",
+        "non_spec_token_start",
+        "flashinfer_prefill_query_start_loc",
+        "flashinfer_prefill_seq_order",
+        "recoverssm_commit",
+        "recoverssm_context",
+    )
+    vars(state).update(dict.fromkeys(names), replayssm_align_block_size=0, **fields)
+    return state
 
 
 def test_kda_warmup_skips_missing_metadata(monkeypatch):
@@ -1272,7 +1291,7 @@ def test_flashinfer_fused_kda_spec_decode_integration(
             generator=generator,
         )
     ).to(state_dtype)
-    metadata = KimiK3KDAMetadata(
+    metadata = _kda_step_state(
         num_prefills=0,
         num_prefill_tokens=0,
         num_decodes=0,

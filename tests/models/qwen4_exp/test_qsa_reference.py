@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import dataclasses
 import itertools
 import math
 from types import SimpleNamespace
@@ -12,7 +11,7 @@ import torch
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.models.qwen4_exp.common import qsa_indexer as qsa_common
 from vllm.models.qwen4_exp.common.qsa_indexer import (
-    QSAIndexerMetadataBuilder,
+    QSAIndexerBackend,
     qsa_kv_cache_dtype,
 )
 from vllm.models.qwen4_exp.nvidia import (
@@ -395,19 +394,41 @@ def _qsa_sparse_paged_attention_reference(
     return output
 
 
+def _qsa_indexer_backend(
+    spec: AttentionSpec,
+    max_num_batched_tokens: int,
+    max_num_seqs: int = 16,
+    num_speculative_tokens: int | None = None,
+) -> QSAIndexerBackend:
+    speculative_config = (
+        None
+        if num_speculative_tokens is None
+        else SimpleNamespace(
+            num_speculative_tokens=num_speculative_tokens,
+            max_num_new_slots_for_drafting=0,
+        )
+    )
+    cfg = SimpleNamespace(
+        speculative_config=speculative_config,
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=max_num_batched_tokens, max_num_seqs=max_num_seqs
+        ),
+    )
+    return QSAIndexerBackend(spec, ["indexer"], cfg, torch.device("cuda"))  # type: ignore[arg-type]
+
+
 @requires_qsa_metadata_kernels
 def test_qsa_indexer_metadata_marks_cudagraph_padding_inert() -> None:
     device = torch.device("cuda")
-    builder = QSAIndexerMetadataBuilder.__new__(QSAIndexerMetadataBuilder)
-    builder.compress_ratio = 1
-    builder.reorder_batch_threshold = 4
-    builder.is_circular_buffer = False
-    builder.storage_block_size = 64
-    builder.token_to_req_buffer = torch.empty(16, dtype=torch.int32, device=device)
-    builder.slot_mapping_buffer = torch.empty(16, dtype=torch.int64, device=device)
-    builder.logical_positions_buffer = torch.empty(16, dtype=torch.int64, device=device)
-    builder.visible_blocks_buffer = torch.empty(16, dtype=torch.int32, device=device)
-    builder.k_work_metadata_buffer = torch.empty(0, 2, dtype=torch.int32, device=device)
+    backend = _qsa_indexer_backend(
+        MLAAttentionSpec(
+            block_size=64, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+        ),
+        max_num_batched_tokens=16,
+        num_speculative_tokens=3,
+    )
+    assert backend.decode_threshold == 4
     query_start_loc = torch.tensor([0, 4, 8, 12, 12], dtype=torch.int32, device=device)
     token_to_req = torch.tensor([0] * 4 + [1] * 4 + [2] * 4 + [0] * 4, device=device)
     common = SimpleNamespace(
@@ -423,9 +444,9 @@ def test_qsa_indexer_metadata_marks_cudagraph_padding_inert() -> None:
         token_to_req_indices=lambda buffer: buffer.copy_(token_to_req),
     )
 
-    metadata = builder.build(0, common)
+    backend.prepare(common)  # type: ignore[arg-type]
 
-    assert metadata.logical_positions.tolist() == [
+    assert backend.logical_positions.tolist() == [
         64,
         65,
         66,
@@ -443,24 +464,23 @@ def test_qsa_indexer_metadata_marks_cudagraph_padding_inert() -> None:
         -1,
         -1,
     ]
-    assert metadata.slot_mapping.tolist() == list(range(12)) + [-1] * 4
-    assert metadata.visible_blocks.tolist() == [65, 66, 67, 68] * 3 + [0] * 4
+    assert backend.slot_mapping.tolist() == list(range(12)) + [-1] * 4
+    assert backend.visible_blocks.tolist() == [65, 66, 67, 68] * 3 + [0] * 4
 
 
 @requires_qsa_metadata_kernels
 def test_qsa_circular_buffer_metadata_keeps_only_each_requests_suffix() -> None:
     device = torch.device("cuda")
-    builder = QSAIndexerMetadataBuilder.__new__(QSAIndexerMetadataBuilder)
-    builder.compress_ratio = 4
-    builder.reorder_batch_threshold = 1
-    builder.is_circular_buffer = True
-    builder.kv_cache_spec = SimpleNamespace(block_size=4)
-    builder.storage_block_size = 4
-    builder.token_to_req_buffer = torch.empty(16, dtype=torch.int32, device=device)
-    builder.slot_mapping_buffer = torch.empty(16, dtype=torch.int64, device=device)
-    builder.logical_positions_buffer = torch.empty(16, dtype=torch.int64, device=device)
-    builder.visible_blocks_buffer = torch.empty(16, dtype=torch.int32, device=device)
-    builder.k_work_metadata_buffer = torch.empty(0, 2, dtype=torch.int32, device=device)
+    backend = _qsa_indexer_backend(
+        AttentionSpec(
+            block_size=4,
+            num_kv_heads=1,
+            head_size=128,
+            head_size_v=0,
+            dtype=torch.bfloat16,
+        ),
+        max_num_batched_tokens=16,
+    )
     query_start_loc = torch.tensor([0, 7, 13, 13], dtype=torch.int32, device=device)
     token_to_req = torch.tensor([0] * 7 + [1] * 6 + [0] * 3, device=device)
     block_table = torch.tensor([[1], [3], [2]], dtype=torch.int32, device=device)
@@ -477,7 +497,7 @@ def test_qsa_circular_buffer_metadata_keeps_only_each_requests_suffix() -> None:
         token_to_req_indices=lambda buffer: buffer.copy_(token_to_req),
     )
 
-    metadata = builder.build(0, common)
+    backend.prepare(common)  # type: ignore[arg-type]
     expected = [
         -1,
         -1,
@@ -497,11 +517,12 @@ def test_qsa_circular_buffer_metadata_keeps_only_each_requests_suffix() -> None:
         -1,
     ]
 
-    assert metadata.slot_mapping.tolist() == expected
+    assert backend.slot_mapping.tolist() == expected
 
     # A dummy batch puts every request on the null block, which owns no ring.
     block_table.zero_()
-    assert builder.build(0, common).slot_mapping.tolist() == [-1] * 16
+    backend.prepare(common)  # type: ignore[arg-type]
+    assert backend.slot_mapping.tolist() == [-1] * 16
 
 
 @pytest.mark.parametrize("chunk_start", list(range(8)))
@@ -618,18 +639,18 @@ def test_qsa_kv_cache_dtype_honors_skip_layers() -> None:
 @requires_qsa_metadata_kernels
 def test_qsa_compressed_metadata_keeps_dummy_slots_inert() -> None:
     device = torch.device("cuda")
-    builder = QSAIndexerMetadataBuilder.__new__(QSAIndexerMetadataBuilder)
-    builder.compress_ratio = 4
-    builder.reorder_batch_threshold = 1
-    builder.is_circular_buffer = False
-    builder.storage_block_size = 16
-    builder.token_to_req_buffer = torch.empty(8, dtype=torch.int32, device=device)
-    builder.slot_mapping_buffer = torch.empty(8, dtype=torch.int64, device=device)
-    builder.logical_positions_buffer = torch.empty(8, dtype=torch.int64, device=device)
-    builder.visible_blocks_buffer = torch.empty(8, dtype=torch.int32, device=device)
-    # Simulate max_num_seqs exceeding the three live requests below.
-    builder.request_capacity = 8
-    builder.k_work_metadata_buffer = torch.empty(4, 2, dtype=torch.int32, device=device)
+    # max_num_seqs exceeds the three live requests below.
+    backend = _qsa_indexer_backend(
+        MLAAttentionSpec(
+            block_size=64,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.bfloat16,
+            tokens_per_state=4,
+        ),
+        max_num_batched_tokens=8,
+        max_num_seqs=8,
+    )
     query_start_loc = torch.tensor([0, 3, 3, 8], dtype=torch.int32, device=device)
     token_to_req = torch.tensor(
         [0, 0, 0, 2, 2, 2, 2, 2], dtype=torch.int32, device=device
@@ -647,17 +668,17 @@ def test_qsa_compressed_metadata_keeps_dummy_slots_inert() -> None:
         token_to_req_indices=lambda buffer: buffer.copy_(token_to_req),
     )
 
-    metadata = builder.build(0, common)
+    backend.prepare(common)  # type: ignore[arg-type]
 
-    assert metadata.slot_mapping.tolist() == [-1] * 8
-    assert metadata.visible_blocks.tolist() == [1, 1, 1, 2, 2, 2, 2, 3]
-    assert metadata.k_work_metadata.tolist() == [[0, 0], [2, 0], [2, 1], [-1, -1]]
+    assert backend.slot_mapping.tolist() == [-1] * 8
+    assert backend.visible_blocks.tolist() == [1, 1, 1, 2, 2, 2, 2, 3]
+    assert backend.k_work_metadata.tolist() == [[0, 0], [2, 0], [2, 1], [-1, -1]]
 
 
 @requires_qsa_kernels
 @pytest.mark.parametrize("kind", ["circular", "compressed", "uncompressed"])
 def test_qsa_draft_decode_update_cuda_graph(kind: str) -> None:
-    """Captured update_draft_decode_metadata() matches build() on new live inputs."""
+    """Captured update_draft_decode() matches prepare() on new live inputs."""
     num_reqs = 8
     device = torch.device("cuda")
     spec = (
@@ -677,17 +698,8 @@ def test_qsa_draft_decode_update_cuda_graph(kind: str) -> None:
             tokens_per_state=4 if kind == "compressed" else 1,
         )
     )
-    cfg = SimpleNamespace(
-        speculative_config=None,
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=64, max_num_seqs=16),
-    )
-
-    def new_builder() -> QSAIndexerMetadataBuilder:
-        return QSAIndexerMetadataBuilder(spec, ["indexer"], cfg, device)  # type: ignore[arg-type]
-
-    assert QSAIndexerMetadataBuilder.supports_draft_decode_metadata_update
-    builder = new_builder()
+    backend = _qsa_indexer_backend(spec, max_num_batched_tokens=64)
+    assert backend.supports_draft_decode_update
 
     qsl = torch.arange(num_reqs + 1, dtype=torch.int32, device=device)
     seq_lens = torch.empty(num_reqs, dtype=torch.int32, device=device)
@@ -717,14 +729,14 @@ def test_qsa_draft_decode_update_cuda_graph(kind: str) -> None:
             slot_mapping=slots,
         )
 
-    metadata = builder.build(0, make_common(num_reqs, 128, False))
-    builder.update_draft_decode_metadata(metadata)  # Compile before capture.
+    backend.prepare(make_common(num_reqs, 128, False))
+    backend.update_draft_decode()  # Compile before capture.
     torch.accelerator.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        builder.update_draft_decode_metadata(metadata)
+        backend.update_draft_decode()
 
-    fields = [f.name for f in dataclasses.fields(metadata)]
+    fields = [name for name in vars(backend) if not name.startswith("_")]
     # Outputs the replay must rewrite; uncompressed slot_mapping aliases the input.
     outputs = ["token_to_req", "logical_positions", "visible_blocks", "k_work_metadata"]
     if kind != "uncompressed":
@@ -732,12 +744,13 @@ def test_qsa_draft_decode_update_cuda_graph(kind: str) -> None:
     for live, base, unmap_req0 in ((5, 200, True), (5, 204, False), (8, 208, False)):
         common = make_common(live, base, unmap_req0)
         for name in outputs:
-            getattr(metadata, name).fill_(1 << 20)
+            getattr(backend, name).fill_(1 << 20)
         graph.replay()
         torch.accelerator.synchronize()
-        expected = new_builder().build(0, common)
+        expected = _qsa_indexer_backend(spec, max_num_batched_tokens=64)
+        expected.prepare(common)
         for name in fields:
-            actual, want = getattr(metadata, name), getattr(expected, name)
+            actual, want = getattr(backend, name), getattr(expected, name)
             if isinstance(want, torch.Tensor):
                 assert torch.equal(actual, want), name
             else:
@@ -1962,13 +1975,14 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
         block_table_tensor=source_table[:2],
         slot_mapping=slots,
     )
-    builder = owner.get_attn_backend().get_builder_cls()(
+    main = owner.get_attn_backend()(
         owner.get_kv_cache_config(vllm_config).spec,
         [owner.layer_name],
         vllm_config,
         torch.device("cuda"),
     )
-    all_metadata = {owner.layer_name: builder.build(0, common)}
+    main.prepare(common)
+    all_metadata = {owner.layer_name: main}
     for side_cache, table in (
         (owner.indexer.raw_key_cache, torch.tensor([[1], [2]], dtype=torch.int32)),
         (owner.indexer.compressed_key_cache, source_table[:2]),
@@ -1980,9 +1994,11 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
                 num_blocks, 1, spec.num_states, 128, device="cuda", dtype=spec.dtype
             )
         )
-        all_metadata[side_cache.prefix] = QSAIndexerMetadataBuilder(
+        side = QSAIndexerBackend(
             spec, [side_cache.prefix], vllm_config, torch.device("cuda")
-        ).build(0, replace(common, block_table_tensor=table.cuda()))
+        )
+        side.prepare(replace(common, block_table_tensor=table.cuda()))
+        all_metadata[side_cache.prefix] = side
     cache = owner.hisparse_cache
     assert cache is not None
     runtime = cache.runtime

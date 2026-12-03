@@ -10,8 +10,10 @@ import torch
 
 from tests.v1.attention.utils import (
     BatchSpec,
+    backend_forward,
     create_common_attn_metadata,
     create_vllm_config,
+    prepare_backend,
 )
 from vllm.config import set_current_vllm_config
 from vllm.model_executor.kernels.linear.zentorch_utils import has_zentorch_op
@@ -845,9 +847,6 @@ def test_encoder_only_attention_ignores_default_causal(
             head_size=head_size,
             dtype=dtype,
         )
-        builder = layer.get_attn_backend().get_builder_cls()(
-            spec, [layer_name], vllm_config, device
-        )
         common_attn_metadata = create_common_attn_metadata(
             BatchSpec(seq_lens=seq_lens, query_lens=seq_lens),
             block_size,
@@ -857,15 +856,22 @@ def test_encoder_only_attention_ignores_default_causal(
         common_attn_metadata.positions = torch.cat(
             [torch.arange(seq_len) for seq_len in seq_lens]
         )
-        attn_metadata = builder.build(0, common_attn_metadata)
+        backend = prepare_backend(
+            layer.get_attn_backend(),
+            spec,
+            [layer_name],
+            vllm_config,
+            device,
+            common_attn_metadata,
+        )
 
         num_tokens = sum(seq_lens)
         query = torch.randn(num_tokens, num_heads, head_size, dtype=dtype)
         key = torch.randn(num_tokens, num_kv_heads, head_size, dtype=dtype)
         value = torch.randn(num_tokens, num_kv_heads, head_size, dtype=dtype)
         output = torch.empty_like(query)
-        layer.impl.forward(
-            layer, query, key, value, torch.empty(0), attn_metadata, output
+        backend_forward(
+            backend, layer, layer.impl, query, key, value, torch.empty(0), output
         )
 
     ref_output = ref_varlen_encoder_attn(

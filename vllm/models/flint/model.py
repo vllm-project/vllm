@@ -309,14 +309,14 @@ class FlintAttention(nn.Module):
         # and then calls the attention backend directly. Imported here so the
         # module imports on platforms without FlashInfer.
         from vllm.v1.attention.backends.flashinfer import (
+            FlashInferBackend,
             FlashInferImpl,
-            FlashInferMetadata,
             FlashInferTrtllmAPIDecode,
         )
 
         impl = self.attn.impl
         assert isinstance(impl, FlashInferImpl), "Flint requires FlashInfer attention"
-        self._metadata_cls = FlashInferMetadata
+        self._metadata_cls = FlashInferBackend
         self._decode_cls = FlashInferTrtllmAPIDecode
         assert get_current_vllm_config().model_config.dtype == torch.bfloat16
         assert self.attn.kv_cache_dtype in ("auto", "bfloat16")

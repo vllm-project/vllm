@@ -401,11 +401,9 @@ def test_shard_q_round_trip(use_sm, q_dtype, num_decode_tokens):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-def test_indexer_build_survives_next_build(monkeypatch):
-    """Building the next step must not change a step's still-queued uploads."""
-    from vllm.v1.attention.backends.mla.indexer import (
-        DeepseekV32IndexerMetadataBuilder,
-    )
+def test_indexer_prepare_survives_next_prepare(monkeypatch):
+    """Preparing the next step must not change a step's still-queued uploads."""
+    from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
     device = torch.device("cuda")
@@ -417,7 +415,7 @@ def test_indexer_build_survives_next_build(monkeypatch):
     monkeypatch.setattr(
         shardq, "get_tp_group", lambda: SimpleNamespace(world_size=2, rank_in_group=0)
     )
-    builder = DeepseekV32IndexerMetadataBuilder(
+    backend = DeepseekV32IndexerBackend(
         kv_cache_spec=MLAAttentionSpec(
             block_size=64, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
         ),
@@ -434,19 +432,20 @@ def test_indexer_build_survives_next_build(monkeypatch):
         for query_lens in ([3000, 1200], [700, 900])
     ]
 
-    def build_and_read(step):
-        """What the step's forward reads, queued right behind its build."""
-        prefill = builder.build(0, step).prefill
+    def prepare_and_read(step):
+        """What the step's forward reads, queued right behind its prepare."""
+        backend.prepare(step)
+        prefill = backend.prefill
         assert prefill is not None
         indices = prefill.shardq_gather_indices
         assert indices is not None
         chunk = prefill.chunks[0]
         return [t.clone() for t in (indices, chunk.cu_seqlen_ks, chunk.cu_seqlen_ke)]
 
-    expected = [t.cpu() for t in build_and_read(steps[0])]
+    expected = [t.cpu() for t in prepare_and_read(steps[0])]
     torch.cuda._sleep(1 << 30)  # keep the uploads queued
-    queued = build_and_read(steps[0])
-    builder.build(0, steps[1])
+    queued = prepare_and_read(steps[0])
+    backend.prepare(steps[1])
     torch.accelerator.synchronize()
     for got, want in zip(queued, expected):
         torch.testing.assert_close(got.cpu(), want)
@@ -519,19 +518,19 @@ def _check_builder_shardq_route(rank, world, port):
                         ),
                         shardq_eligible=enabled,
                     )
-                builder = FlashMLASparseBackend.get_builder_cls()(
+                backend = FlashMLASparseBackend(
                     layer.get_kv_cache_config(config).spec, [prefix], config, device
                 )
                 assert layer.use_shardq == enabled
-                metadata = builder.build(0, common)
-                assert (metadata.shardq is not None) == enabled
-                assert metadata.prefill is not None
+                backend.prepare(common)
+                assert (backend.shardq is not None) == enabled
+                assert backend.prefill is not None
                 expected = (
                     SparseMLAPrefillRoute.SPARSE_MQA
                     if enabled
                     else SparseMLAPrefillRoute.DENSE_MHA
                 )
-                assert metadata.prefill.route is expected, metadata.prefill.route
+                assert backend.prefill.route is expected, backend.prefill.route
         finally:
             reset_workspace_manager()
             destroy_model_parallel()

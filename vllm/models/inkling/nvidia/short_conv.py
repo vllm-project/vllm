@@ -13,7 +13,7 @@ at its absolute position, reading pre-forward window positions out of the
 paged cache via the block table.
 
 Per-forward metadata (`block_table` / `slot_mapping` / `seq_idx` /
-`query_start`) is built once by `InklingSconvMetadataBuilder` and published under
+`query_start`) is built once by `InklingSconvBackend` and published under
 the owner's prefix in the forward context; the absolute `positions` are
 threaded in from the model. The insert + conv run in a single `fused_sconv`
 launch (same path for prefill / decode / mixed / spec). All inputs are
@@ -32,7 +32,7 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.utils import set_weight_attrs
 
 from .ops import fused_sconv
-from .sconv_swa_attn import InklingConvState, InklingSconvMetadata
+from .sconv_swa_attn import InklingConvState, InklingSconvBackend
 
 
 class InklingShortConv(nn.Module):
@@ -65,7 +65,7 @@ class InklingShortConv(nn.Module):
         m = attn_metadata.get(self.owner.prefix)
         if m is None:
             return x
-        assert isinstance(m, InklingSconvMetadata)
+        assert isinstance(m, InklingSconvBackend)
         cache = self.owner.kv_cache
         if cache.numel() == 0:
             # Cache not yet bound (profiling before KV alloc): identity.

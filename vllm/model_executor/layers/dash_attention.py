@@ -7,7 +7,7 @@ generated tokens are visible only in the local output window.
 """
 
 import math
-from dataclasses import dataclass, fields, replace
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -20,11 +20,7 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.rswa_attention import RSWAAttention
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
 from vllm.v1.attention.backend import CommonAttentionMetadata
-from vllm.v1.attention.backends.triton_attn import (
-    TritonAttentionBackend,
-    TritonAttentionMetadata,
-    TritonAttentionMetadataBuilder,
-)
+from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 
 
 class RouterNorm(nn.Module):
@@ -321,46 +317,26 @@ TOKEN_ROLES_KEY = "unlimited_ocr2_token_roles"
 PAGE_POSITIONS_KEY = "unlimited_ocr2_page_positions"
 
 
-@dataclass
-class DASHAttentionMetadata(TritonAttentionMetadata):
-    requests: tuple[tuple[int, int, int, int], ...] = ()
-
-
-class DASHAttentionMetadataBuilder(TritonAttentionMetadataBuilder):
-    def build(
+class DASHAttentionBackend(TritonAttentionBackend):
+    def prepare(
         self,
-        common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> DASHAttentionMetadata:
-        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
-        requests: tuple[tuple[int, int, int, int], ...] = ()
-        if metadata.max_query_len > 1:
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        super().prepare(common_attn_metadata, for_cudagraph_capture, **kwargs)
+        self.requests: tuple[tuple[int, int, int, int], ...] = ()
+        if self.max_query_len > 1 and not for_cudagraph_capture:
             starts = common_attn_metadata.query_start_loc_cpu.tolist()
             lengths_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
             assert lengths_cpu is not None
             # OCR2 rejects speculative decoding, so these CPU lengths are exact.
             lengths = lengths_cpu.tolist()
-            requests = tuple(
+            self.requests = tuple(
                 (request, starts[request], starts[request + 1], length)
                 for request, length in enumerate(lengths)
                 if length > 0 and starts[request + 1] > starts[request]
             )
-        triton_fields = {f.name: getattr(metadata, f.name) for f in fields(metadata)}
-        return DASHAttentionMetadata(**triton_fields, requests=requests)
-
-    def build_for_cudagraph_capture(
-        self, common_attn_metadata: CommonAttentionMetadata
-    ) -> DASHAttentionMetadata:
-        metadata = super().build_for_cudagraph_capture(common_attn_metadata)
-        assert isinstance(metadata, DASHAttentionMetadata)
-        return replace(metadata, requests=())
-
-
-class DASHAttentionBackend(TritonAttentionBackend):
-    @staticmethod
-    def get_builder_cls() -> type[DASHAttentionMetadataBuilder]:
-        return DASHAttentionMetadataBuilder
 
 
 class DASHAttention(nn.Module):
@@ -449,7 +425,7 @@ class DASHAttention(nn.Module):
             return
         assert isinstance(all_metadata, dict)
         metadata = all_metadata[self.attn.layer_name]
-        assert isinstance(metadata, DASHAttentionMetadata)
+        assert isinstance(metadata, DASHAttentionBackend)
         assert roles is not None
         assert isinstance(context.slot_mapping, dict)
         slots = context.slot_mapping[self.attn.layer_name]

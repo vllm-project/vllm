@@ -340,7 +340,7 @@ class AttentionGroup:
             for_cudagraph_capture,
             **kwargs,
         )
-        return instance.attn_metadata
+        return instance.forward_context_entry
 
     def prepare_from(
         self,
@@ -348,11 +348,14 @@ class AttentionGroup:
         block_table: torch.Tensor,
         slot_mapping: torch.Tensor,
         ubatch_idx: int = 0,
+        **kwargs: Any,
     ) -> Any:
         """Like `prepare`, taking the step's state from `source`."""
         instance = self.instances[ubatch_idx]
-        instance.prepare_from(source.instances[ubatch_idx], block_table, slot_mapping)
-        return instance.attn_metadata
+        instance.prepare_from(
+            source.instances[ubatch_idx], block_table, slot_mapping, **kwargs
+        )
+        return instance.forward_context_entry
 
     def _with_kernel_block_table(
         self, common_attn_metadata: CommonAttentionMetadata, ubatch_idx: int = 0

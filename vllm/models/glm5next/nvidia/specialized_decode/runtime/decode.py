@@ -14,7 +14,10 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.moe_output import MoEOutput
 from vllm.model_executor.layers.mhc import hc_contract, hc_expand
-from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
+from vllm.v1.attention.backends.mla.indexer import (
+    DeepseekV32IndexerBackend,
+    KpoolTailBackend,
+)
 
 from ..linear import planned_step
 from ..policy import Policy
@@ -65,7 +68,7 @@ def is_decode(md, q: int, b: int) -> bool:
     The DSA indexer metadata files q-token verify rows either as decodes or as
     short prefills (the stock indexer runs them that way inside FULL verify
     graphs too); both are uniform verify steps."""
-    if q > 1 and isinstance(md, DeepseekV32IndexerMetadata):
+    if q > 1 and isinstance(md, (DeepseekV32IndexerBackend, KpoolTailBackend)):
         if md.num_prefills:
             rows = md.num_prefills * q
             return not md.num_decodes and rows == md.num_prefill_tokens == b

@@ -20,7 +20,6 @@ import vllm.v1.hisparse.binding as attn_utils_module
 import vllm.v1.hisparse.runtime as hisparse_runtime_module
 from tests.v1.attention.utils import (
     BatchSpec,
-    backend_instance,
     create_common_attn_metadata,
     dense_kv_cache_views,
 )
@@ -527,11 +526,9 @@ def test_flashinfer_sparse_full_graphs_exclude_prefill_keep_varlen_decode(
         block_size=64, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
     )
     group = AttentionGroup(backend, ["target"], spec, 0)
-    group.instances = [
-        backend_instance(
-            backend, object.__new__(backend.get_builder_cls()), spec, config
-        )
-    ]
+    instance: Any = object.__new__(backend)
+    instance.vllm_config = config
+    group.instances = [instance]
     groups = [[group]]
     support = get_attn_cg_support(groups, config)
     compilation = CompilationConfig(cudagraph_mode=CUDAGraphMode.FULL)
@@ -572,12 +569,12 @@ def test_flashinfer_sparse_full_graphs_exclude_prefill_keep_varlen_decode(
     ids=["flashmla", "flashinfer_mla", "swa_flashinfer", "swa_flashmla", "compressor"],
 )
 @pytest.mark.parametrize("num_speculative_tokens", [0, 7])
-def test_dsv41_sparse_builders_keep_varlen_decode_graphs_only(
+def test_dsv41_sparse_backends_keep_varlen_decode_graphs_only(
     module_name, backend_name, num_speculative_tokens
 ):
-    """DSV4.1 sparse builders graph varlen decode but not prefill (#59970).
+    """DSV4.1 sparse backends graph varlen decode but not prefill (#59970).
 
-    Prefill metadata is not graph-safe, so FULL capture must degrade to uniform
+    Prefill state is not graph-safe, so FULL capture must degrade to uniform
     decode batches sized by the speculation width instead of every batch.
     """
     backend = getattr(importlib.import_module(module_name), backend_name)
@@ -591,11 +588,9 @@ def test_dsv41_sparse_builders_keep_varlen_decode_graphs_only(
         block_size=64, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
     )
     group = AttentionGroup(backend, ["target"], spec, 0)
-    group.instances = [
-        backend_instance(
-            backend, object.__new__(backend.get_builder_cls()), spec, config
-        )
-    ]
+    instance: Any = object.__new__(backend)
+    instance.vllm_config = config
+    group.instances = [instance]
     groups = [[group]]
 
     support = get_attn_cg_support(groups, config)
@@ -1342,7 +1337,7 @@ def test_packed_compressed_group_gets_kernel_block_table():
         kernel_block_size=1024,
         kv_cache_group=_kv_cache_group(group),
     )
-    assert group.instances[0].metadata_builder.kv_cache_spec.block_size == 256
+    assert group.instances[0].kv_cache_spec.block_size == 256
 
     backing = torch.arange(3 * stride_rows).repeat_interleave(row)
     manager = backing.view(3, 1, stride_rows, row)[:, :, :256]
@@ -1448,7 +1443,7 @@ def test_packed_token_cache_without_slot_mapping_is_split():
 
     table = group.prepare(metadata)
 
-    assert group.instances[0].metadata_builder.kv_cache_spec.block_size == 64
+    assert group.instances[0].kv_cache_spec.block_size == 64
     second_block = pages[table[0, 16:], 0].flatten(0, 1)
     assert torch.equal(second_block, manager[2, 0])
 

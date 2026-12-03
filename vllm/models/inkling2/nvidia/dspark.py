@@ -32,7 +32,6 @@ from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionBackend,
     FlashAttentionImpl,
-    FlashAttentionMetadata,
 )
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 
@@ -179,11 +178,11 @@ class Inkling2DraftSelfAttention(nn.Module):
             persistent=False,
         )
 
-    def _metadata(self) -> FlashAttentionMetadata | None:
+    def _metadata(self) -> FlashAttentionBackend | None:
         attn_metadata = get_forward_context().attn_metadata
         if not isinstance(attn_metadata, dict) or self.attn.kv_cache.numel() == 0:
             return None
-        return cast(FlashAttentionMetadata, attn_metadata[self.attn.layer_name])
+        return cast(FlashAttentionBackend, attn_metadata[self.attn.layer_name])
 
     def _write_kv(
         self, k: torch.Tensor, v: torch.Tensor, slot_mapping: torch.Tensor

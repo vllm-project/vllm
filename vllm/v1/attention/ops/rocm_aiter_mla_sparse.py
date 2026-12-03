@@ -25,7 +25,7 @@ from vllm.utils.torch_utils import (
     direct_register_custom_op,
 )
 from vllm.v1.attention.backends.mla.indexer import (
-    DeepseekV32IndexerMetadata,
+    DeepseekV32IndexerBackend,
     DeepseekV32IndexerPrefillMetadata,
 )
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
@@ -1533,7 +1533,7 @@ def rocm_aiter_sparse_attn_indexer(
             cache_layout=cache_layout,
         )
     layer_attn_metadata = attn_metadata[k_cache_prefix]
-    assert isinstance(layer_attn_metadata, DeepseekV32IndexerMetadata)
+    assert isinstance(layer_attn_metadata, DeepseekV32IndexerBackend)
     assert topk_indices_buffer is not None
     assert scale_fmt is not None
     slot_mapping = layer_attn_metadata.slot_mapping

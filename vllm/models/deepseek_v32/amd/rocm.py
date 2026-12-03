@@ -8,7 +8,7 @@ import torch
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
+from vllm.model_executor.layers.attention.mla_attention import MLACommonBackend
 from vllm.model_executor.layers.sparse_attn_indexer import (
     SparseAttnIndexer,
     should_skip_indexer_scoring,
@@ -180,13 +180,13 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
         forward_context = get_forward_context()
         attn_metadata_raw = forward_context.attn_metadata
         if isinstance(attn_metadata_raw, dict):
-            attn_metadata = attn_metadata_raw.get(self.layer_name)
+            layer_metadata = attn_metadata_raw.get(self.layer_name)
         elif isinstance(attn_metadata_raw, list):
-            attn_metadata = attn_metadata_raw[0].get(self.layer_name)
+            layer_metadata = attn_metadata_raw[0].get(self.layer_name)
         else:
-            attn_metadata = attn_metadata_raw
+            layer_metadata = attn_metadata_raw
 
-        attn_metadata = cast(MLACommonMetadata | None, attn_metadata)
+        attn_metadata = cast(MLACommonBackend | None, layer_metadata)
 
         slot_mapping = forward_context.slot_mapping
         assert isinstance(slot_mapping, dict)
@@ -334,15 +334,13 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
             )
             return
 
-        num_actual = attn_metadata.num_actual_tokens  # type: ignore[attr-defined]
+        num_actual = attn_metadata.num_actual_tokens
         kv_cache = self.kv_cache
         if self._fp8_kv_needs_view:
             kv_cache = kv_cache.view(current_platform.fp8_dtype())
 
         q_for_attn = self._build_q_for_attn(ql_nope, mqa_q, num_actual)
-        attn_out, _ = self.impl.forward_mqa(  # type: ignore[attr-defined]
-            q_for_attn, kv_cache, attn_metadata, self
-        )
+        attn_out, _ = self._forward_mqa(q_for_attn, kv_cache, attn_metadata)
 
         self._compute_uv_out(attn_out, output, num_actual)
         if self.use_pcp and num_actual < output.shape[0]:

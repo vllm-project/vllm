@@ -3,7 +3,7 @@
 """Attention layer with AiterFlashAttention."""
 
 from dataclasses import dataclass, field, replace
-from typing import ClassVar
+from typing import Any, ClassVar, Final
 
 import torch
 
@@ -31,10 +31,10 @@ from vllm.v1.attention.backend import (
     AttentionCGSupport,
     AttentionImpl,
     AttentionLayer,
-    AttentionMetadataBuilder,
     AttentionType,
     CommonAttentionMetadata,
     MultipleOf,
+    decode_threshold,
 )
 from vllm.v1.attention.backends.utils import (
     split_decodes_prefills_and_extends,
@@ -407,48 +407,12 @@ class AiterKVSharingMetadata:
     seq_starts: torch.Tensor
 
 
-@dataclass
-class AiterFlashAttentionMetadata:
-    # NOTE(sang): Definition of context_len, query_len, and seq_len.
-    # |---------- N-1 iteration --------|
-    # |---------------- N iteration ---------------------|
-    # |- tokenA -|......................|-- newTokens ---|
-    # |---------- context_len ----------|
-    # |-------------------- seq_len ---------------------|
-    #                                   |-- query_len ---|
-
-    num_actual_tokens: int  # Number of tokens excluding padding.
-    query_start_loc: torch.Tensor
-    max_seq_len: int
-    seq_lens: torch.Tensor
-    slot_mapping: torch.Tensor
-    block_table: torch.Tensor
-    causal: bool
-
-    # prefill and decode split
-    num_decodes: int
-    num_decode_tokens: int
-    num_prefills: int
-    num_extends: int
-    num_extend_tokens: int
-
-    decode_metadata: AiterFlashAttentionDecodeMetadata | None
-    prefill_metadata: AiterFlashAttentionPrefillMetadata | None
-    extend_metadata: AiterFlashAttentionChunkPrefillMetadata | None
-
-    # Only for fp8 shuffle layout kv cache, we allocate kv_scale for each layer
-    # since we might integrate per token quant for kv cache in the future.
-    k_scale: dict[str, torch.Tensor] | None
-    v_scale: dict[str, torch.Tensor] | None
-    kv_sharing_metadata: AiterKVSharingMetadata | None = None
-
-
 @dataclass(slots=True)
 class AsmKvScaleTables:
     """Dense per-slot scale tables the asm decode kernel reads for an fp8 cache.
 
     One table per distinct (device, shape, scale), shared by every layer and
-    every metadata builder in the process, so the target and draft models with
+    every backend instance in the process, so the target and draft models with
     equal scales reuse a single allocation. Tables are constants: never write
     to one in place; a per-token or dynamic scale needs its own buffer.
     """
@@ -484,7 +448,7 @@ class AiterFlashAttentionExtendKernel(
     """Warm the AITER varlen kernels that only an extend step reaches.
 
     An extend is a prefill over cached tokens: a chunked-prefill continuation
-    or a prefix-cache hit. `AiterFlashAttentionImpl.extend_forward` attends the
+    or a prefix-cache hit. `AiterFlashAttentionBackend._extend_forward` attends the
     new tokens causally and each gathered context chunk non-causally, both
     returning the LSE so `merge_attn_states` can combine them. A new prompt
     makes one causal call without the LSE, so it never selects these variants.
@@ -534,7 +498,7 @@ class AiterFlashAttentionExtendKernel(
                 has_sinks=has_sinks,
             )
 
-        # `extend_forward` passes the sinks to the causal call only, so each
+        # `_extend_forward` passes the sinks to the causal call only, so each
         # context chunk's LSE does not count them twice on merge.
         return [key(True, has_sinks), key(False, False)]
 
@@ -595,437 +559,6 @@ class AiterFlashAttentionExtendKernel(
 _AITER_FA_EXTEND_KERNEL = AiterFlashAttentionExtendKernel()
 
 
-class AiterFlashAttentionMetadataBuilder(
-    AttentionMetadataBuilder[AiterFlashAttentionMetadata]
-):
-    _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
-
-    asm_kv_scale_tables: ClassVar[AsmKvScaleTables] = AsmKvScaleTables()
-
-    def __init__(
-        self,
-        kv_cache_spec: AttentionSpec,
-        layer_names: list[str],
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-
-        self.model_config = vllm_config.model_config
-        self.parallel_config = vllm_config.parallel_config
-        self.cache_config = vllm_config.cache_config
-
-        self.num_heads_q = self.model_config.get_num_attention_heads(
-            self.parallel_config
-        )
-        self.num_heads_kv = self.model_config.get_num_kv_heads(self.parallel_config)
-        self.headdim = self.model_config.get_head_size()
-        self.block_size = kv_cache_spec.block_size
-        # Sliding window size to be used with the AOT scheduler will be
-        # populated on first build() call.
-        self.aot_sliding_window: tuple[int, int] | None = None
-        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
-
-        sliding_window_configs: set[tuple[int, int] | None] = set()
-        kv_sharing_shape = None
-        self._verify_kv_heads: int | None = None
-        swa_tables_needed = False
-        layers = get_layers_from_vllm_config(self.vllm_config, Attention)
-        for name, layer in layers.items():
-            if name not in layer_names:
-                continue
-            assert isinstance(layer.impl, AiterFlashAttentionImpl), (
-                "Aiter Flash Attention Metadata Builder can only be used "
-                "with Aiter Flash Attention Impl."
-            )
-            sliding_window_configs.add(layer.impl.sliding_window)
-            if vllm_config.kernel_config.enable_jit_warmup:
-                _AITER_FA_EXTEND_KERNEL.register_warmup(
-                    dtype=self.model_config.dtype,
-                    head_dim=layer.impl.head_size,
-                    num_qo_heads=layer.impl.num_heads,
-                    num_kv_heads=layer.impl.num_kv_heads,
-                    sliding_window=layer.impl.sliding_window,
-                    has_alibi=layer.impl.alibi_slopes is not None,
-                    has_sinks=layer.impl.sinks is not None,
-                )
-            if layer.impl._fast_verify and layer.impl.sliding_window[0] == -1:
-                self._verify_kv_heads = layer.impl.num_kv_heads
-            if layer.impl.sliding_window[0] != -1 and not layer.impl._fast_verify:
-                swa_tables_needed = True
-            if (
-                layer.kv_sharing_target_layer_name is not None
-                or layer.kv_cache_update_bypass
-            ):
-                kv_sharing_shape = (layer.impl.num_kv_heads, layer.impl.head_size)
-
-        while len(sliding_window_configs) > 0:
-            sliding_window_config = sliding_window_configs.pop()
-            if sliding_window_config is not None and sliding_window_config[0] != -1:
-                assert self.aot_sliding_window is None, (
-                    "Aiter Flash ATTENTION can only support one valid sliding window!"
-                )
-                self.aot_sliding_window = sliding_window_config
-
-        # Persistent so full CUDA graphs keep reading the same storage. Layers on
-        # the `rocm_gqa_verify` kernels apply the window themselves.
-        self._swa_block_table: torch.Tensor | None = None
-        self._swa_seq_lens: torch.Tensor | None = None
-        self._swa_block_offsets: torch.Tensor | None = None
-        if self.aot_sliding_window is not None and swa_tables_needed:
-            window = self.aot_sliding_window[0] + 1
-            num_window_blocks = cdiv(window, self.block_size) + 1
-            max_num_reqs = vllm_config.scheduler_config.max_num_seqs
-            self._swa_block_table = torch.zeros(
-                (max_num_reqs, num_window_blocks), dtype=torch.int32, device=device
-            )
-            self._swa_seq_lens = torch.zeros(
-                max_num_reqs, dtype=torch.int32, device=device
-            )
-            self._swa_block_offsets = torch.arange(
-                num_window_blocks, dtype=torch.int64, device=device
-            )
-
-        self._verify_map_buffers = (
-            None
-            if self._verify_kv_heads is None
-            else rocm_gqa_verify.map_buffers(
-                vllm_config.scheduler_config.max_num_seqs, device
-            )
-        )
-
-        self.extend_workspace = torch.empty(
-            [2, _CP_TOKENS_PER_ITER_ROCM, self.num_heads_kv, self.headdim],
-            dtype=self.model_config.dtype,
-            device=device,
-        )
-        self.k_scale: dict[str, torch.Tensor] | None = None
-        self.v_scale: dict[str, torch.Tensor] | None = None
-        self.kv_sharing_workspace: torch.Tensor | None = None
-        if kv_sharing_shape is not None:
-            self.kv_sharing_workspace = torch.empty(
-                (
-                    2,
-                    vllm_config.scheduler_config.max_num_batched_tokens,
-                    *kv_sharing_shape,
-                ),
-                dtype=self.model_config.dtype,
-                device=device,
-            )
-
-    def _build_swa_decode_tables(
-        self,
-        block_table: torch.Tensor,
-        seq_lens: torch.Tensor,
-        num_decodes: int,
-        max_seq_len: int,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, int]:
-        """Trim the decode block table to the sliding window.
-
-        Exact: the kernel's window mask drops the leading tokens of the first
-        kept block, and RoPE is already applied in the cache.
-        """
-        if (
-            self._swa_block_table is None
-            or self.aot_sliding_window is None
-            or num_decodes > self._swa_block_table.shape[0]
-        ):
-            return None, None, 0
-        assert self._swa_seq_lens is not None and self._swa_block_offsets is not None
-        window = self.aot_sliding_window[0] + 1
-        lens = seq_lens[:num_decodes]
-        first_block = (lens - window).clamp_(min=0) // self.block_size
-        index = (self._swa_block_offsets + first_block[:, None]).clamp_(
-            max=block_table.shape[1] - 1
-        )
-        swa_block_table = self._swa_block_table[:num_decodes]
-        torch.gather(block_table[:num_decodes], 1, index, out=swa_block_table)
-        swa_seq_lens = self._swa_seq_lens[:num_decodes]
-        torch.sub(lens, first_block, alpha=self.block_size, out=swa_seq_lens)
-        return (
-            swa_block_table,
-            swa_seq_lens,
-            min(max_seq_len, window + self.block_size - 1),
-        )
-
-    def build_for_cudagraph_capture(
-        self, common_attn_metadata: CommonAttentionMetadata
-    ):
-        return self.build(
-            common_prefix_len=0, common_attn_metadata=common_attn_metadata
-        )
-
-    def _build_asm_kv_scale_tables(self) -> None:
-        # Only for fp8 shuffle kv cache: the asm decode kernel reads a dense
-        # [num_blocks, num_kv_heads, block_size] scale table per layer. Map each
-        # layer to the shared table for its scale once the KV cache is bound.
-        if (
-            self.k_scale is not None
-            or not rocm_aiter_ops.is_shuffle_kv_cache_enabled()
-            or not is_quantized_kv_cache(self.vllm_config.cache_config.cache_dtype)
-        ):
-            return
-        attn_layers = self.vllm_config.compilation_config.static_forward_context
-        k_scale_tables: dict[str, torch.Tensor] = {}
-        v_scale_tables: dict[str, torch.Tensor] = {}
-        for layer_name in self.layer_names:
-            layer = attn_layers[layer_name]
-            num_blocks = layer.kv_cache.shape[0]
-            k_scale_tables[layer_name] = self.asm_kv_scale_tables.get(
-                self.device,
-                num_blocks,
-                self.num_heads_kv,
-                self.block_size,
-                layer._k_scale_float,
-            )
-            v_scale_tables[layer_name] = self.asm_kv_scale_tables.get(
-                self.device,
-                num_blocks,
-                self.num_heads_kv,
-                self.block_size,
-                layer._v_scale_float,
-            )
-        self.k_scale, self.v_scale = k_scale_tables, v_scale_tables
-
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> "AiterFlashAttentionMetadata":
-        assert self.reorder_batch_threshold is not None
-        split_ret = split_decodes_prefills_and_extends(
-            common_attn_metadata,
-            decode_threshold=self.reorder_batch_threshold,
-        )
-        self._build_asm_kv_scale_tables()
-        (
-            num_decodes,
-            num_extends,
-            num_prefills,
-            num_decode_tokens,
-            num_extend_tokens,
-            _,
-        ) = split_ret
-
-        query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
-
-        with gpu_sync_allowed():
-            # Only copy seq_lens to CPU when prefill or extend is present to avoid a
-            # blocking device→host transfer.
-            seq_lens = (
-                common_attn_metadata.seq_lens.cpu()
-                if num_prefills > 0 or num_extends > 0
-                else None
-            )
-
-        query_lens_cpu = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
-
-        kv_sharing_metadata = None
-        if self.kv_sharing_workspace is not None and seq_lens is not None:
-            query_lens = query_lens_cpu[num_decodes:]
-            token_to_batch = torch.repeat_interleave(
-                torch.arange(len(query_lens), dtype=torch.int32, device="cpu"),
-                query_lens,
-            )
-            query_start_loc = common_attn_metadata.query_start_loc[num_decodes:]
-            kv_sharing_metadata = AiterKVSharingMetadata(
-                workspace=self.kv_sharing_workspace,
-                query_start_loc=query_start_loc - query_start_loc[0],
-                token_to_batch=async_tensor_h2d(token_to_batch, self.device),
-                seq_starts=async_tensor_h2d(
-                    seq_lens[num_decodes:] - query_lens, self.device
-                ),
-            )
-
-        decode_metadata = None
-        if num_decodes > 0:
-            decode_max_query_len = query_lens_cpu[:num_decodes].max().item()
-            swa_block_table, swa_seq_lens, swa_max_seq_len = None, None, 0
-            if decode_max_query_len == 1:
-                swa_block_table, swa_seq_lens, swa_max_seq_len = (
-                    self._build_swa_decode_tables(
-                        common_attn_metadata.block_table_tensor,
-                        common_attn_metadata.seq_lens,
-                        num_decodes,
-                        common_attn_metadata.max_seq_len,
-                    )
-                )
-            verify_map = None
-            if (
-                self._verify_map_buffers is not None
-                and self._verify_kv_heads is not None
-                and rocm_gqa_verify.uniform_query_len(
-                    num_decodes, num_decode_tokens, decode_max_query_len
-                )
-            ):
-                verify_map = rocm_gqa_verify.verify_map(
-                    common_attn_metadata.seq_lens[:num_decodes],
-                    self._verify_kv_heads,
-                    self._verify_map_buffers,
-                )
-            decode_metadata = AiterFlashAttentionDecodeMetadata(
-                max_query_len=decode_max_query_len,
-                swa_block_table=swa_block_table,
-                swa_seq_lens=swa_seq_lens,
-                swa_max_seq_len=swa_max_seq_len,
-                verify_map=verify_map,
-            )
-
-        prefill_metadata = None
-        if num_prefills > 0:
-            assert seq_lens is not None
-            query_lens_for_prefill = query_lens_cpu[num_decodes + num_extends :]
-            query_start_loc_device = common_attn_metadata.query_start_loc[
-                num_decodes + num_extends :
-            ]
-            prefill_metadata = AiterFlashAttentionPrefillMetadata(
-                max_query_len=query_lens_for_prefill.max().item(),
-                max_seq_len=seq_lens[num_decodes + num_extends :].max().item(),
-                query_start_loc=query_start_loc_device - query_start_loc_device[0],
-            )
-
-        extend_metadata = None
-        if num_extends > 0:
-            assert seq_lens is not None
-            num_extends_slice = slice(num_decodes, num_decodes + num_extends)
-            query_lens_for_extend = query_lens_cpu[num_extends_slice]
-            seq_lens_for_extend = seq_lens[num_extends_slice]
-            computed_kv_lens = seq_lens_for_extend - query_lens_for_extend
-            swa_metadata = None
-            if self.aot_sliding_window is not None:
-                swa_seqlen_for_extend = torch.minimum(
-                    seq_lens_for_extend,
-                    query_lens_for_extend + self.aot_sliding_window[0] + 1,
-                )
-                cu_seq_lens = torch.zeros(
-                    num_extends + 1,
-                    dtype=torch.int32,
-                    device=seq_lens_for_extend.device,
-                    pin_memory=True,
-                )
-                torch.cumsum(
-                    swa_seqlen_for_extend,
-                    dim=0,
-                    dtype=cu_seq_lens.dtype,
-                    out=cu_seq_lens[1:],
-                )
-                token_to_seq = torch.arange(
-                    0,
-                    num_extends,
-                    dtype=torch.int32,
-                    device=seq_lens_for_extend.device,
-                )
-                token_to_seq = torch.repeat_interleave(
-                    token_to_seq, swa_seqlen_for_extend
-                )
-                fetched_shape = cu_seq_lens[-1].item()
-                # TODO(ganyi): Maybe reuse these 2 buffer from extend_workspace
-                swa_workspace = torch.empty(
-                    (2, fetched_shape, self.num_heads_kv, self.headdim),
-                    dtype=self.vllm_config.model_config.dtype,
-                    device=self.device,
-                )
-
-                seq_starts = seq_lens_for_extend - swa_seqlen_for_extend
-                max_seqlen_k = swa_seqlen_for_extend.max().item()
-                total_tokens = cu_seq_lens[-1].item()
-
-                swa_metadata = AiterChunkSlidingWindowMetadata(
-                    swa_cu_seqlens=cu_seq_lens.to(self.device, non_blocking=True),
-                    swa_seq_starts=async_tensor_h2d(seq_starts, self.device),
-                    swa_token_to_batch=async_tensor_h2d(token_to_seq, self.device),
-                    swa_max_seqlens=max_seqlen_k,
-                    swa_total_tokens=total_tokens,
-                    swa_workspace=swa_workspace,
-                )
-
-            # Split the workspace only among extends that have context to read.
-            num_extends_with_context = max(int((computed_kv_lens > 0).sum()), 1)
-            max_context_chunk = _CP_TOKENS_PER_ITER_ROCM // num_extends_with_context
-            num_chunks = cdiv(computed_kv_lens.max().item(), max_context_chunk)
-
-            chunk_starts = (
-                torch.arange(num_chunks, dtype=torch.int32)
-                .unsqueeze(1)
-                .expand(-1, num_extends)
-                * max_context_chunk
-            )
-            chunk_ends = torch.min(
-                computed_kv_lens.unsqueeze(0), chunk_starts + max_context_chunk
-            )
-            chunk_seq_lens = chunk_ends - chunk_starts
-            chunk_seq_lens.clamp_(min=0)  # [num_chunks, num_extends]
-            cu_seq_lens_cpu = torch.zeros(
-                [num_chunks, num_extends + 1], dtype=torch.int32, pin_memory=True
-            )
-            torch.cumsum(
-                chunk_seq_lens, dim=1, out=cu_seq_lens_cpu[:, 1:], dtype=torch.int32
-            )
-            # Avoid .max() on an empty tensor when there is no context
-            # (num_chunks == 0, e.g. Whisper encoder's first pass).
-            max_cum_tokens = (
-                cu_seq_lens_cpu[:, -1].max().item() if num_chunks > 0 else 0
-            )
-
-            range_idx = torch.arange(max_cum_tokens, dtype=torch.int32)[None, None, :]
-            idx_to_batch_tensor = range_idx == cu_seq_lens_cpu[:, 1:][:, :, None]
-            idx_to_batch_tensor = idx_to_batch_tensor.sum(
-                dim=1
-            )  # [num_chunks, max_cum_tokens]
-            token_to_batch_tensor = torch.cumsum(idx_to_batch_tensor, dim=1)
-
-            chunk_context_metadata = AiterChunkContextMetadata(
-                workspace=self.extend_workspace,
-                cu_seq_lens_chunk=cu_seq_lens_cpu.to(self.device, non_blocking=True),
-                chunk_starts=async_tensor_h2d(chunk_starts, self.device),
-                token_to_batch=async_tensor_h2d(token_to_batch_tensor, self.device),
-                max_seq_lens=chunk_seq_lens.max(dim=1).values.tolist(),
-                num_chunks=num_chunks,
-                total_token_per_batch=cu_seq_lens_cpu[:, -1].tolist(),
-                swa_metadata=swa_metadata,
-            )
-
-            query_start_loc_device = common_attn_metadata.query_start_loc[
-                num_decodes : num_decodes + num_extends + 1
-            ]
-            seq_lens_device = common_attn_metadata.seq_lens[num_extends_slice]
-            cu_seq_lens = torch.zeros(
-                num_extends + 1, dtype=torch.int32, device=seq_lens_device.device
-            )
-            torch.cumsum(
-                seq_lens_device, dim=0, dtype=cu_seq_lens.dtype, out=cu_seq_lens[1:]
-            )
-            extend_metadata = AiterFlashAttentionChunkPrefillMetadata(
-                max_query_len=query_lens_for_extend.max().item(),
-                max_seq_len=seq_lens[num_extends_slice].max().item(),
-                query_start_loc=query_start_loc_device - query_start_loc_device[0],
-                chunk_context_metadata=chunk_context_metadata,
-            )
-
-        attn_metadata = AiterFlashAttentionMetadata(
-            num_actual_tokens=common_attn_metadata.num_actual_tokens,
-            query_start_loc=common_attn_metadata.query_start_loc,
-            max_seq_len=common_attn_metadata.max_seq_len,
-            seq_lens=common_attn_metadata.seq_lens,
-            block_table=common_attn_metadata.block_table_tensor,
-            causal=common_attn_metadata.causal,
-            slot_mapping=common_attn_metadata.slot_mapping,
-            num_decodes=num_decodes,
-            num_decode_tokens=num_decode_tokens,
-            num_prefills=num_prefills,
-            num_extends=num_extends,
-            num_extend_tokens=num_extend_tokens,
-            decode_metadata=decode_metadata,
-            prefill_metadata=prefill_metadata,
-            extend_metadata=extend_metadata,
-            k_scale=self.k_scale,
-            v_scale=self.v_scale,
-            kv_sharing_metadata=kv_sharing_metadata,
-        )
-        return attn_metadata
-
-
 class AiterFlashAttentionBackend(AttentionBackend):
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
 
@@ -1076,10 +609,6 @@ class AiterFlashAttentionBackend(AttentionBackend):
     @staticmethod
     def get_impl_cls() -> type["AiterFlashAttentionImpl"]:
         return AiterFlashAttentionImpl
-
-    @staticmethod
-    def get_builder_cls() -> type["AiterFlashAttentionMetadataBuilder"]:
-        return AiterFlashAttentionMetadataBuilder
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
@@ -1138,6 +667,981 @@ class AiterFlashAttentionBackend(AttentionBackend):
     @classmethod
     def supports_non_causal(cls) -> bool:
         return True
+
+    asm_kv_scale_tables: ClassVar[AsmKvScaleTables] = AsmKvScaleTables()
+
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        model_config = vllm_config.model_config
+        max_num_reqs = vllm_config.scheduler_config.max_num_seqs
+
+        self.num_heads_kv: Final = kv_cache_spec.num_kv_heads
+        self.headdim: Final = kv_cache_spec.head_size
+        self.block_size: Final = kv_cache_spec.block_size
+        threshold = decode_threshold(
+            vllm_config, kv_cache_spec, 1, supports_spec_as_decode=True
+        )
+        assert threshold is not None
+        self.decode_threshold: Final = threshold
+
+        sliding_windows: set[tuple[int, int]] = set()
+        kv_sharing_shape = None
+        verify_kv_heads = None
+        swa_tables_needed = False
+        layers = get_layers_from_vllm_config(vllm_config, Attention)
+        for name, layer in layers.items():
+            if name not in layer_names:
+                continue
+            impl = layer.impl
+            assert isinstance(impl, AiterFlashAttentionImpl), (
+                "AiterFlashAttentionBackend can only be used with "
+                "AiterFlashAttentionImpl."
+            )
+            if impl.sliding_window[0] != -1:
+                sliding_windows.add(impl.sliding_window)
+            if vllm_config.kernel_config.enable_jit_warmup:
+                _AITER_FA_EXTEND_KERNEL.register_warmup(
+                    dtype=model_config.dtype,
+                    head_dim=impl.head_size,
+                    num_qo_heads=impl.num_heads,
+                    num_kv_heads=impl.num_kv_heads,
+                    sliding_window=impl.sliding_window,
+                    has_alibi=impl.alibi_slopes is not None,
+                    has_sinks=impl.sinks is not None,
+                )
+            if impl._fast_verify and impl.sliding_window[0] == -1:
+                verify_kv_heads = impl.num_kv_heads
+            if impl.sliding_window[0] != -1 and not impl._fast_verify:
+                swa_tables_needed = True
+            if (
+                layer.kv_sharing_target_layer_name is not None
+                or layer.kv_cache_update_bypass
+            ):
+                kv_sharing_shape = (impl.num_kv_heads, impl.head_size)
+        assert len(sliding_windows) <= 1, (
+            "Aiter Flash ATTENTION can only support one valid sliding window!"
+        )
+        self.aot_sliding_window: Final = next(iter(sliding_windows), None)
+
+        # Persistent so full CUDA graphs keep reading the same storage. Layers on
+        # the `rocm_gqa_verify` kernels apply the window themselves.
+        num_window_blocks = (
+            cdiv(self.aot_sliding_window[0] + 1, self.block_size) + 1
+            if self.aot_sliding_window is not None and swa_tables_needed
+            else None
+        )
+        self._swa_block_table: Final = (
+            torch.zeros(
+                (max_num_reqs, num_window_blocks), dtype=torch.int32, device=device
+            )
+            if num_window_blocks is not None
+            else None
+        )
+        self._swa_seq_lens: Final = (
+            torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
+            if num_window_blocks is not None
+            else None
+        )
+        self._swa_block_offsets: Final = (
+            torch.arange(num_window_blocks, dtype=torch.int64, device=device)
+            if num_window_blocks is not None
+            else None
+        )
+
+        self._verify_kv_heads: Final = verify_kv_heads
+        self._verify_map_buffers: Final = (
+            rocm_gqa_verify.map_buffers(max_num_reqs, device)
+            if verify_kv_heads is not None
+            else None
+        )
+
+        self.extend_workspace: Final = torch.empty(
+            [2, _CP_TOKENS_PER_ITER_ROCM, self.num_heads_kv, self.headdim],
+            dtype=model_config.dtype,
+            device=device,
+        )
+        self.kv_sharing_workspace: Final = (
+            torch.empty(
+                (
+                    2,
+                    vllm_config.scheduler_config.max_num_batched_tokens,
+                    *kv_sharing_shape,
+                ),
+                dtype=model_config.dtype,
+                device=device,
+            )
+            if kv_sharing_shape is not None
+            else None
+        )
+        # Built on the first `prepare`, once the KV cache is bound.
+        self._asm_kv_scales: (
+            tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]] | None
+        ) = None
+
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        return AttentionCGSupport.UNIFORM_BATCH
+
+    def _build_swa_decode_tables(
+        self,
+        block_table: torch.Tensor,
+        seq_lens: torch.Tensor,
+        num_decodes: int,
+        max_seq_len: int,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, int]:
+        """Trim the decode block table to the sliding window.
+
+        Exact: the kernel's window mask drops the leading tokens of the first
+        kept block, and RoPE is already applied in the cache.
+        """
+        if (
+            self._swa_block_table is None
+            or self.aot_sliding_window is None
+            or num_decodes > self._swa_block_table.shape[0]
+        ):
+            return None, None, 0
+        assert self._swa_seq_lens is not None and self._swa_block_offsets is not None
+        window = self.aot_sliding_window[0] + 1
+        lens = seq_lens[:num_decodes]
+        first_block = (lens - window).clamp_(min=0) // self.block_size
+        index = (self._swa_block_offsets + first_block[:, None]).clamp_(
+            max=block_table.shape[1] - 1
+        )
+        swa_block_table = self._swa_block_table[:num_decodes]
+        torch.gather(block_table[:num_decodes], 1, index, out=swa_block_table)
+        swa_seq_lens = self._swa_seq_lens[:num_decodes]
+        torch.sub(lens, first_block, alpha=self.block_size, out=swa_seq_lens)
+        return (
+            swa_block_table,
+            swa_seq_lens,
+            min(max_seq_len, window + self.block_size - 1),
+        )
+
+    def _get_asm_kv_scales(
+        self,
+    ) -> tuple[dict[str, torch.Tensor] | None, dict[str, torch.Tensor] | None]:
+        # Only for fp8 shuffle kv cache: the asm decode kernel reads a dense
+        # [num_blocks, num_kv_heads, block_size] scale table per layer. Map each
+        # layer to the shared table for its scale once the KV cache is bound.
+        if not rocm_aiter_ops.is_shuffle_kv_cache_enabled() or not (
+            is_quantized_kv_cache(self.vllm_config.cache_config.cache_dtype)
+        ):
+            return None, None
+        if self._asm_kv_scales is None:
+            attn_layers = self.vllm_config.compilation_config.static_forward_context
+            k_scale_tables: dict[str, torch.Tensor] = {}
+            v_scale_tables: dict[str, torch.Tensor] = {}
+            for layer_name in self.layer_names:
+                layer = attn_layers[layer_name]
+                num_blocks = layer.kv_cache.shape[0]
+                k_scale_tables[layer_name] = self.asm_kv_scale_tables.get(
+                    self.device,
+                    num_blocks,
+                    self.num_heads_kv,
+                    self.block_size,
+                    layer._k_scale_float,
+                )
+                v_scale_tables[layer_name] = self.asm_kv_scale_tables.get(
+                    self.device,
+                    num_blocks,
+                    self.num_heads_kv,
+                    self.block_size,
+                    layer._v_scale_float,
+                )
+            self._asm_kv_scales = (k_scale_tables, v_scale_tables)
+        return self._asm_kv_scales
+
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        cm = common_attn_metadata
+        (
+            num_decodes,
+            num_extends,
+            num_prefills,
+            num_decode_tokens,
+            num_extend_tokens,
+            _,
+        ) = split_decodes_prefills_and_extends(
+            cm, decode_threshold=self.decode_threshold
+        )
+        self.k_scale, self.v_scale = self._get_asm_kv_scales()
+        self.num_actual_tokens = cm.num_actual_tokens
+        self.query_start_loc = cm.query_start_loc
+        self.max_seq_len = cm.max_seq_len
+        self.seq_lens = cm.seq_lens
+        self.block_table = cm.block_table_tensor
+        self.causal = cm.causal
+        self.slot_mapping = cm.slot_mapping
+        self.num_decodes = num_decodes
+        self.num_decode_tokens = num_decode_tokens
+        self.num_prefills = num_prefills
+        self.num_extends = num_extends
+        self.num_extend_tokens = num_extend_tokens
+
+        query_start_loc_cpu = cm.query_start_loc_cpu
+        with gpu_sync_allowed():
+            # Only copy seq_lens to CPU when prefill or extend is present to avoid a
+            # blocking device→host transfer.
+            seq_lens = (
+                cm.seq_lens.cpu() if num_prefills > 0 or num_extends > 0 else None
+            )
+        query_lens_cpu = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
+
+        self.kv_sharing_metadata = None
+        if self.kv_sharing_workspace is not None and seq_lens is not None:
+            query_lens = query_lens_cpu[num_decodes:]
+            token_to_batch = torch.repeat_interleave(
+                torch.arange(len(query_lens), dtype=torch.int32, device="cpu"),
+                query_lens,
+            )
+            query_start_loc = cm.query_start_loc[num_decodes:]
+            self.kv_sharing_metadata = AiterKVSharingMetadata(
+                workspace=self.kv_sharing_workspace,
+                query_start_loc=query_start_loc - query_start_loc[0],
+                token_to_batch=async_tensor_h2d(token_to_batch, self.device),
+                seq_starts=async_tensor_h2d(
+                    seq_lens[num_decodes:] - query_lens, self.device
+                ),
+            )
+
+        self.decode_metadata = None
+        if num_decodes > 0:
+            decode_max_query_len = query_lens_cpu[:num_decodes].max().item()
+            swa_block_table, swa_seq_lens, swa_max_seq_len = None, None, 0
+            if decode_max_query_len == 1:
+                swa_block_table, swa_seq_lens, swa_max_seq_len = (
+                    self._build_swa_decode_tables(
+                        cm.block_table_tensor, cm.seq_lens, num_decodes, cm.max_seq_len
+                    )
+                )
+            verify_map = None
+            if (
+                self._verify_map_buffers is not None
+                and self._verify_kv_heads is not None
+                and rocm_gqa_verify.uniform_query_len(
+                    num_decodes, num_decode_tokens, decode_max_query_len
+                )
+            ):
+                verify_map = rocm_gqa_verify.verify_map(
+                    cm.seq_lens[:num_decodes],
+                    self._verify_kv_heads,
+                    self._verify_map_buffers,
+                )
+            self.decode_metadata = AiterFlashAttentionDecodeMetadata(
+                max_query_len=decode_max_query_len,
+                swa_block_table=swa_block_table,
+                swa_seq_lens=swa_seq_lens,
+                swa_max_seq_len=swa_max_seq_len,
+                verify_map=verify_map,
+            )
+
+        self.prefill_metadata = None
+        if num_prefills > 0:
+            assert seq_lens is not None
+            query_lens_for_prefill = query_lens_cpu[num_decodes + num_extends :]
+            query_start_loc_device = cm.query_start_loc[num_decodes + num_extends :]
+            self.prefill_metadata = AiterFlashAttentionPrefillMetadata(
+                max_query_len=query_lens_for_prefill.max().item(),
+                max_seq_len=seq_lens[num_decodes + num_extends :].max().item(),
+                query_start_loc=query_start_loc_device - query_start_loc_device[0],
+            )
+
+        self.extend_metadata = None
+        if num_extends > 0:
+            assert seq_lens is not None
+            self.extend_metadata = self._build_extend_metadata(
+                cm, num_decodes, num_extends, query_lens_cpu, seq_lens
+            )
+
+    def _build_extend_metadata(
+        self,
+        cm: CommonAttentionMetadata,
+        num_decodes: int,
+        num_extends: int,
+        query_lens_cpu: torch.Tensor,
+        seq_lens: torch.Tensor,
+    ) -> AiterFlashAttentionChunkPrefillMetadata:
+        num_extends_slice = slice(num_decodes, num_decodes + num_extends)
+        query_lens_for_extend = query_lens_cpu[num_extends_slice]
+        seq_lens_for_extend = seq_lens[num_extends_slice]
+        computed_kv_lens = seq_lens_for_extend - query_lens_for_extend
+        swa_metadata = None
+        if self.aot_sliding_window is not None:
+            swa_seqlen_for_extend = torch.minimum(
+                seq_lens_for_extend,
+                query_lens_for_extend + self.aot_sliding_window[0] + 1,
+            )
+            cu_seq_lens = torch.zeros(
+                num_extends + 1,
+                dtype=torch.int32,
+                device=seq_lens_for_extend.device,
+                pin_memory=True,
+            )
+            torch.cumsum(
+                swa_seqlen_for_extend,
+                dim=0,
+                dtype=cu_seq_lens.dtype,
+                out=cu_seq_lens[1:],
+            )
+            token_to_seq = torch.arange(
+                0,
+                num_extends,
+                dtype=torch.int32,
+                device=seq_lens_for_extend.device,
+            )
+            token_to_seq = torch.repeat_interleave(token_to_seq, swa_seqlen_for_extend)
+            fetched_shape = cu_seq_lens[-1].item()
+            # TODO(ganyi): Maybe reuse these 2 buffer from extend_workspace
+            swa_workspace = torch.empty(
+                (2, fetched_shape, self.num_heads_kv, self.headdim),
+                dtype=self.vllm_config.model_config.dtype,
+                device=self.device,
+            )
+
+            seq_starts = seq_lens_for_extend - swa_seqlen_for_extend
+            max_seqlen_k = swa_seqlen_for_extend.max().item()
+            total_tokens = cu_seq_lens[-1].item()
+
+            swa_metadata = AiterChunkSlidingWindowMetadata(
+                swa_cu_seqlens=cu_seq_lens.to(self.device, non_blocking=True),
+                swa_seq_starts=async_tensor_h2d(seq_starts, self.device),
+                swa_token_to_batch=async_tensor_h2d(token_to_seq, self.device),
+                swa_max_seqlens=max_seqlen_k,
+                swa_total_tokens=total_tokens,
+                swa_workspace=swa_workspace,
+            )
+
+        # Split the workspace only among extends that have context to read.
+        num_extends_with_context = max(int((computed_kv_lens > 0).sum()), 1)
+        max_context_chunk = _CP_TOKENS_PER_ITER_ROCM // num_extends_with_context
+        num_chunks = cdiv(computed_kv_lens.max().item(), max_context_chunk)
+
+        chunk_starts = (
+            torch.arange(num_chunks, dtype=torch.int32)
+            .unsqueeze(1)
+            .expand(-1, num_extends)
+            * max_context_chunk
+        )
+        chunk_ends = torch.min(
+            computed_kv_lens.unsqueeze(0), chunk_starts + max_context_chunk
+        )
+        chunk_seq_lens = chunk_ends - chunk_starts
+        chunk_seq_lens.clamp_(min=0)  # [num_chunks, num_extends]
+        cu_seq_lens_cpu = torch.zeros(
+            [num_chunks, num_extends + 1], dtype=torch.int32, pin_memory=True
+        )
+        torch.cumsum(
+            chunk_seq_lens, dim=1, out=cu_seq_lens_cpu[:, 1:], dtype=torch.int32
+        )
+        # Avoid .max() on an empty tensor when there is no context
+        # (num_chunks == 0, e.g. Whisper encoder's first pass).
+        max_cum_tokens = cu_seq_lens_cpu[:, -1].max().item() if num_chunks > 0 else 0
+
+        range_idx = torch.arange(max_cum_tokens, dtype=torch.int32)[None, None, :]
+        idx_to_batch_tensor = range_idx == cu_seq_lens_cpu[:, 1:][:, :, None]
+        idx_to_batch_tensor = idx_to_batch_tensor.sum(
+            dim=1
+        )  # [num_chunks, max_cum_tokens]
+        token_to_batch_tensor = torch.cumsum(idx_to_batch_tensor, dim=1)
+
+        chunk_context_metadata = AiterChunkContextMetadata(
+            workspace=self.extend_workspace,
+            cu_seq_lens_chunk=cu_seq_lens_cpu.to(self.device, non_blocking=True),
+            chunk_starts=async_tensor_h2d(chunk_starts, self.device),
+            token_to_batch=async_tensor_h2d(token_to_batch_tensor, self.device),
+            max_seq_lens=chunk_seq_lens.max(dim=1).values.tolist(),
+            num_chunks=num_chunks,
+            total_token_per_batch=cu_seq_lens_cpu[:, -1].tolist(),
+            swa_metadata=swa_metadata,
+        )
+
+        query_start_loc_device = cm.query_start_loc[
+            num_decodes : num_decodes + num_extends + 1
+        ]
+        return AiterFlashAttentionChunkPrefillMetadata(
+            max_query_len=query_lens_for_extend.max().item(),
+            max_seq_len=seq_lens[num_extends_slice].max().item(),
+            query_start_loc=query_start_loc_device - query_start_loc_device[0],
+            chunk_context_metadata=chunk_context_metadata,
+        )
+
+    def forward(
+        self,
+        layer: torch.nn.Module,
+        impl: "AiterFlashAttentionImpl",
+        query: torch.Tensor,
+        key: torch.Tensor | None,
+        value: torch.Tensor | None,
+        output: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+        output_block_scale: torch.Tensor | None = None,
+    ) -> None:
+        """Run attention over the decode, extend and prefill rows.
+
+        NOTE: FP8 quantization, flash-attn expect the size of
+              {q,k,v}_descale to be (num_sequences, num_kv_heads).
+              We use torch's .expand() to avoid duplicating values
+        """
+        # NOTE(woosuk): With piecewise CUDA graphs this runs in eager mode, where
+        # even views and slices cost measurable CPU time. Keep the op count low
+        # and benchmark any change.
+        if output_scale is not None or output_block_scale is not None:
+            raise NotImplementedError(
+                "fused output quantization is not yet supported "
+                "for AiterFlashAttentionImpl"
+            )
+        num_actual_tokens = self.num_actual_tokens
+
+        key_cache, value_cache = impl._split_kv_cache(layer.kv_cache, use_typed=True)
+
+        # decode:extend:prefill
+        query = query[:num_actual_tokens]
+        if key is not None:
+            key = key[:num_actual_tokens]
+        if value is not None:
+            value = value[:num_actual_tokens]
+
+        output_actual_tokens = output[:num_actual_tokens]
+
+        num_decodes = self.num_decodes
+        num_prefills = self.num_prefills
+        num_extends = self.num_extends
+
+        num_decode_tokens = self.num_decode_tokens
+        num_extend_tokens = self.num_extend_tokens
+        if (impl.kv_sharing_target_layer_name is not None or key is None) and (
+            num_prefills > 0 or num_extends > 0
+        ):
+            # Shared layers project only Q. Fetch the new K/V tokens from the
+            # target cache for the direct prefill and extend suffix kernels.
+            shared = self.kv_sharing_metadata
+            assert shared is not None
+            key, value = shared.workspace[:, :num_actual_tokens].unbind(0)
+            cp_mha_gather_cache(
+                key_cache=key_cache,
+                value_cache=value_cache,
+                key=key[num_decode_tokens:],
+                value=value[num_decode_tokens:],
+                block_tables=self.block_table[num_decodes:],
+                k_scales=layer._k_scale,
+                v_scales=layer._v_scale,
+                cu_seqlens_kv=shared.query_start_loc,
+                token_to_batch=shared.token_to_batch,
+                seq_starts=shared.seq_starts,
+                dequant=is_quantized_kv_cache(impl.kv_cache_dtype),
+                kv_cache_layout="SHUFFLE"
+                if rocm_aiter_ops.is_shuffle_kv_cache_enabled()
+                else "NHD",
+                total_tokens=num_actual_tokens - num_decode_tokens,
+            )
+        # calculate for pure prefills
+        if num_prefills > 0:
+            assert self.prefill_metadata is not None
+            assert key is not None and value is not None
+
+            prefill_query = query[num_decode_tokens + num_extend_tokens :]
+            prefill_key = key[num_decode_tokens + num_extend_tokens :]
+            prefill_value = value[num_decode_tokens + num_extend_tokens :]
+
+            rocm_aiter_ops.flash_attn_varlen_func(
+                q=prefill_query,
+                k=prefill_key,
+                v=prefill_value,
+                cu_seqlens_q=self.prefill_metadata.query_start_loc,
+                cu_seqlens_k=self.prefill_metadata.query_start_loc,
+                max_seqlen_q=self.prefill_metadata.max_query_len,
+                max_seqlen_k=self.prefill_metadata.max_seq_len,
+                min_seqlen_q=0,
+                dropout_p=0.0,
+                softmax_scale=impl.scale,
+                causal=self.causal,
+                window_size=impl.sliding_window,
+                alibi_slopes=impl.alibi_slopes,
+                out=output_actual_tokens[num_decode_tokens + num_extend_tokens :],
+                sink_ptr=impl.sinks,
+            )
+
+        # calculate for extends
+        if num_extends > 0:
+            assert self.extend_metadata is not None
+            assert key is not None and value is not None
+            extend_tokens_slice = slice(
+                num_decode_tokens, num_decode_tokens + num_extend_tokens
+            )
+            self._extend_forward(
+                impl,
+                query=query[extend_tokens_slice],
+                key=key[extend_tokens_slice],
+                value=value[extend_tokens_slice],
+                key_cache=key_cache,
+                value_cache=value_cache,
+                output=output[extend_tokens_slice],
+                cu_seqlens_q=self.extend_metadata.query_start_loc,
+                max_seqlen_q=self.extend_metadata.max_query_len,
+                block_table=self.block_table[num_decodes : num_decodes + num_extends],
+                k_scale=layer._k_scale,
+                v_scale=layer._v_scale,
+            )
+
+        # calculate for decodes
+        if num_decodes > 0:
+            self._decode_forward(
+                layer, impl, query, key_cache, value_cache, output, num_decodes
+            )
+
+    def _decode_forward(
+        self,
+        layer: torch.nn.Module,
+        impl: "AiterFlashAttentionImpl",
+        query: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        output: torch.Tensor,
+        num_decodes: int,
+    ) -> None:
+        decode_md = self.decode_metadata
+        assert decode_md is not None
+        num_decode_tokens = self.num_decode_tokens
+        decode_max_query_len = decode_md.max_query_len
+
+        if (
+            impl._fast_verify
+            and self.causal
+            and rocm_gqa_verify.fast_verify(
+                query,
+                key_cache,
+                value_cache,
+                output,
+                self,
+                num_decodes,
+                num_decode_tokens,
+                decode_max_query_len,
+                impl.scale,
+                impl.sliding_window[0] + 1,
+                layer,
+                decode_md.verify_map,
+            )
+        ):
+            return
+
+        # Use unified_attention for the decodes the paged kernels can't
+        # take: sliding window, sinks, or a multi-token batch
+        # (pa_fwd_asm and paged_attention_v1 don't support sinks).
+        # Single-token SWA decode on the trimmed block table is ~2x
+        # faster on the paged kernel than unified_attention.
+        use_swa_paged = (
+            impl.sliding_window[0] != -1
+            and decode_max_query_len == 1
+            and impl.sinks is None
+            and impl.alibi_slopes is None
+            and decode_md.swa_block_table is not None
+            and impl.head_size >= 64
+            and not rocm_aiter_ops.is_shuffle_kv_cache_enabled()
+        )
+        if (
+            (impl.sliding_window[0] != -1 and not use_swa_paged)
+            or decode_max_query_len > 1
+            or impl.sinks is not None
+        ):
+            k_descale, v_descale = impl._get_kv_cache_descales(layer, num_decodes)
+            assert not rocm_aiter_ops.is_shuffle_kv_cache_enabled(), (
+                "Shuffle KV cache layout is not supported with sliding "
+                "window, sinks, or speculative decoding (multi-token decode)."
+            )
+            if not self.causal:
+                from aiter.ops.triton.attention.mha_v3 import (
+                    flash_attn_with_kvcache,
+                )
+
+                decode_query = query[:num_decode_tokens].reshape(
+                    num_decodes,
+                    decode_max_query_len,
+                    query.shape[1],
+                    query.shape[2],
+                )
+                decode_out = flash_attn_with_kvcache(
+                    q=decode_query,
+                    k_cache=key_cache,
+                    v_cache=value_cache,
+                    cache_seqlens=self.seq_lens[:num_decodes],
+                    softmax_scale=impl.scale,
+                    causal=self.causal,
+                    window_size=impl.sliding_window,
+                    softcap=impl.logits_soft_cap,
+                    q_descale=None,
+                    k_descale=k_descale,
+                    v_descale=v_descale,
+                    page_table=self.block_table[:num_decodes],
+                )
+                output[:num_decode_tokens].copy_(
+                    decode_out.reshape(
+                        num_decode_tokens,
+                        query.shape[1],
+                        query.shape[2],
+                    )
+                )
+            else:
+                # Non-uniform query lengths can appear in real serving
+                # traffic (e.g. mixed datasets). Fall back to varlen
+                # unified_attention instead of asserting.
+                from aiter.ops.triton.unified_attention import (
+                    unified_attention,
+                )
+
+                unified_attention(
+                    q=query[:num_decode_tokens],
+                    k=key_cache,
+                    v=value_cache,
+                    out=output[:num_decode_tokens],
+                    cu_seqlens_q=self.query_start_loc[: num_decodes + 1],
+                    max_seqlen_q=decode_max_query_len,
+                    seqused_k=self.seq_lens[:num_decodes],
+                    max_seqlen_k=self.max_seq_len,
+                    softmax_scale=impl.scale,
+                    causal=True,
+                    alibi_slopes=impl.alibi_slopes,
+                    window_size=impl.sliding_window,
+                    block_table=self.block_table[:num_decodes],
+                    softcap=impl.logits_soft_cap,
+                    q_descale=None,
+                    k_descale=k_descale,
+                    v_descale=v_descale,
+                    sinks=impl.sinks,
+                )
+            return
+
+        # The ll4mi kernel in paged_attention_v1 requires
+        # HEAD_SIZE >= 16 * NWARPS (= 64 on ROCm with NWARPS=4).
+        # For smaller head sizes or sliding window attention,
+        # fall back to the unified_attention triton kernel which
+        # handles both correctly.
+        _MIN_HEAD_SIZE_FOR_LL4MI = 64
+        use_unified_attention = impl.head_size < _MIN_HEAD_SIZE_FOR_LL4MI
+
+        if use_unified_attention:
+            k_descale, v_descale = impl._get_kv_cache_descales(layer, num_decodes)
+            assert not rocm_aiter_ops.is_shuffle_kv_cache_enabled(), (
+                "unified_attention fallback with shuffle layout is not supported yet."
+            )
+            from aiter.ops.triton.unified_attention import (
+                unified_attention,
+            )
+
+            decode_cu_seqlens_q = self.query_start_loc[: num_decodes + 1]
+            unified_attention(
+                q=query[:num_decode_tokens],
+                k=key_cache,
+                v=value_cache,
+                out=output[:num_decode_tokens],
+                cu_seqlens_q=decode_cu_seqlens_q,
+                max_seqlen_q=1,
+                seqused_k=self.seq_lens[:num_decodes],
+                max_seqlen_k=self.max_seq_len,
+                softmax_scale=impl.scale,
+                causal=True,
+                alibi_slopes=impl.alibi_slopes,
+                window_size=impl.sliding_window,
+                block_table=self.block_table[:num_decodes],
+                softcap=impl.logits_soft_cap,
+                q_descale=None,
+                k_descale=k_descale,
+                v_descale=v_descale,
+            )
+        elif rocm_aiter_ops.is_shuffle_kv_cache_enabled():
+            _, num_heads, head_size = query.shape
+            num_blocks, block_size, num_kv_heads, _ = key_cache.shape
+            x = 16 // key_cache.element_size()
+            new_key_cache = key_cache.reshape(
+                num_blocks, num_kv_heads, head_size // x, block_size, x
+            )
+            new_value_cache = value_cache.reshape(
+                num_blocks, num_kv_heads, block_size // x, head_size, x
+            )
+
+            # This kernel derives block addresses arithmetically, so it
+            # only reads the right bytes when each side is a dense
+            # plane of pages.
+            assert new_key_cache.stride(0) == (num_kv_heads * head_size * block_size), (
+                "paged_attention_common needs the K/V sides as dense "
+                "planes; the resolved KV cache layout interleaves them "
+                "within a block."
+            )
+            num_seqs = self.seq_lens.shape[0]
+            max_num_partitions = (
+                self.max_seq_len + _PARTITION_SIZE_ROCM - 1
+            ) // _PARTITION_SIZE_ROCM
+            tmp_out = torch.empty(
+                (num_seqs, num_heads, max_num_partitions, head_size),
+                dtype=query.dtype,
+                device=query.device,
+            )
+            exp_sums = torch.empty(
+                (num_seqs, num_heads, max_num_partitions),
+                dtype=torch.float32,
+                device=query.device,
+            )
+            max_logits = torch.empty_like(exp_sums)
+            # asm indexes this layer's dense scale buffer from prepare();
+            # the HIP kernel reads the per-tensor scale directly.
+            k_qscale_asm = v_qscale_asm = None
+            if self.k_scale is not None:
+                assert self.v_scale is not None
+                k_qscale_asm = self.k_scale[layer.layer_name]
+                v_qscale_asm = self.v_scale[layer.layer_name]
+            rocm_aiter_ops.paged_attention_common(
+                Q=query[:num_decode_tokens],
+                K=new_key_cache,
+                V=new_value_cache,
+                tmp_out=tmp_out,
+                max_logits=max_logits,
+                exp_sums=exp_sums,
+                max_seq_len=self.max_seq_len,
+                block_tables=self.block_table[:num_decodes],
+                context_lens=self.seq_lens[:num_decodes],
+                block_tables_stride0=self.block_table[:num_decodes].stride(0),
+                scale=impl.scale,
+                K_QScale_hip=layer._k_scale,
+                V_QScale_hip=layer._v_scale,
+                K_QScale_asm=k_qscale_asm,
+                V_QScale_asm=v_qscale_asm,
+                out_=output[:num_decode_tokens],
+                kv_cache_dtype=impl.kv_cache_dtype,
+            )
+        else:
+            _, num_heads, head_size = query.shape
+            nbytes_per_qo_elem = torch.finfo(query.dtype).bits // 8
+            num_seqs = self.seq_lens.shape[0]
+            if use_swa_paged:
+                decode_block_table = decode_md.swa_block_table
+                decode_seq_lens = decode_md.swa_seq_lens
+                decode_max_seq_len = decode_md.swa_max_seq_len
+            else:
+                decode_block_table = self.block_table[:num_decodes]
+                decode_seq_lens = self.seq_lens[:num_decodes]
+                decode_max_seq_len = self.max_seq_len
+            max_num_partitions = (
+                decode_max_seq_len + _PARTITION_SIZE_ROCM - 1
+            ) // _PARTITION_SIZE_ROCM
+
+            workspace_buffer = torch.empty(
+                (num_seqs * num_heads * max_num_partitions * head_size)
+                * nbytes_per_qo_elem
+                + 2 * (num_seqs * num_heads * max_num_partitions) * 4,
+                dtype=torch.uint8,
+                device=output.device,
+            )
+
+            # import so that aiter register the op to the namespace of
+            # torch.ops.aiter
+            import aiter  # noqa: F401
+
+            torch.ops.aiter.paged_attention_v1(
+                output[:num_decode_tokens],
+                workspace_buffer,
+                query[:num_decode_tokens],
+                key_cache,
+                value_cache,
+                impl.scale,
+                decode_block_table,
+                self.query_start_loc[:num_decodes],
+                decode_seq_lens,
+                decode_max_seq_len,
+                impl.alibi_slopes,
+                impl.kv_cache_dtype,
+                "NHD",
+                impl.logits_soft_cap,
+                layer._k_scale,
+                layer._v_scale,
+                None,
+                _PARTITION_SIZE_ROCM,
+                1,
+                impl.sliding_window[0] + 1,
+            )
+
+    def _extend_for_sliding_window(
+        self,
+        impl: "AiterFlashAttentionImpl",
+        query: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        output: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        max_seqlen_q: int,
+        block_table: torch.Tensor,
+        k_scale: torch.Tensor,
+        v_scale: torch.Tensor,
+    ) -> None:
+        assert self.extend_metadata is not None
+        swa_metadata = self.extend_metadata.chunk_context_metadata.swa_metadata
+        assert swa_metadata is not None
+        key_fetched, value_fetched = (
+            swa_metadata.swa_workspace[0],
+            swa_metadata.swa_workspace[1],
+        )
+        cp_mha_gather_cache(
+            key_cache=key_cache,
+            value_cache=value_cache,
+            key=key_fetched,
+            value=value_fetched,
+            block_tables=block_table,
+            k_scales=k_scale,
+            v_scales=v_scale,
+            cu_seqlens_kv=swa_metadata.swa_cu_seqlens,
+            token_to_batch=swa_metadata.swa_token_to_batch,
+            seq_starts=swa_metadata.swa_seq_starts,
+            dequant=is_quantized_kv_cache(impl.kv_cache_dtype),
+            kv_cache_layout="NHD",
+            total_tokens=swa_metadata.swa_total_tokens,
+        )
+
+        rocm_aiter_ops.flash_attn_varlen_func(
+            q=query,
+            k=key_fetched,
+            v=value_fetched,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=swa_metadata.swa_cu_seqlens,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=swa_metadata.swa_max_seqlens,
+            min_seqlen_q=0,
+            dropout_p=0.0,
+            softmax_scale=impl.scale,
+            causal=True,
+            window_size=impl.sliding_window,
+            alibi_slopes=impl.alibi_slopes,
+            return_lse=False,
+            out=output,
+            sink_ptr=impl.sinks,
+        )
+
+    def _extend_forward(
+        self,
+        impl: "AiterFlashAttentionImpl",
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        output: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        max_seqlen_q: int,
+        block_table: torch.Tensor,
+        k_scale: torch.Tensor,
+        v_scale: torch.Tensor,
+    ) -> None:
+        if impl.sliding_window[0] != -1:
+            self._extend_for_sliding_window(
+                impl,
+                query,
+                key_cache,
+                value_cache,
+                output,
+                cu_seqlens_q,
+                max_seqlen_q,
+                block_table,
+                k_scale,
+                v_scale,
+            )
+            return
+        out, lse = rocm_aiter_ops.flash_attn_varlen_func(
+            q=query,
+            k=key,
+            v=value,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_q,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_q,
+            min_seqlen_q=0,
+            dropout_p=0.0,
+            softmax_scale=impl.scale,
+            causal=True,
+            window_size=impl.sliding_window,
+            alibi_slopes=impl.alibi_slopes,
+            return_lse=True,
+            sink_ptr=impl.sinks,
+        )
+        assert self.extend_metadata is not None
+        chunk_context_metadata = self.extend_metadata.chunk_context_metadata
+        workspace = chunk_context_metadata.workspace
+        cu_seqlens_kv = chunk_context_metadata.cu_seq_lens_chunk
+        max_seqlens = chunk_context_metadata.max_seq_lens
+        chunk_starts = chunk_context_metadata.chunk_starts
+        token_to_batch = chunk_context_metadata.token_to_batch
+        total_token_per_batch = chunk_context_metadata.total_token_per_batch
+        key_fetched, value_fetched = workspace[0], workspace[1]
+        chunked_output = None
+        chunked_lse = None
+        for chunk_idx in range(chunk_context_metadata.num_chunks):
+            cp_mha_gather_cache(
+                key_cache=key_cache,
+                value_cache=value_cache,
+                key=key_fetched,
+                value=value_fetched,
+                block_tables=block_table,
+                k_scales=k_scale,
+                v_scales=v_scale,
+                cu_seqlens_kv=cu_seqlens_kv[chunk_idx],
+                token_to_batch=token_to_batch[chunk_idx],
+                seq_starts=chunk_starts[chunk_idx],
+                dequant=is_quantized_kv_cache(impl.kv_cache_dtype),
+                kv_cache_layout="SHUFFLE"
+                if rocm_aiter_ops.is_shuffle_kv_cache_enabled()
+                else "NHD",
+                total_tokens=total_token_per_batch[chunk_idx],
+            )
+
+            suf_out, suf_lse = rocm_aiter_ops.flash_attn_varlen_func(
+                q=query,
+                k=key_fetched,
+                v=value_fetched,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_k=cu_seqlens_kv[chunk_idx],
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlens[chunk_idx],
+                min_seqlen_q=0,
+                dropout_p=0.0,
+                softmax_scale=impl.scale,
+                causal=False,
+                window_size=impl.sliding_window,
+                alibi_slopes=impl.alibi_slopes,
+                return_lse=True,
+                # The causal call above already adds the sink to each query's
+                # LSE; adding it per context chunk would overcount it on merge.
+                sink_ptr=None,
+            )
+            if chunked_output is None:
+                chunked_output = suf_out
+                chunked_lse = suf_lse
+            else:
+                tmp_output = torch.empty_like(out)
+                tmp_lse = torch.empty_like(lse)
+                merge_attn_states(
+                    output=tmp_output,
+                    output_lse=tmp_lse,
+                    prefix_output=chunked_output,
+                    prefix_lse=chunked_lse,
+                    suffix_output=suf_out,
+                    suffix_lse=suf_lse,
+                )
+                chunked_output = tmp_output
+                chunked_lse = tmp_lse
+
+        merge_attn_states(
+            output=output,
+            prefix_output=chunked_output,
+            prefix_lse=chunked_lse,
+            suffix_output=out,
+            suffix_lse=lse,
+        )
 
 
 class AiterFlashAttentionImpl(AttentionImpl):
@@ -1220,617 +1724,6 @@ class AiterFlashAttentionImpl(AttentionImpl):
             layer._k_scale.expand(descale_shape),
             layer._v_scale.expand(descale_shape),
         )
-
-    def extend_for_sliding_window(
-        self,
-        attn_metadata: AiterFlashAttentionMetadata,
-        query: torch.Tensor,
-        key_cache,
-        value_cache,
-        output: torch.Tensor,
-        cu_seqlens_q: torch.Tensor,
-        max_seqlen_q: int,
-        block_table: torch.Tensor,
-        k_scale: float,
-        v_scale: float,
-    ):
-        assert attn_metadata.extend_metadata is not None
-        assert attn_metadata.extend_metadata.chunk_context_metadata is not None
-        chunked_metadata = attn_metadata.extend_metadata.chunk_context_metadata
-        swa_metadata = chunked_metadata.swa_metadata
-        assert swa_metadata is not None
-        swa_cu_seqlens = swa_metadata.swa_cu_seqlens
-        swa_seq_starts = swa_metadata.swa_seq_starts
-        swa_token_to_batch = swa_metadata.swa_token_to_batch
-        swa_max_seqlens = swa_metadata.swa_max_seqlens
-        swa_total_tokens = swa_metadata.swa_total_tokens
-        key_fetched, value_fetched = (
-            swa_metadata.swa_workspace[0],
-            swa_metadata.swa_workspace[1],
-        )
-        cp_mha_gather_cache(
-            key_cache=key_cache,
-            value_cache=value_cache,
-            key=key_fetched,
-            value=value_fetched,
-            block_tables=block_table,
-            k_scales=k_scale,
-            v_scales=v_scale,
-            cu_seqlens_kv=swa_cu_seqlens,
-            token_to_batch=swa_token_to_batch,
-            seq_starts=swa_seq_starts,
-            dequant=is_quantized_kv_cache(self.kv_cache_dtype),
-            kv_cache_layout="NHD",
-            total_tokens=swa_total_tokens,
-        )
-
-        rocm_aiter_ops.flash_attn_varlen_func(
-            q=query,
-            k=key_fetched,
-            v=value_fetched,
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_k=swa_cu_seqlens,
-            max_seqlen_q=max_seqlen_q,
-            max_seqlen_k=swa_max_seqlens,
-            min_seqlen_q=0,
-            dropout_p=0.0,
-            softmax_scale=self.scale,
-            causal=True,
-            window_size=self.sliding_window,
-            alibi_slopes=self.alibi_slopes,
-            return_lse=False,
-            out=output,
-            sink_ptr=self.sinks,
-        )
-
-    def extend_forward(
-        self,
-        attn_metadata: AiterFlashAttentionMetadata,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        key_cache: torch.Tensor,
-        value_cache: torch.Tensor,
-        output: torch.Tensor,
-        cu_seqlens_q: torch.Tensor,
-        max_seqlen_q: int,
-        max_seqlen_k: int,
-        block_table: torch.Tensor,
-        slot_mapping: torch.Tensor,
-        k_scale: torch.Tensor,
-        v_scale: torch.Tensor,
-    ):
-        if self.sliding_window[0] != -1:
-            self.extend_for_sliding_window(
-                attn_metadata,
-                query,
-                key_cache,
-                value_cache,
-                output,
-                cu_seqlens_q,
-                max_seqlen_q,
-                block_table,
-                k_scale,
-                v_scale,
-            )
-            return
-        out, lse = rocm_aiter_ops.flash_attn_varlen_func(
-            q=query,
-            k=key,
-            v=value,
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_k=cu_seqlens_q,
-            max_seqlen_q=max_seqlen_q,
-            max_seqlen_k=max_seqlen_q,
-            min_seqlen_q=0,
-            dropout_p=0.0,
-            softmax_scale=self.scale,
-            causal=True,
-            window_size=self.sliding_window,
-            alibi_slopes=self.alibi_slopes,
-            return_lse=True,
-            sink_ptr=self.sinks,
-        )
-        assert attn_metadata.extend_metadata is not None
-        chunk_context_metadata = attn_metadata.extend_metadata.chunk_context_metadata
-        num_chunks = chunk_context_metadata.num_chunks
-        workspace = chunk_context_metadata.workspace
-        cu_seqlens_kv = chunk_context_metadata.cu_seq_lens_chunk
-        max_seqlens = chunk_context_metadata.max_seq_lens
-        chunk_starts = chunk_context_metadata.chunk_starts
-        token_to_batch = chunk_context_metadata.token_to_batch
-        total_token_per_batch = chunk_context_metadata.total_token_per_batch
-        key_fetched, value_fetched = workspace[0], workspace[1]
-        chunked_output = None
-        chunked_lse = None
-        for chunk_idx in range(num_chunks):
-            cp_mha_gather_cache(
-                key_cache=key_cache,
-                value_cache=value_cache,
-                key=key_fetched,
-                value=value_fetched,
-                block_tables=block_table,
-                k_scales=k_scale,
-                v_scales=v_scale,
-                cu_seqlens_kv=cu_seqlens_kv[chunk_idx],
-                token_to_batch=token_to_batch[chunk_idx],
-                seq_starts=chunk_starts[chunk_idx],
-                dequant=is_quantized_kv_cache(self.kv_cache_dtype),
-                kv_cache_layout="SHUFFLE"
-                if rocm_aiter_ops.is_shuffle_kv_cache_enabled()
-                else "NHD",
-                total_tokens=total_token_per_batch[chunk_idx],
-            )
-
-            suf_out, suf_lse = rocm_aiter_ops.flash_attn_varlen_func(
-                q=query,
-                k=key_fetched,
-                v=value_fetched,
-                cu_seqlens_q=cu_seqlens_q,
-                cu_seqlens_k=cu_seqlens_kv[chunk_idx],
-                max_seqlen_q=max_seqlen_q,
-                max_seqlen_k=max_seqlens[chunk_idx],
-                min_seqlen_q=0,
-                dropout_p=0.0,
-                softmax_scale=self.scale,
-                causal=False,
-                window_size=self.sliding_window,
-                alibi_slopes=self.alibi_slopes,
-                return_lse=True,
-                # The causal call above already adds the sink to each query's
-                # LSE; adding it per context chunk would overcount it on merge.
-                sink_ptr=None,
-            )
-            if chunked_output is None:
-                chunked_output = suf_out
-                chunked_lse = suf_lse
-            else:
-                tmp_output = torch.empty_like(out)
-                tmp_lse = torch.empty_like(lse)
-                merge_attn_states(
-                    output=tmp_output,
-                    output_lse=tmp_lse,
-                    prefix_output=chunked_output,
-                    prefix_lse=chunked_lse,
-                    suffix_output=suf_out,
-                    suffix_lse=suf_lse,
-                )
-                chunked_output = tmp_output
-                chunked_lse = tmp_lse
-
-        merge_attn_states(
-            output=output,
-            prefix_output=chunked_output,
-            prefix_lse=chunked_lse,
-            suffix_output=out,
-            suffix_lse=lse,
-        )
-
-    def forward(
-        self,
-        layer: torch.nn.Module,
-        query: torch.Tensor,
-        key: torch.Tensor | None,
-        value: torch.Tensor | None,
-        kv_cache: torch.Tensor,
-        attn_metadata: AiterFlashAttentionMetadata,
-        output: torch.Tensor,
-        output_scale: torch.Tensor | None = None,
-        output_block_scale: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Forward pass with AiterFlashAttention.
-
-        Args:
-            layer: The attention layer, providing the q/k/v quantization scales.
-            query: shape = [num_tokens, num_heads, head_size]
-            key: shape = [num_tokens, num_kv_heads, head_size]
-            value: shape = [num_tokens, num_kv_heads, head_size]
-            kv_cache: shape =
-                [num_blocks, 2, block_size, num_kv_heads, head_size]
-            attn_metadata: Metadata for attention.
-            output: Tensor that the attention result is written into.
-            output_scale: Scale for fused output quantization; not supported
-                by this backend.
-            output_block_scale: Block scale for fused output quantization;
-                not supported by this backend.
-
-        Returns:
-            shape = [num_tokens, num_heads * head_size]
-        NOTE: FP8 quantization, flash-attn expect the size of
-              {q,k,v}_descale to be (num_sequences, num_kv_heads).
-              We use torch's .expand() to avoid duplicating values
-
-        """
-        if output_scale is not None or output_block_scale is not None:
-            raise NotImplementedError(
-                "fused output quantization is not yet supported "
-                "for AiterFlashAttentionImpl"
-            )
-
-        if attn_metadata is None:
-            # Profiling run.
-            return output.fill_(0)
-
-        # IMPORTANT!
-        # NOTE(woosuk): With piece-wise CUDA graphs, this method is
-        # executed in eager-mode PyTorch. Thus, we need to be careful
-        # about any CPU overhead in this method. For example, `view`
-        # and `slice` (or `[:n]`) operations are surprisingly slow even
-        # in the case they do not invoke any GPU ops.
-        # Minimize the PyTorch ops in this method as much as possible.
-        # Whenever making a change in this method, please benchmark the
-        # performance to make sure it does not introduce any overhead.
-        num_actual_tokens = attn_metadata.num_actual_tokens
-
-        key_cache, value_cache = self._split_kv_cache(kv_cache, use_typed=True)
-
-        # decode:extend:prefill
-        query = query[:num_actual_tokens]
-        if key is not None:
-            key = key[:num_actual_tokens]
-        if value is not None:
-            value = value[:num_actual_tokens]
-
-        output_actual_tokens = output[:num_actual_tokens]
-
-        num_decodes = attn_metadata.num_decodes
-        num_prefills = attn_metadata.num_prefills
-        num_extends = attn_metadata.num_extends
-
-        num_decode_tokens = attn_metadata.num_decode_tokens
-        num_extend_tokens = attn_metadata.num_extend_tokens
-        if (self.kv_sharing_target_layer_name is not None or key is None) and (
-            num_prefills > 0 or num_extends > 0
-        ):
-            # Shared layers project only Q. Fetch the new K/V tokens from the
-            # target cache for the direct prefill and extend suffix kernels.
-            shared = attn_metadata.kv_sharing_metadata
-            assert shared is not None
-            key, value = shared.workspace[:, :num_actual_tokens].unbind(0)
-            cp_mha_gather_cache(
-                key_cache=key_cache,
-                value_cache=value_cache,
-                key=key[num_decode_tokens:],
-                value=value[num_decode_tokens:],
-                block_tables=attn_metadata.block_table[num_decodes:],
-                k_scales=layer._k_scale,
-                v_scales=layer._v_scale,
-                cu_seqlens_kv=shared.query_start_loc,
-                token_to_batch=shared.token_to_batch,
-                seq_starts=shared.seq_starts,
-                dequant=is_quantized_kv_cache(self.kv_cache_dtype),
-                kv_cache_layout="SHUFFLE"
-                if rocm_aiter_ops.is_shuffle_kv_cache_enabled()
-                else "NHD",
-                total_tokens=num_actual_tokens - num_decode_tokens,
-            )
-        # calculate for pure prefills
-        if num_prefills > 0:
-            assert attn_metadata.prefill_metadata is not None
-            assert key is not None and value is not None
-
-            prefill_query = query[num_decode_tokens + num_extend_tokens :]
-            prefill_key = key[num_decode_tokens + num_extend_tokens :]
-            prefill_value = value[num_decode_tokens + num_extend_tokens :]
-
-            rocm_aiter_ops.flash_attn_varlen_func(
-                q=prefill_query,
-                k=prefill_key,
-                v=prefill_value,
-                cu_seqlens_q=attn_metadata.prefill_metadata.query_start_loc,
-                cu_seqlens_k=attn_metadata.prefill_metadata.query_start_loc,
-                max_seqlen_q=attn_metadata.prefill_metadata.max_query_len,
-                max_seqlen_k=attn_metadata.prefill_metadata.max_seq_len,
-                min_seqlen_q=0,
-                dropout_p=0.0,
-                softmax_scale=self.scale,
-                causal=attn_metadata.causal,
-                window_size=self.sliding_window,
-                alibi_slopes=self.alibi_slopes,
-                out=output_actual_tokens[num_decode_tokens + num_extend_tokens :],
-                sink_ptr=self.sinks,
-            )
-
-        # calculate for extends
-        if num_extends > 0:
-            assert attn_metadata.extend_metadata is not None
-            assert key is not None and value is not None
-            extend_tokens_slice = slice(
-                num_decode_tokens, num_decode_tokens + num_extend_tokens
-            )
-            extend_queries = query[extend_tokens_slice]
-            extend_keys = key[extend_tokens_slice]
-            extend_values = value[extend_tokens_slice]
-            extend_outputs = output[extend_tokens_slice]
-            k_scale = layer._k_scale
-            v_scale = layer._v_scale
-            self.extend_forward(
-                attn_metadata=attn_metadata,
-                query=extend_queries,
-                key=extend_keys,
-                value=extend_values,
-                key_cache=key_cache,
-                value_cache=value_cache,
-                output=extend_outputs,
-                cu_seqlens_q=attn_metadata.extend_metadata.query_start_loc,
-                max_seqlen_q=attn_metadata.extend_metadata.max_query_len,
-                max_seqlen_k=attn_metadata.extend_metadata.max_seq_len,
-                block_table=attn_metadata.block_table[
-                    num_decodes : num_decodes + num_extends
-                ],
-                slot_mapping=attn_metadata.slot_mapping[
-                    num_decodes : num_decodes + num_extends
-                ],
-                k_scale=k_scale,
-                v_scale=v_scale,
-            )
-
-        # calculate for decodes
-        if num_decodes > 0:
-            assert attn_metadata.decode_metadata is not None
-            decode_max_query_len = attn_metadata.decode_metadata.max_query_len
-
-            if (
-                self._fast_verify
-                and attn_metadata.causal
-                and rocm_gqa_verify.fast_verify(
-                    query,
-                    key_cache,
-                    value_cache,
-                    output,
-                    attn_metadata,
-                    num_decodes,
-                    num_decode_tokens,
-                    decode_max_query_len,
-                    self.scale,
-                    self.sliding_window[0] + 1,
-                    layer,
-                    attn_metadata.decode_metadata.verify_map,
-                )
-            ):
-                return output
-
-            # Use unified_attention for the decodes the paged kernels can't
-            # take: sliding window, sinks, or a multi-token batch
-            # (pa_fwd_asm and paged_attention_v1 don't support sinks).
-            # Single-token SWA decode on the trimmed block table is ~2x
-            # faster on the paged kernel than unified_attention.
-            decode_md = attn_metadata.decode_metadata
-            use_swa_paged = (
-                self.sliding_window[0] != -1
-                and decode_max_query_len == 1
-                and self.sinks is None
-                and self.alibi_slopes is None
-                and decode_md.swa_block_table is not None
-                and self.head_size >= 64
-                and not rocm_aiter_ops.is_shuffle_kv_cache_enabled()
-            )
-            if (
-                (self.sliding_window[0] != -1 and not use_swa_paged)
-                or decode_max_query_len > 1
-                or self.sinks is not None
-            ):
-                k_descale, v_descale = self._get_kv_cache_descales(layer, num_decodes)
-                assert not rocm_aiter_ops.is_shuffle_kv_cache_enabled(), (
-                    "Shuffle KV cache layout is not supported with sliding "
-                    "window, sinks, or speculative decoding (multi-token decode)."
-                )
-                if not attn_metadata.causal:
-                    from aiter.ops.triton.attention.mha_v3 import (
-                        flash_attn_with_kvcache,
-                    )
-
-                    decode_query = query[:num_decode_tokens].reshape(
-                        num_decodes,
-                        decode_max_query_len,
-                        query.shape[1],
-                        query.shape[2],
-                    )
-                    decode_out = flash_attn_with_kvcache(
-                        q=decode_query,
-                        k_cache=key_cache,
-                        v_cache=value_cache,
-                        cache_seqlens=attn_metadata.seq_lens[:num_decodes],
-                        softmax_scale=self.scale,
-                        causal=attn_metadata.causal,
-                        window_size=self.sliding_window,
-                        softcap=self.logits_soft_cap,
-                        q_descale=None,
-                        k_descale=k_descale,
-                        v_descale=v_descale,
-                        page_table=attn_metadata.block_table[:num_decodes],
-                    )
-                    output[:num_decode_tokens].copy_(
-                        decode_out.reshape(
-                            num_decode_tokens,
-                            query.shape[1],
-                            query.shape[2],
-                        )
-                    )
-                else:
-                    # Non-uniform query lengths can appear in real serving
-                    # traffic (e.g. mixed datasets). Fall back to varlen
-                    # unified_attention instead of asserting.
-                    from aiter.ops.triton.unified_attention import (
-                        unified_attention,
-                    )
-
-                    unified_attention(
-                        q=query[:num_decode_tokens],
-                        k=key_cache,
-                        v=value_cache,
-                        out=output[:num_decode_tokens],
-                        cu_seqlens_q=attn_metadata.query_start_loc[: num_decodes + 1],
-                        max_seqlen_q=decode_max_query_len,
-                        seqused_k=attn_metadata.seq_lens[:num_decodes],
-                        max_seqlen_k=attn_metadata.max_seq_len,
-                        softmax_scale=self.scale,
-                        causal=True,
-                        alibi_slopes=self.alibi_slopes,
-                        window_size=self.sliding_window,
-                        block_table=attn_metadata.block_table[:num_decodes],
-                        softcap=self.logits_soft_cap,
-                        q_descale=None,
-                        k_descale=k_descale,
-                        v_descale=v_descale,
-                        sinks=self.sinks,
-                    )
-                return
-
-            # The ll4mi kernel in paged_attention_v1 requires
-            # HEAD_SIZE >= 16 * NWARPS (= 64 on ROCm with NWARPS=4).
-            # For smaller head sizes or sliding window attention,
-            # fall back to the unified_attention triton kernel which
-            # handles both correctly.
-            _MIN_HEAD_SIZE_FOR_LL4MI = 64
-            use_unified_attention = self.head_size < _MIN_HEAD_SIZE_FOR_LL4MI
-
-            if use_unified_attention:
-                k_descale, v_descale = self._get_kv_cache_descales(layer, num_decodes)
-                assert not rocm_aiter_ops.is_shuffle_kv_cache_enabled(), (
-                    "unified_attention fallback with shuffle layout "
-                    "is not supported yet."
-                )
-                from aiter.ops.triton.unified_attention import (
-                    unified_attention,
-                )
-
-                decode_cu_seqlens_q = attn_metadata.query_start_loc[: num_decodes + 1]
-                unified_attention(
-                    q=query[:num_decode_tokens],
-                    k=key_cache,
-                    v=value_cache,
-                    out=output[:num_decode_tokens],
-                    cu_seqlens_q=decode_cu_seqlens_q,
-                    max_seqlen_q=1,
-                    seqused_k=attn_metadata.seq_lens[:num_decodes],
-                    max_seqlen_k=attn_metadata.max_seq_len,
-                    softmax_scale=self.scale,
-                    causal=True,
-                    alibi_slopes=self.alibi_slopes,
-                    window_size=self.sliding_window,
-                    block_table=attn_metadata.block_table[:num_decodes],
-                    softcap=self.logits_soft_cap,
-                    q_descale=None,
-                    k_descale=k_descale,
-                    v_descale=v_descale,
-                )
-            elif rocm_aiter_ops.is_shuffle_kv_cache_enabled():
-                _, num_heads, head_size = query.shape
-                num_blocks, block_size, num_kv_heads, _ = key_cache.shape
-                x = 16 // key_cache.element_size()
-                new_key_cache = key_cache.reshape(
-                    num_blocks, num_kv_heads, head_size // x, block_size, x
-                )
-                new_value_cache = value_cache.reshape(
-                    num_blocks, num_kv_heads, block_size // x, head_size, x
-                )
-
-                # This kernel derives block addresses arithmetically, so it
-                # only reads the right bytes when each side is a dense
-                # plane of pages.
-                assert new_key_cache.stride(0) == (
-                    num_kv_heads * head_size * block_size
-                ), (
-                    "paged_attention_common needs the K/V sides as dense "
-                    "planes; the resolved KV cache layout interleaves them "
-                    "within a block."
-                )
-                num_seqs = attn_metadata.seq_lens.shape[0]
-                max_num_partitions = (
-                    attn_metadata.max_seq_len + _PARTITION_SIZE_ROCM - 1
-                ) // _PARTITION_SIZE_ROCM
-                tmp_out = torch.empty(
-                    (num_seqs, num_heads, max_num_partitions, head_size),
-                    dtype=query.dtype,
-                    device=query.device,
-                )
-                exp_sums = torch.empty(
-                    (num_seqs, num_heads, max_num_partitions),
-                    dtype=torch.float32,
-                    device=query.device,
-                )
-                max_logits = torch.empty_like(exp_sums)
-                # asm indexes this layer's dense scale buffer from build();
-                # the HIP kernel reads the per-tensor scale directly.
-                k_qscale_asm = v_qscale_asm = None
-                if attn_metadata.k_scale is not None:
-                    assert attn_metadata.v_scale is not None
-                    k_qscale_asm = attn_metadata.k_scale[layer.layer_name]
-                    v_qscale_asm = attn_metadata.v_scale[layer.layer_name]
-                rocm_aiter_ops.paged_attention_common(
-                    Q=query[:num_decode_tokens],
-                    K=new_key_cache,
-                    V=new_value_cache,
-                    tmp_out=tmp_out,
-                    max_logits=max_logits,
-                    exp_sums=exp_sums,
-                    max_seq_len=attn_metadata.max_seq_len,
-                    block_tables=attn_metadata.block_table[:num_decodes],
-                    context_lens=attn_metadata.seq_lens[:num_decodes],
-                    block_tables_stride0=attn_metadata.block_table[:num_decodes].stride(
-                        0
-                    ),
-                    scale=self.scale,
-                    K_QScale_hip=layer._k_scale,
-                    V_QScale_hip=layer._v_scale,
-                    K_QScale_asm=k_qscale_asm,
-                    V_QScale_asm=v_qscale_asm,
-                    out_=output[:num_decode_tokens],
-                    kv_cache_dtype=self.kv_cache_dtype,
-                )
-            else:
-                _, num_heads, head_size = query.shape
-                nbytes_per_qo_elem = torch.finfo(query.dtype).bits // 8
-                num_seqs = attn_metadata.seq_lens.shape[0]
-                if use_swa_paged:
-                    decode_block_table = decode_md.swa_block_table
-                    decode_seq_lens = decode_md.swa_seq_lens
-                    decode_max_seq_len = decode_md.swa_max_seq_len
-                else:
-                    decode_block_table = attn_metadata.block_table[:num_decodes]
-                    decode_seq_lens = attn_metadata.seq_lens[:num_decodes]
-                    decode_max_seq_len = attn_metadata.max_seq_len
-                max_num_partitions = (
-                    decode_max_seq_len + _PARTITION_SIZE_ROCM - 1
-                ) // _PARTITION_SIZE_ROCM
-
-                workspace_buffer = torch.empty(
-                    (num_seqs * num_heads * max_num_partitions * head_size)
-                    * nbytes_per_qo_elem
-                    + 2 * (num_seqs * num_heads * max_num_partitions) * 4,
-                    dtype=torch.uint8,
-                    device=output.device,
-                )
-
-                # import so that aiter register the op to the namespace of
-                # torch.ops.aiter
-                import aiter  # noqa: F401
-
-                torch.ops.aiter.paged_attention_v1(
-                    output[:num_decode_tokens],
-                    workspace_buffer,
-                    query[:num_decode_tokens],
-                    key_cache,
-                    value_cache,
-                    self.scale,
-                    decode_block_table,
-                    attn_metadata.query_start_loc[:num_decodes],
-                    decode_seq_lens,
-                    decode_max_seq_len,
-                    self.alibi_slopes,
-                    self.kv_cache_dtype,
-                    "NHD",
-                    self.logits_soft_cap,
-                    layer._k_scale,
-                    layer._v_scale,
-                    None,
-                    _PARTITION_SIZE_ROCM,
-                    1,
-                    self.sliding_window[0] + 1,
-                )
-
-        return output
 
     def _split_kv_cache(
         self, kv_cache: torch.Tensor, use_typed: bool = False

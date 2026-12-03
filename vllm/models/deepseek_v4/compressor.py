@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass
-from typing import Any, ClassVar, cast
+from typing import Any, Final, cast
 
 import torch
 from torch import nn
@@ -25,7 +24,6 @@ from vllm.platforms import current_platform
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
-    AttentionMetadataBuilder,
     CommonAttentionMetadata,
     MultipleOf,
 )
@@ -119,65 +117,52 @@ class CompressorBackend(AttentionBackend):
     def get_supported_head_sizes(cls) -> list[int]:
         return [512, 1024]
 
-    @staticmethod
-    def get_builder_cls() -> type["CompressorMetadataBuilder"]:
-        return CompressorMetadataBuilder
-
-
-@dataclass
-class CompressorMetadata:
-    block_table: torch.Tensor
-    slot_mapping: torch.Tensor
-    block_size: int
-
-    token_to_req_indices: torch.Tensor | None = None  # [num_tokens]
-    num_decode_tokens: int | None = None
-    c128_boundary: bool | None = None
-
-
-class CompressorMetadataBuilder(AttentionMetadataBuilder):
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        assert isinstance(self.kv_cache_spec, MLAAttentionSpec)
-        self.block_size = self.kv_cache_spec.block_size
-
-        self.token_to_req_indices = torch.zeros(
-            self.vllm_config.scheduler_config.max_num_batched_tokens,
-            dtype=torch.int32,
-            device=self.device,
-        )
-
-    def build(
+    def __init__(
         self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> CompressorMetadata:
-        token_to_req_indices = common_attn_metadata.token_to_req_indices(
-            self.token_to_req_indices
+        kv_cache_spec: MLAAttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        assert isinstance(kv_cache_spec, MLAAttentionSpec)
+        self.block_size: Final = kv_cache_spec.block_size
+        self._token_to_req_indices_buf: Final = torch.zeros(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            dtype=torch.int32,
+            device=device,
         )
-        num_decode_tokens = None
-        if _prefer_two_stage_compressor():
-            _, _, num_decode_tokens, _ = split_decodes_and_prefills(
-                common_attn_metadata, decode_threshold=1
-            )
         async_spec_decode = (
-            self.vllm_config.scheduler_config.async_scheduling
-            and self.vllm_config.speculative_config is not None
+            vllm_config.scheduler_config.async_scheduling
+            and vllm_config.speculative_config is not None
         )
-        return CompressorMetadata(
-            block_table=common_attn_metadata.block_table_tensor.clamp_(min=0),
-            slot_mapping=common_attn_metadata.slot_mapping,
-            block_size=self.block_size,
-            token_to_req_indices=token_to_req_indices,
-            num_decode_tokens=num_decode_tokens,
-            c128_boundary=(
-                _get_c128_boundary(common_attn_metadata)
-                if self.block_size == 8 and not async_spec_decode
-                else None
-            ),
+        self._tracks_c128_boundary: Final = (
+            self.block_size == 8 and not async_spec_decode
+        )
+
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        return AttentionCGSupport.ALWAYS
+
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        cm = common_attn_metadata
+        self.token_to_req_indices = cm.token_to_req_indices(
+            self._token_to_req_indices_buf
+        )
+        self.num_decode_tokens: int | None = (
+            split_decodes_and_prefills(cm, decode_threshold=1)[2]
+            if _prefer_two_stage_compressor()
+            else None
+        )
+        self.block_table = cm.block_table_tensor.clamp_(min=0)
+        self.slot_mapping = cm.slot_mapping
+        self.c128_boundary = (
+            _get_c128_boundary(cm) if self._tracks_c128_boundary else None
         )
 
 
@@ -437,9 +422,7 @@ class DeepseekCompressor(nn.Module):
         if not isinstance(attn_metadata, dict):
             return
 
-        state_metadata = cast(
-            CompressorMetadata, attn_metadata[self.state_cache.prefix]
-        )
+        state_metadata = cast(CompressorBackend, attn_metadata[self.state_cache.prefix])
         slot_mapping = state_metadata.slot_mapping
         block_size = state_metadata.block_size
 
@@ -494,7 +477,7 @@ class DeepseekCompressor(nn.Module):
 
     def _compress_norm_rope_store(
         self,
-        state_metadata: CompressorMetadata,
+        state_metadata: CompressorBackend,
         state_cache: torch.Tensor,
         state_width: int,
         positions: torch.Tensor,

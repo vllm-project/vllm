@@ -49,8 +49,8 @@ from vllm.platforms import current_platform
 if TYPE_CHECKING:
     from vllm.models.deepseek_v41.amd.model import DeepseekV4DecoderLayer
     from vllm.models.deepseek_v41.amd.mono.runner import MonoLayerWeights
-    from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterSparseSWAMetadata
-    from vllm.models.deepseek_v41.sparse_mla import DeepseekV4FlashMLAMetadata
+    from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterSparseSWABackend
+    from vllm.models.deepseek_v41.sparse_mla import DeepseekV4SparseMLABackend
 
 logger = init_logger(__name__)
 
@@ -689,12 +689,12 @@ class MonoDecodeLayer:
         swa, comp = None, None
         if isinstance(md, dict):
             swa = cast(
-                "DeepseekV41ROCMAiterSparseSWAMetadata | None",
+                "DeepseekV41ROCMAiterSparseSWABackend | None",
                 md.get(attn.swa_cache_layer.prefix),
             )
             if attn.compressed_cache_prefix is not None:
                 comp = cast(
-                    "DeepseekV4FlashMLAMetadata | None",
+                    "DeepseekV4SparseMLABackend | None",
                     md.get(attn.compressed_cache_prefix),
                 )
         why = None

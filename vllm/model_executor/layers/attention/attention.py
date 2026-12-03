@@ -880,18 +880,26 @@ def unified_attention_with_output(
     del kv_cache_dummy_dep
     layer_name = _resolve_layer_name(layer_name)
     attn_metadata, self, kv_cache, _ = get_attention_context(layer_name)
-
-    self.impl.forward(
-        self,
-        query,
-        key,
-        value,
-        kv_cache,
-        attn_metadata,
-        output=output,
-        output_scale=output_scale,
-        output_block_scale=output_block_scale,
-    )
+    if isinstance(attn_metadata, AttentionBackend):
+        attn_metadata.forward(
+            self, self.impl, query, key, value, output, output_scale, output_block_scale
+        )
+    elif attn_metadata is None and self.attn_backend.get_builder_cls() is None:
+        # Profile run.
+        self.impl.reserve_workspace()
+        output.fill_(0)
+    else:
+        self.impl.forward(
+            self,
+            query,
+            key,
+            value,
+            kv_cache,
+            attn_metadata,
+            output=output,
+            output_scale=output_scale,
+            output_block_scale=output_block_scale,
+        )
 
 
 direct_register_custom_op(

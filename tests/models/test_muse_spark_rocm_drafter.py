@@ -305,10 +305,8 @@ class DraftStep:
                 bt[req, self.positions // 16].long() * 16 + self.positions % 16
             )
             num_blocks = max(num_blocks, int(bt.max()) + 1)
-            builder = AiterFlashAttentionBackend.get_builder_cls()(
-                tiny.spec, names, tiny.vllm_config, device
-            )
-            md = builder.build(0, common)
+            md = AiterFlashAttentionBackend(tiny.spec, names, tiny.vllm_config, device)
+            md.prepare(common)
             for name in names:
                 self.metadata[name] = md
                 self.slots[name] = common.slot_mapping

@@ -325,12 +325,12 @@ class M3Glue:
 
     def _pure_decode(self, ctx, rows: int) -> bool:
         from vllm.models.minimax_m3.common.sparse_attention import (
-            MiniMaxM3SparseMetadata,
+            MiniMaxM3SparseBackend,
         )
 
         attn = ctx.attn_metadata
         md = attn.get(self.meta_key) if isinstance(attn, dict) else None
-        if not isinstance(md, MiniMaxM3SparseMetadata):
+        if not isinstance(md, MiniMaxM3SparseBackend):
             return False
         return (
             md.num_prefills == 0

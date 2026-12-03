@@ -488,8 +488,8 @@ def _decode_step(requests, padding, ratio, keys, generator):
     from vllm.utils.deep_gemm import get_paged_mqa_logits_metadata
     from vllm.utils.platform_utils import num_compute_units
     from vllm.v1.attention.backends.mla.indexer import (
+        DeepseekV32IndexerBackend,
         DeepSeekV32IndexerDecodeMetadata,
-        DeepseekV32IndexerMetadata,
     )
 
     rows = requests * NEXT_N
@@ -522,7 +522,8 @@ def _decode_step(requests, padding, ratio, keys, generator):
         ),
         indices=indices,
     )
-    metadata = DeepseekV32IndexerMetadata(
+    metadata = object.__new__(DeepseekV32IndexerBackend)
+    vars(metadata).update(
         seq_lens=torch.zeros(requests, dtype=torch.int32, device="cuda"),
         max_seq_len=max(CONTEXTS),
         slot_mapping=torch.zeros(rows, dtype=torch.int64, device="cuda"),
@@ -531,6 +532,8 @@ def _decode_step(requests, padding, ratio, keys, generator):
         num_prefills=0,
         num_prefill_tokens=0,
         decode=decode,
+        prefill=None,
+        block_table=None,
     )
     angles = torch.linspace(0, 6.3, ROPE_POSITIONS * 32, device="cuda").view(-1, 32)
     (q, q_scale), weights = fused_indexer_q_rope_quant(

@@ -94,7 +94,7 @@ from vllm.third_party.flash_linear_attention.ops.kda import (
     fused_recurrent_kda_fwd,
 )
 from vllm.utils.torch_utils import direct_register_custom_op
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 
 from .interfaces import HasInnerState, IsHybrid, SupportsPP
@@ -887,7 +887,7 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
         if attn_metadata is None:
             # Profile/warmup dummy runs skip mamba-family metadata.
             return
-        assert isinstance(attn_metadata, GDNAttentionMetadata)
+        assert isinstance(attn_metadata, GDNAttentionBackend)
         has_initial_state = attn_metadata.has_initial_state
         spec_query_start_loc = attn_metadata.spec_query_start_loc
         query_start_loc = attn_metadata.non_spec_query_start_loc

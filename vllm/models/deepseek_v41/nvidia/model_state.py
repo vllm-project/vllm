@@ -21,7 +21,7 @@ from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
 )
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
+from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWABackend
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -154,7 +154,7 @@ def _gather_replay_batch_kernel(
 
 
 class ReplayAttnMetadata(ModelSpecificAttnMetadata):
-    """Hands the batch's replay starts to the sliding-window builders."""
+    """Hands the batch's replay starts to the sliding-window backends."""
 
     def __init__(self, replay_start: torch.Tensor) -> None:
         self.replay_start = replay_start
@@ -162,7 +162,7 @@ class ReplayAttnMetadata(ModelSpecificAttnMetadata):
     def get_extra_attn_kwargs(
         self, attn_backend: AttentionBackend, num_reqs: int
     ) -> dict[str, Any]:
-        if isinstance(attn_backend.metadata_builder, DeepseekSparseSWAMetadataBuilder):
+        if isinstance(attn_backend, DeepseekSparseSWABackend):
             return {"replay_start": self.replay_start[:num_reqs]}
         return {}
 
@@ -224,7 +224,7 @@ class DeepseekV41ModelState(DefaultModelState):
     position from which it holds window KV (`NewRequestData.replay_start`).
     `prepare_attn` gathers those per batch, pads the replayed tokens' slots
     in the prefix-cacheable groups so the cached KV stays as is, and hands the
-    starts to the sliding-window metadata builders, whose kernels read no
+    starts to the sliding-window backends, whose kernels read no
     window KV below them. With the decoder side on
     (`model.decoder_replay_layers`) it also prepares the replay layers'
     batch in eager steps: each prefill's last `window` rows (one row for a
@@ -447,7 +447,9 @@ class DeepseekV41ModelState(DefaultModelState):
                     local_slot_mappings[cacheable_groups], dim=1
                 )
             assert model_specific_attn_metadata is None
-            model_specific_attn_metadata = ReplayAttnMetadata(replay_start)
+            if not for_capture:
+                # Captured graphs keep the backend's own replay-start buffer.
+                model_specific_attn_metadata = ReplayAttnMetadata(replay_start)
         attn_metadata = self._build_attn_metadata(
             input_batch,
             cudagraph_mode,

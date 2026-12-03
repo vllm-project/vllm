@@ -32,10 +32,7 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     LayerConfig,
 )
-from vllm.v1.attention.backends.mamba_attn import (
-    BaseMambaAttentionMetadata,
-    BaseMambaAttentionMetadataBuilder,
-)
+from vllm.v1.attention.backends.mamba_attn import MambaCommonBackend
 from vllm.v1.attention.backends.registry import (
     AttentionBackendEnum,
     MambaAttentionBackendEnum,
@@ -150,9 +147,43 @@ def backend_instance(
     return instance
 
 
+def prepare_backend(
+    backend: type[AttentionBackend],
+    kv_cache_spec: Any,
+    layer_names: list[str],
+    vllm_config: VllmConfig,
+    device: torch.device,
+    common_attn_metadata: CommonAttentionMetadata,
+) -> AttentionBackend:
+    """An instance of `backend` holding the state for `common_attn_metadata`."""
+    instance = backend(kv_cache_spec, layer_names, vllm_config, device)
+    instance.prepare(common_attn_metadata)
+    return instance
+
+
+def backend_forward(
+    instance: AttentionBackend,
+    layer: Any,
+    impl: Any,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    kv_cache: torch.Tensor,
+    output: torch.Tensor,
+) -> torch.Tensor:
+    """Run `layer`'s attention through `instance` as the attention op does."""
+    entry = instance.forward_context_entry
+    if isinstance(entry, AttentionBackend):
+        layer.kv_cache = kv_cache
+        entry.forward(layer, impl, query, key, value, output)
+        return output
+    result = impl.forward(layer, query, key, value, kv_cache, entry, output=output)
+    return output if result is None else result
+
+
 def try_get_attention_backend(
     backend: AttentionBackendEnum,
-) -> tuple[type[AttentionMetadataBuilder], type[AttentionImplBase]]:
+) -> tuple[type[AttentionMetadataBuilder] | None, type[AttentionImplBase]]:
     """Try to get the attention backend class, skipping test if not found."""
     try:
         backend_class = backend.get_class()
@@ -432,10 +463,25 @@ full_cg_backend_configs = {
 }
 
 
-class MockMambaBuilder(BaseMambaAttentionMetadataBuilder[BaseMambaAttentionMetadata]):
+def make_mamba_step_state(
+    backend: type[MambaCommonBackend], **attrs: Any
+) -> MambaCommonBackend:
+    """A `backend` holding `attrs`, its other step state None, for layer and
+    kernel tests that need no real `prepare`."""
+    state = object.__new__(backend)
+    vars(state).update(
+        dict.fromkeys(backend._STEP_FIELDS), replayssm_align_block_size=0
+    )
+    vars(state).update(attrs)
+    return state
+
+
+class MockMambaBackend(MambaCommonBackend):
     """Minimal concrete subclass for testing (base class is ABC)."""
 
-    metadata_cls = BaseMambaAttentionMetadata
+    @staticmethod
+    def get_name() -> str:
+        return "MOCK_MAMBA"
 
     @classmethod
     def build_mamba_metadata(
@@ -446,13 +492,13 @@ class MockMambaBuilder(BaseMambaAttentionMetadataBuilder[BaseMambaAttentionMetad
         is_prefilling: list[bool],
         *,
         device: torch.device | None = None,
-    ) -> BaseMambaAttentionMetadata:
+    ) -> "MockMambaBackend":
         block_size = vllm_config.cache_config.block_size
         device = device or torch.device("cpu")
         mamba_spec = MambaSpec(
             block_size=block_size, shapes=((1,), (1,)), dtypes=(torch.float32,)
         )
-        builder = cls(mamba_spec, ["layer0"], vllm_config, device)
+        backend = cls(mamba_spec, ["layer0"], vllm_config, device)
         batch_spec = BatchSpec(seq_lens=seq_lens, query_lens=query_lens)
         common_metadata = create_common_attn_metadata(
             batch_spec, block_size=block_size, device=device, arange_block_indices=True
@@ -460,7 +506,8 @@ class MockMambaBuilder(BaseMambaAttentionMetadataBuilder[BaseMambaAttentionMetad
         common_metadata = common_metadata.replace(
             is_prefilling=torch.tensor(is_prefilling, dtype=torch.bool)
         )
-        return builder.build(0, common_metadata)
+        backend.prepare(common_metadata)
+        return backend
 
 
 def dense_kv_cache_tensor(

@@ -9,10 +9,10 @@ import torch
 import torch.nn.functional as F
 
 import vllm._cpu_ops as ops
+from tests.v1.attention.test_gdn_metadata_builder import make_gdn_step_state
 from vllm.model_executor.layers.mamba.ops.cpu import gdn_attention
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
 if not current_platform.is_cpu():
     pytest.skip("skipping CPU-only tests", allow_module_level=True)
@@ -677,7 +677,7 @@ def test_spec_aware_mixed_routing_preserves_token_order(
 
     spec_indices = torch.tensor([0, 2])
     nonspec_indices = torch.tensor([1, 3])
-    metadata = GDNAttentionMetadata(
+    metadata = make_gdn_step_state(
         num_prefills=1,
         num_prefill_tokens=0,
         num_decodes=0,
@@ -731,7 +731,7 @@ def test_spec_aware_nonspec_materializes_state_indices(
     state_indices = block_table[:, 0]
     assert not state_indices.is_contiguous()
 
-    metadata = GDNAttentionMetadata(
+    metadata = make_gdn_step_state(
         num_prefills=2,
         num_prefill_tokens=4,
         num_decodes=0,
@@ -811,7 +811,7 @@ def test_spec_forward_prepares_native_conv_metadata(
     state_indices = block_table[:, 0]
     accepted_counts = torch.tensor([1, 4], dtype=torch.int32)
     assert not state_indices.is_contiguous()
-    metadata = GDNAttentionMetadata(
+    metadata = make_gdn_step_state(
         num_prefills=0,
         num_prefill_tokens=0,
         num_decodes=0,
@@ -938,7 +938,7 @@ def test_spec_forward_conv_tracks_accepted_tokens(
         prev_x = xs
 
         cu = torch.tensor([0, *q_lens]).cumsum(0).to(torch.int32)
-        metadata = GDNAttentionMetadata(
+        metadata = make_gdn_step_state(
             num_prefills=0,
             num_prefill_tokens=0,
             num_decodes=0,

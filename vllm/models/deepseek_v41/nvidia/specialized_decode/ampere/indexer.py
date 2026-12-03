@@ -74,8 +74,8 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.mla.indexer import (
+    DeepseekV32IndexerBackend,
     DeepSeekV32IndexerDecodeMetadata,
-    DeepseekV32IndexerMetadata,
     dense_logits_rows,
 )
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -193,7 +193,7 @@ def _select(
 
 
 def _prefill_topk(
-    metadata: DeepseekV32IndexerMetadata,
+    metadata: DeepseekV32IndexerBackend,
     kv_cache: torch.Tensor,
     q_values: torch.Tensor,
     q_scales: torch.Tensor,
@@ -280,7 +280,7 @@ def _prefill_topk(
 
 
 def _decode_topk(
-    metadata: DeepseekV32IndexerMetadata,
+    metadata: DeepseekV32IndexerBackend,
     kv_cache: torch.Tensor,
     q_values: torch.Tensor,
     q_scales: torch.Tensor,
@@ -551,7 +551,7 @@ def dsv41_ampere_sparse_attn_indexer(
         )
         return topk_indices_buffer
     metadata = attn_metadata[_resolve_layer_name(k_cache_prefix)]
-    assert isinstance(metadata, DeepseekV32IndexerMetadata)
+    assert isinstance(metadata, DeepseekV32IndexerBackend)
     if forward_context.cudagraph_runtime_mode != CUDAGraphMode.FULL:
         # As the stock op: a prefill-only step whose main MLA runs dense MHA
         # reads no top-k, so leave the buffer untouched.

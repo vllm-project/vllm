@@ -298,9 +298,7 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             is_nope_first=True,
         )
 
-        # forward_mqa is MLA-specific and not on AttentionImpl; MLAAttention
-        # annotates its own call to it the same way.
-        attn_out, _ = attn.impl.forward_mqa(q_out, kv_cache, attn_metadata, attn)  # type: ignore[attr-defined]
+        attn_out, _ = attn_metadata.forward_mqa(attn, attn.impl, q_out, kv_cache)
         output = ql_nope.new_empty(output_shape)
         attn._v_up_proj(attn_out, out=output)
         return output

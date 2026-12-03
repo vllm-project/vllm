@@ -52,7 +52,7 @@ CUDA graph capture, so its Python chooses the path at every step; a FULL graph
 replays the path of its capture, a decode step.
 """
 
-import dataclasses
+import copy
 
 import torch
 
@@ -84,7 +84,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.mla.indexer import (
-    DeepseekV32IndexerMetadata,
+    DeepseekV32IndexerBackend,
     DeepseekV41IndexerBackend,
 )
 
@@ -147,7 +147,7 @@ def dsv41_hopper_sparse_attn_indexer(
         and dcp_world_size == 1
         and topk_backend == "auto"
         and not mqa_logits_use_mx_scales()
-        and isinstance(meta, DeepseekV32IndexerMetadata)
+        and isinstance(meta, DeepseekV32IndexerBackend)
     ):
         if candidate_write:
             done = _candidate_source(
@@ -181,7 +181,7 @@ def dsv41_hopper_sparse_attn_indexer(
     row_shard = None
     if (
         candidate_blocks is None
-        and isinstance(meta, DeepseekV32IndexerMetadata)
+        and isinstance(meta, DeepseekV32IndexerBackend)
         and meta.prefill is not None
     ):
         row_shard = PrefillRowShard.from_metadata(meta.prefill, meta.num_decode_tokens)
@@ -190,9 +190,9 @@ def dsv41_hopper_sparse_attn_indexer(
         # give it this rank's rows for the call.
         assert isinstance(attn_metadata, dict) and meta is not None
         assert meta.prefill is not None
-        attn_metadata[layer_name] = dataclasses.replace(
-            meta, prefill=row_shard.narrow_prefill(meta.prefill)
-        )
+        rank_meta = copy.copy(meta)
+        rank_meta.prefill = row_shard.narrow_prefill(meta.prefill)
+        attn_metadata[layer_name] = rank_meta
     try:
         sparse_attn_indexer(
             hidden_states,
@@ -225,6 +225,7 @@ def dsv41_hopper_sparse_attn_indexer(
         )
     finally:
         if row_shard is not None:
+            assert isinstance(attn_metadata, dict)
             attn_metadata[layer_name] = meta
     if row_shard is not None:
         row_shard.exchange_topk(topk_indices_buffer, topk_tokens)
@@ -232,7 +233,7 @@ def dsv41_hopper_sparse_attn_indexer(
 
 
 def _candidate_source(
-    meta: DeepseekV32IndexerMetadata,
+    meta: DeepseekV32IndexerBackend,
     num_tokens: int,
     kv_cache: torch.Tensor,
     q_fp8: torch.Tensor,
@@ -303,7 +304,7 @@ def _candidate_source(
 
 
 def _compact_consumer(
-    meta: DeepseekV32IndexerMetadata,
+    meta: DeepseekV32IndexerBackend,
     num_tokens: int,
     kv_cache: torch.Tensor,
     q_fp8: torch.Tensor,

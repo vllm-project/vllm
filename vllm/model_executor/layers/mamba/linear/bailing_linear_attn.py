@@ -37,7 +37,10 @@ from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
 )
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
-from vllm.v1.attention.backends.linear_attn import LinearAttentionMetadata
+from vllm.v1.attention.backends.linear_attn import (
+    BailingLinearAttentionBackend,
+    LinearAttentionBackend,
+)
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 
@@ -93,7 +96,7 @@ def jit_linear_forward_prefix(
 def clear_linear_attention_cache_for_new_sequences(
     kv_cache: torch.Tensor,
     state_indices_tensor: torch.Tensor,
-    attn_metadata: LinearAttentionMetadata,
+    attn_metadata: LinearAttentionBackend,
 ) -> None:
     num_prefills = getattr(attn_metadata, "num_prefills", 0)
     if num_prefills <= 0:
@@ -122,7 +125,7 @@ def linear_attention_prefill_and_mix(
     v: torch.Tensor,
     kv_cache: torch.Tensor,
     state_indices_tensor: torch.Tensor,
-    attn_metadata: LinearAttentionMetadata,
+    attn_metadata: LinearAttentionBackend,
     slope_rate: torch.Tensor,
     block_size: int,
     decode_fn,
@@ -559,10 +562,6 @@ class BailingMoELinearAttention(LinearAttention):
         )
 
     def get_attn_backend(self):
-        from vllm.v1.attention.backends.linear_attn import (
-            BailingLinearAttentionBackend,
-        )
-
         return BailingLinearAttentionBackend
 
     def get_cache_checkpoint_alignment(self) -> int | None:
@@ -596,7 +595,7 @@ class BailingMoELinearAttention(LinearAttention):
             assert isinstance(attn_metadata, dict)
             attn_metadata = attn_metadata.get(self.prefix)  # type: ignore
         if attn_metadata is not None:
-            assert isinstance(attn_metadata, LinearAttentionMetadata)
+            assert isinstance(attn_metadata, LinearAttentionBackend)
             num_actual_tokens = (
                 attn_metadata.num_prefill_tokens + attn_metadata.num_decode_tokens
             )

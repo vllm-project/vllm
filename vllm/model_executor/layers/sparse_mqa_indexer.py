@@ -34,7 +34,7 @@ from vllm.v1.attention.backends.mla.indexer import (
     dsa_indexer_uses_fp4,
 )
 from vllm.v1.attention.backends.mla.sparse_indexer import (
-    DeepseekV41SparseIndexerMetadata,
+    DeepseekV41SparseIndexerBackend,
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -141,8 +141,8 @@ class SparseMQAIndexer(nn.Module):
             return self.topk_indices_buffer
 
         metadata = attn_metadata[self.k_cache.prefix]
-        assert isinstance(metadata, DeepseekV41SparseIndexerMetadata), (
-            "SparseMQAIndexer needs DeepseekV41SparseIndexerBackend metadata"
+        assert isinstance(metadata, DeepseekV41SparseIndexerBackend), (
+            "SparseMQAIndexer needs a DeepseekV41SparseIndexerBackend"
         )
         assert k is None, "the model writes the indexer K cache"
         if self.use_fp4_cache:

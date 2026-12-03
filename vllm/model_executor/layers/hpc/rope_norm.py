@@ -19,7 +19,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.hpc.hpc_module import HpcModule
 from vllm.utils.torch_utils import direct_register_custom_op
-from vllm.v1.attention.backends.hpc_attn import HpcAttnMetadata
+from vllm.v1.attention.backends.hpc_attn import HpcAttentionBackend
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
@@ -349,7 +349,7 @@ class HpcRopeNorm(CustomOp, HpcModule):
         self,
         qkv: torch.Tensor,
         kv_cache: torch.Tensor,
-        attn_metadata: HpcAttnMetadata,
+        attn_metadata: HpcAttentionBackend,
         attn_layer: torch.nn.Module,
         output: torch.Tensor,
     ) -> None:
@@ -564,10 +564,10 @@ class HpcRopeNorm(CustomOp, HpcModule):
                 self._scatter_kv_cache(key_cache, out_k, decode_slots)
                 self._scatter_kv_cache(value_cache, out_v, decode_slots)
 
-        # Signal HpcAttentionImpl that KV cache has already been written by
+        # Signal HpcAttentionBackend that KV cache has already been written by
         # rope_norm_store_kv[_fp8] above, so it should skip its own
         # reshape_and_cache_flash. Set after the fused kernels ran (either
         # prefill or decode branch); otherwise the standard KV-write path in
-        # the attention impl would kick in (which is what non-HpcRopeNorm
+        # the attention backend would kick in (which is what non-HpcRopeNorm
         # models rely on).
         attn_metadata.hpc_kv_written = True

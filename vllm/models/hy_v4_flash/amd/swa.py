@@ -4,23 +4,25 @@
 
 The AITER sparse path reads each row's first `paged_kv_indptr` delta entries
 and maps an invalid index to slot 0 rather than skipping it, so every indexer
-must pack its live indices to the front of the row, and the builder must count
+must pack its live indices to the front of the row, and the backend must count
 exactly the live entries of each row.
 """
 
-from typing import Any
+from typing import Any, Final
 
 import torch
 from torch import nn
 
+from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
-from vllm.v1.attention.backend import AttentionCGSupport
+from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
     ROCMAiterMLASparseBackend,
-    ROCMAiterMLASparseMetadataBuilder,
 )
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 
 @triton.jit
@@ -81,30 +83,37 @@ def live_counts(
     return out
 
 
-class FlashSparseMetadataBuilder(ROCMAiterMLASparseMetadataBuilder):
-    _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
-
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+class FlashSparseBackend(ROCMAiterMLASparseBackend):
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         layer = vllm_config.compilation_config.static_forward_context[layer_names[0]]
-        assert layer.topk_buffer_width is not None
-        self.topk_tokens = layer.topk_buffer_width
         config = vllm_config.model_config.hf_text_config
         sliding = getattr(layer, "sliding_window", None)
-        self.window = int(sliding) if sliding else 0
-        self.ratio = config.compressed_indexer_compress_ratio
-        self.group_budget = config.compressed_indexer_group_topk - 1
+        self.window: Final = int(sliding) if sliding else 0
+        self.ratio: Final = config.compressed_indexer_compress_ratio
+        self.group_budget: Final = config.compressed_indexer_group_topk - 1
         if self.window:
             assert self.window <= self.topk_tokens
         else:
             assert (self.group_budget + 1) * self.ratio <= self.topk_tokens
 
-    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
-        metadata = super().build(
-            common_prefix_len, common_attn_metadata, fast_build=fast_build
-        )
+    def _topk_tokens(self, layer: MLAAttention) -> int:
+        assert layer.topk_buffer_width is not None
+        return layer.topk_buffer_width
+
+    def _prepare_kernel_state(
+        self, common_attn_metadata: CommonAttentionMetadata
+    ) -> None:
+        super()._prepare_kernel_state(common_attn_metadata)
         cm = common_attn_metadata
-        num_reqs = metadata.num_reqs
+        num_reqs = self.num_reqs
         num_tokens = int(cm.query_start_loc_cpu[num_reqs].item())
         counts = live_counts(
             cm.seq_lens[:num_reqs],
@@ -115,16 +124,10 @@ class FlashSparseMetadataBuilder(ROCMAiterMLASparseMetadataBuilder):
             self.ratio,
             self.group_budget,
         )
-        torch.cumsum(counts, dim=0, out=self.paged_kv_indptr[1 : num_tokens + 1])
-        tail = self.paged_kv_indptr[num_tokens + 1 :]
-        tail.copy_(self.paged_kv_indptr[num_tokens].expand_as(tail))
-        return metadata
-
-
-class FlashSparseBackend(ROCMAiterMLASparseBackend):
-    @staticmethod
-    def get_builder_cls():
-        return FlashSparseMetadataBuilder
+        indptr = self._paged_kv_indptr_buf
+        torch.cumsum(counts, dim=0, out=indptr[1 : num_tokens + 1])
+        tail = indptr[num_tokens + 1 :]
+        tail.copy_(indptr[num_tokens].expand_as(tail))
 
     @classmethod
     def supports_pcp(cls):

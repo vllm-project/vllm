@@ -46,7 +46,7 @@ from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.mla import indexer as v32_indexer
-from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
+from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     indexer_k_quant_and_cache_triton,
     rocm_aiter_sparse_attn_indexer,
@@ -139,7 +139,7 @@ def _indexer(
 ) -> None:
     metadata = get_forward_context().attn_metadata
     m = (
-        cast(DeepseekV32IndexerMetadata, metadata[prefix])
+        cast(DeepseekV32IndexerBackend, metadata[prefix])
         if isinstance(metadata, dict)
         else None
     )
@@ -290,7 +290,7 @@ def _fp4_indexer(
         )
         return
     m = metadata[prefix]
-    assert isinstance(m, DeepseekV32IndexerMetadata)
+    assert isinstance(m, DeepseekV32IndexerBackend)
     store_keys(k[: m.slot_mapping.numel()], cache, m.slot_mapping)
     out[: q.shape[0]].fill_(-1)
     if m.num_prefills:

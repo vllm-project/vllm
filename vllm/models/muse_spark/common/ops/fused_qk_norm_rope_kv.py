@@ -55,12 +55,12 @@ def fused_qk_norm_rope_kv_insert(
     q_fp8 = None
     if attn_layer.attn_backend.get_name() == "FLASHINFER" and metadata is not None:
         # SM90 may mix FP8 prefill Q with BF16 decode Q; emit FP8 Q only when
-        # every token uses it. The builder's Q dtypes are fixed for its
+        # every token uses it. The backend's Q dtypes are fixed for its
         # lifetime, so full CUDA graph replays stay consistent.
-        from vllm.v1.attention.backends.flashinfer import FlashInferMetadata
+        from vllm.v1.attention.backends.flashinfer import FlashInferBackend
 
         if (
-            isinstance(metadata, FlashInferMetadata)
+            isinstance(metadata, FlashInferBackend)
             and metadata.num_actual_tokens > 0
             and attn_layer.kv_cache_dtype in ("fp8", "fp8_e4m3")
             and attn_layer._q_scale.numel() == 1

@@ -12,7 +12,7 @@ from vllm.model_executor.kernels.linear.zentorch_utils import has_zentorch_op
 from vllm.v1.attention.backend import AttentionType
 
 if TYPE_CHECKING:
-    from vllm.v1.attention.backends.cpu_attn import CPUAttentionMetadata
+    from vllm.v1.attention.backends.cpu_attn import CPUAttentionBackend
 
 __all__ = ["should_use_zentorch_sdpa", "zentorch_sdpa_attn"]
 
@@ -47,7 +47,7 @@ def zentorch_sdpa_attn(
     key: torch.Tensor,
     value: torch.Tensor,
     output: torch.Tensor,
-    attn_metadata: CPUAttentionMetadata,
+    attn_metadata: CPUAttentionBackend,
     scale: float,
     sliding_window: int = -1,
     alibi_slopes: torch.Tensor | None = None,
@@ -63,8 +63,8 @@ def zentorch_sdpa_attn(
         key: Key of shape [num_tokens, num_kv_heads, head_size].
         value: Value of shape [num_tokens, num_kv_heads, head_size].
         output: Pre-allocated output, same shape as `query`.
-        attn_metadata: Metadata carrying the per-sequence token offsets and
-            whether attention is causal.
+        attn_metadata: The step's state, carrying the per-sequence token
+            offsets and whether attention is causal.
         scale: Softmax scale.
         sliding_window: Encoder window size, or -1 for full bidirectional
             attention. Handed to the op, which masks token i to

@@ -120,8 +120,8 @@ def test_kpool_profiling_reserves_decode_logits_workspace(
     from vllm.models.glm5next.common.attention import Glm5NextIndexerCache
     from vllm.models.glm5next.common.model import get_sparse_topk_buffer_width
     from vllm.v1.attention.backends.mla.indexer import (
+        DeepseekV32IndexerBackend,
         DeepSeekV32IndexerDecodeMetadata,
-        DeepseekV32IndexerMetadata,
     )
     from vllm.v1.worker.workspace import (
         init_workspace_manager,
@@ -220,7 +220,8 @@ def test_kpool_profiling_reserves_decode_logits_workspace(
 
         # 2. Runtime decode step at worst-case decode_rows must fit the locked
         # workspace. max_seq_len > topk_tokens bypasses short-decode fast path.
-        decode_meta = DeepseekV32IndexerMetadata(
+        decode_meta = object.__new__(DeepseekV32IndexerBackend)
+        vars(decode_meta).update(
             seq_lens=torch.ones(decode_rows, dtype=torch.int32, device=device),
             max_seq_len=topk_tokens + index_kpool,
             slot_mapping=torch.full(
@@ -241,6 +242,8 @@ def test_kpool_profiling_reserves_decode_logits_workspace(
                     (16, 2), dtype=torch.int32, device=device
                 ),
             ),
+            prefill=None,
+            block_table=None,
         )
         with (
             set_current_vllm_config(cfg),

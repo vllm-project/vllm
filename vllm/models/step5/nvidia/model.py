@@ -143,15 +143,17 @@ def step5_dsa_attention_with_output(
     defer_inactive_clear: bool = False,
     gate: torch.Tensor | None = None,
 ) -> None:
-    attn_metadata, attn_layer, kv_cache, _ = get_attention_context(layer_name)
-    typing.cast(Any, attn_layer.impl).forward(
+    attn_metadata, attn_layer, _, _ = get_attention_context(layer_name)
+    if attn_metadata is None:
+        output.zero_()
+        return
+    attn_metadata.forward(
         attn_layer,
+        attn_layer.impl,
         query,
         key,
         value,
-        kv_cache,
-        attn_metadata,
-        output=output,
+        output,
         dsa_proxy_query=dsa_proxy_query,
         dsa_proxy_key=dsa_proxy_key,
         dsa_proxy_weights=dsa_proxy_weights,
@@ -172,9 +174,12 @@ def step5_swa_attention_with_output(
     layer_name: str,
     gate: torch.Tensor | None,
 ) -> None:
-    metadata, layer, kv_cache, _ = get_attention_context(layer_name)
-    typing.cast(Any, layer.impl).forward_with_headwise_gate(
-        layer, query, key, value, kv_cache, metadata, output, gate
+    metadata, layer, _, _ = get_attention_context(layer_name)
+    if metadata is None:
+        output.zero_()
+        return
+    metadata.forward_with_headwise_gate(
+        layer, layer.impl, query, key, value, output, gate
     )
 
 

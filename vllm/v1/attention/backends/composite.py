@@ -4,7 +4,7 @@
 
 import functools
 import math
-from typing import ClassVar, Protocol, cast
+from typing import ClassVar, Final, Protocol, cast
 
 import torch
 
@@ -13,7 +13,6 @@ from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
     AttentionImpl,
-    AttentionMetadataBuilder,
     CommonAttentionMetadata,
 )
 from vllm.v1.attention.backends.utils import get_supported_kv_cache_layouts
@@ -163,8 +162,6 @@ def create_composite_attention_backend(
         return general_backend
     general_impl_cls = general_backend.get_impl_cls()
     causal_impl_cls = causal_backend.get_impl_cls()
-    general_builder_cls = general_backend.get_builder_cls()
-    causal_builder_cls = causal_backend.get_builder_cls()
     if (
         general_backend.forward_includes_kv_cache_update
         or causal_backend.forward_includes_kv_cache_update
@@ -206,40 +203,8 @@ def create_composite_attention_backend(
                 self.causal_impl.supports_mtp_with_cp_non_trivial_interleave_size
             )
 
-        def get_impl_for_metadata(self, attn_metadata):
-            return (
-                self.causal_impl
-                if getattr(attn_metadata, "_attention_backend_variant", 0)
-                else self.general_impl
-            )
-
         def get_impl_variants(self):
             return self.general_impl, self.causal_impl
-
-        def forward(
-            self,
-            layer,
-            query,
-            key,
-            value,
-            kv_cache,
-            attn_metadata,
-            output,
-            output_scale=None,
-            output_block_scale=None,
-        ):
-            impl = self.get_impl_for_metadata(attn_metadata)
-            return impl.forward(
-                layer,
-                query,
-                key,
-                value,
-                kv_cache,
-                attn_metadata,
-                output,
-                output_scale,
-                output_block_scale,
-            )
 
         def process_weights_after_loading(self, act_dtype: torch.dtype):
             for impl in self.get_impl_variants():
@@ -269,94 +234,6 @@ def create_composite_attention_backend(
             method = self.general_impl.do_kv_cache_update  # type: ignore[attr-defined]
             return method(*args, **kwargs)
 
-    class CompositeAttentionMetadataBuilder(AttentionMetadataBuilder):
-        requires_block_table_width = (
-            general_builder_cls.requires_block_table_width
-            or causal_builder_cls.requires_block_table_width
-        )
-
-        def __init__(self, kv_cache_spec, layer_names, vllm_config, device, **kwargs):
-            super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-            args = (kv_cache_spec, layer_names, vllm_config, device)
-            # Only the variant that asked for the extra ctor kwargs receives them.
-            self.general_builder = general_builder_cls(
-                *args,
-                **(kwargs if general_builder_cls.requires_block_table_width else {}),
-            )
-            self.causal_builder = causal_builder_cls(
-                *args,
-                **(kwargs if causal_builder_cls.requires_block_table_width else {}),
-            )
-            self.reorder_batch_threshold = min(
-                (
-                    builder.reorder_batch_threshold
-                    for builder in self._builders
-                    if builder.reorder_batch_threshold is not None
-                ),
-                default=None,
-            )
-            self.routing = routing_policy(layer_names, vllm_config)
-
-        @classmethod
-        def get_cudagraph_support(cls, vllm_config, kv_cache_spec):
-            return min(
-                general_builder_cls.get_cudagraph_support(vllm_config, kv_cache_spec),
-                causal_builder_cls.get_cudagraph_support(vllm_config, kv_cache_spec),
-                routing_policy.get_cudagraph_support(vllm_config, kv_cache_spec),
-                key=lambda support: support.value,
-            )
-
-        def _builder(self, common_attn_metadata):
-            backend_variant = self.routing.select(common_attn_metadata)
-            builder = self.causal_builder if backend_variant else self.general_builder
-            return builder, backend_variant
-
-        def _build(self, method, common_attn_metadata, **kwargs):
-            builder, backend_variant = self._builder(common_attn_metadata)
-            metadata = getattr(builder, method)(
-                common_attn_metadata=common_attn_metadata, **kwargs
-            )
-            metadata._attention_backend_variant = backend_variant
-            return metadata
-
-        def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
-            return self._build(
-                "build",
-                common_attn_metadata,
-                common_prefix_len=common_prefix_len,
-                fast_build=fast_build,
-            )
-
-        def build_for_cudagraph_capture(self, common_attn_metadata):
-            variant = routing_policy.capture_variant
-            metadata = self._builders[variant].build_for_cudagraph_capture(
-                common_attn_metadata
-            )
-            metadata._attention_backend_variant = variant
-            return metadata
-
-        @property
-        def _builders(self):
-            return self.general_builder, self.causal_builder
-
-        # Forward the optional workspace protocol so that a wrapped builder
-        # which allocates one (FlashInfer) still joins the runner's cross-group
-        # sharing instead of allocating a second buffer behind the composite.
-        def _get_workspace_buffer(self):
-            for builder in self._builders:
-                if hasattr(builder, "_get_workspace_buffer"):
-                    workspace = builder._get_workspace_buffer()
-                    # The runner only calls the getter for the group that
-                    # provides the buffer, so hand it to the sibling here.
-                    self.set_workspace_buffer(workspace)
-                    return workspace
-            return None
-
-        def set_workspace_buffer(self, workspace_buffer):
-            for builder in self._builders:
-                if hasattr(builder, "set_workspace_buffer"):
-                    builder.set_workspace_buffer(workspace_buffer)
-
     class CompositeAttentionBackend(AttentionBackend):
         forward_includes_kv_cache_update = False
         general_backend_cls = general_backend
@@ -370,9 +247,92 @@ def create_composite_attention_backend(
         def get_impl_cls():
             return CompositeAttentionImpl
 
-        @staticmethod
-        def get_builder_cls():
-            return CompositeAttentionMetadataBuilder
+        def __init__(
+            self,
+            kv_cache_spec,
+            layer_names,
+            vllm_config,
+            device,
+            block_table_width=None,
+        ):
+            super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+            args = (kv_cache_spec, layer_names, vllm_config, device, block_table_width)
+            self.variants: Final = (general_backend(*args), causal_backend(*args))
+            self.routing: Final = routing_policy(layer_names, vllm_config)
+
+        def __getattr__(self, name):
+            # Readers of ForwardContext.attn_metadata see the selected variant's.
+            if name in ("variant", "variants") or name.startswith("__"):
+                raise AttributeError(name)
+            return getattr(self.variants[self.variant].forward_context_entry, name)
+
+        def get_cudagraph_support(self):
+            return min(
+                *(variant.get_cudagraph_support() for variant in self.variants),
+                routing_policy.get_cudagraph_support(
+                    self.vllm_config, self.kv_cache_spec
+                ),
+                key=lambda support: support.value,
+            )
+
+        def prepare(self, common_attn_metadata, for_cudagraph_capture=False, **kwargs):
+            self.variant = (
+                routing_policy.capture_variant
+                if for_cudagraph_capture
+                else self.routing.select(common_attn_metadata)
+            )
+            self.variants[self.variant].prepare(
+                common_attn_metadata, for_cudagraph_capture, **kwargs
+            )
+
+        def forward(
+            self,
+            layer,
+            impl,
+            query,
+            key,
+            value,
+            output,
+            output_scale=None,
+            output_block_scale=None,
+        ):
+            variant = self.variants[self.variant]
+            variant_impl = impl.get_impl_variants()[self.variant]
+            if variant.get_builder_cls() is None:
+                variant.forward(
+                    layer,
+                    variant_impl,
+                    query,
+                    key,
+                    value,
+                    output,
+                    output_scale,
+                    output_block_scale,
+                )
+            else:
+                variant_impl.forward(
+                    layer,
+                    query,
+                    key,
+                    value,
+                    layer.kv_cache,
+                    variant.attn_metadata,
+                    output,
+                    output_scale,
+                    output_block_scale,
+                )
+
+        # Share the runner's workspace with every variant that allocates one.
+        def get_workspace_buffer(self):
+            for variant in self.variants:
+                if (workspace := variant.get_workspace_buffer()) is not None:
+                    self.set_workspace_buffer(workspace)
+                    return workspace
+            return None
+
+        def set_workspace_buffer(self, buffer):
+            for variant in self.variants:
+                variant.set_workspace_buffer(buffer)
 
         @staticmethod
         def get_supported_kernel_block_sizes(

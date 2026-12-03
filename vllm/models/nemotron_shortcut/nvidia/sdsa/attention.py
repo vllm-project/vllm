@@ -25,7 +25,6 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import (
     SDSA_CORE_HEAD_SIZE,
     SdsaAttentionBackend,
     SdsaIndexerBackend,
-    SdsaIndexerMetadata,
 )
 from vllm.models.nemotron_shortcut.nvidia.sdsa.flashinfer_ops import check_requirements
 from vllm.models.nemotron_shortcut.nvidia.sdsa.kv_cache_grouping import (
@@ -68,7 +67,7 @@ class SdsaIndexerCache(DeepseekV32IndexerCache):
     Each PAGE-key page holds its keys, then their scales (`indexer_pages`).
     This class is vLLM's indexer key cache (DeepseekV32IndexerCache). Thus vLLM
     sizes, allocates and binds it as it does there. It holds the layer's
-    SdsaConfig, which the indexer's metadata builder reads."""
+    SdsaConfig, which the indexer's backend reads."""
 
     def __init__(
         self, sdsa_config: SdsaConfig, prefix: str, cache_config: CacheConfig
@@ -351,7 +350,7 @@ class SdsaAttention(nn.Module):
             return
         assert isinstance(attn_metadata, dict)
         metadata = attn_metadata[self.indexer_cache.prefix]
-        assert isinstance(metadata, SdsaIndexerMetadata)
+        assert isinstance(metadata, SdsaIndexerBackend)
         # The indexer cache and the core share one block table and slot mapping.
         block_table = metadata.block_table
         num_decodes, rows_per_decode = metadata.num_decodes, metadata.decode_rows
@@ -457,7 +456,7 @@ class SdsaAttention(nn.Module):
 
     def _fused_decode(
         self,
-        metadata: SdsaIndexerMetadata,
+        metadata: SdsaIndexerBackend,
         mine: slice,
         query: torch.Tensor,
         query_scales: torch.Tensor | None,

@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
-from vllm.models.step5.amd.csa_cache import Step5CSAMetadataBuilder
+from vllm.models.step5.amd.csa_cache import Step5CSABackend
 from vllm.platforms import current_platform
 
 REGION = 8
@@ -18,7 +18,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _builder(num_speculative_tokens: int | None = None) -> Step5CSAMetadataBuilder:
+def _prepare(m, num_speculative_tokens: int | None = None) -> Step5CSABackend:
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(
@@ -32,16 +32,17 @@ def _builder(num_speculative_tokens: int | None = None) -> Step5CSAMetadataBuild
             else SimpleNamespace(num_speculative_tokens=num_speculative_tokens)
         ),
     )
-    return Step5CSAMetadataBuilder(SimpleNamespace(), [], config, torch.device("cuda"))
+    backend = Step5CSABackend(SimpleNamespace(), [], config, torch.device("cuda"))
+    backend.prepare(m)
+    return backend
 
 
-def test_builder_positions_fallback():
-    """Spec-decode metadata carries no positions; the builder must derive them."""
+def test_prepare_positions_fallback():
+    """Spec-decode metadata carries no positions; prepare must derive them."""
     spec = BatchSpec(seq_lens=[40, 9, 130], query_lens=[4, 9, 1])
     m = create_common_attn_metadata(spec, block_size=16, device=torch.device("cuda"))
     assert m.positions is None
-    builder = _builder()
-    md = builder.build(0, m)
+    md = _prepare(m)
     assert md.positions is not None and md.token_req is not None
 
     want_pos = [
@@ -52,29 +53,24 @@ def test_builder_positions_fallback():
     assert md.token_req.tolist() == want_req
 
 
-def test_builder_plans_prefill_only_for_decode_or_mtp_verify():
+def test_prepare_plans_prefill_only_for_decode_or_mtp_verify():
     """Equal-length prefills are not mistaken for decode or MTP verification."""
     prefill = BatchSpec(seq_lens=[9, 9], query_lens=[9, 9])
-    md = _builder().build(
-        0, create_common_attn_metadata(prefill, 16, device=torch.device("cuda"))
-    )
+    md = _prepare(create_common_attn_metadata(prefill, 16, device=torch.device("cuda")))
     assert md.prefill_groups is not None and md.prefill_groups.shape == (18, 10)
 
     decode = BatchSpec(seq_lens=[40, 9, 130], query_lens=[1, 1, 1])
-    md = _builder().build(
-        0, create_common_attn_metadata(decode, 16, device=torch.device("cuda"))
-    )
+    md = _prepare(create_common_attn_metadata(decode, 16, device=torch.device("cuda")))
     assert md.prefill_groups is None
 
     mtp = BatchSpec(seq_lens=[40, 9, 130], query_lens=[4, 4, 4])
-    md = _builder(num_speculative_tokens=3).build(
-        0, create_common_attn_metadata(mtp, 16, device=torch.device("cuda"))
+    md = _prepare(
+        create_common_attn_metadata(mtp, 16, device=torch.device("cuda")),
+        num_speculative_tokens=3,
     )
     assert md.prefill_groups is None
 
     mixed = BatchSpec(seq_lens=[40, 9, 130], query_lens=[1, 9, 1])
-    md = _builder().build(
-        0, create_common_attn_metadata(mixed, 16, device=torch.device("cuda"))
-    )
+    md = _prepare(create_common_attn_metadata(mixed, 16, device=torch.device("cuda")))
     assert md.prefill_groups is not None and md.prefill_groups.shape == (11, 10)
     assert md.prefill_indexer is None  # 17 regions fit in top-k

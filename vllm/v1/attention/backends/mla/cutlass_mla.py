@@ -10,29 +10,20 @@ import vllm._custom_ops as ops
 from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.mla_attention import (
+    MLAAttention,
     MLACommonBackend,
     MLACommonImpl,
-    MLACommonMetadata,
-    MLACommonMetadataBuilder,
 )
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.platform_utils import num_compute_units
 from vllm.v1.attention.backend import (
     AttentionCGSupport,
-    AttentionLayer,
     AttentionType,
     MultipleOf,
 )
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
 logger = init_logger(__name__)
-
-
-class CutlassMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetadata]):
-    # enable full CUDA Graph support for decode-only capture
-    _cudagraph_support: ClassVar[AttentionCGSupport] = (
-        AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
-    )
 
 
 class CutlassMLABackend(MLACommonBackend):
@@ -57,13 +48,52 @@ class CutlassMLABackend(MLACommonBackend):
     def get_impl_cls() -> type["CutlassMLAImpl"]:
         return CutlassMLAImpl
 
-    @staticmethod
-    def get_builder_cls() -> type["CutlassMLAMetadataBuilder"]:
-        return CutlassMLAMetadataBuilder
-
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
         return capability.major == 10
+
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        # enable full CUDA Graph support for decode-only capture
+        return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+
+    def forward_mqa(
+        self,
+        layer: MLAAttention,
+        impl: "CutlassMLAImpl",
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_c_and_k_pe_cache: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        assert kv_c_and_k_pe_cache.numel() > 0
+        assert self.decode is not None
+
+        if layer._q_scale_float != 1.0 or layer._k_scale_float != 1.0:
+            raise NotImplementedError(
+                "CutlassMLAImpl does not support scaling for q and kv_latent yet"
+            )
+
+        if type(q) is tuple:
+            q_nope, q_pe = q
+        else:
+            q_nope, q_pe = torch.split(
+                q, [impl.kv_lora_rank, impl.qk_rope_head_dim], dim=-1
+            )
+
+        # Adjust workspace size (if necessary)
+        impl._workspace.ensure_size(self, impl._num_kv_splits)
+
+        # Run MLA
+        o, lse = impl._sm100_cutlass_mla_decode(
+            q_nope,
+            q_pe,
+            kv_c_and_k_pe_cache,
+            self.decode.seq_lens,
+            self.decode.block_table,
+            impl._workspace.get_buf(),
+            impl.scale,
+            impl._num_kv_splits,
+        )
+
+        return o, (lse if impl.need_to_return_lse_for_decode else None)
 
 
 class SM100Workspace:
@@ -81,7 +111,7 @@ class SM100Workspace:
     def get_buf(self):
         return self._workspace_buf
 
-    def ensure_size(self, attn_metadata: MLACommonMetadata, num_kv_splits: int):
+    def ensure_size(self, attn_metadata: MLACommonBackend, num_kv_splits: int):
         batch_size = attn_metadata.num_reqs
         max_seq_len = attn_metadata.max_query_len
 
@@ -101,7 +131,7 @@ g_sm100_workspace = SM100Workspace(128 * 1024 * 1024)  # 128MB
 MAX_HEADS = 128
 
 
-class CutlassMLAImpl(MLACommonImpl[MLACommonMetadata]):
+class CutlassMLAImpl(MLACommonImpl):
     can_return_lse_for_decode: bool = True
     supports_dcp: bool = True
 
@@ -244,42 +274,3 @@ class CutlassMLAImpl(MLACommonImpl[MLACommonMetadata]):
             out = out[:, :H]
 
         return out, lse
-
-    def forward_mqa(
-        self,
-        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: MLACommonMetadata,
-        layer: AttentionLayer,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        assert kv_c_and_k_pe_cache.numel() > 0
-        assert attn_metadata.decode is not None
-
-        if layer._q_scale_float != 1.0 or layer._k_scale_float != 1.0:
-            raise NotImplementedError(
-                "CutlassMLAImpl does not support scaling for q and kv_latent yet"
-            )
-
-        if type(q) is tuple:
-            q_nope, q_pe = q
-        else:
-            q_nope, q_pe = torch.split(
-                q, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
-            )
-
-        # Adjust workspace size (if necessary)
-        self._workspace.ensure_size(attn_metadata, self._num_kv_splits)
-
-        # Run MLA
-        o, lse = self._sm100_cutlass_mla_decode(
-            q_nope,
-            q_pe,
-            kv_c_and_k_pe_cache,
-            attn_metadata.decode.seq_lens,
-            attn_metadata.decode.block_table,
-            self._workspace.get_buf(),
-            self.scale,
-            self._num_kv_splits,
-        )
-
-        return o, (lse if self.need_to_return_lse_for_decode else None)

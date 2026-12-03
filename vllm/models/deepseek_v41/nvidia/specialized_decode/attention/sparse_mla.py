@@ -25,13 +25,16 @@ TRTLLM-gen: it spreads a token's columns over one CTA per 128 instead of at most
 
 import inspect
 from functools import cache
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 import torch
 
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
-from vllm.models.deepseek_v41.sparse_mla import DeepseekV4FlashMLAMetadata
+from vllm.models.deepseek_v41.sparse_mla import (
+    DeepseekV4SparseMLABackend,
+    DeepseekV41SparseSWABackend,
+)
 from vllm.utils.flashinfer import flashinfer_trtllm_batch_decode_sparse_mla_dsv4
 
 from ...flashinfer_sparse import (
@@ -45,9 +48,6 @@ from .sparse_mla_cute import (
 )
 
 logger = init_logger(__name__)
-
-if TYPE_CHECKING:
-    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 
 # (sparse_indices, sparse_topk_lens) of one step, SWA group and key.
 SparseIndexTable = tuple[torch.Tensor, torch.Tensor]
@@ -224,8 +224,8 @@ class SparseIndexTables:
         attn: DeepseekV4FlashInferMLAAttention,
         kv_cache: torch.Tensor | None,
         swa_k_cache: torch.Tensor,
-        swa_metadata: "DeepseekSparseSWAMetadata",
-        attn_metadata: DeepseekV4FlashMLAMetadata | None,
+        swa_metadata: DeepseekV41SparseSWABackend,
+        attn_metadata: DeepseekV4SparseMLABackend | None,
         swa_only: bool,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """`attn._build_sparse_index_metadata`, on the step's shared tables."""
@@ -258,7 +258,7 @@ class SparseIndexTables:
 
     def _store(
         self,
-        swa_metadata: "DeepseekSparseSWAMetadata",
+        swa_metadata: DeepseekV41SparseSWABackend,
         key: str,
         table: SparseIndexTable,
     ) -> None:
@@ -276,8 +276,8 @@ class SparseIndexTables:
         attn: DeepseekV4FlashInferMLAAttention,
         key: str,
         kv_cache: torch.Tensor | None,
-        swa_metadata: "DeepseekSparseSWAMetadata",
-        attn_metadata: DeepseekV4FlashMLAMetadata | None,
+        swa_metadata: DeepseekV41SparseSWABackend,
+        attn_metadata: DeepseekV4SparseMLABackend | None,
         swa_only: bool,
     ) -> None:
         """Build, on `stream`, the tables of the other KV-cache groups whose
@@ -287,12 +287,12 @@ class SparseIndexTables:
         by_layer = get_forward_context().attn_metadata
         assert isinstance(by_layer, dict)
         builds: list[
-            tuple[DeepseekV4FlashInferMLAAttention, DeepseekSparseSWAMetadata]
+            tuple[DeepseekV4FlashInferMLAAttention, DeepseekV41SparseSWABackend]
         ] = []
         seen = {id(swa_metadata)}
         for follower in self.followers[attn]:
             metadata = cast(
-                "DeepseekSparseSWAMetadata | None",
+                DeepseekV41SparseSWABackend | None,
                 by_layer.get(follower.swa_cache_layer.prefix),
             )
             if metadata is None or id(metadata) in seen:
@@ -342,13 +342,13 @@ class SparseMlaDecode:
         by_layer = get_forward_context().attn_metadata
         assert isinstance(by_layer, dict)
         attn_metadata = cast(
-            DeepseekV4FlashMLAMetadata | None,
+            DeepseekV4SparseMLABackend | None,
             by_layer.get(attn.compressed_cache_prefix)
             if attn.compressed_cache_prefix is not None
             else None,
         )
         swa_metadata = cast(
-            "DeepseekSparseSWAMetadata", by_layer[attn.swa_cache_layer.prefix]
+            DeepseekV41SparseSWABackend, by_layer[attn.swa_cache_layer.prefix]
         )
         assert swa_metadata.num_prefills == 0
         num_decodes = swa_metadata.num_decodes

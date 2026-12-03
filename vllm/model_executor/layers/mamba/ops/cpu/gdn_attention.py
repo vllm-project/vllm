@@ -23,7 +23,7 @@ from vllm.utils.torch_utils import (
     _resolve_layer_name,
     direct_register_custom_op,
 )
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 
 logger = init_logger(__name__)
 
@@ -154,7 +154,7 @@ def cpu_gdn_attention_core(
 
     assert isinstance(attn_metadata, dict)
     attn_metadata_i = attn_metadata[layer.prefix]
-    assert isinstance(attn_metadata_i, GDNAttentionMetadata)
+    assert isinstance(attn_metadata_i, GDNAttentionBackend)
 
     if attn_metadata_i.num_actual_tokens == 0:
         return
@@ -209,7 +209,7 @@ def cpu_gdn_attention_core(
 # ---------------------------------------------------------------------------
 def _cpu_gdn_attention_nonspec(
     layer,
-    attn_metadata_i: GDNAttentionMetadata,
+    attn_metadata_i: GDNAttentionBackend,
     mixed_qkv: torch.Tensor,
     b: torch.Tensor,
     a: torch.Tensor,
@@ -412,7 +412,7 @@ def _unpacked_conv_weight(layer) -> torch.Tensor:
 
 def _cpu_gdn_attention_spec_aware(
     layer,
-    attn_metadata_i: GDNAttentionMetadata,
+    attn_metadata_i: GDNAttentionBackend,
     mixed_qkv: torch.Tensor,
     b: torch.Tensor,
     a: torch.Tensor,
@@ -493,7 +493,7 @@ def _cpu_gdn_attention_spec_aware(
 
 def _spec_forward(
     layer,
-    attn_metadata_i: GDNAttentionMetadata,
+    attn_metadata_i: GDNAttentionBackend,
     mixed_qkv_spec: torch.Tensor,
     b_spec: torch.Tensor,
     a_spec: torch.Tensor,
@@ -603,7 +603,7 @@ def _spec_forward(
 
 def _spec_aware_nonspec(
     layer,
-    attn_metadata_i: GDNAttentionMetadata,
+    attn_metadata_i: GDNAttentionBackend,
     mixed_qkv: torch.Tensor,
     b: torch.Tensor,
     a: torch.Tensor,
@@ -744,7 +744,7 @@ def _spec_aware_nonspec(
 
 def _spec_aware_nonspec_subset(
     layer,
-    attn_metadata_i: GDNAttentionMetadata,
+    attn_metadata_i: GDNAttentionBackend,
     mixed_qkv: torch.Tensor,
     b: torch.Tensor,
     a: torch.Tensor,

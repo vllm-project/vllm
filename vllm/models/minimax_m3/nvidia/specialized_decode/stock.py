@@ -372,13 +372,13 @@ class StockDenseMLP(DenseMLPStage):
 
 def _indexer_metadata(attn: "MiniMaxM3SparseAttention"):
     from vllm.models.minimax_m3.nvidia.indexer_msa import (
-        MiniMaxM3IndexerMSAMetadata,
+        MiniMaxM3IndexerMSABackend,
     )
 
     attn_metadata = get_forward_context().attn_metadata
     assert isinstance(attn_metadata, dict)
     md = attn_metadata[attn.indexer.index_cache.prefix]
-    assert isinstance(md, MiniMaxM3IndexerMSAMetadata)
+    assert isinstance(md, MiniMaxM3IndexerMSABackend)
     return md
 
 

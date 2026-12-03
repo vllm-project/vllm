@@ -36,6 +36,8 @@ class ModelSpecificAttnMetadata:
     def get_extra_attn_kwargs(
         self, attn_backend: AttentionBackend, num_reqs: int
     ) -> dict[str, Any]:
+        """Backend-specific inputs to `attn_backend.prepare` / `prepare_from`,
+        including during CUDA graph capture."""
         return {}
 
 

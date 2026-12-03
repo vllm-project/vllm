@@ -22,7 +22,7 @@ import itertools
 import pytest
 import torch
 
-from vllm.v1.attention.backends.mla.rocm_aiter_mla import AiterMLAMetadataBuilder
+from vllm.v1.attention.backends.mla.rocm_aiter_mla import AiterMLABackend
 
 
 def _reference(qo_len: torch.Tensor, max_qo_len: int, num_decode_tokens: int) -> int:
@@ -57,7 +57,7 @@ def _reference(qo_len: torch.Tensor, max_qo_len: int, num_decode_tokens: int) ->
     return uniform_qo_len
 
 
-_ACTUAL = AiterMLAMetadataBuilder._uniform_padded_mtp_qo_len
+_ACTUAL = AiterMLABackend._uniform_padded_mtp_qo_len
 
 
 @pytest.mark.parametrize("num_reqs", [1, 2, 3, 4])

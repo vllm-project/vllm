@@ -20,7 +20,7 @@ def _check_ihc_rows(worker, sequence_parallel):
     from vllm.distributed import get_tensor_model_parallel_world_size
     from vllm.forward_context import get_forward_context
     from vllm.model_executor.layers.attention.sparse_mla_attention import (
-        SparseMLACommonMetadata,
+        SparseMLACommonBackend,
     )
 
     model = worker.model_runner.model.model
@@ -37,7 +37,7 @@ def _check_ihc_rows(worker, sequence_parallel):
         metadata = get_forward_context().attn_metadata
         assert isinstance(metadata, dict)
         layer_metadata = metadata[layer.self_attn.mla_attn.layer_name]
-        assert isinstance(layer_metadata, SparseMLACommonMetadata)
+        assert isinstance(layer_metadata, SparseMLACommonBackend)
         expected = (
             (current_rows + world - 1) // world
             if sequence_parallel and current_rows >= 1024

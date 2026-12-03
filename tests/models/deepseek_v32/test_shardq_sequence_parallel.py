@@ -119,7 +119,7 @@ def _layout(worker):
 def _check_local_execution(worker, *, sequence_parallel=True, min_tokens=1024):
     from vllm.forward_context import get_forward_context
     from vllm.model_executor.layers.attention.sparse_mla_attention import (
-        SparseMLACommonMetadata,
+        SparseMLACommonBackend,
     )
 
     model = worker.model_runner.model.model
@@ -129,7 +129,7 @@ def _check_local_execution(worker, *, sequence_parallel=True, min_tokens=1024):
         metadata = get_forward_context().attn_metadata
         assert isinstance(metadata, dict)
         layer_metadata = metadata[model.layers[0].self_attn.layer_name]
-        assert isinstance(layer_metadata, SparseMLACommonMetadata)
+        assert isinstance(layer_metadata, SparseMLACommonBackend)
         full_rows = layer_metadata.num_actual_tokens
         local_rows = (
             (full_rows + 1) // 2

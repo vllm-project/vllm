@@ -524,32 +524,27 @@ def test_dcp_chunk_workspace_alignment_covers_interleave():
     assert align_mla_chunked_context_workspace_size(config, 8) == 64
 
 
-def test_sparse_mla_builder_initializes_dcp_manager(monkeypatch):
+def test_sparse_mla_backend_initializes_dcp_manager(monkeypatch):
+    import vllm.model_executor.layers.attention.mla_attention as mla
     import vllm.model_executor.layers.attention.sparse_mla_attention as sparse_mla
 
-    monkeypatch.setattr(
-        sparse_mla.AttentionMetadataBuilder,
-        "__init__",
-        lambda *args, **kwargs: None,
-    )
-    monkeypatch.setattr(
-        sparse_mla,
-        "get_dcp_group",
-        lambda: MagicMock(world_size=2),
-    )
-    monkeypatch.setattr(
-        sparse_mla,
-        "get_mla_dims",
-        lambda _: MagicMock(kv_lora_rank=8, qk_rope_head_dim=4),
-    )
+    monkeypatch.setattr(mla, "get_dcp_group", lambda: MagicMock(world_size=2))
+    monkeypatch.setattr(sparse_mla, "_is_masked_mha_available", lambda *_: False)
 
     manager = object.__new__(dcp.MLADCPManager)
     init_kv_gather = MagicMock()
     monkeypatch.setattr(manager, "init_kv_gather", init_kv_gather)
-    layer = MagicMock(dcp_manager=manager, use_shardq=False)
+    layer = MagicMock(
+        dcp_manager=manager,
+        use_shardq=False,
+        non_causal_multi_token_decode=False,
+        kv_lora_rank=8,
+        qk_rope_head_dim=4,
+    )
     config = MagicMock()
     config.model_config.dtype = torch.bfloat16
     config.model_config.max_model_len = 64
+    config.model_config.get_head_size.return_value = 576
     config.model_config.hf_text_config.index_topk = 8
     config.scheduler_config.max_num_batched_tokens = 64
     config.scheduler_config.max_num_seqs = 2
@@ -559,24 +554,23 @@ def test_sparse_mla_builder_initializes_dcp_manager(monkeypatch):
     config.parallel_config.cp_kv_cache_interleave_size = 1
     config.compilation_config.static_forward_context = {"layer": layer}
 
-    builder: sparse_mla.SparseMLACommonMetadataBuilder
-    builder = sparse_mla.SparseMLACommonMetadataBuilder(
+    backend = sparse_mla.SparseMLACommonBackend(
         MagicMock(),
         ["layer"],
         config,
         torch.device("cpu"),
     )
 
-    assert builder.dcp_manager is manager
+    assert backend.dcp_manager is manager
     init_kv_gather.assert_called_once_with(
-        builder.chunked_prefill_workspace,
-        builder.chunked_prefill_workspace_size,
+        backend.chunked_prefill_workspace,
+        backend.chunked_prefill_workspace_size,
     )
 
 
 def test_sparse_mla_workspace_preserves_non_dcp_size():
     from vllm.model_executor.layers.attention.sparse_mla_attention import (
-        SparseMLACommonMetadataBuilder,
+        SparseMLACommonBackend,
     )
 
     config = MagicMock()
@@ -586,10 +580,7 @@ def test_sparse_mla_workspace_preserves_non_dcp_size():
     config.cache_config.block_size = 4
     config.parallel_config.decode_context_parallel_size = 1
 
-    assert (
-        SparseMLACommonMetadataBuilder.determine_chunked_prefill_workspace_size(config)
-        == 21
-    )
+    assert SparseMLACommonBackend.determine_chunked_prefill_workspace_size(config) == 21
 
 
 def _distributed_direct_q_gather_worker(env: dict[str, str]) -> None:

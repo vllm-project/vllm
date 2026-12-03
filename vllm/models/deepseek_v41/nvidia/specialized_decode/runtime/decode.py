@@ -59,7 +59,7 @@ from ..moe.routed_expert_gemm import build_routed_expert_gemms
 from ..moe.step import MoEStep
 
 if TYPE_CHECKING:
-    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
+    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWABackend
 
     from ...dspark import DSparkDeepseekV4Model
     from ...model import DeepseekV4DecoderLayer, DeepseekV4Model
@@ -127,7 +127,7 @@ def captures_pure_decode(swa_prefixes: list[str]) -> bool:
     ):
         return False
     for prefix in swa_prefixes:
-        metadata = cast("DeepseekSparseSWAMetadata | None", attn_metadata.get(prefix))
+        metadata = cast("DeepseekSparseSWABackend | None", attn_metadata.get(prefix))
         if metadata is None or metadata.num_prefills > 0:
             return False
     return True

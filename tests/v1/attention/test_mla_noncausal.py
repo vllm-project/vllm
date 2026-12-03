@@ -7,32 +7,41 @@ import pytest
 import torch
 
 from vllm.model_executor.layers.attention.mla_attention import (
-    MLACommonMetadata,
-    MLACommonMetadataBuilder,
+    MLACommonBackend,
     QueryLenSupport,
 )
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 
-class _NonCausalMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetadata]):
+class _TestMLABackend(MLACommonBackend):
+    def forward_mqa(self, layer, impl, q, kv_c_and_k_pe_cache):
+        raise NotImplementedError
+
+
+class _NonCausalMLABackend(_TestMLABackend):
     supports_non_causal_multi_token_decode = True
 
 
-class _CausalOnlyMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetadata]):
-    pass
+class _CausalOnlyMLABackend(_TestMLABackend):
+    supports_dcp_with_varlen = True
 
 
-class _DraftMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetadata]):
+class _DraftMLABackend(_TestMLABackend):
     """Triton-like: non-causal decode is supported, DCP draft decode is not."""
 
     supports_non_causal_multi_token_decode = True
+    supports_dcp_with_varlen = True
 
 
-class _DcpCapableMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetadata]):
+class _DcpCapableMLABackend(_TestMLABackend):
     query_len_support = QueryLenSupport.UNIFORM
     supports_non_causal_multi_token_decode = True
     supports_non_causal_multi_token_dcp = True
+
+
+class _VarlenDcpCapableMLABackend(_DcpCapableMLABackend):
+    supports_dcp_with_varlen = True
 
 
 def _metadata(
@@ -61,18 +70,17 @@ def _metadata(
     )
 
 
-def _builder(marked: bool = True) -> _NonCausalMLAMetadataBuilder:
-    builder = object.__new__(_NonCausalMLAMetadataBuilder)
-    builder.device = torch.device("cpu")
-    builder.reorder_batch_threshold = 1
-    builder.non_causal_multi_token_decode = marked
-    builder.dcp_world_size = 1
-    builder.use_pcp = False
-    builder.metadata_cls = MLACommonMetadata
-    builder.model_config = SimpleNamespace(
-        dtype=torch.bfloat16, get_head_size=lambda: 576
+def _backend(marked: bool = True) -> _NonCausalMLABackend:
+    backend = object.__new__(_NonCausalMLABackend)
+    vars(backend).update(
+        device=torch.device("cpu"),
+        decode_threshold=1,
+        non_causal_multi_token_decode=marked,
+        dcp_world_size=1,
+        use_pcp=False,
+        model_config=SimpleNamespace(dtype=torch.bfloat16, get_head_size=lambda: 576),
     )
-    return builder
+    return backend
 
 
 def _mla_layer(*, non_causal: bool = False) -> SimpleNamespace:
@@ -119,6 +127,7 @@ def _dspark_dcp_vllm_config(
             dtype=torch.bfloat16,
             max_model_len=128,
             get_num_attention_heads=lambda _parallel_config: 16,
+            get_head_size=lambda: 576,
         ),
         cache_config=SimpleNamespace(cache_dtype="auto", block_size=64),
         scheduler_config=SimpleNamespace(max_num_seqs=1),
@@ -127,18 +136,18 @@ def _dspark_dcp_vllm_config(
 
 
 def test_group_capability_keeps_runtime_causality_per_step():
-    builder = _builder()
+    metadata = _backend()
 
-    target_metadata = builder.build(0, _metadata([0, 1, 2], causal=True))
+    metadata.prepare(_metadata([0, 1, 2], causal=True))
     assert (
-        target_metadata.num_decodes,
-        target_metadata.num_decode_tokens,
-        target_metadata.num_prefills,
-        target_metadata.causal,
+        metadata.num_decodes,
+        metadata.num_decode_tokens,
+        metadata.num_prefills,
+        metadata.causal,
     ) == (2, 2, 0, True)
 
     common_metadata = _metadata([0, 8, 16])
-    metadata = builder.build(0, common_metadata)
+    metadata.prepare(common_metadata)
 
     assert metadata.num_decodes == 2
     assert metadata.num_decode_tokens == 16
@@ -154,16 +163,17 @@ def test_group_capability_keeps_runtime_causality_per_step():
 
 def test_noncausal_support_is_explicit_and_uniform():
     with pytest.raises(ValueError, match="explicitly supported"):
-        _builder(marked=False).build(0, _metadata([0, 8, 16]))
+        _backend(marked=False).prepare(_metadata([0, 8, 16]))
     with pytest.raises(ValueError, match="uniform query block"):
-        _builder().build(0, _metadata([0, 3, 8]))
+        _backend().prepare(_metadata([0, 3, 8]))
 
 
 def test_noncausal_block_allows_trailing_cudagraph_padding():
     common_metadata = _metadata([0, 8, 16, 16], num_tokens=24)
     common_metadata.seq_lens[-1] = 0
 
-    metadata = _builder().build(0, common_metadata)
+    metadata = _backend()
+    metadata.prepare(common_metadata)
 
     assert metadata.num_decodes == 3
     assert metadata.num_decode_tokens == 24
@@ -173,12 +183,13 @@ def test_noncausal_block_allows_trailing_cudagraph_padding():
 
 def test_noncausal_block_rejects_non_trailing_padding():
     with pytest.raises(ValueError, match="uniform query block"):
-        _builder().build(0, _metadata([0, 8, 8, 16], num_tokens=24))
+        _backend().prepare(_metadata([0, 8, 8, 16], num_tokens=24))
 
 
 def test_noncausal_decode_metadata_keeps_live_request_buffers():
     common_metadata = _metadata([0, 8, 16])
-    metadata = _builder().build(0, common_metadata)
+    metadata = _backend()
+    metadata.prepare(common_metadata)
 
     assert metadata.decode is not None
     assert metadata.decode.seq_lens.data_ptr() == common_metadata.seq_lens.data_ptr()
@@ -188,7 +199,7 @@ def test_noncausal_decode_metadata_keeps_live_request_buffers():
     )
 
 
-def test_builder_scopes_noncausal_capability_to_its_layers():
+def test_backend_scopes_noncausal_capability_to_its_layers():
     spec = _mla_spec()
     static_forward_context = {
         "target": _mla_layer(non_causal=False),
@@ -200,12 +211,8 @@ def test_builder_scopes_noncausal_capability_to_its_layers():
     device = torch.device("cpu")
 
     def _flag(layer_names: list[str]) -> bool:
-        return _DcpCapableMLAMetadataBuilder(
-            spec,
-            layer_names,
-            vllm_config,
-            device,
-            supports_dcp_with_varlen=True,
+        return _VarlenDcpCapableMLABackend(
+            spec, layer_names, vllm_config, device
         ).non_causal_multi_token_decode
 
     assert not _flag(["target"])
@@ -214,8 +221,8 @@ def test_builder_scopes_noncausal_capability_to_its_layers():
     assert not _flag(["target", "indexer"])
 
 
-def test_shared_group_does_not_mark_a_target_only_builder():
-    # Only the draft layer is non-causal. Constructing the target builder
+def test_shared_group_does_not_mark_a_target_only_backend():
+    # Only the draft layer is non-causal. Constructing the target backend
     # through __init__ would fail DCP validation if it were marked too.
     spec = _mla_spec()
     static_forward_context = {
@@ -225,39 +232,23 @@ def test_shared_group_does_not_mark_a_target_only_builder():
     vllm_config = _dspark_dcp_vllm_config(static_forward_context)
     device = torch.device("cpu")
 
-    target = _CausalOnlyMLAMetadataBuilder(
-        spec,
-        ["target"],
-        vllm_config,
-        device,
-        supports_dcp_with_varlen=True,
-    )
+    target = _CausalOnlyMLABackend(spec, ["target"], vllm_config, device)
     assert not target.non_causal_multi_token_decode
 
     with pytest.raises(ValueError, match="non-causal draft"):
-        _DraftMLAMetadataBuilder(
-            spec,
-            ["draft"],
-            vllm_config,
-            device,
-            supports_dcp_with_varlen=True,
-        )
+        _DraftMLABackend(spec, ["draft"], vllm_config, device)
 
 
-def test_dcp_noncausal_group_keeps_spec_decode_reorder_threshold():
+def test_dcp_noncausal_group_keeps_spec_decode_threshold():
     # Full-cudagraph capture asserts the draft block fits the threshold, and a
     # non-causal block needs no causal varlen support on the DCP shard.
     vllm_config = _dspark_dcp_vllm_config(
         {"draft": _mla_layer(non_causal=True)}, num_speculative_tokens=7
     )
-    builder = _DcpCapableMLAMetadataBuilder(
-        _mla_spec(),
-        ["draft"],
-        vllm_config,
-        torch.device("cpu"),
-        supports_dcp_with_varlen=False,
+    backend = _DcpCapableMLABackend(
+        _mla_spec(), ["draft"], vllm_config, torch.device("cpu")
     )
-    assert builder.reorder_batch_threshold == 8
+    assert backend.decode_threshold == 8
 
 
 def test_dcp_causal_group_without_varlen_support_stays_single_token():
@@ -266,11 +257,7 @@ def test_dcp_causal_group_without_varlen_support_stays_single_token():
     vllm_config = _dspark_dcp_vllm_config(
         {"target": _mla_layer()}, num_speculative_tokens=7, method="mtp"
     )
-    builder = _DcpCapableMLAMetadataBuilder(
-        _mla_spec(),
-        ["target"],
-        vllm_config,
-        torch.device("cpu"),
-        supports_dcp_with_varlen=False,
+    backend = _DcpCapableMLABackend(
+        _mla_spec(), ["target"], vllm_config, torch.device("cpu")
     )
-    assert builder.reorder_batch_threshold == 1
+    assert backend.decode_threshold == 1

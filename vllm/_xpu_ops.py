@@ -186,7 +186,7 @@ def _gdn_attention_core_xpu_impl(
 ) -> None:
     """Custom op wrapping the XPU SYCL GDN kernel for torch.compile."""
     from vllm.forward_context import get_forward_context
-    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 
     forward_context = get_forward_context()
     self = forward_context.no_compile_layers[layer_name]
@@ -197,7 +197,7 @@ def _gdn_attention_core_xpu_impl(
 
     assert isinstance(attn_metadata_raw, dict)
     attn_metadata = attn_metadata_raw[self.prefix]
-    assert isinstance(attn_metadata, GDNAttentionMetadata)
+    assert isinstance(attn_metadata, GDNAttentionBackend)
 
     num_actual_tokens = attn_metadata.num_actual_tokens
     num_accepted_tokens = attn_metadata.num_accepted_tokens

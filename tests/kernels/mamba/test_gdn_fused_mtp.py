@@ -53,10 +53,7 @@ from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (  # noq
     rmsnorm_fn,
 )
 from vllm.utils.torch_utils import _encode_layer_name  # noqa: E402
-from vllm.v1.attention.backends.gdn_attn import (  # noqa: E402
-    GDNAttentionMetadata,
-    GDNAttentionMetadataBuilder,
-)
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend  # noqa: E402
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID  # noqa: E402
 from vllm.v1.kv_cache_interface import MambaSpec  # noqa: E402
 
@@ -199,7 +196,7 @@ def test_fused_mtp_head_ratio_guard(num_v_heads: int, expected: bool) -> None:
     assert (
         QwenGatedDeltaNetAttention._can_use_fused_gdn_mtp_decode(
             cast(QwenGatedDeltaNetAttention, layer),
-            cast(GDNAttentionMetadata, attn_metadata),
+            cast(GDNAttentionBackend, attn_metadata),
         )
         is expected
     )
@@ -306,7 +303,7 @@ def test_fused_model_path_matches_reference(
     torch.manual_seed(1)
     device = torch.device("cuda")
     vllm_config = _make_vllm_config()
-    builder = GDNAttentionMetadataBuilder(
+    metadata = GDNAttentionBackend(
         kv_cache_spec=MambaSpec(
             block_size=BLOCK_SIZE,
             shapes=((16, 64),),
@@ -334,9 +331,8 @@ def test_fused_model_path_matches_reference(
         common = common.replace(query_start_loc=device_query_start_loc)
     common.block_table_tensor.add_(1)
     with set_current_vllm_config(vllm_config):
-        metadata = builder.build(
-            common_prefix_len=0,
-            common_attn_metadata=common,
+        metadata.prepare(
+            common,
             num_accepted_tokens=torch.ones(
                 batch.batch_size, dtype=torch.int32, device=device
             ),
@@ -470,7 +466,7 @@ def test_fused_prefill_conv_matches_stock(
     gen.manual_seed(2)
     device = torch.device("cuda")
     vllm_config = _make_vllm_config()
-    builder = GDNAttentionMetadataBuilder(
+    metadata = GDNAttentionBackend(
         kv_cache_spec=MambaSpec(
             block_size=BLOCK_SIZE,
             shapes=((16, 64),),
@@ -486,9 +482,8 @@ def test_fused_prefill_conv_matches_stock(
     )
     common.block_table_tensor.add_(1)
     with set_current_vllm_config(vllm_config):
-        metadata = builder.build(
-            common_prefix_len=0,
-            common_attn_metadata=common,
+        metadata.prepare(
+            common,
             num_accepted_tokens=torch.ones(
                 batch.batch_size, dtype=torch.int32, device=device
             ),

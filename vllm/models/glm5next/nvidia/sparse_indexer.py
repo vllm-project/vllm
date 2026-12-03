@@ -51,7 +51,8 @@ from vllm.utils.torch_utils import (
     _resolve_layer_name,
 )
 from vllm.v1.attention.backends.mla.indexer import (
-    DeepseekV32IndexerMetadata,
+    DeepseekV32IndexerBackend,
+    KpoolTailBackend,
     dense_logits_rows,
 )
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
@@ -217,7 +218,7 @@ def sparse_attn_indexer_kpool(
 
         return topk_indices_buffer
     attn_metadata_narrowed = attn_metadata[k_cache_prefix]
-    assert isinstance(attn_metadata_narrowed, DeepseekV32IndexerMetadata)
+    assert isinstance(attn_metadata_narrowed, DeepseekV32IndexerBackend)
     slot_mapping = attn_metadata_narrowed.slot_mapping
     has_decode = attn_metadata_narrowed.num_decodes > 0
     has_prefill = attn_metadata_narrowed.num_prefills > 0
@@ -274,7 +275,7 @@ def sparse_attn_indexer_kpool(
                 if tail_kv_cache is not None and tail_prefix is not None:
                     tail_meta = attn_metadata.get(_resolve_layer_name(tail_prefix))
                     if tail_meta is not None:
-                        assert isinstance(tail_meta, DeepseekV32IndexerMetadata)
+                        assert isinstance(tail_meta, KpoolTailBackend)
                         kpool_ops.kpool_seed_tail_cache(
                             tail_kv_cache,
                             k[prefill_slice],
@@ -594,7 +595,7 @@ def sparse_attn_indexer_kpool(
             # dec_slot / dec_pos, so the kernel gets each request's current-token
             # tail slot (block * kpool + pos % kpool).
             if tail_meta is not None:
-                assert isinstance(tail_meta, DeepseekV32IndexerMetadata)
+                assert isinstance(tail_meta, KpoolTailBackend)
             if tail_meta is None or tail_kv_cache is None:
                 dec_tail_slot = None
             elif not use_uniform:

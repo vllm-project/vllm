@@ -69,11 +69,11 @@ from vllm.utils.deep_gemm import (
     mqa_logits_use_mx_scales,
 )
 from vllm.v1.attention.backends.mla.indexer import (
+    DeepseekV32IndexerBackend,
     DeepSeekV32IndexerDecodeMetadata,
-    DeepseekV32IndexerMetadata,
 )
 from vllm.v1.attention.backends.mla.sparse_indexer import (
-    DeepseekV41SparseIndexerMetadata,
+    DeepseekV41SparseIndexerBackend,
     SparseMQARowsMetadata,
 )
 
@@ -217,7 +217,7 @@ def plan_decode_rows(op: SparseAttnIndexer, num_tokens: int) -> DecodeRowsPlan |
         else None
     )
     if (
-        not isinstance(metadata, DeepseekV32IndexerMetadata)
+        not isinstance(metadata, DeepseekV32IndexerBackend)
         or metadata.num_prefills > 0
         or metadata.decode is None
         # Varlen paged MQA logits without DCP.
@@ -478,7 +478,7 @@ class CandidateOverlap:
             if isinstance(attn_metadata, dict)
             else None
         )
-        if not isinstance(metadata, DeepseekV41SparseIndexerMetadata):
+        if not isinstance(metadata, DeepseekV41SparseIndexerBackend):
             return None
         rows = metadata.sparse_decode
         if rows is None or not rows.row_ke.numel():

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DeepSeek V4 FlashInfer sparse MLA backend."""
 
-from typing import TYPE_CHECKING, ClassVar, cast
+from typing import ClassVar, cast
 
 import torch
 
@@ -21,24 +21,14 @@ from vllm.models.deepseek_v4.nvidia.ops.o_proj import (
     rope_quant_attn_out,
     rope_quant_unsupported_reason,
 )
-from vllm.models.deepseek_v4.sparse_mla import (
-    DeepseekV4FlashMLAMetadata,
-    DeepseekV4SparseMLABackend,
-    DeepseekV4SparseMLAMetadataBuilder,
-)
+from vllm.models.deepseek_v4.sparse_mla import DeepseekV4SparseMLABackend
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.flashinfer import flashinfer_trtllm_batch_decode_sparse_mla_dsv4
 from vllm.v1.attention.backend import AttentionCGSupport, MultipleOf
 from vllm.v1.attention.backends.mla.compressor_utils import (
     get_dspark_swa_index_width,
 )
-from vllm.v1.attention.backends.mla.sparse_swa import (
-    DeepseekSparseSWABackend,
-    DeepseekSparseSWAMetadataBuilder,
-)
-
-if TYPE_CHECKING:
-    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
+from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWABackend
 
 logger = init_logger(__name__)
 
@@ -101,10 +91,7 @@ def required_sm120_sparse_topk(vllm_config: VllmConfig, window_size: int) -> int
 
 
 class DeepseekV4FlashInferMLASparseBackend(DeepseekV4SparseMLABackend):
-    """FlashInfer backend using the DSv4 sparse metadata/cache layout.
-
-    Inherits the base and backend reuses its`DeepseekV4SparseMLAMetadataBuilder`
-    """
+    """FlashInfer backend using the DSv4 sparse state/cache layout."""
 
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
@@ -174,27 +161,16 @@ class DeepseekV4FlashInferMLASparseBackend(DeepseekV4SparseMLABackend):
             return None
         return "FLASHINFER_MLA_SPARSE_DSV4 requires SM10x or SM12x"
 
-    @staticmethod
-    def get_builder_cls() -> type["DeepseekV4FlashInferSparseMLAMetadataBuilder"]:
-        return DeepseekV4FlashInferSparseMLAMetadataBuilder
-
-
-class DeepseekV4FlashInferSparseMLAMetadataBuilder(DeepseekV4SparseMLAMetadataBuilder):
-    """Varlen-capable metadata builder for the FlashInfer sparse MLA backend."""
-
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
-
-
-class DeepseekSparseSWAFlashInferMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
-    """SWA metadata for the FlashInfer sparse decode path (varlen decode)."""
-
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        # Varlen-capable.
+        return AttentionCGSupport.ALWAYS
 
 
 class DeepseekSparseSWAFlashInferBackend(DeepseekSparseSWABackend):
-    @staticmethod
-    def get_builder_cls() -> type[DeepseekSparseSWAFlashInferMetadataBuilder]:
-        return DeepseekSparseSWAFlashInferMetadataBuilder
+    """SWA state for the FlashInfer sparse decode path (varlen decode)."""
+
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        return AttentionCGSupport.ALWAYS
 
 
 class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
@@ -317,10 +293,10 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
 
         assert isinstance(attn_metadata, dict)
         flashmla_metadata = cast(
-            DeepseekV4FlashMLAMetadata | None, attn_metadata.get(self.prefix)
+            DeepseekV4SparseMLABackend | None, attn_metadata.get(self.prefix)
         )
         swa_metadata = cast(
-            "DeepseekSparseSWAMetadata | None",
+            DeepseekSparseSWABackend | None,
             attn_metadata.get(self.swa_cache_layer.prefix),
         )
         assert swa_metadata is not None
@@ -344,8 +320,8 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
         self,
         kv_cache: torch.Tensor | None,
         swa_k_cache: torch.Tensor,
-        swa_metadata: "DeepseekSparseSWAMetadata",
-        attn_metadata: DeepseekV4FlashMLAMetadata | None,
+        swa_metadata: DeepseekSparseSWABackend,
+        attn_metadata: DeepseekV4SparseMLABackend | None,
         swa_only: bool,
         num_rows: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -492,8 +468,8 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
         q: torch.Tensor,
         kv_cache: torch.Tensor | None,
         swa_k_cache: torch.Tensor,
-        swa_metadata: "DeepseekSparseSWAMetadata",
-        attn_metadata: DeepseekV4FlashMLAMetadata | None,
+        swa_metadata: DeepseekSparseSWABackend,
+        attn_metadata: DeepseekV4SparseMLABackend | None,
         swa_only: bool,
         output: torch.Tensor | QuantizedActivation,
     ) -> None:
@@ -699,8 +675,8 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         self,
         q: torch.Tensor,
         output: torch.Tensor,
-        flashmla_metadata: DeepseekV4FlashMLAMetadata | None,
-        swa_metadata: "DeepseekSparseSWAMetadata",
+        flashmla_metadata: DeepseekV4SparseMLABackend | None,
+        swa_metadata: DeepseekSparseSWABackend,
         self_kv_cache: torch.Tensor | None,
         swa_kv_cache: torch.Tensor,
         swa_only: bool,
@@ -757,10 +733,10 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
 
         assert isinstance(attn_metadata, dict)
         flashmla_metadata = cast(
-            DeepseekV4FlashMLAMetadata | None, attn_metadata.get(self.prefix)
+            DeepseekV4SparseMLABackend | None, attn_metadata.get(self.prefix)
         )
         swa_metadata = cast(
-            "DeepseekSparseSWAMetadata | None",
+            DeepseekSparseSWABackend | None,
             attn_metadata.get(self.swa_cache_layer.prefix),
         )
         assert swa_metadata is not None
@@ -797,8 +773,8 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         self,
         q: torch.Tensor,
         kv_cache: torch.Tensor | None,
-        swa_metadata: "DeepseekSparseSWAMetadata",
-        attn_metadata: DeepseekV4FlashMLAMetadata | None,
+        swa_metadata: DeepseekSparseSWABackend,
+        attn_metadata: DeepseekV4SparseMLABackend | None,
         swa_only: bool,
         output: torch.Tensor,
     ) -> None:
@@ -869,8 +845,8 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         compressed_k_cache: torch.Tensor | None,
         swa_k_cache: torch.Tensor,
         output: torch.Tensor,
-        attn_metadata: DeepseekV4FlashMLAMetadata | None,
-        swa_metadata: "DeepseekSparseSWAMetadata",
+        attn_metadata: DeepseekV4SparseMLABackend | None,
+        swa_metadata: DeepseekSparseSWABackend,
     ) -> None:
         swa_only = self.compress_ratio <= 1
 

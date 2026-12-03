@@ -37,7 +37,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 )
 from vllm.v1.attention.backends.mla.rocm_paged_mxfp4_indexer import (
     DecodeRowShard,
-    RocmMxfp4IndexerMetadata,
+    RocmMxfp4IndexerBackend,
     native_decode,
     plan_gather_launches,
     plan_prefill_chunks,
@@ -232,7 +232,8 @@ def _decode_metadata(case, rows, ratio, query_lens, world=1, rank=0):
         dtype=torch.int32,
         device=DEVICE,
     )
-    return RocmMxfp4IndexerMetadata(
+    state = object.__new__(RocmMxfp4IndexerBackend)
+    vars(state).update(
         seq_lens=None,
         max_seq_len=max(case.seq_lens),
         slot_mapping=None,
@@ -249,7 +250,14 @@ def _decode_metadata(case, rows, ratio, query_lens, world=1, rank=0):
             lens, HEADS, HEAD_DIM, entries, schedule, MAX_LEN // ratio, native
         ),
         decode_shard=shard,
+        prefill=None,
+        block_table=None,
+        decode_gather=None,
+        prefill_plans=[],
+        gather_launches=[],
+        decode_use_gather=False,
     )
+    return state
 
 
 def _prefill_metadata(
@@ -289,7 +297,8 @@ def _prefill_metadata(
         0.0 if gather else None,
         torch.tensor(query_start_loc, dtype=torch.int32, device=DEVICE),
     )
-    return RocmMxfp4IndexerMetadata(
+    state = object.__new__(RocmMxfp4IndexerBackend)
+    vars(state).update(
         seq_lens=None,
         max_seq_len=max(case.seq_lens),
         slot_mapping=None,
@@ -305,7 +314,18 @@ def _prefill_metadata(
         ),
         prefill_plans=plans,
         gather_launches=plan_gather_launches(chunks, plans, gather_rows),
+        decode=None,
+        block_table=None,
+        decode_row_lens=None,
+        decode_step_row_lens=None,
+        decode_block_ends=None,
+        decode_native=None,
+        decode_schedule=None,
+        decode_shard=None,
+        decode_gather=None,
+        decode_use_gather=False,
     )
+    return state
 
 
 # The kernel prefers 128-token pages.

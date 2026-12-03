@@ -4,7 +4,7 @@
 
 import math
 from dataclasses import dataclass, fields, replace
-from typing import Self
+from typing import Final, Self
 
 import torch
 
@@ -20,12 +20,13 @@ from vllm.v1.attention.backends.mla.compressor_utils import (
 )
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerBackend,
-    DeepseekV32IndexerMetadata,
-    DeepseekV32IndexerMetadataBuilder,
+    DeepseekV32IndexerPrefillMetadata,
     dsa_indexer_uses_fp4,
 )
+from vllm.v1.attention.ops.shardq import ShardQSplit
 from vllm.v1.kv_cache_interface import (
     DS_MLA_STATE_CONTENT_BYTES,
+    AttentionSpec,
     KVCacheLayerConfig,
     KVCacheSpec,
     MLAAttentionSpec,
@@ -69,66 +70,11 @@ def indexer_cache_entry_bytes(head_dim: int, use_fp4_cache: bool) -> int:
     return head_dim + 4
 
 
-class KimiK3IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
+class KimiK3IndexerBackend(DeepseekV32IndexerBackend):
     """Writes the indexer keys at slots derived from the block table, as the
     compressed indexers are written: in a packed block row the block table
     addresses 64-token kernel pages, which manager slots do not."""
 
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        if self.use_pcp:
-            raise NotImplementedError("Kimi-K3.1 packed DSA caches with PCP")
-        # The K3.1 key format, validated as KimiK3DSAIndexer selects it.
-        self.indexer_uses_fp4 = kimi_k3_indexer_uses_fp4(self.vllm_config)
-        if self.indexer_uses_fp4 and current_platform.is_rocm():
-            self._needs_global_row_bounds = self.dcp_world_size > 1
-            # The FP4 prefill op always splits a chunk's query rows over the
-            # DCP ranks, so the chunk planner gets the same per-rank budget.
-            self._rowshard_dcp_prefill = self._needs_global_row_bounds
-        self.slot_mapping_buffer = torch.zeros(
-            self.vllm_config.scheduler_config.max_num_batched_tokens,
-            dtype=torch.int64,
-            device=self.device,
-        )
-
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> DeepseekV32IndexerMetadata:
-        slot_mapping = get_compressed_slot_mapping(
-            common_attn_metadata.num_actual_tokens,
-            common_attn_metadata.slot_mapping,
-            common_attn_metadata.query_start_loc,
-            common_attn_metadata.seq_lens,
-            common_attn_metadata.block_table_tensor,
-            self.kv_cache_spec.block_size,
-            compress_ratio=1,
-            out=self.slot_mapping_buffer,
-            dcp_world_size=self.dcp_world_size,
-            cp_interleave=self.cp_kv_cache_interleave_size,
-        )
-        metadata = super().build(
-            common_prefix_len,
-            replace(common_attn_metadata, slot_mapping=slot_mapping),
-            fast_build,
-        )
-        if self.indexer_uses_fp4 and current_platform.is_rocm() and metadata.prefill:
-            from vllm.models.kimi_k3.amd.ops.fp4_indexer_prefill import (
-                prepare_prefill_metadata,
-            )
-
-            metadata.prefill = prepare_prefill_metadata(
-                metadata.prefill,
-                self.dcp_world_size,
-                self.dcp_rank,
-                self.cp_kv_cache_interleave_size,
-            )
-        return metadata
-
-
-class KimiK3IndexerBackend(DeepseekV32IndexerBackend):
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None):
         # The packed indexer cache is block-flat; the FP4 and ROCm FP8 kernels
@@ -141,9 +87,62 @@ class KimiK3IndexerBackend(DeepseekV32IndexerBackend):
         # KDA state page sizes the whole block row rather than one MLA page.
         return (KVCacheLayout.BLHNC,)
 
-    @staticmethod
-    def get_builder_cls() -> type[KimiK3IndexerMetadataBuilder]:
-        return KimiK3IndexerMetadataBuilder
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+            raise NotImplementedError("Kimi-K3.1 packed DSA caches with PCP")
+        super().__init__(
+            kv_cache_spec, layer_names, vllm_config, device, block_table_width
+        )
+        self._slot_mapping_buf: Final = torch.zeros(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            dtype=torch.int64,
+            device=device,
+        )
+
+    def _indexer_uses_fp4(self) -> bool:
+        return kimi_k3_indexer_uses_fp4(self.vllm_config)
+
+    def _compressed_slot_mapping(self, cm: CommonAttentionMetadata) -> torch.Tensor:
+        return get_compressed_slot_mapping(
+            cm.num_actual_tokens,
+            cm.slot_mapping,
+            cm.query_start_loc,
+            cm.seq_lens,
+            cm.block_table_tensor,
+            self.kv_cache_spec.block_size,
+            compress_ratio=1,
+            out=self._slot_mapping_buf,
+            dcp_world_size=self.dcp_world_size,
+            cp_interleave=self.cp_kv_cache_interleave_size,
+        )
+
+    def _build_prefill(
+        self,
+        cm: CommonAttentionMetadata,
+        num_decodes: int,
+        num_prefills: int,
+        split: ShardQSplit | None,
+    ) -> DeepseekV32IndexerPrefillMetadata:
+        prefill = super()._build_prefill(cm, num_decodes, num_prefills, split)
+        if not (self.indexer_uses_fp4 and current_platform.is_rocm()):
+            return prefill
+        from vllm.models.kimi_k3.amd.ops.fp4_indexer_prefill import (
+            prepare_prefill_metadata,
+        )
+
+        return prepare_prefill_metadata(
+            prefill,
+            self.dcp_world_size,
+            self.dcp_rank,
+            self.cp_kv_cache_interleave_size,
+        )
 
 
 @dataclass(frozen=True, kw_only=True)

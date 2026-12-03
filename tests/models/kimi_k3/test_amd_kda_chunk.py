@@ -423,9 +423,9 @@ def test_accepts_chunk_metadata_from_the_attention_builder(
 ) -> None:
     """The layer passes precomputed chunk metadata, not None.
 
-    `KimiK3ROCmKDAMetadataBuilder` builds these on device to avoid a blocking
+    `KimiK3ROCmKDABackend` builds these on device to avoid a blocking
     device->host copy. Passing `None` instead takes a different path that
-    builds them locally, so drive the op with the builder's own tensors.
+    builds them locally, so drive the op with the backend's own tensors.
     """
     _requires_kernel()
 

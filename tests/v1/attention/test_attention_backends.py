@@ -2,9 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for v1 attention backends without GPUModelRunner dependency."""
 
+import contextlib
+import unittest.mock
 from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -13,12 +16,11 @@ from transformers import LlamaConfig
 
 from tests.v1.attention.utils import (
     BatchSpec,
+    backend_forward,
     create_common_attn_metadata,
     create_standard_kv_cache_spec,
     create_vllm_config,
     registered_attention_layers,
-    try_backend_includes_kv_cache_update,
-    try_get_attention_backend,
 )
 from vllm.config import (
     AttentionConfig,
@@ -37,9 +39,9 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.backend import (
     AttentionCGSupport,
     AttentionImpl,
-    AttentionMetadataBuilder,
     AttentionType,
     CommonAttentionMetadata,
+    decode_threshold,
     max_decode_query_len,
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -268,6 +270,8 @@ def create_and_prepopulate_kv_cache(
 class MockAttentionLayer:
     """A mock attention layer for testing."""
 
+    kv_cache: torch.Tensor
+
     def __init__(
         self,
         device: torch.device,
@@ -282,6 +286,9 @@ class MockAttentionLayer:
         self._q_scale_float = q_scale
         self._k_scale_float = k_scale
         self._v_scale_float = v_scale
+        self.kv_sharing_target_layer_name = None
+        self.use_mm_prefix = False
+        self.mm_prefix_clamp_sliding_window = False
 
 
 def _clone_kv_cache_in_layout(
@@ -324,125 +331,103 @@ def run_attention_backend(
     use_direct_block_mask = backend != "FLEX_ATTENTION_SLOW"
     backend = _actual_backend(backend)
 
-    builder_cls, impl_cls = try_get_attention_backend(backend)
+    try:
+        backend_cls = backend.get_class()
+    except ImportError as e:
+        pytest.skip(f"{backend.name} not available: {e}")
+    impl_cls = backend_cls.get_impl_cls()
     # Every dense backend's impl derives from AttentionImpl.
     assert issubclass(impl_cls, AttentionImpl)
 
-    # Mock flashinfer's get_per_layer_parameters if needed
-    if backend == AttentionBackendEnum.FLASHINFER:
-        import unittest.mock
+    with contextlib.ExitStack() as stack:
+        if backend == AttentionBackendEnum.FLASHINFER:
+            from vllm.v1.attention.backends.utils import PerLayerParameters
 
-        from vllm.v1.attention.backends.utils import PerLayerParameters
+            def mock_get_per_layer_parameters(vllm_config, layer_names, impl_cls):
+                head_size = vllm_config.model_config.get_head_size()
+                return {
+                    layer_name: PerLayerParameters(
+                        window_left=-1,
+                        logits_soft_cap=0.0,
+                        sm_scale=1.0 / (head_size**0.5),
+                        has_sinks=sinks is not None,
+                    )
+                    for layer_name in layer_names
+                }
 
-        def mock_get_per_layer_parameters(vllm_config, layer_names, impl_cls):
-            # Return mock parameters for a single layer
-            head_size = vllm_config.model_config.get_head_size()
-            return {
-                layer_name: PerLayerParameters(
-                    window_left=-1,  # No sliding window
-                    logits_soft_cap=0.0,  # No soft cap
-                    sm_scale=1.0 / (head_size**0.5),  # Standard scale
-                    has_sinks=sinks is not None,
+            stack.enter_context(
+                unittest.mock.patch(
+                    "vllm.v1.attention.backends.flashinfer.get_per_layer_parameters",
+                    mock_get_per_layer_parameters,
                 )
-                for layer_name in layer_names
-            }
-
-        with unittest.mock.patch(
-            "vllm.v1.attention.backends.flashinfer.get_per_layer_parameters",
-            mock_get_per_layer_parameters,
-        ):
-            builder = builder_cls(kv_cache_spec, layer_names, vllm_config, device)
-            attn_metadata = builder.build(
-                common_prefix_len=0,
-                common_attn_metadata=common_attn_metadata,
             )
-    elif backend == AttentionBackendEnum.FLEX_ATTENTION:
-        # FlexAttention reads the attention type and sliding window from the
-        # group's layers.
-        with registered_attention_layers(
-            vllm_config, layer_names, attn_type, sliding_window
-        ):
-            from vllm.v1.attention.backends.flex_attention import (
-                FlexAttentionMetadataBuilder,
+        elif backend == AttentionBackendEnum.FLEX_ATTENTION:
+            # FlexAttention reads the attention type and sliding window from the
+            # group's layers.
+            stack.enter_context(
+                registered_attention_layers(
+                    vllm_config, layer_names, attn_type, sliding_window
+                )
+            )
+        instance = backend_cls(kv_cache_spec, layer_names, vllm_config, device)
+        if not use_direct_block_mask:
+            stack.enter_context(
+                unittest.mock.patch.object(instance, "direct_build", False)
+            )
+        instance.prepare(common_attn_metadata)
+
+        num_heads = vllm_config.model_config.get_num_attention_heads(
+            vllm_config.parallel_config
+        )
+        num_kv_heads = vllm_config.model_config.get_num_kv_heads(
+            vllm_config.parallel_config
+        )
+        head_size = vllm_config.model_config.get_head_size()
+        scale = 1.0 / (head_size**0.5)
+        # Impls capture the current vllm config at construction, as in model loading.
+        with set_current_vllm_config(vllm_config):
+            impl = impl_cls(
+                num_heads=num_heads,
+                head_size=head_size,
+                scale=scale,
+                num_kv_heads=num_kv_heads,
+                alibi_slopes=None,
+                sliding_window=sliding_window,
+                attn_type=attn_type,
+                kv_cache_dtype=kv_cache_dtype,
+                **({"sinks": sinks} if sinks is not None else {}),
             )
 
-            builder = builder_cls(kv_cache_spec, layer_names, vllm_config, device)
-            assert isinstance(builder, FlexAttentionMetadataBuilder)
-            builder.direct_build = use_direct_block_mask
-            attn_metadata = builder.build(
-                common_prefix_len=0,
-                common_attn_metadata=common_attn_metadata,
-            )
-    else:
-        # Build metadata
-        builder = builder_cls(kv_cache_spec, layer_names, vllm_config, device)
-        attn_metadata = builder.build(
-            common_prefix_len=0,
-            common_attn_metadata=common_attn_metadata,
+        mock_layer = MockAttentionLayer(
+            device, layer_k_scale, layer_v_scale, layer_q_scale
         )
+        output = torch.empty_like(query)
 
-    # Instantiate implementation
-    num_heads = vllm_config.model_config.get_num_attention_heads(
-        vllm_config.parallel_config
-    )
-    num_kv_heads = vllm_config.model_config.get_num_kv_heads(
-        vllm_config.parallel_config
-    )
-    head_size = vllm_config.model_config.get_head_size()
-    scale = 1.0 / (head_size**0.5)
-    # Impls capture the current vllm config at construction, as in model loading.
-    with set_current_vllm_config(vllm_config):
-        impl = impl_cls(
-            num_heads=num_heads,
-            head_size=head_size,
-            scale=scale,
-            num_kv_heads=num_kv_heads,
-            alibi_slopes=None,
-            sliding_window=sliding_window,
-            attn_type=attn_type,
-            kv_cache_dtype=kv_cache_dtype,
-            **({"sinks": sinks} if sinks is not None else {}),
-        )
+        if is_quantized_kv_cache(kv_cache_dtype) and impl.supports_quant_query_input:
+            query = (query / layer_q_scale).to(current_platform.fp8_dtype())
 
-    # Create mock layer and output buffer
-    mock_layer = MockAttentionLayer(device, layer_k_scale, layer_v_scale, layer_q_scale)
-    output = torch.empty_like(query)
-
-    if is_quantized_kv_cache(kv_cache_dtype) and impl.supports_quant_query_input:
-        query = (query / layer_q_scale).to(current_platform.fp8_dtype())
-
-    # Run forward pass
-    # NOTE: The query, key, and value are already shaped correctly
-    # in the calling test function.
-    if not try_backend_includes_kv_cache_update(backend):
-        # only impls whose backend sets forward_includes_kv_cache_update=False define it
-        impl.do_kv_cache_update(  # type: ignore[attr-defined]
-            mock_layer, key, value, kv_cache, attn_metadata.slot_mapping
-        )
-    if use_cuda_graph:
-        impl.forward(
-            mock_layer, query, key, value, kv_cache, attn_metadata, output=output
-        )
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            impl.forward(
+        if not backend_cls.forward_includes_kv_cache_update:
+            impl.do_kv_cache_update(  # type: ignore[attr-defined]
                 mock_layer,
-                query,
                 key,
                 value,
                 kv_cache,
-                attn_metadata,
-                output=output,
+                instance.forward_context_entry.slot_mapping,
             )
-        graph.replay()
-    else:
-        backend_output = impl.forward(
-            mock_layer, query, key, value, kv_cache, attn_metadata, output=output
-        )
-        if backend_output is not None:
-            output = backend_output
 
-    return output
+        def run() -> torch.Tensor:
+            return backend_forward(
+                instance, mock_layer, impl, query, key, value, kv_cache, output
+            )
+
+        if not use_cuda_graph:
+            return run()
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run()
+        graph.replay()
+        return output
 
 
 def _test_backend_correctness(
@@ -966,17 +951,47 @@ def test_flash_attn_fa4_unit_fp8_descale_is_exact(default_vllm_config):
 
     shape = (len(seq_lens), num_kv_heads)
     unit = torch.ones(1, device=device)
-    assert impl._descale(unit, 1.0, shape) is None
+    assert impl.descale(unit, 1.0, shape) is None
     expanded = unit.expand(shape)  # What FA4 got for a unit scale before.
-    output = run(impl._descale(unit, 1.0, shape))
+    output = run(impl.descale(unit, 1.0, shape))
     torch.testing.assert_close(output, run(expanded), atol=0, rtol=0)
     # Descales are applied when given, so the comparison above is not vacuous.
     assert not torch.equal(output, run(2 * expanded))
     # Calibrated and per-head scales (whose float holds the max) keep theirs.
-    calibrated = impl._descale(0.5 * unit, 0.5, shape)
+    calibrated = impl.descale(0.5 * unit, 0.5, shape)
     assert calibrated is not None and torch.equal(calibrated, 0.5 * expanded)
     per_head = torch.tensor([1.0, 0.5, 1.0, 0.25], device=device)
-    assert impl._descale(per_head, 1.0, shape) is not None
+    assert impl.descale(per_head, 1.0, shape) is not None
+
+
+def _flashinfer_instance(vllm_config, kv_cache_spec, backend_cls=None):
+    """A FlashInfer instance for its config-only policies, without `__init__`."""
+    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
+
+    instance = object.__new__(backend_cls or FlashInferBackend)
+    instance.vllm_config = vllm_config
+    instance.kv_cache_spec = kv_cache_spec
+    return instance
+
+
+def _flashinfer_step(**state):
+    """A FlashInfer instance holding `state` as its step state, without planning."""
+    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
+
+    instance = object.__new__(FlashInferBackend)
+    defaults = dict(
+        kv_cache_layout=KVCacheLayout.LBHNC,
+        slot_mapping=torch.empty(0, dtype=torch.int64),
+        causal=True,
+        prefill=None,
+        decode=None,
+        mm_prefix_query_range_tensor=None,
+        mm_wrapper=None,
+        mm_prefill_ranges=None,
+    )
+    for name, value in {**defaults, **state}.items():
+        setattr(instance, name, value)
+    return instance
 
 
 @pytest.mark.skipif(
@@ -1021,7 +1036,7 @@ def test_flashinfer_bf16_query_ignores_q_scale(
         use_trtllm_attention=use_trtllm_attention,
         disable_flashinfer_q_quantization=True,
     )
-    # The builder picks the decode kernel from the current config.
+    # The backend picks the decode kernel from the current config.
     default_vllm_config.attention_config = attention_config
     _test_backend_correctness(
         BATCH_SPECS[batch_spec_name],
@@ -1087,29 +1102,21 @@ def test_flashinfer_sink_prefill_and_dcp_decode_q_scale(
         dcp_group = SimpleNamespace(all_gather=lambda x, dim: x)
         monkeypatch.setattr(flashinfer_backend, "get_dcp_group", lambda: dcp_group)
 
-    attn_metadata = flashinfer_backend.FlashInferMetadata(
-        kv_cache_layout=KVCacheLayout.LBHNC,
+    instance = _flashinfer_step(
         num_actual_tokens=2,
-        slot_mapping=torch.empty(0, dtype=torch.int64),
         q_data_type_prefill=q_dtype,
         q_data_type_decode=q_dtype,
         num_decodes=num_decodes,
         num_decode_tokens=num_decodes,
         num_prefills=num_prefills,
         num_prefill_tokens=2 - num_decodes,
-        causal=True,
         prefill=prefill,
         decode=decode,
     )
     query = torch.zeros((2, 1, 16)).to(q_dtype)
-    impl.forward(
-        layer,
-        query,
-        query,
-        query,
-        torch.zeros((1, 1, 2, 32)).to(torch.float8_e4m3fn),
-        attn_metadata,
-        torch.empty((2, 1, 16), dtype=torch.bfloat16),
+    layer.kv_cache = torch.zeros((1, 1, 2, 32)).to(torch.float8_e4m3fn)
+    instance.forward(
+        layer, impl, query, query, query, torch.empty((2, 1, 16), dtype=torch.bfloat16)
     )
 
     if path == "sink_prefill":
@@ -1182,11 +1189,11 @@ def test_flashinfer_xqa_query_lens_preserve_cudagraph_padding():
     from vllm.v1.attention.backends import flashinfer as flashinfer_backend
 
     device = torch.device("cpu")
-    builder = object.__new__(flashinfer_backend.FlashInferMetadataBuilder)
-    builder.use_xqa = True
+    backend: Any = object.__new__(flashinfer_backend.FlashInferBackend)
+    backend.use_xqa = True
     qo_indptr = torch.tensor([0, 3, 9, 15, 15], dtype=torch.int32, device=device)
 
-    q_len, q_cu_seq_lens, q_lens = builder._compute_decode_query_lens(
+    q_len, q_cu_seq_lens, q_lens = backend._compute_decode_query_lens(
         qo_indptr,
         qo_indptr,
         num_decodes=4,
@@ -1235,18 +1242,14 @@ def test_flashinfer_xqa_single_token_decode_preserves_cudagraph_padding(monkeypa
         max_seq_len=8,
         q_len_per_req=1,
     )
-    attn_metadata = flashinfer_backend.FlashInferMetadata(
-        kv_cache_layout=KVCacheLayout.LBHNC,
+    instance = _flashinfer_step(
         num_actual_tokens=2,
-        slot_mapping=torch.empty(0, dtype=torch.int64),
         q_data_type_prefill=torch.bfloat16,
         q_data_type_decode=torch.bfloat16,
         num_decodes=4,
         num_decode_tokens=2,
         num_prefills=0,
         num_prefill_tokens=0,
-        causal=True,
-        prefill=None,
         decode=decode,
     )
 
@@ -1267,18 +1270,16 @@ def test_flashinfer_xqa_single_token_decode_preserves_cudagraph_padding(monkeypa
     )
 
     query = torch.zeros((4, 1, 16), dtype=torch.bfloat16)
-    output = torch.empty_like(query)
-    result = impl.forward(
+    layer.kv_cache = torch.zeros((1, 1, 1, 32), dtype=torch.bfloat16)
+    instance.forward(
         layer,
+        impl,
         query,
         torch.empty_like(query),
         torch.empty_like(query),
-        torch.zeros((1, 1, 1, 32), dtype=torch.bfloat16),
-        attn_metadata,
-        output,
+        torch.empty_like(query),
     )
 
-    assert result is output
     assert seen_shapes == {
         "query": torch.Size([4, 1, 16]),
         "out": torch.Size([4, 1, 16]),
@@ -1305,7 +1306,7 @@ def test_flashinfer_resolves_layerwise_cache_dtype(
     from vllm.model_executor.layers.attention import Attention
     from vllm.model_executor.layers.quantization.fp8 import Fp8Config
     from vllm.utils.torch_utils import set_default_torch_dtype
-    from vllm.v1.attention.backends.flashinfer import FlashInferMetadataBuilder
+    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
 
     class LayerwiseKVConfig(Fp8Config):
         def get_kv_cache_dtype(self, prefix):
@@ -1330,12 +1331,10 @@ def test_flashinfer_resolves_layerwise_cache_dtype(
         layer_config = layer.get_kv_cache_config(config)
         assert layer_config is not None
         spec = layer_config.spec
-        builder = FlashInferMetadataBuilder(
-            spec, ["layer"], config, torch.device(DEVICE_TYPE)
-        )
+        backend = FlashInferBackend(spec, ["layer"], config, torch.device(DEVICE_TYPE))
 
     assert layer.kv_cache_dtype == expected
-    assert builder.cache_dtype == expected
+    assert backend.cache_dtype == expected
     assert config.cache_config.cache_dtype == global_dtype
 
 
@@ -1344,7 +1343,7 @@ def test_flashinfer_resolves_layerwise_cache_dtype(
     reason="FlashInfer is not available.",
 )
 def test_flashinfer_rejects_unresolved_quantized_layer(dist_init):
-    from vllm.v1.attention.backends.flashinfer import FlashInferMetadataBuilder
+    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
 
     config = create_vllm_config(dtype="bfloat16", block_size=64)
     spec = AttentionSpec(
@@ -1358,7 +1357,7 @@ def test_flashinfer_rejects_unresolved_quantized_layer(dist_init):
         set_current_vllm_config(config),
         pytest.raises(ValueError, match="requires a resolved KV cache dtype"),
     ):
-        FlashInferMetadataBuilder(spec, [], config, torch.device(DEVICE_TYPE))
+        FlashInferBackend(spec, [], config, torch.device(DEVICE_TYPE))
 
 
 @pytest.mark.parametrize(
@@ -1405,11 +1404,11 @@ def test_runtime_cache_dtype_resolution_rejects_incompatible_layers(monkeypatch)
 def test_flashinfer_xqa_query_lens_require_exact_uniform_product():
     from vllm.v1.attention.backends import flashinfer as flashinfer_backend
 
-    builder = object.__new__(flashinfer_backend.FlashInferMetadataBuilder)
-    builder.use_xqa = True
+    backend: Any = object.__new__(flashinfer_backend.FlashInferBackend)
+    backend.use_xqa = True
     qo_indptr = torch.tensor([0, 3, 3, 3], dtype=torch.int32)
 
-    q_len, q_cu_seq_lens, q_lens = builder._compute_decode_query_lens(
+    q_len, q_cu_seq_lens, q_lens = backend._compute_decode_query_lens(
         qo_indptr,
         qo_indptr,
         num_decodes=3,
@@ -1442,11 +1441,11 @@ def test_flashinfer_trtllm_gen_padded_decode_uses_varlen_offsets(
     """Padded speculative decode keeps its actual packed query width."""
     from vllm.v1.attention.backends import flashinfer as flashinfer_backend
 
-    builder = object.__new__(flashinfer_backend.FlashInferMetadataBuilder)
-    builder.use_xqa = False
+    backend: Any = object.__new__(flashinfer_backend.FlashInferBackend)
+    backend.use_xqa = False
     qo_indptr = torch.tensor(qo_indptr_values, dtype=torch.int32)
 
-    q_len, q_cu_seq_lens, q_lens = builder._compute_decode_query_lens(
+    q_len, q_cu_seq_lens, q_lens = backend._compute_decode_query_lens(
         qo_indptr,
         qo_indptr,
         num_decodes=len(qo_indptr_values) - 1,
@@ -1523,7 +1522,7 @@ def test_flashinfer_avoids_seq_lens_copy_without_spec_tokens(
         common_attn_metadata.seq_lens_cpu_upper_bound[0] += 1
 
     with set_current_vllm_config(config):
-        builder = flashinfer_backend.FlashInferMetadataBuilder(
+        backend = flashinfer_backend.FlashInferBackend(
             create_standard_kv_cache_spec(config), ["layer.0"], config, device
         )
         with unittest.mock.patch.object(
@@ -1531,13 +1530,13 @@ def test_flashinfer_avoids_seq_lens_copy_without_spec_tokens(
             "cpu",
             wraps=common_attn_metadata.seq_lens.cpu,
         ) as copy_to_cpu:
-            metadata = builder.build(0, common_attn_metadata)
+            backend.prepare(common_attn_metadata)
 
     assert copy_to_cpu.call_count == expected_copies
-    assert metadata.num_decodes == 1
-    assert metadata.num_prefills == 2
-    assert builder.paged_kv_indptr.cpu[:4].tolist() == [0, 2, 4, 6]
-    assert builder.paged_kv_last_page_len.cpu[:3].tolist() == [1, 4, 16]
+    assert backend.num_decodes == 1
+    assert backend.num_prefills == 2
+    assert backend.paged_kv_indptr.cpu[:4].tolist() == [0, 2, 4, 6]
+    assert backend.paged_kv_last_page_len.cpu[:3].tolist() == [1, 4, 16]
 
 
 @pytest.mark.skipif(
@@ -1600,7 +1599,7 @@ def test_flashinfer_plan_waits_for_previous_plan_copy(monkeypatch, tmp_path, que
     config.attention_config.use_trtllm_attention = False
     device = torch.device(f"{DEVICE_TYPE}:0")
     with set_current_vllm_config(config):
-        builder = flashinfer_backend.FlashInferMetadataBuilder(
+        backend = flashinfer_backend.FlashInferBackend(
             create_standard_kv_cache_spec(config), ["layer.0"], config, device
         )
         # Created up front: creating them syncs with the GPU.
@@ -1610,12 +1609,12 @@ def test_flashinfer_plan_waits_for_previous_plan_copy(monkeypatch, tmp_path, que
             )
             for seq_len in (32, 33, 48)
         ]
-        builder.build(0, batches[0])
+        backend.prepare(batches[0])
         torch.accelerator.synchronize()
         # Keep the GPU behind the host so the next plan copies stay queued.
         torch.cuda._sleep(1_000_000_000)
         for batch in batches[1:]:
-            builder.build(0, batch)
+            backend.prepare(batch)
     torch.accelerator.synchronize()
 
     assert copy_pending_at_plan == [False, False, False]
@@ -1660,9 +1659,9 @@ def test_flashinfer_varlen_cudagraph_capability(
     monkeypatch.setattr(fi, "supports_trtllm_attention", lambda **_: True)
     monkeypatch.setattr(fi.current_platform, "has_device_capability", lambda _: True)
     monkeypatch.setattr(
-        fi.FlashInferMetadataBuilder,
+        fi,
         "_get_flashinfer_trtllm_api_decode_kernel",
-        staticmethod(lambda: fi.FlashInferDecodeKernel[decode_kernel]),
+        lambda: fi.FlashInferDecodeKernel[decode_kernel],
     )
     spec = AttentionSpec(
         block_size=16,
@@ -1670,19 +1669,19 @@ def test_flashinfer_varlen_cudagraph_capability(
         head_size=64,
         dtype=torch.bfloat16,
     )
-    builder_cls = fi.FlashInferMetadataBuilder
-    assert builder_cls.get_cudagraph_support(config, spec) == (
+    instance = _flashinfer_instance(config, spec)
+    assert instance.get_cudagraph_support() == (
         AttentionCGSupport.UNIFORM_BATCH
         if dcp_size == 1
         else AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
     )
-    bound = builder_cls.get_varlen_cudagraph_max_query_len(config, spec)
+    bound = instance.get_varlen_cudagraph_max_query_len()
     assert bound == expected_bound
     if bound is not None:
         # A wrapper forcing NEVER inherits the override but not the bound.
         chunked_local = create_chunked_local_attention_backend(fi.FlashInferBackend, 16)
-        wrapped_cls = chunked_local.get_builder_cls()
-        assert wrapped_cls.get_varlen_cudagraph_max_query_len(config, spec) is None
+        wrapped = _flashinfer_instance(config, spec, chunked_local)
+        assert wrapped.get_varlen_cudagraph_max_query_len() is None
 
 
 @pytest.mark.parametrize(
@@ -1696,15 +1695,7 @@ def test_flashinfer_varlen_cudagraph_capability(
 )
 def test_spec_as_decode_width(num_speculative_tokens, drafting_slots, expected):
     """Decode requests are verification requests plus the drafter's extra slots."""
-
-    class Builder(AttentionMetadataBuilder):
-        def __init__(self, vllm_config):
-            self.vllm_config = vllm_config
-
-        def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
-            raise NotImplementedError
-
-    config = SimpleNamespace(
+    config: Any = SimpleNamespace(
         speculative_config=None
         if num_speculative_tokens is None
         else SimpleNamespace(
@@ -1714,9 +1705,10 @@ def test_spec_as_decode_width(num_speculative_tokens, drafting_slots, expected):
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
     assert max_decode_query_len(config) == expected
-    builder = Builder(config)
-    builder._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
-    assert builder.reorder_batch_threshold == expected
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=4, head_size=64, dtype=torch.bfloat16
+    )
+    assert decode_threshold(config, spec, 1, supports_spec_as_decode=True) == expected
 
 
 @pytest.mark.skipif(
@@ -1880,11 +1872,11 @@ def test_flashinfer_varlen_decode_graph_replays_changed_layout(
 
     prepare(dummy_lens)
     with set_current_vllm_config(config):
-        builder = fi.FlashInferMetadataBuilder(spec, ["layer"], config, device)
-        metadata = builder.build(0, common)
-        assert metadata.num_prefills == 0
-        assert isinstance(metadata.decode, fi.FlashInferTrtllmAPIDecode)
-        assert metadata.decode.q_len_per_req == 8
+        backend = fi.FlashInferBackend(spec, ["layer"], config, device)
+        backend.prepare(common)
+        assert backend.num_prefills == 0
+        assert isinstance(backend.decode, fi.FlashInferTrtllmAPIDecode)
+        assert backend.decode.q_len_per_req == 8
         impl = fi.FlashInferImpl(
             num_heads=num_heads,
             num_kv_heads=num_kv_heads,
@@ -1897,9 +1889,10 @@ def test_flashinfer_varlen_decode_graph_replays_changed_layout(
         )
     layer = MockAttentionLayer(device)
 
-    def forward(attn_metadata=metadata):
+    def forward():
         impl.do_kv_cache_update(layer, key, value, cache, common.slot_mapping)
-        impl.forward(layer, query, key, value, cache, attn_metadata, output=output)
+        layer.kv_cache = cache
+        backend.forward(layer, impl, query, key, value, output)
 
     for _ in range(3):
         forward()
@@ -1972,8 +1965,7 @@ def test_flashinfer_varlen_decode_graph_replays_changed_layout(
         def mixed_forward():
             assert common.seq_lens_cpu_upper_bound is not None
             with set_current_vllm_config(config):
-                metadata = builder.build(
-                    0,
+                backend.prepare(
                     replace(
                         common,
                         query_start_loc=common.query_start_loc[:6],
@@ -1983,11 +1975,11 @@ def test_flashinfer_varlen_decode_graph_replays_changed_layout(
                         block_table_tensor=common.block_table_tensor[:5],
                     ),
                 )
-            assert metadata.num_decodes == 4
-            assert metadata.num_prefills == 1
-            assert isinstance(metadata.decode, fi.FlashInferTrtllmAPIDecode)
-            assert metadata.decode.q_len_per_req == 8
-            forward(metadata)
+            assert backend.num_decodes == 4
+            assert backend.num_prefills == 1
+            assert isinstance(backend.decode, fi.FlashInferTrtllmAPIDecode)
+            assert backend.decode.q_len_per_req == 8
+            forward()
 
         check([8, 4, 3, 1, 24], mixed_forward)
 
@@ -2008,7 +2000,7 @@ def test_flashinfer_varlen_decode_graph_replays_changed_layout(
 def test_flashinfer_mixed_causal_backend(
     tmp_path, monkeypatch, head_size, sliding_window, num_kv_heads, kv_cache_dtype
 ):
-    """Per-request causal flags through the FlashInfer builder and impl.
+    """Per-request causal flags through the FlashInfer backend and impl.
 
     Bidirectional queries longer than the window reach its right bound, and
     CUDA graph padding tokens follow the real ones.
@@ -2097,8 +2089,8 @@ def test_flashinfer_mixed_causal_backend(
     value = torch.randn_like(key)
     output = torch.empty_like(query)
     with set_current_vllm_config(config):
-        builder = fi.FlashInferMetadataBuilder(spec, ["layer"], config, device)
-        metadata = builder.build(0, common)
+        backend = fi.FlashInferBackend(spec, ["layer"], config, device)
+        backend.prepare(common)
         impl = fi.FlashInferImpl(
             num_heads=num_heads,
             num_kv_heads=num_kv_heads,
@@ -2109,7 +2101,7 @@ def test_flashinfer_mixed_causal_backend(
             kv_cache_dtype=kv_cache_dtype,
             attn_type=AttentionType.DECODER,
         )
-    assert metadata.num_prefills == len(reqs)
+    assert backend.num_prefills == len(reqs)
     layer = MockAttentionLayer(device)
     impl.do_kv_cache_update(
         layer,
@@ -2118,7 +2110,8 @@ def test_flashinfer_mixed_causal_backend(
         cache,
         common.slot_mapping,
     )
-    impl.forward(layer, query, key, value, cache, metadata, output=output)
+    layer.kv_cache = cache
+    backend.forward(layer, impl, query, key, value, output)
 
     def stored(x: torch.Tensor) -> torch.Tensor:
         if kv_cache_dtype == "auto":
@@ -2281,20 +2274,15 @@ def test_flashinfer_xqa_decode_correctness(default_vllm_config):
             "vllm.v1.attention.backends.flashinfer.get_per_layer_parameters",
             mock_get_per_layer_parameters,
         ):
-            builder = flashinfer_backend.FlashInferMetadataBuilder(
+            backend = flashinfer_backend.FlashInferBackend(
                 kv_cache_spec, ["placeholder"], vllm_config, device
             )
             common_attn_metadata = create_common_attn_metadata(
                 batch_spec, vllm_config.cache_config.block_size, device
             )
-            attn_metadata = builder.build(0, common_attn_metadata)
+            backend.prepare(common_attn_metadata)
 
-    assert (
-        flashinfer_backend.FlashInferMetadataBuilder.get_cudagraph_support(
-            vllm_config, kv_cache_spec
-        )
-        == AttentionCGSupport.UNIFORM_BATCH
-    )
+    assert backend.get_cudagraph_support() == AttentionCGSupport.UNIFORM_BATCH
     wide_head_kv_cache_spec = AttentionSpec(
         block_size=vllm_config.cache_config.block_size,
         num_kv_heads=kv_cache_spec.num_kv_heads,
@@ -2302,16 +2290,13 @@ def test_flashinfer_xqa_decode_correctness(default_vllm_config):
         dtype=vllm_config.model_config.dtype,
     )
     assert (
-        flashinfer_backend.FlashInferMetadataBuilder.get_cudagraph_support(
+        _flashinfer_instance(
             vllm_config, wide_head_kv_cache_spec
-        )
+        ).get_cudagraph_support()
         == AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
     )
-    assert isinstance(
-        attn_metadata.decode,
-        flashinfer_backend.FlashInferTrtllmAPIDecode,
-    )
-    assert attn_metadata.decode.kernel == flashinfer_backend.FlashInferDecodeKernel.XQA
+    assert isinstance(backend.decode, flashinfer_backend.FlashInferTrtllmAPIDecode)
+    assert backend.decode.kernel == flashinfer_backend.FlashInferDecodeKernel.XQA
 
     _test_backend_correctness(
         batch_spec,
@@ -2363,7 +2348,7 @@ def test_flashinfer_nvfp4_decode_correctness(
         dtype=torch.uint8,
         kv_quant_mode=KVQuantMode.NVFP4,
     )
-    cg_support = fi.FlashInferMetadataBuilder.get_cudagraph_support(config, spec)
+    cg_support = _flashinfer_instance(config, spec).get_cudagraph_support()
     assert cg_support == AttentionCGSupport.UNIFORM_BATCH
 
     device = torch.device(f"{DEVICE_TYPE}:0")

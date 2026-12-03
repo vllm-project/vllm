@@ -3,6 +3,7 @@
 
 import contextlib
 import os
+from typing import Any
 
 import pytest
 import torch
@@ -51,10 +52,7 @@ from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
 from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import _USE_LAYERNAME, _encode_layer_name
-from vllm.v1.attention.backend import (
-    AttentionBackend,
-    CommonAttentionMetadata,
-)
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
 
@@ -185,16 +183,11 @@ class QKNormRoPEKVCacheTestModel(torch.nn.Module):
                 dtype=self.kv_cache_dtype,
             )
         )
-        self.builder = self.attn.attn_backend.get_builder_cls()(
-            kv_cache_spec=self.kv_cache_spec,
-            layer_names=[self.attn.layer_name],
-            vllm_config=vllm_config,
-            device=device,
+        self.backend = self.attn_backend(
+            self.kv_cache_spec, [self.attn.layer_name], vllm_config, device
         )
 
-    def build_attn_metadata(
-        self, batch_size: int, layout: KVCacheLayout
-    ) -> CommonAttentionMetadata:
+    def build_attn_metadata(self, batch_size: int, layout: KVCacheLayout) -> Any:
         batch_spec = BatchSpec(seq_lens=[1] * batch_size, query_lens=[1] * batch_size)
         common_attn_metadata = create_common_attn_metadata(
             batch_spec, self.block_size, self.device, arange_block_indices=True
@@ -222,11 +215,8 @@ class QKNormRoPEKVCacheTestModel(torch.nn.Module):
         # which call `kv_cache.unbind(0)` and therefore require a tensor.
         self.attn.kv_cache = kv_cache
 
-        attn_metadata = self.builder.build(
-            common_prefix_len=0, common_attn_metadata=common_attn_metadata
-        )
-
-        return attn_metadata
+        self.backend.prepare(common_attn_metadata)
+        return self.backend
 
     def forward(
         self, qkv: torch.Tensor, positions: torch.Tensor

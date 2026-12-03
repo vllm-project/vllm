@@ -50,10 +50,7 @@ from vllm.model_executor.model_loader.weight_utils import (
 )
 from vllm.model_executor.parameter import BasevLLMParameter, BlockQuantScaleParameter
 from vllm.model_executor.utils import set_weight_attrs
-from vllm.models.kimi_k3.nvidia.kda_metadata import (
-    KimiK3KDAAttentionBackend,
-    KimiK3KDAMetadata,
-)
+from vllm.models.kimi_k3.nvidia.kda_metadata import KimiK3KDAAttentionBackend
 from vllm.models.kimi_k3.nvidia.ops.kda_conv import (
     packed_causal_conv1d_fn,
     packed_causal_conv1d_supported,
@@ -1006,7 +1003,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
 
     def _recoverssm_verify(
         self,
-        m: KimiK3KDAMetadata,
+        m: KimiK3KDAAttentionBackend,
         mixed_qkv: torch.Tensor,
         raw_g: torch.Tensor,
         raw_beta: torch.Tensor,
@@ -1017,7 +1014,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         """RecoverSSM verify of the speculative requests: the short convolution
         and the KDA recurrence from each request's checkpoint, which is left
         unchanged. The verify records it writes let the commit after sampling
-        fold the accepted tokens in (KimiK3KDAMetadata.commit_recoverssm_state).
+        fold the accepted tokens in
+        (KimiK3KDAAttentionBackend.commit_recoverssm_state).
         """
         num_tokens = mixed_qkv.shape[0]
         if out is None:
@@ -1116,7 +1114,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         attn_metadata_narrowed = attn_metadata_raw.get(self.prefix)
         if attn_metadata_narrowed is None:
             return
-        assert isinstance(attn_metadata_narrowed, KimiK3KDAMetadata)
+        assert isinstance(attn_metadata_narrowed, KimiK3KDAAttentionBackend)
         m = attn_metadata_narrowed
         has_initial_state = m.has_initial_state
         non_spec_query_start_loc = m.non_spec_query_start_loc

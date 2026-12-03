@@ -25,9 +25,10 @@ from vllm.models.deepseek_v4.cpu.cpu_compressor import DeepseekV4CPUCompressor
 from vllm.models.deepseek_v4.cpu.cpu_mla import (
     DeepseekV4CPUIndexerBackend,
     DeepseekV4CPUSparseBackend,
+    DeepseekV4CPUSparseSWABackend,
 )
 from vllm.models.deepseek_v4.cpu.cpu_utils import map_local_to_global_slots_cpu
-from vllm.models.deepseek_v4.sparse_mla import DeepseekV4FlashMLAMetadata
+from vllm.models.deepseek_v4.sparse_mla import DeepseekV4SparseMLABackend
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     LayerNameType,
@@ -36,7 +37,7 @@ from vllm.utils.torch_utils import (
     direct_register_custom_op,
 )
 from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata
-from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
+from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWABackend
 
 _ROPE_DIM = 64
 
@@ -265,6 +266,7 @@ class DeepseekV4CPUAttention(DeepseekV4Attention):
     """CPU sparse MLA attention layer for DeepSeek V4."""
 
     backend_cls = DeepseekV4CPUSparseBackend
+    swa_backend_cls = DeepseekV4CPUSparseSWABackend
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -405,7 +407,7 @@ class DeepseekV4CPUAttention(DeepseekV4Attention):
             return q
 
         swa_metadata = cast(
-            "DeepseekSparseSWAMetadata | None",
+            DeepseekSparseSWABackend | None,
             attn_metadata.get(self.swa_cache_layer.prefix),
         )
         assert swa_metadata is not None
@@ -566,7 +568,7 @@ class DeepseekV4CPUAttention(DeepseekV4Attention):
 
         assert isinstance(attn_metadata, dict)
         swa_metadata = cast(
-            DeepseekSparseSWAMetadata,
+            DeepseekSparseSWABackend,
             attn_metadata.get(self.swa_cache_layer.prefix),
         )
         assert swa_metadata is not None
@@ -575,7 +577,7 @@ class DeepseekV4CPUAttention(DeepseekV4Attention):
 
         swa_only = self.compress_ratio <= 1
         flashmla_metadata = cast(
-            DeepseekV4FlashMLAMetadata | None, attn_metadata.get(self.prefix)
+            DeepseekV4SparseMLABackend | None, attn_metadata.get(self.prefix)
         )
 
         num_tokens = q.shape[0]

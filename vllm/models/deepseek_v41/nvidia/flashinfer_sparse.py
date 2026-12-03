@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DeepSeek V4 FlashInfer sparse MLA backend."""
 
-from typing import TYPE_CHECKING, ClassVar, cast
+from typing import Any, ClassVar, Final, cast
 
 import torch
 
@@ -26,32 +26,22 @@ from vllm.models.deepseek_v41.nvidia.ops.o_proj import (
     register_dsv41_o_proj_warmup,
 )
 from vllm.models.deepseek_v41.sparse_mla import (
-    DeepseekV4FlashMLAMetadata,
     DeepseekV4SparseMLABackend,
-    DeepseekV4SparseMLAMetadataBuilder,
-    DeepseekV41SparseSWAMetadataBuilder,
+    DeepseekV41SparseSWABackend,
 )
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.flashinfer import flashinfer_trtllm_batch_decode_sparse_mla_dsv4
 from vllm.v1.attention.backend import (
-    AttentionCGSupport,
     CommonAttentionMetadata,
     MultipleOf,
     max_decode_query_len,
 )
-from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWABackend
-from vllm.v1.kv_cache_interface import KVCacheSpec
-
-if TYPE_CHECKING:
-    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 
 class DeepseekV4FlashInferMLASparseBackend(DeepseekV4SparseMLABackend):
-    """FlashInfer backend using the DSv4 sparse metadata/cache layout.
-
-    Inherits the base and backend reuses its`DeepseekV4SparseMLAMetadataBuilder`
-    """
+    """FlashInfer backend using the DSv4 sparse state/cache layout."""
 
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
@@ -125,95 +115,67 @@ class DeepseekV4FlashInferMLASparseBackend(DeepseekV4SparseMLABackend):
             return None
         return "FLASHINFER_MLA_SPARSE_DSV4 requires SM10x or SM12x"
 
-    @staticmethod
-    def get_builder_cls() -> type["DeepseekV4FlashInferSparseMLAMetadataBuilder"]:
-        return DeepseekV4FlashInferSparseMLAMetadataBuilder
+    def get_varlen_cudagraph_max_query_len(self) -> int | None:
+        # Decode replays use device request boundaries; prefill state is not
+        # graph-safe.
+        return max_decode_query_len(self.vllm_config)
 
 
-class DeepseekV4FlashInferSparseMLAMetadataBuilder(DeepseekV4SparseMLAMetadataBuilder):
-    """Varlen-decode-capable metadata builder for the FlashInfer sparse MLA backend."""
+class DeepseekSparseSWAFlashInferBackend(DeepseekV41SparseSWABackend):
+    """SWA state for the FlashInfer sparse decode path (varlen decode)."""
 
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
-
-    @classmethod
-    def get_varlen_cudagraph_max_query_len(
-        cls,
-        vllm_config: VllmConfig,
-        kv_cache_spec: KVCacheSpec,
-    ) -> int | None:
-        # Decode replays use device request boundaries; prefill metadata is
-        # not graph-safe.
-        return max_decode_query_len(vllm_config)
-
-
-class DeepseekSparseSWAFlashInferMetadataBuilder(DeepseekV41SparseSWAMetadataBuilder):
-    """SWA metadata for the FlashInfer sparse decode path (varlen decode)."""
-
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
-
-    @classmethod
-    def get_varlen_cudagraph_max_query_len(
-        cls,
-        vllm_config: VllmConfig,
-        kv_cache_spec: KVCacheSpec,
-    ) -> int | None:
-        # Decode replays use device request boundaries; prefill metadata is
-        # not graph-safe.
-        return max_decode_query_len(vllm_config)
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        # Graphs retain these addresses while each build refreshes their contents.
-        self._decode_topk_lens = torch.empty(
-            self._max_tokens, dtype=torch.int32, device=self.device
-        )
-        self._decode_seq_lens = torch.empty_like(self._decode_topk_lens)
-
-    def build(
+    def __init__(
         self,
-        common_prefix_len: int,
+        kv_cache_spec: MLAAttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        super().__init__(
+            kv_cache_spec, layer_names, vllm_config, device, block_table_width
+        )
+        # Graphs retain these addresses while each prepare refreshes their
+        # contents.
+        max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        self._decode_topk_lens_buf: Final = torch.empty(
+            max_tokens, dtype=torch.int32, device=device
+        )
+        self._decode_seq_lens_buf: Final = torch.empty_like(self._decode_topk_lens_buf)
+
+    def get_varlen_cudagraph_max_query_len(self) -> int | None:
+        # Decode replays use device request boundaries; prefill state is not
+        # graph-safe.
+        return max_decode_query_len(self.vllm_config)
+
+    def prepare(
+        self,
         common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
+        for_cudagraph_capture: bool = False,
         replay_start: torch.Tensor | None = None,
-    ) -> "DeepseekSparseSWAMetadata":
-        metadata = super().build(
-            common_prefix_len, common_attn_metadata, fast_build, replay_start
+        **kwargs: Any,
+    ) -> None:
+        super().prepare(
+            common_attn_metadata, for_cudagraph_capture, replay_start, **kwargs
         )
-        if not common_attn_metadata.causal and metadata.num_decode_tokens > 0:
-            self._fill_noncausal_decode_lens(metadata)
-        return metadata
+        if not common_attn_metadata.causal and self.num_decode_tokens > 0:
+            self._fill_noncausal_decode_lens()
 
-    def update_draft_decode_metadata(
-        self, metadata: "DeepseekSparseSWAMetadata"
-    ) -> None:
-        super().update_draft_decode_metadata(metadata)
-        if metadata.flashinfer_decode_topk_lens is not None:
-            self._fill_noncausal_decode_lens(metadata)
+    def update_draft_decode(self) -> None:
+        super().update_draft_decode()
+        if self.flashinfer_decode_topk_lens is not None:
+            self._fill_noncausal_decode_lens()
 
-    def _fill_noncausal_decode_lens(
-        self, metadata: "DeepseekSparseSWAMetadata"
-    ) -> None:
-        num_tokens = metadata.num_decode_tokens
-        assert metadata.decode_swa_lens is not None
-        assert metadata.seq_lens is not None
-        assert metadata.token_to_req_indices is not None
-        topk_lens = self._decode_topk_lens[:num_tokens]
-        seq_lens = self._decode_seq_lens[:num_tokens]
-        torch.clamp(metadata.decode_swa_lens, min=self.window_size, out=topk_lens)
+    def _fill_noncausal_decode_lens(self) -> None:
+        num_tokens = self.num_decode_tokens
+        topk_lens = self._decode_topk_lens_buf[:num_tokens]
+        seq_lens = self._decode_seq_lens_buf[:num_tokens]
+        torch.clamp(self.decode_swa_lens, min=self.window_size, out=topk_lens)
         torch.index_select(
-            metadata.seq_lens,
-            0,
-            metadata.token_to_req_indices[:num_tokens],
-            out=seq_lens,
+            self.seq_lens, 0, self.token_to_req_indices[:num_tokens], out=seq_lens
         )
-        metadata.flashinfer_decode_topk_lens = topk_lens
-        metadata.flashinfer_decode_seq_lens = seq_lens
-
-
-class DeepseekSparseSWAFlashInferBackend(DeepseekSparseSWABackend):
-    @staticmethod
-    def get_builder_cls() -> type[DeepseekSparseSWAFlashInferMetadataBuilder]:
-        return DeepseekSparseSWAFlashInferMetadataBuilder
+        self.flashinfer_decode_topk_lens = topk_lens
+        self.flashinfer_decode_seq_lens = seq_lens
 
 
 class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
@@ -299,13 +261,13 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
         # Compressed-cache metadata lives on the kv-source layer's prefix;
         # consumers share that cache and its block table.
         flashmla_metadata = cast(
-            DeepseekV4FlashMLAMetadata | None,
+            DeepseekV4SparseMLABackend | None,
             attn_metadata.get(self.compressed_cache_prefix)
             if self.compressed_cache_prefix is not None
             else None,
         )
         swa_metadata = cast(
-            "DeepseekSparseSWAMetadata | None",
+            DeepseekV41SparseSWABackend | None,
             attn_metadata.get(self.swa_cache_layer.prefix),
         )
         assert swa_metadata is not None
@@ -330,8 +292,8 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
         self,
         kv_cache: torch.Tensor | None,
         swa_k_cache: torch.Tensor,
-        swa_metadata: "DeepseekSparseSWAMetadata",
-        attn_metadata: DeepseekV4FlashMLAMetadata | None,
+        swa_metadata: DeepseekV41SparseSWABackend,
+        attn_metadata: DeepseekV4SparseMLABackend | None,
         swa_only: bool,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Build the combined sparse-index tensors for the mixed batch.
@@ -447,8 +409,8 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
         q: torch.Tensor,
         kv_cache: torch.Tensor | None,
         swa_k_cache: torch.Tensor,
-        swa_metadata: "DeepseekSparseSWAMetadata",
-        attn_metadata: DeepseekV4FlashMLAMetadata | None,
+        swa_metadata: DeepseekV41SparseSWABackend,
+        attn_metadata: DeepseekV4SparseMLABackend | None,
         swa_only: bool,
         output: torch.Tensor,
     ) -> None:
@@ -647,8 +609,8 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         self,
         q: torch.Tensor,
         output: torch.Tensor,
-        flashmla_metadata: DeepseekV4FlashMLAMetadata | None,
-        swa_metadata: "DeepseekSparseSWAMetadata",
+        flashmla_metadata: DeepseekV4SparseMLABackend | None,
+        swa_metadata: DeepseekV41SparseSWABackend,
         self_kv_cache: torch.Tensor | None,
         swa_kv_cache: torch.Tensor,
         swa_only: bool,
@@ -707,13 +669,13 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         # Compressed-cache metadata lives on the kv-source layer's prefix;
         # consumers share that cache and its block table.
         flashmla_metadata = cast(
-            DeepseekV4FlashMLAMetadata | None,
+            DeepseekV4SparseMLABackend | None,
             attn_metadata.get(self.compressed_cache_prefix)
             if self.compressed_cache_prefix is not None
             else None,
         )
         swa_metadata = cast(
-            "DeepseekSparseSWAMetadata | None",
+            DeepseekV41SparseSWABackend | None,
             attn_metadata.get(self.swa_cache_layer.prefix),
         )
         assert swa_metadata is not None
@@ -751,8 +713,8 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         self,
         q: torch.Tensor,
         kv_cache: torch.Tensor | None,
-        swa_metadata: "DeepseekSparseSWAMetadata",
-        attn_metadata: DeepseekV4FlashMLAMetadata | None,
+        swa_metadata: DeepseekV41SparseSWABackend,
+        attn_metadata: DeepseekV4SparseMLABackend | None,
         swa_only: bool,
         output: torch.Tensor,
     ) -> None:
@@ -818,8 +780,8 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         compressed_k_cache: torch.Tensor | None,
         swa_k_cache: torch.Tensor,
         output: torch.Tensor,
-        attn_metadata: DeepseekV4FlashMLAMetadata | None,
-        swa_metadata: "DeepseekSparseSWAMetadata",
+        attn_metadata: DeepseekV4SparseMLABackend | None,
+        swa_metadata: DeepseekV41SparseSWABackend,
     ) -> None:
         swa_only = self.compress_ratio == 0
 

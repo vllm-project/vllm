@@ -24,7 +24,7 @@ from vllm.model_executor.layers.mamba.checkpoint import (
 )
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_fn
 from vllm.models.kimi_k3.amd.kda import KimiK3DeltaAttention
-from vllm.models.kimi_k3.amd.kda_metadata import KimiK3ROCmKDAMetadataBuilder
+from vllm.models.kimi_k3.amd.kda_metadata import KimiK3ROCmKDABackend
 from vllm.models.kimi_k3.amd.ops.kda_checkpoint import (
     KimiK3ROCmKDAPrefillCheckpointExporter,
 )
@@ -64,13 +64,13 @@ class _StubSpeculativeConfig:
         self.num_speculative_tokens = num_speculative_tokens
 
 
-def _builder(
+def _backend(
     num_prefill_checkpoint_blocks: int = 1,
     enable_prefix_caching: bool = True,
     block_size: int = BLOCK_SIZE,
     prefix_match_unit: int | None = None,
     num_spec: int = 0,
-) -> KimiK3ROCmKDAMetadataBuilder:
+) -> KimiK3ROCmKDABackend:
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B", block_size=block_size
     )
@@ -83,7 +83,7 @@ def _builder(
         ["layer.0"],
         KDA_CHECKPOINT_ALIGNMENT if num_prefill_checkpoint_blocks else None,
     )
-    builder = KimiK3ROCmKDAMetadataBuilder(
+    backend = KimiK3ROCmKDABackend(
         kv_cache_spec=MambaSpec(
             block_size=block_size,
             shapes=((16, 64),),
@@ -97,14 +97,18 @@ def _builder(
     vllm_config.cache_config.cache_hit_alignment_tokens = (
         prefix_match_unit or block_size
     )
-    return builder
+    return backend
 
 
-def _build(batch: BatchSpec, block_size: int = BLOCK_SIZE, **kw):
+def _build(
+    batch: BatchSpec, block_size: int = BLOCK_SIZE, **kw
+) -> KimiK3ROCmKDABackend:
     common = create_common_attn_metadata(
         batch, block_size, torch.device("cuda"), arange_block_indices=True
     )
-    return _builder(block_size=block_size, **kw).build(0, common)
+    backend = _backend(block_size=block_size, **kw)
+    backend.prepare(common)
+    return backend
 
 
 def _i32(values: list[int]) -> torch.Tensor:
@@ -161,7 +165,8 @@ def test_checkpoint_metadata_skips_null_reservation() -> None:
     # cdiv(200, 64) - 2 = 2 is the checkpoint slot.
     common.block_table_tensor[0, 2] = NULL_BLOCK_ID
 
-    md = _builder().build(0, common)
+    md = _backend()
+    md.prepare(common)
 
     assert md.checkpoint is not None
     torch.testing.assert_close(md.checkpoint.state_indices, _i32([NULL_BLOCK_ID]))
@@ -172,7 +177,7 @@ def test_checkpoint_metadata_absent_without_reserved_block() -> None:
         BatchSpec(seq_lens=[200], query_lens=[200]),
         num_prefill_checkpoint_blocks=0,
     )
-    assert getattr(md, "checkpoint", None) is None
+    assert md.checkpoint is None
 
 
 def test_spec_checkpoint_metadata_gathers_non_spec_rows_by_index() -> None:
@@ -194,8 +199,8 @@ def test_spec_checkpoint_metadata_gathers_non_spec_rows_by_index() -> None:
         rows * width, dtype=torch.int32, device="cuda"
     ).view(rows, width)
 
-    md = _builder(num_spec=num_spec).build(
-        0,
+    md = _backend(num_spec=num_spec)
+    md.prepare(
         common,
         num_accepted_tokens=torch.ones(rows, dtype=torch.int32, device="cuda"),
         num_decode_draft_tokens_cpu=torch.tensor(
@@ -220,7 +225,7 @@ def test_checkpoint_metadata_absent_without_prefix_caching() -> None:
         BatchSpec(seq_lens=[200], query_lens=[200]),
         enable_prefix_caching=False,
     )
-    assert getattr(md, "checkpoint", None) is None
+    assert md.checkpoint is None
 
 
 # ---------------------------------------------------------------------------
@@ -457,7 +462,7 @@ def test_finer_prefix_match_unit_moves_checkpoint_to_hash_grid() -> None:
 
 def test_checkpoint_metadata_skips_unaligned_offset() -> None:
     # The scheduler declines a boundary off the published alignment and
-    # reserves nothing, so the builder has to reach the same verdict or it
+    # reserves nothing, so the backend has to reach the same verdict or it
     # writes a block nobody hashed.
     # Block 192, unit 96: a 700-token prompt's last hash boundary is 672, which
     # is 32 tokens off the chunk grid.

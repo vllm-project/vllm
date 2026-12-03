@@ -9,12 +9,12 @@ import pytest
 
 from vllm.models.deepseek_v41.nvidia import model
 from vllm.models.deepseek_v41.nvidia.flashmla import (
-    DeepseekSparseSWAFlashMLAMetadataBuilder,
+    DeepseekSparseSWAFlashMLABackend,
     DeepseekV4FlashMLAAttention,
 )
 from vllm.models.deepseek_v41.nvidia.specialized_decode.hopper.attention import (
     DeepseekV41HopperAttention,
-    HopperSWAMetadataBuilder,
+    HopperSWABackend,
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -64,10 +64,10 @@ def test_no_decode_tile_scheduler(monkeypatch):
         return {}
 
     monkeypatch.setattr(
-        DeepseekSparseSWAFlashMLAMetadataBuilder,
+        DeepseekSparseSWAFlashMLABackend,
         "build_tile_scheduler",
         build_tile_scheduler,
     )
-    builder = object.__new__(HopperSWAMetadataBuilder)
-    assert builder.build_tile_scheduler(48) == {}
+    backend = object.__new__(HopperSWABackend)
+    assert backend.build_tile_scheduler(48) == {}
     assert planned == [0]

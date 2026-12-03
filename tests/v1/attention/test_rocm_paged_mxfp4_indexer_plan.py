@@ -22,15 +22,14 @@ from vllm.config import SpeculativeConfig
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla import rocm_paged_mxfp4_indexer
 from vllm.v1.attention.backends.mla.indexer import (
+    DeepseekV32IndexerBackend,
     DeepSeekV32IndexerDecodeMetadata,
-    DeepseekV32IndexerMetadata,
-    DeepseekV32IndexerMetadataBuilder,
     DeepseekV32IndexerPrefillChunkMetadata,
 )
 from vllm.v1.attention.backends.mla.rocm_paged_mxfp4_indexer import (
     DecodeRowShard,
-    DeepseekV41RocmMxfp4IndexerMetadataBuilder,
-    RocmMxfp4IndexerMetadataBuilder,
+    DeepseekV41RocmMxfp4IndexerBackend,
+    RocmMxfp4IndexerBackend,
     native_decode,
     plan_gather_launches,
     plan_prefill_chunks,
@@ -42,6 +41,15 @@ from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import (
     rocm_mxfp4_consumer_rows,
 )
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+
+def _stub_base_prepare(monkeypatch, **step_state):
+    """Make the dense indexer's `prepare` set `step_state`."""
+    monkeypatch.setattr(
+        DeepseekV32IndexerBackend,
+        "prepare",
+        lambda self, *args, **kwargs: self.__dict__.update(step_state),
+    )
 
 
 def _chunk(block_table, req_start, token_start, token_end, row_ends):
@@ -107,7 +115,7 @@ def test_chunks_split_into_requests():
     torch.testing.assert_close(plans[2].block_ends, torch.tensor([4, 4, 4]).int())
     assert [p.use_gather for p in plans] == [False, True, True]
     assert [p.first_request for p in plans] == [1, 4, 4]
-    # no candidate blocks, as in the model-neutral builder
+    # no candidate blocks, as in the model-neutral backend
     for plan in _plans(None, block=0):
         assert plan.block_ends is None and not plan.use_gather
 
@@ -254,7 +262,8 @@ def test_decode_row_shard_skips_steps_with_prefill(
         requires_padding=False,
         schedule_metadata=torch.zeros(1),
     )
-    base = DeepseekV32IndexerMetadata(
+    _stub_base_prepare(
+        monkeypatch,
         seq_lens=torch.zeros(rows),
         max_seq_len=256,
         slot_mapping=torch.zeros(rows),
@@ -263,13 +272,13 @@ def test_decode_row_shard_skips_steps_with_prefill(
         num_prefills=0,
         num_prefill_tokens=0,
         decode=decode,
+        prefill=None,
     )
-    monkeypatch.setattr(DeepseekV32IndexerMetadataBuilder, "build", lambda *a: base)
     monkeypatch.setattr(
         rocm_paged_mxfp4_indexer, "build_rocm_mxfp4_decode_schedule", lambda *a: None
     )
-    builder = object.__new__(RocmMxfp4IndexerMetadataBuilder)
-    builder.__dict__.update(
+    backend = object.__new__(RocmMxfp4IndexerBackend)
+    backend.__dict__.update(
         compress_ratio=4,
         supports_varlen=False,
         context_lens_buffer=torch.zeros(rows, dtype=torch.int32),
@@ -296,7 +305,8 @@ def test_decode_row_shard_skips_steps_with_prefill(
         is_prefilling=None if is_prefilling is None else torch.tensor(is_prefilling),
         dcp_local_seq_lens=None,
     )
-    metadata = builder.build(0, cm)
+    backend.prepare(cm)
+    metadata = backend
     assert (metadata.decode_shard is not None) == sharded
     assert metadata.decode_row_lens is not None
     assert metadata.decode_row_lens.shape[0] == (rows // 4 if sharded else rows)
@@ -365,9 +375,9 @@ ADAPTIVE_STEPS = [
 @pytest.mark.parametrize(
     "cls,ratio",
     [
-        (DeepseekV41RocmMxfp4IndexerMetadataBuilder, 2),
-        (DeepseekV41RocmMxfp4IndexerMetadataBuilder, 1),
-        (RocmMxfp4IndexerMetadataBuilder, 4),
+        (DeepseekV41RocmMxfp4IndexerBackend, 2),
+        (DeepseekV41RocmMxfp4IndexerBackend, 1),
+        (RocmMxfp4IndexerBackend, 4),
     ],
     ids=["v41-r2", "v41-r1", "v4-r4"],
 )
@@ -406,11 +416,11 @@ def test_decode_metadata_matches_torch_path(monkeypatch, cls, ratio, adaptive):
         (cls,),
         {
             "should_build_custom_decode_rows": (
-                DeepseekV32IndexerMetadataBuilder.should_build_custom_decode_rows
+                DeepseekV32IndexerBackend.should_build_custom_decode_rows
             )
         },
     )
-    builders = [
+    backends = [
         b(spec, ["indexer"], config, device, block_table_width=1000)
         for b in (torch_path, cls)
     ]
@@ -422,10 +432,12 @@ def test_decode_metadata_matches_torch_path(monkeypatch, cls, ratio, adaptive):
         "context_lens_buffer",
         "decode_block_ends_buffer",
     ]
-    ref_buf, out_buf = ([getattr(b, n) for n in names] for b in builders)
+    ref_buf, out_buf = ([getattr(b, n) for n in names] for b in backends)
+    ref, out = backends
     for step in ADAPTIVE_STEPS if adaptive else UNIFORM_STEPS:
         cm = _step(**step)
-        ref, out = (b.build(0, cm) for b in builders)
+        ref.prepare(cm)
+        out.prepare(cm)
         assert torch.equal(out_buf[4][: cm.num_reqs], ref_buf[4][: cm.num_reqs])
         if ref.decode is None:
             assert out.decode is None
@@ -444,7 +456,7 @@ def test_decode_metadata_matches_torch_path(monkeypatch, cls, ratio, adaptive):
             ),
             (out.decode.block_table[:live], ref.decode.block_table[:live], out_buf[1]),
         ]
-        if builders[1].candidate_block_size:
+        if out.candidate_block_size:
             views.append((out.decode_block_ends, ref.decode_block_ends, out_buf[5]))
         else:
             assert out.decode_block_ends is None and ref.decode_block_ends is None
@@ -463,7 +475,8 @@ def test_prefill_plans_on_shardq_query_ranges(monkeypatch):
         _chunk(BLOCK_TABLE[0:2], 0, 0, 3, [1, 2, 3]),
         _chunk(BLOCK_TABLE[2:3], 2, 3, 7, [1, 2, 3, 4]),
     ]
-    base = DeepseekV32IndexerMetadata(
+    _stub_base_prepare(
+        monkeypatch,
         seq_lens=SEQ_LENS[:3],
         max_seq_len=64,
         slot_mapping=torch.zeros(16),
@@ -471,14 +484,14 @@ def test_prefill_plans_on_shardq_query_ranges(monkeypatch):
         num_decode_tokens=0,
         num_prefills=3,
         num_prefill_tokens=16,
+        decode=None,
         prefill=types.SimpleNamespace(
             chunks=chunks,
             shardq_query_start_loc_cpu=torch.tensor([0, 0, 3, 7], dtype=torch.int32),
         ),
     )
-    monkeypatch.setattr(DeepseekV32IndexerMetadataBuilder, "build", lambda *a: base)
-    builder = object.__new__(RocmMxfp4IndexerMetadataBuilder)
-    builder.__dict__.update(
+    backend = object.__new__(RocmMxfp4IndexerBackend)
+    backend.__dict__.update(
         compress_ratio=2,
         context_lens_buffer=torch.zeros(3, dtype=torch.int32),
         candidate_block_size=0,
@@ -493,6 +506,7 @@ def test_prefill_plans_on_shardq_query_ranges(monkeypatch):
         query_start_loc=query_start_loc,
         query_start_loc_cpu=query_start_loc,
     )
-    plans = builder.build(0, cm).prefill_plans
+    backend.prepare(cm)
+    plans = backend.prefill_plans
     assert [p.requests for p in plans] == [[(0, 3, 1)], [(0, 4, 0)]]
     assert [p.query_start_loc.tolist() for p in plans] == [[0, 0, 3], [0, 4]]

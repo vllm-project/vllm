@@ -37,8 +37,8 @@ from vllm.utils.deep_gemm import (
 )
 from vllm.utils.import_utils import has_deep_gemm
 from vllm.v1.attention.backends.mla.indexer import (
+    DeepseekV32IndexerBackend,
     DeepSeekV32IndexerDecodeMetadata,
-    DeepseekV32IndexerMetadata,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -692,7 +692,8 @@ def test_indexer_score_reads_its_cache_format(
     context_lens = seq_lens.view(-1, 1).contiguous()
     # Varlen decode, as the metadata builder sets it up: request index per row.
     rows = torch.arange(batch, dtype=torch.int32, device="cuda")
-    metadata = DeepseekV32IndexerMetadata(
+    metadata = object.__new__(DeepseekV32IndexerBackend)
+    vars(metadata).update(
         seq_lens=seq_lens,
         max_seq_len=int(seq_lens.max()),
         slot_mapping=torch.empty(0, dtype=torch.int64, device="cuda"),
@@ -710,6 +711,8 @@ def test_indexer_score_reads_its_cache_format(
             ),
             indices=rows,
         ),
+        prefill=None,
+        block_table=None,
     )
     monkeypatch.setattr(
         sparse_indexer,

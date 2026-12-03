@@ -26,8 +26,7 @@ edge, and all query tokens share one window start rather than each having its
 own (`max_query_len - 1` tokens of drift).
 """
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 import torch
 
@@ -41,8 +40,6 @@ from vllm.v1.attention.backend import (
     AttentionCGSupport,
     AttentionImpl,
     AttentionLayer,
-    AttentionMetadata,
-    AttentionMetadataBuilder,
     AttentionType,
     CommonAttentionMetadata,
     MultipleOf,
@@ -108,23 +105,145 @@ def _kv_kernel_dtype(spec: AttentionSpec) -> torch.dtype:
     return spec.dtype
 
 
-@dataclass
-class FlashInferTSMetadata(AttentionMetadata):
-    # Per-request K/V lengths the kernel reads, already restricted to the
-    # window when one applies.
-    seq_lens: torch.Tensor
-    # [B, C] int32 page ids, likewise restricted.
-    block_table: torch.Tensor
-    num_reqs: int
-    num_actual_tokens: int
-    query_len: int
-    # Plan bound at build time; the same object must be replayed by a captured
-    # graph, which is why plans are keyed only on (batch size, query length).
-    wrapper: Any
+class FlashInferTSImpl(AttentionImpl):
+    forward_includes_kv_cache_update: bool = False
+
+    def __init__(
+        self,
+        num_heads: int,
+        head_size: int,
+        scale: float,
+        num_kv_heads: int | None = None,
+        alibi_slopes: list[float] | None = None,
+        sliding_window: int | None = None,
+        kv_cache_dtype: str = "auto",
+        logits_soft_cap: float | None = None,
+        attn_type: str = AttentionType.DECODER,
+        kv_sharing_target_layer_name: str | None = None,
+        sinks: torch.Tensor | None = None,
+    ) -> None:
+        if sinks is not None:
+            raise NotImplementedError("FLASHINFER_TS does not support attention sinks.")
+        if alibi_slopes is not None:
+            raise NotImplementedError("FLASHINFER_TS does not support alibi.")
+        if logits_soft_cap:
+            raise NotImplementedError("FLASHINFER_TS does not support softcap.")
+        if kv_sharing_target_layer_name is not None:
+            raise NotImplementedError("FLASHINFER_TS does not support KV sharing.")
+        if attn_type != AttentionType.DECODER:
+            raise NotImplementedError(
+                f"FLASHINFER_TS does not support attention type {attn_type}."
+            )
+        self.num_heads = num_heads
+        self.head_size = head_size
+        self.scale = float(scale)
+        self.num_kv_heads = num_kv_heads or num_heads
+        self.sliding_window = sliding_window
+        self.kv_cache_dtype = kv_cache_dtype
+        # The kernel wants the query in the cache's dtype. For FP8 the caller
+        # supplies it already quantized (query_pre_quantized on the layer), so
+        # advertise support rather than making the layer quantize a second time.
+        self.supports_quant_query_input = kv_cache_dtype.startswith("fp8")
+
+    def kv_views(self, kv_cache: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """HND K/V views of vLLM's `[pages, Hkv, page, 2 * D]` page.
+
+        Their token stride is `2 * D` rather than `D`; the kernel builds its
+        TMA descriptors from the tensor's own strides, so no repacking and no
+        layout change are needed.
+        """
+        if self.kv_cache_dtype.startswith("fp8"):
+            kv_cache = kv_cache.view(current_platform.fp8_dtype())
+        return kv_cache[..., : self.head_size], kv_cache[..., self.head_size :]
+
+    def do_kv_cache_update(
+        self,
+        layer: AttentionLayer,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        kv_cache: torch.Tensor,
+        slot_mapping: torch.Tensor,
+    ) -> None:
+        from vllm._custom_ops import reshape_and_cache_flash
+
+        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+        reshape_and_cache_flash(
+            key,
+            value,
+            key_cache,
+            value_cache,
+            slot_mapping,
+            self.kv_cache_dtype,
+            layer._k_scale,
+            layer._v_scale,
+        )
 
 
-class FlashInferTSMetadataBuilder(AttentionMetadataBuilder[FlashInferTSMetadata]):
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+class FlashInferTSBackend(AttentionBackend):
+    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
+    supported_kv_cache_dtypes: ClassVar[list["CacheDType"]] = [
+        "auto",
+        "float16",
+        "bfloat16",
+        "fp8",
+        "fp8_e4m3",
+    ]
+    forward_includes_kv_cache_update: bool = False
+
+    @staticmethod
+    def get_name() -> str:
+        return "FLASHINFER_TS"
+
+    @staticmethod
+    def get_impl_cls() -> type[FlashInferTSImpl]:
+        return FlashInferTSImpl
+
+    @classmethod
+    def get_supported_head_sizes(cls) -> list[int]:
+        return list(_TS_HEAD_DIMS)
+
+    @staticmethod
+    def get_supported_kernel_block_sizes(
+        kv_cache_spec=None,
+    ) -> list[int | MultipleOf]:
+        return list(_TS_PAGE_SIZES)
+
+    @classmethod
+    def supports_sliding_window(cls) -> bool:
+        # Causal layers use the kernel's own window_left; non-causal ones get a
+        # page-restricted block table (see the module docstring).
+        return True
+
+    @classmethod
+    def supports_non_causal(cls) -> bool:
+        return True
+
+    @classmethod
+    def supports_attn_type(cls, attn_type: str) -> bool:
+        return attn_type == AttentionType.DECODER
+
+    @classmethod
+    def supports_compute_capability(cls, capability: "DeviceCapability") -> bool:
+        return (capability.major, capability.minor) in _TS_CAPABILITIES
+
+    @classmethod
+    def supports_combination(
+        cls,
+        head_size: int,
+        dtype: torch.dtype,
+        kv_cache_dtype: "CacheDType | None",
+        block_size: int | None,
+        use_mla: bool,
+        has_sink: bool,
+        use_sparse: bool,
+        use_mm_prefix: bool,
+        device_capability: "DeviceCapability",
+    ) -> str | None:
+        if use_mla or use_sparse or use_mm_prefix:
+            return "FLASHINFER_TS supports dense non-MLA attention only"
+        if has_sink:
+            return "FLASHINFER_TS does not support attention sinks"
+        return None
 
     def __init__(
         self,
@@ -132,49 +251,52 @@ class FlashInferTSMetadataBuilder(AttentionMetadataBuilder[FlashInferTSMetadata]
         layer_names: list[str],
         vllm_config: VllmConfig,
         device: torch.device,
-    ):
+        block_table_width: int | None = None,
+    ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         assert isinstance(kv_cache_spec, AttentionSpec)
-        self.page_size = kv_cache_spec.block_size
-        self.num_kv_heads = kv_cache_spec.num_kv_heads
-        self.head_size = kv_cache_spec.head_size
+        self.page_size: Final = kv_cache_spec.block_size
+        self.num_kv_heads: Final = kv_cache_spec.num_kv_heads
+        self.head_size: Final = kv_cache_spec.head_size
         # Q and K/V dtypes are kept matched: FP8 query against the FP8 cache,
         # or model-dtype against an unquantized one. The FP8 query is produced
         # upstream (MiniMax-M3's fused QK-norm/RoPE kernel writes it through
         # q_fp8_out), so the attention layer does not quantize it again.
-        self.kv_dtype = _kv_kernel_dtype(kv_cache_spec)
-        self.q_dtype = self.kv_dtype
-        self.out_dtype = vllm_config.model_config.dtype
-        self.num_qo_heads = vllm_config.model_config.get_num_attention_heads(
+        self.kv_dtype: Final = _kv_kernel_dtype(kv_cache_spec)
+        self.q_dtype: Final = self.kv_dtype
+        self.out_dtype: Final = vllm_config.model_config.dtype
+        self.num_qo_heads: Final = vllm_config.model_config.get_num_attention_heads(
             vllm_config.parallel_config
         )
         layers = get_layers_from_vllm_config(vllm_config, Attention, layer_names)
         sliding_windows = {
             getattr(layer.impl, "sliding_window", None) for layer in layers.values()
         }
-        self.sliding_window: int | None = (
+        self.sliding_window: Final[int | None] = (
             sliding_windows.pop() if len(sliding_windows) == 1 else None
         )
-        self.query_len = max_decode_query_len(vllm_config)
-        self._plans: dict[tuple[int, int, bool], Any] = {}
-        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
+        self.max_draft_query_len: Final = max_decode_query_len(vllm_config)
+        self._plans: Final[dict[tuple[int, int, bool], Any]] = {}
 
-        # CUDA-graph-safe metadata. This builder advertises UNIFORM_BATCH, so
-        # the drafter's attention is captured and replayed; the kernel records
-        # the ADDRESS of seq_lens and the page table at capture time. Building
-        # fresh tensors per step would leave a replayed graph reading freed
-        # memory, so every build writes into these buffers in place.
+        # The kernel records the ADDRESS of seq_lens and the page table when a
+        # UNIFORM_BATCH graph captures the drafter's attention, so every step
+        # writes into these buffers in place rather than building new tensors.
         max_reqs = max(
             vllm_config.scheduler_config.max_num_seqs,
             vllm_config.scheduler_config.max_num_batched_tokens
-            // max(self.query_len, 1),
+            // max(self.max_draft_query_len, 1),
         )
-        self._buf_seq_lens = torch.zeros(max_reqs, dtype=torch.int32, device=device)
-        self._buf_block_table = torch.zeros(
-            (max_reqs, self._window_pages(self.query_len)),
+        self._buf_seq_lens: Final = torch.zeros(
+            max_reqs, dtype=torch.int32, device=device
+        )
+        self._buf_block_table: Final = torch.zeros(
+            (max_reqs, self._window_pages(self.max_draft_query_len)),
             dtype=torch.int32,
             device=device,
         )
+
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        return AttentionCGSupport.UNIFORM_BATCH
 
     def _window_pages(self, query_len: int) -> int:
         """Page-table width a restricted (windowed) batch needs."""
@@ -186,13 +308,13 @@ class FlashInferTSMetadataBuilder(AttentionMetadataBuilder[FlashInferTSMetadata]
         """Constant K/V capacity every plan compiles for.
 
         Keeping it constant is what makes one plan per (batch size, query
-        length) safe to replay from a CUDA graph: `build()` can never pick a
+        length) safe to replay from a CUDA graph: `prepare()` can never pick a
         differently-compiled plan for a batch the graph already captured.
         """
         if self.sliding_window is not None:
             # _restrict_to_window leaves at most one partial page in front of
             # the window plus the query block itself.
-            return self.sliding_window + self.query_len + self.page_size
+            return self.sliding_window + self.max_draft_query_len + self.page_size
         return self.vllm_config.model_config.max_model_len
 
     def _get_plan(self, num_reqs: int, query_len: int, causal: bool) -> Any:
@@ -259,15 +381,15 @@ class FlashInferTSMetadataBuilder(AttentionMetadataBuilder[FlashInferTSMetadata]
         out_table.copy_(block_table.gather(1, idx))
         return out_lens, out_table
 
-    def build(
+    def prepare(
         self,
-        common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> FlashInferTSMetadata:
-        num_reqs = common_attn_metadata.num_reqs
-        num_tokens = common_attn_metadata.num_actual_tokens
-        causal = common_attn_metadata.causal
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        cm = common_attn_metadata
+        num_reqs = cm.num_reqs
+        causal = cm.causal
         if isinstance(causal, torch.Tensor):
             raise NotImplementedError(
                 "FLASHINFER_TS has no per-sequence causality; it plans one "
@@ -275,24 +397,23 @@ class FlashInferTSMetadataBuilder(AttentionMetadataBuilder[FlashInferTSMetadata]
             )
         # The drafter contributes the same number of query tokens per request,
         # so the block length is the quotient; max_query_len is only an upper
-        # bound. Startup profiling also builds ragged batches that no real
+        # bound. Startup profiling also prepares ragged batches that no real
         # draft step produces (e.g. 5 tokens over 2 requests). Rounding down
         # covers a whole number of blocks and leaves the remainder untouched,
-        # which keeps those builds in bounds instead of failing the engine.
-        query_len = num_tokens // num_reqs if num_reqs else 0
-        num_tokens = num_reqs * query_len
-        # The model runner builds metadata for every KV cache group on every
-        # batch, so this is also called with the target's prefill shapes for
-        # the drafter's own group -- metadata the speculator never uses, since
-        # it builds its own. A drafter block is never longer than
-        # max_decode_query_len, so anything wider is not a batch this backend
-        # runs; planning it would compile a prefill-shaped plan and fail
-        # validation (seq_len_q > max_kv_len).
-        if query_len > self.query_len:
+        # which keeps those steps in bounds instead of failing the engine.
+        query_len = cm.num_actual_tokens // num_reqs if num_reqs else 0
+        # The model runner prepares every KV cache group on every batch, so
+        # this also sees the target's prefill shapes for the drafter's own
+        # group -- state the speculator never uses, since it prepares its own.
+        # A drafter block is never longer than max_decode_query_len, so
+        # anything wider is not a batch this backend runs; planning it would
+        # compile a prefill-shaped plan and fail validation
+        # (seq_len_q > max_kv_len).
+        if query_len > self.max_draft_query_len:
             query_len = 0
 
-        seq_lens = common_attn_metadata.seq_lens[:num_reqs]
-        block_table = common_attn_metadata.block_table_tensor[:num_reqs]
+        seq_lens = cm.seq_lens[:num_reqs]
+        block_table = cm.block_table_tensor[:num_reqs]
         if self.sliding_window is not None and not causal:
             seq_lens, block_table = self._restrict_to_window(
                 seq_lens, block_table, query_len
@@ -305,212 +426,58 @@ class FlashInferTSMetadataBuilder(AttentionMetadataBuilder[FlashInferTSMetadata]
             out_table.copy_(block_table[:, :num_pages])
             seq_lens, block_table = out_lens, out_table
 
-        if query_len == 0:
-            return FlashInferTSMetadata(
-                seq_lens=common_attn_metadata.seq_lens[:num_reqs],
-                block_table=common_attn_metadata.block_table_tensor[:num_reqs],
-                num_reqs=num_reqs,
-                num_actual_tokens=0,
-                query_len=0,
-                wrapper=None,
-            )
-
-        return FlashInferTSMetadata(
-            seq_lens=seq_lens,
-            block_table=block_table,
-            num_reqs=num_reqs,
-            num_actual_tokens=num_tokens,
-            query_len=query_len,
-            wrapper=self._get_plan(num_reqs, query_len, causal),
+        self.num_reqs = num_reqs
+        self.query_len = query_len
+        self.num_actual_tokens = num_reqs * query_len
+        # Per-request K/V lengths and [B, C] page ids the kernel reads, already
+        # restricted to the window when one applies.
+        self.seq_lens = seq_lens if query_len else cm.seq_lens[:num_reqs]
+        self.block_table = (
+            block_table if query_len else cm.block_table_tensor[:num_reqs]
         )
-
-
-class FlashInferTSImpl(AttentionImpl[FlashInferTSMetadata]):
-    forward_includes_kv_cache_update: bool = False
-
-    def __init__(
-        self,
-        num_heads: int,
-        head_size: int,
-        scale: float,
-        num_kv_heads: int | None = None,
-        alibi_slopes: list[float] | None = None,
-        sliding_window: int | None = None,
-        kv_cache_dtype: str = "auto",
-        logits_soft_cap: float | None = None,
-        attn_type: str = AttentionType.DECODER,
-        kv_sharing_target_layer_name: str | None = None,
-        sinks: torch.Tensor | None = None,
-    ) -> None:
-        if sinks is not None:
-            raise NotImplementedError("FLASHINFER_TS does not support attention sinks.")
-        if alibi_slopes is not None:
-            raise NotImplementedError("FLASHINFER_TS does not support alibi.")
-        if logits_soft_cap:
-            raise NotImplementedError("FLASHINFER_TS does not support softcap.")
-        if kv_sharing_target_layer_name is not None:
-            raise NotImplementedError("FLASHINFER_TS does not support KV sharing.")
-        if attn_type != AttentionType.DECODER:
-            raise NotImplementedError(
-                f"FLASHINFER_TS does not support attention type {attn_type}."
-            )
-        self.num_heads = num_heads
-        self.head_size = head_size
-        self.scale = float(scale)
-        self.num_kv_heads = num_kv_heads or num_heads
-        self.sliding_window = sliding_window
-        self.kv_cache_dtype = kv_cache_dtype
-        # The kernel wants the query in the cache's dtype. For FP8 the caller
-        # supplies it already quantized (query_pre_quantized on the layer), so
-        # advertise support rather than making the layer quantize a second time.
-        self.supports_quant_query_input = kv_cache_dtype.startswith("fp8")
-
-    def _kv_views(self, kv_cache: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """HND K/V views of vLLM's `[pages, Hkv, page, 2 * D]` page.
-
-        Their token stride is `2 * D` rather than `D`; the kernel builds its
-        TMA descriptors from the tensor's own strides, so no repacking and no
-        layout change are needed.
-        """
-        if self.kv_cache_dtype.startswith("fp8"):
-            kv_cache = kv_cache.view(current_platform.fp8_dtype())
-        return kv_cache[..., : self.head_size], kv_cache[..., self.head_size :]
-
-    def do_kv_cache_update(
-        self,
-        layer: AttentionLayer,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        kv_cache: torch.Tensor,
-        slot_mapping: torch.Tensor,
-    ) -> None:
-        from vllm._custom_ops import reshape_and_cache_flash
-
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
-        reshape_and_cache_flash(
-            key,
-            value,
-            key_cache,
-            value_cache,
-            slot_mapping,
-            self.kv_cache_dtype,
-            layer._k_scale,
-            layer._v_scale,
+        # A captured graph replays the plan bound here, which is why plans
+        # are keyed only on (batch size, query length).
+        self.wrapper: Any = (
+            self._get_plan(num_reqs, query_len, causal) if query_len else None
         )
 
     def forward(
         self,
         layer: AttentionLayer,
+        impl: FlashInferTSImpl,
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        kv_cache: torch.Tensor,
-        attn_metadata: FlashInferTSMetadata,
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        if attn_metadata is None:
-            # Profiling run: the KV cache is not bound yet.
-            return output
+    ) -> None:
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError(
                 "FLASHINFER_TS does not support fused output quantization."
             )
 
-        n = attn_metadata.num_actual_tokens
+        n = self.num_actual_tokens
         if n == 0:
-            return output
-        b, sq = attn_metadata.num_reqs, attn_metadata.query_len
-        k_cache, v_cache = self._kv_views(kv_cache)
-        q = query[:n].view(b, sq, self.num_heads, self.head_size)
+            return
+        b, sq = self.num_reqs, self.query_len
+        k_cache, v_cache = impl.kv_views(layer.kv_cache)
+        q = query[:n].view(b, sq, impl.num_heads, impl.head_size)
 
-        out = output[:n].view(b, sq, self.num_heads, self.head_size)
+        out = output[:n].view(b, sq, impl.num_heads, impl.head_size)
         kernel_dtype = _ts_output_dtype(q.dtype, out.dtype)
         needs_cast = kernel_dtype is not out.dtype
         kernel_out = torch.empty_like(out, dtype=kernel_dtype) if needs_cast else out
 
-        attn_metadata.wrapper.run(
+        self.wrapper.run(
             q=q,
             paged_kv_cache=(k_cache, v_cache),
-            seq_lens_kv=attn_metadata.seq_lens,
-            block_tables=attn_metadata.block_table,
-            softmax_scale=self.scale * layer._q_scale_float * layer._k_scale_float,
+            seq_lens_kv=self.seq_lens,
+            block_tables=self.block_table,
+            softmax_scale=impl.scale * layer._q_scale_float * layer._k_scale_float,
             output_scale=layer._v_scale_float,
             out=kernel_out,
             validate=False,
         )
         if needs_cast:
             out.copy_(kernel_out)
-        return output
-
-
-class FlashInferTSBackend(AttentionBackend):
-    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
-    supported_kv_cache_dtypes: ClassVar[list["CacheDType"]] = [
-        "auto",
-        "float16",
-        "bfloat16",
-        "fp8",
-        "fp8_e4m3",
-    ]
-    forward_includes_kv_cache_update: bool = False
-
-    @staticmethod
-    def get_name() -> str:
-        return "FLASHINFER_TS"
-
-    @staticmethod
-    def get_impl_cls() -> type[FlashInferTSImpl]:
-        return FlashInferTSImpl
-
-    @staticmethod
-    def get_builder_cls() -> type[FlashInferTSMetadataBuilder]:
-        return FlashInferTSMetadataBuilder
-
-    @classmethod
-    def get_supported_head_sizes(cls) -> list[int]:
-        return list(_TS_HEAD_DIMS)
-
-    @staticmethod
-    def get_supported_kernel_block_sizes(
-        kv_cache_spec=None,
-    ) -> list[int | MultipleOf]:
-        return list(_TS_PAGE_SIZES)
-
-    @classmethod
-    def supports_sliding_window(cls) -> bool:
-        # Causal layers use the kernel's own window_left; non-causal ones get a
-        # page-restricted block table (see the module docstring).
-        return True
-
-    @classmethod
-    def supports_non_causal(cls) -> bool:
-        return True
-
-    @classmethod
-    def supports_attn_type(cls, attn_type: str) -> bool:
-        return attn_type == AttentionType.DECODER
-
-    @classmethod
-    def supports_compute_capability(cls, capability: "DeviceCapability") -> bool:
-        return (capability.major, capability.minor) in _TS_CAPABILITIES
-
-    @classmethod
-    def supports_combination(
-        cls,
-        head_size: int,
-        dtype: torch.dtype,
-        kv_cache_dtype: "CacheDType | None",
-        block_size: int | None,
-        use_mla: bool,
-        has_sink: bool,
-        use_sparse: bool,
-        use_mm_prefix: bool,
-        device_capability: "DeviceCapability",
-    ) -> str | None:
-        if use_mla or use_sparse or use_mm_prefix:
-            return "FLASHINFER_TS supports dense non-MLA attention only"
-        if has_sink:
-            return "FLASHINFER_TS does not support attention sinks"
-        return None
