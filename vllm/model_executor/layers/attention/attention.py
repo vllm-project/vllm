@@ -718,20 +718,6 @@ class Attention(nn.Module, AttentionLayerBase):
                 divisor_of=None if shared_page else block_size,
                 layer_name=self.layer_name,
             )
-            if shared_page is not None and sw_block_size * sw_per_token > shared_page:
-                # No supported kernel block fits ``shared_page`` (e.g. this SW
-                # backend has a larger minimum block than the primary backend).
-                # Drop ``shared_page`` so ``unify`` scales/pads other groups up.
-                shared_page = None
-                sw_block_size = _largest_kernel_block_within(
-                    self.attn_backend,
-                    sw_per_token,
-                    sw_per_token * block_size,
-                    block_size,
-                    kv_cache_spec,
-                    divisor_of=block_size,
-                    layer_name=self.layer_name,
-                )
             spec = AttentionSpec(
                 block_size=sw_block_size,
                 num_kv_heads=self.num_kv_heads,
@@ -739,7 +725,9 @@ class Attention(nn.Module, AttentionLayerBase):
                 head_size_v=self.head_size_v,
                 dtype=self.kv_cache_torch_dtype,
                 kv_quant_mode=quant_mode,
-                page_size_padded=shared_page,
+                page_size_padded=(
+                    None if shared_page == sw_block_size * sw_per_token else shared_page
+                ),
             )
             spec_config = vllm_config.speculative_config
             if (

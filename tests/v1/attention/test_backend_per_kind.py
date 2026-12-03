@@ -73,9 +73,13 @@ def test_largest_kernel_block_within_divisor_of(supported_sizes, divisor_of, exp
 
 
 @pytest.mark.parametrize("primary_block_size", [1648, 1536])
-def test_sliding_window_spec_unifies_without_padding(primary_block_size):
+@pytest.mark.parametrize("skip_page_size_padded", [None, 32768])
+def test_sliding_window_spec_unifies_without_padding(
+    primary_block_size, skip_page_size_padded
+):
     # A SW draft layer next to a hybrid primary block, on a backend limited to
-    # small kernel blocks (FlashInfer on sm_120).
+    # small kernel blocks (FlashInfer on sm_120). Target skip_page_size_padded
+    # must not be inherited by the draft layer even when smaller than its page.
     backend = SimpleNamespace(
         is_mla=lambda: False,
         customize_spec=lambda spec: spec,
@@ -96,13 +100,16 @@ def test_sliding_window_spec_unifies_without_padding(primary_block_size):
     )
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(
-            block_size=primary_block_size, skip_page_size_padded=None
+            block_size=primary_block_size,
+            skip_page_size_padded=skip_page_size_padded,
         ),
         speculative_config=None,
     )
     sw_config = Attention.get_kv_cache_config(layer, vllm_config)
     assert sw_config is not None
     assert sw_config.manager_cls is SlidingWindowManager
+    assert isinstance(sw_config.spec, AttentionSpec)
+    assert sw_config.spec.page_size_padded is None
     assert primary_block_size % sw_config.spec.block_size == 0
 
     primary_spec = AttentionSpec(
@@ -120,139 +127,6 @@ def test_sliding_window_spec_unifies_without_padding(primary_block_size):
     assert isinstance(unified_sw, AttentionSpec)
     assert unified_sw.block_size == primary_block_size
     assert unified_sw.page_size_padded is None
-
-
-@pytest.mark.parametrize(
-    "is_draft,shared_page,expected_block,expected_padded",
-    [
-        # Draft SWA never inherits target skip_page_size_padded, whether target's
-        # shared_page is smaller (32 KiB < 128 * 1 KiB = 128 KiB) or larger
-        # (256 KiB > 64 * 1 KiB = 64 KiB): it keeps native pages so unify scales.
-        (True, 32768, 128, None),
-        (True, 262144, 128, None),
-        # Non-draft SWA whose minimum kernel block (64 * 1 KiB = 64 KiB) exceeds
-        # shared_page (32 KiB) drops the undersized padding instead of asserting.
-        (False, 32768, 128, None),
-        # Non-draft SWA that fits shared_page (128 * 1 KiB <= 196608) keeps it.
-        (False, 196608, 128, 196608),
-    ],
-)
-def test_sliding_window_skip_page_size_padded_draft_and_undersized_fallback(
-    is_draft: bool,
-    shared_page: int,
-    expected_block: int,
-    expected_padded: int | None,
-):
-    backend = SimpleNamespace(
-        is_mla=lambda: False,
-        customize_spec=lambda spec: spec,
-        get_supported_kernel_block_sizes=lambda kv_cache_spec=None: [64, 128],
-        get_supported_kernel_block_sizes_for_layers=lambda *_: [64, 128],
-    )
-    layer = SimpleNamespace(
-        attn_type=AttentionType.DECODER,
-        kv_cache_dtype="auto",
-        kv_cache_torch_dtype=torch.bfloat16,
-        sliding_window=1024,
-        attn_backend=backend,
-        num_kv_heads=2,
-        head_size=128,
-        head_size_v=128,
-        layer_name="layer.0",
-        is_draft_layer=is_draft,
-    )
-    vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(
-            block_size=256,
-            skip_page_size_padded=shared_page,
-        ),
-        speculative_config=None,
-    )
-
-    sw_config = Attention.get_kv_cache_config(layer, vllm_config)
-    assert sw_config is not None
-    assert sw_config.spec.block_size == expected_block
-    assert sw_config.spec.page_size_padded == expected_padded
-    assert sw_config.spec.page_size_bytes == (
-        expected_padded or expected_block * 2 * 2 * 128 * 2
-    )
-
-
-def test_unify_scales_padded_attention_specs_with_larger_swa_page():
-    """When a draft or non-draft SWA layer drops skip_page_size_padded and its
-    native page becomes max_page_size, unifying target layers that already carry
-    page_size_padded must scale or drop page_size_padded alongside block_size.
-    """
-    from vllm.v1.core.single_type_kv_cache_manager import (
-        FullAttentionManager,
-        SlidingWindowManager,
-    )
-
-    # Target full-attention skip layer (bf16, bs=16 -> 32 KiB) and quantized
-    # layer (fp8, bs=16 -> 16 KiB padded to 32 KiB), plus a target SWA layer
-    # whose unpadded page equals its padding (fp8, bs=64 -> 64 KiB padded to
-    # 64 KiB), unified against a larger draft SWA layer (bf16, bs=64 -> 128 KiB).
-    target_bf16 = FullAttentionManager.layer_config(
-        AttentionSpec(
-            block_size=16,
-            num_kv_heads=8,
-            head_size=64,
-            dtype=torch.bfloat16,
-        )
-    )
-    target_fp8_padded = FullAttentionManager.layer_config(
-        AttentionSpec(
-            block_size=16,
-            num_kv_heads=8,
-            head_size=64,
-            dtype=torch.uint8,
-            page_size_padded=32768,
-        )
-    )
-    target_swa_exact_padded = SlidingWindowManager.layer_config(
-        AttentionSpec(
-            block_size=64,
-            num_kv_heads=8,
-            head_size=64,
-            dtype=torch.uint8,
-            page_size_padded=65536,
-        ),
-        sliding_window=128,
-    )
-    draft_swa = SlidingWindowManager.layer_config(
-        AttentionSpec(
-            block_size=64,
-            num_kv_heads=8,
-            head_size=64,
-            dtype=torch.bfloat16,
-        ),
-        sliding_window=128,
-    )
-
-    unified = unify_kv_cache_spec_page_size(
-        {
-            "target.0": target_bf16,
-            "target.1": target_fp8_padded,
-            "target.2": target_swa_exact_padded,
-            "draft.0": draft_swa,
-        }
-    )
-
-    assert unified["target.0"].spec.block_size == 64
-    assert unified["target.0"].spec.page_size_padded is None
-    assert unified["target.0"].spec.page_size_bytes == 131072
-
-    assert unified["target.1"].spec.block_size == 64
-    assert unified["target.1"].spec.page_size_padded == 131072
-    assert unified["target.1"].spec.page_size_bytes == 131072
-
-    assert unified["target.2"].spec.block_size == 128
-    assert unified["target.2"].spec.page_size_padded is None
-    assert unified["target.2"].spec.page_size_bytes == 131072
-
-    assert unified["draft.0"].spec.block_size == 64
-    assert unified["draft.0"].spec.page_size_padded is None
-    assert unified["draft.0"].spec.page_size_bytes == 131072
 
 
 @pytest.mark.parametrize(
