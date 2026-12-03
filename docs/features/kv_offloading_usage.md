@@ -636,6 +636,14 @@ This does not change the cache managers' checkpoint boundaries or add new
 decode checkpoint stores for aborted or failed requests. Lazy mode discovers
 cached blocks near GPU eviction and does not use this finish-time flush.
 
+For eager offload, set `decode_resume_cpu_fraction` in
+`kv_connector_extra_config` to give unused sparse Mamba decode checkpoints
+lower retention priority. For example, `0.05` keeps the newest unhit copies in
+normal LRU up to 5% of the pool's slots, rounded down. Older copies remain
+readable and are reused after unused slots and before ordinary cached blocks.
+A selected CPU hit or an admitted GPU-prefix hit that refreshes the CPU copy
+restores its normal priority. The default, `1.0`, disables this policy.
+
 ## Chunked-local attention with `SimpleCPUOffloadConnector`
 
 For chunked-local attention, CPU cache reuse requires the GPU-local prefix to

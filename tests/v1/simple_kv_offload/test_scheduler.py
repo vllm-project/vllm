@@ -3001,7 +3001,10 @@ def _make_two_group_scheduler(
 
 
 def _make_dcp_hybrid_engine(
-    *, draft_sliding_window: bool, max_num_batched_tokens: int = 64
+    *,
+    draft_sliding_window: bool,
+    max_num_batched_tokens: int = 64,
+    decode_resume_cpu_fraction: float | None = None,
 ) -> Scheduler | AsyncScheduler:
     """Real scheduler with SimpleCPU offload over a hybrid layout under DCP.
 
@@ -3017,6 +3020,10 @@ def _make_dcp_hybrid_engine(
     config.cache_config.prefix_match_unit = hash_block_size
     assert config.kv_transfer_config is not None
     config.kv_transfer_config.kv_connector_extra_config = {"num_cpu_blocks": num_blocks}
+    if decode_resume_cpu_fraction is not None:
+        config.kv_transfer_config.kv_connector_extra_config[
+            "decode_resume_cpu_fraction"
+        ] = decode_resume_cpu_fraction
     attention_spec = AttentionSpec(
         block_size=BLOCK_SIZE,
         num_kv_heads=NUM_KV_HEADS,
@@ -3138,6 +3145,52 @@ def test_finished_mamba_decode_checkpoint_reaches_cpu(max_tokens, boundary):
     assert engine.kv_cache_manager.get_computed_blocks(request)[1] == boundary
     assert engine.reset_prefix_cache(reset_connector=False)
     assert _run_engine_request(engine, replay) == boundary
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "fraction, reuse_oldest", [(None, False), (0.05, False), (0.05, True)]
+)
+def test_eager_decode_budget_evicts_unused_checkpoint_before_normal_lru(
+    fraction, reuse_oldest
+):
+    """The fourth unused checkpoint exceeds the 5% budget of a 64-slot pool."""
+    engine = _make_dcp_hybrid_engine(
+        draft_sliding_window=False, decode_resume_cpu_fraction=fraction
+    )
+    assert isinstance(engine.connector, SimpleCPUOffloadConnector)
+    sched = engine.connector.scheduler_manager
+    assert sched is not None
+    pool = sched.cpu_block_pool
+    hasher = get_request_block_hasher(BLOCK_SIZE // 4, sha256)
+    boundary = 96
+    checkpoints = []
+    for turn in range(4):
+        prompt = list(range(256 * turn, 256 * turn + 52))
+        assert _run_engine_request(engine, prompt, max_tokens=45) == 0
+        replay = Request(
+            f"replay-{turn}",
+            prompt + [99] * 45 + list(range(1000, 1010)),
+            SamplingParams(max_tokens=1),
+            None,
+            block_hasher=hasher,
+        )
+        checkpoints.append(replay.block_hashes[boundary // (BLOCK_SIZE // 4) - 1])
+        if turn == 0 and reuse_oldest:
+            assert sched.get_num_new_matched_tokens(replay, 0) == (boundary, True)
+            sched.request_finished(replay, [])
+
+    # Unused slots are reused before any cached checkpoint is dropped.
+    unused = pool.get_num_uncached_free_blocks(pool.num_gpu_blocks)
+    assert unused > 0
+    pool.get_new_blocks(unused)
+    assert all(pool.get_cached_block(key, [0]) for key in checkpoints)
+
+    pool.get_new_blocks(1)
+    assert (pool.get_cached_block(checkpoints[0], [0]) is None) == (
+        fraction == 0.05 and not reuse_oldest
+    )
+    assert all(pool.get_cached_block(key, [0]) for key in checkpoints[1:])
 
 
 @pytest.mark.cpu_test
