@@ -14,6 +14,7 @@ from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import IntEnum
+from math import prod
 from typing import TYPE_CHECKING, Any, Final
 
 import msgspec
@@ -77,9 +78,9 @@ from vllm.forward_context import ForwardContext
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.platforms import current_platform
-from vllm.utils.math_utils import cdiv
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
-from vllm.utils.torch_utils import is_non_overlapping_and_dense
+from vllm.utils.torch_utils import get_dtype_size, is_non_overlapping_and_dense
 from vllm.utils.vmm_driver import CudaVmmDriver, get_vmm_driver
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -654,6 +655,22 @@ class MambaStateLayout(msgspec.Struct):
     def from_spec(cls, spec: MambaSpec) -> "MambaStateLayout":
         return cls(spec.shapes, tuple(map(str, spec.dtypes)), spec.state_alignment)
 
+    def matches(self, spec: MambaSpec) -> bool:
+        local = self.from_spec(spec)
+        if self.shapes != local.shapes or self.dtypes != local.dtypes:
+            return False
+        if self.alignment == local.alignment:
+            return True
+        # bind_kv_cache rounds each state's footprint before the next view.
+        # Padding after the last state does not affect any view.
+        if self.alignment <= 0:
+            return False
+        for shape, dtype in zip(spec.shapes[:-1], spec.dtypes[:-1]):
+            size = prod(shape) * get_dtype_size(dtype)
+            if round_up(size, self.alignment) != round_up(size, local.alignment):
+                return False
+        return True
+
 
 class MooncakeXferMetadata(
     msgspec.Struct,
@@ -682,9 +699,7 @@ class MooncakeXferMetadata(
     layout_id: int = 0
     requires_draft_context_kv: bool = False
     # Older peers only describe the padded page, not the states inside it.
-    mamba_state_layouts: dict[str, MambaStateLayout] = msgspec.field(
-        default_factory=dict
-    )
+    mamba_state_layouts: dict[str, MambaStateLayout] | None = None
 
 
 class MooncakeXferResponseStatus(IntEnum):
@@ -3266,19 +3281,33 @@ class MooncakeConnectorWorker:
             return [], [], msg
         # Validate before consulting the address/length cache: two different
         # state layouts can occupy exactly the same padded page.
-        if self.tp_size == meta.remote_tp_size:
-            for name, remote_layout in meta.mamba_state_layouts.items():
-                spec = self._layer_specs.get(name)
-                if not isinstance(spec, MambaSpec):
+        layouts = meta.mamba_state_layouts
+        if self.tp_size == meta.remote_tp_size and layouts is not None:
+            remote_names = set(meta.registered_layer_names)
+            if unknown := layouts.keys() - remote_names:
+                msg = (
+                    f"Mooncake Mamba layout for unregistered layers: {sorted(unknown)}"
+                )
+                return [], [], msg
+            for name in self.registered_layer_names:
+                if name not in remote_names:
                     continue
-                local_layout = MambaStateLayout.from_spec(spec)
-                if local_layout != remote_layout:
-                    msg = (
-                        f"Mooncake Mamba state layout mismatch for {name}: "
-                        f"prefill={local_layout}, decode={remote_layout}. "
-                        "Check speculative decoding settings on both peers."
-                    )
-                    return [], [], msg
+                spec = self._layer_specs.get(name)
+                remote_layout = layouts.get(name)
+                if isinstance(spec, MambaSpec):
+                    if remote_layout is not None and remote_layout.matches(spec):
+                        continue
+                    local_layout = MambaStateLayout.from_spec(spec)
+                elif remote_layout is None:
+                    continue
+                else:
+                    local_layout = None
+                msg = (
+                    f"Mooncake Mamba state layout mismatch for {name}: "
+                    f"prefill={local_layout}, decode={remote_layout}. "
+                    "Check speculative decoding settings on both peers."
+                )
+                return [], [], msg
         cache_key = (
             meta.remote_hostname,
             meta.remote_port,
