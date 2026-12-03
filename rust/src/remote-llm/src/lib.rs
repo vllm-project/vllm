@@ -411,6 +411,34 @@ mod tests {
         assert!(last.prompt_info.is_none());
     }
 
+    /// The prompt frame's counts reach the first output, for a consumer that
+    /// stops reading before the terminal frame.
+    #[tokio::test]
+    async fn first_output_carries_the_prompt_frame_counts() {
+        let [prompt, _] = terminal_frames(1);
+        let mut prompt = prompt.unwrap();
+        let info = prompt.prompt_info.as_mut().unwrap();
+        (info.num_cached_tokens, info.num_cache_creation_tokens) = (Some(2), Some(3));
+        let delta = Ok(pb::GenerateResponse {
+            outputs: Some(pb::SequenceOutput {
+                token_ids: vec![31],
+                num_tokens: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let frames = futures::stream::iter([Ok(prompt), delta]);
+        let mut output = generate_outputs_from_proto("test".into(), frames).boxed();
+        let first = output.try_next().await.unwrap().unwrap();
+        assert_eq!(
+            first.prompt_cache_usage,
+            PromptCacheUsage {
+                cached_token_count: 2,
+                cache_creation_token_count: 3,
+            }
+        );
+    }
+
     /// A worker without the prompt-frame counts reports the cached count on
     /// the terminal frame only.
     #[tokio::test]

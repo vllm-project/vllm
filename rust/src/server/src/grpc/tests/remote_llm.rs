@@ -12,15 +12,17 @@ use expect_test::expect;
 use serde_json::json;
 use tower::Service as _;
 use vllm_engine_core_client::protocol::stats::PrefillStats;
+use vllm_llm::{GenerateOutputStreamExt as _, Llm as _};
 use vllm_remote_llm::GrpcLlm;
+use vllm_text::TextRequest;
 
 use super::*;
 use crate::config::ApiServerOptions;
 use crate::routes::build_router;
 
-/// The worker's gRPC server running `script` as its engine, and an HTTP
-/// frontend that generates on it through `GrpcLlm`.
-async fn remote_llm_app<F>(script: F) -> (axum::Router, tokio::task::JoinHandle<()>, MockEngineTask)
+/// The worker's gRPC server running `script` as its engine, and a `GrpcLlm`
+/// that generates on it.
+async fn remote_llm<F>(script: F) -> (GrpcLlm, tokio::task::JoinHandle<()>, MockEngineTask)
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
@@ -40,6 +42,16 @@ where
     )
     .await;
     let llm = GrpcLlm::new(channel, NonZeroU32::new(1024).unwrap());
+    (llm, server_task, engine_task)
+}
+
+/// The worker's gRPC server running `script` as its engine, and an HTTP
+/// frontend that generates on it through `GrpcLlm`.
+async fn remote_llm_app<F>(script: F) -> (axum::Router, tokio::task::JoinHandle<()>, MockEngineTask)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
+    let (llm, server_task, engine_task) = remote_llm(script).await;
     let chat = ChatLlm::from_shared_backend(llm, Arc::new(FakeTextBackend::default()));
     let state = AppState::new(vec!["test-model".to_string()], chat).with_api_server_options(
         ApiServerOptions {
@@ -63,6 +75,30 @@ fn first_output_with_cached_tokens(request_id: &str) -> EngineCoreOutput {
         })),
         ..request_output(request_id, vec![b'h' as u32], None)
     }
+}
+
+/// Generates "hello" for the next request without finishing it, so that only
+/// a stop string ends it, then expects the request's abort.
+async fn generate_hello_until_aborted(dealer: &mut DealerSocket, push: &mut PushSocket) {
+    let request_id = decode_add_request(&recv_engine_message(dealer).await).request_id;
+    let mut outputs = vec![first_output_with_cached_tokens(&request_id)];
+    outputs.extend(b"ello".map(|token| request_output(&request_id, vec![u32::from(token)], None)));
+    send_outputs(
+        push,
+        RequestBatchOutputs {
+            outputs,
+            ..Default::default()
+        }
+        .into(),
+    )
+    .await;
+
+    let abort = recv_engine_message(dealer).await;
+    assert_eq!(abort[0].as_ref(), b"\x01");
+    assert_eq!(
+        decode_value(&abort[1]).expect("decode abort payload"),
+        Value::Array(vec![Value::from(request_id)])
+    );
 }
 
 /// The completion text, finish and stop reasons, and usage that `body` gets
@@ -92,49 +128,32 @@ async fn post_completion(mut app: axum::Router, body: serde_json::Value) -> Stri
     .expect("encode json")
 }
 
-/// A stop string is matched in the frontend, which ends the stream before the
-/// worker's terminal frame. The prefix-cache counts still reach the usage from
-/// the prompt frame, and the cancellation aborts the request in the engine.
+/// A stop string that spans tokens reaches the worker, which matches it and
+/// ends the request. The frontend cuts the text where the worker stopped, as
+/// with a local engine, and reports the prefix-cache counts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn remote_llm_reports_cached_tokens_when_a_stop_string_ends_the_stream() {
+async fn remote_llm_completion_stops_on_a_stop_string_that_spans_tokens() {
     let (app, server_task, engine_task) = remote_llm_app(|dealer, push| {
-        boxed_test_future(async move {
-            let request_id = decode_add_request(&recv_engine_message(dealer).await).request_id;
-            let outputs = RequestBatchOutputs {
-                outputs: vec![
-                    first_output_with_cached_tokens(&request_id),
-                    request_output(&request_id, vec![b'i' as u32], None),
-                ],
-                ..Default::default()
-            };
-            send_outputs(push, outputs.into()).await;
-
-            let abort = recv_engine_message(dealer).await;
-            assert_eq!(abort[0].as_ref(), b"\x01");
-            assert_eq!(
-                decode_value(&abort[1]).expect("decode abort payload"),
-                Value::Array(vec![Value::from(request_id)])
-            );
-        })
+        boxed_test_future(generate_hello_until_aborted(dealer, push))
     })
     .await;
 
     let completion = post_completion(
         app,
-        json!({"model": "test-model", "prompt": "hello", "max_tokens": 8, "stop": ["i"]}),
+        json!({"model": "test-model", "prompt": "hello", "max_tokens": 8, "stop": ["ll"]}),
     )
     .await;
 
     expect![[r#"
         {
-          "text": "h",
+          "text": "he",
           "finish_reason": "stop",
-          "stop_reason": "i",
+          "stop_reason": "ll",
           "usage": {
             "prompt_tokens": 5,
-            "total_tokens": 7,
-            "completion_tokens": 2,
+            "total_tokens": 9,
+            "completion_tokens": 4,
             "prompt_tokens_details": {
               "cached_tokens": 2,
               "created_cache_tokens": 3
@@ -147,5 +166,49 @@ async fn remote_llm_reports_cached_tokens_when_a_stop_string_ends_the_stream() {
         .await
         .expect("the worker aborts the request")
         .expect("mock engine task");
+    server_task.abort();
+}
+
+/// The worker ends a request on a stop string with its terminal frame, which a
+/// gateway between the two reads, rather than the frontend cancelling the RPC
+/// once its own text layer matches the stop string.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_request_ends_with_the_worker_stop_string_finish() {
+    let (llm, server_task, engine_task) =
+        remote_llm(|dealer, push| boxed_test_future(generate_hello_until_aborted(dealer, push)))
+            .await;
+    let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), 1024);
+    let mut request = TextRequest::for_test();
+    request.prompt = Prompt::Text("hello".to_string());
+    request.decode_options.stop_strings = Some(vec!["ll".to_string()]);
+    let prepared = processor.prepare(request).expect("prepare request");
+
+    // `GrpcLlm` yields the terminal output only after the RPC ends with an OK
+    // status, so this output is what the worker sent on the wire.
+    let output = tokio::time::timeout(Duration::from_secs(10), async {
+        llm.generate(prepared.generate_request).await?.collect_output().await
+    })
+    .await
+    .expect("the worker ends the request")
+    .expect("generate");
+
+    expect![[r#"
+        (
+            "hell",
+            Stop(
+                Some(
+                    Text(
+                        "ll",
+                    ),
+                ),
+            ),
+        )
+    "#]]
+    .assert_debug_eq(&(
+        String::from_utf8(output.token_ids.iter().map(|&id| id as u8).collect()).unwrap(),
+        output.finish_reason,
+    ));
+    engine_task.await.expect("mock engine task");
     server_task.abort();
 }

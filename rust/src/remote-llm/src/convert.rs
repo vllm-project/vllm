@@ -14,6 +14,13 @@ pub(crate) fn to_grpc_request(
     request: GenerateRequest,
 ) -> Result<pb::GenerateRequest, LlmError> {
     let sampling_params = request.sampling_params;
+    let (stop_strings, skip_special_tokens) = request
+        .stop_strings
+        .map(|stop| (stop.strings, stop.skip_special_tokens))
+        .unwrap_or_default();
+    // The worker decodes only when asked for text, and matching stop strings
+    // needs decoding, so ask for the text then, although it goes unused.
+    let output_text = !stop_strings.is_empty();
     let kwargs = request
         .reasoning_parser_kwargs
         .filter(|k| !k.chat_template_kwargs.is_empty())
@@ -53,6 +60,10 @@ pub(crate) fn to_grpc_request(
             max_new_tokens: sampling_params.max_tokens,
             min_new_tokens: sampling_params.min_tokens,
             stop_token_ids: sampling_params.stop_token_ids,
+            // The worker matches them on the same token as the text layer above
+            // and ends the request itself, so that the request finishes
+            // normally instead of being cancelled when that layer stops reading.
+            stop_strings,
             ignore_eos: sampling_params.eos_token_id.is_none(),
             thinking_token_budget: sampling_params
                 .thinking_token_budget
@@ -64,7 +75,8 @@ pub(crate) fn to_grpc_request(
             ..Default::default()
         }),
         response: Some(pb::ResponseOptions {
-            output_text: Some(false),
+            output_text: Some(output_text),
+            skip_special_tokens,
             output_token_ids: true,
             prompt_token_ids: true,
             ..Default::default()
@@ -94,9 +106,53 @@ mod tests {
     use serde_json::json;
     use uuid::Uuid;
     use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
-    use vllm_llm::GenerateRequest;
+    use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
+    use vllm_llm::{GenerateRequest, StopStrings};
 
     use super::{pb, to_grpc_request};
+
+    /// Stop strings reach the worker with the decode option their matching
+    /// depends on, and with text output on, without which the worker does not
+    /// decode. Without stop strings, the worker skips decoding.
+    #[test]
+    fn stop_strings_reach_the_worker_with_text_output() {
+        let encode = |stop_strings| {
+            let request = GenerateRequest {
+                request_id: "req".to_string(),
+                prompt_token_ids: vec![1],
+                sampling_params: EngineCoreSamplingParams::for_test(),
+                mm_features: None,
+                arrival_time: None,
+                cache_salt: None,
+                trace_headers: None,
+                priority: 0,
+                data_parallel_rank: None,
+                session_id: None,
+                kv_hints: None,
+                reasoning_parser_kwargs: None,
+                reasoning_ended: None,
+                lora_request: None,
+                stop_strings,
+            };
+            let request = to_grpc_request(Uuid::nil(), request).expect("encode request");
+            let (stopping, response) = (request.stopping.unwrap(), request.response.unwrap());
+            (
+                stopping.stop_strings,
+                response.output_text,
+                response.skip_special_tokens,
+            )
+        };
+
+        assert_eq!(encode(None), (vec![], Some(false), None));
+        let stop_strings = StopStrings {
+            strings: vec!["ll".to_string()],
+            skip_special_tokens: Some(false),
+        };
+        assert_eq!(
+            encode(Some(stop_strings)),
+            (vec!["ll".to_string()], Some(true), Some(false))
+        );
+    }
 
     #[test]
     fn template_kwargs_keep_exact_numbers() {
@@ -118,6 +174,7 @@ mod tests {
             }),
             reasoning_ended: None,
             lora_request: None,
+            stop_strings: None,
         };
 
         let grpc = to_grpc_request(Uuid::nil(), request).unwrap();
