@@ -368,7 +368,7 @@ class Scheduler(SchedulerInterface):
             # The repaired rows must be an intermediate chunk: a final
             # chunk would sample a token for a request whose output the
             # step must not produce.
-            or plan.repair_span[1] >= request.num_tokens
+            or plan.region_span[1] >= request.num_tokens
         ):
             return False
         groups = self.kv_cache_config.kv_cache_groups
@@ -2793,7 +2793,7 @@ class Scheduler(SchedulerInterface):
             scheduler_output.repair_works = {
                 req_id: RepairWork(
                     request_id=req_id,
-                    repair_span=plan.repair_span,
+                    repair_span=plan.region_span,
                     layer_end=plan.layer_end,
                     restored_extent=plan.restored_extent,
                     plan_id=plan.plan_id,
@@ -2810,8 +2810,7 @@ class Scheduler(SchedulerInterface):
                     expected_write_block_ids=tuple(
                         self._repair_write_set_block_ids(
                             self.requests[req_id],
-                            plan.repair_span[0],
-                            plan.repair_span[1],
+                            *plan.region_span,
                         )
                     ),
                 )
@@ -7292,11 +7291,7 @@ class Scheduler(SchedulerInterface):
         plan = self.recovery_plans.get(result.request_id)
         if plan is None or plan.state != "ADMITTED":
             return "stale"
-        if (
-            result.plan_id != plan.plan_id
-            or result.epoch != plan.admitted_step
-            or result.span != plan.repair_span
-        ):
+        if not plan.echoes_identity(result):
             return "stale"
         plan.state = "REPAIRING"
         request = self.requests.get(result.request_id)
@@ -7364,9 +7359,7 @@ class Scheduler(SchedulerInterface):
             # span's end -- the largest boundary the commit check covers
             # -- and the resume recomputes the untrusted [span_end, C)
             # extent through the ordinary path.
-            restored = (
-                plan.restored_extent if healthy_above_span else plan.repair_span[1]
-            )
+            restored = plan.post_commit_extent(healthy_above_span)
             # The result is untrusted input: an aborted verdict reaching
             # the commit arm, or an executed count that does not EXACTLY
             # equal the plan's layer range, must never advance the
