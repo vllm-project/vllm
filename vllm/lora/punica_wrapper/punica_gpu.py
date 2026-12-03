@@ -686,6 +686,8 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         tp_rank: int,
         use_tuned_config: bool,
         add_inputs: bool = True,
+        *,
+        mul_routed_weight: bool = True,
     ) -> None:
         import functools
 
@@ -764,7 +766,7 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             shrink_config,
             expand_config,
             adapter_enabled,
-            True,  # mul_routed_weight
+            mul_routed_weight,
             fully_sharded=fully_sharded,
             offset=offset,
             token_lora_mapping=token_lora_mapping,

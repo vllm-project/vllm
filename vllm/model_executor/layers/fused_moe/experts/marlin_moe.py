@@ -722,24 +722,22 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
 
         hooked = self._uses_post_gemm2_hook(hidden_states.shape[0])
         ctx = self._lora_context
-        if hooked and (apply_router_weight_on_input or ctx is not None):
+        if hooked and apply_router_weight_on_input:
             raise NotImplementedError(
-                "post_gemm2_hook needs unweighted GEMM2 rows; it supports neither "
-                "router weights on the input nor LoRA."
+                "post_gemm2_hook needs unweighted GEMM2 rows; it does not "
+                "support router weights on the input."
             )
+
+        def finalize_expert_output(input, output, topk_ids, expert_map):
+            if hooked:
+                self._run_post_gemm2_hook(
+                    route_major_moe_output(input, topk_weights, topk_ids, expert_map),
+                    output,
+                )
+                return
+            self.moe_sum(input, output, topk_ids, expert_map)
+
         if ctx is None:
-
-            def finalize_expert_output(input, output, topk_ids, expert_map):
-                if hooked:
-                    self._run_post_gemm2_hook(
-                        route_major_moe_output(
-                            input, topk_weights, topk_ids, expert_map
-                        ),
-                        output,
-                    )
-                    return
-                self.moe_sum(input, output, topk_ids, expert_map)
-
             fused_marlin_moe(
                 hidden_states=hidden_states,
                 w1=w1,
@@ -847,8 +845,9 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 w1=w1,
                 w2=w2,
                 top_k_num=top_k_num,
+                mul_routed_weight=not hooked,
             )
-            self.moe_sum(moe_out, out, topk_ids, expert_map)
+            finalize_expert_output(moe_out, out, topk_ids, expert_map)
 
         return fused_marlin_moe(
             hidden_states=hidden_states,
@@ -875,6 +874,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
             output=output,
             intermediate_cache13=workspace2,
             intermediate_cache2=workspace13,
+            mul_topk_weights_in_gemm2=not hooked,
         )
 
     def moe_sum(
