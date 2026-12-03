@@ -4,6 +4,8 @@
 //! Conversion between gRPC protobuf types and internal `vllm-text`
 //! request/response types.
 
+use std::num::NonZeroU32;
+
 use tonic::Status;
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::kv_hints::{KvHintAction, KvHintsEnvelope};
@@ -99,6 +101,11 @@ pub fn to_text_request(
     let mut sampling_params =
         build_sampling_params(req.temperature, sampling, decoding, stopping, response)?;
     sampling_params.watermarking = req.watermarking;
+    sampling_params.stream_interval = req
+        .stream_interval
+        .map(NonZeroU32::try_from)
+        .transpose()
+        .map_err(|_| Status::invalid_argument("stream_interval must be at least 1"))?;
 
     // Thread KVCacheParameters → SamplingParams fields.
     if let Some(kv) = kv {
@@ -647,6 +654,19 @@ mod tests {
             model: "test-model".to_string(),
             prompt: Some(pb::generate_request::Prompt::Text("hi".to_string())),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn grpc_rejects_zero_stream_interval() {
+        for stream in [false, true] {
+            let request = pb::GenerateRequest {
+                stream_interval: Some(0),
+                ..base_request()
+            };
+            let status = to_text_request(request, stream, &served()).unwrap_err();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert!(status.message().contains("stream_interval"));
         }
     }
 
