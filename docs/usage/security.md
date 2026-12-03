@@ -339,7 +339,7 @@ The most effective approach is to deploy vLLM behind a reverse proxy (such as ng
 
 Certain API request parameters can have a large impact on resource consumption and may be abused to exhaust server resources. The `n` parameter in the `/v1/completions` and `/v1/chat/completions` endpoints controls how many independent output sequences are generated per request. A very large value causes the engine to allocate memory, CPU, and GPU time proportional to `n`, which can lead to out-of-memory conditions on the host and block the server from processing other requests.
 
-To mitigate this, vLLM enforces a configurable upper bound on the `n` parameter via the `VLLM_MAX_N_SEQUENCES` environment variable (default: **16384**). Requests exceeding this limit are rejected before reaching the engine.
+To mitigate this, vLLM enforces a configurable upper bound on the `n` parameter via the `VLLM_MAX_N_SEQUENCES` environment variable (default: **16384**). For `/v1/completions`, `VLLM_MAX_COMPLETION_PROMPTS` (default: **1024**) caps prompt list and `prompt_embeds` list sizes, multi-prompt requests bound total requested sequences (`num_prompts * n`) to `max(VLLM_MAX_COMPLETION_PROMPTS, VLLM_MAX_N_SEQUENCES)`, and preflight admission checks (`--max-num-queued-reqs`) account for the full sequence count before prompt rendering. Requests exceeding these limits are rejected before reaching the engine.
 
 On the Python frontend, `/v1/responses` and `/v1/responses/render` stop validating
 the `input` list at the first invalid item and return HTTP 400. The error may
@@ -352,7 +352,7 @@ tokenized bad-word sequences.
 
 ### Recommendations
 
-- **Public-facing deployments:** Consider setting `VLLM_MAX_N_SEQUENCES` to a value appropriate for your workload (e.g., `64` or `128`) to limit the blast radius of a single request.
+- **Public-facing deployments:** Consider lowering both `VLLM_MAX_N_SEQUENCES` and `VLLM_MAX_COMPLETION_PROMPTS` to values appropriate for your workload (e.g., `64` or `128`) to limit the blast radius of a single request.
 - **Reverse proxy layer:** In addition to vLLM's built-in limit, consider enforcing request body validation and rate limiting at your reverse proxy to further constrain abusive payloads.
 - **Monitoring:** Monitor per-request resource consumption to detect anomalous patterns that may indicate abuse.
 
