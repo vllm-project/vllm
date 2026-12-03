@@ -2223,6 +2223,7 @@ def test_pending_chunk_inside_the_hit_defers_until_stored():
     scheduler.on_new_request(request)
     keys = [make_offload_key(block_hash, 0) for block_hash in request.block_hashes]
     manager = spec.get_manager()
+    assert isinstance(manager, CPUOffloadingManager)
     producer = ReqContext("producer")
     trigger = StoreTrigger.ON_COMPUTE
     assert manager.prepare_store(keys, producer, trigger=trigger) is not None
