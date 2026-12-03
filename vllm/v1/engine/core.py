@@ -72,6 +72,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
     update_kv_cache_capacity,
 )
+from vllm.v1.core.sched import budgets
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
@@ -125,6 +126,12 @@ logger = init_logger(__name__)
 HANDSHAKE_TIMEOUT_MINS = 5
 
 _R = TypeVar("_R")  # Return type for collective_rpc
+
+# `collective_rpc` methods that run on the scheduler, in dev mode only.
+SCHEDULER_DEV_RPC_METHODS = {
+    "get_scheduler_budgets": budgets.get_scheduler_budgets,
+    "set_scheduler_budgets": budgets.set_scheduler_budgets,
+}
 
 
 class EngineCore:
@@ -1248,6 +1255,12 @@ class EngineCore:
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
+        if isinstance(method, str) and method in SCHEDULER_DEV_RPC_METHODS:
+            # Served by this engine's scheduler, which no worker holds.
+            if not envs.VLLM_SERVER_DEV_MODE:
+                raise RuntimeError(f"{method} requires VLLM_SERVER_DEV_MODE=1")
+            rpc = SCHEDULER_DEV_RPC_METHODS[method]
+            return [rpc(self.scheduler, *args, **(kwargs or {}))]
         return self.model_executor.collective_rpc(method, timeout, args, kwargs)
 
     def set_weight_version(self, weight_version: str) -> None:
