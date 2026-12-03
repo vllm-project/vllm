@@ -243,6 +243,12 @@ WeightTransferEngineFactory.register_engine(
     "ConnexWeightTransferEngine",
 )
 
+WeightTransferEngineFactory.register_engine(
+    "local",
+    "vllm.distributed.weight_transfer.local_engine",
+    "LocalWeightTransferEngine",
+)
+
 
 # Trainer-side engines, parallel to the worker registry above.
 WeightTransferTrainerFactory.register_engine(
@@ -285,4 +291,10 @@ WeightTransferTrainerFactory.register_engine(
     "connex",
     "vllm.distributed.weight_transfer.connex_engine",
     "ConnexTrainerWeightTransferEngine",
+)
+
+WeightTransferTrainerFactory.register_engine(
+    "local",
+    "vllm.distributed.weight_transfer.local_engine",
+    "LocalTrainerWeightTransferEngine",
 )

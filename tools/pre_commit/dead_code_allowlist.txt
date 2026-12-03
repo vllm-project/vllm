@@ -154,6 +154,7 @@ vllm/distributed/stateless_coordinator.py:unused-attribute:StatelessGroupCoordin
 vllm/distributed/stateless_coordinator.py:unused-method:StatelessGroupCoordinator.send_object
 vllm/distributed/weight_transfer/base.py:unused-attribute:TrainerWeightTransferEngine.init_info_cls
 vllm/distributed/weight_transfer/ipc_engine.py:unused-attribute:IPCTrainerWeightTransferEngine.init_info_cls
+vllm/distributed/weight_transfer/local_engine.py:unused-attribute:LocalTrainerWeightTransferEngine.init_info_cls
 vllm/distributed/weight_transfer/m2n_trainer.py:unused-attribute:M2NTrainerWeightTransferEngine.init_info_cls
 vllm/distributed/weight_transfer/nccl_engine.py:unused-attribute:NCCLTrainerWeightTransferEngine.init_info_cls
 vllm/distributed/weight_transfer/sharded_rdt_trainer.py:unused-attribute:ShardedRDTTrainerWeightTransferEngine.init_info_cls
