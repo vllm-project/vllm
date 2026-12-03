@@ -49,6 +49,9 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+_JSON_WS = " \t\r\n"
+_JSON_DECODER = json.JSONDecoder()
+
 
 class ReasoningEnd(NamedTuple):
     """Where reasoning ends in a token sequence."""
@@ -478,32 +481,103 @@ class ParserEngine(Parser):
                 streamable.add(key)
         return streamable
 
-    def _fix_arg_types(self, args_json: str, func_name: str) -> str:
+    def _fix_arg_types(
+        self, args_json: str, func_name: str, *, partial: bool = False
+    ) -> str:
         """Correct parameter types using the tool schema.
 
-        String values are coerced via `coerce_to_schema_type`.
-        Nested objects and arrays are recursed into when the schema
-        defines `properties` or `items`.  Without a schema, values
-        stay as strings.
+        Rewrites only coerced top-level member values in place so untouched
+        prefixes and formatting stay byte-identical across streaming ticks.
+        With `partial=True`, coerces members already delimited by `,` or `}`
+        and leaves any open trailing member untouched.
         """
         if not self._tools or not func_name:
             return args_json
-        try:
-            args = json.loads(args_json)
-        except (json.JSONDecodeError, ValueError):
-            return args_json
-        if not isinstance(args, dict):
-            return args_json
-
         properties = find_tool_properties(self._tools, func_name)
         if not properties:
             return args_json
 
-        _, changed = self._coerce_dict(args, properties)
+        n = len(args_json)
 
-        if changed:
-            return json.dumps(args, ensure_ascii=False)
-        return args_json
+        def skip_ws(pos: int) -> int:
+            while pos < n and args_json[pos] in _JSON_WS:
+                pos += 1
+            return pos
+
+        i = skip_ws(0)
+        if i >= n or args_json[i] != "{":
+            return args_json
+        i += 1
+
+        replacements: list[tuple[int, int, str]] = []
+        expect_member = False
+        closed = False
+        while i < n:
+            i = skip_ws(i)
+            if i >= n:
+                break
+            if args_json[i] == "}":
+                if expect_member or skip_ws(i + 1) < n:
+                    return args_json
+                closed = True
+                break
+            if args_json[i] != '"':
+                return args_json
+            try:
+                key, i = _JSON_DECODER.raw_decode(args_json, i)
+            except (json.JSONDecodeError, ValueError):
+                break
+            expect_member = False
+
+            i = skip_ws(i)
+            if i >= n:
+                break
+            if args_json[i] != ":":
+                return args_json
+            i = skip_ws(i + 1)
+            if i >= n:
+                break
+
+            val_start = i
+            try:
+                val, val_end = _JSON_DECODER.raw_decode(args_json, val_start)
+            except (json.JSONDecodeError, ValueError):
+                break
+
+            j = skip_ws(val_end)
+            if j >= n:
+                break
+            delim = args_json[j]
+            if delim not in (",", "}"):
+                return args_json
+
+            prop = properties.get(key)
+            if isinstance(prop, dict):
+                coerced, val_changed = self._coerce_value(val, prop)
+                if val_changed:
+                    replacements.append(
+                        (val_start, val_end, json.dumps(coerced, ensure_ascii=False))
+                    )
+
+            if delim == "}":
+                if skip_ws(j + 1) < n:
+                    return args_json
+                closed = True
+                break
+            expect_member = True
+            i = j + 1
+
+        if not replacements or (not partial and not closed):
+            return args_json
+
+        out: list[str] = []
+        pos = 0
+        for start, end, new_val in replacements:
+            out.append(args_json[pos:start])
+            out.append(new_val)
+            pos = end
+        out.append(args_json[pos:])
+        return "".join(out)
 
     def _is_valid_tool_name(self, name: str) -> bool:
         if not self.parser_engine_config.validate_tool_names:
@@ -1174,7 +1248,7 @@ class ParserEngine(Parser):
             return None
 
         if slot.name:
-            current_json = self._fix_arg_types(current_json, slot.name)
+            current_json = self._fix_arg_types(current_json, slot.name, partial=True)
 
         prev = slot.streamed_json
         safe_json, value_streams = self._safe_arg_prefix(current_json, slot.string_keys)

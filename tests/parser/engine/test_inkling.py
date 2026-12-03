@@ -1307,3 +1307,94 @@ def test_inkling_json_response_format_is_unframed(parser):
     request = TestInkling2._json_request()
     response_format = request.response_format
     assert parser.adjust_request(request).response_format == response_format
+
+
+class TestInklingStreamingSchemaCoercion:
+    """Streaming must match non-streaming when schema coercion rewrites args."""
+
+    @staticmethod
+    def _request_with_props(properties: dict) -> ChatCompletionRequest:
+        return ChatCompletionRequest(
+            model="inkling",
+            messages=[{"role": "user", "content": "x"}],
+            tools=[
+                ChatCompletionToolsParam(
+                    function=FunctionDefinition(
+                        name="run_report",
+                        parameters={"type": "object", "properties": properties},
+                    )
+                )
+            ],
+            stream=True,
+        )
+
+    @pytest.mark.parametrize("chunk_size", [1, 7, 1000])
+    @pytest.mark.parametrize(
+        "properties, args_json, expected",
+        [
+            (
+                {"id": {"type": "string"}},
+                '{"id":"42","params":{"a":"b"}}',
+                {"id": "42", "params": {"a": "b"}},
+            ),
+            (
+                {"id": {"type": "string"}},
+                '{"id":42,"params":{"a":"b"}}',
+                {"id": "42", "params": {"a": "b"}},
+            ),
+            (
+                {"id": {"type": "string"}},
+                '{"id":42,"regions":["North","South"]}',
+                {"id": "42", "regions": ["North", "South"]},
+            ),
+            (
+                {"id": {"type": "string"}},
+                '{"id":true,"params":{"a":1}}',
+                {"id": "true", "params": {"a": 1}},
+            ),
+            (
+                {"id": {"type": "string"}},
+                '{"id":42,"params":{"a":1},"x":"y"}',
+                {"id": "42", "params": {"a": 1}, "x": "y"},
+            ),
+            (
+                {"id": {"type": "string"}},
+                '{"id":42}',
+                {"id": "42"},
+            ),
+            (
+                {"id": {"type": "integer"}},
+                '{"id":"42","params":{"a":"b"}}',
+                {"id": 42, "params": {"a": "b"}},
+            ),
+            (
+                {"id": {"type": "string"}, "count": {"type": "integer"}},
+                '{"id":"42","count":"5"}',
+                {"id": "42", "count": 5},
+            ),
+            (
+                {
+                    "id": {"type": "string"},
+                    "note": {"type": "string"},
+                },
+                '{"id":42,"note":"hello, world"}',
+                {"id": "42", "note": "hello, world"},
+            ),
+        ],
+    )
+    def test_streaming_preserves_trailing_value_under_coercion(
+        self, mock_tokenizer, chunk_size, properties, args_json, expected
+    ):
+        req = self._request_with_props(properties)
+        text = f"{MSG_MODEL}{_tool_block('run_report', args_json)}"
+
+        streaming_parser = InklingParser(mock_tokenizer, tools=req.tools)
+        results = _stream(streaming_parser, req, text, chunk_size)
+        streamed_args = collect_tool_arguments(results)
+        assert collect_function_name(results) == "run_report"
+        assert json.loads(streamed_args) == expected
+
+        non_streaming = InklingParser(mock_tokenizer, tools=req.tools)
+        extracted = non_streaming.extract_tool_calls(text, req)
+        assert len(extracted.tool_calls) == 1
+        assert json.loads(extracted.tool_calls[0].function.arguments) == expected
