@@ -338,7 +338,9 @@ def test_watermark_requests_counter_registration(with_config: bool):
 def test_request_tpot_only_observes_requests_with_a_decode_interval():
     """TPOT is undefined for requests that generate fewer than two tokens
     (e.g. P/D prefill workers with max_tokens=1), so they must not add
-    zero samples to the histogram."""
+    zero samples to the histogram.
+    An eligible request whose tokens arrive together has a real zero TPOT
+    and must still be observed."""
     stats = IterationStats()
     stats.finished_requests = [
         FinishedRequestStats(
@@ -346,7 +348,7 @@ def test_request_tpot_only_observes_requests_with_a_decode_interval():
             num_generation_tokens=n,
             mean_time_per_output_token=tpot,
         )
-        for n, tpot in [(0, 0.0), (1, 0.0), (2, 0.04), (5, 0.06)]
+        for n, tpot in [(0, 0.0), (1, 0.0), (2, 0.04), (3, 0.0), (5, 0.06)]
     ]
     try:
         PrometheusStatLogger(build_logger_config(ObservabilityConfig())).record(
@@ -363,6 +365,6 @@ def test_request_tpot_only_observes_requests_with_a_decode_interval():
         unregister_vllm_metrics()
 
     name = "vllm:request_time_per_output_token_seconds"
-    assert samples[f"{name}_count"] == 2
+    assert samples[f"{name}_count"] == 3
     assert samples[f"{name}_sum"] == pytest.approx(0.1)
-    assert samples[f"{name}_bucket"] == 0
+    assert samples[f"{name}_bucket"] == 1

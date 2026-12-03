@@ -604,6 +604,9 @@ mod tests {
         finish_after_tokens(model_name, &[1, 1]);
         finish_after_tokens(model_name, &[1, 3]);
         assert_eq!(tpot_count(model_name), 2);
+        // Two tokens in one output have a zero decode interval, which is still a valid TPOT.
+        finish_after_tokens(model_name, &[2]);
+        assert_eq!(tpot_count(model_name), 3);
     }
 
     #[test]
