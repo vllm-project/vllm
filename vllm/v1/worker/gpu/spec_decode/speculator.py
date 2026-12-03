@@ -360,7 +360,10 @@ class DraftModelSpeculator(BaseSpeculator):
         only one that reads its draft logits, so each TP rank keeps just the
         rows of the requests it owns. See DraftLogitsCache.
         """
-        parallel_config = self.vllm_config.parallel_config
+        parallel_config = (
+            self.speculative_config.target_parallel_config
+            or self.vllm_config.parallel_config
+        )
         dtype, fill = self.draft_logits_spec(self.vllm_config)
         self.draft_logits = DraftLogitsCache(
             self.max_num_reqs,
@@ -371,8 +374,8 @@ class DraftModelSpeculator(BaseSpeculator):
             device=self.device,
             sharded=(
                 batch_sharded_sampling_enabled(self.vllm_config, target_model)
-                # PCPManager.sync_drafts indexes the draft logits by request
-                # state, so it must see every request's logits.
+                # The draft's local config can collapse PCP, but sync_drafts
+                # still reads the logits of every request from the physical ranks.
                 and parallel_config.prefill_context_parallel_size == 1
                 and self.draft_watermarker is None
                 and self.supports_batch_sharded_draft_logits()

@@ -44,6 +44,13 @@ class DFlashSpeculator(DraftModelSpeculator):
         parallel_config = vllm_config.parallel_config
         speculative_config = vllm_config.speculative_config
         assert speculative_config is not None
+        speculator_config = speculative_config.speculator_config
+        assert isinstance(speculator_config, DFlashSpeculatorConfig)
+        self._replicated_pcp_draft = (
+            parallel_config.prefill_context_parallel_size > 1
+            and speculator_config.base_method == "dflash"
+            and speculator_config.supports_pcp
+        )
         vllm_config = copy.copy(vllm_config)
         vllm_config.parallel_config = replace(
             parallel_config,
@@ -66,8 +73,6 @@ class DFlashSpeculator(DraftModelSpeculator):
 
         # Fill-in: bonus + N mask queries; anchor-first: N queries, the anchor
         # predicting the first draft token. See _prepare_dflash_inputs_kernel.
-        speculator_config = speculative_config.speculator_config
-        assert isinstance(speculator_config, DFlashSpeculatorConfig)
         self.sample_from_anchor = speculator_config.sample_from_anchor
         self.num_query_per_req = speculator_config.num_query_tokens
 
@@ -96,6 +101,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             aux_layers
             and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
             and not self.context_kv_only
+            and not self._replicated_pcp_draft
         ):
             self._aux_staging = torch.zeros(
                 self._num_graph_context_tokens(self.max_num_reqs),
@@ -141,6 +147,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         wants_full = (
             cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
             and not self.context_kv_only
+            and not self._replicated_pcp_draft
         )
         supports_full = (
             self.attn_cg_support.min_cg_support.value
@@ -552,10 +559,14 @@ class DFlashSpeculator(DraftModelSpeculator):
             )
             return self.draft_tokens[:num_reqs]
 
-        if self.pcp_manager is not None and not dummy_run:
-            self.block_tables.gather_block_tables(
-                input_batch.idx_mapping, num_reqs_padded=num_reqs
-            )
+        if self.pcp_manager is not None:
+            if not dummy_run:
+                self.block_tables.gather_block_tables(
+                    input_batch.idx_mapping, num_reqs_padded=num_reqs
+                )
+            elif self._replicated_pcp_draft:
+                # The target's dummy run only initializes PCP-local tables.
+                self.block_tables.get_dummy_block_tables(num_reqs)
 
         # The query slot mapping is written into the shared BlockTables slot_mappings.
         # That buffer's address is what the captured CUDA graph reads from at replay.

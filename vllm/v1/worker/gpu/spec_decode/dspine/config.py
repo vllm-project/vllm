@@ -4,6 +4,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfi
 
 
 class DSpineSpeculatorConfig(DFlash2SpeculatorConfig):
+    supports_pcp = False
     speculator_class = (
         "vllm.v1.worker.gpu.spec_decode.dspine.speculator.DSpineSpeculator"
     )
