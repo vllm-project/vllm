@@ -1540,6 +1540,16 @@ class Scheduler(SchedulerInterface):
                     # manager
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)
+                    # With nothing running, no block is freed unless a waiting
+                    # request holding blocks is preempted to make room.
+                    if (
+                        not self.running
+                        and request_queue is self.kv_holding_waiting
+                        and (victim := self._waiting_preemption_victim(request))
+                    ):
+                        self.kv_holding_waiting.remove_request(victim)
+                        self._preempt_request(victim, scheduled_timestamp)
+                        continue
                     break
 
                 # KVTransfer: the connector uses this info to determine
@@ -1875,23 +1885,21 @@ class Scheduler(SchedulerInterface):
     ) -> None:
         """Preempt a request and put it back to the waiting queue.
 
-        NOTE: The request should be popped from the running queue outside of this
-        method.
+        NOTE: The request should be removed from its queue outside of this method.
 
         drop_stale_output: drop (rather than deliver) any in-flight output; used
         by reset_prefix_cache, whose same-step resume would otherwise deliver
         tokens out of order, and for connectors with a pending KV hand-off,
         which the preemption's block free would leave without valid KV.
         """
-        assert request.status == RequestStatus.RUNNING, (
-            "Only running requests can be preempted"
-        )
+        assert not self._is_blocked_waiting_status(request.status)
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
         self._free_request_blocks(request)
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
         self._inflight_prefills.discard(request)
+        self._unreserve_parked(request)
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
         if request.spec_token_ids:
@@ -2912,6 +2920,18 @@ class Scheduler(SchedulerInterface):
             # WAITING_FOR_REMOTE_KVS state, before their allocated blocks are freed.
             or request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         )
+
+    def _waiting_preemption_victim(self, request: Request) -> Request | None:
+        """The last ready request in kv_holding_waiting, other than `request`,
+        that holds KV blocks; an in-flight KV load is not preemptible."""
+        for victim in reversed(list(self.kv_holding_waiting)):
+            if (
+                victim is not request
+                and self._handle_blocked_waiting_request(victim)
+                and self._holds_kv_blocks(victim)
+            ):
+                return victim
+        return None
 
     def _refresh_queued_workload(self, request: Request) -> None:
         """Recount a request whose status or token counts changed while it may

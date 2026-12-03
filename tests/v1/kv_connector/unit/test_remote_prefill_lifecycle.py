@@ -1238,3 +1238,67 @@ def test_deferred_lookup_does_not_block_parked_load():
         scheduler_output = scheduler.schedule()
         assert req_a.status == RequestStatus.RUNNING
         assert scheduler_output.num_scheduled_tokens[req_a.request_id] > 0
+
+
+def test_loaded_requests_are_preempted_when_nothing_runs():
+    """Loaded requests waiting with their blocks are preempted when the head
+    cannot be allocated and nothing is running to free blocks.
+
+    The sliding-window reservation of a parked load is undercounted, so a
+    second load is admitted into blocks the first one needs. Once both loads
+    land, neither can be allocated; preempting the second one, whose loaded
+    blocks stay prefix-cached, lets every request finish.
+    """
+    BLOCK_SIZE = 16
+    vllm_config = create_vllm_config(
+        block_size=BLOCK_SIZE, max_num_batched_tokens=BLOCK_SIZE * 16
+    )
+    scheduler = create_scheduler(
+        vllm_config,
+        num_blocks=160,
+        kv_cache_config=make_kv_cache_config(
+            BLOCK_SIZE, swa_enabled=True, sw_size=BLOCK_SIZE * 2, num_blocks=160
+        ),
+    )
+    reqs = [
+        create_request(
+            request_id=i,
+            block_size=BLOCK_SIZE,
+            num_tokens=BLOCK_SIZE * 80,
+            do_remote_prefill=True,
+            max_tokens=1,
+        )
+        for i in (1, 2, 3)
+    ]
+    for req in reqs:
+        scheduler.add_request(req)
+
+    # Each load lands one step after it starts.
+    loading: set[str] = set()
+    with patch.object(
+        scheduler.connector,
+        "get_num_new_matched_tokens",
+        return_value=(BLOCK_SIZE * 64, True),
+    ):
+        for _ in range(30):
+            scheduler_output = scheduler.schedule()
+            req_ids = list(scheduler_output.num_scheduled_tokens)
+            model_runner_output = create_model_runner_output(
+                [scheduler.requests[req_id] for req_id in req_ids],
+                finished_recving=loading,
+            )
+            # A prefill samples a token only on its last chunk.
+            for i, req_id in enumerate(req_ids):
+                req = scheduler.requests[req_id]
+                if req.num_computed_tokens < req.num_tokens:
+                    model_runner_output.sampled_token_ids[i] = []
+            scheduler.update_from_output(scheduler_output, model_runner_output)
+            loading = {
+                req.request_id
+                for req in reqs
+                if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+                and req.request_id not in scheduler.finished_recving_kv_req_ids
+            }
+
+    assert all(req.is_finished() for req in reqs)
+    assert any(req.num_preemptions for req in reqs)
