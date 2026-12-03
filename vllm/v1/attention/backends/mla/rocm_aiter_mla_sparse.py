@@ -46,6 +46,7 @@ from vllm.v1.attention.backends.utils import (
     dcp_global_to_local_index,
     get_dcp_local_seq_lens,
 )
+from vllm.v1.attention.ops import rocm_sp_shardq as sp_shardq
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     rocm_sparse_attn_decode_bf16,
     rocm_sparse_attn_prefill,
@@ -1656,7 +1657,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         w, me = self.dcp_world_size, self.dcp_rank
         il, bs = md.cp_kv_cache_interleave_size, md.block_size
         n_req, d0 = md.num_prefills, md.num_decodes
-        t = q.shape[0]
+        t = sp_shardq.prefill_rows(q.shape[0])
         dev = q.device
         rows_u8, stride_rows = flat_kv_row_view(kv_c_and_k_pe_cache, bs)
         rows_u8 = rows_u8.view(torch.uint8)
@@ -1668,7 +1669,13 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         # longest). Requests are grouped the same way on every rank.
         budget = envs.VLLM_ROCM_DCP_KVGATHER_CHUNK_BYTES
         row_bytes = rows_u8.shape[1]
-        if budget > 0 and n_req > 1 and w * n_req * lloc * row_bytes > budget:
+        # SP ShardQ attends all of its rows from one gathered buffer.
+        if (
+            budget > 0
+            and n_req > 1
+            and not sp_shardq.taking()
+            and w * n_req * lloc * row_bytes > budget
+        ):
             groups = _dcp_prefill_kvgather_groups(md, w, row_bytes, budget)
             out = torch.empty(
                 (t, q.shape[1], self.kv_lora_rank),
@@ -1725,6 +1732,9 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 md.topk_tokens,
                 512,
             )
+        if sp_shardq.attend(self, gathered, idx, md, layer):
+            # SP ShardQ attended its own rows and wrote their o_proj output.
+            return q.new_empty((0, q.shape[1], self.kv_lora_rank))
         out = torch.empty(
             (t, q.shape[1], self.kv_lora_rank), dtype=md.attn_out_dtype, device=dev
         )
