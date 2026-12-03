@@ -37,6 +37,7 @@ from vllm.models.muse_spark.amd.model import norm_residual_then_norm
 from vllm.models.muse_spark.amd.mono.decoder import (
     FIRST_LAYER,
     LAST_LAYER,
+    HealthWords,
     MonoDims,
     MonoKernels,
     MuseSparkMono,
@@ -898,3 +899,66 @@ def test_other_steps_run_stock(tiny_model, query_lens, mode) -> None:
     launches, mono = _run_mono(tiny_model, step, 0, [8, 16, 32, 64, 96, 128], mode)
     assert launches.calls == []
     _assert_same_step(stock, mono)
+
+
+# ------------------------------------------------- health words and launchers
+
+
+@pytest.mark.skipif(not torch.accelerator.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("wait", [False, True])
+def test_health_poll_raises_after_a_timeout(wait) -> None:
+    """A launch's timeout record raises at the poll that reads it: the next
+    poll, or the same one with `wait`."""
+    health = HealthWords("mono", 3, {8: 24, 32: 40}, torch.device("cuda", 0))
+    for _ in range(3):
+        health.poll()
+        torch.accelerator.synchronize()
+    # What a launch of the 32-row build writes when a peer wait times out:
+    # the sticky word, then the CTA's record.
+    record = [1, 13, 0, 194, 188, 5, 77, 0]
+    health.rows[32][8:16] = torch.tensor(record, dtype=torch.int32)
+    health.rows[32][0] = 1
+    if not wait:
+        health.poll()
+        torch.accelerator.synchronize()
+    with pytest.raises(RuntimeError, match="rank 3, S=32") as error:
+        health.poll(wait)
+    assert str(record) in str(error.value)
+
+
+@requires_gfx950
+def test_compiled_once_traces_the_launcher_once() -> None:
+    """A launcher through `compiled_once` traces on its first call only and
+    matches the plain `@flyc.jit` launch, whose every call traces."""
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+    from flydsl.expr.typing import T
+
+    from vllm.models.muse_spark.amd.mono.kernels import compiled_once
+
+    traces: list[None] = []
+
+    @flyc.kernel(name="test_compiled_once_fill", known_block_size=[64, 1, 1])
+    def fill(out: fx.Int64, value: fx.Int32):
+        i32 = fx.PointerType.get(
+            T.i32, address_space=fx.AddressSpace.Global, alignment=4
+        )
+        fx.inttoptr(i32, out)[fx.thread_idx.x] = value + fx.Int32(fx.thread_idx.x)
+
+    @flyc.jit
+    def launch(out: fx.Int64, value: fx.Int32, stream: fx.Stream):
+        traces.append(None)
+        fill(out, value).launch(grid=(1, 1, 1), block=(64, 1, 1), stream=stream)
+
+    def run(launcher, value: int) -> torch.Tensor:
+        out = torch.zeros(64, dtype=torch.int32, device="cuda")
+        launcher(out.data_ptr(), value, stream=torch.cuda.current_stream())
+        return out
+
+    values = (3, 7, 11)
+    plain = [run(launch, v) for v in values]
+    assert len(traces) == len(values)
+    once = compiled_once(launch)
+    for v, want in zip(values, plain):
+        torch.testing.assert_close(run(once, v), want)
+    assert len(traces) == len(values) + 1
