@@ -1,4 +1,37 @@
-# Lane po-2025:vllm — instructions du siège (FrogNano-4B, tier mini)
+# Lane po-2025:vllm — instructions du siège (tier mini : SenseNova-Loop-9B depuis le 03/12)
+
+## Migration du 03/12/2026 — SenseNova-Loop-9B-AWQ remplace FrogNano-4B
+
+**Décision par règle pré-enregistrée, pas par impression.** Règle v2 figée le 03/12 ~01:30Z
+**avant** la lecture du premier score candidat : chaque passe candidate ≥ moyenne de
+l'incumbent, gain moyen ≥ +5 items sur 91 (oracles exécutables), test de signe exact poolé
+p ≤ 0,05, deux passes minimum ; portes d'usage ≥ 20 tok/s mono-flux, ≥ 100 tok/s à N=8, ≤ 5 %
+d'items coupés.
+
+| Modèle | Passes (v2) | Moyenne | Gain | Signe poolé | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| **SenseNova-Loop-9B** (thinking) | 85 / 87 / 85 / 80 | **84,2** | **+8,2** | +49/−20, **p = 0,00064** | **ADOPTÉ** |
+| MiMo-V2.6-9B (thinking) | 82 / 79 / 76 / 77 | 78,5 | +2,5 | p = 0,54 | rejeté |
+| Bielik-11B-v3.2 | 71 | — | −5 | p = 0,031 contre | rejeté |
+| FrogNano-4B (incumbent) | 81 / 75 / 78 / 74 / 74 / 74 | 76,0 | — | plancher de bruit 7 | référence |
+
+**Y rester** : nouveau profil `mini-sensenova-9b-po2025.yml`, image
+`vllm-openai-v0320-sensenova:v1` (overlay **reproductible** dans
+`configs/docker/overlay_v0320_sensenova/`, base épinglée par digest = le `v0.32.0` déjà
+servi), checkpoint `C:\Users\jsboi\.cache\myia-checkpoints\sensenova-awq-92509028`
+(préserve, preuve SHA-256 dans `.tmp/sensenova-move-proof-20261129.md`).
+**Rollback armé** : `docker compose -f mini-sensenova-9b-po2025.yml --env-file myia_vllm/.env down`
+puis `… -f mini-frognano-4b-po2025.yml … up -d` (conteneur et volumes FrogNano conservés).
+**Alias servis** : `sensenova-9b`, `mini`, **`frognano-4b`** — les quatre presets flotte
+`mini-*` référencent ce dernier par son nom ; ils ne cassent pas à la bascule. À repointer
+vers `sensenova-9b` quand roo-extensions l'aura décidé.
+**Thinking OFF par défaut**, même doctrine qu'au 08/10 mais le piège est plus dur : SenseNova
+raisonne 52 000-99 000 caractères par passe de banc (13 000-25 000 tokens). À `max_tokens`
+2048 (budget des presets `mini-*`), `content` revient **vide**. Opt-in par requête
+(`chat_template_kwargs: {"enable_thinking": true}` au premier niveau, ≥ 8 000 tokens).
+Sampling par défaut = celui du bras mesuré (`temperature 1.0, top_p 0.95, top_k 20`).
+Capacité mesurée : 43,6 tok/s mono-flux, 273,9 à N=8, TTFT 1,07 s, VRAM 14 457 MiB max,
+78 °C, KV 150 440 tokens à gpu-util 0,85, 0 coupé.
 
 ## Identité
 
@@ -118,9 +151,13 @@
 
 ## Documents & chemins du siège
 
-- Profil canonique : `configs/docker/profiles/mini-frognano-4b-po2025.yml`
-  (= le modèle **NVFP4** en production ; contrat + mesures + rollback en
-  en-tête — le lire avant tout geste). Rollback armé :
+- **Profil canonique depuis le 03/12 : `configs/docker/profiles/mini-sensenova-9b-po2025.yml`**
+  (SenseNova-Loop-9B-AWQ ; verdict, alias, piège du thinking et rollback en en-tête — le
+  lire avant tout geste). Overlay image : `configs/docker/overlay_v0320_sensenova/`.
+- Profil FrogNano (production du 08/10 au 03/12, **rollback armé**) :
+  `configs/docker/profiles/mini-frognano-4b-po2025.yml`
+  (= le modèle **NVFP4** ; contrat + mesures + rollback en
+  en-tête — le lire avant tout geste). Son propre rollback :
   `…-bf16-rollback.yml` (même `container_name`, même volume de cache).
 - Essai qui a mené à la promotion : `_iteration_log/nvfp4_trial_po2025/`
   (NOTES.md + rapports de porte + réponses A/B versionnés).
