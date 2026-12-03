@@ -19,14 +19,19 @@ from vllm.lora.layers import (
     ClassificationHeadWithLoRA,
     ColumnParallelLinearWithLoRA,
     ColumnParallelLinearWithShardedLoRA,
+    DeepseekV4CompressorKVScoreWithLoRA,
+    DeepseekV4GroupedWoAWithLoRA,
     FusedMoE3DWithLoRA,
     FusedMoEWithLoRA,
+    Glm5NextIndexerWkWeightsWithLoRA,
     LogitsProcessorWithLoRA,
     MergedColumnParallelLinearVariableSliceWithLoRA,
     MergedColumnParallelLinearWithLoRA,
     MergedColumnParallelLinearWithShardedLoRA,
     MergedQKVParallelLinearWithLoRA,
     MergedQKVParallelLinearWithShardedLoRA,
+    MLAKVBProjWithLoRA,
+    MLAKVBProjWithShardedLoRA,
     QKVParallelLinearWithLoRA,
     QKVParallelLinearWithShardedLoRA,
     ReplicatedLinearWithLoRA,
@@ -58,8 +63,7 @@ def get_captured_lora_counts(max_loras: int, specialize: bool) -> list[int]:
     When specialize=True: powers of 2 up to max_loras, plus max_loras + 1.
     When specialize=False: just [max_loras + 1].
 
-    This is the single source of truth for LoRA capture cases, used by both
-    CudagraphDispatcher and PunicaWrapperGPU.
+    This is the single source of truth for LoRA capture cases.
     """
     if not specialize:
         return [max_loras + 1]
@@ -81,8 +85,13 @@ def get_lora_id():
 # Order matters here: more specific wrappers must be checked before generic
 # merged/column-parallel wrappers in from_layer().
 _all_lora_classes: tuple[type[BaseLayerWithLoRA], ...] = (
+    DeepseekV4CompressorKVScoreWithLoRA,
+    DeepseekV4GroupedWoAWithLoRA,
     Step5FusedQKVIndexerWithLoRA,
     Step5SparseIndexerWWithLoRA,
+    Glm5NextIndexerWkWeightsWithLoRA,
+    MLAKVBProjWithLoRA,
+    MLAKVBProjWithShardedLoRA,
     VocabParallelEmbeddingWithLoRA,
     ColumnParallelLinearWithLoRA,
     MergedColumnParallelLinearWithLoRA,
@@ -156,14 +165,13 @@ def from_layer_classification(
     model_config: PreTrainedConfig | None = None,
     *,
     is_token_level: bool = False,
-    variable_num_labels: bool = True,
 ) -> BaseClassificationHeadWithLoRA:
     head_cls = (
         TokenClassificationHeadWithLoRA
         if is_token_level
         else ClassificationHeadWithLoRA
     )
-    instance_layer = head_cls(layer, variable_num_labels)
+    instance_layer = head_cls(layer)
     instance_layer.create_lora_weights(max_loras, lora_config, model_config)
     return instance_layer
 
@@ -226,10 +234,6 @@ def parse_fine_tuned_lora_name(
         elif parts[-2] in ["score", "classifier"]:
             new_name = parts[-2]
             return new_name, False
-        # Heads made of several linears, e.g. RoBERTa's classifier.dense and
-        # classifier.out_proj.
-        elif len(parts) >= 3 and parts[-3] in ["score", "classifier"]:
-            return ".".join(parts[-3:-1]), False
 
     if parts[-1] == "lora_embedding_A" or parts[-1] == "lora_embedding_B":
         new_name = ".".join(parts[start_index:-1])
@@ -276,7 +280,7 @@ def is_supported_lora_module(
 
     Args:
         module_name: Full dot-separated module name.
-        module: Runtime module associated with ``module_name``.
+        module: Runtime module associated with `module_name`.
         supported_lora_modules: List of module suffixes supported by the
             model.
 
@@ -316,7 +320,7 @@ def is_in_target_modules(
             LoRAConfig.target_modules.
         packed_modules_mapping: Optional model-defined mapping from packed
             runtime module names to their adapter-visible submodule names
-            (e.g. ``{"gate_up_proj": ["gate_proj", "up_proj"]}``).
+            (e.g. `{"gate_up_proj": ["gate_proj", "up_proj"]}`).
 
     Returns:
         True if the module passes the filter, False otherwise.

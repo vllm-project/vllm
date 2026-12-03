@@ -166,25 +166,22 @@ class LoRAModelManager:
         self._init_punica_wrapper(max_num_batched_tokens, vllm_config)
         self._create_lora_modules()
 
-        # One entry per linear of the classification head: a single `score`,
-        # or e.g. RoBERTa's `classifier.dense` and `classifier.out_proj`.
-        self._classification_heads: list[
-            tuple[str, BaseClassificationHeadWithLoRA]
-        ] = []
+        self._classification_head: tuple[str, BaseClassificationHeadWithLoRA] | None = (
+            None
+        )
         if self.is_pooling_model:
-            self._classification_heads = [
+            classification_heads = [
                 (module_name, module)
                 for module_name, module in self.modules.items()
                 if isinstance(module, BaseClassificationHeadWithLoRA)
             ]
-            head_names = {
-                name.partition(".")[0] for name, _ in self._classification_heads
-            }
-            assert len(head_names) <= 1, (
-                f"Expected 1 classification head, but found {sorted(head_names)}."
-            )
-            if len(self._classification_heads) == 1:
-                _, classification_head = self._classification_heads[0]
+            if classification_heads:
+                assert len(classification_heads) == 1, (
+                    "Expected 1 classification head, but found "
+                    f"{len(classification_heads)}."
+                )
+                self._classification_head = classification_heads[0]
+                _, classification_head = self._classification_head
                 if isinstance(classification_head, TokenClassificationHeadWithLoRA):
                     self.model.pooler.pooling.output_sizes_fn = (
                         classification_head.get_output_num_labels
@@ -458,7 +455,8 @@ class LoRAModelManager:
             self.vocab_size,
         )
 
-        for _, classification_head in self._classification_heads:
+        if self._classification_head is not None:
+            _, classification_head = self._classification_head
             if classification_head.punica_wrapper is punica_wrapper:
                 classification_head.set_output_mapping(
                     tuple(
@@ -487,18 +485,45 @@ class LoRAModelManager:
         # Layers that share a suffix with a LoRA layer but are not wrapped,
         # such as BERT's pooler.dense. Adapters with LoRA on them are refused.
         self.unsupported_lora_modules: set[str] = set()
+        self.disabled_embedding_modules: set[str] = set()
+        if (
+            self.lora_config.target_modules is None
+            and not self.lora_config.enable_embedding_modules
+        ):
+            # Use model declarations so every pipeline rank can check adapter
+            # weights, even when the corresponding layer is on another rank.
+            for module in self.model.modules():
+                self.disabled_embedding_modules.update(
+                    getattr(module, "embedding_modules", None) or ()
+                )
 
-        multi_layer_head = (
-            self.model.lora_classifier_modules if self.supported_modules_to_save else ()
-        )
+        named_modules = list(self.model.named_modules(remove_duplicate=False))
+        runners = [f"{n}." for n, m in named_modules if isinstance(m, MoERunner)]
+        # MoERunner aliases block modules. Visit them last so that the block path,
+        # which is what adapters target, is the one tracked in `self.modules`.
+        named_modules.sort(key=lambda item: item[0].startswith(tuple(runners)))
 
-        for module_name, module in self.model.named_modules(remove_duplicate=False):
+        for module_name, module in named_modules:
             if isinstance(module, PPMissingLayer):
                 continue
+            if module_name.rsplit(".", 1)[-1] in self.disabled_embedding_modules:
+                continue
 
-            is_classifier_head = module_name in multi_layer_head or (
-                not multi_layer_head and module_name in self.supported_modules_to_save
-            )
+            is_classifier_head = module_name in self.supported_modules_to_save
+
+            # Rewire aliases of an already-wrapped module before any
+            # target/supported filtering: an alias's attribute name may differ
+            # from the adapter-visible name, so it would otherwise be skipped
+            # by the filter below and silently bypass LoRA. Only the canonical
+            # path stays in `self.modules`; tracking the alias would make
+            # `activate_adapter` reset it and wipe the canonical weights.
+            # `lm_head` is exempt so its branch still rewires
+            # `logits_processor`.
+            existing_wrapper = wrapped_by_id.get(id(module))
+            if existing_wrapper is not None and "lm_head" not in module_name:
+                parent = self.model.get_submodule(_parent_module(module_name))
+                setattr(parent, module_name.rpartition(".")[-1], existing_wrapper)
+                continue
 
             if self.lora_config.target_modules is None:
                 if not is_supported_lora_module(
@@ -539,23 +564,6 @@ class LoRAModelManager:
                 )
                 continue
 
-            existing_wrapper = wrapped_by_id.get(id(module))
-            if existing_wrapper is not None and "lm_head" not in module_name:
-                # Same underlying module was already wrapped under another
-                # path (e.g. a MoE gate held both directly on the block and
-                # inside the MoE runner). The adapter targets the canonical
-                # path (`mlp.gate`); rewire the alias attribute
-                # (`runner.gate`) to the SAME wrapper so the forward path
-                # through the alias still applies LoRA, but do NOT add a
-                # second entry to self.modules — otherwise `activate_adapter`
-                # would call `reset_lora` on the alias and wipe the weights
-                # just set under the canonical name,  because the alias can't
-                # load LoRA weights due to name mismatch.
-                parent = self.model.get_submodule(_parent_module(module_name))
-                # reference
-                setattr(parent, module_name.rpartition(".")[-1], existing_wrapper)
-                continue
-
             parts = module_name.split(".")[-1]
             packed_moduled_lst = self.packed_modules_mapping.get(parts, [])
             if isinstance(module, MoERunner):
@@ -572,7 +580,6 @@ class LoRAModelManager:
                     self.lora_config,
                     self.model.config,
                     is_token_level=isinstance(self.model.pooler, TokenPooler),
-                    variable_num_labels=module_name not in multi_layer_head[:-1],
                 )
             else:
                 new_module = from_layer(
@@ -584,7 +591,7 @@ class LoRAModelManager:
                 )
             new_module = replace_submodule(self.model, module_name, new_module)
 
-            if module_name in self.supported_modules_to_save and isinstance(
+            if is_classifier_head and isinstance(
                 new_module, ClassificationHeadWithLoRA
             ):
                 self.model.pooler.replace_classifier(new_module)
@@ -635,7 +642,7 @@ class LoRAModelManager:
                 continue
             self.register_module(module_name, new_module)
 
-            self._register_packed_modules(module_name)
+            self._register_packed_modules(module_name, module)
             # All lora layers share the same punica_wrapper based on reference.
             new_module.set_mapping(punica_wrapper)
 
@@ -787,6 +794,14 @@ class LoRAModelManager:
         sharded MoE wrappers additionally require the dummy rank to be divisible
         by tensor parallel size because they shard W13 along the rank axis.
         """
+        max_rank: int = self.lora_config.max_lora_rank
+        expert_rank = self.lora_config.max_expert_lora_rank
+        if expert_rank is not None and any(
+            isinstance(module, FusedMoEWithLoRA) for module in self.modules.values()
+        ):
+            max_rank = expert_rank
+            default_rank = min(default_rank, max_rank)
+
         if not self.lora_config.fully_sharded_loras:
             return default_rank
 
@@ -802,13 +817,13 @@ class LoRAModelManager:
         adjusted_rank = (
             (default_rank + required_multiple - 1) // required_multiple
         ) * required_multiple
-        if adjusted_rank > self.lora_config.max_lora_rank:
+        if adjusted_rank > max_rank:
             raise ValueError(
                 "Unable to choose a dummy LoRA warmup rank compatible with "
                 "fully sharded MoE modules: "
                 f"default_rank={default_rank}, "
                 f"required_multiple={required_multiple}, "
-                f"max_lora_rank={self.lora_config.max_lora_rank}"
+                f"slot rank limit={max_rank}"
             )
         return adjusted_rank
 
@@ -850,10 +865,17 @@ class LoRAModelManager:
 
         return None
 
-    def _register_packed_modules(self, module_full_name: str) -> None:
+    def _register_packed_modules(
+        self, module_full_name: str, module: nn.Module
+    ) -> None:
         parts = module_full_name.split(".")
         module_name = parts[-1]
-        replacements = self.packed_modules_mapping.get(module_name, [])
+        # A base layer may set `lora_packed_modules` to override the leaf-name
+        # mapping for that layer only, e.g. Gemma4 k_eq_v layers pack
+        # [q_proj, k_proj, k_proj].
+        replacements = getattr(
+            module, "lora_packed_modules", None
+        ) or self.packed_modules_mapping.get(module_name, [])
         # When replacements is less than or equal to 1, it indicates that this
         # module is not a packed module.
         if len(replacements) <= 1:
@@ -937,6 +959,25 @@ class LoRAModelManager:
                     self._convert_3d_to_2d_moe_lora(lora_model, module, module_name)
                 else:
                     self._slice_moe_lora_ep(lora_model, module, module_name)
+
+            if self.lora_config.max_expert_lora_rank is not None and isinstance(
+                module, FusedMoEWithLoRA
+            ):
+                weights = self._get_lora_layer_weights(lora_model, module_name)
+                if weights is None:
+                    continue
+                ranks: list[int] = []
+                for factors, axis in ((weights.lora_a, -2), (weights.lora_b, -1)):
+                    tensors = factors if isinstance(factors, list) else [factors]
+                    ranks.extend(t.shape[axis] for t in tensors if t is not None)
+                adapter_rank = max(ranks, default=0)
+                slot_rank = module.expert_lora_slot_rank
+                if adapter_rank > slot_rank:
+                    raise ValueError(
+                        f"LoRA adapter {lora_model.id}: {module_name} has rank "
+                        f"{adapter_rank}, above the MoE expert LoRA slot rank "
+                        f"{slot_rank} (max_expert_lora_rank)."
+                    )
 
         first_lora: LoRALayerWeights = next(iter(lora_model.loras.values()))
         assert first_lora.lora_a is not None
@@ -1194,17 +1235,17 @@ class LoRAModelManager:
     ) -> list[str]:
         """Narrow a flat expert-major sub-module list to this rank's experts.
 
-        ``new_module_names`` is produced by
-        ``fused_moe_make_expert_params_mapping`` and is ordered
-        ``[e=0,w1, e=0,w2, e=0,w3, e=1,w1, ...]`` (non-gated MoE has 2
+        `new_module_names` is produced by
+        `fused_moe_make_expert_params_mapping` and is ordered
+        `[e=0,w1, e=0,w2, e=0,w3, e=1,w1, ...]` (non-gated MoE has 2
         entries per expert instead of 3). When the module is a 2D
-        ``FusedMoEWithLoRA`` with EP enabled, we slice the list to the
+        `FusedMoEWithLoRA` with EP enabled, we slice the list to the
         contiguous block of experts owned by this rank so the downstream
-        ``pack_moe`` call only consumes local weights and produces a
-        tensor sized to ``local_num_experts`` directly.
+        `pack_moe` call only consumes local weights and produces a
+        tensor sized to `local_num_experts` directly.
 
         Returns the original list unchanged for non-MoE modules, the 3D
-        MoE path (handled separately by ``_stack_moe_lora_weights``),
+        MoE path (handled separately by `_stack_moe_lora_weights`),
         modules without EP, or layouts we cannot cleanly partition.
         """
         module = self.modules.get(module_name)
@@ -1264,6 +1305,20 @@ class LoRAModelManager:
             if text_name is not None:
                 org_module_name = text_name
         return lora_model.get_lora(org_module_name)
+
+    def warn_disabled_embedding_modules(self, lora_model: LoRAModel) -> None:
+        if not self.disabled_embedding_modules:
+            return
+        disabled = self.disabled_embedding_modules.intersection(
+            name.rsplit(".", 1)[-1] for name in lora_model.loras
+        )
+        if disabled:
+            logger.warning_once(
+                "Ignoring weights for disabled embedding modules in LoRA adapter "
+                "ID %d: %s. Enable them with --enable-lora-embedding-modules.",
+                lora_model.id,
+                ", ".join(sorted(disabled)),
+            )
 
     def _pop_lora_weights(self, lora_model: LoRAModel, module_names: list[str]) -> None:
         for module in module_names:
@@ -1341,7 +1396,7 @@ class LoRAModelManager:
                 )
 
     def _validate_classification_head_lora(self, lora_model: LoRAModel) -> None:
-        if not self._classification_heads:
+        if self._classification_head is None:
             if not lora_model.modules_to_save:
                 return
             saved_module_name = next(iter(lora_model.modules_to_save))
@@ -1350,54 +1405,42 @@ class LoRAModelManager:
                 "not expose a unique classification head."
             )
 
-        matched: set[str] = set()
-        for module_name, wrapper in self._classification_heads:
-            full_module = self._get_module_to_save_weights(lora_model, module_name)
-            head_lora = self._get_lora_layer_weights(lora_model, module_name)
-            has_head_weights = full_module is not None or head_lora is not None
+        module_name, wrapper = self._classification_head
+        full_module = self._get_module_to_save_weights(lora_model, module_name)
+        head_lora = self._get_lora_layer_weights(lora_model, module_name)
+        has_head_weights = full_module is not None or head_lora is not None
 
-            # DispatchPooler does not replace the classifier in its token branch.
-            if (
-                self._pooling_task == "token_classify"
-                and isinstance(wrapper, ClassificationHeadWithLoRA)
-                and has_head_weights
-            ):
-                raise ValueError(
-                    f"Classification head {module_name!r} uses request routing; "
-                    "token_classify requires a token-routed classification head."
-                )
-
-            if full_module is not None:
-                matched.add(full_module.module_name)
-                self._validate_full_module(module_name, wrapper, full_module)
-
-        unmatched = sorted(set(lora_model.modules_to_save) - matched)
-        if unmatched:
+        # DispatchPooler does not replace the classifier in its token branch.
+        if (
+            self._pooling_task == "token_classify"
+            and isinstance(wrapper, ClassificationHeadWithLoRA)
+            and has_head_weights
+        ):
             raise ValueError(
-                f"Full module {unmatched[0]!r} does not match the model's "
-                f"classification head {[n for n, _ in self._classification_heads]}."
+                f"Classification head {module_name!r} uses request routing; "
+                "token_classify requires a token-routed classification head."
             )
 
-    def _validate_full_module(
-        self,
-        module_name: str,
-        wrapper: BaseClassificationHeadWithLoRA,
-        full_module: LoRAFullModuleWeights,
-    ) -> None:
-        saved_module_name = full_module.module_name
-        # Only the layer producing the labels may change its output size.
-        min_rows = 1 if wrapper.variable_num_labels else wrapper.output_size
+        if not lora_model.modules_to_save:
+            return
+        saved_module_name = next(iter(lora_model.modules_to_save))
+        if full_module is None:
+            raise ValueError(
+                f"Full module {saved_module_name!r} does not match the model's "
+                f"classification head {module_name!r}."
+            )
+
         received_weight_shape = tuple(full_module.weight.shape)
         if (
             full_module.weight.ndim != 2
-            or full_module.weight.size(0) < min_rows
+            or full_module.weight.size(0) < 1
             or full_module.weight.size(0) > wrapper.max_lora_cls_labels
             or full_module.weight.size(1) != wrapper.input_size
         ):
             raise ValueError(
                 f"Full module {saved_module_name!r} for {module_name!r} has "
                 "an incompatible weight shape: expected "
-                f"({min_rows}..{wrapper.max_lora_cls_labels}, {wrapper.input_size}), "
+                f"(1..{wrapper.max_lora_cls_labels}, {wrapper.input_size}), "
                 f"received {received_weight_shape}."
             )
 
