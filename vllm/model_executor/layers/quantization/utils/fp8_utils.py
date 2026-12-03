@@ -143,6 +143,7 @@ def _silu_mul_quant_fp8_packed_kernel(
     input_ptr,
     output_q_ptr,
     output_scale_ptr,
+    expert_ids_ptr,
     expert_ends_ptr,
     M,
     input_stride_m,
@@ -160,6 +161,7 @@ def _silu_mul_quant_fp8_packed_kernel(
     PACKS_PER_CTA: tl.constexpr,
     BLOCK_M: tl.constexpr,
     HAS_CLAMP: tl.constexpr,
+    HAS_EXPERT_IDS: tl.constexpr,
     EXPERT_ALIGNMENT: tl.constexpr,
 ):
     GROUPS_PER_PACK: tl.constexpr = 4
@@ -189,12 +191,17 @@ def _silu_mul_quant_fp8_packed_kernel(
     while row_start < M:
         rows = row_start + row_offsets
         row_mask = rows < M
+        input_mask = row_mask
+        if HAS_EXPERT_IDS:
+            input_mask = input_mask & (
+                tl.load(expert_ids_ptr + rows, mask=row_mask, other=-1) >= 0
+            )
         input_row_start = rows[:, None] * input_stride_m
         output_row_start = rows[:, None] * output_q_stride_m
 
         gate_flat = tl.load(
             input_ptr + input_row_start + col_start + col_offsets[None, :],
-            mask=row_mask[:, None] & col_mask[None, :],
+            mask=input_mask[:, None] & col_mask[None, :],
             other=0.0,
         )
         up_flat = tl.load(
@@ -203,7 +210,7 @@ def _silu_mul_quant_fp8_packed_kernel(
             + hidden_size
             + col_start
             + col_offsets[None, :],
-            mask=row_mask[:, None] & col_mask[None, :],
+            mask=input_mask[:, None] & col_mask[None, :],
             other=0.0,
         )
 
@@ -267,6 +274,7 @@ def silu_mul_quant_fp8_packed_triton(
     *,
     expert_ends: torch.Tensor | None = None,
     expert_alignment: int = 0,
+    expert_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fuse activation and FP8 quantization, optionally skipping expert padding.
 
@@ -274,6 +282,7 @@ def silu_mul_quant_fp8_packed_triton(
     exclusive end of an expert's live rows, including earlier alignment gaps.
     An expert starts at the preceding end rounded up to `expert_alignment`.
     Padding outputs are left unwritten and must not be consumed as live rows.
+    `expert_ids` instead marks live rows directly for already grouped input.
     Without `expert_ends`, the original dense launch configuration is used
     and the metadata loads are compiled out.
     """
@@ -281,6 +290,8 @@ def silu_mul_quant_fp8_packed_triton(
     assert input.is_contiguous()
 
     M, N = input.shape
+    if expert_ids is not None:
+        assert expert_ids.shape == (M,) and expert_ids.is_contiguous()
     hidden_size = N // 2
 
     assert hidden_size % group_size == 0
@@ -337,6 +348,7 @@ def silu_mul_quant_fp8_packed_triton(
         input,
         output_q,
         output_scale_packed,
+        expert_ids,
         expert_ends,
         M,
         input.stride(0),
@@ -354,6 +366,7 @@ def silu_mul_quant_fp8_packed_triton(
         PACKS_PER_CTA=packs_per_cta,
         BLOCK_M=BM,
         HAS_CLAMP=has_clamp,
+        HAS_EXPERT_IDS=expert_ids is not None,
         EXPERT_ALIGNMENT=expert_alignment,
         num_warps=num_warps,
         num_stages=num_stages,
@@ -368,6 +381,8 @@ def _silu_mul_per_token_group_quant_fp8_colmajor(
     y_q_ptr,  # [M, N // 2]
     y_s_ptr,  # [M, (N // 2) // GROUP_SIZE]
     expert_ends_ptr,
+    row_weights_ptr,  # [M]
+    row_weights_stride,
     M,  # num tokens
     N,  # intermediate size
     # Stride
@@ -386,6 +401,7 @@ def _silu_mul_per_token_group_quant_fp8_colmajor(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     EXPERT_ALIGNMENT: tl.constexpr,
+    HAS_ROW_WEIGHTS: tl.constexpr,
 ):
     """Each thread block (BLOCK_N) computes [BLOCK_M, GROUP_SIZE] act-mul outputs. Then
     the thread block quantizes the [BLOCK_M, GROUP_SIZE] block of values and fills
@@ -441,6 +457,13 @@ def _silu_mul_per_token_group_quant_fp8_colmajor(
         glu = (act_in / (1.0 + tl.exp(-act_in * alpha))).to(y_ptr.dtype.element_ty)
         up = (mul_in.to(tl.float32) + beta).to(y_ptr.dtype.element_ty)
         y = (glu * up).to(tl.float32)
+        if HAS_ROW_WEIGHTS:
+            weights = tl.load(
+                row_weights_ptr + (m_offset + offs_m) * row_weights_stride,
+                live,
+                other=0,
+            )
+            y = y * weights.to(tl.float32)[:, None]
 
         # quant
         _absmax = tl.maximum(tl.max(tl.abs(y), axis=1), eps)
@@ -482,12 +505,15 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
     *,
     expert_ends: torch.Tensor | None = None,
     expert_alignment: int = 0,
+    row_weights: torch.Tensor | None = None,
 ):
     """Gated activation + block-fp8 quant. `alpha`/`beta` select the gate
     (silu: alpha=1, beta=0; swigluoai: alpha, beta from config).
 
     Optional expert endpoints follow DeepGEMM's prefix-sum layout. Padding
     values and scales are left unwritten and must not be consumed as live rows.
+    Optional `row_weights` ([M, 1], needs `expert_ends`) scale each live row
+    before quantization, so a following linear layer returns weighted rows.
     """
     GROUP_SIZE = group_size
     assert input.ndim == 2
@@ -538,7 +564,9 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
         )
         grid = (grid_m, grid[1], num_experts)
     else:
-        assert expert_alignment == 0
+        assert expert_alignment == 0 and row_weights is None
+    if row_weights is not None:
+        assert row_weights.shape == (M, 1)
 
     has_clamp = clamp_limit is not None
     _silu_mul_per_token_group_quant_fp8_colmajor[grid](
@@ -546,6 +574,8 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
         output,
         output_scales,
         expert_ends,
+        row_weights,
+        row_weights.stride(0) if row_weights is not None else 0,
         M,
         N,
         output_scales.stride(-1),
@@ -561,6 +591,7 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
         BLOCK_M,
         BLOCK_N,
         expert_alignment,
+        row_weights is not None,
     )
 
     return output, output_scales
