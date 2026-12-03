@@ -464,6 +464,7 @@ def test_auto_reload_quantizes_on_load(default_vllm_config, monkeypatch, case):
         quantization="online",
         quantization_config=None,
         hf_text_config=SimpleNamespace(intermediate_size=intermediate),
+        is_multimodal_model=False,
     )
     if case != "no-updates":
         default_vllm_config.weight_transfer_config = SimpleNamespace(backend="ipc")

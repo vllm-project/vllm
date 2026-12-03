@@ -308,9 +308,9 @@ def record_checkpoint_layout(model: torch.nn.Module) -> None:
         return
     loaded = model.__dict__.get("_loaded_params", set())
     if loaded != set() and (bypassed := bypassed_loaders(model)):  # not dummy
-        model._unreloadable = _bypass_message(bypassed)
-        logger.error("%s", model._unreloadable)
-        return
+        # it would serve those values: known wrong, unlike a model that merely
+        # cannot reload (it starts, its first update fails)
+        raise RuntimeError(f"direct reload: {_bypass_message(bypassed)}")
     # what cold start loaded, every update must load again; after a dummy
     # start (nothing loaded) the first update sets it
     model._required_params = model.__dict__.pop("_loaded_params", None)

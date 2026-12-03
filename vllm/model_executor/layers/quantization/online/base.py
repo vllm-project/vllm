@@ -518,7 +518,10 @@ class OnlineQuantizationConfig(QuantizationConfig):
             envs.VLLM_RELOAD_MODE != "auto"
             or keeps_online_methods()
             or config is None
-            or config.quant_config is not self  # requantizes a checkpoint
+            # requantizes a checkpoint (a model's copy of an online config is fine)
+            or not isinstance(config.quant_config, OnlineQuantizationConfig)
+            # vision towers' widths are not checked below
+            or config.model_config.is_multimodal_model
             or self.args.targets is not None
             or config.parallel_config.enable_eplb  # its expert reload is layerwise
             or not direct_reload_enabled()

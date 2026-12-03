@@ -435,9 +435,8 @@ class TestRefusals:
             self.online.weight.weight_loader = default_weight_loader
 
         monkeypatch.setattr(_ToyModel, "__init__", with_bypass)
-        model = _cold_start(_checkpoint())  # starts; its first update fails
         with pytest.raises(RuntimeError, match="without the weight loaders"):
-            start_reload(model)
+            _cold_start(_checkpoint())
         # after a dummy start (nothing loaded), the first update checks it
         with _DEVICE:
             model = _ToyModel()

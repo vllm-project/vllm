@@ -181,8 +181,6 @@ class Base(
 ):
     hf_to_vllm_mapper: WeightsMapper
     supports_aux_hidden_states_over_pp = True
-    # its weight converters take only online (meta) or unquantized modules
-    reloads_online_quant_layerwise = True
     _tower_model_names: tuple[str, ...] = ()
     """Read by `recursive_replace`, so text-only models need this empty default."""
 
@@ -1175,7 +1173,10 @@ class Base(
             converter = pattern_to_converter[converter_pattern]
             quant_method = getattr(loader[0], "quant_method", None)
             # Online quantization loads unquantized weights and quantizes them after
-            online = getattr(quant_method, "uses_meta_device", False)
+            # or as they load (`quantizes_on_load`)
+            online = getattr(quant_method, "uses_meta_device", False) or getattr(
+                loader[0], "quantizes_on_load", False
+            )
             if not isinstance(quant_method, UNQUANTIZED_METHODS) and not online:
                 # Unlike a split's (above), a join's other tensors aren't converted
                 if len(converter.target_patterns) < 2:

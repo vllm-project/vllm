@@ -164,7 +164,7 @@ def block_dims_fit(hf_config: Any, tp_size: int) -> bool:
         ]
         flat = [x for w in widths for x in (w if isinstance(w, list) else [w])]
         return all(w // tp_size % 128 == 0 for w in flat if w)
-    except (TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError):
         return False
 
 
