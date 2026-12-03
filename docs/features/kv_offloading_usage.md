@@ -195,6 +195,20 @@ Requirements and limitations:
 - If a layer can't be mapped to the canonical layout, the engine fails at startup with an error that says to remove `canonical_layout`, rather than silently storing non-portable bytes.
 - Every load and store goes through a scatter/gather copy instead of a straight page copy, which adds some transfer overhead. Leave it off if you need none of the capabilities above.
 
+## CPU cache occupancy metrics
+
+The CPU tier publishes five gauges, and they answer different questions. The `usage` family counts chunks that an unfinished transfer pins, so it drops back to 0.0 once the tier is full of KV that nobody is reading. The resident family counts what the pool holds at all. The retained gauge counts the part of it that a `cpu.retain` lease keeps out of eviction.
+
+| Prometheus metric | Numerator | What it measures |
+| --- | --- | --- |
+| `vllm:kv_offload_cpu_cache_usage_perc` | Chunks pinned by in-flight stores and loads | Transfer pressure. Sustained values near 1.0 mean stores or promotions may be dropped for lack of room. |
+| `vllm:kv_offload_cpu_cache_write_usage_perc` | Chunks pinned by in-flight stores | The store half of the gauge above. |
+| `vllm:kv_offload_cpu_cache_read_usage_perc` | Chunks pinned by in-flight loads | The load half of the gauge above. |
+| `vllm:kv_offload_cpu_cache_resident_perc` | Allocated chunks minus free chunks | How full the tier is, whatever the chunks are doing: 1.0 means every chunk slot holds KV. |
+| `vllm:kv_offload_cpu_cache_retained_perc` | Resident chunks that carry a live lease | The share leases keep alive. It is a subset of the resident share, so subtracting it gives the room an unleased store can still claim. |
+
+All five divide by `cpu_num_chunks`, the chunk slot count from `vllm:kv_offload_config_info`, so a chunk counts once however many leases it carries. A retained gauge that falls while the resident gauge stays near 1.0 means leased KV is being evicted to make room.
+
 ## Info Metric Labels
 
 The connector publishes one Prometheus gauge, `vllm:kv_offload_config_info`, and always sets it to 1. The labels hold static facts of the offloading configuration, so a user reads the resolved numbers instead of the launch flags. The gauge appears from the first scheduler step, so an idle engine exposes no series. Each engine reports its own configuration, and not the instance total.
@@ -614,6 +628,13 @@ For chunked-local attention, CPU cache reuse requires the GPU-local prefix to
 end at an attention-chunk boundary for every chunked-local cache group. Otherwise,
 the connector keeps the GPU prefix and recomputes the remaining tokens. Requests
 with no GPU-local prefix, or with a chunk-aligned prefix, can still reuse CPU KV.
+
+## Fine-grained CPU hits with lazy `SimpleCPUOffloadConnector`
+
+With prefix caching and a `prefix_match_unit` finer than the Mamba block, lazy
+offload, like eager offload, can serve a CPU hit up to the prompt's last
+`prefix_match_unit` boundary, even when that boundary is not a multiple of the
+scheduler block size.
 
 ## Core dumps
 

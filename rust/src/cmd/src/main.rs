@@ -15,6 +15,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use vllm_managed_engine::ManagedEngineHandle;
 use vllm_mm_cache::MmProcessorShmCache;
+use vllm_remote_llm::GrpcLlm;
+use vllm_server::{LlmSource, Server};
 use vllm_tracing::LogLevel;
 
 use crate::cli::{BenchCommand, Cli, Command, frontend_ipc_handshake_address};
@@ -168,6 +170,16 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
         Command::Serve(args) => {
             args.check_mm_shm_cache_support().map_err(anyhow::Error::msg)?;
+            let server_config = args.to_server_config();
+            if let Some(url) = &args.remote_generation_url {
+                // Generation runs on a remote gRPC endpoint: no Python engine to
+                // launch and no engine-core handshake, so serve over a `GrpcLlm`.
+                let llm = GrpcLlm::from_url(url.clone(), args.remote_max_model_len()?)?;
+                return Server::new(server_config, LlmSource::Provided(Box::new(llm)))
+                    .serve(shutdown_signal())
+                    .await;
+            }
+
             let topology = args.data_parallel_lb.resolve(&args.managed_engine, args.headless)?;
             let handshake_port = args.managed_engine.resolve_handshake_port()?;
 
@@ -182,8 +194,10 @@ async fn async_main(cli: Cli) -> Result<()> {
                     engine_count = args.managed_engine.data_parallel_size,
                     "running Rust frontend without a managed local Python engine"
                 );
-                let config = args.to_frontend_config(handshake_address, &topology);
-                return config.into_server().serve(shutdown_signal()).await;
+                let engine_core_config = args.to_engine_core_config(handshake_address, &topology);
+                return Server::new(server_config, LlmSource::EngineCore(engine_core_config))
+                    .serve(shutdown_signal())
+                    .await;
             }
 
             let shutdown_timeout = args.runtime.shutdown_timeout();
@@ -223,14 +237,14 @@ async fn async_main(cli: Cli) -> Result<()> {
                     Ok(())
                 })
             } else {
-                let config = args.to_frontend_config(handshake_address, &topology);
+                let engine_core_config = args.to_engine_core_config(handshake_address, &topology);
                 let shutdown = shutdown.clone();
                 tokio::spawn(async move {
-                    let result = config
-                        .into_server()
-                        .with_mm_processor_cache(mm_cache)
-                        .serve(shutdown)
-                        .await;
+                    let result =
+                        Server::new(server_config, LlmSource::EngineCore(engine_core_config))
+                            .with_mm_processor_cache(mm_cache)
+                            .serve(shutdown)
+                            .await;
                     if result.is_ok() {
                         info!("OpenAI server shut down gracefully");
                     }
