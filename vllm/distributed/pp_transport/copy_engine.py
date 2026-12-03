@@ -620,6 +620,7 @@ class CopyEngineBroadcast(PPBroadcast):
         stream = torch.cuda.current_stream()
         self.seq += 1
         numel = {k: t.numel() for k, t in tensors.items()}
+        assert all(n <= self.layout[k].max_rows for k, n in numel.items()), numel
         # Packing is stream-ordered after the previous step's peer copies.
         for key, dst in _views(self.send_buf, self.layout, numel).items():
             dst.copy_(tensors[key].reshape(-1))
