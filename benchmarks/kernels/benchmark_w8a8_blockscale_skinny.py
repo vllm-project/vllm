@@ -25,8 +25,8 @@ from unittest.mock import patch
 import torch
 
 import vllm._custom_ops as ops
-from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.kernels.linear import (
     RocmGfx1151SkinnyFp8BlockScaledMMKernel,
     init_fp8_linear_kernel,
@@ -438,9 +438,7 @@ def _make_direct_dispatch_spec(
 
     dispatch_path = "native_auto" if candidate is None else "native_configured"
     selected_kernel = (
-        "wvSplitKQBlockScale"
-        if candidate is None
-        else "wvSplitKQBlockScaleConfigured"
+        "wvSplitKQBlockScale" if candidate is None else "wvSplitKQBlockScaleConfigured"
     )
     return DispatchSpec(
         candidate_id=candidate_id,
@@ -536,15 +534,19 @@ def _measure_baseline_dispatch(
             args.rounds,
         )
 
-    return baseline_us, baseline_samples, MeasurementContext(
-        baseline_dispatch=dispatch,
-        baseline_fn=baseline_fn,
-        captured_calls=captured_calls,
-        baseline_calls=baseline_calls,
-        rotating_pool=rotating_pool,
-        stressor_fn=stressor_fn,
-        stressor_us=stressor_us,
-        stressor_repeat=stressor_repeat,
+    return (
+        baseline_us,
+        baseline_samples,
+        MeasurementContext(
+            baseline_dispatch=dispatch,
+            baseline_fn=baseline_fn,
+            captured_calls=captured_calls,
+            baseline_calls=baseline_calls,
+            rotating_pool=rotating_pool,
+            stressor_fn=stressor_fn,
+            stressor_us=stressor_us,
+            stressor_repeat=stressor_repeat,
+        ),
     )
 
 
@@ -590,7 +592,9 @@ def _measure_candidate_dispatch(
         )
 
     assert context.stressor_fn is not None
-    torch.testing.assert_close(candidate_fn(), context.baseline_fn(), rtol=5e-2, atol=1e-1)
+    torch.testing.assert_close(
+        candidate_fn(), context.baseline_fn(), rtol=5e-2, atol=1e-1
+    )
 
     def candidate_concurrent(
         candidate_fn=candidate_fn, stressor_fn=context.stressor_fn
@@ -631,7 +635,9 @@ def _build_row(
     return {
         "mode": args.mode,
         "comparison_group": (
-            "provider" if baseline_dispatch.candidate_id == _PROVIDER_BASELINE_ID else "direct"
+            "provider"
+            if baseline_dispatch.candidate_id == _PROVIDER_BASELINE_ID
+            else "direct"
         ),
         "contention": args.contention,
         "baseline": baseline_dispatch.candidate_id,
@@ -892,7 +898,12 @@ def main():
     parser.add_argument(
         "--candidate",
         nargs="+",
-        choices=("AITER", "AUTO", *_PROVIDER_CANDIDATE_IDS, *tuple(_CANDIDATE_REGISTRY)),
+        choices=(
+            "AITER",
+            "AUTO",
+            *_PROVIDER_CANDIDATE_IDS,
+            *tuple(_CANDIDATE_REGISTRY),
+        ),
     )
     parser.add_argument("--waves", type=int, choices=(4, 8, 16))
     parser.add_argument("--y-tile", type=int, choices=(2, 4))
@@ -1160,7 +1171,10 @@ def main():
                         resolved_staging=resolved_staging,
                     )
 
-                    if _is_native_direct_candidate(candidate_id) and m not in CANDIDATE_M:
+                    if (
+                        _is_native_direct_candidate(candidate_id)
+                        and m not in CANDIDATE_M
+                    ):
                         row = _build_row(
                             args=args,
                             base_case=base_case,
@@ -1179,7 +1193,10 @@ def main():
                         print(json.dumps(row), flush=True)
                         continue
 
-                    if candidate is not None and candidate.waves % candidate.k_waves != 0:
+                    if (
+                        candidate is not None
+                        and candidate.waves % candidate.k_waves != 0
+                    ):
                         row = _build_row(
                             args=args,
                             base_case=base_case,

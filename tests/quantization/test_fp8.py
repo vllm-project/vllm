@@ -886,18 +886,12 @@ def test_scaled_fp8_quant(dtype) -> None:
     ],
 )
 def test_deepseek_v4_target_projections_do_not_force_kernel(
-    default_vllm_config, monkeypatch, backend, prefix
+    default_vllm_config, backend, prefix
 ):
-    import vllm.platforms.rocm as rocm_platform
-    from vllm._aiter_ops import rocm_aiter_ops
     from vllm.models.deepseek_v4 import quant_config as quant_module
 
     default_vllm_config.model_config = ModelConfig()
     default_vllm_config.kernel_config = KernelConfig(linear_backend=backend)
-    monkeypatch.setattr(quant_module.current_platform, "is_rocm", lambda: True)
-    monkeypatch.setattr(quant_module.envs, "VLLM_BATCH_INVARIANT", False)
-    monkeypatch.setattr(rocm_platform, "on_gfx1151", lambda: True)
-    monkeypatch.setattr(rocm_aiter_ops, "is_rdna_linear_enabled", lambda: True)
 
     config = quant_module.DeepseekV4FP8Config(
         is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128]
@@ -938,6 +932,8 @@ def test_deepseek_v4_uses_generic_fp8_linear_method_without_force_kernel(
 @pytest.mark.parametrize(
     "prefix", ["model.layers.0.attn.fused_wqa_wkv", "model.layers.0.attn.wo_b"]
 )
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
 def test_fp8_linear_method_does_not_implicitly_force_gfx1151_skinny(
     default_vllm_config, monkeypatch, prefix
 ):
