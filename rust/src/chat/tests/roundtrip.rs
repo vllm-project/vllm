@@ -563,11 +563,12 @@ impl RoundtripCase {
         }
     }
 
-    /// GPT-OSS Harmony token-id renderer and native Harmony output processor.
+    /// GPT-OSS Harmony token-id renderer and Harmony unified parser.
     fn gpt_oss() -> Self {
         Self {
             model_id: "openai/gpt-oss-20b",
-            assistant_stop_suffix: "",
+            // Every fixture this case runs ends with a tool call.
+            assistant_stop_suffix: "<|call|>",
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Always { value: true },
@@ -1108,6 +1109,7 @@ fn decoded_completion_stream(
 ) -> Result<Pin<Box<dyn Stream<Item = vllm_chat::Result<DecodedTextEvent>> + Send>>> {
     let mut events = vec![DecodedTextEvent::Start {
         prompt_token_ids: Arc::from(prompt_token_ids.clone().into_boxed_slice()),
+        prompt_cache_usage: Default::default(),
         prompt_logprobs: None,
         prompt_token_id_logprobs: None,
     }];
@@ -1419,6 +1421,18 @@ fn check_grammar_replay_file(
             CompletionBody::TokenIds(body) => (tokenizer.decode(body, false)?, body.to_vec()),
         };
         generation_token_ids.push(stop_token_id);
+        // The engine stops at the first stop token, such as Harmony's `<|call|>`
+        // after the first of several calls.
+        let (completion, generation_token_ids) = match generation_token_ids
+            .iter()
+            .position(|token_id| all_stop_token_ids.contains(token_id))
+        {
+            Some(stop) if stop + 1 < generation_token_ids.len() => (
+                tokenizer.decode(&generation_token_ids[..stop], false)?,
+                generation_token_ids[..=stop].to_vec(),
+            ),
+            _ => (completion, generation_token_ids),
+        };
         let generation = GrammarReplayGeneration {
             completion,
             generation_token_ids,
