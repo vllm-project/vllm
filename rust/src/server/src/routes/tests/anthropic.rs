@@ -75,6 +75,34 @@ async fn invalid_requests_use_the_messages_error_envelope() {
             "max_tokens",
         ),
         (
+            // Only a prefill leg (`do_remote_decode: true`) skips the thinking budget check.
+            "/v1/messages",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "max_tokens": 1,
+                "messages": [{"role": "user", "content": "Hi"}],
+                "thinking": {"type": "enabled", "budget_tokens": 1024},
+                "kv_transfer_params": {"do_remote_decode": false},
+            })
+            .to_string(),
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "budget_tokens",
+        ),
+        (
+            "/v1/messages",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "Hi"}],
+                "top_k": -2,
+            })
+            .to_string(),
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "top_k must be -1, 0, or a positive integer",
+        ),
+        (
             "/v1/messages",
             "{".to_owned(),
             StatusCode::BAD_REQUEST,
@@ -299,6 +327,89 @@ async fn messages_forwards_watermarking_and_custom_args_to_engine() {
     let (status, response) = post_json(&mut app, "/v1/messages", body).await;
     assert_eq!(status, StatusCode::OK, "{response}");
     engine_task.await.unwrap();
+}
+
+/// A P/D prefill leg as proxies send it: `max_tokens` 1 under the thinking
+/// budget, transfer params forwarded to the engine, and the engine's KV
+/// params returned for the decode leg.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_forward_transfer_params_for_disaggregated_prefill() {
+    let kv_params = json!({"do_remote_prefill": true, "remote_block_ids": [1, 2]});
+    let returned_kv_params = kv_params.clone();
+    let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+        b"engine-openai",
+        move |request_id| {
+            RequestBatchOutputs {
+                outputs: vec![request_output_with_logprobs_and_kv(
+                    request_id,
+                    vec![b'h' as u32],
+                    Some(EngineCoreFinishReason::Length),
+                    None,
+                    None,
+                    None,
+                    Some(returned_kv_params),
+                    None,
+                )],
+                ..Default::default()
+            }
+            .into()
+        },
+        |request| {
+            let sampling_params = request.sampling_params.as_ref().unwrap();
+            assert_eq!(
+                json!(sampling_params.extra_args),
+                json!({
+                    "kv_transfer_params": {"do_remote_decode": true},
+                    "ec_transfer_params": {"do_remote_encode": true},
+                })
+            );
+        },
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+    let mut app = build_router(Arc::new(AppState::new(
+        vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+        chat,
+    )));
+    let mut body = messages_request();
+    body["max_tokens"] = json!(1);
+    body["stream"] = json!(false);
+    body["thinking"] = json!({"type": "enabled", "budget_tokens": 1024});
+    body["kv_transfer_params"] = json!({"do_remote_decode": true});
+    body["ec_transfer_params"] = json!({"do_remote_encode": true});
+    let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    engine_task.await.unwrap();
+    assert_eq!(response["kv_transfer_params"], kv_params);
+}
+
+/// Like chat, `top_k` of `-1` or `0` disables top-k sampling even when the
+/// generation config sets a default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_top_k_disable_overrides_the_model_default() {
+    for (top_k, expected) in [(None, 20), (Some(-1), 0), (Some(0), 0)] {
+        let mut body = messages_request();
+        if let Some(top_k) = top_k {
+            body["top_k"] = json!(top_k);
+        }
+        let backend = FakeChatBackend {
+            sampling_hints: vllm_text::SamplingHints {
+                default_top_k: Some(20),
+                ..Default::default()
+            },
+            ..FakeChatBackend::new()
+        };
+        let (mut app, engine_task) =
+            test_app_with_backend_and_engine_request_check(Arc::new(backend), move |request| {
+                assert_eq!(request.sampling_params.as_ref().unwrap().top_k, expected);
+            })
+            .await;
+        let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+        assert_eq!(status, StatusCode::OK, "{top_k:?}: {response}");
+        engine_task.await.unwrap();
+    }
 }
 
 /// Like Python, every endpoint takes only strings, numbers, or booleans, or
