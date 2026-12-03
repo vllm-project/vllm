@@ -482,10 +482,16 @@ impl LoraManager {
         self.pending_weight_update.lock().await.take()
     }
 
-    /// Serve the adapter that a finished LoRA weight update loaded.
-    pub async fn commit_weight_update(&self, adapter: LoadedLora) {
+    /// Serve the adapter a LoRA weight update loaded, or stop serving its name if
+    /// the update failed, since workers then unload it.
+    pub async fn finish_weight_update(&self, adapter: LoadedLora, loaded: bool) {
         let _guard = self.update_lock.lock().await;
-        self.adapters.write().await.insert(adapter.lora_name.clone(), adapter);
+        let mut adapters = self.adapters.write().await;
+        if loaded {
+            adapters.insert(adapter.lora_name.clone(), adapter);
+        } else {
+            adapters.shift_remove(&adapter.lora_name);
+        }
     }
 }
 

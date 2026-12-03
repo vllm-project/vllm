@@ -325,10 +325,15 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
         # the single-threaded core engine loop.
 
         with gpu_sync_allowed():
-            if (
-                lora_request.lora_int_id not in self.list_adapters()
-                or lora_request.load_inplace
-            ):
+            is_new = lora_request.lora_int_id not in self.list_adapters()
+            if is_new and isinstance(lora_request, _TensorLoRARequest):
+                # Tensor adapters stay pinned; keep a slot for other adapters.
+                cache = self._adapter_manager._registered_adapters
+                if len(cache.pinned_items) + 1 >= cache.capacity:
+                    raise RuntimeError(
+                        "Too many tensor-loaded LoRA adapters; raise --max-cpu-loras."
+                    )
+            if is_new or lora_request.load_inplace:
                 # Load the new adapter first to ensure it is actually valid, before
                 # evicting any existing adapters.
                 # This may cause the # of loaded lora adapters to very temporarily

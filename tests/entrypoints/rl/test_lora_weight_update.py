@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
 import os
-from functools import cached_property, partial
+from functools import cached_property
 from unittest.mock import patch
 
 import pytest
@@ -17,6 +17,7 @@ from tests.entrypoints.rl.conftest import (
     get_world_size,
     server,
 )
+from tests.models.utils import check_logprobs_close
 from vllm.distributed.weight_transfer import (
     HTTPVLLMWeightSyncClient,
     WeightTransferTrainerFactory,
@@ -69,14 +70,39 @@ def _random_adapter(seed: int) -> dict[str, torch.Tensor]:
 def _complete(url: str, model: str) -> dict:
     response = requests.post(
         f"{url}/v1/completions",
-        json={"model": model, "prompt": PROMPT, "max_tokens": 16, "temperature": 0},
+        json={
+            "model": model,
+            "prompt": PROMPT,
+            "max_tokens": 16,
+            "temperature": 0,
+            "logprobs": 5,
+        },
         timeout=60,
     )
     response.raise_for_status()
     return response.json()
 
 
-def _load_from_disk(url: str, name: str, tensors, path) -> str:
+def _assert_close(updated: dict, reference: dict) -> None:
+    # LoRA shrink kernels accumulate with atomics, so greedy tokens may flip.
+    outputs = []
+    for response in (updated, reference):
+        choice = response["choices"][0]
+        logprobs = choice["logprobs"]
+        outputs.append([(logprobs["tokens"], choice["text"], logprobs["top_logprobs"])])
+    check_logprobs_close(
+        outputs_0_lst=outputs[0],
+        outputs_1_lst=outputs[1],
+        name_0="updated",
+        name_1="from_disk",
+    )
+
+
+def _text(response: dict) -> str:
+    return response["choices"][0]["text"]
+
+
+def _load_from_disk(url: str, name: str, tensors, path) -> dict:
     path.mkdir()
     save_file(tensors, path / "adapter_model.safetensors")
     (path / "adapter_config.json").write_text(json.dumps(PEFT_CONFIG))
@@ -86,17 +112,14 @@ def _load_from_disk(url: str, name: str, tensors, path) -> str:
         timeout=60,
     )
     response.raise_for_status()
-    return _complete(url, name)["choices"][0]["text"]
+    return _complete(url, name)
 
 
 def _trainer_sender(init_info_fn):
     """Sender over a trainer engine, pushing the adapter as a `WeightSource`."""
 
     def make(url: str):
-        client = HTTPVLLMWeightSyncClient(url)
-        client.start_weight_update = partial(  # type: ignore[method-assign]
-            client.start_weight_update, lora_adapter=LORA_ADAPTER
-        )
+        client = HTTPVLLMWeightSyncClient(url, lora_adapter=LORA_ADAPTER)
         source = _TensorSource({k: v.cuda() for k, v in _random_adapter(0).items()})
         trainer = WeightTransferTrainerFactory.trainer_init(
             init_info_fn(url), client=client, source=source
@@ -155,21 +178,23 @@ def test_lora_update_matches_disk_adapter(tmp_path, make_sender, backend):
         "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "1",
     }
     with patch.dict(os.environ, env), server(extra_args=args, port=8773) as url:
-        base = _complete(url, "m")["choices"][0]["text"]
+        base = _text(_complete(url, "m"))
         send = make_sender(url)
 
         send(_random_adapter(0))
-        first = _complete(url, "policy")["choices"][0]["text"]
-        reference = _load_from_disk(url, "ref0", _random_adapter(0), tmp_path / "a")
-        assert first == reference != base
+        first = _complete(url, "policy")
+        assert _text(first) != base
+        _assert_close(
+            first, _load_from_disk(url, "ref0", _random_adapter(0), tmp_path / "a")
+        )
 
         # The same prompt again under a new revision must not hit the old KV.
         send(_random_adapter(1))
-        response = _complete(url, "policy")
-        assert cached_tokens(response) == 0
+        second = _complete(url, "policy")
+        assert cached_tokens(second) == 0 and _text(second) != _text(first)
         reference = _load_from_disk(url, "ref1", _random_adapter(1), tmp_path / "b")
-        assert response["choices"][0]["text"] == reference != first
+        _assert_close(second, reference)
 
         # Reloading ref0 must evict ref1, not "policy", which has no files.
         _complete(url, "ref0")
-        assert _complete(url, "policy")["choices"][0]["text"] == reference
+        _assert_close(_complete(url, "policy"), reference)

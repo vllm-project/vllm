@@ -264,8 +264,14 @@ async def finish_weight_update(
     state = raw_request.app.state
     spec = getattr(state, "pending_lora_weight_update", None)
     state.pending_lora_weight_update = None
-    with weight_operation_metrics().record("finish"):
-        await client.finish_weight_update(weight_version)
+    try:
+        with weight_operation_metrics().record("finish"):
+            await client.finish_weight_update(weight_version)
+    except BaseException:
+        if spec is not None:
+            # Workers unload an adapter whose update fails, so stop serving it.
+            state.openai_serving_models.lora_requests.pop(spec["lora_name"], None)
+        raise
     content: dict[str, Any] = {"message": "Weight update finished"}
     if spec is not None:
         state.openai_serving_models.commit_lora_weight_update(spec)

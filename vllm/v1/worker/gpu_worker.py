@@ -278,8 +278,8 @@ class Worker(WorkerBase):
         self._incomplete_weight_updates: set[bool] = set()
         self._weight_update_is_draft = False
         self._weight_update_lora_sink: LoRAWeightSink | None = None
-        # One sink per adapter: engines cache transfer metadata per target.
-        self._lora_weight_sinks: dict[str, LoRAWeightSink] = {}
+        # Shared by LoRA sessions, as NCCL caches transfer metadata per target.
+        self._lora_weight_sink = LoRAWeightSink()
         # Set by the engine while a pause has emptied the KV cache.
         self._kv_cache_reclaimable = False
         # Keeps the KV cache lent to the active weight update until it ends.
@@ -1857,9 +1857,7 @@ class Worker(WorkerBase):
                 "start_weight_update called while a weight update is already "
                 "active. Call finish_weight_update first."
             )
-        sink = self._lora_weight_sinks.setdefault(
-            lora_adapter["lora_name"], LoRAWeightSink()
-        )
+        sink = self._lora_weight_sink
         sink.start(lora_adapter)
         try:
             engine.set_weight_update_target(sink, self.model_config)
@@ -1941,6 +1939,9 @@ class Worker(WorkerBase):
                 # a failed finish cannot be retried: end the session so that
                 # a new full update can start
                 self._end_weight_update(refresh=False)
+                if lora_sink is not None:
+                    # Loading may have dropped the old revision; serve neither.
+                    self.remove_lora(lora_sink.lora_adapter["lora_int_id"])
                 raise
             finally:
                 self._weight_update_kv_cache_loan.close()

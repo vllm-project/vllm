@@ -14,6 +14,7 @@ import torch
 import torch.nn as nn
 
 from vllm.config import LoRAConfig, ParallelConfig, VllmConfig, get_current_vllm_config
+from vllm.distributed.weight_transfer.lora_sink import LoRAWeightSink
 from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.lora.request import LoRARequest, _TensorLoRARequest
 from vllm.model_executor.model_loader.reload.inplace import get_parameter_for_reload
@@ -96,6 +97,7 @@ def _make_worker(engine: _RecordingEngine | None) -> Worker:
     worker._incomplete_weight_updates = set()
     worker._weight_update_is_draft = False
     worker._weight_update_lora_sink = None
+    worker._lora_weight_sink = LoRAWeightSink()
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
     worker.model_runner = _RecordingModelRunner()
@@ -272,6 +274,7 @@ def test_lora_update_loads_adapter_and_leaves_base_incomplete():
         Worker.update_weights(worker, {"names": ["w"]})
 
     worker.lora_config = LoRAConfig()
+    worker.model_config = worker.vllm_config.model_config
     engine.supports_draft_weight_update = True
     spec = {"lora_name": "a", "lora_int_id": 3, "lora_path": "memory://a@x"}
     Worker.start_weight_update(worker, {**spec, "peft_config": {"r": 8}})

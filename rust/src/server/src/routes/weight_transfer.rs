@@ -261,18 +261,12 @@ pub async fn finish_weight_update(
     let pending_lora = state.take_pending_lora_weight_update().await;
 
     let _recorder = METRICS.api_server.record_weight_operation("finish");
-    client
-        .finish_weight_update()
-        .await
-        .map_err(|error| utility_call_error("finish_weight_update", error))?;
-
-    let lora_summary = if let Some(adapter) = pending_lora {
-        let summary = LoraAdapterSummary::from(&adapter);
-        state.commit_lora_weight_update(adapter).await;
-        Some(summary)
-    } else {
-        None
-    };
+    let result = client.finish_weight_update().await;
+    let lora_summary = pending_lora.as_ref().map(LoraAdapterSummary::from);
+    if let Some(adapter) = pending_lora {
+        state.finish_lora_weight_update(adapter, result.is_ok()).await;
+    }
+    result.map_err(|error| utility_call_error("finish_weight_update", error))?;
 
     if let Some(version) = request.weight_version {
         client
