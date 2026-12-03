@@ -341,7 +341,7 @@ def decode(monkeypatch):
 def test_plan_maps_every_sparse_layer_once_per_forward(decode, monkeypatch):
     instance, executor = decode
     context = SimpleNamespace(
-        attn_metadata={"layer.3": _metadata(1)},
+        attn_backends={"layer.3": _metadata(1)},
         cudagraph_runtime_mode=NONE,
     )
     monkeypatch.setattr(runtime, "is_forward_context_available", lambda: True)

@@ -479,7 +479,7 @@ def test_query_stays_valid_when_cutlass_plan_appears_on_replay(
     )
     forward_context = ForwardContext(
         no_compile_layers={},
-        attn_metadata={layer_name: metadata.forward_context_entry},
+        attn_backends={layer_name: metadata},
         slot_mapping={},
         cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
     )
@@ -1169,7 +1169,7 @@ def test_msa_prefill_nvfp4_matches_triton_on_dequantized_cache(
     )
     forward_context = ForwardContext(
         no_compile_layers={},
-        attn_metadata={layer_name: metadata.forward_context_entry},
+        attn_backends={layer_name: metadata},
         slot_mapping={},
     )
     with override_forward_context(forward_context):
@@ -1242,7 +1242,7 @@ def test_msa_prefill_reads_the_e4m3_query_over_an_fp8_cache(
     query_dtypes = _record_query_dtypes(monkeypatch, "sparse_atten_func")
     forward_context = ForwardContext(
         no_compile_layers={},
-        attn_metadata={layer_name: metadata.forward_context_entry},
+        attn_backends={layer_name: metadata},
         slot_mapping={},
     )
     with override_forward_context(forward_context):
@@ -1362,7 +1362,7 @@ def test_msa_triton_decode_fallback_reads_dequantized_query_fp8() -> None:
     assert impl.use_cutlass_decode
     forward_context = ForwardContext(
         no_compile_layers={},
-        attn_metadata={layer_name: metadata.forward_context_entry},
+        attn_backends={layer_name: metadata},
         slot_mapping={},
     )
     with override_forward_context(forward_context):

@@ -14,7 +14,6 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
-from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -51,7 +50,6 @@ from vllm.model_executor.model_loader.weight_utils import (
 )
 from vllm.model_executor.models.bailing_moe import BailingMLP
 from vllm.sequence import IntermediateTensors
-from vllm.v1.attention.backend import AttentionMetadata
 
 from .interfaces import HasInnerState, IsHybrid, SupportsPP
 from .utils import (
@@ -407,7 +405,6 @@ class BailingMoeV25DecoderLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
-        attn_metadata: AttentionMetadata | None = None,
         residual: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # Input layernorm
@@ -524,9 +521,6 @@ class BailingMoeV25Model(nn.Module):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        forward_context = get_forward_context()
-        attn_metadata = forward_context.attn_metadata
-
         if get_pp_group().is_first_rank:
             if inputs_embeds is None:
                 hidden_states = self.word_embeddings(input_ids)
@@ -542,7 +536,6 @@ class BailingMoeV25Model(nn.Module):
             hidden_states, residual = layer(
                 hidden_states=hidden_states,
                 positions=positions,
-                attn_metadata=attn_metadata,
                 residual=residual,
             )
 

@@ -403,7 +403,7 @@ def test_prefill_checkpoint_resumes_suffix(
         monkeypatch.setattr(
             kda,
             "get_forward_context",
-            lambda: SimpleNamespace(attn_metadata={layer.prefix: metadata}),
+            lambda: SimpleNamespace(attn_backends={layer.prefix: metadata}),
         )
         spec_tokens = num_spec + 1 if num_spec else 0
         if spec_tokens:

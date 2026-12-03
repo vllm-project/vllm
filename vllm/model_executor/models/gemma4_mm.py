@@ -2567,12 +2567,12 @@ class Gemma4ForConditionalGeneration(
 
         from vllm.forward_context import get_forward_context
 
-        attn_metadata = get_forward_context().attn_metadata
-        if attn_metadata is None:
+        attn_backends = get_forward_context().attn_backends
+        if attn_backends is None:
             return
 
-        def _process(metadata_dict: dict) -> None:
-            for layer_name, metadata in metadata_dict.items():
+        def _process(backends: dict) -> None:
+            for layer_name, backend in backends.items():
                 if ".layers." not in layer_name:
                     continue
                 try:
@@ -2580,18 +2580,19 @@ class Gemma4ForConditionalGeneration(
                 except (ValueError, IndexError):
                     continue
                 if layer_idx in self._full_attn_layer_idxs:
-                    if hasattr(metadata, "mm_prefix_range"):
-                        metadata.mm_prefix_range = None
-                    if hasattr(metadata, "mm_prefix_range_tensor"):
-                        metadata.mm_prefix_range_tensor = None
-                    if hasattr(metadata, "mm_prefix_query_range_tensor"):
-                        metadata.mm_prefix_query_range_tensor = None
+                    state = backend.forward_context_entry
+                    if hasattr(state, "mm_prefix_range"):
+                        state.mm_prefix_range = None
+                    if hasattr(state, "mm_prefix_range_tensor"):
+                        state.mm_prefix_range_tensor = None
+                    if hasattr(state, "mm_prefix_query_range_tensor"):
+                        state.mm_prefix_query_range_tensor = None
 
-        if isinstance(attn_metadata, list):
-            for ub_metadata in attn_metadata:
-                _process(ub_metadata)
-        elif isinstance(attn_metadata, dict):
-            _process(attn_metadata)
+        if isinstance(attn_backends, list):
+            for ubatch_backends in attn_backends:
+                _process(ubatch_backends)
+        else:
+            _process(attn_backends)
 
     # ------------------------------------------------------------------ #
     # Weight loading

@@ -185,43 +185,38 @@ def _gdn_attention_core_xpu_impl(
     layer_name: str,
 ) -> None:
     """Custom op wrapping the XPU SYCL GDN kernel for torch.compile."""
-    from vllm.forward_context import get_forward_context
+    from vllm.forward_context import get_attention_backend, get_forward_context
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 
-    forward_context = get_forward_context()
-    self = forward_context.no_compile_layers[layer_name]
-    attn_metadata_raw = forward_context.attn_metadata
-
-    if attn_metadata_raw is None:
+    self = get_forward_context().no_compile_layers[layer_name]
+    backend = get_attention_backend(self.prefix)
+    if backend is None:
         return
+    assert isinstance(backend, GDNAttentionBackend)
 
-    assert isinstance(attn_metadata_raw, dict)
-    attn_metadata = attn_metadata_raw[self.prefix]
-    assert isinstance(attn_metadata, GDNAttentionBackend)
+    num_actual_tokens = backend.num_actual_tokens
+    num_accepted_tokens = backend.num_accepted_tokens
 
-    num_actual_tokens = attn_metadata.num_actual_tokens
-    num_accepted_tokens = attn_metadata.num_accepted_tokens
+    num_prefills = backend.num_prefills
+    num_decodes = backend.num_decodes
+    num_spec_decodes = backend.num_spec_decodes
 
-    num_prefills = attn_metadata.num_prefills
-    num_decodes = attn_metadata.num_decodes
-    num_spec_decodes = attn_metadata.num_spec_decodes
+    has_initial_state = backend.has_initial_state
 
-    has_initial_state = attn_metadata.has_initial_state
-
-    non_spec_query_start_loc = attn_metadata.non_spec_query_start_loc
-    non_spec_token_indx = attn_metadata.non_spec_token_indx
-    non_spec_state_indices_tensor = attn_metadata.non_spec_state_indices_tensor  # noqa: E501
+    non_spec_query_start_loc = backend.non_spec_query_start_loc
+    non_spec_token_indx = backend.non_spec_token_indx
+    non_spec_state_indices_tensor = backend.non_spec_state_indices_tensor  # noqa: E501
     non_spec_state_indices_tensor = (
         non_spec_state_indices_tensor.contiguous()
         if non_spec_state_indices_tensor is not None
         else None
     )
 
-    spec_query_start_loc = attn_metadata.spec_query_start_loc
-    spec_token_indx = attn_metadata.spec_token_indx
-    spec_state_indices_tensor = attn_metadata.spec_state_indices_tensor  # noqa: E501
+    spec_query_start_loc = backend.spec_query_start_loc
+    spec_token_indx = backend.spec_token_indx
+    spec_state_indices_tensor = backend.spec_state_indices_tensor  # noqa: E501
 
-    spec_sequence_masks = attn_metadata.spec_sequence_masks
+    spec_sequence_masks = backend.spec_sequence_masks
     if spec_sequence_masks is not None:
         if non_spec_token_indx is not None:
             non_spec_token_indx = non_spec_token_indx.to(torch.int32)
@@ -234,7 +229,7 @@ def _gdn_attention_core_xpu_impl(
 
     # Only passed when set, so kernels without checkpoint support still work.
     checkpoint_kwargs: dict[str, torch.Tensor] = {}
-    checkpoint = attn_metadata.checkpoint
+    checkpoint = backend.checkpoint
     if checkpoint is not None:
         assert non_spec_query_start_loc is not None
         num_pad_rows = (

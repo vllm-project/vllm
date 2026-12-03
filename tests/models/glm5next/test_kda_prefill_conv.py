@@ -784,7 +784,7 @@ def _run_step(
     monkeypatch.setattr(
         kda,
         "get_forward_context",
-        lambda: SimpleNamespace(attn_metadata={layer.prefix: metadata}),
+        lambda: SimpleNamespace(attn_backends={layer.prefix: metadata}),
     )
     out = torch.empty(1, num_tokens, HEADS, D, device=device, dtype=torch.bfloat16)
     layer._forward(qkv, gate, beta, out, out_gate)

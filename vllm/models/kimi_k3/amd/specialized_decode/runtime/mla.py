@@ -17,7 +17,7 @@ from vllm.model_executor.layers.attention.attention import get_attention_context
 
 
 def context(wrapper):
-    """`(metadata, MLAAttention, kv_cache, slot_mapping)` of the step."""
+    """`(backend, MLAAttention, kv_cache, slot_mapping)` of the step."""
     return get_attention_context(wrapper.mla_attn.layer_name)
 
 

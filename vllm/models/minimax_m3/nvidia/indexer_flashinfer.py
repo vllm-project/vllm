@@ -14,7 +14,7 @@ from typing import Any, ClassVar
 import torch
 from flashinfer.msa_ops import msa_proxy_score, msa_topk_select
 
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend
 from vllm.models.minimax_m3.common.indexer import (
     MiniMaxM3IndexerBackend,
     MiniMaxM3IndexerImpl,
@@ -107,19 +107,18 @@ class MiniMaxM3IndexerFlashInferImpl(MiniMaxM3IndexerImpl):
         self,
         index_query: torch.Tensor,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        indexer_backend = get_attention_backend(self.index_cache.prefix)
+        if indexer_backend is None:
             return None, None  # profiling run; caches unbound
-        md = attn_metadata[self.index_cache.prefix]
-        assert isinstance(md, MiniMaxM3IndexerFlashInferBackend)
+        assert isinstance(indexer_backend, MiniMaxM3IndexerFlashInferBackend)
 
-        num_tokens = md.num_actual_tokens
+        num_tokens = indexer_backend.num_actual_tokens
         index_q = index_query[:num_tokens].view(
             -1, self.num_index_heads, self.index_head_dim
         )
         if index_q.dtype == torch.float8_e4m3fn and not _PROXY_TAKES_FP8_Q:
             index_q = index_q.to(torch.bfloat16)
-        if _PROXY_TAKES_FP8_Q and md.num_prefills > 0:
+        if _PROXY_TAKES_FP8_Q and indexer_backend.num_prefills > 0:
             # flashinfer 0.7.3's SM90 msa_proxy_score can read up to 127 rows
             # past the end of q on prefill; keep that read in bounds.
             padded = index_q.new_empty((num_tokens + 127, *index_q.shape[1:]))
@@ -136,12 +135,12 @@ class MiniMaxM3IndexerFlashInferImpl(MiniMaxM3IndexerImpl):
         scores = msa_proxy_score(
             index_q,
             k_pages,
-            md.proxy_cu_seqlens_q,
-            page_table=md.proxy_page_table,
-            seqused_k=md.proxy_seqused_k,
+            indexer_backend.proxy_cu_seqlens_q,
+            page_table=indexer_backend.proxy_page_table,
+            seqused_k=indexer_backend.proxy_seqused_k,
             causal=True,
-            max_seqlen_q=md.proxy_max_seqlen_q,
-            max_k_tiles=md.max_k_tiles,
+            max_seqlen_q=indexer_backend.proxy_max_seqlen_q,
+            max_k_tiles=indexer_backend.max_k_tiles,
         )
 
         # Per-token valid-page counts carry both the causal clamp and the
@@ -149,12 +148,14 @@ class MiniMaxM3IndexerFlashInferImpl(MiniMaxM3IndexerImpl):
         # afterwards: no selected index can exceed its own token's extent, and
         # the ascending, -1-tail-padded contract holds by construction.
         # Both clamped so msa_topk_select's force-region checks cannot raise.
-        force_begin = min(self.init_blocks, md.max_k_tiles, self.topk_blocks)
+        force_begin = min(
+            self.init_blocks, indexer_backend.max_k_tiles, self.topk_blocks
+        )
         force_end = min(self.local_blocks, self.topk_blocks - force_begin)
         msa_topk_select(
             scores,
             self.topk_blocks,
-            num_valid_pages=md.num_valid_pages,
+            num_valid_pages=indexer_backend.num_valid_pages,
             force_begin_blocks=force_begin,
             force_end_blocks=force_end,
             output=buf[:num_tokens],

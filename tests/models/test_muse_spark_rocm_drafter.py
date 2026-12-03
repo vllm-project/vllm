@@ -256,7 +256,7 @@ def test_layer_guards_accept_the_tiny_draft(tiny_draft) -> None:
 
 
 class DraftStep:
-    """One draft step: real attention metadata of the draft layers' KV cache
+    """One draft step: real attention backends of the draft layers' KV cache
     groups (`groups`: the layers split in that many groups, each with its own
     block table and slot mapping, as vLLM's hybrid allocator can place them), KV
     caches with random context keys, and the query rows of DSpark (7 a request)."""
@@ -287,7 +287,7 @@ class DraftStep:
             torch.arange(num_reqs, device=device),
             torch.tensor(query_lens, device=device),
         )
-        self.metadata: dict[str, Any] = {}
+        self.attn_backends: dict[str, Any] = {}
         self.slots: dict[str, torch.Tensor] = {}
         num_blocks = 0
         for gi in range(groups):
@@ -305,10 +305,12 @@ class DraftStep:
                 bt[req, self.positions // 16].long() * 16 + self.positions % 16
             )
             num_blocks = max(num_blocks, int(bt.max()) + 1)
-            md = AiterFlashAttentionBackend(tiny.spec, names, tiny.vllm_config, device)
-            md.prepare(common)
+            backend = AiterFlashAttentionBackend(
+                tiny.spec, names, tiny.vllm_config, device
+            )
+            backend.prepare(common)
             for name in names:
-                self.metadata[name] = md
+                self.attn_backends[name] = backend
                 self.slots[name] = common.slot_mapping
         self.kv_caches: dict[str, torch.Tensor] = {}
         self.kv_init: dict[str, torch.Tensor] = {}
@@ -341,7 +343,7 @@ class DraftStep:
         with (
             set_current_vllm_config(tiny.vllm_config),
             set_forward_context(
-                self.metadata,
+                self.attn_backends,
                 tiny.vllm_config,
                 num_tokens=self.tokens,
                 cudagraph_runtime_mode=mode,
@@ -396,6 +398,8 @@ class _StockDraftKernel:
         return launch
 
     def _run(self, S: int, a: dict) -> None:
+        from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
+
         model, names = self.tiny.model, self.tiny.names
         layers = model.layers
         rows = QUERY_ROWS * (S // 8)
@@ -442,13 +446,14 @@ class _StockDraftKernel:
             assert torch.equal(
                 f32(tab[i][8]), effective_norm_weight_fp32(layer.pre_ffn_norm)
             )
-            md, _, kv_cache, _ = get_attention_context(names[i])
+            backend, _, kv_cache, _ = get_attention_context(names[i])
+            assert isinstance(backend, AiterFlashAttentionBackend)
             assert desc[i][:5] == [
                 q,
                 kv_cache.data_ptr(),
                 kv_cache.stride(0),
-                md.block_table.data_ptr(),
-                md.seq_lens.data_ptr(),
+                backend.block_table.data_ptr(),
+                backend.seq_lens.data_ptr(),
             ]
             assert desc[i][8] == rows // QUERY_ROWS
         assert (

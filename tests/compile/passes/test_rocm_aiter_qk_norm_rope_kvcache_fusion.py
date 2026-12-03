@@ -187,7 +187,7 @@ class QKNormRoPEKVCacheTestModel(torch.nn.Module):
             self.kv_cache_spec, [self.attn.layer_name], vllm_config, device
         )
 
-    def build_attn_metadata(self, batch_size: int, layout: KVCacheLayout) -> Any:
+    def prepare_backend(self, batch_size: int, layout: KVCacheLayout) -> Any:
         batch_spec = BatchSpec(seq_lens=[1] * batch_size, query_lens=[1] * batch_size)
         common_attn_metadata = create_common_attn_metadata(
             batch_spec, self.block_size, self.device, arange_block_indices=True
@@ -406,8 +406,8 @@ def test_muse_qk_norm_rope_cache_fuses_all_token_counts(
 
         with set_forward_context(None, vllm_config):
             context = get_forward_context()
-            metadata = model.build_attn_metadata(num_tokens, KVCacheLayout.LBHNC)
-            context.slot_mapping = {model.layer_name: metadata.slot_mapping}
+            layer_backend = model.prepare_backend(num_tokens, KVCacheLayout.LBHNC)
+            context.slot_mapping = {model.layer_name: layer_backend.slot_mapping}
             expected = model(qkv, positions)
             expected_cache = model.attn.kv_cache.clone()
 
@@ -415,8 +415,8 @@ def test_muse_qk_norm_rope_cache_fuses_all_token_counts(
         torch._dynamo.mark_dynamic(positions, 0)
         with set_forward_context(None, vllm_config):
             context = get_forward_context()
-            metadata = model.build_attn_metadata(num_tokens, KVCacheLayout.LBHNC)
-            context.slot_mapping = {model.layer_name: metadata.slot_mapping}
+            layer_backend = model.prepare_backend(num_tokens, KVCacheLayout.LBHNC)
+            context.slot_mapping = {model.layer_name: layer_backend.slot_mapping}
             actual = torch.compile(model, backend=backend)(qkv, positions)
             actual_cache = model.attn.kv_cache.clone()
 
@@ -575,9 +575,9 @@ def _run_qk_norm_rope_kvcache_fusion_test(
         # Run unfused (eager) forward
         with set_forward_context(None, vllm_config):
             forward_context = get_forward_context()
-            attn_metadata = model.build_attn_metadata(num_tokens, kv_layout)
+            layer_backend = model.prepare_backend(num_tokens, kv_layout)
             forward_context.slot_mapping = {
-                model.layer_name: attn_metadata.slot_mapping
+                model.layer_name: layer_backend.slot_mapping
             }
             q_unfused, k_unfused, v_unfused, dummy = model(qkv_unfused, pos_unfused)
             attn_layer = forward_context.no_compile_layers[model.layer_name]
@@ -590,9 +590,9 @@ def _run_qk_norm_rope_kvcache_fusion_test(
         with set_forward_context(None, vllm_config):
             model_fused = torch.compile(model, backend=backend)
             forward_context = get_forward_context()
-            attn_metadata = model_fused.build_attn_metadata(num_tokens, kv_layout)
+            layer_backend = model_fused.prepare_backend(num_tokens, kv_layout)
             forward_context.slot_mapping = {
-                model.layer_name: attn_metadata.slot_mapping
+                model.layer_name: layer_backend.slot_mapping
             }
             q_fused, k_fused, v_fused, dummy = model_fused(qkv, pos)
             attn_layer = forward_context.no_compile_layers[model.layer_name]

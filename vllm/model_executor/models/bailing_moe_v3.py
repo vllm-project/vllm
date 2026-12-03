@@ -878,26 +878,26 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
         core_attn_out: torch.Tensor,
     ) -> None:
         forward_context = get_forward_context()
-        attn_metadata_map = forward_context.attn_metadata
-        if attn_metadata_map is None:
+        attn_backends = forward_context.attn_backends
+        if attn_backends is None:
             return
 
-        assert isinstance(attn_metadata_map, dict)
-        attn_metadata = attn_metadata_map.get(self.prefix)
-        if attn_metadata is None:
+        assert isinstance(attn_backends, dict)
+        backend = attn_backends.get(self.prefix)
+        if backend is None:
             # Profile/warmup dummy runs skip mamba-family metadata.
             return
-        assert isinstance(attn_metadata, GDNAttentionBackend)
-        has_initial_state = attn_metadata.has_initial_state
-        spec_query_start_loc = attn_metadata.spec_query_start_loc
-        query_start_loc = attn_metadata.non_spec_query_start_loc
-        spec_state_indices = attn_metadata.spec_state_indices_tensor
-        state_indices = attn_metadata.non_spec_state_indices_tensor
-        spec_sequence_masks = attn_metadata.spec_sequence_masks
-        spec_token_indx = attn_metadata.spec_token_indx
-        non_spec_token_indx = attn_metadata.non_spec_token_indx
-        num_accepted_tokens = attn_metadata.num_accepted_tokens
-        num_actual_tokens = attn_metadata.num_actual_tokens
+        assert isinstance(backend, GDNAttentionBackend)
+        has_initial_state = backend.has_initial_state
+        spec_query_start_loc = backend.spec_query_start_loc
+        query_start_loc = backend.non_spec_query_start_loc
+        spec_state_indices = backend.spec_state_indices_tensor
+        state_indices = backend.non_spec_state_indices_tensor
+        spec_sequence_masks = backend.spec_sequence_masks
+        spec_token_indx = backend.spec_token_indx
+        non_spec_token_indx = backend.non_spec_token_indx
+        num_accepted_tokens = backend.num_accepted_tokens
+        num_actual_tokens = backend.num_actual_tokens
         conv_state, recurrent_state = self.kv_cache
         recurrent_state_active = recurrent_state[..., : self.head_dim]
         if not is_conv_state_dim_first():
@@ -912,8 +912,8 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
 
         spec_only = (
             spec_sequence_masks is not None
-            and attn_metadata.num_prefills == 0
-            and attn_metadata.num_decodes == 0
+            and backend.num_prefills == 0
+            and backend.num_decodes == 0
         )
         if spec_sequence_masks is not None:
             assert spec_token_indx is not None
@@ -979,9 +979,7 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
                 q_conv_weights,
                 self.q_conv1d.bias,
                 activation="silu",
-                conv_state_indices=spec_state_indices[:, 0][
-                    : attn_metadata.num_spec_decodes
-                ],
+                conv_state_indices=spec_state_indices[:, 0][: backend.num_spec_decodes],
                 num_accepted_tokens=num_accepted_tokens,
                 query_start_loc=spec_query_start_loc,
                 max_query_len=spec_state_indices.size(-1),
@@ -993,9 +991,7 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
                 k_conv_weights,
                 self.k_conv1d.bias,
                 activation="silu",
-                conv_state_indices=spec_state_indices[:, 0][
-                    : attn_metadata.num_spec_decodes
-                ],
+                conv_state_indices=spec_state_indices[:, 0][: backend.num_spec_decodes],
                 num_accepted_tokens=num_accepted_tokens,
                 query_start_loc=spec_query_start_loc,
                 max_query_len=spec_state_indices.size(-1),
@@ -1007,9 +1003,7 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
                 v_conv_weights,
                 self.v_conv1d.bias,
                 activation="silu",
-                conv_state_indices=spec_state_indices[:, 0][
-                    : attn_metadata.num_spec_decodes
-                ],
+                conv_state_indices=spec_state_indices[:, 0][: backend.num_spec_decodes],
                 num_accepted_tokens=num_accepted_tokens,
                 query_start_loc=spec_query_start_loc,
                 max_query_len=spec_state_indices.size(-1),
@@ -1018,7 +1012,7 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
         else:
             q_spec = k_spec = v_spec = None
 
-        if attn_metadata.num_prefills > 0:
+        if backend.num_prefills > 0:
             assert q_proj_states_non_spec is not None
             assert k_proj_states_non_spec is not None
             assert v_proj_states_non_spec is not None
@@ -1031,7 +1025,7 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
                 has_initial_state=has_initial_state,
                 cache_indices=state_indices,
                 query_start_loc=query_start_loc,
-                metadata=attn_metadata,
+                metadata=backend,
             ).transpose(0, 1)
             k = causal_conv1d_fn(
                 k_proj_states_non_spec.transpose(0, 1),
@@ -1042,7 +1036,7 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
                 has_initial_state=has_initial_state,
                 cache_indices=state_indices,
                 query_start_loc=query_start_loc,
-                metadata=attn_metadata,
+                metadata=backend,
             ).transpose(0, 1)
             v = causal_conv1d_fn(
                 v_proj_states_non_spec.transpose(0, 1),
@@ -1053,9 +1047,9 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
                 has_initial_state=has_initial_state,
                 cache_indices=state_indices,
                 query_start_loc=query_start_loc,
-                metadata=attn_metadata,
+                metadata=backend,
             ).transpose(0, 1)
-        elif attn_metadata.num_decodes > 0:
+        elif backend.num_decodes > 0:
             assert q_proj_states_non_spec is not None
             assert k_proj_states_non_spec is not None
             assert v_proj_states_non_spec is not None
@@ -1115,7 +1109,7 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
                 scale=self.head_dim**-0.5,
                 initial_state=recurrent_state_active,
                 inplace_final_state=True,
-                cu_seqlens=spec_query_start_loc[: attn_metadata.num_spec_decodes + 1],
+                cu_seqlens=spec_query_start_loc[: backend.num_spec_decodes + 1],
                 ssm_state_indices=spec_state_indices,
                 num_accepted_tokens=num_accepted_tokens,
                 use_qk_l2norm_in_kernel=True,
@@ -1123,14 +1117,14 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
         else:
             out_spec = None
 
-        if attn_metadata.num_prefills > 0:
+        if backend.num_prefills > 0:
             assert q is not None and k is not None and v is not None
             assert g1_non_spec is not None and beta_non_spec is not None
             assert state_indices is not None
             assert has_initial_state is not None
             initial_state = recurrent_state_active[state_indices].contiguous()
             initial_state.masked_fill_(~has_initial_state[:, None, None, None], 0)
-            checkpoint = attn_metadata.checkpoint
+            checkpoint = backend.checkpoint
             checkpoint_state, checkpoint_offsets = get_triton_kda_checkpoint_buffer(
                 checkpoint, self._triton_checkpoint_spec, initial_state.shape[0]
             )
@@ -1171,7 +1165,7 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
                         cu_seqlens=query_start_loc,
                     )
             recurrent_state_active[state_indices] = last_state
-        elif attn_metadata.num_decodes > 0:
+        elif backend.num_decodes > 0:
             assert q is not None and k is not None and v is not None
             assert g1_non_spec is not None and beta_non_spec is not None
             assert state_indices is not None
@@ -1186,7 +1180,7 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
                 use_qk_l2norm_in_kernel=True,
                 safe_gate=self.safe_gate,
                 lower_bound=self.lower_bound,
-                cu_seqlens=query_start_loc[: attn_metadata.num_decodes + 1],
+                cu_seqlens=query_start_loc[: backend.num_decodes + 1],
                 ssm_state_indices=state_indices,
             )
         else:

@@ -259,7 +259,7 @@ class ModelState(ABC):
         kv_cache_config: KVCacheConfig,
         for_capture: bool = False,
         ubatch_idx: int = 0,
-    ) -> dict[str, Any]:
+    ) -> dict[str, AttentionBackend]:
         raise NotImplementedError
 
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:

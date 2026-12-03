@@ -90,21 +90,21 @@ class FlashWindowIndexer(nn.Module):
 
     def forward(self, hidden_states, q_c, positions, rope=None):
         output = self.topk_indices_buffer[: hidden_states.shape[0]]
-        metadata = get_forward_context().attn_metadata
-        if metadata is None:
+        attn_backends = get_forward_context().attn_backends
+        if attn_backends is None:
             return output.fill_(-1)
-        if not isinstance(metadata, dict):
-            raise TypeError("Flash SWA requires per-layer metadata")
-        meta: Any = metadata[self.attention_prefix]
-        if meta.num_actual_tokens == 0 or meta.seq_lens.numel() == 0:
+        if not isinstance(attn_backends, dict):
+            raise TypeError("Flash SWA requires per-layer attention backends")
+        backend: Any = attn_backends[self.attention_prefix]
+        if backend.num_actual_tokens == 0 or backend.seq_lens.numel() == 0:
             return output.fill_(-1)
-        num_requests = meta.query_start_loc.numel() - 1
+        num_requests = backend.query_start_loc.numel() - 1
         _window_indices_kernel[(output.shape[0],)](
             output,
-            meta.query_start_loc,
-            meta.seq_lens,
+            backend.query_start_loc,
+            backend.seq_lens,
             num_requests,
-            meta.num_actual_tokens,
+            backend.num_actual_tokens,
             output.stride(0),
             self.window,
             output.shape[1],

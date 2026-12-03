@@ -211,10 +211,10 @@ class SdsaFixture:
             block_table_tensor=self.table[: spec.batch_size],
             slot_mapping=slots,
         )
-        self.metadata = {}  # a host sync here fails a test that forbids them
+        self.attn_backends = {}  # a host sync here fails a test that forbids them
         for name, instance in zip(self.names, self.backends):
             gsd.with_gpu_sync_check(instance.prepare)(common)
-            self.metadata[name] = instance
+            self.attn_backends[name] = instance
         rows, new_keys = len(request), self.history[self.request, position]
         self.inputs[:rows, 0, :128] = grid_keys(rows, 128)  # the indexer query
         self.inputs[:rows, 0, 128:] = new_keys[:, :128]
@@ -229,7 +229,9 @@ class SdsaFixture:
             if indexer_query is not None:
                 inputs[0].fill_(indexer_query)
             mapping = self.slot_mapping
-            with set_forward_context(self.metadata, self.config, slot_mapping=mapping):
+            with set_forward_context(
+                self.attn_backends, self.config, slot_mapping=mapping
+            ):
                 self.check(inputs, self.layer(*inputs))
 
     def check(self, inputs: list[torch.Tensor], output: torch.Tensor) -> None:
@@ -279,7 +281,7 @@ class SdsaFixture:
         decode row's are in topk_indices; a prefill row's are its group's union
         of cache slots, filtered by its mask row (union core), or its own slots
         (token and FA4 cores). The buffers are then poisoned."""
-        layer, indexer = self.layer, self.metadata[self.names[0]]
+        layer, indexer = self.layer, self.attn_backends[self.names[0]]
         assert isinstance(indexer, backend.SdsaIndexerBackend)
         selected = torch.full((rows, self.sdsa.top_k), -1, device="cuda")
         decodes = indexer.num_decodes * indexer.decode_rows
@@ -436,7 +438,7 @@ def test_decode_cudagraph_replays_changed_metadata(
         stream.wait_stream(torch.cuda.current_stream())
         replay = dict(cudagraph_runtime_mode=CUDAGraphMode.FULL, batch_descriptor=batch)
         forward = set_forward_context(
-            fixture.metadata, worker, slot_mapping=fixture.slot_mapping, **replay
+            fixture.attn_backends, worker, slot_mapping=fixture.slot_mapping, **replay
         )
         with torch.cuda.stream(stream), forward:
             if index == 0:  # captures the graph

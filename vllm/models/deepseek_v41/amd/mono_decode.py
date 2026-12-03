@@ -684,24 +684,26 @@ class MonoDecodeLayer:
         if not is_forward_context_available():
             return "no forward context", None, None
         fc = get_forward_context()
-        md = fc.attn_metadata
+        attn_backends = fc.attn_backends
         attn = layer.attn
         swa, comp = None, None
-        if isinstance(md, dict):
+        if isinstance(attn_backends, dict):
             swa = cast(
                 "DeepseekV41ROCMAiterSparseSWABackend | None",
-                md.get(attn.swa_cache_layer.prefix),
+                attn_backends.get(attn.swa_cache_layer.prefix),
             )
             if attn.compressed_cache_prefix is not None:
                 comp = cast(
                     "DeepseekV4SparseMLABackend | None",
-                    md.get(attn.compressed_cache_prefix),
+                    attn_backends.get(attn.compressed_cache_prefix),
                 )
         why = None
         if fc.cudagraph_runtime_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL):
             # a PIECEWISE (breakable) capture is replayed for mixed batches too
             why = f"{fc.cudagraph_runtime_mode} step"
-        elif not isinstance(md, dict):  # a profile / dummy run, or DBO ubatches
+        elif not isinstance(
+            attn_backends, dict
+        ):  # a profile / dummy run, or DBO ubatches
             why = "no attention metadata"
         elif swa is None:
             why = "layer metadata missing"

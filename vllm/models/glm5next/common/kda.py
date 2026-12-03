@@ -763,7 +763,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         conv_bias: torch.Tensor | None,
         conv_state: torch.Tensor,
         cache_indices: torch.Tensor,
-        attn_metadata: GDNAttentionBackend,
+        backend: GDNAttentionBackend,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """The q|k|v short conv (+ SiLU) of a chunked-prefill step, with the
         conv-state update, as (q, k, v).
@@ -788,11 +788,11 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         they weigh as one prefill token each here instead of six; such steps
         carry few of them.
         """
-        assert attn_metadata.non_spec_query_start_loc is not None
-        assert attn_metadata.has_initial_state is not None
+        assert backend.non_spec_query_start_loc is not None
+        assert backend.has_initial_state is not None
         if self.kda_prefill_conv == "planar" and planar_conv_pays_off(
-            attn_metadata.num_prefill_tokens,
-            attn_metadata.num_decodes,
+            backend.num_prefill_tokens,
+            backend.num_decodes,
             self.local_num_heads,
         ):
             planes = causal_conv1d_planar(
@@ -800,9 +800,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 conv_weights,
                 conv_bias,
                 conv_state,
-                query_start_loc=attn_metadata.non_spec_query_start_loc,
+                query_start_loc=backend.non_spec_query_start_loc,
                 cache_indices=cache_indices,
-                has_initial_state=attn_metadata.has_initial_state,
+                has_initial_state=backend.has_initial_state,
                 activation="silu",
             )
             return planes[0], planes[1], planes[2]
@@ -812,10 +812,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             conv_bias,
             activation="silu",
             conv_states=conv_state,
-            has_initial_state=attn_metadata.has_initial_state,
+            has_initial_state=backend.has_initial_state,
             cache_indices=cache_indices,
-            query_start_loc=attn_metadata.non_spec_query_start_loc,
-            metadata=attn_metadata,
+            query_start_loc=backend.non_spec_query_start_loc,
+            metadata=backend,
         ).transpose(0, 1)
         q, k, v = qkv.split(self.local_projection_size, dim=-1)
         return q, k, v
@@ -1104,31 +1104,29 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         g2: torch.Tensor,
     ) -> None:
         forward_context = get_forward_context()
-        attn_metadata_raw = forward_context.attn_metadata
+        attn_backends = forward_context.attn_backends
 
-        if attn_metadata_raw is None:
+        if attn_backends is None:
             return
 
-        assert isinstance(attn_metadata_raw, dict)
-        attn_metadata_narrowed = attn_metadata_raw.get(self.prefix)
-        if attn_metadata_narrowed is None:
+        assert isinstance(attn_backends, dict)
+        backend = attn_backends.get(self.prefix)
+        if backend is None:
             # Profile/warmup dummy runs may omit mamba-family metadata.
             return
-        assert isinstance(attn_metadata_narrowed, GDNAttentionBackend)
-        has_initial_state = attn_metadata_narrowed.has_initial_state
-        non_spec_query_start_loc = attn_metadata_narrowed.non_spec_query_start_loc
-        non_spec_state_indices_tensor = (
-            attn_metadata_narrowed.non_spec_state_indices_tensor
-        )  # noqa: E501
-        num_actual_tokens = attn_metadata_narrowed.num_actual_tokens
+        assert isinstance(backend, GDNAttentionBackend)
+        has_initial_state = backend.has_initial_state
+        non_spec_query_start_loc = backend.non_spec_query_start_loc
+        non_spec_state_indices_tensor = backend.non_spec_state_indices_tensor  # noqa: E501
+        num_actual_tokens = backend.num_actual_tokens
         # Spec-decode metadata (all None when speculative decoding is disabled).
-        spec_sequence_masks = attn_metadata_narrowed.spec_sequence_masks
-        spec_query_start_loc = attn_metadata_narrowed.spec_query_start_loc
-        spec_state_indices_tensor = attn_metadata_narrowed.spec_state_indices_tensor
-        spec_token_indx = attn_metadata_narrowed.spec_token_indx
-        non_spec_token_indx = attn_metadata_narrowed.non_spec_token_indx
-        num_accepted_tokens = attn_metadata_narrowed.num_accepted_tokens
-        num_spec_decodes = attn_metadata_narrowed.num_spec_decodes
+        spec_sequence_masks = backend.spec_sequence_masks
+        spec_query_start_loc = backend.spec_query_start_loc
+        spec_state_indices_tensor = backend.spec_state_indices_tensor
+        spec_token_indx = backend.spec_token_indx
+        non_spec_token_indx = backend.non_spec_token_indx
+        num_accepted_tokens = backend.num_accepted_tokens
+        num_spec_decodes = backend.num_spec_decodes
         use_spec = spec_sequence_masks is not None and num_spec_decodes > 0
         # Safe-gate checkpoints use the bounded sigmoid variant.
         safe_gate = self.kda_safe_gate
@@ -1156,7 +1154,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         conv_bias = self.conv1d.bias
 
         num_fused_decodes = self._flashinfer_decode_rows(
-            attn_metadata_narrowed,
+            backend,
             qkv_proj_states,
             g1,
             beta,
@@ -1165,7 +1163,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             conv_state,
             recurrent_state,
         )
-        if num_fused_decodes and attn_metadata_narrowed.num_prefills == 0:
+        if num_fused_decodes and backend.num_prefills == 0:
             return
 
         # Split projections / gating into spec (draft-verify) and non-spec token
@@ -1231,10 +1229,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             assert non_spec_state_indices_tensor is not None
             conv_cache_indices = non_spec_state_indices_tensor.clone()
             conv_cache_indices[:num_fused_decodes] = NULL_BLOCK_ID
-            prefill_query_start_loc = attn_metadata_narrowed.prefill_query_start_loc
-            prefill_state_indices = attn_metadata_narrowed.prefill_state_indices
-            prefill_has_initial_state = attn_metadata_narrowed.prefill_has_initial_state
-        if attn_metadata_narrowed.num_prefills > 0:
+            prefill_query_start_loc = backend.prefill_query_start_loc
+            prefill_state_indices = backend.prefill_state_indices
+            prefill_has_initial_state = backend.prefill_has_initial_state
+        if backend.num_prefills > 0:
             assert qkv_ns is not None
             assert conv_cache_indices is not None
             q_ns, k_ns, v_ns = self._prefill_conv(
@@ -1243,13 +1241,11 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 conv_bias,
                 conv_state,
                 conv_cache_indices,
-                attn_metadata_narrowed,
+                backend,
             )
-        elif attn_metadata_narrowed.num_decodes > 0:
+        elif backend.num_decodes > 0:
             assert non_spec_state_indices_tensor is not None
-            decode_conv_indices = non_spec_state_indices_tensor[
-                : attn_metadata_narrowed.num_decodes
-            ]
+            decode_conv_indices = non_spec_state_indices_tensor[: backend.num_decodes]
             qkv_ns = causal_conv1d_update(
                 qkv_ns,
                 conv_state,
@@ -1306,7 +1302,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # layer output buffer; the chunked prefill kernel cannot, so this
         # stays None there and the merge copy below runs as before.
         ns_out = None
-        if attn_metadata_narrowed.num_prefills > 0:
+        if backend.num_prefills > 0:
             assert q_ns is not None and k_ns is not None and v_ns is not None
             assert g1_ns is not None and beta_ns is not None
             assert prefill_query_start_loc is not None
@@ -1334,9 +1330,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     state_indices=prefill_state_indices,
                     has_initial_state=prefill_has_initial_state,
                     cu_seqlens=prefill_query_start_loc,
-                    metadata=attn_metadata_narrowed,
+                    metadata=backend,
                     out=ns_out,
-                    checkpoint=attn_metadata_narrowed.checkpoint,
+                    checkpoint=backend.checkpoint,
                     raw_qkv=raw_qkv_ns,
                     conv_state=conv_state,
                 )
@@ -1355,14 +1351,14 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                             initial_state=initial_state,
                             cu_seqlens=prefill_query_start_loc,
                             out=ns_out,
-                            checkpoint=attn_metadata_narrowed.checkpoint,
+                            checkpoint=backend.checkpoint,
                             raw_qkv=raw_qkv_ns,
                             conv_state=conv_state,
                             recurrent_state=recurrent_state,
                         )
                     )
                 else:
-                    checkpoint = attn_metadata_narrowed.checkpoint
+                    checkpoint = backend.checkpoint
                     checkpoint_state, checkpoint_offsets = (
                         get_triton_kda_checkpoint_buffer(
                             checkpoint,
@@ -1405,7 +1401,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 scatter_states(
                     recurrent_state, last_recurrent_state, prefill_state_indices
                 )
-        elif attn_metadata_narrowed.num_decodes > 0:
+        elif backend.num_decodes > 0:
             assert non_spec_query_start_loc is not None
             assert non_spec_state_indices_tensor is not None
             # Plain decode step (no spec tokens): token order is dense, so the
@@ -1422,9 +1418,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 beta=beta_ns,
                 initial_state=recurrent_state,
                 use_qk_l2norm_in_kernel=True,
-                cu_seqlens=non_spec_query_start_loc[
-                    : attn_metadata_narrowed.num_decodes + 1
-                ],
+                cu_seqlens=non_spec_query_start_loc[: backend.num_decodes + 1],
                 ssm_state_indices=non_spec_state_indices_tensor,
                 out=ns_out,
                 sigmoid_beta=True,

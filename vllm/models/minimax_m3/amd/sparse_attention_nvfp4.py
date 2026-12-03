@@ -12,7 +12,7 @@ from typing import Any, ClassVar
 import torch
 
 from vllm.config.cache import CacheDType
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend
 from vllm.models.minimax_m3.common.sparse_attention import (
     MiniMaxM3SparseBackend,
     MiniMaxM3SparseImpl,
@@ -115,14 +115,13 @@ class MiniMaxM3SparseRocmNvfp4Impl(MiniMaxM3SparseImpl):
             minimax_m3_nvfp4_sparse_decode_fly,
         )
 
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        backend = get_attention_backend(layer.layer_name)  # type: ignore[attr-defined]
+        if backend is None:
             return output  # profiling run; caches unbound
-        md = attn_metadata[layer.layer_name]  # type: ignore[attr-defined]
-        assert isinstance(md, MiniMaxM3SparseBackend)
+        assert isinstance(backend, MiniMaxM3SparseBackend)
 
-        nd = md.num_decode_tokens
-        num_tokens = md.num_actual_tokens
+        nd = backend.num_decode_tokens
+        num_tokens = backend.num_actual_tokens
         topk = layer.topk_indices_buffer  # type: ignore[attr-defined]
         assert topk is not None
         q = query[:num_tokens].view(-1, self.num_heads, self.head_size)
@@ -130,8 +129,8 @@ class MiniMaxM3SparseRocmNvfp4Impl(MiniMaxM3SparseImpl):
         k_scale = layer._k_scale  # type: ignore[attr-defined]
         v_scale = layer._v_scale  # type: ignore[attr-defined]
 
-        if md.num_decodes > 0:
-            d = md.decode
+        if backend.num_decodes > 0:
+            d = backend.decode
             assert d is not None
             minimax_m3_nvfp4_sparse_decode_fly(
                 q[:nd].contiguous(),
@@ -145,8 +144,8 @@ class MiniMaxM3SparseRocmNvfp4Impl(MiniMaxM3SparseImpl):
                 v_scale=v_scale,
                 decode_query_len=d.decode_query_len,
             )
-        if md.num_prefills > 0:
-            p = md.prefill
+        if backend.num_prefills > 0:
+            p = backend.prefill
             assert p is not None
             assert p.query_req_id is not None and p.query_abs_pos is not None
             minimax_m3_nvfp4_sparse_prefill(
@@ -180,12 +179,12 @@ class MiniMaxM3SparseRocmNvfp4Impl(MiniMaxM3SparseImpl):
             minimax_m3_nvfp4_sparse_decode_fly,
         )
 
-        md = get_forward_context().attn_metadata[layer.layer_name]  # type: ignore[attr-defined,index]
-        assert isinstance(md, MiniMaxM3SparseBackend)
-        assert md.num_prefills == 0 and md.num_decodes > 0
-        d = md.decode
+        backend = get_attention_backend(layer.layer_name)  # type: ignore[attr-defined]
+        assert isinstance(backend, MiniMaxM3SparseBackend)
+        assert backend.num_prefills == 0 and backend.num_decodes > 0
+        d = backend.decode
         assert d is not None
-        nd = md.num_decode_tokens
+        nd = backend.num_decode_tokens
         topk = layer.topk_indices_buffer  # type: ignore[attr-defined]
         assert topk is not None
         q = query[:nd].view(-1, self.num_heads, self.head_size)

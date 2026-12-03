@@ -1395,10 +1395,10 @@ class Platform:
     def enable_multi_stream_overlap(
         cls,
         aux_stream_list: list[torch.cuda.Stream] | None,
-        attn_metadata: object,
+        attn_backends: object,
     ) -> bool:
         """Whether the current platform should enable multi-stream overlap
-        for the given aux streams and attention metadata."""
+        for the given aux streams and the forward's attention backends."""
         return False
 
     @classmethod

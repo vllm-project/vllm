@@ -575,7 +575,7 @@ class SparseMLACommonBackend(MLACommonBackend):
         )
         self._prepare_kernel_state(common_attn_metadata)
         if self.shardq is not None:
-            self.shardq.attn_metadata = self._shardq_state(self.shardq)
+            self.shardq.backend = self._shardq_state(self.shardq)
 
     def _prepare_kernel_state(
         self, common_attn_metadata: "CommonAttentionMetadata"
@@ -1283,14 +1283,14 @@ class SparseMLACommonImpl(MLACommonBaseImpl, SharedTopkIndicesBuffer):
         if self.index_group is not None:
             self.index_group.set_logical_topk_ready(self.index_group_index)
 
-    def prepare_for_batch(self, attn_metadata: SparseMLACommonBackend | None) -> None:
+    def prepare_for_batch(self, backend: SparseMLACommonBackend | None) -> None:
         if self.index_group is not None:
-            self.index_group.prepare_for_batch(self.index_group_index, attn_metadata)
+            self.index_group.prepare_for_batch(self.index_group_index, backend)
 
     def _convert_logical_to_physical_topk(
         self,
         logical_topk_indices: torch.Tensor,
-        attn_metadata: Any,
+        backend: Any,
         *,
         block_stride_rows: int | None,
         return_valid_counts: bool,
@@ -1301,7 +1301,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl, SharedTopkIndicesBuffer):
         return group.convert_logical_to_physical_topk(
             self.index_group_index,
             logical_topk_indices,
-            attn_metadata,
+            backend,
             block_stride_rows=block_stride_rows,
             return_valid_counts=return_valid_counts,
         )

@@ -91,7 +91,7 @@ GraphKey = tuple[int, int, int, int]
 # A metadata build branch: (KV-cache group index, attention group) pairs.
 Branch = list[tuple[int, AttentionGroup]]
 # Builds the metadata of the attention groups it is given.
-BuildFn = Callable[[list[list[AttentionGroup]]], dict[str, Any]]
+BuildFn = Callable[[list[list[AttentionGroup]]], dict[str, AttentionBackend]]
 # The step state a recorded build left on each backend instance.
 InstanceStates = list[tuple[AttentionBackend, dict[str, Any]]]
 
@@ -112,7 +112,8 @@ class AttnMetadataCudaGraphs:
         self._vllm_config = vllm_config
         self._decode_query_len = decode_query_len
         self._graphs: dict[
-            GraphKey, tuple[torch.cuda.CUDAGraph, dict[str, Any], InstanceStates]
+            GraphKey,
+            tuple[torch.cuda.CUDAGraph, dict[str, AttentionBackend], InstanceStates],
         ] = {}
         self._side_streams: list[torch.cuda.Stream] = []
         self._recordable: bool | None = None
@@ -190,9 +191,9 @@ class AttnMetadataCudaGraphs:
         attn_groups: list[list[AttentionGroup]],
         block_tables: Sequence[torch.Tensor],
         build_fn: BuildFn,
-    ) -> dict[str, Any]:
+    ) -> dict[str, AttentionBackend]:
         """Record the build of `key` in the global CUDA graph pool, which the
-        FULL forward graphs and memory profiling use; returns its metadata."""
+        FULL forward graphs and memory profiling use; returns its backends."""
         self._forked_build(attn_groups, block_tables, build_fn)
         graph = torch.cuda.CUDAGraph()
         with (
@@ -201,18 +202,14 @@ class AttnMetadataCudaGraphs:
             ) as pool,
             torch.cuda.graph(graph, pool),
         ):
-            attn_metadata = self._forked_build(attn_groups, block_tables, build_fn)
-        instances = {
-            id(entry): entry
-            for entry in attn_metadata.values()
-            if isinstance(entry, AttentionBackend)
-        }
-        states = [(entry, dict(vars(entry))) for entry in instances.values()]
-        self._graphs[key] = (graph, attn_metadata, states)
-        return attn_metadata
+            attn_backends = self._forked_build(attn_groups, block_tables, build_fn)
+        instances = {id(backend): backend for backend in attn_backends.values()}
+        states = [(backend, dict(vars(backend))) for backend in instances.values()]
+        self._graphs[key] = (graph, attn_backends, states)
+        return attn_backends
 
-    def replay(self, key: GraphKey) -> dict[str, Any] | None:
-        """Replay the build of `key` and return its metadata, or None if the
+    def replay(self, key: GraphKey) -> dict[str, AttentionBackend] | None:
+        """Replay the build of `key` and return its backends, or None if the
         key was not recorded."""
         entry = self._graphs.get(key)
         if entry is None:
@@ -221,18 +218,18 @@ class AttnMetadataCudaGraphs:
                 "attention-metadata build; building it eagerly."
             )
             return None
-        graph, attn_metadata, states = entry
+        graph, attn_backends, states = entry
         graph.replay()
         for instance, state in states:
             vars(instance).update(state)
-        return attn_metadata
+        return attn_backends
 
     def _forked_build(
         self,
         attn_groups: list[list[AttentionGroup]],
         block_tables: Sequence[torch.Tensor],
         build_fn: BuildFn,
-    ) -> dict[str, Any]:
+    ) -> dict[str, AttentionBackend]:
         """Build the attention groups as concurrent branches on side streams.
 
         The groups share only read-only inputs, with two exceptions. The sparse
@@ -268,7 +265,7 @@ class AttnMetadataCudaGraphs:
         while len(self._side_streams) < len(branches):
             self._side_streams.append(torch.cuda.Stream())
         main_stream = current_stream()
-        built: dict[str, Any] = {}
+        built: dict[str, AttentionBackend] = {}
         for stream, (branch, after) in zip(self._side_streams, branches):
             stream.wait_stream(
                 main_stream if after is None else self._side_streams[after]

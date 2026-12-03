@@ -148,22 +148,22 @@ class DepAttention:
 
     def run_wide(self, x, caches, metadata, slot_mapping, q):
         """The attention output [B, 7168] of the normalized rows `x`."""
-        from vllm.forward_context import get_forward_context
+        from vllm.forward_context import get_attention_backend
 
         b = x.shape[0]
         projected = self.projection.run(x, self.projected[:b])
         local = self.local[:b]
         attention = self.attention
         slots = slot_mapping[attention.mla_attn.mla_attn.layer_name]
-        index: Any = get_forward_context().attn_metadata[
+        indexer_backend: Any = get_attention_backend(
             attention.dsa_indexer.k_cache.prefix
-        ]
+        )
         self.core.run(
             projected,
             local,
             cache=caches[0],
             slots=slots,
-            index_slots=index.slot_mapping,
+            index_slots=indexer_backend.slot_mapping,
             metadata=metadata,
             q=q,
         )

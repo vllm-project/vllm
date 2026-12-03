@@ -57,8 +57,9 @@ class ShardQMetadata:
     # CPU view for backends that plan using host sequence-length bounds.
     local_token_ids_cpu: np.ndarray | None = None
     sequence_parallel: bool = False
-    # The step state of this rank's tokens, which run with all heads.
-    attn_metadata: "SparseMLACommonBackend" = field(init=False)
+    # The backend holding the step state of this rank's tokens, which run
+    # with all heads.
+    backend: "SparseMLACommonBackend" = field(init=False)
     # Under DCP, the gathered context this rank's tokens attend instead of the
     # DCP-local caches (vllm.v1.attention.ops.dcp_shardq).
     gathered_context: "DcpShardQContext | None" = None

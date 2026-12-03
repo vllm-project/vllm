@@ -153,7 +153,7 @@ class MLARoPEKVCacheCatTestModel(torch.nn.Module):
             device=device,
         )
 
-    def build_attn_metadata(self, batch_size: int) -> MLACommonBackend:
+    def prepare_backend(self, batch_size: int) -> MLACommonBackend:
         """Prepare the attention backend for a decode batch."""
         batch_spec = BatchSpec(seq_lens=[1] * batch_size, query_lens=[1] * batch_size)
         common_attn_metadata = create_common_attn_metadata(
@@ -344,10 +344,8 @@ def test_mla_rope_kvcache_cat_fusion(
         # Run unfused version
         with set_forward_context(None, vllm_config):
             forward_context = get_forward_context()
-            attn_metadata = model.build_attn_metadata(T)
-            forward_context.slot_mapping = {
-                model.layer_name: attn_metadata.slot_mapping
-            }
+            mla_backend = model.prepare_backend(T)
+            forward_context.slot_mapping = {model.layer_name: mla_backend.slot_mapping}
             q_unfused, kv_c_unfused, k_pe_unfused, dummy = model(
                 qkv_unfused, pos_unfused
             )
@@ -361,10 +359,8 @@ def test_mla_rope_kvcache_cat_fusion(
         with set_forward_context(None, vllm_config):
             model_fused = torch.compile(model, backend=backend)
             forward_context = get_forward_context()
-            attn_metadata = model.build_attn_metadata(T)
-            forward_context.slot_mapping = {
-                model.layer_name: attn_metadata.slot_mapping
-            }
+            mla_backend = model.prepare_backend(T)
+            forward_context.slot_mapping = {model.layer_name: mla_backend.slot_mapping}
             q_fused, kv_c_fused, k_pe_fused, dummy = model_fused(qkv_lora, pos)
             attn_layer = forward_context.no_compile_layers[model.layer_name]
             kv_cache_fused = attn_layer.kv_cache

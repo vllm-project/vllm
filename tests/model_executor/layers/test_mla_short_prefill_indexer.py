@@ -11,6 +11,7 @@ import torch
 import vllm.model_executor.layers.sparse_attn_indexer as sparse_indexer
 import vllm.models.deepseek_v32.attention as deepseek_attention
 from vllm.config import CUDAGraphMode
+from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.model_executor.layers.attention.mla_attention import (
     MLAAttention,
 )
@@ -30,13 +31,13 @@ MLA_LAYER = "model.layers.0.self_attn.attn"
 def test_sparse_attention_refreshes_batch_state_inside_eager_segment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    metadata = SimpleNamespace(num_actual_tokens=1)
+    backend = SimpleNamespace(num_actual_tokens=1)
 
     class BatchStateRefreshed(Exception):
         pass
 
-    def refresh_batch_state(attn_metadata):
-        assert attn_metadata is metadata
+    def refresh_batch_state(batch_backend):
+        assert batch_backend is backend
         raise BatchStateRefreshed
 
     layer = SimpleNamespace(
@@ -51,7 +52,7 @@ def test_sparse_attention_refreshes_batch_state_inside_eager_segment(
     monkeypatch.setattr(
         deepseek_attention,
         "get_attention_context",
-        lambda layer_name: (metadata, None, torch.empty(1), None),
+        lambda layer_name: (backend, None, torch.empty(1), None),
     )
 
     with pytest.raises(BatchStateRefreshed):
@@ -72,7 +73,7 @@ def test_sparse_attention_refreshes_batch_state_inside_eager_segment(
         )
 
 
-def make_indexer_metadata(
+def make_indexer_backend(
     *,
     num_decodes: int = 0,
     num_decode_tokens: int = 0,
@@ -101,8 +102,8 @@ def make_indexer_metadata(
             num_reqs=num_prefills,
         )
         prefill = DeepseekV32IndexerPrefillMetadata(chunks=[chunk])
-    metadata = object.__new__(DeepseekV32IndexerBackend)
-    vars(metadata).update(
+    backend = object.__new__(DeepseekV32IndexerBackend)
+    vars(backend).update(
         seq_lens=torch.empty(0, dtype=torch.int32),
         max_seq_len=2048,
         slot_mapping=slot_mapping,
@@ -114,10 +115,10 @@ def make_indexer_metadata(
         decode=None,
         block_table=None,
     )
-    return metadata
+    return backend
 
 
-def make_mla_metadata(
+def make_mla_backend(
     *,
     route: SparseMLAPrefillRoute = SparseMLAPrefillRoute.DENSE_MHA,
     num_decode_tokens: int = 0,
@@ -158,16 +159,16 @@ def test_short_prefill_updates_k_cache_before_scoring_decision(
         # threshold is one (for example FlashMLA under DCP) still routes this
         # three-token extend through dense prefill attention.
         slot_mapping = slot_mapping[:3]
-    indexer_metadata = make_indexer_metadata(
+    indexer_backend = make_indexer_backend(
         num_decodes=num_decodes,
         num_decode_tokens=num_decode_tokens,
         num_prefills=num_prefills,
         num_prefill_tokens=num_prefill_tokens,
         slot_mapping=slot_mapping,
     )
-    if indexer_metadata.num_decodes:
-        indexer_metadata.decode = object()
-    mla_metadata = make_mla_metadata(
+    if indexer_backend.num_decodes:
+        indexer_backend.decode = object()
+    mla_backend = make_mla_backend(
         route=(
             SparseMLAPrefillRoute.SPARSE_MQA
             if batch_kind == "force_mqa"
@@ -178,16 +179,11 @@ def test_short_prefill_updates_k_cache_before_scoring_decision(
 
     observed: dict[str, object] = {}
 
-    monkeypatch.setattr(
-        sparse_indexer,
-        "get_forward_context",
-        lambda: SimpleNamespace(
-            attn_metadata={
-                INDEXER_LAYER: indexer_metadata,
-                MLA_LAYER: mla_metadata,
-            },
-            cudagraph_runtime_mode=runtime_mode,
-        ),
+    context = ForwardContext(
+        no_compile_layers={},
+        attn_backends={INDEXER_LAYER: indexer_backend, MLA_LAYER: mla_backend},
+        slot_mapping={},
+        cudagraph_runtime_mode=runtime_mode,
     )
     monkeypatch.setattr(
         sparse_indexer.current_platform, "fp8_dtype", lambda: torch.float16
@@ -229,26 +225,27 @@ def test_short_prefill_updates_k_cache_before_scoring_decision(
 
     def run_indexer():
         assert DeepseekV32Attention.supports_dense_mha_prefill
-        return sparse_indexer.sparse_attn_indexer(
-            hidden_states,
-            INDEXER_LAYER,
-            torch.empty(1),
-            torch.full((7, 1), float("inf")),
-            None,
-            k,
-            torch.full((7, 1), float("inf")),
-            128,
-            "ue8m0",
-            2048,
-            4,
-            4096,
-            4096,
-            topk_indices,
-            False,
-            False,
-            False,
-            MLA_LAYER,
-        )
+        with override_forward_context(context):
+            return sparse_indexer.sparse_attn_indexer(
+                hidden_states,
+                INDEXER_LAYER,
+                torch.empty(1),
+                torch.full((7, 1), float("inf")),
+                None,
+                k,
+                torch.full((7, 1), float("inf")),
+                128,
+                "ue8m0",
+                2048,
+                4,
+                4096,
+                4096,
+                topk_indices,
+                False,
+                False,
+                False,
+                MLA_LAYER,
+            )
 
     if should_skip:
         assert run_indexer() is topk_indices
@@ -284,24 +281,15 @@ def test_rocm_short_prefill_skips_indexer_q_and_scoring(
 
     num_tokens, num_heads, nope_dim, rope_dim = 3, 2, 4, 2
     should_skip = batch_kind == "short"
-    mla_metadata = make_mla_metadata(
+    mla_backend = make_mla_backend(
         route={
             "masked_mha": SparseMLAPrefillRoute.MASKED_MHA,
             "force_mqa": SparseMLAPrefillRoute.SPARSE_MQA,
         }.get(batch_kind, SparseMLAPrefillRoute.DENSE_MHA),
         num_decode_tokens=int(batch_kind == "mixed"),
     )
-    mla_metadata.num_actual_tokens = num_tokens
+    mla_backend.num_actual_tokens = num_tokens
     runtime_mode = CUDAGraphMode.FULL if batch_kind == "full" else CUDAGraphMode.NONE
-    monkeypatch.setattr(
-        rocm,
-        "get_forward_context",
-        lambda: SimpleNamespace(
-            attn_metadata={MLA_LAYER: None if batch_kind == "dummy" else mla_metadata},
-            slot_mapping={MLA_LAYER: torch.zeros(num_tokens, dtype=torch.long)},
-            cudagraph_runtime_mode=runtime_mode,
-        ),
-    )
     monkeypatch.setattr(
         torch.cuda,
         "is_current_stream_capturing",
@@ -392,17 +380,24 @@ def test_rocm_short_prefill_skips_indexer_q_and_scoring(
         _compute_uv_out=call("uv_out"),
     )
 
-    index_k = torch.zeros(num_tokens, 4)
-    rocm.DeepseekV32MLAAttention._fused_attention(
-        layer,
-        torch.arange(num_tokens),
-        torch.zeros(num_tokens, 8),
-        torch.zeros(num_tokens, 4),
-        torch.zeros(num_tokens, rope_dim),
-        index_k,
-        torch.zeros(num_tokens, 2),
-        torch.zeros(num_tokens, num_heads * nope_dim),
+    context = ForwardContext(
+        no_compile_layers={MLA_LAYER: layer},
+        attn_backends=None if batch_kind == "dummy" else {MLA_LAYER: mla_backend},
+        slot_mapping={MLA_LAYER: torch.zeros(num_tokens, dtype=torch.long)},
+        cudagraph_runtime_mode=runtime_mode,
     )
+    index_k = torch.zeros(num_tokens, 4)
+    with override_forward_context(context):
+        rocm.DeepseekV32MLAAttention._fused_attention(
+            layer,
+            torch.arange(num_tokens),
+            torch.zeros(num_tokens, 8),
+            torch.zeros(num_tokens, 4),
+            torch.zeros(num_tokens, rope_dim),
+            index_k,
+            torch.zeros(num_tokens, 2),
+            torch.zeros(num_tokens, num_heads * nope_dim),
+        )
 
     # The indexer K cache is written whether or not this batch is scored.
     norm_rope = observed["norm_rope"]
@@ -418,44 +413,43 @@ def test_rocm_short_prefill_skips_indexer_q_and_scoring(
 def test_skipped_k_cache_insert_accepts_no_k(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    indexer_metadata = make_indexer_metadata(
+    indexer_backend = make_indexer_backend(
         num_prefills=0,
         num_prefill_tokens=0,
         slot_mapping=torch.empty(0, dtype=torch.long),
     )
-    monkeypatch.setattr(
-        sparse_indexer,
-        "get_forward_context",
-        lambda: SimpleNamespace(
-            attn_metadata={INDEXER_LAYER: indexer_metadata},
-            cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
-        ),
+    context = ForwardContext(
+        no_compile_layers={},
+        attn_backends={INDEXER_LAYER: indexer_backend},
+        slot_mapping={},
+        cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
     )
     monkeypatch.setattr(
         sparse_indexer.current_platform, "fp8_dtype", lambda: torch.float16
     )
 
     topk_indices = torch.full((1, 2048), 17, dtype=torch.int32)
-    result = sparse_indexer.sparse_attn_indexer(
-        torch.empty(1, 1),
-        INDEXER_LAYER,
-        torch.empty(1),
-        torch.empty(1, 1),
-        None,
-        None,
-        torch.empty(1, 1),
-        128,
-        "ue8m0",
-        2048,
-        4,
-        4096,
-        4096,
-        topk_indices,
-        True,
-        False,
-        False,
-        "",
-    )
+    with override_forward_context(context):
+        result = sparse_indexer.sparse_attn_indexer(
+            torch.empty(1, 1),
+            INDEXER_LAYER,
+            torch.empty(1),
+            torch.empty(1, 1),
+            None,
+            None,
+            torch.empty(1, 1),
+            128,
+            "ue8m0",
+            2048,
+            4,
+            4096,
+            4096,
+            topk_indices,
+            True,
+            False,
+            False,
+            "",
+        )
 
     assert result is topk_indices
     assert torch.all(topk_indices == -1)
@@ -468,12 +462,12 @@ def test_deepseek_v32_dispatches_selected_mha(
     fp8_query: bool,
     prepared_mha: bool,
 ) -> None:
-    attn_metadata = SimpleNamespace(num_actual_tokens=2)
+    backend = SimpleNamespace(num_actual_tokens=2)
     kv_cache = torch.empty(1)
     monkeypatch.setattr(
         deepseek_v32_attention,
         "get_attention_context",
-        lambda _: (attn_metadata, None, kv_cache, None),
+        lambda _: (backend, None, kv_cache, None),
     )
 
     observed = {}
@@ -527,7 +521,7 @@ def test_deepseek_v32_dispatches_selected_mha(
         mha_q,
         kv_c,
         kv_cache,
-        attn_metadata,
+        backend,
         output,
     )
     actual_args = observed["args"]
@@ -1416,7 +1410,6 @@ def test_candidate_indexer_matches_dense(
         create_vllm_config,
     )
     from vllm.config import SpeculativeConfig, set_current_vllm_config
-    from vllm.forward_context import ForwardContext, override_forward_context
     from vllm.models.deepseek_v41.attention import DeepseekV4IndexerCache
     from vllm.models.deepseek_v41.nvidia.ops.candidate_indexer import (
         CandidateIndexer,
@@ -1500,14 +1493,14 @@ def test_candidate_indexer_matches_dense(
         k_cache.bind_kv_cache(cache.transpose(1, 2))
         spec = k_cache.get_kv_cache_config(config).spec
         indexer = CandidateIndexer(k_cache, 512, 128, 16384, out, candidates, 8)
-        metadata = k_cache.get_attn_backend()(
+        indexer_backend = k_cache.get_attn_backend()(
             spec, [INDEXER_LAYER], config, device, block_table_width=table.shape[1]
         )
-        assert isinstance(metadata, CandidateIndexerBackend)
-        metadata.prepare(common)
+        assert isinstance(indexer_backend, CandidateIndexerBackend)
+        indexer_backend.prepare(common)
         context = ForwardContext(
             no_compile_layers=config.compilation_config.static_forward_context,
-            attn_metadata={INDEXER_LAYER: metadata.forward_context_entry},
+            attn_backends={INDEXER_LAYER: indexer_backend},
             slot_mapping={},
         )
         with override_forward_context(context):
@@ -1538,13 +1531,16 @@ def test_candidate_indexer_matches_dense(
                 indexer, hidden, q.flip(0), None, weights
             ).clone()
 
-        assert metadata.num_decode_tokens == (
+        assert indexer_backend.num_decode_tokens == (
             sum(batch.query_lens[:2])
             if batch_kind in ("mixed", "mixed_dense_prefill", "decode")
             else 0
         )
-        assert metadata.num_prefill_tokens == rows - metadata.num_decode_tokens
-        plan = metadata.candidate
+        assert (
+            indexer_backend.num_prefill_tokens
+            == rows - indexer_backend.num_decode_tokens
+        )
+        plan = indexer_backend.candidate
         if batch_kind in ("dense_prefill", "mixed_dense_prefill", "full_prefill"):
             assert plan is None
         else:

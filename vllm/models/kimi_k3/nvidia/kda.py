@@ -1100,8 +1100,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         core_attn_out: torch.Tensor,
     ) -> None:
         forward_context = get_forward_context()
-        attn_metadata_raw = forward_context.attn_metadata
-        if attn_metadata_raw is None:
+        attn_backends = forward_context.attn_backends
+        if attn_backends is None:
             return
 
         from vllm.models.kimi_k3.nvidia.ops.third_party.kda import (
@@ -1110,12 +1110,12 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             fused_recurrent_kda_packed_decode,
         )
 
-        assert isinstance(attn_metadata_raw, dict)
-        attn_metadata_narrowed = attn_metadata_raw.get(self.prefix)
-        if attn_metadata_narrowed is None:
+        assert isinstance(attn_backends, dict)
+        backend = attn_backends.get(self.prefix)
+        if backend is None:
             return
-        assert isinstance(attn_metadata_narrowed, KimiK3KDAAttentionBackend)
-        m = attn_metadata_narrowed
+        assert isinstance(backend, KimiK3KDAAttentionBackend)
+        m = backend
         has_initial_state = m.has_initial_state
         non_spec_query_start_loc = m.non_spec_query_start_loc
         non_spec_state_indices_tensor = m.non_spec_state_indices_tensor

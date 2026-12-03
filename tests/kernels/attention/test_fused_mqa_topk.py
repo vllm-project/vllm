@@ -411,7 +411,7 @@ def _run_kpool_indexer(monkeypatch, inputs, fused_mqa_topk, budget_mb=512):
     monkeypatch.setattr(
         kpool_indexer,
         "get_forward_context",
-        lambda: SimpleNamespace(attn_metadata={"indexer": metadata}),
+        lambda: SimpleNamespace(attn_backends={"indexer": metadata}),
     )
     monkeypatch.setattr(kpool_indexer, "current_workspace_manager", lambda: workspace)
     monkeypatch.setattr(envs, "VLLM_USE_FUSED_MQA_TOPK", fused_mqa_topk)

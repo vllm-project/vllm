@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import abstractmethod
-from typing import Any
 
 import torch
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
@@ -56,7 +56,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         self,
         num_reqs: int,
         num_tokens: int,
-        attn_metadata: dict[str, Any] | None,
+        attn_backends: dict[str, AttentionBackend] | None,
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode,
@@ -69,7 +69,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         self,
         num_reqs: int,
         num_tokens_padded: int,
-        attn_metadata: dict[str, Any] | None,
+        attn_backends: dict[str, AttentionBackend] | None,
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode,
@@ -237,7 +237,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
         idx_mapping = self.idx_mapping[:num_reqs]
 
-        attn_metadata = None
+        attn_backends = None
         slot_mappings_by_layer = None
         for step in range(1, num_speculative_steps):
             if not skip_attn and (self.advance_draft_positions or step == 1):
@@ -250,7 +250,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                 slot_mappings_by_layer = build_slot_mappings_by_layer(
                     slot_mappings, self.kv_cache_config
                 )
-                attn_metadata = self._build_uniform_attn_metadata(
+                attn_backends = self._prepare_uniform_attn_backends(
                     num_reqs=num_reqs,
                     batch_desc=batch_desc,
                     num_query_per_req=1,
@@ -266,7 +266,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                 self._decode(
                     num_reqs,
                     batch_desc.num_tokens,
-                    attn_metadata,
+                    attn_backends,
                     slot_mappings_by_layer,
                     num_tokens_across_dp,
                     batch_desc.cg_mode,
@@ -288,7 +288,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             self.decode_cudagraph_manager.run_fullgraph(batch_desc)
             return
 
-        attn_metadata = None
+        attn_backends = None
         slot_mappings_by_layer = None
         if not skip_attn:
             slot_mappings = self.block_tables.compute_slot_mappings(
@@ -300,7 +300,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             slot_mappings_by_layer = build_slot_mappings_by_layer(
                 slot_mappings, self.kv_cache_config
             )
-            attn_metadata = self._build_uniform_attn_metadata(
+            attn_backends = self._prepare_uniform_attn_backends(
                 batch_desc=batch_desc,
                 num_reqs=num_reqs,
                 num_query_per_req=1,
@@ -311,7 +311,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         self._fused_multi_step_decode(
             num_reqs,
             batch_desc.num_tokens,
-            attn_metadata,
+            attn_backends,
             slot_mappings_by_layer,
             num_tokens_across_dp,
             batch_desc.cg_mode,
@@ -322,7 +322,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         self,
         num_reqs: int,
         num_tokens_padded: int,
-        attn_metadata: dict[str, Any] | None,
+        attn_backends: dict[str, AttentionBackend] | None,
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode,
@@ -333,7 +333,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
 
         for step in range(1, num_speculative_steps):
-            if attn_metadata is not None and (
+            if attn_backends is not None and (
                 self.advance_draft_positions or step == 1
             ):
                 self.block_tables.compute_slot_mappings(
@@ -348,7 +348,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             self._decode(
                 num_reqs,
                 num_tokens_padded,
-                attn_metadata,
+                attn_backends,
                 slot_mappings,
                 num_tokens_across_dp,
                 cudagraph_runtime_mode,

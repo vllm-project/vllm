@@ -31,11 +31,11 @@ from .ops.seq_parallel import SeqParallel
 K_STREAM, V_STREAM, ATTN_STREAM, MLP_STREAM = range(4)
 
 
-def conv_metadata(owner: InklingConvState) -> InklingSconvBackend | None:
-    attn_metadata = get_forward_context().attn_metadata
-    if not isinstance(attn_metadata, dict) or owner.kv_cache.numel() == 0:
+def get_conv_backend(owner: InklingConvState) -> InklingSconvBackend | None:
+    attn_backends = get_forward_context().attn_backends
+    if not isinstance(attn_backends, dict) or owner.kv_cache.numel() == 0:
         return None
-    return cast(InklingSconvBackend | None, attn_metadata.get(owner.prefix))
+    return cast(InklingSconvBackend | None, attn_backends.get(owner.prefix))
 
 
 class Inkling2ShortConv(nn.Module):
@@ -124,8 +124,8 @@ class Inkling2ShortConv(nn.Module):
         assert not self.dynamic
         if owner is None:
             owner = self.owner
-        m = conv_metadata(owner)
-        if m is None:
+        conv_backend = get_conv_backend(owner)
+        if conv_backend is None:
             # No conv state (profile run): skip the conv, keep the residual sum.
             if addend is not None:
                 acc = addend.float() if residual is None else residual + addend.float()
@@ -137,10 +137,10 @@ class Inkling2ShortConv(nn.Module):
             self.conv_weight,
             owner.kv_cache,
             positions,
-            m.block_table,
-            m.seq_idx,
-            m.slot_mapping,
-            m.query_start,
+            conv_backend.block_table,
+            conv_backend.seq_idx,
+            conv_backend.slot_mapping,
+            conv_backend.query_start,
             offset,
             width,
             addend,
@@ -173,18 +173,18 @@ class Inkling2ShortConv(nn.Module):
         assert not self.dynamic
         if owner is None:
             owner = self.owner
-        m = conv_metadata(owner)
-        if m is None:
+        conv_backend = get_conv_backend(owner)
+        if conv_backend is None:
             block_table, seq_idx, slot_mapping, query_start, cache = (
                 self._profile_inputs(positions)
             )
             prefix_align = owner.block_size if sp is not None else 0
         else:
             block_table, seq_idx, slot_mapping, query_start = (
-                m.block_table,
-                m.seq_idx,
-                m.slot_mapping,
-                m.query_start,
+                conv_backend.block_table,
+                conv_backend.seq_idx,
+                conv_backend.slot_mapping,
+                conv_backend.query_start,
             )
             cache = owner.kv_cache
         offset, width = owner.stream_ranges[self.stream]
@@ -235,8 +235,8 @@ class Inkling2ShortConv(nn.Module):
         overrides the conv-state cache."""
         if owner is None:
             owner = self.owner
-        m = conv_metadata(owner)
-        assert m is not None and not self.dynamic
+        conv_backend = get_conv_backend(owner)
+        assert conv_backend is not None and not self.dynamic
         offset, width = owner.stream_ranges[self.stream]
         return all_reduce_conv_mix(
             workspace,
@@ -245,10 +245,10 @@ class Inkling2ShortConv(nn.Module):
             self.conv_weight,
             owner.kv_cache,
             positions,
-            m.block_table,
-            m.seq_idx,
-            m.slot_mapping,
-            m.query_start,
+            conv_backend.block_table,
+            conv_backend.seq_idx,
+            conv_backend.slot_mapping,
+            conv_backend.query_start,
             offset,
             width,
             out,

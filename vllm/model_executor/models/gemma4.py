@@ -1297,16 +1297,15 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
         **kwargs,
     ) -> torch.Tensor:
         logits_indices_padded, num_logits_indices = None, None
-        attn_metadata = get_forward_context().attn_metadata
+        attn_backends = get_forward_context().attn_backends
 
-        if attn_metadata is not None:
-            assert isinstance(attn_metadata, dict)
-            layer_attn_metadata = attn_metadata[
-                self.layers[-1].self_attn.attn.layer_name
-            ]
-            if isinstance(layer_attn_metadata, KVSharingFastPrefillMetadata):
-                logits_indices_padded = layer_attn_metadata.logits_indices_padded
-                num_logits_indices = layer_attn_metadata.num_logits_indices
+        if attn_backends is not None:
+            assert isinstance(attn_backends, dict)
+            backend = attn_backends[self.layers[-1].self_attn.attn.layer_name]
+            state = backend.forward_context_entry
+            if isinstance(state, KVSharingFastPrefillMetadata):
+                logits_indices_padded = state.logits_indices_padded
+                num_logits_indices = state.num_logits_indices
 
         batch_size = positions.size(0)
         self.positions[:batch_size].copy_(positions)

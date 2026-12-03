@@ -464,7 +464,7 @@ def _patch_forward_deps(monkeypatch, impl, remap_calls):
     monkeypatch.setattr(
         type(impl),
         "_forward_mla",
-        lambda self, layer, q, kv_cache, attn_metadata: (attn_out, None),
+        lambda self, layer, q, kv_cache, backend: (attn_out, None),
     )
     return attn_out
 

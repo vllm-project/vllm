@@ -94,10 +94,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         )
 
         # Get SWA and indexer metadata from forward context
-        forward_context = get_forward_context()
-        attn_metadata = forward_context.attn_metadata
-
-        if attn_metadata is None:
+        attn_backends = get_forward_context().attn_backends
+        if attn_backends is None:
             # Warmup dummy run: no real metadata. Reserve the same bf16
             # gather workspace _forward_prefill would; the dequantize / topk
             # / sparse_fwd kernels are skipped this step.
@@ -123,25 +121,21 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             output.zero_()
             return
 
-        assert isinstance(attn_metadata, dict)
+        assert isinstance(attn_backends, dict)
         # Compressed-cache metadata lives on the kv-source layer's prefix;
         # consumers share that cache and its block table.
-        flashmla_metadata = cast(
+        mla_backend = cast(
             DeepseekV4FlashMLABackend | None,
-            attn_metadata.get(self.compressed_cache_prefix)
+            attn_backends.get(self.compressed_cache_prefix)
             if self.compressed_cache_prefix is not None
             else None,
         )
-        swa_metadata = cast(
-            DeepseekV41SparseSWABackend | None,
-            attn_metadata.get(self.swa_cache_layer.prefix),
+        swa_backend = cast(
+            DeepseekV41SparseSWABackend, attn_backends[self.swa_cache_layer.prefix]
         )
-        assert swa_metadata is not None
 
         if self.use_pcp:
-            num_tokens = (
-                swa_metadata.num_decode_tokens + swa_metadata.num_prefill_tokens
-            )
+            num_tokens = swa_backend.num_decode_tokens + swa_backend.num_prefill_tokens
             output[num_tokens:].zero_()
             if num_tokens == 0:
                 return
@@ -154,25 +148,25 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         swa_kv_cache = self.swa_cache_layer.kv_cache
 
         # Split prefill and decode
-        num_decode_tokens = swa_metadata.num_decode_tokens
+        num_decode_tokens = swa_backend.num_decode_tokens
 
-        if swa_metadata.num_prefill_tokens > 0:
+        if swa_backend.num_prefill_tokens > 0:
             self._forward_prefill(
                 q=q[num_decode_tokens:],
                 positions=positions[num_decode_tokens:],
                 compressed_k_cache=self_kv_cache,
                 swa_k_cache=swa_kv_cache,
                 output=output[num_decode_tokens:],
-                attn_metadata=flashmla_metadata,
-                swa_metadata=swa_metadata,
+                mla_backend=mla_backend,
+                swa_backend=swa_backend,
             )
         # Trimming can leave request entries with no query tokens.
         if num_decode_tokens > 0:
             self._forward_decode(
                 q=q[:num_decode_tokens],
                 kv_cache=self_kv_cache,
-                swa_metadata=swa_metadata,
-                attn_metadata=flashmla_metadata,
+                swa_backend=swa_backend,
+                mla_backend=mla_backend,
                 swa_only=swa_only,
                 output=output[:num_decode_tokens],
             )
@@ -181,34 +175,34 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         self,
         q: torch.Tensor,
         kv_cache: torch.Tensor | None,  # None for SWA-only layers
-        swa_metadata: DeepseekV41SparseSWABackend,
-        attn_metadata: DeepseekV4FlashMLABackend | None,
+        swa_backend: DeepseekV41SparseSWABackend,
+        mla_backend: DeepseekV4FlashMLABackend | None,
         swa_only: bool,
         output: torch.Tensor,
     ) -> None:
-        num_decodes = swa_metadata.num_decodes
-        num_decode_tokens = swa_metadata.num_decode_tokens
+        num_decodes = swa_backend.num_decodes
+        num_decode_tokens = swa_backend.num_decode_tokens
 
         topk_indices = None
         topk_lens = None
         if not swa_only:
             # Local indices filled by the index-source layer's indexer.
-            assert attn_metadata is not None
-            assert swa_metadata.is_valid_token is not None
+            assert mla_backend is not None
+            assert swa_backend.is_valid_token is not None
             assert self.topk_indices_buffer is not None
-            block_size = attn_metadata.block_size // self.compress_ratio
-            is_valid = swa_metadata.is_valid_token[:num_decode_tokens]
+            block_size = mla_backend.block_size // self.compress_ratio
+            is_valid = swa_backend.is_valid_token[:num_decode_tokens]
             global_indices, topk_lens = compute_global_topk_indices_and_lens(
                 self.topk_indices_buffer[:num_decode_tokens],
-                swa_metadata.token_to_req_indices,
-                attn_metadata.block_table[:num_decodes],
+                swa_backend.token_to_req_indices,
+                mla_backend.block_table[:num_decodes],
                 block_size,
                 is_valid,
             )
             topk_indices = global_indices.view(num_decode_tokens, 1, -1)
 
-        swa_indices = swa_metadata.decode_swa_indices
-        swa_lens = swa_metadata.decode_swa_lens
+        swa_indices = swa_backend.decode_swa_indices
+        swa_lens = swa_backend.decode_swa_lens
 
         # We treat queries in the same seq as different queries
         # and later we only attend by generated indices.
@@ -229,12 +223,12 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         # capture reuses the same addresses on replay); subsequent same-type
         # layers see have_initialized=True and skip the planner.
         tile_metadata = {
-            0: swa_metadata.tile_sched_swaonly,
-            1: swa_metadata.tile_sched_c1a,
-            2: swa_metadata.tile_sched_c2a,
+            0: swa_backend.tile_sched_swaonly,
+            1: swa_backend.tile_sched_c1a,
+            2: swa_backend.tile_sched_c2a,
         }[self.compress_ratio]
         assert tile_metadata is not None, (
-            "swa_metadata missing tile_sched entry for "
+            "swa_backend missing tile_sched entry for "
             f"compress_ratio={self.compress_ratio}; "
             "DeepseekSparseSWABackend.build_tile_scheduler did not "
             "allocate one for this layer type."
@@ -265,24 +259,24 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         compressed_k_cache: torch.Tensor | None,  # None for SWA-only layers
         swa_k_cache: torch.Tensor,
         output: torch.Tensor,
-        attn_metadata: DeepseekV4FlashMLABackend | None,
-        swa_metadata: DeepseekV41SparseSWABackend,
+        mla_backend: DeepseekV4FlashMLABackend | None,
+        swa_backend: DeepseekV41SparseSWABackend,
     ) -> None:
         swa_only = self.compress_ratio == 0
 
-        num_prefill_tokens = swa_metadata.num_prefill_tokens
-        num_decodes = swa_metadata.num_decodes
-        num_decode_tokens = swa_metadata.num_decode_tokens
+        num_prefill_tokens = swa_backend.num_prefill_tokens
+        num_decodes = swa_backend.num_decodes
+        num_decode_tokens = swa_backend.num_decode_tokens
 
         # Use pre-computed prefill metadata.
-        seq_lens = swa_metadata.prefill_seq_lens
-        gather_lens = swa_metadata.prefill_gather_lens
+        seq_lens = swa_backend.prefill_seq_lens
+        gather_lens = swa_backend.prefill_gather_lens
         assert seq_lens is not None
         assert gather_lens is not None
 
         # Derive prefill-local token offsets from the full query_start_loc_cpu.
-        query_start_loc_cpu = swa_metadata.query_start_loc_cpu
-        query_start_loc = swa_metadata.query_start_loc
+        query_start_loc_cpu = swa_backend.query_start_loc_cpu
+        query_start_loc = swa_backend.query_start_loc
         assert query_start_loc_cpu is not None
         assert query_start_loc is not None
         prefill_token_base = query_start_loc_cpu[num_decodes]
@@ -293,7 +287,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         topk_indices = self.topk_indices_buffer[num_decode_tokens:]
         topk_indices = topk_indices[:num_prefill_tokens]
         top_k = 0 if swa_only else topk_indices.shape[-1]
-        chunk_plan = swa_metadata.get_prefill_chunk_plan(
+        chunk_plan = swa_backend.get_prefill_chunk_plan(
             compress_ratio=self.compress_ratio,
             prefill_chunk_size=self.PREFILL_CHUNK_SIZE,
             # v4.1: every cr>0 layer (including cr==1) gathers a full-length
@@ -313,27 +307,27 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             kv, combined_indices_out, combined_lens_out = workspace
             if not swa_only:
                 # Gather compressed KV
-                assert attn_metadata is not None
-                block_table = attn_metadata.block_table[num_decodes:]
+                assert mla_backend is not None
+                block_table = mla_backend.block_table[num_decodes:]
                 dequantize_and_gather_k_cache(
                     kv[:chunk_size],
                     compressed_k_cache,
                     seq_lens=seq_lens[chunk_start:chunk_end] // self.compress_ratio,
                     gather_lens=None,
                     block_table=block_table[chunk_start:chunk_end],
-                    block_size=attn_metadata.block_size // self.compress_ratio,
+                    block_size=mla_backend.block_size // self.compress_ratio,
                     offset=0,
                 )
 
             # Gather SWA KV
-            swa_block_table = swa_metadata.block_table[num_decodes:]
+            swa_block_table = swa_backend.block_table[num_decodes:]
             dequantize_and_gather_k_cache(
                 kv[:chunk_size],
                 swa_k_cache,
                 seq_lens=seq_lens[chunk_start:chunk_end],
                 gather_lens=gather_lens[chunk_start:chunk_end],
                 block_table=swa_block_table[chunk_start:chunk_end],
-                block_size=swa_metadata.block_size,
+                block_size=swa_backend.block_size,
                 offset=chunk_N,
             )
 

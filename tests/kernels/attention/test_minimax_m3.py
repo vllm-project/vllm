@@ -1030,11 +1030,11 @@ def test_msa_indexer_impl_matches_triton(topk, index_dtype, monkeypatch):
 
     msa_state.prepare(common)
     triton_state.prepare(common)
-    attn_metadata = {
+    attn_backends = {
         msa_impl.index_cache.prefix: msa_state,
         triton_impl.index_cache.prefix: triton_state,
     }
-    with set_forward_context(attn_metadata, vllm_config):
+    with set_forward_context(attn_backends, vllm_config):
         msa_decode, msa_prefill = msa_impl(index_q)
         tri_decode, tri_prefill = triton_impl(index_q)
 
@@ -1281,13 +1281,13 @@ def _run_indexer_impl_pair(
             states.append(
                 backend_cls(kv_spec, [impl.index_cache.prefix], vllm_config, device)
             )
-    attn_metadata = {}
+    attn_backends = {}
     for impl, state, (_, _, _, buf) in zip(impls, states, specs):
         impl.index_cache.kv_cache = index_cache
         impl.topk_indices_buffer = buf
         state.prepare(common)
-        attn_metadata[impl.index_cache.prefix] = state
-    with set_forward_context(attn_metadata, vllm_config):
+        attn_backends[impl.index_cache.prefix] = state
+    with set_forward_context(attn_backends, vllm_config):
         results = [impl(index_q) for impl in impls]
     return impls, results
 

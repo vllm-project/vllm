@@ -106,7 +106,7 @@ def run(monkeypatch):
                 "swa": _swa(),
                 "comp": SimpleNamespace(block_size=128, block_table=None),
             }
-        fc = SimpleNamespace(cudagraph_runtime_mode=mode, attn_metadata=metadata)
+        fc = SimpleNamespace(cudagraph_runtime_mode=mode, attn_backends=metadata)
         runner = _Runner()
         runner.merge = merges
         monkeypatch.setattr(md, "is_forward_context_available", lambda: True)
@@ -884,10 +884,10 @@ def test_gfx942_indexer_runs_vllm_op_off_decode_steps(monkeypatch, case, gfx942_
         case, (0, 1)
     )
     meta = SimpleNamespace(num_prefills=prefills, num_decodes=decodes)
-    attn_metadata = None if case == "profiling" else {"idx": meta}
+    attn_backends = None if case == "profiling" else {"idx": meta}
     monkeypatch.setattr(si, "DeepseekV32IndexerBackend", SimpleNamespace)
     monkeypatch.setattr(
-        si, "get_forward_context", lambda: SimpleNamespace(attn_metadata=attn_metadata)
+        si, "get_forward_context", lambda: SimpleNamespace(attn_backends=attn_backends)
     )
     monkeypatch.setattr(si, "enabled", lambda: case != "without the flag")
     calls = []

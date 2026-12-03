@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 import torch
 
 from vllm.config.cache import CacheDType
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend, get_forward_context
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.models.deepseek_v41.attention import (
     DeepseekV4Attention,
@@ -99,9 +99,9 @@ class AmpereCompressor(DeepseekCompressor):
         """Publish the group-boundary latents as NVFP4 compressed records."""
         if latent is None:
             return
-        attn_metadata = get_forward_context().attn_metadata
-        assert isinstance(attn_metadata, dict)
-        slot_mapping = cast(Any, attn_metadata[self.k_cache_prefix]).slot_mapping
+        k_cache_backend = cast(Any, get_attention_backend(self.k_cache_prefix))
+        assert k_cache_backend is not None
+        slot_mapping = k_cache_backend.slot_mapping
         kv_cache = self._static_forward_context[self.k_cache_prefix].kv_cache
         store_compressed_records(
             latent,
@@ -171,61 +171,62 @@ class DeepseekV41AmpereAttention(DeepseekV4Attention):
         output: torch.Tensor,
     ) -> None:
         """Sparse MLA of every token over its window and selected keys."""
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
-            # Profile run: no metadata and nothing to read.
+        attn_backends = get_forward_context().attn_backends
+        if attn_backends is None:
+            # Profile run: no attention state and nothing to read.
             output.zero_()
             return
-        swa_metadata = cast(
-            "DeepseekSparseSWABackend", attn_metadata[self.swa_cache_layer.prefix]
+        assert isinstance(attn_backends, dict)
+        swa_backend = cast(
+            "DeepseekSparseSWABackend", attn_backends[self.swa_cache_layer.prefix]
         )
-        compressed_metadata = (
+        mla_backend = (
             cast(
-                DeepseekV4SparseMLABackend, attn_metadata[self.compressed_cache_prefix]
+                DeepseekV4SparseMLABackend, attn_backends[self.compressed_cache_prefix]
             )
             if self.compressed_cache_prefix is not None
             else None
         )
-        num_decode = swa_metadata.num_decode_tokens
-        num_prefill = swa_metadata.num_prefill_tokens
+        num_decode = swa_backend.num_decode_tokens
+        num_prefill = swa_backend.num_prefill_tokens
         output[num_decode + num_prefill :].zero_()
         segments = []
         if num_decode > 0:
-            assert swa_metadata.decode_swa_indices is not None
-            assert swa_metadata.decode_swa_lens is not None
+            assert swa_backend.decode_swa_indices is not None
+            assert swa_backend.decode_swa_lens is not None
             segments.append(
                 (
                     0,
                     num_decode,
-                    swa_metadata.decode_swa_indices.view(num_decode, -1),
-                    swa_metadata.decode_swa_lens,
+                    swa_backend.decode_swa_indices.view(num_decode, -1),
+                    swa_backend.decode_swa_lens,
                 )
             )
         if num_prefill > 0:
-            assert swa_metadata.prefill_swa_indices is not None
-            assert swa_metadata.prefill_swa_lens is not None
+            assert swa_backend.prefill_swa_indices is not None
+            assert swa_backend.prefill_swa_lens is not None
             segments.append(
                 (
                     num_decode,
                     num_prefill,
-                    swa_metadata.prefill_swa_indices.view(num_prefill, -1),
-                    swa_metadata.prefill_swa_lens,
+                    swa_backend.prefill_swa_indices.view(num_prefill, -1),
+                    swa_backend.prefill_swa_lens,
                 )
             )
         for start, count, swa_indices, swa_lens in segments:
             rows = slice(start, start + count)
             compressed_cache = compressed_indices = compressed_lens = None
-            if compressed_metadata is not None:
+            if mla_backend is not None:
                 assert self.topk_indices_buffer is not None
-                assert swa_metadata.token_to_req_indices is not None
-                assert swa_metadata.is_valid_token is not None
+                assert swa_backend.token_to_req_indices is not None
+                assert swa_backend.is_valid_token is not None
                 compressed_indices, compressed_lens = (
                     compute_global_topk_indices_and_lens(
                         self.topk_indices_buffer[rows],
-                        swa_metadata.token_to_req_indices[rows],
-                        compressed_metadata.block_table,
-                        compressed_metadata.block_size // self.compress_ratio,
-                        swa_metadata.is_valid_token[rows],
+                        swa_backend.token_to_req_indices[rows],
+                        mla_backend.block_table,
+                        mla_backend.block_size // self.compress_ratio,
+                        swa_backend.is_valid_token[rows],
                     )
                 )
                 compressed_cache = self._compressed_kv_cache()

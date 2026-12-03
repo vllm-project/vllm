@@ -15,7 +15,7 @@ from cutlass.cute.runtime import make_fake_tensor
 from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.attention.dsa.sparse_mqa_logits import (
     _sparse_topk_remap_kernel,
@@ -324,16 +324,15 @@ class CandidateIndexer(SparseAttnIndexer):
         weights: torch.Tensor,
     ) -> torch.Tensor:
         assert isinstance(q_quant, torch.Tensor) and k is None
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        indexer_backend = get_attention_backend(self.k_cache.prefix)
+        if indexer_backend is None:
             _candidate_buffers(self.config, self.compress_ratio, hidden_states.device)
             return super().forward_cuda(hidden_states, q_quant, k, weights)
-        metadata = attn_metadata[self.k_cache.prefix]
-        assert isinstance(metadata, CandidateIndexerBackend)
-        if metadata.candidate is None:
+        assert isinstance(indexer_backend, CandidateIndexerBackend)
+        if indexer_backend.candidate is None:
             return super().forward_cuda(hidden_states, q_quant, k, weights)
         self.topk_indices_buffer.fill_(-1)
-        self._forward_candidates(q_quant, weights, metadata.candidate)
+        self._forward_candidates(q_quant, weights, indexer_backend.candidate)
         return self.topk_indices_buffer
 
     def _forward_candidates(

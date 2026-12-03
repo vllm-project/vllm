@@ -58,14 +58,14 @@ class InklingShortConv(nn.Module):
 
     def forward(self, x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         # x: (num_tokens, dim); positions: (num_tokens,) absolute positions.
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        attn_backends = get_forward_context().attn_backends
+        if not isinstance(attn_backends, dict):
             # Memory-profiling / no metadata: identity (residual).
             return x
-        m = attn_metadata.get(self.owner.prefix)
-        if m is None:
+        conv_backend = attn_backends.get(self.owner.prefix)
+        if conv_backend is None:
             return x
-        assert isinstance(m, InklingSconvBackend)
+        assert isinstance(conv_backend, InklingSconvBackend)
         cache = self.owner.kv_cache
         if cache.numel() == 0:
             # Cache not yet bound (profiling before KV alloc): identity.
@@ -86,10 +86,10 @@ class InklingShortConv(nn.Module):
             weight,
             cache,
             positions,
-            m.block_table,
-            m.seq_idx,
-            m.slot_mapping,
-            m.query_start,
+            conv_backend.block_table,
+            conv_backend.seq_idx,
+            conv_backend.slot_mapping,
+            conv_backend.query_start,
             off_s,
             ws,
             block_size,

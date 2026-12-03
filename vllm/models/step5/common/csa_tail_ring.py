@@ -227,10 +227,10 @@ class Step5CSATailRing(nn.Module, AttentionLayerBase):
             (_ROW_ELEMENTS, 1),
         )
 
-    def metadata(self) -> Step5CSATailRingBackend:
-        attn_metadata = get_forward_context().attn_metadata
-        assert isinstance(attn_metadata, dict)
-        return cast(Step5CSATailRingBackend, attn_metadata[self.layer_name])
+    def backend(self) -> Step5CSATailRingBackend:
+        attn_backends = get_forward_context().attn_backends
+        assert isinstance(attn_backends, dict)
+        return cast(Step5CSATailRingBackend, attn_backends[self.layer_name])
 
 
 def _configured_tail_ring_block_size() -> int | None:

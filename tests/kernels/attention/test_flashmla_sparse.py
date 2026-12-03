@@ -393,7 +393,7 @@ def test_flashinfer_sparse_indices_cache(monkeypatch):
         )[:, :topk_width]
         return attn
 
-    def make_swa_metadata():
+    def make_swa_backend():
         return _swa_state(
             block_table=torch.tensor([[0, 1], [2, 3]], dtype=torch.int32),
             slot_mapping=torch.tensor([0, 1], dtype=torch.int64),
@@ -412,7 +412,7 @@ def test_flashinfer_sparse_indices_cache(monkeypatch):
             num_prefill_tokens=2,
         )
 
-    def make_flashmla_metadata():
+    def make_mla_backend():
         state = object.__new__(DeepseekV4FlashMLABackend)
         vars(state).update(
             num_reqs=2,
@@ -436,13 +436,13 @@ def test_flashinfer_sparse_indices_cache(monkeypatch):
         return state
 
     swa_attn = make_attn(1, 0)
-    swa_metadata = make_swa_metadata()
+    swa_backend = make_swa_backend()
     _, _, sparse_indices_first, sparse_lens_first = (
         swa_attn._build_sparse_index_metadata(
             kv_cache=None,
             swa_k_cache=torch.empty((1, 64, 512), dtype=torch.bfloat16),
-            swa_metadata=swa_metadata,
-            attn_metadata=None,
+            swa_backend=swa_backend,
+            mla_backend=None,
             swa_only=True,
         )
     )
@@ -450,8 +450,8 @@ def test_flashinfer_sparse_indices_cache(monkeypatch):
         swa_attn._build_sparse_index_metadata(
             kv_cache=None,
             swa_k_cache=torch.empty((1, 64, 512), dtype=torch.bfloat16),
-            swa_metadata=swa_metadata,
-            attn_metadata=None,
+            swa_backend=swa_backend,
+            mla_backend=None,
             swa_only=True,
         )
     )
@@ -460,14 +460,14 @@ def test_flashinfer_sparse_indices_cache(monkeypatch):
     assert sparse_lens_first is sparse_lens_second
 
     c128a_attn = make_attn(128, 2)
-    c128a_metadata = make_swa_metadata()
-    c128a_flashmla_md = make_flashmla_metadata()
+    c128a_swa_backend = make_swa_backend()
+    c128a_mla_backend = make_mla_backend()
     _, _, sparse_indices_first, sparse_lens_first = (
         c128a_attn._build_sparse_index_metadata(
             kv_cache=torch.empty((1, 2, 512), dtype=torch.bfloat16),
             swa_k_cache=torch.empty((1, 64, 512), dtype=torch.bfloat16),
-            swa_metadata=c128a_metadata,
-            attn_metadata=c128a_flashmla_md,
+            swa_backend=c128a_swa_backend,
+            mla_backend=c128a_mla_backend,
             swa_only=False,
         )
     )
@@ -475,8 +475,8 @@ def test_flashinfer_sparse_indices_cache(monkeypatch):
         c128a_attn._build_sparse_index_metadata(
             kv_cache=torch.empty((1, 2, 512), dtype=torch.bfloat16),
             swa_k_cache=torch.empty((1, 64, 512), dtype=torch.bfloat16),
-            swa_metadata=c128a_metadata,
-            attn_metadata=c128a_flashmla_md,
+            swa_backend=c128a_swa_backend,
+            mla_backend=c128a_mla_backend,
             swa_only=False,
         )
     )
@@ -486,17 +486,17 @@ def test_flashinfer_sparse_indices_cache(monkeypatch):
     assert sparse_lens_first is sparse_lens_second
 
     c4a_attn = make_attn(4, 2)
-    c4a_metadata = make_swa_metadata()
-    c4a_flashmla_md = make_flashmla_metadata()
-    c4a_flashmla_md.c128a_global_decode_topk_indices = None
-    c4a_flashmla_md.c128a_decode_topk_lens = None
-    c4a_flashmla_md.c128a_prefill_topk_indices = None
+    c4a_swa_backend = make_swa_backend()
+    c4a_mla_backend = make_mla_backend()
+    c4a_mla_backend.c128a_global_decode_topk_indices = None
+    c4a_mla_backend.c128a_decode_topk_lens = None
+    c4a_mla_backend.c128a_prefill_topk_indices = None
     _, _, sparse_indices_third, sparse_lens_third = (
         c4a_attn._build_sparse_index_metadata(
             kv_cache=torch.empty((1, 2, 512), dtype=torch.bfloat16),
             swa_k_cache=torch.empty((1, 64, 512), dtype=torch.bfloat16),
-            swa_metadata=c4a_metadata,
-            attn_metadata=c4a_flashmla_md,
+            swa_backend=c4a_swa_backend,
+            mla_backend=c4a_mla_backend,
             swa_only=False,
         )
     )
@@ -504,8 +504,8 @@ def test_flashinfer_sparse_indices_cache(monkeypatch):
         c4a_attn._build_sparse_index_metadata(
             kv_cache=torch.empty((1, 2, 512), dtype=torch.bfloat16),
             swa_k_cache=torch.empty((1, 64, 512), dtype=torch.bfloat16),
-            swa_metadata=c4a_metadata,
-            attn_metadata=c4a_flashmla_md,
+            swa_backend=c4a_swa_backend,
+            mla_backend=c4a_mla_backend,
             swa_only=False,
         )
     )
@@ -542,7 +542,7 @@ def test_flashinfer_sparse_index_preserves_logical_window(monkeypatch):
     wide_width = 8
     wide_indices = torch.full((1, wide_width), -1, dtype=torch.int32)
     wide_indices[0, :2] = torch.tensor([5, 6], dtype=torch.int32)
-    wide_metadata = _swa_state(
+    wide_backend = _swa_state(
         block_table=torch.tensor([[0, 1]], dtype=torch.int32),
         slot_mapping=torch.tensor([0], dtype=torch.int64),
         block_size=64,
@@ -562,14 +562,14 @@ def test_flashinfer_sparse_index_preserves_logical_window(monkeypatch):
     attn._build_sparse_index_metadata(
         kv_cache=None,
         swa_k_cache=torch.empty((1, 64, 512), dtype=torch.bfloat16),
-        swa_metadata=wide_metadata,
-        attn_metadata=None,
+        swa_backend=wide_backend,
+        mla_backend=None,
         swa_only=True,
     )
     assert captured_shapes_and_windows == [(wide_width, attn.window_size)]
 
     empty_width = 8
-    empty_metadata = _swa_state(
+    empty_backend = _swa_state(
         block_table=torch.tensor([[0, 1]], dtype=torch.int32),
         slot_mapping=torch.tensor([0, 1], dtype=torch.int64),
         block_size=64,
@@ -589,8 +589,8 @@ def test_flashinfer_sparse_index_preserves_logical_window(monkeypatch):
     attn._build_sparse_index_metadata(
         kv_cache=None,
         swa_k_cache=torch.empty((1, 64, 512), dtype=torch.bfloat16),
-        swa_metadata=empty_metadata,
-        attn_metadata=None,
+        swa_backend=empty_backend,
+        mla_backend=None,
         swa_only=True,
     )
     assert captured_shapes_and_windows == [

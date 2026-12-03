@@ -22,7 +22,7 @@ import torch
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend
 from vllm.logger import init_logger
 from vllm.models.minimax_m3.common.ops.sparse_attn import SPARSE_BLOCK_SIZE
 from vllm.platforms import current_platform
@@ -443,14 +443,13 @@ class MiniMaxM3SparseTritonImpl(MiniMaxM3SparseImpl):
         kv_cache: torch.Tensor,
         output: torch.Tensor,
     ) -> torch.Tensor:
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        backend = get_attention_backend(layer.layer_name)  # type: ignore[attr-defined]
+        if backend is None:
             return output  # profiling run; caches unbound
-        main_md = attn_metadata[layer.layer_name]  # type: ignore[attr-defined]
-        assert isinstance(main_md, MiniMaxM3SparseBackend)
+        assert isinstance(backend, MiniMaxM3SparseBackend)
 
-        nd = main_md.num_decode_tokens
-        num_tokens = main_md.num_actual_tokens
+        nd = backend.num_decode_tokens
+        num_tokens = backend.num_actual_tokens
         # Indexer top-k from the shared buffer: decode [:, :nd], prefill [:, nd:].
         topk_buffer = layer.topk_indices_buffer  # type: ignore[attr-defined]
         assert topk_buffer is not None
@@ -471,8 +470,8 @@ class MiniMaxM3SparseTritonImpl(MiniMaxM3SparseImpl):
         v_scale = getattr(layer, "_v_scale", None) if self.use_fp8_kv else None
 
         # Decode [:nd]: split-K over the selected blocks (request-major chunks).
-        if main_md.num_decodes > 0:
-            d = main_md.decode
+        if backend.num_decodes > 0:
+            d = backend.decode
             assert d is not None
             minimax_m3_sparse_attn_decode(
                 q[:nd],
@@ -491,8 +490,8 @@ class MiniMaxM3SparseTritonImpl(MiniMaxM3SparseImpl):
             )
 
         # Prefill [nd:]: cu_seqlens_q already rebased to 0.
-        if main_md.num_prefills > 0:
-            p = main_md.prefill
+        if backend.num_prefills > 0:
+            p = backend.prefill
             assert p is not None
             minimax_m3_sparse_attn(
                 q[nd:],

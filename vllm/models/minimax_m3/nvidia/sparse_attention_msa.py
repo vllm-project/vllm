@@ -23,7 +23,7 @@ import torch
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.attention import MiniMaxM3MSADecodeBackend
 from vllm.config.cache import CacheDType
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend
 from vllm.logger import init_logger
 from vllm.models.minimax_m3.common.ops.sparse_attn import (
     SPARSE_BLOCK_SIZE,
@@ -252,13 +252,12 @@ class MiniMaxM3SparseMSABaseImpl(MiniMaxM3SparseImpl):
     def should_use_msa_decode(self, layer_name: str) -> bool:
         if not self.use_cutlass_decode:
             return False
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        backend = get_attention_backend(layer_name)
+        if backend is None:
             return False
-        main_md = attn_metadata[layer_name]
-        if not isinstance(main_md, MiniMaxM3SparseBackend):
+        if not isinstance(backend, MiniMaxM3SparseBackend):
             return False
-        decode = main_md.decode
+        decode = backend.decode
         return (
             isinstance(decode, MiniMaxM3SparseMSADecodeMetadata)
             and decode.msa_cutlass is not None
@@ -344,14 +343,13 @@ class MiniMaxM3SparseMSAImpl(MiniMaxM3SparseMSABaseImpl):
         kv_cache: torch.Tensor,
         output: torch.Tensor,
     ) -> torch.Tensor:
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        backend = get_attention_backend(layer.layer_name)  # type: ignore[attr-defined]
+        if backend is None:
             return output  # profiling run; caches unbound
-        main_md = attn_metadata[layer.layer_name]  # type: ignore[attr-defined]
-        assert isinstance(main_md, MiniMaxM3SparseBackend)
+        assert isinstance(backend, MiniMaxM3SparseBackend)
 
-        nd = main_md.num_decode_tokens
-        num_tokens = main_md.num_actual_tokens
+        nd = backend.num_decode_tokens
+        num_tokens = backend.num_actual_tokens
         # Indexer top-k from the shared token-major buffer [total_q, H, MK]; the
         # kernels want [H, tokens, MK], so slice tokens on dim 0 then transpose.
         topk = layer.topk_indices_buffer  # type: ignore[attr-defined]
@@ -366,8 +364,8 @@ class MiniMaxM3SparseMSAImpl(MiniMaxM3SparseMSABaseImpl):
         v_scale = getattr(layer, "_v_scale", None) if self.use_fp8_kv else None
 
         # Decode [:nd]: CUTLASS for planned shapes, otherwise Triton.
-        if main_md.num_decodes > 0:
-            d = main_md.decode
+        if backend.num_decodes > 0:
+            d = backend.decode
             assert isinstance(d, MiniMaxM3SparseMSADecodeMetadata)
             msa_metadata = d.msa_cutlass
             if self.use_cutlass_decode and msa_metadata is not None:
@@ -398,10 +396,10 @@ class MiniMaxM3SparseMSAImpl(MiniMaxM3SparseMSABaseImpl):
                 )
 
         # Prefill [nd:]: MSA sparse FMHA over the selected blocks.
-        if main_md.num_prefills > 0:
+        if backend.num_prefills > 0:
             from vllm.third_party.fmha_sm100.sparse import sparse_atten_func
 
-            p = main_md.prefill
+            p = backend.prefill
             assert p is not None
             k2q_row_ptr, k2q_q_indices, schedule = self._build_prefill_csr(
                 topk, nd, num_tokens, p
@@ -511,14 +509,13 @@ class MiniMaxM3SparseMSANvfp4Impl(MiniMaxM3SparseMSABaseImpl):
         output: torch.Tensor,
     ) -> torch.Tensor:
         assert query.dtype == torch.float8_e4m3fn
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        backend = get_attention_backend(layer.layer_name)  # type: ignore[attr-defined]
+        if backend is None:
             return output  # profiling run; caches unbound
-        main_md = attn_metadata[layer.layer_name]  # type: ignore[attr-defined]
-        assert isinstance(main_md, MiniMaxM3SparseBackend)
+        assert isinstance(backend, MiniMaxM3SparseBackend)
 
-        nd = main_md.num_decode_tokens
-        num_tokens = main_md.num_actual_tokens
+        nd = backend.num_decode_tokens
+        num_tokens = backend.num_actual_tokens
         topk = layer.topk_indices_buffer  # type: ignore[attr-defined]
         assert topk is not None
         hd = self.head_size
@@ -538,14 +535,14 @@ class MiniMaxM3SparseMSANvfp4Impl(MiniMaxM3SparseMSABaseImpl):
                 )
             self._check_global_scales = False
 
-        if main_md.num_decodes > 0:
-            d = main_md.decode
+        if backend.num_decodes > 0:
+            d = backend.decode
             assert isinstance(d, MiniMaxM3SparseMSADecodeMetadata)
             msa_metadata = d.msa_cutlass
             if msa_metadata is None:
                 raise RuntimeError(
                     "MiniMax M3 NVFP4 KV cache has no Triton decode fallback; "
-                    f"CUTLASS decode was not planned for {main_md.num_decodes} "
+                    f"CUTLASS decode was not planned for {backend.num_decodes} "
                     f"requests with query length {d.decode_query_len}"
                 )
             msa_cutlass_sparse_decode(
@@ -562,10 +559,10 @@ class MiniMaxM3SparseMSANvfp4Impl(MiniMaxM3SparseMSABaseImpl):
                 v_scale=v_scale,
             )
 
-        if main_md.num_prefills > 0:
+        if backend.num_prefills > 0:
             from vllm.third_party.fmha_sm100.prefill_q8kv4 import run_prefill
 
-            p = main_md.prefill
+            p = backend.prefill
             assert p is not None
             k2q_row_ptr, _, schedule = self._build_prefill_csr(topk, nd, num_tokens, p)
             k_data, k_sf, v_data, v_sf = nvfp4_kv_cache_views(kv_cache)

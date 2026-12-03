@@ -446,7 +446,7 @@ def test_no_attn_metadata_layers_keep_their_layout_without_builders(monkeypatch)
     assert not draft_group.instances
 
     query_start_loc = torch.tensor([0, 4], dtype=torch.int32)
-    attn_metadata = attn_utils.build_attn_metadata(
+    attn_backends = attn_utils.prepare_attn_backends(
         attn_groups,
         num_reqs=1,
         num_tokens=4,
@@ -459,7 +459,8 @@ def test_no_attn_metadata_layers_keep_their_layout_without_builders(monkeypatch)
         slot_mappings=torch.zeros(1, 4, dtype=torch.int64),
         kv_cache_config=kv_cache_config,
     )
-    assert attn_metadata == {"target": "Target"}
+    assert attn_backends.keys() == {"target"}
+    assert attn_backends["target"].forward_context_entry == "Target"
 
 
 def test_varlen_cudagraph_unsupported_backend_checks_scoped_bounds():
@@ -1344,7 +1345,7 @@ def test_packed_compressed_group_gets_kernel_block_table():
     pages = map_kv_caches_to_kernel_blocks({"layer.0": manager}, [group])["layer.0"]
     metadata = create_common_attn_metadata(BatchSpec([2048], [1]), 1024, "cpu")
     metadata.block_table_tensor = torch.tensor([[0, 2]], dtype=torch.int32)
-    table = group.prepare(metadata)
+    table = group.prepare(metadata).forward_context_entry
     assert table.tolist() == [[0, 1, 2, 3, 10, 11, 12, 13]]
     assert torch.equal(pages[table[0, 4:], 0].flatten(0, 1), manager[2, 0])
 
@@ -1365,7 +1366,7 @@ def test_split_group_maps_manager_block_table():
 
     metadata = create_common_attn_metadata(BatchSpec([2048], [1]), 1024, "cpu")
     metadata.block_table_tensor = torch.tensor([[0, 2]], dtype=torch.int32)
-    table = group.prepare(metadata)
+    table = group.prepare(metadata).forward_context_entry
     assert table.tolist() == [[0, 1, 2, 3, 8, 9, 10, 11]]
 
 
@@ -1441,7 +1442,7 @@ def test_packed_token_cache_without_slot_mapping_is_split():
     metadata = create_common_attn_metadata(BatchSpec([2048], [1]), 1024, "cpu")
     metadata.block_table_tensor = torch.tensor([[0, 2]], dtype=torch.int32)
 
-    table = group.prepare(metadata)
+    table = group.prepare(metadata).forward_context_entry
 
     assert group.instances[0].kv_cache_spec.block_size == 64
     second_block = pages[table[0, 16:], 0].flatten(0, 1)

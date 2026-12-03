@@ -151,7 +151,7 @@ def test_decode_reads_refitted_fused_conv(conv1d, monkeypatch):
     monkeypatch.setattr(
         kda,
         "get_forward_context",
-        lambda: SimpleNamespace(attn_metadata={layer.prefix: metadata}),
+        lambda: SimpleNamespace(attn_backends={layer.prefix: metadata}),
     )
     seen = []
 

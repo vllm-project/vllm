@@ -10,7 +10,7 @@ import torch
 from vllm import _custom_ops as ops
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend
 from vllm.logger import init_logger
 from vllm.models.nemotron_shortcut.nvidia.sdsa.flashinfer_ops import (
     has_nvfp4_kv_conversion,
@@ -331,12 +331,12 @@ class SdsaAttentionBackend(AttentionBackend):
         decode_groups = impl.decode_groups
         kv_cache = layer.kv_cache
         num_tokens = self.num_actual_tokens
-        metadata = get_forward_context().attn_metadata
-        assert isinstance(metadata, dict)
-        indexer = metadata[impl.indexer_name]
-        assert isinstance(indexer, SdsaIndexerBackend)
-        decode_tokens = min(indexer.num_decodes * indexer.decode_rows, num_tokens)
-        prefill = indexer.prefill
+        indexer_backend = get_attention_backend(impl.indexer_name)
+        assert isinstance(indexer_backend, SdsaIndexerBackend)
+        decode_tokens = min(
+            indexer_backend.num_decodes * indexer_backend.decode_rows, num_tokens
+        )
+        prefill = indexer_backend.prefill
 
         block_scales = None
         if impl.nvfp4_kv:
@@ -457,7 +457,7 @@ class SdsaAttentionBackend(AttentionBackend):
             )
 
             # Decode request i owns tokens i * n .. i * n + n - 1 (token_requests).
-            rows_per_request = indexer.decode_rows
+            rows_per_request = indexer_backend.decode_rows
             requests = -(-decode_tokens // rows_per_request)
             union = rows_per_request > 1 and requests >= _NVFP4_UNION_MIN_DECODES
             logger.info_once(
@@ -483,9 +483,9 @@ class SdsaAttentionBackend(AttentionBackend):
                         (key_cache, value_cache),
                         block_scales,
                         impl.topk_indices_buffer[tokens],
-                        indexer.token_requests[tokens],
+                        indexer_backend.token_requests[tokens],
                         group_ids[first:end],
-                        indexer.block_table,
+                        indexer_backend.block_table,
                         decode_offsets[: end - first],
                         out=converted,
                         block_tables=block_tables,
@@ -515,8 +515,8 @@ class SdsaAttentionBackend(AttentionBackend):
                         (key_cache, value_cache),
                         block_scales,
                         impl.topk_indices_buffer[tokens],
-                        indexer.token_requests[tokens],
-                        indexer.block_table,
+                        indexer_backend.token_requests[tokens],
+                        indexer_backend.block_table,
                         out=converted,
                         block_tables=block_tables,
                         seq_lens=counts,
@@ -538,8 +538,8 @@ class SdsaAttentionBackend(AttentionBackend):
             num_rows = (stop - start) * split
             token_sparse_kv_indices(
                 impl.topk_indices_buffer[start:stop],
-                indexer.token_requests[start:stop],
-                indexer.block_table,
+                indexer_backend.token_requests[start:stop],
+                indexer_backend.block_table,
                 block_tables=block_tables,
                 seq_lens=counts,
                 requests_per_token=split,

@@ -142,14 +142,14 @@ class SpecializedDecode:
             self.stock_steps += 1
             return None
         context = get_forward_context()
-        all_metadata = context.attn_metadata
+        attn_backends = context.attn_backends
         first = self.layers[0].self_attn.layer_name
-        metadata = all_metadata.get(first) if isinstance(all_metadata, dict) else None
+        backend = attn_backends.get(first) if isinstance(attn_backends, dict) else None
         decision = decide_step(
             self.config,
             positions.shape[0],
             context.cudagraph_runtime_mode,
-            metadata,
+            backend,
         )
         if not decision.use_mono:
             self.stock_steps += 1
@@ -159,10 +159,10 @@ class SpecializedDecode:
             raise RuntimeError(
                 "MiniMax specialized-decode executor does not own every sparse layer"
             )
-        assert isinstance(metadata, MiniMaxM3SparseBackend)
+        assert isinstance(backend, MiniMaxM3SparseBackend)
         # the kernels take any negative slot for a padded row
         assert PAD_SLOT_ID < 0
-        self.executor.begin_step(metadata.slot_mapping[: positions.shape[0]])
+        self.executor.begin_step(backend.slot_mapping[: positions.shape[0]])
         self.mono_steps += 1
         return Step(self.config.first_layer, kernels)
 

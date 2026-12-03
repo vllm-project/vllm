@@ -1009,7 +1009,7 @@ class MockSparseMLAAttentionLayer:
         kv_c: torch.Tensor,
         k_pe: torch.Tensor,
         kv_cache: torch.Tensor,
-        attn_metadata,
+        backend,
         output: torch.Tensor,
     ) -> torch.Tensor:
         """Forward for sparse MLA - uses forward_mqa for all tokens."""
@@ -1026,7 +1026,7 @@ class MockSparseMLAAttentionLayer:
                 kv_c,
                 k_pe.squeeze(1),
                 kv_cache,
-                attn_metadata.slot_mapping.flatten(),
+                backend.slot_mapping.flatten(),
                 kv_cache_dtype=kv_cache_dtype,
                 scale=self._k_scale,
             )
@@ -1060,7 +1060,7 @@ class MockSparseMLAAttentionLayer:
         else:
             mqa_q = (mqa_ql_nope, mqa_q_pe)
 
-        attn_out, _ = attn_metadata.forward_mqa(self, self.impl, mqa_q, kv_cache)
+        attn_out, _ = backend.forward_mqa(self, self.impl, mqa_q, kv_cache)
 
         # v_up projection: multiply by W_UV
         # attn_out shape: (B, N, L) where L = kv_lora_rank
@@ -1154,7 +1154,7 @@ class MockMLAAttentionLayer(MLAAttention):
         kv_c: torch.Tensor,
         k_pe: torch.Tensor,
         kv_cache: torch.Tensor,
-        attn_metadata,
+        backend,
         output: torch.Tensor,
     ) -> torch.Tensor:
         """Replicates MLAAttention.forward_impl logic for testing."""
@@ -1170,7 +1170,7 @@ class MockMLAAttentionLayer(MLAAttention):
                 kv_c,
                 k_pe.squeeze(1),
                 kv_cache,
-                attn_metadata.slot_mapping.flatten(),
+                backend.slot_mapping.flatten(),
                 kv_cache_dtype=kv_cache_dtype,
                 scale=self._k_scale,
             )
@@ -1179,16 +1179,16 @@ class MockMLAAttentionLayer(MLAAttention):
             kv_cache = kv_cache.view(current_platform.fp8_dtype())
 
         # Determine decode vs prefill split
-        num_decode_tokens = attn_metadata.num_decode_tokens or 0
-        has_decode = (attn_metadata.num_decodes or 0) > 0
-        has_prefill = (attn_metadata.num_prefills or 0) > 0
+        num_decode_tokens = backend.num_decode_tokens or 0
+        has_decode = (backend.num_decodes or 0) > 0
+        has_prefill = (backend.num_prefills or 0) > 0
 
         # Run prefill with forward_mha
         if has_prefill:
             prefill_q = q[num_decode_tokens:]
             prefill_k_pe = k_pe[num_decode_tokens:]
             prefill_k_c = kv_c[num_decode_tokens:]
-            attn_metadata.forward_mha(
+            backend.forward_mha(
                 self,
                 self.impl,
                 prefill_q,
@@ -1230,7 +1230,7 @@ class MockMLAAttentionLayer(MLAAttention):
                     mqa_q = torch.cat(mqa_q, dim=-1)
                 mqa_q = mla_attention_module.get_dcp_group().all_gather(mqa_q, dim=1)
 
-            attn_out, _ = attn_metadata.forward_mqa(self, self.impl, mqa_q, kv_cache)
+            attn_out, _ = backend.forward_mqa(self, self.impl, mqa_q, kv_cache)
 
             # v_up projection: multiply by W_UV
             # attn_out shape: (B, N, L) where L = kv_lora_rank
@@ -1344,8 +1344,8 @@ def test_mock_mla_dcp_fp8_decode_gathers_quantized_query(
         num_tokens, num_heads * v_head_dim, device=device, dtype=torch.float32
     )
 
-    attn_metadata = _AttnMeta()
-    layer.forward_impl(q, kv_c, k_pe, kv_cache, attn_metadata, output)
+    backend = _AttnMeta()
+    layer.forward_impl(q, kv_c, k_pe, kv_cache, backend, output)
 
     assert fake_group.calls == 1
     assert fake_group.input_dtype == current_platform.fp8_dtype()
@@ -1354,8 +1354,8 @@ def test_mock_mla_dcp_fp8_decode_gathers_quantized_query(
         num_heads,
         kv_lora_rank + qk_rope_head_dim,
     )
-    assert isinstance(attn_metadata.forward_q, torch.Tensor)
-    assert tuple(attn_metadata.forward_q.shape) == (
+    assert isinstance(backend.forward_q, torch.Tensor)
+    assert tuple(backend.forward_q.shape) == (
         num_tokens,
         num_heads * impl.dcp_world_size,
         kv_lora_rank + qk_rope_head_dim,
@@ -1977,8 +1977,8 @@ def run_attention_backend(
             if chunked_prefill_workspace_size is not None
             else nullcontext()
         ):
-            attn_metadata = backend_cls(kv_cache_spec, layer_names, vllm_config, device)
-        attn_metadata.prepare(common_attn_metadata)
+            mla_backend = backend_cls(kv_cache_spec, layer_names, vllm_config, device)
+        mla_backend.prepare(common_attn_metadata)
 
         # Create output buffer
         num_tokens = query.shape[0]
@@ -1988,7 +1988,7 @@ def run_attention_backend(
 
         # Run forward pass
         output = mock_layer.forward_impl(
-            query, kv_c, k_pe, kv_cache, attn_metadata, output
+            query, kv_c, k_pe, kv_cache, mla_backend, output
         )
 
         return output

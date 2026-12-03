@@ -110,7 +110,7 @@ def test_kda_warmup_skips_missing_metadata(monkeypatch):
     monkeypatch.setattr(
         nvidia_kda,
         "get_forward_context",
-        lambda: SimpleNamespace(attn_metadata={}),
+        lambda: SimpleNamespace(attn_backends={}),
     )
     layer = object.__new__(nvidia_kda.KimiK3DeltaAttention)
     object.__setattr__(layer, "prefix", "language_model.model.layers.0.self_attn")
@@ -1305,7 +1305,7 @@ def test_flashinfer_fused_kda_spec_decode_integration(
     )
     monkeypatch.setattr(
         "vllm.models.kimi_k3.nvidia.kda.get_forward_context",
-        lambda: SimpleNamespace(attn_metadata={"test.layer": metadata}),
+        lambda: SimpleNamespace(attn_backends={"test.layer": metadata}),
     )
 
     def clone_strided(tensor: torch.Tensor) -> torch.Tensor:

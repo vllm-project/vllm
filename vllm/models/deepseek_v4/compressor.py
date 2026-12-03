@@ -416,15 +416,15 @@ class DeepseekCompressor(nn.Module):
             [self.coff * self.head_dim, self.coff * self.head_dim], dim=-1
         )
 
-        # Get the metadata and handle dummy profiling run.
-        forward_context = get_forward_context()
-        attn_metadata = forward_context.attn_metadata
-        if not isinstance(attn_metadata, dict):
+        attn_backends = get_forward_context().attn_backends
+        if attn_backends is None:
+            # Profile run.
             return
 
-        state_metadata = cast(CompressorBackend, attn_metadata[self.state_cache.prefix])
-        slot_mapping = state_metadata.slot_mapping
-        block_size = state_metadata.block_size
+        assert isinstance(attn_backends, dict)
+        state_backend = cast(CompressorBackend, attn_backends[self.state_cache.prefix])
+        slot_mapping = state_backend.slot_mapping
+        block_size = state_backend.block_size
 
         # [num_blocks, block_size, kv_dim+score_dim], where kv_dim == score_dim
         state_cache = self.state_cache.kv_cache
@@ -461,37 +461,37 @@ class DeepseekCompressor(nn.Module):
             and self.head_dim == 512
             and self.compress_ratio == 128
             and not torch.cuda.is_current_stream_capturing()
-            and state_metadata.c128_boundary is False
+            and state_backend.c128_boundary is False
         ):
             return
 
         self._compress_norm_rope_store(
-            state_metadata,
+            state_backend,
             state_cache,
             state_width,
             positions,
             rotary_emb,
-            attn_metadata,
+            attn_backends,
             pdl_kwargs,
         )
 
     def _compress_norm_rope_store(
         self,
-        state_metadata: CompressorBackend,
+        state_backend: CompressorBackend,
         state_cache: torch.Tensor,
         state_width: int,
         positions: torch.Tensor,
         rotary_emb,
-        attn_metadata: dict[str, Any],
+        attn_backends: dict[str, AttentionBackend],
         pdl_kwargs: dict,
     ) -> None:
         """Compress the saved states and write K to the cache; a platform
         subclass overrides it to write its own cache layout."""
-        token_to_req_indices = state_metadata.token_to_req_indices
-        slot_mapping = state_metadata.slot_mapping
+        token_to_req_indices = state_backend.token_to_req_indices
+        slot_mapping = state_backend.slot_mapping
         num_actual = slot_mapping.shape[0]
-        block_table = state_metadata.block_table
-        block_size = state_metadata.block_size
+        block_table = state_backend.block_table
+        block_size = state_backend.block_size
 
         # Fused: compress → RMSNorm → RoPE → FP8 quant → KV cache write.
         # RoPE requirements (kernel applies forward GPT-J style rotation):
@@ -501,7 +501,7 @@ class DeepseekCompressor(nn.Module):
         # - applied to LAST rope_head_dim elements of head_dim
         # - position used: (positions // compress_ratio) * compress_ratio
         cos_sin_cache = rotary_emb.cos_sin_cache
-        k_cache_metadata = cast(Any, attn_metadata[self.k_cache_prefix])
+        k_cache_backend = attn_backends[self.k_cache_prefix]
         k_cache_layer = self._static_forward_context[self.k_cache_prefix]
         kv_cache = k_cache_layer.kv_cache
 
@@ -535,10 +535,10 @@ class DeepseekCompressor(nn.Module):
         elif self._use_two_stage_fused_compressor:
             # head=512 cr>=128 (no overlap): two-pass split compressor on the
             # prefill suffix, single-pass on the decode prefix.
-            assert state_metadata.num_decode_tokens is not None
+            assert state_backend.num_decode_tokens is not None
             compress_norm_rope_store_fn = compress_norm_rope_store_two_stage_triton
             extra_kwargs = {
-                "num_decode_tokens": state_metadata.num_decode_tokens,
+                "num_decode_tokens": state_backend.num_decode_tokens,
                 "compress_scratch": self._compress_scratch,
                 "fp8_scale": fp8_scale,
             }
@@ -558,7 +558,7 @@ class DeepseekCompressor(nn.Module):
             state_width=state_width,
             cos_sin_cache=cos_sin_cache,
             kv_cache=kv_cache,
-            k_cache_metadata=k_cache_metadata,
+            k_cache_metadata=k_cache_backend,
             pdl_kwargs=pdl_kwargs,
             head_dim=self.head_dim,
             rope_head_dim=self.rope_head_dim,

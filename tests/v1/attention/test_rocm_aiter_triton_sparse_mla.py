@@ -425,13 +425,13 @@ def _swa_forward_mqa_case(
         causal=True,
     )
     monkeypatch.setattr(rocm_aiter_ops, "is_triton_sparse_mla_enabled", lambda: True)
-    swa_builder, swa_metadata = _swa_state(
+    swa_builder, swa_backend = _swa_state(
         builder_cls, swa_spec, vllm_config, device, common
     )
     monkeypatch.setattr(
         rocm,
         "get_forward_context",
-        lambda: SimpleNamespace(attn_metadata={"swa": swa_metadata}),
+        lambda: SimpleNamespace(attn_backends={"swa": swa_backend}),
     )
 
     inv_freq = 1.0 / 10000 ** (

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import Any
 
 import torch
 import torch.nn as nn
@@ -14,6 +13,7 @@ from vllm.utils.torch_utils import (
     async_tensor_h2d,
 )
 from vllm.v1.attention.backend import (
+    AttentionBackend,
     AttentionCGSupport,
     AttentionType,
     CommonAttentionMetadata,
@@ -174,9 +174,9 @@ class EncoderOnlyModelState(DefaultModelState):
         for_capture: bool = False,
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, AttentionBackend]:
         assert ubatch_idx == 0, "DBO is not supported"
-        attn_metadata = super().prepare_attn(
+        attn_backends = super().prepare_attn(
             input_batch,
             cudagraph_mode,
             block_tables,
@@ -186,14 +186,16 @@ class EncoderOnlyModelState(DefaultModelState):
             for_capture,
             model_specific_attn_metadata=model_specific_attn_metadata,
         )
-        attn_metadata.update(
-            self._build_encoder_attn_metadata(input_batch, cudagraph_mode, for_capture)
+        attn_backends.update(
+            self._prepare_encoder_attn_backends(
+                input_batch, cudagraph_mode, for_capture
+            )
         )
-        return attn_metadata
+        return attn_backends
 
-    def _build_encoder_attn_metadata(
+    def _prepare_encoder_attn_backends(
         self, input_batch: InputBatch, cudagraph_mode: CUDAGraphMode, for_capture: bool
-    ) -> dict[str, Any]:
+    ) -> dict[str, AttentionBackend]:
         if cudagraph_mode == CUDAGraphMode.FULL:
             num_reqs = input_batch.num_reqs_after_padding
             num_tokens = input_batch.num_tokens_after_padding
@@ -224,11 +226,11 @@ class EncoderOnlyModelState(DefaultModelState):
             positions=input_batch.positions,
         )
 
-        attn_metadata: dict[str, Any] = {}
+        attn_backends: dict[str, AttentionBackend] = {}
         for group in self.encoder_attn_groups:
-            metadata = group.prepare(
+            backend = group.prepare(
                 common_attn_metadata, for_cudagraph_capture=for_capture
             )
             for name in group.layer_names:
-                attn_metadata[name] = metadata
-        return attn_metadata
+                attn_backends[name] = backend
+        return attn_backends

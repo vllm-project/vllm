@@ -371,15 +371,18 @@ def test_o_proj_mxfp8_handoff_is_decode_only(
     from types import SimpleNamespace
 
     from vllm.config import CUDAGraphMode
+    from vllm.forward_context import ForwardContext, override_forward_context
     from vllm.models.minimax_m3.amd import model
     from vllm.models.minimax_m3.common.sparse_attention import MiniMaxM3SparseBackend
 
-    md = object.__new__(MiniMaxM3SparseBackend)
-    md.num_prefills, md.num_decodes = prefills, decodes
-    ctx = SimpleNamespace(
-        cudagraph_runtime_mode=CUDAGraphMode[mode], attn_metadata={"layer": md}
+    backend = object.__new__(MiniMaxM3SparseBackend)
+    backend.num_prefills, backend.num_decodes = prefills, decodes
+    ctx = ForwardContext(
+        no_compile_layers={},
+        attn_backends={"layer": backend},
+        slot_mapping={},
+        cudagraph_runtime_mode=CUDAGraphMode[mode],
     )
-    monkeypatch.setattr(model, "get_forward_context", lambda: ctx)
     monkeypatch.setattr(model, "_can_fuse_input_norm_mxfp8", lambda _: True)
     layer = SimpleNamespace(
         _o_proj_mxfp8=None,
@@ -388,11 +391,12 @@ def test_o_proj_mxfp8_handoff_is_decode_only(
         layer_name="layer",
     )
     emits = model.MiniMaxM3SparseAttention._emits_o_proj_mxfp8
-    assert emits(layer) is fused
-    assert layer._o_proj_mxfp8 is True  # static, cached across steps
+    with override_forward_context(ctx):
+        assert emits(layer) is fused
+        assert layer._o_proj_mxfp8 is True  # static, cached across steps
 
-    ctx.attn_metadata = {}  # no sparse metadata for this layer
-    assert emits(layer) is False
+        ctx.attn_backends = {}  # no sparse backend for this layer
+        assert emits(layer) is False
 
 
 def test_xcd_plan_table():

@@ -47,7 +47,7 @@ def zentorch_sdpa_attn(
     key: torch.Tensor,
     value: torch.Tensor,
     output: torch.Tensor,
-    attn_metadata: CPUAttentionBackend,
+    backend: CPUAttentionBackend,
     scale: float,
     sliding_window: int = -1,
     alibi_slopes: torch.Tensor | None = None,
@@ -63,7 +63,7 @@ def zentorch_sdpa_attn(
         key: Key of shape [num_tokens, num_kv_heads, head_size].
         value: Value of shape [num_tokens, num_kv_heads, head_size].
         output: Pre-allocated output, same shape as `query`.
-        attn_metadata: The step's state, carrying the per-sequence token
+        backend: The step's backend instance, carrying the per-sequence token
             offsets and whether attention is causal.
         scale: Softmax scale.
         sliding_window: Encoder window size, or -1 for full bidirectional
@@ -86,7 +86,7 @@ def zentorch_sdpa_attn(
             key.float(),
             value.float(),
             out32,
-            attn_metadata,
+            backend,
             scale,
             sliding_window,
             alibi_slopes,
@@ -105,7 +105,7 @@ def zentorch_sdpa_attn(
     key = key.movedim(0, key.dim() - 2)
     value = value.movedim(0, value.dim() - 2)
 
-    start_loc = attn_metadata.query_start_loc.numpy()
+    start_loc = backend.query_start_loc.numpy()
     seq_lens = start_loc[1:] - start_loc[:-1]
 
     # Encoder sequences are packed along the token dimension. When they all
@@ -126,7 +126,7 @@ def zentorch_sdpa_attn(
             # packed buffer so it stores there instead of into a temporary.
             output.unflatten(0, (batch_size, seq_len)).permute(0, 2, 1, 3),
             scale=scale,
-            is_causal=attn_metadata.causal,
+            is_causal=backend.causal,
             alibi_slopes=alibi_slopes,
             left_window_size=window,
             right_window_size=window,
@@ -140,7 +140,7 @@ def zentorch_sdpa_attn(
             value[None, :, start_q:end_q, :],
             output[start_q:end_q, :, :].movedim(0, 1).unsqueeze(0),
             scale=scale,
-            is_causal=attn_metadata.causal,
+            is_causal=backend.causal,
             alibi_slopes=alibi_slopes,
             left_window_size=window,
             right_window_size=window,

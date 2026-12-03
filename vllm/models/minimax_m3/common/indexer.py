@@ -23,7 +23,7 @@ from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.config.attention import IndexerKVDType
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
@@ -412,13 +412,12 @@ class MiniMaxM3IndexerTritonImpl(MiniMaxM3IndexerImpl):
         sparse_context_lens_out: torch.Tensor | None = None,
         block_page_stride: int | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        indexer_backend = get_attention_backend(self.index_cache.prefix)
+        if indexer_backend is None:
             return None, None  # profiling run; caches unbound
-        index_md = attn_metadata[self.index_cache.prefix]
-        assert isinstance(index_md, MiniMaxM3IndexerBackend)
-        num_tokens = index_md.num_actual_tokens
-        nd = index_md.num_decode_tokens
+        assert isinstance(indexer_backend, MiniMaxM3IndexerBackend)
+        num_tokens = indexer_backend.num_actual_tokens
+        nd = indexer_backend.num_decode_tokens
         iq = index_query[:num_tokens].view(
             -1, self.num_index_heads, self.index_head_dim
         )
@@ -433,8 +432,8 @@ class MiniMaxM3IndexerTritonImpl(MiniMaxM3IndexerImpl):
         )
         decode_topk: torch.Tensor | None = None
         prefill_topk: torch.Tensor | None = None
-        if index_md.num_decodes > 0:
-            d = index_md.decode
+        if indexer_backend.num_decodes > 0:
+            d = indexer_backend.decode
             assert d is not None
             fused_sparse_kwargs = {}
             if attention_block_table is not None:
@@ -473,8 +472,8 @@ class MiniMaxM3IndexerTritonImpl(MiniMaxM3IndexerImpl):
                     }
                 ),
             )
-        if index_md.num_prefills > 0:
-            p = index_md.prefill
+        if indexer_backend.num_prefills > 0:
+            p = indexer_backend.prefill
             assert p is not None
             score = minimax_m3_index_score(
                 iq[nd:],

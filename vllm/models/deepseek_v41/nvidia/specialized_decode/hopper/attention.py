@@ -86,36 +86,36 @@ class DeepseekV41HopperAttention(DeepseekV4FlashMLAAttention):
         self,
         q: torch.Tensor,
         kv_cache: torch.Tensor | None,
-        swa_metadata: "DeepseekSparseSWABackend",
-        attn_metadata: DeepseekV4SparseMLABackend | None,
+        swa_backend: "DeepseekSparseSWABackend",
+        mla_backend: DeepseekV4SparseMLABackend | None,
         swa_only: bool,
         output: torch.Tensor,
     ) -> None:
         """Sparse MLA of the decode tokens over their window and selected
         keys, the output's RoPE dims left rotated."""
-        num_tokens = swa_metadata.num_decode_tokens
+        num_tokens = swa_backend.num_decode_tokens
         heads = self.n_local_heads
-        assert swa_metadata.decode_swa_indices is not None
-        assert swa_metadata.decode_swa_lens is not None
+        assert swa_backend.decode_swa_indices is not None
+        assert swa_backend.decode_swa_lens is not None
         compressed_indices = compressed_lens = None
         if not swa_only:
             # Local indices filled by the index-source layer's indexer.
-            assert attn_metadata is not None
-            assert swa_metadata.is_valid_token is not None
-            assert swa_metadata.token_to_req_indices is not None
+            assert mla_backend is not None
+            assert swa_backend.is_valid_token is not None
+            assert swa_backend.token_to_req_indices is not None
             assert self.topk_indices_buffer is not None
             compressed_indices, compressed_lens = compute_global_topk_indices_and_lens(
                 self.topk_indices_buffer[:num_tokens],
-                swa_metadata.token_to_req_indices,
-                attn_metadata.block_table[: swa_metadata.num_decodes],
-                attn_metadata.block_size // self.compress_ratio,
-                swa_metadata.is_valid_token[:num_tokens],
+                swa_backend.token_to_req_indices,
+                mla_backend.block_table[: swa_backend.num_decodes],
+                mla_backend.block_size // self.compress_ratio,
+                swa_backend.is_valid_token[:num_tokens],
             )
         sparse_mla(
             q[:, :heads],
             self.swa_cache_layer.kv_cache,
-            swa_metadata.decode_swa_indices.view(num_tokens, -1),
-            swa_metadata.decode_swa_lens,
+            swa_backend.decode_swa_indices.view(num_tokens, -1),
+            swa_backend.decode_swa_lens,
             kv_cache,
             compressed_indices,
             compressed_lens,

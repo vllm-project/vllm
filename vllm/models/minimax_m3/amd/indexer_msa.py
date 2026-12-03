@@ -22,7 +22,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend
 from vllm.logger import init_logger
 from vllm.models.minimax_m3.amd.indexer_cp import IndexerCpPeers, get_indexer_cp_peers
 from vllm.models.minimax_m3.amd.ops.sparse_pa import ASM_PAGE_SIZE
@@ -596,11 +596,10 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
         decode_page16_block_table: torch.Tensor | None = None,
         prefill_page16_block_table: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        indexer_backend = get_attention_backend(self.index_cache.prefix)
+        if indexer_backend is None:
             return None, None  # profiling run; caches unbound
-        md = attn_metadata[self.index_cache.prefix]
-        assert isinstance(md, MiniMaxM3IndexerMSABackend)
+        assert isinstance(indexer_backend, MiniMaxM3IndexerMSABackend)
         # The emitted page table addresses the main cache, whose blocks are a
         # different group's than the index cache's, so the top-k resolves the
         # selection through the attend's block table -- only the score pass reads
@@ -608,8 +607,8 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
         # rebase of that table, which the attend's own backend does once per
         # step; the indexer's state cannot reach another group's blocks, so the
         # layer reads it off the attend and hands it in.
-        num_tokens = md.num_actual_tokens
-        nd = md.num_decode_tokens
+        num_tokens = indexer_backend.num_actual_tokens
+        nd = indexer_backend.num_decode_tokens
         iq = index_query[:num_tokens].view(
             -1, self.num_index_heads, self.index_head_dim
         )
@@ -629,8 +628,8 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
         decode_topk: torch.Tensor | None = None
         prefill_topk: torch.Tensor | None = None
 
-        if md.num_decodes > 0:
-            d = md.decode
+        if indexer_backend.num_decodes > 0:
+            d = indexer_backend.decode
             assert d is not None
             assert decode_page16_block_table is not None, (
                 "the MSA indexer's top-k emits the attend's page table and "
@@ -651,16 +650,16 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
                 sparse_ctx,
             )
 
-        if md.num_prefills > 0:
-            p = md.prefill
+        if indexer_backend.num_prefills > 0:
+            p = indexer_backend.prefill
             assert p is not None
             assert prefill_page16_block_table is not None, (
                 "the MSA indexer's top-k emits the attend's page table and "
                 "needs the page-16 rebase of the attend's prefill block table"
             )
-            assert md.prefill_num_valid_pages is not None
-            assert md.prefill_row_req_id is not None
-            assert md.prefill_kv_lens is not None
+            assert indexer_backend.prefill_num_valid_pages is not None
+            assert indexer_backend.prefill_row_req_id is not None
+            assert indexer_backend.prefill_kv_lens is not None
             prefill_topk = buf[:, nd:num_tokens, :]
             sparse_bt, sparse_ctx = self._table_rows(nd, num_tokens)
             self._prefill(
@@ -671,9 +670,9 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
                 prefill_page16_block_table,
                 sparse_bt,
                 sparse_ctx,
-                md.prefill_num_valid_pages,
-                md.prefill_row_req_id,
-                md.prefill_kv_lens,
+                indexer_backend.prefill_num_valid_pages,
+                indexer_backend.prefill_row_req_id,
+                indexer_backend.prefill_kv_lens,
             )
 
         return decode_topk, prefill_topk

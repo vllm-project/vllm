@@ -11,6 +11,7 @@ import torch.nn.functional as F
 import vllm.model_executor.layers.sparse_attn_indexer as sparse_indexer
 from vllm import _custom_ops as ops
 from vllm.config import CUDAGraphMode
+from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
 )
@@ -714,14 +715,6 @@ def test_indexer_score_reads_its_cache_format(
         prefill=None,
         block_table=None,
     )
-    monkeypatch.setattr(
-        sparse_indexer,
-        "get_forward_context",
-        lambda: SimpleNamespace(
-            attn_metadata={prefix: metadata},
-            cudagraph_runtime_mode=CUDAGraphMode.NONE,
-        ),
-    )
     # The indexer's logits dtype reaches the decode logits kernel.
     seen_dtypes = []
     paged_logits = sparse_indexer.fp8_fp4_paged_mqa_logits
@@ -736,7 +729,14 @@ def test_indexer_score_reads_its_cache_format(
     q = torch.randn(batch, NUM_HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
     w = torch.randn(batch, NUM_HEADS, dtype=torch.bfloat16, device="cuda")
     hidden_states = torch.empty(batch, 16, dtype=torch.bfloat16, device="cuda")
-    KimiK3DSAIndexer.score(indexer, hidden_states, q, w, None)
+    context = ForwardContext(
+        no_compile_layers={},
+        attn_backends={prefix: metadata},
+        slot_mapping={},
+        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+    )
+    with override_forward_context(context):
+        KimiK3DSAIndexer.score(indexer, hidden_states, q, w, None)
     assert seen_dtypes and set(seen_dtypes) == {logits_dtype}, seen_dtypes
 
     # Reference: the same Q quant, fp32 math over the dequantized Q and K.

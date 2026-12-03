@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
 from copy import copy
-from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
+from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 import torch
 from torch import nn
@@ -13,7 +13,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.utils.math_utils import cdiv
-from vllm.v1.attention.backend import AttentionCGSupport
+from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
@@ -358,12 +358,12 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
                 if desc.cg_mode == CUDAGraphMode.FULL
                 else self.num_query_per_req
             )
-            metadata, slots = self._query_attention_state(
+            attn_backends, slots = self._query_attention_state(
                 desc, torch.zeros(batch, dtype=torch.int32, device="cpu")
             )
 
             def forward(cg_mode: CUDAGraphMode) -> None:
-                self._run_query_model(count, metadata, slots, cg_mode)
+                self._run_query_model(count, attn_backends, slots, cg_mode)
 
             return forward
 
@@ -469,11 +469,11 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
 
     def _query_attention_state(
         self, desc: BatchExecutionDescriptor, seq_lens_cpu_upper_bound: torch.Tensor
-    ) -> tuple[dict[str, Any] | None, dict[str, torch.Tensor]]:
+    ) -> tuple[dict[str, AttentionBackend] | None, dict[str, torch.Tensor]]:
         assert self._slot_mappings is not None
         count = desc.num_tokens
         batch = count // self.num_query_per_req
-        metadata = self._build_attn_metadata(
+        attn_backends = self._prepare_attn_backends(
             num_reqs=batch,
             batch_desc=desc,
             query_start_loc_np=self.arange_np[: batch + 1] * self.num_query_per_req,
@@ -485,12 +485,12 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         slots = build_slot_mappings_by_layer(
             self._slot_mappings[:, :count], self.kv_cache_config
         )
-        return metadata, slots
+        return attn_backends, slots
 
     def _run_query_model(
         self,
         count: int,
-        metadata: dict[str, Any] | None,
+        attn_backends: dict[str, AttentionBackend] | None,
         slots: dict[str, torch.Tensor] | None,
         cg_mode: CUDAGraphMode,
     ) -> None:
@@ -508,7 +508,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             active=self.active_requests[:batch],
         )
         with set_forward_context(
-            metadata,
+            attn_backends,
             self._draft_vllm_config,
             num_tokens=count,
             cudagraph_runtime_mode=cg_mode,
@@ -526,7 +526,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
     def propose(
         self,
         input_batch: InputBatch,
-        attn_metadata: dict[str, Any],
+        attn_backends: dict[str, AttentionBackend],
         slot_mappings: dict[str, torch.Tensor],
         last_hidden_states: torch.Tensor,
         aux_hidden_states: list[torch.Tensor] | None,
@@ -582,7 +582,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             num_reqs = batch
         self._prepare_query(inputs, num_reqs, padded_batch, write_slots=with_attn)
 
-        metadata = None
+        draft_attn_backends = None
         draft_slots = None
         if with_attn:
             upper_bound = torch.zeros(padded_batch, dtype=torch.int32, device="cpu")
@@ -590,7 +590,9 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             self.draft_max_seq_len = min(
                 int(upper_bound.max()) + query_width, self.max_model_len
             )
-            metadata, draft_slots = self._query_attention_state(descriptor, upper_bound)
+            draft_attn_backends, draft_slots = self._query_attention_state(
+                descriptor, upper_bound
+            )
 
         if descriptor.cg_mode == CUDAGraphMode.FULL:
             # The inputs, slots, indices and metadata above fill the persistent
@@ -599,6 +601,6 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             self.cudagraph_manager.run_fullgraph(descriptor)
         else:
             self._run_query_model(
-                padded_count, metadata, draft_slots, descriptor.cg_mode
+                padded_count, draft_attn_backends, draft_slots, descriptor.cg_mode
             )
         return result

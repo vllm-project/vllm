@@ -4,7 +4,7 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from typing import Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 import torch.nn as nn
@@ -19,7 +19,7 @@ from vllm.config import (
     get_current_vllm_config,
 )
 from vllm.distributed import get_tensor_model_parallel_world_size
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend, get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
@@ -54,9 +54,10 @@ from vllm.utils.multi_stream_utils import (
     execute_in_parallel,
     maybe_execute_in_parallel,
 )
-from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV4IndexerBackend,
+    DeepseekV32IndexerBackend,
     dsa_indexer_uses_fp4,
     get_max_prefill_buffer_size,
 )
@@ -70,6 +71,9 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     get_kv_quant_mode,
 )
+
+if TYPE_CHECKING:
+    from vllm.forward_context import AttnBackends
 
 logger = init_logger(__name__)
 
@@ -552,7 +556,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
         Only the latter runs in the eager break.
         """
-        attn_metadata = get_forward_context().attn_metadata
+        attn_backends = get_forward_context().attn_backends
         indexer = self.indexer
         compressor = self.compressor
         aux_streams = self.aux_stream_list
@@ -561,7 +565,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             q = self._wq_b_proj(qr, qr_scale).view(
                 -1, self.n_local_heads, self.head_dim
             )
-            return self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
+            return self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_backends)
 
         index_q: torch.Tensor | None = None
         index_q_scale: torch.Tensor | None = None
@@ -724,11 +728,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         q: torch.Tensor,
         kv: torch.Tensor,
         positions: torch.Tensor,
-        attn_metadata: (
-            dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]] | None
-        ),
+        attn_backends: "AttnBackends | None",
     ) -> torch.Tensor:
-        if not isinstance(attn_metadata, dict):
+        if attn_backends is None:
             # Profile run: kernel doesn't fire; produce a padded tensor so
             # downstream FlashMLA gets the right shape.
             if self.n_local_heads < self.padded_heads:
@@ -739,11 +741,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 )
             return q
 
-        swa_metadata = cast(
-            DeepseekSparseSWABackend | None,
-            attn_metadata.get(self.swa_cache_layer.prefix),
+        assert isinstance(attn_backends, dict)
+        swa_backend = cast(
+            DeepseekSparseSWABackend, attn_backends[self.swa_cache_layer.prefix]
         )
-        assert swa_metadata is not None
 
         swa_kv_cache = self.swa_cache_layer.kv_cache
         # The fused insert ops require int64 position_ids; the runner's positions
@@ -764,19 +765,19 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 q,
                 kv,
                 swa_kv_cache_2d,
-                swa_metadata.slot_mapping,
+                swa_backend.slot_mapping,
                 positions,
                 cos_sin_cache,
                 self.padded_heads,
                 self.eps,
-                swa_metadata.block_size,
+                swa_backend.block_size,
             )
 
         # Plain-row path: the [num_blocks, block_size, 512] cache stores the KV
         # row in its element dtype (no Q padding). bf16 rewrites q in place;
         # per-tensor fp8 writes a separately-allocated fp8 q and quantizes the
         # KV row.
-        block_size = swa_metadata.block_size
+        block_size = swa_backend.block_size
         assert swa_kv_cache.shape[1:] == (block_size, self.head_dim)
         swa_kv_cache_3d = swa_kv_cache
         if cache_dtype == torch.bfloat16:
@@ -784,7 +785,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 q,
                 kv,
                 swa_kv_cache_3d,
-                swa_metadata.slot_mapping,
+                swa_backend.slot_mapping,
                 positions,
                 cos_sin_cache,
                 self.eps,
@@ -799,7 +800,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             kv,
             q_fp8,
             swa_kv_cache_3d,
-            swa_metadata.slot_mapping,
+            swa_backend.slot_mapping,
             positions,
             cos_sin_cache,
             self._flashinfer_fp8_kv_scale,
@@ -1076,32 +1077,33 @@ class DeepseekV4Indexer(nn.Module):
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         compressor = self.compressor
 
-        attn_metadata = get_forward_context().attn_metadata
-        if isinstance(attn_metadata, dict):
-            indexer_metadata = cast(Any, attn_metadata[self.k_cache.prefix])
-            if (
-                indexer_metadata.max_seq_len // self.compress_ratio <= self.topk_tokens
-                and not torch.cuda.is_current_stream_capturing()
-            ):
-                # candidates num smaller than topk, every candidate is selected
-                # but we still need to build k cache
-                if not skip_compressor:
-                    compressor(compressed_kv_score, positions, rotary_emb)
-                assert self.topk_indices_buffer is not None
-                num_tokens = (
-                    indexer_metadata.num_decode_tokens
-                    + indexer_metadata.num_prefill_tokens
+        indexer_backend = cast(
+            DeepseekV32IndexerBackend | None,
+            get_attention_backend(self.k_cache.prefix),
+        )
+        if (
+            indexer_backend is not None
+            and indexer_backend.max_seq_len // self.compress_ratio <= self.topk_tokens
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            # candidates num smaller than topk, every candidate is selected
+            # but we still need to build k cache
+            if not skip_compressor:
+                compressor(compressed_kv_score, positions, rotary_emb)
+            assert self.topk_indices_buffer is not None
+            num_tokens = (
+                indexer_backend.num_decode_tokens + indexer_backend.num_prefill_tokens
+            )
+            if num_tokens > 0:
+                fill_short_context_topk_indices[(num_tokens,)](
+                    self.topk_indices_buffer,
+                    positions,
+                    TOP_K=self.topk_tokens,
+                    COMPRESS_RATIO=self.compress_ratio,
+                    PADDED_TOP_K=triton.next_power_of_2(self.topk_tokens),
+                    num_warps=8,
                 )
-                if num_tokens > 0:
-                    fill_short_context_topk_indices[(num_tokens,)](
-                        self.topk_indices_buffer,
-                        positions,
-                        TOP_K=self.topk_tokens,
-                        COMPRESS_RATIO=self.compress_ratio,
-                        PADDED_TOP_K=triton.next_power_of_2(self.topk_tokens),
-                        num_warps=8,
-                    )
-                return None, None, None
+            return None, None, None
 
         def wq_b_and_q_quant():
             q = self._wq_b_proj(qr, qr_scale)

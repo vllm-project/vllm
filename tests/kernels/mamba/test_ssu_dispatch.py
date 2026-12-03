@@ -720,7 +720,7 @@ def test_replayssm_mixer_selects_mtp_layout(
 
     num_decode_tokens = query_start_loc[-1]
     query_start_loc_d = torch.tensor(query_start_loc, dtype=torch.int32)
-    metadata = make_mamba_step_state(
+    mamba_backend = make_mamba_step_state(
         Mamba2AttentionBackend,
         chunk_size=256,
         num_prefills=0,
@@ -752,7 +752,7 @@ def test_replayssm_mixer_selects_mtp_layout(
     monkeypatch.setattr(
         mod,
         "get_forward_context",
-        lambda: SimpleNamespace(attn_metadata={mixer.prefix: metadata}),
+        lambda: SimpleNamespace(attn_backends={mixer.prefix: mamba_backend}),
     )
     monkeypatch.setattr(
         mod, "causal_conv1d_update", lambda values, *args, **kwargs: values

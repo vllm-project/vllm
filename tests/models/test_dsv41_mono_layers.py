@@ -197,10 +197,10 @@ class MonoProbe:
 
         def hook(layer_id):
             def keep(module, args, kwargs, out):
-                md = get_forward_context().attn_metadata
-                if not isinstance(md, dict):
+                attn_backends = get_forward_context().attn_backends
+                if not isinstance(attn_backends, dict):
                     return
-                swa = md.get(module.attn.swa_cache_layer.prefix)
+                swa = attn_backends.get(module.attn.swa_cache_layer.prefix)
                 if swa is None or swa.num_prefills != 0:  # type: ignore[attr-defined]
                     return
                 pos = kwargs.get("positions", args[1] if len(args) > 1 else None)
@@ -215,10 +215,10 @@ class MonoProbe:
             def keep(ffn, args, kwargs):
                 # vLLM's path only (the mono kernels route inside): each row's
                 # top-6 margin, sqrt(softplus(logits)) + bias as vLLM routes
-                md = get_forward_context().attn_metadata
-                if not isinstance(md, dict):
+                attn_backends = get_forward_context().attn_backends
+                if not isinstance(attn_backends, dict):
                     return
-                swa = md.get(layer.attn.swa_cache_layer.prefix)
+                swa = attn_backends.get(layer.attn.swa_cache_layer.prefix)
                 if swa is None or swa.num_prefills != 0:  # type: ignore[attr-defined]
                     return
                 h = args[0] if args else kwargs["hidden_states"]

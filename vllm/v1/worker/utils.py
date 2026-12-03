@@ -331,16 +331,15 @@ class AttentionGroup:
         ubatch_idx: int = 0,
         for_cudagraph_capture: bool = False,
         **kwargs,
-    ) -> Any:
-        """Prepare the microbatch's instance for this step and return what the
-        group's layers find in `ForwardContext.attn_metadata`."""
+    ) -> AttentionBackend:
+        """Prepare the microbatch's instance for this step and return it."""
         instance = self.instances[ubatch_idx]
         instance.prepare(
             self._with_kernel_block_table(common_attn_metadata, ubatch_idx),
             for_cudagraph_capture,
             **kwargs,
         )
-        return instance.forward_context_entry
+        return instance
 
     def prepare_from(
         self,
@@ -349,13 +348,13 @@ class AttentionGroup:
         slot_mapping: torch.Tensor,
         ubatch_idx: int = 0,
         **kwargs: Any,
-    ) -> Any:
+    ) -> AttentionBackend:
         """Like `prepare`, taking the step's state from `source`."""
         instance = self.instances[ubatch_idx]
         instance.prepare_from(
             source.instances[ubatch_idx], block_table, slot_mapping, **kwargs
         )
-        return instance.forward_context_entry
+        return instance
 
     def _with_kernel_block_table(
         self, common_attn_metadata: CommonAttentionMetadata, ubatch_idx: int = 0

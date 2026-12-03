@@ -17,7 +17,11 @@ from typing import Any, cast
 import torch
 
 from vllm.distributed import get_tp_group
-from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.forward_context import (
+    get_attention_backend,
+    get_forward_context,
+    is_forward_context_available,
+)
 
 from .guards import cache_refusals, model_refusals
 from .spec import DecodeConfig
@@ -56,15 +60,17 @@ def step_refusal(
         return f"positions {positions.dtype}"
     if context.ubatch_slices is not None:
         return "microbatched"
-    metadata = context.attn_metadata
-    if not isinstance(metadata, dict) or not isinstance(context.slot_mapping, dict):
-        return "no per-layer metadata"
-    md = cast(Any, metadata.get(layer_name))
-    if md is None or md.num_prefills or md.max_query_len != q:
+    attn_backends = context.attn_backends
+    if not isinstance(attn_backends, dict) or not isinstance(
+        context.slot_mapping, dict
+    ):
+        return "no per-layer backends"
+    backend = cast(Any, attn_backends.get(layer_name))
+    if backend is None or backend.num_prefills or backend.max_query_len != q:
         return "not a pure decode step"
-    if getattr(md, "num_decode_tokens", 0) > rows:
+    if getattr(backend, "num_decode_tokens", 0) > rows:
         return "more decode tokens than rows"
-    bt = md.block_table
+    bt = backend.block_table
     if bt.dtype != torch.int32 or bt.dim() != 2 or bt.stride(1) != 1:
         return "block table layout"
     slots = context.slot_mapping.get(layer_name)
@@ -117,9 +123,9 @@ class SpecializedDecode:
                 "Mistral Large 4 specialized decode caches unsupported: "
                 + ("; ".join(reasons) or "refused on another TP rank")
             )
-        md = context.attn_metadata[self.layer_name]
+        backend = context.attn_backends[self.layer_name]
         page = self.model.layers[1].self_attn.attn.kv_cache.shape[1]
-        self.runner.bind(page, md.block_table.stride(0))
+        self.runner.bind(page, backend.block_table.stride(0))
 
     def plan(self, positions: torch.Tensor, intermediate_tensors) -> Step | None:
         if (
@@ -137,7 +143,8 @@ class SpecializedDecode:
             return None
         if not self.runner.bound:
             self._bind(context)
-        stride = context.attn_metadata[self.layer_name].block_table.stride(0)  # type: ignore[union-attr]
+        backend = cast(Any, get_attention_backend(self.layer_name))
+        stride = backend.block_table.stride(0)
         if stride != self.runner.block_table_stride:
             raise RuntimeError(
                 f"block table width {stride} != bound {self.runner.block_table_stride}"

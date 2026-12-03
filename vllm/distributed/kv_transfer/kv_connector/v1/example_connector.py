@@ -19,7 +19,7 @@ from vllm.model_executor.layers.attention.mla_attention import MLACommonBackend
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.hashing import safe_hash
 from vllm.utils.torch_utils import token_ids_to_tensor
-from vllm.v1.attention.backend import AttentionMetadata
+from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import get_reusable_prefix_length
 
@@ -161,7 +161,7 @@ class ExampleConnector(KVConnectorBase_V1):
             dst_kv_cache_layer: torch.Tensor,
             src_kv_cache: torch.Tensor,
             slot_mapping: torch.Tensor,
-            attn_metadata: AttentionMetadata,
+            backend: AttentionBackend,
         ) -> None:
             """Inject the KV cache into the layer.
 
@@ -171,8 +171,8 @@ class ExampleConnector(KVConnectorBase_V1):
                 src_kv_cache (torch.Tensor): the source KV cache.
                 slot_mapping (torch.Tensor): the slot mapping. In shape
                     [num_tokens].
-                attn_metadata (AttentionMetadata): attention metadata for the
-                    current forward pass.
+                backend (AttentionBackend): the layer's attention backend
+                    instance for the current forward pass.
 
             """
             # Deliberate bulk transfers in this reference connector.
@@ -180,7 +180,7 @@ class ExampleConnector(KVConnectorBase_V1):
                 slot_mapping = slot_mapping.to(
                     dst_kv_cache_layer.device, non_blocking=True
                 )
-            if isinstance(attn_metadata, MLACommonBackend):
+            if isinstance(backend, MLACommonBackend):
                 # [B, 1, N, C] -> [B * N, C]; slot_mapping indexes B * N slots.
                 dst_kv_cache_layer = dst_kv_cache_layer.reshape(
                     -1, dst_kv_cache_layer.shape[-1]
@@ -195,9 +195,9 @@ class ExampleConnector(KVConnectorBase_V1):
         metadata: KVConnectorMetadata = self._get_connector_metadata()
         assert isinstance(metadata, ExampleConnectorMetadata)
 
-        attn_metadata = forward_context.attn_metadata
-        if attn_metadata is None:
-            logger.warning("In connector.start_load_kv, but the attn_metadata is None")
+        attn_backends = forward_context.attn_backends
+        if attn_backends is None:
+            logger.warning("In connector.start_load_kv, but the attn_backends is None")
             return
 
         # Load the KV for each request each layer
@@ -225,12 +225,12 @@ class ExampleConnector(KVConnectorBase_V1):
                 with gpu_sync_allowed():
                     kv_cache_cpu = safetensors.torch.load_file(filename)["kv_cache"]
                     kv_cache = kv_cache_cpu.to(kv_cache_layer.device, non_blocking=True)
-                if isinstance(attn_metadata, dict):
+                if isinstance(attn_backends, dict):
                     inject_kv_into_layer(
                         kv_cache_layer,
                         kv_cache,
                         request.slot_mapping,
-                        attn_metadata[layer_name],
+                        attn_backends[layer_name],
                     )
 
     def wait_for_layer_load(self, layer_name: str) -> None:

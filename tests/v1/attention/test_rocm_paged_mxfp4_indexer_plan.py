@@ -204,15 +204,15 @@ def test_topk_fill_skips_the_rows_vllms_topk_writes(
 ):
     num_tokens = 130
     buffer = torch.full((num_tokens + 1, k), 7, dtype=torch.int32)
-    metadata = types.SimpleNamespace(
+    backend = types.SimpleNamespace(
         decode=None, decode_row_lens=None, decode_shard=None
     )
     if decode_rows is not None:
-        metadata.decode = object()
-        metadata.decode_row_lens = torch.zeros(decode_rows, dtype=torch.int32)
+        backend.decode = object()
+        backend.decode_row_lens = torch.zeros(decode_rows, dtype=torch.int32)
     if step_rows is not None:
-        metadata.decode_shard = DecodeRowShard.plan(step_rows, 1, 4, 0, 1 << 20)
-    layer = types.SimpleNamespace(metadata=metadata, topk_buffer=buffer, topk_tokens=k)
+        backend.decode_shard = DecodeRowShard.plan(step_rows, 1, 4, 0, 1 << 20)
+    layer = types.SimpleNamespace(backend=backend, topk_buffer=buffer, topk_tokens=k)
 
     _fill_topk_rows(layer, num_tokens)
     assert bool((buffer[:first_filled] == 7).all())

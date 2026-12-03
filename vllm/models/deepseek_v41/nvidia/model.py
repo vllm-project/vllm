@@ -1245,13 +1245,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             and input_ids is not None
             and is_forward_context_available()
         ):
-            attn_metadata = get_forward_context().attn_metadata
-            if isinstance(attn_metadata, list):
-                attn_metadata = attn_metadata[dbo_current_ubatch_id()]
-            if isinstance(attn_metadata, dict) and self.engram_hash.ensure_cache():
+            attn_backends = get_forward_context().attn_backends
+            if isinstance(attn_backends, list):
+                attn_backends = attn_backends[dbo_current_ubatch_id()]
+            if attn_backends is not None and self.engram_hash.ensure_cache():
                 assert self.engram_swa_prefix is not None
-                swa_metadata = typing.cast(
-                    "DeepseekSparseSWABackend", attn_metadata[self.engram_swa_prefix]
+                swa_backend = typing.cast(
+                    "DeepseekSparseSWABackend", attn_backends[self.engram_swa_prefix]
                 )
                 # Image-span tokens are dead: they break n-grams (hash op
                 # takes True=dead) and their gate is zeroed (Engram.forward
@@ -1265,7 +1265,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 engram_hashes = self.engram_hash(
                     input_ids,
                     positions,
-                    swa_metadata.query_start_loc,
+                    swa_backend.query_start_loc,
                     image_mask,
                     lookback_token_ids,
                     image_sentinel_mask(lookback_token_ids),

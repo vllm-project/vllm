@@ -182,7 +182,7 @@ def _make_indexer(
     indexer.compressed_key_cache = SimpleNamespace(
         kv_cache=torch.zeros(1, 2, 1, head_dim)
     )
-    raw_metadata = SimpleNamespace(
+    raw_backend = SimpleNamespace(
         num_actual_tokens=num_tokens,
         slot_mapping=torch.arange(num_tokens),
         block_table=torch.zeros(1, 1, dtype=torch.int32),
@@ -190,15 +190,13 @@ def _make_indexer(
         logical_positions=torch.arange(num_tokens),
         token_to_req=torch.zeros(num_tokens, dtype=torch.int32),
     )
-    compressed_metadata = SimpleNamespace(
+    compressed_backend = SimpleNamespace(
         num_actual_tokens=num_tokens,
         slot_mapping=torch.arange(num_tokens),
         k_work_metadata=torch.zeros(1, 2, dtype=torch.int32),
     )
-    monkeypatch.setattr(
-        indexer, "_metadata", lambda: (raw_metadata, compressed_metadata)
-    )
-    indexer.test_metadata = (raw_metadata, compressed_metadata)
+    monkeypatch.setattr(indexer, "_backends", lambda: (raw_backend, compressed_backend))
+    indexer.test_backends = (raw_backend, compressed_backend)
     return indexer
 
 
@@ -242,12 +240,12 @@ def test_qsa_fused_prepare_replaces_the_unfused_chain(
     assert len(calls) == 1
     args, kwargs = calls[0]
     passed = inspect.signature(qsa_prepare).bind(*args, **kwargs).arguments
-    _, compressed_metadata = indexer.test_metadata
+    _, compressed_backend = indexer.test_backends
     # The kernel addresses the raw cache at its full width and writes the MRoPE
     # position tail itself, so it needs kv_cache, not the key_cache view.
     assert passed["state_cache"] is indexer.raw_key_cache.kv_cache
     assert passed["compressed_cache"] is indexer.compressed_key_cache.kv_cache
-    assert passed["k_work_metadata"] is compressed_metadata.k_work_metadata
+    assert passed["k_work_metadata"] is compressed_backend.k_work_metadata
     assert passed["compress_ratio"] == indexer.compress_ratio
     assert passed["rope_pos_offset"] == indexer.index_head_dim
     # Main attention: only the real tokens, the vLLM cache viewed per token,

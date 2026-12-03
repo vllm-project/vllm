@@ -212,7 +212,7 @@ def test_kpool_profiling_reserves_decode_logits_workspace(
             (max_num_batched_tokens, n_heads), dtype=torch.float32, device=device
         )
 
-        # 1. Profiling dummy run (attn_metadata=None) reserves workspace.
+        # 1. Profiling dummy run (attn_backends=None) reserves workspace.
         with set_current_vllm_config(cfg), set_forward_context(None, cfg):
             indexer(hidden_states, q_quant, k, weights, index_kpool=index_kpool)
 

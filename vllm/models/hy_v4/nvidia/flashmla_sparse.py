@@ -169,7 +169,7 @@ class HYV4FlashMLASparseImpl(FlashMLASparseImpl):
         q: torch.Tensor,
         kv_c_and_k_pe_cache: torch.Tensor,
         topk_indices: torch.Tensor,
-        attn_metadata: FlashMLASparseBackend,
+        backend: FlashMLASparseBackend,
         actual_num_heads: int,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # The parent hands decode rows, which lead the batch, to
@@ -179,12 +179,12 @@ class HYV4FlashMLASparseImpl(FlashMLASparseImpl):
             and not self.need_to_return_lse_for_decode
             and not isinstance(self.index_group, HiSparseMLAIndexGroup)
         ):
-            self._decode_rows = attn_metadata.num_decode_tokens
+            self._decode_rows = backend.num_decode_tokens
             # Whole pages never cut off a block's rows.
-            self._decode_page_rows = math.gcd(attn_metadata.block_size, 64)
+            self._decode_page_rows = math.gcd(backend.block_size, 64)
         try:
             return super()._forward_bf16_kv(
-                q, kv_c_and_k_pe_cache, topk_indices, attn_metadata, actual_num_heads
+                q, kv_c_and_k_pe_cache, topk_indices, backend, actual_num_heads
             )
         finally:
             self._decode_rows = 0

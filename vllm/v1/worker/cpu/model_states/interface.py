@@ -179,7 +179,7 @@ class ModelState(ABC):
         slot_mappings: torch.Tensor,
         attn_groups: list[list[AttentionGroup]],
         kv_cache_config: KVCacheConfig,
-    ) -> dict[str, Any]:
+    ) -> dict[str, AttentionBackend]:
         raise NotImplementedError
 
     num_new_sampled_tokens_per_step: int = 1

@@ -121,14 +121,14 @@ def captures_pure_decode(swa_prefixes: list[str]) -> bool:
     a pure decode step: not a PIECEWISE capture, and decode metadata without
     prefills for every SWA KV-cache group (`swa_prefixes`) of the layers."""
     context = get_forward_context()
-    attn_metadata = context.attn_metadata
+    attn_backends = context.attn_backends
     if context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE or not isinstance(
-        attn_metadata, dict
+        attn_backends, dict
     ):
         return False
     for prefix in swa_prefixes:
-        metadata = cast("DeepseekSparseSWABackend | None", attn_metadata.get(prefix))
-        if metadata is None or metadata.num_prefills > 0:
+        swa_backend = cast("DeepseekSparseSWABackend | None", attn_backends.get(prefix))
+        if swa_backend is None or swa_backend.num_prefills > 0:
             return False
     return True
 

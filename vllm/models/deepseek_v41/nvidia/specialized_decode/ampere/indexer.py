@@ -193,7 +193,7 @@ def _select(
 
 
 def _prefill_topk(
-    metadata: DeepseekV32IndexerBackend,
+    indexer_backend: DeepseekV32IndexerBackend,
     kv_cache: torch.Tensor,
     q_values: torch.Tensor,
     q_scales: torch.Tensor,
@@ -206,9 +206,9 @@ def _prefill_topk(
     topk_backend: str,
 ) -> None:
     """Top-k of the prefill tokens, chunk by chunk over gathered keys."""
-    prefill = metadata.prefill
+    prefill = indexer_backend.prefill
     assert prefill is not None
-    num_decode_tokens = metadata.num_decode_tokens
+    num_decode_tokens = indexer_backend.num_decode_tokens
     # Sized for this step's largest chunk, at the workspace head.
     max_keys = max(c.max_local_total_seq_lens for c in prefill.chunks)
     k_values_all, k_scales_all = current_workspace_manager().get_simultaneous(
@@ -280,7 +280,7 @@ def _prefill_topk(
 
 
 def _decode_topk(
-    metadata: DeepseekV32IndexerBackend,
+    indexer_backend: DeepseekV32IndexerBackend,
     kv_cache: torch.Tensor,
     q_values: torch.Tensor,
     q_scales: torch.Tensor,
@@ -304,16 +304,19 @@ def _decode_topk(
     index K cache and so take its share: a rank's consumers read only the
     candidate blocks its own source wrote, and the candidate blocks are not
     exchanged."""
-    decode = metadata.decode
+    decode = indexer_backend.decode
     assert decode is not None
-    rows = metadata.num_decode_tokens
+    rows = indexer_backend.num_decode_tokens
     # The decode tokens lead the step's rows.
     q_values, q_scales, weights = q_values[:rows], q_scales[:rows], weights[:rows]
     tp_group = get_tp_group()
     shard = None
-    if topk_backend == "auto" and metadata.num_prefills == 0:
+    if topk_backend == "auto" and indexer_backend.num_prefills == 0:
         shard = _decode_row_shard(
-            rows, metadata.num_decodes, tp_group.world_size, tp_group.rank_in_group
+            rows,
+            indexer_backend.num_decodes,
+            tp_group.world_size,
+            tp_group.rank_in_group,
         )
     if shard is None:
         _decode_rows_topk(
@@ -324,7 +327,7 @@ def _decode_topk(
             weights,
             topk_tokens,
             max_model_len,
-            metadata.max_seq_len,
+            indexer_backend.max_seq_len,
             topk_indices_buffer[:rows, :topk_tokens],
             candidate_blocks,
             candidate_block_size,
@@ -332,7 +335,7 @@ def _decode_topk(
             topk_backend,
             0,
             rows,
-            metadata.num_decodes,
+            indexer_backend.num_decodes,
         )
         return
     start, end, share_rows = shard
@@ -350,7 +353,7 @@ def _decode_topk(
             weights[start:end],
             topk_tokens,
             max_model_len,
-            metadata.max_seq_len,
+            indexer_backend.max_seq_len,
             out,
             candidate_blocks,
             candidate_block_size,
@@ -358,7 +361,7 @@ def _decode_topk(
             topk_backend,
             start,
             end,
-            (end - start) * metadata.num_decodes // rows,
+            (end - start) * indexer_backend.num_decodes // rows,
         ),
     )
 
@@ -539,8 +542,8 @@ def dsv41_ampere_sparse_attn_indexer(
     """The indexer top-k of every token of the step into
     `topk_indices_buffer` (request-local compressed positions, -1 padded)."""
     forward_context = get_forward_context()
-    attn_metadata = forward_context.attn_metadata
-    if not isinstance(attn_metadata, dict):
+    attn_backends = forward_context.attn_backends
+    if attn_backends is None:
         # Profile and dummy runs: account for the peak transient memory.
         _reserve_profile_memory(
             hidden_states.device,
@@ -550,28 +553,29 @@ def dsv41_ampere_sparse_attn_indexer(
             topk_indices_buffer,
         )
         return topk_indices_buffer
-    metadata = attn_metadata[_resolve_layer_name(k_cache_prefix)]
-    assert isinstance(metadata, DeepseekV32IndexerBackend)
+    assert isinstance(attn_backends, dict)
+    indexer_backend = attn_backends[_resolve_layer_name(k_cache_prefix)]
+    assert isinstance(indexer_backend, DeepseekV32IndexerBackend)
     if forward_context.cudagraph_runtime_mode != CUDAGraphMode.FULL:
         # As the stock op: a prefill-only step whose main MLA runs dense MHA
         # reads no top-k, so leave the buffer untouched.
         dense_mha_layer = _resolve_layer_name(dense_mha_metadata_layer_name)
         if dense_mha_layer:
-            mla_metadata = attn_metadata.get(dense_mha_layer)
+            mla_backend = attn_backends.get(dense_mha_layer)
             if (
-                getattr(getattr(mla_metadata, "prefill", None), "use_dense_mha", False)
-                and getattr(mla_metadata, "num_decode_tokens", -1) == 0
+                getattr(getattr(mla_backend, "prefill", None), "use_dense_mha", False)
+                and getattr(mla_backend, "num_decode_tokens", -1) == 0
                 and not torch.cuda.is_current_stream_capturing()
             ):
                 return topk_indices_buffer
     # Decode rows are written whole by the default backend's top-k.
-    first_unwritten = metadata.num_decode_tokens if topk_backend == "auto" else 0
+    first_unwritten = indexer_backend.num_decode_tokens if topk_backend == "auto" else 0
     topk_indices_buffer[first_unwritten : hidden_states.shape[0]] = -1
     q_scales = _scale_bytes(q_scale)
     selection = (candidate_blocks, candidate_block_size, candidate_write, topk_backend)
-    if metadata.num_prefills > 0:
+    if indexer_backend.num_prefills > 0:
         _prefill_topk(
-            metadata,
+            indexer_backend,
             kv_cache,
             q_values,
             q_scales,
@@ -580,9 +584,9 @@ def dsv41_ampere_sparse_attn_indexer(
             topk_indices_buffer,
             *selection,
         )
-    if metadata.num_decodes > 0:
+    if indexer_backend.num_decodes > 0:
         _decode_topk(
-            metadata,
+            indexer_backend,
             kv_cache_as_quant_view(kv_cache, head_dim, True),
             q_values,
             q_scales,
@@ -696,10 +700,11 @@ class AmpereIndexer(DeepseekV4Indexer):
     ) -> None:
         """MXFP4 index keys of the group-boundary latents into the key cache:
         `k_norm(wk(latent))`, RoPE'd at the group's first position."""
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict) or latent is None:
+        attn_backends = get_forward_context().attn_backends
+        if attn_backends is None or latent is None:
             return
-        slot_mapping = cast(Any, attn_metadata[self.k_cache.prefix]).slot_mapping
+        assert isinstance(attn_backends, dict)
+        slot_mapping = cast(Any, attn_backends[self.k_cache.prefix]).slot_mapping
         k_pre, _ = self.wk(latent)
         store_index_keys(
             k_pre,

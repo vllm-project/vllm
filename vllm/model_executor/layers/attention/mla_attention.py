@@ -231,11 +231,7 @@ from vllm.distributed.parallel_state import (
     get_tp_group,
     is_global_first_rank,
 )
-from vllm.forward_context import (
-    ForwardContext,
-    get_forward_context,
-    in_piecewise_cudagraph,
-)
+from vllm.forward_context import in_piecewise_cudagraph
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.attention.attention import (
@@ -954,7 +950,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         k_pe: torch.Tensor,
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor | None,
-        attn_metadata: "MLACommonBackend | None",
+        backend: AttentionBackend | None,
         kv_cache_dtype: str,
         k_scale: torch.Tensor,
     ) -> None:
@@ -970,7 +966,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 kv_c_normed,
                 k_pe,
                 slot_mapping,
-                attn_metadata.num_decode_tokens if attn_metadata is not None else None,
+                None
+                if backend is None
+                else backend.forward_context_entry.num_decode_tokens,
                 self.use_pcp,
                 pcp_shard_decode_requests=self.pcp_shard_decode_requests,
             )
@@ -1017,15 +1015,15 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         out_k_pe: torch.Tensor,
         out_slot_mapping: torch.Tensor,
     ) -> None:
-        attn_metadata = get_attention_context(self.layer_name)[0]
-        if attn_metadata is None:
+        backend = get_attention_context(self.layer_name)[0]
+        if backend is None:
             out_slot_mapping.fill_(PAD_SLOT_ID)
             return
         kv_c_normed, k_pe, slot_mapping = maybe_gather_mla_latent_cache_inputs(
             kv_c_normed,
             k_pe,
             slot_mapping,
-            attn_metadata.num_decode_tokens,
+            backend.forward_context_entry.num_decode_tokens,
             self.use_pcp,
             pcp_shard_decode_requests=self.pcp_shard_decode_requests,
         )
@@ -1035,10 +1033,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         out_slot_mapping[:num_rows].copy_(slot_mapping)
         out_slot_mapping[num_rows:].fill_(PAD_SLOT_ID)
 
-    def prepare_kv_cache_update(self, attn_metadata: "MLACommonBackend | None") -> None:
+    def prepare_kv_cache_update(self, backend: AttentionBackend | None) -> None:
         cache = self.hisparse_cache
         if cache is not None and cache.runtime.is_group_leader:
-            cache.prepare_group_for_batch(attn_metadata)
+            cache.prepare_group_for_batch(backend)
 
     def forward(
         self,
@@ -1050,33 +1048,18 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         mqa_q_prepared: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self.use_direct_call:
-            forward_context: ForwardContext = get_forward_context()
-            attn_metadata_raw = forward_context.attn_metadata
-            attn_metadata: MLACommonBackend
-            if isinstance(attn_metadata_raw, dict):
-                attn_metadata = attn_metadata_raw[self.layer_name]  # type: ignore[assignment]
-            elif isinstance(attn_metadata_raw, list):
-                # list[dict[str, AttentionMetadata]]: used in speculative decoding
-                # where [0] is the base-model (non-speculative) metadata dict.
-                attn_metadata = attn_metadata_raw[0][self.layer_name]  # type: ignore[assignment]
-            else:
-                attn_metadata = attn_metadata_raw
-            self_kv_cache = self.kv_cache
-            slot_mapping = forward_context.slot_mapping
-
-            assert isinstance(slot_mapping, dict), (
-                f"Expected slot_mapping to be a dict, got {type(slot_mapping)}. "
+            backend, _, self_kv_cache, layer_slot_mapping = get_attention_context(
+                self.layer_name
             )
-            layer_slot_mapping = slot_mapping.get(self.layer_name)
             if mqa_q_prepared is None:
-                self.prepare_kv_cache_update(attn_metadata)
+                self.prepare_kv_cache_update(backend)
             if self.kv_sharing_target_layer_name is None and mqa_q_prepared is None:
                 self.update_kv_cache(
                     kv_c_normed,
                     k_pe,
                     self_kv_cache,
                     layer_slot_mapping,
-                    attn_metadata,
+                    backend,
                     self.kv_cache_dtype,
                     self._k_scale,
                 )
@@ -1088,7 +1071,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 kv_c_normed,
                 k_pe,
                 self_kv_cache,
-                attn_metadata,
+                backend,
                 output=output,
                 q_dcp_replicated=q_dcp_replicated,
                 mqa_q_prepared=mqa_q_prepared,
@@ -1124,7 +1107,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         k_c_normed: torch.Tensor,  # key in unified attn
         k_pe: torch.Tensor,  # value in unified attn
         kv_cache: torch.Tensor,
-        attn_metadata: "MLACommonBackend",
+        backend: AttentionBackend | None,
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
@@ -1154,7 +1137,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 device=output.device,
             )
 
-        if attn_metadata is None:
+        if backend is None:
             # During the profile run try to simulate to worse case output size
             # for `self.kv_b_proj(kv_c_normed)` in `_compute_prefill_context`
             # since this can be large
@@ -1182,9 +1165,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 return quant_output.fill_(0)
             return output.fill_(0)
 
+        # The instance itself, or a legacy backend's metadata.
+        state: MLACommonBackend = backend.forward_context_entry
         fp8_attention = is_quantized_kv_cache(self.kv_cache_dtype)
 
-        num_actual_toks = attn_metadata.num_actual_tokens
+        num_actual_toks = state.num_actual_tokens
         if self.use_pcp and self.impl.dcp_world_size > 1 and quant_key is not None:
             raise NotImplementedError(
                 "MRV2 MLA PCP+DCP does not support fused output quantization yet."
@@ -1207,21 +1192,21 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             kv_cache = kv_cache.view(current_platform.fp8_dtype())
 
         assert (
-            attn_metadata.num_decodes is not None
-            and attn_metadata.num_prefills is not None
-            and attn_metadata.num_decode_tokens is not None
+            state.num_decodes is not None
+            and state.num_prefills is not None
+            and state.num_decode_tokens is not None
         )
-        num_mqa_tokens = attn_metadata.num_decode_tokens
+        num_mqa_tokens = state.num_decode_tokens
         num_mha_tokens = q.size(0) - num_mqa_tokens
         use_mha = True
 
         if self.impl.is_sparse and num_mha_tokens > 0:
-            use_mha = self._use_sparse_mha(attn_metadata)
+            use_mha = self._use_sparse_mha(state)
             if not use_mha:
                 num_mqa_tokens = q.size(0)
                 num_mha_tokens = 0
 
-        shardq = getattr(attn_metadata, "shardq", None)
+        shardq = getattr(state, "shardq", None)
         gathered_context = None if shardq is None else shardq.gathered_context
         if gathered_context is not None:
             # A DCP ShardQ step's prefill tokens attend a gathered copy of
@@ -1241,14 +1226,13 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             quant_key is not None
             and self.prefill_backend is not None
             and self.prefill_backend.supports_quant_output(quant_key)
-            and attn_metadata is not None
-            and attn_metadata.prefill is not None
+            and state.prefill is not None
             and (
                 not self.impl.is_sparse
-                or attn_metadata.prefill.route  # type: ignore[attr-defined]
+                or state.prefill.route  # type: ignore[attr-defined]
                 is SparseMLAPrefillRoute.DENSE_MHA
             )
-            and attn_metadata.prefill.chunked_context is None
+            and state.prefill.chunked_context is None
             and self.impl.dcp_world_size <= 1
         )
 
@@ -1267,8 +1251,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 kv_cache,
             )
             mha_out = mha_output[num_mqa_tokens:num_actual_toks]
-            if isinstance(attn_metadata, AttentionBackend):
-                attn_metadata.forward_mha(
+            if state is backend:
+                state.forward_mha(
                     self,
                     self.impl,
                     *mha_args,
@@ -1277,9 +1261,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     output_scale=mha_output_scale,
                 )
             else:
-                self.impl.forward_mha(
+                self.impl.forward_mha(  # type: ignore[attr-defined]
                     *mha_args,
-                    attn_metadata,
+                    state,
                     self._k_scale,
                     output=mha_out,
                     output_scale=mha_output_scale,
@@ -1305,10 +1289,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 mqa_q = self._prepare_mqa_query(
                     q[:num_mqa_tokens],
                     qrep_decode=False,
-                    fused_q_heads=self._fused_decode_query_heads(attn_metadata),
+                    fused_q_heads=self._fused_decode_query_heads(state),
                     gather_query=gathered_context is None,
                 )
-            mqa_metadata = attn_metadata
+            mqa_backend: AttentionBackend = backend
             mqa_kv_cache = kv_cache
             if shardq is not None:
                 decode_q, mqa_q = shard_q(mqa_q, shardq)
@@ -1316,19 +1300,19 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 if decode_q.shape[0] and gathered_context is not None:
                     # Decode tokens keep the DCP path.
                     decode_out = self._forward_dcp_decode(
-                        decode_q, kv_cache, attn_metadata, gathered_context
+                        decode_q, kv_cache, state, gathered_context
                     )
                 elif decode_q.shape[0]:
                     # Decode tokens attend head-sharded.
-                    decode_out, _ = self._forward_mqa(decode_q, kv_cache, attn_metadata)
-                mqa_metadata = shardq.attn_metadata
+                    decode_out, _ = self._forward_mqa(decode_q, kv_cache, backend)
+                mqa_backend = shardq.backend
                 if gathered_context is not None:
                     mqa_kv_cache = gathered_context.mla_view(kv_cache)
 
             # call decode attn
             if not self.impl.is_sparse:
-                assert attn_metadata.decode is not None
-            attn_out, lse = self._forward_mqa(mqa_q, mqa_kv_cache, mqa_metadata)
+                assert state.decode is not None
+            attn_out, lse = self._forward_mqa(mqa_q, mqa_kv_cache, mqa_backend)
             if shardq is not None:
                 attn_out = unshard_out(attn_out, shardq, decode_out)
 
@@ -1336,21 +1320,19 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             if self.impl.dcp_world_size > 1 and gathered_context is None:
                 assert lse is not None
                 assert self.dcp_manager is not None
-                decode_metadata = attn_metadata.decode
+                decode_metadata = state.decode
                 if not use_mha and not self.use_pcp:
-                    seq_lens = cast(torch.Tensor, attn_metadata.seq_lens)  # type: ignore[attr-defined]
-                    query_start_loc = attn_metadata.query_start_loc
+                    seq_lens = cast(torch.Tensor, state.seq_lens)  # type: ignore[attr-defined]
+                    query_start_loc = state.query_start_loc
                 else:
                     seq_lens = (
                         decode_metadata.seq_lens
                         if decode_metadata is not None
-                        else cast(torch.Tensor, attn_metadata.seq_lens)[  # type: ignore[attr-defined]
-                            : attn_metadata.num_decodes
+                        else cast(torch.Tensor, state.seq_lens)[  # type: ignore[attr-defined]
+                            : state.num_decodes
                         ]
                     )
-                    query_start_loc = attn_metadata.query_start_loc[
-                        : attn_metadata.num_decodes + 1
-                    ]
+                    query_start_loc = state.query_start_loc[: state.num_decodes + 1]
                 # Under PCP+DCP the prefill rows attended over the gathered KV,
                 # so only the decode rows carry an LSE and take part in the merge.
                 num_merge_rows = lse.shape[0]
@@ -1437,23 +1419,23 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         self,
         q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         kv_cache: torch.Tensor,
-        attn_metadata: Any,
+        backend: AttentionBackend,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Decode attention through the step's backend instance, or through the
-        impl for a backend that still dispatches through its metadata."""
-        if isinstance(attn_metadata, AttentionBackend):
-            return attn_metadata.forward_mqa(  # type: ignore[attr-defined]
+        impl for a legacy backend."""
+        if backend.get_builder_cls() is None:
+            return backend.forward_mqa(  # type: ignore[attr-defined]
                 self, self.impl, q, kv_cache
             )
         return self.impl.forward_mqa(  # type: ignore[attr-defined]
-            q, kv_cache, attn_metadata, self
+            q, kv_cache, backend.forward_context_entry, self
         )
 
     def _forward_dcp_decode(
         self,
         q: torch.Tensor,
         kv_cache: torch.Tensor,
-        attn_metadata: "MLACommonBackend",
+        backend: "MLACommonBackend",
         gathered_context: "DcpShardQContext",
     ) -> torch.Tensor:
         """The attention output of a DCP ShardQ step's leading decode tokens
@@ -1463,14 +1445,14 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         assert self.dcp_manager.query_gather is not None
         num_decodes = gathered_context.num_decodes
         out, lse = self._forward_mqa(
-            self.dcp_manager.query_gather(q), kv_cache, attn_metadata
+            self.dcp_manager.query_gather(q), kv_cache, backend
         )
         assert lse is not None
         return self.dcp_manager.combine(
             out,
             lse,
-            seq_lens=attn_metadata.seq_lens[:num_decodes],  # type: ignore[attr-defined]
-            query_start_loc=attn_metadata.query_start_loc[: num_decodes + 1],
+            seq_lens=backend.seq_lens[:num_decodes],  # type: ignore[attr-defined]
+            query_start_loc=backend.query_start_loc[: num_decodes + 1],
         )
 
     def prepare_mqa_query(
@@ -1482,15 +1464,15 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         write and attends with the leading rows, as MQA tokens come first.
         Only the symmetric-memory gather is moved: an NCCL gather could race
         concurrent collectives on the same communicator."""
-        attn_metadata = get_attention_context(self.layer_name)[0]
-        if self.use_pcp or self.hisparse_cache is not None or attn_metadata is None:
+        backend = get_attention_context(self.layer_name)[0]
+        if self.use_pcp or self.hisparse_cache is not None or backend is None:
             return None
         if self.impl.dcp_world_size > 1:
             assert self.dcp_manager is not None
             if q.shape[0] > self.dcp_manager.direct_query_gather_max_tokens:
                 return None
             # DCP ShardQ steps do not gather the query.
-            if getattr(attn_metadata, "dcp_gathered_context", None) is not None:
+            if getattr(backend, "dcp_gathered_context", None) is not None:
                 return None
         if self.kv_sharing_target_layer_name is None:
             torch.ops.vllm.unified_mla_kv_cache_update(
@@ -1503,19 +1485,19 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         mqa_q = self._prepare_mqa_query(
             q,
             qrep_decode=False,
-            fused_q_heads=self._fused_decode_query_heads(attn_metadata),
+            fused_q_heads=self._fused_decode_query_heads(backend.forward_context_entry),
         )
         # Concat here rather than into the backend's shared workspace.
         return torch.cat(mqa_q, dim=-1) if isinstance(mqa_q, tuple) else mqa_q
 
-    def _fused_decode_query_heads(self, attn_metadata: Any) -> int | None:
+    def _fused_decode_query_heads(self, state: Any) -> int | None:
         # The impl picks the decode path per batch, so this stays per step.
         # The fused query kernel cannot add kv_b_proj adapters.
         if not self.is_aiter_fused_decode_query_enabled or hasattr(
             self.kv_b_proj, "apply_mla_absorbed_kv_b_lora"
         ):
             return None
-        return self.impl.decode_query_padded_num_heads(attn_metadata)  # type: ignore[attr-defined]
+        return self.impl.decode_query_padded_num_heads(state)  # type: ignore[attr-defined]
 
     def _prepare_mqa_query(
         self,
@@ -1644,8 +1626,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     mqa_q = self.dcp_manager.query_gather(mqa_q)
         return mqa_q
 
-    def _use_sparse_mha(self, attn_metadata: "MLACommonBackend") -> bool:
-        prefill = attn_metadata.prefill
+    def _use_sparse_mha(self, state: "MLACommonBackend") -> bool:
+        prefill = state.prefill
         return (
             prefill is not None
             and prefill.route is not SparseMLAPrefillRoute.SPARSE_MQA  # type: ignore[attr-defined]
@@ -1899,17 +1881,17 @@ def unified_mla_kv_cache_update(
     the data dependency between them to ensure torch.compile preserves ordering.
     """
     layer_name = _resolve_layer_name(layer_name)
-    attn_metadata, attn_layer, kv_cache, layer_slot_mapping = get_attention_context(
+    backend, attn_layer, kv_cache, layer_slot_mapping = get_attention_context(
         layer_name
     )
-    attn_layer.prepare_kv_cache_update(attn_metadata)
+    attn_layer.prepare_kv_cache_update(backend)
     if layer_slot_mapping is not None:
         attn_layer.update_kv_cache(
             kv_c_normed,
             k_pe,
             kv_cache,
             layer_slot_mapping,
-            attn_metadata,
+            backend,
             kv_cache_dtype,
             k_scale,
         )
@@ -1957,11 +1939,11 @@ def unified_mla_attention_with_output(
     # attention forward.
     del kv_cache_dummy_dep
     layer_name = _resolve_layer_name(layer_name)
-    attn_metadata, layer, kv_cache, _ = get_attention_context(layer_name)
+    backend, layer, kv_cache, _ = get_attention_context(layer_name)
     if layer.kv_sharing_target_layer_name is not None:
         # KV-sharing layers skip unified_mla_kv_cache_update, which prepares
         # the HiSparse cache for this batch.
-        layer.prepare_kv_cache_update(attn_metadata)
+        layer.prepare_kv_cache_update(backend)
     if layer.hisparse_cache is not None:
         layer.hisparse_cache.finish_kv_update()
     layer.forward_impl(
@@ -1969,7 +1951,7 @@ def unified_mla_attention_with_output(
         kv_c_normed,
         k_pe,
         kv_cache,
-        attn_metadata,
+        backend,
         output=output,
         output_scale=output_scale,
         output_block_scale=output_block_scale,

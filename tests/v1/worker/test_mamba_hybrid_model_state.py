@@ -176,7 +176,7 @@ def test_prepare_attn_binds_mrv2_inputs_per_mamba_group(
     batch.positions = torch.zeros(num_tokens, dtype=torch.int64, device="cuda")
     batch.prompt_lens = None
 
-    metadata = state.prepare_attn(
+    attn_backends = state.prepare_attn(
         input_batch=batch,
         cudagraph_mode=CUDAGraphMode.FULL,
         block_tables=block_tables,
@@ -196,39 +196,41 @@ def test_prepare_attn_binds_mrv2_inputs_per_mamba_group(
             num_speculative_tokens,
         )
         torch.testing.assert_close(ctx.aligned_state_indices[group_idx], expected)
-        group_metadata = metadata[name]
-        assert group_metadata is instances[group_idx]
+        group_backend = attn_backends[name]
+        assert group_backend is instances[group_idx]
         if backend_cls is GDNAttentionBackend:
             # The second group re-gathers via prepare_from, which must also
             # read its own group's aligned indices.
             gdn_indices = (
-                group_metadata.spec_state_indices_tensor
+                group_backend.spec_state_indices_tensor
                 if num_speculative_tokens
-                else group_metadata.non_spec_state_indices_tensor[:, None]
+                else group_backend.non_spec_state_indices_tensor[:, None]
             )
             torch.testing.assert_close(
                 gdn_indices[:num_active_reqs], expected[:num_active_reqs]
             )
             continue
-        torch.testing.assert_close(group_metadata.state_indices_tensor_d, expected)
+        torch.testing.assert_close(group_backend.state_indices_tensor_d, expected)
         assert (
-            group_metadata.state_indices_tensor_d.data_ptr()
+            group_backend.state_indices_tensor_d.data_ptr()
             == ctx.aligned_state_indices[group_idx].data_ptr()
         )
         if num_speculative_tokens:
-            assert group_metadata.num_accepted_tokens is not None
+            assert group_backend.num_accepted_tokens is not None
             accepted_batch = state._mamba_num_accepted_tokens_batch
             assert accepted_batch is not None
             assert (
-                group_metadata.num_accepted_tokens.data_ptr()
+                group_backend.num_accepted_tokens.data_ptr()
                 == accepted_batch.data_ptr()
             )
-            assert group_metadata.num_accepted_tokens.tolist() == [2, 1, 1, 1]
+            assert group_backend.num_accepted_tokens.tolist() == [2, 1, 1, 1]
 
     if backend_cls is Mamba2AttentionBackend:
+        first, second = (attn_backends[name] for name in layer_names[:2])
+        assert isinstance(first, Mamba2AttentionBackend)
+        assert isinstance(second, Mamba2AttentionBackend)
         assert not torch.equal(
-            metadata[layer_names[0]].state_indices_tensor_d,
-            metadata[layer_names[1]].state_indices_tensor_d,
+            first.state_indices_tensor_d, second.state_indices_tensor_d
         )
 
 
@@ -310,11 +312,11 @@ def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> Non
         positions=positions,
         prompt_lens=torch.tensor([1024], dtype=torch.int32),
     )
-    expected_metadata = {"layer": object()}
-    build_attn_metadata = Mock(return_value=expected_metadata)
-    monkeypatch.setattr(mamba_hybrid, "build_attn_metadata", build_attn_metadata)
+    expected_backends = {"layer": object()}
+    prepare_attn_backends = Mock(return_value=expected_backends)
+    monkeypatch.setattr(mamba_hybrid, "prepare_attn_backends", prepare_attn_backends)
 
-    metadata = state.prepare_attn(
+    attn_backends = state.prepare_attn(
         input_batch=input_batch,
         cudagraph_mode=CUDAGraphMode.NONE,
         block_tables=(),
@@ -323,8 +325,8 @@ def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> Non
         kv_cache_config=Mock(),
     )
 
-    assert metadata is expected_metadata
-    assert build_attn_metadata.call_args.kwargs["positions"] is positions
+    assert attn_backends is expected_backends
+    assert prepare_attn_backends.call_args.kwargs["positions"] is positions
 
 
 def test_add_request_seeds_state_idx_in_mamba_blocks() -> None:
@@ -387,8 +389,8 @@ def test_padded_prompt_tail_builds_as_spec_decode(
         positions=torch.zeros(12, dtype=torch.int64),
         prompt_lens=None,
     )
-    build_attn_metadata = Mock(return_value={})
-    monkeypatch.setattr(mamba_hybrid, "build_attn_metadata", build_attn_metadata)
+    prepare_attn_backends = Mock(return_value={})
+    monkeypatch.setattr(mamba_hybrid, "prepare_attn_backends", prepare_attn_backends)
     state.prepare_attn(
         input_batch=input_batch,
         cudagraph_mode=CUDAGraphMode.NONE,
@@ -397,20 +399,20 @@ def test_padded_prompt_tail_builds_as_spec_decode(
         attn_groups=[],
         kv_cache_config=Mock(),
     )
-    mamba_metadata = build_attn_metadata.call_args.kwargs[
+    mamba_metadata = prepare_attn_backends.call_args.kwargs[
         "model_specific_attn_metadata"
     ]
     assert mamba_metadata.is_prefilling.tolist() == [False, False, True]
-    meta = _create_gdn_backend(num_speculative_tokens=k)
+    backend = _create_gdn_backend(num_speculative_tokens=k)
     common = _common_attn_metadata(
-        meta, BatchSpec(seq_lens=seq_lens, query_lens=query_lens)
+        backend, BatchSpec(seq_lens=seq_lens, query_lens=query_lens)
     ).replace(**mamba_metadata.get_extra_common_attn_kwargs(0, 3))
-    meta.prepare(common, **mamba_metadata.get_extra_attn_kwargs(meta, num_reqs=3))
+    backend.prepare(common, **mamba_metadata.get_extra_attn_kwargs(backend, num_reqs=3))
 
     # Only the fresh prompt chunk needs the prefill kernels.
-    assert meta.num_spec_decodes == 2
-    assert meta.num_prefills == 1
-    assert meta.num_prefill_tokens == k + 1
+    assert backend.num_spec_decodes == 2
+    assert backend.num_prefills == 1
+    assert backend.num_prefill_tokens == k + 1
 
 
 def _mamba_hybrid_state(num_speculative_tokens: int) -> MambaHybridModelState:
@@ -565,7 +567,7 @@ def test_replayssm_uses_built_mamba_decode_split(
             ]
             for group_list in attn_groups
         ]
-    metadata = state.prepare_attn(
+    attn_backends = state.prepare_attn(
         batch,
         CUDAGraphMode.FULL if for_capture else CUDAGraphMode.NONE,
         block_tables=(torch.ones(padded_reqs, 8, dtype=torch.int32),) * 2,
@@ -575,12 +577,13 @@ def test_replayssm_uses_built_mamba_decode_split(
         for_capture=for_capture,
     )
     if expected is None:
-        assert metadata == {}
+        assert attn_backends == {}
         assert state._replayssm_query_start_loc is None
         assert not state._is_prefilling_gpu.any()
         return
-    assert list(metadata) == ["gdn", "mamba"]
-    assert metadata["mamba"].num_decodes == expected.count(False)
+    assert list(attn_backends) == ["gdn", "mamba"]
+    assert attn_backends["mamba"] is mamba_backend
+    assert mamba_backend.num_decodes == expected.count(False)
     assert state._is_prefilling_gpu[:padded_reqs].tolist() == expected
     assert state._replayssm_query_start_loc is batch.query_start_loc
 
@@ -593,13 +596,13 @@ def _prepare_attn_metadata(
 ) -> SimpleNamespace:
     captured = {}
 
-    def fake_build_attn_metadata(**kwargs):
+    def fake_prepare_attn_backends(**kwargs):
         captured.update(kwargs)
         return Mock()
 
     monkeypatch.setattr(
-        "vllm.v1.worker.gpu.model_states.mamba_hybrid.build_attn_metadata",
-        fake_build_attn_metadata,
+        "vllm.v1.worker.gpu.model_states.mamba_hybrid.prepare_attn_backends",
+        fake_prepare_attn_backends,
     )
 
     if input_batch is None:

@@ -95,17 +95,19 @@ class FlashCompressedIndexer(nn.Module):
 
     def forward(self, hidden_states, q_c, positions, rope=None):
         output = self.topk_indices_buffer[: hidden_states.shape[0]]
-        metadata = get_forward_context().attn_metadata
-        if metadata is None:
+        attn_backends = get_forward_context().attn_backends
+        if attn_backends is None:
             return output.fill_(-1)
-        if not isinstance(metadata, dict):
-            raise TypeError("IndexPool requires per-layer metadata")
-        km = metadata[self.k_cache.prefix]
-        tm = metadata[self.tail_cache.prefix]
-        if not isinstance(km, IndexPoolBackend) or not isinstance(tm, IndexPoolBackend):
-            raise TypeError("IndexPool cache metadata has an incompatible type")
-        tokens = km.num_actual_tokens
-        if tokens == 0 or km.seq_lens.numel() == 0:
+        if not isinstance(attn_backends, dict):
+            raise TypeError("IndexPool requires per-layer attention backends")
+        k_cache_backend = attn_backends[self.k_cache.prefix]
+        tail_backend = attn_backends[self.tail_cache.prefix]
+        if not isinstance(k_cache_backend, IndexPoolBackend) or not isinstance(
+            tail_backend, IndexPoolBackend
+        ):
+            raise TypeError("IndexPool cache backend has an incompatible type")
+        tokens = k_cache_backend.num_actual_tokens
+        if tokens == 0 or k_cache_backend.seq_lens.numel() == 0:
             return output.fill_(-1)
         # Scoring rows below `tokens` are fully written, padding included.
         if tokens < output.shape[0]:
@@ -130,10 +132,10 @@ class FlashCompressedIndexer(nn.Module):
             keys,
             positions,
             tail,
-            tm.block_table,
-            km.block_table,
-            km.query_start_loc,
-            km.seq_lens,
+            tail_backend.block_table,
+            k_cache_backend.block_table,
+            k_cache_backend.query_start_loc,
+            k_cache_backend.seq_lens,
             tokens,
             self.ratio,
         )
@@ -146,14 +148,19 @@ class FlashCompressedIndexer(nn.Module):
                 group_positions,
                 self.rope_parameters,
                 cache,
-                km.block_table,
+                k_cache_backend.block_table,
                 group_owner,
                 groups,
                 group_live,
                 mqa_logits_use_mx_scales(),
             )
         write_tails(
-            keys, positions, tail, tm.block_table, km.query_start_loc, km.seq_lens
+            keys,
+            positions,
+            tail,
+            tail_backend.block_table,
+            k_cache_backend.query_start_loc,
+            k_cache_backend.seq_lens,
         )
         quant_q, weights = quantize_query(
             self.query_projection(q_c)[0][:tokens].view(tokens, self.num_heads, 128),
@@ -167,7 +174,7 @@ class FlashCompressedIndexer(nn.Module):
         max_seq_len = (
             self.max_model_len
             if get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
-            else km.max_seq_len
+            else k_cache_backend.max_seq_len
         )
         width = max(
             POOL_PAGE_SIZE,

@@ -484,7 +484,9 @@ class AttentionBackend(ABC):
 
     @property
     def forward_context_entry(self) -> Any:
-        """What the group's layers find in `ForwardContext.attn_metadata`."""
+        """The legacy view of this instance: a legacy backend's metadata, else
+        the instance itself. The deprecated `ForwardContext.attn_metadata` and
+        the KV connector APIs see this."""
         return self if self.get_builder_cls() is None else self.attn_metadata
 
     def prepare(

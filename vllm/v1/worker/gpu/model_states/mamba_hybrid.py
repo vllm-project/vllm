@@ -17,7 +17,7 @@ from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionBackend
 from vllm.v1.attention.backends.mamba_attn import MambaAttentionBackend
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+from vllm.v1.worker.gpu.attn_utils import prepare_attn_backends
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
@@ -237,7 +237,7 @@ class MambaHybridModelState(DefaultModelState):
         for_capture: bool = False,
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, AttentionBackend]:
         assert ubatch_idx == 0, "DBO is not supported"
         assert model_specific_attn_metadata is None
         if cudagraph_mode == CUDAGraphMode.FULL:
@@ -332,7 +332,7 @@ class MambaHybridModelState(DefaultModelState):
             aligned_state_indices=aligned_state_indices,
             num_accepted_tokens_buffer=self._mamba_num_accepted_tokens_batch,
         )
-        attn_metadata = build_attn_metadata(
+        attn_backends = prepare_attn_backends(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
             num_tokens=num_tokens,
@@ -353,28 +353,28 @@ class MambaHybridModelState(DefaultModelState):
         )
         if self._use_replayssm_trackers:
             self._replayssm_query_start_loc = None
-            mamba_metadata = next(
+            mamba_backend = next(
                 (
-                    metadata
-                    for metadata in attn_metadata.values()
-                    if isinstance(metadata, Mamba2AttentionBackend)
+                    backend
+                    for backend in attn_backends.values()
+                    if isinstance(backend, Mamba2AttentionBackend)
                 ),
                 None,
             )
             # Autotune dummy runs and draft capture can omit Mamba metadata.
-            if mamba_metadata is not None:
+            if mamba_backend is not None:
                 self._replayssm_query_start_loc = input_batch.query_start_loc
                 replayssm_prefilling = (
-                    torch.arange(num_reqs, device="cpu") >= mamba_metadata.num_decodes
+                    torch.arange(num_reqs, device="cpu") >= mamba_backend.num_decodes
                 )
                 async_tensor_h2d(
                     replayssm_prefilling, out=self._is_prefilling_gpu[:num_reqs]
                 )
         if self.recoverssm is not None:
             self.recoverssm.record_step(
-                attn_metadata, attn_groups, for_capture=for_capture
+                attn_backends, attn_groups, for_capture=for_capture
             )
-        return attn_metadata
+        return attn_backends
 
     def postprocess_state(
         self,

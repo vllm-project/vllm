@@ -10,7 +10,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.core.sched.prefix_lm_scheduler import prefix_lm_len
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
-from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+from vllm.v1.worker.gpu.attn_utils import prepare_attn_backends
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.utils import AttentionGroup
@@ -62,7 +62,7 @@ class Qwen3_5SlotDecisionModelState(MambaHybridModelState):
             ranged and isinstance(group.distinct_specs[0], AttentionSpec)
             for group in kv_cache_config.kv_cache_groups
         ]
-        attn_metadata = super().prepare_attn(
+        attn_backends = super().prepare_attn(
             input_batch,
             cudagraph_mode,
             block_tables,
@@ -73,9 +73,9 @@ class Qwen3_5SlotDecisionModelState(MambaHybridModelState):
             **kwargs,
         )
         if not ranged:
-            return attn_metadata
+            return attn_backends
         num_reqs = input_batch.num_reqs
-        return attn_metadata | build_attn_metadata(
+        return attn_backends | prepare_attn_backends(
             attn_groups=[g if o else [] for o, g in zip(own, attn_groups)],
             num_reqs=num_reqs,
             num_tokens=input_batch.num_tokens,

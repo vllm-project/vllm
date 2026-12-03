@@ -328,15 +328,19 @@ class M3Glue:
             MiniMaxM3SparseBackend,
         )
 
-        attn = ctx.attn_metadata
-        md = attn.get(self.meta_key) if isinstance(attn, dict) else None
-        if not isinstance(md, MiniMaxM3SparseBackend):
+        attn_backends = ctx.attn_backends
+        backend = (
+            attn_backends.get(self.meta_key)
+            if isinstance(attn_backends, dict)
+            else None
+        )
+        if not isinstance(backend, MiniMaxM3SparseBackend):
             return False
         return (
-            md.num_prefills == 0
-            and md.num_prefill_tokens == 0
-            and md.num_decodes > 0
-            and 0 < md.num_decode_tokens <= rows
+            backend.num_prefills == 0
+            and backend.num_prefill_tokens == 0
+            and backend.num_decodes > 0
+            and 0 < backend.num_decode_tokens <= rows
         )
 
     # ------------------------------------------------------------ tuned rows

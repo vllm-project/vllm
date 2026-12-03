@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import Any
 
 import torch
 import torch.nn as nn
@@ -8,7 +7,11 @@ import torch.nn as nn
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.model_executor.layers.attention import Attention
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
-from vllm.v1.attention.backend import AttentionType, CommonAttentionMetadata
+from vllm.v1.attention.backend import (
+    AttentionBackend,
+    AttentionType,
+    CommonAttentionMetadata,
+)
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.worker.cpu.encoder_cache import EncoderCache
@@ -145,8 +148,8 @@ class EncoderOnlyModelState(DefaultModelState):
         attn_groups: list[list[AttentionGroup]],
         kv_cache_config: KVCacheConfig,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
-    ) -> dict[str, Any]:
-        attn_metadata = super().prepare_attn(
+    ) -> dict[str, AttentionBackend]:
+        attn_backends = super().prepare_attn(
             input_batch,
             block_tables,
             slot_mappings,
@@ -154,10 +157,12 @@ class EncoderOnlyModelState(DefaultModelState):
             kv_cache_config,
             model_specific_attn_metadata=model_specific_attn_metadata,
         )
-        attn_metadata.update(self._build_encoder_attn_metadata(input_batch))
-        return attn_metadata
+        attn_backends.update(self._prepare_encoder_attn_backends(input_batch))
+        return attn_backends
 
-    def _build_encoder_attn_metadata(self, input_batch: InputBatch) -> dict[str, Any]:
+    def _prepare_encoder_attn_backends(
+        self, input_batch: InputBatch
+    ) -> dict[str, AttentionBackend]:
         num_reqs = input_batch.num_reqs
         num_tokens = input_batch.num_tokens
         max_query_len = int(input_batch.num_scheduled_tokens.max())
@@ -178,9 +183,9 @@ class EncoderOnlyModelState(DefaultModelState):
             positions=input_batch.positions,
         )
 
-        attn_metadata: dict[str, Any] = {}
+        attn_backends: dict[str, AttentionBackend] = {}
         for group in self.encoder_attn_groups:
-            metadata = group.prepare(common_attn_metadata)
+            backend = group.prepare(common_attn_metadata)
             for name in group.layer_names:
-                attn_metadata[name] = metadata
-        return attn_metadata
+                attn_backends[name] = backend
+        return attn_backends

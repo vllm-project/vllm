@@ -55,17 +55,18 @@ class DeepseekV4CPUCompressor(DeepseekCompressor):
             [self.coff * self.head_dim, self.coff * self.head_dim], dim=-1
         )
 
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        attn_backends = get_forward_context().attn_backends
+        if attn_backends is None:
             return
 
-        state_metadata = attn_metadata[self.state_cache.prefix]
-        assert isinstance(state_metadata, CompressorBackend)
-        token_to_req_indices = state_metadata.token_to_req_indices
-        slot_mapping = state_metadata.slot_mapping
+        assert isinstance(attn_backends, dict)
+        state_backend = attn_backends[self.state_cache.prefix]
+        assert isinstance(state_backend, CompressorBackend)
+        token_to_req_indices = state_backend.token_to_req_indices
+        slot_mapping = state_backend.slot_mapping
         num_actual = slot_mapping.shape[0]
-        block_table = state_metadata.block_table
-        block_size = state_metadata.block_size
+        block_table = state_backend.block_table
+        block_size = state_backend.block_size
 
         state_cache = self.state_cache.kv_cache
 
@@ -74,7 +75,7 @@ class DeepseekV4CPUCompressor(DeepseekCompressor):
         )
 
         cos_sin_cache = rotary_emb.cos_sin_cache
-        k_cache_metadata = cast(Any, attn_metadata[self.k_cache_prefix])
+        k_cache_backend = cast(Any, attn_backends[self.k_cache_prefix])
         k_cache_layer = self._static_forward_context[self.k_cache_prefix]
         kv_cache = k_cache_layer.kv_cache
 
@@ -101,7 +102,7 @@ class DeepseekV4CPUCompressor(DeepseekCompressor):
             state_cache,
             gather_slots,
             positions,
-            k_cache_metadata.slot_mapping,
+            k_cache_backend.slot_mapping,
             self._norm_weight_fp32,
             self.rms_norm_eps,
             cos_sin_cache,

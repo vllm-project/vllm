@@ -13,7 +13,7 @@ This is a self-contained MLA layer that owns the full attention path:
                     -> fused K/V pack loop this layer owns); dispatched by cache
                     dtype (bf16 / plain fp8 / fp8_ds_mla)
            decode : W_UK absorb (BMM1) -> fused q-concat + cache-insert kernel
-                    -> impl.forward_mqa -> W_UV up-proj (MQA)
+                    -> backend.forward_mqa -> W_UV up-proj (MQA)
       -> optional output gate
       -> o_proj
 
@@ -649,16 +649,14 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         attn_out: torch.Tensor,
     ) -> None:
         forward_context = get_forward_context()
-        attn_metadata_by_layer = forward_context.attn_metadata
-        if attn_metadata_by_layer is None:
+        attn_backends = forward_context.attn_backends
+        if attn_backends is None:
             attn_out.zero_()
             return
-        assert isinstance(attn_metadata_by_layer, dict)
-        attn_metadata = cast(
-            "MLACommonBackend", attn_metadata_by_layer[self.layer_name]
-        )
+        assert isinstance(attn_backends, dict)
+        backend = cast("MLACommonBackend", attn_backends[self.layer_name])
 
-        num_actual_toks = attn_metadata.num_actual_tokens
+        num_actual_toks = backend.num_actual_tokens
         slot_mapping_by_layer = forward_context.slot_mapping
         assert isinstance(slot_mapping_by_layer, dict)
         slot_mapping = slot_mapping_by_layer[self.layer_name]
@@ -680,7 +678,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         # Decode tokens are laid out first, prefill tokens after. The fused
         # prefill covers every supported config (bf16 / plain-fp8 /
         # fp8_ds_mla), so there is no dense-MHA (forward_mha) fallback.
-        num_mqa_tokens = attn_metadata.num_decode_tokens
+        num_mqa_tokens = backend.num_decode_tokens
         num_mha_tokens = q.size(0) - num_mqa_tokens
 
         # Both the prefill and decode fused epilogues write their own cache
@@ -695,7 +693,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
                 rope_positions[num_mqa_tokens:] if rope_positions is not None else None,
                 cos_sin_cache,
                 slot_mapping[num_mqa_tokens:num_actual_toks],
-                attn_metadata,
+                backend,
                 attn_out[num_mqa_tokens:],
             )
 
@@ -721,17 +719,15 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
                 assert self.dcp_manager is not None
                 assert self.dcp_manager.query_gather is not None
                 mqa_q = self.dcp_manager.query_gather(mqa_q)
-            latent_out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
-                mqa_q, self._attn_read_kv_cache(), attn_metadata, self
+            latent_out, lse = backend.forward_mqa(
+                self, self.impl, mqa_q, self._attn_read_kv_cache()
             )
             if self.dcp_world_size > 1:
                 assert lse is not None
                 assert self.dcp_manager is not None
-                assert attn_metadata.decode is not None
-                seq_lens = attn_metadata.decode.seq_lens
-                query_start_loc = attn_metadata.query_start_loc[
-                    : attn_metadata.num_decodes + 1
-                ]
+                assert backend.decode is not None
+                seq_lens = backend.decode.seq_lens
+                query_start_loc = backend.query_start_loc[: backend.num_decodes + 1]
                 if self.W_UV_dcp is not None:
                     assert self.dcp_manager.v_up_proj_combine is not None
                     self.dcp_manager.v_up_proj_combine(
@@ -825,7 +821,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
     def _compute_prefill_context(
         self,
         q: torch.Tensor,
-        attn_metadata: "MLACommonBackend",
+        backend: "MLACommonBackend",
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Chunked-context prefill, K3-fused. Replaces the impl's version.
 
@@ -854,7 +850,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         `impl._context_parallel_compute_prefill_context` for its allgather and
         reorg, with this layer's `_fused_mla_kv_concat` as its per-chunk pack.
         """
-        prefill = attn_metadata.prefill
+        prefill = backend.prefill
         assert prefill is not None
         prefill_backend = prefill.prefill_backend
         assert prefill_backend is not None
@@ -1009,7 +1005,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         positions: torch.Tensor | None,
         cos_sin_cache: torch.Tensor | None,
         slot_mapping: torch.Tensor,
-        attn_metadata,
+        backend,
         out: torch.Tensor,
     ) -> None:
         """Prefill using the fused key-concat + cache-insert kernel.
@@ -1024,7 +1020,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
           - plain fp8 cache   -> fp8 prefill query (unscaled q/k/v; cache _k_scale)
           - fp8_ds_mla cache  -> bf16 prefill query (656B per-tile self-scaled)
         """
-        prefill = attn_metadata.prefill
+        prefill = backend.prefill
         has_context = prefill.chunked_context is not None
         fp8_prefill = prefill.q_data_type == current_platform.fp8_dtype()
 
@@ -1112,16 +1108,14 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
                     self.impl._context_parallel_compute_prefill_context(  # type: ignore[attr-defined]
                         q,
                         self._attn_read_kv_cache(),
-                        attn_metadata,
+                        backend,
                         k_scale=self._k_scale,
                         dcp_world_size=self.dcp_world_size,
                         fused_mla_kv_concat_fn=self._fused_mla_kv_concat,
                     )
                 )
             else:
-                context_output, context_lse = self._compute_prefill_context(
-                    q, attn_metadata
-                )
+                context_output, context_lse = self._compute_prefill_context(q, backend)
             suffix_output, suffix_lse = output_prefill
             out = out.view(-1, self.num_local_heads, self.v_head_dim)
             merge_attn_states(

@@ -169,19 +169,19 @@ def _step_refusal(
         return f"positions {positions.dtype}"
     if fwd.ubatch_slices is not None:
         return "microbatched"
-    if not isinstance(fwd.attn_metadata, dict) or not isinstance(
+    if not isinstance(fwd.attn_backends, dict) or not isinstance(
         fwd.slot_mapping, dict
     ):
-        return "no per-layer metadata"
-    md = cast(Any, fwd.attn_metadata.get(layer_name))
-    if md is None or md.decode is None:
+        return "no per-layer backends"
+    backend = cast(Any, fwd.attn_backends.get(layer_name))
+    if backend is None or backend.decode is None:
         return "no decode metadata"
-    if md.num_prefills:
+    if backend.num_prefills:
         return "prefill in the step"
-    q = md.decode.decode_query_len
+    q = backend.decode.decode_query_len
     if q < 1 or n % q:
         return f"{n} tokens for {q} per request"
-    bt, seq_lens = md.decode.block_table, md.decode.seq_lens
+    bt, seq_lens = backend.decode.block_table, backend.decode.seq_lens
     if bt.dtype != torch.int32 or seq_lens.dtype != torch.int32:
         return "tables not int32"
     if bt.shape[0] < n // q or seq_lens.shape[0] < n // q:

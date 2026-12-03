@@ -263,7 +263,7 @@ def _use_rocm_sparse_triton(
 
 def _use_triton_long_bf16_prefill(
     kv_dtype: torch.dtype,
-    metadata: "ROCMAiterMLASparseBackend",
+    backend: "ROCMAiterMLASparseBackend",
 ) -> bool:
     """Only gfx942 routes long pure BF16 prefills to Triton.
 
@@ -274,9 +274,9 @@ def _use_triton_long_bf16_prefill(
     return (
         on_gfx942()
         and kv_dtype == torch.bfloat16
-        and metadata.num_decodes == 0
-        and metadata.num_prefills > 0
-        and metadata.prefill_max_seq_len > metadata.topk_tokens
+        and backend.num_decodes == 0
+        and backend.num_prefills > 0
+        and backend.prefill_max_seq_len > backend.topk_tokens
     )
 
 
@@ -1352,7 +1352,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl):
         layer: AttentionLayer,
         q: torch.Tensor,  # [sq, heads, d_qk]
         kv_c_and_k_pe_cache: torch.Tensor,  # [blocks, heads, d_qk]
-        attn_metadata: ROCMAiterMLASparseBackend,
+        backend: ROCMAiterMLASparseBackend,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         num_tokens = q.shape[0]
         base_mla_num_heads = AiterMLAHelper.get_actual_mla_num_heads(self.num_heads)
@@ -1379,7 +1379,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl):
 
         # Sink attention has its own Triton/LSE dispatch below.
         triton_prefill_fallback = not need_lse and _use_triton_long_bf16_prefill(
-            kv_c_and_k_pe_cache.dtype, attn_metadata
+            kv_c_and_k_pe_cache.dtype, backend
         )
         if (
             triton_sink_fallback
@@ -1388,15 +1388,15 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl):
                 kv_cache_dtype=self.kv_cache_dtype,
                 head_size=q.shape[-1],
                 kv_lora_rank=self.kv_lora_rank,
-                num_prefills=attn_metadata.num_prefills,
-                num_decodes=attn_metadata.num_decodes,
-                num_decode_tokens=attn_metadata.num_decode_tokens,
-                max_query_len=attn_metadata.max_query_len,
+                num_prefills=backend.num_prefills,
+                num_decodes=backend.num_decodes,
+                num_decode_tokens=backend.num_decode_tokens,
+                max_query_len=backend.max_query_len,
             )
         ):
             output = torch.empty(
                 [num_tokens, q.shape[1], self.kv_lora_rank],
-                dtype=attn_metadata.attn_out_dtype,
+                dtype=backend.attn_out_dtype,
                 device=q.device,
             )
             triton_sinks = None
@@ -1413,9 +1413,9 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl):
                 rocm_sparse_decode_bf16_num_splits(
                     num_tokens,
                     q.shape[1],
-                    min(attn_metadata.max_seq_len, attn_metadata.topk_tokens),
+                    min(backend.max_seq_len, backend.topk_tokens),
                 )
-                if attn_metadata.num_decode_tokens == num_tokens
+                if backend.num_decode_tokens == num_tokens
                 else 1
             )
             if decode_num_splits > 1:
@@ -1428,8 +1428,8 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl):
                     rope_head_dim=q.shape[-1] - self.kv_lora_rank,
                     attn_sink=triton_sinks,
                     output=output,
-                    ragged_indices=attn_metadata.paged_kv_indices,
-                    ragged_indptr=attn_metadata.paged_kv_indptr,
+                    ragged_indices=backend.paged_kv_indices,
+                    ragged_indptr=backend.paged_kv_indptr,
                     num_splits=decode_num_splits,
                     kv_cache_dtype=self.kv_cache_dtype,
                 )
@@ -1445,8 +1445,8 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl):
                     rope_head_dim=q.shape[-1] - self.kv_lora_rank,
                     attn_sink=triton_sinks,
                     output=output,
-                    ragged_indices=attn_metadata.paged_kv_indices,
-                    ragged_indptr=attn_metadata.paged_kv_indptr,
+                    ragged_indices=backend.paged_kv_indices,
+                    ragged_indptr=backend.paged_kv_indptr,
                     kv_cache_dtype=self.kv_cache_dtype,
                 )
             output = AiterMLAHelper.get_mla_unpadded_o(self.num_heads, output)
@@ -1500,7 +1500,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl):
                     mla_num_heads = supported_heads
         output = torch.empty(
             [num_tokens, mla_num_heads, self.kv_lora_rank],
-            dtype=attn_metadata.attn_out_dtype,
+            dtype=backend.attn_out_dtype,
             device=q.device,
         )
 
@@ -1512,11 +1512,11 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl):
                 kv_c_and_k_pe_cache,
                 output,
                 self.scale,
-                attn_metadata.qo_indptr,
+                backend.qo_indptr,
                 1,
-                attn_metadata.paged_kv_indptr,
-                attn_metadata.paged_kv_indices,
-                attn_metadata.paged_kv_last_page_len,
+                backend.paged_kv_indptr,
+                backend.paged_kv_indices,
+                backend.paged_kv_last_page_len,
                 q_scale=layer._q_scale,
                 kv_scale=layer._k_scale,
             )
@@ -1527,14 +1527,14 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl):
                 q_scale=layer._q_scale,
                 kv_scale=layer._k_scale,
             )
-            if attn_metadata.work_meta_data is not None:
+            if backend.work_meta_data is not None:
                 mla_kwargs.update(
-                    work_meta_data=attn_metadata.work_meta_data,
-                    work_indptr=attn_metadata.work_indptr,
-                    work_info_set=attn_metadata.work_info_set,
-                    reduce_indptr=attn_metadata.reduce_indptr,
-                    reduce_final_map=attn_metadata.reduce_final_map,
-                    reduce_partial_map=attn_metadata.reduce_partial_map,
+                    work_meta_data=backend.work_meta_data,
+                    work_indptr=backend.work_indptr,
+                    work_info_set=backend.work_info_set,
+                    reduce_indptr=backend.reduce_indptr,
+                    reduce_final_map=backend.reduce_final_map,
+                    reduce_partial_map=backend.reduce_partial_map,
                 )
 
             rocm_aiter_ops.mla_decode_fwd(
@@ -1542,11 +1542,11 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl):
                 kv_c_and_k_pe_cache,
                 output,
                 self.scale,
-                attn_metadata.qo_indptr,
+                backend.qo_indptr,
                 1,
-                attn_metadata.paged_kv_indptr,
-                attn_metadata.paged_kv_indices,
-                attn_metadata.paged_kv_last_page_len,
+                backend.paged_kv_indptr,
+                backend.paged_kv_indices,
+                backend.paged_kv_last_page_len,
                 **mla_kwargs,
             )
             lse = None
@@ -1573,9 +1573,9 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl):
             # Empty ragged rows have only sink mass and no value contribution.
             # AITER can return NaN output/LSE for those rows; do not multiply it
             # by a zero normalization factor and propagate the NaN.
-            assert attn_metadata.paged_kv_indptr is not None
+            assert backend.paged_kv_indptr is not None
             has_keys = (
-                attn_metadata.paged_kv_indptr[1:] > attn_metadata.paged_kv_indptr[:-1]
+                backend.paged_kv_indptr[1:] > backend.paged_kv_indptr[:-1]
             ).unsqueeze(-1)
             lse = torch.where(has_keys, lse, float("-inf"))
             sink_lse = torch.logaddexp(lse, self.sinks)
@@ -1594,7 +1594,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl):
         layer: AttentionLayer,
         q: torch.Tensor,  # [sq, heads, d_qk], not head-padded
         kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: ROCMAiterMLASparseBackend,
+        backend: ROCMAiterMLASparseBackend,
     ) -> torch.Tensor:
         """_forward_mla on aiter's Triton sparse MLA kernel.
 
@@ -1602,21 +1602,21 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl):
         persistent metadata, and its launch depends on shapes only, so it is
         CUDA-graph capturable.
         """
-        num_actual_tokens = attn_metadata.num_actual_tokens
+        num_actual_tokens = backend.num_actual_tokens
         output = torch.empty(
             [q.shape[0], q.shape[1], self.kv_lora_rank],
-            dtype=attn_metadata.attn_out_dtype,
+            dtype=backend.attn_out_dtype,
             device=q.device,
         )
         q = q[:num_actual_tokens]
-        assert attn_metadata.paged_kv_indptr is not None
+        assert backend.paged_kv_indptr is not None
         rocm_aiter_ops.triton_sparse_mla_fwd(
             q,
             kv_c_and_k_pe_cache.view(-1, 1, 1, q.shape[-1]),
             output[:num_actual_tokens],
             self.scale,
-            attn_metadata.paged_kv_indptr[: q.shape[0] + 1],
-            attn_metadata.paged_kv_indices,
+            backend.paged_kv_indptr[: q.shape[0] + 1],
+            backend.paged_kv_indices,
             kv_lora_rank=self.kv_lora_rank,
             qk_rope_head_dim=self.qk_rope_head_dim,
             q_scale=layer._q_scale,

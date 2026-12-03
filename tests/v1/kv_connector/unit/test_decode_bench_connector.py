@@ -112,7 +112,7 @@ class DecodeBenchTestRunner:
         self._block_hasher = get_request_block_hasher(block_size, sha256)
 
         self._dummy_ctx: ForwardContext = ForwardContext(
-            no_compile_layers={}, attn_metadata={}, slot_mapping={}
+            no_compile_layers={}, attn_backends={}, slot_mapping={}
         )
 
     def new_request(self, token_ids: list[int]) -> Request:
@@ -284,7 +284,7 @@ def test_decode_bench_connector_fills_each_hma_group():
     )
 
     connector.start_load_kv(
-        ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+        ForwardContext(no_compile_layers={}, attn_backends={}, slot_mapping={})
     )
 
     assert torch.allclose(group_0_cache[1], torch.tensor(0.015))
@@ -329,7 +329,7 @@ def test_decode_bench_connector_zero_fills_circular_buffer_groups():
     )
 
     connector.start_load_kv(
-        ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+        ForwardContext(no_compile_layers={}, attn_backends={}, slot_mapping={})
     )
 
     expected_circular = torch.ones_like(circular_cache)
@@ -881,7 +881,7 @@ def _fill_single_block(cache_dtype, spec_dtype, kv_quant_mode, cache, fill_std=0
         DecodeBenchConnectorMetadata(reqs_to_fill={"request": (([1],), 16)})
     )
     connector.start_load_kv(
-        ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+        ForwardContext(no_compile_layers={}, attn_backends={}, slot_mapping={})
     )
 
 
@@ -1058,7 +1058,7 @@ def test_decode_bench_connector_startup_fill_keeps_zeroed_groups_per_request():
 
     worker_connector.bind_connector_metadata(metadata)
     worker_connector.start_load_kv(
-        ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+        ForwardContext(no_compile_layers={}, attn_backends={}, slot_mapping={})
     )
     torch.testing.assert_close(attention[1:3], torch.full_like(attention[1:3], 0.015))
     assert torch.all(attention[[0, 3]] == -1.0)
@@ -1158,7 +1158,7 @@ def test_decode_bench_connector_startup_fill_keeps_circular_buffer_zero_fill():
     assert torch.all(ring_cache == 1.0)
     worker_connector.bind_connector_metadata(metadata)
     worker_connector.start_load_kv(
-        ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+        ForwardContext(no_compile_layers={}, attn_backends={}, slot_mapping={})
     )
 
     torch.testing.assert_close(attention_cache, torch.full_like(attention_cache, 0.015))

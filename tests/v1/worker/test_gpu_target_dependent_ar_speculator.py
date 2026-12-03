@@ -112,7 +112,7 @@ def test_pcp_draft_metadata_keeps_graph_padding_in_decode(cg_mode):
     instance = SimpleNamespace(supports_prepare_from=False)
     speculator.attn_groups = [
         [
-            # Stand-in group: build_attn_metadata only reads these members.
+            # Stand-in group: prepare_attn_backends only reads these members.
             SimpleNamespace(  # type: ignore[list-item]  # stand-in group
                 instances=[instance],
                 prepare=lambda cm, ubatch_idx=0, *_, **__: build(0, cm),
@@ -121,15 +121,15 @@ def test_pcp_draft_metadata_keeps_graph_padding_in_decode(cg_mode):
         ]
     ]
     num_reqs_padded = 4 if cg_mode == CUDAGraphMode.FULL else 2
-    metadata = speculator._build_uniform_attn_metadata(
+    attn_backends = speculator._prepare_uniform_attn_backends(
         batch_desc=BatchExecutionDescriptor(cg_mode, 4, num_reqs_padded),
         num_reqs=2,
         num_query_per_req=1,
         seq_lens_cpu_upper_bound=torch.tensor([10, 20], dtype=torch.int32),
         step=1,
     )
-    assert metadata is not None
-    assert metadata["draft"] == (num_reqs_padded, 0, num_reqs_padded, 0)
+    assert attn_backends is not None
+    assert attn_backends["draft"] == (num_reqs_padded, 0, num_reqs_padded, 0)
 
 
 def _mock_base_model_load(monkeypatch):
@@ -490,7 +490,7 @@ def test_run_model_unpacks_tuple_return_for_mtp(monkeypatch):
 
     actual_logits_hidden, actual_feedback_hidden = speculator._run_model(
         4,
-        attn_metadata=None,
+        attn_backends=None,
         slot_mappings=None,
         num_tokens_across_dp=None,
         cudagraph_runtime_mode=CUDAGraphMode.NONE,
@@ -506,7 +506,7 @@ def test_run_model_reuses_tensor_return_for_mtp(monkeypatch):
 
     actual_logits_hidden, actual_feedback_hidden = speculator._run_model(
         4,
-        attn_metadata=None,
+        attn_backends=None,
         slot_mappings=None,
         num_tokens_across_dp=None,
         cudagraph_runtime_mode=CUDAGraphMode.NONE,
@@ -551,7 +551,7 @@ def test_run_model_uses_complete_pcp_padding(monkeypatch, partitioned):
 
     speculator._run_model(
         4,
-        attn_metadata=None,
+        attn_backends=None,
         slot_mappings=None,
         num_tokens_across_dp=None,
         cudagraph_runtime_mode=CUDAGraphMode.NONE,
@@ -752,13 +752,13 @@ def test_rebuilt_prefill_metadata_uses_target_batch_slots():
     # Under DBO the target builds only per-microbatch metadata, so the drafter
     # rebuilds the full batch's on its own builders from the target's slots.
     speculator = object.__new__(_TestSpeculator)
-    target = ({"draft": "target metadata"}, {"draft": torch.zeros(6)})
-    assert speculator._build_drafter_attn_metadata(None, *target) == target
+    target = ({"draft": "target backend"}, {"draft": torch.zeros(6)})
+    assert speculator._prepare_drafter_attn_backends(None, *target) == target
 
     speculator.can_reuse_target_attn_metadata = False
     speculator.attn_groups = [[Mock()]]
     speculator.model_state = Mock()
-    speculator.model_state.prepare_attn.return_value = {"draft": "metadata"}
+    speculator.model_state.prepare_attn.return_value = {"draft": "backend"}
     speculator.kv_cache_config = SimpleNamespace(
         kv_cache_groups=[SimpleNamespace(layer_names=["target", "draft"])]
     )
@@ -768,11 +768,11 @@ def test_rebuilt_prefill_metadata_uses_target_batch_slots():
     )
     input_batch = SimpleNamespace(num_reqs_after_padding=2, num_tokens_after_padding=6)
 
-    attn_metadata, slot_mappings = speculator._build_drafter_attn_metadata(
+    attn_backends, slot_mappings = speculator._prepare_drafter_attn_backends(
         input_batch, *target, CUDAGraphMode.FULL
     )
 
-    assert attn_metadata == {"draft": "metadata"}
+    assert attn_backends == {"draft": "backend"}
     args = speculator.model_state.prepare_attn.call_args.args
     batch, cg_mode, (block_table,), target_slots, attn_groups, _ = args
     assert batch is input_batch and cg_mode == CUDAGraphMode.FULL

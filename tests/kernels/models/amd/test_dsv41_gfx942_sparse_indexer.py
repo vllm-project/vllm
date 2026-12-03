@@ -97,6 +97,7 @@ def _use_metadata(monkeypatch, lens: torch.Tensor, tables: torch.Tensor) -> None
     """Gives both ops the metadata of a step of only decode rows, which the
     model runner passes through the forward context. Each of the 6 rows is
     its own decode row of length 1, as in the server's flattened layout."""
+    from vllm import forward_context
     from vllm.config import CUDAGraphMode
     from vllm.models.deepseek_v41.amd.ops import sparse_indexer
     from vllm.v1.attention.backends.mla.indexer import (
@@ -112,8 +113,8 @@ def _use_metadata(monkeypatch, lens: torch.Tensor, tables: torch.Tensor) -> None
         requires_padding=False,
         schedule_metadata=torch.empty(0, dtype=torch.int32, device="cuda"),
     )
-    meta = object.__new__(DeepseekV32IndexerBackend)
-    vars(meta).update(
+    indexer_backend = object.__new__(DeepseekV32IndexerBackend)
+    vars(indexer_backend).update(
         seq_lens=lens,
         max_seq_len=int(lens.max()),
         slot_mapping=torch.empty(0, dtype=torch.int64, device="cuda"),
@@ -126,9 +127,10 @@ def _use_metadata(monkeypatch, lens: torch.Tensor, tables: torch.Tensor) -> None
         block_table=None,
     )
     context = SimpleNamespace(
-        attn_metadata={PREFIX: meta}, cudagraph_runtime_mode=CUDAGraphMode.NONE
+        attn_backends={PREFIX: indexer_backend},
+        cudagraph_runtime_mode=CUDAGraphMode.NONE,
     )
-    for module in (sparse_indexer, rocm_aiter_mla_sparse):
+    for module in (forward_context, sparse_indexer, rocm_aiter_mla_sparse):
         monkeypatch.setattr(module, "get_forward_context", lambda: context)
 
 

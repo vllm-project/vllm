@@ -99,31 +99,33 @@ from .layernorm import (
 from .ops.add import add_fp32
 from .ops.attention_gate import headwise_sigmoid_gate
 
+if typing.TYPE_CHECKING:
+    from .sparse_attention import Step5SplitKVFlashAttentionBackend
+
 logger = init_logger(__name__)
 
 
-def _can_fuse_decode_aux(metadata, runtime_mode: CUDAGraphMode) -> bool:
+def _can_fuse_decode_aux(backend, runtime_mode: CUDAGraphMode) -> bool:
     # BCG prefill reuses captured projections/norms. Keep decode-only state
     # mutations out of those PIECEWISE segments.
     return (
         runtime_mode != CUDAGraphMode.PIECEWISE
-        and metadata is not None
-        and metadata.num_actual_tokens > 0
-        and metadata.max_query_len == 1
-        and metadata.num_actual_tokens == metadata.num_actual_reqs
+        and backend is not None
+        and backend.num_actual_tokens > 0
+        and backend.max_query_len == 1
+        and backend.num_actual_tokens == backend.num_actual_reqs
     )
 
 
 def _is_uniform_verify(
-    metadata, runtime_mode: CUDAGraphMode, num_speculative_tokens: int
+    backend, runtime_mode: CUDAGraphMode, num_speculative_tokens: int
 ) -> bool:
     return (
         runtime_mode != CUDAGraphMode.PIECEWISE
-        and metadata is not None
-        and metadata.num_actual_tokens > 0
-        and metadata.max_query_len <= num_speculative_tokens + 1
-        and metadata.num_actual_tokens
-        == metadata.num_actual_reqs * metadata.max_query_len
+        and backend is not None
+        and backend.num_actual_tokens > 0
+        and backend.max_query_len <= num_speculative_tokens + 1
+        and backend.num_actual_tokens == backend.num_actual_reqs * backend.max_query_len
     )
 
 
@@ -143,11 +145,11 @@ def step5_dsa_attention_with_output(
     defer_inactive_clear: bool = False,
     gate: torch.Tensor | None = None,
 ) -> None:
-    attn_metadata, attn_layer, _, _ = get_attention_context(layer_name)
-    if attn_metadata is None:
+    backend, attn_layer, _, _ = get_attention_context(layer_name)
+    if backend is None:
         output.zero_()
         return
-    attn_metadata.forward(
+    typing.cast(Any, backend).forward(
         attn_layer,
         attn_layer.impl,
         query,
@@ -174,11 +176,11 @@ def step5_swa_attention_with_output(
     layer_name: str,
     gate: torch.Tensor | None,
 ) -> None:
-    metadata, layer, _, _ = get_attention_context(layer_name)
-    if metadata is None:
+    backend, layer, _, _ = get_attention_context(layer_name)
+    if backend is None:
         output.zero_()
         return
-    metadata.forward_with_headwise_gate(
+    typing.cast(Any, backend).forward_with_headwise_gate(
         layer, layer.impl, query, key, value, output, gate
     )
 
@@ -1297,9 +1299,7 @@ class Step5Attention(nn.Module):
         ):
             extra_dims, _ = self.g_proj(hidden_states)
 
-        attn_metadata, _, kv_cache, slot_mapping = get_attention_context(
-            self.attn.layer_name
-        )
+        backend, _, kv_cache, slot_mapping = get_attention_context(self.attn.layer_name)
         decode_slots = None
         speculative = (
             typing.cast(Any, self.attn.impl).num_speculative_tokens
@@ -1310,14 +1310,14 @@ class Step5Attention(nn.Module):
         if (
             self.sparse_attn is not None
             and not speculative
-            and _can_fuse_decode_aux(attn_metadata, runtime_mode)
+            and _can_fuse_decode_aux(backend, runtime_mode)
         ):
-            decode_slots = attn_metadata.slot_mapping[: attn_metadata.num_actual_tokens]
+            fa_backend = typing.cast("Step5SplitKVFlashAttentionBackend", backend)
+            decode_slots = fa_backend.slot_mapping[: fa_backend.num_actual_tokens]
         # MTP verify fuses the preparation only; its CSA update runs in the
         # attention, one program per request.
         fuse_prepare = decode_slots is not None or (
-            speculative > 0
-            and _is_uniform_verify(attn_metadata, runtime_mode, speculative)
+            speculative > 0 and _is_uniform_verify(backend, runtime_mode, speculative)
         )
         kv_cache_dummy_dep = None
         prepared_indexer = None

@@ -688,22 +688,22 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     ) -> None:
         # query/key/value are None when the fused prepare runs inside the
         # indexer launch, which then writes the gate into ``gate``.
-        metadata = get_forward_context().attn_metadata
-        if isinstance(metadata, list):
-            metadata = metadata[0]
-        if not isinstance(metadata, dict):
+        attn_backends = get_forward_context().attn_backends
+        if isinstance(attn_backends, list):
+            attn_backends = attn_backends[0]
+        if attn_backends is None:
             output.zero_()
             if gate is not None:
                 gate.zero_()
             return
-        main_metadata = cast(Qwen4ExpQSABackend, metadata[self.layer_name])
+        backend = cast(Qwen4ExpQSABackend, attn_backends[self.layer_name])
         if self.kv_cache.numel() == 0:
             raise RuntimeError("QSA main K/V cache is not bound")
 
-        num_tokens = main_metadata.num_actual_tokens
-        indexer_metadata = cast(
+        num_tokens = backend.num_actual_tokens
+        indexer_backend = cast(
             QSAIndexerBackend,
-            metadata[self.indexer.raw_key_cache.prefix],
+            attn_backends[self.indexer.raw_key_cache.prefix],
         )
         selected, main_outputs = self.indexer(
             hidden_states,
@@ -711,7 +711,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             self.topk_indices_buffer[:num_tokens],
             attn=self,
             qkv=qkv,
-            slot_mapping=main_metadata.slot_mapping,
+            slot_mapping=backend.slot_mapping,
             gate_out=gate,
         )
         if selected.shape != (
@@ -729,8 +729,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 key,
                 value,
                 self.kv_cache,
-                main_metadata.slot_mapping,
-                positions=indexer_metadata.logical_positions,
+                backend.slot_mapping,
+                positions=indexer_backend.logical_positions,
             )
         else:
             query, _ = main_outputs
@@ -739,8 +739,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             assert gate is not None
             gate[num_tokens:].zero_()
         assert query is not None
-        main_metadata.forward_qsa(
-            self, impl, query, output, token_to_req=indexer_metadata.token_to_req
+        backend.forward_qsa(
+            self, impl, query, output, token_to_req=indexer_backend.token_to_req
         )
 
     def forward(

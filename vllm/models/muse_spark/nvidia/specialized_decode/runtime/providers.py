@@ -40,8 +40,8 @@ class Step(NamedTuple):
     q: int
     # [b] int64, the step's positions.
     positions: torch.Tensor
-    # Per layer: that layer's attention metadata.
-    metadata: tuple[Any, ...]
+    # Per layer: that layer's attention backend instance.
+    backends: tuple[Any, ...]
     # The forward context's slot mapping (per attention layer name).
     slot_mapping: Any
 
@@ -332,7 +332,7 @@ class QkvAttention:
             return None
         return kv_cache, slot_mapping
 
-    def run(self, step: Step, metadata: Any, x: torch.Tensor) -> torch.Tensor:
+    def run(self, step: Step, backend: Any, x: torch.Tensor) -> torch.Tensor:
         from . import cute_ops
 
         b = x.shape[0]
@@ -359,7 +359,7 @@ class QkvAttention:
             kv_quant,
         )
         q, gate = cute_ops.split_qkv(qkv, self.num_kv_heads)
-        decode = metadata.decode
+        decode = backend.decode
         out = self.out[:b]
         cute_ops.attn2(
             q,

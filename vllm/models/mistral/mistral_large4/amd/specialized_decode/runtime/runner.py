@@ -21,6 +21,7 @@ page and the block-table width).
 from __future__ import annotations
 
 import math
+from typing import Any, cast
 
 import torch
 import torch.distributed as dist
@@ -31,7 +32,7 @@ from vllm.distributed import (
     get_tp_group,
     tensor_model_parallel_all_reduce,
 )
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend, get_forward_context
 from vllm.logger import init_logger
 from vllm.models.mistral.mistral_large4.amd.specialized_decode.mono.common.runtime.peer_memory import (  # noqa: E501
     SymmetricPeerBuffer,
@@ -298,7 +299,7 @@ class MonoRunner:
             hidden = tensor_model_parallel_all_reduce(hidden)
         torch.add(hidden, residual, out=self.x[0][:rows])
         fwd = get_forward_context()
-        block_table = fwd.attn_metadata[self.layer_name].block_table  # type: ignore[union-attr]
+        block_table = cast(Any, get_attention_backend(self.layer_name)).block_table
         slots = fwd.slot_mapping[self.layer_name]
         # keys per row (cumulative): the whole context up to top-k, none for a
         # padded row

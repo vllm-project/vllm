@@ -386,7 +386,7 @@ class DeepseekV41ModelState(DefaultModelState):
         for_capture: bool = False,
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, AttentionBackend]:
         if self._replay is None:
             groups = kv_cache_config.kv_cache_groups
             self._replay = (
@@ -450,7 +450,7 @@ class DeepseekV41ModelState(DefaultModelState):
             if not for_capture:
                 # Captured graphs keep the backend's own replay-start buffer.
                 model_specific_attn_metadata = ReplayAttnMetadata(replay_start)
-        attn_metadata = self._build_attn_metadata(
+        attn_backends = self._prepare_attn_backends(
             input_batch,
             cudagraph_mode,
             block_tables,
@@ -472,7 +472,7 @@ class DeepseekV41ModelState(DefaultModelState):
                 kv_cache_config,
                 replay_start,
             )
-        return attn_metadata
+        return attn_backends
 
     def _upload_replay_start(self, values: np.ndarray, num_reqs: int) -> torch.Tensor:
         """Copy the batch's replay starts to their device buffer."""
@@ -480,8 +480,11 @@ class DeepseekV41ModelState(DefaultModelState):
             values, out=self._replay_start[:num_reqs]
         )
 
-    def _build_attn_metadata(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        """The step's attention-metadata build (`DefaultModelState.prepare_attn`)."""
+    def _prepare_attn_backends(
+        self, *args: Any, **kwargs: Any
+    ) -> dict[str, AttentionBackend]:
+        """The step's attention-backend preparation
+        (`DefaultModelState.prepare_attn`)."""
         return super().prepare_attn(*args, **kwargs)
 
     def _warm_up_replay_kernels(
@@ -647,7 +650,7 @@ class DeepseekV41ModelState(DefaultModelState):
         )
         assert self._replay_attn_groups is not None
         replay_groups, first_swa_groups = self._replay_attn_groups
-        attn_metadata = super().prepare_attn(
+        attn_backends = super().prepare_attn(
             kept_batch,
             CUDAGraphMode.NONE,
             block_tables,
@@ -661,7 +664,7 @@ class DeepseekV41ModelState(DefaultModelState):
         # The first replay layer wrote every row's window KV: its window starts
         # are the batch's.
         first_swa = layers.first_swa_prefix
-        attn_metadata[first_swa] = super().prepare_attn(
+        attn_backends[first_swa] = super().prepare_attn(
             kept_batch,
             CUDAGraphMode.NONE,
             block_tables,
@@ -682,7 +685,7 @@ class DeepseekV41ModelState(DefaultModelState):
         layers.replay_batch = ReplayBatch(
             self._kept_rows[:num_tokens],
             create_forward_context(
-                attn_metadata,
+                attn_backends,
                 self.vllm_config,
                 dp_metadata=dp_metadata,
                 is_padding=is_padding,

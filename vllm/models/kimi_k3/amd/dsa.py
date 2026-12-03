@@ -20,7 +20,7 @@ from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import get_dcp_group, get_tensor_model_parallel_world_size
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend, get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -137,13 +137,10 @@ def _indexer(
     world: int,
     interleave: int,
 ) -> None:
-    metadata = get_forward_context().attn_metadata
-    m = (
-        cast(DeepseekV32IndexerBackend, metadata[prefix])
-        if isinstance(metadata, dict)
-        else None
+    indexer_backend = cast(
+        DeepseekV32IndexerBackend | None, get_attention_backend(prefix)
     )
-    if m is None or m.num_prefills:
+    if indexer_backend is None or indexer_backend.num_prefills:
         rocm_aiter_sparse_attn_indexer(
             hidden,
             prefix,
@@ -165,18 +162,18 @@ def _indexer(
         )
         return
 
-    rows = m.num_decode_tokens
+    rows = indexer_backend.num_decode_tokens
     assert rows <= scores.shape[0]
     indexer_k_quant_and_cache_triton(
-        k[: m.slot_mapping.numel()],
+        k[: indexer_backend.slot_mapping.numel()],
         cache,
-        m.slot_mapping,
+        indexer_backend.slot_mapping,
         128,
         "ue8m0",
         cache_layout="NORMAL",
     )
     # Tracking already prepares causal token rows once in the shared builder.
-    decode = m.decode
+    decode = indexer_backend.decode
     assert decode is not None and not decode.requires_padding
     assert decode.seq_lens.numel() == rows
     assert decode.block_table.shape[0] == rows
@@ -270,8 +267,8 @@ def _fp4_indexer(
     weight_scale: float = 1.0,
     scores: torch.Tensor | None = None,
 ) -> None:
-    metadata = get_forward_context().attn_metadata
-    if not isinstance(metadata, dict):
+    attn_backends = get_forward_context().attn_backends
+    if attn_backends is None:
         from vllm.config import get_current_vllm_config
         from vllm.v1.attention.backends.mla.indexer import (
             get_max_prefill_buffer_size,
@@ -289,39 +286,42 @@ def _fp4_indexer(
             dtype=torch.uint8,
         )
         return
-    m = metadata[prefix]
-    assert isinstance(m, DeepseekV32IndexerBackend)
-    store_keys(k[: m.slot_mapping.numel()], cache, m.slot_mapping)
+    assert isinstance(attn_backends, dict)
+    indexer_backend = attn_backends[prefix]
+    assert isinstance(indexer_backend, DeepseekV32IndexerBackend)
+    store_keys(
+        k[: indexer_backend.slot_mapping.numel()], cache, indexer_backend.slot_mapping
+    )
     out[: q.shape[0]].fill_(-1)
-    if m.num_prefills:
-        assert m.prefill is not None
+    if indexer_backend.num_prefills:
+        assert indexer_backend.prefill is not None
         prefill_chunks(
             q,
             weights,
             cache,
             out,
-            m.prefill,
+            indexer_backend.prefill,
             dcp_world_size,
             interleave,
             weight_scale,
         )
-    if m.num_decodes:
-        decode = m.decode
-        block_table = m.block_table
+    if indexer_backend.num_decodes:
+        decode = indexer_backend.decode
+        block_table = indexer_backend.block_table
         assert decode is not None and block_table is not None
         if (
             decode.query_start_loc is not None
             and not decode.requires_padding
-            and decode.seq_lens.numel() == m.num_decode_tokens
+            and decode.seq_lens.numel() == indexer_backend.num_decode_tokens
         ):
             # The builder already expands and DCP-localizes each causal bound.
             starts = decode.query_start_loc
             ends = decode.seq_lens.reshape(-1)
         else:
             starts, ends = decode_layout(
-                m.seq_lens,
+                indexer_backend.seq_lens,
                 decode.per_req_decode_lens,
-                m.num_decode_tokens,
+                indexer_backend.num_decode_tokens,
                 dcp_rank,
                 dcp_world_size,
                 interleave,
@@ -329,9 +329,9 @@ def _fp4_indexer(
         tile_rows = decode_tile_size(
             max_model_len, block_table.shape[1] * 64, out.shape[1], q.shape[1]
         )
-        score_rows = scores if not m.num_prefills else None
-        for start in range(0, m.num_decode_tokens, tile_rows):
-            end = min(start + tile_rows, m.num_decode_tokens)
+        score_rows = scores if not indexer_backend.num_prefills else None
+        for start in range(0, indexer_backend.num_decode_tokens, tile_rows):
+            end = min(start + tile_rows, indexer_backend.num_decode_tokens)
             row_ends = ends[start:end]
             rel_starts = starts if start == 0 else starts - start
             logits = score_paged(

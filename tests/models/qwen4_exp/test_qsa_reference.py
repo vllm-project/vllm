@@ -174,14 +174,14 @@ def test_qsa_mtp_index_share_updates_cache_but_skips_selection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rows = torch.tensor([[3, 1, -1], [5, 2, 0]], dtype=torch.int32)
-    raw_metadata = SimpleNamespace(
+    raw_backend = SimpleNamespace(
         num_actual_tokens=2,
         slot_mapping=torch.arange(2),
         block_table=torch.empty(0),
         query_start_loc=torch.arange(3),
         logical_positions=torch.arange(2),
     )
-    compressed_metadata = SimpleNamespace(
+    compressed_backend = SimpleNamespace(
         num_actual_tokens=2,
         slot_mapping=torch.arange(2),
         k_work_metadata=torch.empty(0),
@@ -190,7 +190,7 @@ def test_qsa_mtp_index_share_updates_cache_but_skips_selection(
     selections = []
     indexer = SimpleNamespace(
         skip_topk=True,
-        _metadata=lambda: (raw_metadata, compressed_metadata),
+        _backends=lambda: (raw_backend, compressed_backend),
         index_n_heads=1,
         index_kv_heads=1,
         index_head_dim=1,
@@ -765,7 +765,7 @@ def test_qsa_unfused_cache_update_ignores_padded_qk() -> None:
 
     device = torch.device("cuda")
     # Five tokens complete one compressed group and retain four keys in the ring.
-    raw_metadata = SimpleNamespace(
+    raw_backend = SimpleNamespace(
         num_actual_tokens=5,
         slot_mapping=torch.tensor([-1, 1, 2, 3, 0], device=device),
         block_table=torch.zeros((1, 1), dtype=torch.int32, device=device),
@@ -773,7 +773,7 @@ def test_qsa_unfused_cache_update_ignores_padded_qk() -> None:
         query_start_loc=torch.tensor([0, 5], dtype=torch.int32, device=device),
         logical_positions=torch.arange(5, device=device),
     )
-    compressed_metadata = SimpleNamespace(
+    compressed_backend = SimpleNamespace(
         slot_mapping=torch.tensor([-1, -1, -1, 0, -1], device=device),
     )
     with torch.device(device):
@@ -787,7 +787,7 @@ def test_qsa_unfused_cache_update_ignores_padded_qk() -> None:
     compressed_cache = torch.zeros((1, 2, 1, 64), dtype=torch.bfloat16, device=device)
     norm = GemmaRMSNorm(64).to(device=device, dtype=torch.bfloat16)
     indexer = SimpleNamespace(
-        _metadata=lambda: (raw_metadata, compressed_metadata),
+        _backends=lambda: (raw_backend, compressed_backend),
         skip_topk=True,
         index_kv_heads=1,
         index_n_heads=1,
@@ -1982,7 +1982,7 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
         torch.device("cuda"),
     )
     main.prepare(common)
-    all_metadata = {owner.layer_name: main}
+    attn_backends = {owner.layer_name: main}
     for side_cache, table in (
         (owner.indexer.raw_key_cache, torch.tensor([[1], [2]], dtype=torch.int32)),
         (owner.indexer.compressed_key_cache, source_table[:2]),
@@ -1998,7 +1998,7 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
             spec, [side_cache.prefix], vllm_config, torch.device("cuda")
         )
         side.prepare(replace(common, block_table_tensor=table.cuda()))
-        all_metadata[side_cache.prefix] = side
+        attn_backends[side_cache.prefix] = side
     cache = owner.hisparse_cache
     assert cache is not None
     runtime = cache.runtime
@@ -2046,7 +2046,7 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
         with (
             torch.inference_mode(),
             set_current_vllm_config(vllm_config),
-            set_forward_context(all_metadata, vllm_config, num_tokens=4),
+            set_forward_context(attn_backends, vllm_config, num_tokens=4),
         ):
             actual = owner(positions, hidden)
         torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)

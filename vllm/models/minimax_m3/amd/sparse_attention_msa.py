@@ -8,7 +8,7 @@ from typing import Any, Final
 import torch
 
 from vllm.config import VllmConfig
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend
 from vllm.models.minimax_m3.common.sparse_attention import (
     MiniMaxM3SparseBackend,
     MiniMaxM3SparseDecodeMetadata,
@@ -128,14 +128,13 @@ class MiniMaxM3SparseAiterPAImpl(MiniMaxM3SparseImpl):
             minimax_m3_sparse_block_page_stride,
         )
 
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        backend = get_attention_backend(layer.layer_name)  # type: ignore[attr-defined]
+        if backend is None:
             return output
-        main_md = attn_metadata[layer.layer_name]  # type: ignore[attr-defined]
-        assert isinstance(main_md, MiniMaxM3SparseBackend)
+        assert isinstance(backend, MiniMaxM3SparseBackend)
 
-        nd = main_md.num_decode_tokens
-        num_tokens = main_md.num_actual_tokens
+        nd = backend.num_decode_tokens
+        num_tokens = backend.num_actual_tokens
         topk = layer.topk_indices_buffer  # type: ignore[attr-defined]
         assert topk is not None
         # Set only when the layer's indexer emitted the page table alongside its
@@ -172,8 +171,8 @@ class MiniMaxM3SparseAiterPAImpl(MiniMaxM3SparseImpl):
                     "rebase assumes both K/V sides share a block."
                 )
 
-        if main_md.num_decodes > 0:
-            d = main_md.decode
+        if backend.num_decodes > 0:
+            d = backend.decode
             assert d is not None
             prepared_decode_table = decode_sparse_table
             if sparse_bt_buf is not None:
@@ -207,8 +206,8 @@ class MiniMaxM3SparseAiterPAImpl(MiniMaxM3SparseImpl):
                 ),
             )
 
-        if main_md.num_prefills > 0:
-            p = main_md.prefill
+        if backend.num_prefills > 0:
+            p = backend.prefill
             assert p is not None
             assert p.query_req_id is not None and p.query_abs_pos is not None
             minimax_m3_sparse_attn_prefill_aiter(

@@ -27,7 +27,7 @@ from typing import Any, ClassVar, Final
 import torch
 
 from vllm.config import VllmConfig
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend
 from vllm.models.minimax_m3.common.indexer import (
     MiniMaxM3IndexerBackend,
     MiniMaxM3IndexerDecodeMetadata,
@@ -245,14 +245,13 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
         self,
         index_query: torch.Tensor,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        indexer_backend = get_attention_backend(self.index_cache.prefix)
+        if indexer_backend is None:
             return None, None  # profiling run; caches unbound
-        md = attn_metadata[self.index_cache.prefix]
-        assert isinstance(md, MiniMaxM3IndexerMSABackend)
+        assert isinstance(indexer_backend, MiniMaxM3IndexerMSABackend)
 
-        num_tokens = md.num_actual_tokens
-        nd = md.num_decode_tokens
+        num_tokens = indexer_backend.num_actual_tokens
+        nd = indexer_backend.num_decode_tokens
         index_q = index_query[:num_tokens].view(
             -1, self.num_index_heads, self.index_head_dim
         )
@@ -269,12 +268,12 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
         # read/write by strides. The backend allocates it once (persistent,
         # shared by all layers) and resets it to the sentinel each forward, so
         # the top-k never picks an unwritten tile.
-        unified_scores = md.unified_scores
+        unified_scores = indexer_backend.unified_scores
 
         # Decode scores -> unified[:nd] (transposed [H, nd, MK] view; the kernel
         # writes by strides). Top-k is deferred to the single unified call below.
-        if md.decode is not None:
-            d = md.decode
+        if indexer_backend.decode is not None:
+            d = indexer_backend.decode
             # max_decode_query_len avoids recompiles across runtime decode sizes.
             # Fall back when the flattened Q tile gets too wide for this kernel.
             decode_score = (
@@ -296,10 +295,10 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
                 score_out=unified_scores[:nd].transpose(0, 1),
             )
 
-        if md.prefill_msa is not None:
+        if indexer_backend.prefill_msa is not None:
             from vllm.third_party.fmha_sm100.api import _fmha_sm100
 
-            p = md.prefill_msa
+            p = indexer_backend.prefill_msa
             # Index-K cache (num_blocks, 128, D) -> paged MQA (num_blocks,1,128,D).
             k_pages = kv.view(kv.shape[0], 1, PAGE_SIZE, self.index_head_dim)
             # fmha writes its max_score natively as [nnz_p, H, max_k_tiles] into
@@ -326,7 +325,7 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
         sparse_topk_select(
             unified_scores,
             self.topk_blocks,
-            num_valid_pages=md.topk_num_valid_pages,
+            num_valid_pages=indexer_backend.topk_num_valid_pages,
             force_begin_blocks=self.init_blocks,
             force_end_blocks=self.local_blocks,
             output=buf[:num_tokens],

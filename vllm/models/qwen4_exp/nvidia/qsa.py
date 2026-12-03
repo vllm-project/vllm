@@ -877,10 +877,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     ) -> None:
         # query/key/value/output_gate are None when the fused prepare runs
         # inside the indexer launch.
-        metadata = get_forward_context().attn_metadata
-        if isinstance(metadata, list):
-            metadata = metadata[0]
-        if not isinstance(metadata, dict):
+        attn_backends = get_forward_context().attn_backends
+        if isinstance(attn_backends, list):
+            attn_backends = attn_backends[0]
+        if attn_backends is None:
             # Profiling/dummy run: the indexer allocates its selection scratch
             # on demand, so touch its peak here for the memory profiler (as
             # sparse_attn_indexer does): the prefill logits budget or the
@@ -921,17 +921,17 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             )
             output.zero_()
             return
-        main_metadata = cast(Qwen4ExpQSABackend, metadata[self.layer_name])
+        backend = cast(Qwen4ExpQSABackend, attn_backends[self.layer_name])
         if self.kv_cache.numel() == 0:
             raise RuntimeError("QSA main K/V cache is not bound")
 
-        num_tokens = main_metadata.num_actual_tokens
-        indexer_metadata = cast(
+        num_tokens = backend.num_actual_tokens
+        indexer_backend = cast(
             QSAIndexerBackend,
-            metadata[self.indexer.raw_key_cache.prefix],
+            attn_backends[self.indexer.raw_key_cache.prefix],
         )
         main_kv_cache = self.kv_cache
-        slot_mapping = main_metadata.slot_mapping
+        slot_mapping = backend.slot_mapping
         block_indices = torch.empty(
             num_tokens,
             self.block_topk,
@@ -939,7 +939,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             device=projected_qk.device,
         )
         if self.index_group is not None:
-            self.index_group.prepare_for_batch(0, main_metadata)
+            self.index_group.prepare_for_batch(0, backend)
             resident, slot_mapping, _ = self.index_group.cache(0).write_target(
                 num_tokens, slot_mapping.shape[0]
             )
@@ -973,16 +973,16 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if self.index_group is not None:
             self.index_group.cache(0).finish_kv_update()
         assert query is not None and output_gate is not None
-        main_metadata.forward_qsa(
+        backend.forward_qsa(
             self,
             self.impl,
             query,
             output,
-            token_to_req=indexer_metadata.token_to_req,
-            use_prefill_config=main_metadata.max_query_len > self._max_decode_query_len,
+            token_to_req=indexer_backend.token_to_req,
+            use_prefill_config=backend.max_query_len > self._max_decode_query_len,
             output_gate=output_gate,
             block_indices=block_indices,
-            positions=indexer_metadata.logical_positions,
+            positions=indexer_backend.logical_positions,
         )
 
     def forward(

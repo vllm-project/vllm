@@ -339,43 +339,43 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
         positions: torch.Tensor,
         output: QuantizedActivation,
     ) -> None:
-        attn_metadata = get_forward_context().attn_metadata
-        if attn_metadata is None:
+        attn_backends = get_forward_context().attn_backends
+        if attn_backends is None:
             # Warmup dummy run: reserve the prefill workspace, produce zeros.
             self._reserve_prefill_workspace(q)
             output.data.zero_()
             output.scale.zero_()
             return
 
-        assert isinstance(attn_metadata, dict)
+        assert isinstance(attn_backends, dict)
         # _fused_qnorm_rope_kv_insert zero-padded q to the kernel's head count.
         assert q.shape[1] == self.padded_heads
-        flashmla_metadata = cast(
+        mla_backend = cast(
             DeepseekV4SparseMLABackend | None,
-            attn_metadata.get(self.compressed_cache_prefix)
+            attn_backends.get(self.compressed_cache_prefix)
             if self.compressed_cache_prefix is not None
             else None,
         )
-        swa_metadata = cast(
-            "DeepseekSparseSWABackend", attn_metadata[self.swa_cache_layer.prefix]
+        swa_backend = cast(
+            "DeepseekSparseSWABackend", attn_backends[self.swa_cache_layer.prefix]
         )
-        num_decode_tokens = swa_metadata.num_decode_tokens
+        num_decode_tokens = swa_backend.num_decode_tokens
 
-        if swa_metadata.num_prefills > 0:
+        if swa_backend.num_prefills > 0:
             self._forward_prefill_mega(
                 q[num_decode_tokens:],
                 positions[num_decode_tokens:],
-                flashmla_metadata,
-                swa_metadata,
+                mla_backend,
+                swa_backend,
                 output,
                 num_decode_tokens,
             )
-        if swa_metadata.num_decodes > 0:
+        if swa_backend.num_decodes > 0:
             self._forward_decode_mega(
                 q[:num_decode_tokens],
                 positions[:num_decode_tokens],
-                flashmla_metadata,
-                swa_metadata,
+                mla_backend,
+                swa_backend,
                 _token_slice(output, 0, num_decode_tokens),
             )
 
@@ -406,22 +406,22 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
 
     def _decode_compressed_kv_and_topk(
         self,
-        flashmla_metadata: DeepseekV4SparseMLABackend | None,
-        swa_metadata: "DeepseekSparseSWABackend",
+        mla_backend: DeepseekV4SparseMLABackend | None,
+        swa_backend: "DeepseekSparseSWABackend",
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         """The compressed cache and its `[n, topk]` slot indices / lengths."""
         if self.compress_ratio == 0:
             return None, None, None
-        assert flashmla_metadata is not None
-        assert swa_metadata.is_valid_token is not None
+        assert mla_backend is not None
+        assert swa_backend.is_valid_token is not None
         assert self.topk_indices_buffer is not None
-        num_decode_tokens = swa_metadata.num_decode_tokens
+        num_decode_tokens = swa_backend.num_decode_tokens
         indices, lens = compute_global_topk_indices_and_lens(
             self.topk_indices_buffer[:num_decode_tokens],
-            swa_metadata.token_to_req_indices,
-            flashmla_metadata.block_table[: swa_metadata.num_decodes],
-            flashmla_metadata.block_size // self.compress_ratio,
-            swa_metadata.is_valid_token[:num_decode_tokens],
+            swa_backend.token_to_req_indices,
+            mla_backend.block_table[: swa_backend.num_decodes],
+            mla_backend.block_size // self.compress_ratio,
+            swa_backend.is_valid_token[:num_decode_tokens],
         )
         return self._compressed_kv_cache().unsqueeze(-2), indices, lens
 
@@ -429,8 +429,8 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
         self,
         q: torch.Tensor,
         positions: torch.Tensor,
-        flashmla_metadata: DeepseekV4SparseMLABackend | None,
-        swa_metadata: "DeepseekSparseSWABackend",
+        mla_backend: DeepseekV4SparseMLABackend | None,
+        swa_backend: "DeepseekSparseSWABackend",
         out: QuantizedActivation,
     ) -> None:
         """Mega attention over the paged quantized caches, in place into `out`.
@@ -444,10 +444,10 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
         writes the same output layout.
         """
         extra_cache, extra_idx, extra_len = self._decode_compressed_kv_and_topk(
-            flashmla_metadata, swa_metadata
+            mla_backend, swa_backend
         )
-        assert swa_metadata.decode_swa_indices is not None
-        swa_idx = swa_metadata.decode_swa_indices.view(q.shape[0], -1)
+        assert swa_backend.decode_swa_indices is not None
+        swa_idx = swa_backend.decode_swa_indices.view(q.shape[0], -1)
         if (
             self._use_swapab
             and q.shape[0] <= _SWAPAB_MAX_TOKENS
@@ -464,7 +464,7 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
                 q=q,
                 swa_cache=self.swa_cache_layer.kv_cache,
                 swa_idx=swa_idx,
-                swa_len=swa_metadata.decode_swa_lens,
+                swa_len=swa_backend.decode_swa_lens,
                 extra_cache=extra_cache.squeeze(-2),
                 extra_idx=extra_idx,
                 extra_len=extra_len,
@@ -484,7 +484,7 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
             self.scale,
             _HEAD_DIM_V,
             self.attn_sink,
-            swa_metadata.decode_swa_lens,
+            swa_backend.decode_swa_lens,
             extra_cache,
             extra_idx,
             extra_len,
@@ -503,27 +503,27 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
         self,
         q: torch.Tensor,
         positions: torch.Tensor,
-        flashmla_metadata: DeepseekV4SparseMLABackend | None,
-        swa_metadata: "DeepseekSparseSWABackend",
+        mla_backend: DeepseekV4SparseMLABackend | None,
+        swa_backend: "DeepseekSparseSWABackend",
         out: QuantizedActivation,
         token_base: int,
     ) -> None:
         swa_only = self.compress_ratio == 0
-        num_decodes = swa_metadata.num_decodes
-        num_decode_tokens = swa_metadata.num_decode_tokens
-        seq_lens = swa_metadata.prefill_seq_lens
-        gather_lens = swa_metadata.prefill_gather_lens
-        query_start_loc_cpu = swa_metadata.query_start_loc_cpu
-        query_start_loc = swa_metadata.query_start_loc
+        num_decodes = swa_backend.num_decodes
+        num_decode_tokens = swa_backend.num_decode_tokens
+        seq_lens = swa_backend.prefill_seq_lens
+        gather_lens = swa_backend.prefill_gather_lens
+        query_start_loc_cpu = swa_backend.query_start_loc_cpu
+        query_start_loc = swa_backend.query_start_loc
         assert seq_lens is not None and gather_lens is not None
         assert query_start_loc_cpu is not None and query_start_loc is not None
         prefill_token_base = query_start_loc_cpu[num_decodes]
         assert self.topk_indices_buffer is not None
         topk_indices = self.topk_indices_buffer[num_decode_tokens:][
-            : swa_metadata.num_prefill_tokens
+            : swa_backend.num_prefill_tokens
         ]
         top_k = 0 if swa_only else topk_indices.shape[-1]
-        chunk_plan = swa_metadata.get_prefill_chunk_plan(
+        chunk_plan = swa_backend.get_prefill_chunk_plan(
             compress_ratio=self.compress_ratio,
             prefill_chunk_size=self.PREFILL_CHUNK_SIZE,
             has_compressed=not swa_only,
@@ -540,7 +540,7 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
                     kv_spec, *index_specs
                 )
             else:
-                assert flashmla_metadata is not None
+                assert mla_backend is not None
                 idx_ws, lens_ws = workspace_manager.get_simultaneous(*index_specs)
                 # The chunk's compressed columns stay in the workspace's tail
                 # span, which the scratch of the layers in between leaves
@@ -557,10 +557,10 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
                         self._compressed_kv_cache(),
                         seq_lens=seq_lens[chunk_start:chunk_end] // self.compress_ratio,
                         gather_lens=None,
-                        block_table=flashmla_metadata.block_table[num_decodes:][
+                        block_table=mla_backend.block_table[num_decodes:][
                             chunk_start:chunk_end
                         ],
-                        block_size=flashmla_metadata.block_size // self.compress_ratio,
+                        block_size=mla_backend.block_size // self.compress_ratio,
                         offset=0,
                     )
             dequantize_and_gather_k_cache(
@@ -568,10 +568,10 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
                 self.swa_cache_layer.kv_cache,
                 seq_lens=seq_lens[chunk_start:chunk_end],
                 gather_lens=gather_lens[chunk_start:chunk_end],
-                block_table=swa_metadata.block_table[num_decodes:][
+                block_table=swa_backend.block_table[num_decodes:][
                     chunk_start:chunk_end
                 ],
-                block_size=swa_metadata.block_size,
+                block_size=swa_backend.block_size,
                 offset=chunk_n,
             )
             first, last = num_decodes + chunk_start, num_decodes + chunk_end

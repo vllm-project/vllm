@@ -20,7 +20,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend, get_forward_context
 from vllm.model_executor.layers.fused_moe.experts import rocm_aiter_moe
 from vllm.models.minimax_m3.amd.mono import config as mono_config
 from vllm.models.minimax_m3.amd.mono.config import (
@@ -169,7 +169,7 @@ class MonoDecodeRunner:
     def step_tables(self, n: int) -> StepTables:
         """The current step's tables for `n` tokens, from the forward context."""
         fwd = get_forward_context()
-        decode = cast(Any, fwd.attn_metadata[self.layer_name]).decode
+        decode = cast(Any, get_attention_backend(self.layer_name)).decode
         q = decode.decode_query_len
         block_table, seq_lens = token_rows(decode.block_table, decode.seq_lens, q, n)
         return StepTables(block_table, seq_lens, fwd.slot_mapping[self.layer_name], q)

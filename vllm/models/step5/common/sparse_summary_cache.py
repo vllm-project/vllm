@@ -40,7 +40,7 @@ class Step5SparseSummaryCache:
             z,
             slots,
             positions,
-            ring.metadata().base[:n],
+            ring.backend().base[:n],
             self.mean,
             ring.rows,
             ring.capacity,
@@ -57,7 +57,7 @@ class Step5SparseSummaryCache:
             slots,
             query_start_loc,
             seq_lens,
-            ring.metadata().base[: slots.shape[0]],
+            ring.backend().base[: slots.shape[0]],
             self.mean,
             ring.rows,
             ring.capacity,
@@ -67,14 +67,14 @@ class Step5SparseSummaryCache:
         from .ops.summary_update import update_prefill
 
         n = metadata.shape[0]
-        ring_metadata = ring.metadata()
+        ring_backend = ring.backend()
         update_prefill(
             key,
             z,
             metadata,
             positions,
-            ring_metadata.base[:n],
-            ring_metadata.slot_mapping[:n],
+            ring_backend.base[:n],
+            ring_backend.slot_mapping[:n],
             self.mean,
             ring.rows,
             ring.capacity,

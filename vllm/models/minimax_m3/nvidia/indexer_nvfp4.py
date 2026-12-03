@@ -32,7 +32,7 @@ from typing import Any, ClassVar, Final
 import torch
 
 from vllm.config import VllmConfig, get_current_vllm_config
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend
 from vllm.models.minimax_m3.common.indexer import (
     MiniMaxM3IndexerBackend,
     MiniMaxM3IndexerImpl,
@@ -409,13 +409,12 @@ class MiniMaxM3IndexerNvfp4Impl(MiniMaxM3IndexerImpl):
         self,
         index_query: torch.Tensor,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        indexer_backend = get_attention_backend(self.index_cache.prefix)
+        if indexer_backend is None:
             return None, None  # profiling run; caches unbound
-        md = attn_metadata[self.index_cache.prefix]
-        assert isinstance(md, MiniMaxM3IndexerNvfp4Backend)
+        assert isinstance(indexer_backend, MiniMaxM3IndexerNvfp4Backend)
 
-        nd = md.num_decode_tokens
+        nd = indexer_backend.num_decode_tokens
         # Not sliced to the actual tokens: a padded full-CUDA-graph decode
         # batch also scores its padding rows, and every captured tensor must
         # keep its address and shape.
@@ -426,8 +425,8 @@ class MiniMaxM3IndexerNvfp4Impl(MiniMaxM3IndexerImpl):
         buf = self.topk_indices_buffer
         assert buf is not None
 
-        if md.decode_q8kv4 is not None:
-            d = md.decode_q8kv4
+        if indexer_backend.decode_q8kv4 is not None:
+            d = indexer_backend.decode_q8kv4
             rows = d.num_reqs * d.query_len
             if d.cp_plan is not None:
                 assert self.decode_cp is not None and self.decode_cp_layer is not None
@@ -441,7 +440,7 @@ class MiniMaxM3IndexerNvfp4Impl(MiniMaxM3IndexerImpl):
                 )
             else:
                 d.wrapper.run(index_q[:rows], kv, out=buf[:rows])
-        for chunk in md.prefill_chunks:
+        for chunk in indexer_backend.prefill_chunks:
             self._prefill(
                 index_q[nd + chunk.token_start : nd + chunk.token_end],
                 kv,

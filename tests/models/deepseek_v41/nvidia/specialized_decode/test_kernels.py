@@ -1250,7 +1250,7 @@ def test_metadata_graph_replay_matches_eager_build(monkeypatch, readers):
     from vllm.models.deepseek_v41.nvidia.specialized_decode.runtime import (
         metadata_graphs,
     )
-    from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+    from vllm.v1.worker.gpu.attn_utils import prepare_attn_backends
     from vllm.v1.worker.utils import AttentionGroup
 
     num_reqs, query_len, groups = 3, 4, 5
@@ -1301,7 +1301,7 @@ def test_metadata_graph_replay_matches_eager_build(monkeypatch, readers):
     def build(groups_, query_start_cpu=query_start, query_start_gpu=None):
         if query_start_gpu is None:
             query_start_gpu = persistent_query_start
-        return build_attn_metadata(
+        return prepare_attn_backends(
             attn_groups=groups_,
             num_reqs=num_reqs,
             num_tokens=tokens,
@@ -1316,8 +1316,12 @@ def test_metadata_graph_replay_matches_eager_build(monkeypatch, readers):
             positions=positions,
         )
 
-    def tensors(metadata):
-        return {(name, k): v for name, m in metadata.items() for k, v in m.step.items()}
+    def tensors(attn_backends):
+        return {
+            (name, k): v
+            for name, backend in attn_backends.items()
+            for k, v in backend.step.items()
+        }
 
     graphs = AttnMetadataCudaGraphs(
         SimpleNamespace(use_cumem_cudagraph_pool=False), query_len
@@ -1336,14 +1340,14 @@ def test_metadata_graph_replay_matches_eager_build(monkeypatch, readers):
         inputs = [t.clone() for t in tables]
         # An eager step of another batch leaves its values in the buffers.
         build(attn_groups, other_query_start, other_query_start.to(DEVICE))
-        replayed_metadata = graphs.replay(key)
-        assert replayed_metadata is not None
+        replayed_backends = graphs.replay(key)
+        assert replayed_backends is not None
         # The replay restores the host-side step state the recorded build set.
         assert all(
-            backend.first_query_len == query_len
-            for backend in replayed_metadata.values()
+            isinstance(backend, _ChainBackend) and backend.first_query_len == query_len
+            for backend in replayed_backends.values()
         )
-        replayed = {k: v.clone() for k, v in tensors(replayed_metadata).items()}
+        replayed = {k: v.clone() for k, v in tensors(replayed_backends).items()}
         seen = {k: v.clone() for k, v in forward_view.items()}
         for table, saved in zip(tables, inputs):
             table.copy_(saved)

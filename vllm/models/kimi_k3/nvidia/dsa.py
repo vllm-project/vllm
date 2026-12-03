@@ -246,7 +246,7 @@ class KimiK3DSAIndexer(nn.Module):
         is finalized after block_size setup, ahead of warmup/serving."""
         if self._cp_kv_cache_interleave_size is None:
             value = self._parallel_config.cp_kv_cache_interleave_size
-            if isinstance(get_forward_context().attn_metadata, dict):
+            if get_forward_context().attn_backends is not None:
                 self._cp_kv_cache_interleave_size = value
             return value
         return self._cp_kv_cache_interleave_size
@@ -292,10 +292,10 @@ class KimiK3DSAIndexer(nn.Module):
             or torch.cuda.is_current_stream_capturing()
         ):
             return None
-        attn_metadata = forward_context.attn_metadata
-        if not isinstance(attn_metadata, dict):
+        attn_backends = forward_context.attn_backends
+        if not isinstance(attn_backends, dict):
             return None
-        prefill = getattr(attn_metadata.get(self.k_cache.prefix), "prefill", None)
+        prefill = getattr(attn_backends.get(self.k_cache.prefix), "prefill", None)
         if prefill is None:
             return None
         if prefill.shardq_gather_indices is not None:
@@ -305,14 +305,14 @@ class KimiK3DSAIndexer(nn.Module):
         return None if dcp_shardq is None else dcp_shardq[1].gather_indices
 
     def _fused_k_insert(self, index_k: torch.Tensor, num_tokens: int) -> None:
-        attn_metadata = get_forward_context().attn_metadata
+        attn_backends = get_forward_context().attn_backends
         kv_cache = self.k_cache.kv_cache
         # Dummy / profiling run: the op leaves the cache and top-k buffer
         # alone too.
-        if not isinstance(attn_metadata, dict) or kv_cache.numel() == 0:
+        if not isinstance(attn_backends, dict) or kv_cache.numel() == 0:
             return
-        metadata = attn_metadata[self.k_cache.prefix]
-        assert isinstance(metadata, v32_indexer.DeepseekV32IndexerBackend)
+        indexer_backend = attn_backends[self.k_cache.prefix]
+        assert isinstance(indexer_backend, v32_indexer.DeepseekV32IndexerBackend)
         assert self.topk_indices_buffer is not None
         norm = cast(KimiK3DSAIndexerKNorm, self.k_index_norm)
         insert = indexer_k_norm_quant_insert
@@ -323,7 +323,7 @@ class KimiK3DSAIndexer(nn.Module):
             norm.weight,
             norm.bias,
             norm.eps,
-            metadata.slot_mapping,
+            indexer_backend.slot_mapping,
             kv_cache,
             self.topk_indices_buffer,
             num_tokens,
@@ -795,17 +795,17 @@ class KimiK3DSAAttention(nn.Module):
         caches: tuple = (None, None, None, None)
         has_prefills = False
         forward_context = get_forward_context()
-        attn_metadata = forward_context.attn_metadata
-        if isinstance(attn_metadata, dict) and attn.kv_cache.numel() > 0:
+        attn_backends = forward_context.attn_backends
+        if isinstance(attn_backends, dict) and attn.kv_cache.numel() > 0:
             assert isinstance(forward_context.slot_mapping, dict)
-            has_prefills = cast(Any, attn_metadata[attn.layer_name]).num_prefills > 0
-            index_metadata = attn_metadata[indexer.k_cache.prefix]
-            assert isinstance(index_metadata, v32_indexer.DeepseekV32IndexerBackend)
+            has_prefills = cast(Any, attn_backends[attn.layer_name]).num_prefills > 0
+            indexer_backend = attn_backends[indexer.k_cache.prefix]
+            assert isinstance(indexer_backend, v32_indexer.DeepseekV32IndexerBackend)
             caches = (
                 attn.kv_cache,
                 forward_context.slot_mapping[attn.layer_name],
                 indexer.k_cache.kv_cache,
-                index_metadata.slot_mapping,
+                indexer_backend.slot_mapping,
             )
         assert indexer.topk_indices_buffer is not None
         k_norm = cast(KimiK3DSAIndexerKNorm, indexer.k_index_norm)

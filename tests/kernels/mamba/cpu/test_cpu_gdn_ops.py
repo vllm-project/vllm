@@ -677,7 +677,7 @@ def test_spec_aware_mixed_routing_preserves_token_order(
 
     spec_indices = torch.tensor([0, 2])
     nonspec_indices = torch.tensor([1, 3])
-    metadata = make_gdn_step_state(
+    backend = make_gdn_step_state(
         num_prefills=1,
         num_prefill_tokens=0,
         num_decodes=0,
@@ -705,7 +705,7 @@ def test_spec_aware_mixed_routing_preserves_token_order(
     core_attn_out = torch.empty_like(mixed_qkv)
     gdn_attention._cpu_gdn_attention_spec_aware(
         layer=layer,
-        attn_metadata_i=metadata,
+        backend=backend,
         mixed_qkv=mixed_qkv,
         b=b,
         a=a,
@@ -731,7 +731,7 @@ def test_spec_aware_nonspec_materializes_state_indices(
     state_indices = block_table[:, 0]
     assert not state_indices.is_contiguous()
 
-    metadata = make_gdn_step_state(
+    backend = make_gdn_step_state(
         num_prefills=2,
         num_prefill_tokens=4,
         num_decodes=0,
@@ -783,7 +783,7 @@ def test_spec_aware_nonspec_materializes_state_indices(
     )
     gdn_attention._spec_aware_nonspec(
         layer=layer,
-        attn_metadata_i=metadata,
+        backend=backend,
         mixed_qkv=torch.zeros(4, 4),
         b=torch.zeros(4, 1),
         a=torch.zeros(4, 1),
@@ -811,7 +811,7 @@ def test_spec_forward_prepares_native_conv_metadata(
     state_indices = block_table[:, 0]
     accepted_counts = torch.tensor([1, 4], dtype=torch.int32)
     assert not state_indices.is_contiguous()
-    metadata = make_gdn_step_state(
+    backend = make_gdn_step_state(
         num_prefills=0,
         num_prefill_tokens=0,
         num_decodes=0,
@@ -855,7 +855,7 @@ def test_spec_forward_prepares_native_conv_metadata(
     )
     gdn_attention._spec_forward(
         layer=layer,
-        attn_metadata_i=metadata,
+        backend=backend,
         mixed_qkv_spec=torch.zeros(8, 1, dtype=torch.bfloat16),
         b_spec=torch.empty(0),
         a_spec=torch.empty(0),
@@ -938,7 +938,7 @@ def test_spec_forward_conv_tracks_accepted_tokens(
         prev_x = xs
 
         cu = torch.tensor([0, *q_lens]).cumsum(0).to(torch.int32)
-        metadata = make_gdn_step_state(
+        backend = make_gdn_step_state(
             num_prefills=0,
             num_prefill_tokens=0,
             num_decodes=0,
@@ -954,7 +954,7 @@ def test_spec_forward_conv_tracks_accepted_tokens(
         )
         out = gdn_attention._spec_forward(
             layer=layer,
-            attn_metadata_i=metadata,
+            backend=backend,
             mixed_qkv_spec=torch.cat(xs),
             b_spec=torch.empty(0),
             a_spec=torch.empty(0),

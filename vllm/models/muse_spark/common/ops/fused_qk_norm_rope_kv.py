@@ -50,27 +50,27 @@ def fused_qk_norm_rope_kv_insert(
     eps: float,
 ) -> torch.Tensor | None:
     """Norm/rotate and insert KV; return FP8 Q when all attention tokens use it."""
-    metadata, attn_layer, kv_cache, slot_mapping = get_attention_context(layer_name)
+    backend, attn_layer, kv_cache, slot_mapping = get_attention_context(layer_name)
 
     q_fp8 = None
-    if attn_layer.attn_backend.get_name() == "FLASHINFER" and metadata is not None:
+    if attn_layer.attn_backend.get_name() == "FLASHINFER" and backend is not None:
         # SM90 may mix FP8 prefill Q with BF16 decode Q; emit FP8 Q only when
         # every token uses it. The backend's Q dtypes are fixed for its
         # lifetime, so full CUDA graph replays stay consistent.
         from vllm.v1.attention.backends.flashinfer import FlashInferBackend
 
         if (
-            isinstance(metadata, FlashInferBackend)
-            and metadata.num_actual_tokens > 0
+            isinstance(backend, FlashInferBackend)
+            and backend.num_actual_tokens > 0
             and attn_layer.kv_cache_dtype in ("fp8", "fp8_e4m3")
             and attn_layer._q_scale.numel() == 1
             and (
-                metadata.num_prefill_tokens == 0
-                or metadata.q_data_type_prefill == torch.float8_e4m3fn
+                backend.num_prefill_tokens == 0
+                or backend.q_data_type_prefill == torch.float8_e4m3fn
             )
             and (
-                metadata.num_decode_tokens == 0
-                or metadata.q_data_type_decode == torch.float8_e4m3fn
+                backend.num_decode_tokens == 0
+                or backend.q_data_type_decode == torch.float8_e4m3fn
             )
         ):
             q_fp8 = torch.empty(

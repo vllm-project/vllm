@@ -15,7 +15,7 @@ import vllm.envs as envs
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.attention.backend import AttentionBackend, CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import (
     create_fast_prefill_custom_backend,
 )
@@ -245,7 +245,7 @@ def build_slot_mappings_by_layer(
     return slot_mappings_by_layer
 
 
-def build_attn_metadata(
+def prepare_attn_backends(
     attn_groups: list[list[AttentionGroup]],
     num_reqs: int,
     num_tokens: int,
@@ -265,12 +265,12 @@ def build_attn_metadata(
     rswa_prefix_lens: torch.Tensor | None = None,
     fast_prefill: FastPrefillBatchMetadata | None = None,
     req_idx: np.ndarray | None = None,
-) -> dict[str, Any]:
+) -> dict[str, AttentionBackend]:
     seq_lens = seq_lens[:num_reqs]
     if seq_lens_cpu_upper_bound is not None:
         seq_lens_cpu_upper_bound = seq_lens_cpu_upper_bound[:num_reqs]
 
-    attn_metadata: dict[str, Any] = {}
+    attn_backends: dict[str, AttentionBackend] = {}
     token_to_req_indices: torch.Tensor | None = None
     # Mamba groups with the same spec and backend differ only in their state
     # indices, so later groups re-gather those from the first group's state.
@@ -331,14 +331,14 @@ def build_attn_metadata(
                 else {}
             )
             if reuse_key in sources:
-                metadata = attn_group.prepare_from(
+                backend = attn_group.prepare_from(
                     sources[reuse_key], block_table, slot_mapping, **kwargs
                 )
             else:
-                metadata = attn_group.prepare(common_attn_metadata, **kwargs)
+                backend = attn_group.prepare(common_attn_metadata, **kwargs)
                 if reuse_key is not None:
                     sources[reuse_key] = attn_group
             for layer_name in attn_group.layer_names:
-                attn_metadata[layer_name] = metadata
+                attn_backends[layer_name] = backend
         token_to_req_indices = common_attn_metadata._token_to_req_indices_cache
-    return attn_metadata
+    return attn_backends

@@ -152,7 +152,7 @@ def _check_decoder_ple(rank: int) -> None:
         _ConvBatchCase(num_decodes=1),
     ):
         layout, num_tokens = _make_conv_metadata(case, torch.device("cuda", rank))
-        metadata = make_mamba_step_state(PleShortConvAttentionBackend, **vars(layout))
+        backend = make_mamba_step_state(PleShortConvAttentionBackend, **vars(layout))
         ids = torch.randint(0, 128, (num_tokens,))
         positions = torch.arange(num_tokens).expand(3, -1)
         qsl = torch.tensor([0, num_tokens], dtype=torch.int32)
@@ -168,7 +168,7 @@ def _check_decoder_ple(rank: int) -> None:
                 inputs = tuple(sp_shard(x) for x in inputs)
             with (
                 set_current_vllm_config(config),
-                set_forward_context({layer.ple.prefix: metadata}, config),
+                set_forward_context({layer.ple.prefix: backend}, config),
             ):
                 if hasattr(layer.ple, "start_prefetch"):
                     layer.ple.start_prefetch(ids, qsl, context)

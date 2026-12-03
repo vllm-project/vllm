@@ -36,7 +36,7 @@ from vllm.config import (
     get_current_vllm_config,
 )
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend, get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.mxfp8.aiter import (
     AiterFlyDSLMxfp8LinearKernel,
@@ -1032,12 +1032,11 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         if value_cache.shape[0] == key_cache.shape[0]:
             return slot_mapping
 
-        attn_metadata = get_forward_context().attn_metadata
+        backend = get_attention_backend(self.layer_name)
         page16_slot_mapping = None
-        if isinstance(attn_metadata, dict):
-            main_md = attn_metadata[self.layer_name]
-            assert isinstance(main_md, MiniMaxM3SparseBackend)
-            page16_slot_mapping = main_md.page16_slot_mapping
+        if backend is not None:
+            assert isinstance(backend, MiniMaxM3SparseBackend)
+            page16_slot_mapping = backend.page16_slot_mapping
         if (
             page16_slot_mapping is None
             or page16_slot_mapping.shape != slot_mapping.shape
@@ -1403,12 +1402,11 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         ctx = get_forward_context()
         if ctx.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
             return False
-        all_md = ctx.attn_metadata
-        md = all_md.get(self.layer_name) if isinstance(all_md, dict) else None
+        backend = get_attention_backend(self.layer_name)
         return (
-            isinstance(md, MiniMaxM3SparseBackend)
-            and md.num_prefills == 0
-            and md.num_decodes > 0
+            isinstance(backend, MiniMaxM3SparseBackend)
+            and backend.num_prefills == 0
+            and backend.num_decodes > 0
         )
 
     @eager_break_during_capture
@@ -1434,14 +1432,13 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             # attend's block table. The neutral indexer can instead fuse decode
             # top-k with main's per-forward sparse-table allocation.
             if self.indexer_emits_table:
-                attn_metadata = get_forward_context().attn_metadata
+                backend = get_attention_backend(self.layer_name)
                 decode_page16 = prefill_page16 = None
-                if isinstance(attn_metadata, dict):
-                    main_md = attn_metadata[self.layer_name]
-                    assert isinstance(main_md, MiniMaxM3SparseBackend)
+                if backend is not None:
+                    assert isinstance(backend, MiniMaxM3SparseBackend)
                     # Rebased once per step by the AITER attend's backend, which
                     # this path selected along with the impl.
-                    d, p = main_md.decode, main_md.prefill
+                    d, p = backend.decode, backend.prefill
                     if d is not None:
                         assert isinstance(d, MiniMaxM3SparseAiterPADecodeMetadata)
                         decode_page16 = d.page16_block_table
@@ -1454,17 +1451,16 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                     prefill_page16_block_table=prefill_page16,
                 )
             else:
-                attn_metadata = get_forward_context().attn_metadata
-                if self.use_aiter_sparse_pa and isinstance(attn_metadata, dict):
-                    main_md = attn_metadata[self.layer_name]
-                    assert isinstance(main_md, MiniMaxM3SparseBackend)
-                    if main_md.num_decodes > 0:
-                        d = main_md.decode
+                backend = get_attention_backend(self.layer_name)
+                if self.use_aiter_sparse_pa and backend is not None:
+                    assert isinstance(backend, MiniMaxM3SparseBackend)
+                    if backend.num_decodes > 0:
+                        d = backend.decode
                         assert d is not None
                         topk = self.topk_indices_buffer
                         assert topk is not None
                         decode_sparse_table = minimax_m3_alloc_sparse_block_table(
-                            topk[:, : main_md.num_decode_tokens, :]
+                            topk[:, : backend.num_decode_tokens, :]
                         )
                         block_page_stride = self._aiter_sparse_pa_block_page_stride
                         assert block_page_stride > 0

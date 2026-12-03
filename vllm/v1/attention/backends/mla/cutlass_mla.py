@@ -111,9 +111,9 @@ class SM100Workspace:
     def get_buf(self):
         return self._workspace_buf
 
-    def ensure_size(self, attn_metadata: MLACommonBackend, num_kv_splits: int):
-        batch_size = attn_metadata.num_reqs
-        max_seq_len = attn_metadata.max_query_len
+    def ensure_size(self, backend: MLACommonBackend, num_kv_splits: int):
+        batch_size = backend.num_reqs
+        max_seq_len = backend.max_query_len
 
         workspace_size = ops.sm100_cutlass_mla_get_workspace_size(
             max_seq_len * self._block_size,

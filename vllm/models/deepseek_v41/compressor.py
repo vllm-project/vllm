@@ -8,7 +8,7 @@ from torch import nn
 
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import get_pcp_group
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend, get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
@@ -345,36 +345,37 @@ class DeepseekCompressor(nn.Module):
         its own rows and gathers chunk tails to close cross-rank groups and
         keep every rank's rollback ring equal.
         """
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        attn_backends = get_forward_context().attn_backends
+        if attn_backends is None:
             return None
 
+        assert isinstance(attn_backends, dict)
         prev_rows = prev_row_indices = ring_write_slots = None
         if self.state_cache is None:
             state_cache = query_start_loc = token_to_req_indices = None
-            slot_mapping = cast(Any, attn_metadata[self.k_cache_prefix]).slot_mapping
+            slot_mapping = cast(Any, attn_backends[self.k_cache_prefix]).slot_mapping
             if self.pcp_size > 1:
                 slot_mapping = slot_mapping.chunk(self.pcp_size)[self.pcp_rank]
         else:
-            state_metadata = cast(
-                CompressorBackend, attn_metadata[self.state_cache.prefix]
+            state_backend = cast(
+                CompressorBackend, attn_backends[self.state_cache.prefix]
             )
             state_cache = self.state_cache.kv_cache
-            slot_mapping = state_metadata.slot_mapping
-            query_start_loc = state_metadata.query_start_loc
-            token_to_req_indices = state_metadata.token_to_req_indices
+            slot_mapping = state_backend.slot_mapping
+            query_start_loc = state_backend.query_start_loc
+            token_to_req_indices = state_backend.token_to_req_indices
             if self.pcp_size > 1:
-                assert state_metadata.gather_tokens is not None
+                assert state_backend.gather_tokens is not None
                 prev_rows = get_pcp_group().all_gather(
-                    kv_score[state_metadata.gather_tokens], dim=0
+                    kv_score[state_backend.gather_tokens], dim=0
                 )
-                prev_row_indices = state_metadata.prev_row_indices
-                ring_write_slots = state_metadata.ring_write_slots
+                prev_row_indices = state_backend.prev_row_indices
+                ring_write_slots = state_backend.ring_write_slots
 
         kv_cache = kv_slot_mapping = cos_sin_cache = None
         if rotary_emb is not None and self.pcp_size == 1:
             main_cache = self._static_forward_context[self.k_cache_prefix].kv_cache
-            main_slots = cast(Any, attn_metadata[self.k_cache_prefix]).slot_mapping
+            main_slots = cast(Any, attn_backends[self.k_cache_prefix]).slot_mapping
             if main_cache.dtype == torch.uint8 and main_cache.shape[-1] == 584:
                 kv_cache, kv_slot_mapping = main_cache, main_slots
                 cos_sin_cache = rotary_emb.cos_sin_cache
@@ -418,9 +419,8 @@ class DeepseekCompressor(nn.Module):
         """Publish compressed main-cache rows after the latent becomes ready."""
         if latent is None:
             return
-        attn_metadata = get_forward_context().attn_metadata
-        assert isinstance(attn_metadata, dict)
-        k_cache_metadata = cast(Any, attn_metadata[self.k_cache_prefix])
+        k_cache_backend = cast(Any, get_attention_backend(self.k_cache_prefix))
+        assert k_cache_backend is not None
         k_cache_layer = self._static_forward_context[self.k_cache_prefix]
         kv_cache = k_cache_layer.kv_cache
         # Plain-row per-tensor fp8 caches (FlashInfer) carry the layer's scale;
@@ -436,7 +436,7 @@ class DeepseekCompressor(nn.Module):
             positions,
             rotary_emb.cos_sin_cache,
             kv_cache,
-            k_cache_metadata.slot_mapping,
+            k_cache_backend.slot_mapping,
             self.compress_ratio,
             fp8_scale=fp8_scale,
         )

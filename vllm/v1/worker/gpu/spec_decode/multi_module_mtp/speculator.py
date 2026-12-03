@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import Any
 
 import torch
 import torch.nn as nn
@@ -11,6 +10,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
@@ -154,7 +154,7 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
     def propose(
         self,
         input_batch: InputBatch,
-        attn_metadata: dict[str, Any],
+        attn_backends: dict[str, AttentionBackend],
         slot_mappings: dict[str, torch.Tensor],
         # [num_tokens, hidden_size]
         last_hidden_states: torch.Tensor,
@@ -251,15 +251,15 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
             slot_mappings = build_slot_mappings_by_layer(
                 slot_mappings_tensor, self.kv_cache_config
             )
-            draft_attn_metadata = self._build_attn_metadata(
+            draft_attn_backends = self._prepare_attn_backends(
                 num_reqs=num_reqs,
                 batch_desc=batch_desc,
                 query_start_loc_np=input_batch.query_start_loc_np,
                 seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
                 step=0,
             )
-            assert draft_attn_metadata is not None
-            attn_metadata = draft_attn_metadata
+            assert draft_attn_backends is not None
+            attn_backends = draft_attn_backends
 
         self._prepare_eplb_forward(num_tokens)
 
@@ -270,7 +270,7 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
             self._generate_drafts(
                 num_reqs,
                 batch_desc.num_tokens,
-                attn_metadata,
+                attn_backends,
                 slot_mappings,
                 num_tokens_across_dp=num_tokens_across_dp,
                 cudagraph_runtime_mode=batch_desc.cg_mode,
@@ -292,7 +292,7 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
     def _run_model(
         self,
         num_tokens: int,
-        attn_metadata: dict[str, Any] | None,
+        attn_backends: dict[str, AttentionBackend] | None,
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
         spec_module_idx: int,
@@ -300,7 +300,7 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         batch_descriptor = BatchDescriptor(num_tokens=num_tokens)
         with set_forward_context(
-            attn_metadata,
+            attn_backends,
             self.vllm_config,
             num_tokens=num_tokens,
             cudagraph_runtime_mode=cudagraph_runtime_mode,
@@ -410,7 +410,7 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
         self,
         num_reqs: int,
         num_tokens: int,
-        attn_metadata: dict[str, Any] | None,
+        attn_backends: dict[str, AttentionBackend] | None,
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
@@ -448,7 +448,7 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
             # Run the model forward pass.
             last_hidden_states, hidden_states = self._run_model(
                 num_tokens,
-                attn_metadata,
+                attn_backends,
                 slot_mappings,
                 num_tokens_across_dp=num_tokens_across_dp,
                 spec_module_idx=step,

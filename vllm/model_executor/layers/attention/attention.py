@@ -41,7 +41,6 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionImpl,
-    AttentionMetadata,
     AttentionType,
     LayerConfig,
 )
@@ -575,10 +574,9 @@ class Attention(nn.Module, AttentionLayerBase):
         """The KV cache is stored inside this class and is accessed via
         `self.kv_cache`.
 
-        Attention metadata (`attn_metadata`) is set using a context manager in
-        the model runner's `execute_model` method. It is accessed via forward
-        context using
-        `vllm.forward_context.get_forward_context().attn_metadata`.
+        The attention backend instances are set using a context manager in
+        the model runner's `execute_model` method. They are accessed via
+        `vllm.forward_context.get_forward_context().attn_backends`.
         """
         if output_dtype is None:
             output_dtype = query.dtype
@@ -779,46 +777,22 @@ class Attention(nn.Module, AttentionLayerBase):
 
 def get_attention_context(
     layer_name: str,
-) -> tuple[Any, "Attention | MLAAttention", torch.Tensor, torch.Tensor]:
-    """Extract attention context for a given layer.
-
-    This helper function extracts the attention metadata, attention layer
-    instance, KV cache tensor, and slot mapping for a specific layer.
-
-    Args:
-        layer_name: The name/identifier of the attention layer.
-
-    Returns:
-        A tuple containing:
-        - attn_metadata: Attention metadata for this specific layer, or None if
-            no metadata available
-        - attn_layer: The attention layer instance (Attention or MLAAttention)
-        - kv_cache: The KV cache tensor for current forward pass
-        - slot_mapping: The slot mapping for this specific layer
-
-        Note: attn_metadata may be None, but attn_layer and kv_cache are always
-        extracted from the forward context.
-
-    """
+) -> tuple["AttentionBackend | None", "Attention | MLAAttention", torch.Tensor, Any]:
+    """The attention layer's backend instance for the current forward (None when
+    the forward has no attention state), the layer, its KV cache and its slot
+    mapping."""
     forward_context: ForwardContext = get_forward_context()
-    attn_metadata_raw = forward_context.attn_metadata
-    attn_metadata: AttentionMetadata
-    if isinstance(attn_metadata_raw, dict):
-        attn_metadata = attn_metadata_raw[layer_name]
-    elif isinstance(attn_metadata_raw, list):
-        # list[dict[str, AttentionMetadata]]: used in speculative decoding
-        # where [0] is the base-model (non-speculative) metadata dict.
-        attn_metadata = attn_metadata_raw[0][layer_name]
-    else:
-        attn_metadata = attn_metadata_raw
+    attn_backends = forward_context.attn_backends
+    if isinstance(attn_backends, list):
+        # Speculative decoding: [0] holds the base model's backends.
+        attn_backends = attn_backends[0]
+    backend = None if attn_backends is None else attn_backends[layer_name]
     attn_layer: Attention | MLAAttention = forward_context.no_compile_layers[layer_name]
-    kv_cache = attn_layer.kv_cache
     slot_mapping = forward_context.slot_mapping
     assert isinstance(slot_mapping, dict), (
         f"Expected slot_mapping to be a dict, got {type(slot_mapping)}. "
     )
-    layer_slot_mapping = slot_mapping.get(layer_name)
-    return attn_metadata, attn_layer, kv_cache, layer_slot_mapping
+    return backend, attn_layer, attn_layer.kv_cache, slot_mapping.get(layer_name)
 
 
 def unified_kv_cache_update(
@@ -879,12 +853,12 @@ def unified_attention_with_output(
     # attention forward.
     del kv_cache_dummy_dep
     layer_name = _resolve_layer_name(layer_name)
-    attn_metadata, self, kv_cache, _ = get_attention_context(layer_name)
-    if isinstance(attn_metadata, AttentionBackend):
-        attn_metadata.forward(
+    backend, self, kv_cache, _ = get_attention_context(layer_name)
+    if backend is not None and backend.get_builder_cls() is None:
+        backend.forward(
             self, self.impl, query, key, value, output, output_scale, output_block_scale
         )
-    elif attn_metadata is None and self.attn_backend.get_builder_cls() is None:
+    elif backend is None and self.attn_backend.get_builder_cls() is None:
         # Profile run.
         self.impl.reserve_workspace()
         output.fill_(0)
@@ -895,7 +869,7 @@ def unified_attention_with_output(
             key,
             value,
             kv_cache,
-            attn_metadata,
+            None if backend is None else backend.attn_metadata,
             output=output,
             output_scale=output_scale,
             output_block_scale=output_block_scale,

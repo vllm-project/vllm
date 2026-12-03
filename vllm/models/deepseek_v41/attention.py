@@ -39,6 +39,7 @@ from vllm.models.deepseek_v41.common.ops import (
 )
 
 if TYPE_CHECKING:
+    from vllm.forward_context import AttnBackends
     from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import GemmRsAr
     from vllm.model_executor.layers.rocm_paged_mxfp4_indexer import (
         RocmSparseMQAIndexer,
@@ -80,7 +81,7 @@ from vllm.utils.multi_stream_utils import (
     execute_in_parallel,
     maybe_execute_in_parallel,
 )
-from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV41IndexerBackend,
     dsa_indexer_uses_fp4,
@@ -806,24 +807,25 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
     def forward_kv(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> None:
         """Write only the KV `forward` writes (SWA KV, compressed KV, index K),
         skipping wq_b, the indexer's top-k and attention."""
-        attn_metadata = get_forward_context().attn_metadata
+        attn_backends = get_forward_context().attn_backends
         qr_kv, kv_score, _ = self._run_parallel_input_projections(hidden_states)
         _, _, kv = self._split_qkv_and_norm(qr_kv)
         cache_positions = positions
-        if isinstance(attn_metadata, dict):
+        if attn_backends is not None:
+            assert isinstance(attn_backends, dict)
             # The KV half of _fused_qnorm_rope_kv_insert, bit for bit, without
             # the unused query; same as dspark's _insert_context_kv.
             cache = self.swa_cache_layer.kv_cache
-            swa_metadata = cast(
-                "DeepseekSparseSWABackend", attn_metadata[self.swa_cache_layer.prefix]
+            swa_backend = cast(
+                "DeepseekSparseSWABackend", attn_backends[self.swa_cache_layer.prefix]
             )
-            cache_kv, slot_mapping = kv, swa_metadata.slot_mapping
+            cache_kv, slot_mapping = kv, swa_backend.slot_mapping
             if self.use_pcp:
                 cache_kv = get_pcp_group().all_gather(kv.contiguous(), dim=0)
-                assert swa_metadata.cache_slot_mapping is not None
-                assert swa_metadata.cache_positions is not None
-                slot_mapping = swa_metadata.cache_slot_mapping
-                cache_positions = swa_metadata.cache_positions
+                assert swa_backend.cache_slot_mapping is not None
+                assert swa_backend.cache_positions is not None
+                slot_mapping = swa_backend.cache_slot_mapping
+                cache_positions = swa_backend.cache_positions
             torch.ops._C.fused_deepseek_v4_kv_rope_insert(
                 cache_kv,
                 cache,
@@ -952,7 +954,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         latent is ready, main-cache insertion overlaps indexer preparation;
         both cache writes finish before sparse attention reads either cache.
         """
-        attn_metadata = get_forward_context().attn_metadata
+        attn_backends = get_forward_context().attn_backends
         indexer = self.indexer
         compressor = self.compressor
         aux_streams = self.aux_stream_list
@@ -961,7 +963,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             q = self._wq_b_proj(qr, qr_scale).view(
                 -1, self.n_local_heads, self.head_dim
             )
-            return self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
+            return self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_backends)
 
         index_q: torch.Tensor | None = None
         index_q_scale: torch.Tensor | None = None
@@ -988,13 +990,13 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         cache_latent = latent
         cache_positions = positions
         if self.use_pcp and latent is not None:
-            assert isinstance(attn_metadata, dict)
-            swa_metadata = cast(
-                "DeepseekSparseSWABackend", attn_metadata[self.swa_cache_layer.prefix]
+            assert isinstance(attn_backends, dict)
+            swa_backend = cast(
+                "DeepseekSparseSWABackend", attn_backends[self.swa_cache_layer.prefix]
             )
-            assert swa_metadata.cache_positions is not None
+            assert swa_backend.cache_positions is not None
             cache_latent = get_pcp_group().all_gather(latent, dim=0)
-            cache_positions = swa_metadata.cache_positions
+            cache_positions = swa_backend.cache_positions
 
         def prepare_indexer():
             if indexer is None:
@@ -1135,9 +1137,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         q: torch.Tensor,
         kv: torch.Tensor,
         positions: torch.Tensor,
-        attn_metadata: (
-            dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]] | None
-        ),
+        attn_backends: "AttnBackends | None",
     ) -> torch.Tensor:
         """Ready `q` for the attention kernel and publish this step's KV.
 
@@ -1148,7 +1148,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         On large eager steps of a `_pads_q_by_copy` layer, a KV-only launch
         leaves that pad to `_pad_interleaved_q`.
         """
-        if not isinstance(attn_metadata, dict):
+        if attn_backends is None:
             # Profile run: kernel doesn't fire; produce a padded tensor so
             # downstream FlashMLA gets the right shape.
             if self.n_local_heads >= self.padded_heads:
@@ -1164,11 +1164,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 value=0.0,
             )
 
-        swa_metadata = cast(
-            "DeepseekSparseSWABackend | None",
-            attn_metadata.get(self.swa_cache_layer.prefix),
+        assert isinstance(attn_backends, dict)
+        swa_backend = cast(
+            "DeepseekSparseSWABackend", attn_backends[self.swa_cache_layer.prefix]
         )
-        assert swa_metadata is not None
 
         swa_kv_cache = self.swa_cache_layer.kv_cache
         # The fused insert ops require int64 position_ids; the runner's positions
@@ -1176,18 +1175,18 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         assert positions.dtype == torch.int64
         cos_sin_cache = self.rotary_emb.cos_sin_cache
         cache_dtype = swa_kv_cache.dtype
-        slot_mapping = swa_metadata.slot_mapping
+        slot_mapping = swa_backend.slot_mapping
         if self.use_pcp:
             cache_kv = get_pcp_group().all_gather(kv.contiguous(), dim=0)
-            assert swa_metadata.cache_slot_mapping is not None
-            assert swa_metadata.cache_positions is not None
+            assert swa_backend.cache_slot_mapping is not None
+            assert swa_backend.cache_positions is not None
             torch.ops._C.fused_deepseek_v4_kv_rope_insert(
                 cache_kv,
                 swa_kv_cache,
-                swa_metadata.cache_slot_mapping,
-                swa_metadata.cache_positions,
+                swa_backend.cache_slot_mapping,
+                swa_backend.cache_positions,
                 cos_sin_cache,
-                swa_metadata.block_size,
+                swa_backend.block_size,
                 self._flashinfer_fp8_kv_scale
                 if cache_dtype == torch.float8_e4m3fn
                 else None,
@@ -1227,7 +1226,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 cos_sin_cache,
                 0 if copy_q else pad_to,
                 self.eps,
-                swa_metadata.block_size,
+                swa_backend.block_size,
                 False,  # apply_q_norm: qr is normed before wq_b
                 self.kv_mxfp8,
                 not self.accepts_unnormed_unroped_query,  # apply_q_rope
@@ -1246,7 +1245,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # row in its element dtype (no Q padding). bf16 rewrites q in place;
         # per-tensor fp8 writes a separately-allocated fp8 q and quantizes the
         # KV row.
-        block_size = swa_metadata.block_size
+        block_size = swa_backend.block_size
         assert swa_kv_cache.shape[1:] == (block_size, self.head_dim)
         swa_kv_cache_3d = swa_kv_cache
         if cache_dtype == torch.bfloat16:
@@ -1610,13 +1609,14 @@ class DeepseekV4Indexer(nn.Module):
         `k_norm(wk(latent))` at group-boundary tokens, RoPE'd at the group
         position and MXFP4/FP8-quantized into the indexer K cache.
         """
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict) or latent is None:
+        attn_backends = get_forward_context().attn_backends
+        if attn_backends is None or latent is None:
             # Profile run: the indexer K cache is not bound yet and the
             # compressor skipped its latent output.
             return
+        assert isinstance(attn_backends, dict)
         assert self.owns_k
-        indexer_metadata = cast(Any, attn_metadata[self.k_cache.prefix])
+        indexer_backend = cast(Any, attn_backends[self.k_cache.prefix])
         # ReplicatedLinear returns (output, bias); bias is None. Rows at
         # non-boundary tokens hold garbage latent and are skipped by the
         # store kernel.
@@ -1628,7 +1628,7 @@ class DeepseekV4Indexer(nn.Module):
             self.k_norm.weight,
             self.k_norm.variance_epsilon,
             self.k_cache.kv_cache,
-            indexer_metadata.slot_mapping,
+            indexer_backend.slot_mapping,
             self.compress_ratio,
             self.use_fp4_kv,
         )
@@ -1680,11 +1680,12 @@ class DeepseekV4Indexer(nn.Module):
             cache_latent = latent
         if cache_positions is None:
             cache_positions = positions
-        attn_metadata = get_forward_context().attn_metadata
-        if isinstance(attn_metadata, dict):
-            indexer_metadata = cast(Any, attn_metadata[self.k_cache.prefix])
+        attn_backends = get_forward_context().attn_backends
+        if attn_backends is not None:
+            assert isinstance(attn_backends, dict)
+            indexer_backend = cast(Any, attn_backends[self.k_cache.prefix])
             if (
-                indexer_metadata.max_seq_len // self.compress_ratio <= self.topk_tokens
+                indexer_backend.max_seq_len // self.compress_ratio <= self.topk_tokens
                 and not torch.cuda.is_current_stream_capturing()
             ):
                 # candidates num smaller than topk, every candidate is selected
@@ -1693,8 +1694,8 @@ class DeepseekV4Indexer(nn.Module):
                     self._produce_k(cache_latent, cache_positions, rotary_emb)
                 assert self.topk_indices_buffer is not None
                 num_tokens = (
-                    indexer_metadata.num_decode_tokens
-                    + indexer_metadata.num_prefill_tokens
+                    indexer_backend.num_decode_tokens
+                    + indexer_backend.num_prefill_tokens
                 )
                 if num_tokens > 0:
                     fill_short_context_topk_indices[(num_tokens,)](

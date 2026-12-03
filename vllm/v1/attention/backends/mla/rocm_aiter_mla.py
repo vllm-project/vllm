@@ -3559,13 +3559,11 @@ class AiterMLAImpl(MLACommonImpl):
             and self.qk_rope_head_dim == 64
         )
 
-    def decode_query_padded_num_heads(
-        self, attn_metadata: AiterMLABackend
-    ) -> int | None:
+    def decode_query_padded_num_heads(self, backend: AiterMLABackend) -> int | None:
         """The asm decode's head count when this step pads the query with
         get_mla_padded_q's head repeat. Gluon decode/verify and the DCP routes
         read the unpadded query; non-divisor counts are tiled, not repeated."""
-        decode = attn_metadata.decode
+        decode = backend.decode
         if (
             decode is None
             or decode.use_gluon_decode

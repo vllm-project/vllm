@@ -173,21 +173,21 @@ class FlashWindowIndexer(nn.Module):
 
     def forward(self, hidden_states, q_c, positions, rope=None):
         output = self.topk_indices_buffer[: hidden_states.shape[0]]
-        metadata = get_forward_context().attn_metadata
-        if metadata is None:
+        attn_backends = get_forward_context().attn_backends
+        if attn_backends is None:
             return output.fill_(-1)
-        if not isinstance(metadata, dict):
-            raise TypeError("Flash SWA requires per-layer metadata")
-        meta: Any = metadata[self.attention_prefix]
-        if meta.num_actual_tokens == 0 or meta.seq_lens.numel() == 0:
+        if not isinstance(attn_backends, dict):
+            raise TypeError("Flash SWA requires per-layer attention backends")
+        backend: Any = attn_backends[self.attention_prefix]
+        if backend.num_actual_tokens == 0 or backend.seq_lens.numel() == 0:
             return output.fill_(-1)
         rows = torch.arange(output.shape[0], device=output.device)
-        starts = meta.query_start_loc
+        starts = backend.query_start_loc
         requests = torch.searchsorted(starts[1:], rows, right=True)
         requests = requests.clamp_max(starts.numel() - 2).long()
-        logical = meta.seq_lens[requests] - (starts[requests + 1] - starts[requests])
+        logical = backend.seq_lens[requests] - (starts[requests + 1] - starts[requests])
         logical = logical + rows - starts[requests]
-        live = (rows < meta.num_actual_tokens) & (rows < starts[-1])
+        live = (rows < backend.num_actual_tokens) & (rows < starts[-1])
         output.copy_(
             window_indices(torch.where(live, logical, -1), self.window, output.shape[1])
         )

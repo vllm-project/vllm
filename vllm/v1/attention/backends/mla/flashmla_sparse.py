@@ -960,7 +960,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl):
         q: torch.Tensor,
         kv_c_and_k_pe_cache: torch.Tensor,
         topk_indices: torch.Tensor,
-        attn_metadata: "FlashMLASparseBackend",
+        backend: "FlashMLASparseBackend",
         actual_num_heads: int,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         index_group = self.index_group
@@ -968,19 +968,19 @@ class FlashMLASparseImpl(SparseMLACommonImpl):
             cache = index_group.cache(self.index_group_index)
         else:
             cache = None
-        block_table = attn_metadata.block_table
+        block_table = backend.block_table
         # req_id_per_token covers the whole batch; slice it to the MQA tokens
         # (q may exclude prefill tokens routed to dense MHA).
-        req_id_per_token = attn_metadata.req_id_per_token[: topk_indices.shape[0]]
+        req_id_per_token = backend.req_id_per_token[: topk_indices.shape[0]]
         decode_out: torch.Tensor | None = None
         if cache is not None:
             assert isinstance(index_group, HiSparseMLAIndexGroup)
-            num_decode_tokens = attn_metadata.num_decode_tokens
+            num_decode_tokens = backend.num_decode_tokens
             if num_decode_tokens < q.shape[0] and cache.all_context_pages_resident:
                 physical_topk, lengths = index_group.convert_logical_to_physical_topk(
                     self.index_group_index,
                     topk_indices,
-                    attn_metadata,
+                    backend,
                     block_stride_rows=None,
                     return_valid_counts=True,
                 )
@@ -996,7 +996,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl):
                     index_group.convert_logical_to_physical_topk(
                         self.index_group_index,
                         topk_indices[:num_decode_tokens],
-                        attn_metadata,
+                        backend,
                         block_stride_rows=None,
                         return_valid_counts=True,
                     )
@@ -1014,16 +1014,16 @@ class FlashMLASparseImpl(SparseMLACommonImpl):
                 topk_indices = topk_indices[num_decode_tokens:]
             kv_c_and_k_pe_cache, block_table, req_id_per_token = (
                 index_group.stage_prefill_rows(
-                    self.index_group_index, kv_c_and_k_pe_cache, attn_metadata
+                    self.index_group_index, kv_c_and_k_pe_cache, backend
                 )
             )
         # Convert per-request indices to global slots (decode) or workspace offsets.
         kv_rows, block_stride_rows = flat_kv_row_view(
-            kv_c_and_k_pe_cache, attn_metadata.block_size
+            kv_c_and_k_pe_cache, backend.block_size
         )
         decode_only = (
-            attn_metadata.num_decode_tokens
-            == attn_metadata.num_actual_tokens
+            backend.num_decode_tokens
+            == backend.num_actual_tokens
             == topk_indices.shape[0]
         )
         uses_host_cache = isinstance(index_group, HiSparseMLAIndexGroup)
@@ -1036,8 +1036,8 @@ class FlashMLASparseImpl(SparseMLACommonImpl):
                 topk_indices,
                 dcp_size=self.dcp_world_size,
                 dcp_rank=self.dcp_rank,
-                cp_kv_cache_interleave_size=attn_metadata.cp_kv_cache_interleave_size,
-                BLOCK_SIZE=attn_metadata.block_size,
+                cp_kv_cache_interleave_size=backend.cp_kv_cache_interleave_size,
+                BLOCK_SIZE=backend.block_size,
                 BLOCK_STRIDE_ROWS=block_stride_rows,
                 NUM_TOPK_TOKENS=topk_indices.shape[1],
                 return_valid_counts=True,
@@ -1045,7 +1045,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl):
         elif not uses_host_cache and decode_only:
             topk_indices, topk_length = self._convert_logical_to_physical_topk(
                 topk_indices,
-                attn_metadata,
+                backend,
                 block_stride_rows=block_stride_rows,
                 return_valid_counts=True,
             )
@@ -1054,7 +1054,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl):
                 req_id_per_token,
                 block_table,
                 topk_indices,
-                BLOCK_SIZE=attn_metadata.block_size,
+                BLOCK_SIZE=backend.block_size,
                 BLOCK_STRIDE_ROWS=block_stride_rows,
                 NUM_TOPK_TOKENS=topk_indices.shape[1],
                 return_valid_counts=True,
@@ -1084,7 +1084,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl):
         chunk: "FP8SeparatePrefillDecode.Prefill.Chunk",
         shard: torch.Tensor,
         topk_indices: torch.Tensor,
-        attn_metadata: "FlashMLASparseBackend",
+        backend: "FlashMLASparseBackend",
         prefill_meta: "FP8SeparatePrefillDecode.Prefill",
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """All-gather this rank's upconverted KV shard so the chunk's rows attend
@@ -1100,10 +1100,10 @@ class FlashMLASparseImpl(SparseMLACommonImpl):
 
         tokens = chunk.tokens_slice
         topk_indices, topk_length = triton_convert_req_index_to_global_index(
-            attn_metadata.req_id_per_token[tokens],
-            attn_metadata.block_table,
+            backend.req_id_per_token[tokens],
+            backend.block_table,
             topk_indices,
-            BLOCK_SIZE=attn_metadata.block_size,
+            BLOCK_SIZE=backend.block_size,
             NUM_TOPK_TOKENS=topk_indices.shape[1],
             HAS_PREFILL_WORKSPACE=True,
             prefill_workspace_request_ids=prefill_meta.request_ids[tokens],
@@ -1111,7 +1111,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl):
             prefill_workspace_rank_stride=shard_rows,
             dcp_size=self.dcp_world_size,
             dcp_rank=self.dcp_rank,
-            cp_kv_cache_interleave_size=attn_metadata.cp_kv_cache_interleave_size,
+            cp_kv_cache_interleave_size=backend.cp_kv_cache_interleave_size,
             return_valid_counts=True,
         )
         return gathered_kv, topk_indices, topk_length
@@ -1121,10 +1121,10 @@ class FlashMLASparseImpl(SparseMLACommonImpl):
         q: torch.Tensor,
         kv_c_and_k_pe_cache: torch.Tensor,
         topk_indices: torch.Tensor,
-        attn_metadata: "FlashMLASparseBackend",
+        backend: "FlashMLASparseBackend",
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """The lse covers the decode rows and is only returned under PCP+DCP."""
-        fp8_metadata = attn_metadata.fp8_extra_metadata
+        fp8_metadata = backend.fp8_extra_metadata
         assert isinstance(fp8_metadata, FP8SeparatePrefillDecode)
         num_decodes = fp8_metadata.num_decodes
         num_mqa_tokens = q.shape[0]
@@ -1155,7 +1155,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl):
                 first_chunk.block_table,
                 first_chunk.workspace_starts,
                 len(first_chunk.block_table),
-                attn_metadata,
+                backend,
                 first_chunk.req_start_idx,
             )
 
@@ -1179,23 +1179,23 @@ class FlashMLASparseImpl(SparseMLACommonImpl):
         lse: torch.Tensor | None = None
         topk_length: torch.Tensor | None = None
         kv_pages, block_stride_rows = _fp8_kv_pages(
-            kv_c_and_k_pe_cache, attn_metadata.block_size
+            kv_c_and_k_pe_cache, backend.block_size
         )
         if self.pcp_dcp_kv_gather:
             pass
         elif num_prefill_tokens == 0 and not uses_host_cache:
             topk_indices, topk_length = self._convert_logical_to_physical_topk(
                 topk_indices,
-                attn_metadata,
+                backend,
                 block_stride_rows=block_stride_rows,
                 return_valid_counts=True,
             )
         elif num_prefill_tokens > 0:
             topk_indices, topk_length = triton_convert_req_index_to_global_index(
-                attn_metadata.req_id_per_token[: topk_indices.shape[0]],
-                attn_metadata.block_table,
+                backend.req_id_per_token[: topk_indices.shape[0]],
+                backend.block_table,
                 topk_indices,
-                BLOCK_SIZE=attn_metadata.block_size,
+                BLOCK_SIZE=backend.block_size,
                 BLOCK_STRIDE_ROWS=block_stride_rows,
                 NUM_TOPK_TOKENS=topk_indices.shape[1],
                 HAS_PREFILL_WORKSPACE=has_prefill_workspace,
@@ -1204,7 +1204,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl):
                 return_valid_counts=True,
             )
 
-        fp8_metadata = attn_metadata.fp8_extra_metadata
+        fp8_metadata = backend.fp8_extra_metadata
         assert isinstance(fp8_metadata, FP8SeparatePrefillDecode)
 
         def _fp8_decode(
@@ -1219,7 +1219,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl):
                     q,
                     kv_c_and_k_pe_cache,
                     topk_indices,
-                    attn_metadata,
+                    backend,
                     kernel_metadata=fp8_metadata.decode.kernel_metadata,
                 )
                 return out
@@ -1227,7 +1227,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl):
                 return self._host_backed_fp8_decode(
                     q,
                     topk_indices,
-                    attn_metadata,
+                    backend,
                     fp8_metadata.decode.kernel_metadata,
                     num_decodes,
                 )
@@ -1280,7 +1280,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl):
                         chunk.block_table,
                         chunk.workspace_starts,
                         len(chunk.block_table),
-                        attn_metadata,
+                        backend,
                         chunk.req_start_idx,
                     )
                 if uses_host_cache:
@@ -1310,7 +1310,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl):
                             chunk,
                             chunk_workspace,
                             topk_indices[chunk.tokens_slice],
-                            attn_metadata,
+                            backend,
                             fp8_metadata.prefill,
                         )
                     )
@@ -1339,7 +1339,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl):
         q: torch.Tensor,
         kv_c_and_k_pe_cache: torch.Tensor,
         topk_indices: torch.Tensor,
-        attn_metadata: "FlashMLASparseBackend",
+        backend: "FlashMLASparseBackend",
         kernel_metadata: "FP8KernelMetadata | None" = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Mixed batch FP8 forward path that treats all tokens as one batch.
@@ -1350,15 +1350,15 @@ class FlashMLASparseImpl(SparseMLACommonImpl):
 
         The lse is only returned when DCP needs it, otherwise None.
         """
-        fp8_metadata = kernel_metadata or attn_metadata.fp8_extra_metadata
+        fp8_metadata = kernel_metadata or backend.fp8_extra_metadata
         assert isinstance(fp8_metadata, FP8KernelMetadata)
 
-        block_table = attn_metadata.block_table
+        block_table = backend.block_table
         # req_id_per_token covers the whole batch; slice it to the MQA tokens
         # (q may exclude prefill tokens routed to dense MHA).
-        req_id_per_token = attn_metadata.req_id_per_token[: topk_indices.shape[0]]
+        req_id_per_token = backend.req_id_per_token[: topk_indices.shape[0]]
         kv_pages, block_stride_rows = _fp8_kv_pages(
-            kv_c_and_k_pe_cache, attn_metadata.block_size
+            kv_c_and_k_pe_cache, backend.block_size
         )
         topk_length: torch.Tensor | None = None
         if self.dcp_world_size > 1:
@@ -1376,8 +1376,8 @@ class FlashMLASparseImpl(SparseMLACommonImpl):
                 topk_indices,
                 dcp_size=self.dcp_world_size,
                 dcp_rank=self.dcp_rank,
-                cp_kv_cache_interleave_size=attn_metadata.cp_kv_cache_interleave_size,
-                BLOCK_SIZE=attn_metadata.block_size,
+                cp_kv_cache_interleave_size=backend.cp_kv_cache_interleave_size,
+                BLOCK_SIZE=backend.block_size,
                 BLOCK_STRIDE_ROWS=block_stride_rows,
                 NUM_TOPK_TOKENS=topk_indices.shape[1],
                 compact_valid_to_front=use_topk_length,
@@ -1394,14 +1394,14 @@ class FlashMLASparseImpl(SparseMLACommonImpl):
             # Convert per-request indices to global slots (decode) or workspace
             # offsets (prefill).
             decode_only = (
-                attn_metadata.num_decode_tokens
-                == attn_metadata.num_actual_tokens
+                backend.num_decode_tokens
+                == backend.num_actual_tokens
                 == topk_indices.shape[0]
             )
             if decode_only:
                 topk_indices = self._convert_logical_to_physical_topk(
                     topk_indices,
-                    attn_metadata,
+                    backend,
                     block_stride_rows=block_stride_rows,
                     return_valid_counts=False,
                 )
@@ -1410,7 +1410,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl):
                     req_id_per_token,
                     block_table,
                     topk_indices,
-                    BLOCK_SIZE=attn_metadata.block_size,
+                    BLOCK_SIZE=backend.block_size,
                     BLOCK_STRIDE_ROWS=block_stride_rows,
                     NUM_TOPK_TOKENS=topk_indices.shape[1],
                 )
@@ -1517,7 +1517,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl):
         self,
         q: torch.Tensor,
         topk_indices: torch.Tensor,
-        attn_metadata: "FlashMLASparseBackend",
+        backend: "FlashMLASparseBackend",
         kernel_metadata: FP8KernelMetadata,
         num_decodes: int,
     ) -> torch.Tensor:
@@ -1525,7 +1525,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl):
         physical_topk = self.index_group.convert_logical_to_physical_topk(
             self.index_group_index,
             topk_indices,
-            attn_metadata,
+            backend,
             block_stride_rows=None,
             return_valid_counts=False,
         )

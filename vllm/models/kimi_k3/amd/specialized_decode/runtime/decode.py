@@ -53,7 +53,7 @@ class Step(NamedTuple):
     """A planned step: `width` rows of whole uniform decode requests."""
 
     width: int
-    attn_metadata: Mapping[str, Any]  # by layer name
+    attn_backends: Mapping[str, Any]  # by layer name
     kernels: Mapping[int, Kernel]  # by decoder layer, at this width
 
     def layer(self, idx: int) -> Callable | None:
@@ -63,54 +63,54 @@ class Step(NamedTuple):
 
 
 def step_reason(
-    attn_metadata, kda_prefix: str, width: int, q: int, mla_prefix: str = ""
+    attn_backends, kda_prefix: str, width: int, q: int, mla_prefix: str = ""
 ) -> str | None:
     """None if a step's KDA and MLA metadata (identical on every TP rank) are a
     pure, uniform regular-decode or spec-verify step filling `width` rows, else
     why not. `q` is the deployment's configured rows per request."""
-    if not isinstance(attn_metadata, dict):
+    if not isinstance(attn_backends, dict):
         return "no metadata"
-    m: Any = attn_metadata.get(kda_prefix)
-    if m is None:
+    kda_backend: Any = attn_backends.get(kda_prefix)
+    if kda_backend is None:
         return "no metadata"
-    if m.num_prefills:
+    if kda_backend.num_prefills:
         return "not pure decode"
-    if m.num_spec_decodes:
-        if m.num_decodes:
+    if kda_backend.num_spec_decodes:
+        if kda_backend.num_decodes:
             return "not pure decode"
-        if m.spec_sequence_masks is None:
+        if kda_backend.spec_sequence_masks is None:
             return "not spec-verify"
-        actual_q = m.spec_state_indices_tensor.size(-1)
+        actual_q = kda_backend.spec_state_indices_tensor.size(-1)
         if (
             actual_q != q
-            or m.uniform_spec_sequence_length != actual_q
-            or m.num_spec_decodes * actual_q != width
+            or kda_backend.uniform_spec_sequence_length != actual_q
+            or kda_backend.num_spec_decodes * actual_q != width
         ):
             return "not uniform"
     else:
         if q != 1:
             return "not spec-verify"
-        if m.num_decodes < 1:
+        if kda_backend.num_decodes < 1:
             return "not pure decode"
-        state_indices = m.non_spec_state_indices_tensor
+        state_indices = kda_backend.non_spec_state_indices_tensor
         if (
             state_indices is None
             or state_indices.ndim != 1
-            or m.num_decodes != width
+            or kda_backend.num_decodes != width
             or state_indices.size(0) != width
         ):
             return "not uniform"
     if mla_prefix:
-        a: Any = attn_metadata.get(mla_prefix)
-        if a is None or a.decode is None:
+        mla_backend: Any = attn_backends.get(mla_prefix)
+        if mla_backend is None or mla_backend.decode is None:
             return "no MLA decode metadata"
-        if a.num_prefills or a.num_decode_tokens != width:
+        if mla_backend.num_prefills or mla_backend.num_decode_tokens != width:
             return "MLA: not pure decode"
-        if a.decode.max_qo_len != q:
+        if mla_backend.decode.max_qo_len != q:
             return "MLA: not uniform"
         # Gluon serves bf16 caches only; M1a hands AITER an fp8 query
-        if getattr(a.decode, "use_gluon_decode", False) or getattr(
-            a.decode, "use_gluon_verify", False
+        if getattr(mla_backend.decode, "use_gluon_decode", False) or getattr(
+            mla_backend.decode, "use_gluon_verify", False
         ):
             return "MLA: Gluon decode"
     return None
@@ -264,11 +264,11 @@ class SpecializedDecode:
         kernels = self.kernels.get(width)
         if kernels is None:
             return None
-        md = context.attn_metadata
+        attn_backends = context.attn_backends
         runner = self.runner
         if (
             step_reason(
-                md,
+                attn_backends,
                 runner.kda_prefix,
                 width,
                 self.config.q,
@@ -277,13 +277,13 @@ class SpecializedDecode:
             is not None
         ):
             return None
-        assert isinstance(md, dict)
+        assert isinstance(attn_backends, dict)
         if self._kv_key() != self._kv:
             raise RuntimeError(
                 "Kimi-K3 specialized decode: the KV cache was re-bound without "
                 "prepare_kv (ModelState.initialize_kv_cache)"
             )
-        return Step(width, md, kernels)
+        return Step(width, attn_backends, kernels)
 
     def after_step(self) -> None:
         """Once per executed step, from compute_logits (eager on every rank, also

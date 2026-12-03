@@ -261,7 +261,7 @@ def create_composite_attention_backend(
             self.routing: Final = routing_policy(layer_names, vllm_config)
 
         def __getattr__(self, name):
-            # Readers of ForwardContext.attn_metadata see the selected variant's.
+            # Readers of the step state see the selected variant's.
             if name in ("variant", "variants") or name.startswith("__"):
                 raise AttributeError(name)
             return getattr(self.variants[self.variant].forward_context_entry, name)

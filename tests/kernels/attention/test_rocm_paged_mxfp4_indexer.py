@@ -21,6 +21,7 @@ from vllm.platforms import current_platform
 if not current_platform.is_rocm():
     pytest.skip("ROCm-only", allow_module_level=True)
 
+from vllm import forward_context
 from vllm.config import CUDAGraphMode
 from vllm.models.deepseek_v41.amd.rocm import (
     _compute_global_topk_ragged_indices_and_indptr_old,
@@ -206,11 +207,11 @@ def _block_maxima(scores):
 
 def _forward_context(monkeypatch, metadata):
     context = types.SimpleNamespace(
-        attn_metadata={"indexer": metadata},
+        attn_backends={"indexer": metadata},
         no_compile_layers={"indexer": types.SimpleNamespace(gather_shardq_topk=True)},
         cudagraph_runtime_mode=CUDAGraphMode.NONE,
     )
-    for module in (ops, rocm_aiter_mla_sparse):
+    for module in (forward_context, ops, rocm_aiter_mla_sparse):
         monkeypatch.setattr(module, "get_forward_context", lambda: context)
 
 

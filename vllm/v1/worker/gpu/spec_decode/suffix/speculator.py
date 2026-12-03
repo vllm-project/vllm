@@ -683,7 +683,7 @@ class SuffixSpeculator(BaseSpeculator):
     def propose(
         self,
         input_batch: InputBatch,
-        attn_metadata: Any,
+        attn_backends: Any,
         slot_mappings: Any,
         last_hidden_states: torch.Tensor,
         aux_hidden_states: list[torch.Tensor] | None,

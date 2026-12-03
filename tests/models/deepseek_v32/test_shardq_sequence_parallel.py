@@ -117,7 +117,7 @@ def _layout(worker):
 
 
 def _check_local_execution(worker, *, sequence_parallel=True, min_tokens=1024):
-    from vllm.forward_context import get_forward_context
+    from vllm.forward_context import get_attention_backend
     from vllm.model_executor.layers.attention.sparse_mla_attention import (
         SparseMLACommonBackend,
     )
@@ -126,11 +126,9 @@ def _check_local_execution(worker, *, sequence_parallel=True, min_tokens=1024):
     worker.shardq_observed_rows = []
 
     def check_rows(module, args, *, projection):
-        metadata = get_forward_context().attn_metadata
-        assert isinstance(metadata, dict)
-        layer_metadata = metadata[model.layers[0].self_attn.layer_name]
-        assert isinstance(layer_metadata, SparseMLACommonBackend)
-        full_rows = layer_metadata.num_actual_tokens
+        backend = get_attention_backend(model.layers[0].self_attn.layer_name)
+        assert isinstance(backend, SparseMLACommonBackend)
+        full_rows = backend.num_actual_tokens
         local_rows = (
             (full_rows + 1) // 2
             if sequence_parallel and full_rows >= min_tokens

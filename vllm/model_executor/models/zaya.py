@@ -123,18 +123,18 @@ class ZayaCCA(MambaBase, nn.Module):
             hidden_states.new_zeros(hidden_states.shape[-1])
         )
 
-        attn_metadata = get_forward_context().attn_metadata
-        metadata = None
-        if attn_metadata is not None:
-            assert isinstance(attn_metadata, dict)
-            metadata = attn_metadata.get(self.prefix)
-        if metadata is None:  # Profile run
+        attn_backends = get_forward_context().attn_backends
+        backend = None
+        if attn_backends is not None:
+            assert isinstance(attn_backends, dict)
+            backend = attn_backends.get(self.prefix)
+        if backend is None:  # Profile run
             conv_out = self._conv(F.pad(qk.T[None], (self.history_len, 0)))[0].T
             delayed_prev = delayed
         else:
-            assert isinstance(metadata, ShortConvAttentionBackend)
+            assert isinstance(backend, ShortConvAttentionBackend)
             conv_out, delayed_prev = self._mix_with_state(
-                metadata, qk, delayed, delayed_init
+                backend, qk, delayed, delayed_init
             )
 
         heads = (num_tokens, -1, self.head_dim)
@@ -152,7 +152,7 @@ class ZayaCCA(MambaBase, nn.Module):
 
     def _mix_with_state(
         self,
-        metadata: ShortConvAttentionBackend,
+        backend: ShortConvAttentionBackend,
         qk: torch.Tensor,
         delayed: torch.Tensor,
         delayed_init: torch.Tensor,
@@ -163,24 +163,24 @@ class ZayaCCA(MambaBase, nn.Module):
         Decodes are one-token requests that always continue from their state.
         """
         device = qk.device
-        num_decodes = metadata.num_decode_tokens
-        num_tokens = num_decodes + metadata.num_prefill_tokens
+        num_decodes = backend.num_decode_tokens
+        num_tokens = num_decodes + backend.num_prefill_tokens
         slots, starts, lens, has_state = [], [], [], []
         if num_decodes:
-            assert metadata.state_indices_tensor_d is not None
-            slots.append(metadata.state_indices_tensor_d[:, 0])
+            assert backend.state_indices_tensor_d is not None
+            slots.append(backend.state_indices_tensor_d[:, 0])
             starts.append(torch.arange(num_decodes, device=device))
             lens.append(torch.ones(num_decodes, dtype=torch.long, device=device))
             has_state.append(torch.ones(num_decodes, dtype=torch.bool, device=device))
-        if metadata.num_prefills:
-            query_start_loc = metadata.query_start_loc_p
+        if backend.num_prefills:
+            query_start_loc = backend.query_start_loc_p
             assert query_start_loc is not None
-            assert metadata.state_indices_tensor_p is not None
-            assert metadata.has_initial_states_p is not None
-            slots.append(metadata.state_indices_tensor_p)
+            assert backend.state_indices_tensor_p is not None
+            assert backend.has_initial_states_p is not None
+            slots.append(backend.state_indices_tensor_p)
             starts.append(num_decodes + query_start_loc[:-1])
             lens.append(query_start_loc.diff())
-            has_state.append(metadata.has_initial_states_p)
+            has_state.append(backend.has_initial_states_p)
         # Padding rows of a captured graph use the unused null block
         slot = torch.cat(slots).clamp_min(NULL_BLOCK_ID)
         start, length = torch.cat(starts), torch.cat(lens)
@@ -223,7 +223,7 @@ class ZayaCCA(MambaBase, nn.Module):
         conv_state[slot] = new_history.mT.to(conv_state.dtype)
         delayed_state[slot] = delayed[start + length - 1].to(delayed_state.dtype)
 
-        checkpoint = metadata.checkpoint
+        checkpoint = backend.checkpoint
         if checkpoint is not None:
             # A checkpoint lies at least a block into its prefill, so its history
             # is all prefill tokens. Rows without one write the null block.
