@@ -142,8 +142,7 @@ def _as_mock(value: object) -> MagicMock:
     return value
 
 
-@pytest.mark.parametrize("eager_positions", [False, True])
-def test_update_offload_keys_without_scanning_hash_prefix(eager_positions):
+def test_initialize_offload_keys_without_scanning_hash_prefix():
     """Incremental key updates must not iterate over the earlier request hashes."""
 
     class IndexOnlyHashes(list[BlockHash]):
@@ -165,14 +164,13 @@ def test_update_offload_keys_without_scanning_hash_prefix(eager_positions):
         kv_transfer_params=None, block_hashes=IndexOnlyHashes(), resumable=False
     )
     context = ReqContext("test")
-    context.requires_eager_key_positions = eager_positions
     state = RequestOffloadState(config, request, context, RequestOffloadingContext())
 
     for num_hashes in (0, 1, 4, 7, 7, 8):
         request.block_hashes.extend(
             BlockHash(bytes([i])) for i in range(len(request.block_hashes), num_hashes)
         )
-        state.update_offload_keys()
+        state.initialize_offload_keys()
         for group_idx, stride in enumerate((1, 1, 2, 4)):
             expected = [
                 make_offload_key(bytes([i]), group_idx)
@@ -180,9 +178,6 @@ def test_update_offload_keys_without_scanning_hash_prefix(eager_positions):
             ]
             for chunk_idx, key in enumerate(expected, 1):
                 assert context.get_offload_key_position(key) == chunk_idx * stride * 16
-                assert (key in context._offload_key_positions) == (
-                    eager_positions or stride > 1
-                )
             keys = state.group_states[group_idx].offload_keys
             assert list(keys) == expected
             assert list(keys[::-2]) == expected[::-2]
@@ -191,10 +186,11 @@ def test_update_offload_keys_without_scanning_hash_prefix(eager_positions):
 def test_streaming_resume_refreshes_recomputed_offload_keys(monkeypatch):
     scheduler = _make_partial_tail_scheduler()
     scheduler.num_hash_lookahead_tokens = 1
+    scheduler.config = scheduler.config._replace(num_hash_lookahead_tokens=1)
     request = _make_partial_tail_request(scheduler, num_tokens=160)
     request.resumable = True
     state = scheduler._req_status[request.request_id]
-    state.update_offload_keys()
+    state.initialize_offload_keys()
     old_keys = [list(group.offload_keys) for group in state.group_states]
 
     # Core recomputes the hashes after the request loses its resident KV.
@@ -215,9 +211,12 @@ def test_streaming_resume_refreshes_recomputed_offload_keys(monkeypatch):
         ]
         unchanged_chunks = 16 // config.hashes_per_chunk
         assert 0 < unchanged_chunks < len(old)
-        assert group.offload_keys[:unchanged_chunks] == old[:unchanged_chunks]
-        assert group.offload_keys[unchanged_chunks:] != old[unchanged_chunks:]
-        assert group.offload_keys == expected
+        assert list(group.offload_keys[:unchanged_chunks]) == old[:unchanged_chunks]
+        assert list(group.offload_keys[unchanged_chunks:]) != old[unchanged_chunks:]
+        assert list(group.offload_keys) == expected
+        assert state.req_context.get_offload_key_position(old[-1]) == (
+            len(old) * config.tokens_per_chunk
+        )
         for chunk_idx, key in enumerate(expected, 1):
             assert state.req_context.get_offload_key_position(key) == (
                 chunk_idx * config.tokens_per_chunk
@@ -297,7 +296,7 @@ def test_swa_offload_window_covers_unaligned_hit(
     request.skip_reading_external_kv = False
     sched.on_new_request(request)
     state = sched._req_status[request.request_id]
-    state.update_offload_keys()
+    state.initialize_offload_keys()
     fa, swa, short = (g.offload_keys for g in state.group_states)
     end = (boundary + 255) // 256
     left_key = swa[end - 2]
@@ -1177,7 +1176,7 @@ def test_partial_lookup_and_load_address_each_group_block_size_under_dcp():
     scheduler = _make_dcp_shaped_hybrid_scheduler()
     request = _make_dcp_shaped_request(scheduler, num_tokens=46)
     req_status = scheduler._req_status["req"]
-    req_status.update_offload_keys()
+    req_status.initialize_offload_keys()
     _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
     assert scheduler._lookup(req_status) == 44
     assert req_status.partial_tail_boundary == 44
@@ -1219,7 +1218,7 @@ def test_normal_store_excludes_prefix_caching_mamba_sources():
     req_status = scheduler._req_status["req"]
     req_status.group_states[0].block_ids[:] = [11]
     req_status.group_states[1].block_ids[:] = [99]
-    req_status.update_offload_keys()
+    req_status.initialize_offload_keys()
     for group_config, group_state in zip(
         scheduler.config.kv_group_configs, req_status.group_states
     ):
@@ -1250,7 +1249,7 @@ def test_partial_lookup_returns_exact_boundary_and_group_load_keys():
     request = _make_partial_tail_request(scheduler)
     req_status = scheduler._req_status["req"]
     req_status.num_locally_computed_tokens = 0
-    req_status.update_offload_keys()
+    req_status.initialize_offload_keys()
 
     _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
     assert scheduler._lookup(req_status) == 28
@@ -1283,7 +1282,7 @@ def test_partial_tail_hit_still_stores_the_containing_chunk():
     request = _make_partial_tail_request(scheduler, num_tokens=32)
     req_status = scheduler._req_status["req"]
     req_status.num_locally_computed_tokens = 0
-    req_status.update_offload_keys()
+    req_status.initialize_offload_keys()
     _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
     _as_mock(scheduler.manager.prepare_store).side_effect = (
         lambda keys, req_context, trigger: generate_store_output(keys)
@@ -1333,7 +1332,7 @@ def test_partial_tail_lookup_delays_duplicate_inflight_load():
 
     first_state = scheduler._req_status[first.request_id]
     first_state.num_locally_computed_tokens = 16
-    first_state.update_offload_keys()
+    first_state.initialize_offload_keys()
     boundary_keys = [
         first_state.register_boundary_key(group_config.group_idx, 28)
         for group_config in scheduler.config.kv_group_configs
@@ -1733,7 +1732,7 @@ def test_recurrent_group_unhashed_block_does_not_truncate_load_boundary():
 
     req_status = scheduler._req_status["req"]
     req_status.num_locally_computed_tokens = 16
-    req_status.update_offload_keys()
+    req_status.initialize_offload_keys()
 
     full_blocks = [KVCacheBlock(31), KVCacheBlock(32)]
     mamba_blocks = [KVCacheBlock(41), KVCacheBlock(42)]
@@ -1775,7 +1774,7 @@ def test_external_cache_hit_sources_preserve_partial_tail_origin(
     scheduler = _make_partial_tail_scheduler()
     request = _make_partial_tail_request(scheduler)
     req_status = scheduler._req_status["req"]
-    req_status.update_offload_keys()
+    req_status.initialize_offload_keys()
 
     _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
     assert scheduler._lookup(req_status) == 28
@@ -1921,7 +1920,7 @@ def test_external_cache_hit_sources_recurrent_only_state(source):
     request.block_hashes = [BlockHash(f"h{i}".encode()) for i in range(4)]
     request.all_token_ids = list(range(64))
     state = scheduler._req_status[request.request_id]
-    state.update_offload_keys()
+    state.initialize_offload_keys()
     _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
     assert scheduler._lookup(state) == 48
     scheduler.update_state_after_alloc(
@@ -2056,7 +2055,7 @@ def test_partial_lookup_requires_every_cache_group(missing_group):
     scheduler = _make_partial_tail_scheduler()
     _make_partial_tail_request(scheduler)
     req_status = scheduler._req_status["req"]
-    req_status.update_offload_keys()
+    req_status.initialize_offload_keys()
 
     def lookup(key, req_context):
         group_idx = get_offload_group_idx(key)
@@ -2107,7 +2106,7 @@ def _make_anchored_partial_tail_request(scheduler, hits, num_tokens=30):
     """
     request = _make_partial_tail_request(scheduler, num_tokens=num_tokens)
     req_status = scheduler._req_status["req"]
-    req_status.update_offload_keys()
+    req_status.initialize_offload_keys()
     _as_mock(scheduler.manager.lookup).side_effect = _resident_lookup(hits)
     return request, req_status
 
@@ -2383,7 +2382,7 @@ def test_partial_lookup_after_recurrent_group_tightens_hit():
     request.all_token_ids = list(range(62))
     req_status = scheduler._req_status["req"]
     req_status.num_locally_computed_tokens = 0
-    req_status.update_offload_keys()
+    req_status.initialize_offload_keys()
     lookups = []
 
     def lookup(key, req_context):
@@ -2916,7 +2915,6 @@ def test_store_jobs_wait_for_missing_offload_key(request_runner):
     assert len(group_state.offload_keys) == 2
 
     missing_hash = req.block_hashes.pop()
-    group_state.offload_keys.pop()
     runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger: (
         generate_store_output(keys)
     )
@@ -2930,7 +2928,7 @@ def test_store_jobs_wait_for_missing_offload_key(request_runner):
     assert on_compute.first_live_chunk_idx(req_status, 0) == 1
 
     req.block_hashes.append(missing_hash)
-    req_status.update_offload_keys()
+    req_status.initialize_offload_keys()
     jobs = _store_jobs(runner.connector_scheduler, scheduler_output)
     assert len(jobs) == 1
     assert on_compute.first_live_chunk_idx(req_status, 0) == 2
@@ -3589,11 +3587,16 @@ def test_req_context_counts_live_until_request_finished(registered):
         num_tokens=80,
     )
     request = RequestStub(
-        request_id="req", kv_transfer_params=None, kv_hints=None, **counts
+        request_id="req",
+        kv_transfer_params=None,
+        kv_hints=None,
+        block_hashes=[],
+        resumable=False,
+        **counts,
     )
     request_ref = weakref.ref(request)
     scheduler = object.__new__(OffloadingConnectorScheduler)
-    scheduler.config = SimpleNamespace(kv_group_configs=())
+    scheduler.config = SimpleNamespace(kv_group_configs=(), tokens_per_hash=16)
     scheduler.manager = MagicMock(spec=OffloadingManager)
     scheduler._events_tracker = SimpleNamespace(on_new_request=lambda *_: None)
     scheduler._step_region = None
@@ -4678,10 +4681,10 @@ def test_swa_load_does_not_wait_for_unusable_pending_suffix(
     )
     runner.new_request(token_ids=list(range(17)))
     state = sched._req_status["0"]
-    state.update_offload_keys()
+    state.initialize_offload_keys()
     full, swa = (g.offload_keys for g in state.group_states)
     ready = manager.prepare_store(
-        full[:4] + swa[:2], state.req_context, trigger=StoreTrigger.ON_COMPUTE
+        [*full[:4], *swa[:2]], state.req_context, trigger=StoreTrigger.ON_COMPUTE
     )
     assert ready is not None
     manager.complete_store(
@@ -7666,7 +7669,7 @@ class TestMambaHybridOffloadServing:
         req = make_request("A")
         req_status = scheduler._req_status["A"]
         req_status.num_locally_computed_tokens = 0
-        req_status.update_offload_keys()
+        req_status.initialize_offload_keys()
         assert scheduler._lookup(req_status) == 0  # cold
 
         n_full = self.PROMPT_TOKENS // self.BLOCK
@@ -7690,7 +7693,7 @@ class TestMambaHybridOffloadServing:
         req.num_computed_tokens = self.PROMPT_TOKENS
         req.num_tokens = self.PROMPT_TOKENS + 1
         req.is_finished.return_value = True
-        req_status.update_offload_keys()
+        req_status.initialize_offload_keys()
         scheduler.request_finished(req)
         out2 = SimpleNamespace(num_scheduled_tokens={}, finished_req_ids={"A"})
         _store_jobs(scheduler, out2)
@@ -7699,7 +7702,7 @@ class TestMambaHybridOffloadServing:
         make_request("A2")
         rs2 = scheduler._req_status["A2"]
         rs2.num_locally_computed_tokens = 0
-        rs2.update_offload_keys()
+        rs2.initialize_offload_keys()
         served = scheduler._lookup(rs2)
         return served if served is not None else 0
 

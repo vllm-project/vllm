@@ -160,7 +160,9 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             if store_output.keys_to_retry:
                 # Each group's range ends at its first chunk to retry, which is
                 # offered again on the next step.
-                key_chunks = dict(zip(new_offload_keys, candidates.key_chunks))
+                key_chunks = dict(
+                    zip(new_offload_keys, candidates.key_chunks, strict=True)
+                )
                 for key in store_output.keys_to_retry:
                     assert key in key_chunks, "A key to retry was not offered"
                     config_group_idx, chunk_idx = key_chunks[key]
@@ -198,7 +200,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 [] for _ in group_store_ranges
             ]
             for key, (group_idx, chunk_idx) in zip(
-                new_offload_keys, candidates.key_chunks
+                new_offload_keys, candidates.key_chunks, strict=True
             ):
                 if key in keys_to_store:
                     store_chunks[group_idx].append((chunk_idx, key))

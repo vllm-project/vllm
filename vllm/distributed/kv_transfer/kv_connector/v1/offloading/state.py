@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import NamedTuple, overload
 
@@ -249,31 +249,56 @@ class SchedulerOffloadConfig(NamedTuple):
         )
 
 
-class _WindowKeys(Sequence[OffloadKey]):
-    """Build group-specific keys from a shared chain of prefix hashes."""
-
-    def __init__(self, hashes: list[bytes], group_idx: int, indices: range):
+class _ChunkKeys(Sequence[OffloadKey]):
+    def __init__(
+        self,
+        hashes: Sequence[bytes],
+        suffix: bytes,
+        stride: int,
+        indices: range | None = None,
+        remember_positions: tuple[ReqContext, int] | None = None,
+    ):
+        self.remember_positions = remember_positions
         self.hashes = hashes
-        self.group_idx = group_idx
+        self.suffix = suffix
+        self.stride = stride
         self.indices = indices
 
+    def _range(self) -> range:
+        if self.indices is not None:
+            return self.indices
+        return range(self.stride - 1, len(self.hashes), self.stride)
+
     def __len__(self) -> int:
-        return len(self.indices)
+        return len(self._range())
+
+    def __iter__(self) -> Iterator[OffloadKey]:
+        indices = self._range()
+        if self.remember_positions is None:
+            return (OffloadKey(self.hashes[i] + self.suffix) for i in indices)
+        return (self[i] for i in range(len(indices)))
 
     @overload
     def __getitem__(self, idx: int) -> OffloadKey: ...
     @overload
-    def __getitem__(self, idx: slice) -> "_WindowKeys": ...
+    def __getitem__(self, idx: slice) -> "_ChunkKeys": ...
 
-    def __getitem__(self, idx: int | slice) -> "OffloadKey | _WindowKeys":
-        if isinstance(idx, slice):
-            return _WindowKeys(self.hashes, self.group_idx, self.indices[idx])
-        return make_offload_key(self.hashes[self.indices[idx]], self.group_idx)
+    def __getitem__(self, idx: int | slice) -> "OffloadKey | _ChunkKeys":
+        index = self._range()[idx]
+        if isinstance(index, range):
+            return _ChunkKeys(
+                self.hashes, self.suffix, self.stride, index, self.remember_positions
+            )
+        key = OffloadKey(self.hashes[index] + self.suffix)
+        if self.remember_positions is not None:
+            context, tokens_per_hash = self.remember_positions
+            context.set_offload_key_position(key, (index + 1) * tokens_per_hash)
+        return key
 
 
 @dataclass(slots=True)
 class RequestGroupState:
-    offload_keys: list[OffloadKey] | _WindowKeys = field(default_factory=list)
+    offload_keys: Sequence[OffloadKey] = ()
     block_ids: list[int] = field(default_factory=list)
     # Number of offloaded chunks hit (including GPU prefix cache)
     # when the request first started
@@ -320,10 +345,7 @@ class RequestOffloadState:
     # get_external_cache_hit_sources().
     load_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
 
-    _window_hashes: list[bytes] | None = field(default=None, init=False, repr=False)
-    _window_positions: dict[bytes, int] = field(
-        default_factory=dict, init=False, repr=False
-    )
+    _key_views_initialized: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.group_states = tuple(
@@ -355,52 +377,32 @@ class RequestOffloadState:
                 self.max_offload_tokens,
             )
 
-    def update_offload_keys(self) -> None:
-        if self._window_hashes is None:
-            self._window_hashes = []
-            for config, group in zip(self.config.kv_group_configs, self.group_states):
-                if (
-                    config.hashes_per_chunk == 1
-                    and not self.req.resumable
-                    and not self.req_context.requires_eager_key_positions
-                    and isinstance(
-                        config.manager_config.params, SlidingWindowManager.Params
-                    )
-                    and config.manager_config.params.sliding_window
-                    <= config.tokens_per_chunk
-                ):
-                    group.offload_keys = _WindowKeys(
-                        self._window_hashes, config.group_idx, range(0)
-                    )
-                    self.req_context.share_offload_key_positions(
-                        config.group_idx, self._window_positions
-                    )
-
-        for group_config, group_state in zip(
-            self.config.kv_group_configs, self.group_states
-        ):
-            if isinstance(keys := group_state.offload_keys, _WindowKeys):
-                hashes = self.req.block_hashes
-                start = len(self._window_hashes)
-                if start < len(hashes):
-                    new_hashes = hashes[start:]
-                    self._window_hashes.extend(new_hashes)
-                    self._window_positions.update(
-                        (h, idx * self.config.tokens_per_hash)
-                        for idx, h in enumerate(new_hashes, start + 1)
-                    )
-                if len(keys) != len(self._window_hashes):
-                    keys.indices = range(len(self._window_hashes))
+    def initialize_offload_keys(self) -> None:
+        if self._key_views_initialized:
+            return
+        hashes = self.req.block_hashes
+        # Previously used keys can still need a position after lookahead rehashes.
+        remember_positions = (
+            (self.req_context, self.config.tokens_per_hash)
+            if self.req.resumable and self.config.num_hash_lookahead_tokens
+            else None
+        )
+        strides = {}
+        for config, group in zip(self.config.kv_group_configs, self.group_states):
+            if group.offload_keys:
                 continue
-            stride = group_config.hashes_per_chunk
-            start = stride * (len(keys) + 1) - 1
-            for req_block_hash in self.req.block_hashes[start::stride]:
-                key = make_offload_key(req_block_hash, group_config.group_idx)
-                keys.append(key)
-                self.req_context.set_offload_key_position(
-                    key,
-                    len(keys) * group_config.tokens_per_chunk,
-                )
+            stride = config.hashes_per_chunk
+            group.offload_keys = _ChunkKeys(
+                hashes,
+                config.group_idx.to_bytes(4, "big"),
+                stride,
+                remember_positions=remember_positions,
+            )
+            strides[config.group_idx] = stride
+        self.req_context.use_hash_positions(
+            hashes, self.config.tokens_per_hash, strides
+        )
+        self._key_views_initialized = True
 
     def update_block_id_groups(
         self, new_block_id_groups: tuple[list[int], ...] | None
