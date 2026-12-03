@@ -407,11 +407,9 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
         )
         align_used = self._grouped_input_alignment(expert_tokens_meta)
         grouped_input = align_used is not None
-        # Grouped rows with the producer's expert ends need no per-row pass:
-        # the prefix-sum GEMMs read only live rows, so the ends and scales feed
-        # them as they are, the activation applies the weights, and the second
-        # GEMM writes the live rows of `output`, leaving its padding unwritten.
-        # That GEMM reads workspace13, so `output` must be other memory.
+        # With the producer's expert ends, grouped rows need no per-row pass: the
+        # activation applies the weights and the second GEMM writes the live rows
+        # of `output` (padding unwritten). It reads workspace13, so no aliasing.
         in_place = (
             grouped_input
             and use_psum_layout
