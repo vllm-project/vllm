@@ -502,9 +502,15 @@ def test_pcp_query_tokens(rank):
     assert buffers.input_ids[9:].tolist() == [-1, -1, -1]
 
 
-def _group(block_size: int, replay: int = 0, dcp_sharded: bool = False):
+def _group(
+    block_size: int,
+    replay: int = 0,
+    dcp_sharded: bool = False,
+    blocks_per_slab: int = 1,
+):
     return SimpleNamespace(
         block_size=block_size,
+        blocks_per_slab=blocks_per_slab,
         prefix_replay_tokens=replay,
         dcp_sharded=dcp_sharded,
         manager_config=FullAttentionManager.config(),
@@ -558,6 +564,13 @@ def test_build_batch_layout():
     )
     assert with_drafts.group_block_ranges == [[(1, 12)], [(12, 53)]]
     assert with_drafts.expected == batch.expected
+
+    # Each group's blocks come from slabs of their own: ten slabs of four here.
+    groups = [_group(16, blocks_per_slab=4), _group(16)]
+    batch = build_batch(
+        parse_case("c=1@640"), groups, 1000, 1000, np.random.default_rng(0)
+    )
+    assert batch.group_block_ranges == [[(4, 44)], [(11, 51)]]
 
 
 def test_jitter_kv_lens():

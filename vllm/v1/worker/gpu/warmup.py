@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import gc
-import sys
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import Any
 
@@ -11,73 +10,37 @@ import numpy as np
 import torch
 
 from vllm import PoolingParams, SamplingParams
-from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     GrammarOutput,
     NewRequestData,
     SchedulerOutput,
 )
-from vllm.v1.core.single_type_kv_cache_manager import (
-    CircularBufferManager,
-    CrossAttentionManager,
-    MambaManager,
-)
-from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.request import Request
 from vllm.v1.worker.extensible_kv_cache import (
     ensure_kv_cache_blocks,
     num_committable_kv_blocks,
 )
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+from vllm.v1.worker.utils import allocate_warmup_blocks, warmup_kv_cache_manager
 
 logger = init_logger(__name__)
 
 
-def _reserved_block_count(
-    num_tokens: int,
-    group: KVCacheGroup,
-    *,
-    vllm_config: VllmConfig,
-    num_lookahead_tokens: int,
-    max_model_len: int,
-    max_encoder_len: int,
-    dcp_world_size: int = 1,
-) -> int:
-    """Number of blocks the scheduler would hold for a request of `num_tokens`.
-
-    Warmup hand-builds its `SchedulerOutput`s, so it must reserve what
-    `KVCacheManager.allocate_slots` reserves: the token range plus
-    `num_lookahead_tokens`, where the speculator writes the KV of its drafts.
-    A DCP-sharded block holds `dcp_world_size` times its tokens.
-    """
-    block_size = group.block_size
-    config = group.manager_config
-    if issubclass(config.manager_cls, CircularBufferManager):
-        # Circular caches keep one physical ring block for the request lifetime.
-        return 1
-    if issubclass(config.manager_cls, CrossAttentionManager):
-        # Cross-attention blocks cover the encoder sequence only.
-        return cdiv(max_encoder_len, block_size)
-    num_speculative_blocks = 0
-    if isinstance(config.params, MambaManager.Params):
-        # MambaManager appends speculative running-state blocks either way;
-        # with prefix caching it sizes from the uncapped, lookahead-free token
-        # range.
-        num_speculative_blocks = config.params.num_speculative_blocks
-        if config.params.enable_prefix_caching:
-            return cdiv(num_tokens, block_size) + num_speculative_blocks
-    if group.dcp_sharded:
-        block_size *= dcp_world_size
-    num_tokens = min(num_tokens + num_lookahead_tokens, max_model_len)
-    num_blocks = cdiv(num_tokens, block_size) + num_speculative_blocks
-    if isinstance(config.params, MambaManager.Params):
-        # MambaManager may hold more blocks than its block-table row length.
-        return num_blocks
-    return min(num_blocks, group.max_num_blocks_per_req(vllm_config, max_model_len))
+def _commit_held_blocks(
+    model_runner: GPUModelRunner, kv_cache_manager: KVCacheManager
+) -> None:
+    """Commit the blocks `kv_cache_manager` has handed out. It hands out freed
+    blocks before untouched ones, so the number held bounds their ids."""
+    ensure_kv_cache_blocks(
+        model_runner,
+        kv_cache_manager.kv_cache_config.num_blocks
+        - kv_cache_manager.block_pool.get_num_free_blocks(),
+    )
 
 
 def _warmup_token_ids(model_runner: GPUModelRunner, num_tokens: int) -> list[int]:
@@ -85,30 +48,6 @@ def _warmup_token_ids(model_runner: GPUModelRunner, num_tokens: int) -> list[int
     can be smaller than a full-budget or full-length prompt."""
     vocab_size = model_runner.model_config.get_vocab_size()
     return [i % vocab_size for i in range(num_tokens)]
-
-
-def _warmup_block_counter(
-    model_runner: GPUModelRunner,
-) -> Callable[[int, KVCacheGroup], int]:
-    """Bind `_reserved_block_count` to `model_runner`'s reservation policy."""
-    vllm_config = model_runner.vllm_config
-    num_lookahead_tokens = vllm_config.num_lookahead_tokens
-    max_model_len = model_runner.max_model_len
-    max_encoder_len = getattr(model_runner.model_state, "max_encoder_len", 0)
-    dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
-
-    def block_count(num_tokens: int, group: KVCacheGroup) -> int:
-        return _reserved_block_count(
-            num_tokens,
-            group,
-            vllm_config=vllm_config,
-            num_lookahead_tokens=num_lookahead_tokens,
-            max_model_len=max_model_len,
-            max_encoder_len=max_encoder_len,
-            dcp_world_size=dcp_world_size,
-        )
-
-    return block_count
 
 
 def _num_draft_slots(model_runner: GPUModelRunner) -> int:
@@ -143,60 +82,6 @@ def _run_step(
     if worker_sample_tokens is not None:
         worker_sample_tokens(None)
     torch.accelerator.synchronize()
-
-
-class _WarmupBlockIds:
-    """Hands out block IDs within each KV block pool, from 1: block 0 is the
-    null block. IDs wrap within the blocks warmup may address, so a request
-    too large for a pool shares blocks rather than leaving it."""
-
-    def __init__(self, model_runner: GPUModelRunner) -> None:
-        kv_cache_config = model_runner.kv_cache_config
-        self._pool_ids = kv_cache_config.block_pool_ids
-        num_pools = max(self._pool_ids, default=0) + 1
-        self._model_runner = model_runner
-        self._capacities = [num_committable_kv_blocks(model_runner)] + [
-            kv_cache_config.pool_num_blocks(pool_id) for pool_id in range(1, num_pools)
-        ]
-        self._num_allocated = [0] * num_pools
-
-    def _blocks_per_pool(self, block_counts: Sequence[int]) -> list[int]:
-        per_pool = [0] * len(self._capacities)
-        for pool_id, num_blocks in zip(self._pool_ids, block_counts):
-            per_pool[pool_id] += num_blocks
-        return per_pool
-
-    def num_reqs_fitting(self, block_counts: Sequence[int]) -> int:
-        """Requests holding `block_counts` blocks that every pool can hold."""
-        return min(
-            (
-                (capacity - 1) // num_blocks
-                for capacity, num_blocks in zip(
-                    self._capacities, self._blocks_per_pool(block_counts)
-                )
-                if num_blocks
-            ),
-            default=sys.maxsize,
-        )
-
-    def ensure(self, num_reqs: int, block_counts: Sequence[int]) -> None:
-        """Commit the extensible KV cache blocks `num_reqs` requests address."""
-        num_blocks = 1 + num_reqs * self._blocks_per_pool(block_counts)[0]
-        ensure_kv_cache_blocks(self._model_runner, min(num_blocks, self._capacities[0]))
-
-    def alloc(self, block_counts: Sequence[int]) -> tuple[list[int], ...]:
-        block_ids = []
-        for pool_id, num_blocks in zip(self._pool_ids, block_counts):
-            num_usable = self._capacities[pool_id] - 1
-            start = self._num_allocated[pool_id]
-            self._num_allocated[pool_id] += num_blocks
-            block_ids.append(
-                [
-                    1 + i % num_usable if num_usable else 0
-                    for i in range(start, start + num_blocks)
-                ]
-            )
-        return tuple(block_ids)
 
 
 @contextmanager
@@ -318,55 +203,51 @@ def run_mixed_prefill_decode_warmup(
     )
     decode_token_ids = _warmup_token_ids(model_runner, decode_prompt_len)
 
-    kv_cache_groups = model_runner.kv_cache_config.kv_cache_groups
-    block_count = _warmup_block_counter(model_runner)
-    decode_prefill_block_counts = [
-        block_count(decode_prompt_len, s) * num_decode_reqs for s in kv_cache_groups
-    ]
-    decode_block_counts = [
-        block_count(decode_prompt_len + decode_scheduled_tokens, s) * num_decode_reqs
-        for s in kv_cache_groups
-    ]
-    decode_block_deltas = [
-        decode - prefill
-        for decode, prefill in zip(decode_block_counts, decode_prefill_block_counts)
-    ]
-    prefill_block_counts = [
-        [block_count(prefill_len, s) for s in kv_cache_groups]
-        for prefill_len in prefill_lens
-    ]
-    blocks = _WarmupBlockIds(model_runner)
-
-    def _required_block_counts() -> list[int]:
-        return [
-            sum(counts) for counts in zip(decode_block_counts, *prefill_block_counts)
-        ]
-
-    # Drop extra prefill requests the KV cache cannot hold.
-    while (
-        blocks.num_reqs_fitting(_required_block_counts()) < 1 and len(prefill_lens) > 1
-    ):
-        prefill_lens.pop()
-        prefill_block_counts.pop()
-    num_tokens = decode_scheduled_tokens + sum(prefill_lens)
-    prefill_req_ids = [
-        f"{req_id_prefix}_prefill_{i}_" for i in range(len(prefill_lens))
-    ]
-    required_block_counts = _required_block_counts()
-    if blocks.num_reqs_fitting(required_block_counts) < 1:
-        logger.warning(
-            "Skipping V2 mixed prefill+decode warmup because the KV cache "
-            "cannot hold its %d required warmup blocks.",
-            sum(required_block_counts),
-        )
-        return False
-    blocks.ensure(1, required_block_counts)
-
     sampling_params = SamplingParams(
         max_tokens=2,
         temperature=0.0,
         watermarking=False,
     )
+    kv_cache_manager = warmup_kv_cache_manager(
+        model_runner, num_committable_kv_blocks(model_runner)
+    )
+    decode_request = Request(decode_req_id, decode_token_ids, sampling_params, None)
+    decode_prefill_blocks: KVCacheBlocks | None
+    decode_blocks: KVCacheBlocks | None
+    decode_prefill_blocks = decode_blocks = kv_cache_manager.empty_kv_cache_blocks
+    if with_decode:
+        decode_prefill_blocks = allocate_warmup_blocks(
+            model_runner, kv_cache_manager, decode_request, decode_prompt_len
+        )
+        decode_request.num_computed_tokens = decode_prompt_len
+        decode_blocks = allocate_warmup_blocks(
+            model_runner, kv_cache_manager, decode_request, decode_scheduled_tokens
+        )
+    prefill_req_ids = [
+        f"{req_id_prefix}_prefill_{i}_" for i in range(len(prefill_lens))
+    ]
+    # Drop extra prefill requests the committable blocks cannot hold.
+    prefill_blocks: list[KVCacheBlocks] = []
+    for req_id, prefill_len in zip(prefill_req_ids, prefill_lens):
+        blocks = allocate_warmup_blocks(
+            model_runner,
+            kv_cache_manager,
+            Request(req_id, [0] * prefill_len, sampling_params, None),
+            prefill_len,
+        )
+        if blocks is None:
+            break
+        prefill_blocks.append(blocks)
+    if decode_prefill_blocks is None or decode_blocks is None or not prefill_blocks:
+        logger.warning(
+            "Skipping V2 mixed prefill+decode warmup because %d KV blocks cannot "
+            "hold its requests.",
+            kv_cache_manager.kv_cache_config.num_blocks,
+        )
+        return False
+    del prefill_req_ids[len(prefill_blocks) :], prefill_lens[len(prefill_blocks) :]
+    num_tokens = decode_scheduled_tokens + sum(prefill_lens)
+    _commit_held_blocks(model_runner, kv_cache_manager)
 
     decode_prefill_output = SchedulerOutput.make_empty()
     decode_prefill_output.num_spec_tokens_to_schedule = (
@@ -379,7 +260,7 @@ def run_mixed_prefill_decode_warmup(
             mm_features=[],
             sampling_params=sampling_params,
             pooling_params=None,
-            block_ids=blocks.alloc(decode_prefill_block_counts),
+            block_ids=decode_prefill_blocks.get_block_ids(),
             num_computed_tokens=0,
             lora_request=None,
             prefill_token_ids=decode_token_ids,
@@ -390,14 +271,11 @@ def run_mixed_prefill_decode_warmup(
     }
     decode_prefill_output.total_num_scheduled_tokens = decode_prompt_len
 
-    decode_new_blocks = blocks.alloc(decode_block_deltas)
     cached_decode_req = CachedRequestData.make_empty()
     cached_decode_req.req_ids = [decode_req_id]
     cached_decode_req.num_computed_tokens = [decode_prompt_len]
     cached_decode_req.num_output_tokens = [1]
-    cached_decode_req.new_block_ids = [
-        decode_new_blocks if any(decode_block_deltas) else None
-    ]
+    cached_decode_req.new_block_ids = [decode_blocks.get_block_ids(allow_none=True)]
 
     mixed_output = SchedulerOutput.make_empty()
     mixed_output.num_spec_tokens_to_schedule = (
@@ -419,8 +297,8 @@ def run_mixed_prefill_decode_warmup(
         mixed_output.scheduled_spec_decode_tokens = {
             req_id: [0] * num_spec_steps for req_id in decode_req_ids
         }
-    for req_id, prefill_len, block_counts in zip(
-        prefill_req_ids, prefill_lens, prefill_block_counts
+    for req_id, prefill_len, blocks in zip(
+        prefill_req_ids, prefill_lens, prefill_blocks
     ):
         prefill_token_ids = _warmup_token_ids(model_runner, prefill_len)
         mixed_output.scheduled_new_reqs.append(
@@ -430,7 +308,7 @@ def run_mixed_prefill_decode_warmup(
                 mm_features=[],
                 sampling_params=prefill_sampling_params,
                 pooling_params=None,
-                block_ids=blocks.alloc(block_counts),
+                block_ids=blocks.get_block_ids(),
                 num_computed_tokens=0,
                 lora_request=None,
                 prefill_token_ids=prefill_token_ids,
@@ -480,22 +358,28 @@ def run_context_prefill_warmup(
     if model_runner.is_pooling_model or context_len <= 0:
         return False
 
-    kv_cache_groups = model_runner.kv_cache_config.kv_cache_groups
-    block_count = _warmup_block_counter(model_runner)
-    block_counts = [block_count(context_len + query_len, g) for g in kv_cache_groups]
-    blocks = _WarmupBlockIds(model_runner)
     num_reqs = min(
         cdiv(num_context_tokens, context_len),
         _cap_num_warmup_reqs(model_runner, model_runner.max_num_reqs, query_len),
-        blocks.num_reqs_fitting(block_counts),
     )
-    if num_reqs < 1:
-        return False
-    blocks.ensure(num_reqs, block_counts)
-
-    req_ids = [f"_context_warmup_{i}_" for i in range(num_reqs)]
     token_ids = _warmup_token_ids(model_runner, context_len + query_len)
     sampling_params = SamplingParams(max_tokens=1, temperature=0.0)
+    kv_cache_manager = warmup_kv_cache_manager(
+        model_runner, num_committable_kv_blocks(model_runner)
+    )
+    # As many requests as the committable blocks can hold.
+    req_blocks: dict[str, KVCacheBlocks] = {}
+    for i in range(num_reqs):
+        request = Request(f"_context_warmup_{i}_", token_ids, sampling_params, None)
+        blocks = allocate_warmup_blocks(
+            model_runner, kv_cache_manager, request, len(token_ids)
+        )
+        if blocks is None:
+            break
+        req_blocks[request.request_id] = blocks
+    if not req_blocks:
+        return False
+    _commit_held_blocks(model_runner, kv_cache_manager)
     prefill_output = SchedulerOutput.make_empty()
     prefill_output.num_spec_tokens_to_schedule = (
         model_runner.vllm_config.num_scheduled_spec_tokens
@@ -507,18 +391,18 @@ def run_context_prefill_warmup(
             mm_features=[],
             sampling_params=sampling_params,
             pooling_params=None,
-            block_ids=blocks.alloc(block_counts),
+            block_ids=blocks.get_block_ids(),
             num_computed_tokens=context_len,
             lora_request=None,
             prefill_token_ids=token_ids,
         )
-        for req_id in req_ids
+        for req_id, blocks in req_blocks.items()
     ]
-    prefill_output.num_scheduled_tokens = dict.fromkeys(req_ids, query_len)
-    prefill_output.total_num_scheduled_tokens = num_reqs * query_len
+    prefill_output.num_scheduled_tokens = dict.fromkeys(req_blocks, query_len)
+    prefill_output.total_num_scheduled_tokens = len(req_blocks) * query_len
 
     cleanup_output = SchedulerOutput.make_empty()
-    cleanup_output.finished_req_ids = set(req_ids)
+    cleanup_output.finished_req_ids = set(req_blocks)
 
     model_runner.kv_connector.set_disabled(True)
     try:
@@ -687,8 +571,6 @@ def _warmup_kernels(
     # decode_query_len tokens on every decode step.
     decode_len = prompt_len + num_decode_steps * decode_query_len
 
-    kv_cache_groups = model_runner.kv_cache_config.kv_cache_groups
-
     # Encoder-decoder models: give each warmup request a dummy encoder input so
     # cross-attention warms up over a realistic, non-empty key sequence.
     # The dummy mm_feature is registered in the encoder cache and only its encoder
@@ -705,27 +587,11 @@ def _warmup_kernels(
             )
         ]
 
-    # Compute per-request block counts for each KV cache group.
-    block_count = _warmup_block_counter(model_runner)
-    prefill_block_counts = [block_count(prompt_len, s) for s in kv_cache_groups]
-    decode_block_counts = [block_count(decode_len, s) for s in kv_cache_groups]
-    blocks = _WarmupBlockIds(model_runner)
-
     num_reqs = _cap_num_warmup_reqs(
         model_runner,
         model_runner.scheduler_config.max_num_seqs,
         max(prompt_len, decode_query_len),
     )
-    block_tables = getattr(model_runner, "block_tables", None)
-    null_blocks = block_tables is not None and (
-        block_tables.redirect_writes_to_null_block
-    )
-    if any(decode_block_counts) and not null_blocks:
-        # Encoder-only models allocate no KV blocks, so this cap doesn't apply.
-        num_reqs = min(num_reqs, max(1, blocks.num_reqs_fitting(decode_block_counts)))
-        blocks.ensure(num_reqs, decode_block_counts)
-
-    req_ids = [f"_warmup_{i}_" for i in range(num_reqs)]
 
     # SamplingParams exercising all sampling features.
     if model_runner.is_pooling_model:
@@ -743,26 +609,55 @@ def _warmup_kernels(
         )
         pooling_params = None
 
+    kv_cache_manager = warmup_kv_cache_manager(
+        model_runner, num_committable_kv_blocks(model_runner)
+    )
+    # The requests that fit in the worst case: every one of them advancing
+    # decode_query_len tokens on every decode step.
+    requests: list[Request] = []
+    for i in range(num_reqs):
+        request = Request(
+            f"_warmup_{i}_",
+            prompt_token_ids,
+            sampling_params,
+            pooling_params,
+            mm_features=warmup_mm_features,
+        )
+        if (
+            allocate_warmup_blocks(model_runner, kv_cache_manager, request, decode_len)
+            is None
+        ):
+            break
+        requests.append(request)
+    if not requests:
+        logger.warning(
+            "Skipping kernel warmup because %d KV blocks cannot hold a request.",
+            kv_cache_manager.kv_cache_config.num_blocks,
+        )
+        return
+    _commit_held_blocks(model_runner, kv_cache_manager)
+    for request in requests:
+        kv_cache_manager.free(request)
+    num_reqs = len(requests)
+    req_ids = [request.request_id for request in requests]
+
     # The KV-block zeroing kernel is driven by the scheduler's
     # new_block_ids_to_zero, so none of the steps below reach it.
     if model_runner.kv_block_zeroer is not None:
         model_runner.kv_block_zeroer.warmup(model_runner.kv_cache_config.num_blocks)
 
     # Step 1: Prefill all requests with 1 + decode_query_len prompt tokens each.
-    new_reqs = [
-        NewRequestData.from_request(
-            Request(
-                req_ids[i],
-                prompt_token_ids,
-                sampling_params,
-                pooling_params,
-                mm_features=warmup_mm_features,
-            ),
-            block_ids=blocks.alloc(prefill_block_counts),
-            prefill_token_ids=prompt_token_ids,
+    new_reqs = []
+    for request in requests:
+        allocate_warmup_blocks(model_runner, kv_cache_manager, request, prompt_len)
+        new_reqs.append(
+            NewRequestData.from_request(
+                request,
+                block_ids=kv_cache_manager.get_block_ids(request.request_id),
+                prefill_token_ids=prompt_token_ids,
+            )
         )
-        for i in range(num_reqs)
-    ]
+        request.num_computed_tokens = prompt_len
 
     prefill_output = SchedulerOutput.make_empty()
     prefill_output.num_spec_tokens_to_schedule = num_spec_steps
@@ -794,36 +689,33 @@ def _warmup_kernels(
 
         worker_sample_tokens(grammar_output)
 
-        # Per-request state carried across the decode steps.
-        req_computed = [prompt_len] * num_reqs
-        req_blocks = [list(prefill_block_counts) for _ in range(num_reqs)]
-
         def _run_decode_step(indices: list[int], spec_flags: list[bool]) -> None:
             """Decode `indices`, spec-decoding the ones flagged in `spec_flags`."""
             cached_req_data = CachedRequestData.make_empty()
-            cached_req_data.req_ids = [req_ids[i] for i in indices]
-            cached_req_data.num_computed_tokens = [req_computed[i] for i in indices]
-            cached_req_data.num_output_tokens = [1] * len(indices)
-            cached_req_data.new_block_ids = []
-
             step_num_scheduled_tokens: dict[str, int] = {}
             step_spec_tokens: dict[str, list[int]] = {}
             for i, use_spec in zip(indices, spec_flags):
+                request = requests[i]
                 num_tokens = decode_query_len if use_spec else 1
-                after = req_computed[i] + num_tokens
-                deltas = [
-                    block_count(after, spec) - held
-                    for spec, held in zip(kv_cache_groups, req_blocks[i])
-                ]
-                cached_req_data.new_block_ids.append(
-                    blocks.alloc(deltas) if any(deltas) else None
+                new_blocks = allocate_warmup_blocks(
+                    model_runner, kv_cache_manager, request, num_tokens
                 )
-                req_blocks[i] = [
-                    held + delta for held, delta in zip(req_blocks[i], deltas)
-                ]
+                if new_blocks is None:
+                    # As in serving, a request that cannot grow sits the step out.
+                    continue
+                cached_req_data.req_ids.append(req_ids[i])
+                cached_req_data.num_computed_tokens.append(request.num_computed_tokens)
+                cached_req_data.num_output_tokens.append(1)
+                cached_req_data.new_block_ids.append(
+                    new_blocks.get_block_ids(allow_none=True)
+                )
+                request.num_computed_tokens += num_tokens
                 step_num_scheduled_tokens[req_ids[i]] = num_tokens
                 if use_spec:
                     step_spec_tokens[req_ids[i]] = [0] * num_spec_steps
+            if not step_num_scheduled_tokens:
+                return
+            _commit_held_blocks(model_runner, kv_cache_manager)
 
             decode_output = SchedulerOutput.make_empty()
             decode_output.num_spec_tokens_to_schedule = num_spec_steps
@@ -836,9 +728,6 @@ def _warmup_kernels(
 
             worker_execute_model(decode_output)
             worker_sample_tokens(None)
-
-            for i, use_spec in zip(indices, spec_flags):
-                req_computed[i] += decode_query_len if use_spec else 1
 
         all_indices = list(range(num_reqs))
         use_spec_decode = num_spec_steps > 0

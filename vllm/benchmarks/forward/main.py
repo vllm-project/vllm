@@ -195,11 +195,10 @@ def run_case(
     ):
         raise ValueError("Increase --max-model-len to leave room for draft lookahead.")
     num_blocks = kv_config.num_blocks_per_group()
-    # Block IDs are disjoint across groups, so each must exist in every group.
     batch = build_batch(
         case,
         kv_config.kv_cache_groups,
-        min(num_blocks),
+        kv_config.num_blocks,
         runner.model_config.get_vocab_size(),
         rng,
         dcp_size,

@@ -1011,24 +1011,9 @@ class KVCacheConfig:
             if group.host_resident
         )
 
-    @cached_property
-    def block_pool_ids(self) -> tuple[int, ...]:
-        """Block pool each cache group indexes; pool 0 holds `num_blocks`.
-
-        Block IDs are unique within a pool, not across pools.
-        """
-        return tuple(int(group.host_resident) for group in self.kv_cache_groups)
-
-    def pool_num_blocks(self, pool_id: int) -> int:
-        """Number of blocks in pool `pool_id`, null block included."""
-        if pool_id == 0:
-            return self.num_blocks
-        assert self.hisparse_host_num_blocks is not None
-        return self.hisparse_host_num_blocks
-
     def num_blocks_per_group(self, num_slabs: int | None = None) -> list[int]:
-        """Number of blocks in each group's cache, with pool 0 limited to its
-        first `num_slabs` slabs if given."""
+        """Number of blocks in each group's cache, with the device groups
+        limited to their first `num_slabs` slabs if given."""
         num_slabs = self.num_blocks if num_slabs is None else num_slabs
         host_num_blocks = self.hisparse_host_num_blocks
         return [
@@ -1042,7 +1027,8 @@ class KVCacheConfig:
         """Number of blocks addressable by the pool backing `tensor`."""
         if not tensor.host_resident:
             return self.num_blocks * tensor.blocks_per_slab
-        return self.pool_num_blocks(1)
+        assert self.hisparse_host_num_blocks is not None
+        return self.hisparse_host_num_blocks
 
     @property
     def has_mamba_layers(self) -> bool:

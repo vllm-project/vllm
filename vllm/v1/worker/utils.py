@@ -26,7 +26,9 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     MultipleOf,
 )
-from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy, resolve_dcp_kv_block_size
+from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -38,6 +40,7 @@ from vllm.v1.kv_cache_interface import (
     create_kv_cache_views,
     get_block_table_width,
 )
+from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
@@ -871,6 +874,48 @@ def copy_kv_cache_blocks_inplace(
     src, dst = async_tensor_h2d(indices_np, device=device).unbind(dim=1)
     for blocks in block_views:
         blocks[dst] = blocks[src]
+
+
+def warmup_kv_cache_manager(runner: Any, num_blocks: int) -> KVCacheManager:
+    """The scheduler's block allocator over the first `num_blocks` blocks, for
+    hand-built scheduler outputs to hold the blocks that serving would."""
+    vllm_config = runner.vllm_config
+    kv_cache_config = replace(runner.kv_cache_config, num_blocks=num_blocks)
+    dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+    block_size = math.lcm(
+        *(
+            resolve_dcp_kv_block_size(group, dcp_world_size)
+            for group in kv_cache_config.kv_cache_groups
+        )
+    )
+    kv_cache_manager = KVCacheManager(
+        kv_cache_config,
+        runner.max_model_len,
+        block_size,
+        block_size,
+        max_in_flight_tokens=vllm_config.max_in_flight_tokens,
+        enable_caching=False,
+        dcp_world_size=dcp_world_size,
+    )
+    if kv_cache_config.hisparse_host_num_blocks is not None:
+        get_hisparse_coordinator(kv_cache_manager)
+    return kv_cache_manager
+
+
+def allocate_warmup_blocks(
+    runner: Any, kv_cache_manager: KVCacheManager, request: Request, num_tokens: int
+) -> KVCacheBlocks | None:
+    """The blocks the scheduler would newly give `request` to compute `num_tokens`
+    more, or None if they do not fit. The caller advances the request."""
+    return kv_cache_manager.allocate_slots(
+        request,
+        num_tokens,
+        num_lookahead_tokens=runner.vllm_config.num_lookahead_tokens,
+        # Cross-attention blocks come with the request's first step.
+        num_encoder_tokens=0
+        if request.num_computed_tokens
+        else getattr(runner.model_state, "max_encoder_len", 0),
+    )
 
 
 def is_uniform_query_len(num_reqs: int, num_tokens: int, max_query_len: int) -> bool:
