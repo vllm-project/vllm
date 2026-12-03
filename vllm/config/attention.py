@@ -7,11 +7,8 @@ from typing import Any, Literal
 from pydantic import Field, field_validator
 
 from vllm.config.utils import CompileFactors, config, get_compile_factors
-from vllm.logger import init_logger
 from vllm.v1.attention.backends.mla.prefill.registry import MLAPrefillBackendEnum
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-
-logger = init_logger(__name__)
 
 IndexerKVDType = Literal["auto", "bf16", "fp8", "mxfp4", "nvfp4"]
 MiniMaxM3MSADecodeBackend = Literal["triton", "cutlass"]
@@ -94,6 +91,10 @@ class AttentionConfig:
     use_prefill_query_quantization: bool = False
     """If set, quantize query for attention in prefill."""
 
+    flashinfer_paged_backend: Literal["trtllm-gen", "cake"] = "trtllm-gen"
+    """FlashInfer backend of the FLASHINFER backend's paged TRTLLM decode and
+    prefill calls. Set to "cake" by `--attention-backend CAKE`."""
+
     trtllm_ragged_backend: Literal["trtllm-gen", "cute-dsl"] = "trtllm-gen"
     """Kernel backend for cached-context TRTLLM_RAGGED MLA prefill.
     CuTe DSL requires FP8 queries for head dimension 192 and does not support
@@ -131,12 +132,14 @@ class AttentionConfig:
 
     indexer_logits_dtype: Literal["auto", "float32", "bfloat16"] = "auto"
     """Output dtype of DeepGEMM's dense MQA-logits kernels in the DeepSeek
-    sparse-attention indexer. "auto" (default) picks the model's default:
-    "bfloat16" for DeepSeek-V3.2 and DeepSeek-V4 on SM100, "float32" otherwise.
+    sparse-attention indexer, also used by Kimi K3. "auto" (default) picks the
+    model's default: "bfloat16" for DeepSeek-V3.2 and DeepSeek-V4 on SM100,
+    "float32" otherwise (Kimi K3 included).
     "float32" reduces the head-weighted scores in FP32 and feeds them to the
     top-k as is. "bfloat16" halves the logits memory; on SM100 it also reduces
-    in BF16 with BF16 head weights and lets the DeepSelect top-k rank the
-    logits directly, while other top-k kernels read an FP32 copy. The sparse
+    in BF16 with BF16 head weights and lets the top-k kernels that take BF16
+    rank the logits directly (DeepSelect; in decode also the cooperative and
+    persistent kernels), while the others read an FP32 copy. The sparse
     MQA-logits path (`indexer_sparse_logits`) emits BF16 on SM100 and FP32
     on SM90 and ROCm, independently of this setting."""
 
@@ -146,11 +149,31 @@ class AttentionConfig:
     for its slice of the tokens with all heads, and all-to-all exchanges move
     the query and the attention output between the layouts. Applies to steps
     with at least `sparse_mla_shard_q_min_tokens` prefill tokens on the
-    FlashInfer sparse MLA backend, or on FlashMLA sparse with an FP8 DeepSeek
-    KV cache, without PCP or HiSparse. Under DCP (on FlashInfer and SM100, with
+    FlashInfer sparse MLA or FlashAttention sparse MLA backend, or on FlashMLA
+    sparse with an FP8 DeepSeek KV cache, without PCP or HiSparse.
+    Under DCP (on FlashInfer and SM100, with
     the DCP group equal to the TP group), each rank attends a gathered copy of
     its tokens' context instead of the DCP-local cache. A mixed step's decode
-    tokens stay sharded by head (on the DCP path under DCP)."""
+    tokens stay sharded by head in the default mode (on the DCP path under
+    DCP). On ROCm, models that opt in (currently HY4) shard on
+    `ROCM_AITER_MLA_SPARSE` with an `fp8_ds_mla` KV cache or
+    `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1`, and only with fewer than 16
+    local heads (e.g. HY4 at TP8). DeepSeek-V4.1 on ROCm shards only its
+    indexer prefill this way and all-gathers the top-k back, with its
+    attention sharded by head."""
+
+    sparse_mla_shard_q_mode: Literal["default", "fuse_sp"] = "default"
+    """ShardQ projection and communication mode. "default" uses head-sharded
+    projections followed by query and output all-to-all exchanges. "fuse_sp"
+    keeps contiguous SP input shards through the projections on the NVIDIA
+    DeepSeek-V3.2 / GLM DSA path with `use_sequence_parallel_moe`, PP=1, and
+    DCP=1: Q weights are replicated, compact KV and indexer K inputs are
+    gathered for complete caches, and only the attention output is exchanged.
+    Mixed steps then shard decode rows by token too. This trades additional
+    Q/UK weight memory and less balanced causal indexer work for eliminating
+    the hidden-state all-gather and query all-to-all. Requires
+    `sparse_mla_shard_q=True`; unsupported configurations and ineligible
+    steps retain the default path."""
 
     sparse_mla_shard_q_min_tokens: int = Field(default=1024, ge=1)
     """Minimum number of tokens after a step's decodes (requests of at most
@@ -208,7 +231,7 @@ class AttentionConfig:
 
     flex_attn_kv_block_size: int | None = None
     """Logical KV block size for the flex attention block mask.
-    Must be a power of 2 and divisible by flex_attn_block_n.
+    Must be a multiple of 16 and divisible by flex_attn_block_n.
     If None, uses the KV cache block size for paged KV attention and 128
     for encoder-only attention."""
 
@@ -222,6 +245,9 @@ class AttentionConfig:
             # The alias selects only MiniMax's sparse decode kernel. Dense
             # layers still use the platform's normal automatic backend.
             self.backend = None
+        if self.backend == AttentionBackendEnum.CAKE:
+            self.flashinfer_paged_backend = "cake"
+            self.backend = AttentionBackendEnum.FLASHINFER
         if AttentionBackendEnum.TORCH_SDPA in (
             self.backend,
             *self.backend_per_kind.values(),
