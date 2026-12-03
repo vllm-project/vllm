@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import math
 import queue
 import threading
-from collections import OrderedDict, defaultdict
+from collections import defaultdict
 from collections.abc import Callable
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -25,6 +24,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_connector import (
     MoRIIOConnector,
     MoRIIOConnectorWorker,
+    _ReadLeaseWorker,
     get_moriio_expected_ack_count,
     get_moriio_remote_tp_rank,
     resolve_moriio_transfer_ack,
@@ -275,9 +275,7 @@ def test_worker_get_finished_counts_structured_release_fan_in():
     worker._completed_consumer_notifications = set()
     worker._completed_notification_owners = {}
     worker._pending_unmapped_acks = []
-    worker._reqs_to_send = {}
-    worker._next_read_lease_expiry = math.inf
-    worker._expired_read_leases = OrderedDict()
+    worker._read_leases = _ReadLeaseWorker(60.0)
 
     assert worker.get_finished() == (set(), set())
     assert worker._consumer_notification_counts == {"tx-fanin": 1}
@@ -303,9 +301,7 @@ def test_worker_reports_unexpected_heartbeat_exit(exit_kind):
         shutdown=lambda: None,
     )
     worker._pending_unmapped_acks = []
-    worker._reqs_to_send = {}
-    worker._next_read_lease_expiry = math.inf
-    worker._expired_read_leases = OrderedDict()
+    worker._read_leases = _ReadLeaseWorker(60.0)
     worker._consumer_notification_counts = {}
     worker._completed_consumer_notifications = set()
     worker._completed_notification_owners = {}
@@ -807,8 +803,6 @@ def _consumer_worker(events: list[str], mode: MoRIIOMode) -> MoRIIOConnectorWork
     worker._remote_agents = {}
     worker._ready_requests = queue.Queue()
     worker.load_ready_flag = {}
-    worker._reqs_to_send = {}
-    worker._next_read_lease_expiry = math.inf
     worker._eager_handshake_all_dp_ranks = lambda metadata: set()  # type: ignore[method-assign]
     worker._read_blocks_for_req = lambda req_id, meta: events.append(f"read:{req_id}")  # type: ignore[method-assign]
     worker._await_reads_issued_this_step = lambda: None  # type: ignore[method-assign]
@@ -834,19 +828,21 @@ def test_producer_start_load_kv_posts_no_read(stream_events):
     worker = MoRIIOConnectorWorker.__new__(MoRIIOConnectorWorker)
     worker.mode = MoRIIOMode.READ
     worker.is_producer = True
-    worker.mode = MoRIIOMode.READ
     worker._reads_issued_this_step = []
     worker._consumer_notification_counts = {}
     worker._completed_consumer_notifications = set()
-    worker._reqs_to_send = {}
-    worker._next_read_lease_expiry = math.inf
+    worker._read_leases = _ReadLeaseWorker(60.0)
     worker._completed_notification_owners = {}
     wrapper = RecordingWrapper()
     worker.moriio_wrapper = wrapper
 
-    metadata = MoRIIOConnectorMetadata()
-    metadata.order_reads_after_compute_stream = True
-    worker.start_load_kv(metadata)
+    worker.start_load_kv(
+        SimpleNamespace(
+            transfer_id_to_request_id={},
+            reqs_to_send={},
+            order_reads_after_compute_stream=True,
+        )
+    )
 
     assert worker._reads_issued_this_step == []
     assert wrapper.async_waited is True

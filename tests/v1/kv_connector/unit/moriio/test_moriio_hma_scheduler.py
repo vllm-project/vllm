@@ -99,8 +99,7 @@ class _FakeScheduler(moriio_connector.MoRIIOConnectorScheduler):  # type: ignore
         self._failed_read_block_ids_to_zero: set[int] = set()
         self._mamba_block_size = 16
         self._is_hma_required = False
-        self._read_leases = {}
-        self._final_read_lease_renewals = []
+        self._read_leases = moriio_connector._ReadLeaseScheduler()
         self.kv_cache_config = SimpleNamespace(
             kv_cache_groups=[None, None],
             select_transfer_block_ids=lambda block_ids: tuple(block_ids),
@@ -1918,7 +1917,9 @@ def test_truncate_mamba_request_noop_for_single_token_prompt():
 )
 def test_read_matches_only_requests_with_pending_remote_prefill(params, expected):
     scheduler = _FakeScheduler(is_producer=False, mode=MoRIIOMode.READ)
-    request = SimpleNamespace(num_prompt_tokens=32, kv_transfer_params=params)
+    request = SimpleNamespace(
+        request_id="r", num_prompt_tokens=32, kv_transfer_params=params
+    )
 
     assert scheduler.get_num_new_matched_tokens(request, 0) == expected
 
@@ -1982,6 +1983,7 @@ def test_read_rematch_after_alloc_keeps_queued_transfer():
 def test_get_num_new_matched_tokens_read_recomputes_last_token():
     sched = _FakeScheduler(is_producer=False, mode=MoRIIOMode.READ, _has_mamba=True)
     req = SimpleNamespace(
+        request_id="r",
         num_prompt_tokens=10,
         prompt_token_ids=list(range(10)),
         kv_transfer_params={"do_remote_prefill": True},
@@ -1995,6 +1997,7 @@ def test_get_num_new_matched_tokens_read_recomputes_last_token():
 def test_get_num_new_matched_tokens_write_plain_keeps_all_tokens():
     sched = _FakeScheduler(is_producer=False, mode=MoRIIOMode.WRITE, _has_mamba=False)
     req = SimpleNamespace(
+        request_id="r",
         num_prompt_tokens=10,
         prompt_token_ids=list(range(10)),
         kv_transfer_params={"do_remote_prefill": True},
@@ -2043,6 +2046,7 @@ def test_get_num_new_matched_tokens_supports_embeds_only_prompts(
 ):
     sched = _FakeScheduler(is_producer=False, mode=mode, _has_mamba=True)
     req = SimpleNamespace(
+        request_id="r",
         num_prompt_tokens=10,
         prompt_token_ids=None,
         prompt_embeds=object(),

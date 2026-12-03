@@ -537,7 +537,7 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
         # do not keep the engine busy: a pause would never complete, since its
         # queued requests are never allocated. While paused they are not renewed,
         # and a request whose lease lapsed recomputes instead of reading.
-        return bool(scheduler._final_read_lease_renewals)
+        return scheduler._read_leases.has_final_renewals()
 
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
         return self._kv_cache_config.transfer_group_ids
@@ -612,6 +612,239 @@ def _validate_mamba_specs(specs: Collection[MambaSpec]) -> MambaSpec | None:
             "to use the same cache spec"
         )
     return reference
+
+
+@dataclasses.dataclass(slots=True)
+class _ReadLeaseScheduler:
+    """READ decode's leases on the prefill blocks of requests it has not read.
+
+    A request's lease is tracked from admission (`track`) and renewed every
+    lease / READ_LEASE_RENEWALS_PER_LEASE (`renewals`) until its blocks are
+    allocated (`take`), which sends one last renewal to cover the read, or it
+    finishes (`forget`). A request whose lease may have lapsed is computed
+    locally instead of read (`has_lapsed`).
+    """
+
+    _leases: dict[ReqId, ReadLease] = dataclasses.field(default_factory=dict)
+    # The last renewals of requests allocated this step.
+    _final: list[tuple[ReadLeaseTarget, TransferId]] = dataclasses.field(
+        default_factory=list
+    )
+    _last_renewal: float = 0.0
+
+    def track(self, request: "Request") -> None:
+        """Only prefills that advertise `remote_lease_duration` understand
+        renewals; an older one would drop its notify listener on the message.
+        """
+        params = request.kv_transfer_params
+        if not (
+            params
+            and params.get("do_remote_prefill")
+            and params.get("remote_lease_duration")
+            and params.get("transfer_id")
+        ):
+            return
+        try:
+            lease_duration = float(params["remote_lease_duration"])
+            if not math.isfinite(lease_duration) or lease_duration <= 0:
+                raise ValueError(f"invalid remote_lease_duration {lease_duration}")
+            peer_zmq = get_peer_zmq_from_request_id(
+                request.request_id, is_producer=False
+            )
+            if peer_zmq is not None:
+                host, _, notify_port = parse_moriio_zmq_address(peer_zmq)
+            else:
+                host = params["remote_host"]
+                notify_port = int(params["remote_notify_port"])
+            if not host:
+                raise ValueError("empty remote_host")
+            target = ReadLeaseTarget(
+                host=host,
+                notify_port=notify_port,
+                dp_rank=int(params.get("remote_dp_rank") or 0),
+                tp_size=int(params.get("remote_tp_size") or params.get("tp_size") or 0),
+                lease_duration=lease_duration,
+            )
+        except (KeyError, TypeError, ValueError):
+            logger.debug(
+                "Not renewing the READ lease of request %s: no prefill address "
+                "or lease duration",
+                request.request_id,
+            )
+            return
+        now = time.perf_counter()
+        self._leases[request.request_id] = ReadLease(
+            target, params["transfer_id"], tracked_at=now, renewed_at=now
+        )
+
+    def has_lapsed(self, request_id: ReqId) -> bool:
+        """Whether the prefill may have freed this request's blocks.
+
+        Renewals only go out while the engine steps (not while paused). A renewal
+        extends the lease to READ_LEASE_EXTENSION_FRACTION of its length; one
+        renewal interval of that is kept as a margin for the final renewal that
+        covers the read. The renewal cap ends the lease regardless, so a request
+        is not read within a lease (at most half the cap) of it.
+        """
+        lease = self._leases.get(request_id)
+        if lease is None:
+            return False
+        if lease.lapsed:
+            return True
+        duration = lease.target.lease_duration
+        now = time.perf_counter()
+        renewal_gap = now - lease.renewed_at
+        held = now - lease.tracked_at
+        if renewal_gap < duration * (
+            MoRIIOConstants.READ_LEASE_EXTENSION_FRACTION
+            - 1 / MoRIIOConstants.READ_LEASE_RENEWALS_PER_LEASE
+        ) and held < MoRIIOConstants.VLLM_MORI_READ_ABORT_REQUEST_TIMEOUT - min(
+            duration, MoRIIOConstants.VLLM_MORI_READ_ABORT_REQUEST_TIMEOUT / 2
+        ):
+            return False
+        logger.warning(
+            "READ lease of request %s may have lapsed (last renewed %.0fs ago, "
+            "held %.0fs); computing its prompt locally instead of reading it.",
+            request_id,
+            renewal_gap,
+            held,
+        )
+        lease.lapsed = True
+        return True
+
+    def take(self, request_id: ReqId) -> None:
+        """Stop renewing an allocated request. Its read is posted this step, so
+        one last renewal covers it, unless the lease may have lapsed."""
+        lease = self._leases.pop(request_id, None)
+        if lease is not None and not lease.lapsed:
+            self._final.append((lease.target, lease.transfer_id))
+
+    def forget(self, request_id: ReqId) -> None:
+        self._leases.pop(request_id, None)
+
+    def has_final_renewals(self) -> bool:
+        return bool(self._final)
+
+    def renewals(self) -> dict[ReadLeaseTarget, list[TransferId]]:
+        """This step's renewals: those of the requests allocated this step, and
+        every tracked lease every lease / READ_LEASE_RENEWALS_PER_LEASE."""
+        renewals: dict[ReadLeaseTarget, list[TransferId]] = {}
+        for target, transfer_id in self._final:
+            renewals.setdefault(target, []).append(transfer_id)
+        self._final.clear()
+        if not self._leases:
+            return renewals
+        now = time.perf_counter()
+        interval = (
+            min(lease.target.lease_duration for lease in self._leases.values())
+            / MoRIIOConstants.READ_LEASE_RENEWALS_PER_LEASE
+        )
+        renew_all = now - self._last_renewal >= interval
+        if renew_all:
+            self._last_renewal = now
+        for req_id, lease in self._leases.items():
+            # A renewal cannot revive a lease that may have lapsed (e.g. during
+            # a pause): prefill ignores it, so the request must recompute.
+            if (lease.renewed and not renew_all) or self.has_lapsed(req_id):
+                continue
+            renewals.setdefault(lease.target, []).append(lease.transfer_id)
+            lease.renewed_at, lease.renewed = now, True
+        return renewals
+
+
+@dataclasses.dataclass(slots=True)
+class _ReadLeaseWorker:
+    """READ prefill's leases on the blocks of requests decode has not released.
+
+    A lease starts when the worker learns of the request (`start`), decode's
+    renewals extend it (`renew`), and decode's release ends it. A lease that
+    expires unrenewed frees the blocks (`reap`), and a release arriving after
+    that is dropped (`released_late`).
+    """
+
+    duration: float
+    # Lease expiry (this worker's perf_counter) of each unreleased request.
+    _expiries: dict[ReqId, float] = dataclasses.field(default_factory=dict)
+    # No lease in `_expiries` expires before this.
+    _next_expiry: float = math.inf
+    # Transfers whose lease expired before decode released them.
+    _expired: OrderedDict[TransferId, None] = dataclasses.field(
+        default_factory=OrderedDict
+    )
+
+    def start(self, req_ids: Collection[ReqId]) -> None:
+        if not req_ids:
+            return
+        expiry = time.perf_counter() + self.duration
+        for req_id in req_ids:
+            self._expiries[req_id] = expiry
+        self._next_expiry = min(self._next_expiry, expiry)
+
+    def renew(
+        self,
+        transfer_ids: Collection[TransferId],
+        transfer_id_to_request_id: dict[TransferId, ReqId],
+    ) -> None:
+        if not transfer_ids:
+            return
+        expiry = time.perf_counter() + (
+            self.duration * MoRIIOConstants.READ_LEASE_EXTENSION_FRACTION
+        )
+        for transfer_id in transfer_ids:
+            req_id = transfer_id_to_request_id.get(transfer_id)
+            if req_id in self._expiries:
+                self._expiries[req_id] = max(self._expiries[req_id], expiry)
+
+    def released_late(self, transfer_id: TransferId) -> bool:
+        if transfer_id not in self._expired:
+            return False
+        logger.warning(
+            "Decode released transfer %s after its READ lease expired; unless "
+            "it computed the request locally, it may have read reused blocks.",
+            transfer_id,
+        )
+        return True
+
+    def reap(
+        self,
+        done_sending: set[ReqId],
+        transfer_id_to_request_id: dict[TransferId, ReqId],
+    ) -> None:
+        """Add the requests whose lease expired to `done_sending`.
+
+        Renewals only move expiries later, so the leases are scanned only once
+        `_next_expiry` is due, not on every poll. Entries the scheduler no
+        longer maps were released (or capped) there.
+        """
+        for req_id in done_sending:
+            self._expiries.pop(req_id, None)
+        now = time.perf_counter()
+        if now < self._next_expiry:
+            return
+        transfer_ids = {req: tid for tid, req in transfer_id_to_request_id.items()}
+        expired: list[ReqId] = []
+        self._next_expiry = math.inf
+        for req_id, expiry in list(self._expiries.items()):
+            transfer_id = transfer_ids.get(req_id)
+            if transfer_id is None:
+                del self._expiries[req_id]
+                continue
+            if now < expiry:
+                self._next_expiry = min(self._next_expiry, expiry)
+                continue
+            del self._expiries[req_id]
+            done_sending.add(req_id)
+            self._expired[transfer_id] = None
+            while len(self._expired) > _MAX_EXPIRED_READ_LEASES:
+                self._expired.popitem(last=False)
+            expired.append(req_id)
+        if expired:
+            logger.warning(
+                "READ leases of %d request(s) expired before decode released "
+                "them; freeing their blocks (e.g. %s).",
+                len(expired),
+                expired[0],
+            )
 
 
 class MoRIIOConnectorScheduler:
@@ -831,11 +1064,8 @@ class MoRIIOConnectorScheduler:
                 "defer_timeout", MoRIIOConstants.DEFAULT_DEFER_TIMEOUT
             )
         )
-        # READ decode: prefill leases renewed until the request is read, and the
-        # last renewal of requests allocated this step.
-        self._read_leases: dict[ReqId, ReadLease] = {}
-        self._final_read_lease_renewals: list[tuple[ReadLeaseTarget, TransferId]] = []
-        self._last_read_lease_renewal = 0.0
+        # Used by a READ decode only.
+        self._read_leases = _ReadLeaseScheduler()
         # Buffer for early ACKs that arrive before request_finished.
         self._pending_sent_acks: dict[ReqId, float] = {}
         self._unfinished_write_sends: set[ReqId] = set()
@@ -941,7 +1171,7 @@ class MoRIIOConnectorScheduler:
                 num_external_tokens = max(num_external_tokens - 1, 0)
             return num_external_tokens, num_external_tokens > 0
 
-        if self._read_leases and self._read_lease_has_lapsed(request.request_id):
+        if self._read_leases.has_lapsed(request.request_id):
             # The prefill may have freed and reused the blocks: compute locally.
             return 0, False
 
@@ -963,97 +1193,13 @@ class MoRIIOConnectorScheduler:
         the full length. On a full hit that leaves `num_computed_tokens ==
         num_tokens` and trips the scheduler's `num_new_tokens > 0` assert.
         """
-        if not self.is_producer:
-            self._track_read_lease(request)
-            return
-        if not self._has_mamba:
+        if self.mode == MoRIIOMode.READ and not self.is_producer:
+            self._read_leases.track(request)
+        if not (self.is_producer and self._has_mamba):
             return
         params = request.kv_transfer_params
         if params is not None and params.get("do_remote_decode"):
             self._truncate_mamba_request_for_prefill(request)
-
-    def _track_read_lease(self, request: "Request") -> None:
-        """Renew the prefill's READ lease on this request until decode reads it.
-
-        Only prefills that advertise `remote_lease_duration` understand
-        renewals; an older one would drop its notify listener on the message.
-        """
-        params = request.kv_transfer_params
-        if (
-            self.mode != MoRIIOMode.READ
-            or not params
-            or not params.get("do_remote_prefill")
-            or not params.get("remote_lease_duration")
-            or not params.get("transfer_id")
-        ):
-            return
-        try:
-            lease_duration = float(params["remote_lease_duration"])
-            if not math.isfinite(lease_duration) or lease_duration <= 0:
-                raise ValueError(f"invalid remote_lease_duration {lease_duration}")
-            peer_zmq = get_peer_zmq_from_request_id(
-                request.request_id, is_producer=False
-            )
-            if peer_zmq is not None:
-                host, _, notify_port = parse_moriio_zmq_address(peer_zmq)
-            else:
-                host = params["remote_host"]
-                notify_port = int(params["remote_notify_port"])
-            if not host:
-                raise ValueError("empty remote_host")
-            target = ReadLeaseTarget(
-                host=host,
-                notify_port=notify_port,
-                dp_rank=int(params.get("remote_dp_rank") or 0),
-                tp_size=int(params.get("remote_tp_size") or params.get("tp_size") or 0),
-                lease_duration=lease_duration,
-            )
-        except (KeyError, TypeError, ValueError):
-            logger.debug(
-                "Not renewing the READ lease of request %s: no prefill address "
-                "or lease duration",
-                request.request_id,
-            )
-            return
-        now = time.perf_counter()
-        self._read_leases[request.request_id] = ReadLease(
-            target, params["transfer_id"], tracked_at=now, renewed_at=now
-        )
-
-    def _read_lease_has_lapsed(self, request_id: ReqId) -> bool:
-        """Whether the prefill may have freed this request's blocks.
-
-        Renewals only go out while the engine steps (not while paused). A renewal
-        extends the lease to READ_LEASE_EXTENSION_FRACTION of its length; one
-        renewal interval of that is kept as a margin for the final renewal that
-        covers the read. The renewal cap ends the lease regardless, so a request
-        is not read within a lease (at most half the cap) of it.
-        """
-        lease = self._read_leases.get(request_id)
-        if lease is None:
-            return False
-        if lease.lapsed:
-            return True
-        duration = lease.target.lease_duration
-        now = time.perf_counter()
-        renewal_gap = now - lease.renewed_at
-        held = now - lease.tracked_at
-        if renewal_gap < duration * (
-            MoRIIOConstants.READ_LEASE_EXTENSION_FRACTION
-            - 1 / MoRIIOConstants.READ_LEASE_RENEWALS_PER_LEASE
-        ) and held < MoRIIOConstants.VLLM_MORI_READ_ABORT_REQUEST_TIMEOUT - min(
-            duration, MoRIIOConstants.VLLM_MORI_READ_ABORT_REQUEST_TIMEOUT / 2
-        ):
-            return False
-        logger.warning(
-            "READ lease of request %s may have lapsed (last renewed %.0fs ago, "
-            "held %.0fs); computing its prompt locally instead of reading it.",
-            request_id,
-            renewal_gap,
-            held,
-        )
-        lease.lapsed = True
-        return True
 
     def _truncate_mamba_request_for_prefill(self, request: "Request") -> None:
         """P-side only: drop the last prompt token so the prefiller computes
@@ -1237,15 +1383,6 @@ class MoRIIOConnectorScheduler:
         )
         request_id = request.request_id
         self.map_request_id(request_id, transfer_id)
-        lease = None
-        if self.mode == MoRIIOMode.READ and not self.is_producer:
-            lease = self._read_leases.get(request_id)
-            if lease is not None and not lease.lapsed:
-                del self._read_leases[request_id]
-                # The read is posted this step; one last renewal covers it.
-                self._final_read_lease_renewals.append(
-                    (lease.target, lease.transfer_id)
-                )
         if (
             not self.is_producer
             and self.mode == MoRIIOMode.WRITE
@@ -1264,6 +1401,7 @@ class MoRIIOConnectorScheduler:
 
         if params is not None and params.get("do_remote_prefill"):
             if self.mode == MoRIIOMode.READ:
+                self._read_leases.take(request.request_id)
                 if remote_block_ids := params.get("remote_block_ids"):
                     # remote_engine_id is returned by the prefill's request_finished.
                     # host/ports come from the request_id (parsed in add_new_req).
@@ -1377,10 +1515,6 @@ class MoRIIOConnectorScheduler:
                                     adjusted_remote_block_ids.append(aligned_remote)
                                 local_block_ids = aligned_local_block_ids
                         else:
-                            if lease is not None and lease.lapsed:
-                                # The prefill may have reused the blocks: read
-                                # nothing, only release them.
-                                del self._read_leases[request.request_id]
                             # A read here would race the forward. One empty
                             # list per group still lets the worker release P.
                             local_block_ids = [[] for _ in remote_block_ids]
@@ -1758,7 +1892,7 @@ class MoRIIOConnectorScheduler:
 
         meta.reqs_to_send = self._reqs_need_send
         if self.mode == MoRIIOMode.READ and not self.is_producer:
-            self._package_read_lease_renewals(meta)
+            meta.read_lease_renewals = self._read_leases.renewals()
         meta.reqs_to_abort = self._reqs_need_abort
         self._reqs_need_abort = {}
 
@@ -1776,32 +1910,6 @@ class MoRIIOConnectorScheduler:
         self._reqs_need_send = {}
 
         return meta
-
-    def _package_read_lease_renewals(self, meta: MoRIIOConnectorMetadata) -> None:
-        """Renew the leases of requests read this step, and every tracked READ
-        lease every lease / renewals-per-lease."""
-        for target, transfer_id in self._final_read_lease_renewals:
-            meta.read_lease_renewals.setdefault(target, []).append(transfer_id)
-        self._final_read_lease_renewals.clear()
-        if not self._read_leases:
-            return
-        now = time.perf_counter()
-        interval = (
-            min(lease.target.lease_duration for lease in self._read_leases.values())
-            / MoRIIOConstants.READ_LEASE_RENEWALS_PER_LEASE
-        )
-        renew_all = now - self._last_read_lease_renewal >= interval
-        if renew_all:
-            self._last_read_lease_renewal = now
-        for req_id, lease in self._read_leases.items():
-            # A renewal cannot revive a lease that may have lapsed (e.g. during
-            # a pause): prefill ignores it, so the request must recompute.
-            if (lease.renewed and not renew_all) or self._read_lease_has_lapsed(req_id):
-                continue
-            meta.read_lease_renewals.setdefault(lease.target, []).append(
-                lease.transfer_id
-            )
-            lease.renewed_at, lease.renewed = now, True
 
     def shutdown(self):
         for path, sock in self.paths.items():
@@ -1910,7 +2018,7 @@ class MoRIIOConnectorScheduler:
         if not self.is_producer:
             transfer_id = params.get("transfer_id") if params else None
             if self.mode == MoRIIOMode.READ:
-                self._read_leases.pop(request_id, None)
+                self._read_leases.forget(request_id)
             owner = (
                 self.transfer_id_to_request_id.get(transfer_id)
                 if transfer_id is not None
@@ -2441,12 +2549,8 @@ class MoRIIOConnectorWorker:
         # This step's posted reads, awaited in start_load_kv before the forward.
         self._reads_issued_this_step: list = []
 
-        # READ: lease expiry (this worker's perf_counter) of unreleased requests.
-        self._reqs_to_send: dict[ReqId, float] = {}
-        # No lease in `_reqs_to_send` expires before this.
-        self._next_read_lease_expiry = math.inf
-        # Transfers whose lease expired before decode released them.
-        self._expired_read_leases: OrderedDict[TransferId, None] = OrderedDict()
+        # Used by a READ prefill only.
+        self._read_leases = _ReadLeaseWorker(self.moriio_config.defer_timeout)
 
         # Background thread for handling new handshake requests.
         self._moriio_handshake_listener_t: threading.Thread | None = None
@@ -3395,7 +3499,10 @@ class MoRIIOConnectorWorker:
 
         if self.is_producer:
             if self.mode == MoRIIOMode.READ:
-                self._renew_read_leases()
+                self._read_leases.renew(
+                    self.moriio_wrapper.pop_renewed_lease_transfer_ids(),
+                    self.transfer_id_to_request_id,
+                )
             # pop_finished_req_ids returns release ACKs sent by decode. Keep
             # duplicate ACKs because heterogeneous TP can fan multiple decode
             # ranks into one prefill rank for the same transfer_id.
@@ -3410,16 +3517,9 @@ class MoRIIOConnectorWorker:
             resolved_transfer_ids: set[TransferId] = set()
             for ack in finished_acks:
                 transfer_id = ack if isinstance(ack, str) else ack.transfer_id
-                if (
-                    self.mode == MoRIIOMode.READ
-                    and transfer_id in self._expired_read_leases
+                if self.mode == MoRIIOMode.READ and self._read_leases.released_late(
+                    transfer_id
                 ):
-                    logger.warning(
-                        "Decode released transfer %s after its READ lease "
-                        "expired; unless it computed the request locally, it "
-                        "may have read reused blocks.",
-                        transfer_id,
-                    )
                     continue
                 if transfer_id not in self.transfer_id_to_request_id:
                     # Mapping not populated yet -- buffer and retry next tick,
@@ -3444,7 +3544,7 @@ class MoRIIOConnectorWorker:
                 for xfer_id in resolved_transfer_ids
             }
             if self.mode == MoRIIOMode.READ:
-                self._reap_expired_read_leases(done_sending)
+                self._read_leases.reap(done_sending, self.transfer_id_to_request_id)
         else:
             if self.mode == MoRIIOMode.WRITE:
                 fresh = self.moriio_wrapper.pop_finished_write_req_ids()
@@ -3473,56 +3573,6 @@ class MoRIIOConnectorWorker:
             self._unmatched_write_completions -= matched_xfer_ids
 
         return done_sending, done_recving
-
-    def _renew_read_leases(self) -> None:
-        renewed = self.moriio_wrapper.pop_renewed_lease_transfer_ids()
-        if not renewed:
-            return
-        expiry = time.perf_counter() + (
-            self.moriio_config.defer_timeout
-            * MoRIIOConstants.READ_LEASE_EXTENSION_FRACTION
-        )
-        for transfer_id in renewed:
-            req_id = self.transfer_id_to_request_id.get(transfer_id)
-            if req_id in self._reqs_to_send:
-                self._reqs_to_send[req_id] = max(self._reqs_to_send[req_id], expiry)
-
-    def _reap_expired_read_leases(self, done_sending: set[ReqId]) -> None:
-        """Release READ blocks decode stopped leasing, into `done_sending`.
-
-        Renewals only move expiries later, so the leases are scanned only once
-        `_next_read_lease_expiry` is due, not on every poll. Entries the
-        scheduler no longer maps were released (or capped) there.
-        """
-        for req_id in done_sending:
-            self._reqs_to_send.pop(req_id, None)
-        now = time.perf_counter()
-        if now < self._next_read_lease_expiry:
-            return
-        transfer_ids = {req: tid for tid, req in self.transfer_id_to_request_id.items()}
-        expired: list[ReqId] = []
-        self._next_read_lease_expiry = math.inf
-        for req_id, expiry in list(self._reqs_to_send.items()):
-            transfer_id = transfer_ids.get(req_id)
-            if transfer_id is None:
-                del self._reqs_to_send[req_id]
-                continue
-            if now < expiry:
-                self._next_read_lease_expiry = min(self._next_read_lease_expiry, expiry)
-                continue
-            del self._reqs_to_send[req_id]
-            done_sending.add(req_id)
-            self._expired_read_leases[transfer_id] = None
-            while len(self._expired_read_leases) > _MAX_EXPIRED_READ_LEASES:
-                self._expired_read_leases.popitem(last=False)
-            expired.append(req_id)
-        if expired:
-            logger.warning(
-                "READ leases of %d request(s) expired before decode released "
-                "them; freeing their blocks (e.g. %s).",
-                len(expired),
-                expired[0],
-            )
 
     def get_transfer_results(self) -> KVConnectorTransferResults:
         done_sending, done_recving = self.get_finished()
@@ -3976,12 +4026,8 @@ class MoRIIOConnectorWorker:
             self._completed_consumer_notifications.intersection_update(
                 self._completed_notification_owners
             )
-            if self.mode == MoRIIOMode.READ and metadata.reqs_to_send:
-                # The lease starts when this worker learns of the request.
-                expiry = time.perf_counter() + self.moriio_config.defer_timeout
-                for req_id in metadata.reqs_to_send:
-                    self._reqs_to_send[req_id] = expiry
-                self._next_read_lease_expiry = min(self._next_read_lease_expiry, expiry)
+            if self.mode == MoRIIOMode.READ:
+                self._read_leases.start(metadata.reqs_to_send)
             self.moriio_wrapper.async_wait_reqid()
             return
         if self.mode == MoRIIOMode.WRITE:

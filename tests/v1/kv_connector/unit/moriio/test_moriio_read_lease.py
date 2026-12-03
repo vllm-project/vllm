@@ -3,7 +3,6 @@
 """READ mode: prefill frees a request's blocks when decode's lease on them
 expires, and decode renews that lease while the request waits."""
 
-import math
 import threading
 import time
 from collections import OrderedDict
@@ -95,9 +94,7 @@ def _prefill_worker() -> MoRIIOConnectorWorker:
     worker._completed_notification_owners = {}
     worker._pending_unmapped_acks = []
     worker.moriio_config = SimpleNamespace(defer_timeout=LEASE)
-    worker._reqs_to_send = {}
-    worker._next_read_lease_expiry = math.inf
-    worker._expired_read_leases = OrderedDict()
+    worker._read_leases = moriio_connector._ReadLeaseWorker(LEASE)
     return worker
 
 
@@ -198,8 +195,8 @@ def test_prefill_frees_blocks_on_release_and_forgets_freed_requests(clock):
     _step(worker, {"tx-1": "req-1"})
     clock.now += LEASE
     assert worker.get_finished() == (set(), set())
-    assert worker._reqs_to_send == {}
-    assert worker._expired_read_leases == {}
+    assert worker._read_leases._expiries == {}
+    assert worker._read_leases._expired == {}
 
 
 def test_prefill_advertises_its_lease_and_caps_renewals(clock):
@@ -260,15 +257,11 @@ def test_decode_renews_waiting_requests_until_it_reads_them(clock):
     connector = scheduler.connector.connector_scheduler
     target = moriio_common.ReadLeaseTarget("127.0.0.1", 4789, 1, 2, LEASE)
 
-    def renewals():
-        meta = MoRIIOConnectorMetadata()
-        connector._package_read_lease_renewals(meta)
-        return meta.read_lease_renewals
-
     # A prefill that does not advertise a lease predates renewals.
     request = _waiting_request(scheduler, 1, lease=LEASE)
     scheduler.add_request(request)
     scheduler.add_request(_waiting_request(scheduler, 2, lease=None))
+    renewals = connector._read_leases.renewals
     assert renewals() == {target: ["tx-1"]}
 
     # Throttled to one renewal per LEASE / 6, except a new lease: prefill's
@@ -325,14 +318,12 @@ def test_renewal_after_a_pause_does_not_revive_a_lapsed_lease(clock):
     request = _waiting_request(scheduler, 1, lease=LEASE)
     scheduler.add_request(request)
     connector = scheduler.connector.connector_scheduler
-    connector._package_read_lease_renewals(MoRIIOConnectorMetadata())
+    connector._read_leases.renewals()
     scheduler.set_pause_state(PauseState.PAUSED_NEW)
     clock.now += LEASE
     scheduler.set_pause_state(PauseState.UNPAUSED)
 
-    meta = MoRIIOConnectorMetadata()
-    connector._package_read_lease_renewals(meta)
-    assert meta.read_lease_renewals == {}
+    assert connector._read_leases.renewals() == {}
     assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
 
 
@@ -347,7 +338,7 @@ def test_decode_stops_relying_on_a_lease_near_the_renewal_cap(clock):
     cap = MoRIIOConstants.VLLM_MORI_READ_ABORT_REQUEST_TIMEOUT
     for _ in range(int((cap - LEASE) / (LEASE / 6))):
         clock.now += LEASE / 6
-        connector._package_read_lease_renewals(MoRIIOConnectorMetadata())
+        connector._read_leases.renewals()
 
     out = scheduler.schedule()
     assert out.num_scheduled_tokens[request.request_id] == request.num_tokens
@@ -368,11 +359,9 @@ def test_decode_abort_while_queued_stops_renewing(clock):
     connector = scheduler.connector.connector_scheduler
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
 
-    assert connector._read_leases == {}
+    assert connector._read_leases._leases == {}
     clock.now += LEASE
-    meta = MoRIIOConnectorMetadata()
-    connector._package_read_lease_renewals(meta)
-    assert meta.read_lease_renewals == {}
+    assert connector._read_leases.renewals() == {}
 
 
 def test_decode_tracks_only_well_formed_leases():
@@ -381,7 +370,7 @@ def test_decode_tracks_only_well_formed_leases():
     request = _waiting_request(scheduler, 2, lease=LEASE)
     request.kv_transfer_params["remote_dp_rank"] = None
     scheduler.add_request(request)
-    leases = scheduler.connector.connector_scheduler._read_leases
+    leases = scheduler.connector.connector_scheduler._read_leases._leases
     assert list(leases) == [request.request_id]
     assert leases[request.request_id].target.dp_rank == 0
 
