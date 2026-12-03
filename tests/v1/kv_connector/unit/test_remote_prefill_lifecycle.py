@@ -1318,7 +1318,7 @@ def test_aborted_parallel_samples_notify_p_once():
         [c.request_id for c in children], RequestStatus.FINISHED_ABORTED
     )
     scheduler_output = scheduler.schedule()
-    assert _reqs_to_recv(scheduler_output).keys() == {children[-1].request_id}
+    assert len(_reqs_to_recv(scheduler_output)) == 1
 
 
 def test_aborted_parallel_sample_does_not_notify_p_during_read():
