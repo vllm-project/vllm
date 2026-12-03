@@ -6,7 +6,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from enum import IntEnum, StrEnum
+from enum import IntEnum, StrEnum, unique
 from fractions import Fraction
 from functools import cached_property
 from math import prod
@@ -37,6 +37,7 @@ DS_MLA_STATE_CONTENT_BYTES = {"fp8_ds_mla": 656, "nvfp4_ds_mla": 352}
 # ---------------------------------------------------------------------------
 
 
+@unique
 class KVQuantMode(IntEnum):
     """KV cache quantization mode.
 
@@ -66,7 +67,7 @@ class KVQuantMode(IntEnum):
     # generic kernel mode (is_per_token_head / is_nvfp4 / is_turboquant all
     # False). Registered handlers return this when they own kernel selection
     # rather than reusing an upstream kernel path. See KVCacheDTypeHandler.
-    CUSTOM = 12
+    CUSTOM = 15
 
     @property
     def is_per_token_head(self) -> bool:
@@ -550,8 +551,6 @@ class HiddenStateCacheSpec(MLAAttentionSpec):
 class MambaSpec(KVCacheSpec):
     shapes: tuple[tuple[int, ...], ...]
     dtypes: tuple[torch.dtype, ...]
-    state_alignment: int = 1
-    """Byte alignment of each state within a page."""
     page_size_padded: int | None = None
     mamba_type: MambaAttentionBackendEnum = MambaAttentionBackendEnum.MAMBA2
     num_heads: int = 1
@@ -560,17 +559,10 @@ class MambaSpec(KVCacheSpec):
     # rank holds the full state (e.g. the replicated PLE conv state).
     tp_replicated: bool = False
 
-    def __post_init__(self):
-        super().__post_init__()
-        if self.page_size_padded is not None:
-            assert self.page_size_padded % self.state_alignment == 0, (
-                "page_size_padded must be aligned to state_alignment"
-            )
-
     @property
     def state_content_size_bytes(self) -> int:
         return sum(
-            round_up(prod(shape) * get_dtype_size(dtype), self.state_alignment)
+            prod(shape) * get_dtype_size(dtype)
             for (shape, dtype) in zip(self.shapes, self.dtypes)
         )
 
@@ -771,9 +763,6 @@ class KVCacheGroup:
             self.manager_config, self.block_size, self.dcp_sharded, vllm_config
         )
 
-    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
-        return self.max_allocated_blocks_per_request(vllm_config) * self.page_size_bytes
-
     def max_num_blocks_per_req(
         self, vllm_config: VllmConfig, max_len: int | None = None
     ) -> int:
@@ -848,7 +837,7 @@ class KVCacheConfig:
     For models with only one type of attention, there is only one group that
     contains all layers.
     For models with multiple types of attention, there will be multiple groups,
-    see `_get_kv_cache_config_uniform_page_size` for more details.
+    see `_get_kv_cache_groups_uniform_page_size` for more details.
     """
     prefix_cache_retention_interval: int | None = None
     """Resolved retention policy for local prefix-cache checkpoints."""
@@ -946,12 +935,32 @@ class KVCacheConfig:
             if group.host_resident
         )
 
-    def num_blocks_of(self, tensor: KVCacheTensor) -> int:
-        """Number of blocks addressable by the pool backing `tensor`."""
-        if not tensor.host_resident:
+    @cached_property
+    def block_pool_ids(self) -> tuple[int, ...]:
+        """Block pool each cache group indexes; pool 0 holds `num_blocks`.
+
+        Block IDs are unique within a pool, not across pools.
+        """
+        return tuple(int(group.host_resident) for group in self.kv_cache_groups)
+
+    def pool_num_blocks(self, pool_id: int) -> int:
+        """Number of blocks in pool `pool_id`, null block included."""
+        if pool_id == 0:
             return self.num_blocks
         assert self.hisparse_host_num_blocks is not None
         return self.hisparse_host_num_blocks
+
+    def num_blocks_per_group(self, pool0_num_blocks: int) -> tuple[int, ...]:
+        """Blocks addressable by each cache group: its pool's size, with pool 0
+        limited to `pool0_num_blocks`."""
+        return tuple(
+            pool0_num_blocks if pool_id == 0 else self.pool_num_blocks(pool_id)
+            for pool_id in self.block_pool_ids
+        )
+
+    def num_blocks_of(self, tensor: KVCacheTensor) -> int:
+        """Number of blocks addressable by the pool backing `tensor`."""
+        return self.pool_num_blocks(int(tensor.host_resident))
 
     @property
     def has_mamba_layers(self) -> bool:
