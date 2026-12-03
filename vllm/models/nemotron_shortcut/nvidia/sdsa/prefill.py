@@ -28,11 +28,13 @@ import torch
 
 from vllm import _custom_ops as ops
 from vllm import envs
+from vllm.config import CacheConfig
 from vllm.config.utils import config
 from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
-from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
+from vllm.models.nemotron_shortcut.nvidia.sdsa.flashinfer_ops import has_fp8_indexer
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -46,9 +48,11 @@ PAGE = 64  # keys per cache page (FlashInfer's SDSA page)
 SAMPLES, PAGES = 3, 2
 # The indexer's key formats: a key's value type, value bytes and scale bytes.
 # An indexer page holds its PAGE keys, then their scales. NVFP4 packs a key's
-# 128 E2M1 values two to a byte, with an E4M3 scale per 16; BF16 has no scales.
+# 128 E2M1 values two to a byte, with an E4M3 scale per 16; BF16 and FP8 (E4M3)
+# have no scales.
 INDEXER_FORMATS = {
     "nvfp4": (torch.uint8, 64, 8),
+    "fp8": (torch.float8_e4m3fn, 128, 0),
     "bf16": (torch.bfloat16, 256, 0),
 }
 # Rows per stock top_k_per_row_prefill call. The stock kernel sorts its first
@@ -58,6 +62,9 @@ PANEL_ROWS = 12288
 # The most keys a step's context can have for the union core: group_union_masks
 # keeps a bit per key in shared memory, and 2**19 keys fit at every group and K.
 UNION_KEY_LIMIT = 2**19
+# E4M3 finite range and floor on per-row absmax when scaling FP8 queries.
+E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
+E4M3_SCALE_EPS = 1e-12
 
 
 DecodeCore = Literal["token", "fa4"]
@@ -74,7 +81,7 @@ class SdsaConfig:
 
     top_k: Literal[512, 2048] = 2048
     """K, the number of keys the indexer selects for each query."""
-    indexer_dtype: Literal["auto", "nvfp4", "bf16"] = "auto"
+    indexer_dtype: Literal["auto", "nvfp4", "fp8", "bf16"] = "auto"
     """The dtype of the k cache and of the indexer dot product."""
     decode_core: DecodeCore | Literal["auto"] = "auto"
     """The decode core; "auto" picks it per step."""
@@ -137,33 +144,38 @@ class SdsaConfig:
         return phase == "prefill" if rule == "auto" else rule
 
 
-def get_sdsa_config(text_config: Any, k_proj: LinearBase) -> SdsaConfig:
+def get_sdsa_config(
+    text_config: Any, cache_config: CacheConfig, k_proj: LinearBase
+) -> SdsaConfig:
     """The one place that builds an SDSA layer's config, from the model's text
     config: K is `index_topk`, and the `sdsa_*` fields set the others, each
     "auto" when the checkpoint's config does not have it.
     `--hf-overrides` sets any of them, for example
     `--hf-overrides '{"text_config": {"sdsa_prefill_core": "token"}}'`.
-    `sdsa_indexer_dtype` "auto" gives NVFP4 if the checkpoint quantizes the
-    indexer's key projection `k_proj`, and BF16 if not. The config is frozen."""
+    `sdsa_indexer_dtype` "auto" follows the KV cache dtype: FP8 for an FP8 KV
+    cache when FlashInfer supports it, NVFP4 for an NVFP4 KV cache, and BF16
+    otherwise. The config is frozen."""
     if text_config.index_topk not in RANK_AND_CAPACITY:
         raise ValueError(
             f"SDSA serves index_topk {list(RANK_AND_CAPACITY)}, "
             f"got {text_config.index_topk}"
         )
-    indexer_dtype: Literal["auto", "nvfp4", "bf16"] = getattr(
+    indexer_dtype: Literal["auto", "nvfp4", "fp8", "bf16"] = getattr(
         text_config, "sdsa_indexer_dtype", "auto"
     )
     source = "config"
-    if indexer_dtype == "auto" and isinstance(
-        k_proj.quant_method, UnquantizedLinearMethod
-    ):
-        if k_proj.params_dtype != torch.bfloat16:
-            raise ValueError(
-                f"SDSA's BF16 indexer needs a BF16 model, got {k_proj.params_dtype}"
-            )
-        indexer_dtype, source = "bf16", "model dtype"
-    elif indexer_dtype == "auto":
-        indexer_dtype, source = "nvfp4", "quantized k_proj"
+    if indexer_dtype == "auto":
+        kv_cache_dtype = cache_config.cache_dtype
+        if kv_cache_dtype.startswith("fp8") and has_fp8_indexer():
+            indexer_dtype, source = "fp8", "KV cache dtype"
+        elif kv_cache_dtype == "nvfp4":
+            indexer_dtype, source = "nvfp4", "KV cache dtype"
+        else:
+            indexer_dtype, source = "bf16", "model dtype"
+    if indexer_dtype == "bf16" and k_proj.params_dtype != torch.bfloat16:
+        raise ValueError(
+            f"SDSA's BF16 indexer needs a BF16 model, got {k_proj.params_dtype}"
+        )
     sdsa_config = SdsaConfig(
         top_k=text_config.index_topk,
         indexer_dtype=indexer_dtype,
@@ -249,8 +261,8 @@ def indexer_pages(
     cache: torch.Tensor, indexer_dtype: str
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The keys and scales of an indexer cache, as the SDSA kernels take them:
-    NVFP4 [pages, PAGE, 64] uint8 and [pages, PAGE, 8] E4M3 views, BF16
-    [pages, PAGE, 128] and no scales."""
+    NVFP4 [pages, PAGE, 64] uint8 and [pages, PAGE, 8] E4M3 views, or BF16 /
+    FP8 [pages, PAGE, 128] and no scales."""
     value_type, key_bytes, scale_bytes = INDEXER_FORMATS[indexer_dtype]
     pages = cache.view(torch.uint8).view(-1, PAGE * (key_bytes + scale_bytes))
     keys = pages[:, : PAGE * key_bytes].view(value_type).view(len(pages), PAGE, -1)
@@ -261,7 +273,7 @@ def indexer_pages(
 
 
 def _rows(scales: torch.Tensor | None, rows) -> torch.Tensor | None:
-    """Rows of the NVFP4 query scales; BF16 has none."""
+    """Rows of the NVFP4 query scales; BF16 and FP8 have none."""
     return None if scales is None else scales[rows]
 
 
@@ -368,6 +380,9 @@ def _write_index_qk_kernel(
     packed_query,
     num_keys,
     DIM: tl.constexpr,
+    FP8: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    FP8_EPS: tl.constexpr,
 ):
     item = tl.program_id(0)
     columns = tl.arange(0, DIM)
@@ -375,11 +390,20 @@ def _write_index_qk_kernel(
         slot = tl.load(slots + item).to(tl.int64)
         if slot >= 0:
             row = tl.load(key + item.to(tl.int64) * key_stride + columns)
+            if FP8:  # saturated to E4M3's largest value
+                row = tl.clamp(row.to(tl.float32), -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
             tl.store(keys + slot * keys_stride + columns, row)
     else:
         item -= num_keys
         slot = tl.load(query_slots + item).to(tl.int64)
         row = tl.load(query + item.to(tl.int64) * query_stride + columns)
+        if FP8:  # per-row absmax to +-FP8_MAX (positive scale keeps key ranking)
+            row = row.to(tl.float32)
+            largest = tl.max(tl.abs(row))
+            scale = tl.where(
+                largest < float("inf"), FP8_MAX / tl.maximum(largest, FP8_EPS), 1.0
+            )
+            row = tl.clamp(row * scale, -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
         tl.store(packed_query + slot * DIM + columns, row)
 
 
@@ -391,8 +415,11 @@ def write_index_qk(
     query_slots: torch.Tensor,
     packed_query: torch.Tensor,
 ) -> None:
-    """BF16 indexer: copy key i to cache row slots[i] of `keys` (none for -1)
-    and query token j to row query_slots[j] of `packed_query`, in one launch."""
+    """BF16 or FP8 indexer: write key i to cache row slots[i] of `keys` (none
+    for -1) and query token j to row query_slots[j] of `packed_query`, in one
+    launch. FP8 keys are saturated to +-E4M3_MAX. Each FP8 query row is scaled
+    by E4M3_MAX / amax, which no score undoes: a query row's scores only rank
+    its keys."""
     items = len(key) + len(query)
     if items:
         _write_index_qk_kernel[(items,)](
@@ -407,6 +434,9 @@ def write_index_qk(
             packed_query,
             len(key),
             DIM=key.shape[1],
+            FP8=keys.dtype == torch.float8_e4m3fn,
+            FP8_MAX=E4M3_MAX,
+            FP8_EPS=E4M3_SCALE_EPS,
         )
 
 
