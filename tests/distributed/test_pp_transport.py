@@ -3,7 +3,9 @@
 """The copy-engine PP transport (CUDA copy engines, or SDMA engines on ROCm
 gfx950) carries every step's tensors intact through a PP chain (one per TP
 rank), with varying sizes and stages that take turns lagging behind, and every
-rank makes the same transport choice when one rank cannot set it up.
+rank makes the same transport choice when one rank cannot set it up. A
+receiving stage that pads the batch differently re-splits each TP rank's
+sequence-parallel rows.
 
 Every scenario runs on one shared set of Ray workers (one per GPU): a worker
 keeps its vLLM import and CUDA context across scenarios and only
@@ -46,6 +48,15 @@ from ..utils import (
 
 MAX_ROWS, WIDTH, STEPS = 4096, 1024, 40
 KEYS = ("hidden_states", "residual")
+# (tokens, the previous stage's padded batch, this stage's, received in place)
+COPY_RECEIVED_CASES = [
+    (5, 8, 8, False),
+    (5, 8, 8, True),
+    (5, 6, 8, False),
+    (5, 16, 8, True),
+    (1, 2, 4, True),
+    (7, 8, 16, True),
+]
 
 
 def _rows(step: int) -> int:
@@ -199,6 +210,62 @@ class PPTransportWorker:
                 os.environ["VLLM_PP_TRANSPORT"] = transport_env
             self._teardown()
 
+    def run_copy_received(self, pp_size: int, port: int, tp_size: int) -> None:
+        """Each TP rank ends up with its rows of this stage's padded batch in
+        the persistent sequence-parallel tensor, whatever size the previous
+        stage padded to and also when the transport received in place; a
+        whole tensor keeps its first rows."""
+        if self.rank >= pp_size * tp_size:
+            return
+        self._init(pp_size, port, tp_size)
+        # Imported here, as the actor's other vLLM modules.
+        from vllm.utils.math_utils import cdiv
+        from vllm.v1.worker.gpu.pp_utils import PPHandler
+
+        try:
+            tp_rank = get_tp_group().rank_in_group
+            handler = PPHandler(4, 0, torch.device("cuda"))
+            persistent = IntermediateTensors(
+                {
+                    "hidden_states": torch.empty(cdiv(64, tp_size), 8, device="cuda"),
+                    "positions": torch.empty(64, 8, device="cuda"),
+                },
+                frozenset({"hidden_states"}),
+            )
+            for case in COPY_RECEIVED_CASES:
+                num_tokens, sent_padded, padded, in_place = case
+                # Row i of the previous stage's batch holds i, padding holds -1.
+                sent_rows = cdiv(sent_padded, tp_size)
+                batch = torch.arange(sent_rows * tp_size, device="cuda").float()
+                batch[num_tokens:] = -1
+                batch = batch[:, None].expand(-1, 8)
+                # It sends its TP rank's rows, cut to the tokens.
+                received = {
+                    "hidden_states": batch[tp_rank * sent_rows :][:sent_rows][
+                        :num_tokens
+                    ],
+                    "positions": batch[:num_tokens],
+                }
+                for dst in persistent.tensors.values():
+                    dst.fill_(-2)
+                if in_place:
+                    received = {
+                        k: persistent[k][: v.shape[0]].copy_(v)
+                        for k, v in received.items()
+                    }
+                handler.copy_received(
+                    persistent, IntermediateTensors(received), num_tokens, padded
+                )
+                rows = cdiv(padded, tp_size)
+                end = min((tp_rank + 1) * rows, num_tokens)
+                want = torch.arange(min(tp_rank * rows, end), end, device="cuda")
+                got = persistent["hidden_states"][: want.numel(), 0]
+                assert torch.equal(got, want.float()), case
+                got = persistent["positions"][:num_tokens, 0]
+                assert torch.equal(got, batch[:num_tokens, 0]), case
+        finally:
+            self._teardown()
+
 
 class _WorkerPool:
     """This file's shared Ray cluster: one worker per GPU, started lazily so
@@ -265,7 +332,9 @@ def _multi_gpu(*, num_gpus: int):
     return wrap
 
 
-def _run_scenario(method: str, pp_size: int, tp_size: int = 1, **kwargs) -> None:
+def _run_scenario(
+    method: str, pp_size: int, tp_size: int = 1, copy_engines: bool = True, **kwargs
+) -> None:
     # NVML / amdsmi, not CUDA: the test process must not initialize CUDA.
     if current_platform.is_rocm():
         from vllm.platforms.rocm import on_gfx950
@@ -274,7 +343,7 @@ def _run_scenario(method: str, pp_size: int, tp_size: int = 1, **kwargs) -> None
     else:
         supported = current_platform.is_cuda()
     gpus = list(range(pp_size * tp_size))
-    if not (supported and current_platform.is_fully_connected(gpus)):
+    if copy_engines and not (supported and current_platform.is_fully_connected(gpus)):
         pytest.skip(
             "copy engines need NVLink-connected CUDA GPUs or xGMI-connected gfx950"
         )
@@ -332,3 +401,8 @@ def test_copy_engine_fabric_pp4():
     if not imex_channel_available():
         pytest.skip("FABRIC handles need an IMEX channel")
     _run_scenario("run_chain", 4, fabric=True)
+
+
+@_multi_gpu(num_gpus=2)
+def test_copy_received_resplits_sequence_parallel_rows():
+    _run_scenario("run_copy_received", 1, tp_size=2, copy_engines=False)
