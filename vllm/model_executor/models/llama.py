@@ -140,7 +140,7 @@ class LlamaAttention(nn.Module):
         super().__init__()
         layer_idx = extract_layer_index(prefix)
         self.hidden_size = hidden_size
-        tp_size = get_tp_group(ParallelGroup.ATTENTION).world_size
+        tp_size = get_tp_group(ParallelGroup.Q_PROJ).world_size
         self.total_num_heads = num_heads
         assert self.total_num_heads % tp_size == 0
         self.num_heads = self.total_num_heads // tp_size
