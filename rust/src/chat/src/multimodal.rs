@@ -667,13 +667,7 @@ impl MultimodalModelInfo {
             return Ok(None);
         }
 
-        let media_connector = Arc::new(MediaConnector::new(
-            // The connector finishes the build (forcing its redirect policy
-            // and DNS resolver). llm-multimodal enables no reqwest TLS
-            // backend; this workspace's `native-tls` feature provides it.
-            reqwest_0_13::Client::builder(),
-            MediaConnectorConfig::default(),
-        )?);
+        let media_connector = Arc::new(new_media_connector(MediaConnectorConfig::default())?);
 
         let placeholder_token_ids = [
             image.as_ref().map(|support| support.placeholder.marker_token_ids.as_slice()),
@@ -1057,6 +1051,16 @@ fn extract_media_parts(
 pub enum InputAudioFormat {
     Wav,
     Mp3,
+}
+
+fn new_media_connector(config: MediaConnectorConfig) -> Result<MediaConnector> {
+    Ok(MediaConnector::new(
+        // The connector finishes the build (forcing its redirect policy
+        // and DNS resolver). llm-multimodal enables no reqwest TLS
+        // backend; this workspace's `native-tls` feature provides it.
+        reqwest_0_13::Client::builder().user_agent(format!("vLLM/{}", vllm_build_info::VERSION)),
+        config,
+    )?)
 }
 
 /// Wrap OpenAI base64 audio in a data URL consumed by `MediaConnector`.
@@ -3399,5 +3403,46 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    /// Some media hosts (e.g. Wikimedia Commons) reject requests without a
+    /// `User-Agent`; Python sends `vLLM/<version>`.
+    #[tokio::test]
+    async fn media_fetch_sends_vllm_user_agent() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/image.png", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut user_agent = None;
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > "\r\n".len() {
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("user-agent")
+                {
+                    user_agent = Some(value.trim().to_owned());
+                }
+                line.clear();
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                .unwrap();
+            user_agent
+        });
+
+        let connector = new_media_connector(MediaConnectorConfig {
+            allow_private_hosts: true,
+            ..MediaConnectorConfig::default()
+        })
+        .unwrap();
+        connector
+            .fetch_image_bytes(llm_multimodal::MediaSource::Url(Arc::new(url)))
+            .await
+            .unwrap();
+
+        let expected = format!("vLLM/{}", vllm_build_info::VERSION);
+        assert_eq!(server.join().unwrap().as_deref(), Some(expected.as_str()));
     }
 }

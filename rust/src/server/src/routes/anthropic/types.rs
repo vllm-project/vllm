@@ -38,8 +38,10 @@ pub(in crate::routes) struct MessagesRequest {
     pub(super) watermarking: Option<bool>,
     pub(super) vllm_xargs: Option<VllmXargs>,
     pub(super) output_format: Option<IgnoredAny>,
-    pub(super) kv_transfer_params: Option<IgnoredAny>,
-    pub(super) ec_transfer_params: Option<IgnoredAny>,
+    /// KV transfer parameters for disaggregated serving.
+    pub(super) kv_transfer_params: Option<HashMap<String, Value>>,
+    /// Encoder cache transfer parameters for disaggregated serving.
+    pub(super) ec_transfer_params: Option<HashMap<String, Value>>,
 }
 
 impl MessagesRequest {
