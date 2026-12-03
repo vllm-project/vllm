@@ -320,6 +320,28 @@ def test_decide_step_rejects_runtime_line_prefill_metadata():
     assert decision.reason == "num_decodes=0"
 
 
+def test_decide_step_rejects_pad_slot_mapping():
+    metadata = SimpleNamespace(
+        num_decodes=1,
+        num_prefills=0,
+        num_actual_tokens=1,
+        max_query_len=1,
+        block_table=torch.zeros((1, 8), dtype=torch.int32),
+        slot_mapping=torch.tensor([-1], dtype=torch.int64),
+        seq_lens=torch.ones((1,), dtype=torch.int32),
+    )
+    decision = decide_step(
+        input_ids=torch.zeros((1,), dtype=torch.int32),
+        positions=torch.zeros((1,), dtype=torch.int64),
+        intermediate_tensors=None,
+        inputs_embeds=None,
+        metadata=metadata,
+        layer_name=None,
+    )
+    assert not decision.use_specialized
+    assert decision.reason == "slot_mapping=-1"
+
+
 def test_decide_step_rejects_missing_positions():
     metadata = SimpleNamespace(
         num_decodes=1,

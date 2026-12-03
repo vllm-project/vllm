@@ -87,6 +87,9 @@ def decide_step(
         or slot_mapping.numel() != 1
     ):
         return StepDecision(False, "slot_mapping_invalid")
+    slot = int(slot_mapping[0].item())
+    if slot < 0:
+        return StepDecision(False, f"slot_mapping={slot}")
     if (
         seq_lens is None
         or seq_lens.dtype != torch.int32
