@@ -322,6 +322,17 @@ class EmbeddingCache:
         pin an in-flight load still holds.
         """
         with self._lock:
+            # Enforce the caller contract: every admission claim is released
+            # before the reset, so no reservation can silently survive into a
+            # stale entry it never pinned, and no missing-block charge can
+            # outlive the reservation that created it.
+            assert not self._reservations, (
+                f"EmbeddingCache: reset with live reservations: {self._reservations}"
+            )
+            assert self._reserved_missing_blocks == 0, (
+                "EmbeddingCache: reset with outstanding missing-block charge: "
+                f"{self._reserved_missing_blocks}"
+            )
             self._events.clear()
             for key in self._entries_free_list:
                 self._free_blocks.extend(self._entries.pop(key).block_ids)
