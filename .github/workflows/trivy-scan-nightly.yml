@@ -1,0 +1,230 @@
+name: Trivy Container CVE Scan
+
+on:
+  schedule:
+    # Daily at 08:00 UTC (after nightly release images are published ~06:00-07:00 UTC)
+    - cron: '0 8 * * *'
+  workflow_dispatch:
+    inputs:
+      image_ref:
+        description: >-
+          Optional container image reference to scan (for example,
+          docker.io/vllm/vllm-openai:v0.19.0rc1 or
+          public.ecr.aws/q9t5s3a7/vllm-release-repo:<commit>). Leave empty to
+          scan the default nightly images.
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ inputs.image_ref || 'nightly' }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository_owner == 'vllm-project'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Build target image matrix
+        id: set-matrix
+        env:
+          IMAGE_REF: ${{ inputs.image_ref }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+
+          image_ref = os.environ.get("IMAGE_REF", "").strip()
+          if image_ref:
+              if any(ch.isspace() for ch in image_ref):
+                  raise SystemExit(f"Invalid image_ref containing whitespace: {image_ref!r}")
+              slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", image_ref).strip("-")[:48] or "custom"
+              targets = [
+                  {
+                      "name": f"custom ({slug})",
+                      "image": image_ref,
+                      "category": "trivy-custom",
+                  }
+              ]
+          else:
+              targets = [
+                  {
+                      "name": "cuda-nightly",
+                      "image": "docker.io/vllm/vllm-openai:nightly",
+                      "category": "trivy-cuda-nightly",
+                  },
+                  {
+                      "name": "cpu-nightly",
+                      "image": "docker.io/vllm/vllm-openai-cpu:nightly",
+                      "category": "trivy-cpu-nightly",
+                  },
+                  {
+                      "name": "rocm-nightly",
+                      "image": "docker.io/vllm/vllm-openai-rocm:nightly",
+                      "category": "trivy-rocm-nightly",
+                  },
+              ]
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={json.dumps({'include': targets})}\n")
+          PY
+
+  scan:
+    if: github.repository_owner == 'vllm-project'
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    name: Trivy scan (${{ matrix.name }})
+    steps:
+      - name: Checkout workflow metadata
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/workflows/trivy-scan-nightly.yml
+          persist-credentials: false
+
+      - name: Free runner disk space for large container images
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android
+          df -h /
+
+      - name: Run Trivy vulnerability scan (SARIF)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: 'image'
+          image-ref: ${{ matrix.image }}
+          scanners: 'vuln'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          severity: 'CRITICAL,HIGH'
+          ignore-unfixed: true
+          exit-code: '0'
+          timeout: '20m0s'
+          cache: 'false'
+
+      - name: Upload Trivy SARIF results to GitHub Security
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        if: ${{ always() && hashFiles('trivy-results.sarif') != '' }}
+        with:
+          sarif_file: 'trivy-results.sarif'
+          category: ${{ matrix.category }}
+
+      - name: Write vulnerability summary
+        if: ${{ always() }}
+        env:
+          TARGET_NAME: ${{ matrix.name }}
+          IMAGE_REF: ${{ matrix.image }}
+          SARIF_FILE: trivy-results.sarif
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from collections import Counter
+          from pathlib import Path
+
+          target_name = os.environ["TARGET_NAME"]
+          image_ref = os.environ["IMAGE_REF"]
+          sarif_path = Path(os.environ["SARIF_FILE"])
+          repo_url = os.environ["REPO_URL"]
+          summary_path = Path(os.environ["GITHUB_STEP_SUMMARY"])
+
+          lines = [
+              f"## Trivy Container CVE Scan: `{target_name}`",
+              "",
+              f"- **Image:** `{image_ref}`",
+              "- **Filter:** `CRITICAL,HIGH`, fixed vulnerabilities only (`ignore-unfixed: true`)",
+              "- **Mode:** Advisory (`exit-code: 0`)",
+          ]
+
+          if not sarif_path.is_file():
+              lines.extend(["", "**Status:** Scan did not produce a SARIF file."])
+              summary = "\n".join(lines) + "\n"
+              print(summary)
+              with summary_path.open("a", encoding="utf-8") as fh:
+                  fh.write(summary)
+              raise SystemExit(0)
+
+          data = json.loads(sarif_path.read_text(encoding="utf-8"))
+          rules = {}
+          findings = []
+          sev_counts = Counter()
+
+          for run in data.get("runs", []):
+              for rule in run.get("tool", {}).get("driver", {}).get("rules", []):
+                  rule_id = rule.get("id")
+                  if rule_id:
+                      rules[rule_id] = rule
+              for res in run.get("results", []):
+                  rule_id = res.get("ruleId", "UNKNOWN")
+                  rule = rules.get(rule_id, {})
+                  props = rule.get("properties", {})
+                  tags = [str(t).upper() for t in props.get("tags", [])]
+                  if "CRITICAL" in tags:
+                      severity = "CRITICAL"
+                  elif "HIGH" in tags:
+                      severity = "HIGH"
+                  else:
+                      severity = str(res.get("level", "unknown")).upper()
+                  sev_counts[severity] += 1
+                  locs = res.get("locations", [])
+                  artifact = ""
+                  if locs:
+                      artifact = (
+                          locs[0]
+                          .get("physicalLocation", {})
+                          .get("artifactLocation", {})
+                          .get("uri", "")
+                      )
+                  msg = res.get("message", {}).get("text", "").replace("\n", " ").strip()
+                  if len(msg) > 160:
+                      msg = msg[:157] + "..."
+                  findings.append((severity, rule_id, artifact, msg))
+
+          total = len(findings)
+          lines.append(
+              f"- **Findings:** {total} "
+              f"(CRITICAL: {sev_counts.get('CRITICAL', 0)}, HIGH: {sev_counts.get('HIGH', 0)})"
+          )
+          lines.append(
+              f"- **GitHub Security Alerts:** {repo_url}/security/code-scanning"
+          )
+
+          if findings:
+              sev_rank = {"CRITICAL": 0, "HIGH": 1}
+              findings.sort(key=lambda item: (sev_rank.get(item[0], 2), item[1], item[2]))
+              lines.extend(
+                  [
+                      "",
+                      "| Severity | Vulnerability | Artifact | Summary |",
+                      "| --- | --- | --- | --- |",
+                  ]
+              )
+              for sev, rule_id, artifact, msg in findings[:25]:
+                  safe_artifact = artifact.replace("|", "\\|")
+                  safe_msg = msg.replace("|", "\\|")
+                  lines.append(f"| {sev} | `{rule_id}` | `{safe_artifact}` | {safe_msg} |")
+              if total > 25:
+                  lines.extend(
+                      ["", f"_Showing top 25 of {total} findings. See the Security tab for the full list._"]
+                  )
+          else:
+              lines.extend(["", "No fixable CRITICAL or HIGH vulnerabilities found."])
+
+          summary = "\n".join(lines) + "\n"
+          print(summary)
+          with summary_path.open("a", encoding="utf-8") as fh:
+              fh.write(summary)
+          PY
