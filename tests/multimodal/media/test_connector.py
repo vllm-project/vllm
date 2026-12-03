@@ -8,6 +8,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
@@ -20,7 +21,7 @@ import torch
 from PIL import Image, ImageChops
 
 from vllm.assets.base import VLLM_S3_BUCKET_URL
-from vllm.exceptions import VLLMValidationError
+from vllm.exceptions import VLLMUnprocessableEntityError, VLLMValidationError
 from vllm.multimodal.image import convert_image_mode
 from vllm.multimodal.inputs import PlaceholderRange
 from vllm.multimodal.media import MediaConnector
@@ -245,6 +246,67 @@ async def test_fetch_image_data_url_with_params():
     assert _image_equals(image_sync, image_async)
 
 
+@pytest.mark.asyncio
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+async def test_fetch_image_data_url_enforces_file_size():
+    buffer = BytesIO()
+    Image.new("RGB", (1, 1), color=(255, 0, 0)).save(buffer, format="PNG")
+    image_bytes = buffer.getvalue() + bytes(1 << 20)
+    image_url = f"data:image/png;base64,{base64.b64encode(image_bytes).decode()}"
+    connector = MediaConnector(media_io_kwargs={"image": {"max_filesize_mb": 1}})
+
+    with pytest.raises(VLLMValidationError, match="max_filesize_mb") as exc_info:
+        connector.fetch_image(image_url)
+    assert exc_info.value.parameter == "max_filesize_mb"
+
+    with pytest.raises(VLLMValidationError, match="max_filesize_mb") as exc_info:
+        await connector.fetch_image_async(image_url)
+    assert exc_info.value.parameter == "max_filesize_mb"
+
+
+@pytest.mark.asyncio
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+async def test_fetch_image_http_enforces_file_size():
+    buffer = BytesIO()
+    Image.new("RGB", (1, 1), color=(255, 0, 0)).save(buffer, format="PNG")
+    image_bytes = buffer.getvalue() + bytes(1 << 20)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(image_bytes)))
+            self.end_headers()
+            try:
+                self.wfile.write(image_bytes)
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    connector = MediaConnector(media_io_kwargs={"image": {"max_filesize_mb": 1}})
+    image_url = f"http://127.0.0.1:{server.server_port}/oversized.png"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        with pytest.raises(VLLMValidationError) as exc_info:
+            connector.fetch_image(image_url)
+        assert exc_info.value.parameter == "max_filesize_mb"
+
+        with pytest.raises(VLLMValidationError) as exc_info:
+            await connector.fetch_image_async(image_url)
+        assert exc_info.value.parameter == "max_filesize_mb"
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
 def test_fetch_image_data_url_malformed():
     connector = MediaConnector()
 
@@ -300,6 +362,36 @@ async def test_fetch_video_http(video_url: str, num_frames: int):
 
     assert np.array_equal(video_sync, video_async)
     assert metadata_sync == metadata_async
+
+
+@pytest.mark.asyncio
+async def test_fetch_video_io_defaults_yield_to_media_io_kwargs(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from vllm.multimodal.media import connector as connector_module
+
+    seen: list[dict] = []
+
+    class _RecordingVideoIO:
+        def __init__(self, image_io, **kwargs):
+            seen.append(kwargs)
+
+    monkeypatch.setattr(connector_module, "VideoMediaIO", _RecordingVideoIO)
+    connector = MediaConnector(media_io_kwargs={"video": {"max_frames": 16}})
+    monkeypatch.setattr(connector, "load_from_url", lambda *a, **k: None)
+
+    async def _load_async(*a, **k):
+        return None
+
+    monkeypatch.setattr(connector, "load_from_url_async", _load_async)
+    defaults = {"max_frames": 384, "min_frames": 4}
+
+    connector.fetch_video("data:video/mp4;base64,", video_io_defaults=defaults)
+    await connector.fetch_video_async(
+        "data:video/mp4;base64,", video_io_defaults=defaults
+    )
+
+    assert seen == [{"max_frames": 16, "min_frames": 4}] * 2
 
 
 @pytest.mark.flaky(reruns=3, reruns_delay=5)
@@ -425,8 +517,8 @@ async def test_ssrf_bypass_backslash_in_url(local_asset_server):
     allowed_media_domains check (GHSA-v359-jj2v-j536).
 
     urllib3.parse_url() and aiohttp/yarl disagree on how to parse a
-    backslash before ``@``.  urllib3 treats ``\\`` as part of the path
-    (encoding it as ``%5C``), while yarl treats it as a userinfo
+    backslash before `@`.  urllib3 treats `\\` as part of the path
+    (encoding it as `%5C`), while yarl treats it as a userinfo
     separator, changing the effective host.  The fix normalises the URL
     through urllib3 *before* handing it to aiohttp so both layers agree.
     """
@@ -445,12 +537,15 @@ async def test_ssrf_bypass_backslash_in_url(local_asset_server):
     # server) using the normalised URL.  The normalised path will be
     # /%5C@example.com/<asset> which won't match any file the server
     # knows about, so we expect an HTTP error — but crucially NOT a
-    # successful fetch from example.com.
-    with pytest.raises(requests.exceptions.HTTPError):
+    # successful fetch from example.com. The local server answers 5xx,
+    # which is reported as 422 once the fetch retries are exhausted.
+    with pytest.raises(VLLMUnprocessableEntityError) as exc_info:
         connector.fetch_image(bypass_url)
+    assert isinstance(exc_info.value.__cause__, requests.exceptions.HTTPError)
 
-    with pytest.raises(aiohttp.ClientResponseError):
+    with pytest.raises(VLLMUnprocessableEntityError) as exc_info:
         await connector.fetch_image_async(bypass_url)
+    assert isinstance(exc_info.value.__cause__, aiohttp.ClientResponseError)
 
 
 @pytest.mark.asyncio
