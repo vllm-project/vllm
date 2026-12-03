@@ -32,6 +32,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     RequestOffloadState,
     SchedulerOffloadConfig,
     resolve_mamba_align_size,
+    resolve_partial_tail_sources,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers import (
     OnComputeStoreHandler,
@@ -74,6 +75,7 @@ logger = init_logger(__name__)
 
 # A cache reset fence held this long is reported once.
 _RESET_FENCE_WARN_S = 60
+
 
 KV_LOAD_TIERS_KEY = "kv_load_tiers"
 MATCHER_MEDIUM_KEY = "medium"
@@ -277,6 +279,7 @@ class OffloadingConnectorScheduler:
         self.config = SchedulerOffloadConfig.from_spec(
             spec, vllm_config, kv_cache_config
         )
+        self._num_gpu_blocks = kv_cache_config.num_blocks
         self._group_configs_by_id = {
             config.group_idx: config for config in self.config.kv_group_configs
         }
@@ -337,6 +340,8 @@ class OffloadingConnectorScheduler:
 
         self._req_status: dict[ReqId, RequestOffloadState] = {}
         self._current_batch_load_jobs: dict[int, TransferJob] = {}
+        # Store jobs queued from register_finished_partial_tail for the next meta.
+        self._pending_connector_store_jobs: dict[int, TransferJob] = {}
         # Requests loading synchronously in the current engine step
         self._current_batch_sync_loads: set[ReqId] = set()
         self._current_batch_sync_load_bytes = 0
@@ -1577,7 +1582,8 @@ class OffloadingConnectorScheduler:
                 for jid in self._block_id_to_pending_jobs[bid]
             )
 
-        store_jobs: dict[int, TransferJob] = {}
+        store_jobs: dict[int, TransferJob] = dict(self._pending_connector_store_jobs)
+        self._pending_connector_store_jobs.clear()
         if self._offloading_enabled and self.access_mode.can_write:
             # Chunks skipped while offloading was off are still offered:
             # stored indices have not moved. A manager that cannot write is
@@ -1604,6 +1610,7 @@ class OffloadingConnectorScheduler:
             self.manager.on_request_finished(req_status.req_context)
             if not req_status.transfer_jobs:
                 self._remove_request(req_id)
+
         self._current_batch_load_jobs = {}
         self._current_batch_sync_loads = set()
         self._current_batch_sync_load_bytes = 0
@@ -1641,18 +1648,12 @@ class OffloadingConnectorScheduler:
             or self._manager_results.pending
         )
 
-    def update_connector_output(self, connector_output: KVConnectorOutput):
-        """Update KVConnector state from worker-side connectors output.
-
-        Args:
-            connector_output (KVConnectorOutput): the worker-side
-                connectors output.
-
-        """
+    def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
+        """Process job completions and acknowledgments of request releases."""
         with self._manager_locked():
             self._update_connector_output(connector_output)
 
-    def _update_connector_output(self, connector_output: KVConnectorOutput):
+    def _update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         meta = connector_output.kv_connector_worker_meta
         if not isinstance(meta, OffloadingWorkerMetadata):
             assert meta is None
@@ -1815,6 +1816,73 @@ class OffloadingConnectorScheduler:
             self._info_sent = True
 
         return stats
+
+    def register_finished_partial_tail(
+        self,
+        request: Request,
+        block_ids: tuple[list[int], ...],
+        partial_tail_offloads: list[tuple[int, int, int]],
+    ) -> bool:
+        """Queue a finished partial-tail store with deferred block fences."""
+        if (
+            not self.config.supports_partial_tail
+            or not self._offloading_enabled
+            or not self.access_mode.can_write
+            or not partial_tail_offloads
+        ):
+            return False
+
+        req_status = self._req_status.get(request.request_id)
+        if (
+            req_status is None
+            or req_status.req is not request
+            or req_status.finished_signaled
+            or not request.is_finished()
+            or request.num_in_flight_tokens
+        ):
+            return False
+        pending_jobs = (self._job_statuses[jid] for jid in req_status.transfer_jobs)
+        if any(not (job.is_store or job.is_sync_load) for job in pending_jobs):
+            return False
+
+        boundary = request.num_computed_tokens
+        alignment = self.config.cache_hit_alignment_tokens
+        assert alignment is not None
+        if (
+            not 0 < boundary <= request.num_prompt_tokens
+            or boundary > req_status.num_offloadable_tokens(boundary)
+            or boundary % self.config.tokens_per_hash != 0
+            or boundary % alignment != 0
+            or boundary % self.config.partial_tail_block_size == 0
+        ):
+            return False
+
+        recurrent_sources: dict[int, int] = {}
+        for group_id, block_id, token_end in partial_tail_offloads:
+            if token_end != boundary:
+                return False
+            if recurrent_sources.setdefault(group_id, block_id) != block_id:
+                return False
+
+        sources = resolve_partial_tail_sources(
+            self.config,
+            boundary,
+            recurrent_sources,
+            dict(enumerate(block_ids)),
+            finished=True,
+        )
+        if sources is None or any(bid >= self._num_gpu_blocks for bid, _ in sources):
+            return False
+
+        handler = self._store_handlers[StoreTrigger.ON_HANDOFF]
+        assert isinstance(handler, OnHandoffStoreHandler)
+        with self._manager_locked():
+            sink = _StoreJobSink(self, StoreTrigger.ON_HANDOFF)
+            handler._store_partial_tail(
+                req_status, boundary, sources, sink, finished_source=True
+            )
+            self._pending_connector_store_jobs |= sink.jobs
+        return False
 
     def request_finished(
         self,

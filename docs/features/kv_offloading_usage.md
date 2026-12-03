@@ -66,7 +66,13 @@ cache groups. Under DCP, each recurrent block must divide the full-attention
 block, and the hash unit must be divisible by the DCP size.
 
 Partial-tail reuse follows the hit alignment and the EAGLE/MTP hash lookahead
-resolved by the core prefix cache.
+resolved by the core prefix cache. When a request ends at an eligible partial
+boundary, OffloadingConnector queues a store for the handed-off source blocks
+using deferred block fences (the same mechanism as finished aligned-boundary
+stores): Core frees the rest of the request immediately, and only those source
+blocks stay protected until the copy is dispatched or flushed. Later requests
+can reload that boundary from the offloading tier after GPU prefix-cache
+eviction.
 
 ## Single-Tier Setup (CPU Only)
 
