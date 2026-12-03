@@ -3696,6 +3696,12 @@ class Scheduler(SchedulerInterface):
             request_id=request.request_id,
             num_computed_tokens=request.num_computed_tokens,
         )
+        # Still owned here. pop_blocks_for_free drops offers once they are freed.
+        decode_checkpoints = self.kv_cache_manager.finished_decode_checkpoints(request)
+        if decode_checkpoints:
+            self.connector.register_finished_decode_checkpoint(
+                request, decode_checkpoints
+            )
         partial_tail_delay = False
         if finished_partial_tails:
             partial_tail_delay = self.connector.register_finished_partial_tail(

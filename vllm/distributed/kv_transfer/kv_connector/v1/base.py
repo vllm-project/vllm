@@ -727,6 +727,14 @@ class KVConnectorBase_V1(ABC):
         """
         return False, None
 
+    def register_finished_decode_checkpoint(
+        self,
+        request: "Request",
+        checkpoints: list[tuple[int, int, int]],
+    ) -> None:
+        """Record a finishing request's checkpoint while it still owns the block."""
+        return None
+
     def register_finished_partial_tail(
         self,
         request: "Request",

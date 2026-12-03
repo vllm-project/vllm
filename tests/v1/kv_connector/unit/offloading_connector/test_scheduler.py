@@ -7903,12 +7903,12 @@ def test_sparse_mamba_decode_checkpoint_fences_reuse(reuse_in_store_step):
 
 
 @pytest.mark.cpu_test
-def test_sync_preempt_live_handoff_flushes_on_same_step_block_reuse():
-    """Sync preemption flushes a live handoff reused in the same schedule()."""
+def test_sync_preempt_does_not_offload_the_decode_checkpoint():
+    """Sync preemption frees the checkpoint and does not offload it."""
     engine = _make_sparse_mamba_offload_engine(async_scheduling=False, num_blocks=24)
     try:
-        # Higher priority is preempted first, so the running survivor can take
-        # the victim's blocks. The cached handoff block is freed last.
+        # Higher priority is preempted first, so the survivor can be given the
+        # victim's checkpoint block in this step.
         engine.policy = SchedulingPolicy.PRIORITY
         pool = engine.kv_cache_manager.block_pool
         hasher = get_request_block_hasher(16, sha256)
@@ -7995,22 +7995,7 @@ def test_sync_preempt_live_handoff_flushes_on_same_step_block_reuse():
 
         meta = output.kv_connector_metadata
         assert isinstance(meta, OffloadingConnectorMetadata)
-        survivor_blocks = {
-            block_id
-            for group in engine.kv_cache_manager.get_block_ids(survivor.request_id)
-            for block_id in group
-        }
-        victim_stores = [
-            (job_id, job.src_spec.block_ids.tolist())
-            for job_id, job in meta.store_jobs.items()
-            if job.req_id == victim.request_id
-            and isinstance(job.src_spec, GPULoadStoreSpec)
-        ]
-        assert len(victim_stores) == 1
-        job_id, block_ids = victim_stores[0]
-        assert block_ids
-        assert set(block_ids) <= survivor_blocks
-        assert job_id in (meta.jobs_to_flush or set())
+        assert all(job.req_id != victim.request_id for job in meta.store_jobs.values())
     finally:
         engine.shutdown()
 
