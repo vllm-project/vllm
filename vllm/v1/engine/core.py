@@ -879,7 +879,7 @@ class EngineCore:
 
         return engine_core_outputs, model_executed
 
-    def _maybe_submit_deferred_step(self, batch_queue) -> None:
+    def _maybe_submit_deferred_step(self, batch_queue: deque) -> None:
         # With async scheduling depth > 2, wait until no queued step shares a
         # request with the deferred one.
         if self.deferred_step is None or any(
@@ -900,9 +900,7 @@ class EngineCore:
                 )
         # We now have the tokens needed to compute the bitmask for the
         # deferred request. Get the bitmask and call sample tokens.
-        grammar_output = self.scheduler.get_grammar_bitmask(
-            deferred_scheduler_output
-        )
+        grammar_output = self.scheduler.get_grammar_bitmask(deferred_scheduler_output)
         future = self.model_executor.sample_tokens(grammar_output, non_block=True)
         batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
 
