@@ -1420,8 +1420,7 @@ void hisparse_gather_plan(torch::stable::Tensor const& host_cache,
       hot_cache.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream();
   hisparse_gather_plan_kernel<<<grid, kBlockSize, 0, stream>>>(
-      host_ptr,
-      static_cast<char*>(hot_cache.mutable_data_ptr()),
+      host_ptr, static_cast<char*>(hot_cache.mutable_data_ptr()),
       global_indices.const_data_ptr<int32_t>(),
       hot_indices.const_data_ptr<int32_t>(),
       miss_mask.const_data_ptr<int32_t>(), host_rows, hot_rows, row_bytes,
@@ -1477,8 +1476,7 @@ void hisparse_gather_compact(torch::stable::Tensor const& host_cache,
       hot_cache.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream();
   hisparse_gather_compact_kernel<<<grid, kBlockSize, 0, stream>>>(
-      host_ptr,
-      static_cast<char*>(hot_cache.mutable_data_ptr()),
+      host_ptr, static_cast<char*>(hot_cache.mutable_data_ptr()),
       miss_global_indices.const_data_ptr<int32_t>(),
       miss_hot_indices.const_data_ptr<int32_t>(),
       miss_counts.const_data_ptr<int32_t>(), host_rows, hot_rows, row_bytes,
