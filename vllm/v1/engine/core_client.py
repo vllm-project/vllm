@@ -329,7 +329,10 @@ class EngineCoreClient(ABC):
         raise NotImplementedError
 
     async def kv_connector_rpc_async(
-        self, payload: bytes, dp_rank: int | None = None
+        self,
+        payload: bytes,
+        dp_rank: int | None = None,
+        connector: str | None = None,
     ) -> bytes | None:
         raise NotImplementedError
 
@@ -1431,13 +1434,19 @@ class AsyncMPClient(MPClient):
         )
 
     async def kv_connector_rpc_async(
-        self, payload: bytes, dp_rank: int | None = None
+        self,
+        payload: bytes,
+        dp_rank: int | None = None,
+        connector: str | None = None,
     ) -> bytes | None:
         # Unlike the other utilities, a connector RPC is not idempotent, so it
         # goes to exactly one engine instead of being broadcast to all DP
         # ranks (which DPLBAsyncMPClient.call_utility_async would do).
         return await self._call_utility_async(
-            "kv_connector_rpc", payload, engine=self._rpc_target_engine(dp_rank)
+            "kv_connector_rpc",
+            payload,
+            connector,
+            engine=self._rpc_target_engine(dp_rank),
         )
 
     def _rpc_target_engine(self, dp_rank: int | None) -> EngineIdentity:

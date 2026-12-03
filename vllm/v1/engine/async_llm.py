@@ -1214,9 +1214,14 @@ class AsyncLLM(EngineClient):
         )
 
     async def kv_connector_rpc(
-        self, payload: bytes, dp_rank: int | None = None
+        self,
+        payload: bytes,
+        dp_rank: int | None = None,
+        connector: str | None = None,
     ) -> bytes | None:
-        return await self.engine_core.kv_connector_rpc_async(payload, dp_rank)
+        return await self.engine_core.kv_connector_rpc_async(
+            payload, dp_rank, connector
+        )
 
     async def reset_encoder_cache(self) -> None:
         await self.engine_core.reset_encoder_cache_async()
