@@ -7,6 +7,7 @@ Integration tests for NCCL and IPC weight transfer between processes using Ray.
 """
 
 import builtins
+import dataclasses
 import importlib
 import importlib.util
 import math
@@ -17,7 +18,8 @@ import time
 from contextlib import ExitStack, nullcontext
 from functools import cached_property
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from typing import Any
+from unittest.mock import MagicMock, Mock
 
 import pybase64 as base64
 import pytest
@@ -73,6 +75,7 @@ from vllm.distributed.weight_transfer.packed_tensor import (
 )
 from vllm.distributed.weight_transfer.sparse_disk_engine import (
     SparseDiskTrainerInitInfo,
+    SparseDiskTrainerWeightTransferEngine,
     SparseDiskWeightTransferEngine,
     patch_file,
     save_sparse_patches,
@@ -86,7 +89,7 @@ from vllm.distributed.weight_transfer.sparse_nccl_engine import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.nccl import _nccl_has_no_cache
-from vllm.utils.network_utils import get_open_port
+from vllm.utils.network_utils import get_open_port, get_open_ports_list
 
 
 def _init_ray_for_weight_transfer() -> None:
@@ -743,14 +746,28 @@ def trainer_broadcast_tensor(
     world_size: int,
     tensor_shape: list[int],
     tensor_dtype: str,
+    stale_master_port: int | None = None,
 ) -> bool:
-    """Trainer task that broadcasts a tensor via NCCL."""
+    """Trainer task that broadcasts a tensor via NCCL.
+
+    With `stale_master_port`, it first connects there and abandons that
+    connection without shutdown, like a trainer that crashed and reconnected.
+    """
     import torch
 
     device = _set_ray_assigned_device()
 
     from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
     from vllm.distributed.utils import StatelessProcessGroup
+
+    if stale_master_port is not None:
+        stale_pg = StatelessProcessGroup.create(
+            host=master_address,
+            port=stale_master_port,
+            rank=0,
+            world_size=world_size,
+        )
+        PyNcclCommunicator(stale_pg, device=device.index)
 
     # Create process group as rank 0 (trainer)
     pg = StatelessProcessGroup.create(
@@ -779,8 +796,13 @@ def inference_receive_tensor(
     tensor_shape: list[int],
     tensor_dtype: str,
     batch_invariant: bool = False,
+    stale_master_port: int | None = None,
 ) -> dict:
-    """Inference task that receives tensor via NCCLWeightTransferEngine."""
+    """Inference task that receives tensor via NCCLWeightTransferEngine.
+
+    With `stale_master_port`, the engine is first initialized there and then
+    initialized again without shutdown.
+    """
     import contextlib
     from unittest.mock import MagicMock
 
@@ -838,7 +860,9 @@ def inference_receive_tensor(
     # receive_weights enters, since vllm_config here is a mock.
     import vllm.config as _vllm_config_mod
 
-    _vllm_config_mod.set_current_vllm_config = lambda cfg: contextlib.nullcontext()
+    _vllm_config_mod.set_current_vllm_config = (
+        lambda cfg: contextlib.nullcontext()  # type: ignore[misc]
+    )
 
     # Initialize the engine (joins as rank 1)
     # Trainer broadcasts a single tensor unpacked, so the worker must not
@@ -851,6 +875,12 @@ def inference_receive_tensor(
         world_size=world_size,
         packed=False,
     )
+    stale_group = None
+    if stale_master_port is not None:
+        engine.init_transfer_engine(
+            dataclasses.replace(init_info, master_port=stale_master_port)
+        )
+        stale_group = engine.model_update_group
     engine.init_transfer_engine(init_info)
 
     update_info = NCCLWeightTransferUpdateInfo(
@@ -881,6 +911,7 @@ def inference_receive_tensor(
         "success": success,
         "received_shape": received_shape,
         "received_sum": received_sum,
+        "stale_group_destroyed": stale_group is not None and stale_group.disabled,
     }
 
 
@@ -940,6 +971,44 @@ def test_nccl_weight_transfer_between_processes(batch_invariant):
     )
 
 
+@pytest.mark.skipif(
+    torch.accelerator.device_count() < 2,
+    reason="Need at least 2 GPUs to run NCCL weight transfer test.",
+)
+def test_nccl_weight_transfer_reinit_without_shutdown():
+    """Re-initializing without shutdown, as a trainer that crashed and reconnected
+    does, must destroy the previous communicator and still transfer."""
+    _init_ray_for_weight_transfer()
+
+    master_address = "127.0.0.1"
+    stale_master_port, master_port = get_open_ports_list(2)
+    world_size = 2
+    tensor_shape = [100, 100]
+    tensor_dtype = "float32"
+
+    inference_future = inference_receive_tensor.remote(
+        master_address,
+        master_port,
+        world_size,
+        tensor_shape,
+        tensor_dtype,
+        stale_master_port=stale_master_port,
+    )
+    trainer_future = trainer_broadcast_tensor.remote(
+        master_address,
+        master_port,
+        world_size,
+        tensor_shape,
+        tensor_dtype,
+        stale_master_port=stale_master_port,
+    )
+    trainer_result, result = ray.get([trainer_future, inference_future], timeout=300)
+
+    assert trainer_result
+    assert result["success"], result
+    assert result["stale_group_destroyed"], "previous communicator is still alive"
+
+
 @ray.remote(num_gpus=1)
 class MultiSourceInferenceWorker:
     def __init__(self, worker_rank: int, num_workers: int):
@@ -972,7 +1041,9 @@ class MultiSourceInferenceWorker:
         )
         import vllm.config as vllm_config_mod
 
-        vllm_config_mod.set_current_vllm_config = lambda cfg: contextlib.nullcontext()
+        vllm_config_mod.set_current_vllm_config = (
+            lambda cfg: contextlib.nullcontext()  # type: ignore[misc]
+        )
 
     def ready(self):
         return True
@@ -1544,6 +1615,7 @@ def _sparse_disk(tmp_path, monkeypatch):
     trainer = WeightTransferTrainerFactory.trainer_init(
         SparseDiskTrainerInitInfo(patch_dir=str(patch_dir), rank=0), client=server
     )
+    assert isinstance(trainer, SparseDiskTrainerWeightTransferEngine)
     for patches in _SPARSE_DISK_VERSIONS:
         trainer.publish(patches)
         trainer.send_weights()
@@ -1861,6 +1933,7 @@ class TestIPCEngineParsing:
 
         assert isinstance(update_info, IPCWeightTransferUpdateInfo)
         assert update_info.names == ["w1", "w2"]
+        assert isinstance(update_info.ipc_handles, list)
         assert len(update_info.ipc_handles) == 2
         assert gpu_uuid in update_info.ipc_handles[0]
         assert gpu_uuid in update_info.ipc_handles[1]
@@ -1997,7 +2070,9 @@ def inference_receive_ipc_tensor(
     # receive_weights enters, since vllm_config here is a mock.
     import vllm.config as _vllm_config_mod
 
-    _vllm_config_mod.set_current_vllm_config = lambda cfg: contextlib.nullcontext()
+    _vllm_config_mod.set_current_vllm_config = (
+        lambda cfg: contextlib.nullcontext()  # type: ignore[misc]
+    )
 
     init_info = IPCWeightTransferInitInfo()
     engine.init_transfer_engine(init_info)
@@ -2215,7 +2290,7 @@ class _DummyTrainerEngine(TrainerWeightTransferEngine):
     """Minimal concrete trainer engine to exercise base-class + factory."""
 
     @classmethod
-    def trainer_init(cls, init_info, *, client, source):
+    def trainer_init(cls, init_info, *, client, source):  # type: ignore[override]
         return cls(client=client, source=source)
 
     def send_weights(self):
@@ -2569,6 +2644,7 @@ class TestTrainerEngineBase:
             source=ModuleSource(_module_with(("w", torch.zeros(2)))),
         )
         assert engine.is_sender is True
+        assert engine.source is not None
         assert [n for n, _ in engine.source.iter_full()] == ["w"]
 
     def test_shutdown_default_is_noop(self):
@@ -2587,16 +2663,28 @@ class TestTrainerEngineBase:
 )
 def test_ipc_trainer_send_weights_drives_client_in_order():
     """send_weights issues start -> update -> finish and ships per-round metadata;
-    the packed wire param rides the init info, not the per-round update_info."""
-    client = RecordingClient()
+    the packed wire param rides the init info, not the per-round update_info.
+    The trainer's queued writes land before the update is shipped."""
+    pending: list[bool] = []
+
+    class Client(RecordingClient):
+        def update_weights(self, update_info: dict) -> None:
+            pending.append(not torch.cuda.current_stream().query())
+            super().update_weights(update_info)
+
+    client = Client()
+    w = torch.ones(4, device="cuda")
     engine = IPCTrainerWeightTransferEngine(
         client=client,
-        source=ModuleSource(_module_with(("w", torch.ones(4, device="cuda")))),
+        source=ModuleSource(_module_with(("w", w))),
         packed=False,
     )
+    torch.cuda._sleep(2_000_000_000)  # ~1 s, so the write is still queued
+    w.fill_(2)
 
     engine.send_weights()
 
+    assert pending == [False], "update shipped before the weights were written"
     assert client.order == ["start", "update", "finish"]
     assert client.last_update_info is not None
     assert client.last_update_info["names"] == ["w"]
@@ -2739,7 +2827,7 @@ def test_nccl_trainer_init_dispatches_subclass_hooks_only_on_sender(rank):
 
     class Trainer(NCCLTrainerWeightTransferEngine):
         @classmethod
-        def _build_worker_init_payload(cls, init_info):
+        def _build_worker_init_payload(cls, init_info):  # type: ignore[override]
             calls.append(("payload", cls, init_info))
             payload = super()._build_worker_init_payload(init_info)
             payload["master_port"] += 1
@@ -2822,6 +2910,7 @@ def test_nccl_trainer_init_non_sender_skips_rendezvous_and_client():
     )
 
     assert engine.is_sender is False
+    assert isinstance(engine, NCCLTrainerWeightTransferEngine)
     assert engine.model_update_group is None
     assert client.order == []
 
@@ -2977,6 +3066,7 @@ def test_nccl_worker_reuses_metadata_per_model(monkeypatch):
         for model, src in order
     ]
     group = engine.model_update_group
+    assert isinstance(group, Mock)
     assert [c.kwargs["src"] for c in group.broadcast.call_args_list] == [
         src for _, src in order
     ]
@@ -2985,6 +3075,7 @@ def test_nccl_worker_reuses_metadata_per_model(monkeypatch):
     for model, src in seeded:
         update(model, src)
     assert len(received) == len(order)
+    assert isinstance(engine.model_update_group, Mock)
     engine.model_update_group.broadcast.assert_not_called()
 
     for bad in (-1, 2):
@@ -3275,7 +3366,7 @@ def test_trainer_init_destroys_its_group_when_the_workers_refuse(monkeypatch, ba
     )
     common = dict(master_address="127.0.0.1", master_port=29500, world_size=2, rank=0)
     if sparse:
-        kwargs = dict(init_info=SparseNCCLTrainerInitInfo(**common))
+        kwargs: dict[str, Any] = dict(init_info=SparseNCCLTrainerInitInfo(**common))
     else:
         kwargs = dict(
             init_info=NCCLTrainerInitInfo(**common, use_load_plan=True),
@@ -3386,8 +3477,8 @@ def test_sparse_nccl_trainer_non_sender_skips_client():
     )
 
     assert engine.is_sender is False
-    assert engine.model_update_group is None
     assert isinstance(engine, SparseNCCLTrainerWeightTransferEngine)
+    assert engine.model_update_group is None
     engine.send_weights([_sparse_patch()])
     engine.send_weight_chunk([_sparse_patch()])
     assert client.order == []
