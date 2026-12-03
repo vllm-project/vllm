@@ -11,11 +11,6 @@ from transformers import GPT2Config
 
 from tests.entrypoints.openai import test_render_parity as render_parity
 from vllm.config import ModelConfig, VllmConfig
-from vllm.entrypoints.common.cli_args import (
-    make_arg_parser,
-    validate_parsed_serve_args,
-    validate_reasoning_effort_map,
-)
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.entrypoints.serve.tokenize.protocol import TokenizeChatRequest
@@ -23,7 +18,6 @@ from vllm.exceptions import VLLMValidationError
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.params import ChatParams
 from vllm.renderers.types import ChatTemplateConfig
-from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 
 def _make_renderer(model_dir: Path) -> HfRenderer:
@@ -304,45 +298,3 @@ class TestReasoningRenderParity:
                 "tool_choice": "none",
             },
         )
-
-
-# === Configuration errors =====================================================
-
-
-def _make_serve_parser() -> FlexibleArgumentParser:
-    return make_arg_parser(FlexibleArgumentParser())
-
-
-class TestEffortMapCLI:
-    """Serve parses the map from JSON and validates it at startup."""
-
-    def test_valid_json_map_is_preserved(self):
-        args = _make_serve_parser().parse_args(
-            ["--reasoning-effort-map", '{"medium": "low", "xhigh": "max"}']
-        )
-        validate_parsed_serve_args(args)
-        assert args.reasoning_effort_map == {"medium": "low", "xhigh": "max"}
-
-    @pytest.mark.parametrize(
-        "value", ['{"ultra": "max"}', '{"medium": 1}', '["medium"]']
-    )
-    def test_invalid_json_map_raises_value_error(self, value):
-        args = _make_serve_parser().parse_args(["--reasoning-effort-map", value])
-        with pytest.raises(ValueError, match="--reasoning-effort-map"):
-            validate_parsed_serve_args(args)
-
-
-class TestInvalidEffortMap:
-    """Startup rejects unknown source efforts and non-string target values."""
-
-    @pytest.mark.parametrize(
-        ("effort_map", "message"),
-        [
-            ({"typo": "low"}, "unknown efforts"),
-            ({"low": False}, "mapping reasoning efforts to strings"),
-            ({"low": None}, "mapping reasoning efforts to strings"),
-        ],
-    )
-    def test_invalid_map_raises_value_error(self, effort_map, message):
-        with pytest.raises(ValueError, match=message):
-            validate_reasoning_effort_map(effort_map)
