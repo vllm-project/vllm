@@ -1787,6 +1787,7 @@ ROCM_BACKEND_CONFIGS: dict[str, RocmBackendConfig] = {
 @pytest.mark.parametrize("topk", [4])
 @pytest.mark.parametrize("num_experts", [8])
 @pytest.mark.parametrize("num_tokens,hidden_size,intermediate_size", [(16, 256, 256)])
+@pytest.mark.parametrize("ep_size", [1, 2])
 @pytest.mark.skipif(
     not ROCM_AVAILABLE,
     reason="ROCm is required for this test",
@@ -1799,6 +1800,7 @@ def test_rocm_mxfp4_moe_oracle(
     num_tokens: int,
     hidden_size: int,
     intermediate_size: int,
+    ep_size: int,
     monkeypatch: pytest.MonkeyPatch,
 ):
     """Test ROCm MXFP4 MoE using oracle functions.
@@ -1809,6 +1811,9 @@ def test_rocm_mxfp4_moe_oracle(
     - make_mxfp4_moe_quant_config() builds a valid quant config
     - make_mxfp4_moe_kernel() creates a kernel that runs without error
     - The kernel output is within accuracy tolerance of reference
+
+    With ep_size > 1 the kernel holds rank 0's experts only and gets an expert
+    map; this checks routed-experts capture under expert parallelism.
     """
     config = ROCM_BACKEND_CONFIGS[backend_name]
 
@@ -1825,12 +1830,18 @@ def test_rocm_mxfp4_moe_oracle(
     import vllm.distributed.parallel_state as ps
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.modular_kernel import (
+        FusedMoEExpertsMonolithic,
+    )
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
         Mxfp4MoeBackend,
         backend_to_kernel_cls,
         convert_gpt_oss_weight_to_mxfp4_moe_kernel_format,
         make_mxfp4_moe_kernel,
         make_mxfp4_moe_quant_config,
+    )
+    from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
+        RoutedExpertsSink,
     )
     from vllm.v1.worker.workspace import init_workspace_manager
 
@@ -1851,8 +1862,29 @@ def test_rocm_mxfp4_moe_oracle(
     if experts_cls_list is None or len(experts_cls_list) == 0:
         pytest.skip(f"Backend {backend_name} not available")
 
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
+
     # Use first experts class
     experts_cls = experts_cls_list[0]
+
+    # Under EP this rank holds the first num_experts / ep_size experts.
+    num_local_experts = num_experts // ep_size
+    parallel_config = FusedMoEParallelConfig.make_no_parallel()
+    expert_map = None
+    if ep_size > 1:
+        parallel_config = replace(parallel_config, ep_size=ep_size, use_ep=True)
+        if not (
+            issubclass(experts_cls, FusedMoEExpertsMonolithic)
+            and experts_cls._supports_parallel_config(parallel_config)
+        ):
+            pytest.skip(f"Backend {backend_name} has no monolithic EP path")
+        expert_map = torch.full((num_experts,), -1, dtype=torch.int32, device="cuda:0")
+        expert_map[:num_local_experts] = torch.arange(
+            num_local_experts, dtype=torch.int32
+        )
 
     torch.manual_seed(42)
     dtype = torch.bfloat16
@@ -1860,19 +1892,15 @@ def test_rocm_mxfp4_moe_oracle(
 
     # Create MoE config with Renormalize routing (required by monolithic kernels)
     from vllm.model_executor.layers.fused_moe import FusedMoEConfig
-    from vllm.model_executor.layers.fused_moe.config import (
-        FusedMoEParallelConfig,
-        RoutingMethodType,
-    )
 
     moe_config = FusedMoEConfig(
         num_experts=num_experts,
         experts_per_token=topk,
         hidden_dim=hidden_size,
         intermediate_size=intermediate_size,
-        num_local_experts=num_experts,
+        num_local_experts=num_local_experts,
         num_logical_experts=num_experts,
-        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        moe_parallel_config=parallel_config,
         activation=MoEActivation[config["activation"]],
         in_dtype=dtype,
         device="cuda",
@@ -1880,13 +1908,17 @@ def test_rocm_mxfp4_moe_oracle(
     )
 
     # Create float weights in checkpoint format:
-    # w13: [num_experts, 2*intermediate_size, hidden_size]
-    # w2: [num_experts, hidden_size, intermediate_size]
+    # w13: [num_local_experts, 2*intermediate_size, hidden_size]
+    # w2: [num_local_experts, hidden_size, intermediate_size]
     w13_float = torch.randn(
-        num_experts, 2 * intermediate_size, hidden_size, dtype=dtype, device=device
+        num_local_experts,
+        2 * intermediate_size,
+        hidden_size,
+        dtype=dtype,
+        device=device,
     )
     w2_float = torch.randn(
-        num_experts, hidden_size, intermediate_size, dtype=dtype, device=device
+        num_local_experts, hidden_size, intermediate_size, dtype=dtype, device=device
     )
 
     # dynamic_mxfp4_quant expects 2D input, so reshape 3D weights
@@ -1894,13 +1926,13 @@ def test_rocm_mxfp4_moe_oracle(
     # w2: [E, H, I] -> [E*H, I] -> quantize -> [E, H, I//2]
     w13_2d = w13_float.reshape(-1, hidden_size)
     w13_quant_2d, w13_scale_2d = dynamic_mxfp4_quant(w13_2d)
-    w13_quant = w13_quant_2d.reshape(num_experts, 2 * intermediate_size, -1)
-    w13_scale = w13_scale_2d.reshape(num_experts, 2 * intermediate_size, -1)
+    w13_quant = w13_quant_2d.reshape(num_local_experts, 2 * intermediate_size, -1)
+    w13_scale = w13_scale_2d.reshape(num_local_experts, 2 * intermediate_size, -1)
 
     w2_2d = w2_float.reshape(-1, intermediate_size)
     w2_quant_2d, w2_scale_2d = dynamic_mxfp4_quant(w2_2d)
-    w2_quant = w2_quant_2d.reshape(num_experts, hidden_size, -1)
-    w2_scale = w2_scale_2d.reshape(num_experts, hidden_size, -1)
+    w2_quant = w2_quant_2d.reshape(num_local_experts, hidden_size, -1)
+    w2_scale = w2_scale_2d.reshape(num_local_experts, hidden_size, -1)
 
     # AITER conversion mutates checkpoint-format weights and scales in place.
     # Preserve their original layout for the reference calculation below.
@@ -1910,17 +1942,21 @@ def test_rocm_mxfp4_moe_oracle(
     w2_scale_ref = w2_scale.clone()
 
     w13_bias = torch.randn(
-        num_experts, 2 * intermediate_size, dtype=dtype, device=device
+        num_local_experts, 2 * intermediate_size, dtype=dtype, device=device
     )
-    w2_bias = torch.randn(num_experts, hidden_size, dtype=dtype, device=device)
+    w2_bias = torch.randn(num_local_experts, hidden_size, dtype=dtype, device=device)
 
     # Create static input scales for W4A8 backend (AITER_MXFP4_FP8)
     w13_input_scale: torch.Tensor | None = None
     w2_input_scale: torch.Tensor | None = None
     if backend_name == "AITER_MXFP4_FP8":
         # Static FP8 scales: one scale per expert
-        w13_input_scale = torch.ones(num_experts, dtype=torch.float32, device=device)
-        w2_input_scale = torch.ones(num_experts, dtype=torch.float32, device=device)
+        w13_input_scale = torch.ones(
+            num_local_experts, dtype=torch.float32, device=device
+        )
+        w2_input_scale = torch.ones(
+            num_local_experts, dtype=torch.float32, device=device
+        )
 
     # Create mock layer for oracle functions
     class MockLayer:
@@ -1989,6 +2025,16 @@ def test_rocm_mxfp4_moe_oracle(
 
         # Run kernel - use appropriate method based on impl type
         if kernel.is_monolithic:
+            # Kernels that support routed-experts capture must report the
+            # experts they routed each token to.
+            captured: list[torch.Tensor] = []
+            sink = None
+            fused_experts = kernel.impl.fused_experts
+            assert isinstance(fused_experts, FusedMoEExpertsMonolithic)
+            if fused_experts.supports_routing_replay_capture():
+                sink = RoutedExpertsSink(
+                    moe_config, lambda ids: captured.append(ids.clone())
+                )
             # Monolithic impl uses router_logits
             out = kernel.apply_monolithic(
                 hidden_states=x,
@@ -1997,10 +2043,18 @@ def test_rocm_mxfp4_moe_oracle(
                 router_logits=router_logits,
                 activation=activation,
                 global_num_experts=num_experts,
-                expert_map=None,
+                expert_map=expert_map,
                 apply_router_weight_on_input=False,
-                routing_sink=None,
+                routing_sink=sink,
             )
+            # Capture is the reason for the EP case, so it must not skip there.
+            assert sink is not None or ep_size == 1
+            if sink is not None:
+                assert len(captured) == 1
+                torch.testing.assert_close(
+                    captured[0].sort(dim=-1).values.long(),
+                    topk_ids.sort(dim=-1).values,
+                )
         else:
             # Modular impl uses topk_weights and topk_ids
             out = kernel.apply(
@@ -2023,6 +2077,10 @@ def test_rocm_mxfp4_moe_oracle(
 
     # Verify output has reasonable magnitude (not all zeros)
     assert out.abs().max() > 0.01, "Output is effectively zero"
+
+    if ep_size > 1:
+        # One rank's partial sum has no single-rank reference.
+        return
 
     # Dequantize weights for reference computation
     w13_dq = mxfp4_dequantize(w13_quant_ref.view(torch.uint8), w13_scale_ref)
