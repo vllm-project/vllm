@@ -3,7 +3,7 @@
 """The AMD Qwen3.5 model (eager + breakable CUDA graphs, fused norms) matches
 HF greedy logprobs: at TP1 on the Triton GDN path, at TP2 on the AITER GDN
 path with the AITER all-reduce fused into the norms, and on ROCM_AITER_FA with
-the fused QK-norm + RoPE + KV-cache prologue."""
+the fused QK-norm + RoPE + KV-cache prologue (plain and shuffle KV layouts)."""
 
 import pytest
 from transformers import AutoModelForImageTextToText
@@ -64,17 +64,20 @@ def _num_fused_prologue_layers(model) -> int:
     return sum(getattr(m, "fuse_kv_insert", False) for m in model.modules())
 
 
+@pytest.mark.parametrize("shuffle_kv_cache", [False, True], ids=["plain", "shuffle"])
 def test_fused_qk_norm_rope_kvcache(
     hf_runner,
     vllm_runner,
     example_prompts,
     monkeypatch: pytest.MonkeyPatch,
+    shuffle_kv_cache: bool,
 ) -> None:
     from vllm._aiter_ops import rocm_aiter_ops
 
     if not rocm_aiter_ops.is_triton_qk_norm_mrope_cache_supported():
         pytest.skip("AITER lacks the gated QK-norm + MRoPE + KV-cache kernel")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT", str(int(shuffle_kv_cache)))
     # apply_model ships a function to the engine process.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     max_tokens, num_logprobs = 32, 5
