@@ -13,10 +13,6 @@ def _post_expert_finalize_kernel(
     w_ptr,
     tw_ptr,
     out_ptr,
-    expert_ids_ptr,
-    expert_map_ptr,
-    HAS_EXPERT_MAP: tl.constexpr,
-    stride_ids,
     idx_ptr,
     PERMUTED: tl.constexpr,
     stride_idx,
@@ -40,11 +36,6 @@ def _post_expert_finalize_kernel(
     h_mask = offs < H
     tw = tl.load(tw_ptr + t * stride_twt + k, mask=k_mask, other=0.0).to(tl.float32)
     local = k_mask
-    if HAS_EXPERT_MAP:
-        expert = tl.load(expert_ids_ptr + t * stride_ids + k, mask=k_mask, other=-1)
-        local = k_mask & (
-            tl.load(expert_map_ptr + expert, mask=k_mask & (expert >= 0), other=-1) >= 0
-        )
     if PERMUTED:
         row = tl.load(idx_ptr + t * stride_idx + k, mask=k_mask, other=-1)
         local = local & (row >= 0)
@@ -75,14 +66,10 @@ def _post_expert_finalize_loop_kernel(
     w_ptr,
     tw_ptr,
     out_ptr,
-    expert_ids_ptr,
-    expert_map_ptr,
-    HAS_EXPERT_MAP: tl.constexpr,
-    stride_ids,
     idx_ptr,
     PERMUTED: tl.constexpr,
     stride_idx,
-    K,
+    K: tl.constexpr,
     H,
     eps,
     gain_center,
@@ -96,6 +83,10 @@ def _post_expert_finalize_loop_kernel(
     stride_w,
     PER_EXPERT_WEIGHT: tl.constexpr,
     ROUND_ROUTES: tl.constexpr,
+    expert_ids_ptr,
+    expert_map_ptr,
+    stride_ids,
+    HAS_EXPERT_MAP: tl.constexpr,
 ):
     t = tl.program_id(0)
     offs = tl.arange(0, BLOCK_H)
@@ -104,7 +95,7 @@ def _post_expert_finalize_loop_kernel(
         w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32) + gain_center
     acc = tl.zeros([BLOCK_H], dtype=tl.float32)
     x_row = x_ptr + t * stride_xt
-    for k in range(K):
+    for k in tl.static_range(K):
         local = tl.full((), True, tl.int1)
         if HAS_EXPERT_MAP or PER_EXPERT_WEIGHT:
             slot = tl.load(expert_ids_ptr + t * stride_ids + k)
@@ -117,20 +108,22 @@ def _post_expert_finalize_loop_kernel(
             x_k = x_ptr + row.to(tl.int64) * stride_xt
         else:
             x_k = x_row + k * stride_xk
-        x = tl.load(x_k + offs, mask=mask & local, other=0.0).to(tl.float32)
-        if PER_EXPERT_WEIGHT:
-            w_k = w_ptr + slot.to(tl.int64) * stride_w + offs
-            w = tl.load(w_k, mask=mask & local, other=0.0).to(tl.float32) + gain_center
-        if HAS_WEIGHT and WEIGHT_FIRST:
-            x = x * w
-        var = tl.sum(x * x, axis=0) / H
-        y = x * tl.rsqrt(var + eps)
-        if HAS_WEIGHT and not WEIGHT_FIRST:
-            y = y * w
-        if ROUND_ROUTES:
-            y = y.to(out_ptr.dtype.element_ty).to(tl.float32)
-        tw = tl.load(tw_ptr + t * stride_twt + k).to(tl.float32)
-        acc += y * tw
+        # A scalar branch: unwritten routes cost neither a read nor a norm.
+        if local:
+            x = tl.load(x_k + offs, mask=mask, other=0.0).to(tl.float32)
+            if PER_EXPERT_WEIGHT:
+                w_k = w_ptr + slot.to(tl.int64) * stride_w + offs
+                w = tl.load(w_k, mask=mask, other=0.0).to(tl.float32) + gain_center
+            if HAS_WEIGHT and WEIGHT_FIRST:
+                x = x * w
+            var = tl.sum(x * x, axis=0) / H
+            y = x * tl.rsqrt(var + eps)
+            if HAS_WEIGHT and not WEIGHT_FIRST:
+                y = y * w
+            if ROUND_ROUTES:
+                y = y.to(out_ptr.dtype.element_ty).to(tl.float32)
+            tw = tl.load(tw_ptr + t * stride_twt + k).to(tl.float32)
+            acc += y * tw
     tl.store(
         out_ptr + t * stride_out + offs, acc.to(out_ptr.dtype.element_ty), mask=mask
     )
@@ -177,27 +170,33 @@ def fused_post_expert_finalize(
     block_h = triton.next_power_of_2(H)
     assert block_h <= 16384, "row too wide for the single-tile finalize"
     block_k = triton.next_power_of_2(K)
-    tiled = not (per_expert_weight or round_routes) and block_k * block_h <= 65536
+    # With an expert map, the loop kernel skips other ranks' routes one at a
+    # time instead of masking them inside a tile.
+    tiled = (
+        not (per_expert_weight or round_routes)
+        and block_k * block_h <= 65536
+        and expert_map is None
+    )
     if tiled:
-        kernel = _post_expert_finalize_kernel
-        kernel_kwargs = {"BLOCK_K": block_k}
+        kernel, extra = _post_expert_finalize_kernel, {"BLOCK_K": block_k}
     else:
         assert weight is None or weight.stride(-1) == 1
         kernel = _post_expert_finalize_loop_kernel
-        kernel_kwargs = {
+        extra = {
             "stride_w": 0 if weight is None else weight.stride(0),
             "PER_EXPERT_WEIGHT": per_expert_weight,
             "ROUND_ROUTES": round_routes,
+            "expert_ids_ptr": topk_weights if topk_ids is None else topk_ids,
+            "expert_map_ptr": topk_weights if expert_map is None else expert_map,
+            "stride_ids": 0 if topk_ids is None else topk_ids.stride(0),
+            "HAS_EXPERT_MAP": expert_map is not None,
         }
+    width = block_k * block_h if tiled else block_h
     kernel[(T,)](
         routed,
         weight if weight is not None else routed,
         topk_weights,
         out,
-        topk_ids if topk_ids is not None else topk_weights,
-        expert_map if expert_map is not None else topk_weights,
-        expert_map is not None,
-        topk_ids.stride(0) if topk_ids is not None else 0,
         permuted_idx if permuted_idx is not None else topk_weights,
         permuted_idx is not None,
         permuted_idx.stride(0) if permuted_idx is not None else 0,
@@ -212,7 +211,7 @@ def fused_post_expert_finalize(
         BLOCK_H=block_h,
         HAS_WEIGHT=weight is not None,
         WEIGHT_FIRST=weight_first,
-        num_warps=8 if (block_k * block_h if tiled else block_h) >= 4096 else 4,
-        **kernel_kwargs,
+        num_warps=8 if width >= 4096 and expert_map is None else 4,
+        **extra,
     )
     return out

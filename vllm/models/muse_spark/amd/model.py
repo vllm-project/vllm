@@ -543,7 +543,7 @@ class MuseSparkMoE(nn.Module):
     def _gather_mxfp4(self, pooled: torch.Tensor, shard: UlyssesShard) -> torch.Tensor:
         """Pre-expert norm and MXFP4 quantization on the token shard, then gather the
         FP4 rows and E8M0 scales. Returns a placeholder `[T, hidden]` input that
-        carries them, one row per token, to the experts.
+        carries them, one row per token, and the layer's expert map to the experts.
         """
         from aiter.ops.quant import per_1x32_f4_quant_hip
 
@@ -555,6 +555,7 @@ class MuseSparkMoE(nn.Module):
             placeholder,
             usp.gather_bytes(a1, shard).view(torch.float4_e2m1fn_x2),
             usp.gather_bytes(a1_scale, shard).view(torch.float8_e8m0fnu),
+            self.experts.routed_experts._expert_map,
         )
         return placeholder
 
