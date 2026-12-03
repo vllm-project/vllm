@@ -41,28 +41,25 @@ def test_supports_multimodal_inputs(model_id, limit_mm_per_prompt, expected):
     assert ctx.model_config.supports_multimodal_inputs is expected
 
 
-@pytest.mark.parametrize("rust_frontend", ["0", "1"])
 @pytest.mark.parametrize(
-    ("model_id", "requested", "expected"),
+    ("model_id", "supports"),
     [
-        ("zai-org/GLM-5.3-Flash", None, True),
-        ("zai-org/GLM-5.3-Flash", True, True),
-        ("zai-org/GLM-5.3-Flash", False, False),
-        ("Qwen/Qwen2.5-VL-3B-Instruct", None, True),
-        ("Qwen/Qwen2.5-VL-3B-Instruct", True, True),
-        ("Qwen/Qwen2.5-VL-3B-Instruct", False, False),
-        ("llava-hf/llava-1.5-7b-hf", None, False),
-        ("llava-hf/llava-1.5-7b-hf", True, False),
-        ("llava-hf/llava-1.5-7b-hf", False, False),
+        ("zai-org/GLM-5.3-Flash", True),
+        ("llava-hf/llava-1.5-7b-hf", False),
     ],
 )
+@pytest.mark.parametrize("rust_frontend", ["0", "1"])
+@pytest.mark.parametrize("requested", [None, True, False])
 def test_mm_device_do_normalize(
-    monkeypatch, model_id, rust_frontend, requested, expected
+    monkeypatch, model_id, supports, rust_frontend, requested
 ):
     monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", rust_frontend)
     ctx = build_model_context(
         model_id,
         model_config_kwargs={"mm_device_do_normalize": requested},
+    )
+    expected = supports and (
+        requested if requested is not None else rust_frontend == "0"
     )
 
     assert ctx.model_config.multimodal_config is not None

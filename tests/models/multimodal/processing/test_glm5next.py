@@ -8,7 +8,6 @@ import torch
 from PIL import Image
 
 from vllm.config import CacheConfig, SchedulerConfig, VllmConfig
-from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.processing import ProcessorInputs, TimingContext
@@ -51,20 +50,31 @@ def test_rust_engine_processor_rejects_python_media(monkeypatch, modality):
         processor.apply(inputs, TimingContext(enabled=False))
 
 
+@pytest.mark.parametrize(
+    ("mm_device_do_normalize", "expected_dtype"),
+    [(None, torch.float32), (True, torch.uint8)],
+)
 @pytest.mark.parametrize("modality,count", [("image", 2), ("video", 1)])
 def test_rust_engine_profiles_synthetic_patches(
-    monkeypatch, modality, count, default_vllm_config
+    monkeypatch,
+    modality,
+    count,
+    mm_device_do_normalize,
+    expected_dtype,
+    default_vllm_config,
 ):
     """Synthetic patch rows and placeholder lengths agree without HF media IO."""
     monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "1")
     ctx = build_model_context(
         "zai-org/GLM-5.3-Flash",
-        model_config_kwargs={"max_model_len": 256},
+        model_config_kwargs={
+            "max_model_len": 256,
+            "mm_device_do_normalize": mm_device_do_normalize,
+        },
         limit_mm_per_prompt={modality: count},
         mm_processor_kwargs={"max_pixels": 1568 * 100},
     )
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
-    input_norm = build_mm_input_norm(ctx.model_config)
     inputs = processor.get_dummy_mm_inputs({modality: count})
     items = inputs["mm_kwargs"][modality]
     assert len(items) == count
@@ -84,7 +94,7 @@ def test_rust_engine_profiles_synthetic_patches(
             * vision_config.temporal_patch_size
             * vision_config.patch_size**2,
         )
-        assert pixels.dtype == input_norm.input_dtype == torch.uint8
+        assert pixels.dtype == expected_dtype
         assert torch.count_nonzero(pixels) == 0
         assert placeholder.length == num_patches // vision_config.spatial_merge_size**2
         assert placeholder.length <= 100
@@ -94,9 +104,7 @@ def test_rust_engine_profiles_synthetic_patches(
 
 
 @pytest.mark.parametrize("modality", ["image", "video"])
-def test_rust_engine_encoder_profile_builds_dummies(
-    monkeypatch, modality, default_vllm_config
-):
+def test_rust_engine_encoder_profile_builds_dummies(monkeypatch, modality):
     monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "1")
     ctx = build_model_context(
         "zai-org/GLM-5.3-Flash",

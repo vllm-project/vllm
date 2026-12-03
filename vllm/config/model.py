@@ -1162,7 +1162,10 @@ class ModelConfig:
         self, mm_device_do_normalize: bool | None
     ) -> bool:
         if mm_device_do_normalize is None:
-            mm_device_do_normalize = self._model_info.supports_mm_device_do_normalize
+            mm_device_do_normalize = (
+                not envs.VLLM_USE_RUST_FRONTEND
+                and self._model_info.supports_mm_device_do_normalize
+            )
             logger.debug(
                 "mm_device_do_normalize is %s by default.",
                 "enabled" if mm_device_do_normalize else "disabled",

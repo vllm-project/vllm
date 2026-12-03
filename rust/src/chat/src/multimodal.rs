@@ -822,7 +822,16 @@ impl MultimodalModelInfo {
     /// Verify that every enabled vision lane can emit raw pixel bytes for
     /// device-side normalization.
     pub fn validate_mm_device_do_normalize(&self) -> Result<()> {
-        for support in self.image.iter().chain(&self.video) {
+        for (modality, support) in [
+            (MmModality::Image, self.image.as_ref()),
+            (MmModality::Video, self.video.as_ref()),
+        ] {
+            if self.item_limits[&modality] == 0 {
+                continue;
+            }
+            let Some(support) = support else {
+                continue;
+            };
             if !support.processor.emits_pixel_bytes() {
                 bail_multimodal!(
                     "model `{}` does not support device normalization for {} inputs: \
@@ -1588,13 +1597,16 @@ mod tests {
         test_info_with_limits(model_type, config, tokenizer, HashMap::new())
     }
 
-    fn llama4_info() -> MultimodalModelInfo {
-        let config = serde_json::json!({
+    fn llama4_config() -> serde_json::Value {
+        serde_json::json!({
             "model_type": "llama4",
             "image_token_index": LLAMA4_PATCH_ID,
             "vision_config": {"image_size": 336, "patch_size": 14}
-        });
-        test_info("llama4", config, llama4_tokenizer())
+        })
+    }
+
+    fn llama4_info() -> MultimodalModelInfo {
+        test_info("llama4", llama4_config(), llama4_tokenizer())
     }
 
     fn qwen3_vl_config() -> serde_json::Value {
@@ -2279,8 +2291,7 @@ mod tests {
 
     #[test]
     fn device_normalization_rejects_float_only_processors() {
-        let info = llama4_info();
-        let error = info.validate_mm_device_do_normalize().unwrap_err();
+        let error = llama4_info().validate_mm_device_do_normalize().unwrap_err();
 
         assert!(matches!(
             error,
@@ -2288,6 +2299,15 @@ mod tests {
                 if message.contains("does not support device normalization for image inputs")
                     && message.contains("does not emit raw pixel bytes")
         ));
+
+        let disabled = test_info_with_limits(
+            "llama4",
+            llama4_config(),
+            llama4_tokenizer(),
+            HashMap::from([(MmModality::Image, MmLimitSpec::Count(0))]),
+        );
+        assert!(disabled.image.is_some());
+        disabled.validate_mm_device_do_normalize().unwrap();
     }
 
     // Token IDs from the Muse Spark Open checkpoint's `tokenizer_config.json`.
