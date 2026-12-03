@@ -14,7 +14,11 @@ from vllm.model_executor.layers.quantization import (
     register_quantization_config,
 )
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.model_executor.layers.quantization.online.fp8 import (
+    Fp8PtpcOnlineLinearMethod,
+)
 from vllm.model_executor.layers.quantization.online.lm_head import (
+    lm_head_quant_method,
     quantized_lm_head_copy,
     refresh_quantized_lm_heads,
 )
@@ -83,6 +87,23 @@ def test_tracks_bf16_head_through_logits_processor(
     top1 = (out.argmax(-1) == ref.argmax(-1)).float().mean().item()
     assert rel_err < max_rel_err
     assert top1 > min_top1
+
+
+@requires_cuda
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="FP8 W8A16 needs CUDA")
+def test_builtin_fp8_draft_head_keeps_activations_without_fp8_gemm(
+    default_vllm_config, dist_init, monkeypatch
+):
+    monkeypatch.setattr(current_platform, "supports_fp8", lambda: False)
+    head = _target_head(monkeypatch)
+
+    method = lm_head_quant_method("fp8")
+    assert isinstance(method, Fp8PtpcOnlineLinearMethod)
+    assert method.activation_quant_key is None
+    draft_head = quantized_lm_head_copy(head, "fp8")
+    assert isinstance(draft_head.quant_method, Fp8PtpcOnlineLinearMethod)
+    assert draft_head.quant_method.activation_quant_key is None
+    assert draft_head.weight.dtype != head.weight.dtype
 
 
 _FP8_FACTORY = (

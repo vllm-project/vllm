@@ -282,7 +282,8 @@ def quantized_lm_head_copy(
     """A ParallelLMHead holding this rank's shard of `lm_head`, quantized.
 
     "fp8" uses per-row weight and per-token activation scales on the platform's
-    FP8 linear kernel; "nvfp4" is weight-only on the
+    FP8 linear kernel. On CUDA devices without FP8 GEMMs, it keeps FP8 weights
+    and uses unquantized activations (W8A16). "nvfp4" is weight-only on the
     platform's W4A16 kernel. The checkpoint quantization config can override
     these defaults. Without a checkpoint quantization config, the registered
     online quantization config supplies the formats. `lm_head` is left

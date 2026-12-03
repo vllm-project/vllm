@@ -141,6 +141,7 @@ class QuantizationConfig(ABC):
         A subclass may replace the format table. None disables a format, and
         an empty table inherits the defaults.
         """
+        from vllm.platforms import current_platform
         from vllm.utils.import_utils import resolve_obj_by_qualname
 
         methods = cls._LM_HEAD_METHODS or QuantizationConfig._LM_HEAD_METHODS
@@ -154,7 +155,19 @@ class QuantizationConfig(ABC):
                 f"Unsupported draft_lm_head_quantization {quantization!r}; "
                 f"supported formats on this platform: {formats}"
             )
-        return resolve_obj_by_qualname(method_qualname)()
+        method = resolve_obj_by_qualname(method_qualname)
+        if (
+            quantization == "fp8"
+            and current_platform.is_cuda()
+            and not current_platform.supports_fp8()
+        ):
+            from vllm.model_executor.layers.quantization.online.fp8 import (
+                Fp8PtpcOnlineLinearMethod,
+            )
+
+            if method is Fp8PtpcOnlineLinearMethod:
+                return Fp8PtpcOnlineLinearMethod(activation_quant_key=None)
+        return method()
 
     _ignore_unexpected_suffixes = (
         ".q_scale",
