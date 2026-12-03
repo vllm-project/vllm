@@ -890,6 +890,67 @@ Full example: [examples/generate/multimodal/openai_chat_completion_client_for_mu
     export VLLM_VIDEO_FETCH_TIMEOUT=<timeout>
     ```
 
+#### Rust Frontend Video Sampling
+
+The Rust frontend accepts CPU video sampling defaults through
+`--media-io-kwargs`, for example:
+
+```bash
+vllm-rs serve nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4 \
+  --media-io-kwargs '{"video":{"fps":2,"num_frames":256}}'
+```
+
+Supported FPS values are 0.2 through 5; supported frame budgets are integers
+from 1 through 256. Models using the uniform video loader support both fields.
+Other model-specific samplers can reject `num_frames`. Omitting the settings
+preserves the model's existing sampling policy and defaults.
+
+The native gRPC `GenerateRequest.media_io_kwargs` accepts the same supported
+video fields. A request setting only `fps` clears the startup frame budget; a
+request setting only `num_frames` clears the startup FPS target. An absent or
+empty override keeps the startup settings. Settings apply before decoding to
+URL, data-URI, and raw-byte videos, and changed sampling scopes caller UUIDs
+so incompatible video features do not share cache entries.
+
+This support does not add per-request settings to the Rust HTTP API.
+
+For Nemotron VL video models, the Rust frontend also supports the Python
+PyNvVideoCodec decoder and its GPU admission budget:
+
+```bash
+vllm-rs serve MODEL \
+  --media-io-kwargs '{"video":{"backend":"pynvvideocodec","fps":2,"num_frames":256}}' \
+  --mm-ipc-gpu-memory-gb 10
+```
+
+Install PyNvVideoCodec in the engine's Python environment and expose the
+NVIDIA video-driver libraries to the container (for example,
+`NVIDIA_DRIVER_CAPABILITIES=compute,utility,video`). `serve --python`
+selects that environment; a standalone frontend or render server uses
+`VLLM_RS_PYTHON` (default `python3`). Startup fails if the decoder, GPU, or
+positive memory budget is unavailable. Decoder selection is fixed at startup;
+requests may override sampling but cannot switch between GPU and CPU decoding.
+Other GPU backends and video URL resize/FPS extensions are unsupported.
+
+One resident decoder process inherits `CUDA_VISIBLE_DEVICES` and uses local
+GPU 0. Decode admission is serialized, including when a caller cancels while
+decoding. Up to four downloads/decodes may be admitted; additional GPU video
+work receives 503 while capacity is full. Downloads finish before taking the
+decoder lock, so a slow download does not hold the decode slot. Encoded clips
+use the connector's `SMG_VIDEO_MAX_INPUT_BYTES` limit (256 MiB by default).
+Decoded RGB videos together are limited to 715,827,880 bytes per request;
+a positive `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES` applies a tighter limit.
+Invalid video data returns an error; decoder transport failures restart
+the process on the next request.
+
+The Python decoder returns host RGB frames for Rust preprocessing. Despite
+the historical `mm-ipc` flag name, this path does not transfer CUDA tensor
+handles: the flag controls the existing GPU decoding admission pool. Managed
+engines receive the same settings and reserve the corresponding GPU budget
+and decoder overhead. For an externally managed engine, colocate the frontend
+and engine and configure matching reservation flags on the engine. This does
+not implement video pruning or promise preprocessing/performance parity.
+
 #### Video Decoding Backend
 
 vLLM decodes video bytes into frames using a selectable decoding backend. Four

@@ -265,7 +265,10 @@ mod tests {
             )
             .with_extra(
                 "patch_newline_mask",
-                ModelSpecificValue::uint_1d(newline_mask.to_vec()),
+                ModelSpecificValue::UintTensor {
+                    data: newline_mask.to_vec(),
+                    shape: vec![newline_mask.len()],
+                },
             )
     }
 

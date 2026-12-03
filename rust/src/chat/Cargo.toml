@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 asynk-strim-attr.workspace = true
+bytes.workspace = true
 chrono.workspace = true
 easy-ext.workspace = true
 futures.workspace = true
@@ -27,6 +28,7 @@ strum.workspace = true
 subenum.workspace = true
 thiserror.workspace = true
 thiserror-ext.workspace = true
+tempfile.workspace = true
 time.workspace = true
 tokio.workspace = true
 tracing.workspace = true

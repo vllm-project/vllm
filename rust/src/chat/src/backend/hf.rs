@@ -48,7 +48,7 @@ impl HfChatBackend {
     ) -> Result<Self> {
         let model_config = load_model_config(files.config_path.as_deref())?;
         let model_type = model_config.model_type().unwrap_or_default();
-        let multimodal_model_info = if options.language_model_only {
+        let mut multimodal_model_info = if options.language_model_only {
             None
         } else {
             MultimodalModelInfo::from_paths(
@@ -67,6 +67,14 @@ impl HfChatBackend {
         };
         if multimodal_model_info.is_none() && !options.mm_processor_kwargs.is_empty() {
             bail_multimodal!("mm_processor_kwargs requires a supported multimodal processor");
+        }
+        if let Some(info) = multimodal_model_info.as_mut() {
+            info.set_video_io_kwargs(options.media_io_kwargs.video)?;
+            info.configure_gpu_video(options.media_io_kwargs.video, &options.gpu_video_decoder)?;
+        } else if !options.media_io_kwargs.video.is_empty()
+            || options.gpu_video_decoder.memory_gb.get() > 0.0
+        {
+            bail_multimodal!("media_io_kwargs requires a supported video model");
         }
         let multimodal_render_info = resolve_multimodal_render_info(multimodal_model_info.as_ref());
         let response_template = load_response_template(&files)?;
@@ -204,6 +212,14 @@ pub(super) async fn load_model_backends(
     model_id: &str,
     options: LoadModelBackendsOptions,
 ) -> Result<LoadedModelBackends> {
+    if options.skip_tokenizer_init
+        && (!options.media_io_kwargs.video.is_empty()
+            || options.gpu_video_decoder.memory_gb.get() > 0.0)
+    {
+        bail_multimodal!(
+            "media_io_kwargs requires tokenizer initialization; remove --skip-tokenizer-init or --tokens-only"
+        );
+    }
     let mut files = ResolvedModelFiles::from_sources(&ModelFileSources {
         model: ModelSource {
             id: model_id.to_string(),
@@ -379,6 +395,8 @@ mod tests {
                 default_chat_template_kwargs: HashMap::new(),
                 limit_mm_per_prompt: HashMap::new(),
                 mm_processor_kwargs: HashMap::new(),
+                media_io_kwargs: Default::default(),
+                gpu_video_decoder: Default::default(),
                 skip_tokenizer_init: false,
                 hf_token: None,
             },
@@ -1123,5 +1141,25 @@ mod tests {
             let error = processor.prepare_for_tokenization(request).await.expect_err(label);
             assert_eq!(error.kind(), expected_kind, "{label}: {error}");
         }
+    }
+    #[tokio::test]
+    async fn video_sampling_cannot_be_ignored_without_tokenizer_initialization() {
+        let dir = tempdir().unwrap();
+        let result = super::load_model_backends(
+            dir.path().to_str().unwrap(),
+            LoadModelBackendsOptions {
+                skip_tokenizer_init: true,
+                media_io_kwargs: serde_json::from_value(serde_json::json!({"video":{"fps":1}}))
+                    .unwrap(),
+                ..Default::default()
+            },
+        )
+        .await;
+        let error = result.err().expect("video configuration requires a tokenizer");
+        assert!(
+            error
+                .to_report_string()
+                .contains("media_io_kwargs requires tokenizer initialization")
+        );
     }
 }
