@@ -285,6 +285,15 @@ vllm serve Qwen/Qwen3.6-27B \
   --quantization-config.draft_lm_head nvfp4_weight_only
 ```
 
+To use different recipes for the two heads, set both options. This example, for example purpose only, uses an INT4 base model head (verifier head) and an FP8 MTP draft head on AMD Instinct MI355X:
+
+```bash
+VLLM_ROCM_USE_AITER=1 vllm serve Qwen/Qwen3.6-27B \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":1}' \
+  --quantization-config.lm_head '{"weight":"int4_per_group_32_asym"}' \
+  --quantization-config.draft_lm_head fp8_per_channel
+```
+
 Supported base model lm-head recipes:
 
 | Recipe | Notes |

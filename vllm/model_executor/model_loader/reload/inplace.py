@@ -68,7 +68,6 @@ def reload_weights(
             processed into kernel format (repacking, renaming, etc.)
 
     """
-    check_lm_head_weight_reload(vllm_config)
     for module in model.modules():
         if isinstance(module, WeightReloadValidator):
             module.validate_weight_reload()
@@ -80,6 +79,7 @@ def reload_weights(
         )
         return
 
+    check_lm_head_weight_reload(vllm_config)
     if not is_checkpoint_format:
         logger.warning(
             "Reloading from disk means that weights will be in checkpoint format. "

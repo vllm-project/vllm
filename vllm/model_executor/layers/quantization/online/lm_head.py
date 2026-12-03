@@ -6,7 +6,8 @@ private quantized copies of an already-loaded lm_head for speculative-decoding
 drafters (`draft_lm_head_quantization`)."""
 
 from abc import abstractmethod
-from dataclasses import dataclass, field
+from contextlib import nullcontext
+from dataclasses import dataclass
 from itertools import chain
 from math import lcm
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
@@ -237,7 +238,7 @@ class LMHeadCopySpec:
 
     method_cls: type[OnlineLinearBase]
     activation_quant_key: QuantKey | None
-    name: str = field(compare=False)
+    name: str
 
     def build(self) -> OnlineLinearBase:
         method_cls = cast(Any, self.method_cls)
@@ -248,8 +249,8 @@ class LMHeadCopySpec:
 
 def _target_copy_request(
     online_config: "OnlineQuantizationConfig", target_lm_head: Module | None
-) -> tuple[str, LMHeadCopySpec] | None:
-    """Resolve a targets pattern that selects only the draft role."""
+) -> tuple[str, "QuantSpec", str] | None:
+    """Select a targets recipe for the private draft head."""
     if online_config.args.targets is None:
         return None
     metadata = online_config._resolve_targets_quant_method_metadata(
@@ -268,8 +269,7 @@ def _target_copy_request(
     _, name, pattern, recipe, _ = metadata
     if recipe.weight is None:
         return None
-    source = f"quantization_config.targets[{pattern!r}]"
-    return source, _recipe_copy_spec(recipe, source, name)
+    return f"quantization_config.targets[{pattern!r}]", recipe, name
 
 
 def _recipe_copy_spec(
@@ -299,7 +299,7 @@ def _recipe_copy_spec(
     return LMHeadCopySpec(method_cls, spec.activation, name or str(recipe))
 
 
-def _legacy_copy_spec(quantization: str) -> LMHeadCopySpec:
+def _legacy_recipe(quantization: str) -> "QuantSpec":
     from vllm.config.quantization import _ONLINE_SHORTHANDS
 
     shorthand = _DRAFT_LM_HEAD_ALIASES.get(quantization)
@@ -310,7 +310,13 @@ def _legacy_copy_spec(quantization: str) -> LMHeadCopySpec:
         )
     recipe = _ONLINE_SHORTHANDS[shorthand].linear
     assert recipe is not None
-    return _recipe_copy_spec(recipe, "draft_lm_head_quantization", quantization)
+    return recipe
+
+
+def _legacy_copy_spec(quantization: str) -> LMHeadCopySpec:
+    return _recipe_copy_spec(
+        _legacy_recipe(quantization), "draft_lm_head_quantization", quantization
+    )
 
 
 def resolve_draft_lm_head_copy(
@@ -348,36 +354,31 @@ def resolve_draft_lm_head_copy(
             online_config = OnlineQuantizationConfig(args)
     else:
         args = online_config.args
-    from_targets = (
+    request = (
         _target_copy_request(online_config, target_lm_head) if online_config else None
     )
-    recipe = args.draft_lm_head
-    source = from_targets[0] if from_targets is not None else None
-    if recipe is not None:
-        source = "quantization_config.draft_lm_head"
-    if alias_name is not None and source is not None:
-        raise ValueError(
-            f"draft_lm_head_quantization and {source} are mutually exclusive."
-        )
-    if quantizes_own_lm_head:
-        if source is not None:
+    if (recipe := args.draft_lm_head) is not None:
+        request = ("quantization_config.draft_lm_head", recipe, str(recipe))
+    if request is None:
+        if alias_name is None or quantizes_own_lm_head:
+            return None  # An own-head loader handles the legacy option itself.
+        request = ("draft_lm_head_quantization", _legacy_recipe(alias_name), alias_name)
+    else:
+        if alias_name is not None:
+            raise ValueError(
+                f"draft_lm_head_quantization and {request[0]} are mutually exclusive."
+            )
+        if quantizes_own_lm_head:
             raise NotImplementedError(
                 "This drafter builds its own quantized lm_head; use "
                 "speculative_config.draft_lm_head_quantization for this drafter."
             )
-        return None  # Its loader already consumed the legacy option.
-
-    if recipe is not None:
-        assert source is not None
-        if should_ignore_layer(DRAFT_LM_HEAD_PREFIX, args.ignore, use_fnmatch=True):
-            raise ValueError(f"{source} conflicts with quantization_config.ignore.")
-        spec = _recipe_copy_spec(recipe, source)
-    elif from_targets is not None:
-        source, spec = from_targets
-    elif alias_name is not None:
-        source, spec = "draft_lm_head_quantization", _legacy_copy_spec(alias_name)
-    else:
-        return None
+        if args.draft_lm_head is not None and should_ignore_layer(
+            DRAFT_LM_HEAD_PREFIX, args.ignore, use_fnmatch=True
+        ):
+            raise ValueError(f"{request[0]} conflicts with quantization_config.ignore.")
+    source, recipe, name = request
+    spec = _recipe_copy_spec(recipe, source, name)
     if envs.VLLM_RELOAD_MODE == "direct" or target_reloads_directly:
         raise NotImplementedError(
             f"{source}: a quantized draft lm_head copy does not support direct "
@@ -473,20 +474,7 @@ def save_unquantized_draft_head(layer: Module, weight: torch.Tensor) -> None:
         raise NotImplementedError(
             "Keeping an unquantized draft lm_head with bias is not supported."
         )
-    with torch.device("meta"):
-        head = ParallelLMHead(
-            layer.num_embeddings,
-            layer.embedding_dim,
-            params_dtype=weight.dtype,
-            org_num_embeddings=layer.org_vocab_size,
-            padding_size=layer.padding_size,
-            prefix=layer.prefix,
-            disable_tp=layer.disable_tp,
-        )
-    replace_parameter(head, "weight", weight.detach())
-    set_weight_attrs(head.weight, {"input_dim": 1, "output_dim": 0})
-    head.quant_method.process_weights_after_loading(head)
-    _UNQUANTIZED_DRAFT_HEADS[layer] = head
+    _UNQUANTIZED_DRAFT_HEADS[layer] = _build_head_from_shard(layer, weight)
 
 
 def get_unquantized_draft_head(layer: Module | None) -> ParallelLMHead | None:
@@ -515,24 +503,30 @@ def _quantize_copy(lm_head: ParallelLMHead, spec: LMHeadCopySpec) -> ParallelLMH
             "Quantizing an lm_head copy needs an unquantized fp16/bf16 lm_head "
             "without bias."
         )
-    # Online methods take their output dtype from the default dtype, which is
-    # only the model dtype while the model itself is being built.
-    dtype = lm_head.weight.dtype
-    with set_default_torch_dtype(dtype):
+    return _build_head_from_shard(lm_head, lm_head.weight, spec)
+
+
+def _build_head_from_shard(
+    lm_head: ParallelLMHead, weight: torch.Tensor, spec: LMHeadCopySpec | None = None
+) -> ParallelLMHead:
+    """Build a head backed by an original shard without cloning the weight."""
+    # Avoid allocating a second full-precision shard. Online methods already
+    # use meta weights, and read the output dtype from the construction scope.
+    device = torch.device("meta") if spec is None else nullcontext()
+    with device, set_default_torch_dtype(weight.dtype):
         head = ParallelLMHead(
             lm_head.num_embeddings,
             lm_head.embedding_dim,
-            params_dtype=dtype,
+            params_dtype=weight.dtype,
             org_num_embeddings=lm_head.org_vocab_size,
             padding_size=lm_head.padding_size,
             prefix=lm_head.prefix,
             disable_tp=lm_head.disable_tp,
-            quant_method=spec.build(),
+            quant_method=spec.build() if spec is not None else None,
         )
-    # Borrow the loaded source only for quantization. The copy's method
-    # replaces this parameter; it must not mutate the source (which can also
-    # be tied to the target's input embedding).
-    head.weight = torch.nn.Parameter(lm_head.weight.detach(), requires_grad=False)
+    head.weight = Parameter(weight.detach(), requires_grad=False)
+    if spec is None:
+        set_weight_attrs(head.weight, {"input_dim": 1, "output_dim": 0})
     head.quant_method.process_weights_after_loading(head)
     # The copy is never loaded. The online loader wrapper captures the layer,
     # so keeping it would leave each copy to the cycle collector.

@@ -385,35 +385,18 @@ class OnlineQuantizationConfig(QuantizationConfig):
 
         """
         quant_spec: QuantSpec | None
-        resolved_pattern = (
-            self._resolve_targets_quant_method_metadata(prefix, layer_cls)
-            if self.args.targets is not None
-            else None
-        )
-        if (
-            issubclass(layer_cls, ParallelLMHead)
-            and _verify_head_suppressed.get() is not self
-            and (head_spec := self.args.lm_head) is not None
-        ):
-            if should_ignore_layer(
-                prefix,
-                ignore=self.ignored_layers,
-                fused_mapping=self.packed_modules_mapping,
-                use_fnmatch=True,
-            ):
-                raise ValueError(
-                    f"Layer {prefix} matches both quantization_config.ignore "
-                    "and quantization_config.lm_head."
-                )
-            source = OnlineQuantizationSource.lm_head
-            quant_key_str, target_pattern = str(head_spec), None
-            quant_spec, table = head_spec, _ONLINE_LINEAR_METHODS
-        elif resolved_pattern is not None:
-            source, quant_key_str, target_pattern, quant_spec, table = resolved_pattern
-        elif self.args.targets is not None:
-            return None
+        if self.args.targets is not None:
+            match = self._resolve_targets_quant_method_metadata(prefix, layer_cls)
+            if match is None:
+                return None
+            source, quant_key_str, target_pattern, quant_spec, table = match
         else:
-            if issubclass(layer_cls, LinearBase):
+            if issubclass(layer_cls, ParallelLMHead):
+                if self.args.lm_head is None or _verify_head_suppressed.get() is self:
+                    return None
+                source = OnlineQuantizationSource.lm_head
+                quant_spec, table = self.args.lm_head, _ONLINE_LINEAR_METHODS
+            elif issubclass(layer_cls, LinearBase):
                 source = OnlineQuantizationSource.linear
                 quant_spec = self.args.linear
                 table = _ONLINE_LINEAR_METHODS
@@ -430,6 +413,11 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 fused_mapping=self.packed_modules_mapping,
                 use_fnmatch=True,
             ):
+                if source is OnlineQuantizationSource.lm_head:
+                    raise ValueError(
+                        f"Layer {prefix} matches both quantization_config.ignore "
+                        "and quantization_config.lm_head."
+                    )
                 return None
             quant_key_str = str(quant_spec)
             target_pattern = None
