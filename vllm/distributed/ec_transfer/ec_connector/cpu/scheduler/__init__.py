@@ -30,6 +30,7 @@ from vllm.distributed.ec_transfer.ec_connector.utils import (
     collect_ec_item_metadata,
 )
 from vllm.logger import init_logger
+from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -53,7 +54,9 @@ class _RemoteUnavailable(Exception):
 class ECCPUScheduler:
     """Scheduler delegate for the ECCPUConnector."""
 
-    def __init__(self, vllm_config: "VllmConfig") -> None:
+    def __init__(
+        self, vllm_config: "VllmConfig", *, enable_admission_reservations: bool = True
+    ) -> None:
         self._vllm_config = vllm_config
         self._encoder_cache_query: Callable[[Request, int], int | None] | None = None
         ec_config = vllm_config.ec_transfer_config
@@ -135,6 +138,9 @@ class ECCPUScheduler:
         self._in_flight: set[str] = set()
         self._tombstones: set[str] = set()
         self._step_completed: set[str] = set()
+        self._enable_admission_reservations = enable_admission_reservations
+        self._admission_claims: dict[str, set[str]] = {}
+        self._capacity_waiters: dict[str, None] = {}
         # Per-request clocks survive retries and are cleared on completion.
         self._deferred_since: dict[tuple[str, str], float] = {}
         # Requests needing a remote encoding that will not arrive. Drained by
@@ -367,8 +373,15 @@ class ECCPUScheduler:
             item is pending or the request must be aborted.
 
         """
+        request_id = request.request_id
         if not request.ec_transfer_params:
+            self._release_admission(request_id)
             return True
+        if self._enable_admission_reservations and not self._reserve_request(
+            request, num_computed_tokens
+        ):
+            return False
+
         now = time.monotonic()
         pending = False
         for input_id, feature in enumerate(request.mm_features):
@@ -377,8 +390,90 @@ class ECCPUScheduler:
                     pending = True
             except _RemoteUnavailable as error:
                 if not self._fail_or_fallback(request, feature, str(error)):
+                    self._release_admission(request_id)
                     return False
+                claims = self._admission_claims.get(request_id)
+                if claims is not None and feature.identifier in claims:
+                    claims.remove(feature.identifier)
+                    self._cache.release_reservation(feature.identifier)
         return not pending
+
+    def _reserve_request(self, request: "Request", num_computed_tokens: int) -> bool:
+        """Size the request's distinct remote inputs before starting any READ."""
+        request_id = request.request_id
+        required: dict[str, int] = {}
+        for input_id, feature in enumerate(request.mm_features):
+            pos = feature.mm_position
+            mm_hash = feature.identifier
+            if pos.offset + pos.length <= num_computed_tokens or mm_hash in required:
+                continue
+            remote = self._remote_announcement(request, mm_hash)
+            if remote is None or self._runner_has_encoding(request, input_id):
+                continue
+            entry = self._cache.get(mm_hash)
+            if entry is not None:
+                required[mm_hash] = len(entry.block_ids)
+                continue
+            try:
+                size, _ = self._read_layout(mm_hash, remote, pos.get_num_embeds())
+            except _RemoteUnavailable as error:
+                if not self._fail_or_fallback(request, feature, str(error)):
+                    self._release_admission(request_id)
+                    return False
+            else:
+                required[mm_hash] = size // self._region.block_size_bytes
+
+        if sum(required.values()) > self._region.num_blocks:
+            self._release_admission(request_id)
+            for feature in request.mm_features:
+                if required.pop(
+                    feature.identifier, None
+                ) is not None and not self._fail_or_fallback(
+                    request, feature, "its remote encodings exceed the CPU region"
+                ):
+                    return False
+            return True
+        return self._reserve_admission(request, required)
+
+    def _reserve_admission(self, request: "Request", required: dict[str, int]) -> bool:
+        request_id = request.request_id
+        if not required:
+            self._release_admission(request_id)
+            return True
+        claims = self._admission_claims.get(request_id, set())
+        for key in claims.difference(required):
+            self._cache.release_reservation(key)
+            claims.remove(key)
+        extra = {key: blocks for key, blocks in required.items() if key not in claims}
+        head = next(iter(self._capacity_waiters), request_id)
+        # A running request must be able to readmit even when all scheduler
+        # slots are occupied and the head waiter cannot run yet.
+        can_claim = (
+            claims or head == request_id or request.status == RequestStatus.RUNNING
+        )
+        if not extra or (can_claim and self._cache.reserve(extra)):
+            claims.update(extra)
+            self._admission_claims[request_id] = claims
+            self._capacity_waiters.pop(request_id, None)
+            return True
+
+        # A runner hit can disappear after admission. If the request cannot
+        # extend its claim, let existing owners drain before trying again.
+        self._release_admission(request_id, leave_queue=True)
+        self._capacity_waiters[request_id] = None
+        return False
+
+    def _release_admission(self, request_id: str, *, leave_queue: bool = False) -> None:
+        for key in self._admission_claims.pop(request_id, ()):
+            self._cache.release_reservation(key)
+            self._deferred_since.pop((request_id, key), None)
+        if not leave_queue:
+            self._capacity_waiters.pop(request_id, None)
+
+    def _runner_has_encoding(self, request: "Request", input_id: int) -> bool:
+        return self._encoder_cache_query is not None and self._encoder_cache_query(
+            request, input_id
+        ) == request.get_num_encoder_embeds(input_id)
 
     def _admit_item(
         self,
@@ -413,10 +508,7 @@ class ECCPUScheduler:
         remote = self._remote_announcement(request, mm_hash)
         if remote is None:
             return True
-        if (
-            self._encoder_cache_query is not None
-            and self._encoder_cache_query(request, input_id) == pos.get_num_embeds()
-        ):
+        if self._runner_has_encoding(request, input_id):
             self._deferred_since.pop((request.request_id, mm_hash), None)
             return True
         since = self._deferred_since.setdefault((request.request_id, mm_hash), now)
@@ -434,16 +526,32 @@ class ECCPUScheduler:
             # held by a quarantined/settling DMA and cannot be reused.
             return False
 
+        size, shape = self._read_layout(mm_hash, remote, pos.get_num_embeds())
+        try:
+            started = self._start_xfer(mm_hash, remote, size, shape)
+        except Exception as error:
+            logger.exception(
+                "EC consumer: failed to start NIXL xfer mm_hash=%s", mm_hash
+            )
+            raise _RemoteUnavailable("the read could not be started") from error
+        if started:
+            self._in_flight.add(mm_hash)
+        return False
+
+    def _read_layout(
+        self, mm_hash: str, remote: dict[str, Any], num_embeds: int
+    ) -> tuple[int, tuple[int, int]]:
         try:
             size = int(remote["size_bytes"])
             shape = tuple(int(dim) for dim in remote["shape"])
-        except (KeyError, TypeError, ValueError) as error:
+        except (KeyError, TypeError, ValueError, OverflowError) as error:
             raise _RemoteUnavailable("the announced size was unusable") from error
         # The width is the producer's to report; the row count is not.
-        num_embeds = pos.get_num_embeds()
         if (
             len(shape) != 2
             or shape[0] != num_embeds
+            or shape[1] <= 0
+            or size <= 0
             or size != self._num_blocks(shape) * self._region.block_size_bytes
         ):
             logger.warning(
@@ -455,17 +563,7 @@ class ECCPUScheduler:
                 num_embeds,
             )
             raise _RemoteUnavailable("the announced size was wrong")
-
-        try:
-            started = self._start_xfer(mm_hash, remote, size, (shape[0], shape[1]))
-        except Exception as error:
-            logger.exception(
-                "EC consumer: failed to start NIXL xfer mm_hash=%s", mm_hash
-            )
-            raise _RemoteUnavailable("the read could not be started") from error
-        if started:
-            self._in_flight.add(mm_hash)
-        return False
+        return size, (shape[0], shape[1])
 
     def _fail_or_fallback(
         self, request: "Request", feature: "MultiModalFeatureSpec", why: str
@@ -528,13 +626,12 @@ class ECCPUScheduler:
         Returns True if the transfer was started. Returns False when the
         cache cannot accommodate the encoding; admission will retry it.
         """
-        from math import ceil
-
         from vllm.distributed.ec_transfer.ec_connector.cpu.session import (
             ConsumerSession,
         )
 
-        n_blocks = max(1, ceil(size_bytes / self._region.block_size_bytes))
+        n_blocks = size_bytes // self._region.block_size_bytes
+        addr = (info["peer_host"], int(info["peer_port"]))
         entry = self._cache.alloc(mm_hash, n_blocks, shape)
         if entry is None:
             logger.debug(
@@ -543,21 +640,19 @@ class ECCPUScheduler:
                 n_blocks,
             )
             return False
-        indices = list(entry.block_ids)
-        addr = (info["peer_host"], int(info["peer_port"]))
-        if addr not in self._sessions:
-            zmq_conn = self._transport.connect(addr)
-            assert self._compat_hash is not None
-            self._sessions[addr] = ConsumerSession(
-                addr=addr,
-                zmq_conn=zmq_conn,
-                transport=self._transport,
-                data=self._data,
-                compat_hash=self._compat_hash,
-            )
-        deadline = time.monotonic() + self._ack_timeout_s
         try:
-            self._sessions[addr].start_xfer(mm_hash, indices, deadline)
+            if addr not in self._sessions:
+                zmq_conn = self._transport.connect(addr)
+                assert self._compat_hash is not None
+                self._sessions[addr] = ConsumerSession(
+                    addr=addr,
+                    zmq_conn=zmq_conn,
+                    transport=self._transport,
+                    data=self._data,
+                    compat_hash=self._compat_hash,
+                )
+            deadline = time.monotonic() + self._ack_timeout_s
+            self._sessions[addr].start_xfer(mm_hash, list(entry.block_ids), deadline)
         except Exception:
             self._cache.discard(mm_hash)
             raise
@@ -815,6 +910,7 @@ class ECCPUScheduler:
     def request_finished(
         self, request: "Request"
     ) -> tuple[bool, "dict[str, Any] | None"]:
+        self._release_admission(request.request_id)
         for feature in request.mm_features:
             self._deferred_since.pop((request.request_id, feature.identifier), None)
             claim = self._publication_rows.get(feature.identifier)
@@ -890,6 +986,9 @@ class ECCPUScheduler:
         self._publication_rows.clear()
 
     def shutdown(self) -> None:
+        for request_id in tuple(self._admission_claims):
+            self._release_admission(request_id)
+        self._capacity_waiters.clear()
         self._pending_saves.clear()
         self._publication_pins.clear()
         self._publication_rows.clear()

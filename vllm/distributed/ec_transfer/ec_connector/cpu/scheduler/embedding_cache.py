@@ -89,6 +89,48 @@ class EmbeddingCache:
         self._entries_free_list: OrderedDict[str, None] = OrderedDict()
         # Total blocks reclaimable via eviction (fail-fast check).
         self._evictable_block_count: int = 0
+        # Key -> (block count, request references). A reserved key is either
+        # backed by an entry or charged against reclaimable blocks.
+        self._reservations: dict[str, tuple[int, int]] = {}
+        self._reserved_missing_blocks = 0
+
+    def reserve(self, required: dict[str, int]) -> bool:
+        """Reserve a set of keys as a unit, sharing existing reservations."""
+        with self._lock:
+            extra_blocks = 0
+            for key, blocks in required.items():
+                if key not in self._reservations:
+                    entry = self._entries.get(key)
+                    if entry is None or entry.evictable:
+                        extra_blocks += blocks
+            available = len(self._free_blocks) + self._evictable_block_count
+            if extra_blocks > available - self._reserved_missing_blocks:
+                return False
+
+            for key, blocks in required.items():
+                reserved, refs = self._reservations.get(key, (blocks, 0))
+                self._reservations[key] = (reserved, refs + 1)
+                if refs == 0:
+                    entry = self._entries.get(key)
+                    if entry is None:
+                        self._reserved_missing_blocks += blocks
+                    elif entry.ready:
+                        self._pin(key, entry)
+            return True
+
+    def release_reservation(self, key: str) -> None:
+        """Release one request's reference independently of any DMA or load."""
+        with self._lock:
+            blocks, refs = self._reservations[key]
+            if refs > 1:
+                self._reservations[key] = (blocks, refs - 1)
+                return
+            del self._reservations[key]
+            entry = self._entries.get(key)
+            if entry is None:
+                self._reserved_missing_blocks -= blocks
+            elif entry.ready:
+                self._unpin(key, entry)
 
     def get(self, key: str) -> CacheEntry | None:
         """Return the entry for *key*, or None if not present."""
@@ -120,7 +162,13 @@ class EmbeddingCache:
                 f"EmbeddingCache: {n_blocks} blocks requested but capacity "
                 f"is {self._num_blocks}"
             )
-            if len(self._free_blocks) + self._evictable_block_count < n_blocks:
+            reserved, _ = self._reservations.get(key, (0, 0))
+            if reserved and reserved != n_blocks:
+                raise ValueError(
+                    f"Cache allocation differs from reservation for {key!r}"
+                )
+            available = len(self._free_blocks) + self._evictable_block_count
+            if n_blocks > available - self._reserved_missing_blocks + reserved:
                 return None
             self._evict_until(n_blocks)
             # Canonical ascending order: keeps a freed entry's blocks contiguous
@@ -129,6 +177,7 @@ class EmbeddingCache:
             block_ids = tuple(sorted(self._free_blocks.pop() for _ in range(n_blocks)))
             entry = CacheEntry(block_ids, shape)
             self._entries[key] = entry
+            self._reserved_missing_blocks -= reserved
             return entry
 
     def mark_ready(self, key: str) -> None:
@@ -145,8 +194,11 @@ class EmbeddingCache:
                 f"EmbeddingCache: mark_ready on already-ready entry {key!r}"
             )
             entry.mark_ready()
-            self._entries_free_list[key] = None
-            self._evictable_block_count += len(entry.block_ids)
+            if key in self._reservations:
+                entry.pin()
+            else:
+                self._entries_free_list[key] = None
+                self._evictable_block_count += len(entry.block_ids)
             # A not-ready entry cannot be loaded yet, so it is announced only
             # once its data is CPU-visible.
             if self._enable_events:
@@ -192,10 +244,13 @@ class EmbeddingCache:
         with self._lock:
             entry = self._entries[key]
             assert entry.ready, f"EmbeddingCache: pin of not-ready entry {key!r}"
-            if entry.evictable:
-                del self._entries_free_list[key]
-                self._evictable_block_count -= len(entry.block_ids)
-            entry.pin()
+            self._pin(key, entry)
+
+    def _pin(self, key: str, entry: CacheEntry) -> None:
+        if entry.evictable:
+            del self._entries_free_list[key]
+            self._evictable_block_count -= len(entry.block_ids)
+        entry.pin()
 
     def pin_if_ready(self, key: str) -> CacheEntry | None:
         """Atomically pin *key* if present and ready; return its entry.
@@ -208,25 +263,22 @@ class EmbeddingCache:
             entry = self._entries.get(key)
             if entry is None or not entry.ready:
                 return entry
-            if entry.evictable:
-                del self._entries_free_list[key]
-                self._evictable_block_count -= len(entry.block_ids)
-            entry.pin()
+            self._pin(key, entry)
             return entry
 
     def unpin(self, key: str) -> None:
         """Unpin an entry. Asserts currently pinned."""
         with self._lock:
-            entry = self._entries[key]
-            assert entry._pin_count > 0, (
-                f"EmbeddingCache: unpin of unpinned entry {key!r}"
-            )
-            entry._pin_count -= 1
-            if entry._pin_count == 0 and entry._stale:
-                self._drop(key)
-            elif entry._pin_count == 0:
-                self._entries_free_list[key] = None
-                self._evictable_block_count += len(entry.block_ids)
+            self._unpin(key, self._entries[key])
+
+    def _unpin(self, key: str, entry: CacheEntry) -> None:
+        assert entry._pin_count > 0, f"EmbeddingCache: unpin of unpinned entry {key!r}"
+        entry._pin_count -= 1
+        if entry._pin_count == 0 and entry._stale:
+            self._drop(key)
+        elif entry._pin_count == 0:
+            self._entries_free_list[key] = None
+            self._evictable_block_count += len(entry.block_ids)
 
     def discard(self, key: str) -> None:
         """Remove a not-ready in-flight entry, returning its blocks to the pool.
@@ -242,6 +294,8 @@ class EmbeddingCache:
             )
             del self._entries[key]
             self._free_blocks.extend(entry.block_ids)
+            reserved, _ = self._reservations.get(key, (0, 0))
+            self._reserved_missing_blocks += reserved
 
     def reset(self) -> None:
         """Stop serving every entry, e.g. after a model weight update.
