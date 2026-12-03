@@ -76,7 +76,7 @@ constraints described above.
 
 ### Parallelism Groups
 
-Some layers can use a TP or DCP size that differs from the rest of the model's. They belong to a parallelism group, whose size is set by appending the group's name to the flag: `-tp.<group> <size>` or `-dcp.<group> <size>` (`--tensor-parallel-size.<group>`, `--decode-context-parallel-size.<group>`).
+Some layers can use a TP, PCP or DCP size that differs from the rest of the model's. They belong to a parallelism group, whose size is set by appending the group's name to the flag: `-tp.<group> <size>`, `-pcp.<group> <size>` or `-dcp.<group> <size>` (`--tensor-parallel-size.<group>`, `--prefill-context-parallel-size.<group>`, `--decode-context-parallel-size.<group>`). `-qp` and `-kvp` are aliases of `-pcp` and `-dcp`.
 
 Groups are nested, and a group without a size of its own uses its parent's: the indexer follows `attention`, which follows the model-wide `-tp` / `-dcp` size. When a group flag is passed, the server logs each group's resolved sizes at startup under its full path, for example `attention.indexer: tp=4 dcp=4`. If no layer of the loaded model uses a group that was given a different size, such as `-dcp.indexer` on a model without an indexer, each worker logs a warning.
 
@@ -92,6 +92,8 @@ Constraints:
 - Only attention layers use DCP, so `-dcp.attention` is the same as `-dcp`.
 - On GQA models `-tp.attention` requires the `FLASH_ATTN` attention backend and, for now, a model served by the [Transformers modeling backend](../models/supported_models.md), such as Llama.
 - On MLA models `-tp.attention` shards the query projection only, which is what `--dcp-q-replicate` does: `-tp.attention` at `tp_size / dcp_size` turns query replication on. Models whose MLA layers do not support query replication, such as GLM-5.3, reject it.
+
+A group's PCP size reuses the group's TP ranks instead of adding ranks: the projections stay sharded by head, and the attention between them splits prefill queries by token across `pcp.<group>` adjacent ranks, each attending `pcp.<group>` times as many heads. Only the `attention` group of sparse-MLA (DSA) models supports it (ShardQ): all-to-all exchanges move the query and the attention output between the two layouts. These models default to `-pcp.attention` equal to the attention TP size (`--attention-config.sparse_mla_shard_q false` turns the default off), so `-tp 4` serves them as `-tp 4 -pcp.attention 4`; `-pcp.attention 2` splits the queries over pairs of ranks, and `-pcp.attention 1` keeps them sharded by head. `pcp.attention` must divide the group's TP size and cannot be combined with a model-wide `-pcp`.
 
 ## Technical Discussions
 

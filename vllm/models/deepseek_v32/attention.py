@@ -7,7 +7,7 @@ import torch.nn as nn
 from transformers import DeepseekV2Config, DeepseekV3Config
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig
+from vllm.config import CacheConfig, CUDAGraphMode, ParallelGroup, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.forward_context import get_forward_context
@@ -226,6 +226,11 @@ class DeepseekV32Attention(MLAAttention):
             and self.sequence_parallel_moe
             and parallel_config.pipeline_parallel_size == 1
             and parallel_config.decode_context_parallel_size == 1
+            # SP shards the tokens across the whole TP group.
+            and parallel_config.for_group(
+                ParallelGroup.ATTENTION
+            ).prefill_context_parallel_size
+            == parallel_config.tensor_parallel_size
         )
         self.num_query_heads = num_heads if self.use_sp_shardq else num_local_heads
         if indexer is not None:

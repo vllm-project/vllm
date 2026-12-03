@@ -144,14 +144,16 @@ class AttentionConfig:
 
     sparse_mla_shard_q: bool = True
     """Under tensor parallelism, shard sparse-MLA (DSA) prefill by token
-    instead of by head: each TP rank runs the indexer and the sparse attention
-    for its slice of the tokens with all heads, and all-to-all exchanges move
-    the query and the attention output between the layouts. Applies to steps
-    with at least `sparse_mla_shard_q_min_tokens` prefill tokens on the
-    FlashInfer sparse MLA or FlashAttention sparse MLA backend, or on FlashMLA
-    sparse with an FP8 DeepSeek KV cache, without PCP or HiSparse.
-    Under DCP (on FlashInfer and SM100, with
-    the DCP group equal to the TP group), each rank attends a gathered copy of
+    instead of by head (ShardQ), by defaulting `-pcp.attention` to the attention
+    layers' TP size: each rank runs the indexer and the sparse attention for
+    its slice of the tokens with all heads, and all-to-all exchanges move the
+    query and the attention output between the layouts. An explicit
+    `-pcp.attention` takes precedence; `-pcp.attention 1` disables it. Applies
+    to steps with at least `sparse_mla_shard_q_min_tokens` prefill tokens on
+    the FlashInfer sparse MLA or FlashAttention sparse MLA backend, or on
+    FlashMLA sparse with an FP8 DeepSeek KV cache, without PCP or HiSparse.
+    Under DCP (on FlashInfer and SM100, with the DCP and `-pcp.attention`
+    groups equal to the TP group), each rank attends a gathered copy of
     its tokens' context instead of the DCP-local cache. A mixed step's decode
     tokens stay sharded by head in the default mode (on the DCP path under
     DCP). On ROCm, models that opt in (currently HY4) shard on

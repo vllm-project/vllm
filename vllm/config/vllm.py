@@ -53,7 +53,7 @@ from .mamba import MambaBackendEnum, MambaConfig
 from .model import ModelConfig
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
-from .parallel import ParallelConfig
+from .parallel import ParallelConfig, ParallelGroup
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
@@ -2057,6 +2057,21 @@ class VllmConfig:
                     "HiSparse is only supported for DSA models with index_topk "
                     "and QSA models with indexer_budget."
                 )
+
+        parallel_config = self.parallel_config
+        if (
+            self.attention_config.sparse_mla_shard_q
+            and self.attention_config.hisparse_config is None
+            and self.model_config is not None
+            and hasattr(self.model_config.hf_text_config, "index_topk")
+            and parallel_config.prefill_context_parallel_size == 1
+        ):
+            # Sparse-MLA (DSA) attention splits prefill queries by token across
+            # its TP ranks (ShardQ).
+            attention = parallel_config.for_group(ParallelGroup.ATTENTION)
+            parallel_config.prefill_context_parallel_group_sizes.setdefault(
+                ParallelGroup.ATTENTION, attention.tensor_parallel_size
+            )
 
         self._normalize_piecewise_cudagraph_mode(
             breakable_cudagraph_enabled=breakable_cudagraph_enabled

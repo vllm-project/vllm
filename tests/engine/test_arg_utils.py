@@ -730,6 +730,11 @@ def test_parallel_group_sizes_cli():
     assert args.decode_context_parallel_size == 2
     assert args.decode_context_parallel_group_sizes == {"indexer": 2}
 
+    args = parser.parse_args(["-tp", "4", "-qp.attention", "4", "-kvp", "2"])
+    assert args.prefill_context_parallel_size == 1
+    assert args.prefill_context_parallel_group_sizes == {"attention": 4}
+    assert args.decode_context_parallel_size == 2
+
 
 def test_data_parallel_coordinator_startup_timeout_flows_into_parallel_config():
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())

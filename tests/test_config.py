@@ -1906,6 +1906,15 @@ def test_parallel_group_sizes_override_model_wide_sizes():
     assert config.decode_context_parallel_size == 4
     assert config.for_group(ParallelGroup.INDEXER).decode_context_parallel_size == 1
 
+    config = _parallel_config(
+        tensor_parallel_size=4, prefill_context_parallel_group_sizes={"attention": 4}
+    )
+    attention = config.for_group(ParallelGroup.ATTENTION)
+    assert attention.tensor_parallel_size == 4
+    assert attention.prefill_context_parallel_size == 4
+    assert config.prefill_context_parallel_size == 1
+    assert config.world_size == 4
+
 
 def test_parallel_group_paths():
     """A group's path names its parent, and its last component names it on
@@ -1929,6 +1938,18 @@ def test_parallel_group_paths():
             "must be the same",
         ),
         ({"decode_context_parallel_group_sizes": {"indexer": 3}}, "divisible"),
+        ({"prefill_context_parallel_group_sizes": {"attention": 3}}, "divisible"),
+        (
+            {"prefill_context_parallel_group_sizes": {"indexer": 4}},
+            "pcp.indexer is not supported",
+        ),
+        (
+            {
+                "prefill_context_parallel_size": 2,
+                "prefill_context_parallel_group_sizes": {"attention": 4},
+            },
+            "cannot be combined",
+        ),
     ],
 )
 def test_parallel_group_sizes_validation(sizes, error):

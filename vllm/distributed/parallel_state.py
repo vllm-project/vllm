@@ -1609,9 +1609,10 @@ def _replace_active_groups(
 
 
 _TP: GroupCoordinator | None = None
-# The TP and DCP groups of the parallelism groups sized unlike the rest of the
-# model. Groups of one size share theirs.
+# The TP, PCP and DCP groups of the parallelism groups sized unlike the rest
+# of the model. Groups of one size share theirs.
 _TP_BY_PARALLEL_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
+_PCP_BY_PARALLEL_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
 _DCP_BY_PARALLEL_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
 # Those of them that a layer has asked for.
 _QUERIED_GROUPS: set[GroupCoordinator] = set()
@@ -1772,9 +1773,12 @@ def get_eplb_group() -> GroupCoordinator:
 _PCP: GroupCoordinator | None = None
 
 
-def get_pcp_group() -> GroupCoordinator:
+def get_pcp_group(
+    parallel_group: "ParallelGroup | None" = None,
+) -> GroupCoordinator:
+    """The PCP group of the layers in `parallel_group`, by default the model's."""
     assert _PCP is not None, "prefill context parallel group is not initialized"
-    return _PCP
+    return _PCP_BY_PARALLEL_GROUP.get(parallel_group, _PCP)
 
 
 def _aiter_registers_graph_buffers(group: GroupCoordinator) -> bool:
@@ -2286,6 +2290,17 @@ def initialize_model_parallel(
                 backend,
                 group_name=f"tp.{group}",
             )
+    for group, size in parallel_config.prefill_context_parallel_group_sizes.items():
+        if size == tensor_model_parallel_size:
+            _PCP_BY_PARALLEL_GROUP[group] = _TP
+        elif size > 1:
+            # Adjacent ranks, as in a DCP group.
+            _PCP_BY_PARALLEL_GROUP[group] = init_model_parallel_group(
+                tp_ranks.reshape(-1, size).tolist(),
+                get_world_group().local_rank,
+                backend,
+                group_name=f"pcp.{group}",
+            )
 
     global _ETP
     assert _ETP is None, "Engram tensor-parallel group is already initialized"
@@ -2638,6 +2653,18 @@ def destroy_model_parallel():
         _ETP.destroy()
     _ETP = None
 
+    for groups in (
+        _TP_BY_PARALLEL_GROUP,
+        _PCP_BY_PARALLEL_GROUP,
+        _DCP_BY_PARALLEL_GROUP,
+    ):
+        for group in set(groups.values()):
+            # A PCP group spanning the whole TP group is that TP group.
+            if group is not _TP:
+                group.destroy()
+        groups.clear()
+    _QUERIED_GROUPS.clear()
+
     if _TP:
         _TP.destroy()
     _TP = None
@@ -2646,12 +2673,6 @@ def destroy_model_parallel():
     if _DCP:
         _DCP.destroy()
     _DCP = None
-
-    for groups in (_TP_BY_PARALLEL_GROUP, _DCP_BY_PARALLEL_GROUP):
-        for group in set(groups.values()):
-            group.destroy()
-        groups.clear()
-    _QUERIED_GROUPS.clear()
 
     global _PCP
     if _PCP:

@@ -18,6 +18,7 @@ from vllm.config import (
     CompilationConfig,
     CUDAGraphMode,
     ModelConfig,
+    ParallelGroup,
     VllmConfig,
     set_current_vllm_config,
 )
@@ -108,6 +109,9 @@ def _sp_projection_round_trip(rank, world, port, model_path):
     torch.accelerator.set_device_index(rank)
     config = VllmConfig(model_config=ModelConfig(model=model_path))
     config.attention_config.sparse_mla_shard_q_min_tokens = 1
+    config.parallel_config.prefill_context_parallel_group_sizes[
+        ParallelGroup.ATTENTION
+    ] = world
     with set_current_vllm_config(config):
         init_distributed_environment(
             world_size=world,
@@ -291,7 +295,9 @@ def test_build_shardq_split_after_indexer_decodes(monkeypatch, num_spec):
     after them are split once they reach sparse_mla_shard_q_min_tokens and a
     request is longer than the top-k."""
     monkeypatch.setattr(
-        shardq, "get_tp_group", lambda: SimpleNamespace(world_size=4, rank_in_group=1)
+        shardq,
+        "get_pcp_group",
+        lambda _: SimpleNamespace(world_size=4, rank_in_group=1),
     )
     query_lens = [1 + num_spec] * 3 + [100, 5000, 4000]
     metadata = create_common_attn_metadata(
@@ -333,6 +339,9 @@ def _round_trip(rank, world, port, use_sm, q_dtype, num_decode_tokens):
     torch.accelerator.set_device_index(rank)
     device = torch.device(current_platform.device_type, rank)
     vllm_config = VllmConfig()
+    vllm_config.parallel_config.prefill_context_parallel_group_sizes[
+        ParallelGroup.ATTENTION
+    ] = world
     with set_current_vllm_config(vllm_config):
         init_distributed_environment(
             world_size=world,
@@ -415,7 +424,9 @@ def test_indexer_build_survives_next_build(monkeypatch):
         "indexer": SimpleNamespace(use_shardq=True)
     }
     monkeypatch.setattr(
-        shardq, "get_tp_group", lambda: SimpleNamespace(world_size=2, rank_in_group=0)
+        shardq,
+        "get_pcp_group",
+        lambda _: SimpleNamespace(world_size=2, rank_in_group=0),
     )
     builder = DeepseekV32IndexerMetadataBuilder(
         kv_cache_spec=MLAAttentionSpec(

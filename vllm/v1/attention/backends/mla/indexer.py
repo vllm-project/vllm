@@ -570,10 +570,14 @@ class BuildPrefillChunkMetadataKernel(
             get_dcp_group(ParallelGroup.INDEXER).rank_in_group if dcp_world > 1 else 0
         )
         dcp_cases = [dict(DCP_RANK=dcp_rank, DCP_WORLD=dcp_world)]
-        if dcp_world > 1 and (
-            parallel_config.prefill_context_parallel_size > 1
-            or vllm_config.attention_config.sparse_mla_shard_q
-        ):
+        # Prefill queries split by token: model-wide PCP or ShardQ.
+        query_split = (
+            vllm_config.parallel_config.for_group(
+                ParallelGroup.ATTENTION
+            ).prefill_context_parallel_size
+            > 1
+        )
+        if dcp_world > 1 and query_split:
             # PCP+DCP prefill constructs a global PCP chunk plan and therefore
             # dispatches this kernel with already-localized row starts, and a
             # DCP ShardQ step plans its chunks over a gathered, non-DCP
@@ -611,11 +615,7 @@ class BuildPrefillChunkMetadataKernel(
             BLOCK_SIZE=self.BLOCK_SIZE,
             COMPRESS_RATIO=list(compress_ratios),
             # ShardQ passes the query tokens' positions.
-            HAS_POSITIONS=(
-                [False, True]
-                if vllm_config.attention_config.sparse_mla_shard_q
-                else [False]
-            ),
+            HAS_POSITIONS=[False, True] if query_split else [False],
             # PCP's global cumulative lengths are the second row of one packed
             # allocation, so their pointer is not always 16-byte aligned.
             # Prefill chunking can independently unalign uncompressed lengths.
