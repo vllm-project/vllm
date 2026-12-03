@@ -709,12 +709,6 @@ class SingleTypeKVCacheManager(ABC):
         """
         return None
 
-    def finished_decode_checkpoint(
-        self, request: Request
-    ) -> tuple[int, int, int] | None:
-        """Checkpoint this request still owns, before its blocks are freed."""
-        return None
-
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         """Pop the request's bookkeeping and return its blocks without yet
         returning them to the block pool. The caller is responsible for
@@ -2605,28 +2599,6 @@ class MambaManager(SingleTypeKVCacheManager):
             # A resumed prefill left a state other than the block end in it.
             return None
         return idx
-
-    def finished_decode_checkpoint(
-        self, request: Request
-    ) -> tuple[int, int, int] | None:
-        if not self.keep_decode_resume_state:
-            return None
-        blocks = self.req_to_blocks.get(request.request_id, [])
-        idx = self._decode_resume_block_idx(
-            request.request_id,
-            max(0, request.num_computed_tokens - request.num_in_flight_tokens),
-            request.num_prompt_tokens,
-        )
-        num_hashed_tokens = len(request.block_hashes) * self.block_pool.hash_block_size
-        if (
-            idx is None
-            or idx >= len(blocks)
-            or blocks[idx].is_null
-            or blocks[idx].block_id == 0
-            or num_hashed_tokens < (idx + 1) * self.block_size
-        ):
-            return None
-        return self.kv_cache_group_id, blocks[idx].block_id, (idx + 1) * self.block_size
 
     def cache_blocks_on_free(self, request: Request) -> None:
         """Cache the held latest decode-crossed boundary state and deprioritize

@@ -19,6 +19,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
     StoreJobSink,
     StoreTriggerHandler,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
+    build_aligned_boundary_store_jobs,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
     final_swa_tail_start_chunk,
     select_store_candidates,
@@ -35,7 +38,7 @@ logger = init_logger(__name__)
 
 
 class OnComputeStoreHandler(StoreTriggerHandler):
-    """Offers each chunk when its KV data is computed (StoreTrigger.ON_COMPUTE)."""
+    """Stores computed chunks and retained recurrent states at request finish."""
 
     trigger = StoreTrigger.ON_COMPUTE
 
@@ -261,4 +264,19 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 store_output.store_spec,
                 fenced_block_ids=fenced_block_ids or None,
                 deferred_fence_block_ids=deferred_fence_block_ids,
+            )
+
+        finished_decode_states = {}
+        for req_id in scheduler_output.finished_req_ids or ():
+            req_status = req_states.get(req_id)
+            if req_status is not None and req_status.finished_decode_states:
+                finished_decode_states[req_id] = req_status.finished_decode_states
+        if finished_decode_states:
+            build_aligned_boundary_store_jobs(
+                self._config,
+                self._events_tracker,
+                finished_decode_states,
+                req_states,
+                sink,
+                finished_source=True,
             )
