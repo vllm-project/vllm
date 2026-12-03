@@ -120,6 +120,7 @@ def test_hisparse_hma_uses_resolved_gpu_block_size(
             pipeline_parallel_size=1,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=1,
+            max_dcp_size=1,
             world_size=2 if shared_host_pool else 1,
             distributed_executor_backend="mp",
         ),
@@ -183,7 +184,9 @@ def test_hisparse_hma_uses_resolved_gpu_block_size(
                 enable_prefix_caching=True,
                 prefix_match_unit=None,
             ),
-            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+            parallel_config=SimpleNamespace(
+                decode_context_parallel_size=1, max_dcp_size=1
+            ),
             kv_transfer_config=object(),
         ),
     )
@@ -243,6 +246,7 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
             pipeline_parallel_size=1,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=1,
+            max_dcp_size=1,
             world_size=2,
             distributed_executor_backend="mp",
         ),
@@ -1619,7 +1623,7 @@ def test_hidden_state_group_preserves_hybrid_prefix_cache_granularity():
             enable_prefix_caching=True,
             prefix_match_unit=None,
         ),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         kv_transfer_config=object(),
     )
     assert kv_cache_utils.resolve_kv_cache_block_sizes(

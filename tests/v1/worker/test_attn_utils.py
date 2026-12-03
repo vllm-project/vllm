@@ -29,7 +29,7 @@ from tests.v1.core.utils import (
     new_kv_cache_group,
     new_kv_cache_spec,
 )
-from vllm.config import ModelConfig, VllmConfig
+from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.attention import HiSparseConfig
 from vllm.config.compilation import CompilationConfig, CUDAGraphMode
 from vllm.models.kimi_k3.common.dsa_cache import SelfAddressedMLASpec
@@ -127,6 +127,7 @@ def test_get_kv_cache_layer_configs_resolves_hisparse_block_size(
             get_attn_backend=lambda backend=backend: backend,
             is_draft_layer=False,
             kv_sharing_target_layer_name=None,
+            parallel_group=None,
         )
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
     monkeypatch.setattr(
@@ -142,7 +143,8 @@ def test_get_kv_cache_layer_configs_resolves_hisparse_block_size(
         attn_utils_module, "fit_mamba_blocks_to_attention", fit_mamba_blocks
     )
     config = SimpleNamespace(
-        attention_config=SimpleNamespace(hisparse_config=object() if enabled else None)
+        attention_config=SimpleNamespace(hisparse_config=object() if enabled else None),
+        parallel_config=ParallelConfig(),
     )
     if expected is None:
         with pytest.raises(ValueError, match="supported by every sparse"):
@@ -249,11 +251,15 @@ def test_get_kv_cache_layer_configs_tags_draft_layers(monkeypatch):
             get_attn_backend=lambda: backend,
             is_draft_layer=name == "draft",
             kv_sharing_target_layer_name=None,
+            parallel_group=None,
         )
         for name in ("target", "draft")
     }
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None))
+    config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
+        parallel_config=ParallelConfig(),
+    )
 
     layer_configs = attn_utils.get_kv_cache_layer_configs(config)
     assert layer_configs["draft"].is_draft and not layer_configs["target"].is_draft
@@ -407,7 +413,7 @@ def test_no_attn_metadata_layers_keep_their_layout_without_builders(monkeypatch)
         model_config=SimpleNamespace(max_model_len=1024),
         scheduler_config=SimpleNamespace(max_num_seqs=2),
         parallel_config=SimpleNamespace(
-            use_ubatching=False, decode_context_parallel_size=1
+            use_ubatching=False, decode_context_parallel_size=1, max_dcp_size=1
         ),
     )
 
@@ -1275,7 +1281,7 @@ class _TableBuilder:
 _VLLM_CONFIG = SimpleNamespace(
     model_config=SimpleNamespace(max_model_len=8192),
     scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16),
-    parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
 )
 
 

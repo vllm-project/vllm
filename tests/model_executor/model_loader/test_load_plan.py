@@ -256,6 +256,8 @@ def test_qkv_and_merged_column_under_tp(default_vllm_config, monkeypatch, tp_ran
     for module in (linear, parameter):
         monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: tp_rank)
         monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 2)
+    tp_group = SimpleNamespace(world_size=2, rank_in_group=tp_rank)
+    monkeypatch.setattr(linear, "get_tp_group", lambda _: tp_group)
     model, plan = _check_plan_equals_cold_start(_linear_model(), _LINEAR_SHAPES)
     assert all(plan.get_dest(name) for name in _LINEAR_SHAPES)
     # k rows [K/2 * rank, ...) land after this rank's q rows of qkv_proj

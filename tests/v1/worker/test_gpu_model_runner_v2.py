@@ -302,6 +302,7 @@ def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
     runner.cache_config = SimpleNamespace(enable_prefix_caching=True)
     parallel_config = SimpleNamespace(
         decode_context_parallel_size=1,
+        max_dcp_size=1,
         cp_kv_cache_interleave_size=1,
     )
     runner.parallel_config = parallel_config
@@ -418,6 +419,7 @@ def test_initialize_kv_cache_does_not_dcp_shard_mamba_block_table(
     )
     parallel_config = SimpleNamespace(
         decode_context_parallel_size=dcp_size,
+        max_dcp_size=dcp_size,
         cp_kv_cache_interleave_size=1,
     )
     vllm_config = SimpleNamespace(

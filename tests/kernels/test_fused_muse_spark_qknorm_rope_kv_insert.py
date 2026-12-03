@@ -506,7 +506,7 @@ def test_attention_accepts_fused_fp8_query_without_requantizing(monkeypatch):
     torch.nn.Module.__init__(layer)
     layer.kv_cache_dtype = "fp8"
     layer.impl = SimpleNamespace(supports_quant_query_input=True)
-    layer.num_heads = 16
+    layer.num_heads = layer.num_output_heads = 16
     layer.head_size = layer.head_size_v = HEAD_DIM
     layer.layer_name = "layer"
     layer.use_direct_call = True

@@ -119,7 +119,9 @@ def _make_runner(
             num_scheduled_spec_tokens=num_spec_steps,
             is_mm_encoder_only=False,
             cache_config=SimpleNamespace(enable_prefix_caching=False),
-            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+            parallel_config=SimpleNamespace(
+                decode_context_parallel_size=1, max_dcp_size=1
+            ),
         ),
         kv_block_zeroer=None,
         kv_connector=SimpleNamespace(set_disabled=lambda disabled: None),
@@ -424,7 +426,9 @@ def _row_length_config(dcp_world_size: int = 1) -> SimpleNamespace:
     before the row clamp."""
     return SimpleNamespace(
         cache_config=SimpleNamespace(enable_prefix_caching=False),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp_world_size),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=dcp_world_size, max_dcp_size=dcp_world_size
+        ),
     )
 
 

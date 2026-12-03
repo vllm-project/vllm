@@ -6869,7 +6869,9 @@ def test_mamba_decode_common_boundary_capacity_reservation(
             block_size=attn_block_size,
             prefix_cache_retention_interval=retention_interval,
         ),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=dcp, max_dcp_size=dcp
+        ),
     )
     mamba_group = config.kv_cache_groups[1]
     assert (

@@ -7,6 +7,7 @@ from unittest import mock
 import pytest
 import torch
 
+from vllm.config import ParallelConfig
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.models.qwen3_dflash2 import (
@@ -428,10 +429,7 @@ def _mock_draft_configs(monkeypatch, hf_config, dtype=torch.float32):
             backend=None,
             backend_per_kind={},
         ),
-        parallel_config=SimpleNamespace(
-            prefill_context_parallel_size=1,
-            decode_context_parallel_size=1,
-        ),
+        parallel_config=ParallelConfig(),
         compilation_config=SimpleNamespace(
             compile_custom_ops=False,
             custom_ops="all",
