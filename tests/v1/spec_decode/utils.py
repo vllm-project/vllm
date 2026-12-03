@@ -1,12 +1,56 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from transformers import Qwen3Config
+
+from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
 from vllm.v1.worker.gpu.spec_decode.speculator_config import (
     SpeculatorConfig,
     get_speculator_config_class,
 )
+
+
+def local_speculative_config(
+    path: Path,
+    method: str,
+    *,
+    draft_architecture: str = "Qwen3ForCausalLM",
+    target_vocab_size: int = 64,
+    draft_vocab_size: int = 64,
+    draft_hf_overrides: dict[str, Any] | None = None,
+    **spec_options: Any,
+) -> SpeculativeConfig:
+    """Construct real draft and target configs from local metadata only."""
+    tiny = dict(
+        hidden_size=16,
+        intermediate_size=32,
+        head_dim=8,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        num_hidden_layers=1,
+        max_position_embeddings=32,
+    )
+    target_path = path / "target"
+    Qwen3Config(
+        **tiny, architectures=["Qwen3ForCausalLM"], vocab_size=target_vocab_size
+    ).save_pretrained(target_path)
+    draft_path = path / method
+    Qwen3Config(
+        **(tiny | (draft_hf_overrides or {})),
+        architectures=[draft_architecture],
+        vocab_size=draft_vocab_size,
+    ).save_pretrained(draft_path)
+    return SpeculativeConfig(
+        method=method,
+        model=str(draft_path),
+        target_model_config=ModelConfig(model=str(target_path), dtype="float32"),
+        target_parallel_config=ParallelConfig(),
+        num_speculative_tokens=1,
+        **spec_options,
+    )
 
 
 class _FakeSpeculativeConfig(SimpleNamespace):

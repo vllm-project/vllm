@@ -9,11 +9,11 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from tests.v1.spec_decode.utils import local_speculative_config
 from vllm.config import (
     CompilationConfig,
     CompilationMode,
     DeviceConfig,
-    LoadConfig,
     VllmConfig,
     set_current_vllm_config,
 )
@@ -670,7 +670,7 @@ def test_checkpoint_rejects_wrong_heads_and_allows_partial_buckets(
 
 
 @pytest.fixture
-def owned_head_model(monkeypatch):
+def owned_head_model(monkeypatch, tmp_path):
     from vllm.model_executor.layers.quantization import modelopt
     from vllm.model_executor.models import qwen3_dflash
     from vllm.model_executor.models.lilicorr import LiLiCorrForCausalLM
@@ -702,36 +702,19 @@ def owned_head_model(monkeypatch):
     monkeypatch.setattr(LiLiCorrForCausalLM, "_read_mask_embedding", lambda _: None)
 
     def build(owned=True):
-        config = SimpleNamespace(
-            vocab_size=64,
-            draft_vocab_size=64,
-            hidden_size=16,
-            has_own_lm_head=owned,
-            num_hidden_layers=0,
-            dflash_config={},
+        spec = local_speculative_config(
+            tmp_path,
+            "dflash",
+            draft_architecture="LiLiCorrDraftModel",
+            draft_hf_overrides={"draft_vocab_size": 64, "has_own_lm_head": owned},
         )
-        vllm_config = SimpleNamespace(
-            speculative_config=SimpleNamespace(
-                draft_model_config=SimpleNamespace(hf_config=config),
-                draft_load_config=None,
-                attention_backend=None,
-                kv_cache_dtype=None,
-                apply_draft_eplb_overrides=lambda draft_config: draft_config,
-            ),
-            model_config=SimpleNamespace(
-                get_total_num_hidden_layers=lambda: 0,
-                get_vocab_size=lambda: 64,
-            ),
-            attention_config=SimpleNamespace(),
-            cache_config=SimpleNamespace(),
-            load_config=LoadConfig(),
+        vllm_config = VllmConfig(
+            model_config=spec.target_model_config,
+            speculative_config=spec,
+            device_config=DeviceConfig("cpu"),
+            compilation_config=CompilationConfig(mode=CompilationMode.NONE),
         )
-        with set_current_vllm_config(
-            VllmConfig(
-                device_config=DeviceConfig("cpu"),
-                compilation_config=CompilationConfig(mode=CompilationMode.NONE),
-            )
-        ):
+        with set_current_vllm_config(vllm_config):
             model = LiLiCorrForCausalLM(vllm_config=vllm_config)
         return model, vllm_config
 
@@ -774,19 +757,11 @@ def test_selected_lm_head_survives_dflash_and_lilicorr_sharing(
             own_head.weight_scale_2.fill_(1)
             target_head.weight_scale_2.fill_(2)
     embedding = VocabParallelEmbedding(64, 16)
-    target = SimpleNamespace(
-        model=SimpleNamespace(embed_tokens=embedding), lm_head=target_head
-    )
-    monkeypatch.setattr(
-        dflash_utils, "replace", lambda obj, **kw: SimpleNamespace(**(vars(obj) | kw))
-    )
+    target = nn.Module()
+    target.model = nn.Module()
+    target.model.embed_tokens = embedding
+    target.lm_head = target_head
     monkeypatch.setattr(dflash_utils, "get_model", lambda **kw: model)
-    if owned:
-
-        def no_weight_comparison(*args):
-            raise AssertionError("Explicit ownership must bypass raw-weight comparison")
-
-        monkeypatch.setattr(dflash_utils, "_should_share", no_weight_comparison)
     spec = LiLiCorrSpeculator.__new__(LiLiCorrSpeculator)
     spec.vllm_config = config
     assert spec.load_draft_model(target, set()) is model

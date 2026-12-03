@@ -8,52 +8,22 @@ target is typically unquantized, and quantized-only backends reject it, so the
 server fails to start rather than falling back.
 """
 
-from dataclasses import dataclass, field
 from unittest.mock import patch
 
 import pytest
 
-from vllm.config import LoadConfig, SpeculativeConfig
+from tests.v1.spec_decode.utils import local_speculative_config
+from vllm.config import DeviceConfig, KernelConfig, VllmConfig
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
 
 
-@dataclass(slots=True)
-class _KernelConfig:
-    moe_backend: str | None = None
-
-
-@dataclass(slots=True)
-class _CacheConfig:
-    cache_dtype: str = "auto"
-
-
-@dataclass(slots=True)
-class _SpeculativeConfig:
-    attention_backend: str | None = None
-    moe_backend: str | None = None
-    kv_cache_dtype: str | None = None
-    draft_enable_eplb: bool = True
-    resolved_draft_num_redundant_experts: int | None = None
-    draft_model_config: object = None
-    draft_load_config: object = None
-
-    apply_draft_overrides = SpeculativeConfig.apply_draft_overrides
-    apply_draft_eplb_overrides = SpeculativeConfig.apply_draft_eplb_overrides
-
-
-@dataclass(slots=True)
-class _VllmConfig:
-    kernel_config: _KernelConfig
-    cache_config: _CacheConfig
-    speculative_config: _SpeculativeConfig
-    load_config: LoadConfig = field(default_factory=LoadConfig)
-
-
-def _config(target_moe: str, draft_moe: str | None) -> _VllmConfig:
-    return _VllmConfig(
-        kernel_config=_KernelConfig(moe_backend=target_moe),
-        cache_config=_CacheConfig(),
-        speculative_config=_SpeculativeConfig(moe_backend=draft_moe),
+def _config(tmp_path, target_moe: str, draft_moe: str | None) -> VllmConfig:
+    spec = local_speculative_config(tmp_path, "eagle3", moe_backend=draft_moe)
+    return VllmConfig(
+        model_config=spec.target_model_config,
+        kernel_config=KernelConfig(moe_backend=target_moe),
+        device_config=DeviceConfig("cpu"),
+        speculative_config=spec,
     )
 
 
@@ -76,20 +46,21 @@ def _capture_draft_config(cfg):
     return exc.value.vllm_config
 
 
-def test_draft_moe_backend_overrides_the_target():
+def test_draft_moe_backend_overrides_the_target(tmp_path):
     """A draft moe_backend must reach the draft's kernel config."""
-    used = _capture_draft_config(_config("flashinfer_b12x", "flashinfer_cutlass"))
+    cfg = _config(tmp_path, "flashinfer_b12x", "flashinfer_cutlass")
+    used = _capture_draft_config(cfg)
     assert used.kernel_config.moe_backend == "flashinfer_cutlass"
 
 
-def test_draft_inherits_target_when_no_override():
+def test_draft_inherits_target_when_no_override(tmp_path):
     """No override means the draft still inherits the target, as before."""
-    used = _capture_draft_config(_config("flashinfer_b12x", None))
+    used = _capture_draft_config(_config(tmp_path, "flashinfer_b12x", None))
     assert used.kernel_config.moe_backend == "flashinfer_b12x"
 
 
-def test_override_does_not_mutate_the_target_config():
+def test_override_does_not_mutate_the_target_config(tmp_path):
     """The target must keep its own backend after the draft is built."""
-    cfg = _config("flashinfer_b12x", "flashinfer_cutlass")
+    cfg = _config(tmp_path, "flashinfer_b12x", "flashinfer_cutlass")
     _capture_draft_config(cfg)
     assert cfg.kernel_config.moe_backend == "flashinfer_b12x"

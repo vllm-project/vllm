@@ -299,6 +299,7 @@ def resolve_draft_lm_head_copy(
     )
     if not isinstance(args, QuantizationConfigArgs):
         args = QuantizationConfigArgs()
+    vllm_config.verify_draft_lm_head_config()
     request = args.draft_lm_head_recipe()
     if request is None:
         if alias_name is None or quantizes_own_lm_head:
@@ -307,7 +308,6 @@ def resolve_draft_lm_head_copy(
         spec = _legacy_copy_spec(alias_name)
     else:
         source, recipe = request
-        vllm_config.verify_draft_lm_head_config()
         if quantizes_own_lm_head:
             raise NotImplementedError(
                 "This drafter builds its own quantized lm_head; use "

@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from contextlib import nullcontext
-from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -14,7 +12,8 @@ from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
     Qwen3OmniMoeAudioEncoderConfig,
 )
 
-from vllm.config import ParallelConfig, SpeculativeConfig
+from tests.v1.spec_decode.utils import local_speculative_config
+from vllm.config import DeviceConfig, VllmConfig
 from vllm.multimodal.processing import InputProcessingContext
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
@@ -348,70 +347,32 @@ def test_qwen3_dspark_accepts_draft_vocab_at_least_target(draft_vocab_size):
 
 
 @pytest.mark.skip_global_cleanup
-def test_dspark_shares_target_embedding_with_smaller_draft_vocabulary():
+def test_dspark_shares_target_embedding_with_smaller_draft_vocabulary(tmp_path):
     from vllm.v1.worker.gpu.spec_decode.dspark import utils as dspark_utils
 
     target_embedding = nn.Embedding(100, 8)
     draft_embedding = nn.Embedding(99, 8)
-    target_model = SimpleNamespace(model=SimpleNamespace(embed_tokens=target_embedding))
-    draft_model = SimpleNamespace(
-        model=SimpleNamespace(embed_tokens=draft_embedding),
-        has_own_embed_tokens=False,
-    )
-    draft_model_config = SimpleNamespace(
-        hf_config=SimpleNamespace(model_type="qwen3"),
-        get_vocab_size=Mock(return_value=99),
-    )
-    speculative_config = SimpleNamespace(
-        draft_model_config=draft_model_config,
-        draft_parallel_config=SimpleNamespace(tensor_parallel_size=1),
-        moe_backend=None,
-        attention_backend=None,
-        kv_cache_dtype=None,
-        draft_load_config=None,
-        draft_lm_head_quantization=None,
-        draft_enable_eplb=True,
-        resolved_draft_num_redundant_experts=None,
-    )
-    speculative_config.apply_draft_eplb_overrides = partial(
-        SpeculativeConfig.apply_draft_eplb_overrides, speculative_config
-    )
-    speculative_config.apply_draft_overrides = partial(
-        SpeculativeConfig.apply_draft_overrides, speculative_config
-    )
-    vllm_config = SimpleNamespace(
-        speculative_config=speculative_config,
-        parallel_config=ParallelConfig(),
-        attention_config=SimpleNamespace(backend=None),
-        cache_config=SimpleNamespace(),
-        load_config=SimpleNamespace(load_format="auto"),
-        model_config=SimpleNamespace(get_vocab_size=Mock(return_value=100)),
-    )
+    target_model = nn.Module()
+    target_model.model = nn.Module()
+    target_model.model.embed_tokens = target_embedding
+    draft_model = nn.Module()
+    draft_model.model = nn.Module()
+    draft_model.model.embed_tokens = draft_embedding
+    draft_model.has_own_embed_tokens = False
 
-    def fake_replace(config, **changes):
-        values = vars(config).copy()
-        values.update(changes)
-        return SimpleNamespace(**values)
-
-    with (
-        patch.object(dspark_utils, "replace", side_effect=fake_replace),
-        patch(
-            "vllm.compilation.backends.set_model_tag",
-            return_value=nullcontext(),
-        ),
-        patch(
-            "vllm.model_executor.model_loader.get_model",
-            return_value=draft_model,
-        ),
-        patch(
-            "vllm.model_executor.models.qwen3_dflash.dflash_has_any_non_causal",
-            return_value=False,
-        ),
-        patch(
-            "vllm.model_executor.models.utils.get_draft_quant_config",
-            return_value=None,
-        ),
-    ):
+    spec = local_speculative_config(
+        tmp_path,
+        "dspark",
+        draft_architecture="Qwen3DSparkModel",
+        target_vocab_size=100,
+        draft_vocab_size=99,
+    )
+    vllm_config = VllmConfig(
+        model_config=spec.target_model_config,
+        device_config=DeviceConfig("cpu"),
+        speculative_config=spec,
+    )
+    with patch("vllm.model_executor.model_loader.get_model", return_value=draft_model):
         loaded_model = dspark_utils.load_dspark_model(target_model, vllm_config)
 
     assert loaded_model.model.embed_tokens is target_embedding

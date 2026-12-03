@@ -3049,14 +3049,17 @@ def test_lm_head_targets_are_exclusive_with_role_fields(field, recipe) -> None:
         pytest.param(
             QuantizationConfigArgs(draft_lm_head="fp8_per_channel"), id="role"
         ),
+        pytest.param(QuantizationConfigArgs(draft_lm_head=None), id="role-null"),
         pytest.param(
             QuantizationConfigArgs(targets={DRAFT_LM_HEAD_PREFIX: "fp8_per_channel"}),
             id="targets",
         ),
     ],
 )
-def test_draft_lm_head_rejects_duplicate_recipe(draft_lm_head_config, args) -> None:
-    config = draft_lm_head_config(args, alias="fp8")
+def test_draft_lm_head_rejects_conflicting_options(draft_lm_head_config, args) -> None:
+    config = draft_lm_head_config(args, alias="nvfp4")
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        config.verify_draft_lm_head_config()
     with pytest.raises(ValueError, match="mutually exclusive"):
         resolve_draft_lm_head_copy(config, None)
 
