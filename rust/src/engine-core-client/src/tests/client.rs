@@ -4069,7 +4069,8 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         vec![vec![2, 12, 16, 17, 18]]
     );
 
-    let decoded_outputs: EngineCoreOutputs = rmp_serde::from_slice(&outputs_bytes).unwrap();
+    let decoded_outputs =
+        EngineCoreOutputs::from_frames(&[bytes::Bytes::copy_from_slice(&outputs_bytes)]).unwrap();
     // Match msgspec's base-schema result for the same extended Python message.
     let extended_frames = [bytes::Bytes::from(
         hex::decode(extended_outputs_hex).unwrap(),
