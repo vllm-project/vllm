@@ -18,8 +18,6 @@ import ctypes
 import queue
 import threading
 from dataclasses import dataclass
-from types import SimpleNamespace
-from unittest.mock import patch
 
 import torch
 
@@ -33,7 +31,6 @@ from vllm.v1.core.sched.output import (
     NewRequestData,
     SchedulerOutput,
 )
-from vllm.v1.worker.gpu import model_runner as model_runner_mod
 from vllm.v1.worker.gpu.attn_utils import init_attn_backend
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import ModelCudaGraphManager
@@ -74,13 +71,14 @@ class PrefillLaneRunner(GPUModelRunner):
 
     def load_model(self, *args, **kwargs) -> None:
         main = self.main
-        loader = SimpleNamespace(load_model=lambda **_: main.model)
         if self.speculator is not None:
             assert isinstance(main.speculator, DraftModelSpeculator)
+            assert isinstance(self.speculator, DraftModelSpeculator)
             draft_model = main.speculator.model
             self.speculator.load_draft_model = lambda *_: draft_model  # type: ignore[method-assign]
-        with patch.object(model_runner_mod, "get_model_loader", lambda _: loader):
-            super().load_model()
+            # The main runner already freed what the drafter never reads.
+            self.speculator.free_unused_weights = lambda *_: None  # type: ignore[method-assign]
+        super().load_model(model=main.model)
         if self.speculator is not None:
             # Derived at load by diffing the layers before and after loading the
             # drafter, which the main runner already did.
@@ -94,26 +92,31 @@ class PrefillLaneRunner(GPUModelRunner):
         main = self.main
         self.kv_cache_config = main.kv_cache_config
         self.cp_interleave = main.cp_interleave
+        self.extensible_kv_cache = main.extensible_kv_cache
         draft_layer_names = None
+        no_attn_metadata_layer_names: set[str] = set()
         if isinstance(self.speculator, DraftModelSpeculator):
             draft_layer_names = self.speculator.draft_attn_layer_names
+            if self.speculator.speculative_config.prefill_context_kv_only:
+                no_attn_metadata_layer_names = draft_layer_names
         self.attn_groups, _, self.kernel_block_sizes = init_attn_backend(
             self.kv_cache_config,
             self.vllm_config,
             self.device,
             draft_layer_names=draft_layer_names,
+            no_attn_metadata_layer_names=no_attn_metadata_layer_names,
         )
-        self.block_tables = BlockTables(
-            device=self.device,
-            kernel_block_sizes=self.kernel_block_sizes,
-            **main.block_table_kwargs,
-        )
+        self.block_tables = BlockTables(device=self.device, **main.block_table_kwargs)
+        if self.pcp_manager is not None:
+            self.pcp_manager.set_block_tables(self.block_tables)
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
         self.cudagraph_manager = ModelCudaGraphManager(
             self.vllm_config,
             self.device,
             CUDAGraphMode.NONE,
-            decode_query_len=self.decode_query_len,
+            decode_query_lens=self.vllm_config.get_decode_cudagraph_query_lens(
+                self.decode_query_len
+            ),
         )
         if isinstance(self.speculator, DraftModelSpeculator):
             self.speculator.set_attn(
@@ -122,8 +125,10 @@ class PrefillLaneRunner(GPUModelRunner):
                 self.block_tables,
                 self.input_buffers,
                 self.attn_groups,
+                self.kernel_block_sizes,
             )
         if self.speculator is not None:
+            self.speculator.pcp_manager = self.pcp_manager
             self.speculator.init_cudagraph_manager(CUDAGraphMode.NONE)
         self.kv_caches = main.kv_caches
         self.kv_connector = NO_OP_KV_CONNECTOR
@@ -142,9 +147,7 @@ class PrefillLaneRunner(GPUModelRunner):
             else:
                 out.scheduled_cached_reqs = CachedRequestData(
                     req_ids=[req_id],
-                    resumed_req_ids=set(),
                     new_token_ids=[[]],
-                    all_token_ids={},
                     new_block_ids=[None],
                     num_computed_tokens=[lo],
                     num_output_tokens=[0],
