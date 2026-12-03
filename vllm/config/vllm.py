@@ -599,8 +599,11 @@ class VllmConfig:
             "ec_transfer": get_factors(self.ec_transfer_config),
             "aux_output": get_factors(self.aux_output_config),
         }
-        quantization = getattr(self.model_config, "quantization", None)
-        if quantization in ONLINE_QUANT_SHORTHAND_NAMES:
+        model_config = self.model_config
+        if model_config is not None and (
+            model_config.quantization in ONLINE_QUANT_SHORTHAND_NAMES
+            or model_config.quantization_config is not None  # composed online
+        ):
             # direct reload swaps online quant methods for checkpoint methods
             transfer = self.weight_transfer_config
             factors["reload"] = {
