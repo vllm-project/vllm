@@ -94,6 +94,7 @@ from vllm.v1.core.sched.output import (
     NewRequestData,
     SchedulerOutput,
 )
+from vllm.v1.core.sched.scheduler import SchedulingPolicy
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     HiSparseSourceManager,
@@ -7897,6 +7898,119 @@ def test_sparse_mamba_decode_checkpoint_fences_reuse(reuse_in_store_step):
             _sparse_mamba_runner_output(consumer, {checkpoint_job, *meta.store_jobs}),
         )
         assert manager.lookup(key, context) is LookupResult.HIT
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.cpu_test
+def test_sync_preempt_live_handoff_flushes_on_same_step_block_reuse():
+    """Sync preemption flushes a live handoff reused in the same schedule()."""
+    engine = _make_sparse_mamba_offload_engine(async_scheduling=False, num_blocks=24)
+    try:
+        # Higher priority is preempted first, so the running survivor can take
+        # the victim's blocks. The cached handoff block is freed last.
+        engine.policy = SchedulingPolicy.PRIORITY
+        pool = engine.kv_cache_manager.block_pool
+        hasher = get_request_block_hasher(16, sha256)
+        victim = Request(
+            "victim",
+            list(range(16)),
+            SamplingParams(max_tokens=400),
+            None,
+            priority=10,
+            block_hasher=hasher,
+        )
+        engine.add_request(victim)
+
+        def advance(output):
+            scheduled = [
+                engine.requests[req_id]
+                for req_id in output.num_scheduled_tokens
+                if req_id in engine.requests
+            ]
+            meta = output.kv_connector_metadata
+            stores = (
+                set(meta.store_jobs)
+                if isinstance(meta, OffloadingConnectorMetadata)
+                else set()
+            )
+            result = create_model_runner_output(
+                scheduled,
+                token_id=7,
+                kv_connector_worker_meta=OffloadingWorkerMetadata(
+                    completed_jobs=dict.fromkeys(stores, 1),
+                ),
+            )
+            result.sampled_token_ids = [
+                []
+                if req.num_computed_tokens + output.num_scheduled_tokens[req.request_id]
+                <= req.num_prompt_tokens
+                else [7]
+                for req in scheduled
+            ]
+            engine.update_from_output(output, result)
+
+        for _ in range(80):
+            if victim.num_computed_tokens >= 64:
+                break
+            output = engine.schedule()
+            assert victim.request_id in output.num_scheduled_tokens
+            advance(output)
+        else:
+            pytest.fail("victim did not reach a decode checkpoint")
+
+        engine.max_num_scheduled_tokens = 32
+        engine.scheduler_config.max_num_batched_tokens = 32
+        survivor = Request(
+            "survivor",
+            list(range(8000, 8640)),
+            SamplingParams(max_tokens=1),
+            None,
+            block_hasher=hasher,
+        )
+        engine.add_request(survivor)
+        for _ in range(40):
+            output = engine.schedule()
+            assert not output.preempted_req_ids
+            assert output.num_scheduled_tokens
+            advance(output)
+            prompt_left = survivor.num_prompt_tokens - survivor.num_computed_tokens
+            if (
+                survivor.status == RequestStatus.RUNNING
+                and pool.get_num_free_blocks() == 0
+                and prompt_left > 160
+            ):
+                break
+        else:
+            pytest.fail("survivor did not fill the block pool")
+
+        # Large enough to be assigned the cached handoff block, which is freed
+        # last. A larger chunk does not fit and preempts the survivor too.
+        engine.max_num_scheduled_tokens = 128
+        engine.scheduler_config.max_num_batched_tokens = 128
+        output = engine.schedule()
+        assert set(output.preempted_req_ids) == {victim.request_id}
+        assert survivor.request_id in output.num_scheduled_tokens
+        assert not victim.is_finished()
+
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        survivor_blocks = {
+            block_id
+            for group in engine.kv_cache_manager.get_block_ids(survivor.request_id)
+            for block_id in group
+        }
+        victim_stores = [
+            (job_id, job.src_spec.block_ids.tolist())
+            for job_id, job in meta.store_jobs.items()
+            if job.req_id == victim.request_id
+            and isinstance(job.src_spec, GPULoadStoreSpec)
+        ]
+        assert len(victim_stores) == 1
+        job_id, block_ids = victim_stores[0]
+        assert block_ids
+        assert set(block_ids) <= survivor_blocks
+        assert job_id in (meta.jobs_to_flush or set())
     finally:
         engine.shutdown()
 

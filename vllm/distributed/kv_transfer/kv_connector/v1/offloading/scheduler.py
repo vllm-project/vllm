@@ -1456,6 +1456,11 @@ class OffloadingConnectorScheduler:
                 self._block_id_to_pending_jobs.setdefault(bid, set()).add(job_id)
                 if bid in self._current_batch_write_candidate_block_ids:
                     self._current_batch_jobs_to_flush.add(job_id)
+        else:
+            for bid in job_status.fenced_block_ids or ():
+                if bid in self._current_batch_write_candidate_block_ids:
+                    self._current_batch_jobs_to_flush.add(job_id)
+                    break
         return job_id
 
     def build_connector_meta(
