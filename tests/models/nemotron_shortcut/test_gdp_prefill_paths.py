@@ -208,7 +208,9 @@ def test_fork_matches_serial_order():
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured = mixfork.run_pair(decode, prefill, device)
+        captured: tuple[torch.Tensor, torch.Tensor] = mixfork.run_pair(
+            decode, prefill, device
+        )
         total = captured[0].sum() + captured[1].sum()
     graph.replay()
     torch.accelerator.synchronize()

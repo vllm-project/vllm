@@ -75,7 +75,7 @@ class NemotronShortcutMLP(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         up = self.up_proj
         if self._c1 and up.weight.shape[0] == up.output_size_per_partition:
-            qa = up.quant_method.kernel.prepare_input(up, x)
+            qa = up.quant_method.kernel.prepare_input(up, x)  # type: ignore[attr-defined]
             q, sf = torch.ops.vllm.nemotron_shortcut_c1_fc1_relu2q(
                 qa.data,
                 up.weight,

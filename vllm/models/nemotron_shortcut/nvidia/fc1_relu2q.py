@@ -92,8 +92,8 @@ def install() -> bool:
         K = importlib.import_module(_KERNEL_MODULE)
         F = importlib.import_module(_FI_KERNEL_MODULE)
         C = importlib.import_module(_FI_COMMON_MODULE)
-        got_k = _sha256(inspect.getsourcefile(F))
-        got_c = _sha256(inspect.getsourcefile(C))
+        got_k = _sha256(inspect.getsourcefile(F))  # type: ignore[arg-type]
+        got_c = _sha256(inspect.getsourcefile(C))  # type: ignore[arg-type]
         from flashinfer.gemm import gemm_base, gemm_mm_fp4_cute_dsl  # noqa: F401
 
         for name in (

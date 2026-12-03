@@ -245,7 +245,7 @@ def run_ref(kind, inp):
         conn2 = (inp["ret2"], inp["gain2"])
     rb_mode = rf.B_FP8X3 if b_mode == rf.B_FP8X3 else rf.B_BF16
     sb = inp["sb"] if b_mode == rf.B_FP8X3 else (None, None, None)
-    out, a, b, b1, b2 = rf.resid_fused(
+    out, a, b, b1, b2 = rf.resid_fused(  # type: ignore[call-arg]
         inp["x"], inp["u1"], inp["ret1"], inp["gain1"], u2, *conn2, store,
         inp["la"], inp["na"], 1e-5, inp["lb"] if nread > 1 else None,
         inp["nb"] if nread > 1 else None, 1e-5, *sb, nread, rb_mode, r0,
@@ -267,7 +267,7 @@ def run_ref(kind, inp):
 
 def run_fused(kind, inp):
     split, store, nread, a_mode, b_mode, r0, _, _ = KINDS[kind]
-    o = rq.resid_fused_q(
+    o = rq.resid_fused_q(  # type: ignore[call-arg]
         inp["x"], inp["u1"], inp["ret1"], inp["gain1"],
         inp["u2"] if split else None, inp["u2b"] if split else None,
         inp["ret2"] if split else None, inp["gain2"] if split else None,

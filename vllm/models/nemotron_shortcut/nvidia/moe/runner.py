@@ -48,7 +48,7 @@ from vllm.utils.torch_utils import (
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 if TYPE_CHECKING:
-    from typing import TypeAlias
+    from typing import Literal, TypeAlias, overload
 
     _LayerNameType: TypeAlias = str | LayerName
 else:
@@ -420,6 +420,18 @@ class NemotronShortcutMoERunner(MoERunner):
             routed.post_transform_trunc_size,
             fused_output,
         )
+
+    if TYPE_CHECKING:
+
+        @overload
+        def _finish_impl(
+            self, shared_output: torch.Tensor | None, split: Literal[False] = False
+        ) -> torch.Tensor: ...
+
+        @overload
+        def _finish_impl(
+            self, shared_output: torch.Tensor | None, split: Literal[True]
+        ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
     def _finish_impl(
         self, shared_output: torch.Tensor | None, split: bool = False

@@ -1131,7 +1131,8 @@ class NemotronShortcutFc1Relu2QGemmKernel(_Sm100BlockScaledGemmCommon):
         #
         # (EPI_TILE_M, EPI_TILE_N, STAGE)
         sC = storage.sC.get_tensor(
-            c_smem_layout_staged.outer, swizzle=c_smem_layout_staged.inner
+            c_smem_layout_staged.outer,  # type: ignore[union-attr]
+            swizzle=c_smem_layout_staged.inner,  # type: ignore[union-attr]
         )
         # (MMA, MMA_M, MMA_K, STAGE)
         sA = storage.sA.get_tensor(
