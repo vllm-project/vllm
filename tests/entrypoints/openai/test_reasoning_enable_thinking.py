@@ -15,6 +15,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
 )
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+from vllm.entrypoints.serve.tokenize.protocol import TokenizeChatRequest
 
 
 def _build_chat_request(**kwargs) -> ChatCompletionRequest:
@@ -143,3 +144,33 @@ class TestResponsesReasoningEffort:
         )
         params = request.build_chat_params(None, "auto", {"medium": "low"})
         assert params.chat_template_kwargs["reasoning_effort"] == "low"
+
+
+@pytest.mark.parametrize(
+    "request_cls", [ChatCompletionRequest, ResponsesRequest, TokenizeChatRequest]
+)
+@pytest.mark.parametrize("enable_thinking", [None, "auto"])
+@pytest.mark.parametrize(("effort", "expected"), [(None, None), ("low", False)])
+def test_unset_thinking_uses_mapped_effort(
+    request_cls, enable_thinking, effort, expected
+):
+    messages = [{"role": "user", "content": "Hello"}]
+    kwargs = {"enable_thinking": enable_thinking, "custom_value": None}
+    if request_cls is ResponsesRequest:
+        request = request_cls(
+            input=messages,
+            reasoning=Reasoning(effort=effort) if effort is not None else None,
+            chat_template_kwargs=kwargs,
+        )
+    else:
+        request = request_cls(
+            messages=messages, reasoning_effort=effort, chat_template_kwargs=kwargs
+        )
+
+    params = request.build_chat_params(None, "auto", {"low": "none"})
+    template_kwargs = params.chat_template_kwargs
+    if expected is None:
+        assert "enable_thinking" not in template_kwargs
+    else:
+        assert template_kwargs["enable_thinking"] is expected
+    assert template_kwargs["custom_value"] is None

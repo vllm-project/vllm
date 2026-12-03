@@ -19,12 +19,12 @@ from vllm.renderers import (
     ReasoningEffort,
     TokenizeParams,
     map_reasoning_effort,
-    merge_kwargs,
 )
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ChatTemplateContentFormatOption,
 )
+from vllm.renderers.params import merge_template_kwargs_with_reasoning
 
 
 class TokenizeCompletionRequest(OpenAIBaseModel):
@@ -165,25 +165,15 @@ class TokenizeChatRequest(OpenAIBaseModel):
             self.reasoning_effort, reasoning_effort_map
         )
 
-        extra_kwargs: dict[str, Any] = dict(
-            add_generation_prompt=self.add_generation_prompt,
-            continue_final_message=self.continue_final_message,
-            documents=self.documents,
-            reasoning_effort=reasoning_effort,
-        )
-
-        # Same as the chat completions request, so that /tokenize renders the
-        # prompt the chat route would generate from.
-        user_kwargs = self.chat_template_kwargs or {}
-        if reasoning_effort is not None and "enable_thinking" not in user_kwargs:
-            extra_kwargs["enable_thinking"] = reasoning_effort != "none"
-
         return ChatParams(
             chat_template=self.chat_template or default_template,
             chat_template_content_format=default_template_content_format,
-            chat_template_kwargs=merge_kwargs(
+            chat_template_kwargs=merge_template_kwargs_with_reasoning(
                 self.chat_template_kwargs,
-                extra_kwargs,
+                reasoning_effort=reasoning_effort,
+                add_generation_prompt=self.add_generation_prompt,
+                continue_final_message=self.continue_final_message,
+                documents=self.documents,
             ),
             media_io_kwargs=self.media_io_kwargs,
             response_format=self.response_format,

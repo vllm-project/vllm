@@ -80,16 +80,12 @@ from vllm.entrypoints.openai.utils import validate_integer_input
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
-from vllm.renderers import (
-    ChatParams,
-    TokenizeParams,
-    map_reasoning_effort,
-    merge_kwargs,
-)
+from vllm.renderers import ChatParams, TokenizeParams, map_reasoning_effort
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ChatTemplateContentFormatOption,
 )
+from vllm.renderers.params import merge_template_kwargs_with_reasoning
 from vllm.sampling_params import (
     RequestOutputKind,
     SamplingParams,
@@ -756,26 +752,14 @@ class ResponsesRequest(OpenAIBaseModel):
             None if reasoning is None else reasoning.effort, reasoning_effort_map
         )
 
-        extra_kwargs: dict[str, Any] = dict(
-            add_generation_prompt=not continue_final,
-            continue_final_message=continue_final,
-            reasoning_effort=reasoning_effort,
-        )
-
-        # When reasoning is requested, activate thinking for models whose
-        # chat templates require explicit opt-in (e.g., Gemma4 defaults
-        # enable_thinking to false). For templates that don't declare the
-        # variable, resolve_chat_template_kwargs filters it out harmlessly.
-        user_kwargs = self.chat_template_kwargs or {}
-        if reasoning_effort is not None and "enable_thinking" not in user_kwargs:
-            extra_kwargs["enable_thinking"] = reasoning_effort != "none"
-
         return ChatParams(
             chat_template=default_template,
             chat_template_content_format=default_template_content_format,
-            chat_template_kwargs=merge_kwargs(
+            chat_template_kwargs=merge_template_kwargs_with_reasoning(
                 self.chat_template_kwargs,
-                extra_kwargs,
+                reasoning_effort=reasoning_effort,
+                add_generation_prompt=not continue_final,
+                continue_final_message=continue_final,
             ),
             media_io_kwargs=self.media_io_kwargs,
             tool_choice=self.tool_choice if self.tools else None,

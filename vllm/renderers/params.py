@@ -64,6 +64,24 @@ def map_reasoning_effort(
     return effort_map.get(effort, effort)
 
 
+def merge_template_kwargs_with_reasoning(
+    request_kwargs: dict[str, Any] | None,
+    *,
+    reasoning_effort: str | None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Derive thinking from mapped effort when the request leaves it unset."""
+    template_kwargs = merge_kwargs(
+        request_kwargs, dict(kwargs, reasoning_effort=reasoning_effort)
+    )
+    if template_kwargs.get("enable_thinking") in (None, "auto"):
+        if reasoning_effort is None:
+            template_kwargs.pop("enable_thinking", None)
+        else:
+            template_kwargs["enable_thinking"] = reasoning_effort != "none"
+    return template_kwargs
+
+
 def recursively_merge_kwargs(
     defaults: dict[str, Any] | None,
     overrides: dict[str, Any] | None,
