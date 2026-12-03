@@ -200,6 +200,7 @@ class GuidanceBackend(StructuredOutputBackend):
             grammar_spec,
             resolve_disable_any_whitespace(options, self.disable_any_whitespace),
             self.disable_additional_properties,
+            options.whitespace_pattern if options else None,
         )
 
         ll_matcher = llguidance.LLMatcher(
@@ -334,6 +335,7 @@ def serialize_guidance_grammar(
     grammar_spec: str | dict[str, Any],
     disable_any_whitespace: bool = False,
     disable_additional_properties: bool = False,
+    whitespace_pattern: str | None = None,
 ) -> str:
     def _process_schema(
         grammar_spec: str | dict[str, Any],
@@ -344,18 +346,14 @@ def serialize_guidance_grammar(
             grammar_spec,
             defaults={
                 "whitespace_flexible": not disable_any_whitespace,
+                "whitespace_pattern": whitespace_pattern,
             },
         )
 
     if request_type == StructuredOutputOptions.JSON:
         return _process_schema(grammar_spec)
     elif request_type == StructuredOutputOptions.JSON_OBJECT:
-        return llguidance.LLMatcher.grammar_from_json_schema(
-            '{"type": "object"}',
-            defaults={
-                "whitespace_flexible": not disable_any_whitespace,
-            },
-        )
+        return _process_schema('{"type": "object"}')
     else:
         if request_type == StructuredOutputOptions.REGEX:
             tp = "regex"
@@ -406,9 +404,12 @@ def validate_guidance_grammar(
     # if structured output is not enabled, there is nothing to validate
     if sampling_params.structured_outputs is None:
         return
-    tp, grm = get_structured_output_key(sampling_params.structured_outputs)
+    so_params = sampling_params.structured_outputs
+    tp, grm = get_structured_output_key(so_params)
     try:
-        guidance_grm = serialize_guidance_grammar(tp, grm)
+        guidance_grm = serialize_guidance_grammar(
+            tp, grm, whitespace_pattern=so_params.whitespace_pattern
+        )
     except (ValueError, KeyError, TypeError) as e:
         raise VLLMValidationError(f"Invalid grammar specification: {e}") from e
     err = llguidance.LLMatcher.validate_grammar(guidance_grm, tokenizer)

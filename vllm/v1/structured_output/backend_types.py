@@ -38,10 +38,14 @@ class GrammarCompileOptions:
     """
 
     disable_any_whitespace: bool | None = None
+    whitespace_pattern: str | None = None
 
     @classmethod
     def from_params(cls, params: "StructuredOutputsParams") -> "GrammarCompileOptions":
-        return cls(disable_any_whitespace=params.disable_any_whitespace)
+        return cls(
+            disable_any_whitespace=params.disable_any_whitespace,
+            whitespace_pattern=params.whitespace_pattern,
+        )
 
 
 def resolve_disable_any_whitespace(

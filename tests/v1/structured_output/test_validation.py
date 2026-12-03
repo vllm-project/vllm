@@ -391,6 +391,45 @@ def test_request_disable_any_whitespace_backend_support(
         validate()
 
 
+@pytest.mark.parametrize(
+    ("constraint", "expected_backend"),
+    [
+        ({"json": JSON_SCHEMA}, "guidance"),
+        ({"json_object": True}, "guidance"),
+        # Harmony rewrites JSON into a structural tag that only xgrammar compiles.
+        ({"structural_tag": STRUCTURAL_TAG}, "xgrammar"),
+    ],
+)
+def test_auto_backend_with_whitespace_pattern(constraint, expected_backend):
+    params = SamplingParams(
+        structured_outputs=StructuredOutputsParams(**constraint, whitespace_pattern="")
+    )
+    params._validate_structured_outputs(
+        _StubModelConfig(is_diffusion=False),
+        StructuredOutputsConfig(backend="auto"),
+        tokenizer=object.__new__(TokenizersBackend),
+    )
+    assert params.structured_outputs is not None
+    assert params.structured_outputs._backend == expected_backend
+
+
+@pytest.mark.parametrize(
+    ("backend", "pattern"), [("guidance", "("), ("outlines", "("), ("xgrammar", "")]
+)
+def test_whitespace_pattern_rejected(backend, pattern):
+    params = SamplingParams(
+        structured_outputs=StructuredOutputsParams(
+            json=JSON_SCHEMA, whitespace_pattern=pattern
+        )
+    )
+    with pytest.raises(VLLMValidationError):
+        params._validate_structured_outputs(
+            _StubModelConfig(is_diffusion=False),
+            StructuredOutputsConfig(backend=backend),
+            tokenizer=object.__new__(TokenizersBackend),
+        )
+
+
 # ================================================
 # Test validate_structured_outputs functionality
 # ================================================
