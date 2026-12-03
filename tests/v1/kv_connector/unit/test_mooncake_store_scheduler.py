@@ -76,10 +76,12 @@ def _make_bare_scheduler(
     enable_partial_hash_hits: bool = False,
     kv_role: str = "kv_both",
     save_decode_cache: bool = False,
+    boundary_state_offload_stride: int = 0,
 ) -> _TestMooncakeStoreScheduler:
     scheduler = object.__new__(_TestMooncakeStoreScheduler)
     scheduler.kv_role = kv_role
     scheduler.save_decode_cache = save_decode_cache
+    scheduler.boundary_state_offload_stride = boundary_state_offload_stride
     scheduler.enable_kv_events = False
     scheduler.lookup_async = False
     scheduler.client = _StubLookupClient(hit_tokens=0)
@@ -88,10 +90,14 @@ def _make_bare_scheduler(
     scheduler._block_size = 16
     scheduler._hash_block_size = hash_block_size
     scheduler.enable_partial_hash_hits = enable_partial_hash_hits
+    scheduler._save_partial_tail = (
+        enable_partial_hash_hits and not boundary_state_offload_stride
+    )
     scheduler.kv_cache_config = SimpleNamespace()
     scheduler._store_group_ids = (0,)
     scheduler._store_group_id_by_kv_cache_group_id = {0: 0, 1: 1}
     scheduler.load_specs = {}
+    scheduler._store_hit_tokens = {}
     scheduler._unfinished_request_ids = {"req-0"}
     scheduler._unfinished_requests = {}
     scheduler._load_failed_req_ids = set()
@@ -2343,3 +2349,81 @@ def test_failed_save_releases_hbm_only_after_every_worker_finishes():
         assert store.batch_put_from_multi_buffers.call_count == 1
         assert sender._saved_offset.get(request.req_id, 0) == 0
     assert not scheduler.has_pending_push_work()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("bad_value", [-1, "4096", 8])  # 8 < Mamba block size 16
+def test_boundary_state_offload_stride_rejects_invalid_config(bad_value):
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        cache_config=CacheConfig(block_size=16),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MooncakeStoreConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"boundary_state_offload_stride": bad_value},
+        ),
+    )
+    with (
+        patch(
+            "vllm.distributed.kv_transfer.kv_connector.v1"
+            ".mooncake_store.scheduler.LookupKeyClient"
+        ),
+        pytest.raises(ValueError, match="boundary_state_offload_stride"),
+    ):
+        MooncakeStoreScheduler(config, _make_mamba_hybrid_kv_cache_config())
+
+
+# `expected` lists the (store group, block id, boundary) of each Store put.
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "stride, store_hit, num_tokens, computed, offloads, expected",
+    [
+        # Disabled (default): a tail is written with its attention tail.
+        (0, None, 101, 80, [(1, 50, 100)], [(0, 6, 100), (1, 50, 100)]),
+        # Bucket 0 is never written.
+        (64, None, 48, 0, [(1, 50, 48)], []),
+        # Exactly one stride enters bucket 1.
+        (64, None, 64, 0, [(1, 50, 64)], [(1, 50, 64)]),
+        # Same bucket as the resume point.
+        (64, None, 96, 80, [(1, 50, 96)], []),
+        # A tail entering a new bucket keeps its attention tail.
+        (64, None, 141, 80, [(1, 50, 140)], [(0, 8, 140), (1, 50, 140)]),
+        # Aligned 128 enters bucket 2 first; tail 140 is skipped with its
+        # attention tail, which must not be written alone.
+        (64, None, 141, 80, [(1, 49, 128), (1, 50, 140)], [(1, 49, 128)]),
+        # The Store lost the local 128 checkpoint (hit 64): 144 restores it.
+        (64, 64, 144, 128, [(1, 50, 144)], [(1, 50, 144)]),
+        # The Store holds 128 as well: 144 is skipped.
+        (64, 128, 144, 128, [(1, 50, 144)], []),
+    ],
+)
+def test_boundary_state_offload_stride(
+    stride, store_hit, num_tokens, computed, offloads, expected
+):
+    scheduler = _make_bare_scheduler(
+        hash_block_size=4,
+        enable_partial_hash_hits=True,
+        boundary_state_offload_stride=stride,
+    )
+    scheduler._store_group_ids = (0, 1)
+    request = Request(
+        request_id="req-0",
+        prompt_token_ids=list(range(num_tokens)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hashes=[BlockHash(bytes([i])) for i in range(num_tokens // 4)],
+    )
+    request.num_computed_tokens = computed
+    if store_hit is not None:
+        scheduler.client = _StubLookupClient(hit_tokens=store_hit)
+        assert scheduler.get_num_new_matched_tokens(request, computed) == (0, False)
+    block_ids = (list(range((num_tokens + 15) // 16)), [50])
+    scheduler._unfinished_requests["req-0"] = (request, block_ids)
+    out = SchedulerOutput.make_empty()
+    out.scheduled_new_reqs = [
+        NewRequestData.from_request(request, block_ids, request.all_token_ids)
+    ]
+    out.num_scheduled_tokens = {"req-0": num_tokens - computed}
+    out.kv_connector_block_state = _make_connector_block_state(block_ids, offloads)
+    meta = scheduler.build_connector_meta(out)
+    assert [p for m in meta.requests for p in m.boundary_puts or []] == expected

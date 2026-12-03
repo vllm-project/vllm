@@ -353,6 +353,21 @@ first 100 tokens. Partial-tail attention proofs must also fit within the cap.
 Omit the option or set it to `null` for no cap. Invalid values, including
 booleans, negatives, strings, and floats, are ignored with a warning.
 
+### Stride-based boundary-state offload throttling
+
+On hybrid models, every recurrent (Mamba) boundary state written to the Store
+has a fixed size, so multi-turn workloads with small per-turn deltas cause heavy
+write amplification. Set `boundary_state_offload_stride` (in tokens) in
+`kv_connector_extra_config`, for example to `4096`, to write a request's
+boundary state only when it enters a new `stride`-token bucket. Each request
+counts from its Store lookup hit (or its local prefix hit when `enable_lookup`
+is off), so if the Store lost a bucket's checkpoint, the next one is written.
+
+- Local GPU prefix caching and full-attention KV saves are unaffected.
+- On an external reload, skipped states add less than one stride of recompute
+  compared with no throttling.
+- Prefixes shorter than `stride` never get an external recurrent state.
+
 ### KV Role Options
 
 - **kv_producer**: For instances that store KV caches to the pool.
@@ -387,6 +402,7 @@ reset waits at most 60 seconds.
   incompatible with sleep mode and the CuMem allocator.
 - `cache_prefix` (str): Namespace prepended to every store key. Different prefixes isolate cached blocks, even for identical prompts. Set to `"auto"` to derive a deployment fingerprint automatically (see below). Other strings remain literal custom prefixes. Default: `""` (no prefix; existing key format).
 - `save_decode_cache` (bool): Enable offloading decode tokens' KV cache. A `kv_consumer` does not save during prefill; when decode starts, it fills any missing block-aligned prompt prefix before appending completed decode blocks. Default: `false`.
+- `boundary_state_offload_stride` (int): Token stride for throttling external recurrent/Mamba boundary-state offloads (see [above](#stride-based-boundary-state-offload-throttling)). Must be `0` (disabled, the default) or at least the Mamba block size.
 - `store_tp_size` (int): Common Store TP for divisible heterogeneous-TP
   sharing. See [Sharing one Store across multiple Prefill TP sizes](#sharing-one-store-across-multiple-prefill-tp-sizes).
 

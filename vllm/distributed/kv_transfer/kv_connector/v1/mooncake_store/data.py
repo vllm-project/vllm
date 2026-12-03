@@ -245,6 +245,9 @@ class RequestTracker:
     prefill_end_tokens: int = 0
     partial_tail_sent: bool = False
     max_offload_tokens: int | None = None
+    # Last boundary-state checkpoint assumed to be in the Store: seeded from the
+    # Store lookup hit (else the local prefix hit), advanced on each accepted put.
+    last_boundary_state_tokens: int = 0
 
     def update(
         self,
