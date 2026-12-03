@@ -202,6 +202,59 @@ Alternatively, follow these example steps to implement your own plugin:
                 return lora_request
         ```
 
+    ??? code "Example of a simple Azure Blob Storage LoRAResolver implementation"
+
+        ```python
+        import os
+        from pathlib import Path
+        from azure.identity.aio import DefaultAzureCredential
+        from azure.storage.blob.aio import BlobServiceClient
+        from vllm.lora.request import LoRARequest
+        from vllm.lora.resolver import LoRAResolver
+
+        class AzureBlobLoRAResolver(LoRAResolver):
+            def __init__(self):
+                account = os.environ["AZURE_STORAGE_ACCOUNT_NAME"]
+                self.container_name = os.environ["AZURE_LORA_CONTAINER"]
+                self.prefix_template = os.environ["AZURE_LORA_PREFIX_TEMPLATE"]
+                self.local_path_template = os.environ["LOCAL_PATH_TEMPLATE"]
+                self.credential = DefaultAzureCredential()
+                self.client = BlobServiceClient(
+                    account_url=f"https://{account}.blob.core.windows.net",
+                    credential=self.credential,
+                )
+
+            async def resolve_lora(self, base_model_name, lora_name):
+                prefix = self.prefix_template.format(
+                    base_model_name=base_model_name, lora_name=lora_name
+                ).rstrip("/") + "/"
+                local_dir = Path(
+                    self.local_path_template.format(
+                        base_model_name=base_model_name, lora_name=lora_name
+                    )
+                )
+                local_dir.mkdir(parents=True, exist_ok=True)
+
+                container = self.client.get_container_client(self.container_name)
+                found = False
+                async for blob in container.list_blobs(name_starts_with=prefix):
+                    rel = blob.name.removeprefix(prefix)
+                    if not rel or "/" in rel:
+                        continue
+                    found = True
+                    data = await container.get_blob_client(blob.name).download_blob()
+                    (local_dir / rel).write_bytes(await data.readall())
+
+                if not found:
+                    return None
+
+                return LoRARequest(
+                    lora_name=lora_name,
+                    lora_path=str(local_dir),
+                    lora_int_id=abs(hash(lora_name)),
+                )
+        ```
+
 2. Register `LoRAResolver` plugin.
 
     ```python
@@ -476,6 +529,19 @@ vllm serve model --enable-lora --max-lora-rank 64
 
 # Bad: unnecessarily high, wastes memory
 vllm serve model --enable-lora --max-lora-rank 256
+```
+
+### Configuring `max_expert_lora_rank`
+
+Use `--max-expert-lora-rank` to size the LoRA slots for routed MoE experts
+independently. It defaults to `--max-lora-rank`, which continues to size the
+slots for dense and attention layers. Set a positive integer no greater than
+`--max-lora-rank`. With `--fully-sharded-loras`, the expert slot rank must be
+divisible by the MoE tensor parallel size. vLLM rejects adapters with expert
+weights whose rank exceeds the configured expert slot rank.
+
+```bash
+vllm serve model --enable-lora --max-lora-rank 16 --max-expert-lora-rank 4
 ```
 
 ### Restricting LoRA to Specific Modules
