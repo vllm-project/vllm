@@ -243,6 +243,8 @@ class SdsaAttention(nn.Module):
     as key positions, prefill tokens' as their groups' unions of core cache
     slots (SdsaPrefillPlan.run); the core attends to them."""
 
+    topk_indices: torch.Tensor
+
     def __init__(
         self,
         *,

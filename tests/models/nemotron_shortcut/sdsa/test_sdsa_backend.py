@@ -6,6 +6,7 @@ is attention over them. Indexer keys are E2M1 with a 6 per block of 16: exact.""
 
 from itertools import accumulate
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 import torch
@@ -586,6 +587,7 @@ def test_sdsa_mtp_reuses_last_query_selection_until_refresh(
         worker_config(16, 8192, sum(query_lens), kv_cache_dtype, drafts=3), config
     )
     layer = fixture.layer
+    impl = cast(backend.SdsaAttentionImpl, layer.core.impl)
     layer.enable_mtp_index_sharing()
     seq_lens = (4096, 6144)
     inputs = fixture.step(BatchSpec(list(seq_lens), list(query_lens)))
@@ -622,33 +624,29 @@ def test_sdsa_mtp_reuses_last_query_selection_until_refresh(
         live = slots >= 0
         core_rows = fixture.kv_cache.view(-1, 2 * HEAD)
         expected_kv = torch.cat((inputs[3].flatten(1), inputs[4].flatten(1)), -1)
-        cached = core_rows.view(E4M3).float() if layer.core.impl.fp8_kv else core_rows
-        if layer.core.impl.fp8_kv:
+        cached = core_rows.view(E4M3).float() if impl.fp8_kv else core_rows
+        if impl.fp8_kv:
             cached *= torch.tensor([K_SCALE] * HEAD + [V_SCALE] * HEAD, device="cuda")
         torch.testing.assert_close(
             cached[slots[live]].float(),
             expected_kv[live].float(),
-            **(
-                dict(rtol=0.07, atol=0.001)
-                if layer.core.impl.fp8_kv
-                else dict(rtol=0, atol=0)
-            ),
+            **(dict(rtol=0.07, atol=0.001) if impl.fp8_kv else dict(rtol=0, atol=0)),
         )
         old_core.view(-1, 2 * HEAD)[slots[live]] = core_rows[slots[live]]
         assert torch.equal(fixture.kv_cache, old_core)
         selected_slots = fixture.slot[fixture.request[:, None], frozen.clamp(min=0)]
         keys, values = cached[selected_slots].float().chunk(2, -1)
         query = inputs[2].float()
-        if layer.core.impl.fp8_kv:
+        if impl.fp8_kv:
             query = (query / Q_SCALE).to(E4M3).float() * Q_SCALE
-        scores = query @ keys.transpose(1, 2) * layer.core.impl.scale
+        scores = query @ keys.transpose(1, 2) * impl.scale
         scores.masked_fill_(frozen[:, None] < 0, -torch.inf)
         torch.testing.assert_close(
             output.float(),
             scores.softmax(-1) @ values,
             **(
                 dict(rtol=0.06, atol=0.08)
-                if layer.core.impl.fp8_kv
+                if impl.fp8_kv
                 else dict(rtol=0.02, atol=0.01)
             ),
         )
