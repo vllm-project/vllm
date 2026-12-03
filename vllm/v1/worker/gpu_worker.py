@@ -1844,13 +1844,12 @@ class Worker(WorkerBase):
         self._weight_update_is_draft = is_draft
 
     def _start_lora_weight_update(self, lora_adapter: dict[str, Any]) -> None:
-        self._check_weight_transfer_engine()
+        # The engine is optional: tensors can also arrive in update_info.
         engine = self.weight_transfer_engine
-        assert engine is not None
         if self.lora_config is None:
             raise RuntimeError("LoRA weight updates require --enable-lora.")
         # Engines that can retarget to a draft model can retarget to a sink.
-        if not engine.supports_draft_weight_update:
+        if engine is not None and not engine.supports_draft_weight_update:
             raise RuntimeError(f"{type(engine).__name__} cannot update LoRA weights.")
         if self._weight_update_active:
             raise RuntimeError(
@@ -1859,12 +1858,13 @@ class Worker(WorkerBase):
             )
         sink = self._lora_weight_sink
         sink.start(lora_adapter)
-        try:
-            engine.set_weight_update_target(sink, self.model_config)
-            engine.start_weight_update()
-        except BaseException:
-            engine.reset_weight_update_target()
-            raise
+        if engine is not None:
+            try:
+                engine.set_weight_update_target(sink, self.model_config)
+                engine.start_weight_update()
+            except BaseException:
+                engine.reset_weight_update_target()
+                raise
         self._weight_update_active = True
         self._weight_update_is_draft = False
         self._weight_update_lora_sink = sink
@@ -1882,13 +1882,13 @@ class Worker(WorkerBase):
                 global worker rank across data parallel replicas.
 
         """
-        self._check_weight_transfer_engine()
-        assert self.weight_transfer_engine is not None
-
         if not self._weight_update_active:
             raise RuntimeError(
                 "start_weight_update must be called before update_weights."
             )
+        lora_sink = self._weight_update_lora_sink
+        if lora_sink is None:
+            self._check_weight_transfer_engine()
 
         with set_current_vllm_config(self.vllm_config):
             try:
@@ -1900,17 +1900,20 @@ class Worker(WorkerBase):
                     ]
                 else:
                     local_update_info = update_info
-                self.weight_transfer_engine.update_weights(local_update_info)
+                if lora_sink is None or not lora_sink.load_encoded(local_update_info):
+                    self._check_weight_transfer_engine()
+                    assert self.weight_transfer_engine is not None
+                    self.weight_transfer_engine.update_weights(local_update_info)
             except BaseException:
                 self._end_weight_update(refresh=False)
                 raise
 
     def _end_weight_update(self, refresh: bool) -> None:
-        assert self.weight_transfer_engine is not None
         self._weight_update_active = False
         self._weight_update_lora_sink = None
         self._weight_update_kv_cache_loan.close()
-        self.weight_transfer_engine.reset_weight_update_target()
+        if self.weight_transfer_engine is not None:
+            self.weight_transfer_engine.reset_weight_update_target()
         if self._weight_update_is_draft and (
             (draft_model := self.get_draft_model()) is not None
         ):
@@ -1918,18 +1921,18 @@ class Worker(WorkerBase):
 
     def finish_weight_update(self) -> None:
         """Finish the current weight update session."""
-        self._check_weight_transfer_engine()
-        assert self.weight_transfer_engine is not None
-
         if not self._weight_update_active:
             raise RuntimeError(
                 "finish_weight_update called without a matching start_weight_update."
             )
-
         lora_sink = self._weight_update_lora_sink
+        if lora_sink is None:
+            self._check_weight_transfer_engine()
+
         with set_current_vllm_config(self.vllm_config):
             try:
-                self.weight_transfer_engine.finish_weight_update()
+                if self.weight_transfer_engine is not None:
+                    self.weight_transfer_engine.finish_weight_update()
                 if lora_sink is not None and not self.add_lora(
                     lora_sink.to_lora_request()
                 ):

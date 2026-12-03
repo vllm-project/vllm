@@ -20,6 +20,7 @@ from vllm.distributed.weight_transfer.base import (
 )
 
 if TYPE_CHECKING:
+    import torch
     from ray.actor import ActorHandle
 
 
@@ -101,11 +102,23 @@ class HTTPVLLMWeightSyncClient:
             "update_weights", {"update_info": _json_safe_update_payload(update_info)}
         )
 
-    def update_lora_weights_http(self, tensors: dict[str, Any]) -> None:
-        """Send in-memory LoRA tensors over HTTP using safe safetensors encoding."""
-        from vllm.distributed.weight_transfer.lora_sink import encode_lora_tensors_http
+    def update_lora_weights(
+        self, tensors: "dict[str, torch.Tensor]", chunk_bytes: int = 16 << 20
+    ) -> None:
+        """Send LoRA tensors in request bodies of about `chunk_bytes` each, without
+        a weight transfer engine; needs an active LoRA `start_weight_update`."""
+        from vllm.distributed.weight_transfer.lora_sink import encode_lora_tensors
 
-        self.update_weights(encode_lora_tensors_http(tensors))
+        chunk: dict[str, torch.Tensor] = {}
+        size = 0
+        for name, tensor in tensors.items():
+            if chunk and size + tensor.nbytes > chunk_bytes:
+                self.update_weights(encode_lora_tensors(chunk))
+                chunk, size = {}, 0
+            chunk[name] = tensor
+            size += tensor.nbytes
+        if chunk:
+            self.update_weights(encode_lora_tensors(chunk))
 
     def finish_weight_update(
         self,

@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Minimal `nn.Module` sink and HTTP safetensors codec for streaming one LoRA."""
-
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -13,36 +11,12 @@ from safetensors.torch import save as safetensors_save
 from vllm.lora.request import _TensorLoRARequest
 
 
-def encode_lora_tensors_http(tensors: Mapping[str, torch.Tensor]) -> dict[str, Any]:
-    """Encode a mapping of LoRA tensors as a JSON-safe HTTP `update_info` dict.
-
-    Uses `safetensors` serialization (safe, no pickle) + base64.
-    """
-    if not tensors:
-        raise ValueError("tensors must not be empty")
-
-    # safetensors requires contiguous CPU tensors with non-aliased storage.
-    cpu_tensors: dict[str, torch.Tensor] = {}
-    seen_data_ptrs: set[int] = set()
-    for name, tensor in tensors.items():
-        t = tensor.detach().to(device="cpu").contiguous()
-        if t.data_ptr() in seen_data_ptrs:
-            t = t.clone()
-        seen_data_ptrs.add(t.data_ptr())
-        cpu_tensors[name] = t
-
-    raw = safetensors_save(cpu_tensors)
-    return {"safetensors_b64": base64.b64encode(raw).decode("ascii")}
-
-
-def decode_lora_tensors_http(
-    update_info: Mapping[str, Any],
-) -> dict[str, torch.Tensor]:
-    """Decode an HTTP `update_info` payload produced by `encode_lora_tensors_http`."""
-    raw_b64 = update_info["safetensors_b64"]
-    if not isinstance(raw_b64, str) or not raw_b64:
-        raise ValueError("'safetensors_b64' must be a non-empty base64 string")
-    return safetensors_load(base64.b64decode(raw_b64))
+def encode_lora_tensors(tensors: Mapping[str, torch.Tensor]) -> dict[str, str]:
+    """Encode LoRA tensors as an `update_info` that needs no weight transfer
+    engine: base64 safetensors, which unlike pickle cannot run code."""
+    # Fresh copies, as safetensors refuses tensors that share storage.
+    cpu = {k: v.detach().to("cpu", copy=True).contiguous() for k, v in tensors.items()}
+    return {"safetensors_b64": base64.b64encode(safetensors_save(cpu)).decode()}
 
 
 class LoRAWeightSink(torch.nn.Module):
@@ -52,7 +26,6 @@ class LoRAWeightSink(torch.nn.Module):
         super().__init__()
         self.lora_adapter: dict[str, Any] = {}
         self.tensors: dict[str, torch.Tensor] = {}
-        self.uses_transfer_engine = False
 
     def start(self, lora_adapter: dict[str, Any]) -> None:
         self.lora_adapter = lora_adapter
@@ -66,11 +39,13 @@ class LoRAWeightSink(torch.nn.Module):
             loaded.add(name)
         return loaded
 
-    def load_http_tensors(self, update_info: Mapping[str, Any]) -> bool:
-        """If `update_info` carries HTTP safetensors, decode and stash them."""
+    def load_encoded(self, update_info: dict[str, Any]) -> bool:
+        """Load an `encode_lora_tensors` payload; False if it is not one."""
         if "safetensors_b64" not in update_info:
             return False
-        self.load_weights(decode_lora_tensors_http(update_info).items())
+        data = base64.b64decode(update_info["safetensors_b64"], validate=True)
+        # Clone: the loaded tensors alias the read-only request bytes.
+        self.tensors.update((k, v.clone()) for k, v in safetensors_load(data).items())
         return True
 
     def to_lora_request(self) -> _TensorLoRARequest:

@@ -147,18 +147,37 @@ def _nccl_init_info(url: str) -> NCCLTrainerInitInfo:
     )
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="Uses CUDA IPC/NCCL.")
+def _http_sender(url: str):
+    """Sender that puts the tensors in the request body; needs no engine."""
+    client = HTTPVLLMWeightSyncClient(url, lora_adapter=LORA_ADAPTER)
+
+    def send(tensors: dict[str, torch.Tensor]) -> None:
+        client.start_weight_update()
+        client.update_lora_weights(tensors)
+        client.finish_weight_update()
+
+    return send
+
+
 @pytest.mark.parametrize(
     "make_sender, backend",
     [
-        pytest.param(_trainer_sender(lambda _: IPCTrainerInitInfo(rank=0)), "ipc"),
+        pytest.param(
+            _trainer_sender(lambda _: IPCTrainerInitInfo(rank=0)),
+            "ipc",
+            marks=pytest.mark.skipif(
+                not current_platform.is_cuda(), reason="Uses CUDA IPC."
+            ),
+        ),
         pytest.param(
             _trainer_sender(_nccl_init_info),
             "nccl",
             marks=pytest.mark.skipif(
-                torch.accelerator.device_count() < 2, reason="Needs 2 GPUs."
+                not current_platform.is_cuda() or torch.accelerator.device_count() < 2,
+                reason="Needs 2 CUDA GPUs.",
             ),
         ),
+        pytest.param(_http_sender, None),
     ],
 )
 def test_lora_update_matches_disk_adapter(tmp_path, make_sender, backend):
@@ -171,15 +190,15 @@ def test_lora_update_matches_disk_adapter(tmp_path, make_sender, backend):
         "--max-cpu-loras",
         "2",
         "--enable-prompt-tokens-details",
-        "--weight-transfer-config",
-        json.dumps({"backend": backend}),
     ]
     env = {
-        "VLLM_ALLOW_INSECURE_SERIALIZATION": "1",
         "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "1",
         # The Rust frontend only loads local adapters from allowed prefixes.
         "VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES": str(tmp_path),
     }
+    if backend is not None:
+        args += ["--weight-transfer-config", json.dumps({"backend": backend})]
+        env["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
     with (
         patch.dict(os.environ, env),
         server(extra_args=args, port=8773, timeout=600) as url,
