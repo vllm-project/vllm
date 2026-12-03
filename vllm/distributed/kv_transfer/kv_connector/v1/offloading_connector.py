@@ -226,13 +226,26 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_connector_output(connector_output)
 
+    def _finished_decode_checkpoints(
+        self, request: "Request"
+    ) -> list[tuple[int, int, int]]:
+        if self._kv_cache_manager is None:
+            return []
+        return [
+            checkpoint
+            for mgr in self._kv_cache_manager.coordinator.single_type_managers
+            if (checkpoint := mgr.finished_decode_checkpoint(request)) is not None
+        ]
+
     def request_finished(
         self,
         request: "Request",
         block_ids: list[int],
     ) -> tuple[bool, dict[str, Any] | None]:
         assert self.connector_scheduler is not None
-        return self.connector_scheduler.request_finished(request)
+        return self.connector_scheduler.request_finished(
+            request, self._finished_decode_checkpoints(request)
+        )
 
     def request_finished_all_groups(
         self,
@@ -240,7 +253,9 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         assert self.connector_scheduler is not None
-        return self.connector_scheduler.request_finished(request)
+        return self.connector_scheduler.request_finished(
+            request, self._finished_decode_checkpoints(request)
+        )
 
     def take_events(self) -> Iterable[KVCacheEvent]:
         assert self.connector_scheduler is not None

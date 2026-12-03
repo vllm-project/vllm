@@ -63,23 +63,27 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
         sink: StoreJobSink,
     ) -> None:
         block_state = scheduler_output.kv_connector_block_state
-        handoffs = block_state.boundary_state_offloads if block_state else None
-        if not handoffs:
-            return
+        handoffs = (block_state.boundary_state_offloads if block_state else None) or {}
         finished = set(scheduler_output.finished_req_ids or ())
-        # Preemption is not request completion. Do not store that handoff.
-        preempted = set(scheduler_output.preempted_req_ids or ())
         # A finished request handed off the block Core retained. That block
         # may be reused in this step, so its store is deferred-fenced.
         finished_handoffs = {
-            req_id: entries
+            req_id: list(entries)
             for req_id, entries in handoffs.items()
             if req_id in finished
         }
+        for req_id in finished:
+            req_status = req_states.get(req_id)
+            if req_status is None or not req_status.finished_decode_checkpoints:
+                continue
+            finished_handoffs.setdefault(req_id, []).extend(
+                req_status.finished_decode_checkpoints
+            )
+            req_status.finished_decode_checkpoints = None
         live_handoffs = {
             req_id: entries
             for req_id, entries in handoffs.items()
-            if req_id not in finished and req_id not in preempted
+            if req_id not in finished
         }
         if live_handoffs:
             self._build_aligned_boundary_store_jobs(live_handoffs, req_states, sink)

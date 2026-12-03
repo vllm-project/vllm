@@ -1734,6 +1734,7 @@ class OffloadingConnectorScheduler:
     def request_finished(
         self,
         request: Request,
+        decode_checkpoints: list[tuple[int, int, int]] | None = None,
     ) -> tuple[bool, dict[str, Any] | None]:
         """Called when a request has finished, before its blocks are freed.
 
@@ -1768,6 +1769,9 @@ class OffloadingConnectorScheduler:
                 self.manager.on_new_request(req_context)
                 self.manager.on_request_finished(req_context)
             return False, None
+
+        if decode_checkpoints:
+            req_status.finished_decode_checkpoints = decode_checkpoints
 
         self._maybe_observe_lookup_async_delay(req_status)
 
@@ -1840,6 +1844,7 @@ class OffloadingConnectorScheduler:
         for status in self._req_status.values():
             status.transfer_jobs.clear()
             status.partial_tail_boundary = None
+            status.finished_decode_checkpoints = None
 
         # Discard jobs and save job_counter to be able to discard worker responses
         self._stale_job_threshold = self._job_counter
