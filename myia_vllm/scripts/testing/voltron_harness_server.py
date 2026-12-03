@@ -42,6 +42,10 @@ Attribution (26/11) : X-Voltron-Caller: <nom> range l'appel sous ce nom dans
 `by_caller` (GET /v1/usage) ; X-Voltron-Probe: 1 exécute HORS compteur
 d'adoption ; le journal d'accès des routes d'exécution porte l'appelant, la
 nature sonde/adoption et le User-Agent. Déclaratif — distingue, n'autorise rien.
+Repli hub (03/12) : sans X-Voltron-Caller, l'en-tête `x-claudish-client:
+<machine>:<workspace>` que compose claudish pour un endpoint opté en
+attribution client sert d'appelant — un appel via le hub n'est jamais
+« anonymous » (voir HUB_CALLER_HEADER).
 
 Auto-guérison : si l'engine :5028 est muet, `docker start voltron-harness`
 puis attente santé ≤240 s. Une tâche coupée par une indisponibilité TRANSITOIRE
@@ -166,6 +170,16 @@ MAX_BODY_BYTES = 2 * 1024 * 1024  # borne POST (CHANGES_REQUESTED §6)
 # 00:04Z étaient la sonde d'une session sœur sans X-Voltron-Probe — aucune
 # trace ne disait QUI avait appelé.
 CALLER_HEADER = "X-Voltron-Caller"
+# Repli quand l'appel vient du HUB plutôt que d'un client direct (03/12). Un
+# `customEndpoint` claudish peut être opté en attribution client (#686) ; le
+# hub ajoute alors à CHAQUE requête `x-claudish-client: <machine>:<workspace>`,
+# composé de ses propres en-têtes entrants, une partie manquante lisant
+# `unknown` — jamais absent. C'est le seul discriminant d'appelant derrière un
+# endpoint servi sous UNE clé, exactement notre cas : sans ce repli, tout appel
+# hub tomberait en `anonymous` et l'adoption ne serait pas attribuable (le
+# critère de sortie de #626 est « attribués par appelant »). Déclaratif comme
+# CALLER_HEADER, même normalisation ; jamais une authentification.
+HUB_CALLER_HEADER = "x-claudish-client"
 CALLER_MAX = 32           # au-delà, les nouveaux noms tombent dans « _others »
 CALLER_MAX_LEN = 40       # longueur de la clé AVANT le condensat de troncature
 _CALLER_KEEP = re.compile(r"[A-Za-z0-9.-]")
@@ -1312,16 +1326,41 @@ def _caller_key(raw):
     return "".join(out)
 
 
+def _header(headers, name):
+    """Valeur d'un en-tête, insensible à la casse. Un `HTTPMessage` l'est
+    nativement, un mapping de test non : les deux formes circulent."""
+    if headers is None:
+        return ""
+    val = headers.get(name)
+    if val is not None:
+        return val
+    low = name.lower()
+    for k, v in headers.items():
+        if k.lower() == low:
+            return v
+    return ""
+
+
 def caller_id(headers):
-    """Nom déclaré par l'appelant (`X-Voltron-Caller`), normalisé : minuscules,
-    caractères sûrs conservés, les autres ÉCHAPPÉS (jamais supprimés), clé de
-    ≤ 40 caractères (+ un condensat si le nom dépasse). Absent ou sans aucun
-    caractère lisible → None (compté comme « anonymous »). Un en-tête est une
-    déclaration, pas une authentification : il sert à distinguer, jamais à
-    autoriser."""
-    raw = (headers.get(CALLER_HEADER) if headers is not None else None) or ""
-    raw = raw.strip()
-    if not raw or not any(_CALLER_KEEP.match(ch) for ch in raw):
+    """Nom déclaré par l'appelant, normalisé : minuscules, caractères sûrs
+    conservés, les autres ÉCHAPPÉS (jamais supprimés), clé de ≤ 40 caractères
+    (+ un condensat si le nom dépasse). Absent ou sans aucun caractère lisible
+    → None (compté comme « anonymous »).
+
+    Deux sources, dans cet ordre : `X-Voltron-Caller` (la déclaration propre du
+    client, la plus spécifique) puis `x-claudish-client` (l'en-tête composé par
+    le hub quand l'endpoint est opté en attribution client, #686). Le repli
+    n'existe que pour qu'un appel hub soit ATTRIBUABLE au lieu de tomber en
+    « anonymous » — le critère de sortie de #626 est « attribués par
+    appelant ». Un en-tête est une déclaration, pas une authentification : il
+    sert à distinguer, jamais à autoriser."""
+    raw = ""
+    for name in (CALLER_HEADER, HUB_CALLER_HEADER):
+        raw = (_header(headers, name) or "").strip()
+        if raw and any(_CALLER_KEEP.match(ch) for ch in raw):
+            break
+        raw = ""
+    if not raw:
         return None
     key = _caller_key(raw).lower()
     if len(key) > CALLER_MAX_LEN:
