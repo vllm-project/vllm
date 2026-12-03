@@ -127,7 +127,7 @@ pub async fn cancel_response(Path(response_id): Path<String>) -> Response {
 
 /// The error for a response ID, which is always unknown without a store.
 fn response_not_found(response_id: &str) -> ApiError {
-    ApiError::not_found(format!("Response with id '{response_id}' not found."))
+    ApiError::not_found(format!("Response with id '{response_id}' not found."), None)
 }
 
 /// Collect one non-streaming response by driving the streaming state machine

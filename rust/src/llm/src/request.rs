@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::kv_hints::KvHintsEnvelope;
 use vllm_engine_core_client::protocol::lora::LoraRequest;
@@ -14,6 +14,26 @@ use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
 
 use crate::error::{Error, Result};
 use crate::request_metrics::current_unix_timestamp_secs;
+
+/// Select a LoRA adapter for generation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LoraSelection {
+    /// An adapter resolved against the local engine's registry.
+    Resolved(LoraRequest),
+    /// An adapter to resolve by name on the generation worker.
+    ByName(String),
+}
+
+impl LoraSelection {
+    /// The public name of the selected adapter.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Resolved(request) => &request.lora_name,
+            Self::ByName(name) => name,
+        }
+    }
+}
 
 /// Tokenized decoder-only generate request accepted by [`crate::EngineCoreLlm`].
 ///
@@ -62,7 +82,7 @@ pub struct GenerateRequest {
     /// generated token.
     pub reasoning_ended: Option<bool>,
     /// Optional LoRA adapter request applied to this generation.
-    pub lora_request: Option<LoraRequest>,
+    pub lora_request: Option<LoraSelection>,
 }
 
 #[derive(Debug)]
@@ -96,6 +116,16 @@ impl GenerateRequest {
             reasoning_ended,
             lora_request,
         } = self;
+
+        let lora_request = match lora_request {
+            None => None,
+            Some(LoraSelection::Resolved(request)) => Some(request),
+            Some(LoraSelection::ByName(_)) => {
+                return Err(Error::Unsupported {
+                    field: "unresolved LoRA adapter",
+                });
+            }
+        };
 
         let external_request_id = request_id;
         let engine_request_id = if randomize_request_id {

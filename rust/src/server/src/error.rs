@@ -27,8 +27,11 @@ pub enum ApiError {
         model: String,
         served_names: Vec<String>,
     },
-    /// A resource other than the model, such as a LoRA adapter, does not exist.
-    NotFound { message: String },
+    /// The requested resource does not exist.
+    NotFound {
+        message: String,
+        param: Option<&'static str>,
+    },
     /// The request body could not be parsed as valid JSON; `param` names the
     /// offending field as `body.<path>` for schema/type mismatches.
     JsonParseError {
@@ -90,7 +93,9 @@ impl ApiError {
                 ),
                 Some("model".to_string()),
             ),
-            Self::NotFound { message } => ("NotFoundError", message.clone(), None),
+            Self::NotFound { message, param } => {
+                ("NotFoundError", message.clone(), param.map(str::to_string))
+            }
             // Python reports a body or query that fails to parse into the
             // request model through FastAPI's validation handler, which names
             // the HTTP status instead of an error class.
@@ -124,7 +129,7 @@ impl ApiError {
 
 /// Bound the client-supplied model name echoed in an error message to 256
 /// characters, like Python.
-fn truncate_echoed_model(model: &str) -> Cow<'_, str> {
+pub(crate) fn truncate_echoed_model(model: &str) -> Cow<'_, str> {
     const MAX_CHARS: usize = 256;
     match model.char_indices().nth(MAX_CHARS) {
         Some((end, _)) => Cow::Owned(format!("{}...", &model[..end])),
@@ -222,6 +227,9 @@ fn classified_error(
         vllm_text::ErrorKind::InvalidRequest { param } => {
             invalid_request!(param = param, "{}", error.as_report())
         }
+        vllm_text::ErrorKind::NotFound { param } => {
+            ApiError::not_found(error.to_report_string(), param)
+        }
         vllm_text::ErrorKind::Unprocessable => {
             ApiError::unprocessable_entity(error.to_report_string(), None)
         }
@@ -283,7 +291,7 @@ mod tests {
         let errors = [
             ApiError::invalid_request("top_p must be in (0, 1].", Some("top_p")),
             ApiError::model_not_found("missing", vec!["base".to_string(), "alias".to_string()]),
-            ApiError::not_found("No adapter found for /not/an/adapter"),
+            ApiError::not_found("No adapter found for /not/an/adapter", None),
             ApiError::json_parse_error("expected value at line 1 column 1", None),
             ApiError::conflict("A profiling session is already active."),
             ApiError::unprocessable_entity("media fetch failed", None),

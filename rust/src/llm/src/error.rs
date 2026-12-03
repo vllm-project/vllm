@@ -61,6 +61,12 @@ pub enum Error {
     /// A remote implementation rejected the request as invalid.
     #[error("{message}")]
     RemoteInvalidRequest { message: String },
+    /// The remote generation backend could not find the requested resource.
+    #[error("{message}")]
+    RemoteNotFound {
+        message: String,
+        param: Option<&'static str>,
+    },
     /// A remote implementation failed the request.
     #[error("remote error: {message}")]
     Remote { message: String },

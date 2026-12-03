@@ -7,7 +7,7 @@ use indexmap::IndexMap;
 use llm_multimodal::ImageDetail;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use vllm_engine_core_client::protocol::lora::LoraRequest;
+use vllm_llm::LoraSelection;
 pub use vllm_parser::tool::Tool as ChatTool;
 use vllm_text::TextDecodeOptions;
 pub use vllm_text::{PromptTruncation, SamplingParams};
@@ -761,7 +761,7 @@ pub struct ChatRequest {
     pub session_id: Option<String>,
     /// LoRA adapter selected for this request.
     #[serde(default)]
-    pub lora_request: Option<LoraRequest>,
+    pub lora_request: Option<LoraSelection>,
     /// Whether to report the rendered prompt text through
     /// [`ChatEventStream::prompt_text`](crate::ChatEventStream::prompt_text)
     /// and [`CollectedAssistantMessage::prompt_text`](crate::CollectedAssistantMessage::prompt_text).

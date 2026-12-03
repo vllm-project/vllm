@@ -117,6 +117,7 @@ fn server_config(model_dir: &Path, socket: &Path) -> ServerConfig {
         generation_config: Default::default(),
         override_generation_config: Default::default(),
         served_model_name: vec!["test-model".to_string()],
+        remote_lora_model_prefix: None,
         listener_mode: HttpListenerMode::BindUnix {
             path: socket.to_str().expect("utf-8 path").to_string(),
         },

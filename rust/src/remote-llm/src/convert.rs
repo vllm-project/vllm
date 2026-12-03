@@ -14,6 +14,15 @@ pub(crate) fn to_grpc_request(
     request: GenerateRequest,
 ) -> Result<pb::GenerateRequest, LlmError> {
     let sampling_params = request.sampling_params;
+    let lora_name = match request.lora_request {
+        Some(adapter) if adapter.name().is_empty() => {
+            return Err(LlmError::Unsupported {
+                field: "empty LoRA name",
+            });
+        }
+        Some(adapter) => adapter.name().to_owned(),
+        None => String::new(),
+    };
     let kwargs = request
         .reasoning_parser_kwargs
         .filter(|k| !k.chat_template_kwargs.is_empty())
@@ -83,6 +92,7 @@ pub(crate) fn to_grpc_request(
         }),
         priority: request.priority,
         session_id: request.session_id,
+        lora_name,
         watermarking: Some(sampling_params.watermarking),
         kv: Some(pb::KvCacheParameters {
             cache_salt: request.cache_salt.unwrap_or_default(),

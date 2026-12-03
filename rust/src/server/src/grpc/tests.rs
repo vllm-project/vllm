@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::future::Future;
 use std::io;
+use std::num::NonZeroU32;
 use std::os::fd::IntoRawFd;
 use std::os::unix::net::UnixListener;
 use std::pin::Pin;
@@ -12,10 +13,13 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use axum::body::{Body, to_bytes};
+use axum::http::{Request as HttpRequest, StatusCode};
 use futures::StreamExt as _;
 use hyper_util::rt::TokioIo;
 use openssl::ssl::{SslConnector, SslFiletype, SslMethod};
 use rmpv::Value;
+use serde_json::json;
 use serial_test::serial;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -61,6 +65,7 @@ use vllm_engine_core_client::test_utils::{
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, EngineId, TransportMode};
 use vllm_llm::EngineCoreLlm;
 use vllm_metrics::METRICS;
+use vllm_remote_llm::GrpcLlm;
 use vllm_text::tokenizer::DynTokenizer;
 use vllm_text::{Prompt, SamplingHints, TextBackend, TextRequestProcessor};
 use vllm_tokenizer::test_utils::{PanickingTokenizer, TestTokenizer};
@@ -77,9 +82,11 @@ use super::{
     ControlServer, ControlServiceImpl, InferenceServer, InferenceServiceImpl, KvEventsServiceImpl,
     RenderServiceImpl, pb,
 };
+use crate::config::ApiServerOptions;
 use crate::listener::{Listener, MaybeTlsListener};
 use crate::model_names::ServedModelNames;
 use crate::render::RenderState;
+use crate::routes::build_router;
 use crate::state::AppState;
 use crate::tls;
 use crate::tls_tests::{TestCerts, server_tls};
@@ -2718,6 +2725,130 @@ async fn control_lora_lifecycle_selects_adapter_for_generation() {
             .adapters
             .is_empty()
     );
+
+    engine_task.await.expect("mock engine task");
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_completions_selects_lora_loaded_on_worker() {
+    let mut ready = default_ready_response();
+    ready.supports_lora = true;
+    ready.max_loras = 4;
+    let backend = Arc::new(FakeTextBackend::default());
+    let (inference, control, health, engine_task) = setup_grpc_service_with_engine_script(
+        b"engine-grpc-remote-lora",
+        ready,
+        backend.clone(),
+        None,
+        |dealer, push| {
+            boxed_test_future(async move {
+                reply_utility_bool(dealer, push, "add_lora", true).await;
+                for expected_adapter in [None, None, Some("adapter"), None] {
+                    let request = decode_add_request(&recv_engine_message(dealer).await);
+                    assert_eq!(
+                        request.lora_request.as_ref().map(|adapter| adapter.lora_name.as_str()),
+                        expected_adapter
+                    );
+                    send_outputs(
+                        push,
+                        engine_outputs_for_request(
+                            &request.request_id,
+                            vec![(vec![b'!' as u32], Some(EngineCoreFinishReason::Length))],
+                        ),
+                    )
+                    .await;
+                }
+            })
+        },
+    )
+    .await;
+    let (channel, server_task) =
+        start_grpc_test_server(inference, control, health, Default::default()).await;
+    ControlClient::new(channel.clone())
+        .load_lora(pb::LoadLoraRequest {
+            lora_name: "adapter".to_string(),
+            source_path: "adapter".to_string(),
+        })
+        .await
+        .expect("load LoRA on worker");
+
+    let make_state = |model_names, skip_model_name_validation| {
+        let llm = GrpcLlm::new(channel.clone(), NonZeroU32::new(128).unwrap());
+        let chat = ChatLlm::from_shared_backend(llm, backend.clone());
+        AppState::new(model_names, chat).with_api_server_options(ApiServerOptions {
+            skip_model_name_validation,
+            ..Default::default()
+        })
+    };
+    assert!(
+        make_state(vec!["lora/base".into()], false)
+            .with_remote_lora_model_prefix(Some("lora/".into()))
+            .is_err()
+    );
+    assert!(
+        make_state(vec!["frontend-model".into()], false)
+            .with_remote_lora_model_prefix(Some(String::new()))
+            .is_err()
+    );
+
+    let app = |prefix: Option<&str>, skip_model_name_validation| {
+        let state = make_state(
+            vec!["frontend-model".into(), "adapter".into()],
+            skip_model_name_validation,
+        )
+        .with_remote_lora_model_prefix(prefix.map(str::to_owned))
+        .unwrap();
+        build_router(Arc::new(state))
+    };
+    let legacy = app(None, true);
+    let strict_names = app(Some("lora/"), false);
+    let permissive_names = app(Some("lora/"), true);
+    for (app, model, expected) in [
+        (&legacy, "gateway-alias", Ok("frontend-model")),
+        (
+            &strict_names,
+            "lora/missing-adapter",
+            Err("LoRA adapter `missing-adapter` is not loaded"),
+        ),
+        (&strict_names, "adapter", Ok("frontend-model")),
+        (&strict_names, "lora/adapter", Ok("lora/adapter")),
+        (&permissive_names, "gateway-alias", Ok("frontend-model")),
+        (
+            &permissive_names,
+            "lora/",
+            Err("The model `lora/` does not exist. Valid aliases: frontend-model, adapter."),
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                HttpRequest::post("/v1/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"model": model, "prompt": "hello", "max_tokens": 1}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        match expected {
+            Ok(model) => {
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(body["model"], model);
+                assert_eq!(body["choices"][0]["text"], "!");
+            }
+            Err(message) => {
+                assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+                assert_eq!(body["error"]["message"], message);
+                assert_eq!(body["error"]["param"], "model");
+            }
+        }
+    }
 
     engine_task.await.expect("mock engine task");
     server_task.abort();
