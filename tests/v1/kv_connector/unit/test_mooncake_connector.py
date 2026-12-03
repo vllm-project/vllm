@@ -1548,6 +1548,7 @@ def placeholder_producer():
         worker = MooncakeConnector(
             config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
         ).connector_worker
+        assert worker is not None
         try:
             yield worker
         finally:
@@ -1607,7 +1608,7 @@ async def test_unknown_transfer_placeholder_is_reclaimed(
         )
         assert response.err_reqs == ["d-req"]
     assert worker.reqs_need_send == {}
-    assert await worker.fetch_finished_sending_reqs() == set()
+    assert worker.get_transfer_results().finished_sending == set()
 
 
 @pytest.mark.cpu_test
@@ -1646,7 +1647,7 @@ async def test_unknown_placeholder_timeout_preserves_scheduler_record(
         sock.send_multipart.call_args.args[0][1]
     )
     assert response.ok_reqs == ["d-req"]
-    assert await worker.fetch_finished_sending_reqs() == {"p-req"}
+    assert worker.get_transfer_results().finished_sending == {"p-req"}
 
 
 @pytest.mark.cpu_test
@@ -1660,7 +1661,8 @@ async def test_unknown_placeholder_cleanup_before_ready_wait(
     await _record_placeholder_request(worker, "expired", ready=True)
     expired_at = worker.reqs_need_send["expired"].expire_time + 1
     with patch.object(mooncake_connector.time, "perf_counter", return_value=expired_at):
-        assert await worker.fetch_finished_sending_reqs() == {"p-req"}
+        worker._expire_sends()
+    assert worker.get_transfer_results().finished_sending == {"p-req"}
     sock = AsyncMock(
         spec=zmq.asyncio.Socket,
         send_multipart=AsyncMock(side_effect=RuntimeError("reply failed")),
