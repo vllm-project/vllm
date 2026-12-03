@@ -342,8 +342,12 @@ fn serve_args_forward_python_flags_with_separator() {
                             video: VideoIoKwargs {
                                 fps: None,
                                 num_frames: None,
+                                backend: None,
                             },
                         },
+                        mm_ipc_gpu_memory_gb: GpuMemoryGb(
+                            0.0,
+                        ),
                         media: MediaArgs {
                             media_cache: None,
                             media_fetch_max_retries: None,
@@ -2599,8 +2603,12 @@ fn frontend_args_accept_json() {
                             video: VideoIoKwargs {
                                 fps: None,
                                 num_frames: None,
+                                backend: None,
                             },
                         },
+                        mm_ipc_gpu_memory_gb: GpuMemoryGb(
+                            0.0,
+                        ),
                         media: MediaArgs {
                             media_cache: None,
                             media_fetch_max_retries: None,
@@ -4192,8 +4200,12 @@ fn serve_args_accept_handshake_aliases() {
                             video: VideoIoKwargs {
                                 fps: None,
                                 num_frames: None,
+                                backend: None,
                             },
                         },
+                        mm_ipc_gpu_memory_gb: GpuMemoryGb(
+                            0.0,
+                        ),
                         media: MediaArgs {
                             media_cache: None,
                             media_fetch_max_retries: None,
@@ -4521,7 +4533,14 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     video: VideoIoKwargs {
                         fps: None,
                         num_frames: None,
+                        backend: None,
                     },
+                },
+                gpu_video_decoder: GpuVideoDecoderConfig {
+                    python: "python3",
+                    memory_gb: GpuMemoryGb(
+                        0.0,
+                    ),
                 },
                 chat_template_content_format: Auto,
                 max_logprobs: None,
@@ -4689,7 +4708,14 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                     video: VideoIoKwargs {
                         fps: None,
                         num_frames: None,
+                        backend: None,
                     },
+                },
+                gpu_video_decoder: GpuVideoDecoderConfig {
+                    python: "python3",
+                    memory_gb: GpuMemoryGb(
+                        0.0,
+                    ),
                 },
                 chat_template_content_format: Auto,
                 max_logprobs: None,
@@ -4960,7 +4986,14 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                     video: VideoIoKwargs {
                         fps: None,
                         num_frames: None,
+                        backend: None,
                     },
+                },
+                gpu_video_decoder: GpuVideoDecoderConfig {
+                    python: "python3",
+                    memory_gb: GpuMemoryGb(
+                        0.0,
+                    ),
                 },
                 chat_template_content_format: Auto,
                 max_logprobs: None,
@@ -5339,8 +5372,51 @@ fn video_sampling_defaults_reach_frontend_engine_and_render() {
         "serve",
         "nemotron",
         "--media-io-kwargs",
-        r#"{"video":{"backend":"pynvvideocodec"}}"#,
+        r#"{"video":{"backend":"torchcodec"}}"#,
     ])
     .unwrap_err();
     assert!(error.to_string().contains("backend"));
+}
+
+#[test]
+fn gpu_video_budget_and_backend_reach_frontend_and_managed_engine() {
+    let options = r#"{"video":{"backend":"pynvvideocodec","fps":2,"num_frames":8}}"#;
+    let Command::Serve(args) = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "org/model",
+        "--media-io-kwargs",
+        options,
+        "--mm-ipc-gpu-memory-gb",
+        "10",
+        "--python",
+        "/opt/vllm/bin/python",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!()
+    };
+    let server = args.to_server_config();
+    assert_eq!(server.gpu_video_decoder.memory_gb.get(), 10.0);
+    assert_eq!(server.gpu_video_decoder.python, "/opt/vllm/bin/python");
+    let engine = args.to_managed_engine_config(30001, &topology(&args), None, None);
+    assert!(engine.python_args.windows(2).any(|a| a == ["--mm-ipc-gpu-memory-gb", "10"]));
+    let forwarded = engine.python_args.windows(2).find(|a| a[0] == "--media-io-kwargs").unwrap();
+    assert_eq!(
+        serde_json::from_str::<vllm_chat::multimodal::MediaIoKwargs>(&forwarded[1]).unwrap(),
+        serde_json::from_str::<vllm_chat::multimodal::MediaIoKwargs>(options).unwrap()
+    );
+    for invalid in ["-1", "NaN", "1e999"] {
+        assert!(
+            Cli::try_parse_from([
+                "vllm-rs",
+                "serve",
+                "org/model",
+                "--mm-ipc-gpu-memory-gb",
+                invalid
+            ])
+            .is_err()
+        );
+    }
 }

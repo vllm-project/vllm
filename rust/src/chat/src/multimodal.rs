@@ -48,7 +48,9 @@ mod input;
 mod item;
 mod models;
 mod options;
-pub use options::{MediaIoKwargs, VideoIoKwargs};
+pub use options::{GpuMemoryGb, MediaIoKwargs, VideoBackend, VideoIoKwargs};
+mod gpu_video;
+pub use gpu_video::GpuVideoDecoderConfig;
 pub(crate) mod preprocessed;
 mod tensor;
 mod timing;
@@ -79,6 +81,7 @@ pub struct MultimodalModelInfo {
     /// the `--limit-mm-per-prompt` count, else the model's default, else 999.
     item_limits: HashMap<MmModality, usize>,
     video_io_kwargs: VideoIoKwargs,
+    gpu_video_decoder: Option<Arc<gpu_video::GpuVideoDecoder>>,
 }
 
 /// Per-modality item-count limits configured by `--limit-mm-per-prompt`.
@@ -704,6 +707,7 @@ impl MultimodalModelInfo {
             media_connector,
             item_limits,
             video_io_kwargs: VideoIoKwargs::default(),
+            gpu_video_decoder: None,
         }))
     }
 
@@ -1383,7 +1387,7 @@ impl MultimodalModelInfo {
     )]
     async fn fetch_media(
         &self,
-        media_parts: Vec<MediaContentPart>,
+        mut media_parts: Vec<MediaContentPart>,
         options: VideoIoKwargs,
     ) -> Result<FetchedMedia> {
         // Python's image loader composites transparent pixels over white
@@ -1419,6 +1423,7 @@ impl MultimodalModelInfo {
                 .with_video_frame_sampling(sampling)
                 .with_default_video_sample_fps(options.fps.map(|fps| fps.get()).or(default_fps));
         }
+        let gpu_videos = self.fetch_gpu_videos(&mut media_parts, options).await?;
         for mut part in media_parts {
             if let (Some((sampling, _)), Some(model_policy)) =
                 (video_sampling_policy, model_video_policy)
@@ -1444,7 +1449,7 @@ impl MultimodalModelInfo {
             .collect::<Result<Vec<_>>>()?;
         let image_uuids = tracker_output.uuids.remove(&Modality::Image).unwrap_or_default();
 
-        let videos = tracker_output
+        let mut videos = tracker_output
             .data
             .remove(&Modality::Video)
             .unwrap_or_default()
@@ -1456,7 +1461,9 @@ impl MultimodalModelInfo {
                 )),
             })
             .collect::<Result<Vec<_>>>()?;
-        let video_uuids = tracker_output.uuids.remove(&Modality::Video).unwrap_or_default();
+        let mut video_uuids = tracker_output.uuids.remove(&Modality::Video).unwrap_or_default();
+        videos.extend(gpu_videos.clips);
+        video_uuids.extend(gpu_videos.uuids);
 
         let audios = tracker_output
             .data

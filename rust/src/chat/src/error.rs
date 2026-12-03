@@ -75,6 +75,10 @@ pub enum Error {
     RustFrontendUnsupportedModality { modality: &'static str },
     #[error("At most {limit} {modality}(s) may be provided in one prompt.")]
     MmLimitExceeded { modality: String, limit: usize },
+    #[error("GPU video decoder is at capacity; retry later")]
+    GpuVideoBusy,
+    #[error("invalid video: {message}")]
+    InvalidVideo { message: String },
     #[error("invalid inline multimodal features: {message}")]
     InvalidPreprocessedMultimodal { message: String },
     /// The prompt has no placeholder left for some media items: the request's
@@ -240,6 +244,8 @@ impl Error {
                 _ => ErrorKind::Internal,
             },
             Self::Media(error) => media_error_kind(error),
+            Self::GpuVideoBusy => ErrorKind::Unavailable,
+            Self::InvalidVideo { .. } => ErrorKind::Unprocessable,
             Self::MultimodalTransform(error) => transform_error_kind(error),
             Self::MultimodalSpec(error) => spec_error_kind(error),
             Self::MissingChatTemplate

@@ -70,7 +70,10 @@ impl HfChatBackend {
         }
         if let Some(info) = multimodal_model_info.as_mut() {
             info.set_video_io_kwargs(options.media_io_kwargs.video)?;
-        } else if !options.media_io_kwargs.video.is_empty() {
+            info.configure_gpu_video(options.media_io_kwargs.video, &options.gpu_video_decoder)?;
+        } else if !options.media_io_kwargs.video.is_empty()
+            || options.gpu_video_decoder.memory_gb.get() > 0.0
+        {
             bail_multimodal!("media_io_kwargs requires a supported video model");
         }
         let multimodal_render_info = resolve_multimodal_render_info(multimodal_model_info.as_ref());
@@ -209,7 +212,10 @@ pub(super) async fn load_model_backends(
     model_id: &str,
     options: LoadModelBackendsOptions,
 ) -> Result<LoadedModelBackends> {
-    if options.skip_tokenizer_init && !options.media_io_kwargs.video.is_empty() {
+    if options.skip_tokenizer_init
+        && (!options.media_io_kwargs.video.is_empty()
+            || options.gpu_video_decoder.memory_gb.get() > 0.0)
+    {
         bail_multimodal!(
             "media_io_kwargs requires tokenizer initialization; remove --skip-tokenizer-init or --tokens-only"
         );
@@ -390,6 +396,7 @@ mod tests {
                 limit_mm_per_prompt: HashMap::new(),
                 mm_processor_kwargs: HashMap::new(),
                 media_io_kwargs: Default::default(),
+                gpu_video_decoder: Default::default(),
                 skip_tokenizer_init: false,
                 hf_token: None,
             },

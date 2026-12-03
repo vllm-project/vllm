@@ -305,12 +305,6 @@ pub struct EngineUnsupportedArgs {
     #[arg(long)]
     pub mm_processor_device: Option<Unsupported>,
 
-    /// Amount of GPU memory (in GiB) sequestered on the engine's device for
-    /// GPU-side multimodal work in the API-server (frontend) process, such as
-    /// hardware video decoding.
-    #[arg(long)]
-    pub mm_ipc_gpu_memory_gb: Option<Unsupported>,
-
     /// Target URL to which OpenTelemetry traces will be sent.
     #[arg(long)]
     pub otlp_traces_endpoint: Option<Unsupported>,

@@ -44,7 +44,41 @@ pub struct VideoIoKwargs {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "frame_budget"
     )]
-    num_frames: Option<u32>,
+    pub(super) num_frames: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) backend: Option<VideoBackend>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoBackend {
+    Opencv,
+    Pynvvideocodec,
+}
+
+/// Finite GPU admission budget, in GiB, shared with the Python engine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct GpuMemoryGb(f64);
+
+impl Eq for GpuMemoryGb {}
+
+impl GpuMemoryGb {
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for GpuMemoryGb {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let value = f64::deserialize(d)?;
+        if !value.is_finite() || value < 0.0 {
+            return Err(serde::de::Error::custom(
+                "GPU memory budget must be finite and nonnegative",
+            ));
+        }
+        Ok(Self(value))
+    }
 }
 
 const MAX_VIDEO_FRAMES: u32 = 256;
@@ -90,9 +124,16 @@ impl VideoIoKwargs {
     }
 
     /// These two fields are cross-dependent: Python clears the other startup
-    /// field when a request supplies only one. No backend/decoder fields live here.
+    /// field when a request supplies only one. Decoder selection is independent.
     pub fn merge(self, request: Self) -> Self {
-        if request.is_empty() { self } else { request }
+        Self {
+            backend: request.backend.or(self.backend),
+            ..if request.fps.is_some() || request.num_frames.is_some() {
+                request
+            } else {
+                self
+            }
+        }
     }
 
     pub(super) fn prepare_part(
@@ -190,7 +231,7 @@ mod tests {
         for value in [
             r#"[]"#,
             r#"{"video":[]}"#,
-            r#"{"video":{"backend":"pynvvideocodec"}}"#,
+            r#"{"video":{"backend":"torchcodec"}}"#,
             r#"{"video":{"num_frames":0}}"#,
             r#"{"video":{"num_frames":257}}"#,
             r#"{"video":{"num_frames":2.5}}"#,

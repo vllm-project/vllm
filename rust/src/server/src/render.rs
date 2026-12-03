@@ -78,6 +78,7 @@ pub struct RenderConfig {
     /// Default overrides for multimodal processor options.
     pub mm_processor_kwargs: HashMap<String, Value>,
     pub media_io_kwargs: vllm_chat::multimodal::MediaIoKwargs,
+    pub gpu_video_decoder: vllm_chat::multimodal::GpuVideoDecoderConfig,
     pub tls: Option<TlsConfig>,
 }
 
@@ -210,6 +211,7 @@ async fn build_state(config: &RenderConfig) -> Result<Arc<RenderState>> {
             limit_mm_per_prompt: config.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: config.mm_processor_kwargs.clone(),
             media_io_kwargs: config.media_io_kwargs,
+            gpu_video_decoder: config.gpu_video_decoder.clone(),
         },
     )
     .await
@@ -434,6 +436,7 @@ mod tests {
             limit_mm_per_prompt: Default::default(),
             mm_processor_kwargs: Default::default(),
             media_io_kwargs: Default::default(),
+            gpu_video_decoder: Default::default(),
             tls: None,
         }
     }

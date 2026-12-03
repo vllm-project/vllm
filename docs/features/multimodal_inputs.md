@@ -912,11 +912,41 @@ empty override keeps the startup settings. Settings apply before decoding to
 URL, data-URI, and raw-byte videos, and changed sampling scopes caller UUIDs
 so incompatible video features do not share cache entries.
 
-This support does not add per-request settings to the Rust HTTP API. Decoder
-backend settings such as `backend: pynvvideocodec` remain unsupported and fail
-validation. GPU decoding, GPU IPC memory configuration, and video pruning
-require separate support; this example is not equivalent to a recipe using
-those features.
+This support does not add per-request settings to the Rust HTTP API.
+
+For Nemotron VL video models, the Rust frontend also supports the Python
+PyNvVideoCodec decoder and its GPU admission budget:
+
+```bash
+vllm-rs serve MODEL \
+  --media-io-kwargs '{"video":{"backend":"pynvvideocodec","fps":2,"num_frames":256}}' \
+  --mm-ipc-gpu-memory-gb 10
+```
+
+Install PyNvVideoCodec in the engine's Python environment and expose the
+NVIDIA video-driver libraries to the container (for example,
+`NVIDIA_DRIVER_CAPABILITIES=compute,utility,video`). `serve --python`
+selects that environment; a standalone frontend or render server uses
+`VLLM_RS_PYTHON` (default `python3`). Startup fails if the decoder, GPU, or
+positive memory budget is unavailable. Decoder selection is fixed at startup;
+requests may override sampling but cannot switch between GPU and CPU decoding.
+Other GPU backends and video URL resize/FPS extensions are unsupported.
+
+One resident decoder process inherits `CUDA_VISIBLE_DEVICES` and uses local
+GPU 0. Decode admission is serialized, including when a caller cancels while
+decoding. Up to four downloads/decodes may be admitted; additional GPU video
+work receives 503 while capacity is full. Downloads finish before taking the
+decoder lock, so a slow download does not hold the decode slot. Encoded clips are limited to 256 MiB, and decoded RGB videos together
+are limited to 715,827,880 bytes per request. Invalid video data returns an
+error; decoder transport failures restart the process on the next request.
+
+The Python decoder returns host RGB frames for Rust preprocessing. Despite
+the historical `mm-ipc` flag name, this path does not transfer CUDA tensor
+handles: the flag controls the existing GPU decoding admission pool. Managed
+engines receive the same settings and reserve the corresponding GPU budget
+and decoder overhead. For an externally managed engine, colocate the frontend
+and engine and configure matching reservation flags on the engine. This does
+not implement video pruning or promise preprocessing/performance parity.
 
 #### Video Decoding Backend
 
