@@ -450,6 +450,22 @@ async def test_render_invalid_model_error_is_bounded(
     }
 
 
+def test_render_skip_model_name_validation(local_chat_model):
+    with RemoteLaunchRenderServer(
+        local_chat_model, ["--tokenizer-mode", "hf", "--skip-model-name-validation"]
+    ) as server:
+        response = httpx.post(
+            server.url_for("v1/chat/completions/render"),
+            json={
+                "model": "gateway-alias",
+                "messages": [{"role": "user", "content": "Hello"}],
+            },
+            timeout=10,
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["token_ids"] == [3]
+
+
 @pytest.mark.asyncio
 async def test_render_is_fast(client):
     """Render should complete quickly since there is no inference."""

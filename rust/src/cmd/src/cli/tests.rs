@@ -133,10 +133,7 @@ fn render_args_build_config_without_tls() {
         "-1",
         "--limit-mm-per-prompt",
         r#"{"image": 2, "video": {"count": 1, "num_frames": 32}}"#,
-        // Set through `VLLM_SKIP_MODEL_NAME_VALIDATION`, which binds this
-        // hidden flag.
         "--skip-model-name-validation",
-        "True",
     ])
     .unwrap();
 
@@ -1296,7 +1293,7 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
     // Set through `VLLM_LOG_STATS_INTERVAL`,
     // `VLLM_DISABLE_REQUEST_ID_RANDOMIZATION`,
     // `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH`,
-    // `VLLM_HTTP_MAX_REQUEST_BODY_SIZE`, `VLLM_SKIP_MODEL_NAME_VALIDATION`,
+    // `VLLM_HTTP_MAX_REQUEST_BODY_SIZE`,
     // `VLLM_SERVER_DEV_MODE`, `VLLM_ALLOW_RUNTIME_LORA_UPDATING`,
     // `VLLM_MAX_N_SEQUENCES`, and `VLLM_MAX_COMPLETION_PROMPTS`, which bind
     // these hidden flags.
@@ -1344,6 +1341,8 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
     ]);
     assert!(!config.server.api_server_options.skip_model_name_validation);
     assert!(!config.server.api_server_options.allow_runtime_lora_updating);
+    let config = parse(&["--skip-model-name-validation"]);
+    assert!(config.server.api_server_options.skip_model_name_validation);
     let config = parse(&["--http-max-request-body-size", "0"]);
     assert_eq!(
         config.server.api_server_options.request_body_limit_bytes,
