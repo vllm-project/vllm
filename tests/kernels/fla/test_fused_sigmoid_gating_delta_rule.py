@@ -201,7 +201,9 @@ def test_fused_sigmoid_gating_delta_rule_update_spec(
 
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="needs a GPU")
-@pytest.mark.parametrize("kernel", ["recurrent", "sigmoid_gating", "kda"])
+@pytest.mark.parametrize(
+    "kernel", ["recurrent", "sigmoid_gating", "kda", "glm5next_kda"]
+)
 def test_state_index_table_stride_does_not_change_results(kernel: str):
     """Equal index values must select the same states whatever the table's strides.
     The kernels must step through a 2D table with stride_indices_tok (#68416).
@@ -225,7 +227,30 @@ def test_state_index_table_stride_does_not_change_results(kernel: str):
     results = []
     for indices in (row_major, column_major):
         state = initial.clone()
-        if kernel == "kda":
+        if kernel == "glm5next_kda":
+            if current_platform.is_rocm():
+                from vllm.models.glm5next.amd.ops.third_party.kda import (
+                    fused_recurrent_kda as glm5next_kda,
+                )
+            else:
+                from vllm.models.glm5next.nvidia.ops.third_party.kda import (
+                    fused_recurrent_kda as glm5next_kda,
+                )
+            out, _ = glm5next_kda(
+                q=q,
+                k=k,
+                v=v,
+                g=gk,
+                beta=b.float().sigmoid()[None],
+                scale=64**-0.5,
+                initial_state=state,
+                inplace_final_state=True,
+                cu_seqlens=cu_seqlens,
+                ssm_state_indices=indices,
+                num_accepted_tokens=accepted,
+                use_qk_l2norm_in_kernel=True,
+            )
+        elif kernel == "kda":
             out, _ = fused_recurrent_kda_fwd(
                 q=q,
                 k=k,
