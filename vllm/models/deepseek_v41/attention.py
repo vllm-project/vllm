@@ -588,11 +588,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             )
 
         self.aux_stream_list = aux_stream_list
-        # VLLM_INDEXER_OVERLAP: FULL CUDA graph decode steps of indexer layers
-        # reorder their front end around the indexer.
+        # FULL CUDA graph decode steps of indexer layers reorder their front
+        # end around the indexer.
         self.reorder_front_end = (
-            envs.VLLM_INDEXER_OVERLAP
-            and not self.use_pcp
+            not self.use_pcp
             and not vllm_config.parallel_config.use_ubatching
             and vllm_config.speculative_config is None
         )
