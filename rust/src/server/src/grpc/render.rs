@@ -11,7 +11,6 @@ use axum::Json;
 use axum::http::HeaderMap;
 use itertools::Itertools as _;
 use llm_multimodal::ImageDetail;
-use thiserror_ext::AsReport as _;
 use tonic::{Request, Response, Status};
 use tracing::{info_span, warn};
 use tracing_futures::Instrument as _;
@@ -25,7 +24,7 @@ use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_text::{PromptTruncation, PromptTruncationLimit, TextDecodeOptions, TruncationSide};
 
 use super::convert::{self, json_to_proto_struct};
-use super::inference::text_error_to_status;
+use super::inference::{chat_error_to_status, text_error_to_status};
 use super::media;
 use super::pb;
 use super::pb::render_server::{Render, RenderServer};
@@ -186,7 +185,7 @@ async fn prepare_and_render_chat(
 
     let text_request = state
         .chat_processor()
-        .prepare(chat_request, NonZeroU32::MIN, state.text_processor())
+        .prepare_for_render(chat_request, NonZeroU32::MIN, state.text_processor())
         .await
         .map_err(chat_error_to_status)?
         .text_request;
@@ -496,24 +495,14 @@ fn tools_from_proto(tools: Vec<pb::ChatTool>) -> Result<Vec<ChatTool>, Status> {
 // Errors
 // ========================================================================================
 
-fn chat_error_to_status(error: vllm_chat::Error) -> Status {
-    let message = error.to_report_string();
-    if error.kind().is_invalid_request() {
-        Status::invalid_argument(message)
-    } else if error.is_unavailable() {
-        Status::unavailable(message)
-    } else {
-        Status::internal(message)
-    }
-}
-
 fn api_error_to_status(error: ApiError) -> Status {
     let response = error.to_error_response();
     let message = response.error.message;
     match error {
         ApiError::InvalidRequest { .. }
         | ApiError::JsonParseError { .. }
-        | ApiError::InvalidQuery { .. } => Status::invalid_argument(message),
+        | ApiError::InvalidQuery { .. }
+        | ApiError::UnprocessableEntity { .. } => Status::invalid_argument(message),
         ApiError::ModelNotFound { .. } | ApiError::NotFound { .. } => Status::not_found(message),
         ApiError::Conflict { .. } => Status::failed_precondition(message),
         ApiError::ServiceUnavailable { .. } => Status::unavailable(message),
@@ -531,8 +520,8 @@ mod tests {
     use super::*;
 
     /// Render answers a chat error like the chat routes: media the request
-    /// got wrong is `INVALID_ARGUMENT`, a media host that timed out is this
-    /// side's trouble.
+    /// got wrong and a media URL that cannot be fetched are both
+    /// `INVALID_ARGUMENT`, a failure on this side is `INTERNAL`.
     #[test]
     fn chat_errors_map_to_status_like_the_chat_routes() {
         let errors = [
@@ -541,12 +530,22 @@ mod tests {
                 url: "https://example.com/a.png".to_string(),
                 budget: Duration::from_secs(5),
             }),
+            vllm_chat::Error::from(MediaConnectorError::DecodeIo(std::io::Error::other(
+                "broken pipe",
+            ))),
         ];
         let codes = errors
             .into_iter()
             .map(|error| chat_error_to_status(error).code())
             .collect::<Vec<_>>();
-        assert_eq!(codes, [tonic::Code::InvalidArgument, tonic::Code::Internal]);
+        assert_eq!(
+            codes,
+            [
+                tonic::Code::InvalidArgument,
+                tonic::Code::InvalidArgument,
+                tonic::Code::Internal
+            ]
+        );
     }
 
     #[test]

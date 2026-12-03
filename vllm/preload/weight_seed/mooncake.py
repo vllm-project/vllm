@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from vllm.logger import init_logger
 from vllm.preload.weight_seed.core import MOONCAKE_BACKEND, WeightMover
 from vllm.utils.import_utils import PlaceholderModule
 from vllm.utils.network_utils import get_ip
@@ -22,7 +21,6 @@ except ImportError:
         "TransferEngine"
     )
 
-logger = init_logger(__name__)
 
 # An unknown transfer state or failed unregistration must not turn into a
 # use-after-free when the failed load drops its mover and destination tensors.

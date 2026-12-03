@@ -20,9 +20,6 @@ from vllm.model_executor.model_loader.ipc_weight_cache_loader import (
 from vllm.model_executor.model_loader.modelexpress_loader import (
     ModelExpressModelLoader,
 )
-from vllm.model_executor.model_loader.peer_weight_seed_loader import (
-    PeerWeightSeedLoader,
-)
 from vllm.model_executor.model_loader.runai_streamer_loader import (
     RunaiModelStreamerLoader,
 )
@@ -34,9 +31,8 @@ from vllm.model_executor.model_loader.utils import (
     get_model_cls,
 )
 
-# Keep the original package-level imports available to callers.
+# Keep the original package-level import available to callers.
 IpcModelLoader = IpcWeightCacheLoader
-PeerModelLoader = PeerWeightSeedLoader
 
 logger = init_logger(__name__)
 
@@ -52,7 +48,6 @@ LoadFormats = Literal[
     "mistral",
     "modelexpress",
     "npcache",
-    "peer_cache",
     "pt",
     "runai_streamer",
     "runai_streamer_sharded",
@@ -70,7 +65,6 @@ _LOAD_FORMAT_TO_MODEL_LOADER: dict[str, type[BaseModelLoader]] = {
     "mistral": DefaultModelLoader,
     "modelexpress": ModelExpressModelLoader,
     "npcache": DefaultModelLoader,
-    "peer_cache": PeerWeightSeedLoader,
     "pt": DefaultModelLoader,
     "runai_streamer": RunaiModelStreamerLoader,
     "runai_streamer_sharded": ShardedStateLoader,
@@ -177,8 +171,6 @@ __all__ = [
     "DummyModelLoader",
     "IpcModelLoader",
     "IpcWeightCacheLoader",
-    "PeerModelLoader",
-    "PeerWeightSeedLoader",
     "RunaiModelStreamerLoader",
     "ShardedStateLoader",
     "TensorizerLoader",
