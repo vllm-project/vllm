@@ -819,6 +819,11 @@ class AttentionImplBase(ABC, Generic[T]):
     # https://github.com/vllm-project/vllm/issues/25584
     supports_quant_query_input: bool = False
 
+    # Output dtype the kernels write when it differs from the model dtype. The
+    # attention layer then allocates its output in this dtype and casts it back
+    # in the compiled graph, so the backend needs no scratch buffer or copy.
+    native_output_dtype: torch.dtype | None = None
+
     dcp_world_size: int
     dcp_rank: int
 

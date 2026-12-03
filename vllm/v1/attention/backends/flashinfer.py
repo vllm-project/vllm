@@ -5,7 +5,7 @@
 from dataclasses import dataclass, replace
 from enum import Enum
 from functools import partial
-from typing import ClassVar
+from typing import ClassVar, NamedTuple
 
 import numpy as np
 import torch
@@ -146,6 +146,22 @@ def _nvfp4_kv_views(
         for side in range(2)
     )
     return (k_data, v_data), (k_scale, v_scale), "HND" if hnd else "NHD"
+
+
+class _KVCacheViews(NamedTuple):
+    """Views of one layer's KV cache tensor for the kernels. They depend only on
+    the tensor and its layout, so each layer builds them once."""
+
+    source: torch.Tensor
+    layout: KVCacheLayout
+    layout_name: str
+    # Physical order, singleton-dim strides canonicalized.
+    permute: torch.Tensor
+    kv: tuple[torch.Tensor, torch.Tensor]
+    nvfp4_data: _KVPair | None
+    nvfp4_block_scales: _KVPair | None
+    # trtllm-gen and XQA decode need contiguous (block_size, head_size) dims.
+    inner_dims_contiguous: bool
 
 
 def _get_trtllm_workspace_buffer():
@@ -1825,6 +1841,9 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                             :, : cdiv(max_prefill_seq_len, page_size)
                         ].contiguous()
                     )
+                # Checked once per step here rather than in every layer.
+                assert is_strictly_contiguous(prefill_block_tables)
+                assert is_strictly_contiguous(prefill_seq_lens)
                 attn_metadata.prefill = TRTLLMPrefill(
                     block_tables=prefill_block_tables,
                     seq_lens=prefill_seq_lens,
@@ -1953,9 +1972,13 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     # Always pass GPU offsets so a graph captured with uniform
                     # query lengths can replay batches with variable query lengths.
                     q_cu_seq_lens = qo_indptr[: num_decodes + 1]
+                block_tables_decode = block_table_tensor[:num_decodes]
+                # Checked once per step here rather than in every layer.
+                assert is_strictly_contiguous(block_tables_decode)
+                assert is_strictly_contiguous(seq_lens_decode)
                 attn_metadata.decode = FlashInferTrtllmAPIDecode(
                     kernel=self.flashinfer_trtllm_api_decode_kernel,
-                    block_tables=block_table_tensor[:num_decodes],
+                    block_tables=block_tables_decode,
                     seq_lens=seq_lens_decode,
                     max_seq_len=max_seq_len,
                     q_len_per_req=q_len_per_req,
@@ -2132,16 +2155,26 @@ class FlashInferImpl(AttentionImpl):
                 torch.device("cuda"),
             )
 
-        # Pre-allocated FP8 output buffer for NVFP4 without fused output quant.
+        # trtllm-gen has no BF16-output decode kernel for an NVFP4 KV cache, so
+        # the attention layer hands these layers an FP8 output. Output quant
+        # fusion and DCP pass a model-dtype output, which goes through an FP8
+        # scratch buffer and a copy.
+        self._nvfp4_fp8_out: torch.Tensor | None = None
         if self.nvfp4_trtllm and vllm_config is not None:
-            max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-            self._nvfp4_fp8_out = torch.empty(
-                (max_num_tokens, num_heads, head_size),
-                dtype=FP8_DTYPE,
-                device="cuda",
-            )
-        else:
-            self._nvfp4_fp8_out = None
+            if (
+                self.dcp_world_size == 1
+                and not vllm_config.compilation_config.pass_config.fuse_attn_quant
+            ):
+                self.native_output_dtype = FP8_DTYPE
+            else:
+                max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+                self._nvfp4_fp8_out = torch.empty(
+                    (max_num_tokens, num_heads, head_size),
+                    dtype=FP8_DTYPE,
+                    device="cuda",
+                )
+
+        self._kv_cache_views: _KVCacheViews | None = None
 
         dcp_a2a = (
             vllm_config is not None
@@ -2213,6 +2246,89 @@ class FlashInferImpl(AttentionImpl):
             return query_quantized.view(num_tokens, num_heads, head_size)
 
         return query
+
+    def _get_kv_cache_views(
+        self, kv_cache: torch.Tensor, layout: KVCacheLayout
+    ) -> _KVCacheViews:
+        views = self._kv_cache_views
+        if views is not None and views.source is kv_cache and views.layout is layout:
+            return views
+
+        source = kv_cache
+        # FlashInfer treats uint8 KV cache as NVFP4. vLLM stores FP8 KV cache
+        # as uint8 bytes, so pass FP8 caches with their logical dtype.
+        if not self.is_kvcache_nvfp4 and kv_cache.dtype == torch.uint8:
+            fp8_view_dtype = None
+            if self.kv_cache_dtype in ("fp8", "fp8_e4m3", torch.float8_e4m3fn):
+                fp8_view_dtype = torch.float8_e4m3fn
+            elif self.kv_cache_dtype in ("fp8_e5m2", torch.float8_e5m2):
+                fp8_view_dtype = torch.float8_e5m2
+            if fp8_view_dtype is not None:
+                kv_cache = kv_cache.view(fp8_view_dtype)
+
+        stride_order = layout.layer_view_order
+        kv_cache_permute = kv_cache.permute(*stride_order)  # HND and contiguous
+        # Fix degenerate strides on any size-1 dimension (e.g. num_kv_heads=1
+        # with TP=8).  PyTorch permits non-canonical strides on size-1 dims;
+        # CUDA TMA requires ≥16-byte alignment on all non-outermost strides.
+        # canonicalize_singleton_dim_strides patches metadata via as_strided —
+        # zero-copy.  See vllm.utils.torch_utils.
+        fixed = canonicalize_singleton_dim_strides(kv_cache_permute)
+        if fixed is not kv_cache_permute:
+            logger.debug(
+                "Canonicalized degenerate KV cache strides (FlashInfer): "
+                "shape=%s, strides before=%s, strides after=%s",
+                kv_cache_permute.shape,
+                kv_cache_permute.stride(),
+                fixed.stride(),
+            )
+        kv_cache_permute = fixed
+
+        # Split K/V — zero-copy views. NVFP4 stores K/V as separate head
+        # groups; other dtypes pack K/V in the content dim.
+        nvfp4_kv_data = None
+        nvfp4_kv_block_scales = None
+        if self.is_kvcache_nvfp4:
+            k_cache, v_cache = kv_cache.split(self.num_kv_heads, dim=1)
+            kv_cache_tuple = (
+                canonicalize_singleton_dim_strides(k_cache.permute(*stride_order)),
+                canonicalize_singleton_dim_strides(v_cache.permute(*stride_order)),
+            )
+            nvfp4_kv_data, nvfp4_kv_block_scales, _ = _nvfp4_kv_views(
+                kv_cache, self.num_kv_heads
+            )
+        else:
+            k_cache, v_cache = kv_cache_permute.split(self.head_size, dim=-1)
+            kv_cache_tuple = (k_cache, v_cache)
+
+        kv_strides = kv_cache_permute.stride()
+        views = _KVCacheViews(
+            source=source,
+            layout=layout,
+            layout_name=get_flashinfer_layout_string(layout),
+            permute=kv_cache_permute,
+            kv=kv_cache_tuple,
+            nvfp4_data=nvfp4_kv_data,
+            nvfp4_block_scales=nvfp4_kv_block_scales,
+            inner_dims_contiguous=(
+                kv_strides[-1] == 1 and kv_strides[-2] == kv_cache_permute.shape[-1]
+            ),
+        )
+        self._kv_cache_views = views
+        return views
+
+    def _get_fp8_out_scratch(
+        self, num_tokens: int, output: torch.Tensor
+    ) -> torch.Tensor:
+        """FP8 output for the NVFP4-KV kernels when the caller passes a
+        model-dtype output; it is copied into that output afterwards."""
+        if self._nvfp4_fp8_out is not None:
+            return self._nvfp4_fp8_out[:num_tokens]
+        return torch.empty(
+            (num_tokens, self.num_heads, self.head_size),
+            dtype=FP8_DTYPE,
+            device=output.device,
+        )
 
     def forward(
         self,
@@ -2318,18 +2434,11 @@ class FlashInferImpl(AttentionImpl):
         # performance to make sure it does not introduce any overhead.
 
         num_actual_tokens = attn_metadata.num_actual_tokens
-        kv_cache_layout = attn_metadata.kv_cache_layout
-
-        # FlashInfer treats uint8 KV cache as NVFP4. vLLM stores FP8 KV cache
-        # as uint8 bytes, so pass FP8 caches with their logical dtype.
-        if not self.is_kvcache_nvfp4 and kv_cache.dtype == torch.uint8:
-            fp8_view_dtype = None
-            if self.kv_cache_dtype in ("fp8", "fp8_e4m3", torch.float8_e4m3fn):
-                fp8_view_dtype = torch.float8_e4m3fn
-            elif self.kv_cache_dtype in ("fp8_e5m2", torch.float8_e5m2):
-                fp8_view_dtype = torch.float8_e5m2
-            if fp8_view_dtype is not None:
-                kv_cache = kv_cache.view(fp8_view_dtype)
+        kv_views = self._get_kv_cache_views(kv_cache, attn_metadata.kv_cache_layout)
+        kv_cache_permute = kv_views.permute
+        kv_cache_tuple = kv_views.kv
+        nvfp4_kv_data = kv_views.nvfp4_data
+        nvfp4_kv_block_scales = kv_views.nvfp4_block_scales
 
         # Inputs and outputs may be padded for CUDA graphs. Keep the original
         # query for single-token XQA, whose non-ragged API requires one row for
@@ -2343,41 +2452,7 @@ class FlashInferImpl(AttentionImpl):
         # because some decode requests may have more than one query token.
         num_decode_tokens = attn_metadata.num_decode_tokens
         num_prefill_tokens = attn_metadata.num_prefill_tokens
-
-        stride_order = kv_cache_layout.layer_view_order
-        kv_cache_permute = kv_cache.permute(*stride_order)  # HND and contiguous
-        # Fix degenerate strides on any size-1 dimension (e.g. num_kv_heads=1
-        # with TP=8).  PyTorch permits non-canonical strides on size-1 dims;
-        # CUDA TMA requires ≥16-byte alignment on all non-outermost strides.
-        # canonicalize_singleton_dim_strides patches metadata via as_strided —
-        # zero-copy.  See vllm.utils.torch_utils.
-        fixed = canonicalize_singleton_dim_strides(kv_cache_permute)
-        if fixed is not kv_cache_permute:
-            logger.debug(
-                "Canonicalized degenerate KV cache strides (FlashInfer): "
-                "shape=%s, strides before=%s, strides after=%s",
-                kv_cache_permute.shape,
-                kv_cache_permute.stride(),
-                fixed.stride(),
-            )
-        kv_cache_permute = fixed
-
-        # Split K/V — zero-copy views. NVFP4 stores K/V as separate head
-        # groups; other dtypes pack K/V in the content dim.
         hs = self.head_size
-        nvfp4_kv_data = None
-        nvfp4_kv_block_scales = None
-        if self.is_kvcache_nvfp4:
-            k_cache, v_cache = kv_cache.split(self.num_kv_heads, dim=1)
-            kv_cache_tuple = (
-                canonicalize_singleton_dim_strides(k_cache.permute(*stride_order)),
-                canonicalize_singleton_dim_strides(v_cache.permute(*stride_order)),
-            )
-            nvfp4_kv_data, nvfp4_kv_block_scales, _ = _nvfp4_kv_views(
-                kv_cache, self.num_kv_heads
-            )
-        else:
-            kv_cache_tuple = kv_cache_permute.split(hs, dim=-1)
 
         use_dcp = self.dcp_world_size > 1
         if decode_with_xqa:
@@ -2455,7 +2530,9 @@ class FlashInferImpl(AttentionImpl):
                         self.nvfp4_trtllm and output.dtype != FP8_DTYPE
                     )
                     if needs_fp8_out_prefill:
-                        out_prefill = self._nvfp4_fp8_out[:num_prefill_tokens]
+                        out_prefill = self._get_fp8_out_scratch(
+                            num_prefill_tokens, output
+                        )
                     else:
                         out_prefill = output[num_decode_tokens:]
 
@@ -2499,12 +2576,10 @@ class FlashInferImpl(AttentionImpl):
                 block_tables_prefill = attn_metadata.prefill.block_tables
                 seq_lens_prefill = attn_metadata.prefill.seq_lens
 
-                # This path needs to be enabled with VLLM_KV_CACHE_LAYOUT = HND
-                assert get_flashinfer_layout_string(kv_cache_layout) == "HND"
-                assert is_strictly_contiguous(prefill_query)
-                assert is_strictly_contiguous(workspace_buffer)
-                assert is_strictly_contiguous(block_tables_prefill)
-                assert is_strictly_contiguous(seq_lens_prefill)
+                # This path needs to be enabled with VLLM_KV_CACHE_LAYOUT = HND.
+                # The builder checks that the block tables and sequence lengths
+                # are strictly contiguous.
+                assert kv_views.layout_name == "HND"
 
                 if output.dtype == FP4_DTYPE:
                     assert self.o_sf_scale is not None
@@ -2522,7 +2597,7 @@ class FlashInferImpl(AttentionImpl):
                 # Use a pre-allocated FP8 buffer and dequantize afterwards.
                 needs_fp8_out = self.is_kvcache_nvfp4 and output.dtype != FP8_DTYPE
                 if needs_fp8_out:
-                    out = self._nvfp4_fp8_out[:num_prefill_tokens]
+                    out = self._get_fp8_out_scratch(num_prefill_tokens, output)
 
                 prefill_kv_block_scales = None
                 if self.is_kvcache_nvfp4:
@@ -2543,16 +2618,9 @@ class FlashInferImpl(AttentionImpl):
                     # and fp8 kv cache. So to enable prefill attention
                     # with fp8 kv cache, we can construct a mock block
                     # and mock kv cache with BF16 KV involved in the prefill.
-                    kv_cache_permute = canonicalize_singleton_dim_strides(
-                        kv_cache_permute
-                    )
-                    kv_strides = kv_cache_permute.stride()
-                    assert (
-                        kv_strides[-1] == 1
-                        and kv_strides[-2] == kv_cache_permute.shape[-1]
-                    ), (
+                    assert kv_views.inner_dims_contiguous, (
                         "KV cache inner dims (block_size, head_size) must be "
-                        f"contiguous, got strides {kv_strides}"
+                        f"contiguous, got strides {kv_cache_permute.stride()}"
                     )
                     # fp8 uses (B, H, N, 2*hs); reshape to (B, 2, H, N, hs)
                     # for the dequant kernel — zero-copy view. The dequant
@@ -2631,7 +2699,7 @@ class FlashInferImpl(AttentionImpl):
                 # Use a pre-allocated FP8 buffer and dequantize afterwards.
                 needs_fp8_out = self.nvfp4_trtllm and output.dtype != FP8_DTYPE
                 if needs_fp8_out:
-                    out_decode = self._nvfp4_fp8_out[:num_decode_tokens]
+                    out_decode = self._get_fp8_out_scratch(num_decode_tokens, output)
                 else:
                     out_decode = output[:num_decode_tokens]
 
@@ -2690,21 +2758,15 @@ class FlashInferImpl(AttentionImpl):
 
                 # trtllm-gen needs HND layout on SM100. XQA is selected
                 # separately on SM90 and does not use this SM100 layout gate.
+                # The builder checks that the block tables and sequence lengths
+                # are strictly contiguous.
                 if decode_with_trtllm_gen:
-                    assert get_flashinfer_layout_string(kv_cache_layout) == "HND"
+                    assert kv_views.layout_name == "HND"
                 else:
                     assert decode_with_xqa
-                assert is_strictly_contiguous(decode_query)
-                assert is_strictly_contiguous(workspace_buffer)
-                assert is_strictly_contiguous(block_tables_decode)
-                assert is_strictly_contiguous(seq_lens_decode)
-                kv_cache_permute = canonicalize_singleton_dim_strides(kv_cache_permute)
-                kv_strides = kv_cache_permute.stride()
-                assert (
-                    kv_strides[-1] == 1 and kv_strides[-2] == kv_cache_permute.shape[-1]
-                ), (
+                assert kv_views.inner_dims_contiguous, (
                     "KV cache inner dims (block_size, head_size) must be "
-                    f"contiguous, got strides {kv_strides}"
+                    f"contiguous, got strides {kv_cache_permute.stride()}"
                 )
 
                 if use_dcp:
@@ -2740,7 +2802,7 @@ class FlashInferImpl(AttentionImpl):
                         window_left=self.window_left,
                         out=output_padded[:decode_query_tokens],
                         sinks=self.sinks,
-                        kv_layout=get_flashinfer_layout_string(kv_cache_layout),
+                        kv_layout=kv_views.layout_name,
                         q_len_per_req=q_len_per_req,
                         mask=attn_metadata.decode.mask,
                         q_cu_seq_lens=attn_metadata.decode.q_cu_seq_lens,
@@ -2764,7 +2826,7 @@ class FlashInferImpl(AttentionImpl):
                 # Use a pre-allocated FP8 buffer and dequantize afterwards.
                 needs_fp8_out = self.is_kvcache_nvfp4 and output.dtype != FP8_DTYPE
                 if needs_fp8_out:
-                    out = self._nvfp4_fp8_out[:num_decode_tokens]
+                    out = self._get_fp8_out_scratch(num_decode_tokens, output)
 
                 q_cu_seq_lens = attn_metadata.decode.q_cu_seq_lens
                 max_q_len = None
@@ -2807,7 +2869,7 @@ class FlashInferImpl(AttentionImpl):
                     sinks=self.sinks,
                     o_sf_scale=self.o_sf_scale,
                     out=out,
-                    kv_layout=get_flashinfer_layout_string(kv_cache_layout),
+                    kv_layout=kv_views.layout_name,
                     backend=attn_metadata.decode.kernel.value,
                     q_len_per_req=q_len_per_req,
                     max_q_len=max_q_len,

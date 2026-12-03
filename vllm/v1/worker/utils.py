@@ -913,12 +913,17 @@ def clear_layer_kv_caches(layers: Iterable[Any]) -> None:
         kv_cache = layer.kv_cache
         layer.kv_cache = torch.tensor([]) if isinstance(kv_cache, torch.Tensor) else []
         # Clean up quantized KV cache scale views
-        # (int8_per_token_head, fp8_per_token_head)
+        # (int8_per_token_head, fp8_per_token_head) and cached layer KV views.
         if hasattr(layer, "impl"):
-            if hasattr(layer.impl, "_k_scale_cache"):
-                layer.impl._k_scale_cache = None
-            if hasattr(layer.impl, "_v_scale_cache"):
-                layer.impl._v_scale_cache = None
+            get_variants = getattr(layer.impl, "get_impl_variants", None)
+            impls = get_variants() if callable(get_variants) else (layer.impl,)
+            for impl in impls:
+                if hasattr(impl, "_k_scale_cache"):
+                    impl._k_scale_cache = None
+                if hasattr(impl, "_v_scale_cache"):
+                    impl._v_scale_cache = None
+                if hasattr(impl, "_kv_cache_views"):
+                    impl._kv_cache_views = None
         for name in ("_replayssm_ring_start", "_replayssm_prev_num_accepted"):
             if hasattr(layer, name):
                 setattr(layer, name, torch.empty(0, dtype=torch.int32))

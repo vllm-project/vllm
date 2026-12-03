@@ -561,7 +561,8 @@ class Attention(nn.Module, AttentionLayerBase):
             # 3D [num_tokens, heads, head_dim] query
             num_tokens = query.shape[0]
             output_shape = torch.Size((num_tokens, self.num_heads * self.head_size_v))
-        output = torch.empty(output_shape, dtype=output_dtype, device=query.device)
+        attn_output_dtype = self.impl.native_output_dtype or output_dtype
+        output = torch.empty(output_shape, dtype=attn_output_dtype, device=query.device)
         hidden_size = output_shape[-1]
         # Reshape the query, key, and value tensors.
         # NOTE(woosuk): We do this outside the custom op to minimize the
@@ -611,7 +612,11 @@ class Attention(nn.Module, AttentionLayerBase):
                 encoded,
                 kv_cache_dummy_dep=kv_cache_dummy_dep,
             )
-        return output.view(-1, hidden_size)
+        output = output.view(-1, hidden_size)
+        if attn_output_dtype != output_dtype:
+            # Compiled with the consumer (e.g. o_proj's input quant).
+            output = output.to(output_dtype)
+        return output
 
     def extra_repr(self) -> str:
         s = f"head_size={self.impl.head_size}"  # type: ignore
