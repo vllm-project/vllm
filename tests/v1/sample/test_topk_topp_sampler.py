@@ -1006,7 +1006,7 @@ class TestFlashInferTopkToppRobustness:
 
         # flashinfer_sample may mutate its input in-place; pass a clone so
         # the parametrize iterations stay independent.
-        tokens = flashinfer_sample(logits.clone().contiguous(), k, p, {})
+        tokens = flashinfer_sample(logits.clone().contiguous(), k, p)
         # Surface any async CUDA error synchronously (e.g. illegal memory
         # access from a malformed FlashInfer call) so it's attributed to
         # this test rather than a later, unrelated GPU op.
@@ -1092,7 +1092,7 @@ class TestFlashInferDistributionMatch:
         )
 
         # FlashInfer dispatch path.
-        fi_tokens = flashinfer_sample(batch.contiguous(), k_batch, p_batch, {})
+        fi_tokens = flashinfer_sample(batch.contiguous(), k_batch, p_batch)
         fi_counts = torch.bincount(fi_tokens, minlength=self.VOCAB).cpu().numpy()
         self._chi2_check(
             fi_counts,
@@ -1141,6 +1141,106 @@ class TestFlashInferDistributionMatch:
             f"{label}: distribution differs from theoretical: "
             f"chi2={chi2:.2f} p_value={p_value:.2e} alpha={self.ALPHA}"
         )
+
+
+@pytest.mark.skipif(
+    not FLASHINFER_TOPK_TOPP_SUPPORTED,
+    reason="FlashInfer top-k/top-p sampler requires CUDA "
+    "and a GPU with FlashInfer support.",
+)
+class TestFlashInferSeededSampling:
+    """Per-row seed/offset keeps seeded requests on the fused FlashInfer path.
+
+    The sampler used to send any batch containing an explicit seed to the
+    PyTorch-native path. FlashInfer 0.7+ takes `seed`/`offset` as per-row
+    tensors, so the draw must be a deterministic function of
+    (seed, row, offset) and still follow the filtered distribution.
+    """
+
+    VOCAB = 32
+    BATCH = 4096
+    TOPK = 8
+    TOPP = 0.9
+    ALPHA = 1e-6
+
+    def _inputs(self):
+        torch.set_default_device(DEVICE_TYPE)
+        torch.manual_seed(0)
+        logits = torch.randn(self.BATCH, self.VOCAB, dtype=torch.float32) * 2.0
+        k = torch.full((self.BATCH,), self.TOPK, dtype=torch.int32)
+        p = torch.full((self.BATCH,), self.TOPP, dtype=torch.float32)
+        return logits, k, p
+
+    @pytest.mark.parametrize("path", ["topk_only", "topp_only", "topk_topp"])
+    def test_same_seed_and_offset_reproduces(self, path: str):
+        from vllm.v1.sample.ops.topk_topp_sampler import flashinfer_sample
+
+        logits, k, p = self._inputs()
+        if path == "topk_only":
+            p = None
+        elif path == "topp_only":
+            k = None
+        seed = torch.arange(self.BATCH, dtype=torch.int64)
+        offset = torch.zeros(self.BATCH, dtype=torch.int64)
+
+        first = flashinfer_sample(logits.clone(), k, p, seed=seed, offset=offset)
+        second = flashinfer_sample(logits.clone(), k, p, seed=seed, offset=offset)
+        torch.accelerator.synchronize()
+        assert torch.equal(first, second)
+
+        # A different offset or seed must move the draw for most rows.
+        other_offset = flashinfer_sample(
+            logits.clone(), k, p, seed=seed, offset=offset + 1
+        )
+        other_seed = flashinfer_sample(
+            logits.clone(), k, p, seed=seed + 1, offset=offset
+        )
+        assert (first != other_offset).float().mean() > 0.5
+        assert (first != other_seed).float().mean() > 0.5
+
+    def test_seeded_draws_follow_filtered_distribution(self):
+        import numpy as np
+        from scipy.stats import chisquare
+
+        from vllm.v1.sample.ops.topk_topp_sampler import (
+            apply_top_k_top_p_pytorch,
+            flashinfer_sample,
+        )
+
+        torch.set_default_device(DEVICE_TYPE)
+        torch.manual_seed(0)
+        n = 50_000
+        logits_one = torch.randn((1, self.VOCAB), dtype=torch.float32) * 2.0
+        k_one = torch.tensor([self.TOPK], dtype=torch.int32)
+        p_one = torch.tensor([self.TOPP], dtype=torch.float32)
+        expected = (
+            apply_top_k_top_p_pytorch(logits_one.clone(), k_one, p_one)
+            .softmax(dim=-1)
+            .flatten()
+            .cpu()
+            .numpy()
+            * n
+        )
+
+        batch = logits_one.expand(n, self.VOCAB).contiguous()
+        k = torch.full((n,), self.TOPK, dtype=torch.int32)
+        p = torch.full((n,), self.TOPP, dtype=torch.float32)
+        # Distinct seeds per row: the row index already varies FlashInfer's
+        # subsequence, so this also checks that seeds do not collapse rows.
+        seed = torch.arange(n, dtype=torch.int64)
+        offset = torch.zeros(n, dtype=torch.int64)
+
+        tokens = flashinfer_sample(batch, k, p, seed=seed, offset=offset)
+        counts = torch.bincount(tokens, minlength=self.VOCAB).cpu().numpy()
+        outside = (expected == 0) & (counts > 0)
+        assert not outside.any()
+        # Rescale in float64 so the sums agree to scipy's tolerance.
+        in_support = expected > 0
+        emp = counts[in_support].astype(np.float64)
+        exp = expected[in_support].astype(np.float64)
+        exp = exp * (emp.sum() / exp.sum())
+        chi2, p_value = chisquare(emp, exp)
+        assert p_value > self.ALPHA, f"chi2={chi2:.2f} p_value={p_value:.2e}"
 
 
 # =============================================================================

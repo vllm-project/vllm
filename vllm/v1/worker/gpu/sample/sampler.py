@@ -91,6 +91,14 @@ class Sampler:
         self.use_flashinfer = (
             not return_sampling_mask and flashinfer_sampler_supported()
         )
+        # FlashInfer keys a seeded draw on (seed, row, offset) and draws fp32
+        # noise, so batch invariance mode and fp64 Gumbel keep seeded batches
+        # on the native (seed, pos) path.
+        self.use_flashinfer_seeded = (
+            self.use_flashinfer
+            and not envs.VLLM_BATCH_INVARIANT
+            and not use_fp64_gumbel
+        )
         # The XPU kernel draws fp32 exponential noise, so it can't honor fp64.
         self.use_xpu_sampler = (
             not return_sampling_mask and not use_fp64_gumbel and xpu_sampler_supported()
@@ -298,18 +306,26 @@ class Sampler:
         top_k, top_p, has_topp_only_rows = self.sampling_states.get_top_k_top_p(
             expanded_idx_mapping, idx_mapping_np, logits.shape[-1]
         )
+        any_explicit_seed = self.sampling_states.any_explicit_seed(idx_mapping_np)
         # Don't use a fused sampler if no requests use top_k/top_p, if there are
-        # any greedy requests or per-request seeds, or if post-processed
-        # logprobs need to be returned for any requests.
+        # any greedy requests, or if post-processed logprobs need to be returned
+        # for any requests. Only FlashInfer takes per-request seeds.
         fused_sampler_eligible = not (
             (top_k is None and top_p is None)
             or (return_logprobs and self.logprobs_mode in PROCESSED_LOGPROBS_MODES)
             or self.sampling_states.any_greedy(idx_mapping_np)
-            or self.sampling_states.any_explicit_seed(idx_mapping_np)
+            or (any_explicit_seed and not self.use_flashinfer_seeded)
         )
         use_fused_sampler = (
             self.use_flashinfer or self.use_xpu_sampler
         ) and fused_sampler_eligible
+        # The position advances the offset so a request's successive draws
+        # differ; FlashInfer also mixes in the row index.
+        seed = (
+            self.sampling_states.seeds.gpu[expanded_idx_mapping]
+            if any_explicit_seed and use_fused_sampler
+            else None
+        )
 
         return self._sample_random(
             processed_logits,
@@ -320,6 +336,7 @@ class Sampler:
             top_p,
             has_topp_only_rows,
             use_fused_sampler,
+            seed,
         )
 
     def _sample_random(
@@ -332,12 +349,17 @@ class Sampler:
         top_p: torch.Tensor | None,
         has_topp_only_rows: bool,
         use_fused_sampler: bool,
+        seed: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if use_fused_sampler:
             if self.use_flashinfer:
-                sampled = flashinfer_sample(processed_logits, top_k, top_p).to(
-                    torch.int64
-                )
+                sampled = flashinfer_sample(
+                    processed_logits,
+                    top_k,
+                    top_p,
+                    seed=seed,
+                    offset=pos if seed is not None else None,
+                ).to(torch.int64)
             else:  # Use XPU sampler
                 sampled, _ = xpu_sample(processed_logits, top_k, top_p)
         else:

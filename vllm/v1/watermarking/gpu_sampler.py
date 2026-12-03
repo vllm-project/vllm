@@ -60,6 +60,7 @@ class GPUWatermarkSampler(Sampler):
         top_p: torch.Tensor | None,
         has_topp_only_rows: bool,
         use_fused_sampler: bool,
+        seed: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         enabled = self.watermarking.np[idx_mapping_np] & (
             self.sampling_states.temperature.np[idx_mapping_np] != 0
@@ -74,6 +75,7 @@ class GPUWatermarkSampler(Sampler):
                 top_p,
                 has_topp_only_rows,
                 use_fused_sampler,
+                seed,
             )
 
         processed_logits = apply_top_k_top_p(
