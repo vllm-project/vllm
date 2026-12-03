@@ -221,6 +221,7 @@ async fn collect_chat_completion(
         return_tokens_as_token_ids,
         return_weight_versions,
         is_named_tool_choice,
+        forces_tool_calls,
     }: ResponseOptions,
 ) -> Result<ChatCompletionResponse, ApiError> {
     let return_tokens_as_token_ids =
@@ -315,9 +316,18 @@ async fn collect_chat_completion(
         );
     }
 
+    let text = message.text();
+    // Like Python, an empty reply is null only when a reasoning parser ran or
+    // tool calls were parsed out of it, and never when a tool call is forced.
     let content = match &echo {
-        Some(prefix) => Some(format!("{prefix}{}", message.text())),
-        None => Some(message.text()).filter(|t| !t.is_empty()),
+        Some(prefix) => Some(format!("{prefix}{text}")),
+        None if text.is_empty()
+            && !forces_tool_calls
+            && (count_reasoning_tokens || saw_tool_calls) =>
+        {
+            None
+        }
+        None => Some(text),
     };
     if log_outputs.logs_complete() {
         let output = chat_output_text(
@@ -407,6 +417,8 @@ async fn chat_completion_chunk_stream(
         return_tokens_as_token_ids,
         return_weight_versions,
         is_named_tool_choice,
+        // Ignored: only the non-streaming message needs it.
+        forces_tool_calls: _,
     }: ResponseOptions,
     mut y: TryYielder<ChatCompletionStreamResponse, ApiError>,
 ) -> Result<(), ApiError> {
