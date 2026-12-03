@@ -327,8 +327,7 @@ def _ptpc_fp8_reference(
     return (x_dequant @ w_dequant.t() + bias.to(torch.float32)).to(torch.bfloat16)
 
 
-# K % 64 == 32 (4128) and K % 32 == 16 (4112) rely on
-# process_weights_after_loading padding K to 64.
+# 4128 (K % 64 == 32) and 4112 (K % 32 == 16) need the K padding.
 @pytest.mark.parametrize("k", [4096, 4128, 4112])
 def test_hipb_mm_kernel_forward_accuracy(enable_hipb_mm_kernel, k: int):
     """Kernel output should match a dequantized fp32 reference within

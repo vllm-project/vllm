@@ -305,15 +305,8 @@ class AiterHipbMMPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         # The `.t()` on the shuffled weight is kept as a non-contiguous view —
         # materializing it with `.contiguous()` would re-arrange the bytes and
         # break the `bpreshuffle` layout.
-        # hipb_mm's bpreshuffle order (COL16_4R16) uses 64-wide K tiles for
-        # FP8, so zero-pad K to 64. The whole padded weight is stored, since
-        # the shuffle spreads real values into the padded columns.
-        w = w.t().contiguous()
-        N, K = w.shape
-        if K % 64:
-            padded_w = w.new_zeros(N, K + (-K % 64))
-            padded_w[:, :K] = w
-            w = padded_w
+        # hipb_mm's FP8 preshuffle layout needs K % 64 == 0 (ROCm/aiter#8523).
+        w = torch.nn.functional.pad(w.t().contiguous(), (0, -w.shape[0] % 64))
         shuffled_w = rocm_aiter_ops.shuffle_weight(w)
         replace_parameter(
             layer,
