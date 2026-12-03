@@ -332,10 +332,10 @@ class EmbedIOProcessor(PoolingIOProcessor):
             all_messages = [request.messages]
         num_requests = len(all_messages)
 
-        chat_tok_params = request.build_tok_params(
-            self.model_config, self.renderer.default_chat_tok_params
-        )
         chat_params = self._resolve_chat_params(request.build_chat_params())
+        chat_tok_params = request.build_tok_params(
+            self.model_config, self._default_chat_tok_params(chat_params)
+        )
 
         params_seq = self._params_to_seq(ctx.pooling_params, num_requests)
         seq_lora_requests = self._lora_request_to_seq(ctx.lora_request, num_requests)

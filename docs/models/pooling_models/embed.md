@@ -251,6 +251,16 @@ these extra parameters are supported instead:
     --8<-- "vllm/entrypoints/pooling/base/protocol.py:embed-extra-params"
     ```
 
+#### Chat settings declared by Sentence Transformers checkpoints
+
+Sentence Transformers (v5.4+) renders the message inputs of an embedding model with the chat template settings saved in `processing_kwargs.chat_template` of its `sentence_bert_config.json`. vLLM applies these settings to chat requests that use the model's own chat template, unless the request or `--default-chat-template-kwargs` sets them. For example, `Qwen/Qwen3-VL-Embedding-2B` saves:
+
+```json
+"processing_kwargs": {"chat_template": {"add_generation_prompt": true}}
+```
+
+For a multimodal model, Sentence Transformers then tokenizes the prompt with the model's processor, which adds the tokenizer's special tokens unless the processor turns them off or the prompt already starts with BOS. Chat requests that leave `add_special_tokens` unset do the same, so `Qwen/Qwen3-VL-Embedding-2B` gets the `<|endoftext|>` token that it pools.
+
 #### Examples
 
 If the model has a [chat template](../../serving/online_serving/README.md#chat-template), you can replace `inputs` with a list of `messages` (same schema as [Chat API](../../serving/online_serving/openai_compatible_server.md#chat-api))

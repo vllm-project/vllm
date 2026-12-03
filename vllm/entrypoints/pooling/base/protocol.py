@@ -268,22 +268,27 @@ class CompletionRequestMixin(OpenAIBaseModel):
 
 class ChatRequestOptionsMixin(OpenAIBaseModel):
     # --8<-- [start:chat-extra-params]
-    add_generation_prompt: bool = Field(
-        default=False,
+    add_generation_prompt: bool | None = Field(
+        default=None,
         description=(
             "If true, the generation prompt will be added to the chat template. "
             "This is a parameter used by chat template in tokenizer config of the "
-            "model."
+            "model. If unset (`None`), `chat_template_kwargs`, the server's default "
+            "chat template kwargs or the model's Sentence Transformers config can "
+            "set it, and it is `False` otherwise."
         ),
     )
-    continue_final_message: bool = Field(
-        default=False,
+    continue_final_message: bool | None = Field(
+        default=None,
         description=(
             "If this is set, the chat will be formatted so that the final "
             "message in the chat is open-ended, without any EOS tokens. The "
             "model will continue this message rather than starting a new one. "
             'This allows you to "prefill" part of the model\'s response for it. '
-            "Cannot be used at the same time as `add_generation_prompt`."
+            "Cannot be used at the same time as `add_generation_prompt`. "
+            "If unset (`None`), `chat_template_kwargs`, the server's default chat "
+            "template kwargs or the model's Sentence Transformers config can set "
+            "it, and it is `False` otherwise."
         ),
     )
     add_special_tokens: bool | None = Field(
@@ -294,7 +299,10 @@ class ChatRequestOptionsMixin(OpenAIBaseModel):
             "For most models, the chat template takes care of adding the "
             "special tokens so this should be set to false. "
             "If unset (`None`), the per-path default is used: `False` for the "
-            "chat path, and the model/tokenizer default for the completion path."
+            "chat path, and the model/tokenizer default for the completion path. "
+            "On the chat path with the model's own chat template, a multimodal "
+            "model whose Sentence Transformers config declares message inputs "
+            "follows Sentence Transformers instead."
         ),
     )
     chat_template: str | None = Field(
@@ -326,16 +334,6 @@ class ChatRequestOptionsMixin(OpenAIBaseModel):
                 "`add_generation_prompt` to True.",
             )
         return data
-
-    @model_validator(mode="after")
-    def set_default_add_special_tokens(self):
-        # Unlike `CompletionRequestMixin` where `None` falls back to the
-        # model/tokenizer default in `default_tok_params`, chat templates
-        # generally add special tokens during rendering, so resolve `None`
-        # to `False` for the chat path.
-        if self.add_special_tokens is None:
-            self.add_special_tokens = False
-        return self
 
     def build_chat_params(self) -> ChatParams:
         return ChatParams(

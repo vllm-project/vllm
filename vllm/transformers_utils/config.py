@@ -1494,17 +1494,22 @@ def try_get_dense_modules(
 def get_sentence_transformers_chat_template_kwargs(
     model: str | Path,
     revision: str | None = None,
+    *,
+    model_type: Literal["CrossEncoder", "SentenceTransformer"] = "CrossEncoder",
 ) -> dict[str, Any] | None:
     """Get the saved chat template settings of a Sentence Transformers
-    CrossEncoder whose single Transformer module declares the `message`
-    modality.
+    checkpoint whose root Transformer module declares the `message` modality.
 
-    Sentence Transformers formats the pairs of such checkpoints as
-    `query`/`document` messages with the saved chat template.
+    For a CrossEncoder, that module must be the only one. Sentence
+    Transformers formats its pairs as `query`/`document` messages with the
+    saved chat template. For a SentenceTransformer (an embedding model), that
+    module must come first. Sentence Transformers renders its message inputs
+    with the saved chat template.
 
     Args:
         model: Local checkpoint path or Hugging Face model ID.
         revision: Model revision to inspect.
+        model_type: The Sentence Transformers model type to accept.
 
     Returns:
         The saved `processing_kwargs.chat_template` (possibly empty), or
@@ -1519,7 +1524,7 @@ def get_sentence_transformers_chat_template_kwargs(
             "config_sentence_transformers.json", model, revision
         )
         if not isinstance(st_config, dict) or (
-            st_config.get("model_type") != "CrossEncoder"
+            st_config.get("model_type") != model_type
         ):
             return None
         modules = get_hf_file_to_dict("modules.json", model, revision)
@@ -1532,14 +1537,17 @@ def get_sentence_transformers_chat_template_kwargs(
 
     if isinstance(modules, dict):
         modules = modules.get("modules")
+    is_cross_encoder = model_type == "CrossEncoder"
     if not (
         isinstance(modules, list)
-        and len(modules) == 1
+        and len(modules) >= 1
+        and (len(modules) == 1 or not is_cross_encoder)
         and isinstance(modules[0], dict)
         and modules[0].get("type") in _ST_TRANSFORMER_MODULE_TYPES
         and not modules[0].get("path")
         and isinstance(transformer_config, dict)
-        and transformer_config.get("transformer_task") == "sequence-classification"
+        and transformer_config.get("transformer_task", "feature-extraction")
+        == ("sequence-classification" if is_cross_encoder else "feature-extraction")
         and isinstance(
             modality_config := transformer_config.get("modality_config"), dict
         )
