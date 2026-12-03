@@ -3,8 +3,8 @@ meta:
   slug: "qwen3-30b-a3b-thinking-2507"
   provider: "Qwen"
   description: "Thinking-only Qwen3 MoE model (30.5B total / 3.3B active) with a 262K context, with an AMD PTPC FP8 variant for Instinct GPUs"
-  date_added: 2026-11-09
-  date_updated: 2026-11-09
+  date_added: 2025-07-31
+  date_updated: 2026-12-03
   tasks:
     - text
   performance_headline: ""
