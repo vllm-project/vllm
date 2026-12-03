@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Overlap of the sparse-attention indexer with independent same-layer work.
 
-Enabled by `VLLM_INDEXER_OVERLAP`, and only while a FULL CUDA graph of a decode
-batch is captured: an eager segment of a breakable (piecewise) graph cannot
-wait on an event recorded inside a captured segment. The moved kernels and
-their inputs are unchanged, so the outputs are bit-identical.
+Applies only while a FULL CUDA graph of a decode batch is captured: an eager
+segment of a breakable (piecewise) graph cannot wait on an event recorded
+inside a captured segment. The moved kernels and their inputs are unchanged,
+so the outputs are bit-identical.
 
 Deferred top-k (Kimi K3.1): the layer runs its indexer on another stream, and
 the indexer op returns without joining; the index group's conversion, the first
@@ -22,7 +22,6 @@ from typing import Any, TypeVar, cast
 
 import torch
 
-import vllm.envs as envs
 from vllm.forward_context import get_forward_context, in_piecewise_cudagraph
 from vllm.logger import init_logger
 
@@ -161,7 +160,7 @@ def init_candidate_stream(allowed: bool) -> None:
     decoding). A pipeline stage without readers has none, so its candidate
     source never defers."""
     global _candidates
-    if envs.VLLM_INDEXER_OVERLAP and allowed and _candidates is None:
+    if allowed and _candidates is None:
         _candidates = CandidateStream()
 
 
