@@ -181,8 +181,8 @@ _TEXT_GENERATION_MODELS = {
     "MiMoV2FlashForCausalLM": ("mimo_v2", "MiMoV2FlashForCausalLM"),
     "MiMoV2ForCausalLM": ("mimo_v2", "MiMoV2ForCausalLM"),
     "NemotronForCausalLM": ("nemotron", "NemotronForCausalLM"),
-    "NemotronHForCausalLM": ("nemotron_h", "NemotronHForCausalLM"),
-    "NemotronHPuzzleForCausalLM": ("nemotron_h", "NemotronHForCausalLM"),
+    "NemotronHForCausalLM": ("vllm.models.nemotron_h", "NemotronHForCausalLM"),
+    "NemotronHPuzzleForCausalLM": ("vllm.models.nemotron_h", "NemotronHForCausalLM"),
     "NemotronLabsDiffusionForCausalLM": (
         "nemotron_dllm",
         "NemotronLabsDiffusionForBlockDiffusion",
@@ -760,7 +760,7 @@ _SPECULATIVE_DECODING_MODELS = {
     "ErnieMTPModel": ("ernie_mtp", "ErnieMTP"),
     "ExaoneMoeMTP": ("exaone_moe_mtp", "ExaoneMoeMTP"),
     "Exaone4_5_MTP": ("exaone4_5_mtp", "Exaone4_5_MTP"),
-    "NemotronHMTPModel": ("nemotron_h_mtp", "NemotronHMTP"),
+    "NemotronHMTPModel": ("vllm.models.nemotron_h", "NemotronHMTP"),
     "Nemotron3_5TranscribeMTPModel": (
         "nemotron3_5_transcribe",
         "Nemotron3_5TranscribeMTP",
