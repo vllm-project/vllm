@@ -189,17 +189,6 @@ class BeamDFlash2AttentionImpl(AttentionImpl[BeamDFlash2AttentionMetadata]):
             raise NotImplementedError("Beam DFlash2 attention has no softcap.")
         if attn_type != AttentionType.DECODER:
             raise NotImplementedError("Beam DFlash2 attention is decoder-only.")
-        # The model passes this backend explicitly, which skips the selector's
-        # dtype validation, so check here.
-        model_dtype = get_current_vllm_config().model_config.dtype
-        if model_dtype != torch.bfloat16:
-            raise NotImplementedError(
-                f"Beam DFlash2 attention needs bfloat16, not {model_dtype}."
-            )
-        if kv_cache_dtype not in _KV_CACHE_DTYPES:
-            raise NotImplementedError(
-                f"Beam DFlash2 attention has no {kv_cache_dtype} KV cache."
-            )
         self.num_heads = num_heads
         self.head_size = head_size
         self.scale = float(scale)
@@ -214,11 +203,8 @@ class BeamDFlash2AttentionImpl(AttentionImpl[BeamDFlash2AttentionMetadata]):
         self.target_programs = 2 * num_compute_units(device_index)
         vllm_config = get_current_vllm_config()
         scheduler_config = vllm_config.scheduler_config
-        max_num_reqs = (
-            scheduler_config.max_num_active_seqs or scheduler_config.max_num_seqs
-        )
         rows = _get_workspace_rows(
-            max_num_reqs=max_num_reqs,
+            max_num_reqs=scheduler_config.max_num_seqs,
             num_query_tokens_per_req=vllm_config.num_lookahead_tokens,
             max_num_batched_tokens=scheduler_config.max_num_batched_tokens,
         )

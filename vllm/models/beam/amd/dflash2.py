@@ -18,6 +18,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.config import (
     AttentionConfig,
@@ -50,6 +51,8 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.model_executor.utils import refill_derived
+from vllm.platforms import current_platform
+from vllm.v1.attention.backend import AttentionType
 from vllm.v1.kv_cache_interface import KVCacheSpecKind
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 
@@ -66,6 +69,62 @@ def _has_explicit_dflash_attention_backend(
         attention_config.backend,
     )
     return effective_backend is not None
+
+
+def _default_dflash_attention_backend(
+    head_size: int,
+    cache_config: CacheConfig | None,
+) -> type[BeamDFlash2AttentionBackend] | None:
+    """Use split-KV by default only when it supports the active configuration."""
+    vllm_config = get_current_vllm_config()
+    attention_config = vllm_config.attention_config
+    if _has_explicit_dflash_attention_backend(attention_config):
+        return None
+
+    kv_transfer_config = vllm_config.kv_transfer_config
+    speculative_config = vllm_config.speculative_config
+    model_config = vllm_config.model_config
+    reasons = BeamDFlash2AttentionBackend.validate_configuration(
+        head_size=head_size,
+        dtype=torch.get_default_dtype(),
+        kv_cache_dtype=cache_config.cache_dtype if cache_config else "auto",
+        block_size=(
+            cache_config.block_size
+            if cache_config is not None and cache_config.user_specified_block_size
+            else None
+        ),
+        use_mla=False,
+        has_sink=False,
+        use_sparse=False,
+        use_mm_prefix=model_config is not None and model_config.is_mm_prefix_lm,
+        use_per_head_quant_scales=False,
+        device_capability=current_platform.get_device_capability(),
+        attn_type=AttentionType.DECODER,
+        has_sliding_window=True,
+        use_non_causal=attention_config.use_non_causal,
+        use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
+        use_kv_connector=(
+            kv_transfer_config is not None
+            and kv_transfer_config.is_kv_transfer_instance
+        ),
+        use_pcp=vllm_config.parallel_config.prefill_context_parallel_size > 1,
+        use_adaptive_verification=(
+            speculative_config is not None
+            and speculative_config.enable_adaptive_verification
+        ),
+        use_dcp=vllm_config.parallel_config.decode_context_parallel_size > 1,
+        use_rswa=model_config is not None and model_config.rswa_window is not None,
+        use_hisparse=False,
+    )
+    if reasons:
+        logger.info_once(
+            "Beam DFlash2 split-KV attention does not support this configuration "
+            "(%s); falling back to automatic backend selection.",
+            ", ".join(reasons),
+            scope="process",
+        )
+        return None
+    return BeamDFlash2AttentionBackend
 
 
 class DFlash2BeamAttention(nn.Module):
@@ -126,13 +185,7 @@ class DFlash2BeamAttention(nn.Module):
             cache_config=cache_config,
             per_layer_sliding_window=config.sliding_window,
             prefix=f"{prefix}.attn",
-            attn_backend=(
-                None
-                if _has_explicit_dflash_attention_backend(
-                    get_current_vllm_config().attention_config
-                )
-                else BeamDFlash2AttentionBackend
-            ),
+            attn_backend=_default_dflash_attention_backend(self.head_dim, cache_config),
         )
         backend = self.attn.attn_backend
         self.fuse_kv_insert = (

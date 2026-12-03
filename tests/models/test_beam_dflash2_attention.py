@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Split-KV sliding-window attention used by the ROCm Beam DFlash2 drafter."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -55,6 +57,42 @@ def test_explicit_dflash_backend_respects_per_kind_precedence(
         backend_per_kind=backend_per_kind,
     )
     assert _has_explicit_dflash_attention_backend(attention_config) is expected
+
+
+@pytest.mark.parametrize("invalid_reasons", [[], ["DCP not supported"]])
+def test_default_dflash_backend_requires_valid_configuration(
+    monkeypatch, invalid_reasons
+):
+    from vllm.config import AttentionConfig
+    from vllm.models.beam.amd import dflash2
+    from vllm.models.beam.amd.dflash2_attention import (
+        BeamDFlash2AttentionBackend,
+    )
+
+    vllm_config = SimpleNamespace(
+        attention_config=AttentionConfig(),
+        kv_transfer_config=None,
+        speculative_config=SimpleNamespace(enable_adaptive_verification=False),
+        model_config=SimpleNamespace(is_mm_prefix_lm=False, rswa_window=None),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+        ),
+    )
+    cache_config = SimpleNamespace(
+        cache_dtype="auto",
+        user_specified_block_size=False,
+    )
+    monkeypatch.setattr(dflash2, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(
+        BeamDFlash2AttentionBackend,
+        "validate_configuration",
+        classmethod(lambda cls, **kwargs: invalid_reasons),
+    )
+
+    backend = dflash2._default_dflash_attention_backend(128, cache_config)
+    expected = BeamDFlash2AttentionBackend if not invalid_reasons else None
+    assert backend is expected
 
 
 def _reference(q, kv, query_start_loc, seq_lens, block_table, scale, window, causal):
