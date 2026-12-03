@@ -282,7 +282,10 @@ def indexer_k_quant_and_cache_triton(
     )
 
 
-@triton.jit
+# Sizes change with every prefill chunk; specializing them recompiles mid-serving.
+@triton.jit(
+    do_not_specialize=["num_tokens", "num_batches", "block_table_width", "num_blocks"]
+)
 def _cp_gather_indexer_quant_cache_kernel(
     kv_cache_ptr,  # [n_blks,blk_size//tile_blk,head_dim//16B,tile_blk,16B]
     # [n_blks, blk_size, head_dim]
@@ -365,7 +368,7 @@ def _cp_gather_indexer_quant_cache_kernel(
     tl.store(dst_k_ptr + offset, val, mask=valid_block)
 
 
-@triton.jit(do_not_specialize=["num_batches"])
+@triton.jit(do_not_specialize=["num_batches", "block_table_width", "num_blocks"])
 def _cp_gather_indexer_quant_cache_gfx950_kernel(
     kv_cache_ptr,  # [n_blks,blk_size//tile_blk,head_dim//16B,tile_blk,16B]
     # [n_blks, blk_size, head_dim]
@@ -384,8 +387,8 @@ def _cp_gather_indexer_quant_cache_gfx950_kernel(
     BLOCK_TILE_SIZE: tl.constexpr,
     HEAD_TILE_SIZE: tl.constexpr,
     num_batches,
-    BLOCK_TABLE_WIDTH: tl.constexpr,
-    NUM_BLOCKS: tl.constexpr,
+    block_table_width,
+    num_blocks,
 ):
     tid = tl.program_id(0)
     offset = tl.arange(0, HEAD_DIM)
@@ -403,7 +406,7 @@ def _cp_gather_indexer_quant_cache_gfx950_kernel(
     valid_block_table = (
         valid_token
         & (block_table_id >= 0)
-        & (block_table_id < BLOCK_TABLE_WIDTH)
+        & (block_table_id < block_table_width)
         & (block_offset >= 0)
         & (block_offset < block_size)
     )
@@ -412,7 +415,7 @@ def _cp_gather_indexer_quant_cache_gfx950_kernel(
     block_id = tl.load(
         block_table_ptr + block_table_offset, mask=valid_block_table, other=-1
     )
-    valid_block = valid_block_table & (block_id >= 0) & (block_id < NUM_BLOCKS)
+    valid_block = valid_block_table & (block_id >= 0) & (block_id < num_blocks)
     # The packed KV layout makes per-block strides large
     # enough that block_id * stride can exceed 32-bit range.
     safe_block_id = tl.where(valid_block, block_id, 0).to(tl.int64)
@@ -842,6 +845,7 @@ def rocm_fp8_paged_mqa_logits(
     *,
     compress_ratio: int = 1,
     cache_layout: str | None = None,
+    dcp_world_size: int = 1,
 ) -> torch.Tensor:
     """Compute FP8 MQA logits using paged KV-cache.
 
@@ -861,6 +865,8 @@ def rocm_fp8_paged_mqa_logits(
         compress_ratio: C4A (4) takes block-flat Triton; 1 and 2 stay on AITER.
         cache_layout: Explicit cache layout override; "NORMAL" (block-flat)
             also takes the Triton path.
+        dcp_world_size: DCP ranks; with next_n > 1 and DCP the per-row lengths
+            are localized per rank, so the call stays on Gluon (see below).
 
     Returns:
         Logits tensor of shape [B * next_n, max_model_len], dtype
@@ -895,16 +901,39 @@ def rocm_fp8_paged_mqa_logits(
 
     if aiter_paged_mqa_logits_module is not None:
         if _USE_FUSED_PAGED_MQA_LOGITS:
-            logger.info_once(
-                "Using AITER paged-MQA logits from %s.",
-                aiter_paged_mqa_logits_module.__name__,
-            )
-            deepgemm_fp8_paged_mqa_logits = (
-                aiter_paged_mqa_logits_module.deepgemm_fp8_paged_mqa_logits
-            )
             batch_size, next_n, heads, _ = q_fp8.shape
             out_logits = _decode_logits_workspace(batch_size * next_n, max_model_len)
-            deepgemm_fp8_paged_mqa_logits(
+            preshuffle = indexer_k_cache_is_shuffled(block_size) and not _ON_RDNA
+            if next_n > 1 and dcp_world_size > 1:
+                # Both kernels bound MTP row j by the last per-row length, and
+                # top-k reads each row's own length. DCP localizes those per
+                # rank, so two rows can share one length and top-k reads one
+                # column past the bound. Gluon writes -inf there; FlyDSL
+                # leaves it stale, so keep Gluon until AITER fills it.
+                logger.info_once(
+                    "Using AITER Gluon paged-MQA logits from %s for MTP with DCP.",
+                    aiter_paged_mqa_logits_module.__name__,
+                )
+                aiter_paged_mqa_logits_module.deepgemm_fp8_paged_mqa_logits(
+                    q_fp8,
+                    kv_cache_fp8,
+                    weights,
+                    out_logits,
+                    context_lens,
+                    block_tables,
+                    max_model_len,
+                    ChunkK=256,
+                    Preshuffle=preshuffle,
+                    KVBlockSize=block_size,
+                    WavePerEU=2,
+                )
+                return out_logits
+
+            # Picks the kernel and launch knobs per shape.
+            from aiter.paged_mqa_logits import paged_mqa_logits
+
+            logger.info_once("Using AITER paged-MQA logits (aiter.paged_mqa_logits).")
+            paged_mqa_logits(
                 q_fp8,
                 kv_cache_fp8,
                 weights,
@@ -912,10 +941,8 @@ def rocm_fp8_paged_mqa_logits(
                 context_lens,
                 block_tables,
                 max_model_len,
-                ChunkK=256,
-                Preshuffle=indexer_k_cache_is_shuffled(block_size) and not _ON_RDNA,
+                Preshuffle=preshuffle,
                 KVBlockSize=block_size,
-                WavePerEU=2,
             )
             return out_logits
         deepgemm_fp8_paged_mqa_logits_stage1 = (
@@ -1058,6 +1085,13 @@ def rocm_fp8_mqa_logits(
 
         return flydsl_fp8_mqa_logits(
             q, k_fp8, scale, weights, cu_seqlen_ks, cu_seqlen_ke
+        )
+
+    if get_cdna_version() >= 4 and rocm_aiter_ops.is_enabled():
+        from aiter.mqa_logits import mqa_logits
+
+        return mqa_logits(
+            q, k_fp8, scale, weights, cu_seqlen_ks, cu_seqlen_ke, clean_logits=False
         )
 
     aiter_mqa_logits_module = None
@@ -1744,6 +1778,7 @@ def rocm_aiter_sparse_attn_indexer(
             max_model_len=decode_max_model_len,
             compress_ratio=compress_ratio,
             cache_layout=cache_layout,
+            dcp_world_size=dcp_world_size,
         )
 
         if candidate_blocks is not None:

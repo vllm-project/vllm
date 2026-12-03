@@ -33,6 +33,7 @@ from vllm.logger import init_logger
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import DataTransport
+    from vllm.distributed.ec_transfer.ec_events import ECCacheEvent
     from vllm.multimodal.inputs import MultiModalFeatureSpec
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import ECConnectorOutput
@@ -61,7 +62,12 @@ class ECCPUScheduler:
 
         self._region = create_ec_shared_region(vllm_config)
         # Block allocator + LRU eviction policy for the shared region.
-        self._cache = EmbeddingCache(self._region.num_blocks)
+        ec_events_config = vllm_config.ec_events_config
+        self._cache = EmbeddingCache(
+            self._region.num_blocks,
+            enable_events=ec_events_config is not None
+            and ec_events_config.enable_ec_cache_events,
+        )
         self._metadata_resolver = PlaceholderMetadataResolver(vllm_config.model_config)
 
         # mm_hash → block IDs allocated this step for GPU→mmap saves.
@@ -708,6 +714,15 @@ class ECCPUScheduler:
             del self._load_acks[transfer_id]
             self._cache.unpin(mm_hash)
             logger.debug("EC consumer: mm_hash=%s unpinned after load", mm_hash)
+
+    def take_events(self) -> list["ECCacheEvent"]:
+        # TODO: CPU events have no reset epoch, unlike GPU events. Because
+        # `reset()` does not clear the CPU region yet, `reset_encoder_cache`
+        # publishes events queued before the reset after `AllECCleared`, and a
+        # save in flight across the reset still reports `ECStored` when it
+        # lands. Both advertise a pre-reset embedding as live; fix with the
+        # reset follow-up.
+        return self._cache.take_events()
 
     def has_pending_push_work(self) -> bool:
         """Keep the engine stepping so this connector's polls keep running.
