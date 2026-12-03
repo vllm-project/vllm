@@ -724,6 +724,28 @@ def test_scheduler_dp_state_syncs_every_step(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize("unfinished", [True, False])
+def test_local_dp_state_syncs_every_step_without_dp(unfinished):
+    """Without DP, `post_step` feeds the scheduler its own DP state back as a
+    single-rank sync."""
+    core = object.__new__(EngineCore)
+    core.check_for_draft_tokens = False
+    core.async_scheduling = False
+    core.sync_local_dp_state = True
+    core.scheduler = MagicMock()
+    core.scheduler.collect_dp_state.return_value = (1.0, 2.0, 3.0)
+    core.scheduler.has_unfinished_requests.return_value = unfinished
+    core.post_step(model_executed=True)
+    core.scheduler.update_dp_state.assert_called_once_with(
+        SyncedDPState(unfinished, False, [[1.0, 2.0, 3.0]])
+    )
+
+    core.scheduler.reset_mock()
+    core.scheduler.collect_dp_state.return_value = None
+    core.post_step(model_executed=True)
+    core.scheduler.update_dp_state.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "request_wave,engines_running,pause_state,announces",
     [

@@ -209,15 +209,18 @@ class SchedulerConfig:
     steps to finish prefilling."""
 
     enable_prefill_hold: bool = False
-    """Hold prefills across data-parallel MoE ranks and release them together.
+    """Hold prefills briefly so that fewer, fuller steps run them.
 
-    With DP attention + EP all ranks step in lockstep, so a prefill on any rank
-    slows every rank's decodes. When enabled, all ranks coordinate to hold
-    prefills briefly and run them in the same steps.
+    A step that runs prefill slows every running decode. With DP attention +
+    EP all ranks step in lockstep, so a prefill on any rank slows every rank's
+    decodes; when enabled, all ranks coordinate to hold prefills briefly and
+    run them in the same steps. Without data parallelism (e.g. TP only), the
+    engine holds its own prefills to amortize a prefill step's fixed cost
+    over more prompt tokens.
 
-    Requires data parallelism on a MoE model, cannot be combined with
-    `prefill_schedule_interval`, and performs a per-step DP CPU all-reduce
-    (overriding `dp_sync_interval`)."""
+    With data parallelism it requires a MoE model and performs a per-step DP
+    CPU all-reduce (overriding `dp_sync_interval`). Cannot be combined with
+    `prefill_schedule_interval`."""
 
     prefill_hold_ttft_weight: float = Field(default=1.0, gt=0)
     """Weight of waiting requests' TTFT against running decodes' stall time

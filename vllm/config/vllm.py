@@ -1355,15 +1355,16 @@ class VllmConfig:
             raise ValueError("trace replay requires Model Runner V2")
 
     def _verify_prefill_hold(self) -> None:
-        # Only the DP engine core feeds the hold; anywhere else it never holds.
+        # The DP engine core feeds the hold every rank's state; without DP the
+        # engine core feeds it this engine's own (see `EngineCore.post_step`).
         if not self.scheduler_config.enable_prefill_hold:
             return
-        if self.parallel_config.data_parallel_size == 1 or (
+        if self.parallel_config.data_parallel_size > 1 and (
             self.model_config is not None and not self.model_config.is_moe
         ):
             raise ValueError(
-                "enable_prefill_hold requires data parallelism "
-                "(data_parallel_size > 1) on a MoE model."
+                "enable_prefill_hold with data parallelism "
+                "(data_parallel_size > 1) requires a MoE model."
             )
         if self.parallel_config.pipeline_parallel_size > 1:
             raise ValueError(

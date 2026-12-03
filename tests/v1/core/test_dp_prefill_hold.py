@@ -25,7 +25,7 @@ TRUTH = (15.0, 12.0, 3.0)
 
 @pytest.fixture(autouse=True)
 def _moe_model(monkeypatch):
-    """The hold needs DP on a MoE model; the dense test model stands in."""
+    """With DP the hold needs a MoE model; the dense test model stands in."""
     monkeypatch.setattr(ModelConfig, "is_moe", property(lambda self: True))
 
 
@@ -308,12 +308,43 @@ def _hold_scheduler(max_wait: float = T, **kwargs):
     return scheduler, hold
 
 
-@pytest.mark.parametrize(("dp_size", "is_moe"), [(1, True), (2, False)])
-def test_requires_dp_on_a_moe_model(monkeypatch, dp_size: int, is_moe: bool):
-    """Only the DP engine core of a MoE model feeds the hold."""
+def test_dp_requires_a_moe_model(monkeypatch):
+    """With DP, only a MoE model's ranks step in lockstep."""
+    monkeypatch.setattr(ModelConfig, "is_moe", property(lambda self: False))
+    with pytest.raises(ValueError, match="requires a MoE model"):
+        create_scheduler(enable_prefill_hold=True, data_parallel_size=2)
+
+
+@pytest.mark.parametrize("is_moe", [True, False])
+def test_allowed_without_dp(monkeypatch, is_moe: bool):
+    """Without DP the engine core feeds the hold its own row, on any model."""
     monkeypatch.setattr(ModelConfig, "is_moe", property(lambda self: is_moe))
-    with pytest.raises(ValueError, match="requires data parallelism"):
-        create_scheduler(enable_prefill_hold=True, data_parallel_size=dp_size)
+    scheduler = create_scheduler(enable_prefill_hold=True, data_parallel_size=1)
+    assert scheduler.prefill_hold is not None
+    assert scheduler.collect_dp_state() is not None
+
+
+def test_single_rank_holds_until_the_prefill_step_fills():
+    """With one rank there is no cross-rank imbalance: the hold waits only to
+    amortize a mixed step's fixed cost F over a fuller prefill step."""
+    rng = random.Random(0)
+    hold = _policy()
+    for _ in range(4):
+        hold.update([_row(done=1, period=T_DEC, decodes=16)])
+    for _ in range(100):
+        tokens = rng.randint(256, 8192)
+        period = T_DEC + _extra_ms([tokens]) / 1e3 * rng.uniform(0.99, 1.01)
+        hold.update([_row(done=1, period=period, done_tokens=tokens, decodes=16)])
+    assert hold._cost.f > 0.0
+
+    def queued(x: float) -> list[_RankRow]:
+        return [_row(period=T_DEC, decodes=16, work=1, x=x, queued=1)]
+
+    assert hold.update(queued(512)) == "wait"
+    assert hold.hold
+    # A full prefill step wastes no fixed cost, so it releases.
+    assert hold.update(queued(hold.prefill_budget(16))) == "cost"
+    assert not hold.hold
 
 
 def test_rejects_pipeline_parallelism():

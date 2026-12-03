@@ -165,7 +165,8 @@ Tuning:
 
 Notes and limitations:
 
-- Requires `--data-parallel-size > 1` on a MoE model and cannot be combined with `--prefill-schedule-interval > 1` or `--pipeline-parallel-size > 1`.
+- With `--data-parallel-size > 1` it requires a MoE model. It cannot be combined with `--prefill-schedule-interval > 1` or `--pipeline-parallel-size > 1`.
+- Without data parallelism (e.g. TP only), the same flags make a single engine hold its own prefills, batching them into fewer, fuller steps; there is no cross-rank sync.
 - Performs a per-step DP CPU all-reduce (overriding `--dp-sync-interval`), which may add overhead on high-latency multi-node networks with very short decode steps.
 - The step-cost model is calibrated for text prefills; multimodal vision encoder time is not modeled separately.
 - Every request weighs the same: with `--scheduling-policy priority`, a high-priority request is held as long as any other.
