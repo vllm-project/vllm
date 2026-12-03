@@ -338,15 +338,15 @@ def test_build_shardq_split_after_indexer_decodes(monkeypatch, num_spec):
 
 
 @pytest.mark.parametrize(
-    "query_lens, expect_split",
-    [([4, 2, 4096], False), ([4, 4, 4096], True)],
+    "query_lens, num_decode_tokens",
+    [([4, 2, 4096], None), ([4, 4, 4096], 8), ([1, 1, 4096], 2)],
 )
 def test_build_shardq_split_uses_hisparse_builder_boundary(
-    monkeypatch, query_lens, expect_split
+    monkeypatch, query_lens, num_decode_tokens
 ):
     """Under HiSparse the builder classifies decodes with max_decode_query_len
-    and requires uniform decode lengths. [4, 4, long] is uniform in both
-    derivations; [4, 2, long] diverges and must skip ShardQ."""
+    and requires uniform decode lengths. Uniform decodes share the boundary
+    in both derivations; [4, 2, long] diverges and must skip ShardQ."""
     monkeypatch.setattr(
         shardq, "get_tp_group", lambda: SimpleNamespace(world_size=4, rank_in_group=1)
     )
@@ -367,21 +367,12 @@ def test_build_shardq_split_uses_hisparse_builder_boundary(
         device=torch.device("cpu"),
     )
     split = build_shardq_split(metadata, vllm_config)
-    if expect_split:
-        assert split is not None
-        assert split.num_decode_tokens == 8
-    else:
+    if num_decode_tokens is None:
         assert split is None
-
-    regular = create_common_attn_metadata(
-        BatchSpec(seq_lens=[301, 301, 4396], query_lens=[1, 1, 4096]),
-        block_size=16,
-        device=torch.device("cpu"),
-    )
-    split = build_shardq_split(regular, vllm_config)
-    assert split is not None
-    assert split.num_decode_tokens == 2
-    assert split.num_tokens_per_rank.sum() == 4096
+    else:
+        assert split is not None
+        assert split.num_decode_tokens == num_decode_tokens
+        assert split.num_tokens_per_rank.sum() == 4096
 
 
 def test_build_shardq_split_uses_drafting_extra_slots(monkeypatch):
@@ -397,7 +388,7 @@ def test_build_shardq_split_uses_drafting_extra_slots(monkeypatch):
             max_num_new_slots_for_drafting=1,
         ),
         attention_config=SimpleNamespace(
-            hisparse_config=object(), sparse_mla_shard_q_min_tokens=1024
+            hisparse_config=None, sparse_mla_shard_q_min_tokens=1024
         ),
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048)),
     )
@@ -702,21 +693,10 @@ def _check_builder_shardq_route(rank, world, port, hisparse=False):
             destroy_distributed_environment()
 
 
-def test_builder_selects_mqa_after_shardq_split():
-    """The real builder must select the route after computing the ShardQ split."""
-    world = 2
-    if not current_platform.is_cuda() or torch.accelerator.device_count() < world:
-        pytest.skip("requires two CUDA GPUs for FlashMLA ShardQ")
-    from vllm.v1.attention.ops import flashmla
-
-    supported, reason = flashmla.is_flashmla_sparse_supported()
-    if not supported:
-        pytest.skip(reason)
-    mp.spawn(_check_builder_shardq_route, args=(world, get_open_port()), nprocs=world)
-
-
-def test_builder_selects_shardq_under_hisparse():
-    """HiSparse + quantized cache + TP>1 must keep the ShardQ route enabled."""
+@pytest.mark.parametrize("hisparse", [False, True])
+def test_builder_selects_mqa_after_shardq_split(hisparse):
+    """The real builder must select the route after computing the ShardQ split,
+    with and without HiSparse."""
     world = 2
     if not current_platform.is_cuda() or torch.accelerator.device_count() < world:
         pytest.skip("requires two CUDA GPUs for FlashMLA ShardQ")
@@ -727,6 +707,6 @@ def test_builder_selects_shardq_under_hisparse():
         pytest.skip(reason)
     mp.spawn(
         _check_builder_shardq_route,
-        args=(world, get_open_port(), True),
+        args=(world, get_open_port(), hisparse),
         nprocs=world,
     )

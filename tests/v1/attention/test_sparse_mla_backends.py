@@ -4454,6 +4454,7 @@ def test_hisparse_prefill_staging_plan_masks_unused_blocks():
         seq_lens=torch.tensor([5, 8], dtype=torch.int32),
         block_size=4,
         staging_block_capacity=4,
+        first_request=0,
     )
 
     assert (plan.block_table[:, 2] == 0).all()
@@ -4473,7 +4474,7 @@ def test_hisparse_prefill_staging_plan_resolves_resident_sources():
     block_table = torch.tensor([[5, 2, 0], [9, 3, 0]], dtype=torch.int32)
     seq_lens = torch.tensor([5, 8], dtype=torch.int32)
     plan = build_hisparse_prefill_staging_plan(
-        block_table, seq_lens, block_size, staging_block_capacity=4
+        block_table, seq_lens, block_size, staging_block_capacity=4, first_request=0
     )
     # Two resident pages per host block; 0 entries are null (not resident).
     resident_table = torch.tensor(
@@ -4533,6 +4534,7 @@ def test_hisparse_prefill_resident_sources_follow_each_resident_group():
         torch.tensor([8], dtype=torch.int32),
         block_size,
         staging_block_capacity=2,
+        first_request=0,
     )
     # The prefill runs in request state row 1; one table holds both groups.
     # Rows are wide so that a cache keyed on a freed per-call gather of a row
@@ -4570,7 +4572,7 @@ def test_hisparse_gather_prefill_cache_prefers_resident_rows(row_width, kv_dtype
     block_table = torch.tensor([[5, 2, 0], [9, 3, 0]], dtype=torch.int32, device=device)
     seq_lens = torch.tensor([5, 8], dtype=torch.int32, device=device)
     plan = build_hisparse_prefill_staging_plan(
-        block_table, seq_lens, block_size, staging_block_capacity=4
+        block_table, seq_lens, block_size, staging_block_capacity=4, first_request=0
     )
     resident_table = torch.tensor(
         [[11, 12, 0, 13, 0, 0], [21, 0, 22, 23, 0, 0]],
@@ -4635,7 +4637,7 @@ def test_hisparse_staged_prefill_cache_backs_min_attention_rows():
     block_table = torch.tensor([[3, 1]], dtype=torch.int32, device=device)
     seq_lens = torch.tensor([100], dtype=torch.int32, device=device)
     plan = build_hisparse_prefill_staging_plan(
-        block_table, seq_lens, block_size, staging_block_capacity=2
+        block_table, seq_lens, block_size, staging_block_capacity=2, first_request=0
     )
     host_cache = torch.zeros(4, block_size, row_width).pin_memory()
 
@@ -6103,9 +6105,9 @@ def test_hisparse_prefill_reuses_builder_staging_plan():
     ensure_offsets = []
     original_ensure = cache.ensure_prefill_gpu_sources
 
-    def record_ensure(plan, num_decodes):
-        ensure_offsets.append(num_decodes)
-        return original_ensure(plan, num_decodes)
+    def record_ensure(plan):
+        ensure_offsets.append(plan.first_request)
+        return original_ensure(plan)
 
     cache.ensure_prefill_gpu_sources = record_ensure  # type: ignore[method-assign]
     index_group = object.__new__(HiSparseMLAIndexGroup)
@@ -6265,9 +6267,9 @@ def test_hisparse_fp8_prefill_gather_uses_dedicated_stream(monkeypatch):
     ensure_offsets = []
     original_ensure = cache.ensure_prefill_gpu_sources
 
-    def record_ensure(plan, num_decodes):
-        ensure_offsets.append(num_decodes)
-        return original_ensure(plan, num_decodes)
+    def record_ensure(plan):
+        ensure_offsets.append(plan.first_request)
+        return original_ensure(plan)
 
     cache.ensure_prefill_gpu_sources = record_ensure  # type: ignore[method-assign]
     index_group = object.__new__(HiSparseMLAIndexGroup)

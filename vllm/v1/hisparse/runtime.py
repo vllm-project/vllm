@@ -461,7 +461,7 @@ class HiSparsePrefillStagingPlan:
     dst_rows: torch.Tensor
     miss_mask: torch.Tensor
     block_size: int
-    first_request: int = 0
+    first_request: int
     # Host rows with a GPU-resident copy (adopted shadow pages): the flat
     # resident-cache row to read instead of DMAing from host, -1 for misses.
     gpu_row_ids: torch.Tensor | None = None
@@ -545,7 +545,7 @@ def build_hisparse_prefill_staging_plan(
     seq_lens: torch.Tensor,
     block_size: int,
     staging_block_capacity: int,
-    first_request: int = 0,
+    first_request: int,
 ) -> HiSparsePrefillStagingPlan:
     """Build an asynchronous layer-independent host-cache staging remap."""
     device = block_table.device
@@ -1253,25 +1253,22 @@ class HiSparseCacheHandle:
         self.block_table = block_table
         self.slot_mapping = slot_mapping
 
-    def ensure_prefill_gpu_sources(
-        self, plan: HiSparsePrefillStagingPlan, num_decodes: int
-    ) -> None:
+    def ensure_prefill_gpu_sources(self, plan: HiSparsePrefillStagingPlan) -> None:
         assert self.view is not None and self.block_table is not None
         state_indices = self.runtime.request_state_indices
         assert state_indices is not None
         plan.ensure_gpu_sources(
-            self.block_table, state_indices[num_decodes:], self.view.block_size
+            self.block_table,
+            state_indices[plan.first_request :],
+            self.view.block_size,
         )
 
     def stage_prefill_rows(
-        self,
-        source_cache: torch.Tensor,
-        plan: HiSparsePrefillStagingPlan,
-        num_decodes: int,
+        self, source_cache: torch.Tensor, plan: HiSparsePrefillStagingPlan
     ) -> torch.Tensor:
         resident_cache = None
         if self.view is not None and self.block_table is not None:
-            self.ensure_prefill_gpu_sources(plan, num_decodes)
+            self.ensure_prefill_gpu_sources(plan)
             resident_cache = self.view.cache
         return self.runtime.gather_prefill_cache(
             source_cache, plan, resident_cache=resident_cache

@@ -60,7 +60,6 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
     from vllm.model_executor.models.deepseek_v2 import Indexer
-    from vllm.v1.attention.ops.shardq import ShardQMetadata
 
 logger = init_logger(__name__)
 
@@ -730,7 +729,6 @@ class FlashMLASparseMetadataBuilder(
         self,
         common_attn_metadata: CommonAttentionMetadata,
         metadata: FlashMLASparseMetadata,
-        shardq: "ShardQMetadata",
     ) -> "FlashMLASparseMetadata.FP8SeparatePrefillDecode":
         """Narrow the separate prefill metadata to a ShardQ rank's tokens,
         keeping the full batch's chunks."""
@@ -739,7 +737,8 @@ class FlashMLASparseMetadataBuilder(
         assert isinstance(full, FlashMLASparseMetadata.FP8SeparatePrefillDecode)
         prefill = full.prefill
         assert prefill is not None
-        local_ids = shardq.local_token_ids_cpu
+        assert metadata.shardq is not None
+        local_ids = metadata.shardq.local_token_ids_cpu
         assert local_ids is not None
 
         local_request_ids, chunk_ranges = _localize_prefill_chunks(
@@ -752,7 +751,6 @@ class FlashMLASparseMetadataBuilder(
             replace(prefill.chunks[index], tokens_slice=slice(start, end))
             for index, start, end in chunk_ranges
         ]
-        assert chunks, "ShardQ prefill produced no local tokens"
 
         FP8Meta = FlashMLASparseMetadata.FP8SeparatePrefillDecode
         return FP8Meta(
@@ -784,7 +782,7 @@ class FlashMLASparseMetadataBuilder(
                 )
         if metadata.shardq is not None:
             # ShardQ's tokens run in their own kernel call, with all heads, so
-            # they need their own lazily initialized metadata.
+            # they need their own metadata.
             shardq_metadata = metadata.shardq.attn_metadata
             assert isinstance(shardq_metadata, FlashMLASparseMetadata)
             shardq_metadata.fp8_use_mixed_batch = self.fp8_use_mixed_batch
@@ -792,7 +790,7 @@ class FlashMLASparseMetadataBuilder(
                 self._build_fp8_mixed_decode_prefill()
                 if self.fp8_use_mixed_batch
                 else self._build_fp8_separate_prefill_decode_local(
-                    common_attn_metadata, metadata, metadata.shardq
+                    common_attn_metadata, metadata
                 )
             )
 
@@ -1299,7 +1297,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 : num_mqa_tokens * padded_heads * self.kv_lora_rank
             ].view(num_mqa_tokens, padded_heads, self.kv_lora_rank)
             if fp8_metadata.is_shardq_local:
-                attn_out = padded_out[:num_mqa_tokens, : q.shape[1]]
+                attn_out = padded_out[:, : q.shape[1]]
             else:
                 attn_out = compact_out[:num_mqa_tokens]
 
@@ -1643,7 +1641,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 q_padded = q_padded[: num_tokens * padded_num_heads * q.shape[2]].view(
                     num_tokens, padded_num_heads, q.shape[2]
                 )
-            q_padded[:, actual_num_heads:].zero_()
+                q_padded[:, actual_num_heads:].zero_()
             q_padded[:, :actual_num_heads, :] = q
             q = q_padded
 
