@@ -33,7 +33,7 @@ from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.platforms import current_platform
 
-from ..utils import multi_gpu_test
+from ..utils import multi_gpu_test, xpu_gemm_deterministic
 from .registry import (
     _TEXT_GENERATION_EXAMPLE_MODELS,
     HF_EXAMPLE_MODELS,
@@ -130,6 +130,7 @@ class NameSeededWeightLoader(DummyModelLoader):
 
     @torch.no_grad()
     def load_weights(self, model, model_config) -> None:
+        xpu_gemm_deterministic()
         super().load_weights(model, model_config)
         perturbed = False
         # Tied weights appear once, under the same name on every stage.

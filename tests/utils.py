@@ -2188,6 +2188,12 @@ def multi_gpu_only(*, num_gpus: int = 2):
     return wrapper
 
 
+def xpu_gemm_deterministic() -> None:
+    """Make oneDNN GEMMs deterministic on XPU. Call it in the model process."""
+    if current_platform.is_xpu():
+        torch.backends.mkldnn.deterministic = True
+
+
 def has_module_attribute(module_name, attribute_name):
     """Helper function to check if a module has a specific attribute."""
     try:
