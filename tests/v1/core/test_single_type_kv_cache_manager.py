@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from tests.v1.core.utils import new_kv_cache_group
+from vllm.config import VllmConfig
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
@@ -1369,6 +1370,20 @@ def test_slab_request_uses_the_blocks_it_holds_before_a_new_slab():
 
     assert blocks == []
     assert manager.block_pool.get_num_free_blocks() == num_free_slabs
+
+
+def test_slab_request_fits_its_block_table_row_after_a_prefix_hit():
+    group = new_slab_group(blocks_per_slab=4)
+    (manager,) = new_slab_managers(group)
+    cached = manager.allocate_new_blocks("a", num_tokens=10, num_tokens_main_model=10)
+
+    # Five hit blocks end mid-slab, so the three more it needs come with a spare.
+    manager.add_local_computed_blocks("b", cached[:5], 10, 0)
+    manager.allocate_new_blocks("b", num_tokens=16, num_tokens_main_model=16)
+
+    blocks = manager.req_to_blocks["b"]
+    assert block_ids(blocks) == [4, 5, 6, 7, 8, 12, 13, 14, 15]
+    assert len(blocks) <= group.max_num_blocks_per_req(VllmConfig(), max_len=16)
 
 
 def test_slab_blocks_stay_with_their_request():

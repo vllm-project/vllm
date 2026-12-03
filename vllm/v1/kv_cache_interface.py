@@ -844,17 +844,11 @@ class KVCacheGroup:
         for `max_len` tokens (default: `max_model_len`)."""
         if max_len is None:
             max_len = vllm_config.model_config.max_model_len
-        # A request holds whole slabs.
-        return round_up(
-            self.manager_cls.max_num_blocks_per_req(
-                self.manager_config,
-                self.block_size,
-                self.dcp_sharded,
-                vllm_config,
-                max_len,
-            ),
-            self.blocks_per_slab,
+        # A request holds whole slabs past the blocks it hit in the prefix cache.
+        num_blocks = self.manager_cls.max_num_blocks_per_req(
+            self.manager_config, self.block_size, self.dcp_sharded, vllm_config, max_len
         )
+        return num_blocks + self.blocks_per_slab - 1
 
     def block_table_width(self, vllm_config: VllmConfig, max_len: int) -> int:
         """`max_num_blocks_per_req` (which accounts for DCP sharding: attention

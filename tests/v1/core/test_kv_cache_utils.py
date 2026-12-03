@@ -1688,10 +1688,10 @@ def test_dcp_target_allocates_replicated_draft_independently(
     assert layout == KVCacheLayout.BLHNC
     groups = get_kv_cache_groups(config, specs)
     assert [group.layer_names for group in groups] == [["target"], ["draft"]]
-    # A request holds whole slabs.
+    # A request holds whole slabs past the blocks it hit in the prefix cache.
     widths = [g.max_num_blocks_per_req(config, 1024) for g in groups]
     assert widths == [
-        round_up(blocks, g.blocks_per_slab) for blocks, g in zip((16, 64), groups)
+        blocks + g.blocks_per_slab - 1 for blocks, g in zip((16, 64), groups)
     ]
 
     cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
