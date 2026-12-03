@@ -94,6 +94,10 @@ class AttentionConfig:
     use_prefill_query_quantization: bool = False
     """If set, quantize query for attention in prefill."""
 
+    flashinfer_paged_backend: Literal["trtllm-gen", "cake"] = "trtllm-gen"
+    """FlashInfer backend of the FLASHINFER backend's paged TRTLLM decode and
+    prefill calls. Set to "cake" by `--attention-backend CAKE`."""
+
     trtllm_ragged_backend: Literal["trtllm-gen", "cute-dsl"] = "trtllm-gen"
     """Kernel backend for cached-context TRTLLM_RAGGED MLA prefill.
     CuTe DSL requires FP8 queries for head dimension 192 and does not support
@@ -244,6 +248,9 @@ class AttentionConfig:
             # The alias selects only MiniMax's sparse decode kernel. Dense
             # layers still use the platform's normal automatic backend.
             self.backend = None
+        if self.backend == AttentionBackendEnum.CAKE:
+            self.flashinfer_paged_backend = "cake"
+            self.backend = AttentionBackendEnum.FLASHINFER
         if AttentionBackendEnum.TORCH_SDPA in (
             self.backend,
             *self.backend_per_kind.values(),
