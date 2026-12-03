@@ -242,6 +242,12 @@ class RecoveryPlan:
             return self.regions[self.region_index + 1][0]
         return self.restored_extent if healthy_above_span else self.region_span[1]
 
+    @property
+    def abort_extent(self) -> int:
+        """Where the request resumes after the current region's abort: the
+        region's start -- the ordinary recompute owns everything above it."""
+        return self.region_span[0]
+
     def echoes_identity(self, result: RepairResultReport) -> bool:
         """Whether a verdict echoes this plan's execution identity:
         (request_id, plan_id, region_index, epoch) together with the
@@ -7469,7 +7475,7 @@ class Scheduler(SchedulerInterface):
             self.kv_cache_manager.evict_blocks(blocks_to_evict)
         else:
             blocks_to_evict = set()
-        request.num_computed_tokens = plan.repair_span[0]
+        request.num_computed_tokens = plan.abort_extent
         self._mark_num_computed_tokens_rewound(request)
         logger.warning(
             "Repair aborted: req=%s plan_id=%d span=%s "
