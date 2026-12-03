@@ -19,6 +19,7 @@ from typing import (
 import numpy as np
 import torch
 
+from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic64Sym,
     kFp8Dynamic128Sym,
@@ -39,6 +40,8 @@ if TYPE_CHECKING:
     )
 
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout, get_kv_quant_mode
+
+logger = init_logger(__name__)
 
 
 class AttentionType(StrEnum):
@@ -446,8 +449,9 @@ class AttentionBackend(ABC):
     # set in `__init__` are annotated `Final`; every other instance attribute is
     # per-step state, which `prepare` must assign on every path.
     #
-    # The implementations below drive the backend's metadata builder and its
-    # layers' impls. Backends implementing the interface natively override them.
+    # The default implementations below drive a legacy backend's metadata
+    # builder and its layers' impls; that interface is deprecated. Backends
+    # implementing the interface natively override them.
 
     def __init__(
         self,
@@ -464,6 +468,12 @@ class AttentionBackend(ABC):
         builder_cls = self.get_builder_cls()
         if builder_cls is None:
             return
+        logger.warning_once(
+            "Attention backend %s uses the deprecated metadata-builder interface, "
+            "which will be removed in a future release. Implement `prepare` and "
+            "`forward` on the AttentionBackend instead.",
+            self.get_name(),
+        )
         kwargs = {}
         if builder_cls.requires_block_table_width:
             kwargs["block_table_width"] = block_table_width
