@@ -656,6 +656,9 @@ class ModelCudaGraphManager(CudaGraphManager):
         self.aux_hidden_states: list[torch.Tensor] = []
         self.use_aux_hidden_state_outputs = False
         self.intermediate_tensors: IntermediateTensors | None = None
+        # Each capture size's rows of `intermediate_tensors`, which are fewer
+        # than its tokens for sequence-parallel outputs.
+        self.intermediate_outputs: dict[int, IntermediateTensors] = {}
 
     def capture(
         self,
@@ -731,11 +734,16 @@ class ModelCudaGraphManager(CudaGraphManager):
                         {
                             k: persistent_like(v)
                             for k, v in intermediate_tensors.tensors.items()
-                        },
-                        intermediate_tensors.sequence_parallel,
+                        }
                     )
                 for k, v in intermediate_tensors.tensors.items():
                     self.intermediate_tensors[k][: v.shape[0]] = v
+                self.intermediate_outputs[num_tokens] = IntermediateTensors(
+                    {
+                        k: self.intermediate_tensors[k][: v.shape[0]]
+                        for k, v in intermediate_tensors.tensors.items()
+                    }
+                )
 
         def create_forward_fn(
             desc: BatchExecutionDescriptor,
@@ -869,8 +877,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         """Replay a captured FULL cudagraph and return hidden states."""
         super().run_fullgraph(desc)
         if not self.is_last_pp_rank:
-            assert self.intermediate_tensors is not None
-            return self.intermediate_tensors[: desc.num_tokens]
+            return self.intermediate_outputs[desc.num_tokens]
 
         assert self.hidden_states is not None
         hidden_states = self.hidden_states[: desc.num_tokens]

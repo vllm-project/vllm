@@ -1186,14 +1186,6 @@ class DeepseekV2MLAAttention(nn.Module):
         return self.mla_attn(positions, hidden_states, llama_4_scaling)
 
 
-def _is_moe_layer(config: DeepseekV2Config | DeepseekV3Config, layer_idx: int) -> bool:
-    return (
-        config.n_routed_experts is not None
-        and layer_idx >= config.first_k_dense_replace
-        and layer_idx % getattr(config, "moe_layer_freq", 1) == 0
-    )
-
-
 class DeepseekV2DecoderLayer(nn.Module):
     def __init__(
         self,
@@ -1214,6 +1206,7 @@ class DeepseekV2DecoderLayer(nn.Module):
 
         self.hidden_size = config.hidden_size
         max_position_embeddings = getattr(config, "max_position_embeddings", 8192)
+        moe_layer_freq = getattr(config, "moe_layer_freq", 1)
         # DecoderLayers are created with `make_layers` which passes the prefix
         # with the layer's index.
         layer_idx = int(prefix.split(sep=".")[-1])
@@ -1237,7 +1230,11 @@ class DeepseekV2DecoderLayer(nn.Module):
             attn_cls = DeepseekV2MLAAttention
         else:
             attn_cls = DeepseekV2Attention
-        is_moe_layer = _is_moe_layer(config, layer_idx)
+        is_moe_layer = (
+            config.n_routed_experts is not None
+            and layer_idx >= config.first_k_dense_replace
+            and layer_idx % moe_layer_freq == 0
+        )
         self.use_sequence_parallel_moe = (
             parallel_config.use_sequence_parallel_moe and is_moe_layer
         )
@@ -1432,11 +1429,15 @@ class DeepseekV2Model(nn.Module):
             self.norm = RMSNorm(self.hidden_size, eps=config.rms_norm_eps)
         else:
             self.norm = PPMissingLayer()
+        # With sequence-parallel MoE, PP stages exchange each TP rank's rows of
+        # the hidden states and residual.
+        self.use_sequence_parallel_moe = (
+            vllm_config.parallel_config.use_sequence_parallel_moe
+        )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"],
             self.hidden_size,
-            sequence_parallel=vllm_config.parallel_config.use_sequence_parallel_moe
-            and _is_moe_layer(config, self.start_layer - 1),
+            sequence_parallel=self.use_sequence_parallel_moe,
         )
 
         self.aux_hidden_state_layers = tuple[int, ...]()
@@ -1520,11 +1521,14 @@ class DeepseekV2Model(nn.Module):
             )
 
         if not get_pp_group().is_last_rank:
+            if (
+                self.use_sequence_parallel_moe
+                and not self.layers[self.end_layer - 1].use_sequence_parallel_moe
+            ):
+                hidden_states = sequence_parallel_chunk(hidden_states)
+                residual = sequence_parallel_chunk(residual)
             return IntermediateTensors(
-                {"hidden_states": hidden_states, "residual": residual},
-                frozenset(("hidden_states", "residual"))
-                if self.layers[self.end_layer - 1].use_sequence_parallel_moe
-                else frozenset(),
+                {"hidden_states": hidden_states, "residual": residual}
             )
 
         if hidden_states.shape[0] != positions.shape[0]:

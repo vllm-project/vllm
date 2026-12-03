@@ -579,6 +579,8 @@ def test_execute_model_waits_previous_pp_send_before_forward(
     metadata handle is left to the GroupCoordinator's reaper."""
     import torch
 
+    from vllm.distributed import parallel_state
+    from vllm.distributed.pp_transport import IntermediateTensorSpec, NcclTransport
     from vllm.sequence import IntermediateTensors
 
     log: list[str] = []
@@ -596,7 +598,11 @@ def test_execute_model_waits_previous_pp_send_before_forward(
         isend_tensor_dict=isend_tensor_dict,
     )
     monkeypatch.setattr(gpu_worker, "get_pp_group", lambda: pp_group)
-    monkeypatch.setattr(gpu_worker, "get_tp_group", lambda: SimpleNamespace())
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: SimpleNamespace())
+    transport = NcclTransport.__new__(NcclTransport)
+    transport.send_specs = {"hidden_states": IntermediateTensorSpec(torch.float32, ())}
+    transport.send_all_gather = {}
+    transport.send_work = [previous_tensor_send]
 
     def run_model(scheduler_output, intermediate_tensors):
         log.append("forward")
@@ -611,8 +617,7 @@ def test_execute_model_waits_previous_pp_send_before_forward(
         model_runner=SimpleNamespace(execute_model=run_model, is_pooling_model=False),
         annotate_profile=lambda scheduler_output: nullcontext(),
         iteration_timer=None,
-        _pp_send_work=[previous_tensor_send],
-        _pp_transport=None,
+        _pp_transport=transport,
     )
     scheduler_output = SimpleNamespace(
         total_num_scheduled_tokens=4, num_scheduled_tokens={"r0": 4}
@@ -621,7 +626,7 @@ def test_execute_model_waits_previous_pp_send_before_forward(
     assert gpu_worker.Worker.execute_model(worker, scheduler_output) is None
 
     assert log == ["wait:prev-tensor", "forward", "isend"]
-    assert worker._pp_send_work == [tensor_handle]
+    assert transport.send_work == [tensor_handle]
 
 
 @pytest.mark.parametrize("is_last_rank", [False, True])

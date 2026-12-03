@@ -591,19 +591,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # for the max capture size so they can be sliced per batch.
             # Save as persistent member so runtime can copy received data
             # into the same addresses that the CUDA graphs captured.
-            self.intermediate_tensors = self.model.make_empty_intermediate_tensors(
-                batch_size=self.max_num_tokens,
-                dtype=self.model_config.dtype,
-                device=self.device,
-            )
             assert self.pp_handler is not None
-            self.pp_handler.add_positions_buffer(
-                self.intermediate_tensors,
+            self.intermediate_tensors = self.pp_handler.allocate_intermediate_tensors(
+                self.model,
+                self.model_config.dtype,
                 self.max_num_tokens,
                 self.model_config.mrope_num_dims,
             )
-        if self.pp_handler is not None:
-            self.pp_handler.exchange_specs(self.intermediate_tensors)
 
         get_offloader().post_init()
 
@@ -2140,16 +2134,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # between pipeline stages, so copy only the unpadded tokens.
             assert intermediate_tensors is not None
             assert self.intermediate_tensors is not None
-            n = input_batch.num_tokens_after_padding
             if not dummy_run:
                 num_tokens = input_batch.num_tokens
                 assert self.pp_handler is not None
                 self.pp_handler.copy_received(
-                    self.intermediate_tensors, intermediate_tensors, num_tokens, n
+                    self.intermediate_tensors,
+                    intermediate_tensors,
+                    num_tokens,
+                    input_batch.num_tokens_after_padding,
                 )
                 self.pp_handler.receive_positions(
                     intermediate_tensors, model_inputs["positions"], num_tokens
                 )
+            n = input_batch.num_tokens_after_padding
             model_inputs["intermediate_tensors"] = self.intermediate_tensors[:n]
             del intermediate_tensors
 
@@ -2265,12 +2262,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             output_intermediate_tensors = self.pp_handler.relay_aux_hidden_states(
                 model_inputs["intermediate_tensors"], output_intermediate_tensors
             )
-            output_intermediate_tensors = self.pp_handler.send_positions(
+            return self.pp_handler.send_positions(
                 output_intermediate_tensors, model_inputs["positions"]
-            )
-            return self.pp_handler.prepare_send(
-                output_intermediate_tensors, input_batch.num_tokens
-            )
+            )[: input_batch.num_tokens]
         return None
 
     @torch.inference_mode()

@@ -3,8 +3,7 @@
 """The copy-engine PP transport (CUDA copy engines, or SDMA engines on ROCm
 gfx950) carries every step's tensors intact through a PP chain (one per TP
 rank), with varying sizes and stages that take turns lagging behind, and every
-rank makes the same transport choice when one rank cannot set it up. Over
-NCCL, sequence-parallel tensors cross stages sharded across TP ranks.
+rank makes the same transport choice when one rank cannot set it up.
 
 Every scenario runs on one shared set of Ray workers (one per GPU): a worker
 keeps its vLLM import and CUDA context across scenarios and only
@@ -29,7 +28,7 @@ from vllm.distributed.parallel_state import (
     get_pp_group,
     get_tp_group,
 )
-from vllm.distributed.pp_transport import create_pp_transport
+from vllm.distributed.pp_transport import NcclTransport, create_pp_transport
 from vllm.distributed.pp_transport.copy_engine import (
     CopyEngineTransport,
     CopyEngineUnavailable,
@@ -184,7 +183,8 @@ class PPTransportWorker:
                 create_pp_transport(_config(tp_size), persistent)
             # Under "auto", NCCL: on ROCm always, elsewhere by the failure.
             os.environ["VLLM_PP_TRANSPORT"] = "auto"
-            assert create_pp_transport(_config(tp_size), persistent) is None
+            transport = create_pp_transport(_config(tp_size), persistent)
+            assert isinstance(transport, NcclTransport)
 
             # Every rank's buffers and peer mappings were released.
             torch.distributed.barrier(group=pp_group.cpu_group)
@@ -197,61 +197,6 @@ class PPTransportWorker:
                 os.environ.pop("VLLM_PP_TRANSPORT", None)
             else:
                 os.environ["VLLM_PP_TRANSPORT"] = transport_env
-            self._teardown()
-
-    def run_sequence_parallel(self, pp_size: int, port: int, tp_size: int) -> None:
-        """Over NCCL, sequence-parallel tensors go from each TP rank to the same
-        TP rank of the next stage, which re-splits them when it pads the batch
-        to another size; tensors that differ from what the next stage declares
-        fail on the sending stage."""
-        pp_group = self._init(pp_size, port, tp_size)
-        # Imported here: Ray cannot pickle the module as a global of this actor.
-        from vllm.v1.worker.gpu.pp_utils import PPHandler
-
-        try:
-            tp_rank = get_tp_group().rank_in_group
-            sp = frozenset({"hidden_states"})
-            handler = PPHandler(1, 0, torch.device("cuda"))
-            persistent = None
-            if not pp_group.is_first_rank:
-                persistent = IntermediateTensors(
-                    {k: torch.zeros(MAX_ROWS, WIDTH, device="cuda") for k in KEYS}, sp
-                )
-            handler.exchange_specs(persistent)
-            # 11 tokens, padded to 12 by the first stage.
-            tokens = torch.arange(16 * WIDTH, dtype=torch.float32, device="cuda")
-            tokens = tokens.view(16, WIDTH)
-            all_gather = dict.fromkeys(sp, False)
-            for recv_padded in (12, 16):
-                if pp_group.is_first_rank:
-                    outputs = {
-                        "hidden_states": tokens[tp_rank * 6 : (tp_rank + 1) * 6],
-                        "residual": tokens[:12],
-                    }
-                    with pytest.raises(RuntimeError, match="hidden_states"):
-                        handler.prepare_send(IntermediateTensors(outputs), 11)
-                    sent = handler.prepare_send(IntermediateTensors(outputs, sp), 11)
-                    assert sent["residual"].shape[0] == 11
-                    pp_group.send_tensor_dict(
-                        sent.tensors,
-                        all_gather_group=get_tp_group(),
-                        all_gather_tensors=all_gather,
-                    )
-                    continue
-                assert persistent is not None
-                received = pp_group.recv_tensor_dict(
-                    all_gather_group=get_tp_group(), all_gather_tensors=all_gather
-                )
-                assert received is not None
-                handler.copy_received(
-                    persistent, IntermediateTensors(received), 11, recv_padded
-                )
-                rows = recv_padded // tp_size
-                want = tokens[:11][tp_rank * rows : (tp_rank + 1) * rows]
-                assert torch.equal(persistent["hidden_states"][: len(want)], want)
-                assert torch.equal(persistent["residual"][:11], tokens[:11])
-            torch.distributed.barrier(group=pp_group.cpu_group)
-        finally:
             self._teardown()
 
 
@@ -320,14 +265,7 @@ def _multi_gpu(*, num_gpus: int):
     return wrap
 
 
-def _run_scenario(
-    method: str,
-    pp_size: int,
-    tp_size: int = 1,
-    *,
-    copy_engines: bool = True,
-    **kwargs,
-) -> None:
+def _run_scenario(method: str, pp_size: int, tp_size: int = 1, **kwargs) -> None:
     # NVML / amdsmi, not CUDA: the test process must not initialize CUDA.
     if current_platform.is_rocm():
         from vllm.platforms.rocm import on_gfx950
@@ -336,7 +274,7 @@ def _run_scenario(
     else:
         supported = current_platform.is_cuda()
     gpus = list(range(pp_size * tp_size))
-    if copy_engines and not (supported and current_platform.is_fully_connected(gpus)):
+    if not (supported and current_platform.is_fully_connected(gpus)):
         pytest.skip(
             "copy engines need NVLink-connected CUDA GPUs or xGMI-connected gfx950"
         )
@@ -375,11 +313,6 @@ def test_one_rank_failing_setup_gives_the_same_choice_everywhere():
 @_multi_gpu(num_gpus=4)
 def test_copy_engine_tp2_pp2():
     _run_scenario("run_chain", 2, tp_size=2)
-
-
-@_multi_gpu(num_gpus=4)
-def test_sequence_parallel_tp2_pp2():
-    _run_scenario("run_sequence_parallel", 2, tp_size=2, copy_engines=False)
 
 
 @_multi_gpu(num_gpus=4)
