@@ -679,8 +679,8 @@ class DCPGroupColumnParallelLinear(ColumnParallelLinear):
         rank = get_tensor_model_parallel_rank()
         world_size = get_tensor_model_parallel_world_size()
         self.group_size = max(dcp_world_size, 1)
-        # A smaller attention TP group is the one this layer shards over.
-        assert get_tp_group(ParallelGroup.ATTENTION).world_size in (
+        # A smaller query projection TP group is the one this layer shards over.
+        assert get_tp_group(ParallelGroup.Q_PROJ).world_size in (
             world_size,
             world_size // self.group_size,
         )
@@ -1155,7 +1155,7 @@ class QKVParallelLinear(StackedColumnParallelLinear):
             total_num_kv_heads = total_num_heads
         self.total_num_kv_heads = total_num_kv_heads
         # Divide the weight matrix along the last dimension.
-        tp_group = None if disable_tp else get_tp_group(ParallelGroup.ATTENTION)
+        tp_group = None if disable_tp else get_tp_group(ParallelGroup.Q_PROJ)
         tp_size = tp_group.world_size if tp_group else 1
         self.num_heads = divide(self.total_num_heads, tp_size)
         if tp_size >= self.total_num_kv_heads:
