@@ -56,7 +56,6 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     mxfp4_round_up_hidden_size_and_intermediate_size,
     select_mxfp4_moe_backend,
     triton_weight,
-    use_fixed_aiter_mxfp8,
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp8 import (
     select_mxfp8_moe_backend,
@@ -1618,21 +1617,6 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
 
         self.static_input_scales = activation_quant_key == kFp8StaticTensorSym
 
-        # Select backend based on OCP MX scheme
-        if self.ocp_mx_scheme == "w_mxfp4":
-            # W4A16: weight-only MXFP4
-            self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(moe)
-        elif self.ocp_mx_scheme == "w_mxfp4_a_fp8" and self.static_input_scales:
-            # W4A8: MXFP4 weights + static FP8 activations
-            self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(
-                moe, activation_key=kFp8StaticTensorSym
-            )
-        elif self.ocp_mx_scheme == "w_mxfp4_a_mxfp4":
-            # W4A4: MXFP4 weights + MXFP4 activations
-            self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(
-                moe, activation_key=kMxfp4Dynamic
-            )
-
         # Validation for unsupported schemes
         if any(
             self.ocp_mx_scheme.endswith(a_scheme)
@@ -1655,10 +1639,9 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
             get_current_vllm_config().model_config.hf_config, "model_type", None
         )
 
-        # GPT-OSS packing never forced MXFP8 in AITER.
-        if self.model_type != "gpt_oss":
-            self.mxfp4_backend, self.experts_cls = use_fixed_aiter_mxfp8(
-                self.mxfp4_backend, self.experts_cls, moe
+        if self.ocp_mx_scheme in ("w_mxfp4", "w_mxfp4_a_mxfp4", "w_mxfp4_a_fp8"):
+            self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(
+                moe, activation_key=activation_quant_key
             )
 
         # If no native backend available, use emulation.

@@ -220,12 +220,6 @@ FLASHINFER_MOE_EP_MXFP4_BACKENDS = (
 )
 
 
-AITER_MXFP4_INTERLEAVED_BACKENDS = (
-    Mxfp4MoeBackend.AITER_MXFP4_BF16,
-    Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
-)
-
-
 def backend_to_kernel_cls(
     backend: Mxfp4MoeBackend,
 ) -> list[type[mk.FusedMoEExperts]]:
@@ -693,30 +687,23 @@ def _get_requested_backends(
     return _filter_by_activation(backends, requested_activation_key)
 
 
-def _fixed_aiter_mxfp8_backend(
+def _resolve_aiter_mxfp4_backend(
     backend: Mxfp4MoeBackend, config: FusedMoEConfig
 ) -> Mxfp4MoeBackend:
-    # These paths choose their activation independently of the interleaved policy.
     if (
-        backend == Mxfp4MoeBackend.AITER_MXFP4_BF16
-        and config.activation != MoEActivation.SITU
-        and not config.use_mxfp4_w4a4_dsv4
+        backend != Mxfp4MoeBackend.AITER_MXFP4_BF16
+        or config.activation == MoEActivation.SITU
+        or config.use_mxfp4_w4a4_dsv4
     ):
-        return Mxfp4MoeBackend.AITER_MXFP4_MXFP8
-    return backend
+        return backend
 
-
-def use_fixed_aiter_mxfp8(
-    backend: Mxfp4MoeBackend,
-    experts_cls: type[mk.FusedMoEExperts] | None,
-    config: FusedMoEConfig,
-) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts] | None]:
-    """Keep the legacy precision of AITER paths that used generic weight
-    conversion, without changing the oracle's activation filtering."""
-    fixed_backend = _fixed_aiter_mxfp8_backend(backend, config)
-    if fixed_backend != backend:
-        return fixed_backend, backend_to_kernel_cls(fixed_backend)[0]
-    return backend, experts_cls
+    vllm_config = get_current_vllm_config_or_none()
+    model_config = vllm_config.model_config if vllm_config is not None else None
+    hf_config = getattr(model_config, "hf_config", None)
+    if getattr(hf_config, "model_type", None) == "gpt_oss":
+        # Preserve AITER's token-count heuristic for GPT-OSS, including online MXFP4.
+        return backend
+    return Mxfp4MoeBackend.AITER_MXFP4_MXFP8
 
 
 def select_mxfp4_moe_backend(
@@ -767,7 +754,8 @@ def select_mxfp4_moe_backend(
             )
         oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, requested_activation_key)
         last_error: Exception | None = None
-        for requested_backend in requested_backends:
+        for candidate in requested_backends:
+            requested_backend = _resolve_aiter_mxfp4_backend(candidate, config)
             act_key = (
                 requested_activation_key
                 if requested_backend == Mxfp4MoeBackend.EMULATION
@@ -782,7 +770,7 @@ def select_mxfp4_moe_backend(
             except ValueError as e:
                 last_error = e
             else:
-                _warn_on_bf16_fallback(requested_backend, requested_activation_key)
+                _warn_on_bf16_fallback(candidate, requested_activation_key)
                 return selected
         assert last_error is not None
         raise last_error
@@ -794,7 +782,8 @@ def select_mxfp4_moe_backend(
 
     unsupported_reasons: list[tuple[Mxfp4MoeBackend, str | None]] = []
     oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, requested_activation_key)
-    for backend in AVAILABLE_BACKENDS:
+    for candidate in AVAILABLE_BACKENDS:
+        backend = _resolve_aiter_mxfp4_backend(candidate, config)
         # EMULATION takes the requested key, other backends use their own
         act_key = (
             requested_activation_key
@@ -804,7 +793,7 @@ def select_mxfp4_moe_backend(
         kernel_cls, rejected = oracle.try_backend(backend, activation_key=act_key)
         if kernel_cls is not None:
             logger.debug_once(oracle.make_log_backend(backend))
-            _warn_on_bf16_fallback(backend, requested_activation_key)
+            _warn_on_bf16_fallback(candidate, requested_activation_key)
             return backend, kernel_cls
         unsupported_reasons.extend((backend, reason) for _, reason in rejected)
 
@@ -865,7 +854,7 @@ def select_deepseek_v4_mxfp4_moe_backend(
         last_error: Exception | None = None
         oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, None)
         for candidate in requested_backends:
-            requested_backend = _fixed_aiter_mxfp8_backend(candidate, config)
+            requested_backend = _resolve_aiter_mxfp4_backend(candidate, config)
             try:
                 return oracle.return_or_raise(
                     requested_backend,
@@ -893,7 +882,7 @@ def select_deepseek_v4_mxfp4_moe_backend(
     # Iterate priority backends: TRTLLM MXFP8, then Triton.
     oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, None)
     for candidate in priority_backends:
-        backend = _fixed_aiter_mxfp8_backend(candidate, config)
+        backend = _resolve_aiter_mxfp4_backend(candidate, config)
         kernel_cls, _ = oracle.try_backend(
             backend, activation_key=_backend_activation_key(backend)
         )
@@ -961,7 +950,10 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
         # (moe_intermediate 3072; e.g. 384/partition at TP8). Align to 128
         # rather than the generic ROCm 256 round-up, which would inflate
         # weights and OOM.
-        aiter_uses_128 = backend in AITER_MXFP4_INTERLEAVED_BACKENDS
+        aiter_uses_128 = backend in (
+            Mxfp4MoeBackend.AITER_MXFP4_BF16,
+            Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
+        )
 
         # matmul_ogs uses block_k=128 for MXFP4 on pre-CDNA4 GPUs.
         # CDNA4's F16xMXFP4 configuration uses block_k=256.
@@ -1859,7 +1851,10 @@ def convert_weight_to_mxfp4_moe_kernel_format(
             w2_bias,
         )
 
-    elif mxfp4_backend in AITER_MXFP4_INTERLEAVED_BACKENDS and not is_gfx1250:
+    elif not is_gfx1250 and mxfp4_backend in (
+        Mxfp4MoeBackend.AITER_MXFP4_BF16,
+        Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
+    ):
         # Initially introduced for DeepSeekV4
 
         if w13_bias is not None:
@@ -2260,8 +2255,9 @@ def make_mxfp4_moe_quant_config(
         Mxfp4MoeBackend.TRITON_UNFUSED,
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
-        # The MXFP8 variant also receives BF16 inputs and quantizes inside AITER.
-        *AITER_MXFP4_INTERLEAVED_BACKENDS,
+        Mxfp4MoeBackend.AITER_MXFP4_BF16,
+        # This variant receives BF16 inputs and quantizes inside AITER.
+        Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
         Mxfp4MoeBackend.CPU,
     ):

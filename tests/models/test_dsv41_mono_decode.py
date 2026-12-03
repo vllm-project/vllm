@@ -497,7 +497,7 @@ def _decoder_layer(engram=None, routing=TARGET_ROUTING, **attn):
         | {name: _linear() for name in md.ATTN_LINEARS_942}
         | attn
     )
-    backend = Mxfp4MoeBackend.AITER_MXFP4_BF16
+    backend = Mxfp4MoeBackend.AITER_MXFP4_MXFP8
     # On gfx942, create wraps process_weights_after_loading to copy the experts.
     quant_method = SimpleNamespace(
         mxfp4_backend=backend, process_weights_after_loading=lambda layer: None
@@ -695,7 +695,7 @@ def _other_backend():
         (dict(parallel=dict(data_parallel_size=2)), "no expert"),
         (dict(parallel=dict(enable_eplb=True)), "no expert"),
         (dict(a4w4=True), "A8W4"),
-        (dict(layer=_other_backend), "AITER_MXFP4_BF16"),
+        (dict(layer=_other_backend), "AITER_MXFP4_MXFP8"),
         (dict(cus=128), "256 compute units"),
     ],
     ids=["expert-parallel", "data-parallel", "eplb", "a4w4", "moe-backend", "cus"],
@@ -784,7 +784,7 @@ def test_gfx942_tp2_runs_vllm_path(monkeypatch):
 
 def test_gfx942_takes_any_moe_backend(monkeypatch):
     """The gfx942 kernels read their own copies of the experts, made before
-    vLLM's MoE backend converts them, so a backend other than AITER_MXFP4_BF16
+    vLLM's MoE backend converts them, so a backend other than AITER_MXFP4_MXFP8
     is not an error there."""
     _deployment(monkeypatch, cdna=3, tp=4)
     assert _kind(md.MonoDecodeLayer.create(_other_backend(), _config())) == "whole"

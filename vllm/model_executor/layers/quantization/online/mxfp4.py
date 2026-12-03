@@ -28,7 +28,6 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     make_mxfp4_moe_quant_config,
     mxfp4_round_up_hidden_size_and_intermediate_size,
     select_mxfp4_moe_backend,
-    use_fixed_aiter_mxfp8,
 )
 from vllm.model_executor.layers.quantization.input_hadamard import (
     InputHadamardFusable,
@@ -180,13 +179,14 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
         self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(
             config=self.moe, activation_key=self.activation_quant_key
         )
-        # The oracle may fall back to a backend computing another activation
-        # format (EMULATION computes MXFP4): reject an override it cannot honour.
-        backend_key = (
-            kMxfp4Dynamic
-            if self.mxfp4_backend == Mxfp4MoeBackend.EMULATION
-            else _backend_activation_key(self.mxfp4_backend)
-        )
+        # Keep override validation unchanged for the renamed AITER path.
+        # EMULATION computes MXFP4.
+        if self.mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP8:
+            backend_key = None
+        elif self.mxfp4_backend == Mxfp4MoeBackend.EMULATION:
+            backend_key = kMxfp4Dynamic
+        else:
+            backend_key = _backend_activation_key(self.mxfp4_backend)
         if (
             self.activation_quant_key != kMxfp4Dynamic
             and self.activation_quant_key != backend_key
@@ -196,10 +196,6 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
                 f"activation={self.activation_quant_key}; it computes "
                 f"activation={backend_key}."
             )
-
-        self.mxfp4_backend, self.experts_cls = use_fixed_aiter_mxfp8(
-            self.mxfp4_backend, self.experts_cls, self.moe
-        )
 
     def maybe_roundup_sizes(
         self,
