@@ -836,3 +836,36 @@ def test_rdna4_flydsl_fp8_matches_quark_emulation(shape, dtype, dynamic, dist_in
             scheme.apply_weights(layer, x, bias), expected + bias, atol=0, rtol=0
         )
     assert not torch.equal(*results)
+
+
+@pytest.mark.skipif(not on_rdna4(), reason="requires ROCm RDNA4")
+@pytest.mark.parametrize(
+    ("engine", "exponent_gap"),
+    [("register", 28), ("hybrid", 28), ("register", 29)],
+    ids=["register-folded-subnormal", "hybrid-folded-subnormal", "grouped-fallback"],
+)
+def test_rdna4_flydsl_mxfp4_decoded_weights(engine, exponent_gap):
+    """Identity activations expose each weight, including tiny K32 groups."""
+    from vllm.model_executor.kernels.linear.mxfp4.rdna4_mxfp4 import (
+        gemm,
+        prepare_weights,
+    )
+
+    n, k = 19, 64
+    codes = torch.arange(n * k, device="cuda", dtype=torch.int32).reshape(n, k) % 16
+    packed = (codes[:, ::2] | (codes[:, 1::2] << 4)).byte()
+    scales = torch.full((n, 2), 100, device="cuda", dtype=torch.uint8)
+    scales[:, 1] += exponent_gap
+    a = torch.eye(k, device="cuda").to(torch.float8_e4m3fn)
+    cfg = {"engine": engine}
+    if engine == "hybrid":
+        cfg.update(tile_k=32, operand_prefetch=1)
+    out = gemm(
+        a,
+        prepare_weights(packed, scales),
+        torch.ones(k, device="cuda"),
+        config=cfg,
+        dtype=torch.bfloat16,
+    )
+    expected = dq_mxfp4_torch(packed, scales, torch.bfloat16).T
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)

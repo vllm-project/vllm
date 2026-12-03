@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import importlib.util
 from dataclasses import dataclass
+from importlib.metadata import PackageNotFoundError, version
 
 import torch
+from packaging.version import Version
 
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
@@ -43,7 +44,7 @@ class _FlydslMxfp4Gemm(VllmJitKernel["_FlydslMxfp4Gemm.CompileKey"]):
         cache_size_bytes: int,
         lds_size_bytes: int,
     ) -> list[CompileKey]:
-        from flydsl.kernels.gemm.rdna4_mxfp4 import get_warmup_keys
+        from .rdna4_mxfp4 import get_warmup_keys
 
         signatures = get_warmup_keys(
             n,
@@ -60,7 +61,7 @@ class _FlydslMxfp4Gemm(VllmJitKernel["_FlydslMxfp4Gemm.CompileKey"]):
         return self._trace_dispatch(self.dispatch)(signature=WarmupChoices(*signatures))
 
     def compile(self, compile_key: CompileKey) -> None:
-        from flydsl.kernels.gemm.rdna4_mxfp4 import compile_gemm
+        from .rdna4_mxfp4 import compile_gemm
 
         compile_gemm(compile_key.signature)
 
@@ -78,7 +79,7 @@ class _FlydslMxfp4Gemm(VllmJitKernel["_FlydslMxfp4Gemm.CompileKey"]):
         normal_only: bool,
         out_dtype: torch.dtype,
     ) -> torch.Tensor:
-        from flydsl.kernels.gemm.rdna4_mxfp4 import PreparedMXFP4, gemm
+        from .rdna4_mxfp4 import PreparedMXFP4, gemm
 
         if x.shape[0] == 0:
             return torch.empty((0, n), device=x.device, dtype=out_dtype)
@@ -165,13 +166,11 @@ class Rdna4Mxfp4LinearKernel(MxFp4LinearKernel):
         if not on_rdna4():
             return False, "FlyDSL MXFP4 requires gfx1200/gfx1201"
         try:
-            available = (
-                importlib.util.find_spec("flydsl.kernels.gemm.rdna4_mxfp4") is not None
-            )
-        except (ImportError, ModuleNotFoundError):
-            available = False
-        if not available:
-            return False, "FlyDSL with the RDNA4 MXFP4 kernels is not installed"
+            runtime_version = Version(version("flydsl"))
+        except PackageNotFoundError:
+            return False, "FlyDSL is not installed"
+        if runtime_version < Version("0.4.0"):
+            return False, "FlyDSL MXFP4 requires the FlyDSL 0.4.0 or newer runtime"
         return True, None
 
     @classmethod
@@ -196,7 +195,7 @@ class Rdna4Mxfp4LinearKernel(MxFp4LinearKernel):
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        from flydsl.kernels.gemm.rdna4_mxfp4 import (
+        from .rdna4_mxfp4 import (
             get_device_capabilities,
             prepare_weights,
         )
