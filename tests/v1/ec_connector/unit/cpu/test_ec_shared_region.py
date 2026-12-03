@@ -124,6 +124,39 @@ def test_dense_dp_engines_get_distinct_regions():
             r.cleanup()
 
 
+@pytest.mark.parametrize(
+    ("cpu_bytes", "match"),
+    [
+        (None, "integer byte count"),
+        (0, "must be positive"),
+        (-64, "must be positive"),
+        # Width 8 x fp16 = one 16-byte block, so 15 bytes cannot hold one.
+        (15, "smaller than one encoder block"),
+    ],
+)
+def test_create_ec_shared_region_rejects_invalid_ec_cpu_bytes(cpu_bytes, match):
+    """Reject values that cannot describe a usable number of blocks before
+    touching /dev/shm."""
+    instance_id = str(uuid.uuid4())
+    path = f"/dev/shm/vllm_ec_{instance_id}_dp0.mmap"
+    cfg = MagicMock()
+    cfg.instance_id = instance_id
+    cfg.parallel_config.data_parallel_index = 0
+    cfg.model_config.dtype = torch.float16
+    cfg.model_config.get_inputs_embeds_size.return_value = 8
+    cfg.ec_transfer_config.ec_connector_extra_config = (
+        {} if cpu_bytes is None else {"ec_cpu_bytes": cpu_bytes}
+    )
+
+    try:
+        with pytest.raises(ValueError, match=match):
+            common.create_ec_shared_region(cfg)
+        assert not os.path.exists(path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+
+
 def test_only_creator_unlinks_file_on_cleanup():
     """Critical contract: if the non-creator unlinks, the creator's mmap path
     becomes a dangling backing file and a third opener would create a new one
