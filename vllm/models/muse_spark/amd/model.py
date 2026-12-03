@@ -82,7 +82,8 @@ from .decode_moe import MuseSparkDecodeMoE
 from .mono import MuseSparkMono, maybe_attach_mono
 from .muse_moe_runner import (
     MuseMoERunner,
-    MuseSparkQuarkOCPMXFusedMoE,
+    MuseSparkAiterMxfp4Experts,
+    MuseSparkAiterRouteExperts,
     MuseSparkRoutedExperts,
     token_sharded_moe_output,
 )
@@ -402,14 +403,16 @@ class MuseSparkMoE(nn.Module):
 
     @functools.cached_property
     def _experts_take_expanded_input(self) -> bool:
-        """Whether the experts consume one input row per route (AITER MXFP4)."""
+        """Whether the experts consume one input row per route (AITER)."""
         norm = self.pre_expert_norm
+        experts_cls = getattr(
+            self.experts.routed_experts.quant_method, "experts_cls", None
+        )
         return (
             norm is not None
             and norm.variance_size_override is None
-            and isinstance(
-                self.experts.routed_experts.quant_method, MuseSparkQuarkOCPMXFusedMoE
-            )
+            and isinstance(experts_cls, type)
+            and issubclass(experts_cls, MuseSparkAiterRouteExperts)
         )
 
     def _pool(
@@ -417,7 +420,14 @@ class MuseSparkMoE(nn.Module):
     ) -> torch.Tensor:
         if self.pooler is not None:
             hidden_states, _ = self.pooler(hidden_states)
-        if isinstance(shard, UlyssesShard) and self._experts_take_expanded_input:
+        if (
+            isinstance(shard, UlyssesShard)
+            and self._experts_take_expanded_input
+            and issubclass(
+                self.experts.routed_experts.quant_method.experts_cls,
+                MuseSparkAiterMxfp4Experts,
+            )
+        ):
             return self._gather_mxfp4(hidden_states, shard)
         if shard is not None:
             hidden_states = shard.gather(hidden_states)
