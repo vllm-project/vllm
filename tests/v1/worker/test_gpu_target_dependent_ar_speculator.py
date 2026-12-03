@@ -919,6 +919,15 @@ def test_positions_tolerate_model_state_without_rope_state(monkeypatch):
     assert speculator._decode_positions(2, 2) is None
 
 
+def test_positions_tolerate_missing_model_state(monkeypatch):
+    speculator = _make_speculator(monkeypatch, torch.zeros(4, 3))
+    speculator.draft_model_config.uses_mrope = True
+    del speculator.model_state  # not set until the draft model is loaded
+
+    assert speculator._prefill_positions(4) is None
+    assert speculator._decode_positions(2, 2) is None
+
+
 def test_decode_positions_add_per_request_delta(monkeypatch):
     speculator = _make_speculator(monkeypatch, torch.zeros(4, 3))
     speculator.draft_model_config.uses_mrope = True

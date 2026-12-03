@@ -340,13 +340,15 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         return last_hidden_states, hidden_states
 
     def _mrope_rope_state(self):
-        # `ModelState` only exposes `rope_state` on the default state. The draft
+        # `model_state` is not set until the draft model is loaded, and `ModelState`
+        # only exposes `rope_state` on the default state. The draft
         # model (not the target) must be M-RoPE: a 1-D draft cannot consume
         # 3-axis positions. Under PCP the draft reads gathered local inputs
         # while `rope_state` is global, so keep the local 1-D positions.
         if self.pcp_manager is not None:
             return None
-        rope_state = getattr(self.model_state, "rope_state", None)
+        model_state = getattr(self, "model_state", None)
+        rope_state = getattr(model_state, "rope_state", None)
         if rope_state is None or not self.draft_model_config.uses_mrope:
             return None
         return rope_state
