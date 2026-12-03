@@ -147,7 +147,7 @@ def _nccl_init_info(url: str) -> NCCLTrainerInitInfo:
     )
 
 
-def _http_sender(url: str):
+def _http_sender(url: str, adapter: dict[str, torch.Tensor]):
     """Sender that puts the tensors in the request body; needs no engine."""
     client = HTTPVLLMWeightSyncClient(url, lora_adapter=LORA_ADAPTER)
 

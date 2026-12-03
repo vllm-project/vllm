@@ -1891,9 +1891,6 @@ class Worker(WorkerBase):
                 "start_weight_update must be called before update_weights."
             )
         lora_sink = self._weight_update_lora_sink
-        if lora_sink is None:
-            self._check_weight_transfer_engine()
-
         with set_current_vllm_config(self.vllm_config):
             try:
                 if isinstance(update_info, list):

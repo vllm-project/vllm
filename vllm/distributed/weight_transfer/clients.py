@@ -125,7 +125,7 @@ class HTTPVLLMWeightSyncClient:
                 self.update_weights(encode_lora_tensors(chunk))
                 chunk, size = {}, 0
             chunk[name] = tensor
-            size += tensor.nbytes
+            size += tensor.nbytes + len(name) + 128  # safetensors header entry
         if chunk:
             self.update_weights(encode_lora_tensors(chunk))
 
