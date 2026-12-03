@@ -255,7 +255,9 @@ services:
         target: /kv-tier-fs
         bind:
           create_host_path: false
-      - vllm-compile-cache-swift15-27b-v0340:/root/.cache/vllm
+      # Compile cache is per image: a new base needs its own volume (first boot
+      # recompiles everything). Roll back with the v0340 pair of values below.
+      - ${COMPILE_CACHE_VOLUME_SWIFT15:-vllm-compile-cache-swift15-27b-v0340}:/root/.cache/vllm
       - ${VLLM_LOG_PATH:-./../../../logs}:/logs
       - ./../../../middleware:/middleware:ro
       - ./../../../kv_tier:/opt/kv_tier:ro
@@ -512,6 +514,10 @@ services:
     restart: unless-stopped
 
 volumes:
+  # Pair the volume with the image: VLLM_IMAGE_SWIFT15=vllm-openai-nightly-3d7020db-fsadmit:v1
+  # goes with COMPILE_CACHE_VOLUME_SWIFT15=vllm-compile-cache-swift15-27b-nightly3d7020db
+  # (candidate, not deployed: PR #677); the defaults are the v0.34.0 pair in prod.
+  vllm-compile-cache-swift15-27b-nightly3d7020db:
   vllm-compile-cache-swift15-27b-v0340:
   vllm-compile-cache-swift15-27b-v0320: # kept: rollback volume for v0.32.0
   vllm-compile-cache-swift15-27b-v0310: # kept: rollback volume for v0.31.0

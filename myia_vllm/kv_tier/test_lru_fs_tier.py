@@ -14,6 +14,7 @@ touches is set explicitly below, so the test also serves as a checklist of the
 state ``submit_store`` depends on.
 """
 
+import inspect
 import os
 import tempfile
 import unittest
@@ -37,9 +38,29 @@ class FakeMapper:
 class FakePool:
     def __init__(self) -> None:
         self.enqueued: list[tuple] = []
+        self.finished: list[tuple] = []
 
     def enqueue_store(self, job_id, n_tasks, tasks) -> None:
         self.enqueued.append((job_id, n_tasks, list(tasks)))
+        self.finished.append((job_id, True, 0.0))
+
+    def get_finished(self):
+        out, self.finished = self.finished, []
+        return out
+
+
+class FakeLookupManager:
+    """Records the presence/miss bookkeeping the manager does on a store."""
+
+    def __init__(self) -> None:
+        self.marked_present: list[list] = []
+        self.marked_miss: list[list] = []
+
+    def mark_present(self, keys) -> None:
+        self.marked_present.append(list(keys))
+
+    def mark_miss(self, keys) -> None:
+        self.marked_miss.append(list(keys))
 
 
 def make_tier(base: str, skip_rewrite: bool = True) -> lru_fs_tier.TouchOnHitFsTier:
@@ -53,8 +74,16 @@ def make_tier(base: str, skip_rewrite: bool = True) -> lru_fs_tier.TouchOnHitFsT
     tier._written_keys = 0
     tier.file_mapper = FakeMapper(base)
     tier._pool = FakePool()
-    tier._store_job_keys = {}
+    # The upstream bookkeeping the override has to take part in: the job map
+    # the manager pops in get_finished_jobs(), the per-job block count, the
+    # load side, and the async lookup front end.
+    tier._store_jobs = {}
     tier._job_block_counts = {}
+    tier._load_job_keys = {}
+    tier._load_progress = {}
+    tier._lookup_manager = FakeLookupManager()
+    tier._block_size = 4096
+    tier.locality = None
     tier.events = []
     return tier
 
@@ -101,10 +130,43 @@ class SubmitStoreTest(unittest.TestCase):
         self.assertEqual(n_tasks, len(tasks))
         tasks[0]()  # the no-op must be callable and must not raise
         self.assertEqual(tier._job_block_counts[job.job_id], 0)
-        # The blocks ARE in the tier: the manager must still be told so.
-        self.assertEqual(tier._store_job_keys[job.job_id], ["a", "b"])
+        # The blocks ARE in the tier: the manager must still be told so, and
+        # it reads the job back from its own map in get_finished_jobs().
+        self.assertIs(tier._store_jobs[job.job_id], job)
+        self.assertEqual(list(tier._store_jobs[job.job_id].keys), ["a", "b"])
         self.assertEqual(tier._skipped_keys, 2)
         self.assertEqual(tier._written_keys, 0)
+
+    def test_finished_job_marks_the_blocks_present(self) -> None:
+        """The bookkeeping the all-present path owes the manager.
+
+        Upstream reads the job back from ``_store_jobs`` in
+        ``get_finished_jobs()`` to mark the keys present (a cached MISS for a
+        block that IS on disk must not survive) and to emit the stored event.
+        A job dropped from that map is silently forgotten -- which is what
+        happened while this module wrote to a ``_store_job_keys`` attribute
+        that upstream removed in v0.34.0.
+        """
+        tier = make_tier(self.base)
+        for k in ("a", "b"):
+            self._create(k)
+        job = make_job(["a", "b"])
+
+        tier.submit_store(job)
+        job_id, _n_tasks, tasks = tier._pool.enqueued[0]
+        tasks[0]()  # the no-op the pool would run
+
+        results = list(tier.get_finished_jobs())
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0].success)
+        # Nothing was written: 0 bytes on the nightly base, None on v0.34.0.
+        self.assertIn(results[0].transfer_bytes, (0, None))
+        # The blocks are known present, and the job is accounted for.
+        self.assertEqual(tier._lookup_manager.marked_present, [["a", "b"]])
+        self.assertEqual(tier._store_jobs, {})
+        self.assertEqual(tier._job_block_counts, {})
+        # The stored event carries the keys.
+        self.assertEqual([list(e.keys) for e in tier.events], [["a", "b"]])
 
     # -- nothing present ----------------------------------------------------
 
@@ -180,6 +242,24 @@ class SubmitStoreTest(unittest.TestCase):
         tier = make_tier(self.base)
         tier.submit_store(make_job([]))
         self.super_store.assert_called_once()
+
+
+class ConstructorContractTest(unittest.TestCase):
+    """The tier is built by upstream's factory from the connector config, so
+    the keys of that config must still name parameters of the base class."""
+
+    def test_prod_config_keys_bind_to_the_upstream_constructor(self) -> None:
+        params = inspect.signature(FileSystemTierManager.__init__).parameters
+        for name in ("root_dir", "n_read_threads", "n_write_threads"):
+            self.assertIn(
+                name, params, f"upstream renamed '{name}': the tier config must follow"
+            )
+
+    def test_override_forwards_all_arguments(self) -> None:
+        params = inspect.signature(lru_fs_tier.TouchOnHitFsTier.__init__).parameters
+        self.assertEqual(
+            list(params), ["self", "args", "kwargs"], "must not pin the base signature"
+        )
 
 
 if __name__ == "__main__":
