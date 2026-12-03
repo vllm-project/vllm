@@ -249,8 +249,7 @@ class Worker(WorkerBase):
         distributed_init_method: str,
         is_driver_worker: bool = False,
     ):
-        if not HAS_TRITON and not current_platform.uses_standalone_cpu_model_runner():
-            raise ValueError("vLLM's model runner requires Triton.")
+        self._validate_triton()
 
         super().__init__(
             vllm_config=vllm_config,
@@ -301,6 +300,11 @@ class Worker(WorkerBase):
 
         # Set on the worker that times engine iterations.
         self.iteration_timer = make_iteration_timer(vllm_config, rank)
+
+    def _validate_triton(self) -> None:
+        """Validate Triton availability for the runner used by this worker."""
+        if not HAS_TRITON and not current_platform.uses_standalone_cpu_model_runner():
+            raise ValueError("vLLM's model runner requires Triton.")
 
     def _validate_profiler_config(self) -> None:
         validate_worker_profiler_config(self.profiler_config)
@@ -1271,6 +1275,11 @@ class Worker(WorkerBase):
 
             trigger_inductor_lazy_init(self.device)
 
+        if current_platform.is_rocm():
+            from vllm._aiter_ops import rocm_aiter_ops
+
+            rocm_aiter_ops.log_untuned_gemm_shapes()
+
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
         self._maybe_activate_jit_monitor()
@@ -1579,6 +1588,12 @@ class Worker(WorkerBase):
             return self.model_runner.pool()
         return None
 
+    def next_kv_transfer_poll_time(self) -> float | None:
+        return self.model_runner.kv_connector.next_poll_time()
+
+    def poll_kv_transfers(self) -> None:
+        self.model_runner.kv_connector.poll()
+
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         return self.model_runner.take_draft_token_ids()
 
@@ -1677,10 +1692,12 @@ class Worker(WorkerBase):
             return repr(e)
         return None
 
-    def get_lora_slot_ids(self) -> list[int | None]:
+    # Called through the engine utility RPC in LoRA tests.
+    def get_lora_slot_ids(self) -> list[int | None]:  # unref: ignore[unused-method]
         return self.model_runner.lora_manager.get_slot_ids()
 
-    def prepare_dp_loras(
+    # Both methods are dispatched by DPLoRACoordinator._worker_errors.
+    def prepare_dp_loras(  # unref: ignore[unused-method]
         self, payload: bytes, extra_requests: list[LoRARequest] | None = None
     ) -> str | None:
         try:
@@ -1690,7 +1707,7 @@ class Worker(WorkerBase):
             return f"{type(exc).__name__}: {exc}"
         return None
 
-    def commit_dp_loras(self) -> str | None:
+    def commit_dp_loras(self) -> str | None:  # unref: ignore[unused-method]
         try:
             self.model_runner.lora_manager.commit_dp_loras()
         except Exception as exc:

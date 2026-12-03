@@ -11,7 +11,7 @@ use serde::Deserialize;
 use thiserror_ext::AsReport as _;
 use tracing::{info, warn};
 
-use crate::{Result, Tokenizer, parse_checkpoint_json};
+use crate::{AddedTokens, Result, Tokenizer, parse_checkpoint_json};
 
 /// Default regex pattern used when loading tiktoken from a BPE file. This is
 /// the same `cl100k_base` pattern that HuggingFace transformers uses as its
@@ -143,6 +143,9 @@ struct TokenMetadata {
     /// Reserved-slot placeholders are not in this set (they default to
     /// special and get skipped).
     non_special_added_ids: FxHashSet<u32>,
+    /// Spellings of `non_special_added_ids`, the tokens
+    /// [`AddedTokens::NonSpecial`] still matches.
+    non_special_added_tokens: Vec<String>,
     /// Raw token string by token id. Base BPE tokens are represented with
     /// lossy UTF-8, matching decode behavior for byte sequences that are not
     /// valid UTF-8 on their own.
@@ -411,11 +414,13 @@ impl LoadedTiktokenConfig {
                 Default::default(),
             );
         let mut non_special_added_ids: FxHashSet<u32> = FxHashSet::default();
+        let mut non_special_added_tokens = Vec::new();
         for id in num_base_tokens..reserved_end {
             let name = match added_tokens_by_id.get(&id) {
                 Some(token) => {
                     if !token.special {
                         non_special_added_ids.insert(id);
+                        non_special_added_tokens.push(token.content.clone());
                     }
                     token.content.clone()
                 }
@@ -444,6 +449,7 @@ impl LoadedTiktokenConfig {
                 num_base_tokens,
                 vocab_upper_bound: reserved_end,
                 non_special_added_ids,
+                non_special_added_tokens,
                 token_by_id,
             },
             pattern,
@@ -452,19 +458,34 @@ impl LoadedTiktokenConfig {
 }
 
 impl Tokenizer for TiktokenTokenizer {
-    fn encode(&self, text: &str, _add_special_tokens: bool) -> Result<Vec<u32>> {
+    fn encode_with(
+        &self,
+        text: &str,
+        _add_special_tokens: bool,
+        added_tokens: AddedTokens,
+    ) -> Result<Vec<u32>> {
         // Tiktoken does not have a separate add_special_tokens toggle; both
         // backends recognize registered special tokens in the input.
-        Ok(match &self.backend {
-            Backend::Riptoken(backend) => backend.encode(text),
-            Backend::TiktokenRs(backend) => backend.encode(text),
-        })
-    }
-
-    fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>> {
-        Ok(match &self.backend {
-            Backend::Riptoken(backend) => backend.inner.encode_ordinary(text),
-            Backend::TiktokenRs(backend) => backend.inner.encode_ordinary(text),
+        Ok(match added_tokens {
+            AddedTokens::All => match &self.backend {
+                Backend::Riptoken(backend) => backend.encode(text),
+                Backend::TiktokenRs(backend) => backend.encode(text),
+            },
+            AddedTokens::NonSpecial => {
+                // Every added token is registered as a tiktoken special token,
+                // so allow only the ones not flagged `special`.
+                // TODO: avoid collecting `allowed_special` every time this method is called.
+                let allowed_special: HashSet<&str> =
+                    self.metadata.non_special_added_tokens.iter().map(String::as_str).collect();
+                match &self.backend {
+                    Backend::Riptoken(backend) => backend.inner.encode(text, &allowed_special),
+                    Backend::TiktokenRs(backend) => backend.inner.encode(text, &allowed_special).0,
+                }
+            }
+            AddedTokens::None => match &self.backend {
+                Backend::Riptoken(backend) => backend.inner.encode_ordinary(text),
+                Backend::TiktokenRs(backend) => backend.inner.encode_ordinary(text),
+            },
         })
     }
 
@@ -550,7 +571,7 @@ mod tests {
         CL100K_BASE_PATTERN, KIMI_PATTERN, TiktokenModelConfig, TiktokenTokenizer,
         TiktokenTokenizerConfig, detect_bpe_pattern,
     };
-    use crate::Tokenizer;
+    use crate::{AddedTokens, Tokenizer};
 
     macro_rules! config_json {
         ($($json:tt)+) => {
@@ -761,7 +782,7 @@ mod tests {
     }
 
     #[test]
-    fn tiktoken_ordinary_bypasses_every_registered_added_token() {
+    fn tiktoken_added_token_policies_select_registered_tokens() {
         let dir = tempfile::tempdir().expect("create temp dir");
         let bpe_path = write_synthetic_bpe_file(dir.path());
         fs::write(
@@ -790,6 +811,14 @@ mod tests {
                 vec![259]
             );
             assert_eq!(backend.encode_ordinary(input).unwrap(), expected);
+
+            let mut non_special = b"<|im_end|>".map(u32::from).to_vec();
+            non_special.push(258);
+            non_special.extend(b"<|reserved_token_259|>".map(u32::from));
+            assert_eq!(
+                backend.encode_with(input, false, AddedTokens::NonSpecial).unwrap(),
+                non_special
+            );
         }
     }
 

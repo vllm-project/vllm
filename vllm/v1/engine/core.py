@@ -30,6 +30,8 @@ from vllm.distributed import (
     cleanup_dist_env_and_memory,
     stateless_destroy_torch_distributed_process_group,
 )
+from vllm.distributed.aux_output_connector.connector import send_listed_abort_outputs
+from vllm.distributed.aux_output_connector.params import prepare_object_request
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
@@ -1041,6 +1043,10 @@ class EngineCore:
                     reset_connector=reset_connector, reset_mm_cache=reset_mm_cache
                 )
                 self._set_kv_cache_reclaimable(True)
+            if self.vllm_config.aux_output_config.enabled:
+                aux_connector = self.scheduler.aux_output_connector  # type: ignore
+                if (metadata := aux_connector.flush_metadata()) is not None:
+                    self.collective_rpc("flush_aux_output", args=(metadata,))
             if preparing:
                 self.release_kv_cache_memory()
                 self.collective_rpc("checkpoint_prepare")
@@ -1326,6 +1332,8 @@ class EngineCore:
                 warn_watermarking_override()
             params.watermarking = True
 
+        if self.vllm_config.aux_output_config.object_key_prefix is not None:
+            prepare_object_request(self.vllm_config, request)
         frontend_hashes = frontend_block_hashes(request, self.prefix_hash_config)
         req = Request.from_engine_core_request(
             request, self.request_block_hasher, frontend_hashes
@@ -2242,6 +2250,10 @@ class EngineCoreProc(EngineCore):
             allow_missing_mm_embeddings=(
                 mm_config is not None and mm_config.allow_missing_mm_embeddings
             ),
+            is_kv_consumer=(
+                self.vllm_config.kv_transfer_config is not None
+                and self.vllm_config.kv_transfer_config.is_kv_consumer
+            ),
             max_mm_embeds_per_request=getattr(
                 self.scheduler, "max_mm_embeds_per_request", None
             ),
@@ -2637,6 +2649,8 @@ class EngineCoreProc(EngineCore):
         self._send_finish_outputs_to_client(req_ids, client_index, FinishReason.ERROR)
 
     def _send_abort_outputs(self, aborted_reqs: list[Request]) -> None:
+        if self.vllm_config.aux_output_config.enabled:
+            aborted_reqs = send_listed_abort_outputs(aborted_reqs, self.output_queue)
         # TODO(nick) this will be moved inside the scheduler
         if aborted_reqs:
             # Map client_index to list of request_ids that belong to that client.
