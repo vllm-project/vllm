@@ -174,7 +174,7 @@ class Mxfp4MoeBackend(Enum):
     # W4A16: aiter Triton moe_gemm_a16w4 kernel (gfx942/gfx950/gfx1250)
     AITER_TRITON_MXFP4_BF16 = "AITER_TRITON_MXFP4_BF16"
     # W4A16: the same kernel on the checkpoint layout, activation unfused
-    # (gfx942; gfx950 should use its FP8/FP4 matrix cores instead)
+    # (gfx942/gfx950)
     AITER_TRITON_MXFP4_BF16_UNFUSED = "AITER_TRITON_MXFP4_BF16_UNFUSED"
     AITER_MXFP4_FP8 = "AITER_MXFP4_FP8"  # W4A8: triton kernel
     AITER_MXFP4_MXFP4 = "AITER_MXFP4_MXFP4"  # W4A4: CK kernel (gfx950)

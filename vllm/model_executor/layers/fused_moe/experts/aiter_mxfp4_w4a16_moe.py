@@ -534,9 +534,9 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
     def _supports_current_device() -> bool:
         if not rocm_aiter_ops.is_enabled():
             return False
-        from vllm.platforms.rocm import on_gfx942
+        from vllm.platforms.rocm import on_gfx942, on_gfx950
 
-        return on_gfx942()
+        return on_gfx942() or on_gfx950()
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
@@ -624,9 +624,10 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
         num_tokens, top_k = topk_ids.shape
         num_local_experts = w1.shape[0]
         num_gates = num_tokens * top_k
+        # As aiter's routing(): global experts, so EP does not inflate block_m.
         block_m = max(
             16,
-            min(triton.next_power_of_2(max(1, num_gates // num_local_experts)), 128),
+            min(triton.next_power_of_2(max(1, num_gates // global_num_experts)), 128),
         )
         expt_data_bufs = _compute_expt_data_internal(
             num_local_experts, num_gates, block_m, hidden_states.device
@@ -665,6 +666,7 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
             self.w1_scale.transpose(1, 2),
             routing_data=routing_data,
             gather_indx=gather_indx,
+            backend="triton",
         )
         act = _resize_cache(
             workspace2,
@@ -679,6 +681,7 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
             None,
             self.w2_scale.transpose(1, 2),
             routing_data=routing_data,
+            backend="triton",
         )
         permuted_idx = torch.where(gate_valid.bool(), scatter_indx, -1).view(
             num_tokens, top_k

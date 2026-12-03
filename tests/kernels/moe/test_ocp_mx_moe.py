@@ -3286,8 +3286,8 @@ def enable_rocm_aiter(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.mark.skipif(
-    not (ROCM_GFX942 and is_aiter_found_and_supported()),
-    reason="aiter W4A16 experts need gfx942 with aiter",
+    not ((ROCM_GFX942 or ROCM_GFX950) and is_aiter_found_and_supported()),
+    reason="aiter W4A16 experts need gfx942 or gfx950 with aiter",
 )
 @pytest.mark.usefixtures("enable_rocm_aiter")
 @pytest.mark.parametrize("num_tokens", [1, 7, 128])
@@ -3449,8 +3449,8 @@ def test_aiter_w4a16_experts_match_emulation(
 
 
 @pytest.mark.skipif(
-    not (ROCM_GFX942 and is_aiter_found_and_supported()),
-    reason="aiter W4A16 experts need gfx942 with aiter",
+    not ((ROCM_GFX942 or ROCM_GFX950) and is_aiter_found_and_supported()),
+    reason="aiter W4A16 experts need gfx942 or gfx950 with aiter",
 )
 @pytest.mark.usefixtures("enable_rocm_aiter")
 @torch.inference_mode()

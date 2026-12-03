@@ -26,11 +26,11 @@ pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="Ergo needs a GPU"
 )
 
-ROCM_GFX942 = False
+ROCM_AITER_W4A16 = False
 if current_platform.is_rocm():
-    from vllm.platforms.rocm import on_gfx942
+    from vllm.platforms.rocm import on_gfx942, on_gfx950
 
-    ROCM_GFX942 = on_gfx942()
+    ROCM_AITER_W4A16 = on_gfx942() or on_gfx950()
 
 CONFIG = {
     "architectures": ["ErgoForCausalLM"],
@@ -398,7 +398,9 @@ def test_prompt_logprobs_match_torch_reference(
     )
 
 
-@pytest.mark.skipif(not ROCM_GFX942, reason="aiter W4A16 experts are gfx942-only")
+@pytest.mark.skipif(
+    not ROCM_AITER_W4A16, reason="aiter W4A16 experts are gfx942/gfx950-only"
+)
 @pytest.mark.parametrize("enforce_eager", [True, False])
 def test_mxfp4_prompt_logprobs_match_torch_reference(
     vllm_runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enforce_eager: bool
