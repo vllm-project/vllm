@@ -1002,6 +1002,33 @@ def test_run_model_uses_explicit_positions(monkeypatch):
     assert torch.equal(seen["positions"], positions)
 
 
+def test_run_model_consumes_next_draft_positions(monkeypatch):
+    hidden = torch.full((4, 3), 1.0)
+    speculator = _make_speculator(monkeypatch, hidden)
+    positions = torch.arange(3 * 4, dtype=torch.int64).reshape(3, 4)
+    speculator._next_draft_positions = positions
+
+    seen = {}
+
+    def _forward(**kwargs):
+        seen.update(kwargs)
+        return hidden
+
+    speculator.model = Mock(side_effect=_forward)
+    speculator._run_model(
+        4,
+        attn_metadata=None,
+        slot_mappings=None,
+        num_tokens_across_dp=None,
+        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+    )
+
+    # _prefill/_decode set this attribute so out-of-tree _run_model overrides
+    # with a narrower signature keep working.
+    assert torch.equal(seen["positions"], positions)
+    assert speculator._next_draft_positions is None
+
+
 def test_run_model_defaults_to_input_positions(monkeypatch):
     hidden = torch.full((4, 3), 1.0)
     speculator = _make_speculator(monkeypatch, hidden)

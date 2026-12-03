@@ -312,6 +312,10 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 )
                 inputs_embeds = self.inputs_embeds[:num_tokens]
 
+            next_positions = getattr(self, "_next_draft_positions", None)
+            self._next_draft_positions = None
+            if positions is None:
+                positions = next_positions
             if positions is None:
                 positions = input_buffers.positions[:num_tokens]
             model_inputs = dict(
@@ -403,6 +407,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         sample_src_positions = positions + 1
         idx_mapping = self.idx_mapping[:num_reqs]
 
+        self._next_draft_positions = self._prefill_positions(num_tokens)
         last_hidden_states, hidden_states = self._run_model(
             num_tokens,
             attn_metadata,
@@ -410,7 +415,6 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             num_tokens_across_dp=num_tokens_across_dp,
             cudagraph_runtime_mode=cudagraph_runtime_mode,
             mm_inputs=mm_inputs,
-            positions=self._prefill_positions(num_tokens),
         )
         if self.pcp_manager is not None:
             last_hidden_states, hidden_states = self.pcp_manager.restore_draft_prefill(
@@ -451,13 +455,15 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
 
         idx_mapping = self.idx_mapping[:num_reqs]
         # Run the draft model forward pass.
+        self._next_draft_positions = self._decode_positions(
+            num_reqs, num_tokens_padded
+        )
         last_hidden_states, hidden_states = self._run_model(
             num_tokens_padded,
             attn_metadata,
             slot_mappings,
             num_tokens_across_dp,
             cudagraph_runtime_mode,
-            positions=self._decode_positions(num_reqs, num_tokens_padded),
         )
 
         # Sample the draft tokens.
