@@ -408,10 +408,10 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         intermediate_cache3 = _resize_cache(workspace2, (num_tokens, top_k_num, K))
         hooked = self._uses_post_gemm2_hook(num_tokens)
         defer = (hooked or self.defer_finalize) and num_tokens > 0
-        if defer and (apply_router_weight_on_input or self._lora_context is not None):
+        if defer and apply_router_weight_on_input:
             raise NotImplementedError(
-                "Deferred finalize needs unweighted GEMM2 rows; it supports neither "
-                "router weights on the input nor LoRA."
+                "Deferred finalize needs unweighted GEMM2 rows; it does not "
+                "support router weights on the input."
             )
 
         # Under EP, drop the top-k slots routed to remote experts at alignment
@@ -779,6 +779,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                     w2=w2,
                     top_k_num=top_k_num,
                     add_inputs=False,
+                    mul_routed_weight=not defer,
                 )
 
             assert lora_context.events is not None
@@ -806,6 +807,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                     w1=w1,
                     w2=w2,
                     top_k_num=top_k_num,
+                    mul_routed_weight=not defer,
                 )
 
         if defer:

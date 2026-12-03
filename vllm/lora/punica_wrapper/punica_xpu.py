@@ -742,6 +742,8 @@ class PunicaWrapperXPU(PunicaWrapperBase):
         use_tuned_config: bool,
         add_inputs: bool = True,
         row_map: torch.Tensor | None = None,
+        *,
+        mul_routed_weight: bool = True,
     ) -> None:
         import functools
 
@@ -820,7 +822,7 @@ class PunicaWrapperXPU(PunicaWrapperBase):
             shrink_config,
             expand_config,
             adapter_enabled,
-            True,  # mul_routed_weight
+            mul_routed_weight,
             fully_sharded=fully_sharded,
             offset=offset,
             token_lora_mapping=token_lora_mapping,
