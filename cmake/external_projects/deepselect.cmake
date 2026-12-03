@@ -29,7 +29,7 @@ endif()
 FetchContent_MakeAvailable(deepselect)
 message(STATUS "DeepSelect is available at ${deepselect_SOURCE_DIR}")
 
-# DeepSelect kernels require CUDA 12.9+; 10.0f (family) covers SM100 and SM103.
+# DeepSelect uses the SM100 family target, which requires CUDA 12.9+.
 set(DEEPSELECT_SUPPORT_ARCHS)
 if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.9)
     list(APPEND DEEPSELECT_SUPPORT_ARCHS "10.0f")

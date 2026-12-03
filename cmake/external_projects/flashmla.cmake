@@ -53,22 +53,15 @@ if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.3)
     list(APPEND SUPPORT_ARCHS "9.0a")
 endif()
 if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.9)
-    # CUDA 12.9 introduced family-specific CUDA targets.
+    # The pinned CUTLASS enables SM100 MMA for __CUDA_ARCH__ == 1000.
+    # The SM100 family target also covers Rubin.
     list(APPEND SUPPORT_ARCHS "10.0f")
-    if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.4)
-        list(APPEND SUPPORT_ARCHS "10.7f")
-    endif()
 elseif(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8)
     list(APPEND SUPPORT_ARCHS "10.0a")
 endif()
 
 
 cuda_archs_loose_intersection(FLASH_MLA_ARCHS "${SUPPORT_ARCHS}" "${CUDA_ARCHS}")
-# FlashMLA's pinned CUTLASS enables the SM100 MMA path when __CUDA_ARCH__
-# is 1000. Reuse the compatible SM100 family cubin on Rubin.
-list(TRANSFORM FLASH_MLA_ARCHS REPLACE "^10[.]7[af]?$" "10.0f")
-list(REMOVE_DUPLICATES FLASH_MLA_ARCHS)
-
 if(FLASH_MLA_ARCHS)
     message(STATUS "FlashMLA CUDA architectures: ${FLASH_MLA_ARCHS}")
     set(VLLM_FLASHMLA_GPU_FLAGS ${VLLM_GPU_FLAGS})
