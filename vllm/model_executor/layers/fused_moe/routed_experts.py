@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import torch
 
-from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.distributed.eplb.eplb_state import EplbLayerState, EplbState
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.fused_moe.config import (
@@ -89,6 +89,8 @@ class RoutedExperts(PluggableLayer):
 
     # Hash-routing table, owned by the gate.
     hash_indices_table: torch.Tensor | None = None
+    # The router's EPLB state, registered once EPLB starts.
+    eplb_state: EplbLayerState | None = None
 
     def __init__(
         self,
@@ -710,6 +712,37 @@ class RoutedExperts(PluggableLayer):
     ) -> bool: ...
 
     def weight_loader(
+        self,
+        param: torch.nn.Parameter,
+        loaded_weight: torch.Tensor,
+        weight_name: str,
+        shard_id: str,
+        expert_id: int,
+        return_success: bool = False,
+    ) -> bool | None:
+        args = (param, loaded_weight, weight_name, shard_id)
+        slots = self._eplb_slots(expert_id)
+        if slots is None:
+            return self._load_expert_weight(*args, expert_id, return_success)
+        loaded = [self._load_expert_weight(*args, slot, True) for slot in slots]
+        return any(loaded) if return_success else None
+
+    def _eplb_slots(self, expert_id: int) -> list[int] | None:
+        """The physical slots that currently hold routed expert `expert_id`
+        once EPLB may have moved experts; None loads `expert_id` as given."""
+        state = self.eplb_state
+        if state is None or state.logical_to_physical_map is None:
+            return None  # cold start: the initial placement
+        if expert_id is None:
+            return None  # gpt-oss MXFP4 loads all experts at once
+        if expert_id >= self.moe_config.num_experts:
+            return None  # fused shared expert
+        if expert_id >= self.moe_config.num_logical_experts:
+            return []  # redundant slot: filled from its logical expert's entry
+        slots = state.logical_to_physical_map[expert_id]
+        return slots[slots >= 0].tolist()
+
+    def _load_expert_weight(
         self,
         param: torch.nn.Parameter,
         loaded_weight: torch.Tensor,

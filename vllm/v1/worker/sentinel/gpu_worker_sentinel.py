@@ -276,7 +276,6 @@ class WorkerSentinel:
                 model_runner.model,
                 self.worker.vllm_config,
                 reassignments,
-                p2l,
             )
 
         logger.info(
