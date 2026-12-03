@@ -25,10 +25,9 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest -v -s entrypoints/unit_tests &&
-    pytest -v -s entrypoints/common &&
-    pytest -v -s entrypoints/rl/weight_transfer'
+    'pytest -v -s tests/entrypoints/unit_tests &&
+    pytest -v -s tests/entrypoints/common &&
+    pytest -v -s tests/entrypoints/rl/weight_transfer'
 
 - label: ":intel: (BMG) Entrypoints Integration (LLM)"
   key: entrypoints-integration-llm-intel
@@ -47,14 +46,13 @@ steps:
   - tests/entrypoints/llm
   commands:
   - export PYTEST_ADDOPTS="--num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB"
-  - cd tests
   - >-
     pytest -v -s
-    entrypoints/llm
-    --ignore=entrypoints/llm/test_generate.py
-    --ignore=entrypoints/llm/test_collective_rpc.py
-    --ignore=entrypoints/llm/offline_mode
-  - pytest -v -s entrypoints/llm/test_generate.py
+    tests/entrypoints/llm
+    --ignore=tests/entrypoints/llm/test_generate.py
+    --ignore=tests/entrypoints/llm/test_collective_rpc.py
+    --ignore=tests/entrypoints/llm/offline_mode
+  - pytest -v -s tests/entrypoints/llm/test_generate.py
   parallelism: 2
 
 - label: ":intel: (BMG) Entrypoints Offline Mode"
@@ -72,8 +70,7 @@ steps:
   - vllm/
   - tests/entrypoints/llm
   commands:
-  - cd tests
-  - pytest -v -s entrypoints/llm/offline_mode
+  - pytest -v -s tests/entrypoints/llm/offline_mode
 
 - label: ":intel: (BMG) Entrypoints Integration (API Server)"
   key: entrypoints-integration-api-server-intel
@@ -98,16 +95,15 @@ steps:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
-    cd tests &&
     pytest -v -s
-    entrypoints/serve
-    --ignore=entrypoints/serve/dev/rpc &&
+    tests/entrypoints/serve
+    --ignore=tests/entrypoints/serve/dev/rpc &&
     pytest -v -s
-    entrypoints/rl
-    --ignore=entrypoints/rl/weight_transfer
-    --ignore=entrypoints/rl/return_routed_experts/test_openai_api.py
-    --ignore=entrypoints/rl/weight_transfer_metrics &&
-    PYTHONPATH=/vllm-workspace pytest -v -s entrypoints/serve/dev/rpc'
+    tests/entrypoints/rl
+    --ignore=tests/entrypoints/rl/weight_transfer
+    --ignore=tests/entrypoints/rl/return_routed_experts/test_openai_api.py
+    --ignore=tests/entrypoints/rl/weight_transfer_metrics &&
+    PYTHONPATH=/vllm-workspace pytest -v -s tests/entrypoints/serve/dev/rpc'
 
 - label: ":intel: (BMG) Entrypoints Integration (API Server Scale Out)"
   key: entrypoints-integration-api-server-scale-out-intel
@@ -131,8 +127,7 @@ steps:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
-    cd tests &&
-    pytest -v -s entrypoints/scale_out'
+    pytest -v -s tests/entrypoints/scale_out'
 
 - label: ":intel: (BMG) Entrypoints Integration (API Server Generate)"
   key: entrypoints-integration-api-server-generate-intel
@@ -155,16 +150,15 @@ steps:
   - tests/entrypoints/anthropic
   - tests/entrypoints/cohere
   commands:
-  - cd tests
   - >-
     pytest -v -s
-    tool_use
+    tests/tool_use
     --deselect="tests/tool_use/test_chat_completions.py::test_chat_completion_with_tools[granite-3.0-8b]"
     --deselect="tests/tool_use/test_chat_completions.py::test_chat_completion_with_tools[llama3.2]"
-  - pytest -v -s entrypoints/tool_parsers
-  - pytest -v -s entrypoints/generate
-  - pytest -v -s entrypoints/anthropic
-  - pytest -v -s entrypoints/cohere
+  - pytest -v -s tests/entrypoints/tool_parsers
+  - pytest -v -s tests/entrypoints/generate
+  - pytest -v -s tests/entrypoints/anthropic
+  - pytest -v -s tests/entrypoints/cohere
 
 - label: ":intel: (BMG) Entrypoints Integration (Responses API)"
   key: entrypoints-integration-responses-api-intel
@@ -181,8 +175,7 @@ steps:
   - "!vllm/distributed/kv_transfer/"
   - tests/entrypoints/openai/responses
   commands:
-  - cd tests
-  - pytest -v -s entrypoints/openai/responses
+  - pytest -v -s tests/entrypoints/openai/responses
 
 - label: ":intel: (BMG) OpenAI API Correctness"
   key: openai-api-correctness-intel
@@ -204,8 +197,7 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest -v -s entrypoints/openai/correctness/'
+    'pytest -v -s tests/entrypoints/openai/correctness/'
 
 - label: ":intel: (BMG) Entrypoints Launchers"
   key: entrypoints-launchers-intel
@@ -222,8 +214,7 @@ steps:
   - vllm/utils/flashinfer.py
   - tests/entrypoints/launchers
   commands:
-  - cd tests
-  - pytest -v -s entrypoints/launchers
+  - pytest -v -s tests/entrypoints/launchers
 
 - label: ":intel: (BMG) Entrypoints Integration (OpenAI API completion)"
   key: entrypoints-integration-openai-completion-intel
@@ -248,16 +239,15 @@ steps:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
-    cd tests &&
     pytest -v -s
-    entrypoints/openai/completion
-    --ignore=entrypoints/openai/completion/test_tensorizer_entrypoint.py &&
+    tests/entrypoints/openai/completion
+    --ignore=tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py &&
     pytest -v -s
-    entrypoints/openai
-    --ignore=entrypoints/openai/completion
-    --ignore=entrypoints/openai/chat_completion
-    --ignore=entrypoints/openai/responses
-    --ignore=entrypoints/openai/correctness'
+    tests/entrypoints/openai
+    --ignore=tests/entrypoints/openai/completion
+    --ignore=tests/entrypoints/openai/chat_completion
+    --ignore=tests/entrypoints/openai/responses
+    --ignore=tests/entrypoints/openai/correctness'
 
 - label: ":intel: (BMG) Entrypoints Integration (Pooling)"
   key: entrypoints-integration-pooling-intel
@@ -275,9 +265,8 @@ steps:
   - tests/entrypoints/pooling
   commands:
   - export PYTEST_ADDOPTS="--num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB"
-  - cd tests
   - >-
-    pytest -v -s entrypoints/pooling
+    pytest -v -s tests/entrypoints/pooling
     --deselect=tests/entrypoints/pooling/token_embed/test_offline.py::test_bge_m3_late_chunking_keeps_special_tokens
     --deselect=tests/entrypoints/pooling/token_embed/test_offline.py::test_nomic_late_chunking_without_special_tokens
   parallelism: 4
