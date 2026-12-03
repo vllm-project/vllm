@@ -291,6 +291,7 @@ class DeepseekOCRForCausalLM(
         config: DeepseekVLV2Config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         multimodal_config = vllm_config.model_config.multimodal_config
+        assert multimodal_config is not None
 
         self.config = config
         self.model_config = vllm_config.model_config
