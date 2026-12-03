@@ -185,7 +185,7 @@ def test_env_override_above_computed_is_respected_without_warning(monkeypatch):
 
 
 def test_prims_ts_shardq_reserves_the_rank_slice():
-    """A prims_ts ShardQ step attends cdiv(T, tp) + 2 * max_num_seqs tokens
+    """A prims_ts ShardQ step attends cdiv(T, qp) + 2 * max_num_seqs tokens
     with every head; the profile reservation covers that slice, not all T
     tokens with every head."""
     impl = object.__new__(fi.FlashInferMLASparseImpl)
@@ -207,7 +207,7 @@ def test_prims_ts_shardq_reserves_the_rank_slice():
             "get_current_vllm_config",
             return_value=SimpleNamespace(scheduler_config=scheduler),
         ),
-        patch.object(fi, "get_tensor_model_parallel_world_size", return_value=8),
+        patch.object(fi, "get_pcp_group", return_value=SimpleNamespace(world_size=8)),
         patch.object(fi.torch, "empty", side_effect=lambda n, **_: reserved.append(n)),
     ):
         impl.reserve_workspace()
