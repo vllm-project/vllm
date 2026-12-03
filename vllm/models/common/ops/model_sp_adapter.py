@@ -7,6 +7,7 @@ from collections.abc import Callable
 
 from torch import nn
 
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.comm_hook import (
     CommHook,
@@ -18,11 +19,18 @@ from vllm.model_executor.layers.sp_hooks import SPProjectionHook
 from vllm.models.common.ops.sp_linear import configure_sp_projection
 
 
+def _get_sp_num_tokens() -> int | None:
+    if not is_forward_context_available():
+        return None
+    batch_descriptor = get_forward_context().batch_descriptor
+    return batch_descriptor.num_tokens if batch_descriptor is not None else None
+
+
 class SPRuntime:
     """Register model modules with the common SP execution machinery."""
 
-    def __init__(self, sp_num_tokens: Callable[[], int | None]) -> None:
-        self.sp_num_tokens = sp_num_tokens
+    def __init__(self, sp_num_tokens: Callable[[], int | None] | None = None) -> None:
+        self.sp_num_tokens = sp_num_tokens or _get_sp_num_tokens
         self._registered_modules: set[nn.Module] = set()
 
     def _check_not_registered(self, module: nn.Module) -> None:
@@ -59,11 +67,19 @@ class SPRuntime:
     def register_model(
         self,
         model: nn.Module,
+        model_arch: str | None = None,
         *,
         pre_hook: PreCommHook | None = None,
         post_hook: PostCommHook | None = None,
     ) -> None:
-        """Attach model-level SP input/output hooks through `CommHook`."""
+        """Apply a registered adapter or attach model-level SP hooks."""
+        if model_arch is not None:
+            if pre_hook is not None or post_hook is not None:
+                raise ValueError("model_arch cannot be combined with model-level hooks")
+            adapter_cls = MODEL_SP_ADAPTERS.get(model_arch)
+            if adapter_cls is not None:
+                adapter_cls().apply(model, self)
+            return
         self.register_module(model, pre_hook=pre_hook, post_hook=post_hook)
 
 

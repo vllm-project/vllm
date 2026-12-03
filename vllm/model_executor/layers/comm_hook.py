@@ -3,6 +3,7 @@
 
 import inspect
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -39,6 +40,10 @@ PreCommHook = Callable[
 ]
 PostCommHook = Callable[[nn.Module, SPExecutionContext, Any], Any]
 
+_current_context: ContextVar[SPExecutionContext | None] = ContextVar(
+    "sp_execution_context", default=None
+)
+
 
 class CommHook:
     """Wrap a module forward with per-call communication hooks."""
@@ -59,7 +64,6 @@ class CommHook:
         self._post_hook: PostCommHook | None = None
         self._sp_num_tokens: Callable[[], int | None] | None = None
         self._configured = False
-        self._using_default = False
 
     @classmethod
     def install(cls, module: nn.Module) -> "CommHook":
@@ -68,49 +72,44 @@ class CommHook:
         object.__setattr__(module, "forward", comm_hook)
         return comm_hook
 
-    def configure_default(self, hook: Any) -> None:
-        if self._configured:
-            raise RuntimeError("Communication hooks are already configured")
-        self._pre_hook = hook.pre
-        self._post_hook = hook.post
-        self._configured = True
-        self._using_default = True
-
     def configure(
         self,
         pre_hook: PreCommHook | None,
         post_hook: PostCommHook | None,
         sp_num_tokens: Callable[[], int | None],
     ) -> None:
-        if self._configured and not self._using_default:
+        if self._configured:
             raise RuntimeError("SP communication hooks are already configured")
-        if self._using_default:
-            if pre_hook is None:
-                pre_hook = self._pre_hook
-            if post_hook is None:
-                post_hook = self._post_hook
         self._pre_hook = pre_hook
         self._post_hook = post_hook
         self._sp_num_tokens = sp_num_tokens
         self._configured = True
-        self._using_default = False
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        parent = _current_context.get()
         num_tokens = self._sp_num_tokens() if self._sp_num_tokens else None
-        context = SPExecutionContext(num_tokens=num_tokens)
+        if num_tokens is None and parent is not None:
+            num_tokens = parent.num_tokens
+        context = SPExecutionContext(
+            num_tokens=num_tokens,
+            sp_active=parent is not None and parent.sp_active,
+        )
+        token = _current_context.set(context)
+        try:
+            if self._pre_hook is not None:
+                result = self._pre_hook(self.module, context, args, kwargs)
+            else:
+                result = None
+            if result is not None:
+                args, kwargs = result
 
-        if self._pre_hook is not None:
-            result = self._pre_hook(self.module, context, args, kwargs)
-        else:
-            result = None
-        if result is not None:
-            args, kwargs = result
+            if self._forward_accepts_context:
+                kwargs = {**kwargs, "_sp_execution_context": context}
+            output = self.module_forward(*args, **kwargs)
 
-        if self._forward_accepts_context:
-            kwargs = {**kwargs, "_sp_execution_context": context}
-        output = self.module_forward(*args, **kwargs)
-
-        if self._post_hook is not None:
-            result = self._post_hook(self.module, context, output)
-            return output if result is None else result
-        return output
+            if self._post_hook is not None:
+                result = self._post_hook(self.module, context, output)
+                return output if result is None else result
+            return output
+        finally:
+            _current_context.reset(token)

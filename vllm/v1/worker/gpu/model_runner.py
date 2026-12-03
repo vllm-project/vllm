@@ -70,6 +70,7 @@ from vllm.model_executor.offloader import (
     set_offloader,
 )
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+from vllm.models.common.ops.model_sp_adapter import SPRuntime
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.encoder_budget import (
     MultiModalBudget,
@@ -431,6 +432,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.model = self.load_lora_model(
                     self.model, self.vllm_config, self.device
                 )
+            SPRuntime().register_model(self.model, self.model_config.architecture)
 
             if self.use_aux_hidden_state_outputs:
                 assert self.speculative_config is not None
@@ -446,6 +448,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     log_layer_backends(
                         self.speculator.model,
                         self.speculative_config.draft_model_config,
+                    )
+                    SPRuntime().register_model(
+                        self.speculator.model,
+                        self.speculative_config.draft_model_config.architecture,
                     )
                     # The drafter never runs its MoE layers in this mode.
                     if not self.speculative_config.prefill_context_kv_only:

@@ -131,7 +131,7 @@ def test_registered_adapter_applies_after_model_construction(dist_init, monkeypa
 
     adapter_cls = MODEL_SP_ADAPTERS.get("TestForCausalLM")
     assert adapter_cls is Adapter
-    adapter_cls().apply(model, SPRuntime(lambda: 4))
+    SPRuntime(lambda: 4).register_model(model, "TestForCausalLM")
     assert configured_models == [model]
 
     for projection in (model.qkv, model.o, model.gate_up, model.down):
