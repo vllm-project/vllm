@@ -28,6 +28,7 @@ use vllm_llm::{
 
 use vllm_proto as pb;
 
+pub use self::convert::structured_output_to_proto;
 use self::pb::inference_client::InferenceClient;
 
 /// Token-only client for a vllm.Inference endpoint.
@@ -172,11 +173,6 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<()> {
             field: "extra_args",
         });
     }
-    if sampling_params.structured_outputs.is_some() {
-        return Err(Error::Unsupported {
-            field: "structured_outputs",
-        });
-    }
     if sampling_params.logprobs.is_some() || sampling_params.logprob_token_ids.is_some() {
         return Err(Error::Unsupported { field: "logprobs" });
     }
@@ -190,11 +186,6 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<()> {
     if sampling_params.repetition_detection.is_some() {
         return Err(Error::Unsupported {
             field: "repetition_detection",
-        });
-    }
-    if sampling_params.stream_interval.is_some() {
-        return Err(Error::Unsupported {
-            field: "stream_interval",
         });
     }
     if sampling_params.routed_experts_prompt_start != 0 {

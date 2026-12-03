@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::future::Future;
 use std::io;
+use std::num::NonZeroU32;
 use std::os::fd::IntoRawFd;
 use std::os::unix::net::UnixListener;
 use std::pin::Pin;
@@ -59,10 +60,11 @@ use vllm_engine_core_client::test_utils::{
     spawn_mock_engine_task_with_ready,
 };
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, EngineId, TransportMode};
-use vllm_llm::EngineCoreLlm;
+use vllm_llm::{EngineCoreLlm, Llm as _};
 use vllm_metrics::METRICS;
+use vllm_remote_llm::{GrpcLlm, structured_output_to_proto};
 use vllm_text::tokenizer::DynTokenizer;
-use vllm_text::{Prompt, SamplingHints, TextBackend, TextRequestProcessor};
+use vllm_text::{Prompt, SamplingHints, TextBackend, TextRequest, TextRequestProcessor};
 use vllm_tokenizer::test_utils::{PanickingTokenizer, TestTokenizer};
 use zeromq::prelude::{SocketRecv, SocketSend};
 use zeromq::{DealerSocket, PushSocket, ZmqMessage};
@@ -1908,6 +1910,82 @@ async fn streaming_generate_batches_tokens_by_request_stream_interval() {
         engine_task.await.expect("mock engine task");
         server_task.abort();
     }
+}
+
+/// A `GrpcLlm` request keeps its structured-output constraint, reasoning gate
+/// and stream interval through the worker's gRPC server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_forwards_structured_outputs_and_stream_interval() {
+    let schema = serde_json::json!({"type": "object", "properties": {"b": {}, "a": {}}});
+    let tag = r#"{"type": "structural_tag", "format": {"type": "any_text"}}"#;
+    // The worker parses a schema sent as a string.
+    let cases = [
+        (StructuredOutputsParams::json(schema.clone()), None),
+        (
+            StructuredOutputsParams::json(schema.to_string().into()),
+            Some(StructuredOutputsParams::json(schema)),
+        ),
+        (StructuredOutputsParams::regex("a+"), None),
+        (
+            StructuredOutputsParams::choice(vec!["yes".into(), "no".into()]),
+            None,
+        ),
+        (StructuredOutputsParams::grammar("root ::= \"a\""), None),
+        (StructuredOutputsParams::json_object(), None),
+        (StructuredOutputsParams::structural_tag(tag), None),
+    ];
+    let (received_tx, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let num_requests = cases.len();
+    let (inference, control, health, engine_task) = setup_grpc_service_with_engine_script(
+        b"engine-remote-llm-structured-outputs",
+        default_ready_response(),
+        Arc::new(FakeTextBackend::default()),
+        None,
+        move |dealer, push| {
+            boxed_test_future(async move {
+                for _ in 0..num_requests {
+                    let request = decode_add_request(&recv_engine_message(dealer).await);
+                    let outputs = (0..6)
+                        .map(|i| {
+                            let finish = (i == 5).then_some(EngineCoreFinishReason::Length);
+                            (vec![u32::from(b'a') + i], finish)
+                        })
+                        .collect();
+                    send_outputs(
+                        push,
+                        engine_outputs_for_request(&request.request_id, outputs),
+                    )
+                    .await;
+                    received_tx.send(request).expect("test receives the request");
+                }
+            })
+        },
+    )
+    .await;
+    let (channel, server_task) =
+        start_grpc_test_server(inference, control, health, Default::default()).await;
+    let llm = GrpcLlm::new(channel, NonZeroU32::new(1024).unwrap());
+    let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), 1024);
+
+    for (sent, parsed) in cases {
+        let mut request = TextRequest::for_test();
+        request.sampling_params.structured_outputs = Some(sent.clone());
+        request.sampling_params.stream_interval = NonZeroU32::new(4);
+        request.reasoning_ended = Some(false);
+        let prepared = processor.prepare(request).expect("prepare request");
+        let outputs = llm.generate(prepared.generate_request).await.expect("generate");
+        let sizes: Vec<_> =
+            outputs.map(|output| output.expect("output").token_ids.len()).collect().await;
+        assert_eq!(sizes, [1, 4, 1]);
+
+        let request = received.recv().await.expect("engine request");
+        let structured_outputs = request.sampling_params.unwrap().structured_outputs.unwrap();
+        assert_eq!(structured_outputs.params, parsed.unwrap_or(sent));
+        assert_eq!(request.reasoning_ended, Some(false));
+    }
+    engine_task.await.expect("mock engine task");
+    server_task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4038,7 +4116,7 @@ async fn render_raw_chat_parity_with_http_render_route() {
             serde_json::from_value(http["sampling_params"]["structured_outputs"].clone()).unwrap();
         assert_eq!(
             raw.structured_output,
-            structured_output.as_ref().map(super::convert::structured_output_to_proto)
+            structured_output.as_ref().map(structured_output_to_proto)
         );
         let gate = raw.engine_reasoning_gate.expect("reasoning gate");
         assert_eq!(gate.reasoning_ended, http["reasoning_ended"].as_bool());

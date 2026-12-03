@@ -14,9 +14,7 @@ use vllm_engine_core_client::protocol::kv_hints::{KvHintAction, KvHintsEnvelope}
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
-use vllm_engine_core_client::protocol::structured_outputs::{
-    StructuredOutputConstraint, StructuredOutputsParams,
-};
+use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 use vllm_llm::PromptCacheUsage;
 use vllm_text::{
     DecodedLogprobs, DecodedPromptLogprobs, FinishReason, Finished, Prompt, PromptTruncation,
@@ -282,7 +280,8 @@ fn candidate_logprob_spec(
 }
 
 /// Convert a proto structured-output constraint; `None` and
-/// `json_object = false` mean unconstrained.
+/// `json_object = false` mean unconstrained. The inverse of
+/// [`structured_output_to_proto`](vllm_remote_llm::structured_output_to_proto).
 pub(super) fn structured_output_from_proto(
     structured_output: Option<&pb::StructuredOutput>,
 ) -> Result<Option<StructuredOutputsParams>, Status> {
@@ -322,27 +321,6 @@ fn legacy_structured_output(
         Legacy::Grammar(grammar) => Kind::Grammar(grammar.clone()),
         Legacy::JsonObject(json_object) => Kind::JsonObject(*json_object),
         Legacy::StructuralTag(tag) => Kind::StructuralTag(tag.clone()),
-    };
-    pb::StructuredOutput { kind: Some(kind) }
-}
-
-/// The inverse of [`structured_output_from_proto`]. Constraint options are
-/// not carried: the engine reads them from its own config.
-pub(super) fn structured_output_to_proto(params: &StructuredOutputsParams) -> pb::StructuredOutput {
-    use pb::structured_output::{Kind, StringChoices};
-
-    let kind = match &params.constraint {
-        StructuredOutputConstraint::Json(serde_json::Value::String(schema)) => {
-            Kind::Json(schema.clone())
-        }
-        StructuredOutputConstraint::Json(schema) => Kind::Json(schema.to_string()),
-        StructuredOutputConstraint::Regex(regex) => Kind::Regex(regex.clone()),
-        StructuredOutputConstraint::Choice(choices) => Kind::Choice(StringChoices {
-            choices: choices.clone(),
-        }),
-        StructuredOutputConstraint::Grammar(grammar) => Kind::Grammar(grammar.clone()),
-        StructuredOutputConstraint::JsonObject => Kind::JsonObject(true),
-        StructuredOutputConstraint::StructuralTag(tag) => Kind::StructuralTag(tag.clone()),
     };
     pb::StructuredOutput { kind: Some(kind) }
 }

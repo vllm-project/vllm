@@ -22,6 +22,7 @@ use vllm_chat::{
     SamplingParams,
 };
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
+use vllm_remote_llm::structured_output_to_proto;
 use vllm_text::{PromptTruncation, PromptTruncationLimit, TextDecodeOptions, TruncationSide};
 
 use super::convert;
@@ -217,10 +218,11 @@ async fn prepare_and_render_chat(
     // unchanged constraint as sent, so a JSON schema keeps its exact text.
     let structured_output = match text_request.sampling_params.structured_outputs {
         Some(params) if Some(&params) != structured_outputs.as_ref() => {
-            Some(convert::structured_output_to_proto(&params))
+            Some(structured_output_to_proto(&params))
         }
-        Some(params) => requested_structured_output
-            .or_else(|| Some(convert::structured_output_to_proto(&params))),
+        Some(params) => {
+            requested_structured_output.or_else(|| Some(structured_output_to_proto(&params)))
+        }
         None => None,
     };
     let ReasoningParserKwargs {
