@@ -367,6 +367,26 @@ expert adapter weights requires both `enable_mixed_moe_lora_format=True`
 on the engine and `is_3d_lora_weight=True` on the request. Otherwise, adapter
 loading raises a `ValueError` naming these settings before activation.
 
+## Ergo native-format adapters
+
+Ergo accepts native-format adapters with separate two-dimensional LoRA factors
+for each expert. For example, the adapter's keys can include
+`base_model.model.layers.1.feed_forward.experts.0.up.lora_A.weight` and the
+corresponding `lora_B.weight`, with `down` factors for the second projection.
+Attention (`attention.wqkv`, `attention.wo`), dense feed-forward (`up`, `down`),
+and shared-expert (`shared.up`, `shared.down`) adapters use the same native
+layer names. Expert factors must use a uniform rank.
+
+Use the usual `--enable-lora` and `--lora-modules` options. Routed-expert
+adapters require Triton or Marlin experts, so their contributions are included
+before per-expert output normalization. Backend selection must also match the
+base checkpoint's quantization format; DeepGEMM and TRTLLM-Gen expert backends
+are not supported with these adapters.
+
+This layout is distinct from adapters trained against the Transformers
+stacked-expert Ergo implementation (`model.layers.*.mlp.experts`). Those
+names and three-dimensional factors are not converted by this integration.
+
 ## LoRA model lineage in model card
 
 The new format of `--lora-modules` is mainly to support the display of parent model information in the model card. Here's an explanation of how your current response supports this:
