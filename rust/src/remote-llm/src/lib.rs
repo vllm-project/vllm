@@ -250,7 +250,15 @@ async fn generate_outputs_from_proto(
     mut y: TryYielder<GenerateOutput, Error>,
 ) -> Result<()> {
     futures::pin_mut!(frames);
-    let first = frames.try_next().await?.ok_or_else(|| remote_error("missing prompt frame"))?;
+    let is_progress_only = |frame: &pb::GenerateResponse| {
+        frame.prefill_progress.is_some() && frame.prompt_info.is_none() && frame.outputs.is_none()
+    };
+    let first = loop {
+        let frame = frames.try_next().await?.ok_or_else(|| remote_error("missing prompt frame"))?;
+        if !is_progress_only(&frame) {
+            break frame;
+        }
+    };
     let prompt = first.prompt_info.ok_or_else(|| remote_error("missing prompt info"))?;
     if first.outputs.is_some() || prompt.token_ids.len() != prompt.num_prompt_tokens as usize {
         return Err(remote_error("invalid prompt frame"));
@@ -278,6 +286,9 @@ async fn generate_outputs_from_proto(
     }));
     let mut output_tokens = 0u64;
     while let Some(frame) = frames.try_next().await? {
+        if is_progress_only(&frame) {
+            continue;
+        }
         let out = frame.outputs.ok_or_else(|| remote_error("missing sequence output"))?;
         if frame.prompt_info.is_some()
             || out.index != 0
@@ -333,6 +344,7 @@ async fn generate_outputs_from_proto(
             spec_decode_metrics: None,
             routed_experts: Default::default(),
             aux_objects: None,
+            remaining_prefill_tokens: None,
             timestamps: Default::default(),
         })
         .await;
@@ -440,7 +452,7 @@ mod tests {
         [
             Ok(pb::GenerateResponse {
                 prompt_info: Some(pb::PromptInfo::default()),
-                outputs: None,
+                ..Default::default()
             }),
             Ok(pb::GenerateResponse {
                 prompt_info: None,
@@ -454,6 +466,7 @@ mod tests {
                     }),
                     ..Default::default()
                 }),
+                ..Default::default()
             }),
         ]
     }
@@ -582,7 +595,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_first_output_contains_prompt_info() {
+    async fn only_first_output_contains_prompt_info_with_prefill_progress() {
         let [prompt, terminal] = terminal_frames(2);
         let delta = Ok(pb::GenerateResponse {
             outputs: Some(pb::SequenceOutput {
@@ -592,12 +605,22 @@ mod tests {
             }),
             ..Default::default()
         });
-        let frames = futures::stream::iter([prompt, delta, terminal]);
+        let progress = |remaining_prefill_tokens| {
+            Ok(pb::GenerateResponse {
+                prefill_progress: Some(pb::PrefillProgress {
+                    remaining_prefill_tokens,
+                }),
+                ..Default::default()
+            })
+        };
+        let frames = futures::stream::iter([progress(8), prompt, progress(0), delta, terminal]);
         let mut output = generate_outputs_from_proto("test".into(), frames).boxed();
         let first = output.try_next().await.unwrap().unwrap();
         assert!(first.prompt_info.is_some());
         let last = output.try_next().await.unwrap().unwrap();
         assert!(last.prompt_info.is_none());
+        assert!(last.finished());
+        assert!(output.try_next().await.unwrap().is_none());
     }
 
     /// The prompt frame's counts reach the first output, for a consumer that
