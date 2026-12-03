@@ -66,17 +66,17 @@ def _vllm_config(*, hisparse: bool) -> SimpleNamespace:
     )
 
 
-def test_hisparse_core_backend_takes_any_layout_and_not_nvfp4():
+def test_hisparse_core_backend_takes_any_layout_and_nvfp4():
     """The core reads HiSparse's rows, not a layer cache, so only HiSparse's
-    block-outermost layout matters. NVFP4's separate K and V slots are not rows."""
+    block-outermost layout matters. NVFP4 K and V are one 288-byte row per token
+    (nvfp4_rows.py), so it is supported."""
     assert not SdsaAttentionBackend.supports_hisparse()
     assert SdsaAttentionBackend.supported_kv_cache_layouts() == (KVCacheLayout.LBHNC,)
     assert "nvfp4" in SdsaAttentionBackend.supported_kv_cache_dtypes
 
     assert SdsaHiSparseAttentionBackend.supports_hisparse()
     assert SdsaHiSparseAttentionBackend.supported_kv_cache_layouts() is None
-    assert "nvfp4" not in SdsaHiSparseAttentionBackend.supported_kv_cache_dtypes
-    assert {"auto", "bfloat16", "fp8", "fp8_e4m3"} <= set(
+    assert {"auto", "bfloat16", "fp8", "fp8_e4m3", "nvfp4"} <= set(
         SdsaHiSparseAttentionBackend.supported_kv_cache_dtypes
     )
 
@@ -294,6 +294,7 @@ def test_hisparse_keeps_state_layers_whole_when_not_far_above_sparse_count():
 
 def _hook_config(*, hisparse: bool, layer_types: list[str]) -> SimpleNamespace:
     return SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype="fp8"),
         attention_config=SimpleNamespace(
             hisparse_config=HiSparseConfig() if hisparse else None
         ),
