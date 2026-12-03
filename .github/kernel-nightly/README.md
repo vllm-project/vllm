@@ -5,10 +5,12 @@ default branch (`main`). It runs daily at 14:00 UTC (22:00 Asia/Shanghai)
 and supports manual runs from the Actions page. GitHub may delay scheduled runs.
 Enable GitHub Actions and this scheduled workflow in the fork if disabled.
 
-The workflow uses a GitHub-hosted Ubuntu runner and the repository's
-`GITHUB_TOKEN` with `contents: write`. Repository rules must permit it to
-update `intel-kernel-nightly-test`, including force pushes. No personal token
-or XPU runner is required for synchronization. Configure the repository secret
+The workflow uses a GitHub-hosted Ubuntu runner and the repository secret
+`XPU_NIGHTLY_SYNC_TOKEN`, a PAT with Contents and Workflows write permissions
+for this fork. The Workflows permission is needed when upstream updates files
+under `.github/workflows`. Repository rules must permit updates to
+`intel-kernel-nightly`, including force pushes. No XPU runner is required for
+synchronization. Configure the repository secret
 `BUILDKITE_TOKEN` with permission to create builds (`write_builds`) in
 `vllm/intel-ci`.
 
