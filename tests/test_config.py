@@ -153,9 +153,7 @@ def test_dspark_adaptive_verification_separates_graph_cache():
         ("MuseSparkDSparkModel", "quantization", "fp8_per_tensor"),
     ],
 )
-def test_dspark_refuses_unsupported_draft_quantization(
-    architecture, field, value, default_vllm_config
-):
+def test_dspark_refuses_unsupported_draft_quantization(architecture, field, value):
     """Draft quantizations no platform supports for the drafter fail at config
     time instead of at load."""
     hf_config = SimpleNamespace(model_type="dspark")
@@ -172,17 +170,14 @@ def test_dspark_refuses_unsupported_draft_quantization(
         draft_lm_head_quantization=None,
         num_speculative_tokens=7,
     )
+    if field in ("draft_lm_head", "targets"):
+        spec.target_model_config.quantization_config = QuantizationConfigArgs(
+            **{field: value}
+        )
+    else:
+        setattr(spec, field, value)
     with pytest.raises(ValueError, match=field):
-        if field in ("draft_lm_head", "targets"):
-            spec.speculator_config = DSparkSpeculatorConfig(spec)
-            default_vllm_config.speculative_config = spec
-            default_vllm_config.model_config = SimpleNamespace(
-                quantization_config=QuantizationConfigArgs(**{field: value})
-            )
-            default_vllm_config.verify_draft_lm_head_config()
-        else:
-            setattr(spec, field, value)
-            DSparkSpeculatorConfig.apply_options(spec)
+        DSparkSpeculatorConfig.apply_options(spec)
 
 
 @pytest.mark.parametrize(

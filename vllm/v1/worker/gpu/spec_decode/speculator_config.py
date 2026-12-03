@@ -102,12 +102,6 @@ class SpeculatorConfig:
         return
 
     @classmethod
-    def verify_draft_lm_head_quantization(
-        cls, spec: "SpeculativeConfig", *, source: str
-    ) -> None:
-        """Validate architecture-specific restrictions on draft head quantization."""
-
-    @classmethod
     def supports_draft_eplb(cls, draft_model_config: "ModelConfig") -> bool:
         """Whether the draft model's experts can be balanced by EPLB."""
         return False
