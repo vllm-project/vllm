@@ -79,7 +79,8 @@ By default, a **compatibility hash** is checked during handshake. P and D instan
 
 - vLLM version and NIXL connector version
 - Model (architecture, dtype, number of KV heads, head size, number of hidden layers)
-- Attention backend
+- Attention backend (sparse-MLA indexer backends do not count, since a
+  pipeline-parallel stage may start on, or hold only, layers without an indexer)
 - KV cache dtype (`cache_dtype`)
 - EAGLE/MTP-style speculative method and draft-model configuration
 - NIXL transfer mode (push vs pull) — a push (WRITE) connector and a pull (READ)
@@ -131,7 +132,8 @@ Current pull PP limitations:
 Current push PP + HMA limitations:
 
 - Only the prefiller (producer) may be PP-sharded; decode-side PP is not supported.
-- Hybrid SSM/Mamba layouts are not supported under PP.
+- DCP requires the same DCP size on P and D.
+- Every stage of a hybrid SSM/Mamba model must hold an attention layer.
 - HMA requires the same block size on P and D.
 - Non-MLA attention under HMA requires decode TP to be no greater than prefill TP.
 - Packed layouts under PP require MLA caches. Local and remote packed block strides may differ; layer pages must have equal sizes. MLA supports decode TP greater than prefill TP because its KV is replicated.
