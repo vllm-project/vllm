@@ -1146,8 +1146,8 @@ class QKVParallelLinear(StackedColumnParallelLinear):
             total_num_kv_heads = total_num_heads
         self.total_num_kv_heads = total_num_kv_heads
         # Divide the weight matrix along the last dimension.
-        tp_group = get_tp_group("attention")
-        tp_size = tp_group.world_size if not disable_tp else 1
+        tp_group = None if disable_tp else get_tp_group("attention")
+        tp_size = tp_group.world_size if tp_group else 1
         self.num_heads = divide(self.total_num_heads, tp_size)
         if tp_size >= self.total_num_kv_heads:
             self.num_kv_heads = 1
@@ -1174,7 +1174,7 @@ class QKVParallelLinear(StackedColumnParallelLinear):
             prefix=prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
-            tp_rank=tp_group.rank_in_group,
+            tp_rank=tp_group.rank_in_group if tp_group else None,
             tp_size=tp_size,
         )
 
