@@ -389,6 +389,26 @@ class TestMockObjTierBasic:
         drain(self.tier)
         assert lookup_and_wait(self.tier, [key(999)]) == [LookupResult.MISS]
 
+    def test_empty_promotion_completes_without_registering_memory(self):
+        """NIXL register_memory can raise index errors on empty key set."""
+        job = TieringTransferJob(
+            job_id=1,
+            keys=[],
+            req_context=_CTX,
+            is_promotion=True,
+            alloc_fn=lambda keys, ctx: ([], np.empty(0, dtype=np.int32)),
+        )
+        register_memory = MagicMock(wraps=self.agent.register_memory)
+        self.agent.register_memory = register_memory
+
+        self.tier.submit_load(job)
+
+        assert job.is_materialized()
+        register_memory.assert_not_called()
+        assert list(self.tier.get_finished_jobs()) == [
+            JobResult(job_id=1, success=True)
+        ]
+
     def test_store_then_load_roundtrip(self):
         """Completed stores and loads report transfer timing without an env override."""
         self.tier.submit_store(make_job(1, [key(1), key(2)], [0, 1]))

@@ -332,8 +332,7 @@ class ObjectStoreSecondaryTierManager(SecondaryTierManager):
         )
 
     def submit_load(self, job_metadata: TransferJob) -> None:
-        if not job_metadata.materialize():
-            # Allocation / Materialization failed.
+        if not job_metadata.materialize() or not job_metadata.keys:
             self._pending_results.append(
                 JobResult(job_id=job_metadata.job_id, success=True)
             )
