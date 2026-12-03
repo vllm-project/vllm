@@ -9,7 +9,10 @@ import torch
 from torch import nn
 
 from vllm.config import VllmConfig
-from vllm.distributed.communication_op import tensor_model_parallel_all_gather
+from vllm.distributed.communication_op import (
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.model_executor.layers.activation import ReLUSquaredActivation
 from vllm.model_executor.layers.fused_moe import (
@@ -44,6 +47,7 @@ from vllm.model_executor.utils import set_weight_attrs
 
 from ..configs import ErgoConfig
 from .norm import ErgoNormScale
+from .ops.moe import pack_routes
 
 
 def non_expert_linear_quant_config(
@@ -161,13 +165,18 @@ class ErgoMoE(nn.Module):
             is_fused_checkpoint_transposed=not is_prequant_experts,
         )
         routed_experts = self.experts.routed_experts
-        if routed_experts.moe_config.moe_parallel_config.tp_size > 1:
-            raise NotImplementedError(
-                "Ergo applies per-expert output RMSNorm before the top-k "
-                "sum, which requires full expert outputs on one rank. "
-                "Enable expert parallelism with --enable-expert-parallel "
-                "when using TP > 1."
-            )
+        moe_parallel = routed_experts.moe_config.moe_parallel_config
+        # Without EP the experts are TP-sharded and their rows partial: the
+        # hook all-reduces them with the shared expert's before the norm.
+        self.tp_experts = moe_parallel.tp_size > 1
+        if self.tp_experts:
+            if moe_parallel.dp_size > 1 or self.is_sequence_parallel:
+                raise NotImplementedError(
+                    "Ergo's TP-sharded experts need DP=1 without sequence "
+                    "parallelism; enable expert parallelism instead."
+                )
+            routed_experts.moe_config.skip_final_all_reduce = True
+        self._tp_shared: torch.Tensor | None = None
         self.n_local_physical_experts = routed_experts.local_num_experts
         # Logical expert of each local slot in the initial EPLB arrangement.
         physical_to_logical = EplbState.build_initial_global_physical_to_logical_map(
@@ -201,7 +210,7 @@ class ErgoMoE(nn.Module):
             "expert_output_norm_scale", expert_output_norm_scale
         )
         # TP-sharded: its output is reduced before the norm, which needs
-        # whole rows.
+        # whole rows, together with the routes' when the experts are too.
         linear_quant_config = non_expert_linear_quant_config(vllm_config.quant_config)
         self.shared_up_proj = ColumnParallelLinear(
             hidden_size,
@@ -214,6 +223,7 @@ class ErgoMoE(nn.Module):
             config.shared_intermediate_size,
             hidden_size,
             bias=False,
+            reduce_results=not self.tp_experts,
             quant_config=linear_quant_config,
             prefix=f"{prefix}.shared_down_proj",
         )
@@ -256,8 +266,17 @@ class ErgoMoE(nn.Module):
         self, unfinalized: UnfinalizedMoEOutput, output: torch.Tensor
     ) -> None:
         routed_experts = self.experts.routed_experts
+        routed = unfinalized.gemm2_permuted
+        permuted_idx: torch.Tensor | None = unfinalized.expanded_idx_to_permuted_idx
+        if self.tp_experts:
+            assert self._tp_shared is not None
+            rows = tensor_model_parallel_all_reduce(
+                pack_routes(routed, permuted_idx, self._tp_shared)
+            )
+            self._tp_shared = rows[-1]
+            routed, permuted_idx = rows[:-1].transpose(0, 1), None
         fused_post_expert_finalize(
-            unfinalized.gemm2_permuted,
+            routed,
             routed_experts.expert_output_norm_scale,
             unfinalized.expert_weights,
             self.eps,
@@ -266,7 +285,7 @@ class ErgoMoE(nn.Module):
             output,
             topk_ids=unfinalized.topk_ids,
             expert_map=routed_experts.expert_map,
-            permuted_idx=unfinalized.expanded_idx_to_permuted_idx,
+            permuted_idx=permuted_idx,
             round_routes=True,
         )
 
@@ -280,10 +299,14 @@ class ErgoMoE(nn.Module):
         """The routed output and the shared expert's output before its norm,
         which the block boundary applies."""
         shared = self._shared_expert(x)
+        # The hook swaps the partial shared row for the reduced one.
+        self._tp_shared = shared if self.tp_experts else None
         num_tokens = x.shape[0]
         routed_input = sequence_parallel_chunk(x) if self.is_sequence_parallel else x
         router_logits, _ = self.gate(routed_input)
         routed = self.experts(hidden_states=routed_input, router_logits=router_logits)
         if self.is_sequence_parallel:
             routed = tensor_model_parallel_all_gather(routed, 0)[:num_tokens]
+        if self.tp_experts:
+            shared, self._tp_shared = self._tp_shared, None
         return routed, shared
