@@ -3,9 +3,8 @@
 """Launch-config selection for the ReplaySSM decode kernels (Mamba2
 output_only and GDN).
 
-Mirrors `mamba_ssm.py`: a hard-coded heuristic per kernel, plus an
-`override` context manager for benchmarks/tests/config sweeps. Hardware is
-auto-detected (Blackwell vs not) so call sites need not thread it through.
+A hard-coded heuristic per kernel. Hardware is auto-detected (Blackwell vs
+not) so call sites need not thread it through.
 """
 
 import functools
@@ -20,10 +19,6 @@ def _is_blackwell() -> bool:
         return current_platform.is_device_capability_family(100)
     except Exception:
         return False
-
-
-# Per-kernel overrides keyed by the kernel name passed to get_replayssm_config.
-_overrides: dict[str, tuple] = {}
 
 
 def _dstate_tile(dstate: int, tile: int) -> int:
@@ -82,15 +77,13 @@ def _gdn_decode(is_blackwell, fp32_rings, num_state_heads):
 
 
 def get_replayssm_config(kernel: str, **shape) -> tuple:
-    """Return the launch config for `kernel` (override > tuned default).
+    """Return the tuned launch config for `kernel`.
 
     kernel: "mamba2_output_only" or "gdn_decode". `shape` carries the keying
     dims (dstate; `L` for the buffer length, default 16; for "gdn_decode",
     `fp32_rings` and `num_state_heads` = decode rows x value heads); hardware
     is auto-detected.
     """
-    if kernel in _overrides:
-        return _overrides[kernel]
     bw = _is_blackwell()
     if kernel == "mamba2_output_only":
         return _mamba2_output_only(shape["dstate"], shape.get("L", 16), bw)
