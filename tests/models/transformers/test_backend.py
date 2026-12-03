@@ -38,7 +38,11 @@ from vllm.config.compilation import CompilationMode
 from vllm.lora.layers import MergedQKVParallelLinearWithLoRA
 from vllm.lora.request import LoRARequest
 from vllm.model_executor import model_loader
-from vllm.model_executor.layers.linear import QKVParallelLinear, ReplicatedLinear
+from vllm.model_executor.layers.linear import (
+    MergedColumnParallelLinear,
+    QKVParallelLinear,
+    ReplicatedLinear,
+)
 from vllm.model_executor.models.interfaces import SupportsMultiModal
 from vllm.model_executor.models.transformers import causal
 from vllm.model_executor.models.transformers.base import Base
@@ -53,9 +57,18 @@ from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_I
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
 from vllm.model_executor.models.utils import (
+    ShardId,
     StageMissingLayer,
     WeightsMapper,
     _model_to_pp_missing_layer_names,
+)
+from vllm.model_executor.parameter import (
+    BasevLLMParameter,
+    BlockQuantScaleParameter,
+    ChannelQuantScaleParameter,
+    PackedvLLMParameter,
+    PerTensorScaleParameter,
+    RowvLLMParameter,
 )
 from vllm.utils.torch_utils import set_default_torch_dtype
 
@@ -932,21 +945,32 @@ def test_attention_layer_index_is_the_modules_own():
     text_config = model.config.get_text_config()
     assert len(model.layers) * 2 == text_config.num_hidden_layers
 
-    attentions = [
-        model.get_submodule(f"layers.{i}.self_attn.{j}") for i in (0, 1) for j in (0, 1)
-    ]
+    names = [f"layers.{i}.self_attn.{j}" for i in (0, 1) for j in (0, 1)]
+    attentions = [model.get_submodule(name) for name in names]
     fusers: list[AttentionFuser] = []
     for attn in attentions:
         fuser = AttentionFuser.match(None, attn)
         assert fuser is not None
         fusers.append(fuser)
-    assert [f.layer_index(a) for f, a in zip(fusers, attentions)] == [0, 1, 2, 3]
+    indices = [f.layer_index(a, n) for f, a, n in zip(fusers, attentions, names)]
+    assert indices == [0, 1, 2, 3]
 
     # Not dispatching to vLLM yet, as a vision tower never would be. The vLLM
     # config is not consulted, only the one the module was built with.
     assert not any(f.validate(a, None) for f, a in zip(fusers, attentions))
     text_config._attn_implementation = VLLM_ATTN_IMPL
     assert all(f.validate(a, None) for f, a in zip(fusers, attentions))
+
+
+def test_attention_layer_index_falls_back_to_position():
+    """Encoders like NomicBERT don't declare `layer_idx` on their attention."""
+    model = build_model("nomic_bert")
+    for i in range(NUM_LAYERS):
+        attention = model.get_submodule(f"layers.{i}.self_attn")
+        assert not hasattr(attention, "layer_idx")
+        fuser = AttentionFuser.match(None, attention)
+        assert fuser is not None
+        assert fuser.layer_index(attention, f"model.layers.{i}.self_attn") == i
 
 
 def test_attention_dispatch_is_required():
@@ -1422,14 +1446,17 @@ def test_ignored_unexpected_patterns_match_renamed_keys():
     assert loaded == {"model.layers.0.mlp.post_norm.weight"}
 
 
-@pytest.mark.skipif(
+requires_split = pytest.mark.skipif(
     not hasattr(core_model_loading, "Split"), reason="`Split` needs Transformers 5.20"
 )
+
+
+@requires_split
 def test_convert_weights_splits_fused_gqa_qkv(dist_init, default_vllm_config):
     """A checkpoint that fuses GQA `[q|k|v]` into one tensor (Sarvam-30B) is split
-    into each projection's size, after the renamings. Converting into a quantized
-    module is rejected, unless it quantizes online after loading. The fused tensor
-    of a skipped module is left for the loader to drop."""
+    into each projection's size, after the renamings, also into a quantized module
+    unless it's stored unquantized (in another dtype than the module's weight). The
+    fused tensor of a skipped module is left for the loader to drop."""
     model = _LoadPathStub()
     model.config = PreTrainedConfig()
     model.self_attn = nn.Module()
@@ -1466,12 +1493,13 @@ def test_convert_weights_splits_fused_gqa_qkv(dist_init, default_vllm_config):
     torch.testing.assert_close(torch.cat(split), fused)
     assert [p.shape[0] for p in split] == [8, 2, 2]
 
-    q_proj = model.self_attn.q_proj
-    q_proj.quant_method = SimpleNamespace(uses_meta_device=False)
-    with pytest.raises(ValueError, match="quantized tensors is not supported"):
-        list(weights([fused_weight]))
-    q_proj.quant_method.uses_meta_device = True
+    model.self_attn.q_proj.quant_method = SimpleNamespace(uses_meta_device=False)
     assert len(list(weights([fused_weight]))) == 3
+    unquantized = (fused_weight[0], fused.bfloat16())
+    with pytest.raises(ValueError, match="split of a tensor stored like its weight"):
+        list(weights([unquantized]))
+    model.self_attn.q_proj.quant_method.uses_meta_device = True
+    assert len(list(weights([unquantized]))) == 3
 
     skipped = ("vision_model.query_key_value.weight", fused)
     assert list(weights([skipped])) == [("vision_tower.q_proj.weight", fused)]
@@ -1514,9 +1542,7 @@ def test_converters_apply_to_renamed_weights():
     torch.testing.assert_close(text.embed_tokens.weight, torch.cat(wte))
 
 
-@pytest.mark.skipif(
-    not hasattr(core_model_loading, "Split"), reason="`Split` needs Transformers 5.20"
-)
+@requires_split
 @pytest.mark.parametrize("lora", [False, True])
 def test_split_into_vllm_fused_qkv(lora, dist_init, default_vllm_config):
     """`Split` sizes targets that vLLM fused into a `QKVParallelLinear` by its full
@@ -1544,6 +1570,27 @@ def test_split_into_vllm_fused_qkv(lora, dist_init, default_vllm_config):
     torch.testing.assert_close(qkv.weight, fused)
 
 
+def test_joining_into_a_quantized_module_is_rejected():
+    """Converting into a quantized module by joining its sources (Molmo2's `wte`
+    embeddings) is rejected, unless it quantizes online after loading."""
+    model = nn.Module()
+    model.embed_tokens = nn.Embedding(3, 2)
+    concat = WeightConverter(
+        source_patterns=["wte.embedding", "wte.new_embedding"],
+        target_patterns="embed_tokens.weight",
+        operations=[core_model_loading.Concatenate(dim=0)],
+    )
+    convert = _stub_for(model, concat)._apply_conversion_mapping
+    wte = [("model.wte.embedding", torch.rand(2, 2))]
+    wte += [("model.wte.new_embedding", torch.rand(1, 2))]
+
+    model.embed_tokens.quant_method = SimpleNamespace(uses_meta_device=False)
+    with pytest.raises(ValueError, match="quantized tensors is not supported"):
+        list(convert(wte))
+    model.embed_tokens.quant_method.uses_meta_device = True
+    assert [name for name, _ in convert(wte)] == ["model.embed_tokens.weight"]
+
+
 def test_converted_weight_with_no_module_is_left_to_the_loader():
     """A converted weight that no module on this rank loads (e.g. an MTP layer the
     loader ignores) is passed on unconverted for the loader to drop or report."""
@@ -1566,3 +1613,175 @@ def test_converted_weight_with_no_module_is_left_to_the_loader():
 
     up_gate = torch.cat([layer.up_proj.weight, layer.gate_proj.weight])
     torch.testing.assert_close(up_gate, ff_proj)
+
+
+def _quantized_split_stub() -> _LoadPathStub:
+    """Molmo2's fused `att_proj` (a module's `Split`) and `ff_proj.weight` (a weight's
+    `Chunk`), loaded into vLLM's fused `qkv_proj` and `gate_up_proj`."""
+    model = _LoadPathStub()
+    model.config = PreTrainedConfig()
+    model.self_attn = nn.Module()
+    model.self_attn.qkv_proj = QKVParallelLinear(
+        6, head_size=2, total_num_heads=4, total_num_kv_heads=1
+    )
+    model.self_attn.qkv_proj.weight_block_size = [2, 2]
+    model.mlp = nn.Module()
+    model.mlp.gate_up_proj = MergedColumnParallelLinear(6, [4, 4])
+    stacked: dict[str, tuple[str, ShardId]] = {
+        f"self_attn.{p}_proj": ("self_attn.qkv_proj", p) for p in "qkv"
+    }
+    stacked |= {"mlp.gate_proj": ("mlp.gate_up_proj", 0)}
+    stacked |= {"mlp.up_proj": ("mlp.gate_up_proj", 1)}
+    model.hf_to_vllm_mapper = WeightsMapper(orig_to_new_stacked=stacked)
+    model.weight_converters = [
+        WeightConverter(
+            source_patterns="att_proj",
+            target_patterns=["q_proj", "k_proj", "v_proj"],
+            operations=[core_model_loading.Split(dim=0)],
+        ),
+        WeightConverter(
+            source_patterns="ff_proj.weight",
+            target_patterns=["up_proj.weight", "gate_proj.weight"],
+            operations=[core_model_loading.Chunk(dim=0)],
+        ),
+    ]
+    return model
+
+
+def _param(cls: type[BasevLLMParameter], **kwargs) -> partial[BasevLLMParameter]:
+    """A vLLM parameter of `cls`, built in the test, which has the TP group."""
+    return partial(cls, data=torch.empty(0), weight_loader=lambda *_: None, **kwargs)
+
+
+_SPLIT_CASES = {
+    # (checkpoint name, vLLM parameter it loads into, shape, pieces or `None` = copy)
+    "fp8_per_tensor": (
+        "self_attn.att_proj.weight_scale",
+        _param(PerTensorScaleParameter),
+        (1,),
+        None,
+    ),
+    "modelopt_0_dim": (
+        "mlp.ff_proj.input_scale",
+        _param(PerTensorScaleParameter),
+        (),
+        None,
+    ),
+    "weight_shape": (
+        "mlp.ff_proj.weight_shape",
+        _param(BasevLLMParameter),
+        (2,),
+        None,
+    ),
+    "per_channel": (
+        "self_attn.att_proj.weight_scale",
+        _param(ChannelQuantScaleParameter, output_dim=0),
+        (12, 1),
+        [(8, 1), (2, 1), (2, 1)],
+    ),
+    "per_channel_1d_same_length": (
+        "mlp.ff_proj.weight_scale",
+        _param(ChannelQuantScaleParameter, output_dim=0),
+        (8,),
+        [(4,), (4,)],
+    ),
+    "block": (
+        "self_attn.att_proj.weight_scale",
+        _param(BlockQuantScaleParameter, output_dim=0, input_dim=1),
+        (6, 3),
+        [(4, 3), (1, 3), (1, 3)],
+    ),
+    "packed_along_input": (
+        "mlp.ff_proj.weight_packed",
+        _param(
+            PackedvLLMParameter,
+            input_dim=1,
+            output_dim=0,
+            packed_dim=1,
+            packed_factor=8,
+        ),
+        (8, 3),
+        [(4, 3), (4, 3)],
+    ),
+    "gptq_qweight_transposed": (
+        "self_attn.att_proj.qweight",
+        _param(
+            PackedvLLMParameter,
+            input_dim=0,
+            output_dim=1,
+            packed_dim=0,
+            packed_factor=8,
+        ),
+        (2, 12),
+        [(2, 8), (2, 2), (2, 2)],
+    ),
+    "gptq_qzeros_packed_along_output": (
+        "mlp.ff_proj.qzeros",
+        _param(
+            PackedvLLMParameter,
+            input_dim=0,
+            output_dim=1,
+            packed_dim=1,
+            packed_factor=4,
+        ),
+        (1, 2),
+        [(1, 1), (1, 1)],
+    ),
+    "gptq_g_idx_same_length": (
+        "mlp.ff_proj.g_idx",
+        _param(RowvLLMParameter, input_dim=0),
+        (8,),
+        None,
+    ),
+}
+
+
+@requires_split
+@pytest.mark.parametrize(
+    ("name", "param", "shape", "pieces"),
+    list(_SPLIT_CASES.values()),
+    ids=list(_SPLIT_CASES),
+)
+def test_convert_weights_splits_quantized_tensors(
+    name, param, shape, pieces, dist_init, default_vllm_config
+):
+    """The other tensors a quantized checkpoint stores with a weight that a converter
+    splits (Molmo2's and Sarvam-30B's quantized checkpoints) are split like the weight,
+    along the output dim of the vLLM parameter they load into and in its units (rows,
+    blocks or packed values), or copied to every piece (`None`) if that parameter has
+    none, whatever their shape."""
+    model = _quantized_split_stub()
+    param = param()
+    module, param_name = name.rsplit(".", 1)
+    prefix = module.rpartition(".")[0]
+    fused = {"self_attn": "qkv_proj", "mlp": "gate_up_proj"}[prefix]
+    model.get_submodule(f"{prefix}.{fused}").register_parameter(param_name, param)
+    tensor = torch.rand(shape)
+    targets = {"self_attn": ["q", "k", "v"], "mlp": ["up", "gate"]}[prefix]
+
+    converted = dict(model._apply_conversion_mapping([(name, tensor)]))
+
+    assert list(converted) == [f"{prefix}.{t}_proj.{param_name}" for t in targets]
+    if pieces is None:
+        assert all(piece is tensor for piece in converted.values())
+    else:
+        assert [tuple(piece.shape) for piece in converted.values()] == pieces
+        joined = torch.cat(list(converted.values()), dim=param.output_dim)
+        torch.testing.assert_close(joined, tensor)
+
+
+@requires_split
+@pytest.mark.parametrize("module", ["self_attn.att_proj", "mlp.ff_proj"])
+def test_convert_weights_rejects_quantized_tensors_that_dont_split(
+    module, dist_init, default_vllm_config
+):
+    """A tensor of a split module that doesn't divide like the parameter it loads
+    into fails by name, for a module's converter and a weight's."""
+    model = _quantized_split_stub()
+    for fused in (model.self_attn.qkv_proj, model.mlp.gate_up_proj):
+        scale = _param(ChannelQuantScaleParameter, output_dim=0)
+        fused.register_parameter("weight_scale", scale())
+    convert = model._apply_conversion_mapping
+
+    with pytest.raises(ValueError, match=f"Cannot split '{module}.weight_scale'"):
+        list(convert([(f"{module}.weight_scale", torch.rand(5, 1))]))
