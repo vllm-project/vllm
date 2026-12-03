@@ -13,11 +13,8 @@ from typing import Any
 import torch  # noqa
 
 import vllm.envs as envs
-from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.system_utils import find_loaded_library
-
-logger = init_logger(__name__)
 
 # === export types and functions from cudart to Python ===
 # for the original cudart definition, please check
