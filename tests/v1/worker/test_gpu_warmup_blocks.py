@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The V2 warmup must reserve the KV blocks the scheduler would reserve.
+"""The V2 warmup must hold the KV blocks the scheduler would.
 
 `KVCacheManager.allocate_slots` sizes every allocation for
 `num_computed + num_scheduled + num_lookahead_tokens`, because the speculator
 writes KV past the token range the target model was scheduled for. The warmup
-hand-builds its `SchedulerOutput`s, so it has to reserve the same blocks.
+hand-builds its `SchedulerOutput`s, so it takes their blocks from a manager of
+its own.
 """
 
 import contextlib
@@ -14,17 +15,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tests.v1.core.test_prefix_caching import make_kv_cache_manager
-from tests.v1.core.utils import create_requests, new_kv_cache_group
+from tests.v1.core.utils import new_kv_cache_group
 from vllm.config.speculative import SpeculativeConfig
 from vllm.config.vllm import VllmConfig
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.single_type_kv_cache_manager import (
-    CircularBufferManager,
-    MambaManager,
-)
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -33,7 +30,6 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.gpu import warmup
 from vllm.v1.worker.gpu.warmup import (
-    _reserved_block_count,
     run_context_prefill_warmup,
     run_mixed_prefill_decode_warmup,
     warmup_kernels,
@@ -50,26 +46,16 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _attention_group() -> KVCacheGroup:
+def _attention_group(name: str = "layer", **kwargs) -> KVCacheGroup:
     return new_kv_cache_group(
-        ["layer"],
+        [name],
         AttentionSpec(
             block_size=BLOCK_SIZE,
             num_kv_heads=1,
             head_size=1,
             dtype=torch.float32,
         ),
-    )
-
-
-def _circular_group() -> KVCacheGroup:
-    return new_kv_cache_group(
-        ["circular"],
-        CircularBufferManager.layer_config(
-            AttentionSpec(
-                block_size=BLOCK_SIZE, num_kv_heads=1, head_size=1, dtype=torch.float32
-            )
-        ),
+        **kwargs,
     )
 
 
@@ -116,6 +102,7 @@ def _make_runner(
         ),
         vllm_config=SimpleNamespace(
             num_lookahead_tokens=num_lookahead_tokens,
+            max_in_flight_tokens=2048,
             num_scheduled_spec_tokens=num_spec_steps,
             is_mm_encoder_only=False,
             cache_config=SimpleNamespace(enable_prefix_caching=False),
@@ -405,142 +392,44 @@ def test_warmup_reserves_mamba_speculative_blocks(enable_prefix_caching):
         )
 
 
-def _hybrid_kv_cache_config(num_blocks: int) -> KVCacheConfig:
-    """Attention, circular, and Mamba groups exercise every reservation branch."""
-    return KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            _attention_group(),
-            _circular_group(),
-            _mamba_group(False),
-            _mamba_group(True),
-        ],
-    )
+def test_warmup_gives_each_group_committed_slabs_of_its_own():
+    """A slab holds the blocks of one group at a time, so the block ids warmup
+    builds for two groups must not fall in the same slab, and an extensible
+    cache must have committed every slab a step addresses."""
+    groups = [_attention_group(blocks_per_slab=4), _mamba_group(False)]
+    runner = _make_runner(groups, NUM_SPEC_STEPS)
+    runner.extensible_kv_cache = cache = _StubExtensibleCache(64)
+    slabs: list[set[int]] = [set() for _ in groups]
+
+    def execute_model(scheduler_output) -> None:
+        cached = scheduler_output.scheduled_cached_reqs
+        for block_ids in [
+            *(req.block_ids for req in scheduler_output.scheduled_new_reqs),
+            *filter(None, cached.new_block_ids),
+        ]:
+            for group, group_slabs, ids in zip(groups, slabs, block_ids):
+                group_slabs.update(i // group.blocks_per_slab for i in ids)
+        assert max(map(max, slabs)) < max(cache.commits)
+
+    warmup_kernels(runner, execute_model, lambda grammar_output: None)
+
+    assert all(slabs) and not slabs[0] & slabs[1]
 
 
-def _row_length_config(dcp_world_size: int = 1) -> SimpleNamespace:
-    """What `max_num_blocks_per_req` reads; align-mode Mamba specs return
-    before the row clamp."""
-    return SimpleNamespace(
-        cache_config=SimpleNamespace(enable_prefix_caching=False),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp_world_size),
-    )
-
-
-def test_reserved_block_count_matches_real_kv_cache_manager():
-    """`_reserved_block_count` must predict exactly what the real
-    `KVCacheManager.allocate_slots` consumes, for every group, at every step
-    of a warmup-realistic trajectory: a prefill followed by decode steps that
-    mix spec and non-spec shapes, all at the fixed `num_lookahead_tokens`
-    `_warmup_block_counter` binds once per model runner.
-
-    The existing tests above pin this arithmetic against a hand-built
-    `_StepRecorder` fake, which only proves the fake and the production
-    function agree with each other. Driving `allocate_slots` itself is the
-    only way to catch a real divergence from the allocator warmup has to
-    match.
-
-    Since `num_computed_tokens` only grows and `num_lookahead_tokens` is held
-    fixed across the trajectory, the real manager's held-block count is
-    non-decreasing in lockstep with the prediction, so equality (not just
-    the reservation lower bound) holds at every step -- exactly the shape of
-    trajectory `warmup_kernels` itself drives the allocator through.
-    """
-    num_lookahead_tokens = NUM_SPEC_STEPS + 1
-    decode_query_len = NUM_SPEC_STEPS + 1
-
-    kv_cache_config = _hybrid_kv_cache_config(num_blocks=256)
-    groups = kv_cache_config.kv_cache_groups
-    manager = make_kv_cache_manager(
-        kv_cache_config,
-        max_model_len=MAX_MODEL_LEN,
-        hash_block_size=BLOCK_SIZE,
-        enable_caching=False,
-    )
-    (request,) = create_requests(
-        num_requests=1, num_tokens=decode_query_len + 1, block_size=BLOCK_SIZE
-    )
-
-    def _step(num_new_tokens: int) -> None:
-        computed_blocks, num_new_computed, _ = manager.get_computed_blocks(request)
-        blocks = manager.allocate_slots(
-            request,
-            num_new_tokens,
-            num_new_computed,
-            computed_blocks,
-            num_lookahead_tokens=num_lookahead_tokens,
-        )
-        assert blocks is not None, "block pool exhausted"
-        held = manager.get_block_ids(request.request_id)
-        num_tokens = request.num_computed_tokens + num_new_tokens
-        for group, group_held in zip(groups, held):
-            expected = _reserved_block_count(
-                num_tokens,
-                group,
-                vllm_config=_row_length_config(),
-                num_lookahead_tokens=num_lookahead_tokens,
-                max_model_len=MAX_MODEL_LEN,
-                max_encoder_len=0,
-            )
-            params = group.manager_config.params
-            prefix_caching = getattr(params, "enable_prefix_caching", None)
-            assert len(group_held) == expected, (
-                f"{group.manager_cls.__name__} prefix_caching={prefix_caching}: "
-                "real manager "
-                f"holds {len(group_held)} blocks for {num_tokens} tokens, "
-                f"_reserved_block_count predicts {expected}"
-            )
-        request.num_computed_tokens = num_tokens
-
-    # Prefill, a spec decode step, a no-draft decode step, and another spec
-    # decode step: the same shapes `warmup_kernels` drives its decode steps
-    # through (see `decode_steps` in `warmup.py`).
-    _step(decode_query_len + 1)
-    _step(decode_query_len)
-    _step(1)
-    _step(decode_query_len)
-
-    manager.free(request)
-
-
-def test_reserved_block_count_scales_dcp_sharded_blocks():
+def test_mixed_warmup_holds_dcp_sharded_blocks_across_ranks():
     """Under DCP the scheduler's block of a sharded group spans every rank, so
     a long prompt holds `dcp_world_size` times fewer blocks than locally."""
     dcp_world_size = 4
-    kv_cache_config = KVCacheConfig(
-        num_blocks=256, kv_cache_tensors=[], kv_cache_groups=[_attention_group()]
-    )
-    (group,) = kv_cache_config.kv_cache_groups
-    manager = make_kv_cache_manager(
-        kv_cache_config,
-        max_model_len=MAX_MODEL_LEN,
-        hash_block_size=BLOCK_SIZE,
-        enable_caching=False,
-        dcp_world_size=dcp_world_size,
-        scheduler_block_size=BLOCK_SIZE * dcp_world_size,
-    )
-    num_tokens = MAX_MODEL_LEN - 1
-    (request,) = create_requests(
-        num_requests=1, num_tokens=num_tokens, block_size=BLOCK_SIZE
-    )
-    computed_blocks, num_new_computed, _ = manager.get_computed_blocks(request)
-    assert manager.allocate_slots(
-        request, num_tokens, num_new_computed, computed_blocks
-    )
-    (held,) = manager.get_block_ids(request.request_id)
+    runner = _make_runner([_attention_group()], num_lookahead_tokens=0)
+    runner.vllm_config.parallel_config.decode_context_parallel_size = dcp_world_size
+    recorder = _StepRecorder()
 
-    assert len(held) == _reserved_block_count(
-        num_tokens,
-        group,
-        vllm_config=_row_length_config(dcp_world_size),
-        num_lookahead_tokens=0,
-        max_model_len=MAX_MODEL_LEN,
-        max_encoder_len=0,
-        dcp_world_size=dcp_world_size,
+    assert run_mixed_prefill_decode_warmup(
+        runner, recorder.execute_model, recorder.sample_tokens, num_tokens=1024
     )
-    assert len(held) == cdiv(num_tokens, BLOCK_SIZE * dcp_world_size)
-    manager.free(request)
+
+    num_blocks, _, prefill_len = max(recorder.steps, key=lambda step: step[2])
+    assert num_blocks == [cdiv(prefill_len, BLOCK_SIZE * dcp_world_size)]
 
 
 def _config_without_post_init(
@@ -811,95 +700,3 @@ def test_pack_prefill_lens_fewest_prompts_matches_full_length_split():
                 )
                 == expected
             )
-
-
-def _host_group(block_size: int = BLOCK_SIZE) -> KVCacheGroup:
-    return new_kv_cache_group(
-        ["host_layer"],
-        AttentionSpec(
-            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
-        ),
-        host_resident=True,
-    )
-
-
-def _block_ids_per_group(outputs: list[SchedulerOutput], num_groups: int):
-    block_ids: list[list[int]] = [[] for _ in range(num_groups)]
-    for output in outputs:
-        new_block_ids = [req.block_ids for req in output.scheduled_new_reqs]
-        new_block_ids += [
-            ids for ids in output.scheduled_cached_reqs.new_block_ids if ids is not None
-        ]
-        for req_block_ids in new_block_ids:
-            for group_ids, ids in zip(block_ids, req_block_ids):
-                group_ids.extend(ids)
-    return block_ids
-
-
-@pytest.mark.parametrize(
-    ("entry_point", "num_pool1_blocks"),
-    [
-        (
-            lambda runner, execute: warmup._warmup_kernels(
-                runner, execute, lambda grammar_output: None
-            ),
-            8,
-        ),
-        (
-            lambda runner, execute: run_mixed_prefill_decode_warmup(
-                runner, execute, lambda grammar_output: None, num_tokens=128
-            ),
-            12,
-        ),
-        (
-            lambda runner, execute: run_context_prefill_warmup(
-                runner, execute, lambda grammar_output: None, 4 * MAX_MODEL_LEN
-            ),
-            200,
-        ),
-    ],
-    ids=["kernels", "mixed", "context"],
-)
-def test_warmup_block_ids_stay_in_their_pool(
-    entry_point, num_pool1_blocks, monkeypatch
-):
-    runner = _make_runner([_attention_group(), _host_group()], num_lookahead_tokens=0)
-    runner.kv_cache_config.hisparse_host_num_blocks = num_pool1_blocks
-    outputs: list[SchedulerOutput] = []
-    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
-
-    entry_point(runner, outputs.append)
-
-    pool0_ids, pool1_ids = _block_ids_per_group(outputs, num_groups=2)
-    assert pool1_ids, "warmup allocated no pool-1 blocks"
-    assert len(set(pool1_ids)) == len(pool1_ids)
-    assert min(pool1_ids) > 0 and max(pool1_ids) < num_pool1_blocks
-    assert len(set(pool0_ids)) == len(pool0_ids)
-    assert min(pool0_ids) > 0 and max(pool0_ids) < 1024
-
-
-def test_kernel_warmup_wraps_block_ids_in_pools_too_small_for_a_request(
-    monkeypatch,
-):
-    """Kernel warmup runs one request even when no pool can hold it; its IDs
-    must wrap within each pool, and it must commit only the committable blocks."""
-    device_group = new_kv_cache_group(
-        ["layer"],
-        AttentionSpec(block_size=1, num_kv_heads=1, head_size=1, dtype=torch.float32),
-    )
-    runner = _make_runner(
-        [device_group, _host_group(block_size=1)], num_lookahead_tokens=0
-    )
-    runner.kv_cache_config.hisparse_host_num_blocks = 3
-    cache = _StubExtensibleCache(4)
-    runner.extensible_kv_cache = cache
-    outputs: list[SchedulerOutput] = []
-    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
-
-    warmup._warmup_kernels(runner, outputs.append, lambda grammar_output: None)
-
-    assert {len(o.scheduled_new_reqs) for o in outputs if o.scheduled_new_reqs} == {1}
-    device_ids, host_ids = _block_ids_per_group(outputs, num_groups=2)
-    assert len(device_ids) > 3 and set(device_ids) == {1, 2, 3}
-    assert len(host_ids) > 2 and set(host_ids) == {1, 2}
-    assert cache.commits == [4]
