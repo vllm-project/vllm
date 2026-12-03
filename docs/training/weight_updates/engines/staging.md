@@ -72,8 +72,8 @@ class MyEngine(WeightTransferEngine[MyInitInfo, MyUpdateInfo]):
   attributes, start a reload, or change anything the forward pass reads.
 - **Don't build or capture a load plan.** `plan_loads` runs between
   `start_reload` and `finish_reload`, on the live model, so the first update and
-  any update after a layout change are unstaged. vLLM enforces this:
-  `start_reload` and `plan_loads` raise on the staging thread.
+  any update after a layout change are unstaged. `start_reload`
+  raises on the staging thread, and `plan_loads` needs an active reload.
 - **No collectives.** Don't use the model's process groups or start NCCL
   collectives. Use point-to-point transports, file I/O or copies.
 - **Keep Python light.** The thread shares the GIL with the worker loop. Do

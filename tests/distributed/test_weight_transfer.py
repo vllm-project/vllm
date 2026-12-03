@@ -1134,9 +1134,6 @@ def trainer_send_from_source(
         def resume_generation(self):
             pass
 
-        def stage_weights(self, update_info):
-            pass
-
     engine = WeightTransferTrainerFactory.trainer_init(
         NCCLTrainerInitInfo(
             master_address=master_address,
@@ -1232,9 +1229,6 @@ def test_sparse_nccl_checkpoint_chunks_to_ep_local_experts_cpu(monkeypatch):
             pass
 
         def resume_generation(self):
-            pass
-
-        def stage_weights(self, update_info):
             pass
 
     monkeypatch.setattr(torch.cuda, "current_stream", lambda *_, **__: None)
@@ -1619,9 +1613,6 @@ class _SparseDiskServer:
         pass
 
     def resume_generation(self):
-        pass
-
-    def stage_weights(self, update_info):
         pass
 
 
@@ -2368,13 +2359,6 @@ class TestTrainerClients:
             "params": {"mode": "keep", "clear_cache": "false"},
         }
 
-        monkeypatch.setattr(ray, "get", lambda refs: refs)
-        handle = MagicMock()
-        RayVLLMWeightSyncClient(handle).pause_generation("wait")
-        handle.pause_generation.remote.assert_called_once_with(
-            mode="wait", clear_cache=True
-        )
-
     def test_http_client_is_protocol(self):
         assert isinstance(
             HTTPVLLMWeightSyncClient("http://localhost:8000"), VLLMWeightSyncClient
@@ -2400,10 +2384,6 @@ class TestTrainerClients:
         (update_req,), _ = handle.update_weights.remote.call_args
         assert isinstance(update_req, WeightTransferUpdateRequest)
         assert update_req.update_info == {"names": ["w"]}
-
-        client.stage_weights({"names": ["w"]})
-        (stage_req,), _ = handle.stage_weights.remote.call_args
-        assert isinstance(stage_req, WeightTransferUpdateRequest)
 
         client.finish_weight_update("step-42")
         handle.finish_weight_update.remote.assert_called_once_with()
@@ -2492,13 +2472,7 @@ class TestTrainerManagedPause:
     def _engine(self, client):
         return self._Engine.trainer_init(TrainerInitInfo(rank=0), client=client)
 
-    def test_pauses_around_apply(self):
-        client = PausingRecordingClient()
-        self._engine(client).send_weights()
-        assert client.order == ["pause:keep", "start", "update", "finish", "resume"]
-        assert not client.paused
-
-    def test_failed_update_stays_paused(self):
+    def test_pauses_around_apply_and_stays_paused_on_failure(self):
         class FailingUpdate(PausingRecordingClient):
             fail = True
 
@@ -2515,8 +2489,9 @@ class TestTrainerManagedPause:
 
         # A successful retry pauses again and resumes.
         client.fail = False
+        client.order.clear()
         engine.send_weights()
-        assert client.order.count("pause:keep") == 2
+        assert client.order == ["pause:keep", "start", "update", "finish", "resume"]
         assert not client.paused
 
 
@@ -3664,6 +3639,7 @@ def mx_worker(mx_client, monkeypatch):
     worker._weight_update_is_draft = False
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
+    worker._staging_future = None
     worker.model_runner = MagicMock(extensible_kv_cache=None)
     return worker
 

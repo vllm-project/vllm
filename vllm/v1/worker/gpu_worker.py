@@ -1761,7 +1761,7 @@ class Worker(WorkerBase):
         assert self.weight_transfer_engine is not None
         # Parse dict into backend-specific typed dataclass
         typed_init_info = self.weight_transfer_engine.parse_init_info(init_info)
-        self._wait_for_staging()  # a new trainer session drops the old stage
+        self._drop_staging()  # a new trainer session drops the old stage
         self.weight_transfer_engine.init_transfer_engine(typed_init_info)
 
     def shutdown_weight_transfer_engine(self) -> None:
@@ -1770,7 +1770,7 @@ class Worker(WorkerBase):
             raise RuntimeError(
                 "Cannot release a trainer connection during a weight update"
             )
-        self._wait_for_staging()
+        self._drop_staging()
         if self.weight_transfer_engine is not None:
             self.weight_transfer_engine.shutdown()
 
@@ -1825,7 +1825,7 @@ class Worker(WorkerBase):
         error = future.exception()
         return True, None if error is None else repr(error)
 
-    def _wait_for_staging(self) -> None:
+    def _drop_staging(self) -> None:
         """Wait for staging in flight and drop it.
 
         Logs a failed stage instead of raising: the frontends raise it before
@@ -1860,7 +1860,7 @@ class Worker(WorkerBase):
     def _start_weight_update(self, is_draft: bool = False) -> None:
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
-        self._wait_for_staging()
+        self._drop_staging()
 
         if is_draft and not self.weight_transfer_engine.supports_draft_weight_update:
             raise RuntimeError(

@@ -17,6 +17,7 @@ from typing import (
     Protocol,
     Self,
     TypeVar,
+    get_args,
     runtime_checkable,
 )
 
@@ -400,14 +401,6 @@ def staging_finished(statuses: Iterable[tuple[bool, str | None]]) -> bool:
     return True
 
 
-def check_pause_mode(init_info: TrainerInitInfo) -> None:
-    if init_info.pause_mode not in ("abort", "wait", "keep"):
-        raise ValueError(
-            "pause_mode must be 'abort', 'wait' or 'keep', "
-            f"got {init_info.pause_mode!r}"
-        )
-
-
 @dataclass
 class WeightTransferUpdateInfo(ABC):  # noqa: B024
     """Base class for backend-specific weight update info."""
@@ -681,11 +674,8 @@ class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
     RPCs and the transmit on `self.is_sender`, so only the sender touches the
     client.
 
-    Pausing: `send_weights` pauses generation only around the inference-side
-    apply (`start_weight_update` .. `finish_weight_update`), per the init info's
-    `pause_mode`, so trainer-side work before it overlaps with serving. Backends
-    whose init runs a collective on the workers pause around it too
-    (`_pause_for_init`).
+    Pausing: `send_weights` pauses generation only around start .. finish
+    (`_pause_for_update`), and collective inits pause too (`_pause_for_init`).
 
     Subclasses should define:
         init_info_cls: Type of backend-specific trainer init info
@@ -712,11 +702,14 @@ class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
         self.pause_clear_cache = True
 
     def _apply_pause_config(self, init_info: TrainerInitInfo) -> None:
-        """Take the pause settings from the init info.
+        """Validate and take the pause settings; call early in `trainer_init`."""
+        from vllm.v1.engine import PauseMode
 
-        The factory applies it; backends call it early in `trainer_init` too.
-        """
-        check_pause_mode(init_info)
+        if init_info.pause_mode not in get_args(PauseMode):
+            raise ValueError(
+                f"pause_mode must be one of {get_args(PauseMode)}, "
+                f"got {init_info.pause_mode!r}"
+            )
         self.pause_mode = init_info.pause_mode
         self.pause_clear_cache = init_info.pause_clear_cache
 
@@ -724,9 +717,7 @@ class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
     def _pause_for_update(self) -> Iterator[None]:
         """Pause generation on the sender around the apply; resume on success.
 
-        After a failure generation stays paused until a retry succeeds or the
-        caller resumes it, so partial weights never serve. After a failed stage,
-        call `stage_weights` again before retrying.
+        Stays paused on failure, so partial weights never serve.
         """
         if not self.is_sender:
             yield

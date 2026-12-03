@@ -1522,7 +1522,7 @@ class AsyncMPClient(MPClient):
         per_engine = await self.call_utility_all_async(
             "collective_rpc", "staging_status", None, (), None
         )
-        return [tuple(status) for workers in per_engine for status in workers]
+        return [status for workers in per_engine for status in workers]
 
     async def compute_weight_checksums_async(self) -> list[dict[str, str]]:
         per_engine = await self.call_utility_all_async("compute_weight_checksums")

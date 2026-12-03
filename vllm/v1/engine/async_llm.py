@@ -1559,7 +1559,7 @@ class AsyncLLM(EngineClient):
     async def _wait_for_staging(self) -> None:
         # Workers can't hold an RPC reply open without stalling execute_model,
         # so poll a status RPC. Each poll costs a step of async-scheduling
-        # overlap, hence the long interval. Swap here for a completion signal.
+        # overlap, hence the long interval.
         while not staging_finished(await self.engine_core.staging_status_async()):
             await asyncio.sleep(_STAGING_POLL_INTERVAL_S)
 
