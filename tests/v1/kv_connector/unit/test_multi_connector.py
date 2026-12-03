@@ -610,10 +610,11 @@ def test_multi_connector_child_engine_ids():
     )
     child_configs = MultiConnector._get_connector_classes_and_configs(config)
 
-    assert [child.kv_transfer_config.engine_id for _, child in child_configs] == [
-        "child-engine",
-        config.kv_transfer_config.engine_id,
-    ]
+    assert config.kv_transfer_config is not None
+    expected_ids = ("child-engine", config.kv_transfer_config.engine_id)
+    for (_, child), expected_id in zip(child_configs, expected_ids, strict=True):
+        assert child.kv_transfer_config is not None
+        assert child.kv_transfer_config.engine_id == expected_id
     assert connectors[0]["engine_id"] == "child-engine"
     assert "engine_id" not in connectors[1]
 
