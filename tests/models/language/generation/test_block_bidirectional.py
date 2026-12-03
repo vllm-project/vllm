@@ -442,6 +442,17 @@ def new_input_batch(req_ids, scheduled, computed) -> InputBatch:
 def test_prepare_attn_gives_the_blocks_to_full_attention_groups_only(
     tmp_path, req_ids, scheduled, computed, mode, full, sliding
 ):
+    metadata = prepare_slot_attn(tmp_path, req_ids, scheduled, computed, mode)
+    assert metadata[FULL].mm_prefix_range == full
+    assert metadata[SLIDING].mm_prefix_range == sliding
+
+
+def test_full_cudagraph_rejects_a_step_inside_a_block(tmp_path):
+    with pytest.raises(RuntimeError, match="inside one of its blocks"):
+        prepare_slot_attn(tmp_path, ["plm"], [1], [4], CUDAGraphMode.FULL)
+
+
+def prepare_slot_attn(tmp_path, req_ids, scheduled, computed, mode):
     config = make_vllm_config(tmp_path)
     state = Gemma4SlotDecisionModelState(config, torch.nn.Module(), None, DEVICE)
     groups = KV_CACHE_CONFIG.kv_cache_groups
@@ -464,7 +475,7 @@ def test_prepare_attn_gives_the_blocks_to_full_attention_groups_only(
     state.add_request(2, new_request("causal", 4))
 
     batch = new_input_batch(req_ids, scheduled, computed)
-    metadata = state.prepare_attn(
+    return state.prepare_attn(
         batch,
         mode,
         block_tables.get_dummy_block_tables(batch.num_reqs),
@@ -472,5 +483,3 @@ def test_prepare_attn_gives_the_blocks_to_full_attention_groups_only(
         attn_groups,
         KV_CACHE_CONFIG,
     )
-    assert metadata[FULL].mm_prefix_range == full
-    assert metadata[SLIDING].mm_prefix_range == sliding

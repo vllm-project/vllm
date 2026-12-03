@@ -7,6 +7,7 @@ from typing import Any
 import torch
 
 from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.core.sched.prefix_lm_scheduler import prefix_lm_len
 from vllm.v1.core.single_type_kv_cache_manager import get_kv_cache_kind
@@ -20,13 +21,15 @@ from vllm.v1.worker.utils import AttentionGroup
 
 
 class PrefixLMMixin(DefaultModelState):
-    """Mixed in before `DefaultModelState` or a subclass. Builds the full-attention
-    groups itself, with a PrefixLM request's prefix and question as bidirectional
-    blocks and no image ranges; the base state builds the other groups."""
+    """Place before hybrid states so they build the non-full-attention groups."""
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.blocks: dict[str, list[tuple[int, int]]] = {}
+
+    def get_additional_cg_support(self) -> tuple[AttentionCGSupport, str | None]:
+        # A FULL graph applies no ranges, so only one-token decodes may run in one.
+        return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE, type(self).__name__
 
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
@@ -69,6 +72,7 @@ class PrefixLMMixin(DefaultModelState):
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     ) -> dict[str, Any]:
+        ranges = self._block_ranges(input_batch)
         attn_metadata = super().prepare_attn(
             input_batch,
             cudagraph_mode,
@@ -119,9 +123,7 @@ class PrefixLMMixin(DefaultModelState):
             positions=input_batch.positions,
             is_prefilling=torch.from_numpy(input_batch.is_prefilling_np),
             # A FULL graph runs one-token queries, which the blocks leave causal.
-            mm_req_doc_ranges=None
-            if cudagraph_mode == CUDAGraphMode.FULL
-            else self._block_ranges(input_batch),
+            mm_req_doc_ranges=None if cudagraph_mode == CUDAGraphMode.FULL else ranges,
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.prompt_lens,
             req_idx=input_batch.idx_mapping_np,
