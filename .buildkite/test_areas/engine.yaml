@@ -247,7 +247,7 @@ steps:
     - vllm/config/cache.py
     - vllm/config/vllm.py
     - vllm/model_executor/layers/mamba/
-    - vllm/model_executor/models/nemotron_h.py
+    - vllm/models/nemotron_h/
     - vllm/model_executor/models/qwen3_5.py
     - vllm/models/qwen3_5/
     - vllm/models/qwen4_exp/
@@ -302,7 +302,7 @@ steps:
     - vllm/config/cache.py
     - vllm/config/vllm.py
     - vllm/model_executor/layers/mamba/
-    - vllm/model_executor/models/nemotron_h.py
+    - vllm/models/nemotron_h/
     - vllm/model_executor/models/qwen3_5.py
     - vllm/models/qwen3_5/
     - vllm/models/qwen4_exp/
@@ -359,7 +359,7 @@ steps:
     - vllm/config/cache.py
     - vllm/config/vllm.py
     - vllm/model_executor/layers/mamba/
-    - vllm/model_executor/models/nemotron_h.py
+    - vllm/models/nemotron_h/
     - vllm/model_executor/models/qwen3_5.py
     - vllm/models/qwen3_5/
     - vllm/models/qwen4_exp/
@@ -416,7 +416,7 @@ steps:
     - vllm/config/cache.py
     - vllm/config/vllm.py
     - vllm/model_executor/layers/mamba/
-    - vllm/model_executor/models/nemotron_h.py
+    - vllm/models/nemotron_h/
     - vllm/model_executor/models/qwen3_5.py
     - vllm/models/qwen3_5/
     - vllm/models/qwen4_exp/
