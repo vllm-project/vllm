@@ -594,7 +594,7 @@ def test_plain_fp8_kv_layers(monkeypatch, layer, path):
     mono = md.MonoDecodeLayer.create(layer, _config(cache_dtype="fp8_e4m3"))
     got = None if mono is None else "ffn" if mono.ffn_only else "whole"
     assert got == path
-    assert mono.plain_fp8_kv
+    assert mono is not None and mono.plain_fp8_kv
 
 
 @pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
@@ -851,7 +851,7 @@ def test_gfx942_plain_fp8_kv_takes_ffn_launch(monkeypatch):
     _deployment(monkeypatch, cdna=3, tp=4)
     layer = _decoder_layer(kv_cache_dtype="fp8_e4m3")
     mono = md.MonoDecodeLayer.create(layer, _config(cache_dtype="fp8_e4m3"))
-    assert _kind(mono) == "ffn top 6" and not mono.plain_fp8_kv
+    assert mono is not None and _kind(mono) == "ffn top 6" and not mono.plain_fp8_kv
 
 
 def test_gfx942_tp2_runs_vllm_path(monkeypatch):
