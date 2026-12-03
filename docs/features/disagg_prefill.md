@@ -140,6 +140,16 @@ The figure below shows how the worker connector works with the attention module 
 
 ![Disaggregated prefilling workflow](../assets/features/disagg_prefill/workflow.png)
 
+## KV load failure policy with multiple connectors
+
+For `MultiConnector`, set `kv_load_failure_policy` on the top-level
+`--kv-transfer-config`. All child connectors inherit this policy. A child may
+repeat the same value; a conflicting value is rejected at initialization.
+This gives the scheduler a single policy for both peer transfers and external
+cache reads: `fail` terminates affected requests, while `recompute` discards the
+failed work and retries from locally computed state. A request retried after a
+load failure bypasses external cache reads to avoid repeating the failed load.
+
 ## Third-party contributions
 
 Disaggregated prefilling is highly related to infrastructure, so vLLM relies on third-party connectors for production-level disaggregated prefilling (and vLLM team will actively review and merge new PRs for third-party connectors).

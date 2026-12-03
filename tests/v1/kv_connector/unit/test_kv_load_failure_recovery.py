@@ -5,6 +5,8 @@ from collections.abc import Callable
 
 import pytest
 
+from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
+from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
 
@@ -394,3 +396,129 @@ def test_block_level_load_failure_fails_closed_with_multiple_groups():
 
     with pytest.raises(RuntimeError, match="failed_recving"):
         scheduler._handle_invalid_blocks({1}, {})
+
+
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_sync_hybrid_failure_restarts_without_exposing_unconfirmed_kv(
+    policy, async_scheduling
+):
+    config = create_vllm_config(
+        kv_load_failure_policy=policy, max_num_batched_tokens=128
+    )
+    config.scheduler_config.async_scheduling = async_scheduling
+    scheduler = create_scheduler(
+        config, kv_cache_config=make_kv_cache_config(16, swa_enabled=True)
+    )
+    failed = create_request(num_tokens=64, common_prefix_len=48)
+    healthy = create_request(num_tokens=64, common_prefix_len=48)
+    scheduler.connector = create_mock_connector(type(scheduler.connector))
+    scheduler.connector.get_loaded_kv_cache_group_ids.return_value = (0, 1)
+    scheduler.connector.get_num_new_matched_tokens.side_effect = lambda request, _: (
+        32 if request is failed else 0,
+        False,
+    )
+    scheduler.connector.request_finished.return_value = (False, None)
+    scheduler.connector.request_finished_all_groups.return_value = (False, None)
+    scheduler.connector.take_events.return_value = ()
+    scheduler.add_request(failed)
+    scheduler.add_request(healthy)
+    plan = scheduler.schedule()
+    admitted = {r.req_id: r for r in plan.scheduled_new_reqs}
+    # The healthy request must compute its prefix while the shared hash's
+    # external load is unconfirmed, even in the same scheduler batch.
+    assert admitted[healthy.request_id].num_computed_tokens == 0
+    in_flight = scheduler.schedule() if async_scheduling else None
+    output = KVOutputAggregator(2).aggregate(
+        [
+            create_model_runner_output([failed, healthy], token_id=7),
+            create_model_runner_output(
+                [failed, healthy], failed_recving={failed.request_id}, token_id=7
+            ),
+        ]
+    )
+    assert output is not None
+    scheduler.update_from_output(plan, output)
+    assert not failed.output_token_ids
+    assert list(healthy.output_token_ids) == [7]
+    if policy == "fail":
+        assert failed.status == RequestStatus.FINISHED_ERROR
+        return
+    assert failed.status == RequestStatus.PREEMPTED
+    assert failed.num_computed_tokens == 0
+    assert failed.skip_reading_external_kv
+    barrier = scheduler.schedule()
+    assert barrier.preempted_req_ids is not None
+    assert failed.request_id in barrier.preempted_req_ids
+    assert failed.request_id not in barrier.num_scheduled_tokens
+    if in_flight is not None:
+        scheduler.update_from_output(
+            in_flight, create_model_runner_output([failed, healthy], token_id=8)
+        )
+        assert not failed.output_token_ids
+    retry = scheduler.schedule()
+    restarted = next(
+        r for r in retry.scheduled_new_reqs if r.req_id == failed.request_id
+    )
+    assert restarted.num_computed_tokens == 0
+
+
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
+@pytest.mark.parametrize("child_engine_id", [None, "child-engine"])
+def test_multi_connector_children_inherit_failure_policy(policy, child_engine_id):
+    config = create_vllm_config(kv_load_failure_policy=policy)
+    parent = config.kv_transfer_config
+    assert parent is not None
+    parent.kv_connector = "MultiConnector"
+    parent.engine_id = "parent-engine"
+    child = {"kv_connector": "ExampleConnector", "kv_role": "kv_both"}
+    if child_engine_id is not None:
+        child["engine_id"] = child_engine_id
+    parent.kv_connector_extra_config = {"connectors": [child]}
+    [(connector_class, child_config)] = (
+        MultiConnector._get_connector_classes_and_configs(config)
+    )
+    assert connector_class.__name__ == "ExampleConnector"
+    transfer_config = child_config.kv_transfer_config
+    assert transfer_config is not None
+    assert transfer_config.kv_load_failure_policy == policy
+    assert transfer_config.engine_id == (child_engine_id or parent.engine_id)
+    assert config.kv_transfer_config is parent
+
+
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
+def test_multi_connector_rejects_conflicting_failure_policy(policy):
+    config = create_vllm_config(kv_load_failure_policy=policy)
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.kv_connector = "MultiConnector"
+    config.kv_transfer_config.kv_connector_extra_config = {
+        "connectors": [
+            {
+                "kv_connector": "ExampleConnector",
+                "kv_role": "kv_both",
+                "kv_load_failure_policy": "recompute" if policy == "fail" else "fail",
+            }
+        ]
+    }
+    with pytest.raises(ValueError, match="must share the parent's"):
+        MultiConnector._get_connector_classes_and_configs(config)
+
+
+def test_successful_sync_hybrid_load_makes_prefix_reusable():
+    config = create_vllm_config(max_num_batched_tokens=128)
+    scheduler = create_scheduler(
+        config, kv_cache_config=make_kv_cache_config(16, swa_enabled=True)
+    )
+    request = create_request(num_tokens=64, common_prefix_len=48)
+    probe = create_request(num_tokens=64, common_prefix_len=48)
+    scheduler.connector = create_mock_connector(type(scheduler.connector))
+    scheduler.connector.get_loaded_kv_cache_group_ids.return_value = (0, 1)
+    scheduler.connector.get_num_new_matched_tokens.return_value = (32, False)
+    scheduler.connector.take_events.return_value = ()
+    scheduler.add_request(request)
+    plan = scheduler.schedule()
+    assert scheduler.kv_cache_manager.get_computed_blocks(probe)[1] == 0
+    scheduler.update_from_output(
+        plan, create_model_runner_output([request], token_id=7)
+    )
+    assert scheduler.kv_cache_manager.get_computed_blocks(probe)[1] >= 32

@@ -66,7 +66,16 @@ class BlockHashToBlockMap:
     def get_one_block(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
         """Gets any block with the given block hash key."""
         block_id = self._cache.get(key)
-        return None if block_id is None else self._blocks[block_id]
+        if block_id is None:
+            return None
+        block = self._blocks[block_id]
+        if block.external_load is None or block.external_load.ready:
+            return block
+        for duplicate_id in self._dup_ids.get(key, ()):
+            duplicate = self._blocks[duplicate_id]
+            if duplicate.external_load is None or duplicate.external_load.ready:
+                return duplicate
+        return None
 
     def contain(self, key: BlockHashWithGroupId, block_id: int) -> bool:
         """Checks whether the key maps to the given block ID."""
@@ -672,6 +681,7 @@ class BlockPool:
         under the same hashes instead. Entries stay live; no events emitted.
         """
         assert dst_block.block_hash is None
+        dst_block.external_load = src_block.external_load
         assert dst_block.block_id not in self.cached_block_hashes_by_block
         num_tokens = src_block.block_hash_num_tokens
         for block_hash in self._remove_cached_block_hashes(src_block):
@@ -705,6 +715,7 @@ class BlockPool:
                     self._maybe_evict_cached_block(block)
                     assert block.ref_cnt == 0
                     block.ref_cnt = 1
+                    block.external_load = None
                     self.metrics_collector.on_block_allocated(block)
             else:
                 for block in ret:
@@ -713,10 +724,12 @@ class BlockPool:
                         self._maybe_evict_cached_block(block)
                     assert block.ref_cnt == 0
                     block.ref_cnt = 1
+                    block.external_load = None
         else:
             for block in ret:
                 assert block.ref_cnt == 0
                 block.ref_cnt = 1
+                block.external_load = None
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block)
         return ret
