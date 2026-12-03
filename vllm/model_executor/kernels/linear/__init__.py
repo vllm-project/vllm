@@ -279,24 +279,25 @@ from vllm.platforms import PlatformEnum, current_platform
 logger = init_logger(__name__)
 
 
-_IGNORE_GLOBAL_LINEAR_BACKEND: ContextVar[bool] = ContextVar(
-    "_IGNORE_GLOBAL_LINEAR_BACKEND", default=False
+_LINEAR_BACKEND_OVERRIDE: ContextVar[str | None] = ContextVar(
+    "_LINEAR_BACKEND_OVERRIDE", default=None
 )
 
 
 @contextmanager
-def ignore_global_linear_backend() -> Iterator[None]:
-    """Select kernels as if --linear-backend were "auto".
+def override_linear_backend(backend: str | None) -> Iterator[None]:
+    """Select kernels as if --linear-backend were `backend` (no-op if None).
 
-    For layers vLLM derives at runtime rather than loads from the checkpoint
-    (e.g. a drafter's quantized lm_head copy). Per-quantization overrides in
+    For layers vLLM derives at runtime outside the config that selects their
+    backend, e.g. a drafter's quantized copy of the target lm_head, which
+    follows `speculative_config.linear_backend`. Per-quantization overrides in
     `linear_backend_per_quant` still apply.
     """
-    token = _IGNORE_GLOBAL_LINEAR_BACKEND.set(True)
+    token = _LINEAR_BACKEND_OVERRIDE.set(backend)
     try:
         yield
     finally:
-        _IGNORE_GLOBAL_LINEAR_BACKEND.reset(token)
+        _LINEAR_BACKEND_OVERRIDE.reset(token)
 
 
 def _get_linear_backend(*, quantization: str) -> str:
@@ -304,15 +305,15 @@ def _get_linear_backend(*, quantization: str) -> str:
     from vllm.config import get_current_vllm_config_or_none
 
     if (config := get_current_vllm_config_or_none()) is None:
-        return "auto"
+        return _LINEAR_BACKEND_OVERRIDE.get() or "auto"
     overrides = config.kernel_config.linear_backend_per_quant
     if overrides is not None and (override := overrides.get(quantization)):
         logger.info_once(
             "Applied linear backend override for %r: %r", quantization, override
         )
         return override
-    if _IGNORE_GLOBAL_LINEAR_BACKEND.get():
-        return "auto"
+    if (backend := _LINEAR_BACKEND_OVERRIDE.get()) is not None:
+        return backend
     return config.kernel_config.linear_backend
 
 
@@ -1516,7 +1517,7 @@ __all__ = [
     "init_int8_linear_kernel",
     "init_nvfp4_linear_kernel",
     "choose_mp_linear_kernel",
-    "ignore_global_linear_backend",
+    "override_linear_backend",
     "register_linear_kernel",
     "init_wfp8_a16_linear_kernel",
     "FP8ScaledMMLinearKernel",

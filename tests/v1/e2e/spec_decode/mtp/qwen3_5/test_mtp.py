@@ -345,12 +345,12 @@ def test_mtp_fp8_draft_lm_head_with_forced_linear_backend(
     sampling_config: SamplingParams,
     vllm_runner,
 ):
-    """A forced --linear-backend with no kernel for the fp8 draft copy (b12x
-    needs static activation scales) falls back to automatic selection for the
-    copy, so the outputs match the default backend."""
+    """--linear-backend b12x has no kernel for the fp8 draft copy (b12x needs
+    static activation scales), so the drafter selects its own linear backend
+    with speculative_config.linear_backend and matches the default backend."""
     prompts = get_test_prompts(mm_enabled=False)
     outputs = []
-    for linear_backend in ("auto", "b12x"):
+    for linear_backend, draft_linear_backend in (("auto", None), ("b12x", "auto")):
         with vllm_runner(
             "Qwen/Qwen3.5-0.8B-Base",
             block_size=None,
@@ -362,6 +362,7 @@ def test_mtp_fp8_draft_lm_head_with_forced_linear_backend(
                 "method": "mtp",
                 "num_speculative_tokens": 3,
                 "draft_lm_head_quantization": "fp8",
+                "linear_backend": draft_linear_backend,
             },
         ) as runner:
             outputs.append(runner.llm.chat(prompts, sampling_config))

@@ -222,42 +222,56 @@ def test_layerwise_reload_of_drafter_keeps_copy(
         assert torch.equal(after[name], tensor), name
 
 
+_FORCED_B12X = KernelConfig(linear_backend="b12x")
+
+
 @requires_cuda
-def test_forced_linear_backend_falls_back_for_copy(
+def test_forced_linear_backend_error_names_drafter_option(
     default_vllm_config, dist_init, monkeypatch
 ):
     """The copy is derived at runtime, so --linear-backend (chosen for the
     checkpoint) may have no kernel for it: b12x's FP8 kernel needs static
-    activation scales and only runs on SM12x. The copy then uses automatic
-    selection."""
+    activation scales and only runs on SM12x. The error then names the option
+    that selects the drafter's backend."""
+    head = _target_head(monkeypatch)
+    with (
+        set_current_vllm_config(VllmConfig(kernel_config=_FORCED_B12X)),
+        pytest.raises(ValueError, match="speculative_config.linear_backend"),
+    ):
+        quantized_lm_head_copy(head, "fp8")
+
+
+@requires_cuda
+def test_drafter_linear_backend_selects_copy_kernel(
+    default_vllm_config, dist_init, monkeypatch
+):
+    """The drafter's linear_backend replaces --linear-backend for the copy, and
+    a refresh re-derives the copy with the same backend."""
     head = _target_head(monkeypatch)
     expected = _tensors(quantized_lm_head_copy(head, "fp8"))
 
-    forced = VllmConfig(kernel_config=KernelConfig(linear_backend="b12x"))
-    with set_current_vllm_config(forced):
-        draft_head = quantized_lm_head_copy(head, "fp8")
-
-    for name, tensor in _tensors(draft_head).items():
+    drafter = torch.nn.Module()
+    with set_current_vllm_config(VllmConfig(kernel_config=_FORCED_B12X)):
+        drafter.lm_head = quantized_lm_head_copy(head, "fp8", linear_backend="auto")
+        for name, tensor in _tensors(drafter.lm_head).items():
+            assert torch.equal(tensor, expected[name]), name
+        refresh_quantized_lm_heads(drafter)
+    for name, tensor in _tensors(drafter.lm_head).items():
         assert torch.equal(tensor, expected[name]), name
 
 
 @requires_cuda
-@pytest.mark.parametrize("linear_backend", ["auto", "b12x"])
-def test_per_quant_override_is_kept_for_copy(
-    default_vllm_config, dist_init, monkeypatch, linear_backend
+def test_per_quant_override_applies_to_copy(
+    default_vllm_config, dist_init, monkeypatch
 ):
-    """Only the global --linear-backend is ignored for the copy. An explicit
-    fp8_w8a8 override still applies, so a copy it cannot run still fails, and
-    with --linear-backend auto the error is raised as before."""
+    """An explicit fp8_w8a8 override takes precedence over the drafter's
+    linear_backend, as it does over --linear-backend."""
     head = _target_head(monkeypatch)
     config = VllmConfig(
-        kernel_config=KernelConfig(
-            linear_backend=linear_backend,
-            linear_backend_per_quant={"fp8_w8a8": "b12x"},
-        )
+        kernel_config=KernelConfig(linear_backend_per_quant={"fp8_w8a8": "b12x"})
     )
     with (
         set_current_vllm_config(config),
         pytest.raises(ValueError, match="Failed to find a kernel"),
     ):
-        quantized_lm_head_copy(head, "fp8")
+        quantized_lm_head_copy(head, "fp8", linear_backend="auto")
