@@ -14,6 +14,7 @@ touches is set explicitly below, so the test also serves as a checklist of the
 state ``submit_store`` depends on.
 """
 
+import inspect
 import os
 import tempfile
 import unittest
@@ -241,6 +242,24 @@ class SubmitStoreTest(unittest.TestCase):
         tier = make_tier(self.base)
         tier.submit_store(make_job([]))
         self.super_store.assert_called_once()
+
+
+class ConstructorContractTest(unittest.TestCase):
+    """The tier is built by upstream's factory from the connector config, so
+    the keys of that config must still name parameters of the base class."""
+
+    def test_prod_config_keys_bind_to_the_upstream_constructor(self) -> None:
+        params = inspect.signature(FileSystemTierManager.__init__).parameters
+        for name in ("root_dir", "n_read_threads", "n_write_threads"):
+            self.assertIn(
+                name, params, f"upstream renamed '{name}': the tier config must follow"
+            )
+
+    def test_override_forwards_all_arguments(self) -> None:
+        params = inspect.signature(lru_fs_tier.TouchOnHitFsTier.__init__).parameters
+        self.assertEqual(
+            list(params), ["self", "args", "kwargs"], "must not pin the base signature"
+        )
 
 
 if __name__ == "__main__":
