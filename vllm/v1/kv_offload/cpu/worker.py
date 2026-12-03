@@ -68,7 +68,8 @@ def compute_sub_block_ptrs(
     The pointer for sub-block j of block b is:
         base_ptr + b * row_stride + j * block_page_size
 
-    where block_page_size = rows.size // blocks_per_chunk (device page size).
+    where block_page_size = rows.size // blocks_per_chunk. A row shared with
+    other groups can be wider than the group's chunk.
 
     This handles tensors where row_stride != blocks_per_chunk * block_page_size
     (e.g. non-contiguous CPU tensors).
@@ -93,7 +94,6 @@ def compute_sub_block_ptrs(
         return
 
     # Vectorized expansion for blocks_per_chunk > 1.
-    assert rows.size % blocks_per_chunk == 0
     block_page_size = rows.size // blocks_per_chunk
     sub_offsets = np.arange(blocks_per_chunk, dtype=np.uint64) * block_page_size
     # (num_blocks, 1) + (1, blocks_per_chunk) -> (num_blocks, blocks_per_chunk)
@@ -280,7 +280,7 @@ class CopyPlanner:
     def __init__(
         self,
         cpu_rows: list[TensorRows],
-        blocks_per_chunk: int,
+        blocks_per_chunk: Sequence[int],
         layer_refs_per_group: list[list[CanonicalKVCacheRef]],
         device_to_cpu: bool,
         canonical_layout: bool = False,
@@ -289,7 +289,7 @@ class CopyPlanner:
 
         Args:
             cpu_rows: rows of each CPU KV cache tensor, one CPU chunk each.
-            blocks_per_chunk: number of device blocks per CPU chunk.
+            blocks_per_chunk: number of device blocks per CPU chunk, per group.
             layer_refs_per_group: list of CanonicalKVCacheRef per group.
             device_to_cpu: if True, transfer from device to CPU; otherwise CPU
                 to device.
@@ -368,7 +368,7 @@ class CopyPlanner:
             dev_out[op_idx:end_idx] = dev_ptrs
             compute_sub_block_ptrs(
                 cpu_block_ids,
-                self.blocks_per_chunk,
+                self.blocks_per_chunk[g_idx],
                 cpu_out[op_idx:end_idx],
                 self.cpu_rows[t_idx],
                 skip_count=cpu_skip_count,
@@ -417,7 +417,7 @@ class CopyPlanner:
             cpu_bases = self._scratch_bases_cpu[:group_size]
             compute_sub_block_ptrs(
                 cpu_block_ids,
-                self.blocks_per_chunk,
+                self.blocks_per_chunk[g_idx],
                 cpu_bases,
                 self.cpu_rows[t_idx],
                 skip_count=cpu_skip_count,
@@ -439,6 +439,7 @@ class CopyPlanner:
                     block_bases_dst,
                     mapping,
                     cpu_block_ids,
+                    self.blocks_per_chunk[g_idx],
                     group_size,
                     cpu_skip_count,
                 )
@@ -472,6 +473,7 @@ class CopyPlanner:
         block_bases_dst: np.ndarray,
         mapping: CanonicalPageMapping,
         cpu_block_ids: np.ndarray,
+        blocks_per_chunk: int,
         group_size: int,
         cpu_skip_count: int,
     ) -> tuple[np.ndarray, np.ndarray]:
@@ -480,7 +482,7 @@ class CopyPlanner:
         canonical page id."""
         cpu_page_ids = _canonical_page_ids(
             cpu_block_ids,
-            self.blocks_per_chunk,
+            blocks_per_chunk,
             group_size,
             cpu_skip_count,
         )
@@ -540,7 +542,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
     def __init__(
         self,
         cpu_tensors: list[torch.Tensor],
-        blocks_per_chunk: int,
+        blocks_per_chunk: Sequence[int],
         layer_refs_per_group: list[list[CanonicalKVCacheRef]],
         device_to_cpu: bool,
         canonical_layout: bool = False,
@@ -552,7 +554,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         Args:
             cpu_tensors: list of CPU KV cache tensors.
                 Each of shape (num_cpu_blocks, cpu_page_size_bytes) with dtype int8.
-            blocks_per_chunk: number of device blocks per CPU chunk.
+            blocks_per_chunk: number of device blocks per CPU chunk, per group.
             layer_refs_per_group: list of CanonicalKVCacheRef per group.
             device_to_cpu: if True, transfer from device to CPU; otherwise CPU
                 to device.
@@ -750,7 +752,7 @@ class CPUOffloadingWorker(OffloadingWorker):
     def __init__(
         self,
         kv_caches: CanonicalKVCaches,
-        blocks_per_chunk: int,
+        blocks_per_chunk: Sequence[int],
         num_cpu_chunks: int,
         mmap_region: SharedOffloadRegion | None = None,
         canonical_layout: bool = False,
@@ -794,16 +796,35 @@ class CPUOffloadingWorker(OffloadingWorker):
             else None
         )
 
-        cpu_tensors: list[torch.Tensor] = []
+        # A tensor's chunk holds the most blocks of the groups reading it.
+        tensor_blocks_per_chunk = [0] * len(kv_caches.tensors)
+        for group_blocks_per_chunk, layer_refs in zip(
+            blocks_per_chunk, kv_caches.group_data_refs
+        ):
+            for ref in layer_refs:
+                tensor_blocks_per_chunk[ref.tensor_idx] = max(
+                    tensor_blocks_per_chunk[ref.tensor_idx], group_blocks_per_chunk
+                )
+        # Tensors starting at one address belong to cache groups overlaying each
+        # other, which never share a CPU chunk: they share their CPU bytes.
+        cpu_bytes_per_address: dict[int, int] = {}
         for t_idx, kv_cache_tensor in enumerate(kv_caches.tensors):
-            device_page_size_bytes = kv_cache_tensor.page_size_bytes
-            cpu_page_size_bytes = device_page_size_bytes * blocks_per_chunk
+            address = kv_cache_tensor.tensor.data_ptr()
+            cpu_bytes_per_address[address] = max(
+                cpu_bytes_per_address.get(address, 0),
+                tensor_blocks_per_chunk[t_idx]
+                * (
+                    kv_cache_tensor.page_size_bytes
+                    if canonical_bytes_per_block is None
+                    else canonical_bytes_per_block[t_idx]
+                ),
+            )
 
+        cpu_tensor_per_address: dict[int, torch.Tensor] = {}
+        for address, cpu_page_size_bytes in cpu_bytes_per_address.items():
             if canonical_bytes_per_block is not None:
                 assert mmap_region is not None
-                cpu_tensor = mmap_region.create_next_canonical_view(
-                    canonical_bytes_per_block[t_idx] * blocks_per_chunk
-                )
+                cpu_tensor = mmap_region.create_next_canonical_view(cpu_page_size_bytes)
             elif mmap_region is not None:
                 cpu_tensor = mmap_region.create_next_worker_view(cpu_page_size_bytes)
             else:
@@ -822,7 +843,11 @@ class CPUOffloadingWorker(OffloadingWorker):
                     time.monotonic() - t0,
                 )
 
-            cpu_tensors.append(cpu_tensor)
+            cpu_tensor_per_address[address] = cpu_tensor
+        cpu_tensors = [
+            cpu_tensor_per_address[kv_cache_tensor.tensor.data_ptr()]
+            for kv_cache_tensor in kv_caches.tensors
+        ]
 
         page_sizes = [
             r.page_size_bytes for refs in kv_caches.group_data_refs for r in refs

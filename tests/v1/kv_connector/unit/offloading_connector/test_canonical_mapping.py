@@ -19,6 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping i
 from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheConfig,
     KVCacheSpec,
     KVQuantMode,
     MLAAttentionSpec,
@@ -570,10 +571,9 @@ def _vllm_config(tp=1, dcp=1, pcp=1, pp=1, interleave=1, total_kv_heads=2):
 
 
 def _kv_cache_config(groups):
-    config = MagicMock()
-    config.kv_cache_groups = groups
-    config.num_blocks = NUM_BLOCKS
-    return config
+    return KVCacheConfig(
+        num_blocks=NUM_BLOCKS, kv_cache_tensors=[], kv_cache_groups=groups
+    )
 
 
 def test_derive_mixed_model_with_dcp():

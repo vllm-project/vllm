@@ -44,7 +44,7 @@ class CPUOffloadingInfo(ConfigInfo):
 
     # Chunk slots in the tier. Chunks, not GPU blocks.
     cpu_num_chunks: int
-    # GPU blocks for each chunk.
+    # Slabs' worth of GPU blocks of a KV cache group for each chunk.
     cpu_blocks_per_chunk: int
     # Size of the tier in bytes, including chunk padding.
     cpu_kv_cache_size_bytes: int
@@ -58,7 +58,7 @@ class CPUOffloadingInfo(ConfigInfo):
     ) -> "CPUOffloadingInfo":
         return cls(
             cpu_num_chunks=num_chunks,
-            cpu_blocks_per_chunk=config.cache.blocks_per_chunk,
+            cpu_blocks_per_chunk=config.cache.slabs_per_chunk,
             cpu_kv_cache_size_bytes=num_chunks * kv_bytes_per_chunk,
             cpu_kv_cache_size_tokens=_kv_cache_size_tokens(config, num_chunks),
         )
@@ -72,7 +72,10 @@ def _kv_cache_size_tokens(config: OffloadingConfig, num_chunks: int) -> int | No
     chunks_per_request = 0
     for group in config.groups:
         group_chunks = cdiv(
-            max_model_len, group.tokens_per_block * config.cache.blocks_per_chunk
+            max_model_len,
+            group.tokens_per_block
+            * group.blocks_per_slab
+            * config.cache.slabs_per_chunk,
         )
         if group.sliding_window_size_in_chunks is not None:
             group_chunks = min(group_chunks, group.sliding_window_size_in_chunks)

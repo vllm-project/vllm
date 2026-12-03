@@ -41,7 +41,7 @@ The class provides the following primitives:
 
 import enum
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -582,14 +582,21 @@ class KVConnectorBase_V1(ABC):
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
         """Bind the scheduler's cache manager after it has been constructed."""
         self._kv_cache_manager = kv_cache_manager
-        self.bind_gpu_block_pool(kv_cache_manager.block_pool)
+        self.bind_gpu_block_pools(
+            tuple(
+                manager.block_pool
+                for manager in kv_cache_manager.coordinator.single_type_managers
+            )
+        )
 
-    def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
-        """Bind the GPU block pool to the connector for per-GPU block status tracking.
-        For example, inc/dec ref counts, or iterate over the prefix cache blocks.
+    def bind_gpu_block_pools(self, gpu_block_pools: Sequence["BlockPool"]) -> None:
+        """Bind the GPU block pools to the connector for per-GPU block status
+        tracking. For example, inc/dec ref counts, or iterate over the prefix
+        cache blocks.
 
         Args:
-            gpu_block_pool: the GPU block pool.
+            gpu_block_pools: the block pool of each KV cache group. A block id
+                names a block only within its group's pool.
 
         """
         return

@@ -6,6 +6,7 @@ from itertools import chain
 from typing_extensions import override
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    GroupBlock,
     ReqId,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
@@ -128,7 +129,6 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         req_states: Mapping[ReqId, RequestOffloadState],
         sink: StoreJobSink,
     ) -> None:
-        blocks_per_chunk = self._config.blocks_per_chunk
         for req_id in chain(
             scheduler_output.num_scheduled_tokens,
             scheduler_output.finished_req_ids or (),
@@ -208,8 +208,8 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             group_sizes: list[int] = []
             block_indices: list[int] = []
             src_block_ids: list[int] = []
-            fenced_block_ids: list[int] = []
-            deferred_fence_block_ids: list[int] = []
+            fenced_block_ids: list[GroupBlock] = []
+            deferred_fence_block_ids: list[GroupBlock] = []
             for group_config, group_state, chunks in zip(
                 self._config.kv_group_configs,
                 req_status.group_states,
@@ -218,6 +218,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 is_sliding_window = (
                     group_config.sliding_window_size_in_chunks is not None
                 )
+                blocks_per_chunk = group_config.blocks_per_chunk
                 block_ids = group_state.block_ids
                 num_group_blocks = 0
                 start_gpu_block_idx: int | None = None
@@ -239,10 +240,11 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                         num_group_blocks += 1
                         if block_id == 0:
                             continue
+                        group_block = (group_config.group_idx, block_id)
                         if is_sliding_window:
-                            fenced_block_ids.append(block_id)
+                            fenced_block_ids.append(group_block)
                         else:
-                            deferred_fence_block_ids.append(block_id)
+                            deferred_fence_block_ids.append(group_block)
 
                 group_sizes.append(num_group_blocks)
                 block_indices.append(start_gpu_block_idx or 0)

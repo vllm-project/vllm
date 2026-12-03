@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Mapping
+from itertools import chain
 
 from typing_extensions import override
 
@@ -18,6 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
     StoreJobSink,
     StoreTriggerHandler,
 )
+from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import get_reusable_prefix_length
 from vllm.v1.kv_offload.base import GPULoadStoreSpec, StoreTrigger
@@ -124,7 +126,7 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                         block_indices=block_indices,
                     ),
                     store_output.store_spec,
-                    fenced_block_ids=[block_id],
+                    fenced_block_ids=[(group_idx, block_id)],
                 )
                 self._events_tracker.record_store(
                     req,
@@ -177,14 +179,14 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
             assert self._cow_source_groups.issubset(cow_blocks)
 
             assert boundary % partial_tail_block_size != 0
-            group_block_idx = [
-                (boundary - 1) // group.tokens_per_block
+            end_block_idx = [
+                cdiv(boundary, group.tokens_per_block)
                 for group in self._config.kv_group_configs
             ]
             if any(
                 group.group_idx not in self._cow_source_groups
-                and group_block_idx[config_group_idx]
-                >= len(group_states[group.group_idx].block_ids)
+                and end_block_idx[config_group_idx]
+                > len(group_states[group.group_idx].block_ids)
                 for config_group_idx, group in enumerate(self._config.kv_group_configs)
             ):
                 continue
@@ -192,15 +194,17 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                 req_status.register_boundary_key(group.group_idx, boundary)
                 for group in self._config.kv_group_configs
             ]
+            # A recurrent state is one block. The other groups store the blocks
+            # of the boundary's chunk up to the boundary.
             block_ids = [
-                cow_blocks[group.group_idx]
+                [cow_blocks[group.group_idx]]
                 if group.group_idx in self._cow_source_groups
                 else group_states[group.group_idx].block_ids[
-                    group_block_idx[config_group_idx]
+                    round_down(end_idx - 1, group.blocks_per_chunk) : end_idx
                 ]
-                for config_group_idx, group in enumerate(self._config.kv_group_configs)
+                for group, end_idx in zip(self._config.kv_group_configs, end_block_idx)
             ]
-            assert all(block_id != 0 for block_id in block_ids)
+            assert all(block_id != 0 for block_id in chain.from_iterable(block_ids))
 
             store_output = sink.prepare_store(keys, req_status.req_context)
             if store_output is None:
@@ -224,17 +228,21 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
             group_sizes = [0] * len(self._config.kv_group_configs)
             block_indices = [0] * len(self._config.kv_group_configs)
             for config_group_idx in accepted_groups:
-                group_sizes[config_group_idx] = 1
-                block_indices[config_group_idx] = group_block_idx[config_group_idx]
+                group_sizes[config_group_idx] = len(block_ids[config_group_idx])
+                block_indices[config_group_idx] = (
+                    end_block_idx[config_group_idx] - group_sizes[config_group_idx]
+                )
             source_blocks = [
-                block_ids[config_group_idx] for config_group_idx in accepted_groups
+                (self._config.kv_group_configs[config_group_idx].group_idx, block_id)
+                for config_group_idx in accepted_groups
+                for block_id in block_ids[config_group_idx]
             ]
 
             sink.add_job(
                 req_id,
                 store_output.keys_to_store,
                 GPULoadStoreSpec(
-                    source_blocks,
+                    [block_id for _, block_id in source_blocks],
                     group_sizes=group_sizes,
                     block_indices=block_indices,
                 ),

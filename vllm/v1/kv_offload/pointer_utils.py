@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 
 def iter_pointer_groups(
     device_ptrs: DevicePointers,
-    blocks_per_chunk: int,
+    blocks_per_chunk: Sequence[int],
 ) -> Iterator[DevicePointerGroupInfo]:
     """Iterate non-empty groups with pre-computed chunk/skip metadata."""
     dev_ptr_offset = 0
@@ -37,8 +37,8 @@ def iter_pointer_groups(
     ):
         if group_size == 0:
             continue
-        skip = block_idx % blocks_per_chunk
-        n_chunks = cdiv(group_size + skip, blocks_per_chunk)
+        skip = block_idx % blocks_per_chunk[group_idx]
+        n_chunks = cdiv(group_size + skip, blocks_per_chunk[group_idx])
         yield DevicePointerGroupInfo(
             group_idx=group_idx,
             group_size=group_size,

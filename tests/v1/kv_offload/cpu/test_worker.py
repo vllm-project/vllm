@@ -291,7 +291,7 @@ def _submittable_handler(copy_fn=None, device_to_cpu: bool = True):
     """Bare handler wired up far enough to run transfer_async off-device."""
     handler = _bare_handler(device_to_cpu)
     handler.layer_refs_per_group = [MagicMock()]
-    handler.blocks_per_chunk = 1
+    handler.blocks_per_chunk = (1,)
     handler._estimate_max_copy_ops = lambda group_sizes: 4
     handler._fill_group_ops = lambda g_idx, **kwargs: (1, 128)
     handler._engine = FakeCopyEngine(copy_fn)
@@ -616,7 +616,7 @@ def test_transfer(
 
     worker = CPUOffloadingWorker(
         kv_caches=kv_caches,
-        blocks_per_chunk=blocks_per_chunk,
+        blocks_per_chunk=(blocks_per_chunk,),
         num_cpu_chunks=num_cpu_chunks,
         mmap_region=mmap_region,
     )
@@ -731,6 +731,62 @@ def test_transfer(
     worker.shutdown()
 
 
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_overlaid_groups_share_cpu_slot(default_vllm_config, tmp_path, device):
+    """Two cache groups overlay the same slabs, one and two blocks per slab.
+    Their tensors start at one address with different strides, so they share
+    the slab-sized worker slot: a chunk holds one block of the first group, or
+    two blocks of the second, which need not share a GPU slab."""
+    slab_bytes = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    num_slabs, num_cpu_chunks = 8, 4
+    slabs = torch.zeros(num_slabs * slab_bytes, dtype=torch.int8, device=device)
+    one_per_slab = slabs.view(num_slabs, slab_bytes)
+    two_per_slab = slabs.view(2 * num_slabs, slab_bytes // 2)
+    kv_caches = CanonicalKVCaches(
+        tensors=[
+            CanonicalKVCacheTensor(one_per_slab, slab_bytes),
+            CanonicalKVCacheTensor(two_per_slab, slab_bytes // 2),
+        ],
+        group_data_refs=[
+            [CanonicalKVCacheRef(0, slab_bytes)],
+            [CanonicalKVCacheRef(1, slab_bytes // 2)],
+        ],
+    )
+    worker = CPUOffloadingWorker(
+        kv_caches=kv_caches,
+        blocks_per_chunk=(1, 2),
+        num_cpu_chunks=num_cpu_chunks,
+        mmap_region=SharedOffloadRegion(
+            engine_id=str(uuid.uuid4()),
+            num_chunks=num_cpu_chunks,
+            rank=0,
+            kv_bytes_per_chunk=slab_bytes,
+            cpu_page_size=slab_bytes,
+            mmap_path=str(tmp_path / "region.mmap"),
+        ),
+    )
+
+    slabs.random_()
+    expected = slabs.clone()
+    # Store slab 1 of group 0, and blocks 5 and 8 (slabs 2 and 4) of group 1,
+    # then load them back into slab 3 and blocks 12 and 1 (slabs 6 and 0).
+    cpu_spec = CPULoadStoreSpec([0, 1])
+    store = GPULoadStoreSpec([1, 5, 8], group_sizes=(1, 2), block_indices=(0, 0))
+    assert worker.submit_store(1, resolve_device_pointers(store, kv_caches), cpu_spec)
+    worker.wait({1})
+    load = GPULoadStoreSpec([3, 12, 1], group_sizes=(1, 2), block_indices=(0, 0))
+    assert worker.submit_load(2, cpu_spec, resolve_device_pointers(load, kv_caches))
+    worker.wait({2})
+    assert [result.success for result in worker.get_finished()] == [True, True]
+
+    expected.view(num_slabs, slab_bytes)[3] = expected.view(num_slabs, slab_bytes)[1]
+    expected_halves = expected.view(2 * num_slabs, slab_bytes // 2)
+    expected_halves[[12, 1]] = expected_halves[[5, 8]]
+    assert torch.equal(slabs, expected)
+    worker.shutdown()
+
+
 @pytest.mark.parametrize("device_to_cpu", [True, False])
 @pytest.mark.parametrize("num_mappings_per_group", NUM_MAPPINGS_PER_GROUP)
 @pytest.mark.parametrize("gpu_page_size_bytes", GPU_PAGE_SIZES)
@@ -795,7 +851,7 @@ def test_transfer_multi_group(
 
     worker = CPUOffloadingWorker(
         kv_caches=canonical_kv_caches,
-        blocks_per_chunk=blocks_per_chunk,
+        blocks_per_chunk=(blocks_per_chunk,) * num_groups,
         num_cpu_chunks=num_cpu_chunks,
     )
 
@@ -978,7 +1034,7 @@ def test_load_waits_for_pending_compute_stream_writes(default_vllm_config) -> No
     )
     worker = CPUOffloadingWorker(
         kv_caches=kv_caches,
-        blocks_per_chunk=1,
+        blocks_per_chunk=(1,),
         num_cpu_chunks=num_blocks,
     )
     worker._load_handler.cpu_tensors[0].fill_(sentinel)
@@ -1052,7 +1108,7 @@ def test_device_fault_does_not_fail_the_next_kernel_launch(
     )
     worker = CPUOffloadingWorker(
         kv_caches=kv_caches,
-        blocks_per_chunk=1,
+        blocks_per_chunk=(1,),
         num_cpu_chunks=num_blocks,
     )
     handler = worker._store_handler if device_to_cpu else worker._load_handler

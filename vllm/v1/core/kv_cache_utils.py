@@ -940,7 +940,9 @@ def resolve_kv_cache_block_sizes(
             f"Got group block sizes={group_block_sizes}, "
             f"prefix-cacheable={hashing_sizes}."
         )
-    has_mamba_partial_hits = partial_hash_hits_enabled(groups, hash_block_size, dcp)
+    has_mamba_partial_hits = requested is not None and partial_hash_hits_enabled(
+        groups, hash_block_size, dcp
+    )
     unsupported_managers = (
         _unsupported_fine_grained_managers(groups, hash_block_size, dcp)
         if has_mamba_partial_hits
@@ -951,16 +953,6 @@ def resolve_kv_cache_block_sizes(
         if has_mamba_partial_hits and not unsupported_managers
         else scheduler_block_size
     )
-    if any(
-        group.blocks_per_slab > 1 and cache_hit_alignment % block_size
-        for group, block_size in zip(groups, group_block_sizes)
-    ):
-        raise ValueError(
-            "Prefix-cache hits can end inside a block of a KV cache group that "
-            "holds several blocks per slab, which cannot be copied on write. Got "
-            f"group block sizes={group_block_sizes}, hits every "
-            f"{cache_hit_alignment} tokens."
-        )
     if (
         cache_config.enable_prefix_caching
         and requested is not None
@@ -1012,11 +1004,14 @@ def resolve_cache_hit_alignment_tokens(
     if not vllm_config.cache_config.enable_prefix_caching or len(groups) <= 1:
         return scheduler_block_size
     manager_classes = [group.manager_cls for group in groups]
-    if partial_hash_hits_enabled(
-        groups,
-        hash_block_size,
-        vllm_config.parallel_config.decode_context_parallel_size,
-        manager_classes,
+    if (
+        vllm_config.cache_config.prefix_match_unit is not None
+        and partial_hash_hits_enabled(
+            groups,
+            hash_block_size,
+            vllm_config.parallel_config.decode_context_parallel_size,
+            manager_classes,
+        )
     ):
         return hash_block_size
     return scheduler_block_size

@@ -70,7 +70,7 @@ def make_offloading_config(
         ),
         cache=OffloadingCacheConfig(
             tokens_per_hash=tokens_per_hash,
-            blocks_per_chunk=blocks_per_chunk,
+            slabs_per_chunk=blocks_per_chunk,
         ),
         parallel=OffloadingParallelConfig(
             rank=rank,

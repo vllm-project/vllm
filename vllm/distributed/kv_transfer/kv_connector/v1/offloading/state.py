@@ -34,6 +34,7 @@ logger = init_logger(__name__)
 class GroupOffloadConfig(NamedTuple):
     group_idx: int
     tokens_per_block: int
+    blocks_per_chunk: int
     tokens_per_chunk: int
     hashes_per_chunk: int
     # KV cache spec metadata propagated onto emitted BlockStored events so
@@ -84,12 +85,12 @@ def resolve_mamba_align_size(
     agree on the same value.
     """
     mamba_align_size: int | None = None
-    for group in spec.config.groups:
+    for group, blocks_per_chunk in zip(spec.config.groups, spec.blocks_per_chunk):
         tokens_per_block = group.tokens_per_block
         if is_mamba_prefix_caching_group(
             kv_cache_config.kv_cache_groups[group.group_id]
         ):
-            tokens_per_chunk = tokens_per_block * spec.blocks_per_chunk
+            tokens_per_chunk = tokens_per_block * blocks_per_chunk
             assert mamba_align_size is None or mamba_align_size == tokens_per_chunk
             mamba_align_size = tokens_per_chunk
     return mamba_align_size
@@ -97,7 +98,6 @@ def resolve_mamba_align_size(
 
 class SchedulerOffloadConfig(NamedTuple):
     kv_group_configs: tuple[GroupOffloadConfig, ...]
-    blocks_per_chunk: int
     tokens_per_hash: int
     num_workers: int
     offload_prompt_only: bool
@@ -138,10 +138,10 @@ class SchedulerOffloadConfig(NamedTuple):
         # each segment can never serve a load hit. Relevant for hybrid
         # architectures like DeepSeek V4 (MLA + SWA groups).
         full_attn_tokens_per_chunk: set[int] = set()
-        for group in spec.config.groups:
+        for group, blocks_per_chunk in zip(spec.config.groups, spec.blocks_per_chunk):
             if group.sliding_window_size_in_chunks is None:
                 full_attn_tokens_per_chunk.add(
-                    group.tokens_per_block * spec.blocks_per_chunk
+                    group.tokens_per_block * blocks_per_chunk
                 )
 
         # Only apply the optimization if there's a single consistent
@@ -154,7 +154,8 @@ class SchedulerOffloadConfig(NamedTuple):
             alignment_tokens = full_attn_tokens_per_chunk.pop()
         elif not full_attn_tokens_per_chunk:
             all_tokens_per_chunk = [
-                tpb * spec.blocks_per_chunk for tpb in spec.tokens_per_block
+                tpb * bpc
+                for tpb, bpc in zip(spec.tokens_per_block, spec.blocks_per_chunk)
             ]
             if all_tokens_per_chunk:
                 alignment_tokens = max(all_tokens_per_chunk)
@@ -162,19 +163,18 @@ class SchedulerOffloadConfig(NamedTuple):
         retention_interval = vllm_config.cache_config.prefix_cache_retention_interval
 
         kv_group_configs_list: list[GroupOffloadConfig] = []
-        for group in spec.config.groups:
+        for group, blocks_per_chunk in zip(spec.config.groups, spec.blocks_per_chunk):
             group_id = group.group_id
             tokens_per_block = group.tokens_per_block
+            tokens_per_chunk = tokens_per_block * blocks_per_chunk
             kv_cache_group = kv_cache_config.kv_cache_groups[group_id]
             kv_group_configs_list.append(
                 GroupOffloadConfig(
                     group_idx=group_id,
                     tokens_per_block=tokens_per_block,
-                    tokens_per_chunk=tokens_per_block * spec.blocks_per_chunk,
-                    hashes_per_chunk=(
-                        (tokens_per_block * spec.blocks_per_chunk)
-                        // spec.tokens_per_hash
-                    ),
+                    blocks_per_chunk=blocks_per_chunk,
+                    tokens_per_chunk=tokens_per_chunk,
+                    hashes_per_chunk=tokens_per_chunk // spec.tokens_per_hash,
                     sliding_window_size_in_chunks=group.sliding_window_size_in_chunks,
                     block_size=kv_cache_group.block_size,
                     manager_config=kv_cache_group.manager_config,
@@ -186,12 +186,16 @@ class SchedulerOffloadConfig(NamedTuple):
         has_partial_recurrent_group = any(
             config.requires_cow_source for config in kv_group_configs
         )
-        # Store sub-block tails only when core can reuse them. Recurrent blocks
+        # Store sub-chunk tails only when core can reuse them. Recurrent blocks
         # stay unsharded under DCP and must divide the full-attention chunk.
         dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
         cache_hit_alignment = kv_cache_config.cache_hit_alignment_tokens
         supports_partial_tail = (
-            spec.blocks_per_chunk == 1
+            all(
+                config.blocks_per_chunk == 1
+                for config in kv_group_configs
+                if config.requires_cow_source
+            )
             and alignment_tokens is not None
             and cache_hit_alignment is not None
             and cache_hit_alignment < alignment_tokens
@@ -233,7 +237,6 @@ class SchedulerOffloadConfig(NamedTuple):
         return cls(
             num_workers=vllm_config.parallel_config.world_size,
             kv_group_configs=kv_group_configs,
-            blocks_per_chunk=spec.blocks_per_chunk,
             tokens_per_hash=spec.tokens_per_hash,
             offload_prompt_only=spec.offload_prompt_only,
             supports_partial_tail=supports_partial_tail,
@@ -414,7 +417,7 @@ class RequestOffloadState:
         """Number of allocated and keyed leading chunks eligible for store."""
         num_chunks = num_offloadable_tokens // group_config.tokens_per_chunk
         num_allocated_chunks = (
-            len(group_state.block_ids) // self.config.blocks_per_chunk
+            len(group_state.block_ids) // group_config.blocks_per_chunk
         )
         num_keyed_chunks = len(group_state.offload_keys)
         return min(num_chunks, num_allocated_chunks, num_keyed_chunks)

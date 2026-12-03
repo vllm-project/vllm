@@ -54,7 +54,6 @@ def select_store_candidates(
         each group.
 
     """
-    blocks_per_chunk = config.blocks_per_chunk
     req = req_status.req
 
     if req.status is RequestStatus.FINISHED_ABORTED:
@@ -89,6 +88,7 @@ def select_store_candidates(
         num_chunks = req_status.storable_chunks(
             group_config, group_state, num_offloadable_tokens
         )
+        blocks_per_chunk = group_config.blocks_per_chunk
 
         start_chunk_idx = stored_chunk_idx
         prompt_horizon_chunks = (
@@ -214,7 +214,7 @@ def _reachable_store_block_mask(
     reachable_boundaries: tuple[int, ...],
 ) -> list[bool] | None:
     """Build the block mask for a range of candidate offload chunks."""
-    blocks_per_chunk = config.blocks_per_chunk
+    blocks_per_chunk = group_config.blocks_per_chunk
     manager_config = group_config.manager_config
     if (
         isinstance(manager_config.params, SlidingWindowManager.Params)
@@ -276,7 +276,9 @@ def final_swa_tail_start_chunk(
         req_status.group_states[config_group_idx],
         req_status.num_offloadable_tokens(_committed_num_tokens(req_status.req)),
     )
-    return _segment_start_chunk(config.blocks_per_chunk, alignment_blocks, num_chunks)
+    return _segment_start_chunk(
+        group_config.blocks_per_chunk, alignment_blocks, num_chunks
+    )
 
 
 def _committed_num_tokens(req: Request) -> int:

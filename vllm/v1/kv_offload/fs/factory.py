@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import importlib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import torch
@@ -91,7 +91,7 @@ class FSWorkerFactory:
         cls,
         extra_config: Mapping[str, Any],
         file_mapper: FileMapper,
-        blocks_per_file: int,
+        blocks_per_file: Sequence[int],
         device: torch.device,
         kv_caches: CanonicalKVCaches,
         root_dir: str,

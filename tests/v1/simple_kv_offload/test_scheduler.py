@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pytest
 import torch
@@ -486,7 +486,7 @@ def make_scheduler(
         hash_block_size=BLOCK_SIZE,
         num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
     )
-    sched.bind_gpu_block_pool(gpu_block_pool)
+    sched.bind_gpu_block_pools((gpu_block_pool,) * len(kv_cache_config.kv_cache_groups))
 
     return SchedulerFixture(
         scheduler=sched,
@@ -1218,7 +1218,9 @@ def test_eager_in_flight_store_dedup_across_steps() -> None:
     assert meta1.store_event >= 0
     assert len(meta1.store_cpu_blocks) == num_blocks
     # In-flight set tracks the scheduled GPU blocks until completion.
-    assert sched._in_flight_store_gpu_blocks == set(meta1.store_gpu_blocks)
+    assert sched._in_flight_store_gpu_blocks == set(
+        zip(meta1.store_group_ids, meta1.store_gpu_blocks)
+    )
     cpu_free_after_first = get_cpu_free_blocks(sched)
 
     # Second request shares the prefix and reuses the same GPU block IDs
@@ -1650,6 +1652,159 @@ def _store_and_finish(
     kv_blocks = _store(fix, request, num_blocks)
     fix.scheduler.request_finished_all_groups(request, kv_blocks.get_block_ids())
     return kv_blocks
+
+
+def _make_slab_scheduler(
+    lazy: bool,
+) -> tuple[SimpleCPUOffloadScheduler, tuple[BlockPool, BlockPool]]:
+    """A full attention group with two blocks per slab next to a sliding window
+    group with one, each with its own pool over the same slabs."""
+    kv_cache_config = _make_kv_cache_config(num_blocks=16, num_groups=2)
+    groups = kv_cache_config.kv_cache_groups
+    groups[0] = replace(groups[0], blocks_per_slab=2)
+    fix = make_scheduler(kv_cache_config=kv_cache_config, lazy=lazy)
+    pools = (fix.gpu_block_pool.slab_pool.get_block_pool(2), fix.gpu_block_pool)
+    fix.scheduler.bind_gpu_block_pools(pools)
+    return fix.scheduler, pools
+
+
+def test_groups_with_different_blocks_per_slab_store_and_load_own_blocks() -> None:
+    """A block id names a block of its group's pool: stores pin and release
+    those blocks, every group hits on CPU, and loads target each group's
+    blocks."""
+    sched, pools = _make_slab_scheduler(lazy=False)
+    req = make_request(num_blocks=2)
+    blocks = tuple(
+        _allocate_gpu_blocks(pool, req, 2, group_id=group_id)
+        for group_id, pool in enumerate(pools)
+    )
+    kv_blocks = KVCacheBlocks(blocks=blocks)
+    req.num_computed_tokens = 2 * BLOCK_SIZE
+    sched.update_state_after_alloc(req, kv_blocks, num_external_tokens=0)
+    meta = sched.build_connector_meta(
+        make_scheduler_output(
+            {req.request_id: 2 * BLOCK_SIZE},
+            new_reqs={req.request_id: kv_blocks.get_block_ids()},
+        )
+    )
+    assert set(zip(meta.store_group_ids, meta.store_gpu_blocks)) == {
+        (group_id, block.block_id)
+        for group_id, group_blocks in enumerate(blocks)
+        for block in group_blocks
+    }
+    assert [block.ref_cnt for group in blocks for block in group] == [2] * 4
+    simulate_store_completion(sched, meta.store_event)
+    assert [block.ref_cnt for group in blocks for block in group] == [1] * 4
+
+    reload = _same_prompt(req, "reload")
+    assert sched.get_num_new_matched_tokens(reload, 0) == (2 * BLOCK_SIZE, True)
+    load_blocks = tuple(pool.get_new_blocks(2) for pool in pools)
+    sched.update_state_after_alloc(
+        reload, KVCacheBlocks(blocks=load_blocks), num_external_tokens=2 * BLOCK_SIZE
+    )
+    meta = sched.build_connector_meta(make_scheduler_output({reload.request_id: 1}))
+    assert set(zip(meta.load_group_ids, meta.load_gpu_blocks)) == {
+        (group_id, block.block_id)
+        for group_id, group_blocks in enumerate(load_blocks)
+        for block in group_blocks
+    }
+    assert [block.ref_cnt for group in load_blocks for block in group] == [2] * 4
+
+
+def test_lazy_walk_stores_free_blocks_of_every_pool() -> None:
+    """The lazy walk offloads the cached free blocks of each group's pool."""
+    sched, pools = _make_slab_scheduler(lazy=True)
+    req = make_request(num_blocks=2)
+    blocks = tuple(
+        _allocate_gpu_blocks(pool, req, 2, group_id=group_id)
+        for group_id, pool in enumerate(pools)
+    )
+    for pool, group_blocks in zip(pools, blocks):
+        pool.free_blocks(group_blocks)
+
+    meta = sched.build_connector_meta(make_scheduler_output({}))
+
+    assert sorted(zip(meta.store_group_ids, meta.store_gpu_blocks)) == sorted(
+        (group_id, block.block_id)
+        for group_id, group_blocks in enumerate(blocks)
+        for block in group_blocks
+    )
+    assert [block.ref_cnt for group in blocks for block in group] == [1] * 4
+
+
+def test_cpu_slab_holds_a_gpu_slab_of_attention_blocks() -> None:
+    """A CPU slab holds a GPU slab's blocks of a group: next to a Mamba state,
+    as many attention blocks as share its bytes on the GPU."""
+    blocks_per_slab, num_gpu_slabs, num_cpu_slabs = 4, 16, 3
+    attention_spec = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=NUM_KV_HEADS,
+        head_size=HEAD_SIZE,
+        dtype=DTYPE,
+    )
+    slab_bytes = blocks_per_slab * attention_spec.page_size_bytes
+    mamba_spec = MambaSpec(
+        block_size=BLOCK_SIZE, shapes=((slab_bytes // 4,),), dtypes=(torch.float32,)
+    )
+    groups = [
+        replace(
+            make_kv_cache_group(["attention"], attention_spec),
+            blocks_per_slab=blocks_per_slab,
+        ),
+        make_kv_cache_group(
+            ["mamba"],
+            mamba_spec,
+            MambaManager,
+            MambaManager.config(enable_prefix_caching=True),
+        ),
+    ]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_gpu_slabs,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=slab_bytes * num_gpu_slabs,
+                layers=group.layer_names,
+                layer_stride=slab_bytes * num_gpu_slabs,
+                block_stride=slab_bytes // group.blocks_per_slab,
+                blocks_per_slab=group.blocks_per_slab,
+            )
+            for group in groups
+        ],
+        kv_cache_groups=groups,
+    )
+    sched = SimpleCPUOffloadScheduler(
+        vllm_config=_make_vllm_config(),
+        kv_cache_config=kv_cache_config,
+        cpu_capacity_bytes=num_cpu_slabs * slab_bytes,
+        scheduler_block_size=BLOCK_SIZE,
+        hash_block_size=BLOCK_SIZE,
+    )
+    attention_pool = BlockPool(
+        num_gpu_slabs,
+        enable_caching=True,
+        hash_block_size=BLOCK_SIZE,
+        blocks_per_slab=blocks_per_slab,
+    )
+    sched.bind_gpu_block_pools(
+        (attention_pool, attention_pool.slab_pool.get_block_pool(1))
+    )
+
+    # The CPU slabs but the null one take all but the last attention block.
+    num_blocks = (num_cpu_slabs - 1) * blocks_per_slab + 1
+    req = make_request(num_blocks=num_blocks)
+    blocks = _allocate_gpu_blocks(attention_pool, req, num_blocks)[:num_blocks]
+    kv_blocks = KVCacheBlocks(blocks=(blocks, []))
+    req.num_computed_tokens = num_blocks * BLOCK_SIZE
+    sched.update_state_after_alloc(req, kv_blocks, num_external_tokens=0)
+    meta = sched.build_connector_meta(
+        make_scheduler_output(
+            {req.request_id: req.num_computed_tokens},
+            new_reqs={req.request_id: kv_blocks.get_block_ids()},
+        )
+    )
+
+    assert meta.store_gpu_blocks == [block.block_id for block in blocks[:-1]]
+    assert meta.store_group_ids == [0] * (num_blocks - 1)
 
 
 def test_cpu_prefix_refresh_waits_for_final_flush() -> None:
@@ -2605,7 +2760,7 @@ def _make_cp_scheduler(
         enable_caching=True,
         hash_block_size=virtual_block_size,
     )
-    sched.bind_gpu_block_pool(gpu_block_pool)
+    sched.bind_gpu_block_pools((gpu_block_pool,) * len(kv_cache_config.kv_cache_groups))
 
     return SchedulerFixture(
         scheduler=sched,
@@ -2991,7 +3146,7 @@ def _make_two_group_scheduler(
         enable_caching=True,
         hash_block_size=hash_block_size,
     )
-    sched.bind_gpu_block_pool(gpu_block_pool)
+    sched.bind_gpu_block_pools((gpu_block_pool,) * len(kv_cache_config.kv_cache_groups))
     return SchedulerFixture(
         scheduler=sched,
         gpu_block_pool=gpu_block_pool,
@@ -3699,15 +3854,15 @@ def test_boundary_handoff_keeps_block_meta_index_parallel() -> None:
         },
     )
 
-    gpu_ids, cpu_ids, req_ids, block_meta = sched.prepare_store_specs(output)
-    assert mamba_blocks[1].block_id in gpu_ids
-    assert set(gpu_ids) == {
-        *(block.block_id for block in attn_blocks),
-        mamba_blocks[1].block_id,
+    transfer, req_ids = sched.prepare_store_specs(output)
+    assert set(zip(transfer.group_ids, transfer.gpu_block_ids)) == {
+        *((0, block.block_id) for block in attn_blocks),
+        (1, mamba_blocks[1].block_id),
     }
     assert req_ids == [req.request_id]
-    assert block_meta is not None
-    assert len(block_meta) == len(gpu_ids) == len(cpu_ids)
+    assert transfer.block_meta is not None
+    assert len(transfer.block_meta) == len(transfer.gpu_block_ids)
+    assert len(transfer.cpu_block_ids) == len(transfer.gpu_block_ids)
 
 
 def test_finished_eager_store_recovers_nulled_window_tail() -> None:
@@ -3806,7 +3961,7 @@ def _make_qsa_scheduler(
     gpu_pool = BlockPool(
         num_gpu_blocks=16, enable_caching=True, hash_block_size=BLOCK_SIZE
     )
-    sched.bind_gpu_block_pool(gpu_pool)
+    sched.bind_gpu_block_pools((gpu_pool,) * len(kv_cache_config.kv_cache_groups))
     return sched, gpu_pool
 
 

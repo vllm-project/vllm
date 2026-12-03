@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar, cast
@@ -345,9 +345,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for connector in self._connectors:
             connector.bind_kv_cache_manager(kv_cache_manager)
 
-    def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
+    def bind_gpu_block_pools(self, gpu_block_pools: Sequence["BlockPool"]) -> None:
         for c in self._connectors:
-            c.bind_gpu_block_pool(gpu_block_pool)
+            c.bind_gpu_block_pools(gpu_block_pools)
 
     # We must override the base class method here because we need to bind
     # the metadata to each connector in the order of the connectors in the

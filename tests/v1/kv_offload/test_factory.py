@@ -270,7 +270,7 @@ def test_cpu_config_info_mirrors_spec_sizing():
     assert spec.get_manager().config_info() == [
         {
             "cpu_num_chunks": spec.num_chunks,
-            "cpu_blocks_per_chunk": spec.blocks_per_chunk,
+            "cpu_blocks_per_chunk": 1,
             "cpu_kv_cache_size_bytes": spec.num_chunks * spec.kv_bytes_per_chunk,
             "cpu_kv_cache_size_tokens": spec.num_chunks * tokens_per_block,
         }
@@ -856,7 +856,7 @@ def test_offloading_spec_uses_normalized_chunk_geometry():
 
     assert spec.tokens_per_block == (12, 16)
     assert spec.tokens_per_hash == 4
-    assert spec.blocks_per_chunk == 2
+    assert spec.blocks_per_chunk == (2, 2)
 
 
 def test_create_dynamic_spec_receives_config():
