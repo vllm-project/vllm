@@ -19,6 +19,8 @@ cd "$ROOT_DIR"
 export CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-always}"
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+# PROBE: build on tmpfs instead of the EBS root volume.
+export CARGO_TARGET_DIR=/tmp/cargo-target
 export PATH="$CARGO_HOME/bin:$PATH"
 
 CARGO_BINSTALL_VERSION="${CARGO_BINSTALL_VERSION:-1.20.1}"
