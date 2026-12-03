@@ -4965,6 +4965,7 @@ steps:
   - tests/models/test_deepseek_v4_vl_rocm.py
   - tests/models/test_deepseek_v4_vl.py
   - tests/models/test_muse_spark_fp32_rope.py
+  - tests/models/test_muse_spark_rocm_ulysses_sp.py
   - tests/models/test_utils.py
   commands:
   - >-
@@ -4977,6 +4978,7 @@ steps:
     tests/models/test_muse_spark_fp32_rope.py
     tests/models/test_utils.py::test_merge_multimodal_embeddings_no_sync
   - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'not distributed'
+  - pytest -v -s tests/models/test_muse_spark_rocm_ulysses_sp.py -m 'not distributed'
   - pytest -v -s tests/models/test_vision.py::test_simple_mrope_vision_model_spatial_merge
 
 - label: ":amd: (MI355 DPX) Qwen4 Exp"
