@@ -142,14 +142,22 @@ impl HiSparseMetrics {
         if let Some(value) = stats.pending_page_transfers.last() {
             self.pending_page_transfers.get_or_create(labels).set(*value);
         }
+        // One lifetime sample per eviction. Create the three residency series together, so
+        // reuse gaps show up (at zero) even when no evicted block was reused.
+        if stats.host_block_lifetime_seconds.is_empty() {
+            return;
+        }
+        let lifetime = self.host_block_lifetime_seconds.get_or_create(labels);
         for value in &stats.host_block_lifetime_seconds {
-            self.host_block_lifetime_seconds.get_or_create(labels).observe(*value);
+            lifetime.observe(*value);
         }
+        let idle_before_evict = self.host_block_idle_before_evict_seconds.get_or_create(labels);
         for value in &stats.host_block_idle_before_evict_seconds {
-            self.host_block_idle_before_evict_seconds.get_or_create(labels).observe(*value);
+            idle_before_evict.observe(*value);
         }
+        let reuse_gap = self.host_block_reuse_gap_seconds.get_or_create(labels);
         for value in &stats.host_block_reuse_gap_seconds {
-            self.host_block_reuse_gap_seconds.get_or_create(labels).observe(*value);
+            reuse_gap.observe(*value);
         }
     }
 }
@@ -164,7 +172,7 @@ mod tests {
     /// Records bare `HiSparseConnector` payloads, in the shape Python's
     /// `HiSparseKVConnectorStats` sends, into the `vllm:hisparse_*` metrics:
     /// counters add up, gauges keep the latest level, and the residency
-    /// histograms appear with their first sample.
+    /// histograms appear together with the first eviction.
     #[test]
     fn hisparse_stats_are_recorded_into_hisparse_metrics() {
         let metrics = Metrics::new();
@@ -202,6 +210,29 @@ mod tests {
             vllm:hisparse_pending_page_transfers{model_name="model",engine="0"} 3"#]]
         .assert_eq(&hisparse_series());
 
+        // The first eviction has no reuse gaps; the reuse-gap series still appears.
+        let stats = decode(serde_json::json!({
+            "cache_hits": [], "cache_misses": [], "host_to_device_bytes": [],
+            "host_cache_usage_perc": [], "pending_page_transfers": [],
+            "host_block_lifetime_seconds": [12.0], "host_block_idle_before_evict_seconds": [3.0],
+            "host_block_reuse_gap_seconds": []
+        }));
+        handles.kv_connector.record(&stats);
+
+        expect![[r#"
+            vllm:hisparse_cache_hits_total{model_name="model",engine="0"} 15
+            vllm:hisparse_cache_misses_total{model_name="model",engine="0"} 3
+            vllm:hisparse_host_block_idle_before_evict_seconds_count{model_name="model",engine="0"} 1
+            vllm:hisparse_host_block_idle_before_evict_seconds_sum{model_name="model",engine="0"} 3.0
+            vllm:hisparse_host_block_lifetime_seconds_count{model_name="model",engine="0"} 1
+            vllm:hisparse_host_block_lifetime_seconds_sum{model_name="model",engine="0"} 12.0
+            vllm:hisparse_host_block_reuse_gap_seconds_count{model_name="model",engine="0"} 0
+            vllm:hisparse_host_block_reuse_gap_seconds_sum{model_name="model",engine="0"} 0.0
+            vllm:hisparse_host_cache_usage_perc{model_name="model",engine="0"} 0.5
+            vllm:hisparse_host_to_device_bytes_total{model_name="model",engine="0"} 12288
+            vllm:hisparse_pending_page_transfers{model_name="model",engine="0"} 3"#]]
+        .assert_eq(&hisparse_series());
+
         // The scheduler side reports levels and eviction samples only.
         let stats = decode(serde_json::json!({
             "cache_hits": [], "cache_misses": [], "host_to_device_bytes": [],
@@ -214,10 +245,10 @@ mod tests {
         expect![[r#"
             vllm:hisparse_cache_hits_total{model_name="model",engine="0"} 15
             vllm:hisparse_cache_misses_total{model_name="model",engine="0"} 3
-            vllm:hisparse_host_block_idle_before_evict_seconds_count{model_name="model",engine="0"} 1
-            vllm:hisparse_host_block_idle_before_evict_seconds_sum{model_name="model",engine="0"} 3.0
-            vllm:hisparse_host_block_lifetime_seconds_count{model_name="model",engine="0"} 1
-            vllm:hisparse_host_block_lifetime_seconds_sum{model_name="model",engine="0"} 12.0
+            vllm:hisparse_host_block_idle_before_evict_seconds_count{model_name="model",engine="0"} 2
+            vllm:hisparse_host_block_idle_before_evict_seconds_sum{model_name="model",engine="0"} 6.0
+            vllm:hisparse_host_block_lifetime_seconds_count{model_name="model",engine="0"} 2
+            vllm:hisparse_host_block_lifetime_seconds_sum{model_name="model",engine="0"} 24.0
             vllm:hisparse_host_block_reuse_gap_seconds_count{model_name="model",engine="0"} 2
             vllm:hisparse_host_block_reuse_gap_seconds_sum{model_name="model",engine="0"} 3.0
             vllm:hisparse_host_cache_usage_perc{model_name="model",engine="0"} 0.75
