@@ -133,6 +133,16 @@ class Step5CSATailRingMetadataBuilder(AttentionMetadataBuilder):
 
 
 class Step5CSATailRingBackend(AttentionBackend):
+    @classmethod
+    def get_runtime_views(
+        cls, kv_cache: torch.Tensor, layer: AttentionLayerBase
+    ) -> torch.Tensor:
+        # Span the physical gaps between blocks, ending at the last ring's last row.
+        numel = (kv_cache.shape[0] - 1) * kv_cache.stride(0) + kv_cache[0].numel()
+        return kv_cache.as_strided(
+            (numel // _ROW_ELEMENTS, _ROW_ELEMENTS), (_ROW_ELEMENTS, 1)
+        )
+
     @staticmethod
     def get_name() -> str:
         return "STEP5_CSA_TAIL_RING"
@@ -211,7 +221,7 @@ class Step5CSATailRing(nn.Module, AttentionLayerBase):
         )
         return CircularBufferManager.layer_config(spec)
 
-    def get_attn_backend(self) -> type[AttentionBackend]:
+    def get_attn_backend(self) -> type[Step5CSATailRingBackend]:
         return Step5CSATailRingBackend
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
@@ -219,14 +229,7 @@ class Step5CSATailRing(nn.Module, AttentionLayerBase):
         self.kv_cache = kv_cache
         self.capacity = kv_cache[0].numel() // _ROW_ELEMENTS
         self.rows_per_block = kv_cache.stride(0) // _ROW_ELEMENTS
-        # Block b's ring is rows [b * rows_per_block, + capacity).
-        self.rows = kv_cache.as_strided(
-            (
-                (kv_cache.shape[0] - 1) * self.rows_per_block + self.capacity,
-                _ROW_ELEMENTS,
-            ),
-            (_ROW_ELEMENTS, 1),
-        )
+        self.rows = self.get_attn_backend().get_runtime_views(kv_cache, self)
 
     def metadata(self) -> Step5CSATailRingMetadata:
         attn_metadata = get_forward_context().attn_metadata

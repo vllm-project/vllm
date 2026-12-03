@@ -12,6 +12,7 @@ from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.models.nemotron_shortcut.nvidia.sdsa.flashinfer_ops import (
     has_nvfp4_kv_conversion,
 )
@@ -59,6 +60,13 @@ SDSA_CORE_HEAD_SIZE = 256
 
 class SdsaIndexerBackend(AttentionBackend):
     """The indexer's key cache: packed NVFP4 keys and their scales."""
+
+    @classmethod
+    def get_runtime_views(
+        cls, kv_cache: torch.Tensor, layer: AttentionLayerBase
+    ) -> torch.Tensor:
+        # Indexer kernels address rows as [blocks, tokens, content].
+        return kv_cache.squeeze(1)
 
     @staticmethod
     def get_name() -> str:

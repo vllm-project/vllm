@@ -731,7 +731,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     vllm_config=vllm_config,
                 )
 
-        self.kv_cache = torch.tensor([])
+        self.kv_cache: torch.Tensor = torch.tensor([])
 
         self.use_sparse = use_sparse
 
@@ -851,8 +851,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         )
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
-        # [B, H=1, N, C] -> [B, N, C]
-        self.kv_cache = kv_cache.squeeze(1)
+        super().bind_kv_cache(kv_cache)
         if (
             self._vllm_config.kernel_config.enable_jit_warmup
             and self.kv_cache.numel() > 0

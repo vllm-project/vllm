@@ -15,6 +15,7 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     FUSED_MQA_TOPK_MAX_ROWS,
     use_fused_mqa_topk,
 )
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.warmup.jit_warmup import kernel_launcher, zip_inputs
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     LaunchSpec,
@@ -218,6 +219,13 @@ class PrepareUniformDecodeKernel(
 
 
 class DeepseekV32IndexerBackend(AttentionBackend):
+    @classmethod
+    def get_runtime_views(
+        cls, kv_cache: torch.Tensor, layer: AttentionLayerBase
+    ) -> torch.Tensor:
+        # Indexer kernels address rows as [blocks, tokens, content].
+        return kv_cache.squeeze(1)
+
     @classmethod
     def supports_pcp(cls) -> bool:
         return True

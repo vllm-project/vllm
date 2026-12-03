@@ -53,7 +53,7 @@ class MistralIndexerCache(nn.Module, AttentionLayerBase):
         self, head_dim: int, dtype: torch.dtype, prefix: str, cache_config: CacheConfig
     ) -> None:
         super().__init__()
-        self.kv_cache = torch.tensor([])
+        self.kv_cache: torch.Tensor = torch.tensor([])
         self.head_dim = head_dim
         self.dtype = dtype
         self.prefix = prefix
@@ -62,10 +62,6 @@ class MistralIndexerCache(nn.Module, AttentionLayerBase):
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
-
-    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
-        # [B, H=1, N, C] -> [B, N, C] as expected by the indexer kernels.
-        self.kv_cache = kv_cache.squeeze(1)
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         block_size = self.cache_config.block_size

@@ -27,12 +27,8 @@ class AttentionLayerBase(ABC):
     kv_sharing_target_layer_name: str | None = None
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
-        """Bind the allocated KV cache tensor to this layer.
-
-        The default stores the cache view as-is; subclasses (e.g. Mamba)
-        override this to unpack the raw buffer into per-state views.
-        """
-        self.kv_cache = kv_cache
+        """Bind the selected backend's runtime view of the allocated cache."""
+        self.kv_cache = self.get_attn_backend().get_runtime_views(kv_cache, self)
 
     @abstractmethod
     def get_attn_backend(self) -> type[AttentionBackend]:

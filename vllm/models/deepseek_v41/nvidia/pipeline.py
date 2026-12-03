@@ -134,9 +134,6 @@ class PipelineCache(nn.Module, AttentionLayerBase):
         assert prefix not in context
         context[prefix] = self
 
-    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
-        self.kv_cache = kv_cache.squeeze(1)
-
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         assert self.spec is not None
         # The executor may update the block size after model construction.

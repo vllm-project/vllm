@@ -106,12 +106,19 @@ class Step5SparseSummaryMetadataBuilder(AttentionMetadataBuilder):
 
 
 class Step5SparseSummaryBackend(AttentionBackend):
+    @classmethod
+    def get_runtime_views(
+        cls, kv_cache: torch.Tensor, layer: AttentionLayerBase
+    ) -> torch.Tensor:
+        # [blocks, 1, block_size // 8, 256] -> [blocks, block_size // 8, 256]
+        return kv_cache[:, 0]
+
     @staticmethod
     def get_name() -> str:
         return "STEP5_CSA_SUMMARY"
 
     @staticmethod
-    def get_builder_cls() -> type[Step5SparseSummaryMetadataBuilder]:
+    def get_builder_cls() -> type[AttentionMetadataBuilder]:
         return Step5SparseSummaryMetadataBuilder
 
 
@@ -138,7 +145,7 @@ class Step5SparseSummaryCacheLayer(nn.Module, AttentionLayerBase):
         self._target_impl = target_impl
         self.kv_cache = torch.tensor([])
 
-    def get_attn_backend(self) -> type[AttentionBackend]:
+    def get_attn_backend(self) -> type[Step5SparseSummaryBackend]:
         return Step5SparseSummaryBackend
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
@@ -156,6 +163,7 @@ class Step5SparseSummaryCacheLayer(nn.Module, AttentionLayerBase):
         return FullAttentionManager.layer_config(spec)
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
-        # [blocks, 1, block_size // 8, 256] -> [blocks, block_size // 8, 256]
         self.kv_cache = kv_cache
-        self._target_impl.summary_cache = Step5SparseSummaryCache(kv_cache[:, 0])
+        self._target_impl.summary_cache = Step5SparseSummaryCache(
+            self.get_attn_backend().get_runtime_views(kv_cache, self)
+        )

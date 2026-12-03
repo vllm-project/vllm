@@ -19,6 +19,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.config.cache import CacheDType
+    from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
     from vllm.model_executor.layers.linear import ColumnParallelLinear
     from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
     from vllm.platforms.interface import DeviceCapability
@@ -174,6 +175,16 @@ class AttentionBackend(ABC):
             return default_block_size
 
         return min(s.base if isinstance(s, MultipleOf) else s for s in supported_sizes)
+
+    @classmethod
+    def get_runtime_views(
+        cls, kv_cache: torch.Tensor, layer: "AttentionLayerBase"
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        """Adapt the allocated layer page to the layout consumed by this backend."""
+        if cls.is_mla():
+            # MLA kernels consume [blocks, tokens, content] with the KV head elided.
+            return kv_cache.squeeze(1)
+        return kv_cache
 
     @classmethod
     def is_mla(cls) -> bool:

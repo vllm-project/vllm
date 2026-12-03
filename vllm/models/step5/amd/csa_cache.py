@@ -17,11 +17,11 @@ from vllm.models.step5.common.ops.prefill_indexer_metadata import (
 )
 from vllm.models.step5.common.ops.summary_update import build_prefill_groups
 from vllm.models.step5.common.sparse_summary_cache import (
+    Step5SparseSummaryBackend,
     Step5SparseSummaryCacheLayer,
 )
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import (
-    AttentionBackend,
     AttentionCGSupport,
     AttentionMetadata,
     AttentionMetadataBuilder,
@@ -124,7 +124,7 @@ class Step5CSAMetadataBuilder(AttentionMetadataBuilder[Step5CSAMetadata]):
         return md
 
 
-class Step5CSABackend(AttentionBackend):
+class Step5CSABackend(Step5SparseSummaryBackend):
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["auto"]
 
@@ -150,5 +150,5 @@ class Step5CSASummaryCacheLayer(Step5SparseSummaryCacheLayer):
     layer-outer ROCm KV layout they use a 384-token block, so the CSA op
     reads them through that group's metadata."""
 
-    def get_attn_backend(self) -> type[AttentionBackend]:
+    def get_attn_backend(self) -> type[Step5CSABackend]:
         return Step5CSABackend

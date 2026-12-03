@@ -12,13 +12,13 @@ from vllm.model_executor.layers.mamba.checkpoint import (
 )
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
-    AttentionBackend,
     AttentionCGSupport,
     CommonAttentionMetadata,
 )
 from vllm.v1.attention.backends.mamba_attn import (
     BaseMambaAttentionMetadata,
     BaseMambaAttentionMetadataBuilder,
+    MambaAttentionBackend,
 )
 from vllm.v1.attention.backends.utils import (
     NULL_BLOCK_ID,
@@ -27,7 +27,7 @@ from vllm.v1.attention.backends.utils import (
 from vllm.v1.kv_cache_interface import MambaSpec
 
 
-class ShortConvAttentionBackend(AttentionBackend):
+class ShortConvAttentionBackend(MambaAttentionBackend):
     @staticmethod
     def get_name() -> str:
         return "SHORT_CONV_ATTN"

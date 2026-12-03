@@ -37,6 +37,13 @@ class CompressorBackend(AttentionBackend):
     def __init__(self):
         super().__init__()
 
+    @classmethod
+    def get_runtime_views(
+        cls, kv_cache: torch.Tensor, layer: AttentionLayerBase
+    ) -> torch.Tensor:
+        # [blocks, 1, states, content] -> [blocks, states, content]
+        return kv_cache.squeeze(1)
+
     @staticmethod
     def get_name() -> str:
         return "CompressorBackend"
@@ -252,10 +259,6 @@ class CompressorStateCache(torch.nn.Module, AttentionLayerBase):
         # Drafts + bonus token + the previous row, as a power of two >= 8.
         rows_per_step = get_current_vllm_config().num_speculative_tokens + 2
         self.block_size = max(8, 1 << (rows_per_step - 1).bit_length())
-
-    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
-        # [B, H=1, N, C] -> [B, N, C]
-        self.kv_cache = kv_cache.squeeze(1)
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         del vllm_config

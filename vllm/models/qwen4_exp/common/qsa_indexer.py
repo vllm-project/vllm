@@ -14,7 +14,7 @@ shared by the generic cache-layout planner.
 import math
 from dataclasses import dataclass
 from functools import cache
-from typing import ClassVar
+from typing import ClassVar, cast
 
 import torch
 from torch import nn
@@ -811,6 +811,25 @@ class QSAIndexerBackend(AttentionBackend):
         "fp8_e4m3",
     ]
 
+    @classmethod
+    def get_runtime_views(
+        cls, kv_cache: torch.Tensor, layer: AttentionLayerBase
+    ) -> torch.Tensor:
+        """Adapt the unified [B, H, N, C] view to QSA's [B, N, H, C]."""
+        cache_layer = cast(_QSAIndexerCache, layer)
+        if kv_cache.ndim != 4 or kv_cache.shape[1] != 1:
+            raise ValueError("QSA indexer cache must be [blocks, 1, states, width]")
+        if (
+            kv_cache.dtype != cache_layer.dtype
+            or kv_cache.shape[3] != cache_layer.head_size
+        ):
+            raise ValueError(
+                f"QSA indexer cache does not match its spec "
+                f"(dtype {kv_cache.dtype} != {cache_layer.dtype} or width "
+                f"{kv_cache.shape[3]} != {cache_layer.head_size})"
+            )
+        return kv_cache.transpose(1, 2)
+
     @staticmethod
     def get_name() -> str:
         return "QWEN4_EXP_QSA_INDEXER"
@@ -876,7 +895,7 @@ class _QSAIndexerCache(nn.Module, AttentionLayerBase):
         self.cache_config = cache_config
         self.prefix = prefix
         self.compress_ratio = compress_ratio
-        self.kv_cache = torch.tensor([])
+        self.kv_cache: torch.Tensor = torch.tensor([])
 
         static_context = vllm_config.compilation_config.static_forward_context
         if prefix in static_context:
@@ -884,18 +903,6 @@ class _QSAIndexerCache(nn.Module, AttentionLayerBase):
         static_context[prefix] = self
 
     def forward(self) -> None: ...
-
-    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
-        """Adapt the unified [B, H, N, C] view to QSA's [B, N, H, C]."""
-        if kv_cache.ndim != 4 or kv_cache.shape[1] != 1:
-            raise ValueError("QSA indexer cache must be [blocks, 1, states, width]")
-        if kv_cache.dtype != self.dtype or kv_cache.shape[3] != self.head_size:
-            raise ValueError(
-                f"QSA indexer cache does not match its spec "
-                f"(dtype {kv_cache.dtype} != {self.dtype} or width "
-                f"{kv_cache.shape[3]} != {self.head_size})"
-            )
-        super().bind_kv_cache(kv_cache.transpose(1, 2))
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return QSAIndexerBackend
