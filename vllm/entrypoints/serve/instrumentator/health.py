@@ -9,11 +9,7 @@ from fastapi.responses import JSONResponse, Response
 
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.launchers.launcher import terminate_if_errored
-from vllm.logger import init_logger
 from vllm.v1.engine.exceptions import EngineDeadError, EngineUnhealthyError
-
-logger = init_logger(__name__)
-
 
 router = APIRouter()
 
