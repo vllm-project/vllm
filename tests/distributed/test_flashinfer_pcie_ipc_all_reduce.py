@@ -135,6 +135,7 @@ def test_group_destroy_releases_communicator_before_process_groups(monkeypatch):
     coordinator.device_group = object()
     coordinator.cpu_group = object()
     coordinator.mq_broadcaster = None
+    coordinator._destroy_callbacks = []
     monkeypatch.setattr(
         torch.distributed,
         "destroy_process_group",
