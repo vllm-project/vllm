@@ -121,19 +121,6 @@ run_tests() {
   install_cargo_binstall
   install_cargo_nextest
 
-  # The grammar replay test runs a uv script whose environment (torch, transformers,
-  # xgrammar) takes about 40 s to install and first import on a fresh agent, and much
-  # longer once the other tests compete for the CPUs. Prepare it while cargo builds the
-  # tests, so that the test itself only loads tokenizers and replays.
-  log_section "Preparing the grammar replay script environment in the background"
-  local uv_sync_log
-  uv_sync_log="$(mktemp)"
-  (
-    uv sync --script rust/src/chat/tests/grammar_replay.py --compile-bytecode
-    echo "PROBE uv_sync_done_after_seconds=$SECONDS"
-  ) > "$uv_sync_log" 2>&1 &
-  local uv_sync_pid=$!
-
   log_section "Running cargo nextest"
   local status=0
   cargo nextest run \
@@ -143,12 +130,11 @@ run_tests() {
     --locked \
     --no-fail-fast || status=$?
 
-  if ! wait "$uv_sync_pid"; then
-    echo "Preparing the grammar replay script environment failed:"
-    cat "$uv_sync_log"
-  fi
-  tail -n 3 "$uv_sync_log"
-  return "$status"
+  log_section "PROBE: cold uv sync with a fresh uv cache (triton excluded)"
+  local start=$SECONDS
+  UV_CACHE_DIR="$(mktemp -d)" uv sync --script rust/src/chat/tests/grammar_replay.py
+  echo "PROBE uv_sync_cold_seconds=$((SECONDS - start))"
+  return "${status:-0}"
 }
 
 install_rust_toolchain
