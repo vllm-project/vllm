@@ -135,6 +135,10 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         # Registers the device KV cache with an RDMA engine.
         return KVCacheAccess.REGISTERS
 
+    @property
+    def supports_transfer_polling(self) -> bool:
+        return True
+
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: KVTransferConfig) -> bool:
         extra_config = kv_transfer_config.kv_connector_extra_config
@@ -179,12 +183,9 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             params = config.params
             if (
                 isinstance(params, MambaManager.Params)
-                and params.mamba_cache_mode != "align"
+                and not params.enable_prefix_caching
             ):
-                unsupported.append(
-                    f"group {group_id}: mamba_cache_mode="
-                    f"{params.mamba_cache_mode!r} != 'align'"
-                )
+                unsupported.append(f"group {group_id}: Mamba without prefix caching")
         pcp = vllm_config.parallel_config.prefill_context_parallel_size
         if len(store_group_ids) > 1 and pcp > 1:
             unsupported.append(f"PCP > 1 (pcp={pcp}) with hybrid attention")
@@ -430,8 +431,9 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self, finished_req_ids: set[str]
     ) -> KVConnectorTransferResults:
         assert self.connector_worker is not None
-        metadata = self._get_connector_metadata()
-        assert isinstance(metadata, MooncakeStoreConnectorMetadata)
+        # Polls between steps have no metadata.
+        metadata = self._connector_metadata
+        assert metadata is None or isinstance(metadata, MooncakeStoreConnectorMetadata)
         return self.connector_worker.get_transfer_results(finished_req_ids, metadata)
 
     def get_block_ids_with_load_errors(self) -> set[int]:
