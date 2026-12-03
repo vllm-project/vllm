@@ -195,14 +195,6 @@ prefix extends beyond the GPU-resident indexer prefix, the scheduler asks
 host prefix boundary. If that suffix is unavailable, all groups fall back to
 the shorter prefix they share.
 
-## Prefill ShardQ
-
-HiSparse composes with token-sharded prefill (`sparse_mla_shard_q`): each TP
-rank prefills its token shard with all heads, while host rows are still staged
-for the full batch's prefill requests. Model-level sequence parallelism stays
-off under HiSparse, as do DCP and PCP. A speculative-verification step whose
-decode lengths are not uniform skips ShardQ.
-
 ## Spill transaction
 
 A resident block cannot be reused until its contents have been handed to the
