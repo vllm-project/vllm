@@ -2817,14 +2817,16 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/distributed/weight_transfer/
-  - tests/distributed/test_sharded_rdt_plan.py
+  - tests/distributed/test_sharded_rdt_engine.py
+  - vllm/model_executor/model_loader/reload/
+  - tests/model_executor/model_loader/test_load_plan.py
   - tests/distributed/test_sharded_rdt_producer.py
   - tests/distributed/test_sharded_rdt_trainer.py
   - vllm/platforms/rocm.py
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - uv pip install --system --no-deps 'ray==2.56.1'
-  - pytest -v -s tests/distributed/test_sharded_rdt_plan.py
+  - pytest -v -s tests/distributed/test_sharded_rdt_engine.py
   - pytest -v -s tests/distributed/test_sharded_rdt_producer.py
   - pytest -v -s tests/distributed/test_sharded_rdt_trainer.py
 
@@ -4236,9 +4238,12 @@ steps:
   - vllm/v1/kv_offload/
   - vllm/v1/simple_kv_offload/
   - tests/evals/gsm8k/test_gsm8k_offloading.py
+  - vllm/distributed/kv_transfer/kv_connector/v1/umbp/
+  - tests/v1/kv_connector/umbp_test_utils.py
+  - vllm/models/qwen4_exp/
   - vllm/platforms/rocm.py
   commands:
-  - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gsm8k/test_gsm8k_offloading.py -k "deepseek-v4-flash"
+  - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gsm8k/test_gsm8k_offloading.py -k "deepseek-v4-flash or umbp-qwen3.8"
 
 - label: ":amd: (MI355) LM Eval Large Models ROCm Harness" # TBD
   timeout_in_minutes: 40

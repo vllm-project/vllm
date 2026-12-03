@@ -15,7 +15,6 @@ from vllm.config.quantization import (
     QuantSpec,
     layer_target_spec_scope,
 )
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
 )
@@ -97,8 +96,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Static,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
-
-logger = init_logger(__name__)
 
 
 class OnlineQuantizationSource(StrEnum):
