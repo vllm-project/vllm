@@ -1858,7 +1858,7 @@ def _stock_topk(scores_or_logits, ends):
 
 
 @needs_gfx950
-@pytest.mark.parametrize("ctx", [1000, 5000, 33000])
+@pytest.mark.parametrize("ctx", [1000, 5000, 33000, 300000])
 def test_dsa_front_matches_stock_ops(ctx: int) -> None:
     """The DSA front against vLLM's ops on its own stage inputs: the KV record
     and the MXFP4 index key / query byte for byte, the query and gate within

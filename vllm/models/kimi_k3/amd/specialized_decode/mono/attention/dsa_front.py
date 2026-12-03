@@ -26,15 +26,20 @@ inputs land, not at a grid-wide barrier:
                         (512 latents, then the 64 rope) in `q_out`
     indexer q quant (a wave a (token, head pair))
                         MXFP4 payload and scales, the head weights x `wscale`
-    score (a CTA a 64-token index page)
-                        FP4 MFMAs of the query against the page, ReLU^2, the
-                        weighted sum over heads -> fp32 `scores`
-    select (the last S CTAs, a row each; the split pass on S x NSL CTAs)
+    score (a wave a 64-token index page and SROWS rows, keys loaded a pass
+           ahead)
+                        FP4 MFMAs of the queries against the page, ReLU^2, the
+                        weighted sum over heads -> fp32 `scores`, and the
+                        maximum a lane group (LMG a row)
+    select (the last S CTAs, a row each; the filter on S x NSL CTAs)
                         rows of at most TOPK tokens take every position (-1
-                        padded); longer rows a radix select over order-keyed
-                        scores (an 11-bit histogram over NSL slices, then
-                        11 + 10 bits over the candidates, ties to exactly
-                        TOPK), `select_slow` past CAP candidates -> `topk_out`
+                        padded); longer rows a threshold first (the 22-bit
+                        order-key prefix of rank TOPK among the row's group
+                        maxima, so at least TOPK scores pass), the NSL slices
+                        keep the scores at or above it (SLCAP a chunk, any row
+                        length), and the row's CTA takes the exact TOPK of
+                        them in registers (ties to exactly TOPK);
+                        `select_slow` past CAP candidates -> `topk_out`
 
 Pure decode only, the layer's shapes and dtypes checked by the runtime
 (`runtime/dsa.py`, `front_reasons`).
@@ -120,6 +125,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     rsrc,
     traced,
     uniform,
+    wave_incl_scan,
     xshfl,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import (
@@ -156,7 +162,11 @@ SPAGE = 64
 CAP = 8192
 SLCAP = 16 * THREADS
 NSL = 16
-CBCAP = 16384
+SROWS = 2
+GATHER = 6
+GL = 32
+LMG = BLOCKS * GL
+NV = LMG // THREADS
 NB2K = 2048
 NB1, NB2, NB3 = 8192, 1024, 512
 SH1, SH2 = 19, 9
@@ -273,9 +283,8 @@ def scratch_layout(key: DsaFrontBuild) -> dict:
     end = max(o + n for o, n in lay.values())
     lay["x"] = ((end + 15) // 16 * 16, s * HIDDEN * 2)
     lay["qc"] = (lay["x"][0] + s * HIDDEN * 2, s * QL * 2)
-    lay["sh"] = (lay["qc"][0] + s * QL * 2, s * NSL * NB2K * 4)
-    lay["cb"] = (lay["sh"][0] + s * NSL * NB2K * 4, s * CBCAP * 8)
-    lay["ri"] = (lay["cb"][0] + s * CBCAP * 8, s * 16)
+    lay["lm"] = (lay["qc"][0] + s * QL * 2, s * LMG * 4)
+    lay["cb"] = (lay["lm"][0] + s * LMG * 4, s * NSL * CAP * 8)
     return lay
 
 
@@ -667,39 +676,50 @@ def score_pages(c):
     return np_
 
 
-@traced
-def stage_score(c, p):
-    """Index page p against every long row's query: fp32 scores per token."""
-    s, lane, wave, a = c["S"], c["lane"], c["wave"], c["args"]
+def score_plan(s):
+    wg = 1
+    while wg * SROWS < s and wg < WAVES:
+        wg *= 2
+    return wg, (s + wg - 1) // wg, WAVES // wg
+
+
+def score_page(c, p):
+    wg, _, _ = score_plan(c["S"])
+    return p + BLOCKS * (c["wave"] // wg)
+
+
+def score_phys(c, p, np_):
+    return ld_i32(c["args"]["idx_bt"], fx.min(score_page(c, p), np_ - 1))
+
+
+def score_keys(c, phys):
+    lane, a = c["lane"], c["args"]
     ln = lane % 16
     g = lane // 16
-    phys = uniform(ld_i32(a["idx_bt"], p))
-    base = a["idx_cache"] + fx.Int64(phys) * fx.Int64(a["idx_sb"])
+    base = a["idx_cache"] + fx.Int64(uniform(phys)) * fx.Int64(a["idx_sb"])
     kv = [ld_dev4(base, (g * 1024 + ln * 16 + nt * 256) // 4) for nt in range(4)]
-    kvs = ld_dev1(base, (4096 + g * 64 + ln * 4) // 4)
-    for i in range_constexpr((s + WAVES - 1) // WAVES):
-        row = wave + WAVES * i
-        rc = fx.min(row, s - 1)
-        e = row_end(c, rc)
-        if (row < s) & (e > TOPK) & (p * SPAGE < e):
-            c["poll"]([(c["iqr"], 2 * rc, 1), (c["iqr"], 2 * rc + 1, 1)])
-            q = [
-                ld_dev4(a["iq_pay"], ((rc * IH + 16 * mi + ln) * 64 + 16 * g) // 4)
-                for mi in range(2)
-            ]
-            qs = ld_dev1(a["iq_sc"], rc * 64 + g * 16 + ln)
-            wv = [
-                ld_dev4(a["iq_w"], rc * IH + 16 * mi + 4 * g).bitcast(fx.Float32)
-                for mi in range(2)
-            ]
-            wl = [[wv[mi][e4] * fx.Float32(0.5) for e4 in range(4)] for mi in range(2)]
+    return kv + [ld_dev1(base, (4096 + g * 64 + ln * 4) // 4)]
+
+
+@traced
+def stage_score(c, p, kvf, rows):
+    """This wave's index page of pass p (keys kvf) against its rows' queries:
+    fp32 scores per token and each lane's running maximum."""
+    s, lane, a = c["S"], c["lane"], c["args"]
+    ln = lane % 16
+    g = lane // 16
+    pw = score_page(c, p)
+    kvs = kvf[4]
+    for i in range_constexpr(len(rows)):
+        row, rc, e, q, qs, wl = rows[i]
+        if (row < s) & (e > TOPK) & (pw * SPAGE < e):
             zero = fx.Vector.filled(4, 0.0, fx.Float32)
             pt = []
             for nt in range_constexpr(4):
                 accs = [
                     mfma_scaled(
                         q[mi],
-                        kv[nt],
+                        kvf[nt],
                         zero,
                         qs >> (8 * mi),
                         (kvs >> (8 * nt)) & 0xFF,
@@ -727,7 +747,7 @@ def stage_score(c, p):
             hi = x + y
             x, y = _permlane_swap(rocdl.permlane16_swap, lo, hi)
             tot = x + y
-            key = p * SPAGE + g * 16 + ln
+            key = pw * SPAGE + g * 16 + ln
             if key < e:
                 bo.buffer_store(
                     fx.Float32(tot),
@@ -735,17 +755,71 @@ def stage_score(c, p):
                     key,
                     cache_modifier=CM_DEV,
                 )
+                slot = c["lmx"] + (c["tid"] + THREADS * i)
+                fx.ptr_store(fx.max(fx.ptr_load(slot), okey(tot)), slot)
 
 
 @traced
 def score_tasks(c):
-    s, bid, tid = c["S"], c["bid"], c["tid"]
+    s, bid, tid, lane, wave = c["S"], c["bid"], c["tid"], c["lane"], c["wave"]
+    wg, rw, ps = score_plan(s)
+    step = BLOCKS * ps
     if tid < s:
         c["poll"]([(c["qcr"], tid, 1)])
     gpu.barrier()
+    for i in range_constexpr(rw):
+        fx.ptr_store(fx.Int32(INT_MIN), c["lmx"] + (tid + THREADS * i))
     np_ = score_pages(c)
-    for p in range(bid, np_, BLOCKS):
-        stage_score(c, p)
+    if bid < np_:
+        a = c["args"]
+        ln = lane % 16
+        g = lane // 16
+        ph0 = score_phys(c, bid, np_)
+        rows = []
+        for i in range_constexpr(rw):
+            row = (wave % wg) * rw + i
+            rc = fx.min(row, s - 1)
+            e = row_end(c, rc)
+            if (row < s) & (e > TOPK):
+                c["poll"]([(c["iqr"], 2 * rc, 1), (c["iqr"], 2 * rc + 1, 1)])
+            q = [
+                ld_dev4(a["iq_pay"], ((rc * IH + 16 * mi + ln) * 64 + 16 * g) // 4)
+                for mi in range(2)
+            ]
+            qs = ld_dev1(a["iq_sc"], rc * 64 + g * 16 + ln)
+            wv = [
+                ld_dev4(a["iq_w"], rc * IH + 16 * mi + 4 * g).bitcast(fx.Float32)
+                for mi in range(2)
+            ]
+            wl = [[wv[mi][e4] * fx.Float32(0.5) for e4 in range(4)] for mi in range(2)]
+            rows.append((row, rc, e, q, qs, wl))
+        kvf = score_keys(c, ph0)
+        phn = score_phys(c, bid + step, np_)
+        for p in range(bid, np_, step):
+            kvn = score_keys(c, phn)
+            phnn = score_phys(c, p + 2 * step, np_)
+            stage_score(c, p, kvf, rows)
+            kvf = kvn
+            phn = phnn
+    gpu.barrier()
+    for i in range_constexpr(rw):
+        row = wave * rw + i
+        if (wave < wg) & (row < s) & (lane < GL):
+            gm = fx.Int32(INT_MIN)
+            for j in range_constexpr(ps):
+                for q in range_constexpr(64 // GL):
+                    gm = fx.max(
+                        gm,
+                        fx.ptr_load(
+                            c["lmx"] + (tid + wg * 64 * j + q * GL + THREADS * i)
+                        ),
+                    )
+            bo.buffer_store(
+                gm,
+                rsrc(c["lm"] + fx.Int64(fx.min(row, s - 1) * LMG) * 4),
+                bid * GL + lane,
+                cache_modifier=CM_DEV,
+            )
     publish(c["put"], c["spg"], bid, fx.Int32(1), tid == 0)
 
 
@@ -936,16 +1010,70 @@ def hadd2_if(c, hit, b):
 
 
 @traced
-def kth_digit(c, src, n, need, pre, sh, bits, pmask):
-    tid = c["tid"]
+def scan_nb(v, lane, wave, buf):
+    incl = wave_incl_scan(v, lane)
+    if lane == 63:
+        fx.ptr_store(incl, buf + wave)
+    gpu.barrier()
+    off = fx.Int32(0)
+    tot = fx.Int32(0)
+    for w in range_constexpr(WAVES):
+        cnt = fx.ptr_load(buf + w)
+        off = off + (w < wave).select(cnt, 0)
+        tot = tot + cnt
+    return incl - v + off, tot
+
+
+@traced
+def find_bin_f(c, nb, need, h, slot):
+    tid, lane, wave = c["tid"], c["lane"], c["wave"]
+    per = nb // THREADS
+    hs = [fx.ptr_load(h + (nb - 1 - (tid * per + i))) for i in range(per)]
+    tot = hs[0]
+    for i in range_constexpr(1, per):
+        tot = tot + hs[i]
+    above, _ = scan_nb(tot, lane, wave, c["scan"])
+    run = above
+    for i in range_constexpr(per):
+        b = nb - 1 - (tid * per + i)
+        if (run < need) & (run + hs[i] >= need):
+            fx.ptr_store(fx.Int32(b), c["misc"] + slot)
+            fx.ptr_store(run, c["misc"] + (slot + 1))
+        run = run + hs[i]
+    gpu.barrier()
+    b = fx.ptr_load(c["misc"] + slot)
+    ab = fx.ptr_load(c["misc"] + (slot + 1))
+    return b, ab
+
+
+@traced
+def zero_hist2(c, nb, ha, hb):
+    for i in range_constexpr(nb // THREADS):
+        fx.ptr_store(fx.Int32(0), ha + (c["tid"] + THREADS * i))
+        fx.ptr_store(fx.Int32(0), hb + (c["tid"] + THREADS * i))
+    gpu.barrier()
+
+
+@traced
+def hadd_if(c, hit, b):
+    if hit:
+        hadd(c, b)
+
+
+@traced
+def kth_digit_reg(c, keys, lives, need, pre, sh, bits, pmask):
     nb = 1 << bits
     zero_hist(c, NB2K, c["h2"])
-    for j in range(tid, n, THREADS):
-        u = ukey(fx.ptr_load(src + j))
+    for i in range_constexpr(len(keys)):
+        u = ukey(keys[i])
         if const_expr(pmask == 0):
-            hadd2(c, (u >> sh) & (nb - 1))
+            hadd2_if(c, lives[i], (u >> sh) & (nb - 1))
         if const_expr(pmask != 0):
-            hadd2_if(c, ((u >> (sh + bits)) & pmask) == pre, (u >> sh) & (nb - 1))
+            hadd2_if(
+                c,
+                lives[i] & (((u >> (sh + bits)) & pmask) == pre),
+                (u >> sh) & (nb - 1),
+            )
     gpu.barrier()
     return find_bin(c, nb, need, c["h2"])
 
@@ -957,12 +1085,31 @@ def ld_dev2(ptr, i):
 
 
 @traced
+def row_threshold(c, t):
+    tid = c["tid"]
+    lmr = c["lm"] + fx.Int64(t * LMG) * 4
+    vs = [ld_dev4(lmr, tid * NV + 4 * q) for q in range(NV // 4)]
+    us = [ukey(vs[j // 4][j % 4]) for j in range(NV)]
+    zero_hist2(c, NB2K, c["h2"], c["hist"])
+    for j in range_constexpr(NV):
+        hadd2(c, (us[j] >> 21) & (NB2K - 1))
+    gpu.barrier()
+    b1, ab1 = find_bin_f(c, NB2K, fx.Int32(TOPK), c["h2"], 10)
+    for j in range_constexpr(NV):
+        hadd_if(c, ((us[j] >> 21) & (NB2K - 1)) == b1, (us[j] >> 10) & (NB2K - 1))
+    gpu.barrier()
+    b2, _ = find_bin_f(c, NB2K, fx.Int32(TOPK) - ab1, c["hist"], 12)
+    publish(c["put"], c["sfa"], t * c["NSL"], (b1 << 11) | b2, tid == 0)
+    return (b1 << 11) | b2
+
+
+@traced
 def split_slice(c, r, sl):
-    """Slice sl of row r's scores: its 11-bit histogram and candidates."""
+    """Slice sl of row r's scores: the candidates at or above the row's threshold."""
     tid, lane, wave, a = c["tid"], c["lane"], c["wave"], c["args"]
-    NSL, SPLIT_MAX = c["NSL"], c["NSL"] * SLCAP
+    NSL = c["NSL"]
     e = row_end(c, r)
-    if (e > TOPK) & (e <= SPLIT_MAX):
+    if e > TOPK:
         if tid < BLOCKS:
             c["poll"]([(c["spg"], tid, 1)])
         gpu.barrier()
@@ -970,90 +1117,48 @@ def split_slice(c, r, sl):
         k0 = sl * ls
         k1 = fx.min(k0 + ls, e)
         row = a["scores"] + fx.Int64(r) * fx.Int64(a["score_ld"]) * 4
-        base = k0 + tid * 16
-        vs = [ld_dev4(row, base + 4 * q) for q in range(4)]
-        os_ = [okey(vs[j // 4][j % 4].bitcast(fx.Float32)) for j in range(16)]
-        lv = [base + j < k1 for j in range(16)]
-        bins = [(ukey(os_[j]) >> 21) & (NB2K - 1) for j in range(16)]
-        h = c["h2"]
-        zero_hist(c, NB2K, h)
-        for j in range_constexpr(16):
-            if lv[j]:
-                hadd2(c, bins[j])
-        gpu.barrier()
-        hrow = c["sh"] + fx.Int64((r * NSL + sl) * NB2K) * 4
-        hv = [fx.ptr_load(h + (tid * 4 + i)) for i in range(4)]
-        bo.buffer_store(
-            fx.Vector.from_elements(hv, fx.Int32),
-            rsrc(hrow),
-            tid * 4,
-            cache_modifier=CM_DEV,
-        )
-        publish(c["put"], c["sfa"], r * NSL + sl, fx.Int32(1), tid == 0)
-        if tid < NSL:
-            c["poll"]([(c["sfa"], r * NSL + tid, 1)])
-        gpu.barrier()
-        tt = c["gb"]
-        pp = c["gb"] + NB2K
-        acc = [fx.Int32(0)] * 4
-        pre = [fx.Int32(0)] * 4
-        for g4 in range_constexpr(NSL // 4):
-            hs = [
-                ld_dev4(c["sh"] + fx.Int64((r * NSL + 4 * g4 + q) * NB2K) * 4, tid * 4)
-                for q in range(4)
-            ]
-            for q in range_constexpr(4):
-                for i in range_constexpr(4):
-                    acc[i] = acc[i] + hs[q][i]
-                    pre[i] = pre[i] + (4 * g4 + q < sl).select(hs[q][i], fx.Int32(0))
-        for i in range_constexpr(4):
-            fx.ptr_store(acc[i], tt + (tid * 4 + i))
-            fx.ptr_store(pre[i], pp + (tid * 4 + i))
-        gpu.barrier()
-        b1, ab1 = find_bin(c, NB2K, fx.Int32(TOPK), tt)
-        pv = fx.Int32(0)
-        for i in range_constexpr(4):
-            pv = pv + (tid * 4 + i > b1).select(pre[i], fx.Int32(0))
-        _, apre = block_excl_scan(pv, lane, wave, c["scan"])
-        cpre = fx.ptr_load(pp + b1)
-        c1 = fx.ptr_load(tt + b1)
-        gts = [
-            (lv[j] & (bins[j] > b1)).select(fx.Int32(1), fx.Int32(0)) for j in range(16)
-        ]
-        cfs = [
-            (lv[j] & (bins[j] == b1)).select(fx.Int32(1), fx.Int32(0))
-            for j in range(16)
-        ]
-        cg = gts[0]
-        cc = cfs[0]
-        for j in range_constexpr(1, 16):
-            cg = cg + gts[j]
-            cc = cc + cfs[j]
-        ex, _ = block_excl_scan(cg + (cc << 16), lane, wave, c["scan"])
-        og = apre + (ex & 0xFFFF)
-        oc = cpre + (ex >> 16)
-        out = a["topk_out"]
-        cbr = c["cb"] + fx.Int64(r * CBCAP) * 8
-        for j in range_constexpr(16):
-            if gts[j] == 1:
-                bo.buffer_store(base + j, rsrc(out), r * TOPK + og)
-            if (cfs[j] == 1) & (oc < CBCAP):
-                bo.buffer_store(
-                    fx.Vector.from_elements([os_[j], base + j], fx.Int32),
-                    rsrc(cbr),
-                    oc * 2,
-                    cache_modifier=CM_DEV,
+        cbr = c["cb"] + fx.Int64((r * NSL + sl) * CAP) * 8
+        nit = (ls + SLCAP - 1) // SLCAP
+        last = (e + SLCAP - 1) // SLCAP * SLCAP - 16
+
+        def loads(it):
+            base = k0 + it * SLCAP + tid * 16
+            return base, [ld_dev4(row, fx.min(base, last) + 4 * q) for q in range(4)]
+
+        def keep(base, vs, thr, run, par):
+            os_ = [okey(vs[j // 4][j % 4].bitcast(fx.Float32)) for j in range(16)]
+            cfs = [
+                ((base + j < k1) & (((ukey(os_[j]) >> 10) & 0x3FFFFF) >= thr)).select(
+                    fx.Int32(1), fx.Int32(0)
                 )
-            og = og + gts[j]
-            oc = oc + cfs[j]
-        if (sl == 0) & (tid == 0):
-            bo.buffer_store(
-                fx.Vector.from_elements([b1, ab1, c1, fx.Int32(0)], fx.Int32),
-                rsrc(c["ri"]),
-                r * 4,
-                cache_modifier=CM_DEV,
-            )
-        publish(c["put"], c["sfb"], r * NSL + sl, fx.Int32(1), tid == 0)
+                for j in range(16)
+            ]
+            cc = cfs[0]
+            for j in range_constexpr(1, 16):
+                cc = cc + cfs[j]
+            ex, tot = scan_nb(cc, lane, wave, c["scan"] + par * WAVES)
+            oc = run + ex
+            for j in range_constexpr(16):
+                if (cfs[j] == 1) & (oc < CAP):
+                    bo.buffer_store(
+                        fx.Vector.from_elements([os_[j], base + j], fx.Int32),
+                        rsrc(cbr),
+                        oc * 2,
+                        cache_modifier=CM_DEV,
+                    )
+                oc = oc + cfs[j]
+            return run + tot
+
+        base0, vs0 = loads(fx.Int32(0))
+        if tid == 0:
+            fx.ptr_store(c["poll"]([(c["sfa"], r * NSL, 1)])[0][0], c["misc"] + 6)
+        gpu.barrier()
+        thr = fx.ptr_load(c["misc"] + 6)
+        run = keep(base0, vs0, thr, fx.Int32(0), fx.Int32(0))
+        for it in range(1, nit, 1):
+            base, vs = loads(it)
+            run = keep(base, vs, thr, run, it % 2)
+        publish(c["put"], c["sfb"], r * NSL + sl, run + 1, tid == 0)
 
 
 @traced
@@ -1064,63 +1169,101 @@ def split_tasks(c):
 
 
 @traced
-def split_select(c, t, e):
-    """Row t from the slices' histograms: the exact top-k in two more digits."""
+def split_select(c, t, e, tb):
+    """Row t from the slices' candidates: the exact top-k."""
     tid, lane, wave, a = c["tid"], c["lane"], c["wave"], c["args"]
-    cu, ci, misc = c["cu"], c["ci"], c["misc"]
-    NSL = c["NSL"]
+    misc, NSL = c["misc"], c["NSL"]
     out = a["topk_out"]
     if tid < NSL:
-        c["poll"]([(c["sfb"], t * NSL + tid, 1)])
+        got = c["poll"]([(c["sfb"], t * NSL + tid, 1)])
+        fx.ptr_store(got[0][0] - 1, c["ci"] + tid)
     gpu.barrier()
-    riv = ld_dev4(c["ri"], t * 4)
-    b1 = uniform(riv[0])
-    ab1 = uniform(riv[1])
-    c1 = uniform(riv[2])
-    if c1 <= CAP:
-        per = (c1 + THREADS - 1) // THREADS
-        cbr = c["cb"] + fx.Int64(t * CBCAP) * 8
-        prs = [ld_dev2(cbr, fx.min(tid * per + i, CBCAP - 1) * 2) for i in range(16)]
-        for i in range_constexpr(16):
-            jj = tid * per + i
-            if (i < per) & (jj < c1):
-                fx.ptr_store(prs[i][0], cu + jj)
-                fx.ptr_store(prs[i][1], ci + jj)
+    cnt = [uniform(fx.ptr_load(c["ci"] + q)) for q in range(NSL)]
+    n = cnt[0]
+    for q in range_constexpr(1, NSL):
+        n = n + cnt[q]
+
+    def sel(nl):
+        cbr = c["cb"] + fx.Int64(t * (NSL * CAP)) * 8
+        keys = []
+        idxs = []
+        lives = []
+        for i in range_constexpr(nl):
+            j = tid + THREADS * i
+            sidx = fx.Int32(0)
+            off = j
+            run = fx.Int32(0)
+            for q in range_constexpr(NSL):
+                run = run + cnt[q]
+                past = j >= run
+                sidx = sidx + past.select(fx.Int32(1), fx.Int32(0))
+                off = off - past.select(cnt[q], fx.Int32(0))
+            pr = ld_dev2(cbr, (fx.min(sidx, NSL - 1) * CAP + fx.min(off, CAP - 1)) * 2)
+            keys.append(pr[0])
+            idxs.append(pr[1])
+            lives.append(j < n)
+        need = fx.Int32(TOPK)
+        ds = [
+            fx.min(((ukey(keys[i]) >> 10) & 0x3FFFFF) - tb, fx.Int32(NB2K - 1))
+            for i in range(nl)
+        ]
+        zero_hist2(c, NB2K, c["h2"], c["hist"])
+        for i in range_constexpr(nl):
+            hadd2_if(c, lives[i], ds[i])
         gpu.barrier()
-        need = fx.Int32(TOPK) - ab1
-        b2, ab2 = kth_digit(c, cu, c1, need, b1, 10, 11, 0x7FF)
-        b3, ab3 = kth_digit(c, cu, c1, need - ab2, (b1 << 11) | b2, 0, 10, 0x3FFFFF)
-        thr = ukey((b1 << 21) | (b2 << 10) | b3)
-        g2 = ab2 + ab3
-        ne = need - g2
-        xe_ = []
-        gts = []
-        eqs = []
-        for i in range_constexpr(16):
-            jj = tid * per + i
-            lvv = (i < per) & (jj < c1)
-            jc = fx.min(jj, CAP - 1)
-            oc = fx.ptr_load(cu + jc)
-            xe_.append(fx.ptr_load(ci + jc))
-            gts.append((lvv & (oc > thr)).select(fx.Int32(1), fx.Int32(0)))
-            eqs.append((lvv & (oc == thr)).select(fx.Int32(1), fx.Int32(0)))
+        d1, ad1 = find_bin_f(c, NB2K, need, c["h2"], 14)
+        if d1 < NB2K - 1:
+            for i in range_constexpr(nl):
+                hadd_if(c, lives[i] & (ds[i] == d1), ukey(keys[i]) & 1023)
+            gpu.barrier()
+            d3, ad3 = find_bin_f(c, 1024, need - ad1, c["hist"], 0)
+            if tid == 0:
+                fx.ptr_store(((tb + d1) << 10) | d3, misc + 8)
+                fx.ptr_store(ad1 + ad3, misc + 9)
+        if d1 >= NB2K - 1:
+            b1, ab1 = kth_digit_reg(c, keys, lives, need, 0, 21, 11, 0)
+            b2, ab2 = kth_digit_reg(c, keys, lives, need - ab1, b1, 10, 11, 0x7FF)
+            b3, ab3 = kth_digit_reg(
+                c, keys, lives, need - ab1 - ab2, (b1 << 11) | b2, 0, 10, 0x3FFFFF
+            )
+            if tid == 0:
+                fx.ptr_store((b1 << 21) | (b2 << 10) | b3, misc + 8)
+                fx.ptr_store(ab1 + ab2 + ab3, misc + 9)
+        gpu.barrier()
+        thr = ukey(fx.ptr_load(misc + 8))
+        ng = fx.ptr_load(misc + 9)
+        gpu.barrier()
+        ne = need - ng
+        gts = [
+            (lives[i] & (keys[i] > thr)).select(fx.Int32(1), fx.Int32(0))
+            for i in range(nl)
+        ]
+        eqs = [
+            (lives[i] & (keys[i] == thr)).select(fx.Int32(1), fx.Int32(0))
+            for i in range(nl)
+        ]
         cg = gts[0]
         ce = eqs[0]
-        for i in range_constexpr(1, 16):
+        for i in range_constexpr(1, nl):
             cg = cg + gts[i]
             ce = ce + eqs[i]
         ex2, _ = block_excl_scan(cg + (ce << 16), lane, wave, c["scan"])
-        og = ab1 + (ex2 & 0xFFFF)
+        og = ex2 & 0xFFFF
         oe = ex2 >> 16
-        for i in range_constexpr(16):
+        for i in range_constexpr(nl):
             if gts[i] == 1:
-                bo.buffer_store(xe_[i], rsrc(out), t * TOPK + og)
+                bo.buffer_store(idxs[i], rsrc(out), t * TOPK + og)
             if (eqs[i] == 1) & (oe < ne):
-                bo.buffer_store(xe_[i], rsrc(out), t * TOPK + ab1 + g2 + oe)
+                bo.buffer_store(idxs[i], rsrc(out), t * TOPK + ng + oe)
             og = og + gts[i]
             oe = oe + eqs[i]
         if tid == 0:
             fx.ptr_store(fx.Int32(1), misc + 5)
+
+    if (n >= TOPK) & (n <= GATHER * THREADS):
+        sel(GATHER)
+    if (n > GATHER * THREADS) & (n <= CAP):
+        sel(CAP // THREADS)
     gpu.barrier()
 
 
@@ -1140,8 +1283,8 @@ def select_row(c, t):
         if tid == 0:
             fx.ptr_store(fx.Int32(0), c["misc"] + 5)
         gpu.barrier()
-        if e <= c["NSL"] * SLCAP:
-            split_select(c, t, e)
+        tb = row_threshold(c, t)
+        split_select(c, t, e, tb)
         done = fx.ptr_load(c["misc"] + 5)
         gpu.barrier()
         if done == 0:
@@ -1276,9 +1419,9 @@ def build(key: DsaFrontBuild):
             "gb": sl.gb.ptr,
             "h2": sl.h2.ptr,
             "NSL": NSL,
-            "sh": scratch + fx.Int64(lay["sh"][0]),
+            "lm": scratch + fx.Int64(lay["lm"][0]),
             "cb": scratch + fx.Int64(lay["cb"][0]),
-            "ri": scratch + fx.Int64(lay["ri"][0]),
+            "lmx": sl.cu.ptr,
             "cu": sl.cu.ptr,
             "ci": sl.ci.ptr,
             "scan": sl.scan.ptr,
