@@ -35,10 +35,10 @@ from tests.v1.kv_connector.unit.utils import (
 )
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import RecoveryPlan, Scheduler
+from tests.v1.core.utils import new_kv_cache_group
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
 )
 from vllm.v1.outputs import (
     KVConnectorOutput,
@@ -88,9 +88,8 @@ def build_mixed_scheduler(
             num_blocks=num_blocks,
             kv_cache_tensors=[],
             kv_cache_groups=[
-                KVCacheGroupSpec(
-                    ["layer"],
-                    FullAttentionSpec(
+                new_kv_cache_group(
+                    ["layer"], AttentionSpec(
                         block_size=block_size,
                         num_kv_heads=1,
                         head_size=1,
@@ -99,7 +98,7 @@ def build_mixed_scheduler(
                 )
             ],
         ),
-        log_stats=True,
+        collect_stats=True,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=block_size,
         hash_block_size=None,
