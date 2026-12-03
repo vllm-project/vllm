@@ -23,7 +23,7 @@
 # limitations under the License.
 """Inference-only Qwen3 model compatible with HuggingFace weights."""
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from itertools import islice
 
 import torch
@@ -521,8 +521,6 @@ class Qwen3ForCausalLM(
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
-        if self.specialized_decode is not None:
-            self.specialized_decode.check_hidden_states(hidden_states)
         logits = self.logits_processor(self.lm_head, hidden_states)
         return logits
 
@@ -531,6 +529,11 @@ class Qwen3ForCausalLM(
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
+
+    def take_async_output_check(self) -> Callable[[], None] | None:
+        if self.specialized_decode is None:
+            return None
+        return self.specialized_decode.take_output_check()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)

@@ -35,6 +35,7 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
     model = vllm_config.model_config
     parallel = vllm_config.parallel_config
     cache = vllm_config.cache_config
+    scheduler = vllm_config.scheduler_config
     config = model.hf_config.get_text_config()
     decode_config = DecodeConfig()
     reasons: list[str] = []
@@ -75,6 +76,8 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
         reasons.append("does not support DBO or ubatching")
     if parallel.enable_expert_parallel or parallel.enable_eplb:
         reasons.append("does not support expert parallelism or EPLB")
+    if scheduler.async_scheduling:
+        reasons.append("does not support async scheduling")
 
     if model.dtype != torch.bfloat16:
         reasons.append("requires BF16 weights and activations")

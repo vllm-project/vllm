@@ -37,6 +37,7 @@ class Qwen3DenseSpecializedDecode:
         self._off_reason = None
         self._warned = False
         self._steps = 0
+        self._pending_output_check = False
 
     def _check_lib_shape(self) -> None:
         shape = backend.lib_shape(self.lib)
@@ -187,6 +188,7 @@ class Qwen3DenseSpecializedDecode:
         )
         if rc:
             raise RuntimeError("Qwen3 RDNA dense specialized decode launch failed")
+        self._pending_output_check = True
         if self._steps == 0:
             log.info(
                 "Qwen3 RDNA dense specialized decode engaged (graph capture: %s)",
@@ -195,8 +197,14 @@ class Qwen3DenseSpecializedDecode:
         self._steps += 1
         return self._out
 
-    def check_hidden_states(self, hidden_states: torch.Tensor) -> None:
+    def _check_status(self) -> None:
         if self._handle is not None and self.lib.mk_vllm_dense_status(self._handle):
             raise RuntimeError(
                 "Qwen3 RDNA dense specialized decode grid barrier timed out"
             )
+
+    def take_output_check(self):
+        if not self._pending_output_check:
+            return None
+        self._pending_output_check = False
+        return self._check_status

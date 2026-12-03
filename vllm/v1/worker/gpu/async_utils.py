@@ -127,6 +127,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         num_drafted_tokens_per_req: torch.Tensor | None = None,
         num_verified_tokens_per_req: torch.Tensor | None = None,
         take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
+        output_ready_callback: Callable[[], None] | None = None,
     ):
         self.take_kv_transfer_results = take_kv_transfer_results
         # NOTE(woosuk): We must retain references to the GPU tensors,
@@ -138,10 +139,12 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.pending_aux_output = pending_aux_output
         self.num_drafted_tokens_per_req = num_drafted_tokens_per_req
         self.num_verified_tokens_per_req = num_verified_tokens_per_req
+        self.output_ready_callback = output_ready_callback
         # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
         self.copy_event = torch.Event(blocking=True)
         self._has_fault: torch.Tensor | None = None
         self._has_fault_gpu: torch.Tensor | None = None
+        self._kv_connector_output_safe = True
         if check_ep_fault:
             # Computed on the main stream: the copy stream only carries copies.
             self._has_fault_gpu = get_ep_all2all_manager().query_fault()
@@ -199,6 +202,17 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 # Include transfers that finished while the GPU ran this step.
                 # On failure, they are reported with the step's KV output.
                 self.take_kv_transfer_results(self.model_runner_output)
+        callback = self.output_ready_callback
+        self.output_ready_callback = None
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                # A post-step publication check failed after the model mutated
+                # its own KV state. Do not salvage or publish this step's KV
+                # connector output as if the step had completed cleanly.
+                self._kv_connector_output_safe = False
+                raise
 
         # NOTE(woosuk): The following code is to ensure compatibility with
         # the existing model runner.
@@ -254,6 +268,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
 
     def get_kv_connector_output(self) -> KVConnectorOutput | None:
         """Get the KV connector output for this async output."""
+        if not self._kv_connector_output_safe:
+            return None
         return self.model_runner_output.kv_connector_output
 
 

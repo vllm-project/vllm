@@ -28,6 +28,7 @@ Current scope of the Qwen3 RDNA dense specialized decode path:
   - single request
   - single decode token
   - eager-only
+  - async scheduling disabled
 
 ## Enablement
 
@@ -59,6 +60,7 @@ bind.
 ## Current limitations
 
 - eager-only
+- no async scheduling
 - no quantization
 - no LoRA
 - no speculative decoding
