@@ -6,7 +6,10 @@ import numpy as np
 import torch
 
 from vllm.config import VllmConfig, get_current_vllm_config
-from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionLayer
+from vllm.model_executor.models.extract_hidden_states import (
+    CacheOnlyAttentionImpl,
+    CacheOnlyAttentionLayer,
+)
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MLAAttentionSpec
@@ -38,7 +41,7 @@ class MRoPEPositionCache(CacheOnlyAttentionLayer):
         )
         self.num_dims = num_dims
         self.kv_cache_torch_dtype = torch.int32
-        self.impl.kv_cache_torch_dtype = torch.int32
+        self.impl = CacheOnlyAttentionImpl(1, num_dims, "auto", torch.int32)
 
     def forward(self, positions: torch.Tensor) -> torch.Tensor:
         """Store `positions` ([num_dims, num_tokens]) at their tokens' slots."""
