@@ -91,6 +91,19 @@ async fn invalid_requests_use_the_messages_error_envelope() {
         ),
         (
             "/v1/messages",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "Hi"}],
+                "top_k": -2,
+            })
+            .to_string(),
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "top_k must be -1, 0, or a positive integer",
+        ),
+        (
+            "/v1/messages",
             "{".to_owned(),
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
@@ -369,6 +382,34 @@ async fn messages_forward_transfer_params_for_disaggregated_prefill() {
     assert_eq!(status, StatusCode::OK, "{response}");
     engine_task.await.unwrap();
     assert_eq!(response["kv_transfer_params"], kv_params);
+}
+
+/// Like chat, `top_k` of `-1` or `0` disables top-k sampling even when the
+/// generation config sets a default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_top_k_disable_overrides_the_model_default() {
+    for (top_k, expected) in [(None, 20), (Some(-1), 0), (Some(0), 0)] {
+        let mut body = messages_request();
+        if let Some(top_k) = top_k {
+            body["top_k"] = json!(top_k);
+        }
+        let backend = FakeChatBackend {
+            sampling_hints: vllm_text::SamplingHints {
+                default_top_k: Some(20),
+                ..Default::default()
+            },
+            ..FakeChatBackend::new()
+        };
+        let (mut app, engine_task) =
+            test_app_with_backend_and_engine_request_check(Arc::new(backend), move |request| {
+                assert_eq!(request.sampling_params.as_ref().unwrap().top_k, expected);
+            })
+            .await;
+        let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+        assert_eq!(status, StatusCode::OK, "{top_k:?}: {response}");
+        engine_task.await.unwrap();
+    }
 }
 
 /// Like Python, every endpoint takes only strings, numbers, or booleans, or
