@@ -4916,6 +4916,35 @@ def test_transfer_mode_changes_compatibility_hash():
 
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("mode", ["pull", "push"])
+def test_mamba_checkpoint_backoff_compatibility_hash(mode):
+    # Push mode registers D's blocks at the cut D mirrors before P computes, so
+    # the handshake must reject a P and D that disagree on the Mamba checkpoint
+    # backoff. Pull mode follows P's count, and the default leaves the hash as
+    # it was.
+    default_hash = compute_nixl_compatibility_hash(
+        create_vllm_config(), "FLASH_ATTN", transfer_mode=mode
+    )
+    off_hash = compute_nixl_compatibility_hash(
+        create_vllm_config(
+            kv_connector_extra_config={"mamba_checkpoint_backoff": False}
+        ),
+        "FLASH_ATTN",
+        transfer_mode=mode,
+    )
+    on_hash = compute_nixl_compatibility_hash(
+        create_vllm_config(
+            kv_connector_extra_config={"mamba_checkpoint_backoff": True}
+        ),
+        "FLASH_ATTN",
+        transfer_mode=mode,
+    )
+
+    assert off_hash == default_hash
+    assert (on_hash == default_hash) is (mode == "pull")
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("mode", ["pull", "push"])
 @pytest.mark.parametrize(
     "tp_size,pcp_size,dcp_size,transfer_tp_size",
     [(1, 1, 1, 1), (4, 1, 1, 4), (4, 1, 4, 4), (1, 4, 1, 1), (1, 4, 4, 4)],

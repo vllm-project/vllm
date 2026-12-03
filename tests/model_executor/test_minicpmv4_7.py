@@ -308,3 +308,43 @@ def test_canvas_mrope_delta_leaves_room_for_the_first_decoded_token():
 
     max_position = max(max(channel) for channel in positions)
     assert delta == max_position + 1 - len(tokens)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_minicpmv4_7_startup_and_multislice_image_varlen(vllm_runner):
+    """MiniCPM-V 4.7 keeps `tgt_sizes` on CPU for canvas M-RoPE; encoder
+    profiling at startup and multi-slice generation must work under varlen."""
+    from PIL import Image
+
+    from vllm.sampling_params import SamplingParams
+
+    with vllm_runner(
+        "openbmb/MiniCPM-V-4.7-1B",
+        load_format="dummy",
+        enforce_eager=True,
+        enable_chunked_prefill=True,
+        max_model_len=4096,
+        max_num_seqs=2,
+        gpu_memory_utilization=0.3,
+        limit_mm_per_prompt={"image": 1, "video": 0, "audio": 0},
+    ) as runner:
+        outputs = runner.llm.chat(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_pil",
+                            "image_pil": Image.new(
+                                "RGB", (1200, 600), color=(200, 220, 255)
+                            ),
+                        },
+                        {"type": "text", "text": "Describe."},
+                    ],
+                }
+            ],
+            sampling_params=SamplingParams(temperature=0.0, max_tokens=4),
+        )
+
+    assert len(outputs) == 1
+    assert len(outputs[0].outputs[0].token_ids) > 0

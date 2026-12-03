@@ -1812,9 +1812,10 @@ def test_mamba_n1_p_side_truncation():
     assert len(logprobs_req.prompt_token_ids) == 10
 
 
-def _bind_mamba_checkpoints(sched) -> None:
+def _bind_mamba_checkpoints(sched, backoff: bool = True) -> None:
     """Stand in for a bound KVCacheManager with a 16-token Mamba prefix
-    caching group."""
+    caching group, with `mamba_checkpoint_backoff` set to `backoff`."""
+    sched._mamba_checkpoint_backoff = backoff
     sched._kv_cache_manager = SimpleNamespace(
         get_state_checkpoint_tokens=lambda num_tokens: get_reusable_prefix_length(
             num_tokens, 0, alignment_tokens=16
@@ -1824,22 +1825,28 @@ def _bind_mamba_checkpoints(sched) -> None:
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("push", [False, True], ids=["pull", "push"])
+@pytest.mark.parametrize("backoff", [False, True], ids=["default", "backoff"])
 @pytest.mark.parametrize(
-    "num_tokens,expected",
+    "num_tokens,expected_backoff,expected_default",
     [
-        (50, 48),
-        (49, 48),
-        (10, 9),
+        (50, 48, 49),
+        (49, 48, 48),
+        (10, 9, 9),
     ],
     ids=["cut_to_checkpoint", "n1_is_checkpoint", "no_checkpoint"],
 )
-def test_mamba_checkpoint_cut(num_tokens, expected, push):
-    """P stops at the Mamba checkpoint a local prefill would cache, and D
-    loads up to it without P's `remote_num_tokens`, which push mode lacks."""
+def test_mamba_checkpoint_cut(
+    num_tokens, expected_backoff, expected_default, backoff, push
+):
+    """With `mamba_checkpoint_backoff`, P stops at the Mamba checkpoint a
+    local prefill would cache, and D loads up to it without P's
+    `remote_num_tokens`, which push mode lacks. By default both stop at N-1,
+    so D's steps stay decode-only."""
+    expected = expected_backoff if backoff else expected_default
     make = make_nixl_push_scheduler if push else make_nixl_scheduler
     p_sched, d_sched = make(has_mamba=True), make(has_mamba=True)
-    _bind_mamba_checkpoints(p_sched)
-    _bind_mamba_checkpoints(d_sched)
+    _bind_mamba_checkpoints(p_sched, backoff)
+    _bind_mamba_checkpoints(d_sched, backoff)
 
     p_req = create_request(num_tokens=num_tokens, do_remote_decode=True)
     p_sched.on_new_request(p_req)
