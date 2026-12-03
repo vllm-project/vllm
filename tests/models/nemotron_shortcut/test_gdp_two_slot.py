@@ -297,13 +297,13 @@ def test_align_replay_matches_row_replays(mode, graph):
             col = rnd.randrange(0, cols - 3)
             kind = rnd.random()
             if kind < 0.4:  # into the record block
-                src.append(col), run.append(col + 1), nbias.append(rnd.randint(0, 5))
+                src.append(col), run.append(col + 1), nbias.append(rnd.randint(0, 5))  # type: ignore[func-returns-value]
             elif kind < 0.6:
-                src.append(col), run.append(col + 2), nbias.append(rnd.randint(0, 5))
+                src.append(col), run.append(col + 2), nbias.append(rnd.randint(0, 5))  # type: ignore[func-returns-value]
             elif kind < 0.7:  # a fresh request
-                src.append(-1), run.append(col), nbias.append(3)
+                src.append(-1), run.append(col), nbias.append(3)  # type: ignore[func-returns-value]
             else:  # no block change
-                src.append(col), run.append(col), nbias.append(rnd.randint(0, 5))
+                src.append(col), run.append(col), nbias.append(rnd.randint(0, 5))  # type: ignore[func-returns-value]
         src[7], run[7], nbias[7] = 3, 5, 4
         picked = align.decisions(mode, rows, idx, src, run, nbias, None, None, 16)
         args = [src, run, nbias]
@@ -314,12 +314,12 @@ def test_align_replay_matches_row_replays(mode, graph):
             kind = rnd.random()
             if kind < 0.3:  # the window crossed a block end
                 n = rnd.randint(2, T)
-                acc.append(n), run.append(col)
+                acc.append(n), run.append(col)  # type: ignore[func-returns-value]
                 computed.append(col * block_size + rnd.randint(0, n - 2))
             elif kind < 0.45:  # all accepted, ending on the block end
-                acc.append(T), run.append(col - 1), computed.append(col * block_size)
+                acc.append(T), run.append(col - 1), computed.append(col * block_size)  # type: ignore[func-returns-value]
             else:
-                acc.append(rnd.randint(1, T)), run.append(col)
+                acc.append(rnd.randint(1, T)), run.append(col)  # type: ignore[func-returns-value]
                 computed.append(col * block_size + rnd.randint(T, block_size - 1))
         picked = align.decisions(
             mode, rows, idx, None, run, None, acc, computed, block_size

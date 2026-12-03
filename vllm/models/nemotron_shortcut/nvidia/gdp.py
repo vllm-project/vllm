@@ -1406,8 +1406,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                     query=query,
                     key=key,
                     value=value,
-                    g=decay.exp() if gates is None else gates[0],
-                    beta=beta.float() if gates is None else gates[1],
+                    g=decay.exp() if gates is None else gates[0],  # type: ignore[union-attr]
+                    beta=beta.float() if gates is None else gates[1],  # type: ignore[union-attr]
                     initial_state=initial_state,
                     conv_state=conv_state,
                     ssm_state=ssm_state,

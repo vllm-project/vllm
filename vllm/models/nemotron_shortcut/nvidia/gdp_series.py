@@ -231,7 +231,7 @@ def gdp_prefill_series(
         _GRAPHS[key] = graph
     if graph is False:
         return None
-    size = max(graph.get_workspace_size(), 1)
+    size = max(graph.get_workspace_size(), 1)  # type: ignore[union-attr]
     if torch.cuda.is_current_stream_capturing():
         ws = torch.empty(size, dtype=torch.uint8, device=q.device)
     else:
@@ -240,7 +240,7 @@ def gdp_prefill_series(
             ws = _WS[q.device.index] = torch.empty(
                 size, dtype=torch.uint8, device=q.device
             )
-    graph.execute(
+    graph.execute(  # type: ignore[union-attr]
         {
             1: q,
             2: k,

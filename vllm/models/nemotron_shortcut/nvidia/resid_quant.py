@@ -702,7 +702,7 @@ def resid_fused_q(
     if nvfp4:
         assert H % 64 == 0, H
     pdl = T <= _rf.SMALLT_PDL_MAX
-    extra = {"launch_pdl": True} if pdl else {}
+    extra: dict[str, bool | int] = {"launch_pdl": True} if pdl else {}
     if u2 is not None and not pdl:
         # Same TTGIR, ptxas allocation capped: 2 CTAs per SM.
         extra["maxnreg"] = RESID_MAXNREG
@@ -1245,7 +1245,7 @@ def prepare(model, vllm_config) -> None:
             layer._rq_moe_split = (
                 shared is not None and layer.shortcut_post_norm is None
             )
-            xform = getattr(moe.experts, "routed_output_transform", None)
+            xform: Any = getattr(moe.experts, "routed_output_transform", None)
             if hasattr(xform, "norm_quant_fp8"):
                 xform.norm_quant_fp8 = fc2_q8_ok(xform.norm, xform.projection)
         elif hasattr(layer, "mixer"):
