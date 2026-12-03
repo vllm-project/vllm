@@ -514,7 +514,6 @@ COPY --from=csrc-build /workspace/dist/kernel_symbol_map.json.gz /kernel_symbol_
 
 FROM base AS extensions-build
 ARG CUDA_VERSION
-ARG INSTALL_RUBIN_PRERELEASE
 
 # This timeout (in seconds) is necessary when installing some dependencies via uv since it's likely to time out
 ENV UV_HTTP_TIMEOUT=500
@@ -542,7 +541,7 @@ RUN --mount=type=cache,target=/opt/uv/cache \
     if [ "$(printf '%s\n' 12.9 "$CUDA_VERSION" | sort -V | head -n1)" = 12.9 ]; then \
         DEEPEP_ARCH_LIST="$DEEPEP_ARCH_LIST 10.3a"; \
     fi && \
-    if [ "${INSTALL_RUBIN_PRERELEASE}" = "true" ]; then \
+    if nvcc --list-gpu-code | grep -Fx 'sm_107a' >/dev/null; then \
         DEEPEP_ARCH_LIST="$DEEPEP_ARCH_LIST 10.7a"; \
     fi && \
     export TORCH_CUDA_ARCH_LIST="$DEEPEP_ARCH_LIST" && \

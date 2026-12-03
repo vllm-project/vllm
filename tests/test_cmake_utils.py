@@ -65,7 +65,6 @@ endif()
         ),
         pytest.param("10.7f", "10.0a", "", id="lower-minor-arch-specific"),
         pytest.param("12.1f", "12.0", "", id="lower-minor-plain"),
-        pytest.param("10.3f", "10.0a;10.7a", "10.7a", id="skips-lower-minor"),
         pytest.param("12.0f", "12.1a", "12.1a", id="higher-minor"),
     ],
 )
@@ -78,6 +77,28 @@ def test_family_arch_fallback_never_picks_lower_minor(
 @pytest.mark.parametrize("src_archs", ["10.0f;10.7f", "10.7f;10.0f"])
 def test_family_arch_fallback_runs_after_name_matches(tmp_path: Path, src_archs: str):
     _check_loose_intersection(tmp_path, src_archs, "10.7a;10.3a", "10.7a;10.3a")
+
+
+@pytest.mark.parametrize(
+    ("src_archs", "tgt_archs", "expected"),
+    [
+        ("10.0f", "10.7", "10.0f"),
+        ("10.0f", "10.7a", "10.0f"),
+        ("10.0f", "10.7f", "10.0f"),
+        ("10.0f+PTX", "10.7", "10.0f+PTX"),
+        ("10.0f;10.3f", "10.7", "10.3f"),
+        ("10.0f;10.3f", "10.0;10.7", "10.0f"),
+        ("10.0f", "10.0a;10.7", "10.0a;10.0f"),
+        ("10.3f", "10.0a;10.7a", "10.3f"),
+        ("10.1f", "10.7", ""),
+        ("10.0f;10.7", "10.7", "10.7"),
+        ("10.0f;10.7f", "10.0;10.7", "10.0f;10.7f"),
+    ],
+)
+def test_rubin_family_fallback(
+    tmp_path: Path, src_archs: str, tgt_archs: str, expected: str
+):
+    _check_loose_intersection(tmp_path, src_archs, tgt_archs, expected)
 
 
 def test_extract_archs_prefers_sass_target_over_corrupted_virtual_arch(

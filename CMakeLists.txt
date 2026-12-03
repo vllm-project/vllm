@@ -275,6 +275,14 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" AND
 endif()
 
 #
+# Enable the SM100 CUTLASS paths for SM107 targets (see the header).
+#
+if(VLLM_GPU_LANG STREQUAL "CUDA")
+  list(APPEND VLLM_GPU_FLAGS "-include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/cutlass_extensions/sm107_compat.h")
+endif()
+
+#
 # Set CUDA include flags for CXX compiler.
 #
 if(VLLM_GPU_LANG STREQUAL "CUDA")
@@ -1495,7 +1503,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
   if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
     # Native FP32 warp-max reduction requires the Blackwell family target.
     list(TRANSFORM MUSE_SPARK_ROUTING_ARCHS
-      REPLACE "^10[.]0([+]PTX)?$" "10.0f")
+      REPLACE "^10[.](0|7[af]?)([+]PTX)?$" "10.0f")
+    list(REMOVE_DUPLICATES MUSE_SPARK_ROUTING_ARCHS)
   endif()
   set_gencode_flags_for_srcs(
     SRCS "csrc/moe/muse_spark_routing.cu"
