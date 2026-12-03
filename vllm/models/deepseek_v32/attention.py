@@ -226,7 +226,6 @@ class DeepseekV32Attention(MLAAttention):
             and self.sequence_parallel_moe
             and parallel_config.pipeline_parallel_size == 1
             and parallel_config.decode_context_parallel_size == 1
-            # SP ShardQ shards decode rows too; HiSparse ShardQ handles prefill rows.
             and vllm_config.attention_config.hisparse_config is None
         )
         self.num_query_heads = num_heads if self.use_sp_shardq else num_local_heads
