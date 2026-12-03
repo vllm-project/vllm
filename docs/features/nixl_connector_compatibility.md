@@ -119,13 +119,13 @@ push `NixlPushConnector`, each P stage writes its layers to D. See
 [NIXL push-mode KV transfer](../design/nixl_kv_push_connector.md).
 
 For both connectors, `PP>1` requires `kv_role="kv_producer"` and
-`bidirectional_kv_xfer=false`. Decode-side PP, including `kv_both`, is unsupported: completion notifications count consumer TP ranks, not PP stages. Bidirectional transfer would also make the PP producer receive KV on later turns.
+`bidirectional_kv_xfer=false`. Decode-side PP, including `kv_both`, is unsupported: completion notifications count consumer TP ranks, not PP stages. Bidirectional transfer would also make the PP producer receive KV on later turns. Every stage of a hybrid SSM/Mamba model must hold an attention layer.
 
 Current pull PP limitations:
 
 - Only P can use PP; D must run with `PP=1`.
-- Hybrid SSM/Mamba models, DCP and mixed-memory KV caches are not supported.
-- Attention-only hybrid cache groups are supported. MLA and CSA-linear combinations that require HMA are currently rejected; other MLA/CSA combinations have not been validated for pull PP. The HMA setting alone does not determine the physical cache layout or whether hybrid allocation is required.
+- DCP and mixed-memory KV caches are not supported.
+- Hybrid cache groups of attention and SSM/Mamba layers are supported. MLA and CSA-linear combinations that require HMA are currently rejected; other MLA/CSA combinations have not been validated for pull PP. The HMA setting alone does not determine the physical cache layout or whether hybrid allocation is required.
 - Block-outermost packed layouts (`BLHNC` / `BHLNC`) on either endpoint are unsupported, whether HMA is enabled or disabled. A packed PP producer is rejected at initialization; a PP1 consumer can only reject a packed PP peer once its metadata is known. Use a non-packed layout supported by the attention backend, or check the separate push restrictions below. Sharing an allocation between HMA cache groups does not by itself make a layout packed.
 - P and D must put each layer in the same KV cache group.
 
@@ -133,7 +133,6 @@ Current push PP + HMA limitations:
 
 - Only the prefiller (producer) may be PP-sharded; decode-side PP is not supported.
 - DCP requires the same DCP size on P and D.
-- Every stage of a hybrid SSM/Mamba model must hold an attention layer.
 - HMA requires the same block size on P and D.
 - Non-MLA attention under HMA requires decode TP to be no greater than prefill TP.
 - Packed layouts under PP require MLA caches. Local and remote packed block strides may differ; layer pages must have equal sizes. MLA supports decode TP greater than prefill TP because its KV is replicated.

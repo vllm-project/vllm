@@ -14,6 +14,7 @@ PP lifecycle tests also check request-level block retention until every P
 worker completes or expires, and D-side retention while sibling READs drain.
 """
 
+import bisect
 import contextlib
 import dataclasses
 import math
@@ -2706,9 +2707,11 @@ _REAL_MODELS = {
 _LAYOUT_PREFERENCE = ["LBNHC", "LBHNC", "BLNHC", "BLHNC", "BHLNC", "LHBNC"]
 
 
-def _real_model_side(model, layout):
+def _real_model_side(model, layout, stage_starts=(0,)):
     """Plan and allocate one side's KV caches the way the engine does, with
-    just enough blocks for one request of one or two blocks per group."""
+    just enough blocks for one request of one or two blocks per group. Returns
+    the config and a (KV cache config, caches) pair per PP stage; stage k holds
+    the layers from index `stage_starts[k]` on."""
     from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
     from vllm.v1.core.kv_cache_planning import (
         get_global_kv_cache_groups,
@@ -2717,9 +2720,13 @@ def _real_model_side(model, layout):
     from vllm.v1.worker.utils import allocate_kv_cache
 
     block_size, layers = _REAL_MODELS[model]
+    pp_size = len(stage_starts)
     vllm_config = create_vllm_config(
-        block_size=block_size, max_model_len=block_size, kv_role="kv_both"
+        block_size=block_size,
+        max_model_len=block_size,
+        kv_role="kv_producer" if pp_size > 1 else "kv_both",
     )
+    vllm_config.parallel_config.pipeline_parallel_size = pp_size
     vllm_config.model_config.max_model_len = block_size
     vllm_config.cache_config.enable_prefix_caching = False
     vllm_config.cache_config.kv_cache_layout = layout
@@ -2739,21 +2746,27 @@ def _real_model_side(model, layout):
     resolved = resolve_kv_cache_layout(
         vllm_config, [_LAYOUT_PREFERENCE], layer_configs.values()
     )
-    groups = get_global_kv_cache_groups(vllm_config, [layer_configs])
+    stages: list[dict[str, KVCacheLayerConfig]] = [{} for _ in stage_starts]
+    for name, layer_config in layer_configs.items():
+        stage = bisect.bisect_right(stage_starts, int(name.split(".")[2])) - 1
+        stages[stage][name] = layer_config
+    groups = get_global_kv_cache_groups(vllm_config, stages)
     vllm_config.cache_config.num_gpu_blocks_override = 2 + sum(
         _blocks_per_request(g) for g in groups
     )
-    kv_cache_config = get_kv_cache_configs(
-        vllm_config, [layer_configs], [1 << 40], groups
-    )[0]
-    kv_cache_config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
-    caches = allocate_kv_cache(
-        kv_cache_config,
-        torch.device("cpu"),
-        resolved,
-        [g.block_size for g in kv_cache_config.kv_cache_groups],
-    )
-    return vllm_config, kv_cache_config, caches
+    sides = []
+    for kv_cache_config in get_kv_cache_configs(
+        vllm_config, stages, [1 << 40] * pp_size, groups
+    ):
+        kv_cache_config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
+        caches = allocate_kv_cache(
+            kv_cache_config,
+            torch.device("cpu"),
+            resolved,
+            [g.block_size for g in kv_cache_config.kv_cache_groups],
+        )
+        sides.append((kv_cache_config, caches))
+    return vllm_config, sides
 
 
 def _blocks_per_request(group):
@@ -2825,27 +2838,35 @@ def _run_recorded_copies(nixl):
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    "model,p_layout,d_layout",
-    [(model, None, None) for model in _REAL_MODELS]
+    "model,p_layout,d_layout,p_stage_starts",
+    [(model, None, None, (0,)) for model in _REAL_MODELS]
     + [
-        ("DeepSeek-V3", "BLNHC", "BLNHC"),
-        ("DeepSeek-V3", "BLNHC", "LBNHC"),
-        ("Qwen3-Next-80B-A3B", "BLHNC", "BLHNC"),
-        ("NVIDIA-Nemotron-Nano-9B-v2", "BLHNC", "BLHNC"),
-        ("Kimi-Linear-48B-A3B", "BLNHC", "BLNHC"),
+        ("DeepSeek-V3", "BLNHC", "BLNHC", (0,)),
+        ("DeepSeek-V3", "BLNHC", "LBNHC", (0,)),
+        ("Qwen3-Next-80B-A3B", "BLHNC", "BLHNC", (0,)),
+        ("NVIDIA-Nemotron-Nano-9B-v2", "BLHNC", "BLHNC", (0,)),
+        ("Kimi-Linear-48B-A3B", "BLNHC", "BLNHC", (0,)),
+        # Two prefill PP stages, each holding an attention layer.
+        ("Qwen3-8B", None, None, (0, 2)),
+        ("Qwen3-Next-80B-A3B", None, None, (0, 4)),
+        ("NVIDIA-Nemotron-Nano-9B-v2", None, None, (0, 15)),
     ],
 )
-def test_real_model_layout_pull_copies_every_page(model, p_layout, d_layout):
-    """D pulls one request from P with each model's real KV plan: every page
-    of every layer arrives at D's block for the same layer and request
-    position, and nothing else in D's caches changes."""
+def test_real_model_layout_pull_copies_every_page(
+    model, p_layout, d_layout, p_stage_starts
+):
+    """D pulls one request from P, one engine or its PP stages, with each
+    model's real KV plan: every page of every layer arrives at D's block for
+    the same layer and request position, and nothing else in D's caches
+    changes."""
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
         NixlConnectorMetadata,
     )
 
-    p_config, p_kv_config, p_caches = _real_model_side(model, p_layout)
-    d_config, d_kv_config, d_caches = _real_model_side(model, d_layout)
-    p = _real_model_worker("P", p_config, p_kv_config, p_caches)
+    p_config, p_sides = _real_model_side(model, p_layout, p_stage_starts)
+    d_config, [(d_kv_config, d_caches)] = _real_model_side(model, d_layout)
+    p_stages = [_real_model_worker("P", p_config, *side) for side in p_sides]
+    p_caches = {name: cache for _, caches in p_sides for name, cache in caches.items()}
     d = _real_model_worker("D", d_config, d_kv_config, d_caches)
 
     # Block ids run up from 1 on P and down from the last block on D.
@@ -2864,10 +2885,16 @@ def test_real_model_layout_pull_copies_every_page(model, p_layout, d_layout):
                 for part, page in enumerate(_cache_pages(p_caches[layer], block)):
                     page.copy_(_tag(page, layer, pos, part))
 
-    meta = msgspec.msgpack.Decoder(NixlAgentMetadata).decode(
-        p.xfer_handshake_metadata.agent_metadata_bytes
-    )
-    _register_remote_agents(d, meta, 1)
+    d._remote_agents["P"] = {
+        (pp_rank, 0): d.add_remote_agent(
+            msgspec.msgpack.Decoder(NixlAgentMetadata).decode(
+                p.xfer_handshake_metadata.agent_metadata_bytes
+            ),
+            remote_pp_rank=pp_rank,
+            remote_pp_size=len(p_stages),
+        )
+        for pp_rank, p in enumerate(p_stages)
+    }
     metadata = NixlConnectorMetadata()
     metadata.add_new_req_to_recv(
         request_id="req",
@@ -2879,6 +2906,7 @@ def test_real_model_layout_pull_copies_every_page(model, p_layout, d_layout):
             "remote_host": "remote-host",
             "remote_port": 1234,
             "tp_size": 1,
+            "pp_size": len(p_stages),
         },
     )
     req = metadata.reqs_to_recv["req"]

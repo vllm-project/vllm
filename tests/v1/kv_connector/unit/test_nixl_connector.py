@@ -5491,23 +5491,17 @@ def _mamba_group(block_size: int):
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "connector_cls, ssm_only, match",
-    [
-        (NixlConnector, False, "NixlConnector.*Mamba/SSM"),
-        (NixlPushConnector, True, "NixlPushConnector.*attention layer"),
-        (NixlPushConnector, False, None),
-    ],
-)
+@pytest.mark.parametrize("connector_cls", [NixlConnector, NixlPushConnector])
+@pytest.mark.parametrize("ssm_only", [True, False])
 @patch(
     "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
     FakeNixlWrapper,
 )
-def test_pp_mamba_is_push_only_and_needs_attention(
-    default_vllm_config, dist_init, connector_cls, ssm_only, match, monkeypatch
+def test_pp_mamba_stage_needs_attention(
+    default_vllm_config, dist_init, connector_cls, ssm_only, monkeypatch
 ):
-    """Under PP, Mamba/SSM hybrids are push-only, and a push stage must hold an
-    attention layer besides its SSM layers."""
+    """Under PP, both connectors take a Mamba/SSM hybrid stage that also holds
+    an attention layer and reject a stage of SSM layers alone."""
     monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
     block_size = maybe_update_block_size(16)
     config = create_vllm_config(kv_role="kv_producer", block_size=block_size)
@@ -5522,10 +5516,10 @@ def test_pp_mamba_is_push_only_and_needs_attention(
         ],
     )
 
-    if match is None:
+    if not ssm_only:
         connector_cls(config, KVConnectorRole.WORKER, cache)
         return
-    with pytest.raises(NotImplementedError, match=match):
+    with pytest.raises(NotImplementedError, match="NIXL connectors.*attention layer"):
         connector_cls(config, KVConnectorRole.WORKER, cache)
 
 

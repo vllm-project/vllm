@@ -1076,19 +1076,13 @@ class NixlBaseConnectorWorker:
                     "hybrid KV cache layouts (HMA) only for attention KV without "
                     "MLA or CSA-linear caches; use NixlPushConnector for those."
                 )
-            if self._has_mamba and self._TRANSFER_MODE != "push":
-                raise NotImplementedError(
-                    "NixlConnector (pull) does not support pipeline_parallel_size "
-                    "> 1 with Mamba/SSM hybrid KV cache layouts; use "
-                    "NixlPushConnector for those."
-                )
             # A stage of SSM layers alone has no kernel blocks, so its block
             # geometry cannot match a decoder that also holds attention.
             if self._has_mamba and all(
                 isinstance(spec, MambaSpec) for spec in self._layer_specs.values()
             ):
                 raise NotImplementedError(
-                    "NixlPushConnector requires every pipeline stage of a "
+                    "NIXL connectors require every pipeline stage of a "
                     "Mamba/SSM hybrid to hold an attention layer."
                 )
         # Keep heartbeat handshakes to a PP-sharded producer notif-only.
@@ -2966,7 +2960,6 @@ class NixlBaseConnectorWorker:
             )
         if (
             self.pp_size > 1
-            or self._has_mamba
             or (self._is_hma_required and (self.use_mla or self._is_csa_linear))
             or self.dcp_size > 1
             or nixl_agent_meta.dcp_size > 1
@@ -2974,8 +2967,8 @@ class NixlBaseConnectorWorker:
         ):
             raise NotImplementedError(
                 "Pulling KV from a pipeline-parallel producer requires a PP=1 "
-                "consumer without Mamba, DCP or mixed-memory KV caches, and HMA "
-                "only for attention KV without MLA or CSA-linear caches."
+                "consumer without DCP or mixed-memory KV caches, and HMA only "
+                "without MLA or CSA-linear caches."
             )
 
     def _validate_remote_agent_handshake(
