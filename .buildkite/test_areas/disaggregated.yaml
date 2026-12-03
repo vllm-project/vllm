@@ -290,6 +290,8 @@ steps:
   source_file_dependencies:
     - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
     - vllm/distributed/kv_transfer/kv_connector/v1/base.py
+    - vllm/distributed/parallel_state.py
+    - vllm/config/kv_transfer.py
     - vllm/entrypoints/serve/checkpoint/
     - vllm/v1/engine/
     - vllm/v1/worker/gpu_worker.py
