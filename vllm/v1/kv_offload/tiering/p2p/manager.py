@@ -421,7 +421,8 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         # when the corresponding FetchMsg arrives, or surfaced as failures
         # by _reap_unbound_stores after _unbound_store_timeout_s.
         self._unbound_stores: dict[str, list[_UnboundStoreBatch]] = {}
-        # Time each prefill was skipped or its parked stores were reaped.
+        # Skipped prefills need a full rejection window after registration.
+        self._skipped_prefill_ids: set[str] = set()
         # Reject fetches and stores for these IDs until _REAPED_ID_RETENTION_S.
         self._reaped_stores: dict[str, float] = {}
 
@@ -503,8 +504,8 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         context = super().on_new_request(req_context)
         if not context.receives_stores:
             dest = _parse_dest(req_context.kv_transfer_params)
-            if dest is not None and dest.kv_request_id:
-                self._reaped_stores[dest.kv_request_id] = time.monotonic()
+            if dest is not None and dest.kv_request_id and not self._init_failed:
+                self._skipped_prefill_ids.add(dest.kv_request_id)
             return context
         _annotate_req_context(req_context)
         source = req_context.get_state(P2PSourceInfo)
@@ -1215,9 +1216,14 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         the tier-poll thread.
         """
         if not self.is_ready():
-            # Skipped prefill IDs must expire even if registration fails.
-            self._reap_unbound_stores()
+            if self._init_failed:
+                self._skipped_prefill_ids.clear()
             return
+        if self._skipped_prefill_ids:
+            now = time.monotonic()
+            for kid in self._skipped_prefill_ids:
+                self._reaped_stores[kid] = now
+            self._skipped_prefill_ids.clear()
         new_connections = self._control.poll()
         if new_connections:
             logger.info(
@@ -1298,6 +1304,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
     @override
     def shutdown(self) -> None:
         super().shutdown()
+        self._skipped_prefill_ids.clear()
         if not self.is_ready():
             self._control.close()
             return

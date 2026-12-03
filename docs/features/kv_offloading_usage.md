@@ -122,8 +122,9 @@ finishes pre-faulting and pinning, external lookups miss and no CPU stores are
 submitted. With Tiering, P2P and object storage tiers register their memory in
 the background after every worker is ready. Filesystem tiers initialize
 synchronously. A warming tier skips requests that start during its setup,
-including lookups and stores that arrive after it becomes ready. Once a P2P tier
-is ready, it rejects fetches for skipped prefills so the decoder can recompute.
+including lookups and stores that arrive after it becomes ready. A P2P tier rejects
+fetches for skipped prefills for 60 seconds starting with its first poll after
+registration. The decoder can then recompute without waiting for a fetch timeout.
 An error constructing a tier fails engine startup in either mode. If background
 memory registration fails, the engine logs the error and continues with the
 remaining tiers. Configurations that include KVCR or a custom tier without

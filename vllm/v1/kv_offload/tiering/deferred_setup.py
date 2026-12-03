@@ -24,6 +24,7 @@ class DeferredPrimaryRegionSetup(SecondaryTierManager):
 
     allows_deferred_primary: ClassVar[bool] = True
     _ready = True
+    _init_failed = False
     _init_lock: threading.Lock | None = None
     _init_thread: threading.Thread | None = None
     _pending_init: Callable[[], None] | None = None
@@ -55,6 +56,7 @@ class DeferredPrimaryRegionSetup(SecondaryTierManager):
             try:
                 thread.start()
             except RuntimeError:
+                self._init_failed = True
                 logger.exception(
                     "Failed to start %s tier initialization", self.tier_type
                 )
@@ -65,6 +67,7 @@ class DeferredPrimaryRegionSetup(SecondaryTierManager):
         try:
             initialize()
         except Exception:
+            self._init_failed = True
             logger.exception("Failed to initialize %s tier", self.tier_type)
         else:
             self._ready = True

@@ -18,7 +18,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from tests.v1.kv_offload.conftest import make_offloading_config
+from tests.v1.kv_offload.conftest import (
+    elapse_p2p_retention_window,
+    make_offloading_config,
+)
 from tests.v1.kv_offload.tiering.test_tiering_offloading import _mock_mmap_region
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import DEFAULT_NONE_HASH_SEED, init_none_hash
@@ -152,6 +155,7 @@ def _make_manager() -> P2PSecondaryTierManager:
     mgr._data_plane_faults = {}
     mgr._kv_to_session = {}
     mgr._unbound_stores = {}
+    mgr._skipped_prefill_ids = set()
     mgr._reaped_stores = {}
     mgr._unbound_store_timeout_s = _UNBOUND_STORE_TIMEOUT_S
     mgr._failed_serve_ctxs = []
@@ -3671,13 +3675,15 @@ def drain_peers(monkeypatch, drain_transports, request):
 
 
 @pytest.mark.parametrize("drain_peers", [True], indirect=True)
-def test_decoder_fetch_is_rejected_for_skipped_prefill(drain_peers):
+def test_decoder_fetch_is_rejected_for_skipped_prefill(drain_peers, monkeypatch):
     decoder, prefiller = drain_peers
     prefill = ReqContext(
         req_id="prefill", kv_transfer_params=_remote_decoder_kv_params()
     )
     assert not prefiller.on_new_request(prefill).receives_stores
     prefiller.on_request_finished(prefill)
+    elapse_p2p_retention_window(monkeypatch)
+    list(prefiller.get_finished_jobs())
 
     decode = ReqContext(
         req_id="decode", kv_transfer_params=_remote_prefiller_kv_params("B", 2)
