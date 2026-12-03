@@ -8,15 +8,16 @@ use thiserror_ext::AsReport as _;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tonic::{Code, Request, Response, Status};
-use vllm_engine_core_client::EngineCoreClient;
 use vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse;
 use vllm_engine_core_client::protocol::utility::{PauseMode as EnginePauseMode, SleepLevel};
+use vllm_engine_core_client::{EngineCoreClient, Error as EngineCoreClientError};
 
 use super::{ControlServer, pb};
 use crate::config::LoraModulePath;
 use crate::lora::{
     LoadLoraError, LoadedLora, LoraDisabledError, LoraPathAccessError, UnloadLoraError,
 };
+use crate::routes::profile::{INVALID_PROFILE_PREFIX, valid_profile_prefix};
 use crate::state::AppState;
 
 pub(crate) type ControlGrpcService = ControlServer<ControlServiceImpl>;
@@ -97,6 +98,14 @@ impl ControlServiceImpl {
         self.weight_transfer_backend().map(|_| ()).ok_or_else(|| {
             Status::failed_precondition(
                 "weight transfer is not configured; start vLLM with --weight-transfer-config",
+            )
+        })
+    }
+
+    fn require_profiler(&self) -> Result<(), Status> {
+        self.state.profiler.is_some().then_some(()).ok_or_else(|| {
+            Status::failed_precondition(
+                "the profiler is not configured; start vLLM with --profiler-config",
             )
         })
     }
@@ -520,6 +529,61 @@ impl pb::control_server::Control for ControlServiceImpl {
         Ok(Response::new(pb::GetWeightVersionResponse {
             weight_version,
         }))
+    }
+
+    async fn reset_prefix_cache(
+        &self,
+        request: Request<pb::ResetPrefixCacheRequest>,
+    ) -> Result<Response<pb::ResetPrefixCacheResponse>, Status> {
+        let request = request.into_inner();
+        let success = self
+            .client()
+            .reset_prefix_cache(request.reset_running_requests, request.reset_external)
+            .await
+            .map_err(|error| utility_status("reset_prefix_cache", error))?;
+        Ok(Response::new(pb::ResetPrefixCacheResponse { success }))
+    }
+
+    async fn start_profile(
+        &self,
+        request: Request<pb::StartProfileRequest>,
+    ) -> Result<Response<pb::StartProfileResponse>, Status> {
+        self.require_profiler()?;
+        let request = request.into_inner();
+        if (request.profile_prefix.as_deref()).is_some_and(|prefix| !valid_profile_prefix(prefix)) {
+            return Err(Status::invalid_argument(INVALID_PROFILE_PREFIX));
+        }
+        let profiler_kwargs = (!request.profiler_kwargs_json.is_empty())
+            .then(|| json_object(&request.profiler_kwargs_json, "profiler_kwargs_json"))
+            .transpose()?;
+        self.client()
+            .start_profile(
+                request.profile_prefix.as_deref(),
+                request.delay_iterations,
+                request.max_iterations,
+                profiler_kwargs.as_ref().and_then(JsonValue::as_object),
+            )
+            .await
+            .map_err(|error| match error {
+                EngineCoreClientError::ProfileAlreadyActive => Status::failed_precondition(
+                    "a profiling session is already active; call StopProfile before starting \
+                     another session",
+                ),
+                error => utility_status("start_profile", error),
+            })?;
+        Ok(Response::new(pb::StartProfileResponse {}))
+    }
+
+    async fn stop_profile(
+        &self,
+        _request: Request<pb::StopProfileRequest>,
+    ) -> Result<Response<pb::StopProfileResponse>, Status> {
+        self.require_profiler()?;
+        self.client()
+            .stop_profile(None)
+            .await
+            .map_err(|error| utility_status("stop_profile", error))?;
+        Ok(Response::new(pb::StopProfileResponse {}))
     }
 }
 

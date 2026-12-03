@@ -38,6 +38,13 @@ service Control {
   rpc FinishWeightUpdate (FinishWeightUpdateRequest) returns (FinishWeightUpdateResponse) {}
   rpc UpdateWeightVersion (UpdateWeightVersionRequest) returns (UpdateWeightVersionResponse) {}
   rpc GetWeightVersion (GetWeightVersionRequest) returns (GetWeightVersionResponse) {}
+
+  rpc ResetPrefixCache (ResetPrefixCacheRequest) returns (ResetPrefixCacheResponse) {}
+
+  // Engine profiling. Returns FAILED_PRECONDITION unless the server was started
+  // with a profiler configured.
+  rpc StartProfile (StartProfileRequest) returns (StartProfileResponse) {}
+  rpc StopProfile (StopProfileRequest) returns (StopProfileResponse) {}
 }
 
 message GetServerInfoRequest {}
@@ -179,6 +186,34 @@ message UpdateWeightVersionResponse {}
 
 message GetWeightVersionRequest {}
 message GetWeightVersionResponse { string weight_version = 1; }
+
+// ======================================================================================
+// Prefix cache reset and profiling
+// ======================================================================================
+
+message ResetPrefixCacheRequest {
+  // Preempt running requests first. Without it, the reset does not happen while
+  // running requests hold KV blocks, and `success` is false.
+  bool reset_running_requests = 1;
+  // Also reset the KV connector's external cache.
+  bool reset_external = 2;
+}
+// `success` is true only when every engine reset its cache.
+message ResetPrefixCacheResponse { bool success = 1; }
+
+message StartProfileRequest {
+  // Trace file name prefix: 1-128 ASCII letters, digits, '.', '_' or '-',
+  // starting with a letter or digit.
+  optional string profile_prefix = 1;
+  optional uint64 delay_iterations = 2;
+  optional uint64 max_iterations = 3;
+  // Profiler-specific options as a JSON object; empty for none.
+  bytes profiler_kwargs_json = 4;
+}
+message StartProfileResponse {}
+
+message StopProfileRequest {}
+message StopProfileResponse {}
 
 // ======================================================================================
 // KV discovery
