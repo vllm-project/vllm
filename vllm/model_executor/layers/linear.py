@@ -232,11 +232,16 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 ParallelLMHead,
             )
 
-            # The LM head runs eagerly, where a FlashInfer call costs far more
-            # host time than this GEMM, so auto keeps the default one for it.
-            if self._auto_cutedsl and isinstance(layer, ParallelLMHead):
-                self._gemm_impl = cuda_unquantized_gemm
-            if self._gemm_impl is cuda_unquantized_gemm:
+            if self._auto_cutedsl:
+                maybe_use_skinny_gemm(layer)
+                # auto keeps the default GEMM for the LM head, which runs
+                # eagerly, where a FlashInfer call costs far more host time than
+                # this GEMM, and for weights with a measured skinny GEMM plan.
+                if isinstance(layer, ParallelLMHead) or getattr(
+                    layer, "use_skinny_gemm", False
+                ):
+                    self._gemm_impl = cuda_unquantized_gemm
+            elif self._gemm_impl is cuda_unquantized_gemm:
                 maybe_use_skinny_gemm(layer)
 
     def apply(

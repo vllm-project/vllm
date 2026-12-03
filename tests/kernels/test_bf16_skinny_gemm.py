@@ -24,9 +24,43 @@ from vllm.models.kimi_k3.nvidia.low_latency_gemm import KIMI_K3_PROJECTIONS
 from vllm.models.qwen4_exp.nvidia import low_latency_gemm as qwen4_exp_gemm
 from vllm.platforms import current_platform
 
+# Keyed by local (N, K): (cute token counts, dsv3 token counts). 1536x7168 is
+# the unified shared_gate_up_proj/mla_g_proj entry (dsv3 M1..16).
+EXPECTED_SELECTIONS = {
+    (1536, 128): (set(), set(range(1, 17))),
+    (3072, 128): (set(), set(range(1, 17))),
+    (1536, 7168): (set(), set(range(1, 17))),
+    (3072, 7168): (set(range(1, 6)), set()),
+    (2112, 7168): (set(), set(range(1, 17))),
+    (2304, 1536): (set(), set(range(1, 17))),
+    (4608, 1536): (set(), set(range(1, 17))),
+    (3584, 7168): ({1}, set()),
+    (6288, 7168): (set(range(1, 5)), set()),
+    (12448, 7168): (set(range(1, 4)), set()),
+    (7168, 768): (set(), set(range(1, 17))),
+    (7168, 1536): ({1}, set()),
+    (7168, 3072): ({1, 2}, set()),
+    (7168, 3584): ({1, 2}, set()),
+    (7168, 4224): ({1}, set()),
+    (7168, 8448): (set(range(1, 4)), set()),
+    (8448, 7168): ({1, 2}, set()),
+    (16896, 7168): ({1, 2}, set()),
+    (7168, 14336): ({1, 2}, set()),
+    (20480, 7168): (set(range(1, 5)), set()),
+    (40960, 7168): (set(range(1, 5)), set()),
+    # TP16.
+    (3216, 7168): (set(range(1, 6)), set(range(9, 16))),
+    (768, 7168): (set(range(1, 5)), set(range(5, 17))),
+    (1152, 1536): ({1}, set(range(2, 17))),
+    (768, 128): (set(), set(range(1, 17))),
+    (7168, 384): (set(), set(range(1, 9))),
+    (4224, 7168): (set(range(1, 4)), set(range(4, 9))),
+    (10240, 7168): (set(range(1, 5)), set()),
+}
+
 K3ProjectionTable = dict[tuple[int, int], k3_gemm.ProjectionSpec]
 K3_GPU_TABLES = (
-    ((10, 7), k3_gemm.KIMI_K3_PROJECTIONS),
+    ((10, 3), k3_gemm.KIMI_K3_PROJECTIONS),
     ((9, 0), k3_gemm.KIMI_K3_PROJECTIONS_SM90),
 )
 
@@ -43,7 +77,11 @@ RESIDUAL_CUTE_CASES = [
     for num_tokens, _ in spec.residual_configs
 ]
 
-GLM_GPU_TABLES = (((10, 7), glm52_gemm.GLM52_PROJECTIONS_SM107),)
+GLM_GPU_TABLES = (
+    ((10, 0), glm52_gemm.GLM52_PROJECTIONS_SM100),
+    ((10, 3), glm52_gemm.GLM52_PROJECTIONS),
+    ((10, 7), glm52_gemm.GLM52_PROJECTIONS_SM107),
+)
 GLM_GPU_TABLE_IDS = [f"sm{major}{minor}" for (major, minor), _ in GLM_GPU_TABLES]
 
 GLM_CUTE_CASES = [
@@ -80,11 +118,103 @@ QWEN4_EXP_SM90_CASES = [
     for num_tokens, config in plans.items()
 ]
 
+QWEN4_EXP_SM100_CASES = [
+    (n, k, num_tokens, config)
+    for (n, k), plans in qwen4_exp_gemm.QWEN4_EXP_SM100_GEMM_PLANS.items()
+    for num_tokens, config in plans.items()
+]
+
 QWEN4_EXP_SM121_CASES = [
     (n, k, num_tokens, config)
     for (n, k), plans in qwen4_exp_gemm.QWEN4_EXP_SM121_GEMM_PLANS.items()
     for num_tokens, config in plans.items()
 ]
+
+EXPECTED_CUTE_CONFIGS = {
+    (3072, 7168, 1): (224, 3, 4, 8),
+    (3072, 7168, 2): (128, 3, 2, 8),
+    (3072, 7168, 3): (128, 2, 1, 8),
+    (3072, 7168, 4): (64, 2, 2, 8),
+    (3072, 7168, 5): (128, 3, 1, 8),
+    (3584, 7168, 1): (224, 2, 4, 8),
+    (6288, 7168, 1): (224, 3, 4, 8),
+    (6288, 7168, 2): (64, 3, 2, 8),
+    (6288, 7168, 3): (32, 3, 4, 8),
+    (6288, 7168, 4): (128, 6, 1, 8),
+    (12448, 7168, 1): (224, 4, 2, 8),
+    (12448, 7168, 2): (64, 4, 2, 8),
+    (12448, 7168, 3): (64, 2, 2, 8),
+    (7168, 1536, 1): (96, 4, 2, 8),
+    (7168, 3072, 1): (96, 2, 4, 8),
+    (7168, 3072, 2): (32, 4, 4, 8),
+    (7168, 3584, 1): (224, 4, 2, 8),
+    (7168, 3584, 2): (64, 4, 2, 8),
+    (7168, 4224, 1): (96, 4, 2, 4),
+    (7168, 8448, 1): (32, 4, 4, 8),
+    (7168, 8448, 2): (96, 4, 1, 8),
+    (7168, 8448, 3): (96, 4, 1, 8),
+    (8448, 7168, 1): (224, 3, 4, 8),
+    (8448, 7168, 2): (32, 4, 4, 8),
+    (16896, 7168, 1): (224, 6, 4, 8),
+    (16896, 7168, 2): (32, 4, 4, 8),
+    (7168, 14336, 1): (256, 2, 1, 4),
+    (7168, 14336, 2): (224, 4, 2, 8),
+    (20480, 7168, 1): (224, 4, 2, 8),
+    (20480, 7168, 2): (64, 4, 2, 8),
+    (20480, 7168, 3): (64, 2, 2, 8),
+    (20480, 7168, 4): (64, 4, 1, 8),
+    (40960, 7168, 1): (128, 4, 2, 8),
+    (40960, 7168, 2): (64, 4, 2, 8),
+    (40960, 7168, 3): (64, 2, 2, 8),
+    (40960, 7168, 4): (64, 4, 1, 8),
+    # TP16.
+    (3216, 7168, 1): (224, 3, 4, 8),
+    (3216, 7168, 2): (128, 4, 2, 8),
+    (3216, 7168, 3): (128, 2, 1, 8),
+    (3216, 7168, 4): (64, 2, 2, 8),
+    (3216, 7168, 5): (128, 3, 1, 8),
+    (768, 7168, 1): (224, 2, 4, 8),
+    (768, 7168, 2): (224, 2, 2, 8),
+    (768, 7168, 3): (224, 2, 2, 8),
+    (768, 7168, 4): (224, 2, 2, 8),
+    (1152, 1536, 1): (192, 3, 4, 8),
+    (4224, 7168, 1): (224, 3, 4, 8),
+    (4224, 7168, 2): (128, 2, 1, 8),
+    (4224, 7168, 3): (64, 2, 2, 8),
+    (10240, 7168, 1): (224, 4, 2, 8),
+    (10240, 7168, 2): (32, 2, 4, 8),
+    (10240, 7168, 3): (64, 4, 1, 8),
+    (10240, 7168, 4): (64, 4, 1, 8),
+    # Kimi K3.1 DSA packed projections: q_a/kv_a/wk/weights, q_b/wq (TP1, TP8).
+    (2272, 7168, 1): (224, 4, 2, 8),
+    (2272, 7168, 2): (224, 4, 2, 8),
+    (2272, 7168, 3): (128, 2, 2, 8),
+    (2272, 7168, 4): (224, 4, 1, 8),
+    (2272, 7168, 5): (128, 2, 1, 8),
+    (6400, 1536, 1): (64, 4, 2, 8),
+    (22528, 1536, 1): (32, 8, 2, 8),
+}
+
+EXPECTED_RESIDUAL_CUTE_CONFIGS = {
+    (7168, 3584, 1): (64, 4, 2, 8),
+    (7168, 3584, 2): (64, 7, 2, 8),
+    (7168, 3584, 3): (64, 2, 1, 8),
+    (7168, 3584, 4): (64, 2, 1, 8),
+}
+
+
+def _config_tuple(config) -> tuple[int, int, int, int]:
+    return (
+        config.block_size,
+        config.outputs_per_block,
+        config.k_unroll,
+        config.vector_width,
+    )
+
+
+def test_table_is_keyed_by_shape() -> None:
+    for (n, k), spec in k3_gemm.KIMI_K3_PROJECTIONS.items():
+        assert (spec.n, spec.k) == (n, k)
 
 
 def test_every_dsv3_routed_shape_is_instantiated() -> None:
@@ -120,6 +250,7 @@ def test_every_dsv3_routed_shape_is_instantiated() -> None:
 
     specs: list[k3_gemm.ProjectionSpec | glm52_gemm.GLM52ProjectionSpec] = [
         *KIMI_K3_PROJECTIONS.values(),
+        *k3_gemm.KIMI_K3_PROJECTIONS_SM100.values(),
         *k3_gemm.KIMI_K3_PROJECTIONS_SM90.values(),
         *(spec for _, table in GLM_GPU_TABLES for spec in table.values()),
     ]
@@ -142,6 +273,49 @@ def test_packed_row_major_rejects_single_row_slice() -> None:
     assert sliced.is_contiguous()
     assert k3_gemm._is_packed_row_major(packed)
     assert not k3_gemm._is_packed_row_major(sliced)
+
+
+def test_cute_configs_match_measured_table() -> None:
+    configs = [
+        (spec.n, spec.k, num_tokens, config)
+        for spec in k3_gemm.KIMI_K3_PROJECTIONS.values()
+        for num_tokens, config in spec.cute_configs
+    ]
+    actual = {
+        (n, k, num_tokens): _config_tuple(config)
+        for n, k, num_tokens, config in configs
+    }
+    assert actual == EXPECTED_CUTE_CONFIGS
+    static_k_configs = {
+        (n, k, num_tokens, config.static_k)
+        for n, k, num_tokens, config in configs
+        if config.static_k is not None
+    }
+    assert static_k_configs == {(7168, 14336, 1, 14336)}
+
+
+def test_residual_cute_configs_match_measured_table() -> None:
+    actual = {
+        (spec.n, spec.k, num_tokens): _config_tuple(config)
+        for spec in k3_gemm.KIMI_K3_PROJECTIONS.values()
+        for num_tokens, config in spec.residual_configs
+    }
+    assert actual == EXPECTED_RESIDUAL_CUTE_CONFIGS
+
+
+def test_kda_overlap_configs_match_measured_table() -> None:
+    assert k3_gemm.KDA_PROJECTION_OVERLAP_MAX_TOKENS == 14
+    assert k3_gemm.KDA_SKINNY_N_MAX_TOKENS == 14
+    assert k3_gemm.KDA_SKINNY_K_MAX_TOKENS == 14
+    assert _config_tuple(k3_gemm.KDA_M1_QKVG_CONFIG) == (64, 4, 2, 8)
+    assert _config_tuple(k3_gemm.KDA_M1_FAB_CONFIG) == (224, 1, 2, 8)
+    assert {
+        num_tokens: _config_tuple(config)
+        for num_tokens, config in k3_gemm.KDA_QKVG_CONFIGS.items()
+    } == {
+        1: (64, 4, 2, 8),
+        2: (64, 3, 2, 8),
+    }
 
 
 @pytest.mark.skipif(
@@ -291,6 +465,84 @@ def test_kda_qkvg_autotune_enables_full_overlap(
     )
 
 
+def test_glm52_projection_plans_are_separate() -> None:
+    qkv_a = glm52_gemm.GLM52_QKV_A_PROJECTION
+    q_b = glm52_gemm.GLM52_Q_B_PROJECTION
+
+    qkv_a_plan = qkv_a.build_plan()
+    q_b_plan = q_b.build_plan()
+
+    assert (qkv_a.n, qkv_a.k, set(qkv_a_plan)) == (
+        2624,
+        6144,
+        set(range(1, 17)),
+    )
+    assert (q_b.n, q_b.k, set(q_b_plan)) == (
+        2048,
+        2048,
+        set(range(1, 17)),
+    )
+    assert {
+        num_tokens
+        for num_tokens, (backend, _) in qkv_a_plan.items()
+        if backend == "cute"
+    } == {1, 2}
+    assert {
+        num_tokens
+        for num_tokens, (backend, _) in qkv_a_plan.items()
+        if backend == "dsv3_fused_a"
+    } == set(range(3, 17))
+    assert {
+        num_tokens for num_tokens, (backend, _) in q_b_plan.items() if backend == "cute"
+    } == {1, 2}
+    assert {
+        num_tokens
+        for num_tokens, (backend, _) in q_b_plan.items()
+        if backend == "dsv3_fused_a"
+    } == set(range(3, 17))
+
+    eh = glm52_gemm.GLM52_EH_PROJECTION
+    eh_plan = eh.build_plan()
+    assert (eh.n, eh.k) == (6144, 12288)
+    # The MTP eh_proj has no dsv3 winners; M >= 4 falls back to cuBLAS.
+    assert set(eh_plan) == {1, 2, 3}
+    assert all(backend == "cute" for backend, _ in eh_plan.values())
+
+
+@pytest.mark.parametrize(
+    "capability,expected",
+    [
+        ((10, 3), glm52_gemm.GLM52_PROJECTIONS),
+        ((10, 7), glm52_gemm.GLM52_PROJECTIONS_SM107),
+        ((10, 0), glm52_gemm.GLM52_PROJECTIONS_SM100),
+        ((9, 0), None),
+    ],
+)
+def test_glm52_low_latency_table_capability_routing(
+    monkeypatch: pytest.MonkeyPatch,
+    capability: tuple[int, int],
+    expected: dict[tuple[int, int], glm52_gemm.GLM52ProjectionSpec] | None,
+) -> None:
+    monkeypatch.setattr(
+        glm52_gemm.current_platform,
+        "is_device_capability",
+        lambda cc: cc == capability,
+    )
+    # Keep build_glm52_plan from registering CuTe warmup configs process-wide.
+    monkeypatch.setattr(
+        glm52_gemm.shape_dynamic_skinny_gemm, "is_available", lambda: False
+    )
+    monkeypatch.setattr(glm52_gemm, "_warp_splitk_module", lambda: None)
+    assert glm52_gemm._low_latency_table() is expected
+
+    # The MTP eh_proj is a plain nn.Linear and gets its plan from the same table.
+    eh_weight = torch.empty(6144, 12288, dtype=torch.bfloat16, device="meta")
+    eh_plan = glm52_gemm.build_glm52_plan(eh_weight, torch.bfloat16)
+    assert eh_plan == (
+        None if expected is None else expected[(6144, 12288)].build_plan()
+    )
+
+
 def test_glm52_layout_rejects_nonpacked_single_row_view() -> None:
     single_row = torch.empty(1, 144)[:, :128]
     multiple_rows = torch.empty(2, 144)[:, :128]
@@ -312,6 +564,7 @@ def test_glm52_sm107_warp_splitk_rows() -> None:
         range(9, 17)
     )
 
+    covered = {}
     for spec in glm52_gemm.GLM52_PROJECTIONS_SM107.values():
         plan = spec.build_plan()
         tokens_by_backend = {
@@ -325,6 +578,11 @@ def test_glm52_sm107_warp_splitk_rows() -> None:
         assert sum(map(len, tokens_by_backend.values())) == len(plan)
         for backend, tokens in tokens_by_backend.items():
             assert {m for m, (b, _) in plan.items() if b == backend} == tokens
+        covered[(spec.n, spec.k)] = set(plan)
+    # q_b at TP8 is the SM103 entry; the shared expert down uses cuBLAS from M=25.
+    assert covered.pop((2048, 2048)) == set(range(1, 17))
+    assert covered.pop((6144, 512)) == set(range(1, 25))
+    assert all(tokens == set(range(1, 33)) for tokens in covered.values())
 
 
 def test_glm52_warp_splitk_warmup_keys(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -381,7 +639,7 @@ def test_glm52_installer_maps_only_selected_unquantized_shapes(
             )
             self.quant_method = quant_method
 
-    qkv_a = glm52_gemm._SM107_QKV_A_PROJECTION
+    qkv_a = glm52_gemm.GLM52_QKV_A_PROJECTION
     q_b = glm52_gemm.GLM52_Q_B_PROJECTION
     root = nn.Module()
     root.attn = nn.Module()
@@ -449,6 +707,29 @@ def test_glm52_installer_maps_only_selected_unquantized_shapes(
     )
 
 
+@pytest.mark.parametrize("key", EXPECTED_SELECTIONS)
+def test_sm103_selector_table(key: tuple[int, int]) -> None:
+    n, k = key
+    cute_tokens, dsv3_tokens = EXPECTED_SELECTIONS[key]
+    for num_tokens in range(1, 17):
+        backend = k3_gemm.select_kimi_k3_backend(num_tokens, n, k)
+        if num_tokens in cute_tokens:
+            assert backend == "cute"
+        elif num_tokens in dsv3_tokens:
+            assert backend == "dsv3_fused_a"
+        else:
+            assert backend is None
+
+
+@pytest.mark.parametrize("key", EXPECTED_SELECTIONS)
+def test_selector_requires_supported_shape_and_tokens(key: tuple[int, int]) -> None:
+    n, k = key
+    assert k3_gemm.select_kimi_k3_backend(0, n, k) is None
+    assert k3_gemm.select_kimi_k3_backend(17, n, k) is None
+    assert k3_gemm.select_kimi_k3_backend(1, n + 1, k) is None
+    assert k3_gemm.select_kimi_k3_backend(1, n, k + 1) is None
+
+
 def test_unlisted_shape_and_unselected_tokens_fall_back() -> None:
     # Shape absent from the table.
     assert k3_gemm.select_kimi_k3_backend(1, 1000, 1000) is None
@@ -456,18 +737,85 @@ def test_unlisted_shape_and_unselected_tokens_fall_back() -> None:
     assert k3_gemm.select_kimi_k3_backend(2, 7168, 1536) is None
 
 
+@pytest.mark.parametrize("num_tokens", range(1, 17))
+def test_sm103_residual_selector_table(num_tokens: int) -> None:
+    backend = k3_gemm.select_kimi_k3_backend(num_tokens, 7168, 3584, has_residual=True)
+    assert backend == ("cute" if num_tokens <= 4 else None)
+
+
+def test_build_plan_matches_selector() -> None:
+    for spec in k3_gemm.KIMI_K3_PROJECTIONS.values():
+        plan = k3_gemm._build_plan(spec)
+        for num_tokens in range(1, 17):
+            backend = k3_gemm.select_kimi_k3_backend(num_tokens, spec.n, spec.k)
+            if backend is None:
+                assert num_tokens not in plan
+            else:
+                assert plan[num_tokens][0] == backend
+
+
+# Keyed by local (N, K): (cute token counts, dsv3 token counts). Mirrors
+# KIMI_K3_PROJECTIONS_SM100, measured on B200; intentionally different from
+# EXPECTED_SELECTIONS (e.g. 3584x7168 uses CuTe at M1 only on SM103 but wins
+# with CuTe at M1..3 on SM100).
+EXPECTED_SELECTIONS_SM100 = {
+    (1536, 128): (set(), {1, 16}),
+    (3072, 128): (set(), {8}),
+    (1536, 7168): ({1, 2}, {4, 8}),
+    (3072, 7168): ({1, 2}, set()),
+    (2112, 7168): ({1, 2}, {4, 16}),
+    (2304, 1536): (set(), set(range(1, 17))),
+    (4608, 1536): (set(), {1, 2, 4}),
+    (6288, 7168): ({1}, set()),
+    (12448, 7168): ({1, 2, 3, 4}, set()),
+    (7168, 768): (set(), {1}),
+    # SM103-tuned config wins on B200 where the heuristic config tied.
+    (7168, 1536): ({1}, set()),
+    # M2 config lifted from the SM103 table (wins on B200).
+    (7168, 3072): ({1, 2}, set()),
+    (7168, 3584): ({1, 2}, set()),
+    (7168, 8448): ({1, 2, 3}, set()),
+    (8448, 7168): ({1, 2}, set()),
+    (16896, 7168): ({1}, set()),
+    (20480, 7168): ({1, 2, 3, 4}, set()),
+    (40960, 7168): ({1, 2, 3, 4}, set()),
+    (10240, 7168): ({1, 2, 3, 4}, set()),
+    (3584, 7168): ({1, 2, 3}, set()),
+    # TP16 shapes measured on B200.
+    (768, 7168): ({1, 2, 3, 4}, set()),
+    (1152, 1536): ({1}, set()),
+    (3216, 7168): ({1, 2}, set()),
+    (4224, 7168): ({1, 2, 3}, set()),
+}
+
+
 @pytest.mark.parametrize(
     "table",
-    [k3_gemm.KIMI_K3_PROJECTIONS, k3_gemm.KIMI_K3_PROJECTIONS_SM90],
+    [k3_gemm.KIMI_K3_PROJECTIONS_SM100, k3_gemm.KIMI_K3_PROJECTIONS_SM90],
 )
 def test_device_table_is_keyed_by_shape(table: K3ProjectionTable) -> None:
     for (n, k), spec in table.items():
         assert (spec.n, spec.k) == (n, k)
 
 
+@pytest.mark.parametrize("key", EXPECTED_SELECTIONS_SM100)
+def test_sm100_selector_table(key: tuple[int, int]) -> None:
+    n, k = key
+    spec = k3_gemm.KIMI_K3_PROJECTIONS_SM100[key]
+    cute_tokens, dsv3_tokens = EXPECTED_SELECTIONS_SM100[key]
+    for num_tokens in range(1, 17):
+        backend = k3_gemm._backend_for(spec, num_tokens, has_residual=False)
+        if num_tokens in cute_tokens:
+            assert backend == "cute"
+        elif num_tokens in dsv3_tokens:
+            assert backend == "dsv3_fused_a"
+        else:
+            assert backend is None
+
+
 @pytest.mark.parametrize(
     "table",
-    [k3_gemm.KIMI_K3_PROJECTIONS, k3_gemm.KIMI_K3_PROJECTIONS_SM90],
+    [k3_gemm.KIMI_K3_PROJECTIONS_SM100, k3_gemm.KIMI_K3_PROJECTIONS_SM90],
 )
 def test_device_build_plan_matches_table(table: K3ProjectionTable) -> None:
     for spec in table.values():
@@ -480,62 +828,82 @@ def test_device_build_plan_matches_table(table: K3ProjectionTable) -> None:
                 assert plan[num_tokens][0] == backend
 
 
-@pytest.mark.parametrize(
-    "capability,k3_table,glm52_table,qwen4_exp_plans",
-    [
-        ((9, 0), k3_gemm.KIMI_K3_PROJECTIONS_SM90, None, "sm90"),
-        ((10, 0), None, None, None),
-        ((10, 3), None, None, None),
-        (
-            (10, 7),
-            k3_gemm.KIMI_K3_PROJECTIONS,
-            glm52_gemm.GLM52_PROJECTIONS_SM107,
-            None,
-        ),
-        ((12, 1), None, None, "sm121"),
-    ],
-)
-def test_low_latency_tables_by_capability(
-    monkeypatch: pytest.MonkeyPatch,
-    capability: tuple[int, int],
-    k3_table: K3ProjectionTable | None,
-    glm52_table: dict[tuple[int, int], glm52_gemm.GLM52ProjectionSpec] | None,
-    qwen4_exp_plans: str | None,
-) -> None:
-    """Model-specific BF16 tables exist only on SM90, SM107 and SM121; SM100 and
-    SM103 use the generic dispatch (FlashInfer CuTe-DSL or F.linear)."""
-    monkeypatch.setattr(
-        current_platform, "is_device_capability", lambda cc: cc == capability
-    )
-    monkeypatch.setattr(current_platform, "get_device_capability", lambda: capability)
-    monkeypatch.setattr(
-        skinny_plans.shape_dynamic_skinny_gemm, "is_available", lambda: True
-    )
+def test_sm90_table_covers_measured_points() -> None:
+    specs = k3_gemm.KIMI_K3_PROJECTIONS_SM90.values()
+    assert len(k3_gemm.KIMI_K3_PROJECTIONS_SM90) == 18
+    assert sum(len(spec.cute_configs) + len(spec.dsv3_tokens) for spec in specs) == 90
 
-    assert k3_gemm._low_latency_table() is k3_table
-    assert glm52_gemm._low_latency_table() is glm52_table
-    expected_qwen4_exp = {
-        "sm90": qwen4_exp_gemm.QWEN4_EXP_SM90_GEMM_PLANS,
-        "sm121": qwen4_exp_gemm.QWEN4_EXP_SM121_GEMM_PLANS,
-    }.get(qwen4_exp_plans)
-    plans = qwen4_exp_gemm.QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(capability)
-    assert plans is expected_qwen4_exp
-    if capability in ((10, 0), (10, 3)):
-        assert capability not in skinny_plans.SKINNY_GEMM_PLANS_BY_CAPABILITY
-        # Shapes that had SM100/SM103 plans (GDN in_proj_ba, LM head, Qwen3 o).
-        for n, k in ((32, 4096), (62080, 4096), (5120, 4096)):
-            assert skinny_plans.get_skinny_gemm_plan(n, k) is None
+
+def test_low_latency_table_capability_routing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(k3_gemm, "_is_sm103", lambda: True)
+    assert k3_gemm._low_latency_table() is k3_gemm.KIMI_K3_PROJECTIONS
+
+    monkeypatch.setattr(k3_gemm, "_is_sm103", lambda: False)
+    monkeypatch.setattr(
+        k3_gemm.current_platform,
+        "is_device_capability",
+        lambda cc: cc == (10, 0),
+    )
+    assert k3_gemm._low_latency_table() is k3_gemm.KIMI_K3_PROJECTIONS_SM100
+
+    monkeypatch.setattr(
+        k3_gemm.current_platform,
+        "is_device_capability",
+        lambda cc: cc == (9, 0),
+    )
+    assert k3_gemm._low_latency_table() is k3_gemm.KIMI_K3_PROJECTIONS_SM90
+
+    monkeypatch.setattr(
+        k3_gemm.current_platform, "is_device_capability", lambda cc: False
+    )
+    assert k3_gemm._low_latency_table() is None
 
 
 def test_qwen4_exp_hopper_plans_are_valid() -> None:
     plans = qwen4_exp_gemm.QWEN4_EXP_SM90_GEMM_PLANS
 
+    assert len(plans) == 7
+    assert sum(map(len, plans.values())) == 24
+    assert (320, 10240) in plans
+    assert (10240, 320) not in plans
     for (n, k), shape_plans in plans.items():
         for num_tokens, config in shape_plans.items():
             assert config.num_rows == num_tokens
             assert n % config.outputs_per_block == 0
             assert k % (config.block_size * config.vector_width) == 0
             assert config.static_k in (None, k)
+
+
+@pytest.mark.parametrize(
+    "capability,expected_plans",
+    [
+        ((10, 3), qwen4_exp_gemm.QWEN4_EXP_SM103_GEMM_PLANS),
+        ((10, 0), qwen4_exp_gemm.QWEN4_EXP_SM100_GEMM_PLANS),
+        ((9, 0), qwen4_exp_gemm.QWEN4_EXP_SM90_GEMM_PLANS),
+        ((12, 1), qwen4_exp_gemm.QWEN4_EXP_SM121_GEMM_PLANS),
+        ((12, 0), {}),
+        ((8, 0), {}),
+    ],
+)
+def test_qwen4_exp_gemm_capability_routing(
+    monkeypatch: pytest.MonkeyPatch,
+    capability: tuple[int, int],
+    expected_plans: dict[tuple[int, int], dict[int, SkinnyGemmConfig]],
+) -> None:
+    monkeypatch.setattr(
+        qwen4_exp_gemm.current_platform,
+        "get_device_capability",
+        lambda: capability,
+    )
+
+    assert (
+        qwen4_exp_gemm.QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(
+            qwen4_exp_gemm.current_platform.get_device_capability(), {}
+        )
+        == expected_plans
+    )
 
 
 def test_installation_is_shape_specific_and_unquantized(
@@ -569,7 +937,7 @@ def test_installation_is_shape_specific_and_unquantized(
 
     monkeypatch.setattr(k3_gemm, "LinearBase", FakeLinear)
     monkeypatch.setattr(k3_gemm, "ParallelLMHead", FakeHead)
-    monkeypatch.setattr(k3_gemm, "_is_sm107", lambda: True)
+    monkeypatch.setattr(k3_gemm, "_is_sm103", lambda: True)
     warmup_configs: set[SkinnyGemmConfig] = set()
     residual_warmup_configs: set[SkinnyGemmConfig] = set()
     monkeypatch.setattr(k3_gemm.shape_dynamic_skinny_gemm, "is_available", lambda: True)
@@ -610,7 +978,7 @@ def test_installation_is_shape_specific_and_unquantized(
     "dtype,platform_enabled",
     [(torch.float16, True), (torch.bfloat16, False)],
 )
-def test_installation_requires_bf16_sm107(
+def test_installation_requires_bf16_sm103(
     monkeypatch: pytest.MonkeyPatch,
     dtype: torch.dtype,
     platform_enabled: bool,
@@ -624,13 +992,13 @@ def test_installation_requires_bf16_sm107(
     root = nn.Module()
     root.projection = FakeLinear()
     monkeypatch.setattr(k3_gemm, "LinearBase", FakeLinear)
-    monkeypatch.setattr(k3_gemm, "_is_sm107", lambda: platform_enabled)
+    monkeypatch.setattr(k3_gemm, "_is_sm103", lambda: platform_enabled)
     # Pin the rest of the capability probe so platform_enabled=False stays a
     # no-op even when the test itself runs on SM100 hardware.
     monkeypatch.setattr(
         k3_gemm.current_platform,
         "is_device_capability",
-        lambda cc: platform_enabled and cc == (10, 7),
+        lambda cc: platform_enabled and cc == (10, 3),
     )
 
     k3_gemm.enable_kimi_k3_low_latency_gemm(root, dtype)
@@ -705,6 +1073,29 @@ def test_qwen4_exp_sm90_selected_shapes(
     weight = torch.randn(n, k, dtype=torch.bfloat16, device="cuda")
 
     selected = qwen4_exp_gemm.QWEN4_EXP_SM90_GEMM_PLANS[(n, k)][num_tokens]
+    assert selected == config
+    output = qwen4_exp_gemm._qwen4_exp_low_latency_gemm(x, weight)
+
+    reference = torch.nn.functional.linear(x, weight)
+    cosine = torch.nn.functional.cosine_similarity(
+        output.float().flatten(), reference.float().flatten(), dim=0
+    ).item()
+    assert cosine > 0.999
+
+
+@pytest.mark.parametrize("n,k,num_tokens,config", QWEN4_EXP_SM100_CASES)
+def test_qwen4_exp_sm100_selected_shapes(
+    n: int,
+    k: int,
+    num_tokens: int,
+    config: SkinnyGemmConfig,
+) -> None:
+    _require_capability_and_cute((10, 0))
+    torch.manual_seed(42 + num_tokens)
+    x = torch.randn(num_tokens, k, dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn(n, k, dtype=torch.bfloat16, device="cuda")
+
+    selected = qwen4_exp_gemm.QWEN4_EXP_SM100_GEMM_PLANS[(n, k)][num_tokens]
     assert selected == config
     output = qwen4_exp_gemm._qwen4_exp_low_latency_gemm(x, weight)
 
@@ -812,14 +1203,14 @@ def test_glm52_q_b_nonpacked_single_row_falls_back() -> None:
     spec = glm52_gemm.GLM52_Q_B_PROJECTION
     storage = torch.randn(
         1,
-        glm52_gemm._SM107_QKV_A_PROJECTION.n,
+        glm52_gemm.GLM52_QKV_A_PROJECTION.n,
         dtype=torch.bfloat16,
         device="cuda",
     )
     x = storage[:, : spec.k]
     weight = torch.randn(spec.n, spec.k, dtype=torch.bfloat16, device="cuda")
 
-    assert x.stride() == (glm52_gemm._SM107_QKV_A_PROJECTION.n, 1)
+    assert x.stride() == (glm52_gemm.GLM52_QKV_A_PROJECTION.n, 1)
     assert not glm52_gemm._runtime_ok(x, weight)
     output = glm52_gemm.run_glm52_plan(spec.build_plan(), x, weight)
 
@@ -1153,8 +1544,7 @@ def test_selected_kernels_cuda_graph_capture(
 @pytest.mark.parametrize("num_tokens", [1, 8, 9, 16])
 def test_dsv3_cuda_graph_capture_tile_branches(num_tokens: int) -> None:
     """Capture DSV3 across the num_tokens<=8 vs >8 tile_n branch."""
-    # KIMI_K3_PROJECTIONS is the SM107 table; SM103 has no Kimi-K3 dispatch.
-    _require_capability_and_dsv3((10, 7))
+    _require_sm103_and_dsv3()
     spec = k3_gemm.KIMI_K3_PROJECTIONS[(1536, 128)]
     x = torch.randn(num_tokens, spec.k, dtype=torch.bfloat16, device="cuda")
     weight = torch.randn(spec.n, spec.k, dtype=torch.bfloat16, device="cuda")
@@ -1327,58 +1717,3 @@ def test_fallback_preserves_default_method() -> None:
     output = method.apply(SimpleNamespace(weight=weight), x)
 
     torch.testing.assert_close(output, torch.nn.functional.linear(x, weight))
-
-
-@pytest.mark.parametrize("batch_invariant", [False, True])
-def test_low_latency_linear_uses_generic_gemm_without_table(
-    monkeypatch: pytest.MonkeyPatch, batch_invariant: bool
-) -> None:
-    """SM100/SM103 have no Kimi-K3 table: unowned weights take the owner's
-    generic unquantized GEMM, or F.linear under batch invariance."""
-    monkeypatch.setattr(k3_gemm, "_low_latency_table", lambda: None)
-    monkeypatch.setenv("VLLM_BATCH_INVARIANT", str(int(batch_invariant)))
-    x, weight = torch.randn(2, 8), torch.randn(4, 8)
-    calls = []
-
-    def gemm(layer, x_, weight_, bias):
-        calls.append((layer, x_.shape, weight_.shape, bias))
-        return torch.nn.functional.linear(x_, weight_)
-
-    output = k3_gemm.low_latency_linear(x, weight, gemm)
-
-    assert calls == ([] if batch_invariant else [(None, x.shape, weight.shape, None)])
-    torch.testing.assert_close(output, torch.nn.functional.linear(x, weight))
-
-
-@pytest.mark.parametrize("num_tokens", [1, 2, 8, 14])
-def test_kda_projection_overlap_generic_path_matches_linear(num_tokens: int) -> None:
-    """On SM100/SM103 the KDA overlap runs QKVG through the given generic GEMM and
-    the F_A/beta and F_B branch through F.linear."""
-    if not current_platform.is_cuda() or not k3_gemm._is_sm100_or_sm103():
-        pytest.skip("requires SM100/SM103")
-    torch.manual_seed(7 + num_tokens)
-    hidden_states = torch.randn(num_tokens, 7168, dtype=torch.bfloat16, device="cuda")
-    packed = torch.randn(6288, 7168, dtype=torch.bfloat16, device="cuda") * 0.02
-    f_b = torch.randn(1536, 128, dtype=torch.bfloat16, device="cuda") * 0.05
-    calls = []
-
-    def qkvg_gemm(layer, x, weight, bias):
-        calls.append(tuple(weight.shape))
-        return torch.nn.functional.linear(x, weight)
-
-    events = (torch.cuda.Event(), torch.cuda.Event())
-    qkvg, g1, beta = k3_gemm.run_kda_projection_overlap(
-        hidden_states, packed, f_b, torch.cuda.Stream(), events, qkvg_gemm
-    )
-    torch.accelerator.synchronize()
-
-    reference = torch.nn.functional.linear(hidden_states, packed)
-    assert calls == [(6144, 7168)]
-    torch.testing.assert_close(qkvg, reference[:, :6144])
-    torch.testing.assert_close(beta, reference[:, 6272:6284])
-    torch.testing.assert_close(
-        g1,
-        torch.nn.functional.linear(reference[:, 6144:6272], f_b),
-        rtol=2e-2,
-        atol=1e-3,
-    )

@@ -66,7 +66,7 @@ from vllm.models.kimi_k3.nvidia.ops.dsa_indexer_mxfp4 import (
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
-from vllm.utils.torch_utils import _encode_layer_name
+from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, _encode_layer_name
 from vllm.v1.attention.backends.mla import indexer as v32_indexer
 from vllm.v1.attention.backends.mla.index_group import (
     SparseMLAIndexGroupBuilder,
@@ -218,6 +218,9 @@ class KimiK3DSAIndexer(nn.Module):
         # Set by KimiK3DSAAttention to skip scoring dense-MHA prefills.
         self.dense_mha_metadata_layer_name = ""
         self.topk_backend = vllm_config.kernel_config.sparse_indexer_topk_backend
+        self.logits_dtype = STR_DTYPE_TO_TORCH_DTYPE[
+            vllm_config.attention_config.resolve_indexer_logits_dtype("float32")
+        ]
         # PCP gathers the unquantized key inside the op.
         self.use_fused_k_insert = (
             not self.use_pcp
@@ -415,6 +418,7 @@ class KimiK3DSAIndexer(nn.Module):
             self.cp_kv_cache_interleave_size,
             skip_topk_buffer_clear=self.use_fused_k_insert,
             topk_backend=self.topk_backend,
+            logits_dtype=self.logits_dtype,
         )
 
 
@@ -775,7 +779,7 @@ class KimiK3DSAAttention(nn.Module):
         attn = cast(Any, self.mla_attn.mla_attn)
         input_weight, query_weight = self._packed
         q_c, kv_c, k_pe, index_k, index_weights = low_latency_linear(
-            hidden_states, input_weight, self.fused_qkv_a_proj.quant_method._gemm_impl
+            hidden_states, input_weight
         ).split(
             [
                 self.q_lora_rank,
@@ -823,9 +827,7 @@ class KimiK3DSAAttention(nn.Module):
             *caches,
         )
 
-        q, index_q = low_latency_linear(
-            q_c, query_weight, self.q_b_proj.quant_method._gemm_impl
-        ).split(
+        q, index_q = low_latency_linear(q_c, query_weight).split(
             [
                 self.num_local_heads * self.qk_head_dim,
                 indexer.index_num_heads * indexer.index_head_dim,

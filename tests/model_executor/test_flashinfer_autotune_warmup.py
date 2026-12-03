@@ -990,9 +990,12 @@ def test_unquantized_linear_auto_uses_cutedsl_where_supported(
     dispatch.assert_called_once_with(expected)
 
 
+@pytest.mark.parametrize("planned", [True, False])
 @pytest.mark.parametrize("auto", [True, False])
 @pytest.mark.parametrize("lm_head", [True, False])
-def test_unquantized_lm_head_keeps_the_default_gemm(monkeypatch, lm_head, auto):
+def test_unquantized_lm_head_keeps_the_default_gemm(
+    monkeypatch, lm_head, auto, planned
+):
     from vllm.model_executor.layers import linear
     from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
@@ -1003,7 +1006,8 @@ def test_unquantized_lm_head_keeps_the_default_gemm(monkeypatch, lm_head, auto):
             is_cpu=lambda: False, is_rocm=lambda: False, is_cuda=lambda: True
         ),
     )
-    skinny = Mock()
+    # A weight with a skinny GEMM plan also keeps the default GEMM under auto.
+    skinny = Mock(side_effect=lambda layer: setattr(layer, "use_skinny_gemm", planned))
     monkeypatch.setattr(linear, "maybe_use_skinny_gemm", skinny)
     method = linear.UnquantizedLinearMethod.__new__(linear.UnquantizedLinearMethod)
     flashinfer_gemm = object()
@@ -1013,9 +1017,60 @@ def test_unquantized_lm_head_keeps_the_default_gemm(monkeypatch, lm_head, auto):
 
     method.process_weights_after_loading(layer)
 
-    if lm_head and auto:
-        assert method._gemm_impl is linear.cuda_unquantized_gemm
+    if auto:
         skinny.assert_called_once_with(layer)
+        default = lm_head or planned
+        assert method._gemm_impl is (
+            linear.cuda_unquantized_gemm if default else flashinfer_gemm
+        )
     else:
         assert method._gemm_impl is flashinfer_gemm
         skinny.assert_not_called()
+
+
+def test_autotune_cache_key_normalizes_non_shape_eplb_fields():
+    """EPLB runtime/logging knobs must not invalidate the autotune cache, while
+    `enable_eplb` (MoE experts class selection) and the redundant expert counts
+    (local physical expert counts) stay in the key."""
+    from vllm.config.parallel import EPLBConfig, ParallelConfig
+    from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+        _normalize_parallel_config_for_hash,
+    )
+
+    def config(enable_eplb=True, enable_elastic_ep=False, **eplb) -> ParallelConfig:
+        return ParallelConfig(
+            data_parallel_size=2,
+            enable_expert_parallel=True,
+            enable_eplb=enable_eplb,
+            enable_elastic_ep=enable_elastic_ep,
+            eplb_config=EPLBConfig(**eplb),
+        )
+
+    def key(parallel_config: ParallelConfig) -> str:
+        return hash_config(_normalize_parallel_config_for_hash(parallel_config))
+
+    static = config(enable_eplb=False)
+    eplb = config(num_redundant_experts=0)
+    eplb_knobs = config(
+        num_redundant_experts=0,
+        window_size=200,
+        step_interval=2048,
+        log_balancedness=True,
+        log_balancedness_interval=50,
+        communicator="torch_gloo",
+        enable_migration_batching=True,
+    )
+    assert _normalize_parallel_config_for_hash(static) is static
+    assert key(eplb) != key(static)
+    assert hash_config(eplb) != hash_config(eplb_knobs)
+    assert key(eplb) == key(eplb_knobs)
+
+    redundant = config(num_redundant_experts=4)
+    draft = config(num_redundant_experts=4, draft_num_redundant_experts=8)
+    assert len({key(eplb), key(redundant), key(draft)}) == 3
+
+    # Elastic EP + use_async=True requires NIXL, so it normalizes to False.
+    elastic = {"enable_elastic_ep": True, "num_redundant_experts": 0}
+    elastic_a = config(**elastic, use_async=False)
+    elastic_b = config(**elastic, use_async=False, step_interval=9999)
+    assert key(elastic_a) == key(elastic_b)

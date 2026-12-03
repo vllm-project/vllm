@@ -46,7 +46,6 @@ from vllm.config import (
 )
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
-from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.attention import (
     _init_kv_cache_quant,
     set_default_quant_scales,
@@ -115,7 +114,6 @@ from vllm.v1.kv_cache_interface import (
 if TYPE_CHECKING:
     from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
 
-logger = init_logger(__name__)
 
 # Below this conservative threshold, overlap the gate projection with attention
 # on the auxiliary stream.
@@ -572,11 +570,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
                 lambda: self._apply_q_lora_attention(
                     positions,
                     hidden_states,
-                    low_latency_linear(
-                        hidden_states,
-                        qkv_a_weight,
-                        fused_qkv_a_g_proj.quant_method._gemm_impl,
-                    ),
+                    low_latency_linear(hidden_states, qkv_a_weight),
                 ),
                 lambda: low_latency_linear(hidden_states, gate_weight),
                 start_event,

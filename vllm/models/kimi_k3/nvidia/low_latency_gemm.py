@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Kimi-K3 decode GEMM selection for unquantized BF16 on SM90 and SM107.
+"""Kimi-K3 decode GEMM selection for unquantized BF16 on SM90/SM100/SM103/SM107.
 
 Dispatch is purely by local `(N, K)` shape and token count `M` — the module
 name plays no role. Each measured shape maps to a `ProjectionSpec`
@@ -9,18 +9,17 @@ resolved once per module at install time into a small `{M: call}` plan, so the
 per-forward path is a single dict lookup.
 
 The supported capabilities carry separate measured tables:
-`KIMI_K3_PROJECTIONS` was tuned on B300 (SM103) and is used on SM107 (Rubin):
-the plan was validated end-to-end on SM107 hardware, but apart from 3584x7168
-the per-M crossovers have not been re-measured there and may deserve their own
-table once retuned. `KIMI_K3_PROJECTIONS_SM90` was tuned on H200 (SM90).
-
-SM100 and SM103 have no table: their BF16 projections take the generic
-unquantized GEMM dispatch (FlashInfer CuTe-DSL at M <= 32, F.linear otherwise).
+`KIMI_K3_PROJECTIONS` was tuned on B300 (SM103),
+`KIMI_K3_PROJECTIONS_SM100` on B200 (SM100), and
+`KIMI_K3_PROJECTIONS_SM90` on H200 (SM90). The per-(shape, M) winners
+genuinely differ between the parts, so the tables must not be merged. SM107
+(Rubin) reuses the SM103 table: the plan was validated end-to-end on SM107
+hardware, but apart from 3584x7168 the per-M crossovers have not been
+re-measured there and may deserve their own table once retuned.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -68,22 +67,17 @@ _KDA_TP_SIZE = 8
 
 
 def _kda_qkvg_flashinfer_backend() -> Literal["cute-dsl"] | None:
-    """Return the FlashInfer backend the QKVG branch is tuned for.
+    """Return the tested FlashInfer backend for the low-M QKVG branch.
 
-    On SM100 and SM103 the QKVG branch runs the generic unquantized GEMM
-    dispatch (FlashInfer CuTe-DSL at low M); `autotune_kda_qkvg` tunes it.
-    Other capabilities use the skinny configs or `torch.mm` for QKVG while
-    retaining the concurrent F_A/beta and F_B branch.
+    FlashInfer's `cute-dsl` BF16 GEMM supports SM100 and SM103, but rejects
+    SM90 during backend validation. Other capabilities use `torch.mm` for
+    QKVG while retaining the concurrent F_A/beta and F_B branch.
     """
-    if _is_sm100_or_sm103():
+    if current_platform.is_device_capability(
+        (10, 0)
+    ) or current_platform.is_device_capability((10, 3)):
         return "cute-dsl"
     return None
-
-
-def _is_sm100_or_sm103() -> bool:
-    return current_platform.is_device_capability(
-        (10, 0)
-    ) or current_platform.is_device_capability((10, 3))
 
 
 @dataclass(frozen=True, slots=True)
@@ -363,6 +357,204 @@ KIMI_K3_PROJECTIONS: dict[tuple[int, int], ProjectionSpec] = {
     # vector_width=2, which measured slower than cuBLAS.
 }
 
+# Keyed by local (N, K), B200 (SM100) entries. Measured on B200 at TP8/TP16
+# shapes over M=1..16 with the same >=5%-over-cuBLAS threshold as the SM103
+# table. Per-(shape, M) entries take the best of the SM103-tuned config and a
+# fresh SM100 measurement: several SM103 configs (7168x8448, 20480x7168,
+# 40960x7168, 10240x7168, 7168x3072 M2, 7168x1536) beat the heuristic config on
+# B200 outright, while a few (6288x7168 M2..4, 3072x7168 M3..5) lose to cuBLAS
+# on B200 and are intentionally not inherited. The 7168x3584 residual configs
+# are intentionally absent: the B200 residual path was not measured.
+KIMI_K3_PROJECTIONS_SM100: dict[tuple[int, int], ProjectionSpec] = {
+    (1536, 128): ProjectionSpec(1536, 128, frozenset({1, 16}), name="f_b_proj"),
+    (3072, 128): ProjectionSpec(3072, 128, frozenset({8}), name="f_b_proj"),
+    # Same mla_g_proj aux-stream/PDL capture caveat as the SM103 entry applies;
+    # only M4/M8 measured a dsv3 win, so this is the narrow set either way.
+    (1536, 7168): ProjectionSpec(
+        1536,
+        7168,
+        frozenset({4, 8}),
+        (
+            (1, _cute(1, 224, 3, 2)),
+            (2, _cute(2, 128, 2, 2)),
+        ),
+        name="shared_gate_up_proj/mla_g_proj",
+    ),
+    (3072, 7168): ProjectionSpec(
+        3072,
+        7168,
+        cute_configs=(
+            (1, _cute(1, 224, 3, 4)),
+            (2, _cute(2, 128, 2, 1)),
+        ),
+        name="shared_gate_up_proj",
+    ),
+    (2112, 7168): ProjectionSpec(
+        2112,
+        7168,
+        frozenset({4, 16}),
+        (
+            (1, _cute(1, 224, 3, 2)),
+            (2, _cute(2, 128, 2, 2)),
+        ),
+        name="fused_qkv_a_proj",
+    ),
+    (2304, 1536): ProjectionSpec(2304, 1536, _M1_TO_16, name="q_b_proj"),
+    (4608, 1536): ProjectionSpec(4608, 1536, frozenset({1, 2, 4}), name="q_b_proj"),
+    # M2..4 of the SM103 configs lose to cuBLAS on B200; only M1 carries over.
+    (6288, 7168): ProjectionSpec(
+        6288,
+        7168,
+        cute_configs=((1, _cute(1, 224, 3, 4)),),
+        name="in_proj_qkvgfab",
+    ),
+    (12448, 7168): ProjectionSpec(
+        12448,
+        7168,
+        cute_configs=(
+            (1, _cute(1, 224, 4, 2)),
+            (2, _cute(2, 64, 4, 2)),
+            (3, _cute(3, 64, 2, 2)),
+            (4, _cute(4, 128, 2, 1)),
+        ),
+        name="in_proj_qkvgfab",
+    ),
+    (7168, 768): ProjectionSpec(7168, 768, frozenset({1}), name="shared_down_proj"),
+    # SM103-tuned config wins on B200 (+25%) where the heuristic config tied.
+    (7168, 1536): ProjectionSpec(
+        7168,
+        1536,
+        cute_configs=((1, _cute(1, 96, 4, 2)),),
+        name="o_proj",
+    ),
+    (7168, 3072): ProjectionSpec(
+        7168,
+        3072,
+        cute_configs=(
+            (1, _cute(1, 96, 2, 4)),
+            (2, _cute(2, 32, 4, 4)),
+        ),
+        name="o_proj",
+    ),
+    (7168, 3584): ProjectionSpec(
+        7168,
+        3584,
+        cute_configs=(
+            (1, _cute(1, 64, 4, 2)),
+            (2, _cute(2, 64, 4, 2)),
+        ),
+        name="routed_expert_up_proj",
+    ),
+    (7168, 8448): ProjectionSpec(
+        7168,
+        8448,
+        cute_configs=(
+            (1, _cute(1, 32, 4, 4)),
+            (2, _cute(2, 96, 4, 1)),
+            (3, _cute(3, 96, 4, 1)),
+        ),
+        name="dense_down_proj",
+    ),
+    (8448, 7168): ProjectionSpec(
+        8448,
+        7168,
+        cute_configs=(
+            (1, _cute(1, 224, 3, 4)),
+            (2, _cute(2, 32, 4, 4)),
+        ),
+        name="dense_gate_up_proj",
+    ),
+    (16896, 7168): ProjectionSpec(
+        16896,
+        7168,
+        cute_configs=((1, _cute(1, 224, 3, 4)),),
+        name="dense_gate_up_proj",
+    ),
+    (20480, 7168): ProjectionSpec(
+        20480,
+        7168,
+        cute_configs=(
+            (1, _cute(1, 224, 4, 2)),
+            (2, _cute(2, 64, 4, 2)),
+            (3, _cute(3, 64, 2, 2)),
+            (4, _cute(4, 64, 4, 1)),
+        ),
+        name="lm_head",
+    ),
+    (40960, 7168): ProjectionSpec(
+        40960,
+        7168,
+        cute_configs=(
+            (1, _cute(1, 128, 4, 2)),
+            (2, _cute(2, 64, 4, 2)),
+            (3, _cute(3, 64, 4, 1)),
+            (4, _cute(4, 64, 4, 1)),
+        ),
+        name="lm_head",
+    ),
+    (10240, 7168): ProjectionSpec(
+        10240,
+        7168,
+        cute_configs=(
+            (1, _cute(1, 224, 4, 2)),
+            (2, _cute(2, 32, 2, 4)),
+            (3, _cute(3, 64, 4, 1)),
+            (4, _cute(4, 64, 4, 1)),
+        ),
+        name="lm_head",
+    ),
+    # Latent-MoE replicated projections. dsv3 loses to cuBLAS on B200 for
+    # 3584x7168 (and is no longer used for it on B300); only CuTe wins land here.
+    (3584, 7168): ProjectionSpec(
+        3584,
+        7168,
+        cute_configs=(
+            (1, _cute(1, 224, 2, 4)),
+            (2, _cute(2, 128, 2, 1)),
+            (3, _cute(3, 128, 2, 1)),
+        ),
+        name="routed_expert_down_proj",
+    ),
+    # TP16 shapes, newly measured on B200 (they only appear in TP16 deployments;
+    # on TP8 these table entries simply never match).
+    (768, 7168): ProjectionSpec(
+        768,
+        7168,
+        cute_configs=(
+            (1, _cute(1, 224, 2, 4)),
+            (2, _cute(2, 224, 2, 2)),
+            (3, _cute(3, 224, 2, 2)),
+            (4, _cute(4, 224, 2, 2)),
+        ),
+        name="mla_g_proj/shared_gate_up_proj",
+    ),
+    (1152, 1536): ProjectionSpec(
+        1152,
+        1536,
+        cute_configs=((1, _cute(1, 192, 3, 4)),),
+        name="q_b_proj",
+    ),
+    (3216, 7168): ProjectionSpec(
+        3216,
+        7168,
+        cute_configs=(
+            (1, _cute(1, 224, 3, 4)),
+            (2, _cute(2, 128, 4, 2)),
+        ),
+        name="in_proj_qkvgfab",
+    ),
+    (4224, 7168): ProjectionSpec(
+        4224,
+        7168,
+        cute_configs=(
+            (1, _cute(1, 224, 3, 4)),
+            (2, _cute(2, 128, 2, 1)),
+            (3, _cute(3, 64, 2, 2)),
+        ),
+        name="dense_gate_up_proj",
+    ),
+}
+
 _SM90CuteConfig = tuple[int, int, int, int]
 
 
@@ -493,15 +685,21 @@ def _build_residual_plan(spec: ProjectionSpec) -> dict[int, SkinnyGemmConfig]:
     return {num_tokens: config for num_tokens, config in spec.residual_configs}
 
 
+def _is_sm103() -> bool:
+    return current_platform.is_device_capability((10, 3))
+
+
 def _is_sm107() -> bool:
     return current_platform.is_device_capability((10, 7))
 
 
 def _low_latency_table() -> dict[tuple[int, int], ProjectionSpec] | None:
     """Measured dispatch table for the current device, or None if unsupported."""
-    if _is_sm107():
-        # SM107 reuses the SM103-tuned table; see the module docstring.
+    if _is_sm103() or _is_sm107():
+        # SM107 reuses the SM103 table; see the module docstring.
         return KIMI_K3_PROJECTIONS
+    if current_platform.is_device_capability((10, 0)):
+        return KIMI_K3_PROJECTIONS_SM100
     if current_platform.is_device_capability((9, 0)):
         return KIMI_K3_PROJECTIONS_SM90
     return None
@@ -566,7 +764,6 @@ def run_kda_projection_overlap(
     f_b_weight: torch.Tensor,
     aux_stream: torch.cuda.Stream,
     events: tuple[torch.cuda.Event, torch.cuda.Event],
-    qkvg_gemm: Callable[..., torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run the TP8 KDA decode projection branches concurrently.
 
@@ -577,8 +774,6 @@ def run_kda_projection_overlap(
         f_b_weight: F_B weight with shape `[1536, 128]`.
         aux_stream: Stream for the F_A/beta then F_B branch.
         events: Start and completion events for the stream fork and join.
-        qkvg_gemm: The packed projection's unquantized GEMM, used for QKVG on
-            SM100/SM103, where the aux branch runs `F.linear`.
 
     Returns:
         The Q/K/V/G projection, F_B output, and beta projection.
@@ -587,12 +782,7 @@ def run_kda_projection_overlap(
     num_tokens = hidden_states.shape[0]
     qkvg_weight = packed_weight[:_KDA_QKVG_SIZE]
 
-    generic = qkvg_gemm is not None and _is_sm100_or_sm103()
-
     def run_qkvg() -> torch.Tensor:
-        if generic:
-            assert qkvg_gemm is not None
-            return qkvg_gemm(None, hidden_states, qkvg_weight, None)
         if config := KDA_QKVG_CONFIGS.get(num_tokens):
             return shape_dynamic_skinny_gemm(
                 hidden_states,
@@ -600,13 +790,20 @@ def run_kda_projection_overlap(
                 config,
                 None,
             )
+        if num_tokens <= KDA_PROJECTION_OVERLAP_MAX_TOKENS and (
+            backend := _kda_qkvg_flashinfer_backend()
+        ):
+            from flashinfer.gemm import mm_bf16
+
+            return mm_bf16(
+                hidden_states,
+                qkvg_weight.t(),
+                pdl=True,
+                backend=backend,
+            )
         return torch.mm(hidden_states, qkvg_weight.t())
 
     def run_fab_fb() -> tuple[torch.Tensor, torch.Tensor]:
-        if generic:
-            projected_fab = F.linear(hidden_states, packed_weight[_KDA_QKVG_SIZE:])
-            g1 = F.linear(projected_fab[:, :128], f_b_weight)
-            return g1, projected_fab[:, 128:140]
         if num_tokens == 1:
             projected_fab = shape_dynamic_skinny_gemm(
                 hidden_states,
@@ -736,28 +933,9 @@ def try_low_latency_gemm(
     return _run_residual_plan(_build_residual_plan(spec), x, weight, residual)
 
 
-def low_latency_linear(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    gemm: Callable[..., torch.Tensor] | None = None,
-) -> torch.Tensor:
-    """`x @ weight.T` for a weight no linear module owns.
-
-    `gemm` is the owning module's unquantized GEMM (`quant_method._gemm_impl`);
-    it serves devices without a measured table (SM100/SM103 included), so
-    the projection takes the generic dispatch there. Without it, or under
-    batch invariance, the fallback is `F.linear`.
-    """
+def low_latency_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     out = try_low_latency_gemm(x, weight)
-    if out is not None:
-        return out
-    if (
-        gemm is not None
-        and not envs.VLLM_BATCH_INVARIANT
-        and _low_latency_table() is None
-    ):
-        return gemm(None, x, weight, None)
-    return F.linear(x, weight)
+    return out if out is not None else F.linear(x, weight)
 
 
 def request_low_latency_warmup(weight: torch.Tensor) -> None:
@@ -841,16 +1019,9 @@ def _enable_kda_projection_overlap(module: nn.Module) -> bool:
             continue
         packed_weight = child.in_proj_qkvgfab.weight
         f_b_weight = child.f_b_proj.weight
-        # SM100/SM103 have no low-latency table; their projections keep the
-        # generic method.
-        method_type = (
-            UnquantizedLinearMethod
-            if _is_sm100_or_sm103()
-            else KimiK3LowLatencyLinearMethod
-        )
         if (
-            type(child.in_proj_qkvgfab.quant_method) is not method_type
-            or type(child.f_b_proj.quant_method) is not method_type
+            type(child.in_proj_qkvgfab.quant_method) is not KimiK3LowLatencyLinearMethod
+            or type(child.f_b_proj.quant_method) is not KimiK3LowLatencyLinearMethod
             or child._projection_aux_stream is None
             or child._projection_events is None
             or packed_weight.shape != (_KDA_PACKED_SIZE, 7168)
@@ -876,15 +1047,14 @@ def enable_kimi_k3_low_latency_gemm(
 
     Modules are matched purely by type, an exactly-unquantized method, and a
     local `(N, K)` present in the current device's measured table
-    (`KIMI_K3_PROJECTIONS` on SM107, `KIMI_K3_PROJECTIONS_SM90` on SM90).
-    On SM100/SM103 only the KDA projection overlap is enabled.
+    (`KIMI_K3_PROJECTIONS` on SM103 and SM107,
+    `KIMI_K3_PROJECTIONS_SM100` on SM100, `KIMI_K3_PROJECTIONS_SM90`
+    on SM90).
     """
     if dtype != torch.bfloat16:
         return
     table = _low_latency_table()
     if table is None:
-        if _is_sm100_or_sm103():
-            _enable_kda_projection_overlap(module)
         return
 
     warmup_configs: set[SkinnyGemmConfig] = set()

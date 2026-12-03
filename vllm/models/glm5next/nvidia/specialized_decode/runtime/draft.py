@@ -7,7 +7,7 @@ The MTP layer has no mHC streams, so its boundaries are a fused all-reduce,
 residual add and RMSNorm (`AllReduceNorm`) where the main model fuses the
 all-reduce with mHC. The vocab-parallel embedding's all-reduce takes the same
 mailbox, fused with the enorm / hnorm of the eh_proj input. The draft's BF16
-projections run the generic unquantized GEMM dispatch.
+projections run the split-K GEMM above two tokens.
 """
 
 from typing import Any
@@ -19,9 +19,12 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import init_logger
 from vllm.models.glm5next.nvidia.ops.fused_eh_norm import fused_eh_norm
 
+from ..linear import MAX_TOKENS as PROJECTION_MAX_TOKENS
 from ..linear import planned_step
 from ..policy import Policy
 from .decode import (
+    DSA_PROJECTIONS,
+    INDEXER_PROJECTIONS,
     MAX_TOKENS,
     LayerStages,
     Step,
@@ -46,7 +49,28 @@ class SpecializedDraft(LayerStages):
         self.moe_layers = self.layers
         # Draft decode steps run one token per request; draft prefills run q.
         self.batches = sorted(b for b in config.capture_sizes if b <= MAX_TOKENS)
+        # Token counts whose BF16 projections take the split-K GEMM.
+        self.split_k_tokens = [b for b in self.batches if b > PROJECTION_MAX_TOKENS]
         self.kda: dict[int, Any] = {}
+        self.eh_proj: dict[int, Any] = {}
+        if self.policy.enabled("dsa_proj"):
+            from ..gemm import Projection
+            from ..linear import route
+
+            routed = 0
+            for mtp, layer in zip(self.mtp_layers, self.layers):
+                attn = layer.self_attn
+                modules = [getattr(attn, n, None) for n in DSA_PROJECTIONS]
+                routed += sum(
+                    m is not None and route(m, self.split_k_tokens) for m in modules
+                )
+                indexer = getattr(attn, "indexer", None)
+                modules = [getattr(indexer, n, None) for n in INDEXER_PROJECTIONS]
+                routed += sum(m is not None and route(m) for m in modules)
+                self.eh_proj[layer.layer_idx] = Projection(
+                    mtp.eh_proj.weight, self.split_k_tokens
+                )
+            logger.info("Specialized draft routes %d DSA GEMMs", routed)
         if self.policy.enabled("dsa_indexer"):
             from ..indexer import IndexerStage
 
@@ -60,9 +84,7 @@ class SpecializedDraft(LayerStages):
                     layer.self_attn,
                     self.policy.tokens("dsa_value_up", "cute"),
                 )
-        self.mega: dict[int, Any] = {}
-        if self.policy.enabled("moe"):
-            self.mega = self._build_mega(prefill_q=self.q)
+        self.moe = self._build_moe(prefill_q=self.q)
         self.dense: dict[int, Any] = {}
         self.ar_norm = None
         if self.policy.enabled("boundary"):
@@ -182,8 +204,12 @@ class SpecializedDraft(LayerStages):
                 mtp.hnorm.weight,
                 mtp.enorm.variance_epsilon,
             )
+        projection = self.eh_proj.get(layer.layer_idx)
         with planned_step():
-            x = mtp.eh_projection(x)
+            if projection is not None and projection.supports(tokens):
+                x = projection(x)
+            else:
+                x = mtp.eh_proj(x)
             residual = x
             x = layer.input_layernorm(x)
             x, partial = self.attention(layer, x, step)

@@ -6,7 +6,6 @@ from collections.abc import Callable, Iterable
 import torch
 import torch.nn as nn
 
-import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig
 from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
@@ -14,7 +13,6 @@ from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
@@ -62,11 +60,6 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
         self.enorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.hnorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.eh_proj = nn.Linear(config.hidden_size * 2, config.hidden_size, bias=False)
-        # eh_proj keeps its nn.Linear weight; on CUDA its GEMM takes the generic
-        # unquantized dispatch (FlashInfer CuTe-DSL at low M on SM100/SM103).
-        self._eh_method = (
-            UnquantizedLinearMethod() if current_platform.is_cuda() else None
-        )
 
         topk_indices_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
@@ -92,11 +85,6 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
             is_mtp_layer=True,
         )
 
-    def eh_projection(self, x: torch.Tensor) -> torch.Tensor:
-        if self._eh_method is None or envs.VLLM_BATCH_INVARIANT:
-            return self.eh_proj(x)
-        return self._eh_method.apply(self.eh_proj, x)
-
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -115,7 +103,7 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
             self.hnorm.weight,
             self.enorm.variance_epsilon,
         )
-        hidden_states = self.eh_projection(eh_input)
+        hidden_states = self.eh_proj(eh_input)
         # Fuse the residual add and final RMSNorm. Glm5NextMoE already performs
         # its all-reduce, so no collective is needed here. The post-norm result
         # feeds both draft logits and the next recycled hidden state.
@@ -164,10 +152,7 @@ class Glm5NextMultiTokenPredictor(nn.Module):
         self.prefill_rows: torch.Tensor | None = None
 
     def _specialized_draft(self) -> "SpecializedDraft | None":
-        if (
-            self.specialized_decode_config is None
-            or self.specialized_decode_config.boundary_only
-        ):
+        if self.specialized_decode_config is None:
             return None
         if (
             self.specialized_decode is None
