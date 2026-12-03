@@ -10,6 +10,7 @@ from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.passes.utility.post_cleanup import PostCleanupPass
 from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config.vllm import enable_norm_fusion
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.system_utils import set_env_var
@@ -35,6 +36,7 @@ if current_platform.is_cuda_alike() or current_platform.is_xpu():
         RMSNormReshapeFusionPass,
     )
     from .fusion.qk_norm_rope_fusion import QKNormRoPEFusionPass
+    from .fusion.rms_quant_rewrite import RMSNormDynamicQuantRewritePass
     from .utility.split_coalescing import SplitCoalescingPass
 
 if current_platform.is_cuda_alike():
@@ -197,6 +199,15 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
                         RocmAiterRMSNormQuantFusionPass(config),
                     ]
                 self.passes += [RMSNormQuantFusionPass(config)]
+            elif (
+                (current_platform.is_cuda_alike() or current_platform.is_xpu())
+                and model_config is not None
+                and model_config.quantization is not None
+                and not enable_norm_fusion(config)
+            ):
+                # Inductor fuses native norm + quant; reorder dynamic quant so that
+                # its kernel needs one less pass over each row.
+                self.passes += [RMSNormDynamicQuantRewritePass(config)]
 
             if self.pass_config.fuse_act_quant:
                 self.passes += [ActivationQuantFusionPass(config)]
