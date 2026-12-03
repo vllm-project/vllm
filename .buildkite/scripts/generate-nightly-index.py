@@ -7,9 +7,11 @@
 
 import argparse
 import json
+import shlex
 import sys
 from dataclasses import asdict, dataclass
 from datetime import datetime
+from functools import cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote, urlparse
@@ -25,6 +27,20 @@ def normalize_package_name(name: str) -> str:
     and lowercase the result.
     """
     return re.sub(r"[-_.]+", "-", name).lower()
+
+
+@cache
+def xpu_packages() -> set[str]:
+    publisher = Path(".buildkite/scripts/xpu/publish-wheels.sh")
+    _, start, rest = publisher.read_text().partition("\nreadonly -a WHEELS=(\n")
+    block, end, _ = rest.partition("\n)\n")
+    entries = shlex.split(block, comments=True) if start and end else []
+    if not entries:
+        raise ValueError(f"Missing or empty WHEELS array in {publisher}")
+
+    # Triton is not XPU-only; it still uses the +xpu suffix.
+    packages = {package for package, _, _ in (entry.split() for entry in entries)}
+    return packages - {"triton"}
 
 
 if not sys.version_info >= (3, 12):
@@ -100,7 +116,7 @@ def parse_from_filename(file: str) -> WheelFileInfo:
                 version = version_part
             # Otherwise keep the full version string (variant stays None)
 
-    if normalize_package_name(package_name) == "vllm-xpu-kernels":
+    if normalize_package_name(package_name) in xpu_packages():
         variant = "xpu"
 
     return WheelFileInfo(
@@ -476,7 +492,7 @@ if __name__ == "__main__":
                 lambda x: (
                     (version in x and "dev" not in x)
                     or (x.startswith("triton-") and "+xpu-" in x)
-                    or x.startswith("vllm_xpu_kernels-")
+                    or normalize_package_name(x.split("-", 1)[0]) in xpu_packages()
                 ),
                 wheel_files,
             )
