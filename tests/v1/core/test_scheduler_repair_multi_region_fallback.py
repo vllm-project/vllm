@@ -136,6 +136,12 @@ def test_failed_later_region_is_never_matchable_by_a_sharing_request():
     a, b, c, x = damaged_scenario(scheduler, common_prefix_len=EXTENT)
     (x_blocks,) = scheduler.kv_cache_manager.get_block_ids(x.request_id)
 
+    def deliver_step(out, verdict):
+        # A2 admits the waiting rows behind a mixed repair, so the step's
+        # scheduled set is read from the output rather than assumed.
+        reqs = [scheduler.requests[rid] for rid in out.num_scheduled_tokens]
+        return deliver_step_output(scheduler, out, reqs, verdicts=[verdict])
+
     # Region 0 is admitted; the transaction is still open.
     out = scheduler.schedule()
     assert x.request_id in out.num_scheduled_tokens
@@ -148,18 +154,11 @@ def test_failed_later_region_is_never_matchable_by_a_sharing_request():
     assert set(blocks_of(scheduler, other)) & set(x_blocks) == set()
 
     # Region 0 commits, region 1 then fails.
-    deliver_step_output(
-        scheduler, out, [a, b, x, c], verdicts=[region_verdict(x, out)]
-    )
+    deliver_step(out, region_verdict(x, out))
     assert x.num_computed_tokens == 160 * BS
     out = scheduler.schedule()
     assert out.repair_works[x.request_id].region_index == 1
-    deliver_step_output(
-        scheduler,
-        out,
-        [a, b, x, c],
-        verdicts=[region_verdict(x, out, structural_check=False)],
-    )
+    deliver_step(out, region_verdict(x, out, structural_check=False))
 
     # The failed region's block is no longer in the prefix cache, and nothing
     # of X is published after the fallback (the transaction never committed),

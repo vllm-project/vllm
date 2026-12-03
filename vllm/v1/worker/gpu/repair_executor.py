@@ -2311,6 +2311,7 @@ class MixedRepairStep:
             span=work.repair_span,
             aborted=aborted,
             commit_check=commit_check,
+            region_index=work.region_index,
             error_detail=error_detail,
         )
 
