@@ -5,13 +5,13 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import replace
+from math import lcm
 from typing import Any
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import (
-    AuxOutputSchedulerConnector,
-    retained_objects,
+    create_aux_output_scheduler_connector,
 )
 from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorBase,
@@ -451,20 +451,24 @@ class Scheduler(SchedulerInterface):
         self.pp_microbatch_cap = PPMicrobatchCap.create(
             self, self.parallel_config.pipeline_parallel_size
         )
-        # TODO: Support models with multiple Mamba specs that require different
-        # prefill checkpoint alignments instead of selecting the first one.
-        self.mamba_prefill_checkpoint_alignment = next(
-            (
-                group.manager_config.params.prefill_checkpoint_alignment
-                for group in kv_cache_config.kv_cache_groups
-                if isinstance(group.manager_config.params, MambaManager.Params)
-            ),
-            None,
-        )
-        self.mamba_has_prefill_checkpoint_blocks = self.has_mamba_layers and all(
-            not isinstance(group.manager_config.params, MambaManager.Params)
-            or group.manager_config.params.num_prefill_checkpoint_blocks > 0
+        mamba_params = [
+            group.manager_config.params
             for group in kv_cache_config.kv_cache_groups
+            if isinstance(group.manager_config.params, MambaManager.Params)
+        ]
+        self.mamba_has_prefill_checkpoint_blocks = bool(mamba_params) and all(
+            p.num_prefill_checkpoint_blocks > 0 for p in mamba_params
+        )
+        mamba_alignments = [
+            p.prefill_checkpoint_alignment
+            for p in mamba_params
+            if p.prefill_checkpoint_alignment is not None
+        ]
+        self.mamba_prefill_checkpoint_alignment = (
+            lcm(*mamba_alignments)
+            if self.mamba_has_prefill_checkpoint_blocks
+            and len(mamba_alignments) == len(mamba_params)
+            else None
         )
         # Fine-grained hits reuse the prompt's hash-aligned Mamba checkpoint.
         # Split there only if the backend cannot save it within the final chunk.
@@ -496,11 +500,7 @@ class Scheduler(SchedulerInterface):
             self.perf_metrics = ModelMetrics(vllm_config)
 
         self.aux_output_connector = (
-            AuxOutputSchedulerConnector(
-                self.kv_cache_manager,
-                retained_objects(vllm_config, self.kv_cache_manager.kv_cache_config)[0],
-                vllm_config.aux_output_config.object_key_prefix,
-            )
+            create_aux_output_scheduler_connector(vllm_config, self.kv_cache_manager)
             if vllm_config.aux_output_config.enabled
             else None
         )
@@ -525,6 +525,9 @@ class Scheduler(SchedulerInterface):
         )
         self._kv_fetch_counts: dict[str, int] = dict.fromkeys(KV_FETCH_STAGES, 0)
         self._aborted_kv_loads: set[str] = set()
+        # Requests with an async KV load in progress or blocks held for a send.
+        # Workers poll for finished transfers while it is non-empty.
+        self._kv_transfer_req_ids: set[str] = set()
 
     def _drafts_unused(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int
@@ -1594,6 +1597,7 @@ class Scheduler(SchedulerInterface):
                     # If loading async, allocate memory and put request
                     # into the WAITING_FOR_REMOTE_KV state.
                     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+                    self._kv_transfer_req_ids.add(request.request_id)
                     num_async_kv_loads += 1
                     # Set num_computed_tokens even though KVs are not yet loaded.
                     # request.num_computed_tokens will not be used anywhere until
@@ -1806,6 +1810,7 @@ class Scheduler(SchedulerInterface):
             ),
             new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
             has_sync_kv_loads=has_sync_kv_loads,
+            has_pending_kv_transfers=bool(self._kv_transfer_req_ids),
             kv_cache_block_copies=pending_kv_cache_block_copies,
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
@@ -3337,6 +3342,8 @@ class Scheduler(SchedulerInterface):
         if self.finished_req_ids_dict is not None:
             self.finished_req_ids_dict[request.client_index].add(request_id)
 
+        if connector_delay_free_blocks:
+            self._kv_transfer_req_ids.add(request_id)
         delay_free_blocks |= connector_delay_free_blocks
         if not delay_free_blocks:
             self._free_blocks(request)
@@ -3347,6 +3354,7 @@ class Scheduler(SchedulerInterface):
         assert request.is_finished()
         self._free_request_blocks(request)
         del self.requests[request.request_id]
+        self._kv_transfer_req_ids.discard(request.request_id)
 
     @property
     def pause_state(self) -> PauseState:
@@ -3522,10 +3530,7 @@ class Scheduler(SchedulerInterface):
             reset_successful = self.reset_connector_cache() and reset_successful
 
         if reset_successful and self.aux_output_connector is not None:
-            if self.connector is None:
-                self.aux_output_connector.reset()
-            else:
-                self.aux_output_connector.reset(clear_dropped=False)
+            self.aux_output_connector.reset(clear_dropped=self.connector is None)
 
         return reset_successful
 
@@ -3909,6 +3914,7 @@ class Scheduler(SchedulerInterface):
         for req_id in kv_connector_output.finished_recving or ():
             logger.debug("Finished recving KV transfer for request %s", req_id)
             assert req_id in self.requests
+            self._kv_transfer_req_ids.discard(req_id)
             req = self.requests[req_id]
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 self.finished_recving_kv_req_ids.add(req_id)

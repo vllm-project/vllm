@@ -753,9 +753,12 @@ def test_get_aux_output_connector_passes_config(monkeypatch):
 
     connector = Mock()
     constructor = Mock(return_value=connector)
-    monkeypatch.setattr(aux_output_worker, "AuxOutputWorkerConnector", constructor)
+    monkeypatch.setattr(
+        aux_output_worker, "InlineAuxOutputWorkerConnector", constructor
+    )
     config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=32)
+        aux_output_config=SimpleNamespace(object_key_prefix=None),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
     )
     model = Mock()
 
@@ -786,7 +789,7 @@ def test_aux_output_worker_connector_binds_capture_on_non_output_rank(monkeypatc
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
     )
     model = Mock()
-    connector = aux_output_worker.AuxOutputWorkerConnector(
+    connector = aux_output_worker.InlineAuxOutputWorkerConnector(
         vllm_config=config, model=model
     )
     connector.initialize_output_storage(
@@ -828,13 +831,13 @@ def test_aux_output_worker_connector_default_capacity(monkeypatch):
     monkeypatch.setattr(aux_output_worker, "RoutedExpertsBuffer", buffer_constructor)
 
     config = SimpleNamespace(
-        aux_output_config=SimpleNamespace(max_bytes=None, object_key_prefix=None),
+        aux_output_config=SimpleNamespace(max_bytes=None),
         kv_transfer_config=None,
         cache_config=SimpleNamespace(enable_prefix_caching=True),
         scheduler_config=SimpleNamespace(max_num_seqs=8, max_num_batched_tokens=32),
         max_concurrent_batches=2,
     )
-    connector = aux_output_worker.AuxOutputWorkerConnector(
+    connector = aux_output_worker.InlineAuxOutputWorkerConnector(
         vllm_config=config, model=Mock()
     )
     store_constructor.assert_not_called()
