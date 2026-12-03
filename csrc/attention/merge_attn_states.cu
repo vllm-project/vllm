@@ -11,6 +11,18 @@
 
 namespace vllm {
 
+__device__ __forceinline__ uint merge_attn_divide(uint value, uint divisor,
+                                                  uint multiplier) {
+#ifdef USE_ROCM
+  return value / divisor;
+#else
+  // The multiplier is floor((2^32 - 1) / divisor). Its high product can
+  // underestimate the quotient by at most one, including for divisor == 1.
+  const uint quotient = __umulhi(value, multiplier);
+  return quotient + (value - quotient * divisor >= divisor);
+#endif
+}
+
 // Implements section 2.2 of https://www.arxiv.org/pdf/2501.01005
 // can be used to combine partial attention results (in the split-KV case)
 template <typename scalar_t, typename output_t, const uint NUM_THREADS,
@@ -24,7 +36,8 @@ __global__ void merge_attn_states_kernel(
     const uint prefix_lse_token_stride, const uint suffix_lse_head_stride,
     const uint suffix_lse_token_stride, const uint output_lse_head_stride,
     const uint output_lse_token_stride, const uint prefix_num_tokens,
-    const float* output_scale) {
+    const float* output_scale, const uint packs_multiplier,
+    const uint heads_multiplier) {
   // Inputs always load 128-bit packs (pack_size elements of scalar_t).
   // Outputs store pack_size elements of output_t, which is smaller for FP8.
   using input_pack_t = uint4;
@@ -41,17 +54,17 @@ __global__ void merge_attn_states_kernel(
   if (global_idx >= token_head_threads) return;
 
   // global_idx -> token_idx + head_idx + pack_idx
-  const uint token_head_idx = global_idx / threads_per_head;
-  const uint pack_idx = global_idx % threads_per_head;
+  const uint token_head_idx =
+      merge_attn_divide(global_idx, threads_per_head, packs_multiplier);
+  const uint pack_idx = global_idx - token_head_idx * threads_per_head;
 
-  const uint token_idx = token_head_idx / num_heads;
-  const uint head_idx = token_head_idx % num_heads;
+  const uint token_idx =
+      merge_attn_divide(token_head_idx, num_heads, heads_multiplier);
+  const uint head_idx = token_head_idx - token_idx * num_heads;
 
   const uint pack_offset = pack_idx * pack_size;  // (0~15)*8, etc.
-  const uint src_head_offset = token_idx * num_heads * prefix_head_stride +
-                               head_idx * prefix_head_stride;
-  const uint dst_head_offset = token_idx * num_heads * output_head_stride +
-                               head_idx * output_head_stride;
+  const uint src_head_offset = token_head_idx * prefix_head_stride;
+  const uint dst_head_offset = token_head_idx * output_head_stride;
   const scalar_t* prefix_head_ptr = prefix_output + src_head_offset;
   const scalar_t* suffix_head_ptr = suffix_output + src_head_offset;
   output_t* output_head_ptr = output + dst_head_offset;
@@ -146,13 +159,15 @@ __global__ void merge_attn_states_kernel(
     return;
   }
 
-  p_lse = p_lse - max_lse;
-  s_lse = s_lse - max_lse;
-  const float p_se = expf(p_lse);
-  const float s_se = expf(s_lse);
-  const float out_se = p_se + s_se;
-  const float p_scale = p_se / out_se;
-  const float s_scale = s_se / out_se;
+  // With a finite maximum one of the two shifted exponentials is exp(0).
+  // If either LSE is NaN, the other weight computation still propagates it.
+  const bool prefix_is_max = p_lse == max_lse;
+  const float other_se = expf((prefix_is_max ? s_lse : p_lse) - max_lse);
+  const float out_se = 1.0f + other_se;
+  const float max_scale = 1.0f / out_se;
+  const float other_scale = other_se / out_se;
+  const float p_scale = prefix_is_max ? max_scale : other_scale;
+  const float s_scale = prefix_is_max ? other_scale : max_scale;
 
   if (pack_offset < head_size) {
     input_pack_t p_out_pack = reinterpret_cast<const input_pack_t*>(
@@ -198,6 +213,64 @@ __global__ void merge_attn_states_kernel(
   }
 }
 
+#ifndef USE_ROCM
+// Group adjacent attention states into a CTA and share one set of weights
+// across the packs handled by each lane.
+template <typename scalar_t, uint LANES, uint THREADS, uint PACKS>
+__global__ void merge_attn_states_tiled_kernel(
+    scalar_t* output, const scalar_t* prefix, const scalar_t* suffix,
+    const float* prefix_lse, const float* suffix_lse, uint rows, uint num_heads,
+    uint heads_multiplier, uint prefix_head_stride, uint output_head_stride,
+    uint prefix_lse_head_stride, uint prefix_lse_token_stride,
+    uint suffix_lse_head_stride, uint suffix_lse_token_stride) {
+  constexpr uint PACK_SIZE = 16 / sizeof(scalar_t);
+  const uint row = blockIdx.x * (THREADS / LANES) + threadIdx.x / LANES;
+  const uint lane = threadIdx.x % LANES;
+  if (row >= rows) return;
+  const uint token = merge_attn_divide(row, num_heads, heads_multiplier);
+  const uint head = row - token * num_heads;
+  const uint src = row * prefix_head_stride;
+  const uint dst = row * output_head_stride;
+
+  constexpr float NEG_INF = -std::numeric_limits<float>::infinity();
+  float p_lse = prefix_lse[head * prefix_lse_head_stride +
+                           token * prefix_lse_token_stride];
+  float s_lse = suffix_lse[head * suffix_lse_head_stride +
+                           token * suffix_lse_token_stride];
+  p_lse = p_lse == -NEG_INF ? NEG_INF : p_lse;
+  s_lse = s_lse == -NEG_INF ? NEG_INF : s_lse;
+  const float max_lse = fmaxf(p_lse, s_lse);
+  const bool prefix_is_max = p_lse == max_lse;
+  float p_scale = 0.0f;
+  float s_scale = 0.0f;
+  if (max_lse != NEG_INF) {
+    const float other = expf((prefix_is_max ? s_lse : p_lse) - max_lse);
+    const float denom = 1.0f + other;
+    const float max_scale = 1.0f / denom;
+    const float other_scale = other / denom;
+    p_scale = prefix_is_max ? max_scale : other_scale;
+    s_scale = prefix_is_max ? other_scale : max_scale;
+  }
+  #pragma unroll
+  for (uint pack = lane; pack < PACKS; pack += LANES) {
+    const uint offset = pack * PACK_SIZE;
+    uint4 merged = *reinterpret_cast<const uint4*>(prefix + src + offset);
+    if (max_lse != NEG_INF) {
+      const uint4 s = *reinterpret_cast<const uint4*>(suffix + src + offset);
+  #pragma unroll
+      for (int j = 0; j < PACK_SIZE; ++j) {
+        const float p_val =
+            to_float(reinterpret_cast<const scalar_t*>(&merged)[j]);
+        const float s_val = to_float(reinterpret_cast<const scalar_t*>(&s)[j]);
+        from_float(reinterpret_cast<scalar_t*>(&merged)[j],
+                   p_val * p_scale + s_val * s_scale);
+      }
+    }
+    *reinterpret_cast<uint4*>(output + dst + offset) = merged;
+  }
+}
+#endif
+
 }  // namespace vllm
 
 // The following macro is used to dispatch the conversion function based on
@@ -231,7 +304,8 @@ __global__ void merge_attn_states_kernel(
             prefix_lse_head_stride, prefix_lse_token_stride,                \
             suffix_lse_head_stride, suffix_lse_token_stride,                \
             output_lse_head_stride, output_lse_token_stride,                \
-            prefix_num_tokens, output_scale_ptr);                           \
+            prefix_num_tokens, output_scale_ptr, packs_multiplier,          \
+            heads_multiplier);                                              \
   }
 
 /*@brief Merges the attention states from prefix and suffix
@@ -307,12 +381,63 @@ void merge_attn_states_launcher(
   const uint threads_per_head = head_size / pack_size;
   const uint total_threads = num_tokens * num_heads * threads_per_head;
 
+  uint packs_multiplier = 0;
+  uint heads_multiplier = 0;
+#ifndef USE_ROCM
+  if (threads_per_head != 0 && num_heads != 0) {
+    packs_multiplier = std::numeric_limits<uint>::max() / threads_per_head;
+    heads_multiplier = std::numeric_limits<uint>::max() / num_heads;
+  }
+#endif
+
   dim3 block(NUM_THREADS);
   dim3 grid((total_threads + NUM_THREADS - 1) / NUM_THREADS);
 
   const torch::stable::accelerator::DeviceGuard device_guard(
       prefix_output.get_device_index());
   auto stream = get_current_cuda_stream();
+
+#ifndef USE_ROCM
+  const uint64_t rows = static_cast<uint64_t>(num_tokens) * num_heads;
+  // SM80 tuning for full merges whose attention buffers fit in A100's L2.
+  if (output_lse_ptr == nullptr && output_scale_ptr == nullptr &&
+      prefix_num_tokens == num_tokens && rows >= 4096 &&
+      (threads_per_head == 8 || threads_per_head == 16 ||
+       threads_per_head == 32) &&
+      rows * (3 * 16 * threads_per_head) <= 24 * 1024 * 1024) {
+    const auto* props = get_device_prop();
+    if (props->major == 8 && props->minor == 0) {
+      const auto launch = [&]<uint PACKS, uint THREADS>() {
+        constexpr uint LANES = 8;
+        constexpr uint ROWS_PER_BLOCK = THREADS / LANES;
+        vllm::merge_attn_states_tiled_kernel<scalar_t, LANES, THREADS, PACKS>
+            <<<(rows + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK, THREADS, 0,
+               stream>>>(
+                reinterpret_cast<scalar_t*>(output.data_ptr()),
+                reinterpret_cast<const scalar_t*>(prefix_output.data_ptr()),
+                reinterpret_cast<const scalar_t*>(suffix_output.data_ptr()),
+                reinterpret_cast<const float*>(prefix_lse.data_ptr()),
+                reinterpret_cast<const float*>(suffix_lse.data_ptr()), rows,
+                num_heads, heads_multiplier, prefix_head_stride,
+                output_head_stride, prefix_lse_head_stride,
+                prefix_lse_token_stride, suffix_lse_head_stride,
+                suffix_lse_token_stride);
+      };
+      switch (threads_per_head) {
+        case 8:
+          launch.template operator()<8, 256>();
+          break;
+        case 16:
+          launch.template operator()<16, 256>();
+          break;
+        case 32:
+          launch.template operator()<32, 128>();
+          break;
+      }
+      return;
+    }
+  }
+#endif
 
   if (output_scale.has_value()) {
     // FP8 output path - dispatch on output FP8 type

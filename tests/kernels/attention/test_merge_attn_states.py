@@ -11,6 +11,7 @@ from vllm._custom_ops import (
     scaled_fp8_quant,
 )
 from vllm.platforms import current_platform
+from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.attention.ops.triton_merge_attn_states import (
     merge_attn_states as merge_attn_states_triton,
 )
@@ -422,3 +423,72 @@ def test_merge_attn_states(
         len(NUM_BATCH_TOKENS) * len(HEAD_SIZES) * len(NUM_QUERY_HEADS) * len(DTYPES)
     ):
         generate_markdown_table()
+
+
+@pytest.mark.parametrize("head_size", [48, 64, 128, 256])
+@pytest.mark.parametrize("write_lse", [False, True])
+@torch.inference_mode()
+def test_native_merge_attn_states_odd_grid(head_size, write_lse):
+    """Odd heads and a tail tile exercise both quotient/remainder mappings."""
+    if not current_platform.is_cuda():
+        pytest.skip("Tests the CUDA index mapping and SM80 tiles")
+    tokens, heads = 513, 9
+    shape = (tokens, heads, head_size)
+    # Use small integers so the expected average is exact in BF16.
+    torch.manual_seed(184)
+    prefix = torch.randint(-16, 16, shape, device=DEVICE).to(torch.bfloat16)
+    suffix = torch.randint(-16, 16, shape, device=DEVICE).to(torch.bfloat16)
+    prefix_lse = torch.zeros(heads, tokens, device=DEVICE)
+    suffix_lse = torch.zeros(tokens, heads, device=DEVICE).T
+    prefix_lse[0, 0] = -torch.inf
+    suffix_lse[0, 0] = torch.inf
+    merged_lse = torch.empty_like(suffix_lse) if write_lse else None
+    output = torch.empty_like(prefix)
+    prefill = 257 if write_lse else None
+    merge_attn_states_native(
+        output, prefix, prefix_lse, suffix, suffix_lse, merged_lse, prefill
+    )
+
+    expected = (prefix + suffix) * 0.5
+    expected[0, 0] = prefix[0, 0]
+    if merged_lse is not None:
+        expected[prefill:] = suffix[prefill:]
+        expected_lse = torch.full_like(merged_lse, 2.0).log()
+        expected_lse[0, 0] = -torch.inf
+        expected_lse[:, prefill:] = 0
+        torch.testing.assert_close(merged_lse, expected_lse)
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("write_lse", [False, True])
+@pytest.mark.parametrize("in_place", [False, True])
+@torch.inference_mode()
+def test_triton_merge_attn_states_strided_tile(write_lse, in_place):
+    """The unaligned head size selects Triton through the public merge wrapper."""
+    tokens, heads, head_size = 257, 9, 129
+    io = {"device": DEVICE, "dtype": torch.float32}
+    prefix = torch.full((tokens, heads, head_size + 3), 2.0, **io)[..., :head_size]
+    suffix = torch.full((tokens, heads, head_size + 3), 4.0, **io)[..., :head_size]
+    output = (
+        prefix
+        if in_place
+        else torch.empty((tokens, heads, head_size + 5), **io)[..., :head_size]
+    )
+    prefix_lse = torch.zeros(heads, tokens + 3, **io)[:, :tokens]
+    suffix_lse = torch.zeros(tokens, heads, **io).T
+    output_lse = torch.empty_like(suffix_lse) if write_lse else None
+    prefix_lse[0, 0] = -torch.inf
+    suffix_lse[0, 0] = torch.inf
+    prefix_lse[-1, -1] = torch.inf
+
+    merge_attn_states(output, prefix, prefix_lse, suffix, suffix_lse, output_lse)
+
+    expected = torch.full_like(output, 3.0)
+    expected[0, 0] = 0.0
+    expected[-1, -1] = 4.0
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    if output_lse is not None:
+        expected_lse = torch.full_like(output_lse, 2.0).log()
+        expected_lse[0, 0] = -torch.inf
+        expected_lse[-1, -1] = 0.0
+        torch.testing.assert_close(output_lse, expected_lse)
