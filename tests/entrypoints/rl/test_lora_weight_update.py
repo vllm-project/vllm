@@ -119,10 +119,11 @@ def _trainer_sender(init_info_fn):
     """Sender over a trainer engine, pushing the adapter as a `WeightSource`."""
 
     def make(url: str):
+        init_info = init_info_fn(url)
         client = HTTPVLLMWeightSyncClient(url, lora_adapter=LORA_ADAPTER)
         source = _TensorSource({k: v.cuda() for k, v in _random_adapter(0).items()})
         trainer = WeightTransferTrainerFactory.trainer_init(
-            init_info_fn(url), client=client, source=source
+            init_info, client=client, source=source
         )
 
         def send(tensors: dict[str, torch.Tensor]) -> None:
@@ -176,8 +177,13 @@ def test_lora_update_matches_disk_adapter(tmp_path, make_sender, backend):
     env = {
         "VLLM_ALLOW_INSECURE_SERIALIZATION": "1",
         "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "1",
+        # The Rust frontend only loads local adapters from allowed prefixes.
+        "VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES": str(tmp_path),
     }
-    with patch.dict(os.environ, env), server(extra_args=args, port=8773) as url:
+    with (
+        patch.dict(os.environ, env),
+        server(extra_args=args, port=8773, timeout=600) as url,
+    ):
         base = _text(_complete(url, "m"))
         send = make_sender(url)
 

@@ -238,11 +238,11 @@ pub async fn update_weights(
         })?;
 
     let _recorder = METRICS.api_server.record_weight_operation("update");
-    state
-        .engine_core_client()
-        .update_weights(update_info)
-        .await
-        .map_err(|error| utility_call_error("update_weights", error))?;
+    if let Err(error) = state.engine_core_client().update_weights(update_info).await {
+        // Workers end the session on a failed chunk; the old adapter stays.
+        state.set_pending_lora_weight_update(None).await;
+        return Err(utility_call_error("update_weights", error));
+    }
 
     Ok(Json(MessageResponse {
         message: "Weights updated",
@@ -264,6 +264,10 @@ pub async fn finish_weight_update(
     let result = client.finish_weight_update().await;
     let lora_summary = pending_lora.as_ref().map(LoraAdapterSummary::from);
     if let Some(adapter) = pending_lora {
+        if result.is_err() {
+            // Loading may have failed on some workers: serve the adapter nowhere.
+            let _ = client.remove_lora(adapter.lora_int_id).await;
+        }
         state.finish_lora_weight_update(adapter, result.is_ok()).await;
     }
     result.map_err(|error| utility_call_error("finish_weight_update", error))?;

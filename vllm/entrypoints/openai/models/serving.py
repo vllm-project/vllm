@@ -245,7 +245,10 @@ class OpenAIServingModels:
                 return error_check_ret
 
             # Safe to delete now since we hold the lock
-            del self.lora_requests[lora_name]
+            lora_request = self.lora_requests.pop(lora_name)
+            if lora_request.lora_path.startswith("memory://"):
+                # Workers pin weight-update adapters until they are removed.
+                await self.engine_client.remove_lora(lora_request.lora_int_id)
             logger.info("Removed LoRA adapter: name '%s'", lora_name)
             return f"Success: LoRA adapter '{lora_name}' removed successfully."
 

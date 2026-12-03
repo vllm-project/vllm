@@ -483,7 +483,7 @@ impl LoraManager {
     }
 
     /// Serve the adapter a LoRA weight update loaded, or stop serving its name if
-    /// the update failed, since workers then unload it.
+    /// the update failed.
     pub async fn finish_weight_update(&self, adapter: LoadedLora, loaded: bool) {
         let _guard = self.update_lock.lock().await;
         let mut adapters = self.adapters.write().await;

@@ -246,10 +246,15 @@ async def update_weights(
     raw_request: Request,
     update_info: Annotated[WeightTransferUpdatePayload, Body(embed=True)],
 ):
-    with weight_operation_metrics().record("update"):
-        await engine_client(raw_request).update_weights(
-            request=WeightTransferUpdateRequest(update_info=update_info)
-        )
+    try:
+        with weight_operation_metrics().record("update"):
+            await engine_client(raw_request).update_weights(
+                request=WeightTransferUpdateRequest(update_info=update_info)
+            )
+    except Exception:
+        # Workers end the session on a failed chunk; the old adapter stays.
+        raw_request.app.state.pending_lora_weight_update = None
+        raise
     return JSONResponse(content={"message": "Weights updated"})
 
 
@@ -267,10 +272,11 @@ async def finish_weight_update(
     try:
         with weight_operation_metrics().record("finish"):
             await client.finish_weight_update(weight_version)
-    except BaseException:
+    except Exception:
         if spec is not None:
-            # Workers unload an adapter whose update fails, so stop serving it.
+            # Loading may have failed on some workers: serve the adapter nowhere.
             state.openai_serving_models.lora_requests.pop(spec["lora_name"], None)
+            await client.remove_lora(spec["lora_int_id"])
         raise
     content: dict[str, Any] = {"message": "Weight update finished"}
     if spec is not None:

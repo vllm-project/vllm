@@ -1939,9 +1939,6 @@ class Worker(WorkerBase):
                 # a failed finish cannot be retried: end the session so that
                 # a new full update can start
                 self._end_weight_update(refresh=False)
-                if lora_sink is not None:
-                    # Loading may have dropped the old revision; serve neither.
-                    self.remove_lora(lora_sink.lora_adapter["lora_int_id"])
                 raise
             finally:
                 self._weight_update_kv_cache_loan.close()
