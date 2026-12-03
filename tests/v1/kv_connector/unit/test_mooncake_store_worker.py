@@ -6276,6 +6276,18 @@ def test_failed_store_call_raises_and_retry_converges(op: str):
     assert worker.store.registered == (device if op == "register" else {})
 
 
+@pytest.mark.cpu_test
+def test_failed_kv_cache_registration_raises():
+    """A region the store cannot register fails startup, as on wake-up."""
+    worker = _make_bare_worker(num_gpu_blocks=2)
+    worker.store = _FakeRegistrationStore()
+    cache = torch.zeros(2, 4)
+    worker.store.fail = ("register", cache.data_ptr())
+    with pytest.raises(RuntimeError, match="register_buffer failed"):
+        _register_with_mocked_threads(worker, {"layer0": cache})
+    assert worker._device_regions == {}
+
+
 # ---------------------------------------------------------------------------
 # Dual-mode (embedded / standalone-store) config validation tests
 # ---------------------------------------------------------------------------

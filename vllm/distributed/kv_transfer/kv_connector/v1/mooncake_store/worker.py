@@ -1943,9 +1943,7 @@ class MooncakeStoreWorker:
         if requested_store_tp_size is None:
             fallback_reason = "invalid Store TP configuration"
         elif self._kv_cache_config.hisparse_host_num_blocks is not None:
-            fallback_reason = (
-                "HiSparse host cache registration requires rank-local layout"
-            )
+            fallback_reason = "HiSparse is enabled"
         elif hybrid_store_requested and prefix_match_unit is None:
             fallback_reason = "Hybrid Store TP sharing requires prefix_match_unit"
         elif store_chunk_requested and self.requested_store_chunk_size is None:
@@ -2361,18 +2359,15 @@ class MooncakeStoreWorker:
             )
 
         tp_shared = self.store_tp_size is not None
-        cache_by_layer = {
-            name: _layer_views(cache) for name, cache in kv_caches.items()
-        }
         # Address of each registered region -> whether it is host memory.
         regions: dict[int, bool] = {}
         for group_id, (group, db) in enumerate(
             zip(self._kv_cache_groups, self.token_dbs, strict=True)
         ):
             group_views = [
-                (name, views[:1] if tp_shared else views)
+                (name, _layer_views(kv_caches[name])[: 1 if tp_shared else None])
                 for name in group.layer_names
-                if (views := cache_by_layer.get(name)) is not None
+                if name in kv_caches
             ]
             if tp_shared and len(group_views) != len(group.layer_names):
                 raise ValueError(
