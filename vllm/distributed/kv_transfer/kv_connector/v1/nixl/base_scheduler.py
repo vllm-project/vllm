@@ -52,14 +52,6 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-def _parse_ip(address: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    """The IP of an address without its scope, or None for a name."""
-    try:
-        return ipaddress.ip_address(address.split("%")[0])
-    except ValueError:
-        return None
-
-
 class NixlBaseConnectorScheduler:
     """Base implementation of Scheduler side methods shared by pull and push."""
 
@@ -228,25 +220,15 @@ class NixlBaseConnectorScheduler:
     def checkpoint_prepare(self) -> None:
         # Stop the handshake listener, which is bound to this pod's address.
         self.shutdown()
-        host_ip = _parse_ip(self.side_channel_host)
         self._side_channel_interface = next(
             (
                 (name, addr.family)
                 for name, addrs in psutil.net_if_addrs().items()
                 for addr in addrs
-                if host_ip is not None and _parse_ip(addr.address) == host_ip
+                if addr.address.split("%")[0] == self.side_channel_host
             ),
             None,
         )
-        is_local = self.side_channel_host == "localhost" or (
-            host_ip is not None and (host_ip.is_loopback or host_ip.is_unspecified)
-        )
-        if self._side_channel_interface is None and not is_local:
-            logger.warning(
-                "NIXL side-channel host %s is not a local interface address, "
-                "so replicas restored on another host keep advertising it.",
-                self.side_channel_host,
-            )
 
     def checkpoint_restore(self) -> None:
         # The next handshake metadata restarts the listener.
@@ -258,27 +240,22 @@ class NixlBaseConnectorScheduler:
         if self._side_channel_interface is not None:
             name, family = self._side_channel_interface
             addresses = [
-                ip
+                addr.address.split("%")[0]
                 for addr in psutil.net_if_addrs().get(name, [])
-                if addr.family == family and (ip := _parse_ip(addr.address)) is not None
+                if addr.family == family
             ]
-            if _parse_ip(self.side_channel_host) not in addresses:
+            if self.side_channel_host not in addresses:
                 routable = [
-                    ip
-                    for ip in addresses
-                    if not ip.is_link_local and not ip.is_loopback
+                    address
+                    for address in addresses
+                    if not (ip := ipaddress.ip_address(address)).is_link_local
+                    and not ip.is_loopback
                 ]
                 if not routable:
                     raise RuntimeError(
                         f"Side-channel interface {name} has no address after restore"
                     )
-                logger.info(
-                    "Moving the NIXL side channel from %s to %s on %s.",
-                    self.side_channel_host,
-                    routable[0],
-                    name,
-                )
-                self.side_channel_host = str(routable[0])
+                self.side_channel_host = routable[0]
         self._stop_event.clear()
 
     def on_new_request(self, request: "Request") -> None:

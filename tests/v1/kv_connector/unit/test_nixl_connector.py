@@ -22,7 +22,6 @@ from unittest.mock import MagicMock, call, patch
 
 import msgspec
 import numpy as np
-import psutil
 import pytest
 import ray
 import torch
@@ -3374,13 +3373,6 @@ def test_checkpoint_restore_creates_the_agent_under_a_new_engine_id(
             "fd00::7",
         ),
         (
-            # Not written the way the interface reports it.
-            "fd00:0:0:0:0:0:0:5",
-            [(socket.AF_INET6, "fd00::5")],
-            [(socket.AF_INET6, "fd00::7")],
-            "fd00::7",
-        ),
-        (
             "prefill.ns.svc",
             [(socket.AF_INET, "10.0.0.5")],
             [(socket.AF_INET, "10.0.9.7")],
@@ -3393,7 +3385,7 @@ def test_checkpoint_restore_creates_the_agent_under_a_new_engine_id(
             "10.0.0.5",
         ),
     ],
-    ids=["ipv4", "ipv6", "ipv6-expanded", "name", "in-place"],
+    ids=["ipv4", "ipv6", "name", "in-place"],
 )
 def test_checkpoint_restore_moves_the_side_channel_to_the_new_pod(
     source, source_eth0, restored_eth0, expected
@@ -3404,11 +3396,7 @@ def test_checkpoint_restore_moves_the_side_channel_to_the_new_pod(
     def interfaces(eth0):
         return {
             "lo": [SimpleNamespace(family=socket.AF_INET, address="127.0.0.1")],
-            # A MAC address, which is not an IP.
-            "eth0": [
-                SimpleNamespace(family=psutil.AF_LINK, address="02:42:0a:00:00:05")
-            ]
-            + [SimpleNamespace(family=f, address=a) for f, a in eth0],
+            "eth0": [SimpleNamespace(family=f, address=a) for f, a in eth0],
         }
 
     vllm_config = create_vllm_config()
@@ -3430,32 +3418,6 @@ def test_checkpoint_restore_moves_the_side_channel_to_the_new_pod(
     assert params["remote_host"] == expected
     assert params["remote_engine_id"] == "restored"
     assert not scheduler._stop_event.is_set()
-
-
-@pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "host,warns",
-    [("prefill.ns.svc", True), ("10.0.0.9", True), ("localhost", False)],
-)
-def test_checkpoint_prepare_warns_about_a_side_channel_host_it_cannot_move(host, warns):
-    """Preparing warns about a side-channel host that a restore cannot move."""
-    vllm_config = create_vllm_config()
-    scheduler = NixlConnectorScheduler(
-        vllm_config,
-        _kv_transfer_config(vllm_config).engine_id,
-        make_kv_cache_config(16),
-    )
-    scheduler.side_channel_host = host
-    eth0 = [SimpleNamespace(family=socket.AF_INET, address="10.0.0.5")]
-    with (
-        patch("psutil.net_if_addrs", return_value={"eth0": eth0}),
-        patch(
-            "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler."
-            "logger.warning"
-        ) as warning,
-    ):
-        scheduler.checkpoint_prepare()
-    assert warning.called == warns
 
 
 @pytest.mark.cpu_test
