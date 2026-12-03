@@ -30,7 +30,6 @@ the stock routed MoE: 1K rows 0.76x, 4K 0.64x, 16K 0.74x of its time.
 """
 
 import functools
-import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -39,6 +38,7 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
+import vllm.envs as envs
 from vllm.models.deepseek_v41.amd.mono.attention.device import kernel_symbol
 from vllm.models.deepseek_v41.amd.mono.common.gfx942 import mfma_fp8, pair_i64
 from vllm.models.deepseek_v41.amd.mono.common.ops import (
@@ -65,12 +65,12 @@ ROW_DW = 32  # dwords a staged LDS row (128 bytes)
 LOG2E = 1.4426950408889634
 FP8_MAX = 224.0  # the gfx942 FNUZ bound the mono kernels use
 MAX_SPREAD = 10  # largest code - row minimum the byte table keeps exact
-MIN_ROWS = int(os.getenv("VLLM_DSV41_GFX942_PREFILL_WS_MIN_ROWS", "1024"))
+MIN_ROWS = envs.VLLM_DSV41_GFX942_PREFILL_WS_MIN_ROWS
 _STREAM = fx.Stream(None)
 
 
 def enabled() -> bool:
-    return os.getenv("VLLM_DSV41_GFX942_PREFILL_WS", "0") == "1"
+    return envs.VLLM_DSV41_GFX942_PREFILL_WS
 
 
 # ----------------------------------------------------------------- helpers
@@ -876,9 +876,7 @@ def build_hook(layer, tp: int, device):
 
     cfg = get_current_vllm_config_or_none()
     max_rows = cfg.scheduler_config.max_num_batched_tokens if cfg is not None else 16384
-    max_rows = min(
-        int(max_rows), int(os.getenv("VLLM_DSV41_GFX942_PREFILL_WS_MAX_ROWS", "16384"))
-    )
+    max_rows = min(int(max_rows), envs.VLLM_DSV41_GFX942_PREFILL_WS_MAX_ROWS)
     if max_rows < MIN_ROWS:
         return None
     return PrefillWsHook(layer, layer.ffn, tp, max_rows, device)
