@@ -36,7 +36,13 @@ import vllm._custom_ops as ops
 import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import CacheConfig, ParallelConfig, VllmConfig, get_current_vllm_config
+from vllm.config import (
+    CacheConfig,
+    ParallelConfig,
+    ParallelGroup,
+    VllmConfig,
+    get_current_vllm_config,
+)
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
@@ -639,7 +645,7 @@ class DeepseekV2Attention(nn.Module):
 
 
 class DeepseekV32IndexerCache(torch.nn.Module, AttentionLayerBase):
-    parallel_group = "indexer"
+    parallel_group = ParallelGroup.INDEXER
 
     def __init__(
         self, head_dim: int, dtype: torch.dtype, prefix: str, cache_config: CacheConfig
