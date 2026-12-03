@@ -223,10 +223,14 @@ def test_lazy_offload_rechecks_residency_after_the_pool_evicts(lazy_scheduler, c
 
     handle.hits[key] = False
     clock.now += umbp_scheduler._LAZY_RECHECK_S
+    # The recheck looks the confirmed key up on the background thread; the
+    # next step applies the miss, looks the key up again and stores it.
+    assert _build(scheduler).store_plans == []
+    _finish_recheck(scheduler)
     again = _build(scheduler)
 
     assert [plan.key for plan in again.store_plans] == [key]
-    assert len(handle.queries) == 2
+    assert len(handle.queries) == 3
 
 
 def test_lazy_offload_repairs_a_missing_nonzero_rank(lazy_scheduler, clock):
@@ -252,6 +256,8 @@ def test_lazy_offload_repairs_a_missing_nonzero_rank(lazy_scheduler, clock):
 
     # Rank 1 still misses the object at the recheck, so it is stored again.
     clock.now += umbp_scheduler._LAZY_RECHECK_S
+    assert _build(scheduler).store_plans == []
+    _finish_recheck(scheduler)
     repair = _build(scheduler)
     assert [plan.block_id for plan in repair.store_plans] == [block.block_id]
     complete_store(scheduler, repair.store_event, workers=2)
@@ -259,7 +265,10 @@ def test_lazy_offload_repairs_a_missing_nonzero_rank(lazy_scheduler, clock):
     handle.hits = dict.fromkeys(rank_keys, True)
     clock.now += umbp_scheduler._LAZY_RECHECK_S
     assert _build(scheduler).store_plans == []
-    assert len(handle.queries) == 3
+    _finish_recheck(scheduler)
+    assert _build(scheduler).store_plans == []
+    # The first lookup, two rechecks and the repair's lookup of rank 1's miss.
+    assert len(handle.queries) == 4
 
 
 class _UnreachableHandle(_SchedulerHandle):
@@ -713,10 +722,10 @@ class _RecheckHandle(_SchedulerHandle):
 
 @pytest.fixture
 def recheck(lazy_scheduler):
-    """A `lazy_recheck_async` scheduler on a `_RecheckHandle`, whose gate opens
+    """A lazy scheduler on a `_RecheckHandle`, whose gate opens
     at teardown."""
     handle = _RecheckHandle()
-    scheduler, pool = lazy_scheduler(handle, lazy_recheck_async=True)
+    scheduler, pool = lazy_scheduler(handle)
     yield scheduler, pool, handle
     if handle.gate is not None:
         handle.gate.set()
@@ -747,7 +756,7 @@ def _finish_recheck(scheduler) -> None:
         wait([scheduler._lazy_recheck.future], timeout=10)
 
 
-def test_lazy_recheck_async_stores_a_key_the_pool_lost(clock, recheck):
+def test_lazy_recheck_stores_a_key_the_pool_lost(clock, recheck):
     """The recheck looks confirmed keys up off the scheduler thread, pinning
     nothing; the next scan looks up and stores only the key it found lost."""
     scheduler, pool, handle = recheck
@@ -769,7 +778,7 @@ def test_lazy_recheck_async_stores_a_key_the_pool_lost(clock, recheck):
 
 
 @pytest.mark.parametrize("failure", ["unanswered", "raises", "timeout"])
-def test_lazy_recheck_async_failure_does_not_hold_up_the_scan(clock, recheck, failure):
+def test_lazy_recheck_failure_does_not_hold_up_the_scan(clock, recheck, failure):
     """A recheck that has no answer for an object, raises, or has no answer in
     time keeps every confirmation and backs off only itself. The scan's own
     lookup and stores go on, and its late answer is dropped."""
@@ -828,7 +837,7 @@ def test_lazy_recheck_async_failure_does_not_hold_up_the_scan(clock, recheck, fa
     assert scheduler._lazy_recheck_failures == 0
 
 
-def test_lazy_recheck_async_starts_after_the_scan_lookup(clock, recheck, monkeypatch):
+def test_lazy_recheck_starts_after_the_scan_lookup(clock, recheck, monkeypatch):
     """The standalone pool answers lookups one at a time, in order, so a
     recheck submitted first would delay the scan's lookup."""
     scheduler, pool, handle = recheck
@@ -852,7 +861,7 @@ def test_lazy_recheck_async_starts_after_the_scan_lookup(clock, recheck, monkeyp
 
 
 @pytest.mark.parametrize("answer_s", [0.25, None], ids=["fast", "timeout"])
-def test_lazy_recheck_async_lets_an_idle_engine_sleep(clock, recheck, answer_s):
+def test_lazy_recheck_lets_an_idle_engine_sleep(clock, recheck, answer_s):
     """The step that runs the last request starts a recheck. The idle engine
     steps until its answer is applied, or until the timeout."""
     scheduler, pool, handle = recheck
@@ -891,7 +900,7 @@ def test_lazy_recheck_async_lets_an_idle_engine_sleep(clock, recheck, answer_s):
     assert not scheduler.has_pending_push_work()
 
 
-def test_lazy_recheck_async_late_miss_spares_a_newer_confirmation(clock, recheck):
+def test_lazy_recheck_late_miss_spares_a_newer_confirmation(clock, recheck):
     """A miss revokes only the confirmation its recheck was submitted with."""
     scheduler, pool, handle = recheck
     request = _request("r", 1)
@@ -923,7 +932,7 @@ def test_lazy_recheck_async_late_miss_spares_a_newer_confirmation(clock, recheck
 
 
 @pytest.mark.parametrize("stop", ["reset_store", "close"])
-def test_lazy_recheck_async_stops_between_chunks(clock, recheck, monkeypatch, stop):
+def test_lazy_recheck_stops_between_chunks(clock, recheck, monkeypatch, stop):
     monkeypatch.setattr(umbp_scheduler, "_LAZY_RECHECK_CHUNK_KEYS", 1)
     scheduler, pool, handle = recheck
     _resident(scheduler, pool, handle, _request("a", 1))

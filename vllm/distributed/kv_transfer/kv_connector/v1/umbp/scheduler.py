@@ -435,11 +435,11 @@ class UMBPStoreConnectorScheduler:
             )
         )
         # The periodic recheck looks up every confirmed key in the window
-        # again. With lazy_recheck_async a background thread does that, so it
-        # does not stall the step; unconfirmed keys are still looked up here.
+        # again on a background thread, so it does not stall the step;
+        # unconfirmed keys are still looked up on the scheduler thread.
         self._lazy_recheck_executor = (
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="umbp-lazy-recheck")
-            if self.lazy_offload and bool(extra.get("lazy_recheck_async", False))
+            if self.lazy_offload
             else None
         )
         self._lazy_recheck: _LazyRecheck | None = None
@@ -1050,9 +1050,8 @@ class UMBPStoreConnectorScheduler:
         if not self._lazy_scan_pending and not recheck:
             return [], (), True
         self._lazy_scan_pending = False
-        recheck_async = recheck and self._lazy_recheck_executor is not None
-        # Confirmed keys a recheck_async scan leaves to the background thread:
-        # key, its confirmation, block hash and group.
+        # Confirmed keys a recheck leaves to the background thread: key, its
+        # confirmation, block hash and group.
         rechecked: list[tuple[str, tuple[int, bytes], bytes, int]] = []
         candidates: list[_LazyCandidate] = []
         seen_keys: set[str] = set()
@@ -1085,7 +1084,7 @@ class UMBPStoreConnectorScheduler:
             if key in seen_keys or key in in_flight_keys:
                 return
             seen_keys.add(key)
-            if confirmed and recheck_async:
+            if confirmed:
                 assert identity is not None
                 rechecked.append((key, identity, block_hash, group_id))
             else:
@@ -1186,8 +1185,8 @@ class UMBPStoreConnectorScheduler:
         # Synchronous on purpose: this step's pins move later blocks toward
         # eviction, so a miss must be pinned now, and a lookup thread left to
         # compete with the engine loop can stall into a false "unavailable".
-        # Confirmed keys make this lookup small except for the periodic
-        # recheck, unless lazy_recheck_async moves that off this thread.
+        # Confirmed keys never come here: the periodic recheck looks them up
+        # on a background thread.
         try:
             hits = list(self.runtime.lookup(keys))
         except Exception as exc:
