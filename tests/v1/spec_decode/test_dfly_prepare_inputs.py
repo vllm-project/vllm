@@ -327,7 +327,7 @@ def test_all_padding_batch_without_mrope():
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="NVIDIA DFly2 KV layout")
-@pytest.mark.parametrize("record", [528, 584])
+@pytest.mark.parametrize("record", [288, 528, 584])
 @pytest.mark.parametrize("large_offset", [False, True])
 @pytest.mark.parametrize("replay", [False, True])
 def test_dsv41_context_excludes_rejected_and_inactive_tokens(
@@ -351,17 +351,31 @@ def test_dsv41_context_excludes_rejected_and_inactive_tokens(
     )
     cache = storage.as_strided((2, block_size, record), (stride, record, 1))
     torch.manual_seed(42)
-    latent = torch.randn(32, 512, device=device, dtype=torch.bfloat16)
-    quantize_and_insert_k_cache(
-        latent,
-        cache,
-        torch.arange(32, device=device),
-        block_size=block_size,
-        bytes_per_token=record,
-    )
+    if record == 288:
+        # NVFP4 is only written fused with compression: fill raw e2m1 bytes and
+        # finite e4m3 scales.
+        cache.copy_(torch.randint(256, cache.shape, device=device, dtype=torch.uint8))
+        cache[..., 256:] = torch.randint_like(cache[..., 256:], 0x20, 0x50)
+    else:
+        latent = torch.randn(32, 512, device=device, dtype=torch.bfloat16)
+        quantize_and_insert_k_cache(
+            latent,
+            cache,
+            torch.arange(32, device=device),
+            block_size=block_size,
+            bytes_per_token=record,
+        )
     before = cache.clone()
-    # Decode the two record formats independently of the gather kernel.
-    if record == 528:
+    # Decode each record format independently of the gather kernel.
+    if record == 288:
+        e2m1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=device)
+        packed = before[:, :, :256].long()
+        nibbles = torch.stack((packed & 15, packed >> 4), -1).flatten(-2)
+        values = e2m1[nibbles & 7] * (1 - 2 * (nibbles >> 3))
+        scales = before[:, :, 256:].contiguous().view(torch.float8_e4m3fn).float()
+        expected = (values * scales.repeat_interleave(16, -1)).to(torch.bfloat16)
+        expected = expected.reshape(32, 512)
+    elif record == 528:
         fp8 = before[:, :, :512].contiguous().view(torch.float8_e4m3fn).float()
         scales = torch.exp2(before[:, :, 512:].float() - 127).repeat_interleave(32, -1)
         expected = (fp8 * scales).to(torch.bfloat16).reshape(32, 512)
@@ -429,7 +443,7 @@ def test_dsv41_context_excludes_rejected_and_inactive_tokens(
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="NVIDIA DFly2 KV layout")
-@pytest.mark.parametrize("record", [528, 584])
+@pytest.mark.parametrize("record", [288, 528, 584])
 def test_dsv41_window_initializes_query_indices_and_graph_padding(record):
     """The fused window setup clears stale indices without reading padded tables."""
     from vllm.models.deepseek_v41.nvidia.ops.dfly import gather_dfly_context

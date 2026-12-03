@@ -24,7 +24,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
 )
 
 from .dfly import DFlyDeepseekV41DraftModel, DFlyQuantConfig, dfly_dp_top_tokens
-from .ops.dfly import gather_dfly_context, map_dfly_replay_rows
+from .ops.dfly import DFLY_KV_RECORDS, gather_dfly_context, map_dfly_replay_rows
 
 logger = init_logger(__name__)
 
@@ -99,8 +99,10 @@ class DFlyTargetContext:
                 source._compressed_kv_cache(),
                 source.swa_cache_layer.kv_cache,
             ):
-                if cache.dtype != torch.uint8 or cache.shape[-1] not in (528, 584):
-                    raise ValueError("DFly2 requires FP8 DeepSeek-V4/V4.1 target KV")
+                if cache.dtype != torch.uint8 or cache.shape[-1] not in DFLY_KV_RECORDS:
+                    raise ValueError(
+                        "DFly2 requires DeepSeek-V4/V4.1 FP8 or NVFP4 target KV"
+                    )
 
     def update_indices(self, active, source_rows, anchors, padded_batch):
         # Replay compacts target rows by a variable amount. Only this mapping
