@@ -167,6 +167,8 @@ def _make_speculator(
     speculator.hidden_states = torch.zeros(4, 3)
     speculator.model = _DraftModel(output)
     speculator.model_state = SimpleNamespace(rope_state=None)
+    speculator.draft_model_config = SimpleNamespace(uses_mrope=False)
+    speculator.idx_mapping = torch.arange(4)
     return speculator
 
 
@@ -875,15 +877,126 @@ def test_captured_draft_update_reads_reduced_max_model_len():
     assert input_buffers.seq_lens.tolist() == [7, 8]
 
 
-def test_run_model_uses_rope_state_positions_for_mrope(monkeypatch):
+def _mrope_rope_state(num_dims: int, deltas: list[int]):
+    return SimpleNamespace(
+        num_dims=num_dims,
+        get_positions=lambda n: torch.zeros(num_dims, n, dtype=torch.int64),
+        prefill_delta=SimpleNamespace(gpu=torch.tensor(deltas, dtype=torch.int32)),
+    )
+
+
+def test_prefill_positions_use_rope_state_for_mrope_draft(monkeypatch):
+    speculator = _make_speculator(monkeypatch, torch.zeros(4, 3))
+    speculator.draft_model_config.uses_mrope = True
+    rope_positions = torch.arange(3 * 4, dtype=torch.int64).reshape(3, 4)
+    speculator.model_state = SimpleNamespace(
+        rope_state=SimpleNamespace(get_positions=lambda n: rope_positions[:, :n])
+    )
+
+    positions = speculator._prefill_positions(4)
+
+    assert positions is not None
+    assert torch.equal(positions, rope_positions)
+
+
+def test_prefill_positions_skip_text_draft_even_if_target_is_mrope(monkeypatch):
+    speculator = _make_speculator(monkeypatch, torch.zeros(4, 3))
+    speculator.draft_model_config.uses_mrope = False
+    speculator.model_state = SimpleNamespace(
+        rope_state=SimpleNamespace(get_positions=lambda n: torch.zeros(3, n))
+    )
+
+    # A 1-D draft must not receive 3-axis positions.
+    assert speculator._prefill_positions(4) is None
+
+
+def test_positions_tolerate_model_state_without_rope_state(monkeypatch):
+    speculator = _make_speculator(monkeypatch, torch.zeros(4, 3))
+    speculator.draft_model_config.uses_mrope = True
+    speculator.model_state = SimpleNamespace()  # no attribute at all
+
+    assert speculator._prefill_positions(4) is None
+    assert speculator._decode_positions(2, 2) is None
+
+
+def test_decode_positions_add_per_request_delta(monkeypatch):
+    speculator = _make_speculator(monkeypatch, torch.zeros(4, 3))
+    speculator.draft_model_config.uses_mrope = True
+    speculator.idx_mapping = torch.tensor([2, 0, 1, 1])
+    speculator.input_buffers.positions = torch.tensor([100, 500, 7, 8])
+    speculator.model_state = SimpleNamespace(
+        rope_state=_mrope_rope_state(3, [7, 1, -3])
+    )
+
+    positions = speculator._decode_positions(2, 2)
+
+    assert positions is not None
+    assert positions.shape == (3, 2)
+    # req 0 -> state 2 (delta -3); req 1 -> state 0 (delta 7).
+    assert positions[:, 0].tolist() == [97, 97, 97]
+    assert positions[:, 1].tolist() == [507, 507, 507]
+    # Regression: request 1 must not reuse request 0's flat column.
+    assert positions[0, 1] != positions[0, 0]
+
+
+def test_decode_positions_pad_to_graph_token_count(monkeypatch):
+    speculator = _make_speculator(monkeypatch, torch.zeros(4, 3))
+    speculator.draft_model_config.uses_mrope = True
+    speculator.idx_mapping = torch.tensor([0, 1, 2, 3])
+    speculator.input_buffers.positions = torch.tensor([10, 20, 30, 40])
+    speculator.model_state = SimpleNamespace(
+        rope_state=_mrope_rope_state(3, [0, 0, 0, 0])
+    )
+
+    positions = speculator._decode_positions(2, 4)
+
+    assert positions is not None
+    assert positions.shape == (3, 4)
+    assert positions[:, 0].tolist() == [10, 10, 10]
+    assert positions[:, 1].tolist() == [20, 20, 20]
+    assert torch.all(positions[:, 2:] == 0)
+
+
+def test_decode_positions_skip_under_pcp(monkeypatch):
+    speculator = _make_speculator(monkeypatch, torch.zeros(4, 3))
+    speculator.draft_model_config.uses_mrope = True
+    speculator.pcp_manager = object()
+    speculator.model_state = SimpleNamespace(
+        rope_state=_mrope_rope_state(3, [0, 0, 0, 0])
+    )
+
+    # PCP draft inputs are gathered; the global rope state would misalign.
+    assert speculator._decode_positions(2, 2) is None
+
+
+def test_run_model_uses_explicit_positions(monkeypatch):
+    hidden = torch.full((4, 3), 1.0)
+    speculator = _make_speculator(monkeypatch, hidden)
+    positions = torch.arange(3 * 4, dtype=torch.int64).reshape(3, 4)
+
+    seen = {}
+
+    def _forward(**kwargs):
+        seen.update(kwargs)
+        return hidden
+
+    speculator.model = Mock(side_effect=_forward)
+    speculator._run_model(
+        4,
+        attn_metadata=None,
+        slot_mappings=None,
+        num_tokens_across_dp=None,
+        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+        positions=positions,
+    )
+
+    assert torch.equal(seen["positions"], positions)
+
+
+def test_run_model_defaults_to_input_positions(monkeypatch):
     hidden = torch.full((4, 3), 1.0)
     speculator = _make_speculator(monkeypatch, hidden)
 
-    rope_positions = torch.arange(100, 104, dtype=torch.int64)
-    speculator.model_state = SimpleNamespace(
-        rope_state=SimpleNamespace(get_positions=lambda n: rope_positions[:n])
-    )
-
     seen = {}
 
     def _forward(**kwargs):
@@ -899,29 +1012,4 @@ def test_run_model_uses_rope_state_positions_for_mrope(monkeypatch):
         cudagraph_runtime_mode=CUDAGraphMode.NONE,
     )
 
-    # mRoPE draft must use the same grid-aware positions as the target.
-    assert torch.equal(seen["positions"], rope_positions)
-    assert not torch.equal(seen["positions"], speculator.input_buffers.positions)
-
-
-def test_run_model_uses_input_positions_without_rope_state(monkeypatch):
-    hidden = torch.full((4, 3), 1.0)
-    speculator = _make_speculator(monkeypatch, hidden)  # model_state.rope_state is None
-
-    seen = {}
-
-    def _forward(**kwargs):
-        seen.update(kwargs)
-        return hidden
-
-    speculator.model = Mock(side_effect=_forward)
-    speculator._run_model(
-        4,
-        attn_metadata=None,
-        slot_mappings=None,
-        num_tokens_across_dp=None,
-        cudagraph_runtime_mode=CUDAGraphMode.NONE,
-    )
-
-    # Non-mRoPE models keep using the plain input positions (behavior unchanged).
     assert torch.equal(seen["positions"], speculator.input_buffers.positions[:4])

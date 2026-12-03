@@ -278,6 +278,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        positions: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         input_buffers: InputBatch | InputBuffers = self.input_buffers
         is_padding = None
@@ -311,10 +312,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 )
                 inputs_embeds = self.inputs_embeds[:num_tokens]
 
-            positions = input_buffers.positions[:num_tokens]
-            # MRoPE models must feed the draft the same grid-aware positions as the target.
-            if self.model_state.rope_state is not None:
-                positions = self.model_state.rope_state.get_positions(num_tokens)
+            if positions is None:
+                positions = input_buffers.positions[:num_tokens]
             model_inputs = dict(
                 input_ids=input_buffers.input_ids[:num_tokens],
                 positions=positions,
@@ -339,6 +338,49 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             last_hidden_states = ret_hidden_states
             hidden_states = ret_hidden_states
         return last_hidden_states, hidden_states
+
+    def _mrope_rope_state(self):
+        # `ModelState` only exposes `rope_state` on the default state. The draft
+        # model (not the target) must be M-RoPE: a 1-D draft cannot consume
+        # 3-axis positions. Under PCP the draft reads gathered local inputs
+        # while `rope_state` is global, so keep the local 1-D positions.
+        if self.pcp_manager is not None:
+            return None
+        rope_state = getattr(self.model_state, "rope_state", None)
+        if rope_state is None or not self.draft_model_config.uses_mrope:
+            return None
+        return rope_state
+
+    def _prefill_positions(self, num_tokens: int) -> torch.Tensor | None:
+        # Prefill runs on exactly the target's token batch, so the prepared
+        # grid-aware positions line up with the draft inputs.
+        rope_state = self._mrope_rope_state()
+        if rope_state is None:
+            return None
+        return rope_state.get_positions(num_tokens)
+
+    def _decode_positions(
+        self, num_reqs: int, num_tokens_padded: int
+    ) -> torch.Tensor | None:
+        # Each draft decode step advances the 1-D position buffer by one. As in
+        # `RopeState.prepare_positions`, the M-RoPE position of a decode token
+        # is `position + prefill_delta` using that request's own delta.
+        # Replicate over `num_dims`; pad to the graph size for FULL replay.
+        rope_state = self._mrope_rope_state()
+        if rope_state is None:
+            return None
+        idx_mapping = self.idx_mapping[:num_reqs]
+        delta = rope_state.prefill_delta.gpu[idx_mapping.clamp(min=0)].to(torch.int64)
+        base = self.input_buffers.positions[:num_reqs].to(torch.int64)
+        positions = (base + delta).unsqueeze(0).expand(
+            rope_state.num_dims, num_reqs
+        )
+        if num_tokens_padded > num_reqs:
+            padding = positions.new_zeros(
+                (rope_state.num_dims, num_tokens_padded - num_reqs)
+            )
+            positions = torch.cat((positions, padding), dim=1)
+        return positions
 
     def _prefill(
         self,
@@ -366,6 +408,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             num_tokens_across_dp=num_tokens_across_dp,
             cudagraph_runtime_mode=cudagraph_runtime_mode,
             mm_inputs=mm_inputs,
+            positions=self._prefill_positions(num_tokens),
         )
         if self.pcp_manager is not None:
             last_hidden_states, hidden_states = self.pcp_manager.restore_draft_prefill(
@@ -412,6 +455,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             slot_mappings,
             num_tokens_across_dp,
             cudagraph_runtime_mode,
+            positions=self._decode_positions(num_reqs, num_tokens_padded),
         )
 
         # Sample the draft tokens.
