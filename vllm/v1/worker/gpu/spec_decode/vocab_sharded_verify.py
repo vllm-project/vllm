@@ -30,12 +30,15 @@ summation order of the log-sum-exps.
 Batches the records cannot express use the gathered path (`unsupported_reason`).
 """
 
+from functools import partial
+
 import numpy as np
 import torch
 
 from vllm.distributed.communication_op import tensor_model_parallel_all_gather
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
+from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.sample.gumbel import (
@@ -110,7 +113,7 @@ def _block_keys(
     return tl.where(keep, _pack_key(x, vocab_start + cols), 0)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_logits"])
 def _shard_groupmax_kernel(
     # [num_logits, num_blocks * BLOCK // GROUP] max key of each GROUP columns
     gmax_ptr,
@@ -218,7 +221,7 @@ def _shard_collect_kernel(
         tl.store(cand_ptr + r * CAP + slot, key, mask=keep & (slot < CAP))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_logits"])
 def _shard_record_kernel(
     # [num_logits, W] the record, as uint64 (keys) and fp32 (the rest) views
     rec_u64_ptr,
@@ -321,7 +324,7 @@ def _argmax_token(score, token, mask):
     return tl.where(best != 0, _key_token(best), 0)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_logits"])
 def _verify_rows_kernel(
     # [num_logits] outputs per row
     target_argmax_ptr,
@@ -721,6 +724,7 @@ class VocabShardedVerifier:
         model: torch.nn.Module,
         sampler: Sampler,
         rejection_sampler: object,
+        speculator: object,
         hidden_size: int,
         vocab_size: int,
         dtype: torch.dtype,
@@ -734,8 +738,9 @@ class VocabShardedVerifier:
         elif not hasattr(model, "compute_logits_local"):
             reason = f"{type(model).__name__} does not implement compute_logits_local"
         else:
-            hidden = torch.zeros(1, hidden_size, dtype=dtype, device=device)
-            width = model.compute_logits_local(hidden).shape[-1]
+            hidden = torch.zeros(2, hidden_size, dtype=dtype, device=device)
+            local_logits = model.compute_logits_local(hidden)
+            width = local_logits.shape[-1]
             # Each rank must hold a contiguous, non-empty slice of the vocabulary.
             if not width * (tp.world_size - 1) < vocab_size <= width * tp.world_size:
                 reason = (
@@ -754,7 +759,52 @@ class VocabShardedVerifier:
             start,
             end,
         )
-        return cls(model, sampler, rejection_sampler, start, end - start)
+        verifier = cls(model, sampler, rejection_sampler, start, end - start)
+        draft_logits = getattr(speculator, "draft_logits", None)
+        _VerifierWarmup(verifier, local_logits, draft_logits).register_warmup()
+        return verifier
+
+    def warmup(
+        self,
+        k: int,
+        local_logits: torch.Tensor,
+        draft_logits: DraftLogitsCache | None,
+    ) -> None:
+        """Run the kernels of top-k bucket `k` on a dummy batch."""
+        states = self.sampler.sampling_states
+        zeros = partial(torch.zeros, local_logits.shape[0], device=local_logits.device)
+        # Dtypes as in InputBatch. Every row is a bonus row: no draft is read.
+        draft_sampled, local_pos = zeros(dtype=torch.int32), zeros(dtype=torch.int32)
+        idx, pos = zeros(dtype=torch.int64), zeros(dtype=torch.int64)
+        cu_num_logits = torch.tensor([0, local_logits.shape[0]]).to(draft_sampled)
+        record = shard_records(
+            local_logits,
+            self.vocab_start,
+            self.vocab_local,
+            draft_logits,
+            draft_sampled,
+            idx,
+            local_pos,
+            states.temperature.gpu,
+            k,
+        )
+        verify_from_records(
+            record.repeat(self.tp_size, 1),
+            self.tp_size,
+            k,
+            draft_logits is not None,
+            draft_sampled,
+            cu_num_logits,
+            pos,
+            idx[:1],
+            idx,
+            local_pos,
+            states.temperature.gpu,
+            states.seeds.gpu,
+            states.top_k.gpu,
+            self.rejection_sampler.num_speculative_steps,
+            self.rejection_sampler.synthetic_conditional_rates,
+        )
 
     def unsupported_reason(
         self, input_batch: InputBatch, grammar_output: object | None
@@ -848,3 +898,26 @@ class VocabShardedVerifier:
             num_sampled=num_sampled,
             num_rejected=num_rejected,
         )
+
+
+class _VerifierWarmup(VllmJitKernel[int]):
+    """JIT warmup of the verifier: one compile key per top-k bucket, compiled
+    by running that bucket on a dummy batch, so that every kernel is
+    specialized as in serving."""
+
+    def __init__(
+        self,
+        verifier: VocabShardedVerifier,
+        local_logits: torch.Tensor,
+        draft_logits: DraftLogitsCache | None,
+    ) -> None:
+        super().__init__()
+        self.verifier = verifier
+        self.local_logits = local_logits
+        self.draft_logits = draft_logits
+
+    def get_warmup_keys(self) -> list[int]:
+        return sorted({records_k(t) for t in range(1, MAX_TOP_K + 1)})
+
+    def compile(self, compile_key: int) -> None:
+        self.verifier.warmup(compile_key, self.local_logits, self.draft_logits)
