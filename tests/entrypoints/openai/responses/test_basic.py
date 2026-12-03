@@ -24,6 +24,14 @@ import pytest
             False,
             id="null-thinking-with-effort-none",
         ),
+        pytest.param(
+            {
+                "extra_body": {"chat_template_kwargs": {"enable_thinking": "auto"}},
+                "reasoning": {"effort": "none"},
+            },
+            False,
+            id="auto-thinking-with-effort-none",
+        ),
     ],
 )
 async def test_simple_input(
