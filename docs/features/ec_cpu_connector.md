@@ -96,6 +96,10 @@ stay protected while the request needs them. If the required encodings exceed th
 entire CPU region, the consumer falls back when local input is available or fails
 the request when it only has placeholder metadata.
 
+A running request that loses a GPU encoder-cache hit can reclaim reservations from
+waiting requests. In-flight READs and H2D copies retain their blocks until their
+existing completion paths release them.
+
 ### Protocol
 
 - **Control plane**: ZMQ. By default, each producer binds a `ROUTER` socket on the local IP returned by vLLM's `get_ip()` with an OS-assigned port and advertises the bound port through `ec_transfer_params.peer_port`. Optional host and port overrides are listed below. Each consumer opens one `DEALER` connection per producer peer, with ZMQ heartbeating (2s interval, 4s timeout, 8s TTL) to detect a dead peer. `XferReq`/`XferAck` are `msgspec` msgpack structs, versioned by `EC_CONNECTOR_VERSION` (currently `1`) — a version mismatch is NACKed.
