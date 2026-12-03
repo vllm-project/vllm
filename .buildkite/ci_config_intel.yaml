@@ -1,0 +1,27 @@
+name: vllm_intel_ci
+job_dirs:
+  - ".buildkite/intel_jobs"
+run_all_patterns:
+  - ".buildkite/ci_config_intel.yaml"
+  - ".buildkite/image_build/image_build_xpu.sh"
+  - ".buildkite/scripts/hardware_ci/run-intel-test.sh"
+  - "docker/Dockerfile"
+  - "docker/Dockerfile.xpu"
+  - "docker/docker-bake-xpu.hcl"
+  - "CMakeLists.txt"
+  - "requirements/common.txt"
+  - "requirements/test/xpu.in"
+  - "requirements/test/xpu.txt"
+  - "requirements/xpu.txt"
+  - "setup.py"
+  - "csrc/"
+  - "cmake/"
+run_all_exclude_patterns:
+  - "csrc/cpu/"
+  - "csrc/rocm/"
+  - "cmake/hipify.py"
+  - "cmake/cpu_extension.cmake"
+registries: public.ecr.aws/q9t5s3a7
+repositories:
+  main: "vllm-ci-test-repo"
+  premerge: "vllm-ci-test-repo"
