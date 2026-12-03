@@ -41,11 +41,45 @@ def _rank_order_sum(parts: list[torch.Tensor]) -> torch.Tensor:
     return total
 
 
-def _check_reduced(out: torch.Tensor, parts: list[torch.Tensor]) -> None:
+def _int8_scales(part: torch.Tensor) -> torch.Tensor:
+    """The per-64-value scales of the INT8 first hop, per element of `part`."""
+    groups = part.float().view(part.shape[0], -1, 64)
+    amax = groups.abs().amax(-1, keepdim=True)
+    scale = torch.clamp_min(amax * torch.tensor(1.0 / 127.0), 1e-30)
+    return scale.expand_as(groups).reshape(part.shape)
+
+
+def _int8_round_trip(part: torch.Tensor) -> torch.Tensor:
+    """`part` as the INT8 first hop delivers it (fp32)."""
+    scale = _int8_scales(part)
+    codes = torch.round(torch.clamp(part.float() * (1.0 / scale), -127, 127))
+    return codes * scale
+
+
+def _int8_reduced(parts: list[torch.Tensor]) -> torch.Tensor:
+    """The rank-order fp32 sum of the INT8 first hop: row r's owner
+    (r * world) // rows adds its own partial exactly and the others' round
+    trips."""
+    rows, world = parts[0].shape[0], len(parts)
+    owner = (torch.arange(rows, device=parts[0].device) * world) // rows
+    total = None
+    for rank, part in enumerate(parts):
+        own = (owner == rank)[:, None]
+        value = torch.where(own, part.float(), _int8_round_trip(part))
+        total = value if total is None else total + value
+    return total
+
+
+def _check_reduced(
+    out: torch.Tensor, parts: list[torch.Tensor], int8: bool = False
+) -> None:
     """`out` is the bf16 sum of `parts` up to one bf16 ulp of each partial (the
-    fused partial may round the other way) and one rounding of the sum."""
+    fused partial may round the other way) and one rounding of the sum; with
+    the INT8 first hop, also one INT8 code of each partial."""
     expected = _rank_order_sum(parts)
     bound = BF16_ULP * sum(p.float().abs() for p in parts) + BF16_EPS * expected.abs()
+    if int8:
+        bound = bound + sum(_int8_scales(p) for p in parts)
     assert ((out.float() - expected).abs() <= bound).all()
 
 
@@ -68,6 +102,16 @@ def _one_block_mode(fused, rows: int, finalize: bool) -> int:
 
     two_hop = far.FINALIZE_TWO_HOP_MODE[fused.world] if finalize else far._TWO_HOP
     return far._mode(rows, two_hop)
+
+
+def _int8_first_hop(rows: int, finalize: bool) -> bool:
+    """Whether a call at `rows` sends INT8 partials (from more rows than the
+    multi-block kernels take)."""
+    from vllm.models.muse_spark.amd.ops import fused_allreduce as far
+
+    world = torch.distributed.get_world_size()
+    two_hop = far.FINALIZE_TWO_HOP_MODE[world] if finalize else far._TWO_HOP
+    return far._mode(rows, two_hop) == far._TWO_HOP_INT8
 
 
 def _finalize_inputs(rows: int, rank: int, generator: torch.Generator) -> dict:
@@ -104,19 +148,22 @@ def _finalize_inputs(rows: int, rank: int, generator: torch.Generator) -> dict:
     return dict(
         args=(routes, weight, topk_weights, ids, expert_map, 1e-8, 1.0),
         parts=_gather(partial),
+        int8=_int8_first_hop(rows, finalize=True),
     )
 
 
 def _check_finalize(case: dict, out, q, q_scale) -> None:
-    parts = case["parts"]
+    parts, int8 = case["parts"], case["int8"]
     # The fused partial may differ from the Triton one by one rounding.
     if out is not None:
-        _check_reduced(out, parts)
+        _check_reduced(out, parts, int8)
     if q is not None:
         expected = _rank_order_sum(parts)
         bf16_bound = (
             2 * BF16_EPS * (sum(p.float().abs() for p in parts) + expected.abs())
         )
+        if int8:
+            bf16_bound = bf16_bound + sum(_int8_scales(p) for p in parts)
         _check_fp8(q, q_scale, expected, bf16_bound)
 
 
@@ -199,7 +246,11 @@ def _boundary_inputs(
     )
     eps = (post_norm.variance_epsilon, pre_norm.variance_epsilon)
     args = (partial, stream, connection.alpha, connection.beta, post_w, pre_norm.weight)
-    reduced = _rank_order_sum(_gather(partial)).bfloat16()
+    parts = _gather(partial)
+    if _int8_first_hop(rows, finalize=False):
+        reduced = _int8_reduced(parts).bfloat16()
+    else:
+        reduced = _rank_order_sum(parts).bfloat16()
     ref = fused_norm_residual_norm_quant_fwd(
         reduced, stream, post_w, pre_norm.weight, *eps,
         alpha=connection.alpha, beta=connection.beta, **kwargs,

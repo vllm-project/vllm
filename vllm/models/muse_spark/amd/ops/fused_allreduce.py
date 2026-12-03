@@ -37,6 +37,10 @@ BOUNDARY_HIDDEN = 8192
 TOP_K = 8
 # Communication modes of the kernels.
 _TWO_HOP, _ONE_HOP, _TWO_HOP_CHUNKED, _MULTI_BLOCK = 0, 1, 2, 3
+# Two hops with the first hop's partials sent as INT8 with per-64-value scales:
+# half its bytes, where the transfer dominates (from this many rows).
+_TWO_HOP_INT8 = 4
+INT8_FIRST_HOP_MIN_ROWS = 65
 # Up to this many rows every rank pushes its partial to every peer (one hop, 2x
 # the link bytes); above, partials go to the row's owner, which pushes the sum.
 ONE_HOP_MAX_ROWS = 8
@@ -74,7 +78,16 @@ def is_supported() -> bool:
 
 
 def _mode(rows: int, two_hop: int = _TWO_HOP) -> int:
-    return _ONE_HOP if rows <= ONE_HOP_MAX_ROWS else two_hop
+    if rows <= ONE_HOP_MAX_ROWS:
+        return _ONE_HOP
+    if two_hop == _TWO_HOP and rows >= INT8_FIRST_HOP_MIN_ROWS:
+        logger.info_once(
+            "Muse Spark fused all-reduces: INT8 first hop from %d rows.",
+            INT8_FIRST_HOP_MIN_ROWS,
+            scope="local",
+        )
+        return _TWO_HOP_INT8
+    return two_hop
 
 
 def _row_bytes(world: int, hidden: int, max_rows: int) -> int:
