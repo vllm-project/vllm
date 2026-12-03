@@ -17,6 +17,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.cpu import hints as hints_module
 from vllm.v1.kv_offload.cpu import retention as retention_module
+from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.hints import parse_cpu_actions
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
@@ -521,3 +522,144 @@ def test_reset_cache_drops_leases_and_pending_retains(clock: _FakeClock) -> None
     mgr.on_request_finished(active)
     assert _store(mgr, [k3]) == [k1]
     assert _store(mgr, [_key(4)]) == [k2]
+
+
+# --- retained / hint-free gauges -------------------------------------------
+
+
+def _retained(mgr: CPUOffloadingManager) -> int:
+    return mgr._retention.resident_retained
+
+
+def _gauges(mgr: CPUOffloadingManager) -> dict[str, int | float]:
+    stats = mgr.get_stats()
+    assert stats is not None
+    return stats.reduce()
+
+
+def _resident_perc(mgr: CPUOffloadingManager) -> float:
+    return (mgr._num_allocated_chunks - len(mgr._free_list)) / mgr._num_chunks
+
+
+def _assert_split(mgr: CPUOffloadingManager) -> None:
+    """Both gauges describe the same pool: retained KV inside resident KV."""
+    gauges = _gauges(mgr)
+    retained = gauges[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC]
+    resident = gauges[CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC]
+    assert resident == pytest.approx(_resident_perc(mgr))
+    assert retained == pytest.approx(_retained(mgr) / mgr._num_chunks)
+    assert retained <= resident
+
+
+def test_retained_gauge_tracks_grant_evict_restore(clock: _FakeClock) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2)
+    k1, k2, k3 = _key(1), _key(2), _key(3)
+    _store(mgr, [k1], retain="L1")
+    _store(mgr, [k2], retain="L2")
+    assert _retained(mgr) == 2
+    _assert_split(mgr)
+
+    # The cache is full and fully retained, so the next store evicts a retained
+    # chunk: the gauge must not keep counting a chunk that left the cache.
+    assert _store(mgr, [k3]) == [k1]
+    assert _retained(mgr) == 1
+    _assert_split(mgr)
+
+    # L1 still names k1, so re-storing it makes the chunk retained again while
+    # the eviction takes the unretained k3.
+    assert _store(mgr, [k1]) == [k3]
+    assert _retained(mgr) == 2
+    _assert_split(mgr)
+
+
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_retained_gauge_clears_on_release_and_expiry(
+    clock: _FakeClock, policy: str
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=4, cache_policy=policy)
+    k1, k2 = _key(1), _key(2)
+    _store(mgr, [k1, k2], retain="L1")
+    assert _retained(mgr) == 2
+    _assert_split(mgr)
+
+    _send(mgr, _act("cpu.release", lease_id="L1"))
+    assert _retained(mgr) == 0
+    _assert_split(mgr)
+
+    _store(mgr, [k1], retain="L2", ttl_s=10.0)
+    assert _retained(mgr) == 1
+    clock.advance(11.0)
+    mgr.on_schedule_end(_STEP)
+    assert _retained(mgr) == 0
+    _assert_split(mgr)
+
+
+def test_retained_gauge_counts_a_chunk_once_under_two_leases(
+    clock: _FakeClock,
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=4)
+    k1, k2 = _key(1), _key(2)
+    _store(mgr, [k1, k2], retain="L1")
+    assert _retained(mgr) == 2
+
+    # A second lease over a chunk that already carries one raises lease_cnt but
+    # must not count the chunk twice.
+    _reuse(mgr, [k1], _act("cpu.retain", lease_id="L2"))
+    assert mgr._retention._key_to_leases[k1] == {"L1", "L2"}
+    assert _retained(mgr) == 2
+    _assert_split(mgr)
+
+    # Dropping L1 leaves only L2's chunk counted: k2 had no other lease.
+    _send(mgr, _act("cpu.release", lease_id="L1"))
+    assert _retained(mgr) == 1
+    _assert_split(mgr)
+    _send(mgr, _act("cpu.release", lease_id="L2"))
+    assert _retained(mgr) == 0
+    _assert_split(mgr)
+
+
+def test_retained_gauge_resets_with_the_cache() -> None:
+    mgr = CPUOffloadingManager(num_chunks=2)
+    _store(mgr, [_key(1)], retain="L1")
+    assert _retained(mgr) == 1
+    mgr.reset_cache()
+    assert _retained(mgr) == 0
+    assert _gauges(mgr)[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 0.0
+
+
+def test_resident_gauge_measures_resident_kv_not_transfers(
+    clock: _FakeClock,
+) -> None:
+    """The two gauges must cover the whole resident set, not chunks in flight.
+
+    `CPU_CACHE_USAGE_PERC` subtracts evictable chunks, so a retained chunk that
+    nobody is reading is invisible to it. Here one retained chunk is ready and
+    one chunk is write-pending: half the pool holds KV, while `usage` reports a
+    quarter because only the pending one counts as in flight.
+    """
+    mgr = CPUOffloadingManager(num_chunks=4)
+    _store(mgr, [_key(1)], retain="L1")
+    _store(mgr, [_key(2)], complete=False)
+    assert mgr._num_evictable_cache_chunks == 1
+    assert mgr._retention.resident_retained == 1
+
+    gauges = _gauges(mgr)
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC] == pytest.approx(1 / 4)
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == pytest.approx(1 / 4)
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC] == pytest.approx(1 / 2)
+    _assert_split(mgr)
+
+
+def test_retained_above_resident_fails_the_stats_assertion() -> None:
+    """A retained key with no resident chunk behind it is a bookkeeping bug.
+
+    Retained keys are a subset of the resident chunks, so the invariant is
+    cheap to check and must fail loudly rather than report a share that no
+    chunk backs.
+    """
+    mgr = CPUOffloadingManager(num_chunks=4)
+    _store(mgr, [_key(1)], retain="L1")
+    mgr._retention._retained_resident.add(_key(9))
+
+    with pytest.raises(AssertionError):
+        mgr.get_stats()
