@@ -198,6 +198,11 @@ elseif(HIP_FOUND OR PYTORCH_FOUND_HIP)
   # .hip extension automatically, HIP must be enabled explicitly.
   enable_language(HIP)
 
+  # Newer rocThrust/hipCUB need libhipcxx, which ROCm ships only in include/hipccl.
+  if(EXISTS "${ROCM_PATH}/include/hipccl")
+    include_directories(SYSTEM "${ROCM_PATH}/include/hipccl")
+  endif()
+
   # ROCm 5.X and 6.X
   if (NOT TORCH_NIGHTLY_BUILD AND ROCM_VERSION_DEV_MAJOR GREATER_EQUAL 5 AND
       Torch_VERSION VERSION_LESS ${TORCH_SUPPORTED_VERSION_ROCM})
@@ -522,24 +527,6 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     endif()
   endif()
 
-  if(VLLM_GPU_LANG STREQUAL "CUDA" AND
-     DEFINED CMAKE_CUDA_COMPILER_VERSION AND
-     CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0)
-
-    if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
-      cuda_archs_loose_intersection(COOPERATIVE_TOPK_ARCHS
-        "9.0a;10.0f;10.1f;10.3f;10.7f;11.0f;12.0f;12.1f" "${CUDA_ARCHS}")
-    else()
-      cuda_archs_loose_intersection(COOPERATIVE_TOPK_ARCHS
-        "9.0a;10.0a;10.1a;10.3a;12.0a;12.1a" "${CUDA_ARCHS}")
-    endif()
-
-    if(COOPERATIVE_TOPK_ARCHS)
-      list(APPEND VLLM_GPU_FLAGS "-DVLLM_ENABLE_COOPERATIVE_TOPK=1")
-
-    endif()
-  endif()
-
   if(VLLM_GPU_LANG STREQUAL "CUDA")
     list(APPEND VLLM_STABLE_EXT_SRC
       "csrc/hisparse_kernels.cu"
@@ -586,73 +573,39 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/quantization/awq/gemm_kernels.cu"
       "csrc/minimax_reduce_rms_kernel.cu")
 
+    # Arch sets shared by the kernels below, see cuda_archs_for_compiler.
+    set(SM100_ARCHS
+      12.8: 10.0a 10.1a 10.3a
+      13.0: 10.0f 10.7f 11.0f # 10.0f overrides 10.0a 10.1a 10.3a
+    )
+    set(SM120_ARCHS
+      12.8: 12.0a 12.1a
+      13.0: 12.0f # overrides 12.0a 12.1a
+    )
+    set(SM90_PLUS_ARCHS 12.0: 9.0a ${SM100_ARCHS} ${SM120_ARCHS})
+
     #
-    # Machete kernels
+    # Machete kernels (Hopper only)
     #
-    # The machete kernels only work on hopper and require CUDA 12.0 or later.
-    # Only build Machete kernels if we are building for something compatible with sm90a
-    cuda_archs_loose_intersection(MACHETE_ARCHS "9.0a" "${CUDA_ARCHS}")
-    if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.0 AND MACHETE_ARCHS)
-      #
-      # For the Machete kernels we automatically generate sources for various
-      # preselected input type pairs and schedules.
-      # Generate sources:
-      set(MACHETE_GEN_SCRIPT
-        ${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/machete/generate.py)
-      file(MD5 ${MACHETE_GEN_SCRIPT} MACHETE_GEN_SCRIPT_HASH)
-
-      message(STATUS "Machete generation script hash: ${MACHETE_GEN_SCRIPT_HASH}")
-      message(STATUS "Last run machete generate script hash: $CACHE{MACHETE_GEN_SCRIPT_HASH}")
-
-      if (NOT DEFINED CACHE{MACHETE_GEN_SCRIPT_HASH}
-          OR NOT $CACHE{MACHETE_GEN_SCRIPT_HASH} STREQUAL ${MACHETE_GEN_SCRIPT_HASH})
-        execute_process(
-          COMMAND ${CMAKE_COMMAND} -E env
-          PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/csrc/cutlass_extensions/:${CUTLASS_DIR}/python/:${VLLM_PYTHON_PATH}:$ENV{PYTHONPATH}
-            ${Python_EXECUTABLE} ${MACHETE_GEN_SCRIPT}
-          RESULT_VARIABLE machete_generation_result
-          OUTPUT_VARIABLE machete_generation_output
-          OUTPUT_FILE ${CMAKE_CURRENT_BINARY_DIR}/machete_generation.log
-          ERROR_FILE ${CMAKE_CURRENT_BINARY_DIR}/machete_generation.log
-        )
-
-        if (NOT machete_generation_result EQUAL 0)
-          message(FATAL_ERROR "Machete generation failed."
-                              " Result: \"${machete_generation_result}\""
-                              "\nCheck the log for details: "
-                              "${CMAKE_CURRENT_BINARY_DIR}/machete_generation.log")
-        else()
-          set(MACHETE_GEN_SCRIPT_HASH ${MACHETE_GEN_SCRIPT_HASH}
-              CACHE STRING "Last run machete generate script hash" FORCE)
-          message(STATUS "Machete generation completed successfully.")
-        endif()
-      else()
-        message(STATUS "Machete generation script has not changed, skipping generation.")
-      endif()
-
-      # Add machete generated sources
+    cuda_archs_for_compiler(MACHETE_ARCHS "${CUDA_ARCHS}" 12.0: 9.0a)
+    if(MACHETE_ARCHS)
+      # Sources are generated for preselected input type pairs and schedules.
+      generate_cuda_sources(machete
+        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/machete/generate.py"
+        PYTHONPATH
+          "${CMAKE_CURRENT_SOURCE_DIR}/csrc/cutlass_extensions/"
+          "${CUTLASS_DIR}/python/"
+          "${VLLM_PYTHON_PATH}")
       file(GLOB MACHETE_GEN_SOURCES "csrc/quantization/machete/generated/*.cu")
-      list(APPEND VLLM_STABLE_EXT_SRC ${MACHETE_GEN_SOURCES})
-
-      # forward compatible
       set_gencode_flags_for_srcs(
         SRCS "${MACHETE_GEN_SOURCES}"
         CUDA_ARCHS "${MACHETE_ARCHS}")
-
-      list(APPEND VLLM_STABLE_EXT_SRC
-        csrc/quantization/machete/machete_pytorch.cu)
+      list(APPEND VLLM_STABLE_EXT_SRC ${MACHETE_GEN_SOURCES}
+        "csrc/quantization/machete/machete_pytorch.cu")
       message(STATUS "Building Machete kernels for archs: ${MACHETE_ARCHS}")
     else()
-      if (NOT ${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.0
-          AND MACHETE_ARCHS)
-        message(STATUS "Not building Machete kernels as CUDA Compiler version is "
-                       "not >= 12.0, we recommend upgrading to CUDA 12.0 or "
-                       "later if you intend on running w4a16 quantized models on "
-                       "Hopper.")
-      else()
-        message(STATUS "Not building Machete kernels as no compatible archs "
-                       "found in CUDA target architectures")
-      endif()
+      message(STATUS "Not building Machete kernels: no supported archs for "
+                     "CUDA ${CMAKE_CUDA_COMPILER_VERSION} in ${CUDA_ARCHS}")
     endif()
 
     # The fused MiniMax-M3 KV insert quantizes NVFP4 with SM100-family-only
@@ -663,13 +616,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     set_gencode_flags_for_srcs(
       SRCS "${VLLM_STABLE_EXT_SRC}"
       CUDA_ARCHS "${CUDA_ARCHS}")
-    if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
-      cuda_archs_loose_intersection(MINIMAX_M3_FUSED_ARCHS
-        "10.0f;10.7f;11.0f" "${CUDA_ARCHS}")
-    else()
-      cuda_archs_loose_intersection(MINIMAX_M3_FUSED_ARCHS
-        "10.0a;10.1a;10.3a" "${CUDA_ARCHS}")
-    endif()
+    cuda_archs_for_compiler(
+      MINIMAX_M3_FUSED_ARCHS "${CUDA_ARCHS}" ${SM100_ARCHS})
     foreach(_ARCH ${CUDA_ARCHS})
       if(_ARCH VERSION_LESS 10.0 OR _ARCH VERSION_GREATER_EQUAL 12.0)
         list(APPEND MINIMAX_M3_FUSED_ARCHS "${_ARCH}")
@@ -680,413 +628,159 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       CUDA_ARCHS "${MINIMAX_M3_FUSED_ARCHS}")
     list(APPEND VLLM_STABLE_EXT_SRC "${MINIMAX_M3_FUSED_SRC}")
 
-    if(COOPERATIVE_TOPK_ARCHS)
-      list(APPEND VLLM_STABLE_EXT_SRC
-        "csrc/attention/dsa/topk/cooperative_topk.cu")
-      set_gencode_flags_for_srcs(
-        SRCS "csrc/attention/dsa/topk/cooperative_topk.cu"
-        CUDA_ARCHS "${COOPERATIVE_TOPK_ARCHS}")
-    endif()
+    optional_cuda_sources(cooperative_topk
+      ARCHS 12.0: 9.0a 10.0af 10.1af 10.3af 10.7af 11.0af 12.0af 12.1af
+      SRCS "csrc/attention/dsa/topk/cooperative_topk.cu"
+      DEFINES VLLM_ENABLE_COOPERATIVE_TOPK=1
+    )
 
-    # Only build Marlin kernels if we are building for at least some compatible archs.
-    # Keep building Marlin for 9.0 as there are some group sizes and shapes that
-    # are not supported by Machete yet.
-
-    # marlin arches for fp16 output
-    cuda_archs_loose_intersection(MARLIN_ARCHS "8.0+PTX" "${CUDA_ARCHS}")
-    # marlin has limited support for turing
-    cuda_archs_loose_intersection(MARLIN_SM75_ARCHS "7.5" "${CUDA_ARCHS}")
-    # marlin arches for bf16 output (we need 9.0 for bf16 atomicAdd PTX)
-    cuda_archs_loose_intersection(MARLIN_BF16_ARCHS "8.0+PTX;9.0+PTX" "${CUDA_ARCHS}")
-    # marlin arches for other files
-    cuda_archs_loose_intersection(MARLIN_OTHER_ARCHS "7.5;8.0+PTX" "${CUDA_ARCHS}")
-
-    if (MARLIN_OTHER_ARCHS)
-
-      #
-      # For the Marlin kernels we automatically generate sources for various
-      # preselected input type pairs and schedules.
-      # Generate sources:
-      set(MARLIN_GEN_SCRIPT
-        ${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/marlin/generate_kernels.py)
-      file(MD5 ${MARLIN_GEN_SCRIPT} MARLIN_GEN_SCRIPT_HASH)
+    # Marlin is also built for 9.0, since Machete does not support all of its
+    # group sizes and shapes.
+    cuda_archs_for_compiler(MARLIN_OTHER_ARCHS "${CUDA_ARCHS}" 7.5 8.0+PTX)
+    if(MARLIN_OTHER_ARCHS)
+      # Sources are generated for preselected input type pairs and schedules.
       list(JOIN CUDA_ARCHS "," CUDA_ARCHS_STR)
-      set(MARLIN_GEN_SCRIPT_HASH_AND_ARCH "${MARLIN_GEN_SCRIPT_HASH}(ARCH:${CUDA_ARCHS_STR})")
-
-      message(STATUS "Marlin generation script hash: ${MARLIN_GEN_SCRIPT_HASH_AND_ARCH}")
-      message(STATUS "Last run Marlin generate script hash: $CACHE{MARLIN_GEN_SCRIPT_HASH_AND_ARCH}")
-
-      if (NOT DEFINED CACHE{MARLIN_GEN_SCRIPT_HASH_AND_ARCH}
-          OR NOT $CACHE{MARLIN_GEN_SCRIPT_HASH_AND_ARCH} STREQUAL ${MARLIN_GEN_SCRIPT_HASH_AND_ARCH})
-        execute_process(
-          COMMAND ${CMAKE_COMMAND} -E env
-          PYTHONPATH=$ENV{PYTHONPATH}
-            ${Python_EXECUTABLE} ${MARLIN_GEN_SCRIPT} ${CUDA_ARCHS_STR}
-          RESULT_VARIABLE marlin_generation_result
-          OUTPUT_VARIABLE marlin_generation_result
-          OUTPUT_FILE ${CMAKE_CURRENT_BINARY_DIR}/marlin_generation.log
-          ERROR_FILE ${CMAKE_CURRENT_BINARY_DIR}/marlin_generation.log
-        )
-
-        if (NOT marlin_generation_result EQUAL 0)
-          message(FATAL_ERROR "Marlin generation failed."
-                              " Result: \"${marlin_generation_result}\""
-                              "\nCheck the log for details: "
-                              "${CMAKE_CURRENT_BINARY_DIR}/marlin_generation.log")
-        else()
-          set(MARLIN_GEN_SCRIPT_HASH_AND_ARCH ${MARLIN_GEN_SCRIPT_HASH_AND_ARCH}
-              CACHE STRING "Last run Marlin generate script hash and arch" FORCE)
-          message(STATUS "Marlin generation completed successfully.")
-        endif()
-      else()
-        message(STATUS "Marlin generation script has not changed, skipping generation.")
-      endif()
-
-      if (MARLIN_ARCHS)
-        file(GLOB MARLIN_TEMPLATE_KERNEL_SRC "csrc/quantization/marlin/sm80_kernel_*_float16.cu")
-        set_gencode_flags_for_srcs(
-          SRCS "${MARLIN_TEMPLATE_KERNEL_SRC}"
-          CUDA_ARCHS "${MARLIN_ARCHS}")
-        if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8)
-          set_source_files_properties(${MARLIN_TEMPLATE_KERNEL_SRC}
-            PROPERTIES COMPILE_FLAGS "-static-global-template-stub=false")
-        endif()
-        list(APPEND VLLM_STABLE_EXT_SRC ${MARLIN_TEMPLATE_KERNEL_SRC})
-
-        file(GLOB MARLIN_TEMPLATE_BF16_KERNEL_SRC "csrc/quantization/marlin/sm80_kernel_*_bfloat16.cu")
-        set_gencode_flags_for_srcs(
-          SRCS "${MARLIN_TEMPLATE_BF16_KERNEL_SRC}"
-          CUDA_ARCHS "${MARLIN_BF16_ARCHS}")
-        if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8)
-          set_source_files_properties(${MARLIN_TEMPLATE_BF16_KERNEL_SRC}
-            PROPERTIES COMPILE_FLAGS "-static-global-template-stub=false")
-        endif()
-        list(APPEND VLLM_STABLE_EXT_SRC ${MARLIN_TEMPLATE_BF16_KERNEL_SRC})
-      endif()
-
-      if (MARLIN_SM75_ARCHS)
-        file(GLOB MARLIN_TEMPLATE_SM75_KERNEL_SRC "csrc/quantization/marlin/sm75_kernel_*.cu")
-        set_gencode_flags_for_srcs(
-          SRCS "${MARLIN_TEMPLATE_SM75_KERNEL_SRC}"
-          CUDA_ARCHS "${MARLIN_SM75_ARCHS}")
-        if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8)
-          set_source_files_properties(${MARLIN_TEMPLATE_SM75_KERNEL_SRC}
-            PROPERTIES COMPILE_FLAGS "-static-global-template-stub=false")
-        endif()
-        list(APPEND VLLM_STABLE_EXT_SRC ${MARLIN_TEMPLATE_SM75_KERNEL_SRC})
-      endif()
-
-      set(MARLIN_SRCS
-         "csrc/quantization/marlin/marlin.cu"
-         "csrc/quantization/marlin/gptq_marlin_repack.cu"
-         "csrc/quantization/marlin/awq_marlin_repack.cu")
-      set_gencode_flags_for_srcs(
-        SRCS "${MARLIN_SRCS}"
-        CUDA_ARCHS "${MARLIN_OTHER_ARCHS}")
+      generate_cuda_sources(marlin
+        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/marlin/generate_kernels.py"
+        ARGS ${CUDA_ARCHS_STR})
       if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8)
-        set_source_files_properties(${MARLIN_SRCS}
-          PROPERTIES COMPILE_FLAGS "-static-global-template-stub=false")
+        set(MARLIN_COMPILE_OPTIONS "-static-global-template-stub=false")
       endif()
-      list(APPEND VLLM_STABLE_EXT_SRC "${MARLIN_SRCS}")
-
-      message(STATUS "Building Marlin kernels for archs: ${MARLIN_OTHER_ARCHS}")
+      file(GLOB MARLIN_FP16_SRCS
+        "csrc/quantization/marlin/sm80_kernel_*_float16.cu")
+      optional_cuda_sources(marlin_fp16
+        ARCHS 8.0+PTX
+        SRCS ${MARLIN_FP16_SRCS}
+        COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
+      )
+      # BF16 output needs 9.0 for the bf16 atomicAdd PTX.
+      file(GLOB MARLIN_BF16_SRCS
+        "csrc/quantization/marlin/sm80_kernel_*_bfloat16.cu")
+      optional_cuda_sources(marlin_bf16
+        ARCHS 8.0+PTX 9.0+PTX
+        SRCS ${MARLIN_BF16_SRCS}
+        COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
+      )
+      file(GLOB MARLIN_SM75_SRCS "csrc/quantization/marlin/sm75_kernel_*.cu")
+      optional_cuda_sources(marlin_sm75
+        ARCHS 7.5
+        SRCS ${MARLIN_SM75_SRCS}
+        COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
+      )
+      optional_cuda_sources(marlin
+        ARCHS 7.5 8.0+PTX
+        SRCS
+          "csrc/quantization/marlin/marlin.cu"
+          "csrc/quantization/marlin/gptq_marlin_repack.cu"
+          "csrc/quantization/marlin/awq_marlin_repack.cu"
+        COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
+      )
     else()
-      message(STATUS "Not building Marlin kernels as no compatible archs found"
-                     " in CUDA target architectures")
+      message(STATUS "Not building Marlin kernels: no supported archs in "
+                     "${CUDA_ARCHS}")
     endif()
 
-  # DeepSeek V3 fused A GEMM kernel (requires SM 9.0+, Hopper and later)
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
-    cuda_archs_loose_intersection(DSV3_FUSED_A_GEMM_ARCHS "9.0a;10.0f;10.7f;11.0f;12.0f" "${CUDA_ARCHS}")
-  else()
-    cuda_archs_loose_intersection(DSV3_FUSED_A_GEMM_ARCHS "9.0a;10.0a;10.1a;10.3a;12.0a;12.1a" "${CUDA_ARCHS}")
-  endif()
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.0 AND DSV3_FUSED_A_GEMM_ARCHS)
-    set(DSV3_FUSED_A_GEMM_SRCS "csrc/dsv3_fused_a_gemm.cu")
-    set_gencode_flags_for_srcs(
-      SRCS "${DSV3_FUSED_A_GEMM_SRCS}"
-      CUDA_ARCHS "${DSV3_FUSED_A_GEMM_ARCHS}")
-    list(APPEND VLLM_STABLE_EXT_SRC "${DSV3_FUSED_A_GEMM_SRCS}")
-    message(STATUS "Building dsv3_fused_a_gemm for archs: ${DSV3_FUSED_A_GEMM_ARCHS}")
-  else()
-    message(STATUS "Not building dsv3_fused_a_gemm as no compatible archs found "
-                   "in CUDA target architectures.")
-  endif()
+  optional_cuda_sources(dsv3_fused_a_gemm
+    ARCHS ${SM90_PLUS_ARCHS}
+    SRCS "csrc/dsv3_fused_a_gemm.cu"
+  )
 
-  # FP32 router GEMM (H=3072, E=256, M<=32). Requires SM90+ and CUDA >= 12.0.
-  cuda_archs_sm90plus(FP32_ROUTER_GEMM_ARCHS "${CUDA_ARCHS}")
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.0 AND FP32_ROUTER_GEMM_ARCHS)
-    set(FP32_ROUTER_GEMM_SRCS
-      "csrc/fp32_router_gemm_entry.cu"
-      "csrc/fp32_router_gemm.cu")
-    set_gencode_flags_for_srcs(
-      SRCS "${FP32_ROUTER_GEMM_SRCS}"
-      CUDA_ARCHS "${FP32_ROUTER_GEMM_ARCHS}")
-    list(APPEND VLLM_STABLE_EXT_SRC "${FP32_ROUTER_GEMM_SRCS}")
-    message(STATUS "Building fp32_router_gemm for archs: ${FP32_ROUTER_GEMM_ARCHS}")
-  else()
-    message(STATUS "Not building fp32_router_gemm as no compatible archs found "
-                   "(requires SM90+ and CUDA >= 12.0).")
-  endif()
+  # FP32 router GEMM (H=3072, E=256, M<=32).
+  optional_cuda_sources(fp32_router_gemm
+    ARCHS ${SM90_PLUS_ARCHS}
+    SRCS "csrc/fp32_router_gemm_entry.cu" "csrc/fp32_router_gemm.cu"
+  )
 
-  # HY V4 iHC boundary (mma.sync BF16). Requires SM90+.
-  cuda_archs_sm90plus(HY_V4_IHC_ARCHS "${CUDA_ARCHS}")
-  if(HY_V4_IHC_ARCHS)
-    set(HY_V4_IHC_SRCS "csrc/hy_v4_ihc_kernels.cu")
-    set_gencode_flags_for_srcs(
-      SRCS "${HY_V4_IHC_SRCS}"
-      CUDA_ARCHS "${HY_V4_IHC_ARCHS}")
-    list(APPEND VLLM_STABLE_EXT_SRC "${HY_V4_IHC_SRCS}")
-    message(STATUS "Building hy_v4_ihc_boundary for archs: ${HY_V4_IHC_ARCHS}")
-  else()
-    message(STATUS "Not building hy_v4_ihc_boundary as no compatible archs "
-                   "found (requires SM90+).")
-  endif()
+  # HY V4 iHC boundary (mma.sync BF16).
+  optional_cuda_sources(hy_v4_ihc_boundary
+    ARCHS ${SM90_PLUS_ARCHS}
+    SRCS "csrc/hy_v4_ihc_kernels.cu"
+  )
 
   #
-  # CUTLASS scaled_mm kernels (moved from _C to _C_stable_libtorch)
+  # CUTLASS scaled_mm kernels: c3x (CUTLASS 3.x) for Hopper and Blackwell, c2x
+  # (CUTLASS 2.x) for older archs (8.9 for FP8).
   #
-  set(SCALED_MM_3X_ARCHS)
-  # The cutlass_scaled_mm kernels for Hopper (c3x, i.e. CUTLASS 3.x) require
-  # CUDA 12.0 or later
-  cuda_archs_loose_intersection(SCALED_MM_ARCHS "9.0a;" "${CUDA_ARCHS}")
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.0 AND SCALED_MM_ARCHS)
-    set(SCALED_MM_SM90_SRCS
-       "csrc/quantization/w8a8/cutlass/scaled_mm_c3x_sm90.cu"
-       "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_sm90_fp8.cu"
-       "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_sm90_int8.cu"
-       "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_azp_sm90_int8.cu"
-       "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_blockwise_sm90_fp8.cu")
-    set_gencode_flags_for_srcs(
-      SRCS "${SCALED_MM_SM90_SRCS}"
-      CUDA_ARCHS "${SCALED_MM_ARCHS}")
-    list(APPEND VLLM_STABLE_EXT_SRC "${SCALED_MM_SM90_SRCS}")
-    list(APPEND VLLM_GPU_FLAGS "-DENABLE_SCALED_MM_SM90=1")
-    # Let scaled_mm_c2x know it doesn't need to build these arches
-    list(APPEND SCALED_MM_3X_ARCHS "${SCALED_MM_ARCHS}")
-    message(STATUS "Building scaled_mm_c3x_sm90 for archs: ${SCALED_MM_ARCHS}")
-  else()
-    if (NOT ${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.0 AND SCALED_MM_ARCHS)
-      message(STATUS "Not building scaled_mm_c3x_sm90 as CUDA Compiler version is "
-                     "not >= 12.0, we recommend upgrading to CUDA 12.0 or "
-                     "later if you intend on running FP8 quantized models on "
-                     "Hopper.")
-    else()
-      message(STATUS "Not building scaled_mm_c3x_sm90 as no compatible archs found "
-                     "in CUDA target architectures")
-    endif()
-  endif()
+  optional_cuda_sources(scaled_mm_c3x_sm90
+    ARCHS 12.0: 9.0a
+    SRCS
+      "csrc/quantization/w8a8/cutlass/scaled_mm_c3x_sm90.cu"
+      "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_sm90_fp8.cu"
+      "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_sm90_int8.cu"
+      "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_azp_sm90_int8.cu"
+      "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_blockwise_sm90_fp8.cu"
+    DEFINES ENABLE_SCALED_MM_SM90=1
+  )
 
-
-  # The cutlass_scaled_mm kernels for Blackwell SM12x (c3x, i.e. CUTLASS 3.x) require
-  # CUDA 12.8 or later
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
-    cuda_archs_loose_intersection(SCALED_MM_ARCHS "12.0f" "${CUDA_ARCHS}")
-  else()
-    cuda_archs_loose_intersection(SCALED_MM_ARCHS "12.0a;12.1a" "${CUDA_ARCHS}")
-  endif()
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8 AND SCALED_MM_ARCHS)
-    set(SCALED_MM_SM120_SRCS
+  optional_cuda_sources(scaled_mm_c3x_sm120
+    ARCHS ${SM120_ARCHS}
+    SRCS
       "csrc/quantization/w8a8/cutlass/scaled_mm_c3x_sm120.cu"
       "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_sm120_fp8.cu"
       "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_blockwise_sm120_fp8.cu"
-    )
-    set_gencode_flags_for_srcs(
-      SRCS "${SCALED_MM_SM120_SRCS}"
-      CUDA_ARCHS "${SCALED_MM_ARCHS}")
-    list(APPEND VLLM_STABLE_EXT_SRC "${SCALED_MM_SM120_SRCS}")
-    list(APPEND VLLM_GPU_FLAGS "-DENABLE_SCALED_MM_SM120=1")
-    # Let scaled_mm_c2x know it doesn't need to build these arches
-    list(APPEND SCALED_MM_3X_ARCHS "${SCALED_MM_ARCHS}")
-    message(STATUS "Building scaled_mm_c3x_sm120 for archs: ${SCALED_MM_ARCHS}")
-  else()
-    if (NOT ${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8 AND SCALED_MM_ARCHS)
-      message(STATUS "Not building scaled_mm_c3x_sm120 as CUDA Compiler version is "
-                     "not >= 12.8, we recommend upgrading to CUDA 12.8 or "
-                     "later if you intend on running FP8 quantized models on "
-                     "Blackwell.")
-    else()
-      message(STATUS "Not building scaled_mm_c3x_120 as no compatible archs found "
-                     "in CUDA target architectures")
-    endif()
-  endif()
+    DEFINES ENABLE_SCALED_MM_SM120=1
+  )
 
-
-  # The cutlass_scaled_mm kernels for Blackwell SM100 (c3x, i.e. CUTLASS 3.x)
-  # require CUDA 12.8 or later
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
-    cuda_archs_loose_intersection(SCALED_MM_ARCHS "10.0f;10.7f;11.0f" "${CUDA_ARCHS}")
-  else()
-    cuda_archs_loose_intersection(SCALED_MM_ARCHS "10.0a;10.1a;10.3a" "${CUDA_ARCHS}")
-  endif()
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8 AND SCALED_MM_ARCHS)
-    set(SCALED_MM_SM100_SRCS
+  optional_cuda_sources(scaled_mm_c3x_sm100
+    ARCHS ${SM100_ARCHS}
+    SRCS
       "csrc/quantization/w8a8/cutlass/scaled_mm_c3x_sm100.cu"
       "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_sm100_fp8.cu"
       "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_blockwise_sm100_fp8.cu"
-    )
-    set_gencode_flags_for_srcs(
-      SRCS "${SCALED_MM_SM100_SRCS}"
-      CUDA_ARCHS "${SCALED_MM_ARCHS}")
-    list(APPEND VLLM_STABLE_EXT_SRC "${SCALED_MM_SM100_SRCS}")
-    list(APPEND VLLM_GPU_FLAGS "-DENABLE_SCALED_MM_SM100=1")
-    # Let scaled_mm_c2x know it doesn't need to build these arches
-    list(APPEND SCALED_MM_3X_ARCHS "${SCALED_MM_ARCHS}")
-    message(STATUS "Building scaled_mm_c3x_sm100 for archs: ${SCALED_MM_ARCHS}")
-  else()
-    if (NOT ${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8 AND SCALED_MM_ARCHS)
-      message(STATUS "Not building scaled_mm_c3x_sm100 as CUDA Compiler version is "
-                     "not >= 12.8, we recommend upgrading to CUDA 12.8 or "
-                     "later if you intend on running FP8 quantized models on "
-                     "Blackwell.")
-    else()
-      message(STATUS "Not building scaled_mm_c3x_100 as no compatible archs found "
-                     "in CUDA target architectures")
-    endif()
-  endif()
+    DEFINES ENABLE_SCALED_MM_SM100=1
+  )
+
+  optional_cuda_sources(scaled_mm_c2x
+    ARCHS 7.5 8.0 8.7 8.9+PTX
+    SRCS "csrc/quantization/w8a8/cutlass/scaled_mm_c2x.cu"
+    DEFINES ENABLE_SCALED_MM_C2X=1
+  )
 
   #
-  # For the cutlass_scaled_mm kernels we want to build the c2x (CUTLASS 2.x)
-  # kernels for the remaining archs that are not already built for 3x.
-  # (Build 8.9 for FP8)
-  cuda_archs_loose_intersection(SCALED_MM_2X_ARCHS
-    "7.5;8.0;8.7;8.9+PTX" "${CUDA_ARCHS}")
-  # subtract out the archs that are already built for 3x
-  list(REMOVE_ITEM SCALED_MM_2X_ARCHS ${SCALED_MM_3X_ARCHS})
-  if (SCALED_MM_2X_ARCHS)
-    set(SCALED_MM_C2X_SRCS "csrc/quantization/w8a8/cutlass/scaled_mm_c2x.cu")
-    set_gencode_flags_for_srcs(
-      SRCS "${SCALED_MM_C2X_SRCS}"
-      CUDA_ARCHS "${SCALED_MM_2X_ARCHS}")
-    list(APPEND VLLM_STABLE_EXT_SRC "${SCALED_MM_C2X_SRCS}")
-    list(APPEND VLLM_GPU_FLAGS "-DENABLE_SCALED_MM_C2X=1")
-    message(STATUS "Building scaled_mm_c2x for archs: ${SCALED_MM_2X_ARCHS}")
-  else()
-    if (SCALED_MM_3X_ARCHS)
-      message(STATUS "Not building scaled_mm_c2x as all archs are already built"
-                     " for and covered by scaled_mm_c3x")
-    else()
-      message(STATUS "Not building scaled_mm_c2x as no compatible archs found "
-                    "in CUDA target architectures")
-    endif()
-  endif()
-
+  # CUTLASS MoE kernels
   #
-  # CUTLASS MoE kernels (moved from _C to _C_stable_libtorch)
-  #
+  optional_cuda_sources(grouped_mm_c3x_sm90
+    ARCHS 12.3: 9.0a
+    SRCS "csrc/quantization/w8a8/cutlass/moe/grouped_mm_c3x_sm90.cu"
+    DEFINES ENABLE_CUTLASS_MOE_SM90=1
+  )
 
-  # The MoE kernel cutlass_moe_mm requires CUDA 12.3 or later (and ONLY works
-  # on Hopper). get_cutlass_(batched_)moe_mm_data should only be compiled
-  # if it's possible to compile MoE kernels that use its output.
-  cuda_archs_loose_intersection(SCALED_MM_ARCHS "9.0a" "${CUDA_ARCHS}")
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.3 AND SCALED_MM_ARCHS)
-    set(CUTLASS_MOE_SM90_SRCS "csrc/quantization/w8a8/cutlass/moe/grouped_mm_c3x_sm90.cu")
-    set_gencode_flags_for_srcs(
-      SRCS "${CUTLASS_MOE_SM90_SRCS}"
-      CUDA_ARCHS "${SCALED_MM_ARCHS}")
-    list(APPEND VLLM_STABLE_EXT_SRC "${CUTLASS_MOE_SM90_SRCS}")
-    list(APPEND VLLM_GPU_FLAGS "-DENABLE_CUTLASS_MOE_SM90=1")
-    message(STATUS "Building grouped_mm_c3x for archs: ${SCALED_MM_ARCHS}")
-  else()
-    if (NOT ${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.3 AND SCALED_MM_ARCHS)
-      message(STATUS "Not building grouped_mm_c3x kernels as CUDA Compiler version is "
-                     "not >= 12.3, we recommend upgrading to CUDA 12.3 or later "
-                     "if you intend on running FP8 quantized MoE models on Hopper.")
-    else()
-      message(STATUS "Not building grouped_mm_c3x as no compatible archs found "
-                     "in CUDA target architectures.")
-    endif()
-  endif()
-
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
-    cuda_archs_loose_intersection(SCALED_MM_ARCHS "10.0f;10.7f;11.0f" "${CUDA_ARCHS}")
-  else()
-    cuda_archs_loose_intersection(SCALED_MM_ARCHS "10.0a;10.1a;10.3a" "${CUDA_ARCHS}")
-  endif()
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8 AND SCALED_MM_ARCHS)
-    set(CUTLASS_MOE_SM100_SRCS "csrc/quantization/w8a8/cutlass/moe/grouped_mm_c3x_sm100.cu")
-    set_gencode_flags_for_srcs(
-      SRCS "${CUTLASS_MOE_SM100_SRCS}"
-      CUDA_ARCHS "${SCALED_MM_ARCHS}")
-    list(APPEND VLLM_STABLE_EXT_SRC "${CUTLASS_MOE_SM100_SRCS}")
-    list(APPEND VLLM_GPU_FLAGS "-DENABLE_CUTLASS_MOE_SM100=1")
-    message(STATUS "Building grouped_mm_c3x for archs: ${SCALED_MM_ARCHS}")
-  else()
-    if (NOT ${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8 AND SCALED_MM_ARCHS)
-      message(STATUS "Not building grouped_mm_c3x kernels as CUDA Compiler version is "
-                     "not >= 12.8, we recommend upgrading to CUDA 12.8 or later "
-                     "if you intend on running FP8 quantized MoE models on Blackwell.")
-    else()
-      message(STATUS "Not building grouped_mm_c3x as no compatible archs found "
-                     "in CUDA target architectures.")
-    endif()
-  endif()
+  optional_cuda_sources(grouped_mm_c3x_sm100
+    ARCHS ${SM100_ARCHS}
+    SRCS "csrc/quantization/w8a8/cutlass/moe/grouped_mm_c3x_sm100.cu"
+    DEFINES ENABLE_CUTLASS_MOE_SM100=1
+  )
 
   # moe_data.cu is used by all CUTLASS MoE kernels.
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
-    cuda_archs_loose_intersection(CUTLASS_MOE_DATA_ARCHS "9.0a;10.0f;10.7f;11.0f;12.0f" "${CUDA_ARCHS}")
-  else()
-    cuda_archs_loose_intersection(CUTLASS_MOE_DATA_ARCHS "9.0a;10.0a;10.1a;10.3a;12.0a;12.1a" "${CUDA_ARCHS}")
-  endif()
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.3 AND CUTLASS_MOE_DATA_ARCHS)
-    set(CUTLASS_MOE_DATA_SRCS "csrc/quantization/w8a8/cutlass/moe/moe_data.cu")
-    set_gencode_flags_for_srcs(
-      SRCS "${CUTLASS_MOE_DATA_SRCS}"
-      CUDA_ARCHS "${CUTLASS_MOE_DATA_ARCHS}")
-    list(APPEND VLLM_STABLE_EXT_SRC "${CUTLASS_MOE_DATA_SRCS}")
-    message(STATUS "Building moe_data for archs: ${CUTLASS_MOE_DATA_ARCHS}")
-  else()
-    if (NOT ${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.3 AND CUTLASS_MOE_DATA_ARCHS)
-      message(STATUS "Not building moe_data as CUDA Compiler version is "
-                     "not >= 12.3, we recommend upgrading to CUDA 12.3 or later "
-                     "if you intend on running FP8 quantized MoE models on Hopper or Blackwell.")
-    else()
-      message(STATUS "Not building moe_data as no compatible archs found "
-                     "in CUDA target architectures.")
-    endif()
-  endif()
+  optional_cuda_sources(moe_data
+    ARCHS 12.3: 9.0a ${SM100_ARCHS} ${SM120_ARCHS}
+    SRCS "csrc/quantization/w8a8/cutlass/moe/moe_data.cu"
+  )
 
   #
-  # FP4/NVFP4 kernels (moved from _C to _C_stable_libtorch)
+  # FP4/NVFP4 kernels
   #
 
   # SM12x FP4 kernels. These share some generic NVFP4 quantization entry
-  # sources with the SM10x/11x block below; set_gencode_flags_for_srcs appends
-  # per-source flags, so shared files accumulate both SM12x and SM10x/11x
-  # gencodes when both families are requested.
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
-    cuda_archs_loose_intersection(FP4_SM120_ARCHS "12.0f" "${CUDA_ARCHS}")
-  else()
-    cuda_archs_loose_intersection(FP4_SM120_ARCHS "12.0a;12.1a" "${CUDA_ARCHS}")
-  endif()
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8 AND FP4_SM120_ARCHS)
-    set(FP4_SM120_SRCS
+  # sources with the SM10x/11x kernels below, so those sources get the gencodes
+  # of both families when both are requested.
+  optional_cuda_sources(nvfp4_sm120
+    ARCHS ${SM120_ARCHS}
+    SRCS
       "csrc/quantization/fp4/nvfp4_quant_kernels.cu"
       "csrc/quantization/fp4/activation_nvfp4_quant_fusion_kernels.cu"
       "csrc/quantization/fp4/nvfp4_experts_quant.cu"
       "csrc/quantization/fp4/nvfp4_scaled_mm_sm120_kernels.cu"
       "csrc/quantization/fp4/nvfp4_blockwise_moe_kernel.cu"
-      "csrc/nvfp4_kv_cache_kernels.cu")
-    set_gencode_flags_for_srcs(
-      SRCS "${FP4_SM120_SRCS}"
-      CUDA_ARCHS "${FP4_SM120_ARCHS}")
-    list(APPEND VLLM_STABLE_EXT_SRC "${FP4_SM120_SRCS}")
-    list(APPEND VLLM_GPU_FLAGS "-DENABLE_NVFP4_SM120=1")
-    list(APPEND VLLM_GPU_FLAGS "-DENABLE_CUTLASS_MOE_SM120=1")
-    message(STATUS "Building SM12x NVFP4 for archs: ${FP4_SM120_ARCHS}")
-  else()
-    message(STATUS "Not building SM12x NVFP4 as no compatible archs were found.")
-  endif()
+      "csrc/nvfp4_kv_cache_kernels.cu"
+    DEFINES ENABLE_NVFP4_SM120=1 ENABLE_CUTLASS_MOE_SM120=1
+  )
 
-  # SM10x/11x FP4 kernels. MXFP4 experts quantization is currently compiled
-  # only in this block; SM12x has separate NVFP4 matmul/MoE kernels above.
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
-    cuda_archs_loose_intersection(FP4_SM100_ARCHS "10.0f;10.7f;11.0f" "${CUDA_ARCHS}")
-  else()
-    cuda_archs_loose_intersection(FP4_SM100_ARCHS "10.0a;10.1a;10.3a" "${CUDA_ARCHS}")
-  endif()
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8 AND FP4_SM100_ARCHS)
-    set(FP4_SM100_SRCS
+  # SM10x/11x FP4 kernels. MXFP4 experts quantization is only built here, and
+  # only as unsupported stubs before CUDA 12.9.
+  optional_cuda_sources(nvfp4_mxfp4_sm100
+    ARCHS ${SM100_ARCHS}
+    SRCS
       "csrc/quantization/fp4/nvfp4_quant_kernels.cu"
       "csrc/quantization/fp4/activation_nvfp4_quant_fusion_kernels.cu"
       "csrc/quantization/fp4/nvfp4_experts_quant.cu"
@@ -1095,226 +789,99 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/quantization/fp4/mxfp4_experts_quant.cu"
       "csrc/quantization/fp4/mxfp4_blockwise_moe_kernel.cu"
       "csrc/nvfp4_kv_cache_kernels.cu"
-      "csrc/nvfp4_ds_mla_cache_kernels.cu")
-    if(NOT ${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.9)
-      message(STATUS
-        "Building mxfp4_experts_quant unsupported stubs because CUDA compiler version is not >= 12.9 (found ${CMAKE_CUDA_COMPILER_VERSION}).")
-    endif()
-    set_gencode_flags_for_srcs(
-      SRCS "${FP4_SM100_SRCS}"
-      CUDA_ARCHS "${FP4_SM100_ARCHS}")
-    list(APPEND VLLM_STABLE_EXT_SRC "${FP4_SM100_SRCS}")
-    list(APPEND VLLM_GPU_FLAGS "-DENABLE_NVFP4_SM100=1")
-    list(APPEND VLLM_GPU_FLAGS "-DENABLE_CUTLASS_MOE_SM100=1")
-    message(STATUS "Building SM10x/11x NVFP4/MXFP4 for archs: ${FP4_SM100_ARCHS}")
-  else()
-    message(STATUS "Not building SM10x/11x NVFP4/MXFP4 as no compatible archs were found.")
-  endif()
+      "csrc/nvfp4_ds_mla_cache_kernels.cu"
+    DEFINES ENABLE_NVFP4_SM100=1 ENABLE_CUTLASS_MOE_SM100=1
+  )
 
-  #
-  # W4A8 kernels (moved from _C to _C_stable_libtorch)
-  #
+  optional_cuda_sources(w4a8
+    ARCHS 12.0: 9.0a
+    SRCS
+      "csrc/quantization/cutlass_w4a8/w4a8_mm_entry.cu"
+      "csrc/quantization/cutlass_w4a8/w4a8_grouped_mm_entry.cu"
+      "csrc/quantization/cutlass_w4a8/w4a8_utils.cu"
+  )
 
-  # Only build W4A8 kernels if we are building for something compatible with sm90a
-  cuda_archs_loose_intersection(W4A8_ARCHS "9.0a" "${CUDA_ARCHS}")
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.0 AND W4A8_ARCHS)
-    set(W4A8_SRCS
-       "csrc/quantization/cutlass_w4a8/w4a8_mm_entry.cu"
-       "csrc/quantization/cutlass_w4a8/w4a8_grouped_mm_entry.cu"
-       "csrc/quantization/cutlass_w4a8/w4a8_utils.cu"
-       )
+  # Runtime dispatch is gated in vllm/v1/attention/backends/mla/cutlass_mla.py.
+  optional_cuda_sources(cutlass_mla
+    ARCHS ${SM100_ARCHS}
+    SRCS "csrc/attention/mla/sm100_cutlass_mla_kernel.cu"
+    INCLUDE_DIRECTORIES
+      "${CUTLASS_DIR}/examples/77_blackwell_fmha"
+      "${CUTLASS_DIR}/examples/common"
+  )
 
-    set_gencode_flags_for_srcs(
-      SRCS "${W4A8_SRCS}"
-      CUDA_ARCHS "${W4A8_ARCHS}")
+  optional_cuda_sources(fused_kda_decode
+    ARCHS 13.0: 9.0a 10.0f 12.0f
+    SRCS "csrc/kimi_k3/fused_kda_decode_kernel.cu"
+    DEFINES VLLM_ENABLE_FUSED_KDA_DECODE=1
+    COMPILE_OPTIONS --use_fast_math
+  )
 
-    list(APPEND VLLM_STABLE_EXT_SRC "${W4A8_SRCS}")
-
-    message(STATUS "Building W4A8 kernels for archs: ${W4A8_ARCHS}")
-  else()
-    if (NOT ${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.0
-        AND W4A8_ARCHS)
-      message(STATUS "Not building W4A8 kernels as CUDA Compiler version is "
-                     "not >= 12.0, we recommend upgrading to CUDA 12.0 or "
-                     "later if you intend on running w4a16 quantized models on "
-                     "Hopper.")
-    else()
-      message(STATUS "Not building W4A8 kernels as no compatible archs "
-                     "found in CUDA target architectures")
-    endif()
-  endif()
-
-  # CUTLASS MLA Archs and flags.
-  # Runtime dispatch is gated in
-  # vllm/v1/attention/backends/mla/cutlass_mla.py.
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
-    cuda_archs_loose_intersection(MLA_ARCHS "10.0f;10.7f;11.0f" "${CUDA_ARCHS}")
-  else()
-    cuda_archs_loose_intersection(MLA_ARCHS "10.0a;10.1a;10.3a" "${CUDA_ARCHS}")
-  endif()
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8 AND MLA_ARCHS)
-    set(CUTLASS_MLA_SRCS
-      "csrc/attention/mla/sm100_cutlass_mla_kernel.cu")
-    set_gencode_flags_for_srcs(
-      SRCS "${CUTLASS_MLA_SRCS}"
-      CUDA_ARCHS "${MLA_ARCHS}")
-    list(APPEND VLLM_STABLE_EXT_SRC "${CUTLASS_MLA_SRCS}")
-    list(APPEND VLLM_GPU_FLAGS "-DENABLE_CUTLASS_MLA=1")
-    # Add MLA-specific include directories only to MLA source files
-    set_source_files_properties(${CUTLASS_MLA_SRCS}
-      PROPERTIES INCLUDE_DIRECTORIES "${CUTLASS_DIR}/examples/77_blackwell_fmha;${CUTLASS_DIR}/examples/common")
-    message(STATUS "Building CUTLASS MLA for archs: ${MLA_ARCHS}")
-  else()
-    message(STATUS "Not building CUTLASS MLA as no compatible archs were found.")
-    # clear MLA_ARCHS
-    set(MLA_ARCHS)
-  endif()
-
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
-    cuda_archs_loose_intersection(FUSED_KDA_DECODE_ARCHS
-      "9.0a;10.0f;12.0f" "${CUDA_ARCHS}")
-    cuda_archs_loose_intersection(FUSED_GDN_DECODE_ARCHS
-      "8.0;8.6;8.9;9.0a;10.0f;11.0f;12.0f" "${CUDA_ARCHS}")
-  else()
-    # The fused GDN decode kernel needs only cp.async and BF16 math. Only the
-    # family-specific targets (10.0f, 11.0f, 12.0f) need CUDA >= 13.0.
-    cuda_archs_loose_intersection(FUSED_GDN_DECODE_ARCHS
-      "8.0;8.6;8.9;9.0a" "${CUDA_ARCHS}")
-  endif()
-  if(FUSED_KDA_DECODE_ARCHS)
-    set(FUSED_KDA_DECODE_SRC
-      "csrc/kimi_k3/fused_kda_decode_kernel.cu")
-    set_gencode_flags_for_srcs(
-      SRCS "${FUSED_KDA_DECODE_SRC}"
-      CUDA_ARCHS "${FUSED_KDA_DECODE_ARCHS}")
-    set_property(SOURCE ${FUSED_KDA_DECODE_SRC} APPEND PROPERTY
-      COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>")
-    list(APPEND VLLM_STABLE_EXT_SRC "${FUSED_KDA_DECODE_SRC}")
-    message(STATUS
-      "Building fused KDA decode for archs: ${FUSED_KDA_DECODE_ARCHS}")
-  endif()
-  if(FUSED_GDN_DECODE_ARCHS)
-    set(FUSED_GDN_DECODE_SRC
+  # The fused GDN decode kernel needs only cp.async and BF16 math; only its
+  # family-specific targets need CUDA 13.0.
+  optional_cuda_sources(fused_gdn_decode
+    ARCHS
+      8.0 8.6 8.9 9.0a
+      13.0: 10.0f 11.0f 12.0f
+    SRCS
       "csrc/gdn/fused_gdn_decode_kernel.cu"
-      "csrc/gdn/fused_gdn_decode_16bit_kernel.cu")
-    set_gencode_flags_for_srcs(
-      SRCS "${FUSED_GDN_DECODE_SRC}"
-      CUDA_ARCHS "${FUSED_GDN_DECODE_ARCHS}")
-    set_property(SOURCE ${FUSED_GDN_DECODE_SRC} APPEND PROPERTY
-      COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>")
-    list(APPEND VLLM_STABLE_EXT_SRC "${FUSED_GDN_DECODE_SRC}")
-    message(STATUS
-      "Building fused GDN decode for archs: ${FUSED_GDN_DECODE_ARCHS}")
-  endif()
+      "csrc/gdn/fused_gdn_decode_16bit_kernel.cu"
+    DEFINES VLLM_ENABLE_FUSED_GDN_DECODE=1
+    COMPILE_OPTIONS --use_fast_math
+  )
 
   # Beam's kernels use NVLink multicast and thread-block clusters. Their norms
   # must not contract into FMAs to keep the FP32 boundary exact.
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
-    cuda_archs_loose_intersection(BEAM_KERNEL_ARCHS
-      "9.0a;10.0f;10.3f" "${CUDA_ARCHS}")
-  else()
-    cuda_archs_loose_intersection(BEAM_KERNEL_ARCHS
-      "9.0a;10.0a;10.3a" "${CUDA_ARCHS}")
-  endif()
-  if(BEAM_KERNEL_ARCHS)
-    set(BEAM_KERNEL_SRCS "csrc/beam/allreduce_norm.cu")
-    set_gencode_flags_for_srcs(
-      SRCS "${BEAM_KERNEL_SRCS}"
-      CUDA_ARCHS "${BEAM_KERNEL_ARCHS}")
-    set_property(SOURCE ${BEAM_KERNEL_SRCS} APPEND PROPERTY
-      COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>")
-    list(APPEND VLLM_STABLE_EXT_SRC "${BEAM_KERNEL_SRCS}")
-    message(STATUS "Building Beam kernels for archs: ${BEAM_KERNEL_ARCHS}")
-  endif()
+  optional_cuda_sources(beam
+    ARCHS 9.0a 10.0af 10.3af
+    SRCS "csrc/beam/allreduce_norm.cu"
+    DEFINES VLLM_ENABLE_BEAM_KERNELS=1
+    COMPILE_OPTIONS --fmad=false
+  )
 
   # Inkling2's fused all-reduce uses NVLink multicast and thread-block
   # clusters. The mixes and norms of its kernels must not contract into FMAs.
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
-    cuda_archs_loose_intersection(INKLING2_KERNEL_ARCHS
-      "9.0a;10.0f;10.3f" "${CUDA_ARCHS}")
-  else()
-    cuda_archs_loose_intersection(INKLING2_KERNEL_ARCHS
-      "9.0a;10.0a;10.3a" "${CUDA_ARCHS}")
-  endif()
-  if(INKLING2_KERNEL_ARCHS)
-    set(INKLING2_KERNEL_SRCS
+  optional_cuda_sources(inkling2
+    ARCHS 9.0a 10.0af 10.3af
+    SRCS
       "csrc/inkling2/allreduce_conv_mix.cu"
       "csrc/inkling2/conv_mix.cu"
-      "csrc/inkling2/seq_parallel.cu")
-    set_gencode_flags_for_srcs(
-      SRCS "${INKLING2_KERNEL_SRCS}"
-      CUDA_ARCHS "${INKLING2_KERNEL_ARCHS}")
-    set_property(SOURCE ${INKLING2_KERNEL_SRCS} APPEND PROPERTY
-      COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>")
-    list(APPEND VLLM_STABLE_EXT_SRC "${INKLING2_KERNEL_SRCS}")
-    message(STATUS
-      "Building Inkling2 kernels for archs: ${INKLING2_KERNEL_ARCHS}")
-  endif()
+      "csrc/inkling2/seq_parallel.cu"
+    DEFINES VLLM_ENABLE_INKLING2_KERNELS=1
+    COMPILE_OPTIONS --fmad=false
+  )
 
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
-    cuda_archs_loose_intersection(KIMI_K3_ATTN_RES_ARCHS
-      "10.0f" "${CUDA_ARCHS}")
-  endif()
-  if(KIMI_K3_ATTN_RES_ARCHS)
-    set(KIMI_K3_ATTN_RES_SRC
-      "csrc/kimi_k3/attn_res_kernel.cu")
-    set_gencode_flags_for_srcs(
-      SRCS "${KIMI_K3_ATTN_RES_SRC}"
-      CUDA_ARCHS "${KIMI_K3_ATTN_RES_ARCHS}")
-    set_property(SOURCE ${KIMI_K3_ATTN_RES_SRC} APPEND PROPERTY
-      COMPILE_OPTIONS
-      "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;--expt-extended-lambda;--use_fast_math>")
-    list(APPEND VLLM_STABLE_EXT_SRC "${KIMI_K3_ATTN_RES_SRC}")
-    message(STATUS
-      "Building Kimi K3 AttnRes for archs: ${KIMI_K3_ATTN_RES_ARCHS}")
-  endif()
+  optional_cuda_sources(kimi_k3_attn_res
+    ARCHS 13.0: 10.0f
+    SRCS "csrc/kimi_k3/attn_res_kernel.cu"
+    DEFINES VLLM_ENABLE_KIMI_K3_ATTN_RES=1
+    COMPILE_OPTIONS
+      --expt-relaxed-constexpr --expt-extended-lambda --use_fast_math
+  )
 
   # Qwen4Exp HyperConnection up projection + gate mix (tcgen05).
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
-    cuda_archs_loose_intersection(QWEN4_EXP_HC_UP_GATE_MIX_ARCHS
-      "10.0f" "${CUDA_ARCHS}")
-  endif()
-  if(QWEN4_EXP_HC_UP_GATE_MIX_ARCHS)
-    set(QWEN4_EXP_HC_UP_GATE_MIX_SRC
-      "csrc/qwen4_exp/hc_up_gate_mix.cu"
-      "csrc/qwen4_exp/hc_down_silu.cu")
-    set_gencode_flags_for_srcs(
-      SRCS "${QWEN4_EXP_HC_UP_GATE_MIX_SRC}"
-      CUDA_ARCHS "${QWEN4_EXP_HC_UP_GATE_MIX_ARCHS}")
-    list(APPEND VLLM_STABLE_EXT_SRC "${QWEN4_EXP_HC_UP_GATE_MIX_SRC}")
-    message(STATUS "Building Qwen4Exp HC SM100 kernels for archs: "
-      "${QWEN4_EXP_HC_UP_GATE_MIX_ARCHS}")
-  endif()
+  optional_cuda_sources(qwen4_exp_hc
+    ARCHS 13.0: 10.0f
+    SRCS "csrc/qwen4_exp/hc_up_gate_mix.cu" "csrc/qwen4_exp/hc_down_silu.cu"
+    DEFINES VLLM_ENABLE_QWEN4_EXP_HC_UP_GATE_MIX=1
+  )
 
-  # Hadacore kernels
-  cuda_archs_loose_intersection(HADACORE_ARCHS "8.0+PTX;9.0+PTX" "${CUDA_ARCHS}")
-  if(HADACORE_ARCHS)
-    set(HADACORE_SRCS "csrc/quantization/hadamard/hadacore/hadamard_transform_cuda.cu")
-    set_gencode_flags_for_srcs(
-      SRCS "${HADACORE_SRCS}"
-      CUDA_ARCHS "${HADACORE_ARCHS}")
-    list(APPEND VLLM_STABLE_EXT_SRC "${HADACORE_SRCS}")
-    message(STATUS "Building hadacore")
-  endif()
+  optional_cuda_sources(hadacore
+    ARCHS 8.0+PTX 9.0+PTX
+    SRCS "csrc/quantization/hadamard/hadacore/hadamard_transform_cuda.cu"
+  )
 
   # Fused MQA logits + top-k prefill kernel (SM100 family). It compiles against
   # DeepGEMM's headers, so DeepGEMM is fetched here.
   include(cmake/external_projects/deepgemm.cmake)
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.9)
-    cuda_archs_loose_intersection(FUSED_MQA_TOPK_ARCHS "10.0f" "${CUDA_ARCHS}")
-  endif()
-  if(FUSED_MQA_TOPK_ARCHS)
-    set(FUSED_MQA_TOPK_SRC "csrc/attention/dsa/fused_mqa_topk/fused_mqa_topk.cu")
-    set_gencode_flags_for_srcs(
-      SRCS "${FUSED_MQA_TOPK_SRC}"
-      CUDA_ARCHS "${FUSED_MQA_TOPK_ARCHS}")
-    set_property(SOURCE ${FUSED_MQA_TOPK_SRC} APPEND PROPERTY INCLUDE_DIRECTORIES
+  optional_cuda_sources(fused_mqa_topk
+    ARCHS 12.9: 10.0f
+    SRCS "csrc/attention/dsa/fused_mqa_topk/fused_mqa_topk.cu"
+    DEFINES VLLM_ENABLE_FUSED_MQA_TOPK=1
+    INCLUDE_DIRECTORIES
       "${deepgemm_SOURCE_DIR}/deep_gemm/include"
-      "${deepgemm_SOURCE_DIR}/third-party/cutlass/include")
-    list(APPEND VLLM_STABLE_EXT_SRC "${FUSED_MQA_TOPK_SRC}")
-    message(STATUS
-      "Building fused MQA top-k for archs: ${FUSED_MQA_TOPK_ARCHS}")
-  endif()
+      "${deepgemm_SOURCE_DIR}/third-party/cutlass/include"
+  )
 
   # if CUDA endif
   endif()
@@ -1334,6 +901,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       set(FUSED_KDA_DECODE_HIP_SRC
         "csrc/kimi_k3/fused_kda_decode_kernel_rocm.cu")
       list(APPEND VLLM_STABLE_EXT_SRC "${FUSED_KDA_DECODE_HIP_SRC}")
+      list(APPEND VLLM_STABLE_EXT_DEFINES VLLM_ENABLE_FUSED_KDA_DECODE=1)
       message(STATUS
         "Building fused KDA decode for HIP archs: ${FUSED_KDA_DECODE_HIP_ARCHS}")
     endif()
@@ -1344,6 +912,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       set(FUSED_KDA_CHUNK_HIP_SRC
         "csrc/kimi_k3/fused_kda_chunk_kernel_rocm.cu")
       list(APPEND VLLM_STABLE_EXT_SRC "${FUSED_KDA_CHUNK_HIP_SRC}")
+      list(APPEND VLLM_STABLE_EXT_DEFINES VLLM_ENABLE_FUSED_KDA_CHUNK=1)
       message(STATUS
         "Building fused KDA chunk for HIP archs: ${FUSED_KDA_CHUNK_HIP_ARCHS}")
     endif()
@@ -1367,56 +936,16 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   # _C_stable_libtorch is abi compatible with PyTorch >= TORCH_TARGET_VERSION
   # which is currently set to 2.11.
   target_compile_definitions(_C_stable_libtorch PRIVATE
-    TORCH_TARGET_VERSION=0x020B000000000000ULL)
+    TORCH_TARGET_VERSION=0x020B000000000000ULL ${VLLM_STABLE_EXT_DEFINES})
 
   # Needed to use cuda/hip APIs from C-shim
   if(VLLM_GPU_LANG STREQUAL "CUDA")
     target_compile_definitions(_C_stable_libtorch PRIVATE USE_CUDA)
-    if(COOPERATIVE_TOPK_ARCHS)
-      target_compile_definitions(_C_stable_libtorch PRIVATE
-        VLLM_ENABLE_COOPERATIVE_TOPK=1)
-    endif()
-    if(FUSED_KDA_DECODE_ARCHS)
-      target_compile_definitions(_C_stable_libtorch PRIVATE
-        VLLM_ENABLE_FUSED_KDA_DECODE=1)
-    endif()
-    if(FUSED_MQA_TOPK_ARCHS)
-      target_compile_definitions(_C_stable_libtorch PRIVATE
-        VLLM_ENABLE_FUSED_MQA_TOPK=1)
-    endif()
-    if(FUSED_GDN_DECODE_ARCHS)
-      target_compile_definitions(_C_stable_libtorch PRIVATE
-        VLLM_ENABLE_FUSED_GDN_DECODE=1)
-    endif()
-    if(KIMI_K3_ATTN_RES_ARCHS)
-      target_compile_definitions(_C_stable_libtorch PRIVATE
-        VLLM_ENABLE_KIMI_K3_ATTN_RES=1)
-    endif()
-    if(QWEN4_EXP_HC_UP_GATE_MIX_ARCHS)
-      target_compile_definitions(_C_stable_libtorch PRIVATE
-        VLLM_ENABLE_QWEN4_EXP_HC_UP_GATE_MIX=1)
-    endif()
-    if(BEAM_KERNEL_ARCHS)
-      target_compile_definitions(_C_stable_libtorch PRIVATE
-        VLLM_ENABLE_BEAM_KERNELS=1)
-    endif()
-    if(INKLING2_KERNEL_ARCHS)
-      target_compile_definitions(_C_stable_libtorch PRIVATE
-        VLLM_ENABLE_INKLING2_KERNELS=1)
-    endif()
     # Needed by CUTLASS kernels
     target_compile_definitions(_C_stable_libtorch PRIVATE
       CUTLASS_ENABLE_DIRECT_CUDA_DRIVER_CALL=1)
   elseif(VLLM_GPU_LANG STREQUAL "HIP")
     target_compile_definitions(_C_stable_libtorch PRIVATE USE_ROCM)
-    if(FUSED_KDA_DECODE_HIP_SRC)
-      target_compile_definitions(_C_stable_libtorch PRIVATE
-        VLLM_ENABLE_FUSED_KDA_DECODE=1)
-    endif()
-    if(FUSED_KDA_CHUNK_HIP_SRC)
-      target_compile_definitions(_C_stable_libtorch PRIVATE
-        VLLM_ENABLE_FUSED_KDA_CHUNK=1)
-    endif()
   endif()
 
   # On ROCm, _C_stable_libtorch calls raw HIP APIs (e.g. hipGetDevice in
@@ -1509,103 +1038,47 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
   list(APPEND VLLM_MOE_EXT_SRC "${VLLM_MOE_WNA16_SRC}")
 
   # Rubin LUT-B MoE GEMM; tcgen05 decompress::lut::b needs CUDA 13.4.
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.4)
-    cuda_archs_loose_intersection(LUT_B_MOE_ARCHS "10.7f" "${CUDA_ARCHS}")
-  endif()
-  if(LUT_B_MOE_ARCHS)
-    set(LUT_B_MOE_SRC "csrc/moe/lut_b_moe_sm107.cu")
-    set_gencode_flags_for_srcs(
-      SRCS "${LUT_B_MOE_SRC}"
-      CUDA_ARCHS "${LUT_B_MOE_ARCHS}")
-    list(APPEND VLLM_MOE_EXT_SRC "${LUT_B_MOE_SRC}")
-    message(STATUS "Building LUT-B MoE for archs: ${LUT_B_MOE_ARCHS}")
-  endif()
-  # moe marlin arches
-  cuda_archs_loose_intersection(MARLIN_MOE_ARCHS "8.0+PTX" "${CUDA_ARCHS}")
-  # moe marlin has limited support for turing
-  cuda_archs_loose_intersection(MARLIN_MOE_SM75_ARCHS "7.5" "${CUDA_ARCHS}")
-  # moe marlin arches for other files
-  cuda_archs_loose_intersection(MARLIN_MOE_OTHER_ARCHS "7.5;8.0+PTX" "${CUDA_ARCHS}")
-  if (MARLIN_MOE_OTHER_ARCHS)
+  optional_cuda_sources(lut_b_moe
+    ARCHS 13.4: 10.7f
+    SRCS "csrc/moe/lut_b_moe_sm107.cu"
+    EXT VLLM_MOE_EXT
+    DEFINES VLLM_ENABLE_LUT_B_MOE=1
+  )
 
-    #
-    # For the Marlin MOE kernels we automatically generate sources for various
-    # preselected input type pairs and schedules.
-    # Generate sources:
-    set(MOE_MARLIN_GEN_SCRIPT
-      ${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/marlin/generate_kernels.py)
-    file(MD5 ${MOE_MARLIN_GEN_SCRIPT} MOE_MARLIN_GEN_SCRIPT_HASH)
+  cuda_archs_for_compiler(MARLIN_MOE_OTHER_ARCHS "${CUDA_ARCHS}" 7.5 8.0+PTX)
+  if(MARLIN_MOE_OTHER_ARCHS)
+    # Sources are generated for preselected input type pairs and schedules.
     list(JOIN CUDA_ARCHS "," CUDA_ARCHS_STR)
-    set(MOE_MARLIN_GEN_SCRIPT_HASH_AND_ARCH "${MOE_MARLIN_GEN_SCRIPT_HASH}(ARCH:${CUDA_ARCHS_STR})")
-
-    message(STATUS "Marlin MOE generation script hash with arch: ${MOE_MARLIN_GEN_SCRIPT_HASH_AND_ARCH}")
-    message(STATUS "Last run Marlin MOE generate script hash with arch: $CACHE{MOE_MARLIN_GEN_SCRIPT_HASH_AND_ARCH}")
-
-    if (NOT DEFINED CACHE{MOE_MARLIN_GEN_SCRIPT_HASH_AND_ARCH}
-        OR NOT $CACHE{MOE_MARLIN_GEN_SCRIPT_HASH_AND_ARCH} STREQUAL ${MOE_MARLIN_GEN_SCRIPT_HASH_AND_ARCH})
-      execute_process(
-        COMMAND ${CMAKE_COMMAND} -E env
-        PYTHONPATH=$ENV{PYTHONPATH}
-          ${Python_EXECUTABLE} ${MOE_MARLIN_GEN_SCRIPT} ${CUDA_ARCHS_STR}
-          ${CMAKE_CURRENT_SOURCE_DIR}/csrc/moe/marlin_moe_wna16
-        RESULT_VARIABLE moe_marlin_generation_result
-        OUTPUT_VARIABLE moe_marlin_generation_output
-        OUTPUT_FILE ${CMAKE_CURRENT_BINARY_DIR}/moe_marlin_generation.log
-        ERROR_FILE ${CMAKE_CURRENT_BINARY_DIR}/moe_marlin_generation.log
-      )
-
-      if (NOT moe_marlin_generation_result EQUAL 0)
-        message(FATAL_ERROR "Marlin MOE generation failed."
-                            " Result: \"${moe_marlin_generation_result}\""
-                            "\nCheck the log for details: "
-                            "${CMAKE_CURRENT_BINARY_DIR}/moe_marlin_generation.log")
-      else()
-        set(MOE_MARLIN_GEN_SCRIPT_HASH_AND_ARCH ${MOE_MARLIN_GEN_SCRIPT_HASH_AND_ARCH}
-            CACHE STRING "Last run Marlin MOE generate script hash" FORCE)
-        message(STATUS "Marlin MOE generation completed successfully.")
-      endif()
-    else()
-      message(STATUS "Marlin MOE generation script has not changed, skipping generation.")
-    endif()
-
-    if (MARLIN_MOE_ARCHS)
-      file(GLOB MARLIN_MOE_SRC "csrc/moe/marlin_moe_wna16/sm80_kernel_*.cu")
-      set_gencode_flags_for_srcs(
-        SRCS "${MARLIN_MOE_SRC}"
-        CUDA_ARCHS "${MARLIN_MOE_ARCHS}")
-      if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8)
-        set_source_files_properties(${MARLIN_MOE_SRC}
-          PROPERTIES COMPILE_FLAGS "-static-global-template-stub=false")
-      endif()
-      list(APPEND VLLM_MOE_EXT_SRC ${MARLIN_MOE_SRC})
-    endif()
-
-    if (MARLIN_MOE_SM75_ARCHS)
-      file(GLOB MARLIN_MOE_SM75_SRC "csrc/moe/marlin_moe_wna16/sm75_kernel_*.cu")
-      set_gencode_flags_for_srcs(
-        SRCS "${MARLIN_MOE_SM75_SRC}"
-        CUDA_ARCHS "${MARLIN_MOE_SM75_ARCHS}")
-      if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8)
-        set_source_files_properties(${MARLIN_MOE_SM75_SRC}
-          PROPERTIES COMPILE_FLAGS "-static-global-template-stub=false")
-      endif()
-      list(APPEND VLLM_MOE_EXT_SRC ${MARLIN_MOE_SM75_SRC})
-    endif()
-
-    set(MARLIN_MOE_OTHER_SRC "csrc/moe/marlin_moe_wna16/ops.cu")
-    set_gencode_flags_for_srcs(
-      SRCS "${MARLIN_MOE_OTHER_SRC}"
-      CUDA_ARCHS "${MARLIN_MOE_OTHER_ARCHS}")
+    generate_cuda_sources(moe_marlin
+      "${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/marlin/generate_kernels.py"
+      ARGS ${CUDA_ARCHS_STR}
+        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/moe/marlin_moe_wna16")
     if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8)
-      set_source_files_properties(${MARLIN_MOE_OTHER_SRC}
-        PROPERTIES COMPILE_FLAGS "-static-global-template-stub=false")
+      set(MARLIN_COMPILE_OPTIONS "-static-global-template-stub=false")
     endif()
-    list(APPEND VLLM_MOE_EXT_SRC "${MARLIN_MOE_OTHER_SRC}")
-
-    message(STATUS "Building Marlin MOE kernels for archs: ${MARLIN_MOE_OTHER_ARCHS}")
+    file(GLOB MARLIN_MOE_SRCS "csrc/moe/marlin_moe_wna16/sm80_kernel_*.cu")
+    optional_cuda_sources(marlin_moe
+      ARCHS 8.0+PTX
+      SRCS ${MARLIN_MOE_SRCS}
+      EXT VLLM_MOE_EXT
+      COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
+    )
+    file(GLOB MARLIN_MOE_SM75_SRCS "csrc/moe/marlin_moe_wna16/sm75_kernel_*.cu")
+    optional_cuda_sources(marlin_moe_sm75
+      ARCHS 7.5
+      SRCS ${MARLIN_MOE_SM75_SRCS}
+      EXT VLLM_MOE_EXT
+      COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
+    )
+    optional_cuda_sources(marlin_moe_ops
+      ARCHS 7.5 8.0+PTX
+      SRCS "csrc/moe/marlin_moe_wna16/ops.cu"
+      EXT VLLM_MOE_EXT
+      COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
+    )
   else()
-    message(STATUS "Not building Marlin MOE kernels as no compatible archs found"
-                   " in CUDA target architectures")
+    message(STATUS "Not building Marlin MoE kernels: no supported archs in "
+                   "${CUDA_ARCHS}")
   endif()
 endif()
 
@@ -1627,15 +1100,11 @@ define_extension_target(
 # _moe_C_stable_libtorch is abi compatible with PyTorch >= TORCH_TARGET_VERSION
 # which is currently set to 2.11.
 target_compile_definitions(_moe_C_stable_libtorch PRIVATE
-  TORCH_TARGET_VERSION=0x020B000000000000ULL)
+  TORCH_TARGET_VERSION=0x020B000000000000ULL ${VLLM_MOE_EXT_DEFINES})
 
 # Needed to use cuda/hip APIs from C-shim
 if(VLLM_GPU_LANG STREQUAL "CUDA")
   target_compile_definitions(_moe_C_stable_libtorch PRIVATE USE_CUDA)
-  if(LUT_B_MOE_ARCHS)
-    target_compile_definitions(_moe_C_stable_libtorch PRIVATE
-      VLLM_ENABLE_LUT_B_MOE=1)
-  endif()
   # Needed by CUTLASS kernels
   target_compile_definitions(_moe_C_stable_libtorch PRIVATE
     CUTLASS_ENABLE_DIRECT_CUDA_DRIVER_CALL=1)
