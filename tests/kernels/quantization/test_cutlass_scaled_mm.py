@@ -658,7 +658,7 @@ def test_cutlass_group_gemm_unsupported_on_sm110():
 
 
 @pytest.mark.parametrize("num_experts", [8, 64])
-@pytest.mark.parametrize("small_m", [False, True])
+@pytest.mark.parametrize("rows", ["random", "small_m", "large_n"])
 @pytest.mark.parametrize("per_act_token", [True, False])
 @pytest.mark.parametrize("per_out_ch", [True, False])
 @pytest.mark.parametrize("use_bias", [False])
@@ -670,13 +670,14 @@ def test_cutlass_group_gemm_unsupported_on_sm110():
 )
 def test_cutlass_fp8_group_gemm(
     num_experts: int,
-    small_m: bool,
+    rows: str,
     per_act_token: bool,
     per_out_ch: bool,
     use_bias: bool,
 ):
     """`small_m` keeps the total rows within the swap-AB threshold, with some
-    experts receiving no rows, so the swapped kernels run."""
+    experts receiving no rows, so the swapped kernels run. `large_n` uses
+    n = 8192 and at least 8192 rows, which select the wide-weight tiles."""
     # Device and dtype setup
     device = "cuda"
     out_dtype = torch.half
@@ -697,12 +698,14 @@ def test_cutlass_fp8_group_gemm(
 
     alignment = 16  # 128 // 8
     # For variation, each group has dimensions
-    n_g = alignment * random.randint(1, 64)
+    n_g = 8192 if rows == "large_n" else alignment * random.randint(1, 64)
     k_g = alignment * random.randint(1, 64)
     max_small_m = _swap_ab_threshold() // num_experts
     for g in range(num_experts):
-        if small_m:
+        if rows == "small_m":
             m_g = random.randint(int(g == 0), max_small_m)
+        elif rows == "large_n":
+            m_g = 8192 // num_experts + alignment * random.randint(0, 8)
         else:
             m_g = alignment * random.randint(1, 64)
 

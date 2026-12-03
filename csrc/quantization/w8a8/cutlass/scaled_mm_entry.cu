@@ -353,7 +353,7 @@ void cutlass_moe_mm(torch::stable::Tensor& out_tensors,
   STD_TORCH_CHECK_NOT_IMPLEMENTED(
       false,
       "No compiled cutlass_scaled_mm for CUDA device capability: ", version_num,
-      ". Required capability: 90 or 100");
+      ". Required capability: 90, 100, or 120");
 }
 
 void get_cutlass_moe_mm_data(

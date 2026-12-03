@@ -53,6 +53,9 @@ class TritonOrCutlassExperts(FallbackExperts):
             fallback_experts=TritonExperts(moe_config, quant_config),
         )
 
+    def _use_triton(self, num_tokens: int) -> bool:
+        return self.triton_max_tokens > 0 and num_tokens <= self.triton_max_tokens
+
     @staticmethod
     def get_clses() -> tuple[
         type[mk.FusedMoEExpertsModular],
@@ -71,7 +74,7 @@ class TritonOrCutlassExperts(FallbackExperts):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         activation: MoEActivation,
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
-        if self.triton_max_tokens >= M:
+        if self._use_triton(M):
             return self.fallback_experts.workspace_shapes(
                 M,
                 N,
@@ -100,7 +103,7 @@ class TritonOrCutlassExperts(FallbackExperts):
         w1: torch.Tensor,
         w2: torch.Tensor,
     ) -> mk.FusedMoEExpertsModular:
-        if hidden_states.shape[0] <= self.triton_max_tokens:
+        if self._use_triton(hidden_states.shape[0]):
             return self.fallback_experts
         else:
             return self.experts

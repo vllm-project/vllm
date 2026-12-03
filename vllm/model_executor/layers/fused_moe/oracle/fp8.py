@@ -144,10 +144,10 @@ def _get_priority_backends(
             (Fp8MoeBackend.VLLM_CUTLASS, Fp8MoeBackend.TRITON),
             (Fp8MoeBackend.BATCHED_VLLM_CUTLASS, Fp8MoeBackend.BATCHED_TRITON),
         ):
-            _AVAILABLE_BACKENDS.remove(triton_backend)
-            _AVAILABLE_BACKENDS.insert(
-                _AVAILABLE_BACKENDS.index(cutlass_backend), triton_backend
-            )
+            cutlass_idx = _AVAILABLE_BACKENDS.index(cutlass_backend)
+            if _AVAILABLE_BACKENDS.index(triton_backend) > cutlass_idx:
+                _AVAILABLE_BACKENDS.remove(triton_backend)
+                _AVAILABLE_BACKENDS.insert(cutlass_idx, triton_backend)
 
     if current_platform.is_xpu():
         # XPU platform supports TritonExperts and XPUExpertsFp8,
