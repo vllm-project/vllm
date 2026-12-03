@@ -17,10 +17,12 @@ from typing import TYPE_CHECKING
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.utils.flashinfer import has_flashinfer_batch_invariant_kda
+from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadata
 from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionBackend,
@@ -34,6 +36,7 @@ from vllm.v1.attention.backends.recoverssm_metadata import (
 )
 from vllm.v1.attention.backends.utils import (
     NULL_BLOCK_ID,
+    PAD_SLOT_ID,
     compute_causal_conv1d_metadata,
     split_decodes_and_prefills,
 )
@@ -180,6 +183,10 @@ class KimiK3KDAMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
     recoverssm_context: "KDARecoverSSMCommitContext | None" = field(
         default=None, repr=False, compare=False
     )
+    bi_ssm_state_indices: torch.Tensor | None = None
+    bi_prefill_lens_cpu: list[int] | None = None
+    bi_prefill_fresh_mask_cpu: torch.Tensor | None = None
+    bi_prefill_open_counts_cpu: list[int] | None = None
 
     def commit_recoverssm_state(
         self, num_accepted_tokens: torch.Tensor
@@ -237,6 +244,25 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
             and additional_config.get("kda_prefill_backend") == "flashinfer"
         )
         self.use_recoverssm = vllm_config.cache_config.use_kda_recoverssm
+        self.batch_invariant = bool(envs.VLLM_BATCH_INVARIANT)
+        self.bi_ssm_state_indices_cpu: torch.Tensor | None = None
+        self.bi_ssm_state_indices_gpu: torch.Tensor | None = None
+        if self.batch_invariant:
+            max_bi_reqs = max(
+                vllm_config.scheduler_config.max_num_seqs,
+                self.decode_cudagraph_max_bs,
+            )
+            self.bi_ssm_state_indices_cpu = torch.empty(
+                (max_bi_reqs,),
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=PIN_MEMORY and device.type == "cuda",
+            )
+            self.bi_ssm_state_indices_gpu = torch.empty(
+                (max_bi_reqs,),
+                dtype=torch.int32,
+                device=device,
+            )
         self.spec_state_slots = 1 if self.use_recoverssm else self.num_spec + 1
         self.recoverssm_num_accepted_tokens: torch.Tensor | None = None
         self.recoverssm_context: KDARecoverSSMCommitContext | None = None
@@ -620,6 +646,73 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
             else None
         )
 
+        bi_ssm_state_indices = None
+        bi_prefill_lens_cpu = None
+        bi_prefill_fresh_mask_cpu = None
+        bi_prefill_open_counts_cpu = None
+        if self.batch_invariant and num_spec_decodes == 0:
+            assert m.seq_lens_cpu_upper_bound is not None
+            assert non_spec_state_indices_tensor is not None
+            query_lens_cpu = query_start_loc_cpu.diff()
+            num_active = int((query_lens_cpu[: num_decodes + num_prefills] > 0).sum())
+            target_len = batch_size if num_prefills == 0 else num_active
+            if (
+                self.bi_ssm_state_indices_cpu is not None
+                and self.bi_ssm_state_indices_gpu is not None
+                and target_len <= self.bi_ssm_state_indices_gpu.shape[0]
+            ):
+                gpu_buf = self.bi_ssm_state_indices_gpu[:target_len]
+                if m.req_idx is not None:
+                    num_bi_reqs = min(num_active, len(m.req_idx))
+                    cpu_buf = self.bi_ssm_state_indices_cpu[:target_len]
+                    if num_bi_reqs > 0:
+                        cpu_buf[:num_bi_reqs].copy_(
+                            torch.from_numpy(m.req_idx[:num_bi_reqs]).to(torch.int32)
+                        )
+                    if target_len > num_bi_reqs:
+                        cpu_buf[num_bi_reqs:target_len].fill_(PAD_SLOT_ID)
+                    gpu_buf.copy_(cpu_buf, non_blocking=True)
+                else:
+                    gpu_buf[:num_active].copy_(
+                        non_spec_state_indices_tensor[:num_active], non_blocking=True
+                    )
+                    if target_len > num_active:
+                        gpu_buf[num_active:target_len].fill_(PAD_SLOT_ID)
+                bi_ssm_state_indices = gpu_buf
+            elif m.req_idx is not None:
+                bi_ssm_state_indices = torch.full(
+                    (target_len,),
+                    PAD_SLOT_ID,
+                    dtype=torch.int32,
+                    device=query_start_loc.device,
+                )
+                num_bi_reqs = min(num_active, len(m.req_idx))
+                if num_bi_reqs > 0:
+                    bi_ssm_state_indices[:num_bi_reqs].copy_(
+                        torch.from_numpy(m.req_idx[:num_bi_reqs]).to(
+                            dtype=torch.int32, device=query_start_loc.device
+                        )
+                    )
+            else:
+                bi_ssm_state_indices = non_spec_state_indices_tensor[:target_len]
+
+            if num_prefills > 0:
+                pref_end = num_decodes + num_prefills
+                pref_q_lens = query_lens_cpu[num_decodes:pref_end]
+                bi_prefill_lens_cpu = pref_q_lens.tolist()
+                bi_prefill_fresh_mask_cpu = no_prior_state[num_decodes:pref_end]
+                prior_lens = (
+                    m.seq_lens_cpu_upper_bound[num_decodes:pref_end] - pref_q_lens
+                ).clamp(min=0)
+                bi_prefill_open_counts_cpu = [
+                    0 if fresh else int(prior) % 16
+                    for fresh, prior in zip(
+                        bi_prefill_fresh_mask_cpu.tolist(),
+                        prior_lens.tolist(),
+                        strict=True,
+                    )
+                ]
+
         return KimiK3KDAMetadata(
             num_prefills=num_prefills,
             num_prefill_tokens=num_prefill_tokens,
@@ -652,6 +745,10 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
             token_chunk_offset_ptr=token_chunk_offset_ptr,
             checkpoint=checkpoint,
             flashinfer_checkpoint_plan=flashinfer_checkpoint_plan,
+            bi_ssm_state_indices=bi_ssm_state_indices,
+            bi_prefill_lens_cpu=bi_prefill_lens_cpu,
+            bi_prefill_fresh_mask_cpu=bi_prefill_fresh_mask_cpu,
+            bi_prefill_open_counts_cpu=bi_prefill_open_counts_cpu,
         )
 
 
@@ -663,6 +760,10 @@ class KimiK3KDAAttentionBackend(GDNAttentionBackend):
     @staticmethod
     def get_builder_cls() -> type[KimiK3KDAMetadataBuilder]:
         return KimiK3KDAMetadataBuilder
+
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return has_flashinfer_batch_invariant_kda()
 
     @classmethod
     def supports_device_cpu_query_lens_mismatch(cls) -> bool:
