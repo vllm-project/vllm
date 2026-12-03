@@ -5,6 +5,7 @@ import asyncio
 import json
 import warnings
 from types import SimpleNamespace
+from typing import cast
 
 import numpy as np
 import pybase64 as base64
@@ -16,6 +17,7 @@ from vllm.assets.audio import AudioAsset
 from vllm.config import ModelConfig
 from vllm.config.speech_to_text import SpeechToTextParams
 from vllm.entrypoints.speech_to_text.realtime.connection import RealtimeConnection
+from vllm.inputs import TokensPrompt
 from vllm.model_executor.models.qwen3_asr import Qwen3ASRForConditionalGeneration
 from vllm.multimodal.media.audio import load_audio
 
@@ -415,7 +417,7 @@ async def test_qwen3_asr_session_language_and_prompt(mary_had_lamb_audio_chunks)
                 request_prompt=prompt,
             )
         )
-        return len(rest_prompt["prompt_token_ids"])
+        return len(cast(TokensPrompt, rest_prompt)["prompt_token_ids"])
 
     for name, session in sessions.items():
         expected = rest_prompt_len(**session) - rest_prompt_len()
