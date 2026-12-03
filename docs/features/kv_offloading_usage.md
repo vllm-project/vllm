@@ -110,20 +110,6 @@ vllm serve <model> \
 
 Secondary tiers are not supported yet on engines whose workers span several nodes; such an engine fails at startup.
 
-## Canonical Offloading for Chunked-Local Attention
-
-Chunked-local attention (including mixed chunked-local/full-attention models)
-supports canonical KV offloading across compatible tensor-parallel sizes. Set
-`canonical_layout: true` in `kv_connector_extra_config` on every instance sharing
-the cache; the option defaults to `false`. For filesystem sharing, add this
-option to the `TieringOffloadingSpec` configuration in [Multi-Tier Setup](#multi-tier-setup)
-and use the same `root_dir` on the producer and consumer.
-
-Only live blocks needed by the current attention chunk are restored. Canonical
-offloading still requires compatible KV head counts and runtime tensor layouts;
-this support does not enable per-token-head KV quantization or pipeline/context
-parallelism.
-
 ## Direct Storage Setup
 
 Set `spec_name` to `"FSOffloadingSpec"` to transfer blocks directly between GPU memory and files under `root_dir`. The worker backend is selected by `fs_backend`; the only backend is `gds`, which uses NVIDIA GPUDirect Storage (cuFile) and requires an NVIDIA GPU, `libcufile`, and a GDS-capable filesystem.

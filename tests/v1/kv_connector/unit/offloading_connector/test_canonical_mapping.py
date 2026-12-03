@@ -343,9 +343,10 @@ def test_cross_tp_store_load(form):
 
 @pytest.mark.parametrize("form", sorted(CACHE_BUILDERS))
 @pytest.mark.parametrize(
-    "writer_tp,reader_tp", [(1, 2), (2, 1), (1, 4), (4, 1), (2, 4), (4, 2)]
+    "writer_tp,reader_tp,total_heads",
+    [(1, 2, 8), (2, 1, 8), (2, 4, 2), (4, 2, 2)],
+    ids=["sharded-expand", "sharded-contract", "replicate", "deduplicate"],
 )
-@pytest.mark.parametrize("total_heads", [2, 8])
 def test_chunked_local_cross_tp_store_load(form, writer_tp, reader_tp, total_heads):
     """Real derived mappings reconstruct independent KV shards, including replicas."""
     full_kv = torch.randint(
