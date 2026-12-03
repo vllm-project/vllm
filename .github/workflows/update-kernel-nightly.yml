@@ -20,10 +20,15 @@ jobs:
     env:
       TEST_BRANCH: intel-kernel-nightly
     steps:
-      - name: Require Buildkite token
+      - name: Require sync and Buildkite tokens
         env:
+          PUSH_TOKEN: ${{ secrets.XPU_NIGHTLY_SYNC_TOKEN }}
           BUILDKITE_TOKEN: ${{ secrets.BUILDKITE_TOKEN }}
         run: |
+          test -n "$PUSH_TOKEN" || {
+            echo "Set XPU_NIGHTLY_SYNC_TOKEN with Contents and Workflows write permissions" >&2
+            exit 1
+          }
           test -n "$BUILDKITE_TOKEN" || {
             echo "Set BUILDKITE_TOKEN with write_builds permission" >&2
             exit 1
@@ -34,6 +39,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          token: ${{ secrets.XPU_NIGHTLY_SYNC_TOKEN }}
 
       - name: Rebuild kernel nightly test branch and push
         id: update
