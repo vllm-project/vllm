@@ -63,7 +63,8 @@ def _log_multiplier_kernel(
             zero = tl.sum(tl.where(g, 0.0, layer_mass), axis=0)
             one = tl.sum(tl.where(g, layer_mass, 0.0), axis=0)
             # Use zero mass directly to avoid cancellation when one mass dominates.
-            multiplier *= g.to(tl.float32) + zero / (zero + one)
+            total = zero + one
+            multiplier *= tl.where(total > 0, g.to(tl.float32) + zero / total, 1.0)
     tl.store(log_multipliers_ptr + offset + patterns, tl.log(multiplier))
 
 
@@ -163,6 +164,12 @@ def _synthid_text_kernel(
         ),
         axis=0,
     )
+    finite_max = (row_max > float("-inf")) & (row_max < float("inf"))
+    if CHUNK < NUM_CHUNKS:  # noqa: SIM102
+        if not finite_max:
+            return
+    else:
+        skip = (skip != 0) | (~finite_max)
     row_mass_ptr = mass_ptr + row * (NUM_CHUNKS << CHUNK_BITS)
     row_log_multipliers_ptr = log_multipliers_ptr + row * (NUM_CHUNKS << CHUNK_BITS)
     if CHUNK == NUM_CHUNKS:

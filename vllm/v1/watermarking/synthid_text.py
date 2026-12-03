@@ -26,14 +26,17 @@ def synthid_text_logits(
     """Return the log-probabilities after `depth` two-candidate tournament layers."""
     vocabulary = torch.arange(logits.shape[-1], device=logits.device)
     words = prf.words(contexts, vocabulary)
-    probs = torch.softmax(logits, dim=-1, dtype=torch.float32)
+    finite_max = logits.amax(dim=-1, keepdim=True).isfinite()
+    probs = torch.softmax(
+        torch.where(finite_max, logits, 0.0), dim=-1, dtype=torch.float32
+    )
     for layer in range(depth):
         g_values = ((words >> layer) & 1).to(torch.float32)
         zero_mass = (probs * (1 - g_values)).sum(dim=-1, keepdim=True)
         one_mass = (probs * g_values).sum(dim=-1, keepdim=True)
         # Use zero mass directly to avoid cancellation when one mass dominates.
         probs = probs * (g_values + zero_mass / (zero_mass + one_mass))
-    return probs.log()
+    return torch.where(finite_max, probs.log(), logits)
 
 
 def _binomial_survival(successes: int, trials: int) -> float:
@@ -74,9 +77,18 @@ class SynthIDTextWatermarker(Watermarker):
     ) -> WatermarkSample:
         if random_sampler is None:
             raise ValueError("SynthID-Text sampling requires a random sampler")
-        if skip_mask is not None and logits.device.type == "cuda":
+        if (
+            logits.device.type == "cuda"
+            and logits.ndim == 2
+            and isinstance(random_sampler, RandomSampler)
+            and not random_sampler.is_drafting
+            and random_sampler.logits_cache is None
+            and random_sampler.logits_cache_source is None
+        ):
             from vllm.v1.worker.gpu.sample.synthid_text import synthid_text_sample
 
+            if skip_mask is None:
+                skip_mask = logits.new_zeros(logits.shape[0], dtype=torch.bool)
             token_ids = synthid_text_sample(
                 logits,
                 contexts,

@@ -68,8 +68,6 @@ class WatermarkConfig:
     """Algorithm used to watermark generated text."""
     alpha: float = Field(default=0.1, ge=0, le=1)
     """Probability of selecting key B for dual-key watermarking."""
-    depth: int = Field(default=30, ge=1, le=32)
-    """Number of tournament layers for SynthID-Text."""
     context_width: int = Field(default=4, ge=1)
     """Number of prior tokens used by the watermark PRF."""
     deduplicate_contexts: WatermarkContextScope = "single_turn"
@@ -86,9 +84,11 @@ class WatermarkConfig:
     prf: WatermarkPRFName = "philox"
     """Pseudorandom function used by the watermarking algorithm."""
     allow_target_only_watermarking: bool = False
-    """Allow speculative decoding without watermarking draft tokens."""
+    """Allow target-only speculative decoding for algorithms that support it."""
     enforce: bool = False
     """Override request-level opt-outs; unsupported decoding remains unwatermarked."""
+    depth: int = Field(default=30, ge=1, le=32)
+    """Number of tournament layers for SynthID-Text."""
 
     @property
     def speculative_decoding_mode(self) -> WatermarkSpeculativeDecodingMode:
@@ -126,11 +126,9 @@ class WatermarkConfig:
             self.deduplicate_contexts_max_history is not None
             and self.deduplicate_contexts_max_history < _MIN_RECOMMENDED_DEDUP_HISTORY
         )
-        if self.algorithm in ("gumbel", "dual_key_gumbel") and (
-            self.deduplicate_contexts == "none" or history_is_too_short
-        ):
+        if self.deduplicate_contexts == "none" or history_is_too_short:
             logger.warning_once(
-                "Gumbel-max watermarking with context deduplication "
+                "Watermarking with context deduplication "
                 "disabled or limited to fewer than "
                 f"{_MIN_RECOMMENDED_DEDUP_HISTORY} positions may increase the "
                 "frequency of degenerate generations, including repetition loops. "

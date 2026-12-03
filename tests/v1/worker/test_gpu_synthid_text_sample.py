@@ -88,6 +88,27 @@ def test_rows_sample_the_same_token_in_any_batch():
         assert _sample(alone, 30).item() == full[row].item()
 
 
+def test_nonfinite_rows_use_raw_logits():
+    batch = _batch(1000, torch.float32)
+    logits = batch["logits"]
+    logits[1:3] = -torch.inf
+    logits[3, 5] = torch.inf
+    normal = {name: value[:1] for name, value in batch.items()}
+    normal.update(temperatures=batch["temperatures"], seeds=batch["seeds"])
+    sampled = _sample(batch, 30)
+    assert sampled[0] == _sample(normal, 30)[0]
+
+    sampler = RandomSampler(
+        batch["expanded_idx_mapping"],
+        batch["temperatures"],
+        batch["seeds"],
+        batch["positions"],
+    )
+    assert torch.equal(sampled[1:4], sampler(logits)[1:4])
+    reference = synthid_text_logits(logits, batch["contexts"], PhiloxPRF(KEY), 30)
+    assert torch.equal(reference[1:4], logits[1:4])
+
+
 def test_peaked_top_k_rows_match_reference():
     num_rows, vocab_size = 64, 151936
     torch.manual_seed(0)
