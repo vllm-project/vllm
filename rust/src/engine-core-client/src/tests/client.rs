@@ -4124,6 +4124,15 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
                         watermarking: Some(
                             true,
                         ),
+                        aux_objects: Some(
+                            [
+                                (
+                                    "job/@none/ab",
+                                    0,
+                                    16,
+                                ),
+                            ],
+                        ),
                     },
                 ],
                 scheduler_stats: None,
