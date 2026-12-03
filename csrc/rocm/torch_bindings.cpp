@@ -150,6 +150,31 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor! final_state, float scale) -> ()");
   rocm_ops.impl("rdna35_gdn_chunked", torch::kCUDA, &rdna35_gdn_chunked);
 #endif
+
+#ifdef VLLM_ROCM_QWEN3_DENSE
+  rocm_ops.def(
+      "qwen3_dense_create(Tensor[] q_weights, Tensor[] k_weights, "
+      "Tensor[] v_weights, Tensor[] o_weights, Tensor[] gate_weights, "
+      "Tensor[] up_weights, Tensor[] down_weights, Tensor[] attn_norms, "
+      "Tensor[] ffn_norms, Tensor[] q_norms, Tensor[] k_norms, Tensor embed, "
+      "Tensor out_norm, Tensor rope_cache, int max_pos) -> int");
+  rocm_ops.impl("qwen3_dense_create", torch::kCUDA, &qwen3_dense_create);
+
+  rocm_ops.def(
+      "qwen3_dense_bind(int handle, Tensor[] key_caches, "
+      "Tensor[] value_caches, int block_size) -> int");
+  rocm_ops.impl("qwen3_dense_bind", torch::kCUDA, &qwen3_dense_bind);
+
+  rocm_ops.def(
+      "qwen3_dense_launch(int handle, Tensor input_ids, Tensor positions, "
+      "Tensor block_table, Tensor! out_hidden) -> int");
+  rocm_ops.impl("qwen3_dense_launch", torch::kCUDA, &qwen3_dense_launch);
+
+  rocm_ops.def("qwen3_dense_status(int handle) -> int", &qwen3_dense_status);
+  rocm_ops.def("qwen3_dense_max_ctx() -> int", &qwen3_dense_max_ctx);
+  rocm_ops.def("qwen3_dense_shape() -> int[]", &qwen3_dense_shape);
+  rocm_ops.def("qwen3_dense_free(int handle) -> ()", &qwen3_dense_free);
+#endif
 }
 
 REGISTER_EXTENSION(TORCH_EXTENSION_NAME)

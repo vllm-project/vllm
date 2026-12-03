@@ -732,9 +732,9 @@ static int barriers_per_step(int n_layers) { return 5 * n_layers + 1; }
 }  // namespace mk_dense_impl
 
 // ------------------------------------------------------------------ vLLM entry
-// Plain C, called from Python through ctypes with raw device pointers. create() and bind() run
-// once (outside any graph capture); launch() only enqueues the kernel on the caller's stream, so
-// vLLM can capture it in its batch-1 decode graph.
+// Plain C ABI, wrapped by vLLM's ROCm extension. create() and bind() run once
+// (outside any graph capture); launch() only enqueues the kernel on the
+// caller's stream, so vLLM can capture it in its batch-1 decode graph.
 
 using namespace mk_dense_impl;
 

@@ -4,15 +4,30 @@
 
 from __future__ import annotations
 
-import torch
+from dataclasses import dataclass
 
-from .backend import _Layer, _MatrixView
+import torch
 
 
 def _head_dim(config) -> int:
     return getattr(config, "head_dim", None) or (
         config.hidden_size // config.num_attention_heads
     )
+
+
+@dataclass(frozen=True, slots=True)
+class LayerBinding:
+    q: torch.Tensor
+    k: torch.Tensor
+    v: torch.Tensor
+    o: torch.Tensor
+    gate: torch.Tensor
+    up: torch.Tensor
+    down: torch.Tensor
+    attn_norm: torch.Tensor
+    ffn_norm: torch.Tensor
+    q_norm: torch.Tensor
+    k_norm: torch.Tensor
 
 
 def _row_major_bf16(
@@ -34,18 +49,10 @@ def _row_major_bf16(
     if tensor.data_ptr() % 16 != 0:
         raise ValueError(f"{name} data pointer is not 16-byte aligned")
     if tensor.stride(0) % 8 != 0:
-        raise ValueError(f"{name} row stride {tensor.stride(0)} is not 8-element aligned")
+        raise ValueError(
+            f"{name} row stride {tensor.stride(0)} is not 8-element aligned"
+        )
     return tensor
-
-
-def _matrix_view(tensor: torch.Tensor, row_offset: int = 0) -> _MatrixView:
-    row_stride_elems = tensor.stride(0)
-    row_stride_bytes = row_stride_elems * tensor.element_size()
-    ptr = tensor.data_ptr() + row_offset * row_stride_bytes
-    return _MatrixView(
-        data=ptr,
-        row_stride_vec=row_stride_elems // 8,
-    )
 
 
 def build_layer_bindings(owner, qk_norm: bool, keep: list[torch.Tensor]):
@@ -57,8 +64,8 @@ def build_layer_bindings(owner, qk_norm: bool, keep: list[torch.Tensor]):
     q = config.num_attention_heads * head_dim
     kv = config.num_key_value_heads * head_dim
 
-    layers = (_Layer * len(model.layers))()
-    for idx, layer in enumerate(model.layers):
+    layers: list[LayerBinding] = []
+    for layer in model.layers:
         qkv = _row_major_bf16(
             "qkv_proj.weight",
             layer.self_attn.qkv_proj.weight,
@@ -91,18 +98,22 @@ def build_layer_bindings(owner, qk_norm: bool, keep: list[torch.Tensor]):
             q_norm = layer.self_attn.q_norm.weight.float().contiguous()
             k_norm = layer.self_attn.k_norm.weight.float().contiguous()
             keep.extend([q_norm, k_norm])
-        layers[idx] = _Layer(
-            _matrix_view(qkv),
-            _matrix_view(qkv, q),
-            _matrix_view(qkv, q + kv),
-            _matrix_view(o_proj),
-            _matrix_view(gate_up),
-            _matrix_view(gate_up, intermediate_size),
-            _matrix_view(down_proj),
-            attn_norm.data_ptr(),
-            ffn_norm.data_ptr(),
-            q_norm.data_ptr() if q_norm is not None else None,
-            k_norm.data_ptr() if k_norm is not None else None,
+        if q_norm is None or k_norm is None:
+            raise ValueError("Qwen3 RDNA dense specialized decode requires qk_norm")
+        layers.append(
+            LayerBinding(
+                q=qkv[:q],
+                k=qkv[q:q + kv],
+                v=qkv[q + kv:q + 2 * kv],
+                o=o_proj,
+                gate=gate_up[:intermediate_size],
+                up=gate_up[intermediate_size:2 * intermediate_size],
+                down=down_proj,
+                attn_norm=attn_norm,
+                ffn_norm=ffn_norm,
+                q_norm=q_norm,
+                k_norm=k_norm,
+            )
         )
     return layers
 

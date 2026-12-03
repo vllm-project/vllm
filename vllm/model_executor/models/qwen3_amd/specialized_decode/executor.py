@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-import ctypes
-
 import torch
 
 from vllm.forward_context import get_forward_context
@@ -23,16 +21,16 @@ class Qwen3DenseSpecializedDecode:
     def __init__(self, owner, config):
         self.owner = owner
         self.config = config
-        self.lib = backend.load(config.lib_name)
-        if self.lib is None:
+        if not backend.available():
             raise ValueError(
-                "Qwen3 RDNA dense specialized decode library is missing for "
+                "Qwen3 RDNA dense specialized decode ops are missing for "
                 f"{backend.arch()}"
             )
         self._check_lib_shape()
         self._handle = None
         self._keep: list[torch.Tensor] = []
         self._kv_ptr = None
+        self._kv_binding = None
         self._out = None
         self._off_reason = None
         self._warned = False
@@ -40,7 +38,7 @@ class Qwen3DenseSpecializedDecode:
         self._pending_output_check = False
 
     def _check_lib_shape(self) -> None:
-        shape = backend.lib_shape(self.lib)
+        shape = backend.shape()
         model_config = self.owner.config
         expected_qk_norm = bool(shape.pop("qk_norm"))
         if expected_qk_norm != self.config.qk_norm:
@@ -65,10 +63,7 @@ class Qwen3DenseSpecializedDecode:
                 f"rms_norm_eps={self.config.rms_norm_eps}, got "
                 f"{model_config.rms_norm_eps}"
             )
-        if (
-            self.owner.vllm_config.model_config.max_model_len
-            > self.lib.mk_vllm_dense_max_ctx()
-        ):
+        if self.owner.vllm_config.model_config.max_model_len > backend.max_ctx():
             raise ValueError(
                 "Qwen3 RDNA dense specialized decode max_model_len exceeds "
                 "kernel library support"
@@ -87,21 +82,13 @@ class Qwen3DenseSpecializedDecode:
         if not embed.is_contiguous():
             embed = embed.contiguous()
             self._keep.append(embed)
-        err = ctypes.create_string_buffer(512)
-        handle = self.lib.mk_vllm_dense_create(
-            len(model.layers),
-            layers,
-            embed.data_ptr(),
-            norm.data_ptr(),
-            rope.data_ptr(),
-            rope.shape[0],
-            err,
-            len(err),
+        self._handle = backend.create(
+            layers=layers,
+            embed=embed,
+            out_norm=norm,
+            rope_cache=rope,
+            max_pos=rope.shape[0],
         )
-        if not handle:
-            self._off_reason = "create_failed:" + err.value.decode()
-            return False
-        self._handle = handle
         self._out = torch.empty(
             1, config.hidden_size, dtype=torch.bfloat16, device=embed.device
         )
@@ -120,17 +107,17 @@ class Qwen3DenseSpecializedDecode:
         if bindings is None:
             self._off_reason = "kv_cache_layout"
             return False
-        n = len(bindings.key_ptrs)
-        rc = self.lib.mk_vllm_dense_bind(
+        rc = backend.bind(
             self._handle,
-            (ctypes.c_void_p * n)(*bindings.key_ptrs),
-            (ctypes.c_void_p * n)(*bindings.value_ptrs),
+            bindings.key_caches,
+            bindings.value_caches,
             bindings.block_size,
         )
         if rc:
             self._off_reason = f"bind_failed:{rc}"
             return False
         self._kv_ptr = kv0.data_ptr()
+        self._kv_binding = bindings
         return True
 
     def _setup(self) -> bool:
@@ -178,13 +165,12 @@ class Qwen3DenseSpecializedDecode:
         if not self._setup():
             return None
         assert input_ids.dtype == torch.int32 and positions.dtype == torch.int64
-        rc = self.lib.mk_vllm_dense_launch(
+        rc = backend.launch(
             self._handle,
-            input_ids.data_ptr(),
-            positions.data_ptr(),
-            decision.block_table.data_ptr(),
-            self._out.data_ptr(),
-            torch.cuda.current_stream().cuda_stream,
+            input_ids,
+            positions,
+            decision.block_table,
+            self._out,
         )
         if rc:
             raise RuntimeError("Qwen3 RDNA dense specialized decode launch failed")
@@ -198,7 +184,7 @@ class Qwen3DenseSpecializedDecode:
         return self._out
 
     def _check_status(self) -> None:
-        if self._handle is not None and self.lib.mk_vllm_dense_status(self._handle):
+        if self._handle is not None and backend.status(self._handle):
             raise RuntimeError(
                 "Qwen3 RDNA dense specialized decode grid barrier timed out"
             )
@@ -208,3 +194,15 @@ class Qwen3DenseSpecializedDecode:
             return None
         self._pending_output_check = False
         return self._check_status
+
+    def close(self) -> None:
+        if self._handle is not None:
+            backend.free(self._handle)
+            self._handle = None
+        self._kv_binding = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass

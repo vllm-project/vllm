@@ -66,8 +66,8 @@ bind.
 - no speculative decoding
 - no expert parallelism
 - no graph-mode qualification yet
-- no native PyTorch operator integration yet; current backend still uses the
-  transitional shared-library path
+- native backend integration is ROCm-only and currently exposes a small
+  handle-based `_rocm_C` operator surface for create/bind/launch/status
 
 ## Validation status
 

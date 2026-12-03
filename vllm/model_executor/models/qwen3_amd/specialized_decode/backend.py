@@ -1,80 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""ctypes loader for the transitional Qwen3 RDNA dense backend."""
+"""Native op wrapper for the Qwen3 RDNA dense backend."""
 
 from __future__ import annotations
 
-import ctypes
 import functools
-import os
+from collections.abc import Sequence
 
 import torch
-
-from vllm.logger import init_logger
-
-log = init_logger(__name__)
-
-
-class _MatrixView(ctypes.Structure):
-    _fields_ = [
-        ("data", ctypes.c_void_p),
-        ("row_stride_vec", ctypes.c_uint32),
-    ]
-
-
-class _Layer(ctypes.Structure):
-    _fields_ = [
-        (name, _MatrixView)
-        for name in (
-            "q",
-            "k",
-            "v",
-            "o",
-            "gate",
-            "up",
-            "down",
-        )
-    ] + [
-        ("attn_norm", ctypes.c_void_p),
-        ("ffn_norm", ctypes.c_void_p),
-        ("q_norm", ctypes.c_void_p),
-        ("k_norm", ctypes.c_void_p),
-    ]
-
-
-def _bind_api(lib):
-    p, i, ip = ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int)
-    lib.mk_vllm_dense_create.restype = p
-    lib.mk_vllm_dense_create.argtypes = [
-        i,
-        ctypes.POINTER(_Layer),
-        p,
-        p,
-        p,
-        i,
-        ctypes.c_char_p,
-        i,
-    ]
-    lib.mk_vllm_dense_bind.restype = i
-    lib.mk_vllm_dense_bind.argtypes = [p, ctypes.POINTER(p), ctypes.POINTER(p), i]
-    lib.mk_vllm_dense_launch.restype = i
-    lib.mk_vllm_dense_launch.argtypes = [p, p, p, p, p, p]
-    lib.mk_vllm_dense_status.restype = i
-    lib.mk_vllm_dense_status.argtypes = [p]
-    lib.mk_vllm_dense_max_ctx.restype = i
-    lib.mk_vllm_dense_free.argtypes = [p]
-    lib.mk_vllm_dense_shape.argtypes = [ip] * 6
-    return lib
-
-
-def _lib_dirs() -> list[str]:
-    dirs: list[str] = []
-    for env in ("VLLM_QWEN3_RDNA_DENSE_LIB_DIR", "RDNA_MK_LIB_DIR"):
-        path = os.environ.get(env)
-        if path:
-            dirs.append(path)
-    dirs.append(os.path.join(os.path.dirname(__file__), "lib"))
-    return dirs
 
 
 @functools.cache
@@ -84,20 +17,36 @@ def arch() -> str:
     )[0]
 
 
-@functools.cache
-def load(model: str):
-    for lib_dir in _lib_dirs():
-        path = os.path.join(lib_dir, f"libmk_{model}_vllm_{arch()}.so")
-        if os.path.exists(path):
-            return _bind_api(ctypes.CDLL(path))
-    tried = [os.path.join(d, f"libmk_{model}_vllm_{arch()}.so") for d in _lib_dirs()]
-    log.warning("Qwen3 RDNA dense library not found; tried %s", tried)
-    return None
+def _ops():
+    return getattr(torch.ops, "_rocm_C", None)
 
 
-def lib_shape(lib) -> dict[str, int]:
-    values = [ctypes.c_int() for _ in range(6)]
-    lib.mk_vllm_dense_shape(*[ctypes.byref(x) for x in values])
+def available() -> bool:
+    ops = _ops()
+    return bool(
+        ops is not None
+        and hasattr(ops, "qwen3_dense_create")
+        and hasattr(ops, "qwen3_dense_bind")
+        and hasattr(ops, "qwen3_dense_launch")
+        and hasattr(ops, "qwen3_dense_status")
+        and hasattr(ops, "qwen3_dense_max_ctx")
+        and hasattr(ops, "qwen3_dense_shape")
+        and hasattr(ops, "qwen3_dense_free")
+    )
+
+
+def _require_ops():
+    ops = _ops()
+    if not available() or ops is None:
+        raise ValueError(
+            "Qwen3 RDNA dense specialized decode ops are unavailable in "
+            "torch.ops._rocm_C; rebuild the ROCm extension"
+        )
+    return ops
+
+
+def shape() -> dict[str, int]:
+    values = list(_require_ops().qwen3_dense_shape())
     keys = (
         "hidden_size",
         "intermediate_size",
@@ -106,14 +55,101 @@ def lib_shape(lib) -> dict[str, int]:
         "head_dim",
         "qk_norm",
     )
-    return dict(zip(keys, (x.value for x in values)))
+    return dict(zip(keys, values, strict=True))
 
 
-def kv_planes(kv: torch.Tensor, kv_heads: int, head_dim: int) -> tuple[int, int, int] | None:
+def create(
+    *,
+    layers: Sequence,
+    embed: torch.Tensor,
+    out_norm: torch.Tensor,
+    rope_cache: torch.Tensor,
+    max_pos: int,
+) -> int:
+    ops = _require_ops()
+    return int(
+        ops.qwen3_dense_create(
+            [layer.q for layer in layers],
+            [layer.k for layer in layers],
+            [layer.v for layer in layers],
+            [layer.o for layer in layers],
+            [layer.gate for layer in layers],
+            [layer.up for layer in layers],
+            [layer.down for layer in layers],
+            [layer.attn_norm for layer in layers],
+            [layer.ffn_norm for layer in layers],
+            [layer.q_norm for layer in layers],
+            [layer.k_norm for layer in layers],
+            embed,
+            out_norm,
+            rope_cache,
+            max_pos,
+        )
+    )
+
+
+def bind(
+    handle: int,
+    key_caches: Sequence[torch.Tensor],
+    value_caches: Sequence[torch.Tensor],
+    block_size: int,
+) -> int:
+    ops = _require_ops()
+    return int(
+        ops.qwen3_dense_bind(
+            handle,
+            list(key_caches),
+            list(value_caches),
+            block_size,
+        )
+    )
+
+
+def launch(
+    handle: int,
+    input_ids: torch.Tensor,
+    positions: torch.Tensor,
+    block_table: torch.Tensor,
+    out_hidden: torch.Tensor,
+) -> int:
+    ops = _require_ops()
+    return int(
+        ops.qwen3_dense_launch(
+            handle,
+            input_ids,
+            positions,
+            block_table,
+            out_hidden,
+        )
+    )
+
+
+def status(handle: int) -> int:
+    return int(_require_ops().qwen3_dense_status(handle))
+
+
+def max_ctx() -> int:
+    return int(_require_ops().qwen3_dense_max_ctx())
+
+
+def free(handle: int | None) -> None:
+    if handle is None:
+        return
+    _require_ops().qwen3_dense_free(handle)
+
+
+def kv_planes(
+    kv: torch.Tensor,
+    kv_heads: int,
+    head_dim: int,
+) -> tuple[int, int, int] | None:
     if not isinstance(kv, torch.Tensor) or kv.dtype != torch.bfloat16:
         return None
     row = kv_heads * head_dim
-    if kv.dim() == 5 and kv.shape[0] == 2 and tuple(kv.shape[3:]) == (kv_heads, head_dim):
+    if kv.dim() == 5 and kv.shape[0] == 2 and tuple(kv.shape[3:]) == (
+        kv_heads,
+        head_dim,
+    ):
         kv_dim, blk_dim, block_size = 0, 1, kv.shape[2]
         inner_ok = (
             kv.stride(4) == 1

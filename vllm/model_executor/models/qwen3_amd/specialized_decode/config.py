@@ -14,7 +14,6 @@ from vllm.platforms import current_platform
 
 @dataclass(frozen=True, slots=True)
 class DecodeConfig:
-    lib_name: str = "qwen3_1_7b"
     hidden_size: int = 2048
     intermediate_size: int = 6144
     num_hidden_layers: int = 28

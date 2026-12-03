@@ -97,3 +97,33 @@ void rdna35_gdn_chunked(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
                         std::optional<torch::Tensor> initial_state,
                         torch::Tensor& cu_seqlens, torch::Tensor& out,
                         torch::Tensor& final_state, double scale);
+
+int64_t qwen3_dense_create(
+    const std::vector<torch::Tensor>& q_weights,
+    const std::vector<torch::Tensor>& k_weights,
+    const std::vector<torch::Tensor>& v_weights,
+    const std::vector<torch::Tensor>& o_weights,
+    const std::vector<torch::Tensor>& gate_weights,
+    const std::vector<torch::Tensor>& up_weights,
+    const std::vector<torch::Tensor>& down_weights,
+    const std::vector<torch::Tensor>& attn_norms,
+    const std::vector<torch::Tensor>& ffn_norms,
+    const std::vector<torch::Tensor>& q_norms,
+    const std::vector<torch::Tensor>& k_norms, const torch::Tensor& embed,
+    const torch::Tensor& out_norm, const torch::Tensor& rope_cache,
+    int64_t max_pos);
+
+int64_t qwen3_dense_bind(int64_t handle,
+                         const std::vector<torch::Tensor>& key_caches,
+                         const std::vector<torch::Tensor>& value_caches,
+                         int64_t block_size);
+
+int64_t qwen3_dense_launch(int64_t handle, const torch::Tensor& input_ids,
+                           const torch::Tensor& positions,
+                           const torch::Tensor& block_table,
+                           torch::Tensor& out_hidden);
+
+int64_t qwen3_dense_status(int64_t handle);
+int64_t qwen3_dense_max_ctx();
+std::vector<int64_t> qwen3_dense_shape();
+void qwen3_dense_free(int64_t handle);

@@ -6,7 +6,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.model_executor.models.qwen3_amd.specialized_decode.backend import _Layer
 from vllm.model_executor.models.qwen3_amd.specialized_decode.caches import (
     gather_kv_bindings,
 )
@@ -22,6 +21,7 @@ from vllm.model_executor.models.qwen3_amd.specialized_decode.planning import (
     decide_step,
 )
 from vllm.model_executor.models.qwen3_amd.specialized_decode.weights import (
+    LayerBinding,
     build_layer_bindings,
     _row_major_bf16,
 )
@@ -512,21 +512,21 @@ def test_build_layer_bindings_preserves_padded_row_stride():
     o_stride_vec = o_proj.stride(0) // 8
     down_stride_vec = down_proj.stride(0) // 8
 
-    assert isinstance(bindings[0], _Layer)
-    assert bindings[0].q.data == qkv.data_ptr()
-    assert bindings[0].q.row_stride_vec == row_stride_vec
-    assert bindings[0].k.data == qkv.data_ptr() + 2048 * qkv.stride(0) * qkv.element_size()
-    assert bindings[0].k.row_stride_vec == row_stride_vec
-    assert bindings[0].v.data == qkv.data_ptr() + 3072 * qkv.stride(0) * qkv.element_size()
-    assert bindings[0].v.row_stride_vec == row_stride_vec
-    assert bindings[0].o.data == o_proj.data_ptr()
-    assert bindings[0].o.row_stride_vec == o_stride_vec
-    assert bindings[0].gate.data == gate_up.data_ptr()
-    assert bindings[0].gate.row_stride_vec == gate_stride_vec
-    assert bindings[0].up.data == gate_up.data_ptr() + 6144 * gate_up.stride(0) * gate_up.element_size()
-    assert bindings[0].up.row_stride_vec == gate_stride_vec
-    assert bindings[0].down.data == down_proj.data_ptr()
-    assert bindings[0].down.row_stride_vec == down_stride_vec
+    assert isinstance(bindings[0], LayerBinding)
+    assert bindings[0].q.data_ptr() == qkv.data_ptr()
+    assert bindings[0].q.stride(0) // 8 == row_stride_vec
+    assert bindings[0].k.data_ptr() == qkv.data_ptr() + 2048 * qkv.stride(0) * qkv.element_size()
+    assert bindings[0].k.stride(0) // 8 == row_stride_vec
+    assert bindings[0].v.data_ptr() == qkv.data_ptr() + 3072 * qkv.stride(0) * qkv.element_size()
+    assert bindings[0].v.stride(0) // 8 == row_stride_vec
+    assert bindings[0].o.data_ptr() == o_proj.data_ptr()
+    assert bindings[0].o.stride(0) // 8 == o_stride_vec
+    assert bindings[0].gate.data_ptr() == gate_up.data_ptr()
+    assert bindings[0].gate.stride(0) // 8 == gate_stride_vec
+    assert bindings[0].up.data_ptr() == gate_up.data_ptr() + 6144 * gate_up.stride(0) * gate_up.element_size()
+    assert bindings[0].up.stride(0) // 8 == gate_stride_vec
+    assert bindings[0].down.data_ptr() == down_proj.data_ptr()
+    assert bindings[0].down.stride(0) // 8 == down_stride_vec
 
 
 def _executor_stub(off_reason: str):

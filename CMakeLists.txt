@@ -1286,6 +1286,13 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/rocm/attention_dispatch.cu"
     ${VLLM_ATTENTION_PAGED_ATTN_SRC})
 
+  set(VLLM_ROCM_HAS_QWEN3_DENSE OFF)
+  if(VLLM_GPU_ARCHES MATCHES "gfx11|gfx12")
+    set(VLLM_ROCM_HAS_QWEN3_DENSE ON)
+    list(APPEND VLLM_ROCM_EXT_SRC
+      "csrc/rocm/qwen3_dense_decode.cu")
+  endif()
+
   # Compress the offloaded device binaries. The 9-arch release build packs
   # ~2 GiB of .hip_fatbin into _rocm_C.abi3.so, which pushes the module past
   # the 2 GiB reach of the 32-bit PC-relative relocations in crtbegin's .text
@@ -1364,6 +1371,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     SOURCES ${VLLM_ROCM_EXT_SRC}
     COMPILE_FLAGS ${VLLM_ROCM_EXT_FLAGS}
     ARCHITECTURES ${VLLM_GPU_ARCHES}
+    INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}
     USE_SABI 3
     WITH_SOABI)
   
@@ -1400,6 +1408,9 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   endif()
   if(VLLM_ROCM_HAS_GFX11)
     target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_GFX11)
+  endif()
+  if(VLLM_ROCM_HAS_QWEN3_DENSE)
+    target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_QWEN3_DENSE)
   endif()
 endif()
 
