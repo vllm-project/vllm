@@ -83,7 +83,11 @@ class Mxfp8OnlineLinearMethod(OnlineLinearBase):
             **extra_weight_attrs,
         )
 
-        self.kernel = init_mxfp8_linear_kernel(weight_shape=layer.weight.shape)
+        self.kernel = init_mxfp8_linear_kernel(
+            weight_shape=self._logical_weight_shape(
+                output_partition_sizes, input_size_per_partition
+            )
+        )
 
     def process_weights_after_loading(self, layer: Module) -> None:
         if is_weights_pre_processed():

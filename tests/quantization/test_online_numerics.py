@@ -60,6 +60,7 @@ from vllm.model_executor.layers.quantization.fp8 import (
     Fp8MoEMethod,
 )
 from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptLinearMethod,
     ModelOptNvFp4Config,
     ModelOptNvFp4FusedMoE,
 )
@@ -83,7 +84,10 @@ from vllm.model_executor.layers.quantization.online.mxfp4 import (
     Mxfp4OnlineLinearMethod,
     Mxfp4OnlineMoEMethod,
 )
-from vllm.model_executor.layers.quantization.online.mxfp8 import Mxfp8OnlineMoEMethod
+from vllm.model_executor.layers.quantization.online.mxfp8 import (
+    Mxfp8OnlineLinearMethod,
+    Mxfp8OnlineMoEMethod,
+)
 from vllm.model_executor.layers.quantization.online.nvfp4 import (
     FLOAT4_E2M1_MAX,
     FLOAT8_E4M3_MAX,
@@ -160,6 +164,7 @@ LINEAR_SOURCE_QUANT_METHODS: dict[str, Callable[[], QuantizationConfig] | None] 
 }
 LINEAR_ONLINE_QUANT_METHODS: dict[str, type[OnlineLinearBase]] = {
     "mxfp4": Mxfp4OnlineLinearMethod,
+    "mxfp8": Mxfp8OnlineLinearMethod,
     "fp8_per_tensor": Fp8PerTensorOnlineLinearMethod,
     "fp8_per_channel": Fp8PtpcOnlineLinearMethod,
     "fp8_per_block": Fp8PerBlockOnlineLinearMethod,
@@ -316,10 +321,21 @@ def test_online_linear_requantization_numerics(
                 assert isinstance(offline_method, QuarkOCP_MX)
                 assert isinstance(method, Mxfp4OnlineLinearMethod)
                 assert type(offline_method.ocp_mx_linear) is type(method.kernel)
-            if target == "fp8_per_block":
-                assert isinstance(method, Fp8PerBlockOnlineLinearMethod)
-                assert isinstance(offline_method, Fp8LinearMethod)
+            elif isinstance(method, Mxfp8OnlineLinearMethod):
+                assert isinstance(offline_method, ModelOptLinearMethod)
+                assert type(method.kernel) is type(offline_method.kernel)
+                assert method.kernel.config.weight_shape == local_reference.shape
+            elif isinstance(
+                method,
+                (
+                    Fp8PerBlockOnlineLinearMethod,
+                    Fp8PerTensorOnlineLinearMethod,
+                    Fp8PtpcOnlineLinearMethod,
+                ),
+            ):
+                assert isinstance(offline_method, (Fp8LinearMethod, QuarkW8A8Fp8))
                 assert type(method.fp8_linear) is type(offline_method.fp8_linear)
+                assert method.fp8_linear.config.weight_shape == local_reference.shape
             if target == "nvfp4_weight_only":
                 torch.testing.assert_close(
                     online_layer.weight_global_scale,
@@ -830,6 +846,21 @@ def _prepare_offline_linear(
         assert offline_layer.quant_method is not None
         offline_layer.quant_method.process_weights_after_loading(offline_layer)
         return offline_layer, offline_layer.quant_method
+
+    if target == "mxfp8":
+        weights, scales = mxfp8_e4m3_quantize(reference)
+        offline_layer = projection(
+            input_size,
+            output_size,
+            bias=False,
+            quant_config=fully_quantized_modelopt_mxfp8_config(),
+        )
+        offline_layer.weight.data.copy_(shard(weights))
+        offline_layer.weight_scale.data.copy_(shard(scales))
+        offline_method = offline_layer.quant_method
+        assert isinstance(offline_method, ModelOptLinearMethod)
+        offline_method.process_weights_after_loading(offline_layer)
+        return offline_layer, offline_method
 
     reference_weights, reference_scales = _offline_quantize(reference, target)
     reference_weights, reference_scales = _encode_fp8_reference_for_checkpoint(
