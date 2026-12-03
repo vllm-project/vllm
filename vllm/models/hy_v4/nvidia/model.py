@@ -534,7 +534,7 @@ class HYV4Model(nn.Module):
                 hidden_states, residual = layer(positions, hidden_states, residual)
 
         if not get_pp_group().is_last_rank:
-            buffers = {k: v[: positions.shape[0]] for k, v in self.pp_buffers.items()}
+            buffers = {k: v[: positions.shape[-1]] for k, v in self.pp_buffers.items()}
             if self.enable_ihc:
                 # hidden_states is [num_tokens, hc, h]; flatten the channel dim
                 # for PP transfer (matches the 2D receive buffer).
