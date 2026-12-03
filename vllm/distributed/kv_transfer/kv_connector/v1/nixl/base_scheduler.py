@@ -175,6 +175,15 @@ class NixlBaseConnectorScheduler:
                 "kv_recompute_threshold", 64
             )
         )
+        # Opt-in: widen the backoff down to the last Mamba prefix-cache
+        # checkpoint, see `_num_prefill_backoff_tokens`. Off by default because
+        # the decoder then prefills the tail inside its decode steps. P and D
+        # must agree on it (push mode's compatibility hash includes it).
+        self._mamba_checkpoint_backoff = bool(
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "mamba_checkpoint_backoff", False
+            )
+        )
 
         # Bi-directional KV transfer feature supports KV block
         # transfers from D node to P node
@@ -417,14 +426,18 @@ class NixlBaseConnectorScheduler:
 
     def _num_prefill_backoff_tokens(self, num_prompt_tokens: int) -> int:
         """Trailing prompt tokens the prefiller skips and the decoder
-        recomputes: `_prefill_backoff()`, widened for a prefix-cached Mamba
-        model down to the last checkpoint a local prefill would cache. P then
-        backs off up to one block and sends a state that sits on a checkpoint;
-        D recomputes the tail and caches that state, so later D-local turns of
-        the conversation hit it."""
+        recomputes: `_prefill_backoff()`. With `mamba_checkpoint_backoff`, it
+        is widened for a prefix-cached Mamba model down to the last checkpoint
+        a local prefill would cache. P then backs off up to one block and sends
+        a state that sits on a checkpoint; D recomputes the tail and caches
+        that state, so later D-local turns of the conversation hit it. Without
+        it, D holds no prefix-cached state for the prompt, but its steps stay
+        decode-only."""
         backoff = self._prefill_backoff()
         if backoff and num_prompt_tokens <= backoff:
             return 0
+        if not self._mamba_checkpoint_backoff:
+            return backoff
         # A prefill of n tokens checkpoints at or below n - 1; shift n so the
         # cut also clears a wider backoff window (multi-module MTP).
         checkpoint = self._kv_cache_manager.get_state_checkpoint_tokens(
@@ -467,7 +480,8 @@ class NixlBaseConnectorScheduler:
                 "Prefiller stopped at %d of %d prompt tokens, but this decoder "
                 "expected %d; outputs are correct but the transferred state may "
                 "not be prefix-cached. Check that P and D run the same vLLM "
-                "version, block size and speculative config.",
+                "version, block size, speculative config and "
+                "mamba_checkpoint_backoff setting.",
                 remote_num_tokens,
                 num_prompt_tokens,
                 expected,
