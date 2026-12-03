@@ -7,7 +7,6 @@ from typing import Annotated, cast
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 from torch import nn
 from transformers import (
     BatchFeature,
@@ -138,17 +137,6 @@ def _prepare_packed_attn_metadata(
     return cu_seqlens, max_seqlen, sequence_lengths
 
 
-def sequence_mask(lengths, maxlen=None, dtype=torch.float32, device=None):
-    if maxlen is None:
-        maxlen = lengths.max()
-    row_vector = torch.arange(0, maxlen, 1).to(lengths.device)
-    matrix = torch.unsqueeze(lengths, dim=-1)
-    mask = row_vector < matrix
-    mask = mask.detach()
-
-    return mask.type(dtype).to(device) if device is not None else mask.type(dtype)
-
-
 class LayerNorm(torch.nn.LayerNorm):
     def __init__(self, nout, dim=-1):
         super().__init__(nout, eps=1e-12)
@@ -181,38 +169,6 @@ class EncoderLayerSANM(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        mask: torch.Tensor | None = None,
-        cache=None,
-        mask_shift_chunk=None,
-        mask_att_chunk_encoder=None,
-    ):
-        residual = hidden_states
-        hidden_states = self.norm1(hidden_states)
-
-        if self.in_size == self.size:
-            hidden_states = residual + self.self_attn(
-                hidden_states,
-                mask,
-                mask_shift_chunk=mask_shift_chunk,
-                mask_att_chunk_encoder=mask_att_chunk_encoder,
-            )
-        else:
-            hidden_states = self.self_attn(
-                hidden_states,
-                mask,
-                mask_shift_chunk=mask_shift_chunk,
-                mask_att_chunk_encoder=mask_att_chunk_encoder,
-            )
-
-        residual = hidden_states
-        hidden_states = self.norm2(hidden_states)
-        hidden_states = residual + self.feed_forward(hidden_states)
-
-        return hidden_states, mask, cache, mask_shift_chunk, mask_att_chunk_encoder
-
-    def forward_packed(
-        self,
-        hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
         max_seqlen: torch.Tensor,
         sequence_lengths: torch.Tensor | None,
@@ -220,7 +176,7 @@ class EncoderLayerSANM(nn.Module):
     ) -> torch.Tensor:
         residual = hidden_states
         hidden_states = self.norm1(hidden_states)
-        hidden_states = self.self_attn.forward_packed(
+        hidden_states = self.self_attn(
             hidden_states,
             cu_seqlens,
             max_seqlen,
@@ -275,81 +231,7 @@ class MultiHeadedAttentionSANM(nn.Module):
         right_padding = kernel_size - 1 - left_padding
         self.pad_fn = nn.ConstantPad1d((left_padding, right_padding), 0.0)
 
-    def forward_fsmn(
-        self,
-        inputs: torch.Tensor,
-        mask: torch.Tensor,
-        mask_shift_chunk: torch.Tensor = None,
-    ):
-        b, t, d = inputs.size()
-        if mask is not None:
-            mask = torch.reshape(mask, (b, -1, 1))
-            if mask_shift_chunk is not None:
-                mask = mask * mask_shift_chunk
-            inputs = inputs * mask
-
-        x = inputs.transpose(1, 2)
-        x = self.pad_fn(x)
-        x = self.fsmn_block(x)
-        x = x.transpose(1, 2)
-        x += inputs
-        if mask is not None:
-            x = x * mask
-        return x
-
-    def forward_qkv(self, x: torch.Tensor):
-        b, t, d = x.size()
-
-        q_k_v, _ = self.linear_q_k_v(x)
-        q, k, v = torch.split(q_k_v, int(self.h * self.d_k), dim=-1)
-        q_h = torch.reshape(q, (b, t, self.h, self.d_k)).transpose(1, 2)
-        k_h = torch.reshape(k, (b, t, self.h, self.d_k)).transpose(1, 2)
-        v_h = torch.reshape(v, (b, t, self.h, self.d_k)).transpose(1, 2)
-
-        return q_h, k_h, v_h, v
-
-    def forward_attention(
-        self,
-        value: torch.Tensor,
-        scores: torch.Tensor,
-        mask: torch.Tensor,
-        mask_att_chunk_encoder: torch.Tensor = None,
-    ):
-        n_batch = value.size(0)
-        if mask is not None:
-            if mask_att_chunk_encoder is not None:
-                mask = mask * mask_att_chunk_encoder
-
-            mask = mask.unsqueeze(1).eq(0)
-
-            min_value = -float("inf")
-            scores = scores.masked_fill(mask, min_value)
-            attn = torch.softmax(scores, dim=-1).masked_fill(mask, 0.0)
-        else:
-            attn = torch.softmax(scores, dim=-1)
-
-        p_attn = attn
-        x = torch.matmul(p_attn, value)
-        x = x.transpose(1, 2).contiguous().view(n_batch, -1, self.h * self.d_k)
-
-        out, _ = self.out_proj(x)
-        return out
-
     def forward(
-        self,
-        hidden_states: torch.Tensor,
-        mask: torch.Tensor,
-        mask_shift_chunk: torch.Tensor = None,
-        mask_att_chunk_encoder: torch.Tensor = None,
-    ):
-        q_h, k_h, v_h, v = self.forward_qkv(hidden_states)
-        fsmn_memory = self.forward_fsmn(v, mask, mask_shift_chunk)
-        q_h = q_h * self.d_k ** (-0.5)
-        scores = torch.matmul(q_h, k_h.transpose(-2, -1))
-        att_outs = self.forward_attention(v_h, scores, mask, mask_att_chunk_encoder)
-        return att_outs + fsmn_memory
-
-    def forward_packed(
         self,
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
@@ -416,16 +298,7 @@ class SinusoidalPositionEncoder(torch.nn.Module):
         encoding = torch.cat([torch.sin(scaled_time), torch.cos(scaled_time)], dim=2)
         return encoding.type(dtype)
 
-    def forward(self, hidden_states: torch.Tensor):
-        batch_size, timesteps, input_dim = hidden_states.size()
-        positions = torch.arange(1, timesteps + 1, device=hidden_states.device)[None, :]
-        position_encoding = self.encode(positions, input_dim, hidden_states.dtype).to(
-            hidden_states.device
-        )
-
-        return hidden_states + position_encoding
-
-    def forward_packed(
+    def forward(
         self, hidden_states: torch.Tensor, positions: torch.Tensor
     ) -> torch.Tensor:
         depth = hidden_states.size(-1)
@@ -523,39 +396,6 @@ class SenseVoiceEncoderSmall(nn.Module):
     def forward(
         self,
         xs_pad: torch.Tensor,
-        ilens: torch.Tensor,
-    ):
-        maxlen = xs_pad.shape[1]
-        masks = sequence_mask(
-            ilens, maxlen=maxlen, dtype=ilens.dtype, device=ilens.device
-        )[:, None, :]
-
-        xs_pad *= self.output_size() ** 0.5
-
-        xs_pad = self.embed(xs_pad)
-
-        for encoder_layer in self.encoders0:
-            encoder_outs = encoder_layer(xs_pad, masks)
-            xs_pad, masks = encoder_outs[0], encoder_outs[1]
-
-        for encoder_layer in self.encoders:
-            encoder_outs = encoder_layer(xs_pad, masks)
-            xs_pad, masks = encoder_outs[0], encoder_outs[1]
-
-        xs_pad = self.after_norm(xs_pad)
-
-        olens = masks.squeeze(1).sum(1).int()
-
-        for encoder_layer in self.tp_encoders:
-            encoder_outs = encoder_layer(xs_pad, masks)
-            xs_pad, masks = encoder_outs[0], encoder_outs[1]
-
-        xs_pad = self.tp_norm(xs_pad)
-        return xs_pad, olens
-
-    def forward_packed(
-        self,
-        xs_pad: torch.Tensor,
         input_lengths: Sequence[int] | torch.Tensor,
     ) -> tuple[torch.Tensor, list[int]]:
         lengths = (
@@ -569,7 +409,7 @@ class SenseVoiceEncoderSmall(nn.Module):
             return packed, lengths
 
         positions = _packed_positions(lengths, packed.device)
-        packed = self.embed.forward_packed(packed, positions)
+        packed = self.embed(packed, positions)
 
         attn_backend = self.encoders0[0].self_attn.attn.attn_backend
         cu_seqlens, max_seqlen, sequence_lengths = _prepare_packed_attn_metadata(
@@ -577,16 +417,16 @@ class SenseVoiceEncoderSmall(nn.Module):
         )
 
         for encoder_layer in self.encoders0:
-            packed = encoder_layer.forward_packed(
+            packed = encoder_layer(
                 packed, cu_seqlens, max_seqlen, sequence_lengths, lengths
             )
         for encoder_layer in self.encoders:
-            packed = encoder_layer.forward_packed(
+            packed = encoder_layer(
                 packed, cu_seqlens, max_seqlen, sequence_lengths, lengths
             )
         packed = self.after_norm(packed)
         for encoder_layer in self.tp_encoders:
-            packed = encoder_layer.forward_packed(
+            packed = encoder_layer(
                 packed, cu_seqlens, max_seqlen, sequence_lengths, lengths
             )
         return self.tp_norm(packed), lengths
@@ -627,17 +467,7 @@ class EncoderLayer(nn.Module):
         self.norm1 = LayerNorm(size)
         self.norm2 = LayerNorm(size)
 
-    def forward(self, hidden_states: torch.Tensor):
-        residual = hidden_states
-        hidden_states = self.norm1(hidden_states)
-        hidden_states = residual + self.self_attn(hidden_states, None, None)
-        residual = hidden_states
-        hidden_states = self.norm2(hidden_states)
-        hidden_states = residual + self.feed_forward(hidden_states)
-
-        return hidden_states
-
-    def forward_packed(
+    def forward(
         self,
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
@@ -646,7 +476,7 @@ class EncoderLayer(nn.Module):
     ) -> torch.Tensor:
         residual = hidden_states
         hidden_states = self.norm1(hidden_states)
-        hidden_states = residual + self.self_attn.forward_packed(
+        hidden_states = residual + self.self_attn(
             hidden_states, cu_seqlens, max_seqlen, sequence_lengths
         )
         residual = hidden_states
@@ -699,31 +529,6 @@ class FunASRAudioAttention(nn.Module):
         )
 
     def forward(
-        self,
-        hidden_states: torch.Tensor,
-        cu_seqlens: torch.Tensor,
-        max_seqlen: torch.Tensor | None,
-    ) -> torch.Tensor:
-        bs, seq_length, _ = hidden_states.size()
-        qkv, _ = self.qkv(hidden_states)
-        q, k, v = qkv.chunk(3, dim=-1)
-        q = q.view(bs, seq_length, -1, self.head_dim)
-        k = k.view(bs, seq_length, -1, self.head_dim)
-        v = v.view(bs, seq_length, -1, self.head_dim)
-
-        attn_output = self.attn(
-            query=q,
-            key=k,
-            value=v,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=max_seqlen,
-        )
-
-        attn_output = attn_output.view(bs, seq_length, -1)
-        output, _ = self.out_proj(attn_output)
-        return output
-
-    def forward_packed(
         self,
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
@@ -795,30 +600,7 @@ class Transformer(nn.Module):
                 ]
             )
 
-    def forward(self, hidden_states: torch.Tensor, ilens: torch.Tensor):
-        max_len = ilens.max()
-        hidden_states = hidden_states[:, :max_len, :]
-        batch_size, seq_len, dim = hidden_states.size()
-        chunk_num = (seq_len - 1) // self.k + 1
-        pad_num = chunk_num * self.k - seq_len
-        hidden_states = F.pad(hidden_states, (0, 0, 0, pad_num, 0, 0), value=0.0)
-        seq_len = hidden_states.size(1)
-
-        hidden_states = hidden_states.contiguous()
-        hidden_states = hidden_states.view(batch_size, chunk_num, dim * self.k)
-        hidden_states, _ = self.linear1(hidden_states)
-        hidden_states = self.relu(hidden_states)
-        hidden_states, _ = self.linear2(hidden_states)
-
-        olens = None
-        olens = (ilens - 1) // self.k + 1
-
-        if self.blocks is not None:
-            for block in self.blocks:
-                hidden_states = block(hidden_states)
-        return hidden_states, olens
-
-    def forward_packed(
+    def forward(
         self,
         hidden_states: torch.Tensor,
         input_lengths: Sequence[int] | torch.Tensor,
@@ -860,7 +642,7 @@ class Transformer(nn.Module):
                 )
             )
             for block in self.blocks:
-                hidden_states = block.forward_packed(
+                hidden_states = block(
                     hidden_states, cu_seqlens, max_seqlen, sequence_lengths
                 )
 
@@ -960,10 +742,10 @@ class FunASRModel(nn.Module):
         else:
             lengths = [int(length) for length in speech_lengths]
 
-        packed, encoder_out_lens = self.encoder.audio_encoder.forward_packed(
+        packed, encoder_out_lens = self.encoder.audio_encoder(
             speech, lengths
         )
-        outputs, _ = self.encoder.audio_adaptor.forward_packed(
+        outputs, _ = self.encoder.audio_adaptor(
             packed, encoder_out_lens
         )
         return outputs
