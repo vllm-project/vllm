@@ -94,11 +94,11 @@ def enable_pickle(monkeypatch):
 @pytest.mark.parametrize(
     "model_case",
     [
-        ModelCase("vllm-project/qwen_1.5-moe-a2.7b-mxfp4", tp=2),
-        ModelCase("vllm-project/deepseek_r1_3_layers_mxfp4", tp=8),
-        ModelCase("vllm-project/Llama-4-Scout-17B-16E-Instruct-2-layers-mxfp4", tp=1),
-        ModelCase("vllm-project/Llama-3.1-70B-Instruct-2-layers-mxfp6", tp=1),
-        ModelCase("vllm-project/Llama-3.1-70B-Instruct-2-layers-mxfp6", tp=4),
+        ModelCase("vllm/qwen_1.5-moe-a2.7b-mxfp4", tp=2),
+        ModelCase("vllm/deepseek_r1_3_layers_mxfp4", tp=8),
+        ModelCase("vllm/Llama-4-Scout-17B-16E-Instruct-2-layers-mxfp4", tp=1),
+        ModelCase("vllm/Llama-3.1-70B-Instruct-2-layers-mxfp6", tp=1),
+        ModelCase("vllm/Llama-3.1-70B-Instruct-2-layers-mxfp6", tp=4),
     ],
 )
 @pytest.mark.skipif(
@@ -138,7 +138,7 @@ def test_mxfp4_loading_and_execution_moe(vllm_runner, model_case: ModelCase):
         #     assert isinstance(layer.mlp.experts.quant_method,
         #                       QuarkOCP_MX_MoEMethod)
 
-        # if model_case.model_id == "vllm-project/qwen_1.5-moe-a2.7b-mxfp4":
+        # if model_case.model_id == "vllm/qwen_1.5-moe-a2.7b-mxfp4":
         #     llm.apply_model(check_model)
         output = llm.generate_greedy("Today I am in the French Alps and", max_tokens=20)
         assert output
@@ -2384,7 +2384,7 @@ def test_rocm_mxfp8_moe_oracle(
     w13_dq = mxfp8_dequantize(w13_q.clone(), w13_s).to(torch.bfloat16)
     w2_dq = mxfp8_dequantize(w2_q.clone(), w2_s).to(torch.bfloat16)
     w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
-        backend, torch.nn.Module(), w13_q, w2_q, w13_s, w2_s, None, None
+        experts_cls, torch.nn.Module(), w13_q, w2_q, w13_s, w2_s, None, None
     )
     quant_config = make_fp8_moe_quant_config(
         fp8_backend=backend,
