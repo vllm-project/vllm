@@ -7666,6 +7666,51 @@ class TestMTPOffload:
         )
 
 
+@pytest.mark.parametrize(
+    "mamba_prefix_caching,expected",
+    [(True, True), (False, False), (None, False)],
+)
+@pytest.mark.cpu_test
+def test_supports_divergent_local_hybrid_hits_gates_on_align_mamba(
+    mamba_prefix_caching, expected
+):
+    """The flag turns on only when an offloaded group holds prefix-cached
+    Mamba state: only then do the tier's aligned boundary stores back a
+    resumed-boundary state load."""
+    config = create_vllm_config(
+        block_size=16,
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "spec_name": "MockOffloadingSpec",
+            "spec_module_path": MockOffloadingSpec.__module__,
+        },
+    )
+    groups = [
+        make_kv_cache_group(
+            ["full_layer"],
+            AttentionSpec(
+                block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+        )
+    ]
+    if mamba_prefix_caching is not None:
+        groups.append(
+            make_kv_cache_group(
+                ["mamba_layer"],
+                mamba_layer(
+                    block_size=16,
+                    shapes=((1, 1),),
+                    dtypes=(torch.float32,),
+                    enable_prefix_caching=mamba_prefix_caching,
+                ),
+            )
+        )
+    caches = KVCacheConfig(num_blocks=64, kv_cache_tensors=[], kv_cache_groups=groups)
+    connector = OffloadingConnector(config, KVConnectorRole.SCHEDULER, caches)
+    assert connector.supports_divergent_local_hybrid_hits is expected
+
+
 class TestMambaHybridOffloadServing:
     """A full-attention/Mamba hybrid can reuse its stored checkpoint."""
 
@@ -7793,6 +7838,78 @@ class TestMambaHybridOffloadServing:
     def test_stored_mamba_checkpoint_is_reusable(self):
         assert self._roundtrip_served_tokens(self._make_scheduler()) == 16
 
+    def _make_divergent_replay(self, scheduler, mamba_in_tier: bool):
+        """Replay request R with 100 served tokens and divergent local
+        state: the local full-attention hit is 32 but no local mamba state
+        survives, so the lookup must consult the tier. The tier holds the
+        FA chunk keys of [32, 80) and, when `mamba_in_tier`, the boundary
+        state key at 80."""
+        request = MagicMock()
+        request.request_id = "R"
+        request.kv_transfer_params = None
+        request.num_prompt_tokens = 100
+        request.num_tokens = 100
+        request.num_computed_tokens = 32
+        request.block_hashes = [BlockHash(f"h{i}".encode()) for i in range(25)]
+        request.all_token_ids = list(range(100))
+        request.lora_request = None
+        request.resumable = False
+        request.skip_reading_external_kv = False
+        request.is_finished.return_value = False
+        request.status = None
+        scheduler.on_new_request(request)
+        req_status = scheduler._req_status["R"]
+        req_status.num_locally_computed_tokens = 32
+        req_status.update_offload_keys()
+
+        tier_hits = {make_offload_key(request.block_hashes[i], 0) for i in range(8, 20)}
+        mamba_hit = make_offload_key(request.block_hashes[19], 1)
+        if mamba_in_tier:
+            tier_hits.add(mamba_hit)
+        _as_mock(scheduler.manager.lookup).side_effect = lambda key, ctx: (
+            LookupResult.HIT if key in tier_hits else LookupResult.MISS
+        )
+        return request, mamba_hit
+
+    def test_divergent_hit_backed_by_tier_boundary_state(self):
+        """A divergent replay keeps the deep local FA hit when the tier
+        backs the resumed boundary: the lookup extends past the anchor to
+        80 and the load plan writes the boundary state into the freshly
+        allocated mamba slot, skipping the stale one below the anchor."""
+        scheduler = self._make_scheduler()
+        request, mamba_hit = self._make_divergent_replay(scheduler, True)
+
+        assert scheduler.get_num_new_matched_tokens(request, 32) == (48, True)
+
+        fa_blocks = [KVCacheBlock(i) for i in range(1, 21)]
+        mamba_blocks = [
+            KVCacheBlock(101),
+            KVCacheBlock(0, is_null=True),
+            KVCacheBlock(0, is_null=True),
+            KVCacheBlock(0, is_null=True),
+            KVCacheBlock(105),
+        ]
+        scheduler.update_state_after_alloc(
+            request,
+            KVCacheBlocks((fa_blocks, mamba_blocks)),
+            num_external_tokens=48,
+        )
+        [load_job] = scheduler._current_batch_load_jobs.values()
+        loaded = load_job.dst_spec.block_ids.tolist()
+        # FA suffix rows 8..19 (block ids 9..20) plus the mamba slot at
+        # cdiv(80, 16) - 1; the stale slot 101 is not targeted.
+        assert loaded[:-1] == [i for i in range(9, 21)]
+        assert loaded[-1] == 105
+        assert 101 not in loaded
+        assert mamba_hit in load_job.src_spec.offload_keys
+
+    def test_divergent_hit_without_tier_boundary_state_collapses(self):
+        """Without the boundary state in the tier the divergent lookup
+        returns no external tokens and the scheduler reconciles."""
+        scheduler = self._make_scheduler()
+        request, _ = self._make_divergent_replay(scheduler, False)
+        assert scheduler.get_num_new_matched_tokens(request, 32) == (0, False)
+
 
 def _make_real_dcp_offload_scheduler(cache_hit_alignment=4, hash_size=4):
     config = create_vllm_config(
@@ -7863,6 +7980,115 @@ def test_dcp_partial_tail_store_is_independent_of_handoff_batching(split_handoff
     context = scheduler._req_status[request.request_id].req_context
     earlier_attention_key = make_offload_key(request.block_hashes[11], 0)
     assert scheduler.manager.lookup(earlier_attention_key, context) is LookupResult.MISS
+
+
+@pytest.mark.parametrize("tier_backs_divergence", [True, False])
+def test_divergent_hybrid_hit_resumes_from_tier_boundary(
+    request_runner, tier_backs_divergence: bool
+):
+    """End-to-end: a replay whose local full-attention prefix (4 blocks)
+    outlives its local Mamba state (evicted) keeps the deep hit and resumes
+    at the tier-backed boundary when the tier holds the resumed boundary's
+    recurrent state, and reconciles to the local prefix (64) when it does
+    not."""
+    runner = request_runner(
+        block_size=16,
+        num_gpu_blocks=32,
+        async_scheduling=False,
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["full_layer"],
+                AttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+                ),
+            ),
+            make_kv_cache_group(
+                ["mamba_layer"],
+                mamba_layer(
+                    block_size=16,
+                    shapes=((16,),),
+                    dtypes=(torch.float16,),
+                    enable_prefix_caching=True,
+                ),
+            ),
+        ],
+    )
+    assert runner.scheduler_connector.supports_divergent_local_hybrid_hits
+
+    token_ids = [0] * 112  # 7 blocks; the prefill split hands off state at 96
+    runner.manager.prepare_store.side_effect = lambda *args, **kwargs: (
+        generate_store_output(list(args[0]))
+    )
+
+    # Seed: stores the FA chunks (positions 16..96) and the Mamba boundary
+    # state at 96.
+    runner.new_request(token_ids=token_ids)
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_stored=(
+            (0, 0),
+            (0, 1),
+            (0, 2),
+            (0, 3),
+            (0, 4),
+            (0, 5),
+            (1, 5),
+        ),
+    )
+
+    # Tier: the FA chunks of [64, 96) plus (when it backs the divergence)
+    # the Mamba boundary state at 96. Scripted before the replay runs.
+    runner.new_request(token_ids=token_ids)
+    replay = runner.scheduler.requests["1"]
+    hashes = replay.block_hashes
+    tier_keys = {make_offload_key(hashes[4], 0), make_offload_key(hashes[5], 0)}
+    if tier_backs_divergence:
+        tier_keys.add(make_offload_key(hashes[5], 1))
+    runner.manager.lookup.side_effect = lambda key, req_context: (
+        LookupResult.HIT if key in tier_keys else LookupResult.MISS
+    )
+
+    # Diverge locally: drop the FA suffix (blocks 4, 5) and every Mamba
+    # state, keeping the FA prefix 0..3 -> per-group local hits (64, 0).
+    pool = runner.scheduler.kv_cache_manager.block_pool
+    evicted = {
+        block.block_id
+        for i in (4, 5)
+        if (blocks := pool.get_cached_block(hashes[i], [0]))
+        for block in blocks
+    }
+    evicted |= {
+        block.block_id
+        for hash in hashes
+        if (blocks := pool.get_cached_block(hash, [1]))
+        for block in blocks
+    }
+    assert evicted, "seeded blocks should still be cached before eviction"
+    pool.evict_blocks(evicted)
+
+    if tier_backs_divergence:
+        # The deep FA hit is kept: the FA suffix rows and the Mamba state
+        # slot at cdiv(96, 16) - 1 are loaded and only the 16 remaining
+        # tokens are computed and re-stored.
+        runner.run(
+            decoded_tokens=[EOS_TOKEN_ID],
+            expected_loaded=((0, 4), (0, 5), (1, 5)),
+            expected_stored=((0, 6), (1, 5), (1, 6)),
+        )
+    else:
+        # No external tokens back the divergent hit: the scheduler
+        # reconciles to the local prefix (64) every group agrees on, loads
+        # nothing, and recomputes the 48 remaining tokens.
+        runner.run(
+            decoded_tokens=[EOS_TOKEN_ID],
+            expected_stored=(
+                (0, 0),
+                (0, 1),
+                (0, 2),
+                (0, 3),
+                (1, 3),
+            ),
+        )
 
 
 def _make_lookahead_hybrid_engine(lookahead=1):
