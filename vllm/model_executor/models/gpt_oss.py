@@ -34,6 +34,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.fp8 import Fp8MoEMethod
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_BLOCK_SIZE
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.utils import rocm_unquantized_gemm
@@ -505,16 +506,18 @@ class GptOssModel(nn.Module, EagleModelMixin):
             self.norm = RMSNorm(self.config.hidden_size, eps=1e-5)
         else:
             self.norm = PPMissingLayer()
-        # its loader skips the 128 -> 64 scale-grid refinement of FP8 blocks
+        # FP8 blocks: the loader skips the 128 -> 64 scale-grid refinement.
+        # FP8 per-tensor: logprobs drift after reload, cause not yet known.
         if any(
             isinstance(m, GptOssRoutedExperts)
             and getattr(m, "quantizes_on_load", False)
-            and getattr(m.quant_method, "block_quant", False)
+            and isinstance(m.quant_method, Fp8MoEMethod)  # direct-mode FP8 method
             for m in self.modules()
         ):
             raise NotImplementedError(
-                "gpt-oss does not support online FP8 block quantization with "
-                "VLLM_RELOAD_MODE=direct"
+                "gpt-oss does not support online FP8 (per-block or per-tensor) "
+                "expert quantization with VLLM_RELOAD_MODE=direct; online "
+                "mxfp4 is supported"
             )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"], self.config.hidden_size
