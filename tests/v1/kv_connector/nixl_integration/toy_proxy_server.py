@@ -169,6 +169,9 @@ async def send_request_to_service(
         req_data["max_completion_tokens"] = 1
     if "stream_options" in req_data:
         del req_data["stream_options"]
+    if endpoint == "/chat/completions":
+        # D reuses these ids instead of rendering the messages again.
+        req_data["return_token_ids"] = True
     # These args are not supported for P
     min_tokens = req_data.pop("min_tokens", None)
     min_completion_tokens = req_data.pop("min_completion_tokens", None)
@@ -228,6 +231,8 @@ async def _handle_completions(api: str, request: Request):
         await response.aclose()  # CRITICAL: Release connection back to pool
         kv_transfer_params = response_json.get("kv_transfer_params", {})
         if kv_transfer_params:
+            if prompt_token_ids := response_json.get("prompt_token_ids"):
+                kv_transfer_params["prompt_token_ids"] = prompt_token_ids
             req_data["kv_transfer_params"] = kv_transfer_params
 
         # Get the next decode client in round-robin fashion

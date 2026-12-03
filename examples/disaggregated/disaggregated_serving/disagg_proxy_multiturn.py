@@ -215,6 +215,9 @@ async def _send_to_prefill(
     payload.pop("max_completion_tokens", None)
     payload.pop("min_tokens", None)
     payload.pop("stream_options", None)
+    if endpoint == "/chat/completions":
+        # D reuses these ids instead of rendering the messages again.
+        payload["return_token_ids"] = True
 
     resp = await client.client.post(
         endpoint,
@@ -448,6 +451,8 @@ async def _handle_request(api_path: str, request: Request):
     p_kv_params = prefill_resp.get("kv_transfer_params", {})
     if p_kv_params:
         p_kv_params["remote_host"] = prefill_client.host
+        if prompt_token_ids := prefill_resp.get("prompt_token_ids"):
+            p_kv_params["prompt_token_ids"] = prompt_token_ids
         req_data["kv_transfer_params"] = p_kv_params
 
     # Step 3: Stream from Decode node, capturing kv_transfer_params

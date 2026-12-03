@@ -35,6 +35,15 @@ logger = logging.getLogger()
 logging.basicConfig(level=logging.INFO)
 
 
+def _prompt_token_ids(prefill_response: bytes) -> list[int] | None:
+    # A streamed response carries the ids in its first event.
+    first_event = prefill_response.split(b"\n\n", 1)[0].removeprefix(b"data: ")
+    try:
+        return json.loads(first_event).get("prompt_token_ids")
+    except (ValueError, AttributeError):
+        return None
+
+
 class SchedulingPolicy(ABC):
     @abstractmethod
     def schedule(self, cycler: itertools.cycle):
@@ -291,17 +300,27 @@ class Proxy:
             kv_prepare_request["max_tokens"] = 1
             if "max_completion_tokens" in kv_prepare_request:
                 kv_prepare_request["max_completion_tokens"] = 1
+            kv_prepare_request["return_token_ids"] = True
 
             # prefill stage
             prefill_instance = self.schedule(self.prefill_cycler)
             try:
-                async for _ in self.forward_request(
-                    f"http://{prefill_instance}/v1/chat/completions", kv_prepare_request
-                ):
-                    continue
+                prefill_response = [
+                    chunk
+                    async for chunk in self.forward_request(
+                        f"http://{prefill_instance}/v1/chat/completions",
+                        kv_prepare_request,
+                    )
+                ]
             except HTTPException as http_exc:
                 self.remove_instance_endpoint("prefill", prefill_instance)
                 raise http_exc
+            if prompt_token_ids := _prompt_token_ids(b"".join(prefill_response)):
+                # D reuses these ids instead of rendering the messages again.
+                request["kv_transfer_params"] = {
+                    **(request.get("kv_transfer_params") or {}),
+                    "prompt_token_ids": prompt_token_ids,
+                }
             # Perform kv recv and decoding stage
             decode_instance = self.schedule(self.decode_cycler)
 
