@@ -56,13 +56,14 @@ arrives, and an update that delivers only one of them fails at finish.
 - Online quantization, for the whole model, unless every online layer has a
   scheme the table above supports for it (no activation override or
   `hadamard_size`, no quantized lm_head, and `fp8_per_block` shard widths
-  the pre-quantized method accepts). Also with EPLB, with online quantization
-  composed with a pre-quantized checkpoint, and for models that load some
-  layers without their weight loaders (gpt-oss, OpenAI Privacy Filter, Step3,
-  K2 Horizon, Nemotron-Parse, Inkling and MiMo-V2 MTP drafts). A model that
-  would mix both is built again with the online methods.
-  `VLLM_RELOAD_MODE=direct` decides per layer and raises for an online layer
-  without a supported scheme.
+  the pre-quantized method accepts) and the model loads every such layer
+  through its weight loader. Otherwise the model is built (and loaded) again
+  with the online methods and reloads layerwise. Also with EPLB, with online
+  quantization composed with a pre-quantized checkpoint, and for model classes
+  known to load some layers differently (gpt-oss, OpenAI Privacy Filter,
+  Step3, K2 Horizon, Nemotron-Parse, Muse Spark, Inkling and MiMo-V2 MTP
+  drafts, the Transformers backend). `VLLM_RELOAD_MODE=direct` decides per
+  layer and raises for an online layer without a supported scheme.
 - Layers using Humming kernels.
 - Pre-processed weights (weight cache), with a log even under
   `VLLM_RELOAD_MODE=direct`.
