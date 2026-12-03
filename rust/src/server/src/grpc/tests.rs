@@ -854,6 +854,42 @@ fn render_duration_count() -> f64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn unary_generate_validates_repetition_detection_and_returns_repetition() {
+    let (mut client, server_task, engine_task) = grpc_test_server(
+        b"engine-grpc-repetition",
+        vec![(vec![65, 65, 65], Some(EngineCoreFinishReason::Repetition))],
+    )
+    .await;
+    let request = |min_count| pb::GenerateRequest {
+        prompt: Some(pb::generate_request::Prompt::Text("hello".into())),
+        decoding: Some(pb::DecodingParameters {
+            repetition_detection: Some(pb::RepetitionDetectionParams {
+                max_pattern_size: 1,
+                min_count,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let status = client.generate(request(1)).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert!(status.message().contains("min_count"));
+
+    let reply = client.generate(request(3)).await.unwrap().into_inner();
+    let finish = reply.outputs.unwrap().finish_info.unwrap();
+    assert_eq!(
+        finish.finish_reason(),
+        pb::finish_info::FinishReason::Repetition
+    );
+    assert_eq!(finish.stop_reason, None);
+    engine_task.await.unwrap();
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn engine_error_finish_returns_internal_for_unary_and_streaming() {
     for streaming in [false, true] {
         for prefix in [vec![], vec![b'h' as u32]] {

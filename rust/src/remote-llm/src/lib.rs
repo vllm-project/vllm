@@ -187,11 +187,6 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<()> {
             field: "prompt_logprobs",
         });
     }
-    if sampling_params.repetition_detection.is_some() {
-        return Err(Error::Unsupported {
-            field: "repetition_detection",
-        });
-    }
     if sampling_params.stream_interval.is_some() {
         return Err(Error::Unsupported {
             field: "stream_interval",
@@ -276,14 +271,16 @@ async fn generate_outputs_from_proto(
 
 fn finish_reason_from_proto(info: &pb::FinishInfo) -> Result<FinishReason> {
     use pb::finish_info::{FinishReason as PbFinishReason, StopReason as PbStopReason};
+    let stop_reason = || match &info.stop_reason {
+        Some(PbStopReason::StopTokenId(id)) => Some(StopReason::TokenId(*id)),
+        Some(PbStopReason::StopString(s)) => Some(StopReason::Text(s.clone())),
+        Some(PbStopReason::EosTokenId(_)) | None => None,
+    };
     match PbFinishReason::try_from(info.finish_reason) {
         Ok(PbFinishReason::Length) => Ok(FinishReason::Length),
+        Ok(PbFinishReason::Repetition) => Ok(FinishReason::Repetition(stop_reason())),
         Ok(PbFinishReason::Aborted) => Ok(FinishReason::Abort),
-        Ok(PbFinishReason::Stop) => Ok(FinishReason::Stop(match &info.stop_reason {
-            Some(PbStopReason::StopTokenId(id)) => Some(StopReason::TokenId(*id)),
-            Some(PbStopReason::StopString(s)) => Some(StopReason::Text(s.clone())),
-            _ => None,
-        })),
+        Ok(PbFinishReason::Stop) => Ok(FinishReason::Stop(stop_reason())),
         _ => Err(remote_error("invalid worker finish reason")),
     }
 }

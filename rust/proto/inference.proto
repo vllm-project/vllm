@@ -133,6 +133,15 @@ message DecodingParameters {
 
   // Structured-output constraint. Omitted means unconstrained.
   StructuredOutput structured_output = 13;
+
+  // Stop when a token pattern repeats. Omitted disables detection.
+  RepetitionDetectionParams repetition_detection = 14;
+}
+
+message RepetitionDetectionParams {
+  uint32 max_pattern_size = 1;  // Maximum pattern length in tokens. Zero disables detection.
+  uint32 min_pattern_size = 2;  // Minimum pattern length in tokens. Zero means one.
+  uint32 min_count = 3;  // Consecutive occurrences required. At least two when enabled.
 }
 
 // One structured-output constraint.
@@ -248,10 +257,11 @@ message FinishInfo {
     LENGTH = 1;  // Finished due to length constraint
     STOP = 2;  // Stop string/token or EOS encountered
     ABORTED = 3;  // Request aborted/cancelled
+    REPETITION = 4;  // Repeated token pattern detected
   }
 
   FinishReason finish_reason = 2;
-  // One of these will be set when finish_reason == STOP
+  // Optional detail for STOP or REPETITION. eos_token_id applies only to STOP.
   oneof stop_reason {
     uint32 stop_token_id = 3;
     uint32 eos_token_id = 4;
