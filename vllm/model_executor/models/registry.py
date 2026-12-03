@@ -918,7 +918,12 @@ _VLLM_MODELS = {
 # can modify  this variable to alter the args if needed. e.g.
 # when we use par format to pack things together, sys.executable
 # might not be the target we want to run.
-_SUBPROCESS_COMMAND = [sys.executable, "-m", "vllm.model_executor.models.registry"]
+_SUBPROCESS_COMMAND = [
+    sys.executable,
+    "-P",
+    "-m",
+    "vllm.model_executor.models.registry",
+]
 
 _PREVIOUSLY_SUPPORTED_MODELS = {
     "Phi3SmallForCausalLM": "0.9.2",
