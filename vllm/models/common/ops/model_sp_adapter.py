@@ -13,8 +13,6 @@ from vllm.model_executor.layers.comm_hook import (
     PostCommHook,
     PreCommHook,
 )
-from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
-from vllm.model_executor.layers.fused_moe.runner.moe_sp_hook import MoESPHook
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.sp_hooks import SPProjectionHook
 from vllm.models.common.ops.sp_linear import configure_sp_projection
@@ -42,40 +40,6 @@ class SPRuntime:
         self._check_not_registered(projection)
         configure_sp_projection(projection, hook, self.sp_num_tokens)
 
-    def register_qkv_projection(
-        self, projection: ColumnParallelLinear, hook: SPProjectionHook
-    ) -> None:
-        self._register_column_projection(projection, hook)
-
-    def register_gate_up_projection(
-        self, projection: ColumnParallelLinear, hook: SPProjectionHook
-    ) -> None:
-        self._register_column_projection(projection, hook)
-
-    def register_o_projection(
-        self, projection: RowParallelLinear, hook: SPProjectionHook
-    ) -> None:
-        self._register_row_projection(projection, hook)
-
-    def register_down_projection(
-        self, projection: RowParallelLinear, hook: SPProjectionHook
-    ) -> None:
-        self._register_row_projection(projection, hook)
-
-    def _register_column_projection(
-        self, projection: ColumnParallelLinear, hook: SPProjectionHook
-    ) -> None:
-        if not isinstance(projection, ColumnParallelLinear):
-            raise TypeError("QKV and gate/up projections must be column-parallel")
-        self.register_projection(projection, hook)
-
-    def _register_row_projection(
-        self, projection: RowParallelLinear, hook: SPProjectionHook
-    ) -> None:
-        if not isinstance(projection, RowParallelLinear):
-            raise TypeError("O and down projections must be row-parallel")
-        self.register_projection(projection, hook)
-
     def register_module(
         self,
         module: nn.Module,
@@ -102,18 +66,6 @@ class SPRuntime:
         """Attach model-level SP input/output hooks through `CommHook`."""
         self.register_module(model, pre_hook=pre_hook, post_hook=post_hook)
 
-    def register_moe(
-        self,
-        runner: MoERunner,
-        *,
-        hook: MoESPHook,
-    ) -> None:
-        """Install hooks that the runner invokes around dispatch/combine."""
-        if not isinstance(runner, MoERunner):
-            raise TypeError("register_moe expects a MoERunner instance")
-        self._check_not_registered(runner)
-        runner.set_sp_hook(hook, self.sp_num_tokens)
-
 
 class ModelSPAdapter(PluggableLayer, ABC):
     """Concentrate a model's SP policies and custom hooks in one adapter."""
@@ -125,3 +77,18 @@ class ModelSPAdapter(PluggableLayer, ABC):
     def apply(self, model: nn.Module, runtime: SPRuntime) -> SPRuntime:
         self.configure(model, runtime)
         return runtime
+
+
+MODEL_SP_ADAPTERS: dict[str, type[ModelSPAdapter]] = {}
+
+
+def register_model_sp_adapter(
+    model_arch: str,
+) -> Callable[[type[ModelSPAdapter]], type[ModelSPAdapter]]:
+    """Register an adapter class for a model architecture."""
+
+    def decorator(adapter_cls: type[ModelSPAdapter]) -> type[ModelSPAdapter]:
+        MODEL_SP_ADAPTERS[model_arch] = adapter_cls
+        return adapter_cls
+
+    return decorator

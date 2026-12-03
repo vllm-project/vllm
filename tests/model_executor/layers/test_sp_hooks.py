@@ -15,7 +15,12 @@ from vllm.model_executor.layers.sp_hooks import (
     SPProjectionHook,
     TPOnlyHook,
 )
-from vllm.models.common.ops.model_sp_adapter import ModelSPAdapter, SPRuntime
+from vllm.models.common.ops.model_sp_adapter import (
+    MODEL_SP_ADAPTERS,
+    ModelSPAdapter,
+    SPRuntime,
+    register_model_sp_adapter,
+)
 from vllm.models.common.ops.sp_linear import AGMM, MMRS
 
 
@@ -97,7 +102,7 @@ def test_unregistered_linears_default_to_tp_only(dist_init, monkeypatch):
         torch.testing.assert_close(layer(x), _gemm(layer, x))
 
 
-def test_adapter_applies_tp_only_policy_to_each_projection(dist_init, monkeypatch):
+def test_registered_adapter_applies_after_model_construction(dist_init, monkeypatch):
     class Model(nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -106,12 +111,15 @@ def test_adapter_applies_tp_only_policy_to_each_projection(dist_init, monkeypatc
             self.gate_up = _linear(True)
             self.down = _linear(False)
 
+    monkeypatch.dict(MODEL_SP_ADAPTERS, {}, clear=True)
+    configured_models = []
+
+    @register_model_sp_adapter("TestForCausalLM")
     class Adapter(ModelSPAdapter):
         def configure(self, model: nn.Module, runtime: SPRuntime) -> None:
-            runtime.register_qkv_projection(model.qkv, TPOnlyHook())
-            runtime.register_o_projection(model.o, TPOnlyHook())
-            runtime.register_gate_up_projection(model.gate_up, TPOnlyHook())
-            runtime.register_down_projection(model.down, TPOnlyHook())
+            configured_models.append(model)
+            for projection in (model.qkv, model.o, model.gate_up, model.down):
+                runtime.register_projection(projection, TPOnlyHook())
 
     def unexpected_collective(x):
         raise AssertionError("TPOnlyHook must not run SP collectives")
@@ -119,7 +127,12 @@ def test_adapter_applies_tp_only_policy_to_each_projection(dist_init, monkeypatc
     monkeypatch.setattr(sp_hooks, "sp_all_gather", unexpected_collective)
     monkeypatch.setattr(sp_hooks, "sp_reduce_scatter", unexpected_collective)
     model = Model()
-    Adapter().apply(model, SPRuntime(lambda: 4))
+    assert configured_models == []
+
+    adapter_cls = MODEL_SP_ADAPTERS.get("TestForCausalLM")
+    assert adapter_cls is Adapter
+    adapter_cls().apply(model, SPRuntime(lambda: 4))
+    assert configured_models == [model]
 
     for projection in (model.qkv, model.o, model.gate_up, model.down):
         x = _input()
@@ -141,7 +154,7 @@ def test_column_sp_hook_selects_plain_fallback_or_fused(
     x = _input()
     gathered = torch.cat((x, x + 1))
     monkeypatch.setattr(sp_hooks, "sp_all_gather", lambda _: gathered)
-    SPRuntime(lambda: 4).register_qkv_projection(layer, hook_factory())
+    SPRuntime(lambda: 4).register_projection(layer, hook_factory())
 
     expected = _gemm(layer, x) + 5 if fused else _gemm(layer, gathered)
     torch.testing.assert_close(layer(x), expected)
@@ -159,7 +172,7 @@ def test_row_hooks_set_independent_reduction_and_scatter_controls(
     )
     for hook, offset, expected_flags in cases:
         layer = _linear(False)
-        SPRuntime(lambda: 4).register_down_projection(layer, hook)
+        SPRuntime(lambda: 4).register_projection(layer, hook)
         torch.testing.assert_close(layer(x), _gemm(layer, x) + offset)
         assert hook.flags == expected_flags
 

@@ -21,7 +21,6 @@ from vllm.forward_context import (
     is_forward_context_available,
 )
 from vllm.logger import init_logger
-from vllm.model_executor.layers.comm_hook import SPExecutionContext
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -52,10 +51,6 @@ from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
 )
 from vllm.model_executor.layers.fused_moe.runner.moe_runner_interface import (
     MoERunnerInterface,
-)
-from vllm.model_executor.layers.fused_moe.runner.moe_sp_hook import (
-    MoECombineResult,
-    MoESPHook,
 )
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExperts,
@@ -290,8 +285,6 @@ class MoERunner(MoERunnerInterface):
         self.shared_expert_gate = shared_expert_gate
         self.routed_experts = routed_experts
         self.enable_dbo = enable_dbo
-        self.sp_hook: MoESPHook | None = None
-        self.sp_num_tokens: Callable[[], int | None] | None = None
 
         # When both gates are present and FSE is enabled, fuse their
         # weight matrices into [num_experts + num_shared, hidden] so one
@@ -318,16 +311,6 @@ class MoERunner(MoERunnerInterface):
 
         # For smuggling this layer into the fused moe custom op
         register_layer_for_moe_forward_op(get_current_vllm_config(), self)
-
-    def set_sp_hook(
-        self,
-        hook: MoESPHook,
-        sp_num_tokens: Callable[[], int | None] | None = None,
-    ) -> None:
-        if self.sp_hook is not None:
-            raise RuntimeError("An MoE SP hook is already configured")
-        self.sp_hook = hook
-        self.sp_num_tokens = sp_num_tokens
 
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]]
@@ -1023,39 +1006,7 @@ class MoERunner(MoERunnerInterface):
             else:
                 router_logits, _ = self.gate(hidden_states)
 
-        sp_hook = self.sp_hook
-        context = None
-        if sp_hook is not None:
-            num_tokens = self.sp_num_tokens() if self.sp_num_tokens else None
-            context = SPExecutionContext(num_tokens=num_tokens)
-
         with self._sequence_parallel_context():
-            if sp_hook is not None and self._quant_method.supports_internal_mk:
-                assert context is not None
-                quant_method = self._quant_method
-                if not quant_method.supports_internal_sp_hooks:
-                    raise NotImplementedError(
-                        f"{quant_method.method_name} uses internal dispatch/combine "
-                        "but does not support MoE SP hooks"
-                    )
-                return quant_method.apply_with_sp_hooks(
-                    runner=self,
-                    context=context,
-                    sp_hook=sp_hook,
-                    hidden_states=hidden_states,
-                    router_logits=router_logits,
-                    shared_experts_input=shared_experts_input,
-                    input_ids=input_ids,
-                    shared_experts_overlapping=shared_experts_overlapping,
-                    hidden_states_scale=None,
-                )
-
-            if sp_hook is not None:
-                assert context is not None
-                hidden_states, router_logits = sp_hook.pre_dispatch(
-                    self, context, hidden_states, router_logits
-                )
-
             # TODO(bnell): parts of the dispatch/combine steps will go away once
             # #32567 lands and the remaining kernels are made MKs.  The PCP
             # code will probably remain
@@ -1063,17 +1014,8 @@ class MoERunner(MoERunnerInterface):
                 hidden_states,
                 router_logits,
             )
-            if sp_hook is not None:
-                assert context is not None
-                hidden_states, router_logits, hidden_states_scale = (
-                    sp_hook.post_dispatch(
-                        self,
-                        context,
-                        (hidden_states, router_logits, hidden_states_scale),
-                    )
-                )
 
-            shared_output, expert_output = self._apply_quant_method(
+            shared_output, hidden_states = self._apply_quant_method(
                 hidden_states=hidden_states,
                 router_logits=router_logits,
                 shared_experts_input=shared_experts_input,
@@ -1081,20 +1023,11 @@ class MoERunner(MoERunnerInterface):
                 shared_experts_overlapping=shared_experts_overlapping,
                 hidden_states_scale=hidden_states_scale,
             )
-            if sp_hook is not None:
-                assert context is not None
-                expert_output, shared_output = sp_hook.pre_combine(
-                    self, context, expert_output, shared_output
-                )
 
-            output: MoECombineResult = self._maybe_combine(
+            return self._maybe_combine(
                 shared_output,
-                expert_output,
+                hidden_states,
             )
-            if sp_hook is not None:
-                assert context is not None
-                output = sp_hook.post_combine(self, context, output)
-            return output
 
     #########################################################
     #
