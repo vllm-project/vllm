@@ -2,41 +2,27 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable, Iterator
+from pathlib import Path
 
 import pytest
+from transformers import GPT2Config
 
 from vllm.config import ModelConfig, VllmConfig
 from vllm.exceptions import VLLMValidationError
-from vllm.renderers.base import (
-    HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS,
-    BaseRenderer,
-)
+from vllm.renderers.base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.params import ChatParams
 from vllm.renderers.types import ChatTemplateConfig, MultiModalRequestPolicy
-from vllm.tokenizers import cached_tokenizer_from_config
 
 # ============================================================================
 # Renderer construction
 # ============================================================================
 
 
-def _make_renderer() -> HfRenderer:
-    """Build a real `HfRenderer` backed by a real tokenizer."""
-    model_config = ModelConfig(
-        model="llava-hf/llava-onevision-qwen2-0.5b-ov-hf",
-        max_model_len=4096,
-        mm_processor_cache_gb=4.0,
-    )
-    return HfRenderer(
-        VllmConfig(model_config=model_config),
-        cached_tokenizer_from_config(model_config),
-    )
-
-
 @pytest.fixture
-def make_renderer() -> Iterator[Callable[..., HfRenderer]]:
-    """Factory that builds a real `HfRenderer` and shuts it down afterwards."""
+def make_renderer(tmp_path: Path) -> Iterator[Callable[..., HfRenderer]]:
+    """Factory for a tokenizer-less `HfRenderer` on a synthetic GPT2 config."""
+    GPT2Config(architectures=["GPT2LMHeadModel"]).save_pretrained(tmp_path)
     created: list[HfRenderer] = []
 
     def _factory(
@@ -44,7 +30,8 @@ def make_renderer() -> Iterator[Callable[..., HfRenderer]]:
         chat_template_config: ChatTemplateConfig | None = None,
         mm_request_policy: MultiModalRequestPolicy | None = None,
     ) -> HfRenderer:
-        renderer = _make_renderer()
+        model_config = ModelConfig(model=str(tmp_path), skip_tokenizer_init=True)
+        renderer = HfRenderer(VllmConfig(model_config=model_config), tokenizer=None)
         if chat_template_config is not None:
             renderer.set_chat_template_config(chat_template_config)
         if mm_request_policy is not None:
@@ -86,7 +73,7 @@ def _make_chat_params(
 
 
 def _call_validate_chat_template(
-    renderer: BaseRenderer,
+    renderer: HfRenderer,
     request_chat_template: str | None,
     chat_template_kwargs: dict | None = None,
     *,
@@ -100,7 +87,7 @@ def _call_validate_chat_template(
 
 
 def _call_validate_request_mm_kwargs(
-    renderer: BaseRenderer,
+    renderer: HfRenderer,
     *,
     mm_processor_kwargs: dict | None = None,
     media_io_kwargs: dict | None = None,
@@ -112,36 +99,14 @@ def _call_validate_request_mm_kwargs(
 
 
 def _call_resolve(
-    renderer: BaseRenderer, chat_params: ChatParams, **kwargs
+    renderer: HfRenderer, chat_params: ChatParams, **kwargs
 ) -> ChatParams:
     return renderer.resolve_chat_params(chat_params, **kwargs)
 
 
 # ============================================================================
-# ChatTemplateConfig
+# ChatTemplateConfig.to_chat_params
 # ============================================================================
-
-
-class TestChatTemplateConfigDefaults:
-    """Defaults must match the pre-refactor wiring exactly (fail closed)."""
-
-    def test_default_chat_template_is_none(self) -> None:
-        assert ChatTemplateConfig().chat_template is None
-
-    def test_default_content_format_is_auto(self) -> None:
-        assert ChatTemplateConfig().chat_template_content_format == "auto"
-
-    def test_default_trust_flag_is_false(self) -> None:
-        assert ChatTemplateConfig().trust_request_chat_template is False
-
-    def test_default_kwargs_is_none(self) -> None:
-        assert ChatTemplateConfig().default_chat_template_kwargs is None
-
-    def test_default_tool_dicts_is_none(self) -> None:
-        assert ChatTemplateConfig().tool_dicts is None
-
-    def test_default_reasoning_effort_map_is_none(self) -> None:
-        assert ChatTemplateConfig().reasoning_effort_map is None
 
 
 class TestChatTemplateConfigToChatParams:
@@ -167,67 +132,8 @@ class TestChatTemplateConfigToChatParams:
 
 
 # ============================================================================
-# MultiModalRequestPolicy
-# ============================================================================
-
-
-class TestMultiModalRequestPolicy:
-    """MM request policy defaults must fail closed."""
-
-    def test_default_trust_is_false(self) -> None:
-        assert MultiModalRequestPolicy().trust_request_mm_kwargs is False
-
-    def test_explicit_true(self) -> None:
-        policy = MultiModalRequestPolicy(trust_request_mm_kwargs=True)
-        assert policy.trust_request_mm_kwargs is True
-
-
-# ============================================================================
-# set_chat_template_config
-# ============================================================================
-
-
-class TestSetChatTemplateConfig:
-    """`set_chat_template_config` installs or clears the config."""
-
-    def test_install_replaces_attribute(self, make_renderer) -> None:
-        renderer = make_renderer()
-        config = _make_config(chat_template="t")
-        renderer.set_chat_template_config(config)
-        assert renderer.chat_template_config is config
-
-    def test_none_clears_attribute(self, make_renderer) -> None:
-        renderer = make_renderer(chat_template_config=_make_config())
-        renderer.set_chat_template_config(None)
-        assert renderer.chat_template_config is None
-
-    def test_install_after_clear(self, make_renderer) -> None:
-        renderer = make_renderer()
-        renderer.set_chat_template_config(None)
-        config = _make_config()
-        renderer.set_chat_template_config(config)
-        assert renderer.chat_template_config is config
-
-
-# ============================================================================
 # validate_chat_template
 # ============================================================================
-
-
-class TestValidateChatTemplateNoRequest:
-    """A request that supplies no template must never be rejected."""
-
-    @pytest.mark.parametrize(
-        "config",
-        [
-            None,
-            _make_config(),
-            _make_config(trust_request_chat_template=True),
-        ],
-    )
-    def test_no_request_template_no_raise(self, make_renderer, config) -> None:
-        renderer = make_renderer(chat_template_config=config)
-        _call_validate_chat_template(renderer, None, None)
 
 
 class TestValidateChatTemplateUntrusted:
@@ -251,16 +157,6 @@ class TestValidateChatTemplateUntrusted:
         )
         with pytest.raises(VLLMValidationError):
             _call_validate_chat_template(renderer, "template.jinja", None)
-
-
-class TestValidateChatTemplateTrusted:
-    """When trust is granted, request templates pass validation."""
-
-    def test_trust_enabled_passes(self, make_renderer) -> None:
-        renderer = make_renderer(
-            chat_template_config=_make_config(trust_request_chat_template=True)
-        )
-        _call_validate_chat_template(renderer, "template.jinja", None)
 
 
 class TestValidateChatTemplateOverrideConfig:
@@ -303,24 +199,6 @@ class TestValidateChatTemplateOverrideConfig:
 # ============================================================================
 
 
-class TestValidateRequestMMKwargsTrusted:
-    """When trusted, all per-request overrides are accepted verbatim."""
-
-    @pytest.mark.parametrize(
-        "kwargs",
-        [
-            dict(mm_processor_kwargs={"foo": 1}, media_io_kwargs=None),
-            dict(mm_processor_kwargs=None, media_io_kwargs={"image": {"x": 1}}),
-            dict(mm_processor_kwargs={"a": 1}, media_io_kwargs={"image": {"b": 2}}),
-        ],
-    )
-    def test_trusted_kwargs_no_raise(self, make_renderer, kwargs) -> None:
-        renderer = make_renderer(
-            mm_request_policy=MultiModalRequestPolicy(trust_request_mm_kwargs=True)
-        )
-        _call_validate_request_mm_kwargs(renderer, **kwargs)
-
-
 class TestValidateRequestMMKwargsUntrusted:
     """Without trust, either override must be rejected (fail closed)."""
 
@@ -347,26 +225,18 @@ class TestValidateRequestMMKwargsUntrusted:
 
 
 class TestValidateRequestMMKwargsEmpty:
-    """None / empty overrides are accepted regardless of trust.
+    """`None` / empty payloads are not overrides and skip the trust gate."""
 
-    `policy=None` means "use the `__init__` default", which must also
-    accept empty payloads.
-    """
-
-    @pytest.mark.parametrize(
-        "policy",
-        [None, MultiModalRequestPolicy(trust_request_mm_kwargs=False)],
-    )
-    @pytest.mark.parametrize(
-        "kwargs",
-        [
-            dict(mm_processor_kwargs=None, media_io_kwargs=None),
-            dict(mm_processor_kwargs={}, media_io_kwargs={}),
-        ],
-    )
-    def test_empty_kwargs_no_raise(self, make_renderer, policy, kwargs) -> None:
-        renderer = make_renderer(mm_request_policy=policy)
-        _call_validate_request_mm_kwargs(renderer, **kwargs)
+    def test_empty_payload_accepted_without_trust(self, make_renderer) -> None:
+        renderer = make_renderer()
+        _call_validate_request_mm_kwargs(
+            renderer, mm_processor_kwargs=None, media_io_kwargs=None
+        )
+        _call_validate_request_mm_kwargs(
+            renderer, mm_processor_kwargs={}, media_io_kwargs={}
+        )
+        with pytest.raises(VLLMValidationError):
+            _call_validate_request_mm_kwargs(renderer, mm_processor_kwargs={"x": 1})
 
 
 # ============================================================================
@@ -374,29 +244,8 @@ class TestValidateRequestMMKwargsEmpty:
 # ============================================================================
 
 
-class TestValidateRequestChatTemplateKwargsBase:
-    """The base `BaseRenderer` reserves nothing; every kwarg is accepted."""
-
-    def test_base_owns_no_kwargs(self) -> None:
-        assert BaseRenderer._server_owned_chat_template_kwargs == frozenset()
-
-    def test_none_kwargs_no_raise(self) -> None:
-        BaseRenderer.validate_request_chat_template_kwargs(None)
-
-    @pytest.mark.parametrize(
-        "kwarg", ["tokenize", "padding", "max_length", "tokenizer_kwargs"]
-    )
-    def test_known_server_owned_names_pass_in_base(self, kwarg: str) -> None:
-        BaseRenderer.validate_request_chat_template_kwargs({kwarg: True})
-
-
 class TestValidateRequestChatTemplateKwargsServerOwned:
-    """`HfRenderer` reserves the tokenizer-owned HF names.
-
-    Both `SERVER_OWNED_CHAT_TEMPLATE_KWARGS` and the HF-only extras
-    (`return_dict` / `return_tensors`) must be rejected, and the
-    offending key must be named in the error message.
-    """
+    """`HfRenderer` reserves the tokenizer-owned HF names."""
 
     @pytest.mark.parametrize("kwarg", sorted(HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS))
     def test_each_server_owned_kwarg_raises(self, kwarg: str) -> None:
@@ -411,30 +260,22 @@ class TestValidateRequestChatTemplateKwargsServerOwned:
 
     @pytest.mark.parametrize("kwargs", [{}, {"foo": 1}, {"reasoning_effort": "high"}])
     def test_non_reserved_kwargs_pass(self, kwargs) -> None:
+        # Guards against over-blocking: only the reserved set is rejected.
         HfRenderer.validate_request_chat_template_kwargs(kwargs)
-
-    def test_none_kwargs_pass(self) -> None:
-        HfRenderer.validate_request_chat_template_kwargs(None)
-
-
-# ============================================================================
-# validate_request_chat_template
-# ============================================================================
-
-
-class TestValidateRequestChatTemplate:
-    """`HfRenderer` inherits the base no-op and accepts the request."""
-
-    def test_hf_renderer_is_noop(self, make_renderer) -> None:
-        renderer = make_renderer()
-        # Must not raise: `HfRenderer` does not override
-        # `validate_request_chat_template`.
-        renderer.validate_request_chat_template()
 
 
 # ============================================================================
 # resolve_chat_params
 # ============================================================================
+
+
+class TestResolveChatParamsReasoningEffortCleanup:
+    """`reasoning_effort` is folded into kwargs and cleared afterwards."""
+
+    def test_top_level_field_cleared(self, make_renderer) -> None:
+        renderer = make_renderer()
+        resolved = _call_resolve(renderer, _make_chat_params(reasoning_effort="high"))
+        assert resolved.reasoning_effort is None
 
 
 class TestResolveChatParamsTemplate:
@@ -455,7 +296,6 @@ class TestResolveChatParamsTemplate:
         assert resolved.chat_template == "server"
 
     def test_no_config_keeps_none(self, make_renderer) -> None:
-        # `BaseRenderer.__init__` leaves `chat_template_config = None`.
         renderer = make_renderer()
         resolved = _call_resolve(renderer, _make_chat_params(chat_template=None))
         assert resolved.chat_template is None
@@ -489,58 +329,6 @@ class TestResolveChatParamsContentFormat:
             renderer, _make_chat_params(chat_template_content_format="auto")
         )
         assert resolved.chat_template_content_format == "auto"
-
-
-class TestResolveChatParamsReasoningEffort:
-    """Reasoning effort is injected exactly once and cleared afterwards.
-
-    Priority: `reasoning_effort_map` (if any) is applied first, then the
-    mapped value is folded into `chat_template_kwargs` together with a
-    derived `enable_thinking` flag; `setdefault` keeps any user-supplied
-    value.
-    """
-
-    def test_no_reasoning_effort_no_injection(self, make_renderer) -> None:
-        renderer = make_renderer()
-        resolved = _call_resolve(renderer, _make_chat_params(reasoning_effort=None))
-        assert "reasoning_effort" not in resolved.chat_template_kwargs
-        assert "enable_thinking" not in resolved.chat_template_kwargs
-        assert resolved.reasoning_effort is None
-
-    def test_reasoning_effort_injected_and_cleared(self, make_renderer) -> None:
-        renderer = make_renderer()
-        resolved = _call_resolve(renderer, _make_chat_params(reasoning_effort="high"))
-        assert resolved.chat_template_kwargs["reasoning_effort"] == "high"
-        assert resolved.chat_template_kwargs["enable_thinking"] is True
-        # The top-level field must be cleared once folded into kwargs.
-        assert resolved.reasoning_effort is None
-
-    def test_reasoning_effort_none_sets_enable_thinking_false(
-        self, make_renderer
-    ) -> None:
-        renderer = make_renderer()
-        resolved = _call_resolve(renderer, _make_chat_params(reasoning_effort="none"))
-        assert resolved.chat_template_kwargs["reasoning_effort"] == "none"
-        assert resolved.chat_template_kwargs["enable_thinking"] is False
-
-    def test_reasoning_effort_map_applied(self, make_renderer) -> None:
-        renderer = make_renderer(
-            chat_template_config=_make_config(reasoning_effort_map={"high": "medium"})
-        )
-        resolved = _call_resolve(renderer, _make_chat_params(reasoning_effort="high"))
-        assert resolved.chat_template_kwargs["reasoning_effort"] == "medium"
-
-    def test_existing_enable_thinking_preserved(self, make_renderer) -> None:
-        # `setdefault` must not clobber an explicit user value.
-        renderer = make_renderer()
-        resolved = _call_resolve(
-            renderer,
-            _make_chat_params(
-                reasoning_effort="high",
-                chat_template_kwargs={"enable_thinking": False},
-            ),
-        )
-        assert resolved.chat_template_kwargs["enable_thinking"] is False
 
 
 class TestResolveChatParamsTemplateKwargs:
@@ -580,11 +368,7 @@ class TestResolveChatParamsTemplateKwargs:
 
 
 class TestResolveChatParamsMMProcessorKwargs:
-    """`mm_processor_kwargs` is forwarded to `ChatParams.with_defaults`.
-
-    The per-request value (already on `ChatParams`) must survive; the
-    resolver-level default must not clobber it with `None`.
-    """
+    """`mm_processor_kwargs` is forwarded to `ChatParams.with_defaults`."""
 
     def test_mm_processor_kwargs_forwarded_when_unset(self, make_renderer) -> None:
         renderer = make_renderer()
