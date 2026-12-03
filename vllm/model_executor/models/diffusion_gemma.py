@@ -1084,7 +1084,7 @@ class DiffusionSampler:
         )
         logger.info_once(
             "DiffusionGemma sampler tail: %s.",
-            "FlashInfer softcap_sample_with_stats"
+            "FlashInfer softcap_sampling_from_logits"
             if self.fused_softcap_sample
             else "Triton softcap_logits + sample_row_stats",
         )

@@ -821,14 +821,20 @@ def has_flashinfer_cutedsl_moe_bf16() -> bool:
 
 
 @functools.cache
-def has_flashinfer_softcap_sample_with_stats() -> bool:
-    """Return `True` if FlashInfer's experimental SM90 CuTe-DSL fused softcap
-    and sampling statistics (`flashinfer.sampling.softcap_sample_with_stats`,
-    flashinfer-ai/flashinfer#9997) is available."""
+def has_flashinfer_softcap_sampling_from_logits() -> bool:
+    """Return `True` if FlashInfer's CuTe-DSL fused softcap + sampling
+    (`flashinfer.sampling.softcap_sampling_from_logits`,
+    flashinfer-ai/flashinfer#9997) supports the current device."""
     if not has_flashinfer_cutedsl():
         return False
     mod = _get_submodule("flashinfer.sampling")
-    return mod is not None and hasattr(mod, "softcap_sample_with_stats")
+    fn = getattr(mod, "softcap_sampling_from_logits", None) if mod else None
+    if fn is None:
+        return False
+    capability = current_platform.get_device_capability()
+    return capability is not None and fn.is_compute_capability_supported(
+        capability.to_int()
+    )
 
 
 @functools.cache
