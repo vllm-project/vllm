@@ -521,6 +521,10 @@ def _shuffle_deepseek_fp8_moe_weights(
     return w13_out, w2_out
 
 
+# Scratch bound for in-place expert gathers (at least one expert per chunk).
+_IN_PLACE_GATHER_CHUNK_BYTES = 256 << 20
+
+
 def _shuffle_deepseek_fp8_moe_weights_(
     w13: torch.Tensor,
     w2: torch.Tensor,
@@ -533,7 +537,7 @@ def _shuffle_deepseek_fp8_moe_weights_(
     def shuffle_to_block_major_k(w: torch.Tensor, swap: bool) -> torch.Tensor:
         num_experts, m, k = w.shape
         rows = _deepseek_fp8_shuffle_rows(w, swap)
-        chunk = max(1, (1 << 30) // (m * k))  # bounds the scratch to ~1 GiB
+        chunk = max(1, _IN_PLACE_GATHER_CHUNK_BYTES // (m * k))
         for start in range(0, num_experts, chunk):
             part = w[start : start + chunk]
             part.view(torch.uint8).view(-1).copy_(
