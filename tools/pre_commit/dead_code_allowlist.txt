@@ -177,6 +177,7 @@ vllm/entrypoints/scale_out/token_in_token_out/api_router.py:unused-function:toke
 vllm/entrypoints/serve/engine/types.py:unused-variable:AnyResponse
 vllm/entrypoints/serve/instrumentator/basic.py:unused-function:engine_client
 vllm/entrypoints/speech_to_text/base/serving.py:unused-variable:S
+vllm/entrypoints/speech_to_text/realtime/protocol.py:unused-class:SessionUpdate
 vllm/forward_context.py:unused-method:DPMetadata.cu_tokens_across_sp
 vllm/ir/op.py:unused-method:IrOp.apply_arg_defaults
 vllm/logits_process.py:unused-variable:LogitsProcessor
