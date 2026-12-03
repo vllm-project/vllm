@@ -210,7 +210,51 @@ class RelPosMultiHeadAttention(EncoderMultiHeadAttention):
         v: torch.Tensor,
         pos_emb: torch.Tensor,
         mask: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        lengths: list[int] | None = None,
+        max_len: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Relative attention over a padded batch or a packed sequence.
+
+        With ``lengths`` set, ``q``/``k``/``v`` are the same packed tensor and
+        each item's score matrix is built from its own slice; otherwise the
+        padded/masked path runs unchanged.
+        """
+        if lengths is not None:
+            residual = q
+            q = self.w_qs(self.layer_norm_q(q))[0]
+            k = self.w_ks(self.layer_norm_k(k))[0]
+            v = self.w_vs(self.layer_norm_v(v))[0]
+            h, d, scale = self.n_head, self.d_k, self.scale
+
+            p_all = self.linear_pos(pos_emb)[0].view(1, -1, h, d).transpose(1, 2)
+            out = torch.empty_like(q)
+            offset = 0
+            for length in lengths:
+                if length == 0:
+                    continue
+                q_i = q[offset : offset + length].view(1, length, h, d).transpose(1, 2)
+                k_i = k[offset : offset + length].view(1, length, h, d).transpose(1, 2)
+                v_i = v[offset : offset + length].view(1, length, h, d).transpose(1, 2)
+                p = p_all[:, :, max_len - length : max_len - length + 2 * length - 1]
+                q_u = q_i + self.pos_bias_u.view(1, h, 1, d)
+                q_v = q_i + self.pos_bias_v.view(1, h, 1, d)
+
+                matrix_bd = self._rel_shift(torch.matmul(q_v, p.transpose(-2, -1)))
+                q_len, k_len = matrix_bd.size(-2), matrix_bd.size(-1)
+                attn = torch.baddbmm(
+                    matrix_bd.reshape(-1, q_len, k_len),
+                    q_u.reshape(-1, q_len, d),
+                    k_i.transpose(-2, -1).reshape(-1, d, k_len),
+                    beta=scale,
+                    alpha=scale,
+                ).view(1, h, q_len, k_len)
+                attn = torch.softmax(attn, dim=-1)
+                out[offset : offset + length] = (
+                    torch.matmul(attn, v_i).transpose(1, 2).reshape(length, -1)
+                )
+                offset += length
+            return self.fc(out)[0] + residual, None
+
         sz_b, len_q = q.size(0), q.size(1)
         residual = q
         q, k, v = self.forward_qkv(q, k, v)
@@ -244,57 +288,6 @@ class RelPosMultiHeadAttention(EncoderMultiHeadAttention):
         output = self.forward_output(output, residual, sz_b, len_q)
         return output, attn
 
-    def forward_packed(
-        self,
-        x: torch.Tensor,
-        lengths: list[int],
-        pos_encoding: "RelPositionalEncoding",
-        max_len: int,
-    ) -> torch.Tensor:
-        """Attention over a packed sequence, evaluating each item separately.
-
-        Relative positional attention has no `cu_seqlens` form, so the score
-        matrices are built per item; the projections stay on the packed
-        sequence.
-        """
-        q = self.w_qs(self.layer_norm_q(x))[0]
-        k = self.w_ks(self.layer_norm_k(x))[0]
-        v = self.w_vs(self.layer_norm_v(x))[0]
-        h, d, scale = self.n_head, self.d_k, self.scale
-
-        pe = pos_encoding(torch.empty(1, max_len, 1, device=x.device, dtype=x.dtype))
-        p_all = self.linear_pos(pe)[0].view(1, -1, h, d).transpose(1, 2)
-
-        out = torch.empty_like(x)
-        offset = 0
-        for length in lengths:
-            if length == 0:
-                continue
-            q_i = q[offset : offset + length].view(1, length, h, d).transpose(1, 2)
-            k_i = k[offset : offset + length].view(1, length, h, d).transpose(1, 2)
-            v_i = v[offset : offset + length].view(1, length, h, d).transpose(1, 2)
-            p = p_all[:, :, max_len - length : max_len - length + 2 * length - 1]
-            q_u = q_i + self.pos_bias_u.view(1, h, 1, d)
-            q_v = q_i + self.pos_bias_v.view(1, h, 1, d)
-
-            matrix_bd = self._rel_shift(torch.matmul(q_v, p.transpose(-2, -1)))
-            q_len, k_len = matrix_bd.size(-2), matrix_bd.size(-1)
-            attn = torch.baddbmm(
-                matrix_bd.reshape(-1, q_len, k_len),
-                q_u.reshape(-1, q_len, d),
-                k_i.transpose(-2, -1).reshape(-1, d, k_len),
-                beta=scale,
-                alpha=scale,
-            ).view(1, h, q_len, k_len)
-            attn = torch.softmax(attn, dim=-1)
-            out[offset : offset + length] = (
-                torch.matmul(attn, v_i).transpose(1, 2).reshape(length, -1)
-            )
-            offset += length
-
-        return self.fc(out)[0] + x
-
-
 class ConformerConvolution(nn.Module):
     def __init__(self, d_model: int, kernel_size: int = 33):
         super().__init__()
@@ -320,8 +313,26 @@ class ConformerConvolution(nn.Module):
         )
 
     def forward(
-        self, x: torch.Tensor, mask: torch.Tensor | None = None
+        self,
+        x: torch.Tensor,
+        mask: torch.Tensor | None = None,
+        lengths: list[int] | None = None,
     ) -> torch.Tensor:
+        if lengths is not None:
+            out = self.pre_layer_norm(x).transpose(0, 1).unsqueeze(0)
+            out = F.glu(self.pointwise_conv1(out), dim=1)
+            offset = 0
+            for length in lengths:
+                if length == 0:
+                    continue
+                out[:, :, offset : offset + length] = self.depthwise_conv(
+                    out[:, :, offset : offset + length]
+                )
+                offset += length
+            out = self.swish(self.batch_norm(out.transpose(1, 2)))
+            out = self.pointwise_conv2(out.transpose(1, 2))
+            return out.transpose(1, 2)[0] + x
+
         residual = x
         out = self.pre_layer_norm(x)
         out = out.transpose(1, 2)
@@ -339,29 +350,6 @@ class ConformerConvolution(nn.Module):
         out = out.transpose(1, 2)
         return out + residual
 
-    def forward_packed(self, x: torch.Tensor, lengths: list[int]) -> torch.Tensor:
-        """Convolution over a packed sequence; depthwise conv per item.
-
-        The 1x1 convs are per token, so they run on the packed sequence. The
-        depthwise conv spans time and must not cross items, so each item's slice
-        is convolved on its own (its built-in zero padding matches the padded
-        batch's masked boundary).
-        """
-        out = self.pre_layer_norm(x).transpose(0, 1).unsqueeze(0)
-        out = F.glu(self.pointwise_conv1(out), dim=1)
-        offset = 0
-        for length in lengths:
-            if length == 0:
-                continue
-            out[:, :, offset : offset + length] = self.depthwise_conv(
-                out[:, :, offset : offset + length]
-            )
-            offset += length
-        out = self.swish(self.batch_norm(out.transpose(1, 2)))
-        out = self.pointwise_conv2(out.transpose(1, 2))
-        return out.transpose(1, 2)[0] + x
-
-
 class RelPosEmbConformerBlock(nn.Module):
     def __init__(self, d_model: int, n_head: int, kernel_size: int = 33):
         super().__init__()
@@ -377,27 +365,22 @@ class RelPosEmbConformerBlock(nn.Module):
         pos_emb: torch.Tensor,
         slf_attn_mask: torch.Tensor | None = None,
         pad_mask: torch.Tensor | None = None,
+        lengths: list[int] | None = None,
+        max_len: int | None = None,
     ) -> torch.Tensor:
         out = 0.5 * x + 0.5 * self.ffn1(x)
-        out = self.mhsa(out, out, out, pos_emb, mask=slf_attn_mask)[0]
-        out = self.conv(out, pad_mask)
-        out = 0.5 * out + 0.5 * self.ffn2(out)
-        out = self.layer_norm(out)
-        return out
-
-    def forward_packed(
-        self,
-        x: torch.Tensor,
-        lengths: list[int],
-        pos_encoding: "RelPositionalEncoding",
-        max_len: int,
-    ) -> torch.Tensor:
-        out = 0.5 * x + 0.5 * self.ffn1(x)
-        out = self.mhsa.forward_packed(out, lengths, pos_encoding, max_len)
-        out = self.conv.forward_packed(out, lengths)
+        out = self.mhsa(
+            out,
+            out,
+            out,
+            pos_emb,
+            mask=slf_attn_mask,
+            lengths=lengths,
+            max_len=max_len,
+        )[0]
+        out = self.conv(out, pad_mask, lengths)
         out = 0.5 * out + 0.5 * self.ffn2(out)
         return self.layer_norm(out)
-
 
 class ConformerEncoder(nn.Module):
     """Conformer encoder used by FireRedASR2."""
@@ -423,35 +406,6 @@ class ConformerEncoder(nn.Module):
             self.layer_stack.append(block)
 
     def forward(
-        self,
-        padded_input: torch.Tensor,
-        input_lengths: torch.Tensor,
-        pad: bool = True,
-    ):
-        if pad:
-            padded_input = F.pad(
-                padded_input,
-                (0, 0, 0, self.input_preprocessor.context - 1),
-                "constant",
-                0.0,
-            )
-        src_mask = self.padding_position_is_0(padded_input, input_lengths)
-
-        embed_output, input_lengths, src_mask = self.input_preprocessor(
-            padded_input, src_mask
-        )
-        enc_output = embed_output
-
-        pos_emb = self.positional_encoding(embed_output)
-
-        for enc_layer in self.layer_stack:
-            enc_output = enc_layer(
-                enc_output, pos_emb, slf_attn_mask=src_mask, pad_mask=src_mask
-            )
-
-        return enc_output, input_lengths, src_mask
-
-    def forward_packed(
         self,
         padded_input: torch.Tensor,
         input_lengths: torch.Tensor | list[int],
@@ -490,17 +444,9 @@ class ConformerEncoder(nn.Module):
             keep = async_tensor_h2d(keep, dtype=torch.long, device=embed.device)
             packed = flat.index_select(0, keep)
 
+        pos_emb = self.positional_encoding(
+            torch.empty(1, max_len, 1, device=packed.device, dtype=packed.dtype)
+        )
         for block in self.layer_stack:
-            packed = block.forward_packed(
-                packed, lengths, self.positional_encoding, max_len
-            )
+            packed = block(packed, pos_emb, lengths=lengths, max_len=max_len)
         return packed, lengths
-
-    def padding_position_is_0(
-        self, padded_input: torch.Tensor, input_lengths: torch.Tensor
-    ) -> torch.Tensor:
-        N, T = padded_input.size()[:2]
-        # Use broadcasting instead of a Python loop for efficiency.
-        positions = torch.arange(T, device=padded_input.device).unsqueeze(0)
-        mask = (positions < input_lengths.unsqueeze(1)).to(torch.uint8)
-        return mask.unsqueeze(1)

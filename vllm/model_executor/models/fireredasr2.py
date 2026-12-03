@@ -175,7 +175,7 @@ class FireRedASR2Model(nn.Module):
     ) -> tuple[torch.Tensor, ...] | None:
         if speech is None:
             return None
-        packed, token_lengths = self.encoder.audio_encoder.forward_packed(
+        packed, token_lengths = self.encoder.audio_encoder(
             speech, speech_lengths
         )
         return self.encoder_projector(packed, token_lengths)
