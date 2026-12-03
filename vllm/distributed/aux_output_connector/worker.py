@@ -217,7 +217,11 @@ class AuxOutputWorkerConnector(ABC):
             max_num_batched_tokens=max_num_batched_tokens, vllm_config=vllm_config
         )
         layer_ids = bind_routed_experts_capturer(model, capturer)
-        if vllm_config.aux_output_config.compact_layers:
+        aux_output_config = vllm_config.aux_output_config
+        if (
+            aux_output_config.compact_layers
+            or aux_output_config.routed_experts_encoding == "elias_fano"
+        ):
             capturer.set_capture_layers(layer_ids)
         self._capturer = capturer
         self._vllm_config = vllm_config
