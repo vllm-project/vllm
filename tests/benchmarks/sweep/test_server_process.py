@@ -5,6 +5,8 @@ import os
 import signal
 import socket
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
@@ -73,3 +75,44 @@ with socket.create_connection(("127.0.0.1", int(sys.argv[1]))) as connection:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(server._server_process.pid, signal.SIGKILL)
                 server._server_process.wait(timeout=10)
+
+
+class _HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+
+
+@contextlib.contextmanager
+def _health_server():
+    with HTTPServer(("127.0.0.1", 0), _HealthHandler) as server:
+        try:
+            yield server
+        finally:
+            server.shutdown()
+
+
+def _exiting_server(port: int) -> ServerProcess:
+    cmd = [sys.executable, "-c", "", "--host", "127.0.0.1", "--port", str(port)]
+    return ServerProcess(cmd, [], show_stdout=True)
+
+
+def test_start_rejects_address_that_already_answers():
+    """A stale listener must not be mistaken for the newly launched server."""
+    with _health_server() as existing:
+        threading.Thread(target=existing.serve_forever, daemon=True).start()
+        server = _exiting_server(existing.server_port)
+        with pytest.raises(RuntimeError, match="already answers"):
+            server.start()
+        assert not hasattr(server, "_server_process")
+
+
+def test_wait_until_ready_rejects_answer_after_process_exits():
+    """An address that starts answering after launch must not hide a dead server."""
+    with _health_server() as other:
+        server = _exiting_server(other.server_port)
+        server.start()
+        server._server_process.wait(timeout=10)
+        threading.Thread(target=other.serve_forever, daemon=True).start()
+        with pytest.raises(RuntimeError, match="crashed with return code 0"):
+            server.wait_until_ready(timeout=10)
