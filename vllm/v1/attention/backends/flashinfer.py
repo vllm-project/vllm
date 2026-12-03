@@ -3,6 +3,8 @@
 """Attention layer with FlashInfer."""
 
 import inspect
+import json
+import os
 from dataclasses import dataclass, replace
 from enum import Enum
 from functools import partial
@@ -111,6 +113,137 @@ FP8_DTYPE = current_platform.fp8_dtype()
 FP4_DTYPE = torch.uint8
 
 logger = init_logger(__name__)
+
+_PRIMS_TS_STATE: dict[str, dict] = {"wrappers": {}, "q4": {}}
+
+
+def _maybe_run_prims_ts_decode(**kw) -> bool:
+    if os.environ.get("VLLM_FLASHINFER_PRIMS_TS_DECODE", "0") in (
+        "",
+        "0",
+        "false",
+        "False",
+    ):
+        return False
+    q = kw["query"]
+    kv_cache = kw["kv_cache"]
+    bt, sl, out = kw["block_tables"], kw["seq_lens"], kw["out"]
+    if (
+        not isinstance(kv_cache, tuple)
+        or kw.get("o_sf_scale") is not None
+        or kw.get("kv_cache_sf") is not None
+        or kw.get("cum_seq_lens_q") is not None
+        or kw.get("return_lse")
+        or kw.get("lse") is not None
+        or kw.get("q_len_per_req") not in (None, 1)
+        or q.dim() != 3
+        or sl.shape[0] != q.shape[0]
+        or not isinstance(out, torch.Tensor)
+        or kw.get("kv_layout", "HND") != "HND"
+    ):
+        return False
+    k, v = kv_cache
+    sinks = kw.get("sinks")
+    win = int(kw.get("window_left", -1))
+    batch_size = q.shape[0]
+    page = k.shape[2]
+    max_kv = bt.shape[1] * page
+    key = (
+        batch_size,
+        win,
+        sinks is not None,
+        q.dtype,
+        k.dtype,
+        out.dtype,
+        max_kv,
+        q.shape[1],
+        k.shape[1],
+        q.shape[2],
+        str(q.device),
+    )
+    wrapper = _PRIMS_TS_STATE["wrappers"].get(key)
+    if wrapper is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"prims_ts decode plan for {key} invoked inside CUDA graph capture"
+            )
+        from flashinfer.attention.prims_ts import BatchDecodePagedTSWrapper
+
+        prof = os.environ.get("VLLM_FLASHINFER_PRIMS_TS_PROFILE", "")
+        if prof and not _PRIMS_TS_STATE.get("profile_patched"):
+            from flashinfer.attention.prims_ts import decode as _dm
+            from flashinfer.attention.prims_ts.kernels.fmha_decode import (
+                fmha_decode_config as _fc,
+            )
+
+            prof_dict = json.loads(prof)
+            orig_mk = _fc.make_decode_config
+
+            def _mk(*a, **k_args):
+                src = k_args.get("args")
+                k_args["args"] = (
+                    prof_dict if src is None else (src, prof_dict)
+                )
+                return orig_mk(*a, **k_args)
+
+            _fc.make_decode_config = _mk
+            if getattr(_dm, "make_decode_config", None) is orig_mk:
+                _dm.make_decode_config = _mk
+            _PRIMS_TS_STATE["profile_patched"] = {"done": True}
+
+        wrapper = BatchDecodePagedTSWrapper("HND")
+        plan_kw = {
+            "mask_type": "causal" if (sinks is not None or win >= 0) else "dense",
+            "q_dtype": q.dtype,
+            "kv_dtype": k.dtype,
+            "out_dtype": out.dtype,
+        }
+        if sinks is not None:
+            plan_kw["use_attention_sinks"] = True
+        if win >= 0:
+            plan_kw["window_left"] = win
+        wrapper.plan(
+            q.device,
+            batch_size,
+            q.shape[1],
+            k.shape[1],
+            q.shape[2],
+            page,
+            max_kv,
+            **plan_kw,
+        )
+        _PRIMS_TS_STATE["wrappers"][key] = wrapper
+
+    run_kw = {
+        "softmax_scale": float(kw["bmm1_scale"]),
+        "output_scale": float(kw.get("bmm2_scale", 1.0)),
+        "validate": False,
+    }
+    if sinks is not None:
+        run_kw["attention_sinks"] = sinks
+    q4 = _PRIMS_TS_STATE["q4"].get(key)
+    if q4 is None:
+        try:
+            wrapper.run(q, (k, v), sl, bt, out=out, **dict(run_kw, validate=True))
+            q4 = False
+        except Exception:
+            wrapper.run(
+                q.unsqueeze(1),
+                (k, v),
+                sl,
+                bt,
+                out=out.unsqueeze(1),
+                **dict(run_kw, validate=True),
+            )
+            q4 = True
+        _PRIMS_TS_STATE["q4"][key] = q4
+    elif q4:
+        wrapper.run(
+            q.unsqueeze(1), (k, v), sl, bt, out=out.unsqueeze(1), **run_kw
+        )
+    else:
+        wrapper.run(q, (k, v), sl, bt, out=out, **run_kw)
+    return True
 
 # The mm-prefix (PrefixLM) prefill wrapper evaluates causal OR per-request
 # bidirectional ranges on every KV tile from the (N, 2) rows of
@@ -3046,7 +3179,7 @@ class FlashInferImpl(AttentionImpl):
                         device=decode_query.device,
                     )
 
-                trtllm_batch_decode_with_kv_cache(
+                decode_kwargs = dict(
                     query=decode_query,
                     kv_cache=(
                         nvfp4_kv_data if self.is_kvcache_nvfp4 else kv_cache_tuple
@@ -3073,6 +3206,8 @@ class FlashInferImpl(AttentionImpl):
                     return_lse=self.need_to_return_lse_for_decode,
                     multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
                 )
+                if not _maybe_run_prims_ts_decode(**decode_kwargs):
+                    trtllm_batch_decode_with_kv_cache(**decode_kwargs)
 
                 if use_dcp:
                     assert isinstance(out, torch.Tensor)
