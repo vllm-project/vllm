@@ -196,10 +196,10 @@ class PPTransportWorker:
 
             os.environ["VLLM_PP_TRANSPORT"] = "copy_engine"
             with pytest.raises(CopyEngineUnavailable, match="injected open failure"):
-                create_pp_transport(_config(tp_size), persistent, BROADCASTS)
+                create_pp_transport(_config(tp_size), persistent)
             # Under "auto", NCCL: on ROCm always, elsewhere by the failure.
             os.environ["VLLM_PP_TRANSPORT"] = "auto"
-            assert create_pp_transport(_config(tp_size), persistent, BROADCASTS) is None
+            assert create_pp_transport(_config(tp_size), persistent) is None
 
             # Every rank's buffers and peer mappings were released.
             torch.distributed.barrier(group=pp_group.cpu_group)

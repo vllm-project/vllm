@@ -678,15 +678,9 @@ class Worker(WorkerBase):
             # After init_device, so memory profiling counts its buffers.
             from vllm.distributed.pp_transport import create_pp_transport
 
-            pp_handler = self.model_runner.pp_handler
             self._pp_transport = create_pp_transport(
-                self.vllm_config,
-                persistent,
-                # The standalone CPU runner's PP handler has no broadcasts.
-                getattr(pp_handler, "broadcast_specs", None),
+                self.vllm_config, persistent, self.model_runner.pp_handler
             )
-            if self._pp_transport is not None and pp_handler is not None:
-                pp_handler.broadcasts.update(self._pp_transport.broadcasts)
 
         if has_ec_transfer():
             get_ec_transfer().start_worker_services()
