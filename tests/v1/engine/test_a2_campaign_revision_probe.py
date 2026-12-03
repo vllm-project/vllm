@@ -120,7 +120,14 @@ def _step_output(tokens, repair_works=None, num_scheduled=None):
 
 
 def _core(schedules, has_requests, executed, sampled):
-    """The attributes step_with_batch_queue reads on an EngineCore."""
+    """The attributes step_with_batch_queue reads on an EngineCore.
+
+    ``should_schedule()`` reports True exactly while the mock has a scheduled
+    output left, and ``schedule()`` consumes it; once the scripted outputs are
+    spent the engine takes its consume branch instead of scheduling again.
+    """
+    pending_schedules = list(schedules)
+    pending_has_requests = list(has_requests)
     core = MagicMock()
     core.batch_queue = deque()
     core.batch_queue_size = (
@@ -131,8 +138,11 @@ def _core(schedules, has_requests, executed, sampled):
     core.is_pooling_model = False
     core.deferred_step = None  # production EngineCore.__init__ sets this
     core.num_executed_steps = 0
-    core.scheduler.has_requests.side_effect = has_requests
-    core.scheduler.schedule.side_effect = schedules
+    core.scheduler.has_requests.side_effect = (
+        lambda: pending_has_requests.pop(0) if pending_has_requests else False
+    )
+    core.scheduler.should_schedule.side_effect = lambda *a, **k: bool(pending_schedules)
+    core.scheduler.schedule.side_effect = lambda *a, **k: pending_schedules.pop(0)
     core.model_executor.execute_model.side_effect = executed
     core.model_executor.sample_tokens.side_effect = sampled
     core._wait_for_output.side_effect = lambda future: future.result()
@@ -206,8 +216,13 @@ def test_empty_connector_only_step_rides_execute_future():
         executed=[_done(connector_only)],
         sampled=[],
     )
-    assert EngineCore.step_with_batch_queue(core) == (None, False)
-    EngineCore.step_with_batch_queue(core)
+    # A 0-token step that only carries connector work is consumed in the
+    # step that schedules next: its update runs now, and the engine reports
+    # that no sampling was needed.
+    engine_outputs, executed = EngineCore.step_with_batch_queue(core)
+    assert executed is False
+    assert engine_outputs is core.scheduler.update_from_output.return_value
+    assert len(core.batch_queue) == 0
     core.model_executor.sample_tokens.assert_not_called()
     core.scheduler.update_from_output.assert_called_once_with(scheduled, connector_only)
 
