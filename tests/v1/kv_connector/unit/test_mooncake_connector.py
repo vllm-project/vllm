@@ -590,6 +590,7 @@ async def test_send_kv_to_decode_rejects_speculative_shape_mismatch(monkeypatch)
         )
         worker = connector.connector_worker
         assert worker is not None
+        worker._has_mamba = True
         worker.speculative_method = "mtp"
         worker.num_speculative_tokens = 0
         meta = _xfer_meta([], {})
@@ -601,15 +602,6 @@ async def test_send_kv_to_decode_rejects_speculative_shape_mismatch(monkeypatch)
         response = worker._xfer_resp_decoder.decode(payload)
         assert response.status == MooncakeXferResponseStatus.ERROR
         assert "speculative configuration differs" in response.err_msg
-
-        sent_identity, sent_payload = mock_socket.send_multipart.call_args[0][0]
-        assert sent_identity == identity
-        response = prefill_worker._xfer_resp_decoder.decode(sent_payload)
-        assert response.status == MooncakeXferResponseStatus.FINISH
-        assert response.ok_reqs == ["d-req-layer-align"]
-
-        prefill_worker.sender_loop = origin_sender_loop
-        prefill_worker.shutdown()
 
 
 def test_basic_interface():

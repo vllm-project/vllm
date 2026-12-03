@@ -1400,6 +1400,7 @@ class MooncakeConnectorWorker:
         spec = vllm_config.speculative_config
         self.speculative_method = spec.method if spec is not None else ""
         self.num_speculative_tokens = spec.num_speculative_tokens if spec is not None else 0
+        self._has_mamba = kv_cache_config.has_mamba_layers
         self.projects_draft_context_kv = (
             spec is not None and spec.speculator_config.projects_context_kv
         )
@@ -1812,7 +1813,7 @@ class MooncakeConnectorWorker:
         self, identity: bytes, sock: zmq.asyncio.Socket, meta: MooncakeXferMetadata
     ):
         pending_reqs: dict[ReqId, SendBlockMeta] = {}
-        if (
+        if self._has_mamba and (
             meta.speculative_method != self.speculative_method
             or meta.num_speculative_tokens != self.num_speculative_tokens
         ):
