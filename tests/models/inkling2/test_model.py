@@ -647,21 +647,97 @@ RELEASED_QUANTIZATION_CONFIGS = {
 }
 
 
+def _write_quant_companion(
+    tmp_path,
+    groups: list[dict[str, Any]] | None = None,
+    quant_method: str = "inkling2",
+) -> None:
+    companion = {
+        "quant_method": quant_method,
+        "model": {"parameter_groups": groups or []},
+    }
+    (tmp_path / "hf_quant_config.json").write_text(json.dumps(companion))
+
+
+def _make_model_config(
+    tmp_path,
+    quantization_config: dict[str, Any],
+    quantization: str | None = None,
+    nested: bool = False,
+):
+    from vllm.config import ModelConfig
+
+    if nested:
+        config = {
+            **TINY_CONFIG,
+            "text_config": {
+                **TINY_CONFIG["text_config"],
+                "quantization_config": quantization_config,
+            },
+        }
+    else:
+        config = {**TINY_CONFIG, "quantization_config": quantization_config}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    return ModelConfig(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        tokenizer_mode="hf",
+        quantization=quantization,
+    )
+
+
+@pytest.mark.parametrize(
+    "quantization_config,expected",
+    [
+        (RELEASED_QUANTIZATION_CONFIGS["NVFP4"], "modelopt_fp4"),
+        (RELEASED_QUANTIZATION_CONFIGS["MXFP8"], "fp8"),
+        ({"quant_method": "modelopt", "quant_algo": "MXFP8"}, "modelopt_mxfp8"),
+    ],
+    ids=["modelopt-nvfp4", "fp8", "modelopt-mxfp8"],
+)
+def test_quant_config_without_companion(tmp_path, quantization_config, expected):
+    model_config = _make_model_config(tmp_path, quantization_config)
+    assert model_config.quantization == expected
+
+
+def test_non_native_companion_does_not_override_outer_method(tmp_path):
+    _write_quant_companion(tmp_path, quant_method="modelopt")
+    model_config = _make_model_config(tmp_path, RELEASED_QUANTIZATION_CONFIGS["NVFP4"])
+    assert model_config.quantization == "modelopt_fp4"
+
+
+@pytest.mark.parametrize("quant_method", ["compressed-tensors", "quark"])
+def test_other_quant_configs_are_not_claimed(tmp_path, quant_method):
+    model_config = _make_model_config(tmp_path, {"quant_method": quant_method})
+    assert model_config.quantization == quant_method
+
+
+def test_native_companion_overrides_third_party_outer_method(tmp_path):
+    _write_quant_companion(tmp_path)
+    model_config = _make_model_config(tmp_path, {"quant_method": "compressed-tensors"})
+    assert model_config.quantization == "inkling2"
+
+
+def test_native_companion_rejects_other_explicit_quantization(tmp_path):
+    _write_quant_companion(tmp_path)
+    with pytest.raises(ValueError, match="quark"):
+        _make_model_config(
+            tmp_path,
+            RELEASED_QUANTIZATION_CONFIGS["NVFP4"],
+            quantization="quark",
+        )
+
+
 @pytest.mark.parametrize("quant_algo", ["NVFP4", "MXFP8"])
 @requires_hopper_or_blackwell
 def test_released_checkpoint_quant_config(tmp_path, quant_algo):
     """Released checkpoints declare a ModelOpt (NVFP4) or FP8 (MXFP8)
     `quantization_config` in config.json; the per-tensor precisions in
     hf_quant_config.json win."""
-    from vllm.config import LoadConfig, ModelConfig
+    from vllm.config import LoadConfig
     from vllm.model_executor.model_loader.weight_utils import get_quant_config
     from vllm.models.inkling2.quant_config import Inkling2QuantConfig
 
-    config = {
-        **TINY_CONFIG,
-        "quantization_config": RELEASED_QUANTIZATION_CONFIGS[quant_algo],
-    }
-    (tmp_path / "config.json").write_text(json.dumps(config))
     experts = "model.llm.layers.{}.mlp.experts.w13_weight"
     mxfp8 = [0, 1] if quant_algo == "MXFP8" else [1]
     groups = [
@@ -670,11 +746,9 @@ def test_released_checkpoint_quant_config(tmp_path, quant_algo):
     ]
     if quant_algo == "NVFP4":
         groups.append({"compute_dtype": "nvfp4", "tensors": [experts.format(0)]})
-    (tmp_path / "hf_quant_config.json").write_text(
-        json.dumps({"quant_method": "inkling2", "model": {"parameter_groups": groups}})
-    )
-    model_config = ModelConfig(
-        model=str(tmp_path), skip_tokenizer_init=True, tokenizer_mode="hf"
+    _write_quant_companion(tmp_path, groups)
+    model_config = _make_model_config(
+        tmp_path, RELEASED_QUANTIZATION_CONFIGS[quant_algo]
     )
     assert model_config.quantization == "inkling2"
     quant_config = get_quant_config(model_config, LoadConfig())
@@ -682,6 +756,20 @@ def test_released_checkpoint_quant_config(tmp_path, quant_algo):
     assert [quant_config.is_mxfp8_layer(i) for i in range(2)] == [
         i in mxfp8 for i in range(2)
     ]
+
+
+def test_released_checkpoint_quant_config_without_outer_method(tmp_path):
+    _write_quant_companion(tmp_path)
+    model_config = _make_model_config(tmp_path, {"quant_algo": "NVFP4"})
+    assert model_config.quantization == "inkling2"
+
+
+def test_released_checkpoint_quant_config_in_text_config(tmp_path):
+    _write_quant_companion(tmp_path)
+    model_config = _make_model_config(
+        tmp_path, RELEASED_QUANTIZATION_CONFIGS["NVFP4"], nested=True
+    )
+    assert model_config.quantization == "inkling2"
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="the low-M head is CUDA's")
