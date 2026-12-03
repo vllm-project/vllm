@@ -74,6 +74,7 @@ from vllm.model_executor.models.deepseek_v2 import (
     DeepseekV2MLP,
     DeepseekV2Model,
     DeepseekV2MoE,
+    _is_moe_layer,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.hasher import MultiModalHasher
@@ -359,7 +360,10 @@ class UnlimitedOCR2Model(DeepseekV2Model):
         )
         self.norm = RMSNorm(self.hidden_size, eps=config.rms_norm_eps)
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states", "residual"], self.hidden_size
+            ["hidden_states", "residual"],
+            self.hidden_size,
+            sequence_parallel=vllm_config.parallel_config.use_sequence_parallel_moe
+            and _is_moe_layer(config, self.start_layer - 1),
         )
         self.aux_hidden_state_layers = tuple[int, ...]()
         self.use_mha = True

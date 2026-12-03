@@ -773,9 +773,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                     model_inputs["input_ids"] = None
                 model_inputs["inputs_embeds"] = None
                 assert intermediate_tensors is not None
-                model_inputs["intermediate_tensors"] = intermediate_tensors.narrow(
-                    num_tokens, self.tp_size
-                )
+                model_inputs["intermediate_tensors"] = intermediate_tensors[:num_tokens]
 
             if desc.num_ubatches > 1:
                 # Prepare and park threads before capture; finish runs inside it.
@@ -872,7 +870,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         super().run_fullgraph(desc)
         if not self.is_last_pp_rank:
             assert self.intermediate_tensors is not None
-            return self.intermediate_tensors.narrow(desc.num_tokens, self.tp_size)
+            return self.intermediate_tensors[: desc.num_tokens]
 
         assert self.hidden_states is not None
         hidden_states = self.hidden_states[: desc.num_tokens]

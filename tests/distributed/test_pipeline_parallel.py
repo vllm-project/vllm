@@ -494,41 +494,6 @@ def test_pp_granite4_vision_deepstack(num_gpus_available):
     )
 
 
-@multi_gpu_only(num_gpus=8)
-@create_new_process_for_each_test()
-def test_pp_sequence_parallel_moe():
-    """Stages hand over the activations of a sequence-parallel MoE layer still
-    sharded across TP ranks."""
-    # With 4 layers, the boundary between the two stages follows MoE layer 1.
-    hf_overrides = {"num_hidden_layers": 4, "first_k_dense_replace": 1}
-    common_args = [
-        "--dtype",
-        "bfloat16",
-        "--load-format",
-        "dummy",
-        "--hf-overrides",
-        json.dumps(hf_overrides),
-        "--max-model-len",
-        "2048",
-        "--max-num-seqs",
-        "8",
-        "--tensor-parallel-size",
-        "2",
-        "--data-parallel-size",
-        "2",
-        "--enable-expert-parallel",
-        "--all2all-backend",
-        "allgather_reducescatter",
-        "--distributed-executor-backend",
-        "mp",
-    ]
-    compare_two_settings(
-        "deepseek-ai/DeepSeek-V2-Lite-Chat",
-        [*common_args, "--pipeline-parallel-size", "2"],
-        common_args,
-    )
-
-
 @multi_gpu_only(num_gpus=2)
 @pytest.mark.parametrize(
     ("model_id", "model_kwargs"),

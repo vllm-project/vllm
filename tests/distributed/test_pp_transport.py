@@ -199,7 +199,6 @@ class PPTransportWorker:
                 os.environ["VLLM_PP_TRANSPORT"] = transport_env
             self._teardown()
 
-
     def run_sequence_parallel(self, pp_size: int, port: int, tp_size: int) -> None:
         """Over NCCL, sequence-parallel tensors go from each TP rank to the same
         TP rank of the next stage, which re-splits them when it pads the batch
@@ -230,10 +229,8 @@ class PPTransportWorker:
                         "residual": tokens[:12],
                     }
                     with pytest.raises(RuntimeError, match="hidden_states"):
-                        handler.prepare_send(IntermediateTensors(outputs), 11, 12)
-                    sent = handler.prepare_send(
-                        IntermediateTensors(outputs, sp), 11, 12
-                    )
+                        handler.prepare_send(IntermediateTensors(outputs), 11)
+                    sent = handler.prepare_send(IntermediateTensors(outputs, sp), 11)
                     assert sent["residual"].shape[0] == 11
                     pp_group.send_tensor_dict(
                         sent.tensors,

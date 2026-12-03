@@ -16,10 +16,8 @@ class IntermediateTensors:
     states and residuals to be sent to the next stage. This data structure
     contains the hidden states and residuals for a request.
 
-    Each tensor holds one row per token on every tensor-parallel rank, except
-    those named in `sequence_parallel`, whose rows are split evenly across the
-    ranks: rank `r` holds rows `[r * n, (r + 1) * n)` of the padded batch, where
-    `n = cdiv(num_tokens, tp_size)`.
+    The tensors named in `sequence_parallel` hold only this tensor-parallel
+    rank's `cdiv(num_tokens, tp_size)` rows of the padded batch.
     """
 
     tensors: dict[str, torch.Tensor]
@@ -41,22 +39,19 @@ class IntermediateTensors:
         if isinstance(key, str):
             return self.tensors[key]
         elif isinstance(key, slice):
-            if self.sequence_parallel:
-                raise ValueError(
-                    "Slice sequence-parallel intermediate tensors with narrow()"
-                )
-            return self.__class__({k: v[key] for k, v in self.tensors.items()})
+            if not self.sequence_parallel:
+                return self.__class__({k: v[key] for k, v in self.tensors.items()})
+            from vllm.distributed import get_tensor_model_parallel_world_size
 
-    def narrow(self, num_tokens: int, tp_size: int) -> "IntermediateTensors":
-        """Return the rows of the first `num_tokens` tokens of the batch."""
-        sp_rows = cdiv(num_tokens, tp_size)
-        return IntermediateTensors(
-            {
-                k: v[: sp_rows if k in self.sequence_parallel else num_tokens]
-                for k, v in self.tensors.items()
-            },
-            self.sequence_parallel,
-        )
+            assert key.start is None and key.step is None
+            sp_key = slice(cdiv(key.stop, get_tensor_model_parallel_world_size()))
+            return IntermediateTensors(
+                {
+                    k: v[sp_key if k in self.sequence_parallel else key]
+                    for k, v in self.tensors.items()
+                },
+                self.sequence_parallel,
+            )
 
     def __setitem__(self, key: str, value: torch.Tensor):
         self.tensors[key] = value
@@ -70,10 +65,7 @@ class IntermediateTensors:
     def __eq__(self, other: object):
         if not isinstance(other, self.__class__):
             return False
-        if (
-            self.tensors.keys() != other.tensors.keys()
-            or self.sequence_parallel != other.sequence_parallel
-        ):
+        if self.tensors.keys() != other.tensors.keys():
             return False
         return all(torch.equal(self.tensors[k], other.tensors[k]) for k in self.tensors)
 
@@ -87,4 +79,4 @@ class IntermediateTensors:
         tensors = {
             k: torch.empty_like(v) for k, v in intermediate_tensors.tensors.items()
         }
-        return IntermediateTensors(tensors, intermediate_tensors.sequence_parallel)
+        return IntermediateTensors(tensors)

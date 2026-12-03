@@ -1372,7 +1372,6 @@ class DeepseekV2DecoderLayer(nn.Module):
 @support_torch_compile
 class DeepseekV2Model(nn.Module):
     fall_back_to_pt_during_load = False
-    pp_sequence_parallel_keys: frozenset[str] = frozenset()
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -1433,22 +1432,10 @@ class DeepseekV2Model(nn.Module):
             self.norm = RMSNorm(self.hidden_size, eps=config.rms_norm_eps)
         else:
             self.norm = PPMissingLayer()
-        # The hidden states and residual cross a PP stage boundary sharded across
-        # TP ranks after a sequence-parallel MoE layer, except under DBO.
-        parallel_config = vllm_config.parallel_config
-        sp_boundary = (
-            parallel_config.use_sequence_parallel_moe
-            and not parallel_config.use_ubatching
-        )
-        self.pp_sequence_parallel_keys = (
-            frozenset(("hidden_states", "residual"))
-            if sp_boundary and _is_moe_layer(config, self.end_layer - 1)
-            else frozenset()
-        )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"],
             self.hidden_size,
-            sequence_parallel=sp_boundary
+            sequence_parallel=vllm_config.parallel_config.use_sequence_parallel_moe
             and _is_moe_layer(config, self.start_layer - 1),
         )
 
@@ -1533,19 +1520,11 @@ class DeepseekV2Model(nn.Module):
             )
 
         if not get_pp_group().is_last_rank:
-            if (
-                self.layers[self.end_layer - 1].use_sequence_parallel_moe
-                and not self.pp_sequence_parallel_keys
-            ):
-                combined_states = torch.cat([hidden_states, residual], dim=-1)
-                combined_states = tensor_model_parallel_all_gather(combined_states, 0)
-                combined_states = combined_states[: positions.shape[0]]
-                hidden_states, residual = combined_states.split(
-                    [self.hidden_size, self.hidden_size], dim=-1
-                )
             return IntermediateTensors(
                 {"hidden_states": hidden_states, "residual": residual},
-                self.pp_sequence_parallel_keys,
+                frozenset(("hidden_states", "residual"))
+                if self.layers[self.end_layer - 1].use_sequence_parallel_moe
+                else frozenset(),
             )
 
         if hidden_states.shape[0] != positions.shape[0]:

@@ -10,6 +10,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.distributed.parallel_state import get_pp_group, get_tp_group
+from vllm.distributed.pp_transport import RowSpec, check_intermediate_tensors, row_specs
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
@@ -17,17 +18,6 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
 PP_POSITIONS_KEY = "pp_positions"
-
-# An intermediate tensor's dtype, per-token shape and whether it is sequence
-# parallel.
-TensorSpec = tuple[torch.dtype, tuple[int, ...], bool]
-
-
-def tensor_specs(tensors: IntermediateTensors) -> dict[str, TensorSpec]:
-    return {
-        k: (v.dtype, tuple(v.shape[1:]), k in tensors.sequence_parallel)
-        for k, v in tensors.items()
-    }
 
 
 @dataclass(slots=True)
@@ -118,8 +108,9 @@ class PPHandler:
         # stage has, so later stages use the first stage's positions.
         self.relay_positions = False
         self.tp_size = get_tp_group().world_size
-        # The next stage's intermediate tensors, set on non-last ranks.
-        self.send_specs: dict[str, TensorSpec] = {}
+        # What the next stage declares it receives (non-last ranks).
+        self.send_specs: dict[str, RowSpec] = {}
+        self.send_sequence_parallel: frozenset[str] = frozenset()
 
     def on_req_idx_freed(self, req_idx: int) -> None:
         self.req_idx_gen_np[req_idx] += 1
@@ -204,43 +195,33 @@ class PPHandler:
         positions[..., :num_tokens].copy_(received.movedim(0, -1))
 
     def exchange_specs(self, persistent: IntermediateTensors | None) -> None:
-        """Learn the intermediate tensors the next stage receives, as its model
-        declares them. Collective over the PP group."""
+        """Learn what the next stage declares it receives. Collective over the
+        PP group."""
         pp_group = get_pp_group()
-        specs: list[dict[str, TensorSpec] | None] = [None] * pp_group.world_size
+        specs: list = [None] * pp_group.world_size
         torch.distributed.all_gather_object(
             specs,
-            None if persistent is None else tensor_specs(persistent),
+            None
+            if persistent is None
+            else (row_specs(persistent.tensors), persistent.sequence_parallel),
             group=pp_group.cpu_group,
         )
         if not self.is_last_rank:
-            next_specs = specs[pp_group.rank_in_group + 1]
-            assert next_specs is not None
-            self.send_specs = next_specs
+            self.send_specs, self.send_sequence_parallel = specs[
+                pp_group.rank_in_group + 1
+            ]
 
     def prepare_send(
-        self, tensors: IntermediateTensors, num_tokens: int, num_tokens_padded: int
+        self, tensors: IntermediateTensors, num_tokens: int
     ) -> IntermediateTensors:
-        """Check `tensors` against what the next stage receives and drop the
-        padded tokens; sequence-parallel tensors keep this rank's rows of the
-        padded batch."""
-        sp_rows = cdiv(num_tokens_padded, self.tp_size)
-        specs = tensor_specs(tensors)
-        errors = [
-            f"{k}: {specs.get(k)} vs {self.send_specs.get(k)}"
-            for k in sorted(specs.keys() | self.send_specs.keys())
-            if specs.get(k) != self.send_specs.get(k)
-        ] + [
-            f"{k}: {v.shape[0]} rows vs {sp_rows}"
-            for k, v in tensors.items()
-            if k in tensors.sequence_parallel and v.shape[0] != sp_rows
-        ]
-        if errors:
-            rank = get_pp_group().rank_in_group
+        """Check `tensors` against what the next stage declares and drop the
+        padded tokens of the tensors that are not sequence parallel."""
+        check_intermediate_tensors(tensors.tensors, self.send_specs)
+        if tensors.sequence_parallel != self.send_sequence_parallel:
             raise RuntimeError(
-                f"PP stage {rank} sends intermediate tensors that differ from "
-                f"those stage {rank + 1} declares in make_empty_intermediate_tensors"
-                f" (dtype, per-token shape, sequence parallel): {'; '.join(errors)}"
+                f"PP intermediate tensors {sorted(tensors.sequence_parallel)} are "
+                "sequence parallel, but the receiving stage declares "
+                f"{sorted(self.send_sequence_parallel)}."
             )
         return IntermediateTensors(
             {
@@ -268,9 +249,8 @@ class PPHandler:
                 src = src[:num_tokens]
             elif src.shape[0] != sp_rows:
                 # The previous stage padded the batch to another size.
-                start = get_tp_group().rank_in_group * sp_rows
                 src = get_tp_group().all_gather(src, 0)[:num_tokens]
-                src = src[start : start + sp_rows]
+                src = src[get_tp_group().rank_in_group * sp_rows :][:sp_rows]
             dst[: src.shape[0]].copy_(src)
 
     def add_upstream_aux_hidden_states(

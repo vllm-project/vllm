@@ -977,10 +977,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         intermediate_tensors = None
         if not self.is_first_pp_rank:
             assert self.intermediate_tensors is not None
-            assert self.pp_handler is not None
-            intermediate_tensors = self.intermediate_tensors.narrow(
-                num_tokens, self.pp_handler.tp_size
-            )
+            intermediate_tensors = self.intermediate_tensors[:num_tokens]
 
         if num_active_loras is None:
             num_active_loras = (
@@ -2143,19 +2140,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # between pipeline stages, so copy only the unpadded tokens.
             assert intermediate_tensors is not None
             assert self.intermediate_tensors is not None
-            assert self.pp_handler is not None
             n = input_batch.num_tokens_after_padding
             if not dummy_run:
                 num_tokens = input_batch.num_tokens
+                assert self.pp_handler is not None
                 self.pp_handler.copy_received(
                     self.intermediate_tensors, intermediate_tensors, num_tokens, n
                 )
                 self.pp_handler.receive_positions(
                     intermediate_tensors, model_inputs["positions"], num_tokens
                 )
-            model_inputs["intermediate_tensors"] = self.intermediate_tensors.narrow(
-                n, self.pp_handler.tp_size
-            )
+            model_inputs["intermediate_tensors"] = self.intermediate_tensors[:n]
             del intermediate_tensors
 
         # Update the EPLB meta.
@@ -2263,9 +2258,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
         if not self.is_last_pp_rank:
-            # Non-last PP rank: return IntermediateTensors for sending. Tensors
-            # holding every token are sent without padding; the next stage pads
-            # them for its own CUDA graphs.
+            # Non-last PP rank: return IntermediateTensors for sending. Send only
+            # the unpadded tokens; the next stage pads for its own CUDA graphs.
             assert output_intermediate_tensors is not None
             assert self.pp_handler is not None
             output_intermediate_tensors = self.pp_handler.relay_aux_hidden_states(
@@ -2275,9 +2269,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 output_intermediate_tensors, model_inputs["positions"]
             )
             return self.pp_handler.prepare_send(
-                output_intermediate_tensors,
-                input_batch.num_tokens,
-                input_batch.num_tokens_after_padding,
+                output_intermediate_tensors, input_batch.num_tokens
             )
         return None
 

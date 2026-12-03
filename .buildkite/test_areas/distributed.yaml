@@ -404,7 +404,6 @@ steps:
   - tests/distributed/test_symm_mem_allreduce.py
   - tests/distributed/test_multiproc_executor.py
   - tests/distributed/test_pp_transport.py
-  - vllm/v1/worker/gpu/pp_utils.py
   commands:
   # https://github.com/NVIDIA/nccl/issues/1838
   - export NCCL_CUMEM_HOST_ENABLE=0
@@ -457,9 +456,6 @@ steps:
   - vllm/v1/worker/gpu_worker.py
   - tests/distributed/test_mnnvl_alltoall.py
   - tests/distributed/test_eplb_execute.py
-  - vllm/model_executor/models/deepseek_v2.py
-  - vllm/v1/worker/gpu/pp_utils.py
-  - tests/distributed/test_pipeline_parallel.py
 
   commands:
   # https://github.com/NVIDIA/nccl/issues/1838
@@ -468,7 +464,6 @@ steps:
   - torchrun --nproc-per-node=8 examples/features/torchrun/torchrun_dp_example_offline.py --tp-size=2 --pp-size=1 --dp-size=4 --enable-ep
   # The L4 EPLB Execution job has no NVLink, so it skips symm_mem.
   - pytest -v -s tests/distributed/test_eplb_execute.py -k symm_mem
-  - pytest -v -s tests/distributed/test_pipeline_parallel.py::test_pp_sequence_parallel_moe
   mirror:
     amd:
       automatic_shard: true
