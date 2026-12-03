@@ -240,6 +240,29 @@ class QKRoPEKVCacheTestModel(torch.nn.Module):
         return [torch.ops.vllm.fused_rope_and_unified_kv_cache_update.default]
 
 
+class QKRoPEKVCacheTransformersTestModel(QKRoPEKVCacheTestModel):
+    """As the Transformers backend's Llama attention: HF's head views and
+    `vllm_attention_forward`'s reshape sit between RoPE and the cache update."""
+
+    def forward(
+        self, qkv: torch.Tensor, positions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        qkv = qkv.clone()
+        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        q, k = self.rotary_emb(positions, q, k)
+        hidden_shape = (1, qkv.shape[0], -1, self.head_size)
+        q, k, v = (x.view(hidden_shape).transpose(1, 2) for x in (q, k, v))
+        q, k, v = (x.transpose(1, 2).reshape(qkv.shape[0], -1) for x in (q, k, v))
+
+        q = q.view(-1, self.num_heads, self.head_size)
+        k = k.view(-1, self.num_kv_heads, self.head_size)
+        v = v.view(-1, self.num_kv_heads, self.head_size)
+        kv_cache_dummy_dep = torch.ops.vllm.unified_kv_cache_update(
+            k, v, _encode_layer_name(self.layer_name)
+        )
+        return q, k, v, kv_cache_dummy_dep
+
+
 class QKRoPEStaticQKVCacheTestModel(QKRoPEKVCacheTestModel):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -327,11 +350,15 @@ class QKRoPEQuantFP8KVCacheTestModel(QKRoPEStaticQKVCacheTestModel):
 # ROCM_ATTN layers switched to the interleaved V cache (by the QK-norm fusion)
 # must still get the same cache from the fused op as from the unfused write.
 @pytest.mark.parametrize("interleaved_v", [False, True])
+@pytest.mark.parametrize(
+    "model_cls", [QKRoPEKVCacheTestModel, QKRoPEKVCacheTransformersTestModel]
+)
 @pytest.mark.skipif(
     not is_aiter_found_and_supported(),
     reason="Only test on ROCm with AITER installed and supported",
 )
 def test_rope_kvcache_fusion(
+    model_cls: type[QKRoPEKVCacheTestModel],
     attn_backend: AttentionBackendEnum,
     enable_rope_custom_op: bool,
     enable_aiter_triton_rope: bool,
@@ -348,6 +375,11 @@ def test_rope_kvcache_fusion(
 ):
     if interleaved_v and attn_backend != AttentionBackendEnum.ROCM_ATTN:
         pytest.skip("Only ROCM_ATTN has an interleaved V cache")
+    if model_cls is QKRoPEKVCacheTransformersTestModel and (
+        attn_backend != AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN
+        or rotary_ratio < 1.0
+    ):
+        pytest.skip("The Transformers backend path is checked on one backend")
     torch.set_default_device("cuda")
     torch.set_default_dtype(dtype)
     torch.manual_seed(0)
@@ -386,7 +418,7 @@ def test_rope_kvcache_fusion(
         )
         rocm_aiter_ops.refresh_env_variables()
 
-        model = QKRoPEKVCacheTestModel(
+        model = model_cls(
             vllm_config=vllm_config,
             attn_backend=attn_backend,
             num_heads=num_heads,

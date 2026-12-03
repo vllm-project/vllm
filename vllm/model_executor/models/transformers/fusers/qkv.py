@@ -3,6 +3,9 @@
 """QKV projection fuser: `q(x), k(x), v(x)` -> a fused qkv linear + split."""
 
 import ast
+import copy
+import inspect
+import textwrap
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
 
@@ -10,6 +13,7 @@ from torch import fx, nn
 
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import QKVParallelLinear
+from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.models.transformers.fusers.base import (
     StackedFuser,
     fused_head_size,
@@ -33,6 +37,40 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _rope_input_root(expr: ast.expr) -> str | None:
+    """The name `expr` reads through `view`/`reshape`/`transpose` calls, if any."""
+    method = None
+    while (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Attribute)
+        and expr.func.attr in ("view", "reshape", "transpose")
+        and not expr.keywords
+    ):
+        method = expr.func.attr
+        if method == "transpose" and not all(
+            isinstance(arg, ast.Constant) and arg.value in (0, 1, 2)
+            for arg in expr.args
+        ):
+            return None
+        expr = expr.func.value
+    if method not in ("view", "reshape") or not isinstance(expr, ast.Name):
+        return None
+    return expr.id
+
+
+def _is_rotary_pos_emb(fn: object) -> bool:
+    """Whether `fn` is Transformers' standard RoPE, tagged `rotary_pos_emb`."""
+    if not inspect.isfunction(fn):
+        return False
+    node = ast.parse(textwrap.dedent(inspect.getsource(fn))).body[0]
+    return any(
+        isinstance(d, ast.Call)
+        and ast.unparse(d.func) == "use_kernel_forward_from_hub"
+        and [ast.unparse(a) for a in d.args] == ["'rotary_pos_emb'"]
+        for d in getattr(node, "decorator_list", [])
+    )
+
+
 @dataclass
 class QKVFuser(StackedFuser):
     """Fuser for the attention QKV pattern `q(x), k(x), v(x)`."""
@@ -41,8 +79,10 @@ class QKVFuser(StackedFuser):
     k_name: str
     v_name: str
     o_name: str | None
+    fuses_rope: bool = False
     merged_name: ClassVar[str] = "qkv_proj"
     merged_cls_name: ClassVar[str] = "QKVParallelLinear"
+    rope_name: ClassVar[str] = "vllm_rotary_emb"
 
     @property
     def shards(self) -> list[tuple[str, ShardId]]:
@@ -147,7 +187,107 @@ class QKVFuser(StackedFuser):
 
         # q(x), k(x), v(x) -> q, k, v = qkv(x).split(qkv.output_sizes / qkv.tp_size, -1)
         self._splice_merged_split(funcdef, calls, block, insert_index)
+        # q, k = rope(q, k, cos, sin) -> q, k = vllm_rotary_emb(positions, q, k)
+        try:
+            self._splice_rope(funcdef, fn.__globals__, block, insert_index)
+            self.fuses_rope = True
+        except ValueError as exc:
+            logger.debug("%s keeps its own RoPE: %s", self.source_cls, exc)
         self.fused_forward = compile_forward(funcdef, fn)
+
+    def _splice_rope(
+        self,
+        funcdef: ast.FunctionDef,
+        forward_globals: dict[str, object],
+        block: list[ast.stmt],
+        index: int,
+    ) -> None:
+        """Rotate q and k with `self.<rope_name>`, keeping HF's RoPE as the fallback."""
+        if (kwargs := funcdef.args.kwarg) is None:
+            raise ValueError("forward takes no **kwargs to read position_ids from")
+        temps = ["_vllm_merged_0", "_vllm_merged_1", "_vllm_merged_2"]
+        q_temp, k_temp, pos = temps[0], temps[1], "_vllm_positions"
+        bound: dict[str, tuple[str, int]] = {}
+        for i, stmt in enumerate(block[index + 1 :], index + 1):
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+                and (root := _rope_input_root(stmt.value)) in temps
+            ):
+                bound.setdefault(root, (stmt.targets[0].id, i))
+        if set(bound) != set(temps):
+            raise ValueError("q, k and v are not views of the split")
+        (q, q_index), (k, k_index) = bound[q_temp], bound[k_temp]
+        rope_stmts = [
+            (i, stmt)
+            for i, stmt in enumerate(block)
+            if i > max(q_index, k_index)
+            and isinstance(stmt, ast.Assign)
+            and isinstance(stmt.value, ast.Call)
+            and isinstance(stmt.value.func, ast.Name)
+            and [ast.unparse(arg) for arg in stmt.value.args[:2]] == [q, k]
+        ]
+        if len(rope_stmts) != 1:
+            raise ValueError("no single RoPE call on q and k")
+        rope_index, rope_stmt = rope_stmts[0]
+        call = rope_stmt.value
+        assert isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+        if call.keywords or len(call.args) != 4:
+            raise ValueError("RoPE call is not rope(q, k, cos, sin)")
+        if not _is_rotary_pos_emb(forward_globals.get(call.func.id)):
+            raise ValueError("RoPE is not Transformers' standard rotary_pos_emb")
+        between = [
+            stmt
+            for i, stmt in enumerate(block[index + 1 : rope_index], index + 1)
+            if i not in (q_index, k_index)
+        ]
+        seen = {n.id for s in between for n in ast.walk(s) if isinstance(n, ast.Name)}
+        if seen & {q, k}:
+            raise ValueError("q or k is used before RoPE")
+        loads = [
+            node
+            for node in ast.walk(funcdef)
+            if isinstance(node, ast.Name)
+            and node.id in temps
+            and isinstance(node.ctx, ast.Load)
+        ]
+        if len(loads) != len(temps):
+            raise ValueError("split temporaries are used beyond q, k and v")
+
+        split = block[index]
+        # qkv(x).split(...) -> qkv(x).flatten(0, -2).split(...)
+        flat_split = copy.deepcopy(split)
+        assert isinstance(flat_split, ast.Assign)
+        assert isinstance(flat_split.value, ast.Call)
+        assert isinstance(flat_split.value.func, ast.Attribute)
+        proj = flat_split.value.func.value
+        flat_split.value.func.value = ast.Call(
+            func=ast.Attribute(value=proj, attr="flatten", ctx=ast.Load()),
+            args=[ast.Constant(0), ast.Constant(-2)],
+            keywords=[],
+        )
+        rope = f"self.{self.rope_name}"
+        position_ids = f"{kwargs.arg}.get('position_ids')"
+        source = (
+            f"{pos} = {position_ids} if {rope} is not None else None\n"
+            f"if {pos} is not None:\n"
+            f"    pass\n"
+            f"    {q_temp}, {k_temp} = {rope}({pos}.view(-1), {q_temp}, {k_temp})\n"
+            f"else:\n"
+            f"    pass"
+        )
+        pos_assign, branch = ast.parse(source).body
+        assert isinstance(branch, ast.If)
+        branch.body[0], branch.orelse = flat_split, [split]
+        guard = ast.parse(f"if {pos} is None:\n    pass").body[0]
+        assert isinstance(guard, ast.If)
+        guard.body = [rope_stmt]
+        for stmt in (pos_assign, branch):
+            ast.copy_location(stmt, split)
+        ast.copy_location(guard, rope_stmt)
+        block[rope_index] = guard
+        block[index : index + 1] = [pos_assign, branch]
 
     def validate(self, module: nn.Module, vllm_config: "VllmConfig") -> bool:
         """Shapes must be compatible for a single merged, head-sharded GEMM."""
@@ -207,3 +347,19 @@ class QKVFuser(StackedFuser):
             )
             setattr(module, self.o_name, new_o)
             log_replacement(o_proj_prefix, o_proj, new_o)
+        # `None` keeps HF's RoPE (fusion off, or RoPE parameters per layer type)
+        if self.fuses_rope:
+            config = vllm_config.model_config.hf_text_config
+            rope_parameters = getattr(config, "rope_parameters", None) or {}
+            rope = None
+            if (
+                vllm_config.compilation_config.pass_config.fuse_rope_kvcache
+                and "rope_type" in rope_parameters
+            ):
+                rope = get_rope(
+                    fused_head_size(module, vllm_config),
+                    max_position=config.max_position_embeddings,
+                    rope_parameters=rope_parameters,
+                    is_neox_style=True,
+                )
+            setattr(module, self.rope_name, rope)
