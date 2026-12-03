@@ -1,25 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The SM8x fused router (Humming expert path) against the separate routing
-and alignment kernels."""
+"""The one-launch router (served on SM86, Humming expert path) against the
+separate routing and alignment kernels. The kernels are not SM8x-specific, so
+this runs on any CUDA GPU."""
 
 import pytest
 import torch
 
-from vllm.platforms import current_platform
-
-if not current_platform.is_device_capability_family(80):
-    pytest.skip(
-        "the fused router serves the SM8x Humming path", allow_module_level=True
-    )
-
-from vllm.model_executor.layers.fused_moe.moe_align_block_size import (  # noqa: E402
+from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
-from vllm.models.inkling2.nvidia.ops.moe_sm90 import (  # noqa: E402
+from vllm.models.inkling2.nvidia.ops.moe_sm90 import (
     select_experts,
     select_experts_aligned,
 )
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
 
 @pytest.mark.parametrize("num_local, lo", [(64, 0), (64, 64), (128, 0)])
