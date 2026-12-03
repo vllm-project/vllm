@@ -140,6 +140,7 @@ class MambaHybridModelState(DefaultModelState):
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
     ) -> None:
+        super().initialize_kv_cache(kv_cache_config, block_tables)
         if self.cache_config.use_replayssm:
             assign_replayssm_decode_planners(
                 kv_cache_config,

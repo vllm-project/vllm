@@ -595,6 +595,9 @@ class Qwen3_5ForConditionalGeneration(
         if intermediate_tensors is not None:
             inputs_embeds = None
 
+        if self.mrope_position_cache is not None:
+            self.mrope_position_cache(positions)
+
         hidden_states = self.language_model.model(
             input_ids=input_ids,
             positions=positions,
