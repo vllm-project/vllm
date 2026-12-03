@@ -1,26 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""GeluAndMul(approximate="tanh") fused with dynamic per-token FP8 quantization.
-
-One pass over the [T, 2d] gate/up tensor: gelu_tanh(gate) * up is computed with
-the same two bf16 roundings as the `gelu_tanh_and_mul` kernel, the row's
-absolute maximum gives the scale (amax / FP8_MAX, as AITER's
-`dynamic_per_token_scaled_quant`), and the row is written as FP8. The bf16
-intermediate never goes to memory.
-"""
+"""GeluAndMul(approximate="tanh") fused with dynamic per-token FP8 quantization."""
 
 import torch
 
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    get_fp8_min_max,
     kFp8DynamicTokenSym,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
-_FP8_MIN, _FP8_MAX = get_fp8_min_max()
+_FP8_MAX = torch.finfo(current_platform.fp8_dtype()).max
 _BETA = tl.constexpr(0.7978845608028654)  # sqrt(2 / pi)
 _KAPPA = tl.constexpr(0.044715)
 _LOG2E = tl.constexpr(1.4426950408889634)
@@ -40,10 +32,7 @@ def _rcp(x):
 
 @triton.jit
 def _gelu_tanh_mul(g, u):
-    # 0.5 * g * (1 + tanh(z)) == g * sigmoid(2z) == g / (1 + exp(-2z)): one exp2
-    # and one reciprocal instead of libdevice tanh (which costs ~230 us of a
-    # 330 us kernel at 16384 rows). Results differ from the CUDA-style kernel
-    # by a few fp32 ulp before the bf16 rounding.
+    # g * sigmoid(2z) is one exp2 and one reciprocal instead of tanh.
     z = (-2.0 * _LOG2E * _BETA) * (g + _KAPPA * g * g * g)
     act = g * _rcp(1.0 + tl.exp2(tl.minimum(z, 126.0)))
     act = act.to(tl.bfloat16).to(tl.float32)

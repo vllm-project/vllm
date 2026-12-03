@@ -19,7 +19,6 @@ from types import FunctionType, MethodType
 
 import torch
 
-import vllm.envs as envs
 from vllm.model_executor.layers.activation import (
     GELU,
     GeluAndMul,
@@ -259,14 +258,15 @@ def _gelu_tanh_mul_fp8_per_token_supported(
 ) -> bool:
     d = x.shape[-1] // 2
     return (
-        envs.VLLM_ROCM_FUSE_GELU_MUL_FP8_QUANT
-        and getattr(act_fn, "approximate", None) == "tanh"
+        getattr(act_fn, "approximate", None) == "tanh"
+        and getattr(act_fn._forward_method, "__func__", None)
+        is type(act_fn).forward_hip
         and x.is_cuda
         and x.dtype == torch.bfloat16
         and x.is_contiguous()
         and x.shape[-1] == 2 * d
         and d % 16 == 0
-        and d <= 16384
+        and 0 < d <= 16384
     )
 
 

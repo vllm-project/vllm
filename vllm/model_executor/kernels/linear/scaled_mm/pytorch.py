@@ -162,9 +162,12 @@ class RowWiseTorchFP8ScaledMMLinearKernel(TorchFP8ScaledMMLinearKernel):
         return True, None
 
     def input_quant_key(self) -> QuantKey | None:
-        if self.config.activation_quant_key == kFp8DynamicTokenSym:
-            return kFp8DynamicTokenSym
-        return None
+        key = self.config.activation_quant_key
+        quantizes_with_aiter = self.quant_fp8.use_aiter and (
+            getattr(self.quant_fp8._forward_method, "__func__", None)
+            is type(self.quant_fp8).forward_hip
+        )
+        return key if key == kFp8DynamicTokenSym and quantizes_with_aiter else None
 
     def apply_scaled_mm(
         self,
