@@ -33,16 +33,16 @@ steps:
   - docker/Dockerfile.rocm_base
   - vllm/models/deepseek_v41/amd/
   - vllm/models/deepseek_v41/nvidia/model_state.py
-  - tests/models/test_dsv41_mono_numerics.py
-  - tests/models/test_dsv41_mono_layers.py
+  - tests/models/deepseek_v41/amd/mono/test_dsv41_mono_numerics.py
+  - tests/models/deepseek_v41/amd/mono/test_dsv41_mono_layers.py
   - tests/models/common/specialized_decode/reference.py
   - tests/models/common/specialized_decode/harness.py
   - tests/models/common/specialized_decode/inputs.py
   - tests/models/common/specialized_decode/bounds.py
   - tests/models/deepseek_v41/amd/mono/test_primitives.py
   commands:
-  - pytest -v -s tests/models/test_dsv41_mono_numerics.py
-  - pytest -v -s tests/models/test_dsv41_mono_layers.py
+  - pytest -v -s tests/models/deepseek_v41/amd/mono/test_dsv41_mono_numerics.py
+  - pytest -v -s tests/models/deepseek_v41/amd/mono/test_dsv41_mono_layers.py
   # The gfx950 arm of the device helpers. The gfx942 arm is on the MI300 step.
   - pytest -v -s tests/models/deepseek_v41/amd/mono/test_primitives.py
 
@@ -60,18 +60,18 @@ steps:
   - docker/Dockerfile.rocm_base
   - vllm/models/deepseek_v41/amd/
   - vllm/models/deepseek_v41/nvidia/model_state.py
-  - tests/models/test_dsv41_mono_numerics.py
-  - tests/models/test_dsv41_mono_layers.py
+  - tests/models/deepseek_v41/amd/mono/test_dsv41_mono_numerics.py
+  - tests/models/deepseek_v41/amd/mono/test_dsv41_mono_layers.py
   commands:
   # only the TP8 cases; the 4-GPU step above runs TP2/TP4 (TP8 skips there)
   - >-
     pytest -v -s
-    "tests/models/test_dsv41_mono_numerics.py::test_mono_decode_layer_matches_vllm[8-fp8_ds_mla]"
-    "tests/models/test_dsv41_mono_numerics.py::test_mono_decode_layer_matches_vllm[8-fp8_e4m3]"
+    "tests/models/deepseek_v41/amd/mono/test_dsv41_mono_numerics.py::test_mono_decode_layer_matches_vllm[8-fp8_ds_mla]"
+    "tests/models/deepseek_v41/amd/mono/test_dsv41_mono_numerics.py::test_mono_decode_layer_matches_vllm[8-fp8_e4m3]"
   - >-
     pytest -v -s
-    "tests/models/test_dsv41_mono_layers.py::test_mono_decode_matches_the_model[8-8]"
-    "tests/models/test_dsv41_mono_layers.py::test_mono_decode_matches_the_model[8-28]"
+    "tests/models/deepseek_v41/amd/mono/test_dsv41_mono_layers.py::test_mono_decode_matches_the_model[8-8]"
+    "tests/models/deepseek_v41/amd/mono/test_dsv41_mono_layers.py::test_mono_decode_matches_the_model[8-28]"
 
 - label: ':amd: (MI300) DeepSeek-V4.1 gfx942 Mono Decode Layers'
   key: dsv41-mono-decode-layers-gfx942-amd
@@ -87,13 +87,13 @@ steps:
   - docker/Dockerfile.rocm_base
   - vllm/models/deepseek_v41/amd/
   - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
-  - tests/models/test_dsv41_mono_numerics.py
-  - tests/models/test_dsv41_mono_layers.py
-  - tests/kernels/models/amd/dsv41_largestep_reference.py
+  - tests/models/deepseek_v41/amd/mono/test_dsv41_mono_numerics.py
+  - tests/models/deepseek_v41/amd/mono/test_dsv41_mono_layers.py
+  - tests/models/deepseek_v41/amd/mono/dsv41_largestep_reference.py
   - tests/models/common/specialized_decode/reference.py
   commands:
-  - pytest -v -s tests/models/test_dsv41_mono_numerics.py
-  - pytest -v -s tests/models/test_dsv41_mono_layers.py
+  - pytest -v -s tests/models/deepseek_v41/amd/mono/test_dsv41_mono_numerics.py
+  - pytest -v -s tests/models/deepseek_v41/amd/mono/test_dsv41_mono_layers.py
 
 - label: ":amd: (MI300) DeepSeek-V4.1 gfx942 Mono Decode Kernels"
   key: dsv41-mono-decode-gfx942-amd
@@ -121,8 +121,8 @@ steps:
   - tests/models/common/specialized_decode/harness.py
   - tests/models/common/specialized_decode/inputs.py
   - tests/models/common/specialized_decode/reference.py
-  - tests/kernels/models/amd/test_dsv41_largestep_moe.py
-  - tests/kernels/models/amd/dsv41_largestep_reference.py
+  - tests/models/deepseek_v41/amd/mono/test_dsv41_largestep_moe.py
+  - tests/models/deepseek_v41/amd/mono/dsv41_largestep_reference.py
   - tests/models/common/specialized_decode/bounds.py
   commands:
   - >-
@@ -135,7 +135,7 @@ steps:
     tests/kernels/models/amd/test_dsv41_gfx942_draft_lm_head.py
     tests/kernels/models/amd/test_dsv41_mono_gfx942.py
     tests/models/deepseek_v41/amd/mono/test_primitives.py
-    tests/kernels/models/amd/test_dsv41_largestep_moe.py
+    tests/models/deepseek_v41/amd/mono/test_dsv41_largestep_moe.py
 
 - label: ':amd: (MI355) DeepSeek-V4-Pro Mono Decode Numerics'
   key: dsv4-mono-decode-numerics-amd
