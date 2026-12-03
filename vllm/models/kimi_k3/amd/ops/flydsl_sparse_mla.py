@@ -59,6 +59,10 @@ MH_HEADS = (96,)
 # workgroups in flight for few rows, a better tail past 256).
 _MH_ROW_WG = (6, 3)
 _MH_SPLIT_WG = (2, 2)
+# 86-128 rows: two 48-head workgroups per row, so 172-256 workgroups fit one
+# per CU.
+_MH_SPLIT3_WG = (3, 2)
+_MH_CONFIGS = (_MH_SPLIT3_WG, _MH_SPLIT_WG, _MH_ROW_WG)
 
 
 def flydsl_sparse_mla_fp8ds_heads_supported(num_heads, has_invalid=False):
@@ -81,6 +85,8 @@ def _get_mh_launcher(num_heads, config, return_lse):
 def _mh_config(num_tokens, num_heads):
     if num_heads == 96 and 176 <= num_tokens <= 256:
         return _MH_ROW_WG
+    if num_heads == 96 and 86 <= num_tokens <= 128:
+        return _MH_SPLIT3_WG
     return _MH_SPLIT_WG
 
 
@@ -352,7 +358,7 @@ def flydsl_sparse_mla_fp8ds_warmup(
 ) -> set[tuple[int, bool, bool]]:
     """Compile (and run once on a one-token problem) every listed configuration,
     so no JIT compile lands inside a CUDA-graph capture. A head count in
-    MH_HEADS compiles both many-head configs (the row count picks one per call)
+    MH_HEADS compiles every many-head config (the row count picks one per call)
     and skips has_invalid, which that kernel does not serve; a head count with
     no kernel compiles nothing, and nothing compiles off gfx950.
 
@@ -385,7 +391,7 @@ def flydsl_sparse_mla_fp8ds_warmup(
             )
             for rl in return_lse:
                 lse = torch.empty(1, num_heads, dtype=torch.float32, device=dev)
-                for config in (_MH_SPLIT_WG, _MH_ROW_WG):
+                for config in _MH_CONFIGS:
                     _run_compiled(
                         _get_mh_launcher(num_heads, config, rl),
                         q,
