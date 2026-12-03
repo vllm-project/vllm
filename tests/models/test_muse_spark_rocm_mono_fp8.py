@@ -1,0 +1,330 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""FP8 dense weights (`fp8_per_channel`, W8A16) in the Muse Spark monokernel.
+
+A launch with e4m3 qkv / pooler / unpooler weights and fp32 row scales must
+match the bf16 build run on the dequantized weights. The scales are powers of
+two, so the dequantized weights are exact and the outputs differ only by MFMA
+K-order rounding.
+
+One rank of the TP = EP = 8 group runs on one GPU: its 8 peer pointers are 8
+local buffers. A discovery launch finds the slots this rank writes (into its
+own buffer and its pushes to the other ranks); every other slot is pre-filled
+with the same tagged random data in each launch, standing in for the 7 other
+ranks.
+"""
+
+import pytest
+import torch
+
+from vllm.platforms import current_platform
+
+
+def _on_gfx950() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx950
+
+    return on_gfx950()
+
+
+if not _on_gfx950():
+    pytest.skip("the monokernel builds target gfx950", allow_module_level=True)
+
+from vllm.models.muse_spark.amd.mono.decoder import (  # noqa: E402
+    K3_ROWS,
+    K5_ROWS,
+    built_buckets,
+)
+from vllm.models.muse_spark.amd.mono.kernels.k3 import (  # noqa: E402
+    DM,
+    EL,
+    HID,
+    INTER,
+    QKVG_ROWS,
+    QROWS,
+    E,
+    W,
+)
+
+EPOCH, LAYER = 5, 7
+TAG = (EPOCH & 0x1FFFFFF) * 64 + LAYER + 1
+SENTINEL = 0x3F013F02  # a finite bf16 pair, finite as fp32 too
+# Peer regions that hold plain data; the others are (value, tag) word pairs.
+PLAIN = {
+    "k3": {"hraw"},
+    "k5": {"op", "xin", "hraw", "moep", "moem", "yt", "xn", "sg"},
+}
+
+
+class Rank:
+    """One rank's launch arguments, with the dense weights as e4m3 + scales
+    and as their exact bf16 dequantization."""
+
+    def __init__(self, kind: str, S: int, rank: int, next_rope: bool) -> None:
+        from vllm.models.muse_spark.amd.mono.kernels import k3, k5
+
+        self.kind, self.S, self.rank, self.next_rope = kind, S, rank, next_rope
+        self.mod = k3 if kind == "k3" else k5
+        dev = torch.device("cuda")
+        g = torch.Generator(device=dev).manual_seed(1234)
+
+        def rn(*shape, scale=1.0, dtype=torch.bfloat16):
+            return (torch.randn(*shape, device=dev, generator=g) * scale).to(dtype)
+
+        def fp8_weight(n, k):
+            q = (torch.randn(n, k, device=dev, generator=g) * 8).clamp(-440, 440)
+            q = q.to(torch.float8_e4m3fn)
+            exp = torch.randint(-9, -5, (n,), device=dev, generator=g).float()
+            scale = torch.pow(2.0, exp)
+            deq = (q.float() * scale[:, None]).to(torch.bfloat16)
+            return q, scale, deq
+
+        def mxfp4(rows, k):
+            data = torch.randint(0, 256, (EL, rows, k // 2), dtype=torch.uint8)
+            scales = torch.full((EL, rows, k // 32), 120, dtype=torch.uint8)
+            return data.to(dev), scales.to(dev)
+
+        self.dense = {
+            "pre": fp8_weight(DM // W, HID),
+            "pp": fp8_weight(HID // W, DM),
+            "qkvg": fp8_weight(QKVG_ROWS, HID),
+        }
+        self.w_o = rn(HID, QROWS, scale=0.03)
+        coef = lambda lo: torch.rand(HID, device=dev, generator=g) * 0.4 + lo  # noqa: E731
+        self.alpha_a, self.beta_a, self.alpha, self.beta = (
+            coef(0.6),
+            coef(0.4),
+            coef(0.6),
+            coef(0.4),
+        )
+        norm = lambda n: (torch.rand(n, device=dev, generator=g) + 0.5).bfloat16()  # noqa: E731
+        self.w_pffn, self.w_pff, self.w_in = norm(HID), norm(HID), norm(HID)
+        self.w_pren, self.w_post = norm(DM), norm(DM)
+        self.w_r = rn(EL, HID, scale=0.02, dtype=torch.float32)
+        self.bias = rn(E, scale=0.01, dtype=torch.float32)
+        # Route every token to this rank's experts, which read the pooler output.
+        self.bias[rank * EL : (rank + 1) * EL] += 4.0
+        self.experts = (*mxfp4(2 * INTER, DM), *mxfp4(DM, INTER))
+        self.attn_o, self.attn_g = rn(S, QROWS), rn(S, QROWS)
+        self.stream_in = rn(S, HID, dtype=torch.float32)
+        self.part_in = rn(S, DM, scale=0.5)  # HM's output, HB's input
+        self.kv_cache = torch.zeros(64, 16 // W, 16, 128, dtype=torch.bfloat16)
+        self.kv_cache = self.kv_cache.to(dev)
+        self.slots = (torch.arange(S, device=dev) * 3 + 5).to(torch.int64)
+        self.pos = (torch.arange(S, device=dev) + 1000).to(torch.int64)
+        ang = torch.rand(4096, 32, device=dev, generator=g) * 6.28
+        self.cos_sin = torch.cat([ang.cos(), ang.sin()], dim=1).contiguous()
+        self.epoch = torch.tensor([EPOCH, 0, 0, 0], dtype=torch.int32, device=dev)
+        self.timeline = torch.zeros(1 << 20, dtype=torch.int64, device=dev)
+
+        if kind == "k3":
+            self.play, pbytes = k3.peer_layout(S, W)
+            self.slay, sbytes = k3.scratch_layout(S, W)
+        else:
+            bnd = k5.build_vllm(S=S, W=W).bnd
+            self.play, pbytes = k5.peer_layout(S, W, bnd)
+            self.slay, sbytes = k5.scratch_layout(S, W, bnd)
+        self.health = torch.zeros(self.mod.HEALTH_WORDS, dtype=torch.int32, device=dev)
+        self.peer = torch.zeros(W, pbytes // 4 + 64, dtype=torch.int32, device=dev)
+        self.scratch = torch.zeros(sbytes // 4 + 64, dtype=torch.int32, device=dev)
+        nw = self.peer.shape[1]
+        tagged = torch.zeros(nw, dtype=torch.bool, device=dev)
+        for name, (off, nbytes) in self.play.items():
+            if name not in PLAIN[kind]:
+                tagged[off // 4 : (off + nbytes) // 4] = True
+        self.tagged = tagged
+        self.odd = (torch.arange(nw, device=dev) % 2) == 1
+        self.launchers = {fp8: self._build(fp8) for fp8 in (False, True)}
+
+    def _build(self, fp8: bool):
+        key = self.mod.build_vllm(S=self.S, W=W, next_rope=self.next_rope, fp8=fp8)
+        return self.mod.build(key)
+
+    def _prefill(self, own: torch.Tensor | None) -> torch.Tensor:
+        """Discovery (own None): every slot a sentinel; else seeded data in the
+        other ranks' slots and zeros (no tag) in this rank's own."""
+        shape = self.peer.shape
+        if own is None:
+            words = torch.full(shape, SENTINEL, dtype=torch.int32, device="cuda")
+        else:
+            g = torch.Generator(device="cuda").manual_seed(7)
+
+            def half():
+                v = torch.rand(shape, device="cuda", generator=g) * 1.5 + 0.25
+                return v.bfloat16().view(torch.int16).to(torch.int32) & 0xFFFF
+
+            words = (half() << 16) | half()
+        words[:, self.tagged & self.odd] = TAG
+        if own is not None:
+            words[own] = 0
+        self.peer.copy_(words)
+        return words
+
+    def launch(self, fp8: bool, own: torch.Tensor | None = None) -> dict:
+        S, dev = self.S, "cuda"
+        before = self._prefill(own)
+        self.scratch.zero_()
+        self.health.zero_()
+        self.kv_cache.zero_()
+        wpre, wpp, wq = (self.dense[n][0 if fp8 else 2] for n in ("pre", "pp", "qkvg"))
+        scales = (
+            tuple(self.dense[n][1].data_ptr() for n in ("pre", "pp", "qkvg"))
+            if fp8
+            else (0, 0, 0)
+        )
+        peers = [self.peer[r].data_ptr() for r in range(W)]
+        kv = (
+            self.kv_cache.data_ptr(),
+            self.kv_cache.stride(0),
+            self.slots.data_ptr(),
+            self.cos_sin.data_ptr(),
+            self.pos.data_ptr(),
+        )
+        common = (
+            self.scratch.data_ptr(),
+            self.epoch.data_ptr(),
+            self.health.data_ptr(),
+            self.timeline.data_ptr(),
+            *peers,
+        )
+        ha_w = (
+            self.w_o,
+            self.alpha_a,
+            self.beta_a,
+            self.w_pffn,
+            self.w_r,
+            self.bias,
+            wpre,
+            self.w_pren,
+        )
+        hb_w = (wpp, self.w_pff, self.alpha, self.beta, self.w_in, wq)
+        ptr = lambda ts: tuple(t.data_ptr() for t in ts)  # noqa: E731
+        stream = torch.cuda.current_stream()
+        launcher = self.launchers[fp8]
+        bf16, f32 = torch.bfloat16, torch.float32
+        if self.kind == "k3":
+            out = {
+                "stream": torch.zeros(S, HID, dtype=f32, device=dev),
+                "xn": torch.zeros(S, HID, dtype=bf16, device=dev),
+                "part": torch.zeros(S, DM, dtype=bf16, device=dev),
+                "q": torch.zeros(S, QROWS, dtype=bf16, device=dev),
+                "g": torch.zeros(S, QROWS, dtype=bf16, device=dev),
+            }
+            launcher(
+                *ptr((self.attn_o, self.attn_g, self.stream_in)),
+                *ptr(ha_w),
+                *ptr(self.experts),
+                self.w_post.data_ptr(),
+                *ptr(hb_w),
+                *ptr(out.values()),
+                *kv,
+                *common,
+                LAYER,
+                self.rank,
+                QROWS,
+                *ptr(self.experts),
+                self.experts[0].data_ptr(),
+                *scales,
+                stream=stream,
+            )
+        else:
+            topk = 8
+            out = {
+                "h": torch.zeros(S, DM, dtype=bf16, device=dev),
+                "ids": torch.zeros(S, topk, dtype=torch.int32, device=dev),
+                "scores": torch.zeros(S, topk, dtype=f32, device=dev),
+                "ts": torch.zeros(S, HID, dtype=f32, device=dev),
+                "sfull": torch.zeros(S, HID, dtype=f32, device=dev),
+                "q": torch.zeros(S, QROWS, dtype=bf16, device=dev),
+                "g": torch.zeros(S, QROWS, dtype=bf16, device=dev),
+            }
+            launch_a, launch_b = launcher
+            launch_a(
+                *ptr((self.attn_o, self.attn_g, self.stream_in)),
+                *ptr(ha_w),
+                *ptr((out["h"], out["ids"], out["scores"])),
+                *common,
+                LAYER,
+                self.rank,
+                QROWS,
+                1,
+                S,
+                *scales[:1],
+                stream=stream,
+            )
+            launch_b(
+                self.part_in.data_ptr(),
+                *ptr(hb_w),
+                *ptr((out["ts"], out["sfull"], out["q"], out["g"])),
+                *kv,
+                *common,
+                LAYER,
+                self.rank,
+                HID,
+                0,
+                1,
+                S,
+                *scales[1:],
+                stream=stream,
+            )
+        torch.accelerator.synchronize()
+        out["kv"] = self.kv_cache.clone()
+        out["peer"] = self.peer.clone()
+        out["before"] = before
+        out["timed_out"] = int(self.health[0])
+        return out
+
+    def own_slots(self, res: dict) -> torch.Tensor:
+        """The peer words a launch wrote (tagged regions: whole pairs)."""
+        changed = res["peer"] != res["before"]
+        pairs = changed.view(W, -1, 2).any(dim=2, keepdim=True).expand(-1, -1, 2)
+        return torch.where(self.tagged[None, :], pairs.reshape(changed.shape), changed)
+
+    def pushes(self, res: dict, own: torch.Tensor) -> torch.Tensor:
+        """This rank's own peer values (tags dropped) as bf16 pairs."""
+        mask = own & ~(self.tagged & self.odd)[None, :]
+        return res["peer"][mask].contiguous().view(torch.bfloat16)
+
+
+def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
+    """Relative L2 distance over the finite values (the peer words are read as
+    bf16 pairs, so fp32 words there can decode to inf / nan)."""
+    a, b = a.float(), b.float()
+    finite = torch.isfinite(b)
+    assert torch.equal(torch.isfinite(a), finite)
+    a, b = a[finite], b[finite]
+    return ((a - b).norm() / b.norm().clamp_min(1e-30)).item()
+
+
+OUTPUTS = {
+    "k3": ("stream", "xn", "part", "q", "g", "kv"),
+    "k5": ("h", "ids", "scores", "ts", "sfull", "q", "g", "kv"),
+}
+
+
+@pytest.mark.parametrize("next_rope", [True, False])
+@pytest.mark.parametrize("S", built_buckets(K5_ROWS[-1], fp8=True))
+def test_fp8_dense_launch_matches_bf16_on_dequantized_weights(S, next_rope) -> None:
+    """Every FP8 build the decoder makes (K3, and HA + HB up to their cap)."""
+    kind = "k3" if S in K3_ROWS else "k5"
+    r = Rank(kind, S, 3 * S // 8 % W, next_rope)
+    own = r.own_slots(r.launch(False)) | r.own_slots(r.launch(True))
+    ref, fp8 = r.launch(False, own), r.launch(True, own)
+    assert ref["timed_out"] == 0 and fp8["timed_out"] == 0
+
+    for name in OUTPUTS[kind]:
+        assert ref[name].float().norm() > 0, name
+        assert _rel(fp8[name], ref[name]) < 1e-3, name
+    assert _rel(r.pushes(fp8, own), r.pushes(ref, own)) < 1e-3
+
+    # Each scale tensor is read: doubling every other row scale of one target
+    # (the norms after each projection would cancel a uniform factor) moves the
+    # output it feeds (in HA + HB, the pooler feeds HA's `h` only).
+    for target in ("pre", "pp", "qkvg"):
+        out = "h" if kind == "k5" and target == "pre" else "q"
+        rows = r.dense[target][1][::2]
+        rows.mul_(2.0)
+        moved = r.launch(True, own)
+        rows.div_(2.0)
+        assert _rel(moved[out], ref[out]) > 1e-2, target
