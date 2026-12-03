@@ -18,6 +18,23 @@ __all__ = [
 
 
 def __getattr__(name: str):
+    from vllm.platforms import current_platform
+
+    if current_platform.is_xpu():
+        if name == "Inkling2DSparkModel":
+            from .xpu import dspark
+
+            return dspark.Inkling2DSparkModel
+        if name == "Inkling2LoopForConditionalGeneration":
+            from .xpu import loop
+
+            return loop.Inkling2LoopForConditionalGeneration
+        if name in __all__:
+            from .xpu import model
+
+            return getattr(model, name)
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
     if name == "Inkling2DSparkModel":
         from .nvidia import dspark
 
