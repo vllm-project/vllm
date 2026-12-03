@@ -10,14 +10,6 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     #[error("generate request `{request_id}` has an empty prompt_token_ids")]
     EmptyPromptTokenIds { request_id: String },
-    #[error(
-        "A prompt of {prompt_len} tokens leaves no room for an output token within the \
-         maximum model length of {max_model_len}."
-    )]
-    NoRoomForOutput {
-        prompt_len: usize,
-        max_model_len: u32,
-    },
     #[error("engine-core error")]
     EngineCoreClient(#[from] vllm_engine_core_client::Error),
     #[error(

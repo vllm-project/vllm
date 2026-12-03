@@ -782,44 +782,6 @@ async fn generate_propagates_unexpected_close_errors() {
     llm.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tokenized_generate_leaves_room_for_one_output_token() {
-    let ipc = IpcNamespace::new().unwrap();
-    let handshake_address = ipc.handshake_endpoint();
-    let (shutdown_tx, engine_task) = spawn_mock_engine_task_with_ready(
-        handshake_address.clone(),
-        b"engine-small-context".to_vec(),
-        EngineCoreReadyResponse {
-            max_model_len: 3,
-            ..default_ready_response()
-        },
-        |dealer, _| {
-            Box::pin(async move {
-                let add = recv_engine_message(dealer).await;
-                let request: EngineCoreRequest = rmp_serde::from_slice(&add[1]).unwrap();
-                assert_eq!(request.external_req_id.as_deref(), Some("fits"));
-                assert_eq!(request.prompt_token_ids, Some(vec![11, 22].into()));
-            })
-        },
-    );
-    let llm = connect_async_llm_with_ipc(handshake_address, 0, "test-model", &ipc).await;
-    let mut full = sample_generate_request("full", 1);
-    full.prompt_token_ids.push(33);
-    assert!(matches!(
-        llm.generate(full).await,
-        Err(Error::NoRoomForOutput {
-            prompt_len: 3,
-            max_model_len: 3
-        })
-    ));
-    let stream = llm.generate(sample_generate_request("fits", 1)).await.unwrap();
-
-    let _ = shutdown_tx.send(());
-    engine_task.await.unwrap();
-    drop(stream);
-    llm.shutdown().await.unwrap();
-}
-
 /// When the engine reports a limit on the encoder cache tokens a request's
 /// multimodal items may need together, a request exceeding it fails before
 /// submission, counting a repeated item once; other requests reach the engine.

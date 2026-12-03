@@ -310,14 +310,6 @@ impl EngineCoreLlm {
     ) -> Result<Vec<GenerateOutputStream>> {
         self.check_prompt_logprobs_supported(&req.sampling_params)?;
         self.check_mm_embeds_fit(req.mm_features.as_ref())?;
-        let prompt_len = req.prompt_token_ids.len();
-        let max_model_len = self.info.max_model_len;
-        if prompt_len >= max_model_len as usize {
-            return Err(Error::NoRoomForOutput {
-                prompt_len,
-                max_model_len,
-            });
-        }
 
         // Clamp the request's stream interval to the frontend-level one, like
         // Python. Engine-core ignores it; the client batches deliveries by it.
