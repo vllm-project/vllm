@@ -549,8 +549,9 @@ def test_prefill_layers_match_reference(
 
 
 def test_prefill_after_warmup_compiles_nothing(monkeypatch):
-    """aiter plans a prefill launch from its rows per sequence and context, so
-    after the warmup no prefill of any shape compiles the logits kernel."""
+    """The launcher plans a prefill launch from its rows per sequence and
+    context, so after the warmup no prefill of any shape compiles the logits
+    kernel."""
     from triton import knobs
 
     kernel = ops._aiter()._pa_mqa_logits_mxfp4_kernel
@@ -571,7 +572,9 @@ def test_prefill_after_warmup_compiles_nothing(monkeypatch):
     shapes = [[1, 1, 1, 1], [3, 3], [8], [40, 30], [200], [600], [300, 20, 7]]
     # A short prefix walks the context whole, a long one splits it.
     cases = {
-        (p, tuple(n)): _Case([p + q for q in n], 128) for p in (32, 1500) for n in shapes
+        (p, tuple(n)): _Case([p + q for q in n], 128)
+        for p in (32, 1500)
+        for n in shapes
     }
     width = max(case.block_table.shape[1] for case in cases.values())
     for case in cases.values():
@@ -579,12 +582,26 @@ def test_prefill_after_warmup_compiles_nothing(monkeypatch):
             case.block_table, (0, width - case.block_table.shape[1])
         )
     case = next(iter(cases.values()))
-    for ratio, roles in ((2, [{}]), (1, [dict(candidate_write=True),
-                                         dict(num_candidate_cols=POOL_BLOCKS * CAND_BLOCK)])):
+    for ratio, roles in (
+        (2, [{}]),
+        (
+            1,
+            [
+                dict(candidate_write=True),
+                dict(num_candidate_cols=POOL_BLOCKS * CAND_BLOCK),
+            ],
+        ),
+    ):
         for role in roles:
             ops.warmup_rocm_mxfp4_indexer_logits(
-                case.cache[ratio], HEADS, HEAD_DIM, width, max_rows, MAX_LEN // ratio,
-                candidate_block_size=CAND_BLOCK, **role,
+                case.cache[ratio],
+                HEADS,
+                HEAD_DIM,
+                width,
+                max_rows,
+                MAX_LEN // ratio,
+                candidate_block_size=CAND_BLOCK,
+                **role,
             )
     assert compiles, "the warmup compiled nothing; the hook does not see the kernel"
     compiles.clear()
@@ -594,14 +611,21 @@ def test_prefill_after_warmup_compiles_nothing(monkeypatch):
         query_start_loc = [0, *itertools.accumulate(new_tokens)]
         chunk = [(0, len(new_tokens), 0, len(rows))]
         for gather_rows in (1 << 20, 128):
-            _run_layers(
-                monkeypatch,
-                case,
-                rows,
-                lambda r, gather=True: _prefill_metadata(
+
+            def metadata(
+                r,
+                gather=True,
+                case=case,
+                rows=rows,
+                chunk=chunk,
+                query_start_loc=query_start_loc,
+                gather_rows=gather_rows,
+            ):
+                return _prefill_metadata(
                     case, rows, r, chunk, query_start_loc, gather_rows, gather
-                ),
-            )
+                )
+
+            _run_layers(monkeypatch, case, rows, metadata)
     assert not compiles, [
         {k: v for k, v in c["compile"]["constants"].items() if isinstance(v, int)}
         for c in compiles

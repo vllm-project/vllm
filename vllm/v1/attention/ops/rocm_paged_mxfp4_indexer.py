@@ -461,9 +461,13 @@ def warmup_rocm_mxfp4_indexer_logits(
         block_tables.append(rows_table[1:])
 
     def inputs(rows: int, width: int):
-        q = torch.zeros((rows, num_heads, head_dim // 2), dtype=torch.uint8, device=device)
+        q = torch.zeros(
+            (rows, num_heads, head_dim // 2), dtype=torch.uint8, device=device
+        )
         q_scale = torch.full(
-            (rows, num_heads, head_dim // MXFP4_BLOCK_SIZE), 127, dtype=torch.uint8,
+            (rows, num_heads, head_dim // MXFP4_BLOCK_SIZE),
+            127,
+            dtype=torch.uint8,
             device=device,
         )
         weights = torch.zeros((rows, num_heads), dtype=torch.float32, device=device)
