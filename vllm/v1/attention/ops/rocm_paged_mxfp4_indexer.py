@@ -411,6 +411,143 @@ def rocm_mxfp4_consumer_rows(num_candidate_cols: int) -> int:
     return max(1, budget // (4 * num_candidate_cols))
 
 
+def _warmup_row_counts(
+    num_heads: int, head_dim: int, page_entries: int, max_rows: int
+) -> list[int]:
+    """The smallest of each run of row counts aiter plans one launch config
+    for, up to `max_rows` rows a sequence. The config steps with the count,
+    so these reach all of them."""
+    first: dict[tuple, int] = {}
+    for rows in range(1, max_rows + 1):
+        cfg = _aiter().select_config(num_heads, head_dim, rows, page_entries, 1, False)
+        # Grows with the count; the kernel only sees whether it passes one.
+        cfg["row_blocks"] = min(cfg["row_blocks"], 2)
+        first.setdefault(tuple(sorted(cfg.items())), rows)
+    return sorted(first.values())
+
+
+def warmup_rocm_mxfp4_indexer_logits(
+    kv_cache: torch.Tensor,
+    num_heads: int,
+    head_dim: int,
+    block_table_width: int,
+    max_rows: int,
+    logits_width: int,
+    candidate_block_size: int = 0,
+    candidate_write: bool = False,
+    num_candidate_cols: int = 0,
+) -> None:
+    """Compile the MQA-logits launches one indexer layer's prefill can make.
+
+    aiter plans a packed prefill launch from its rows per sequence, so the
+    dummy runs' few shapes leave most configs to compile on the first
+    requests. One sequence at each config's smallest row count, over a
+    context short enough to walk whole and one long enough to split, reaches
+    them. A candidate consumer (`num_candidate_cols`) also gathers over its
+    pool, up to the most rows a gather launch takes. Reads page 0 of
+    `kv_cache`; writes only its own outputs.
+    """
+    pa = _aiter()
+    kv = _kv_view(kv_cache, head_dim)
+    page_entries = kv.shape[1]
+    device = kv.device
+    budget = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
+    row_counts = _warmup_row_counts(num_heads, head_dim, page_entries, max_rows)
+    # A launch reads the step's block table from its first request's row on,
+    # and the kernel specializes on the pointer's 16-byte alignment.
+    rows_table = torch.zeros((2, block_table_width), dtype=torch.int32, device=device)
+    block_tables = [rows_table[:1]]
+    if block_table_width % 4:
+        block_tables.append(rows_table[1:])
+
+    def inputs(rows: int, width: int):
+        q = torch.zeros((rows, num_heads, head_dim // 2), dtype=torch.uint8, device=device)
+        q_scale = torch.full(
+            (rows, num_heads, head_dim // MXFP4_BLOCK_SIZE), 127, dtype=torch.uint8,
+            device=device,
+        )
+        weights = torch.zeros((rows, num_heads), dtype=torch.float32, device=device)
+        context = torch.full((1,), width, dtype=torch.int32, device=device)
+        row_ends = torch.full((rows,), width, dtype=torch.int32, device=device)
+        return q, q_scale, weights, context, row_ends
+
+    dense = []
+    for rows in row_counts:
+        cfg = pa.select_config(num_heads, head_dim, rows, page_entries, 1, False)
+        # Twice what one workgroup walks unsplit, so the walk splits even
+        # when the rows alone fill the machine.
+        split = 2 * cfg["max_tiles_per_split"] * cfg["block_kv"]
+        long = min(logits_width, split, budget // (4 * rows))
+        dense += [(rows, page_entries), (rows, long)]
+    gathers = []
+    if num_candidate_cols:
+        most = min(max_rows, rocm_mxfp4_consumer_rows(num_candidate_cols))
+        # A gather is one row block per row, so past the machine's workgroups
+        # the rows alone fill it and the walk stops splitting.
+        cfg = pa.select_config(num_heads, head_dim, most, page_entries, 1, False)
+        most = min(most, cfg["target_wgs"])
+        gathers = sorted({n for n in row_counts if n < most} | {most})
+
+    for block_table in block_tables:
+        for rows, width in dense:
+            q, q_scale, weights, context, row_ends = inputs(rows, width)
+            scores = {}
+            if candidate_write:
+                scores = dict(
+                    calc_block_scores=True,
+                    block_scores=q.new_empty(
+                        (rows, triton.cdiv(width, candidate_block_size)),
+                        dtype=torch.float32,
+                    ),
+                    candidate_block_size=candidate_block_size,
+                )
+            pa.paged_mxfp4_mqa_logits(
+                q,
+                q_scale,
+                kv,
+                weights,
+                context,
+                block_table,
+                width,
+                out_logits=q.new_empty((rows, width), dtype=torch.float32),
+                clean_logits=False,
+                row_ends=row_ends,
+                query_start_loc=torch.tensor(
+                    [0, rows], dtype=torch.int32, device=device
+                ),
+                **scores,
+            )
+        for rows in gathers:
+            q, q_scale, weights, context, row_ends = inputs(rows, num_candidate_cols)
+            gather, slot_ends = pa.build_candidate_gather(
+                torch.zeros(
+                    (rows, num_candidate_cols // candidate_block_size),
+                    dtype=torch.int32,
+                    device=device,
+                ),
+                row_ends,
+                block_table.expand(rows, -1),
+                kv,
+                num_heads,
+                head_dim,
+                candidate_block_size,
+            )
+            pa.paged_mxfp4_mqa_logits(
+                q.view(1, rows, *q.shape[1:]),
+                q_scale.view(1, rows, *q_scale.shape[1:]),
+                kv,
+                weights,
+                context,
+                block_table,
+                num_candidate_cols,
+                out_logits=q.new_empty((rows, num_candidate_cols), dtype=torch.float32),
+                clean_logits=False,
+                row_ends=slot_ends,
+                use_gather=True,
+                candidates=gather,
+            )
+
+
 def reserve_rocm_mxfp4_indexer_workspace(
     hidden_states: torch.Tensor,
     logits_width: int,

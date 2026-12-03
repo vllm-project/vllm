@@ -548,6 +548,66 @@ def test_prefill_layers_match_reference(
     )
 
 
+def test_prefill_after_warmup_compiles_nothing(monkeypatch):
+    """aiter plans a prefill launch from its rows per sequence and context, so
+    after the warmup no prefill of any shape compiles the logits kernel."""
+    from triton import knobs
+
+    kernel = ops._aiter()._pa_mqa_logits_mxfp4_kernel
+    # Earlier tests' launches would otherwise pass for warm.
+    kernel.device_caches.clear()
+    compiles = []
+    previous = knobs.runtime.jit_post_compile_hook
+
+    def hook(**kwargs):
+        if getattr(kwargs.get("fn"), "name", None) == "_pa_mqa_logits_mxfp4_kernel":
+            compiles.append(kwargs)
+        return previous(**kwargs) if previous is not None else None
+
+    monkeypatch.setattr(knobs.runtime, "jit_post_compile_hook", hook)
+
+    set_random_seed(0)
+    max_rows = 1024
+    shapes = [[1, 1, 1, 1], [3, 3], [8], [40, 30], [200], [600], [300, 20, 7]]
+    # A short prefix walks the context whole, a long one splits it.
+    cases = {
+        (p, tuple(n)): _Case([p + q for q in n], 128) for p in (32, 1500) for n in shapes
+    }
+    width = max(case.block_table.shape[1] for case in cases.values())
+    for case in cases.values():
+        case.block_table = torch.nn.functional.pad(
+            case.block_table, (0, width - case.block_table.shape[1])
+        )
+    case = next(iter(cases.values()))
+    for ratio, roles in ((2, [{}]), (1, [dict(candidate_write=True),
+                                         dict(num_candidate_cols=POOL_BLOCKS * CAND_BLOCK)])):
+        for role in roles:
+            ops.warmup_rocm_mxfp4_indexer_logits(
+                case.cache[ratio], HEADS, HEAD_DIM, width, max_rows, MAX_LEN // ratio,
+                candidate_block_size=CAND_BLOCK, **role,
+            )
+    assert compiles, "the warmup compiled nothing; the hook does not see the kernel"
+    compiles.clear()
+
+    for (p, new_tokens), case in cases.items():
+        rows = [(req, p + i) for req, q in enumerate(new_tokens) for i in range(q)]
+        query_start_loc = [0, *itertools.accumulate(new_tokens)]
+        chunk = [(0, len(new_tokens), 0, len(rows))]
+        for gather_rows in (1 << 20, 128):
+            _run_layers(
+                monkeypatch,
+                case,
+                rows,
+                lambda r, gather=True: _prefill_metadata(
+                    case, rows, r, chunk, query_start_loc, gather_rows, gather
+                ),
+            )
+    assert not compiles, [
+        {k: v for k, v in c["compile"]["constants"].items() if isinstance(v, int)}
+        for c in compiles
+    ]
+
+
 @pytest.mark.parametrize("k", [TOPK, 512, 1024])
 @pytest.mark.parametrize("step, pad", [("decode", 3), ("mixed", 0), ("mixed", 3)])
 def test_decode_rows_skip_the_fill_in_mixed_and_padded_steps(monkeypatch, step, pad, k):
