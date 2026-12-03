@@ -2243,6 +2243,7 @@ class VllmConfig:
 
         self._validate_profiler_config()
         self._validate_batch_sharded_sampling()
+        self._validate_vocab_sharded_verification()
         self._validate_adaptive_verification()
 
         # Re-compute compile ranges after platform-specific config updates
@@ -3597,29 +3598,65 @@ class VllmConfig:
                 "not forward sampling masks"
             )
 
-        if self.lora_config is not None:
-            target_modules = self.lora_config.target_modules
-            # Default targets include lm_head. Explicit targets may name it
-            # directly or with a module prefix (e.g. language_model.lm_head).
-            targets_lm_head = target_modules is None or any(
-                target == "lm_head" or target.endswith(".lm_head")
-                for target in target_modules
+        if self._lora_targets_lm_head():
+            blockers.append(
+                "it does not yet work with LoRA when the lm_head is targeted, "
+                "whose delta requires the TP logits gather that batch-sharded "
+                "sampling skips"
             )
-            if targets_lm_head:
-                # compute_logits_local() skips the TP logits gather, and the
-                # lm_head LoRA delta can only be applied after that gather
-                # (LogitsProcessorWithLoRA raises on skip_gather).
-                blockers.append(
-                    "it does not yet work with LoRA when the lm_head is targeted, "
-                    "whose delta requires the TP logits gather that batch-sharded "
-                    "sampling skips"
-                )
 
         if blockers:
             raise ValueError(
                 "Batch-sharded sampling was explicitly enabled via "
                 "the --enable-batch-sharded-sampling flag, but is not supported "
                 "in this configuration for the following reason(s): "
+                f"{'; '.join(blockers)}."
+            )
+
+    def _lora_targets_lm_head(self) -> bool:
+        """Whether LoRA may target the lm_head. compute_logits_local() skips the
+        TP logits gather, and the lm_head LoRA delta can only be applied after
+        that gather (LogitsProcessorWithLoRA raises on skip_gather)."""
+        if self.lora_config is None:
+            return False
+        target_modules = self.lora_config.target_modules
+        # Default targets include lm_head. Explicit targets may name it
+        # directly or with a module prefix (e.g. language_model.lm_head).
+        return target_modules is None or any(
+            target == "lm_head" or target.endswith(".lm_head")
+            for target in target_modules
+        )
+
+    def _validate_vocab_sharded_verification(self) -> None:
+        """Validate `vocab_sharded_verification` against the rest of the config."""
+        spec = self.speculative_config
+        if spec is None or not spec.vocab_sharded_verification:
+            return
+        parallel, model = self.parallel_config, self.model_config
+        assert model is not None
+        checks = {
+            "tensor_parallel_size is 1": parallel.tensor_parallel_size == 1,
+            "batch-sharded sampling is enabled": parallel.enable_batch_sharded_sampling,
+            "prefill context parallelism is enabled": (
+                parallel.prefill_context_parallel_size > 1
+            ),
+            "block verification is enabled": spec.rejection_sample_method == "block",
+            "FLy (or its synthetic cost overlay) is configured": (
+                spec.rejection_sample_method != "standard"
+                and spec.fly_window_size is not None
+            ),
+            "adaptive verification is enabled": spec.enable_adaptive_verification,
+            "watermarking is configured": self.watermark_config is not None,
+            "LoRA may target the lm_head": self._lora_targets_lm_head(),
+            "use_fp64_gumbel is set": model.use_fp64_gumbel,
+            "enable_trace_replay is set": model.enable_trace_replay,
+            "return_sampling_mask is set": model.return_sampling_mask,
+            "masked_token_ids is set": bool(model.masked_token_ids),
+            "VLLM_COMPUTE_NANS_IN_LOGITS is set": envs.VLLM_COMPUTE_NANS_IN_LOGITS,
+        }
+        if blockers := [reason for reason, blocked in checks.items() if blocked]:
+            raise ValueError(
+                "vocab_sharded_verification is not supported in this configuration: "
                 f"{'; '.join(blockers)}."
             )
 
