@@ -709,6 +709,121 @@ def test_mla_backend_selection(
             assert backend_path == expected_backend_path
 
 
+@pytest.mark.parametrize(
+    "arch, aiter, mla, tuned, dtype, expected_backend",
+    [
+        ("gfx1100", True, True, True, torch.bfloat16, "ROCM_AITER_RDNA_MLA"),
+        ("gfx1100", False, True, True, torch.bfloat16, "TRITON_MLA"),
+        ("gfx1100", True, False, True, torch.bfloat16, "TRITON_MLA"),
+        ("gfx1100", True, True, False, torch.bfloat16, "TRITON_MLA"),
+        ("gfx1100", True, True, True, torch.float16, "TRITON_MLA"),
+        ("gfx1201", True, True, True, torch.bfloat16, "TRITON_MLA"),
+        # CDNA keeps its ASM backend.
+        ("gfx950", True, True, True, torch.bfloat16, "ROCM_AITER_MLA"),
+    ],
+)
+def test_rdna_aiter_mla_backend_selection(
+    arch, aiter, mla, tuned, dtype, expected_backend, monkeypatch
+):
+    import vllm._aiter_ops as aiter_ops
+    import vllm.platforms.rocm as rocm
+
+    ops = aiter_ops.rocm_aiter_ops
+    is_rdna = arch != "gfx950"
+    monkeypatch.setattr(aiter_ops, "IS_AITER_FOUND", True)
+    monkeypatch.setattr(ops, "_AITER_ENABLED", aiter)
+    monkeypatch.setattr(ops, "_MLA_ENABLED", mla)
+    monkeypatch.setattr(ops, "is_triton_mla_decode_tuned", lambda: tuned)
+    monkeypatch.setattr(rocm, "on_rdna", lambda: is_rdna)
+    monkeypatch.setattr(rocm, "on_gfx1100", lambda: arch == "gfx1100")
+    monkeypatch.setattr(rocm, "get_cdna_version", lambda: 0 if is_rdna else 4)
+
+    config = AttentionSelectorConfig(
+        head_size=576,
+        dtype=dtype,
+        kv_cache_dtype="auto",
+        block_size=64,
+        use_mla=True,
+    )
+    backend_path = rocm.RocmPlatform.get_attn_backend_cls(
+        selected_backend=None, attn_selector_config=config
+    )
+    assert backend_path == AttentionBackendEnum[expected_backend].get_path()
+
+
+@pytest.mark.parametrize(
+    "query_len, causal, page_size, uses_aiter",
+    [
+        (1, True, 16, True),
+        (2, True, 16, False),
+        (1, False, 16, False),
+        (1, True, 64, False),
+    ],
+)
+def test_rdna_aiter_mla_decode_dispatch(query_len, causal, page_size, uses_aiter):
+    from vllm.v1.attention.backends.mla.rocm_aiter_rdna_mla import (
+        RocmAiterRdnaMLAImpl,
+    )
+
+    # Only the attributes forward_mqa reads; __init__ wants a full config.
+    impl = object.__new__(RocmAiterRdnaMLAImpl)
+    impl.kv_lora_rank, impl.qk_rope_head_dim, impl.scale = 8, 4, 0.5
+    impl._sm_count, impl.dcp_world_size, impl.decode_sliding_window = 4, 1, None
+    impl._use_aiter_mla_decode = True
+    impl._aiter_mla_decode = MagicMock()
+    rows = 2 * query_len
+    q = torch.zeros(rows, 2, 12, dtype=torch.bfloat16)
+    kv_cache = torch.zeros(4, page_size, 12, dtype=torch.bfloat16)
+    decode = SimpleNamespace(
+        block_table=torch.zeros(2, 2, dtype=torch.int32),
+        seq_lens=torch.tensor([5, 20], dtype=torch.int32),
+    )
+    metadata = SimpleNamespace(
+        causal=causal,
+        max_seq_len=20,
+        # Two requests of query_len tokens, then padding as in a captured graph.
+        query_start_loc=torch.tensor(
+            [0, query_len, rows, rows, rows], dtype=torch.int32
+        ),
+        decode=decode,
+    )
+    layer = SimpleNamespace(_k_scale=torch.ones(1))
+
+    with patch(
+        "vllm.v1.attention.backends.mla.triton_mla.decode_attention_fwd"
+    ) as native:
+        out, lse = impl.forward_mqa(q, kv_cache, metadata, layer)
+
+    assert out.shape == (rows, 2, 8)
+    if not uses_aiter:
+        impl._aiter_mla_decode.assert_not_called()
+        native.assert_called_once()
+        return
+    native.assert_not_called()
+    impl._aiter_mla_decode.assert_called_once()
+    assert lse is None
+    kwargs = impl._aiter_mla_decode.call_args.kwargs
+    assert kwargs["out"] is out
+    assert kwargs["kv_buffer"].shape == (4, 16, 1, 12)
+    assert kwargs["cu_seqlens_q"].tolist() == [0, 1, 2]
+    assert kwargs["seqused_k"] is decode.seq_lens
+    assert kwargs["block_tables"] is decode.block_table
+    assert kwargs["max_seqlen_kv"] == 20
+    assert kwargs["causal"] is True and kwargs["skip_reduce"] is False
+
+
+@pytest.mark.parametrize(
+    "backend, kernel_block_size",
+    [("ROCM_AITER_RDNA_MLA", 16), ("TRITON_MLA", 64)],
+)
+def test_rdna_aiter_mla_kernel_block_size(backend, kernel_block_size):
+    """64-token manager blocks are split into 16-token kernel blocks."""
+    from vllm.v1.worker.utils import select_common_block_size
+
+    backend_cls = AttentionBackendEnum[backend].get_class()
+    assert select_common_block_size(64, [backend_cls]) == kernel_block_size
+
+
 @pytest.mark.parametrize("use_dcp", [False, True])
 @pytest.mark.parametrize(
     "selected_backend", [None, AttentionBackendEnum.ROCM_AITER_MLA_SPARSE]
