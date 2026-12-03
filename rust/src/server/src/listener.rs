@@ -20,9 +20,46 @@ use socket2::{SockAddr, Socket, Type};
 use tls_listener::{AsyncAccept, AsyncListener};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream, lookup_host};
 use tonic::transport::server::{Connected, TcpConnectInfo};
-use tracing::trace;
+use tracing::{trace, warn};
 
 use crate::{HttpListenerMode, tls};
+
+pub(crate) struct BoundSocket {
+    socket: Socket,
+    cleanup: UnixSocketCleanup,
+}
+
+struct UnixSocketCleanup(Option<String>);
+
+impl Drop for UnixSocketCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0
+            && let Err(error) = std::fs::remove_file(path)
+        {
+            warn!(path, %error, "failed to remove Unix socket path");
+        }
+    }
+}
+
+impl BoundSocket {
+    pub(crate) async fn bind(mode: &HttpListenerMode) -> Result<Self> {
+        let socket = Listener::bind_socket(mode).await?;
+        let path = match mode {
+            HttpListenerMode::BindUnix { path } => Some(path.clone()),
+            _ => None,
+        };
+        Ok(Self {
+            socket,
+            cleanup: UnixSocketCleanup(path),
+        })
+    }
+
+    pub(crate) fn into_listener(mut self) -> Result<Listener> {
+        let listener = Listener::from_bound_socket(self.socket)?;
+        self.cleanup.0 = None;
+        Ok(listener)
+    }
+}
 
 /// Runtime listener type used by the OpenAI-compatible HTTP or gRPC server,
 /// which is either a TCP listener or a Unix-domain listener.
@@ -71,7 +108,7 @@ impl Listener {
     }
 
     /// Reserve the endpoint without accepting connections during engine startup.
-    pub(crate) async fn bind_socket(mode: &HttpListenerMode) -> Result<Socket> {
+    async fn bind_socket(mode: &HttpListenerMode) -> Result<Socket> {
         match mode {
             HttpListenerMode::BindTcp { host, port } => {
                 let mut last_error = io::Error::new(
@@ -92,7 +129,7 @@ impl Listener {
     }
 
     /// Start listening with the same backlog as the standard library listeners.
-    pub(crate) fn from_bound_socket(socket: Socket) -> Result<Self> {
+    fn from_bound_socket(socket: Socket) -> Result<Self> {
         socket.listen(128)?;
         Self::from_listening_socket(socket)
     }

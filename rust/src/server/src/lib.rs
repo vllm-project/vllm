@@ -47,7 +47,6 @@ use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 pub use render::{RenderConfig, serve_render};
 pub use routes::openai::utils::types::ReasoningEffort;
-use socket2::Socket;
 use thiserror_ext::AsReport as _;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
@@ -68,7 +67,7 @@ pub use vllm_metrics::CustomHistogramBuckets;
 use vllm_metrics::METRICS;
 use vllm_text::TextLlm;
 
-use crate::listener::{Listener, ListenerAddr, MaybeTlsListener};
+use crate::listener::{BoundSocket, Listener, ListenerAddr, MaybeTlsListener};
 use crate::routes::build_router;
 use crate::routes::decisions::NextTokenReads;
 use crate::server_info::ServerInfoSnapshot;
@@ -329,7 +328,7 @@ pub struct Server {
     llm: LlmSource,
     extend_router: RouterExtension,
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
-    http_socket: Option<Socket>,
+    http_socket: Option<BoundSocket>,
 }
 
 impl Server {
@@ -347,7 +346,7 @@ impl Server {
     /// Reserve HTTP before starting an engine, listening only after startup.
     pub async fn bind_http_socket(mut self) -> Result<Self> {
         self.http_socket = Some(
-            Listener::bind_socket(&self.config.listener_mode)
+            BoundSocket::bind(&self.config.listener_mode)
                 .await
                 .context("failed to bind listener for OpenAI server")?,
         );
@@ -395,7 +394,7 @@ async fn serve(
     config: ServerConfig,
     llm: LlmSource,
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
-    http_socket: Option<Socket>,
+    http_socket: Option<BoundSocket>,
     shutdown: CancellationToken,
     extend_router: RouterExtension,
 ) -> Result<()> {
@@ -430,7 +429,8 @@ async fn serve(
     info!(model, "starting vLLM server");
 
     let listener = match http_socket {
-        Some(socket) => Listener::from_bound_socket(socket)
+        Some(socket) => socket
+            .into_listener()
             .context("failed to listen on bound socket for OpenAI server")?,
         None => Listener::bind(&config.listener_mode)
             .await

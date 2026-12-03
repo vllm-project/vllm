@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::net::TcpListener;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::time::Duration;
 
@@ -52,6 +52,17 @@ async fn occupied_http_port_fails_before_starting_engine() -> Result<()> {
 }
 
 #[tokio::test]
+async fn failed_engine_start_releases_http_unix_socket() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("http.sock");
+    let error = startup_error(serve(dir.path()).arg("--uds").arg(&socket)).await?;
+    assert!(error.contains("failed to spawn managed engine"), "{error}");
+    let _listener = UnixListener::bind(&socket)
+        .context("Unix socket path should be reusable after engine startup fails")?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn occupied_http_unix_socket_fails_before_starting_engine() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let socket = dir.path().join("http.sock");
@@ -65,6 +76,7 @@ async fn occupied_http_unix_socket_fails_before_starting_engine() -> Result<()> 
         !error.contains("starting managed Python headless engine"),
         "{error}"
     );
+    UnixStream::connect(&socket).context("existing Unix listener should remain reachable")?;
     Ok(())
 }
 
