@@ -45,7 +45,7 @@ use winnow::prelude::*;
 use winnow::stream::{Partial, Stream};
 use winnow::token::{literal, rest};
 
-use super::{Result, UnifiedParser, UnifiedParserError, UnifiedParserOutput, special_token};
+use super::{Result, UnifiedParser, UnifiedParserError, UnifiedParserOutput, marker_token};
 use crate::output_grammar::{self, BuiltOutputGrammar, OutputGrammarContext, ToolStrictLevel};
 use crate::tool::{Tool, ToolCallDelta};
 use crate::utils::{
@@ -79,7 +79,7 @@ struct Markers {
 
 impl Markers {
     fn new(tokenizer: &dyn Tokenizer) -> Result<Self> {
-        let marker = |text| special_token(tokenizer, text).map(|token| Marker::special(&token));
+        let marker = |text| marker_token(tokenizer, text).map(|token| Marker::token(&token));
         Ok(Self {
             interaction_start: marker(INTERACTION_START)?,
             reasoning_start: marker(REASONING_START)?,
