@@ -3058,9 +3058,13 @@ class TestTieringOffloadingManagerWithFsTier:
             secondary_tiers=[fs_tier],
             lock=manager_lock,
         )
+        self.exit_on_failure = False
         yield manager, primary_tier, fs_tier
-        manager.reset_cache()
-        fs_tier.shutdown()
+        if self.exit_on_failure:
+            fs_tier._lookup_manager.shutdown()
+        else:
+            manager.reset_cache()
+            fs_tier.shutdown()
 
     @staticmethod
     def _wait_lookup_workers(
@@ -3080,15 +3084,23 @@ class TestTieringOffloadingManagerWithFsTier:
                     f"Lookup worker did not produce results within {timeout}s"
                 )
 
-    @staticmethod
     def _wait_fs_tier(
-        manager: TieringOffloadingManager, *fs_tiers: FileSystemTierManager
+        self, manager: TieringOffloadingManager, *fs_tiers: FileSystemTierManager
     ) -> None:
-        """Wait for fs tier to finish processing inflight jobs"""
         ctx = ScheduleEndContext(new_req_ids=[], preempted_req_ids=())
         manager.on_schedule_end(ctx)  # flush pending lookups to thread pool
         for tier in fs_tiers:
-            tier._pool.wait_idle()
+            pool = tier._pool
+            with pool._idle:
+                if pool._idle.wait_for(lambda: pool._inflight_jobs == 0, timeout=5):  # noqa: B023
+                    continue
+            # Teardown must not join a worker that failed to finish.
+            self.exit_on_failure = True
+            pool.shutdown(wait=False)
+            pytest.fail(
+                f"FS tier {tier.file_mapper.base_path} still had "
+                f" in-flight jobs after 5s"
+            )
 
     @staticmethod
     def _write_keys_to_fs(fs_tier: FileSystemTierManager, keys) -> None:
@@ -3141,9 +3153,8 @@ class TestTieringOffloadingManagerWithFsTier:
         finally:
             manager_lock.release()
 
-    @staticmethod
     @contextmanager
-    def _safe_thread(target):
+    def _safe_thread(self, target):
         error: BaseException | None = None
 
         def run():
@@ -3153,12 +3164,14 @@ class TestTieringOffloadingManagerWithFsTier:
             except BaseException as exc:
                 error = exc
 
-        t = threading.Thread(target=run)
+        t = threading.Thread(target=run, daemon=True)
         try:
             yield t
         finally:
             if t.is_alive():
                 t.join(timeout=10)
+                if t.is_alive():
+                    self.exit_on_failure = True
 
         if error is not None:
             raise error
@@ -3278,11 +3291,10 @@ class TestTieringOffloadingManagerWithFsTier:
             # req2's queued promotion is dropped outright.
             assert not manager._pending_load_submissions
 
-        fs_tier._pool.wait_idle()
-        for _ in range(2):
-            manager.on_schedule_end(
-                ScheduleEndContext(new_req_ids=[], preempted_req_ids=[])
-            )
+        self._wait_fs_tier(manager, fs_tier)
+        manager.on_schedule_end(
+            ScheduleEndContext(new_req_ids=[], preempted_req_ids=[])
+        )
 
         assert count_hits(primary_tier, [req1_chunk]) == 0
         assert not manager._inflight_promotion_keys
