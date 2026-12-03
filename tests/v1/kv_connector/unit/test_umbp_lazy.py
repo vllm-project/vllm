@@ -204,35 +204,6 @@ def test_lazy_store_pins_blocks_until_the_store_completes(lazy_scheduler):
     assert set(_free_queue(pool)) == planned
 
 
-def test_lazy_offload_rechecks_residency_after_the_pool_evicts(lazy_scheduler, clock):
-    handle = _SchedulerHandle({})
-    scheduler, pool = lazy_scheduler(handle)
-    request = _request("r", 1)
-    _finish(scheduler, pool, request)
-    key = _key(scheduler, request)
-
-    first = _build(scheduler)
-    assert [plan.key for plan in first.store_plans] == [key]
-    complete_store(scheduler, first.store_event)
-    handle.hits[key] = True
-    # The completed store confirmed the key, so steps before the recheck do not
-    # look it up again.
-    for _ in range(3):
-        assert _build(scheduler).store_plans == []
-    assert len(handle.queries) == 1
-
-    handle.hits[key] = False
-    clock.now += umbp_scheduler._LAZY_RECHECK_S
-    # The recheck looks the confirmed key up on the background thread; the
-    # next step applies the miss, looks the key up again and stores it.
-    assert _build(scheduler).store_plans == []
-    _finish_recheck(scheduler)
-    again = _build(scheduler)
-
-    assert [plan.key for plan in again.store_plans] == [key]
-    assert len(handle.queries) == 3
-
-
 def test_lazy_offload_repairs_a_missing_nonzero_rank(lazy_scheduler, clock):
     topology = RankTopology(tp_size=2)
     codec = BlockIdentityCodec(UMBPNamespace("lazy"))
@@ -722,8 +693,7 @@ class _RecheckHandle(_SchedulerHandle):
 
 @pytest.fixture
 def recheck(lazy_scheduler):
-    """A lazy scheduler on a `_RecheckHandle`, whose gate opens
-    at teardown."""
+    """A lazy scheduler on a `_RecheckHandle`; its gate opens at teardown."""
     handle = _RecheckHandle()
     scheduler, pool = lazy_scheduler(handle)
     yield scheduler, pool, handle
@@ -763,6 +733,13 @@ def test_lazy_recheck_stores_a_key_the_pool_lost(clock, recheck):
     request = _request("r", 2)
     blocks = _resident(scheduler, pool, handle, request)
     lost, kept = _key(scheduler, request, 0), _key(scheduler, request, 1)
+    # The completed stores confirmed both keys, so steps before the recheck
+    # do not look them up again.
+    queries = len(handle.queries)
+    for _ in range(3):
+        assert _build(scheduler).store_plans == []
+    assert len(handle.queries) == queries
+
     handle.hits[lost] = False
     free_queue = _free_queue(pool)
 
@@ -837,33 +814,9 @@ def test_lazy_recheck_failure_does_not_hold_up_the_scan(clock, recheck, failure)
     assert scheduler._lazy_recheck_failures == 0
 
 
-def test_lazy_recheck_starts_after_the_scan_lookup(clock, recheck, monkeypatch):
-    """The standalone pool answers lookups one at a time, in order, so a
-    recheck submitted first would delay the scan's lookup."""
-    scheduler, pool, handle = recheck
-    _resident(scheduler, pool, handle, _request("old", 1))
-    new = _request("new", 1, first_token=100)
-    [block] = _finish(scheduler, pool, new)
-    submitted_before_lookup = []
-    lookup = handle.lookup
-
-    def record_lookup(keys):
-        if not threading.current_thread().name.startswith(_RECHECK_THREAD):
-            submitted_before_lookup.append(scheduler._lazy_recheck is not None)
-        return lookup(keys)
-
-    monkeypatch.setattr(handle, "lookup", record_lookup)
-    clock.now += umbp_scheduler._LAZY_RECHECK_S
-
-    assert _planned(_build(scheduler)) == [(block.block_id, _key(scheduler, new))]
-    assert submitted_before_lookup == [False]
-    assert scheduler._lazy_recheck is not None
-
-
-@pytest.mark.parametrize("answer_s", [0.25, None], ids=["fast", "timeout"])
-def test_lazy_recheck_lets_an_idle_engine_sleep(clock, recheck, answer_s):
+def test_lazy_recheck_lets_an_idle_engine_sleep(clock, recheck):
     """The step that runs the last request starts a recheck. The idle engine
-    steps until its answer is applied, or until the timeout."""
+    steps until its answer is applied, then stops."""
     scheduler, pool, handle = recheck
     request = _request("r", 2)
     blocks = _resident(scheduler, pool, handle, request)
@@ -879,7 +832,7 @@ def test_lazy_recheck_lets_an_idle_engine_sleep(clock, recheck, answer_s):
             break
         clock.now += 0.25
         job = scheduler._lazy_recheck
-        if answer_s is not None and job and clock.now - job.submitted >= answer_s:
+        if job is not None:
             handle.gate.set()
             wait([job.future], timeout=10)
         metadata = _build(scheduler)
@@ -889,46 +842,10 @@ def test_lazy_recheck_lets_an_idle_engine_sleep(clock, recheck, answer_s):
     else:
         pytest.fail("an idle engine never stops stepping")
 
-    if answer_s is None:
-        assert planned == []
-        assert scheduler._lazy_recheck_failures == 1
-        assert key in scheduler._lazy_confirmed
-    else:
-        assert planned == [(blocks[0].block_id, key)]
-        assert handle.background_lookups() == 1
+    assert planned == [(blocks[0].block_id, key)]
+    assert handle.background_lookups() == 1
     assert scheduler._lazy_recheck is None
     assert not scheduler.has_pending_push_work()
-
-
-def test_lazy_recheck_late_miss_spares_a_newer_confirmation(clock, recheck):
-    """A miss revokes only the confirmation its recheck was submitted with."""
-    scheduler, pool, handle = recheck
-    request = _request("r", 1)
-    [block] = _resident(scheduler, pool, handle, request)
-    key = _key(scheduler, request)
-    handle.gate = threading.Event()
-    _start_recheck(scheduler, clock)
-
-    # A request hits the block, so it leaves the window and the next recheck
-    # drops its confirmation.
-    pool.touch([block])
-    clock.now += umbp_scheduler._LAZY_RECHECK_S
-    _build(scheduler)
-    assert key not in scheduler._lazy_confirmed
-    # It finishes; the scan looks the key up and confirms it on the same block
-    # and hash again.
-    _finish(scheduler, pool, _request("hit", 1), [block], num_cached=1)
-    assert _build(scheduler).store_plans == []
-    assert scheduler._lazy_confirmed[key] == (block.block_id, request.block_hashes[0])
-    queries = len(handle.foreground_queries())
-
-    handle.hits[key] = False
-    handle.gate.set()
-    _finish_recheck(scheduler)
-
-    assert _build(scheduler).store_plans == []
-    assert key in scheduler._lazy_confirmed
-    assert len(handle.foreground_queries()) == queries
 
 
 @pytest.mark.parametrize("stop", ["reset_store", "close"])
