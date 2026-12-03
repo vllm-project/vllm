@@ -127,7 +127,9 @@ impl Llm for GrpcLlm {
         let external_request_id = std::mem::take(&mut request.request_id);
         let rpc_request_id = Uuid::new_v4();
         let grpc_request = convert::to_grpc_request(rpc_request_id, request)?;
-        let mut client = InferenceClient::new(self.channel.clone());
+        // Prompt logprobs arrive in one message, which can exceed tonic's 4 MiB default.
+        let mut client =
+            InferenceClient::new(self.channel.clone()).max_decoding_message_size(usize::MAX);
         let response = client.generate_stream(grpc_request).await.map_err(status_to_llm_error)?;
         let frames = response.into_inner().map_err(status_to_llm_error);
         Ok(vec![
@@ -177,14 +179,14 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<()> {
             field: "structured_outputs",
         });
     }
-    if sampling_params.logprobs.is_some() || sampling_params.logprob_token_ids.is_some() {
-        return Err(Error::Unsupported { field: "logprobs" });
-    }
-    if sampling_params.prompt_logprobs.is_some()
-        || sampling_params.prompt_logprob_token_ids.is_some()
-    {
+    if sampling_params.prompt_logprob_token_ids.is_some() {
         return Err(Error::Unsupported {
-            field: "prompt_logprobs",
+            field: "prompt_logprob_token_ids",
+        });
+    }
+    if sampling_params.prompt_logprob_start.is_some_and(|start| start != 0) {
+        return Err(Error::Unsupported {
+            field: "prompt_logprob_start",
         });
     }
     if sampling_params.stream_interval.is_some() {
@@ -219,9 +221,19 @@ async fn generate_outputs_from_proto(
     // the cached count on the terminal frame only.
     let (prompt_cached_tokens, prompt_cache_creation_tokens) =
         (prompt.num_cached_tokens, prompt.num_cache_creation_tokens);
+    let mut prompt_logprobs = convert::logprobs_from_proto(
+        &prompt.token_ids,
+        &prompt.logprobs,
+        &prompt.ranks,
+        &prompt.candidate_tokens,
+    )?;
+    if let Some(logprobs) = &mut prompt_logprobs {
+        // The first prompt token is unscored, so the worker sends a placeholder for it.
+        logprobs.positions.remove(0);
+    }
     let mut prompt = Some(Box::new(GeneratePromptInfo {
         prompt_token_ids: prompt.token_ids.into(),
-        prompt_logprobs: None,
+        prompt_logprobs,
         prompt_token_id_logprobs: None,
     }));
     let mut output_tokens = 0u64;
@@ -233,6 +245,12 @@ async fn generate_outputs_from_proto(
         {
             return Err(remote_error("invalid token delta"));
         }
+        let logprobs = convert::logprobs_from_proto(
+            &out.token_ids,
+            &out.logprobs,
+            &out.ranks,
+            &out.candidate_tokens,
+        )?;
         output_tokens += u64::from(out.num_tokens);
         let terminal = out.finish_info.as_ref();
         let finish_reason = terminal.map(finish_reason_from_proto).transpose()?;
@@ -253,7 +271,7 @@ async fn generate_outputs_from_proto(
             prompt_info: prompt.take(),
             weight_versions: WeightVersions::new(None, out.token_ids.len()),
             token_ids: out.token_ids,
-            logprobs: None,
+            logprobs,
             finish_reason,
             prompt_cache_usage: PromptCacheUsage {
                 cached_token_count: terminal
