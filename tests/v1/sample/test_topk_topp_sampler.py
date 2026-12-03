@@ -866,6 +866,129 @@ class TestTritonTopkTopp:
         num_kept_ties = kept_ties.sum(dim=-1, keepdim=True)
         assert torch.equal(kept_ties, torch.arange(num_ties) < num_kept_ties)
 
+    @pytest.mark.skipif(
+        not current_platform.is_cuda_alike(), reason="split top-p is GPU-only"
+    )
+    @pytest.mark.parametrize("batch_size", [1, 64])
+    @pytest.mark.parametrize(
+        "row, p, expected",
+        [
+            ([0.0, 2e-7, 4e-7, 6e-7], 0.4, 2),
+            ([1.0, 0.0, 0.0, 0.0], 0.6, 2),
+            ([0.0] * 1024, 0.9, 922),
+            # Tiny-vocab reproducer from #59804 / #59964.
+            ([-1e-5, 0.847759, -3e-6, -4e-6, -4e-6, 4e-6], 0.5530601, 3),
+            # p is one ulp above 0.25; an fp32 `mass - p` rounds to 0.75.
+            ([0.0] * 4, 0.25000003, 2),
+        ],
+        ids=[
+            "near_uniform",
+            "min_prob_needed",
+            "all_equal",
+            "tiny_spread",
+            "dup_trim",
+        ],
+    )
+    def test_split_topp_exact_count(
+        self, batch_size: int, row: list[float], p: float, expected: int
+    ):
+        """The split top-p pipeline must keep the smallest top-p prefix.
+
+        Regression for #59964: it returned early on nearly uniform rows and
+        never tried a pivot at or below the smallest probability, so these
+        rows kept every token.
+        """
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        logits = torch.tensor([row] * batch_size)
+        p_t = torch.full((batch_size,), p, dtype=torch.float32)
+        kept = apply_top_k_top_p_triton(logits.clone(), None, p_t) != float("-inf")
+        assert (kept.sum(dim=-1) == expected).all(), kept.sum(dim=-1).tolist()
+        kept_min = torch.where(kept, logits, float("inf")).amin(dim=-1)
+        dropped_max = torch.where(kept, float("-inf"), logits).amax(dim=-1)
+        assert (kept_min >= dropped_max).all()
+
+    def _ulp_dense_row(self, shape: str) -> tuple[torch.Tensor, float]:
+        """A row whose top-p boundary sits among probabilities a few fp32
+        ulps apart, and its p."""
+        x0 = torch.tensor(-2.5)
+        ulp = torch.nextafter(x0, torch.tensor(0.0)) - x0
+        if shape == "flat_tail":
+            vocab_size, p = 32768, 0.75
+            row = torch.randn(vocab_size, generator=self.generator) * 1e-4
+            row[7] = torch.tensor(vocab_size - 1.0).log()  # half of the mass
+        else:
+            vocab_size = 32768 if shape == "near_tie" else 151936
+            num_near = 256 if shape == "near_tie" else vocab_size
+            offsets = torch.randint(-3, 4, (num_near,), generator=self.generator)
+            row = x0 - 1.0 - torch.rand(vocab_size, generator=self.generator) * 4
+            row[:num_near] = x0 + offsets * ulp
+            if shape == "ulp_pairs":
+                row[1::2] = row[0::2]  # equal pairs at the boundary
+                p = 0.9
+            else:
+                row[-1] = 0.0  # one large token above the near-tie block
+                probs = row.double().softmax(dim=-1)
+                p = (probs[-1] + probs[:num_near].sum() / 2).item()
+        return row, torch.tensor(p, dtype=torch.float32).item()
+
+    @staticmethod
+    def _assert_topp_prefix(row: torch.Tensor, p: float, kept: torch.Tensor):
+        """`kept` (one mask per row copy) is the smallest top-p prefix of
+        `row`, to one token of fp32 rounding."""
+        probs = row.double().softmax(dim=-1)
+        exact = (probs.sort(descending=True).values.cumsum(dim=0) < p).sum() + 1
+        assert (kept.sum(dim=-1) - exact).abs().max() <= 1, (
+            f"kept {kept.sum(dim=-1).unique().tolist()}, exact {exact.item()}"
+        )
+        assert (torch.where(kept, probs, 0.0).sum(dim=-1) >= p - 1e-5).all()
+        # Allow a few ulps of fp32 approximate-exp jitter between backends.
+        probs_row = probs.expand_as(kept)
+        kept_min = torch.where(kept, probs_row, float("inf")).amin(dim=-1)
+        dropped_max = torch.where(kept, 0.0, probs_row).amax(dim=-1)
+        assert (kept_min >= dropped_max * (1.0 - 1e-5)).all()
+
+    @pytest.mark.skipif(
+        not current_platform.is_cuda_alike(), reason="split top-p is GPU-only"
+    )
+    @pytest.mark.parametrize("batch_size", [1, 64])
+    @pytest.mark.parametrize("shape", ["flat_tail", "near_tie", "ulp_pairs"])
+    def test_split_topp_ulp_dense_boundary(self, batch_size: int, shape: str):
+        """The split top-p pipeline must resolve the boundary to one ulp.
+
+        Regression for #59964: when the boundary sat among probabilities a
+        few fp32 ulps apart, the search stopped early and kept every token
+        between its last pivot and the boundary (up to the whole row).
+        """
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        row, p = self._ulp_dense_row(shape)
+        logits = row.expand(batch_size, -1).contiguous()
+        p_t = torch.full((batch_size,), p, dtype=torch.float32)
+        kept = apply_top_k_top_p_triton(logits.clone(), None, p_t) != float("-inf")
+        self._assert_topp_prefix(row, p, kept)
+
+    @pytest.mark.skipif(
+        not current_platform.is_cuda_alike(), reason="split top-p is GPU-only"
+    )
+    def test_split_topp_mixed_batch(self):
+        """Heterogeneous rows (easy, ulp-dense near-tie, and p=1.0) share
+        one launch without affecting each other."""
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        hard, p_hard = self._ulp_dense_row("near_tie")
+        easy = torch.randn(hard.shape[0], generator=self.generator)
+        easy[3] = 20.0  # holds nearly all of the mass
+        full = torch.randn(hard.shape[0], generator=self.generator)
+        logits = torch.stack([easy, hard, full])
+        p = torch.tensor([0.5, p_hard, 1.0])
+
+        out = apply_top_k_top_p_triton(logits.clone(), None, p)
+        kept = out != float("-inf")
+        assert kept[0].sum() == 1 and kept[0, 3]
+        self._assert_topp_prefix(hard, p_hard, kept[1:2])
+        assert torch.equal(out[2], full)
+
 
 # =============================================================================
 # FlashInfer top-k/top-p robustness tests

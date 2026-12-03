@@ -1093,53 +1093,96 @@ def _topp_split_stats(
 
 @triton.jit
 def _topp_sb_row_stats(STATS, row, S: tl.constexpr):
-    """Combine per-slice partials into row (max, sum_exp, min, n_finite)."""
+    """Combine per-slice partials into row (max, sum_exp, min, n_finite).
+
+    sum_exp is added up in slice order, so every kernel gets the same bits
+    and computes bitwise identical probabilities.
+    """
     sidx = tl.arange(0, S)
     sb = STATS + row * S * 4
     m_s = tl.load(sb + sidx * 4 + 0)
-    exp_s = tl.load(sb + sidx * 4 + 1)
     mn_s = tl.load(sb + sidx * 4 + 2)
     c_s = tl.load(sb + sidx * 4 + 3)
     M = tl.max(m_s)
-    w = tl.where(m_s == -float("inf"), 0.0, tl.exp(m_s - M))
-    Z = tl.sum(exp_s * w)
+    Z = 0.0
+    for s in tl.static_range(S):
+        m = tl.load(sb + s * 4)
+        w = tl.where(m == -float("inf"), 0.0, tl.exp(m - M))
+        Z += tl.load(sb + s * 4 + 1) * w
     return M, Z, tl.min(mn_s), tl.sum(c_s)
 
 
 @triton.jit
-def _topp_sb_ladder(lo, hi, F: tl.constexpr):
-    """Geometric ladder of F pivots inside (lo, hi)."""
-    fidx = tl.arange(0, F).to(tl.float32)
-    return lo * tl.exp(tl.log(hi / lo) * (fidx + 1.0) / (F + 1.0))
+def _topp_sb_bracket(Z, mn, M):
+    """Initial pivot bracket [lo, hi) in fp32 bits: just below the smallest
+    probability (a few ulps of slack) up to the largest."""
+    lo = tl.maximum((tl.exp(mn - M) / Z).to(tl.int32, bitcast=True) - 4, 0)
+    return lo, (1.0 / Z).to(tl.int32, bitcast=True)
+
+
+@triton.jit
+def _topp_sb_ladder(lo, hi, lo_mass, hi_mass, p, F: tl.constexpr):
+    """F pivots in [lo, hi) as fp32 bit patterns, starting at lo.
+
+    Non-negative fp32 values order like their bit patterns. Once the above-
+    masses at both ends are known (lo_mass >= p > hi_mass), the pivots cluster
+    around the bit pattern where linear interpolation puts p. Otherwise they
+    are evenly spaced, which visits every pattern once hi - lo <= F.
+    """
+    tl.static_assert(F == 8)
+    fidx = tl.arange(0, F)
+    span = hi - lo
+    if (span > F) & (lo_mass >= p) & (p > hi_mass):
+        frac = (lo_mass - p).to(tl.float64) / (lo_mass - hi_mass).to(tl.float64)
+        est = lo + (span.to(tl.float64) * frac).to(tl.int32)
+        est = tl.minimum(tl.maximum(est, lo + 1), hi - 1)
+        # Offsets from est: -left, -left/2, -left/8, -left/32, 0, and
+        # right/32, right/8, right/2 towards hi.
+        shift = tl.where(fidx < 4, tl.maximum(2 * fidx - 1, 0), 15 - 2 * fidx)
+        off = tl.where(fidx < 4, -((est - lo) >> shift), (hi - est) >> shift)
+        pivs = est + tl.where(fidx == 4, 0, off)
+    else:
+        pivs = lo + (span.to(tl.int64) * fidx // F).to(tl.int32)
+    return pivs
+
+
+@triton.jit
+def _topp_sb_numkeep(mass, p, dup, numdup):
+    """Boundary duplicates to keep.
+
+    fp64 stops `mass - p` from rounding up and trimming one duplicate too many.
+    """
+    excess = tl.floor(
+        tl.maximum(mass.to(tl.float64) - p.to(tl.float64), 0.0) / dup.to(tl.float64)
+    )
+    return tl.minimum(tl.maximum(numdup - excess.to(tl.float32), 1.0), numdup)
 
 
 @triton.jit
 def _topp_sb_combine(
     PART_BASE,
-    Z,
     p,
     lo,
     hi,
-    best,
-    best_mass,
-    best_minl,
-    best_nmin,
+    lo_mass,
+    hi_mass,
     S: tl.constexpr,
     F: tl.constexpr,
-    IS_LAST: tl.constexpr,
 ):
     """Combine one round's partials and advance the search state.
 
-    Returns (done, nomask, pivot, dup, numdup, numkeep, lo, hi, best,
-    best_mass, best_minl, best_nmin, sel_fidx, best_sel). `best*` tracks the
-    tightest fallback: the largest evaluated pivot whose above-mass is >= p,
-    which guarantees the top-p mass invariant if the search fails to
-    converge. Pivots are recomputed from (lo, hi) via the same ladder the
-    sweep used, so partials line up with pivots without storing them.
-    `sel_fidx` / `best_sel` report which ladder slot produced `dup` /
-    updated `best` this round (-1 if none), so callers can recover the
-    per-slice (minl, nmin) partials behind the boundary value for
-    deterministic duplicate handling.
+    The search looks for the largest pivot whose above-mass (the mass of
+    probabilities strictly above it) is >= p. It keeps that pivot in [lo, hi)
+    and the above-mass of every pivot at or after hi below p, and tracks the
+    above-masses lo_mass and hi_mass at both ends. Pivots are recomputed from
+    this state via the same ladder the sweep used, so partials line up with
+    pivots without storing them.
+
+    Returns (done, pivot, dup, numdup, numkeep, lo, hi, lo_mass, hi_mass,
+    sel_fidx). `done` means the pivot is exact. `sel_fidx` is the ladder slot
+    whose partials define the boundary value `dup`, so callers can recover its
+    per-slice (minl, nmin) partials for deterministic duplicate handling; it
+    is -1 if no probability lies above lo, and the row is kept whole.
     """
     fidx = tl.arange(0, F)
     sidx = tl.arange(0, S)
@@ -1149,84 +1192,41 @@ def _topp_sb_combine(
     nmin_s = tl.load(PART_BASE + offs2 + 2)
     mass = tl.sum(mass_s, axis=0)
     gmin = tl.min(minl_s, axis=0)
-    nmin = tl.sum(tl.where(tl.abs(minl_s - gmin[None, :]) < 1e-9, nmin_s, 0.0), axis=0)
-    pivs = _topp_sb_ladder(lo, hi, F)
+    nmin = tl.sum(tl.where(minl_s == gmin[None, :], nmin_s, 0.0), axis=0)
+    pivs = _topp_sb_ladder(lo, hi, lo_mass, hi_mass, p, F)
 
-    ok = (mass >= p) & (mass - gmin * nmin < p)
-    ok_idx = tl.max(tl.where(ok, fidx, -1).to(tl.float32))
-    ge = mass >= p
-    ge_idx = tl.max(tl.where(ge, fidx, -1).to(tl.float32))
+    # Above-mass does not increase with the pivot, so `ge` is a ladder prefix.
+    # Slot 0 (lo) reached p last round, or in round 0 lies below every
+    # probability, so it always counts: if even it misses p, keep everything.
+    ge = ((mass >= p) | (fidx == 0)) & (nmin > 0.0)
+    ok = ge & (mass - gmin * nmin < p)
+    ok_idx = tl.max(tl.where(ok, fidx, -1))
+    sel_fidx = tl.where(ok_idx >= 0, ok_idx, tl.max(tl.where(ge, fidx, -1)))
+    bmask = fidx == sel_fidx
+    sel_mass = tl.sum(tl.where(bmask, mass, 0.0))
+    dup = tl.sum(tl.where(bmask, gmin, 0.0))
 
-    best_sel = -1.0
-    if ge_idx >= 0:
-        bmask = fidx == ge_idx.to(tl.int32)
-        bp = tl.sum(tl.where(bmask, pivs, 0.0))
-        if bp > best:
-            best = bp
-            best_mass = tl.sum(tl.where(bmask, mass, 0.0))
-            best_minl = tl.sum(tl.where(bmask, gmin, 0.0))
-            best_nmin = tl.sum(tl.where(bmask, nmin, 0.0))
-            best_sel = ge_idx
-
-    done = 0.0
-    nomask = 0.0
+    done = 1.0
     pivot = 0.0
-    sel_mass = 0.0
-    dup = 1.0
     numdup = 1.0
     numkeep = 1.0
-    sel_fidx = -1.0
-    if ok_idx >= 0:
-        bmask = fidx == ok_idx.to(tl.int32)
-        pivot = tl.sum(tl.where(bmask, pivs, 0.0))
-        sel_mass = tl.sum(tl.where(bmask, mass, 0.0))
-        dup = tl.sum(tl.where(bmask, gmin, 0.0))
+    # Once hi - lo <= F the sweep tried every pivot in the bracket, so the
+    # largest pivot with mass >= p is the exact boundary.
+    if (sel_fidx >= 0) & ((ok_idx >= 0) | (hi - lo <= F)):
+        pivot = tl.sum(tl.where(bmask, pivs, 0)).to(tl.float32, bitcast=True)
         numdup = tl.sum(tl.where(bmask, nmin, 0.0))
-        sel_fidx = ok_idx
-        done = 1.0
-    else:
-        new_lo = tl.maximum(lo, tl.max(tl.where(ge, pivs, -float("inf"))))
-        new_hi = tl.minimum(hi, tl.min(tl.where(~ge, pivs, float("inf"))))
-        if IS_LAST or not (new_hi > new_lo * (1.0 + 1e-7)):
-            # Out of rounds or the range collapsed: fall back to the
-            # tightest pivot with mass >= p, or keep the whole row if no
-            # pivot qualified.
-            if best > 0.0:
-                pivot = best
-                sel_mass = best_mass
-                dup = best_minl
-                numdup = best_nmin
-            else:
-                nomask = 1.0
-            done = 1.0
-        lo = new_lo
-        hi = new_hi
-    if (done != 0.0) and (nomask == 0.0):
-        # Mirror the monolithic guard: a pivot at/above the max logit would
-        # mask everything under the strict `>` comparison.
-        nomask = tl.where(pivot * Z >= 1.0, 1.0, 0.0)
-        # Duplicate (boundary-value) handling, same formula as the
-        # monolithic kernel: keep only some of the boundary duplicates.
-        numkeep = numdup - tl.cast(tl.maximum(sel_mass - p, 0.0) / dup, tl.uint32).to(
-            tl.float32
-        )
-        numkeep = tl.minimum(tl.maximum(numkeep, 1.0), numdup)
-    return (
-        done,
-        nomask,
-        pivot,
-        dup,
-        numdup,
-        numkeep,
-        lo,
-        hi,
-        best,
-        best_mass,
-        best_minl,
-        best_nmin,
-        sel_fidx,
-        best_sel,
-    )
+        numkeep = _topp_sb_numkeep(sel_mass, p, dup, numdup)
+    elif sel_fidx >= 0:
+        done = 0.0
+        # Pivots just below this slot's smallest kept value see the same
+        # above-set, so lo can jump there.
+        lo = dup.to(tl.int32, bitcast=True) - 1
+        lo_mass = sel_mass
+        lt_idx = tl.min(tl.where(ge, F, fidx))
+        if lt_idx < F:
+            hi = tl.sum(tl.where(fidx == lt_idx, pivs, 0))
+            hi_mass = tl.sum(tl.where(fidx == lt_idx, mass, 0.0))
+    return done, pivot, dup, numdup, numkeep, lo, hi, lo_mass, hi_mass, sel_fidx
 
 
 @triton.jit(do_not_specialize_on_alignment=["ROUND"])
@@ -1254,58 +1254,32 @@ def _topp_sb_step_kernel(
     if HAS_K and tl.load(K + row) < VOCAB_SIZE:
         return
     M, Z, mn, num_finite = _topp_sb_row_stats(STATS, row, S)
-    if (Z <= 0.0) or (num_finite < 1.0):
-        return
-    max_prob = 1.0 / Z
-    min_prob = tl.maximum(tl.exp(mn - M) / Z, 1e-30)
-    if max_prob <= min_prob * (1.0 + 1e-6):
-        # (Nearly) uniform row: no pivot can differentiate; keep everything.
+    if not (Z > 0.0) or (num_finite < 1.0):
         return
     # Replay the combine chain for rounds 0..ROUND-1 (deterministic; each
     # is a tiny pure function of the stored partials). Partials from rounds
     # past a row's convergence are stale, so the chain stops at `done`.
-    lo = min_prob
-    hi = max_prob
-    best = -1.0
-    best_mass = 0.0
-    best_minl = 1.0
-    best_nmin = 0.0
+    lo, hi = _topp_sb_bracket(Z, mn, M)
+    lo_mass = 0.0
+    hi_mass = 0.0
     done = 0.0
     for j in range(ROUND):
         if done == 0.0:
-            (
-                done,
-                nomask,
-                pivot,
-                dup,
-                numdup,
-                numkeep,
-                lo,
-                hi,
-                best,
-                best_mass,
-                best_minl,
-                best_nmin,
-                sel_fidx,
-                best_sel,
-            ) = _topp_sb_combine(
+            done, _, _, _, _, lo, hi, lo_mass, hi_mass, _ = _topp_sb_combine(
                 PARTS + (row * NUM_ROUNDS + j) * S * F * 3,
-                Z,
                 p,
                 lo,
                 hi,
-                best,
-                best_mass,
-                best_minl,
-                best_nmin,
+                lo_mass,
+                hi_mass,
                 S=S,
                 F=F,
-                IS_LAST=False,
             )
     if done != 0.0:
         return
-    # Sweep this slice against the ladder pivots derived from (lo, hi).
-    pivs = _topp_sb_ladder(lo, hi, F)
+    # Sweep this slice against the ladder pivots derived from the state.
+    pivs = _topp_sb_ladder(lo, hi, lo_mass, hi_mass, p, F)
+    pivs = pivs.to(tl.float32, bitcast=True)
     slice_len = (VOCAB_SIZE + S - 1) // S
     start = slice_id * slice_len
     end = tl.minimum(start + slice_len, VOCAB_SIZE)
@@ -1313,7 +1287,7 @@ def _topp_sb_step_kernel(
     offs = tl.arange(0, BLOCK)
     fidx = tl.arange(0, F)
     mass = tl.zeros([F], dtype=tl.float32)
-    minl = tl.full([F], 1.0, dtype=tl.float32)
+    minl = tl.full([F], float("inf"), dtype=tl.float32)
     nmin = tl.zeros([F], dtype=tl.float32)
     for i in range(start, end, BLOCK):
         x = tl.load(ROW + i + offs, mask=i + offs < end, other=-float("inf"))
@@ -1323,10 +1297,10 @@ def _topp_sb_step_kernel(
         mass += tl.sum(tl.where(above, pr2, 0.0), axis=1)
         cand = tl.where(above, pr2, float("inf"))
         tmin = tl.min(cand, axis=1)
-        teq = above & (tl.abs(pr2 - tmin[:, None]) < 1e-9)
+        teq = above & (pr2 == tmin[:, None])
         tcnt = tl.sum(teq.to(tl.float32), axis=1)
         is_new = tmin < minl
-        is_same = tl.abs(tmin - minl) < 1e-9
+        is_same = tmin == minl
         nmin = tl.where(is_new, tcnt, nmin + tl.where(is_same, tcnt, 0.0))
         minl = tl.minimum(minl, tmin)
     pbase = PARTS + ((row * NUM_ROUNDS + ROUND) * S + slice_id) * F * 3
@@ -1388,6 +1362,81 @@ def _topp_split_step(
 
 
 @triton.jit
+def _topp_sb_finish(
+    ROW,
+    M,
+    Z,
+    p,
+    lo,
+    hi,
+    lo_mass,
+    hi_mass,
+    VOCAB_SIZE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Finish the pivot search over [lo, hi) in one program.
+
+    Steps alternate between the interpolated and the middle bit pattern.
+    Returns (pivot, dup, numdup, numkeep) like `_topp_sb_combine`, or a
+    pivot of -1 to keep the whole row if no probability lies above lo.
+    """
+    # One program scans the whole row per step, so keep per-lane partials
+    # and reduce once per step.
+    offs = tl.arange(0, BLOCK)
+    pivot = -1.0
+    dup = 1.0
+    numdup = 0.0
+    numkeep = 0.0
+    step = 0
+    while lo < hi:
+        mid = lo + ((hi - lo) >> 1)
+        if (step % 2 == 0) & (hi - lo > 2) & (lo_mass >= p) & (p > hi_mass):
+            frac = (lo_mass - p).to(tl.float64) / (lo_mass - hi_mass).to(tl.float64)
+            mid = lo + ((hi - lo).to(tl.float64) * frac).to(tl.int32)
+            mid = tl.minimum(tl.maximum(mid, lo + 1), hi - 1)
+        step += 1
+        piv = mid.to(tl.float32, bitcast=True)
+        mass_v = tl.zeros([BLOCK], dtype=tl.float32)
+        minl_v = tl.full([BLOCK], float("inf"), dtype=tl.float32)
+        nmin_v = tl.zeros([BLOCK], dtype=tl.float32)
+        maxle_v = tl.zeros([BLOCK], dtype=tl.float32)
+        for i in range(0, VOCAB_SIZE, BLOCK):
+            x = tl.load(ROW + i + offs, mask=i + offs < VOCAB_SIZE, other=-float("inf"))
+            pr = tl.exp(x - M) / Z
+            above = pr > piv
+            mass_v += tl.where(above, pr, 0.0)
+            cand = tl.where(above, pr, float("inf"))
+            nmin_v = tl.where(
+                cand < minl_v, 1.0, nmin_v + (above & (cand == minl_v)).to(tl.float32)
+            )
+            minl_v = tl.minimum(minl_v, cand)
+            maxle_v = tl.maximum(maxle_v, tl.where(above, 0.0, pr))
+        mass = tl.sum(mass_v)
+        gmin = tl.min(minl_v)
+        nmin = tl.sum(tl.where(minl_v == gmin, nmin_v, 0.0))
+        if (nmin > 0.0) & (((mass >= p) & (mass - gmin * nmin < p)) | (hi - lo <= 1)):
+            pivot = piv
+            dup = gmin
+            numdup = nmin
+            numkeep = _topp_sb_numkeep(mass, p, dup, numdup)
+            hi = lo
+        elif (mass >= p) & (nmin > 0.0):
+            # Same above-set down to just below the smallest value above.
+            lo = tl.minimum(
+                tl.maximum(mid, gmin.to(tl.int32, bitcast=True) - 1), hi - 1
+            )
+            lo_mass = mass
+        elif hi - lo <= 1:
+            hi = lo
+        else:
+            # Same above-set down to the largest value at or below the pivot.
+            maxle = tl.max(maxle_v).to(tl.int32, bitcast=True)
+            hi = tl.minimum(tl.maximum(maxle, lo + 1), mid)
+            hi_mass = mass
+    return pivot, dup, numdup, numkeep
+
+
+@triton.jit
 def _topp_sb_mask_kernel(
     LOGITS,
     LOGITS_STRIDE_0,
@@ -1412,90 +1461,68 @@ def _topp_sb_mask_kernel(
     if HAS_K and tl.load(K + row) < VOCAB_SIZE:
         return
     M, Z, mn, num_finite = _topp_sb_row_stats(STATS, row, S)
-    if (Z <= 0.0) or (num_finite < 1.0):
+    if not (Z > 0.0) or (num_finite < 1.0):
         return
-    max_prob = 1.0 / Z
-    min_prob = tl.maximum(tl.exp(mn - M) / Z, 1e-30)
-    if max_prob <= min_prob * (1.0 + 1e-6):
-        return  # (nearly) uniform row: keep everything
-    # Replay the full combine chain; the last round finalizes with fallback
-    # semantics. Rows that converged early stop the chain at that round.
-    # `fin` tracks the (round, ladder slot) whose per-slice partials define
-    # the boundary value, for deterministic duplicate handling below.
-    lo = min_prob
-    hi = max_prob
-    best = -1.0
-    best_mass = 0.0
-    best_minl = 1.0
-    best_nmin = 0.0
+    # Replay the full combine chain. Rows that converged early stop the chain
+    # at that round. `fin` is the (round, ladder slot) whose per-slice
+    # partials define the boundary value, for deterministic duplicate
+    # handling below.
+    lo, hi = _topp_sb_bracket(Z, mn, M)
+    lo_mass = 0.0
+    hi_mass = 0.0
     done = 0.0
-    nomask = 0.0
     pivot = 0.0
     dup = 1.0
     numdup = 1.0
     numkeep = 1.0
-    fin = -1.0
-    best_fin = -1.0
+    fin = 0
     for j in range(NUM_ROUNDS):
         if done == 0.0:
-            (
-                done,
-                nomask,
-                pivot,
-                dup,
-                numdup,
-                numkeep,
-                lo,
-                hi,
-                best,
-                best_mass,
-                best_minl,
-                best_nmin,
-                sel_fidx,
-                best_sel,
-            ) = _topp_sb_combine(
-                PARTS + (row * NUM_ROUNDS + j) * S * F * 3,
-                Z,
-                p,
-                lo,
-                hi,
-                best,
-                best_mass,
-                best_minl,
-                best_nmin,
-                S=S,
-                F=F,
-                IS_LAST=j == NUM_ROUNDS - 1,
+            (done, pivot, dup, numdup, numkeep, lo, hi, lo_mass, hi_mass, sel_fidx) = (
+                _topp_sb_combine(
+                    PARTS + (row * NUM_ROUNDS + j) * S * F * 3,
+                    p,
+                    lo,
+                    hi,
+                    lo_mass,
+                    hi_mass,
+                    S=S,
+                    F=F,
+                )
             )
-            if sel_fidx >= 0.0:
-                fin = j * F + sel_fidx
-            if best_sel >= 0.0:
-                best_fin = j * F + best_sel
-    if nomask != 0.0:
+            fin = tl.where(sel_fidx < 0, -1, j * F + sel_fidx)
+    if fin < 0:
         return
-    if fin < 0.0:
-        fin = best_fin
+    ROW = LOGITS + row.to(tl.int64) * LOGITS_STRIDE_0
+    slice_len = tl.where(done == 0.0, VOCAB_SIZE, (VOCAB_SIZE + S - 1) // S)
     # numdup/numkeep are exact small integers held in fp32.
     ties = numkeep < numdup
     num_preceding = 0.0
-    if ties:
+    if done == 0.0:
+        # The rounds ran out before the pivot was exact: slice 0 finishes the
+        # search and masks the whole row alone.
+        if slice_id != 0:
+            return
+        pivot, dup, numdup, numkeep = _topp_sb_finish(
+            ROW, M, Z, p, lo, hi, lo_mass, hi_mass, VOCAB_SIZE, BLOCK // 4
+        )
+        if pivot < 0.0:
+            return
+        ties = numkeep < numdup
+    elif ties:
         # Deterministic, index-ordered duplicate budget: per-slice counts of
         # the boundary value come from the finalizing round's partials (a
         # slice holds copies of `dup` iff its minl matches `dup`, with the
         # count in nmin), so each slice knows exactly how many copies were
         # kept by lower-indexed slices.
-        fin_round = tl.cast(fin / F, tl.int32)
-        fin_slot = tl.cast(fin - tl.cast(fin_round, tl.float32) * F, tl.int32)
-        pbase = PARTS + ((row * NUM_ROUNDS + fin_round) * S * F + fin_slot) * 3
+        pbase = PARTS + ((row * NUM_ROUNDS + fin // F) * S * F + fin % F) * 3
         sidx = tl.arange(0, S)
         minl_s = tl.load(pbase + sidx * (F * 3) + 1)
         nmin_s = tl.load(pbase + sidx * (F * 3) + 2)
-        dupc_s = tl.where(tl.abs(minl_s - dup) < 1e-9, nmin_s, 0.0)
+        dupc_s = tl.where(minl_s == dup, nmin_s, 0.0)
         num_preceding = tl.sum(tl.where(sidx < slice_id, dupc_s, 0.0))
-    slice_len = (VOCAB_SIZE + S - 1) // S
     start = slice_id * slice_len
     end = tl.minimum(start + slice_len, VOCAB_SIZE)
-    ROW = LOGITS + row.to(tl.int64) * LOGITS_STRIDE_0
     offs = tl.arange(0, BLOCK)
     for i in range(start, end, BLOCK):
         mask_n = i + offs < end
