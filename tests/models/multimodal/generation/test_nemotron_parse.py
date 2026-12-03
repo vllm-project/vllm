@@ -137,6 +137,7 @@ def test_models(
     )
 
 
+@pytest.mark.core_model
 def test_completion_echo() -> None:
     """A text-only prompt is moved to the decoder; `echo` must return it."""
     model = "nvidia/NVIDIA-Nemotron-Parse-v1.2"

@@ -247,7 +247,12 @@ def extract_target_prompt(model_config: "ModelConfig", prompt: object):
     dec_prompt = enc_dec_prompt["decoder_prompt"]
 
     # `build_enc_dec_input` moves a text-only input to the decoder
-    if dec_prompt is not None and enc_prompt.get("prompt_token_ids") == []:
+    if (
+        isinstance(prompt, dict)
+        and prompt.get("type") == "enc_dec"
+        and dec_prompt is not None
+        and enc_prompt.get("prompt_token_ids") == []
+    ):
         return dec_prompt
 
     return enc_prompt
