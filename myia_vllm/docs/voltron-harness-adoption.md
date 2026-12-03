@@ -56,6 +56,33 @@ Gate : réponse = JSON avec **exactement** ces clés ; chaque valeur chaîne est
 mécaniquement). `verbatim:false` pour les valeurs reconstruites (nombres,
 booléens).
 
+#### Spec par champ — `spec` (04/12)
+
+```json
+{"type": "extract", "data": "…", "fields": ["score", "langue"],
+ "verbatim": false,
+ "spec": {"score": {"type": "number", "enum": [1, 2, 3]},
+          "langue": {"type": "string", "pattern": "fr|en|de"}}}
+```
+
+Contrainte de **valeur**, vérifiée **mécaniquement** après le gate de forme :
+`type` (`string|number|integer|boolean`, **types exacts** — `true` n'est pas un
+nombre, `"42"` pas un nombre, `42.5` pas un entier), `enum` (appartenance) et
+`pattern` (`fullmatch`, pas `search`). Un champ hors spec ⇒ même chemin qu'un
+échec de gate : le moteur est corrigé avec le détail (`valeurs hors spec
+(type/enum/pattern): [...]`), et un épuisement des tours rend `ok:false`.
+La spec elle-même est validée avant toute exécution (spec non-objet, champ
+inconnu, clé inconnue, `type` hors liste, `enum` vide, `pattern` non compilable
+⇒ contrat invalide, `stage:"reject"` sans appeler le moteur).
+
+**Ce que ça ferme** (mesuré le 28/11, §« Limite mesurée » ci-dessous) :
+`extract` sans `verbatim` ne vérifiait que les **clés** — 6 erreurs de valeur
+sur 12 ont traversé toute la chaîne. `spec` rend la justesse vérifiable sans
+troisième modèle : c'est un gate déterministe, pas un juge. Les trois formes
+couvrent les cas du pack réel (`classify` → `enum`, champs numériques →
+`type`, formats fermés → `pattern`). Absent ⇒ comportement inchangé (le test
+`test_sans_spec_rien_ne_change` le pin).
+
 ### classify — classification avec preuve citée
 
 ```json
@@ -320,6 +347,12 @@ invérifiable, numbers, diff) et reste muet ailleurs. Le levier suivant n'est pa
 un troisième modèle mais un **gate plus fort** : type attendu par champ,
 `verbatim: true` quand l'appelant peut le déclarer, énumérations. Chaque point
 de gate gagné est un point que la chaîne sait ensuite réparer.
+
+**Suivi 04/12** : les deux premiers points sont livrés — `spec` (type exact /
+`enum` / `pattern` par champ, §2) et `verbatim` (déjà là). L'effet de `spec` sur
+le pack `fail-extract` n'est **pas** encore re-mesuré : la fiche dit la capacité,
+pas un gain de justesse. À rejouer sur les 12 tâches le jour où un créneau de
+banc est ouvert.
 
 ## 4ter. Écoute LAN et clé entrante (28/11) — la garde passe avant l'écoute
 
