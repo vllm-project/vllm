@@ -76,6 +76,7 @@ from vllm.entrypoints.generate.base.protocol import (
     resolve_return_mm_kwargs_alias,
     validate_cache_salt,
 )
+from vllm.entrypoints.openai.utils import validate_integer_input
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
@@ -545,7 +546,7 @@ class ResponsesRequest(OpenAIBaseModel):
     tools: list[Tool] = Field(default_factory=list)
     top_logprobs: TopLogprobsParam = 0
     top_p: float | None = None
-    top_k: int | None = None
+    top_k: int | None = Field(None, le=_INT64_MAX)
     min_p: float | None = None
     truncation: Literal["auto", "disabled"] | None = "disabled"
     user: str | None = None
@@ -735,18 +736,7 @@ class ResponsesRequest(OpenAIBaseModel):
     @field_validator("top_logprobs", mode="before")
     @classmethod
     def _validate_top_logprobs(cls, value: object) -> object:
-        if value is not None and (
-            isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or isinstance(value, float)
-            and not value.is_integer()
-        ):
-            raise VLLMValidationError(
-                "`top_logprobs` must be an integer.",
-                parameter="top_logprobs",
-                value=value,
-            )
-        return value
+        return validate_integer_input(value, "top_logprobs")
 
     def build_chat_params(
         self,
