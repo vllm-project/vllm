@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from vllm.model_executor.layers.fused_moe.post_expert_norm import (
+    _launch_finalize,
     fused_post_expert_finalize,
 )
 from vllm.models.muse_spark.nvidia.ops.cute_dsl.moe_finalize_rmsnorm import (
@@ -179,6 +180,47 @@ def test_triton_finalize_masks_remote_experts(
 
     expected = _ref_finalize(
         routed.masked_fill(~local[..., None], 0), gain, weights, 1e-8, weight_first
+    ).to(output.dtype)
+    torch.testing.assert_close(output, expected, atol=0.015625, rtol=0.01)
+    assert torch.isfinite(output).all()
+
+
+@pytest.mark.parametrize("tiled", [True, False])
+@pytest.mark.parametrize("hidden,topk", [(4096, 8), (513, 3)])
+@torch.inference_mode()
+def test_expert_map_finalize_matches_reference(tiled, hidden, topk):
+    """Both kernels honour the expert map, whichever one the default picks."""
+    torch.manual_seed(7)
+    tokens = 17
+    routed = torch.randn(tokens, topk, hidden, device="cuda", dtype=torch.bfloat16)
+    weights = torch.rand(tokens, topk, device="cuda")
+    ids = torch.arange(topk, device="cuda").expand(tokens, -1).contiguous()
+    expert_map = torch.arange(topk, device="cuda").roll(2)
+    expert_map[1::2] = -1
+    ids[0] = 1
+    ids[1] = -1
+    local = (ids >= 0) & (expert_map[ids.clamp(min=0)] >= 0)
+    routed.masked_fill_(~local[..., None], float("nan"))
+    norm_weight = torch.randn(hidden, device="cuda", dtype=torch.bfloat16) / 10
+    output = torch.empty(tokens, hidden, device="cuda", dtype=torch.bfloat16)
+
+    _launch_finalize(
+        routed,
+        norm_weight,
+        weights,
+        1e-8,
+        1.0,
+        False,
+        output,
+        ids,
+        expert_map,
+        None,
+        False,
+        tiled,
+    )
+
+    expected = _ref_finalize(
+        routed.masked_fill(~local[..., None], 0), norm_weight, weights, 1e-8, False
     ).to(output.dtype)
     torch.testing.assert_close(output, expected, atol=0.015625, rtol=0.01)
     assert torch.isfinite(output).all()
