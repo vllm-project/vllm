@@ -50,7 +50,7 @@ from vllm.models.deepseek_v41.amd.mono.common.ops import (
     traced,
 )
 from vllm.models.deepseek_v41.amd.mono.common.plan import THREADS, WAVES, pair_layout
-from vllm.models.deepseek_v41.amd.mono.common.sync import dense_poll, preg
+from vllm.models.deepseek_v41.amd.mono.common.sync import dense_poll, dense_put, preg
 from vllm.models.deepseek_v41.amd.mono.stages.gemv import (
     ld_bf,
     ld_f32,
@@ -685,6 +685,7 @@ def stage_push(c, task, part):
     unreduced output) at this slice's 32 columns, every token, to every rank's
     ATTN region: the pairs `stage_reduce` polls, as the bits vLLM wrote."""
     s, tid, tp = c["S"], c["tid"], c["d"].tp
+    dense = c.get("dense_peers")
     for pas in range_constexpr(0, s * COLS // 2, THREADS):
         idx = plus(pas, tid)
         if idx < s * COLS // 2:
@@ -693,6 +694,12 @@ def stage_push(c, task, part):
             w = bo.buffer_load(
                 rsrc(part), (t * HIDDEN + col) // 2, vec_width=1, dtype=T.i32
             )
-            pair = attn_region_pair(c["rank"], t, s, col)
+            if const_expr(dense is not None):
+                pair = dense_pair(c["rank"], t, s, col)
+            else:
+                pair = attn_region_pair(c["rank"], t, s, col)
             for p in range_constexpr(tp):
-                c["put_words"](preg(c["peer_addr"](p), 0, "attn"), pair, [w])
+                if const_expr(dense is not None):
+                    dense_put(dense[p], pair, [w])
+                else:
+                    c["put_words"](preg(c["peer_addr"](p), 0, "attn"), pair, [w])

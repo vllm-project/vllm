@@ -423,6 +423,9 @@ def _check_layers(rank: int, tp: int, device) -> None:
     # ``moe.down_round_pipe``, which the random routing never reaches)
     for ratio, R, T, hot in (
         (1, 1, 6, False),
+        (1, 2, 6, False),
+        (1, 3, 6, False),
+        (0, 4, 6, False),
         (2, 1, 6, False),
         (2, 2, 6, False),
         (2, 3, 6, False),

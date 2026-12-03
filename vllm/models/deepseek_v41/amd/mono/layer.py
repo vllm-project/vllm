@@ -155,6 +155,12 @@ class MonoBuild:
         return self.tuned and self.tp == 4
 
     @property
+    def dense_seam(self) -> bool:
+        """The FFN seam's peer all-gather moves tag-free words: every layer's K2
+        and the FFN launch at TP4, for steps of up to `TP4_TUNED_MAX_ROWS` rows."""
+        return self.tuned_seam and self.tp == 4 and self.tokens <= TP4_TUNED_MAX_ROWS
+
+    @property
     def tuned_front(self) -> bool:
         from vllm.platforms.rocm import get_cdna_version
 
@@ -911,12 +917,15 @@ def run_ffn(
     for i, region in enumerate(COUNTERS):
         cb[region] = sreg(a["epoch"], 4 * (EPOCH_COUNTERS + i * moe.TAGS), region)
     cb["skip_reduce"] = fuse
-    if const_expr(key.tp4_tuned):
+    if const_expr(key.dense_seam):
         # tag-free words for the seam's and (past a fused K1's reads) the MoE's
-        # all-gather: this rank's regions, and the peers' for the MoE's push
+        # all-gather: this rank's regions, and the peers' for the FFN launch's
+        # and the MoE's push
         dshift = dense_shift(tp, ep)
         ca["dense_own"] = preg(own + dshift, 0, "attn")
-        if const_expr(not fuse):
+        if const_expr(part is not None):
+            ca["dense_peers"] = [preg(b + dshift, 0, "attn") for b in bases]
+        if const_expr(key.tp4_tuned and not fuse):
             ffn = dense_bytes(tp)
             cb["dense_own"] = preg(own + dshift, ffn, "ffn")
             cb["dense_peers"] = [preg(b + dshift, ffn, "ffn") for b in bases]
@@ -1023,13 +1032,13 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep, fuse=False):
     c = mb_back.back_context(bkey, views, bargs, scratch, tag, blayout)
     amb = Mailbox(tag)
 
-    if const_expr(key.tp4_tuned):
+    if const_expr(key.dense_seam):
         dshift = dense_shift(tp, ep)
         dense_dst = [preg(b + dshift, 0, "attn") for b in bases]
 
     def push(t, col, v0, v1):
         # this rank's bf16 partial pair to every rank's ATTN region
-        if const_expr(key.tp4_tuned):
+        if const_expr(key.dense_seam):
             w = bf16_pair(v0, v1).bitcast(fx.Int32)
             for p in range_constexpr(tp):
                 dense_put(dense_dst[p], seam.dense_pair(rank, t, s, col), [w])
