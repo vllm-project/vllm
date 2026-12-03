@@ -790,6 +790,11 @@ class EngineCore:
         batch_queue = self.batch_queue
         assert batch_queue is not None
 
+        # Submit sampling for the step deferred by the previous call. It is done
+        # here, after that call's outputs were returned and queued for sending,
+        # so the grammar bitmask no longer delays tokens that are already done.
+        self._maybe_submit_deferred_step(batch_queue)
+
         # Try to schedule a new batch if the batch queue is not full, but
         # the scheduler may return an empty batch if all requests are scheduled.
         # Note that this is not blocking.
@@ -872,35 +877,34 @@ class EngineCore:
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)
 
-        # NOTE(nick): We can either handle the deferred tasks here or save
-        # in a field and do it immediately once step_with_batch_queue is
-        # re-called. The latter slightly favors TTFT over TPOT/throughput.
+        return engine_core_outputs, model_executed
+
+    def _maybe_submit_deferred_step(self, batch_queue) -> None:
         # With async scheduling depth > 2, wait until no queued step shares a
         # request with the deferred one.
-        if self.deferred_step is not None and not any(
+        if self.deferred_step is None or any(
             so.shares_requests_with(self.deferred_step[0]) for _, so, _ in batch_queue
         ):
-            deferred_scheduler_output, exec_future = self.deferred_step
-            self.deferred_step = None
-            # Update the deferred scheduler output before computing its grammar
-            # bitmask.
-            if deferred_scheduler_output.has_structured_output_spec_decode:
-                draft_token_ids = self.model_executor.take_draft_token_ids()
-                if draft_token_ids is not None:
-                    # Update the draft token ids in the scheduler output while
-                    # preserving the worker-provided draft slots.
-                    self.scheduler.update_draft_token_ids_in_output(
-                        draft_token_ids, deferred_scheduler_output
-                    )
-            # We now have the tokens needed to compute the bitmask for the
-            # deferred request. Get the bitmask and call sample tokens.
-            grammar_output = self.scheduler.get_grammar_bitmask(
-                deferred_scheduler_output
-            )
-            future = self.model_executor.sample_tokens(grammar_output, non_block=True)
-            batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
-
-        return engine_core_outputs, model_executed
+            return
+        deferred_scheduler_output, exec_future = self.deferred_step
+        self.deferred_step = None
+        # Update the deferred scheduler output before computing its grammar
+        # bitmask.
+        if deferred_scheduler_output.has_structured_output_spec_decode:
+            draft_token_ids = self.model_executor.take_draft_token_ids()
+            if draft_token_ids is not None:
+                # Update the draft token ids in the scheduler output while
+                # preserving the worker-provided draft slots.
+                self.scheduler.update_draft_token_ids_in_output(
+                    draft_token_ids, deferred_scheduler_output
+                )
+        # We now have the tokens needed to compute the bitmask for the
+        # deferred request. Get the bitmask and call sample tokens.
+        grammar_output = self.scheduler.get_grammar_bitmask(
+            deferred_scheduler_output
+        )
+        future = self.model_executor.sample_tokens(grammar_output, non_block=True)
+        batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
 
     def _process_aborts_queue(self):
         if not self.aborts_queue.empty():
@@ -1858,6 +1862,7 @@ class EngineCoreProc(EngineCore):
             self.engines_running
             or self.scheduler.has_requests()
             or bool(self.batch_queue)
+            or self.deferred_step is not None
         )
 
     def is_running(self) -> bool:
