@@ -37,7 +37,7 @@ pub use output::{
     CollectedGenerateOutput, FinishReason, GenerateOutput, GenerateOutputStream,
     GenerateOutputStreamExt, GeneratePromptInfo, PromptCacheUsage, TokenUsage,
 };
-pub use request::{GenerateRequest, StopStrings};
+pub use request::{GenerateRequest, LoraSelection, StopStrings};
 pub use request_metrics::{RequestTimestamps, current_unix_timestamp_secs};
 pub use vllm_engine_core_client::NotReady;
 pub use vllm_engine_core_client::protocol::logprobs::{Logprobs, PositionLogprobs, TokenLogprob};
@@ -93,6 +93,11 @@ pub struct LlmInfo {
 pub trait Llm: Any + Send + Sync {
     /// Facts fixed when this `Llm` was created.
     fn info(&self) -> &LlmInfo;
+
+    /// Whether the backend can resolve a LoRA adapter by name when generating.
+    fn supports_lora_by_name(&self) -> bool {
+        false
+    }
 
     /// Subscribe to health. It changes permanently to `false` once this `Llm`
     /// fails and can never serve again; restarting the process is the remedy.

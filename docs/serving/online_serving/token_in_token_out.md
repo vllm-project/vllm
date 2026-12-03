@@ -284,3 +284,7 @@ vllm-rs serve Qwen/Qwen3-0.6B --remote-generation-url http://worker:50051 --max-
 ```
 
 The frontend sends stop strings to a worker that has a tokenizer, and the worker ends the request on a match. The worker matches stop strings with its own tokenizer and checks them against its own `VLLM_MAX_STOP_STRINGS`, so use the same tokenizer and the same `VLLM_MAX_STOP_STRINGS` on both sides. With a different tokenizer, the frontend may not find a match the worker stopped on, and the stop string stays in the text. With `--skip-tokenizer-init` or `--tokens-only` on the worker, the frontend matches stop strings itself and cancels the request. The frontend reads this from the worker's `vllm.Control` service whenever the worker turns serving, and matches stop strings itself if that read fails. Where that service is not reachable, for example behind a gateway that routes only `vllm.Inference`, the frontend assumes a tokenizer, so a worker without one returns an error for stop strings; route `vllm.Control` to such workers.
+
+Set `--remote-lora-model-prefix lora/` on the remote frontend to let clients select adapters loaded on the worker. For example, `"model": "lora/sql"` selects the worker's `sql` adapter. Responses use the public model ID `lora/sql`. The prefix must be non-empty, and base model names must fall outside it. A missing adapter returns HTTP 404 with `param` set to `model` in the OpenAI-compatible error response.
+
+`VLLM_SKIP_MODEL_NAME_VALIDATION=1` lets gateway model names outside the adapter prefix select the base model.

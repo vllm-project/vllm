@@ -15,6 +15,7 @@ use tracing::info;
 use vllm_engine_core_client::EngineCoreClient;
 use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_engine_core_client::protocol::multimodal::MmModality;
+use vllm_llm::LoraSelection;
 
 use crate::config::{DefaultMmLoras, LoraModulePath};
 use crate::model_names::ServedModelNames;
@@ -123,22 +124,21 @@ impl LoadedLora {
     }
 }
 
-/// Snapshot of the currently served model names plus the requested LoRA, if
-/// the model name resolves to a dynamic adapter.
+/// Accepted model names and the selected LoRA adapter, if any.
 #[derive(Debug, Clone)]
 pub(crate) struct LoraModelResolution {
     pub model_names: ServedModelNames,
-    pub lora_request: Option<LoraRequest>,
+    pub lora_request: Option<LoraSelection>,
 }
 
 impl LoraModelResolution {
-    /// The `model` reported in responses: the LoRA adapter name when the
-    /// request resolved to one, otherwise the first served model name.
+    /// The public model ID reported in responses.
     pub fn response_model(&self) -> String {
-        self.lora_request
-            .as_ref()
-            .map(|request| request.lora_name.clone())
-            .unwrap_or_else(|| self.model_names.primary().to_string())
+        self.model_names
+            .remote_adapter()
+            .or_else(|| self.lora_request.as_ref().map(LoraSelection::name))
+            .unwrap_or_else(|| self.model_names.primary())
+            .to_owned()
     }
 }
 
@@ -318,7 +318,7 @@ impl LoraManager {
                     .exactly_one()
                     .ok()
             })
-            .map(LoadedLora::to_request);
+            .map(|adapter| LoraSelection::Resolved(adapter.to_request()));
 
         LoraModelResolution {
             model_names,
@@ -484,7 +484,7 @@ mod tests {
 
         let resolution = manager.resolve_model(base.clone(), Some("adapter-a"), []).await;
         assert_eq!(
-            resolution.lora_request.expect("adapter selected").lora_name,
+            resolution.lora_request.expect("adapter selected").name(),
             "adapter-a"
         );
 
@@ -519,7 +519,7 @@ mod tests {
                 let base = ServedModelNames::new(vec!["base".to_string()]);
                 let resolution =
                     manager.resolve_model(base, Some(model), modalities.iter().copied()).await;
-                resolution.lora_request.map(|request| request.lora_name)
+                resolution.lora_request.map(|request| request.name().to_owned())
             }
         };
 
