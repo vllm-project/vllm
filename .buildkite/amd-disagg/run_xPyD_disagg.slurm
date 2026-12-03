@@ -22,8 +22,8 @@ SHARED_MOUNT="${SHARED_MOUNT:-/data}"
 LOG_ROOT="${LOG_ROOT:-/data/${USER:-$(id -un)}/disagg_logs}"
 # Host dir mounted as the containers' HOME (/workspace). Docker creates a missing
 # bind-mount source as root, and the containers run as this user, so make it first.
-WORKSPACE_DIR="${WORKSPACE_DIR:-/data/$(id -un)}"
-mkdir -p "$WORKSPACE_DIR" 2>/dev/null || true
+WORKSPACE_DIR="${WORKSPACE_DIR:-${SHARED_MOUNT}/$(id -un)}"
+mkdir -p "$WORKSPACE_DIR"
 RUN_AFTER_HEALTH="${RUN_AFTER_HEALTH:-accuracy}"   # bench | accuracy
 DRY_RUN="${DRY_RUN:-0}"
 MORIIO_READ_MODE="${MORIIO_READ_MODE:-0}"   # 0 -> prefill writes (default); 1 -> decode reads KV (read_mode)
@@ -69,8 +69,9 @@ echo "$DISAGG_SCRIPTS_DIR"
 
 # In-container path the scripts are mounted to (and sourced from).
 CONTAINER_SCRIPTS="${CONTAINER_SCRIPTS:-/vllm-workspace/.buildkite/amd-disagg}"
-CLUSTER_ENV_IN="${CLUSTER_ENV_IN:-${CONTAINER_SCRIPTS}/cluster.sh}"
-
+# Cluster env file, as a path inside the container. CLUSTER_ENV works too, with
+# the same precedence as vllm_disagg.sh: CLUSTER_ENV_IN wins if both are set.
+CLUSTER_ENV_IN="${CLUSTER_ENV_IN:-${CLUSTER_ENV:-${CONTAINER_SCRIPTS}/cluster.sh}}"
 
 # Health endpoints (TP-mode ports from cluster.sh defaults).
 PREFILL_PORT="${PREFILL_PORT:-8100}"
@@ -546,7 +547,7 @@ run_node_container() {
         -e xP="$xP" -e yD="$yD" \
         -e GPUS_PER_NODE="$GPUS_PER_NODE" \
         -e ACCURACY_NUM_CONCURRENT -e TP_SIZE -e DP_SIZE -e EP_SIZE \
-        -e DISAGG_SERVE_FLAGS \
+        -e CLUSTER_SERVE_FLAGS \
         -e CLUSTER_ENV="$CLUSTER_ENV" \
         -e MODEL_NAME="${MODEL_NAME:-}" \
         -e MODEL_DIR="${MODEL_DIR:-}" \
