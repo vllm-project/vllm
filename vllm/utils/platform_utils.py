@@ -18,6 +18,17 @@ def cuda_is_initialized() -> bool:
     return torch.cuda.is_initialized()
 
 
+def cuda_is_in_bad_fork() -> bool:
+    """Check if this process was forked from one that had initialized CUDA.
+
+    torch reports CUDA as uninitialized in such a child, yet CUDA cannot be
+    initialized there, nor in any process forked from it.
+    """
+    if not torch.cuda._is_compiled():
+        return False
+    return torch.cuda._is_in_bad_fork()
+
+
 def xpu_is_initialized() -> bool:
     """Check if XPU is initialized."""
     if not torch.xpu._is_compiled():
