@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """IPC-based weight transfer engine using CUDA IPC for communication."""
 
+import math
 import pickle
-from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, ClassVar, Self
+from dataclasses import asdict, dataclass, field
+from typing import TYPE_CHECKING, Any, ClassVar, Self
 
 import pybase64 as base64
 import torch
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
 from vllm.distributed.weight_transfer.packed_tensor import (
     DEFAULT_PACKED_BUFFER_SIZE_BYTES,
     PackedIpcConsumer,
+    local_rebuild_args,
     packed_ipc_producer,
 )
 
@@ -53,10 +55,10 @@ class IPCTrainerInitInfo(TrainerInitInfo):
 class IPCWeightTransferUpdateInfo(WeightTransferUpdateInfo):
     """Per-round update info for the IPC weight transfer backend."""
 
-    names: list[str]
+    names: list[str] = field(default_factory=list)
     """Packed mode: the tensors that start in this chunk (`PackedIpcChunk`)."""
-    dtype_names: list[str]
-    shapes: list[list[int]]
+    dtype_names: list[str] = field(default_factory=list)
+    shapes: list[list[int]] = field(default_factory=list)
     ipc_handles: list[dict[str, tuple]] | dict[str, tuple] | None = None
     """IPC handles mapping physical GPU UUID to rebuild_cuda_tensor args.
     For non-packed mode: list of per-parameter handle dicts.
@@ -68,6 +70,12 @@ class IPCWeightTransferUpdateInfo(WeightTransferUpdateInfo):
     """Packed mode: the chunk size in bytes, set on the first chunk."""
     last: bool = False
     """Packed mode: whether this chunk ends the transfer."""
+    per_gpu: dict[str, dict[str, Any]] | None = None
+    """Per-GPU IPC layout: GPU UUID -> `{names, dtype_names, shapes, offsets}`
+    describing views into that GPU's buffer in `ipc_handles[uuid]`."""
+    per_gpu_cache_key: str | None = None
+    """Optional cache key for `per_gpu`. Set with `per_gpu` to populate the
+    cache, and pass without `per_gpu` on subsequent rounds to reuse it."""
 
     def __post_init__(self):
         if self.ipc_handles_pickled is not None:
@@ -136,6 +144,8 @@ class IPCWeightTransferEngine(
         self.packed = False
         # The current packed transfer, between start and finish.
         self._packed_consumer: PackedIpcConsumer | None = None
+        # Cached per-GPU tensor layouts keyed by `per_gpu_cache_key`.
+        self._per_gpu_cache: dict[str, list[_PerGpuTensorSpec]] = {}
 
     def _local_gpu(self) -> tuple[str, int]:
         """This worker's GPU UUID and device index, for rebuilding handles."""
@@ -189,6 +199,10 @@ class IPCWeightTransferEngine(
         # `with torch.device(self.device)` by the caller, so the current device
         # is not guaranteed to match self.device. The IPC tensors must be
         # rebuilt on the device the model lives on.
+        if update_info.per_gpu is not None or update_info.per_gpu_cache_key is not None:
+            self._receive_per_gpu(update_info)
+            return
+
         device_index = self.device.index
 
         if self.packed:
@@ -234,8 +248,121 @@ class IPCWeightTransferEngine(
 
         self.model.load_weights(weights)
 
+    def _resolve_per_gpu_specs(
+        self, update_info: IPCWeightTransferUpdateInfo, gpu_uuid: str
+    ) -> list["_PerGpuTensorSpec"]:
+        cache_key = update_info.per_gpu_cache_key
+        if update_info.per_gpu is None:
+            assert cache_key is not None
+            specs = self._per_gpu_cache.get(cache_key)
+            if specs is None:
+                raise ValueError(
+                    f"per_gpu IPC cache miss for key {cache_key!r} on GPU {gpu_uuid}"
+                )
+            return specs
+
+        entry = update_info.per_gpu.get(gpu_uuid)
+        if entry is None:
+            raise ValueError(f"per_gpu IPC update has no entry for GPU {gpu_uuid}")
+
+        _check_local_experts(entry["names"], self.vllm_config)
+        specs = [
+            _PerGpuTensorSpec.from_entry(name, dtype_name, shape, offset)
+            for name, dtype_name, shape, offset in zip(
+                entry["names"],
+                entry["dtype_names"],
+                entry["shapes"],
+                entry["offsets"],
+                strict=True,
+            )
+        ]
+        if cache_key is not None:
+            self._per_gpu_cache[cache_key] = specs
+        return specs
+
+    def _receive_per_gpu(self, update_info: IPCWeightTransferUpdateInfo) -> None:
+        """Load this GPU's tensor views from its colocated trainer rank's IPC buffer."""
+        if not isinstance(update_info.ipc_handles, dict):
+            raise ValueError("per_gpu IPC update requires dict `ipc_handles`")
+
+        gpu_uuid, device_index = self._local_gpu()
+        specs = self._resolve_per_gpu_specs(update_info, gpu_uuid)
+        args = local_rebuild_args(update_info.ipc_handles, gpu_uuid, device_index)
+        buf = rebuild_cuda_tensor(*args)
+        weights = [(spec.name, spec.slice_from(buf)) for spec in specs]
+        self.model.load_weights(weights)
+
     def shutdown(self) -> None:
         self._packed_consumer = None
+        self._per_gpu_cache.clear()
+
+
+@dataclass(slots=True)
+class _PerGpuTensorSpec:
+    name: str
+    dtype: torch.dtype
+    shape: list[int]
+    offset: int
+    nbytes: int
+
+    @classmethod
+    def from_entry(
+        cls, name: str, dtype_name: str, shape: list[int], offset: int
+    ) -> Self:
+        dtype = getattr(torch, dtype_name)
+        return cls(name, dtype, shape, offset, dtype.itemsize * math.prod(shape))
+
+    def slice_from(self, buf: torch.Tensor) -> torch.Tensor:
+        return (
+            buf[self.offset : self.offset + self.nbytes]
+            .view(self.dtype)
+            .view(self.shape)
+        )
+
+
+def _check_local_experts(names: list[str], vllm_config: "VllmConfig") -> None:
+    """Verify per-GPU routed expert names match this EP rank's local placement."""
+    from vllm.distributed import get_ep_group
+    from vllm.model_executor.model_loader.ep_weight_filter import (
+        compute_eplb_local_expert_ids,
+        compute_local_expert_ids,
+        parse_expert_id,
+    )
+
+    received = {eid for n in names if (eid := parse_expert_id(n)) is not None}
+    if not received:
+        return
+
+    hf = vllm_config.model_config.hf_text_config
+    num_experts = getattr(hf, "n_routed_experts", None) or getattr(
+        hf, "num_experts", None
+    )
+    if num_experts is None:
+        return
+
+    ep = get_ep_group()
+    p_cfg = vllm_config.parallel_config
+    if getattr(p_cfg, "enable_eplb", False):
+        expected = compute_eplb_local_expert_ids(
+            num_experts,
+            p_cfg.eplb_config.num_redundant_experts,
+            ep.world_size,
+            ep.rank_in_group,
+        )
+    else:
+        expected = compute_local_expert_ids(
+            num_experts,
+            ep.world_size,
+            ep.rank_in_group,
+            placement=getattr(p_cfg, "expert_placement_strategy", "linear"),
+        )
+    if expected is None:
+        expected = set(range(num_experts))
+    if received != expected:
+        raise ValueError(
+            f"per_gpu IPC: EP rank {ep.rank_in_group} received experts "
+            f"{sorted(received)}, expected {sorted(expected)}"
+        )
 
 
 class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitInfo]):
