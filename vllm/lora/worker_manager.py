@@ -318,6 +318,19 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
         for lora in loras_map.values():
             self.add_adapter(lora)
 
+    def check_pin_capacity(self, lora_int_id: int) -> None:
+        """Raise unless pinning tensor adapter `lora_int_id` leaves a CPU cache slot
+        for other adapters."""
+        cache = self._adapter_manager._registered_adapters
+        if lora_int_id not in cache.pinned_items and len(cache.pinned_items) + 1 >= (
+            cache.capacity
+        ):
+            raise RuntimeError(
+                "LoRA weight updates pin each adapter in the CPU LoRA cache, so "
+                "--max-cpu-loras must be at least the number of such adapters + 1 "
+                f"(it is {cache.capacity})."
+            )
+
     def add_adapter(self, lora_request: LoRARequest) -> bool:
         # Note that this method is not thread-safe. It may be invoked multiple
         # times for the same adapter when using multiple API servers.
@@ -325,16 +338,8 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
         # the single-threaded core engine loop.
 
         with gpu_sync_allowed():
-            cache = self._adapter_manager._registered_adapters
-            if (
-                isinstance(lora_request, _TensorLoRARequest)
-                and lora_request.lora_int_id not in cache.pinned_items
-                and len(cache.pinned_items) + 1 >= cache.capacity
-            ):
-                # Tensor adapters stay pinned; keep a slot for other adapters.
-                raise RuntimeError(
-                    "Too many tensor-loaded LoRA adapters; raise --max-cpu-loras."
-                )
+            if isinstance(lora_request, _TensorLoRARequest):
+                self.check_pin_capacity(lora_request.lora_int_id)
             if (
                 lora_request.lora_int_id not in self.list_adapters()
                 or lora_request.load_inplace

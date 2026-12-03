@@ -70,6 +70,39 @@ impl From<&LoadedLora> for LoraAdapterSummary {
     }
 }
 
+/// The LoRA adapter a worker's `finish_weight_update` reports as loaded.
+#[derive(Deserialize)]
+struct WorkerLora {
+    lora_name: String,
+    lora_int_id: u64,
+    lora_path: String,
+    is_3d_lora_weight: bool,
+}
+
+/// The LoRA adapter every worker loaded, or `None` for a base update.
+fn loaded_lora(results: &[rmpv::Value]) -> Result<Option<LoadedLora>, ApiError> {
+    let Some(first) = results.first() else {
+        return Ok(None);
+    };
+    if results.iter().any(|result| result != first) {
+        return Err(ApiError::server_error(
+            "Workers finished different LoRA updates; serving none of them.",
+        ));
+    }
+    if first.is_nil() {
+        return Ok(None);
+    }
+    let lora: WorkerLora = rmpv::ext::from_value(first.clone())
+        .map_err(|error| ApiError::server_error(format!("bad LoRA finish result: {error}")))?;
+    Ok(Some(LoadedLora {
+        lora_name: lora.lora_name,
+        lora_int_id: lora.lora_int_id,
+        lora_path: lora.lora_path,
+        base_model_name: None,
+        is_3d_lora_weight: lora.is_3d_lora_weight,
+    }))
+}
+
 #[derive(Serialize)]
 pub(crate) struct MessageResponse {
     message: &'static str,
@@ -158,8 +191,6 @@ pub async fn start_weight_update(
             .start_weight_update()
             .await
             .map_err(|error| utility_call_error("start_weight_update", error))?;
-        // Workers accepted a base update, so no LoRA session is active.
-        state.set_pending_lora_weight_update(None).await;
 
         return Ok(Json(StartWeightUpdateResponse {
             message: "Weight update started",
@@ -192,12 +223,9 @@ pub async fn start_weight_update(
         .await
         .map_err(|error| utility_call_error("start_weight_update", error))?;
 
-    let summary = LoraAdapterSummary::from(&lora);
-    state.set_pending_lora_weight_update(Some(lora)).await;
-
     Ok(Json(StartWeightUpdateResponse {
         message: "Weight update started",
-        lora_adapter: Some(summary),
+        lora_adapter: Some(LoraAdapterSummary::from(&lora)),
     }))
 }
 
@@ -211,7 +239,6 @@ pub async fn start_draft_weight_update(
         .start_draft_weight_update()
         .await
         .map_err(|error| utility_call_error("start_draft_weight_update", error))?;
-    state.set_pending_lora_weight_update(None).await;
 
     Ok(Json(MessageResponse {
         message: "Draft weight update started",
@@ -238,11 +265,11 @@ pub async fn update_weights(
         })?;
 
     let _recorder = METRICS.api_server.record_weight_operation("update");
-    if let Err(error) = state.engine_core_client().update_weights(update_info).await {
-        // Workers end the session on a failed chunk; the old adapter stays.
-        state.set_pending_lora_weight_update(None).await;
-        return Err(utility_call_error("update_weights", error));
-    }
+    state
+        .engine_core_client()
+        .update_weights(update_info)
+        .await
+        .map_err(|error| utility_call_error("update_weights", error))?;
 
     Ok(Json(MessageResponse {
         message: "Weights updated",
@@ -258,19 +285,20 @@ pub async fn finish_weight_update(
     let request = body?.map(|Json(request)| request).unwrap_or_default();
 
     let client = state.engine_core_client();
-    let pending_lora = state.take_pending_lora_weight_update().await;
-
     let _recorder = METRICS.api_server.record_weight_operation("finish");
-    let result = client.finish_weight_update().await;
-    let lora_summary = pending_lora.as_ref().map(LoraAdapterSummary::from);
-    if let Some(adapter) = pending_lora {
-        if result.is_err() {
-            // Loading may have failed on some workers: serve the adapter nowhere.
-            let _ = client.remove_lora(adapter.lora_int_id).await;
+    let results = client
+        .finish_weight_update()
+        .await
+        .map_err(|error| utility_call_error("finish_weight_update", error))?;
+    // Served only once every worker loaded it; until then the old path stays.
+    let lora_summary = match loaded_lora(&results)? {
+        Some(adapter) => {
+            let summary = LoraAdapterSummary::from(&adapter);
+            state.commit_lora_weight_update(adapter).await;
+            Some(summary)
         }
-        state.finish_lora_weight_update(adapter, result.is_ok()).await;
-    }
-    result.map_err(|error| utility_call_error("finish_weight_update", error))?;
+        None => None,
+    };
 
     if let Some(version) = request.weight_version {
         client

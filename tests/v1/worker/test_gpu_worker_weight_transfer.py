@@ -71,6 +71,10 @@ class _RecordingModelRunner:
         self.seen_config: VllmConfig | None = None
         self.target_hook_calls = 0
         self.loras: list[LoRARequest] = []
+        self.lora_manager = self
+
+    def check_pin_capacity(self, lora_int_id: int) -> None:
+        pass
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
         self.loras.append(lora_request)
@@ -279,10 +283,13 @@ def test_lora_update_loads_adapter_and_leaves_base_incomplete():
     spec = {"lora_name": "a", "lora_int_id": 3, "lora_path": "memory://a@x"}
     Worker.start_weight_update(worker, {**spec, "peft_config": {"r": 8}})
     assert engine.target is not None
+    engine.target.load_weights([("stale.lora_A.weight", torch.ones(1))])
+    # A new start supersedes the unfinished session and drops its tensors.
+    Worker.start_weight_update(worker, {**spec, "peft_config": {"r": 8}})
     staging = torch.ones(2)
     engine.target.load_weights([("q_proj.lora_A.weight", staging)])
     staging.zero_()  # engines reuse their receive buffers
-    Worker.finish_weight_update(worker)
+    assert Worker.finish_weight_update(worker) == {**spec, "is_3d_lora_weight": False}
 
     (request,) = model_runner.loras
     assert isinstance(request, _TensorLoRARequest) and request.load_inplace
@@ -292,6 +299,7 @@ def test_lora_update_loads_adapter_and_leaves_base_incomplete():
         "memory://a@x",
     )
     assert request._lora_tensors is not None
+    assert list(request._lora_tensors) == ["q_proj.lora_A.weight"]
     assert torch.equal(request._lora_tensors["q_proj.lora_A.weight"], torch.ones(2))
     assert Worker.has_incomplete_weight_update(worker)
     assert model_runner.target_hook_calls == 0

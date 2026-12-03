@@ -1851,11 +1851,15 @@ class Worker(WorkerBase):
         # Engines that can retarget to a draft model can retarget to a sink.
         if engine is not None and not engine.supports_draft_weight_update:
             raise RuntimeError(f"{type(engine).__name__} cannot update LoRA weights.")
-        if self._weight_update_active:
+        if self._weight_update_lora_sink is not None:
+            # A new LoRA session supersedes a stale one, e.g. after a failed chunk.
+            self._end_weight_update(refresh=False)
+        elif self._weight_update_active:
             raise RuntimeError(
                 "start_weight_update called while a weight update is already "
                 "active. Call finish_weight_update first."
             )
+        self.model_runner.lora_manager.check_pin_capacity(lora_adapter["lora_int_id"])
         sink = self._lora_weight_sink
         sink.start(lora_adapter)
         if engine is not None:
@@ -1919,8 +1923,9 @@ class Worker(WorkerBase):
         ):
             restore_quantized_lm_heads(draft_model, refresh=refresh)
 
-    def finish_weight_update(self) -> None:
-        """Finish the current weight update session."""
+    def finish_weight_update(self) -> dict[str, Any] | None:
+        """Finish the current weight update session; return the LoRA adapter it
+        loaded, if any, for the frontend to serve."""
         if not self._weight_update_active:
             raise RuntimeError(
                 "finish_weight_update called without a matching start_weight_update."
@@ -1947,12 +1952,15 @@ class Worker(WorkerBase):
                 self._weight_update_kv_cache_loan.close()
             self._end_weight_update(refresh=True)
             if lora_sink is not None:
-                return
+                spec = lora_sink.lora_adapter
+                keys = ("lora_name", "lora_int_id", "lora_path", "is_3d_lora_weight")
+                return {key: spec.get(key, False) for key in keys}
             self._incomplete_weight_updates.discard(self._weight_update_is_draft)
 
         # Weight transfer bypasses GPUModelRunner.reload_weights().
         if not self._weight_update_is_draft:
             self.model_runner.on_target_weights_replaced()
+        return None
 
     def shutdown(self) -> None:
         if (model_runner := getattr(self, "model_runner", None)) is not None and (

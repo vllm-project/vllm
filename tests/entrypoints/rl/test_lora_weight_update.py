@@ -118,10 +118,10 @@ def _load_from_disk(url: str, name: str, tensors, path) -> dict:
 def _trainer_sender(init_info_fn):
     """Sender over a trainer engine, pushing the adapter as a `WeightSource`."""
 
-    def make(url: str):
+    def make(url: str, adapter: dict[str, torch.Tensor]):
         init_info = init_info_fn(url)
         client = HTTPVLLMWeightSyncClient(url, lora_adapter=LORA_ADAPTER)
-        source = _TensorSource({k: v.cuda() for k, v in _random_adapter(0).items()})
+        source = _TensorSource({k: v.cuda() for k, v in adapter.items()})
         trainer = WeightTransferTrainerFactory.trainer_init(
             init_info, client=client, source=source
         )
@@ -204,7 +204,7 @@ def test_lora_update_matches_disk_adapter(tmp_path, make_sender, backend):
         server(extra_args=args, port=8773, timeout=600) as url,
     ):
         base = _text(_complete(url, "m"))
-        send = make_sender(url)
+        send = make_sender(url, _random_adapter(0))
 
         send(_random_adapter(0))
         first = _complete(url, "policy")
@@ -222,4 +222,11 @@ def test_lora_update_matches_disk_adapter(tmp_path, make_sender, backend):
 
         # Reloading ref0 must evict ref1, not "policy", which has no files.
         _complete(url, "ref0")
+        _assert_close(_complete(url, "policy"), reference)
+
+        # A failed update keeps serving the previous revision.
+        bad_name = "base_model.model.model.layers.0.self_attn.bad.lora_A.weight"
+        bad = {bad_name: torch.zeros(8, 16, dtype=torch.bfloat16)}
+        with pytest.raises(requests.HTTPError):
+            make_sender(url, bad)(bad)
         _assert_close(_complete(url, "policy"), reference)

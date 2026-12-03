@@ -318,17 +318,9 @@ impl AppState {
             .await
     }
 
-    pub(crate) async fn set_pending_lora_weight_update(&self, pending: Option<LoadedLora>) {
-        self.lora_manager.set_pending_weight_update(pending).await;
-    }
-
-    pub(crate) async fn take_pending_lora_weight_update(&self) -> Option<LoadedLora> {
-        self.lora_manager.take_pending_weight_update().await
-    }
-
-    /// See `LoraManager::finish_weight_update`.
-    pub(crate) async fn finish_lora_weight_update(&self, adapter: LoadedLora, loaded: bool) {
-        self.lora_manager.finish_weight_update(adapter, loaded).await;
+    /// Serve the adapter that a finished LoRA weight update loaded.
+    pub(crate) async fn commit_lora_weight_update(&self, adapter: LoadedLora) {
+        self.lora_manager.commit_weight_update(adapter).await;
     }
 
     fn ensure_lora_enabled(&self) -> Result<(), LoraDisabledError> {

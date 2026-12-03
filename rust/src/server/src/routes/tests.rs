@@ -13939,6 +13939,7 @@ async fn weight_transfer_routes_support_lora_and_multi_lora_revisions() {
     let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
         boxed_test_future(async move {
             let mut methods = Vec::new();
+            let mut loaded = serde_json::Value::Null;
             // 1-3: start/update/finish adapter_a (id=1)
             // 4-5: start/finish adapter_b (id=2)
             // 6-7: start/finish adapter_a again (id=1, new path)
@@ -13951,11 +13952,24 @@ async fn weight_transfer_routes_support_lora_and_multi_lora_revisions() {
                 let method = array[2].as_str().expect("method").to_string();
                 let args: serde_json::Value =
                     rmpv::ext::from_value(array[3].clone()).expect("decode args");
+                // Workers report the adapter they loaded from finish_weight_update.
+                let rpc = args[0].as_str().unwrap_or_default();
+                if rpc == "start_weight_update" {
+                    let spec = &args[3]["lora_adapter"];
+                    loaded = json!({
+                        "lora_name": spec["lora_name"],
+                        "lora_int_id": spec["lora_int_id"],
+                        "lora_path": spec["lora_path"],
+                        "is_3d_lora_weight": spec["is_3d_lora_weight"],
+                    });
+                }
                 methods.push((method.clone(), args));
-                let result = if method == "collective_rpc" {
-                    utility_result_value(vec![(), ()])
-                } else {
+                let result = if method != "collective_rpc" {
                     utility_none_result()
+                } else if rpc == "finish_weight_update" {
+                    utility_result_value(vec![loaded.clone(), loaded.clone()])
+                } else {
+                    utility_result_value(vec![(), ()])
                 };
                 send_outputs(push, utility_outputs(call_id, result)).await;
             }
@@ -14184,6 +14198,51 @@ async fn weight_transfer_routes_reject_invalid_payloads_before_engine_calls() {
         );
     }
     engine_task.abort_and_join().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn weight_transfer_routes_serve_no_lora_when_workers_disagree() {
+    let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
+        boxed_test_future(async move {
+            let utility = recv_engine_message(dealer).await;
+            let payload = decode_value(&utility[1]).expect("decode utility");
+            let array = payload.as_array().expect("utility array");
+            let loaded = json!({
+                "lora_name": "adapter_a",
+                "lora_int_id": 1,
+                "lora_path": "memory://adapter_a@x",
+                "is_3d_lora_weight": false,
+            });
+            // One rank loaded the adapter and the other did not.
+            let result = utility_result_value(vec![loaded, serde_json::Value::Null]);
+            send_outputs(
+                push,
+                utility_outputs(array[1].as_u64().expect("call id"), result),
+            )
+            .await;
+        })
+    })
+    .await;
+
+    let response = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/finish_weight_update")
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let response = app
+        .call(Request::builder().uri("/v1/models").body(Body::empty()).expect("build request"))
+        .await
+        .expect("call app");
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    assert!(!String::from_utf8_lossy(&body).contains("adapter_a"));
+    engine_task.await.expect("mock engine task");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
