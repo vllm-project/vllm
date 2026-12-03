@@ -347,7 +347,6 @@ class EmbedIOProcessor(PoolingIOProcessor):
                 chat_params=chat_params,
                 tok_params=chat_tok_params,
                 prompt_extras=ctx.prompt_extras,
-                skip_mm_cache=False,
                 params=params_seq[i],
                 lora_requests=seq_lora_requests[i],
                 priorities=seq_priority[i],
