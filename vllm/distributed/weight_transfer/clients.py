@@ -103,16 +103,25 @@ class HTTPVLLMWeightSyncClient:
         )
 
     def update_lora_weights(
-        self, tensors: "dict[str, torch.Tensor]", chunk_bytes: int = 16 << 20
+        self, tensors: "dict[str, torch.Tensor]", max_body_bytes: int = 32 << 20
     ) -> None:
-        """Send LoRA tensors in request bodies of about `chunk_bytes` each, without
-        a weight transfer engine; needs an active LoRA `start_weight_update`."""
+        """Send LoRA tensors in request bodies within `max_body_bytes`, the server's
+        `VLLM_HTTP_MAX_REQUEST_BODY_SIZE`; needs an active LoRA session."""
         from vllm.distributed.weight_transfer.lora_sink import encode_lora_tensors
 
+        # base64 adds a third; keep room for the JSON around it.
+        budget = max_body_bytes * 3 // 4 - (64 << 10)
+        for name, tensor in tensors.items():
+            if tensor.nbytes > budget:
+                raise ValueError(
+                    f"LoRA tensor {name!r} ({tensor.nbytes} bytes) does not fit in "
+                    "one request body; raise VLLM_HTTP_MAX_REQUEST_BODY_SIZE on the "
+                    "server and max_body_bytes here."
+                )
         chunk: dict[str, torch.Tensor] = {}
         size = 0
         for name, tensor in tensors.items():
-            if chunk and size + tensor.nbytes > chunk_bytes:
+            if chunk and size + tensor.nbytes > budget:
                 self.update_weights(encode_lora_tensors(chunk))
                 chunk, size = {}, 0
             chunk[name] = tensor
