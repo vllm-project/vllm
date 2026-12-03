@@ -49,8 +49,8 @@ class SdsaKVCacheGrouping(SupportsKVCacheGrouping):
         HiSparse packs every layer's page into one block row, so no state page
         is padded to the attention page. A row holds all the SDSA layers' core
         pages, and a state group holds as many GDP layers as there are SDSA
-        layers (the default hybrid grouping), so size the core row to fit one
-        state group.
+        layers (the default hybrid grouping; fewer with NVFP4 K/V, see
+        get_state_group_layers), so size the core row to fit one state group.
         """
         if vllm_config.attention_config.hisparse_config is None:
             return None
@@ -59,7 +59,10 @@ class SdsaKVCacheGrouping(SupportsKVCacheGrouping):
         num_gdp = sum(t in GDP_LAYER_TYPES for t in layer_types)
         if not num_sdsa or not num_gdp:
             return None
-        states_per_row = cdiv(num_gdp, cdiv(num_gdp, num_sdsa))
+        from vllm.v1.hisparse.layout import get_state_group_layers
+
+        target = get_state_group_layers(vllm_config, num_sdsa)
+        states_per_row = cdiv(num_gdp, cdiv(num_gdp, target))
         return alignment * cdiv(
             states_per_row * mamba_page_size,
             alignment * num_sdsa * attn_page_size_1_token,

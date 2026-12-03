@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""The state group size and the packed block size under HiSparse, for FP8 and
+NVFP4 K/V."""
+
+from types import SimpleNamespace
+
+import pytest
+
+pytest.importorskip("torch")
+
+from vllm.models.nemotron_shortcut.nvidia.sdsa.kv_cache_grouping import (  # noqa: E402
+    GDP_LAYER_TYPES,
+    SDSA_LAYER_TYPES,
+    SdsaKVCacheGrouping,
+)
+from vllm.v1.hisparse.layout import get_state_group_layers  # noqa: E402
+
+pytestmark = pytest.mark.skip_global_cleanup
+
+NUM_SDSA = 12
+NUM_GDP = 40
+MAMBA_PAGE = 384_000  # bytes, one GDP state
+ALIGNMENT = 64  # the SDSA page
+FP8_TOKEN = 2 * 256  # K and V, one head, FP8
+NVFP4_TOKEN = 2 * (256 // 2 + 256 // 16)  # K and V: packed data + block scales
+
+
+def _config(cache_dtype: str, hisparse: bool = True):
+    return SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype=cache_dtype),
+        attention_config=SimpleNamespace(
+            hisparse_config=object() if hisparse else None
+        ),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                layer_types=[SDSA_LAYER_TYPES[0]] * NUM_SDSA
+                + [GDP_LAYER_TYPES[0]] * NUM_GDP
+            )
+        ),
+    )
+
+
+def test_token_bytes():
+    assert (FP8_TOKEN, NVFP4_TOKEN) == (512, 288)
+
+
+def test_nvfp4_row_is_the_block_size_input():
+    # The HiSparse NVFP4 row is the token size the packed block is sized with.
+    from vllm.models.nemotron_shortcut.nvidia.sdsa.nvfp4_rows import (
+        nvfp4_row_layout,
+    )
+
+    assert nvfp4_row_layout(256).row_bytes == NVFP4_TOKEN
+
+
+@pytest.mark.parametrize(
+    ("cache_dtype", "expected"),
+    [("fp8", NUM_SDSA), ("auto", NUM_SDSA), ("bfloat16", NUM_SDSA), ("nvfp4", 6)],
+)
+def test_state_group_layers(cache_dtype, expected):
+    assert get_state_group_layers(_config(cache_dtype), NUM_SDSA) == expected
+
+
+def test_state_group_layers_never_exceeds_the_sparse_layers():
+    assert get_state_group_layers(_config("nvfp4"), 4) == 4
+
+
+@pytest.mark.parametrize(
+    ("cache_dtype", "token_bytes", "expected"),
+    [
+        # FP8 keeps the default grouping: 10 states per row, 640-token block.
+        ("fp8", FP8_TOKEN, 640),
+        # NVFP4 with 6-layer groups: 704 (10-layer groups would give 1152).
+        ("nvfp4", NVFP4_TOKEN, 704),
+    ],
+)
+def test_block_size(cache_dtype, token_bytes, expected):
+    assert (
+        SdsaKVCacheGrouping.get_packed_hybrid_block_size(
+            _config(cache_dtype), token_bytes, MAMBA_PAGE, ALIGNMENT
+        )
+        == expected
+    )
+
+
+def test_not_hisparse_is_unchanged():
+    assert (
+        SdsaKVCacheGrouping.get_packed_hybrid_block_size(
+            _config("fp8", hisparse=False), FP8_TOKEN, MAMBA_PAGE, ALIGNMENT
+        )
+        is None
+    )

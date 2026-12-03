@@ -106,15 +106,32 @@ def get_hisparse_kv_cache_groups(
         if _is_sparse_spec(lc.spec) and lc.spec.cache_role is SparseCacheRole.SPARSE
     }
     regular_groups = _split_regular_groups(
-        regular_groups, other_specs, len(source_layers)
+        regular_groups,
+        other_specs,
+        get_state_group_layers(vllm_config, len(source_layers)),
     )
     return _lay_out_hisparse_groups(vllm_config, sparse_layers, regular_groups)
+
+
+# Layers per state group with NVFP4 K/V. The core page is small there (288 B per
+# token and layer against 512 B for FP8), so the packed block is set by the state
+# page and grows with the group size: 10-layer groups give a 1152-token block,
+# 6-layer groups 704, near the FP8 block of 640.
+NVFP4_STATE_GROUP_LAYERS = 6
+
+
+def get_state_group_layers(vllm_config: VllmConfig, num_sparse_layers: int) -> int:
+    """Target layers per state group: the number of sparse sources, as the default
+    hybrid grouping does, or fewer with NVFP4 K/V (see NVFP4_STATE_GROUP_LAYERS)."""
+    if vllm_config.cache_config.cache_dtype == "nvfp4":
+        return min(NVFP4_STATE_GROUP_LAYERS, num_sparse_layers)
+    return num_sparse_layers
 
 
 def _split_regular_groups(
     regular_groups: list[KVCacheGroup],
     layer_configs: dict[str, KVCacheLayerConfig],
-    num_sparse_layers: int,
+    target_layers: int,
 ) -> list[KVCacheGroup]:
     """Split groups with many more layers than there are sparse sources.
 
@@ -123,24 +140,25 @@ def _split_regular_groups(
     the sum of its layers' pages and the largest group's page sets the pool
     block, so the sparse groups would use a small part of every block they take.
     Size the groups as the default hybrid grouping does, by the smallest layer
-    count among the types: here the sparse sources. A group at most 1.5 times
-    that stays whole, so a few extra layers don't leave a small group. Layers
-    are dealt out round robin, as the default does.
+    count among the types: here the sparse sources (`target_layers`, see
+    get_state_group_layers). A group at most 1.5 times that
+    stays whole, so a few extra layers don't leave a small group. Layers are
+    dealt out round robin, as the default does.
     """
     # Only state layers outnumber the sparse sources this way in a hybrid model.
-    if num_sparse_layers <= 0 or not any(
+    if target_layers <= 0 or not any(
         isinstance(spec, MambaSpec)
         for group in regular_groups
         for spec in group.kv_cache_specs.values()
     ):
         return regular_groups
     sizes = [len(group.layer_names) for group in regular_groups]
-    if not sizes or max(sizes) < num_sparse_layers * 1.5:
+    if not sizes or max(sizes) < target_layers * 1.5:
         return regular_groups
     split: list[KVCacheGroup] = []
     for group in regular_groups:
         layers = group.layer_names
-        num_groups = cdiv(len(layers), num_sparse_layers)
+        num_groups = cdiv(len(layers), target_layers)
         if num_groups == 1:
             split.append(group)
             continue
