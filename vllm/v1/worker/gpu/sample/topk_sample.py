@@ -6,6 +6,8 @@ AITER selects candidate token IDs, then one Triton kernel applies per-request
 top-k, temperature and top-p before the Gumbel-max draw.
 """
 
+import inspect
+
 import torch
 
 from vllm.triton_utils import tl, triton
@@ -75,7 +77,7 @@ def _bounded_topk_sample_kernel(
 
     seed = tl.load(seeds_ptr + req)
     pos = tl.load(pos_ptr + row)
-    _, arg = gumbel_noised_argmax(
+    value, arg = gumbel_noised_argmax(
         vals,
         ids,
         live,
@@ -87,18 +89,26 @@ def _bounded_topk_sample_kernel(
         APPLY_TEMPERATURE=False,
     )
     sampled = tl.sum(tl.where(cols == arg, ids, 0), axis=0)
-    # The selector's order is not stable; greedy ties use the lowest token ID.
+    # A completely masked row resolves to the lowest selected token ID, not
+    # whichever candidate the selector happened to return first.
+    fallback = tl.min(tl.where(in_range, ids, 0x7FFFFFFFFFFFFFFF), axis=0)
+    sampled = tl.where(value == float("-inf"), fallback, sampled)
     best = tl.max(vals, axis=0)
     greedy = tl.min(tl.where(vals == best, ids, 0x7FFFFFFFFFFFFFFF), axis=0)
+    greedy = tl.where(best == float("-inf"), fallback, greedy)
     tl.store(sampled_ptr + row, tl.where(temp == 0.0, greedy, sampled))
 
 
 def bounded_topk_available() -> bool:
-    try:
-        from aiter.ops.topk_select import topk_select  # noqa: F401
-    except Exception:
+    from vllm.platforms.rocm import on_gfx942, on_gfx950, on_gfx1250
+
+    if not (on_gfx942() or on_gfx950() or on_gfx1250()):
         return False
-    return True
+    try:
+        from aiter.ops.topk_select import topk_select
+    except (ImportError, OSError):
+        return False
+    return "tie" in inspect.signature(topk_select).parameters
 
 
 def bounded_topk_sample(
@@ -125,6 +135,8 @@ def bounded_topk_sample(
         apply_temperature(select_in, expanded_idx_mapping, temperature)
     else:
         select_in = logits if logits.dtype == torch.float32 else logits.float()
+    # The existing top-k filter masks NaNs, whereas AITER ranks them first.
+    select_in = torch.nan_to_num(select_in, nan=float("-inf"))
     _, idx = topk_select(select_in, max_top_k, tie="low")
     sampled = torch.empty(num_tokens, dtype=torch.int64, device=logits.device)
     _bounded_topk_sample_kernel[(num_tokens,)](

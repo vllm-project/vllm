@@ -114,6 +114,29 @@ def test_temperature_applies_before_top_k_tie_break():
     assert torch.equal(actual, expected)
 
 
+def test_exceptional_logits_match_existing_sampler():
+    logits = torch.tensor(
+        [
+            [float("nan"), 1.0, 2.0, 3.0],
+            [float("nan"), 1.0, 2.0, 3.0],
+            [float("-inf"), float("-inf"), float("-inf"), float("-inf")],
+            [float("inf"), 2.0, float("inf"), 1.0],
+        ],
+        device=DEVICE,
+    )
+    mapping = torch.arange(4, device=DEVICE, dtype=torch.int32)
+    k = torch.tensor([1, 4, 4, 4], device=DEVICE, dtype=torch.int32)
+    p = torch.tensor([1.0, 0.9, 0.9, 0.9], device=DEVICE)
+    t = torch.tensor([0.0, 1.0, 1.0, 1.0], device=DEVICE)
+    seeds = torch.zeros(4, device=DEVICE, dtype=torch.int64)
+    pos = torch.arange(4, device=DEVICE)
+
+    expected = _reference_sample(logits, mapping, k, p, t, seeds, pos)
+    actual = _bounded_sample(logits, mapping, k, p, t, seeds, pos)
+
+    assert torch.equal(actual, expected)
+
+
 def test_empirical_distribution_matches_existing_sampler():
     num_draws = 32768
     logits = torch.tensor(
