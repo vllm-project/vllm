@@ -48,6 +48,8 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.transfer import (
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
     TensorSpec,
+    build_embedding_namespace,
+    make_embedding_key,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import (
     EncoderCacheAllocator,
@@ -61,8 +63,12 @@ from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import ECConnectorOutput
 
-from ..mooncake_store_embedding.loading import StoreLookupPrefetcher, lookup_address
-from ..mooncake_store_embedding.store_client import EmbeddingStoreOperationError
+from ..mooncake_store_embedding.loading import StoreLookupPrefetcher
+from ..mooncake_store_embedding.store_client import (
+    EmbeddingStoreOperationError,
+    MooncakeEmbeddingStoreClient,
+    create_mooncake_embedding_lookup_client,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -110,10 +116,9 @@ class ECMooncakeScheduler:
         self._model_config = vllm_config.model_config
         self._control_client = ControlClient(config.control_timeout_ms)
         self._lookup_prefetcher: StoreLookupPrefetcher | None = None
+        self._lookup_client: MooncakeEmbeddingStoreClient | None = None
         if self._lookup_prefetch:
-            ec_config = vllm_config.ec_transfer_config
-            assert ec_config is not None and ec_config.engine_id is not None
-            self._lookup_address = lookup_address(ec_config.engine_id)
+            self._lookup_namespace = build_embedding_namespace(vllm_config)
             self._lookup_prefetcher = StoreLookupPrefetcher(
                 self._lookup_store,
                 max_items=config.store_max_pending_items,
@@ -397,16 +402,15 @@ class ECMooncakeScheduler:
 
     def _lookup_store(self, expected: Mapping[str, TensorSpec]) -> dict[str, bool]:
         try:
-            result = self._control_client.request(
-                self._lookup_address, {"keys": list(expected)}
+            if self._lookup_client is None:
+                self._lookup_client = create_mooncake_embedding_lookup_client()
+            keys = list(expected)
+            hits = self._lookup_client.batch_exists(
+                [make_embedding_key(self._lookup_namespace, key) for key in keys]
             )
-            if not isinstance(result, dict) or any(
-                key not in result or type(result[key]) is not bool for key in expected
-            ):
-                raise ValueError("Invalid Store lookup response")
-            return {key: result[key] for key in expected}
+            return dict(zip(keys, hits, strict=True))
         except Exception as error:
-            raise EmbeddingStoreOperationError("Store lookup RPC failed") from error
+            raise EmbeddingStoreOperationError("Store lookup failed") from error
 
     def on_new_request(self, request: Any) -> None:
         if not self._lookup_prefetch or request.request_id in self._lookup_requests:
@@ -720,6 +724,9 @@ class ECMooncakeScheduler:
     def close(self) -> None:
         if self._lookup_prefetcher is not None:
             self._lookup_prefetcher.shutdown()
+        if self._lookup_client is not None:
+            self._lookup_client.close()
+            self._lookup_client = None
         self._control_executor.shutdown(wait=True, cancel_futures=True)
         self._control_client.close()
         self._event_inbox.close()

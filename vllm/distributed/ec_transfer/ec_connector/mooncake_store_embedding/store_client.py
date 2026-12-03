@@ -147,6 +147,28 @@ def create_mooncake_embedding_store_client(
     return client
 
 
+def create_mooncake_embedding_lookup_client() -> MooncakeEmbeddingStoreClient:
+    """Create a CPU-only query client without storage or transfer buffers."""
+    from mooncake.store import MooncakeDistributedStore  # type: ignore
+
+    config = MooncakeStoreConfig.load_from_config()
+    store = MooncakeDistributedStore()
+    ret = store.setup(
+        get_ip(),
+        config.metadata_server,
+        0,
+        0,
+        "tcp",
+        "",
+        config.master_server_address,
+        tenant_id=config.tenant_id,
+    )
+    if ret != 0:
+        store.close()
+        raise EmbeddingStoreOperationError("Initialize Mooncake lookup client failed")
+    return MooncakeEmbeddingStoreClient(store, read_buffer_bytes=0)
+
+
 class EmbeddingStoreError(RuntimeError):
     """A Store failure that must propagate to the worker."""
 
@@ -311,7 +333,7 @@ class MooncakeEmbeddingStoreClient:
                     self._read_buffer_bytes,
                 )
                 continue
-            if chunk and chunk_bytes + size > self._read_buffer_bytes:
+            if chunk_bytes + size > self._read_buffer_bytes:
                 loaded.update(self._load_chunk(chunk, device))
                 chunk = {}
                 chunk_bytes = 0

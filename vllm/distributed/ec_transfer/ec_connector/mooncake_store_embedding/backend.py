@@ -68,11 +68,11 @@ class MooncakeEmbeddingStoreBackend:
             self._enqueue_save(identifier, tensor)
 
     def prepare_saves(self, expected_tensors: Mapping[str, TensorSpec]) -> None:
-        """Mark encoding fallbacks for publication without a synchronous GET."""
+        """Reap finished PUTs and select this step's outputs for publication."""
         self.reap()
         self._step_candidates = set(expected_tensors)
 
-    def resolve_inputs(
+    def load_cached_inputs(
         self,
         expected_tensors: Mapping[str, TensorSpec],
         encoder_cache: dict[str, torch.Tensor],
@@ -80,9 +80,7 @@ class MooncakeEmbeddingStoreBackend:
         *,
         lookup_hints: Mapping[str, bool] | None = None,
     ) -> set[str]:
-        """Load outputs before encoding; unresolved items retain normal computation."""
-        self.reap()
-        self._step_candidates = set(expected_tensors)
+        """Synchronously load cached outputs; unresolved items need encoding."""
         candidates = [key for key in expected_tensors if key not in encoder_cache]
         if not candidates:
             return set()

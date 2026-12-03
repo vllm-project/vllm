@@ -341,7 +341,7 @@ def test_unloadable_inputs_do_not_allocate_staging(backend, mode):
     if mode == "oversized":
         client.put_tensor(make_embedding_key(KEY, "a"), torch.ones(2, 2))
     native.register_buffer = MagicMock(wraps=native.register_buffer)
-    assert not backend.resolve_inputs({"a": SPEC}, {}, "cpu")
+    assert not backend.load_cached_inputs({"a": SPEC}, {}, "cpu")
     assert client._read_buffer is None
     if mode == "miss":
         assert client._put_header is None
@@ -597,7 +597,7 @@ def test_reuse_pipeline(backend, mode, monkeypatch):
         )
         try:
             loaded: dict[str, torch.Tensor] = {}
-            assert other.resolve_inputs(
+            assert other.load_cached_inputs(
                 dict.fromkeys("abc", SPEC),
                 loaded,
                 "cpu",
@@ -628,15 +628,28 @@ def test_incompatible_output_is_a_miss(backend, mismatch):
         objects[key] += b"extra"
     expected = replace(SPEC, shape=(4, 1)) if mismatch == "shape" else SPEC
     outputs: dict[str, torch.Tensor] = {}
-    assert not backend.resolve_inputs({"a": expected}, outputs, "cpu")
+    assert not backend.load_cached_inputs({"a": expected}, outputs, "cpu")
     assert not outputs
     tensor = torch.ones(2, 2)
     backend.store_client.put_tensor(
         make_embedding_key(backend.namespace, "valid"), tensor
     )
-    assert backend.resolve_inputs({"valid": SPEC}, outputs, "cpu") == {"valid"}
+    assert backend.load_cached_inputs({"valid": SPEC}, outputs, "cpu") == {"valid"}
     assert torch.equal(outputs["valid"], tensor)
     assert len(backend.store_client.store.registered) == 2
+
+
+def test_loading_cached_inputs_preserves_prepared_publications(backend):
+    """Reading other inputs must not replace this step's PUT candidates."""
+    tensor = torch.ones(2, 2)
+    backend.prepare_saves({"fallback": SPEC})
+    assert not backend.load_cached_inputs({"missing": SPEC}, {}, "cpu")
+    backend.save_output("fallback", tensor)
+    backend.save_output("missing", tensor)
+    backend.shutdown()
+    native = backend.store_client.store
+    assert make_embedding_key(KEY, "fallback") in native.objects
+    assert make_embedding_key(KEY, "missing") not in native.objects
 
 
 def test_partial_registration_rejection_releases_publication(backend):
@@ -659,7 +672,7 @@ def test_partial_registration_rejection_releases_publication(backend):
     gc.collect()
     assert owner() is None and not native.registered
     native.batch_put_from_multi_buffers.assert_not_called()
-    backend.resolve_inputs({}, {}, "cpu")
+    backend.prepare_saves({})
     assert backend._pending_bytes == 0
     gc.collect()
     assert storage_owner() is None  # The failed Future is still alive.
@@ -757,8 +770,9 @@ def test_publication_budget_charges_and_releases_backing_storage(backend):
         assert storage_owner() is None
         return {}
 
+    backend.prepare_saves({"b": SPEC})
     with patch.object(backend.store_client, "load_tensors", load_after_reaping):
-        assert not backend.resolve_inputs({"b": SPEC}, {}, "cpu")
+        assert not backend.load_cached_inputs({"b": SPEC}, {}, "cpu")
 
 
 @pytest.mark.parametrize("rejected", [False, True])
@@ -946,7 +960,7 @@ def test_lookup_prefetch_stale_hit_and_cached_miss_keep_encoding_fallback(
         assert hints == {"cat": True, "missing": False}
         cache: dict[str, torch.Tensor] = {}
         assert (
-            backend.resolve_inputs(
+            backend.load_cached_inputs(
                 {"cat": SPEC, "missing": SPEC},
                 cache,
                 "cpu",
@@ -975,7 +989,7 @@ def test_expired_lookup_is_rechecked_instead_of_used(backend, monkeypatch):
         hints = lookup.take("request", {"cat": SPEC})
         assert hints is None
         cache: dict[str, torch.Tensor] = {}
-        assert backend.resolve_inputs(
+        assert backend.load_cached_inputs(
             {"cat": SPEC}, cache, "cpu", lookup_hints=hints
         ) == {"cat"}
     finally:
@@ -1097,8 +1111,9 @@ def test_local_cache_hit_does_not_wait_for_pending_lookup(backend, monkeypatch):
 
 
 @pytest.mark.parametrize("lookup_failure", [False, True])
+@pytest.mark.parametrize("mode", ["embedded", "standalone-store"])
 def test_scheduler_starts_lookup_before_worker_step(
-    monkeypatch, tmp_path, lookup_failure
+    monkeypatch, tmp_path, lookup_failure, mode
 ):
     from vllm.distributed.ec_transfer.ec_connector.mooncake import scheduler
     from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
@@ -1107,6 +1122,7 @@ def test_scheduler_starts_lookup_before_worker_step(
     from vllm.v1.request import Request
 
     monkeypatch.setattr(scheduler, "ensure_mooncake_available", lambda: None)
+    monkeypatch.setenv("VLLM_HOST_IP", "127.0.0.1")
     config = create_ec_vllm_config(ec_role="ec_producer")
     config.model_config.multimodal_config = None
     config.lora_config = None
@@ -1116,22 +1132,49 @@ def test_scheduler_starts_lookup_before_worker_step(
     )
     store_config = tmp_path / "store.json"
     store_config.write_text(
-        json.dumps({"mode": "standalone-store", "global_segment_size": 0})
+        json.dumps(
+            {
+                "mode": mode,
+                "global_segment_size": 1048576 if mode == "embedded" else 0,
+                "local_buffer_size": 1048576,
+                "enable_offload": True,
+                "tenant_id": "encoder-team",
+                "device_name_per_gpu": ["must-not-use-gpu"],
+            }
+        )
     )
     monkeypatch.setenv("MOONCAKE_CONFIG_PATH", str(store_config))
-    instance = scheduler.ECMooncakeScheduler(config)
     entered, release = threading.Event(), threading.Event()
+    setups = []
+    closed = threading.Event()
 
-    def lookup(keys):
-        entered.set()
-        assert release.wait(5), "lookup was not released"
-        if lookup_failure:
-            raise OSError("Store unavailable")
-        return dict.fromkeys(keys, True)
+    class LookupStore(MemoryStore):
+        def setup(self, *args, **kwargs):
+            setups.append((args, kwargs))
+            return 0
 
-    server = store_loading.StoreLookupServer(
-        store_loading.lookup_address(config.ec_transfer_config.engine_id), lookup
-    )
+        def batch_is_exist(self, keys):
+            entered.set()
+            assert release.wait(5), "lookup was not released"
+            if lookup_failure:
+                raise OSError("Store unavailable")
+            assert keys == [
+                make_embedding_key(build_embedding_namespace(config), "cat")
+            ]
+            return [1]
+
+        def close(self):
+            assert release.is_set()
+            closed.set()
+            return super().close()
+
+    native = LookupStore()
+    module: Any = ModuleType("mooncake.store")
+    module.MooncakeDistributedStore = lambda: native
+    monkeypatch.setitem(sys.modules, "mooncake", ModuleType("mooncake"))
+    monkeypatch.setitem(sys.modules, "mooncake.store", module)
+    instance = scheduler.ECMooncakeScheduler(config)
+    assert not setups  # Native setup happens in the background on first lookup.
     request = Request(
         "request",
         [1, 2],
@@ -1163,7 +1206,7 @@ def test_scheduler_starts_lookup_before_worker_step(
         instance.bind_encoder_cache_query(manager.get_cached_num_encoder_embeds)
         instance.bind_encoder_cache_allocator(manager, 32)
         instance.on_new_request(request)
-        # The real RPC reaches the worker-side service before any model step.
+        # Query the native Store directly before any Worker model step.
         assert entered.wait(5)
         (tag,) = instance._lookup_requests.values()
         assert instance._lookup_prefetcher is not None
@@ -1190,7 +1233,12 @@ def test_scheduler_starts_lookup_before_worker_step(
     finally:
         release.set()
         instance.close()
-        server.close()
+    assert closed.is_set()
+    assert len(setups) == 1
+    args, kwargs = setups[0]
+    assert args[2:6] == (0, 0, "tcp", "")
+    assert kwargs == {"tenant_id": "encoder-team"}
+    assert not native.registered
 
 
 @pytest.mark.parametrize("reuse", [False, True])

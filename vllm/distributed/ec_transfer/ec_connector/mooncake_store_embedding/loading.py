@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
@@ -13,13 +11,9 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from copy import copy as copy_request
 from dataclasses import dataclass, field, replace
 from functools import partial
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
-import zmq
-
-from vllm import envs
 
 from .data import TensorSpec, make_embedding_key
 from .store_client import (
@@ -32,65 +26,6 @@ from .store_client import (
 if TYPE_CHECKING:
     from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
     from vllm.v1.request import Request
-
-
-def lookup_address(engine_id: str) -> str:
-    """Share one local lookup endpoint between the scheduler and producer worker."""
-    digest = hashlib.sha256(engine_id.encode()).hexdigest()[:24]
-    return f"ipc://{envs.VLLM_RPC_BASE_PATH}/ec-store-lookup-{digest}"
-
-
-class StoreLookupServer:
-    """Serve existence queries independently of model steps, using the worker Store."""
-
-    def __init__(self, address: str, lookup: Callable[[list[str]], dict[str, bool]]):
-        self._context = zmq.Context()
-        self._stop = threading.Event()
-        self._address, self._lookup = address, lookup
-        self._started: Future[None] = Future()
-        self._bound = False
-        self._thread = threading.Thread(
-            target=self._run, name="ec-store-query", daemon=True
-        )
-        self._thread.start()
-        try:
-            self._started.result()
-        except BaseException:
-            self.close()
-            raise
-
-    def _run(self) -> None:
-        socket = self._context.socket(zmq.REP)
-        socket.setsockopt(zmq.LINGER, 0)
-        try:
-            socket.bind(self._address)
-            self._bound = True
-            self._started.set_result(None)
-            while not self._stop.is_set():
-                if not socket.poll(100):
-                    continue
-                request = socket.recv_json()
-                try:
-                    result = self._lookup(request["keys"])
-                    response = {"ok": True, "result": result}
-                except Exception:
-                    response = {"ok": False, "error": "Store lookup failed"}
-                socket.send_json(response)
-        except BaseException as error:
-            if not self._started.done():
-                self._started.set_exception(error)
-            else:
-                raise
-        finally:
-            socket.close()
-
-    def close(self) -> None:
-        self._stop.set()
-        self._thread.join()
-        self._context.term()
-        if self._bound:
-            Path(self._address.removeprefix("ipc://")).unlink(missing_ok=True)
-            self._bound = False
 
 
 @dataclass
