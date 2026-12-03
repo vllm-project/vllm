@@ -42,6 +42,14 @@ JobId = int
 TIER_LABEL = "tier"
 
 
+@dataclass(slots=True)
+class SecondaryTierRequestContext(RequestOffloadingContext):
+    """Per-request offloading preferences of a secondary tier."""
+
+    # Whether newly stored primary chunks are cascaded to this tier.
+    receives_stores: bool = True
+
+
 class TieringOffloadingMetrics:
     """Metric names for TieringOffloadingManager."""
 
@@ -143,6 +151,14 @@ class ParentManager(ABC):
 
     @abstractmethod
     def on_request_finished(self, req_context: ReqContext) -> None: ...
+
+    @abstractmethod
+    def on_demand(self, keys: Collection[OffloadKey], at: float) -> None:
+        """A consumer demanded these keys at local monotonic time `at`.
+
+        Call it while the keys are pinned: when the demand arrives, or from
+        report_demand().
+        """
 
 
 class SecondaryTierManager(ABC):
@@ -325,18 +341,17 @@ class SecondaryTierManager(ABC):
         """Take KV events for storage state owned by this tier."""
         return ()
 
-    @abstractmethod
-    def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
+    def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
         """Called when a new request is first seen by the scheduler.
 
-        Returns a RequestOffloadingContext expressing this tier's preference
+        Returns a SecondaryTierRequestContext expressing this tier's preference
         for how chunks should be offloaded for this request.
 
         Args:
             req_context: Per-request context.
 
         """
-        pass
+        return SecondaryTierRequestContext()
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         """Called when a request has finished.
@@ -351,6 +366,14 @@ class SecondaryTierManager(ABC):
         Args:
             req_context: per-request context.
 
+        """
+        return
+
+    def report_demand(self, parent: ParentManager) -> None:
+        """Report demand seen outside serve_external_requests() to the parent.
+
+        Called after get_finished_jobs() and before the primary pins of the
+        finished jobs are released, so a demanded chunk is still cached.
         """
         return
 

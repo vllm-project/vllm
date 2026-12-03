@@ -225,6 +225,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             c.supports_divergent_local_hybrid_hits for c in self._connectors
         )
 
+    @property
+    def supports_transfer_polling(self) -> bool:
+        return bool(self._connectors) and all(
+            c.supports_transfer_polling for c in self._connectors
+        )
+
     @classmethod
     def supports_lookahead_block_hashes(
         cls, kv_transfer_config: "KVTransferConfig"
@@ -278,6 +284,19 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         ]
         return bool(children) and all(
             KVConnectorFactory.get_connector_class(c).only_restores_canonical_kv(c)
+            for c in children
+        )
+
+    @classmethod
+    def requests_sliding_window_replay(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        children = [
+            KVTransferConfig(**{"engine_id": kv_transfer_config.engine_id, **c})
+            for c in kv_transfer_config.kv_connector_extra_config.get("connectors", [])
+        ]
+        return bool(children) and all(
+            KVConnectorFactory.get_connector_class(c).requests_sliding_window_replay(c)
             for c in children
         )
 
