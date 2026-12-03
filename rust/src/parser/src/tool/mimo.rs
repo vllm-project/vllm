@@ -9,8 +9,8 @@ use super::{Result, StructuralTagBuilder, Tool, ToolParser, ToolParserOutput};
 const MIMO_CONFIG: QwenCoderConfig = QwenCoderConfig {
     parser_name: "MiMo",
     tool_call_start: "<tool_call>",
-    first_tool_call_start: "<tool_call>",
-    next_tool_call_start: "<tool_call>",
+    first_tool_call_framing: "",
+    next_tool_call_framing: "",
     tool_call_end: "</tool_call>",
     trim_parameter_newlines: false,
 };
@@ -21,9 +21,9 @@ pub struct MiMoToolParser {
 }
 
 impl ToolParser for MiMoToolParser {
-    fn create(tools: &[Tool], _tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>> {
+    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>> {
         Ok(Box::new(Self {
-            inner: Qwen3CoderToolParser::with_config(tools, MIMO_CONFIG),
+            inner: Qwen3CoderToolParser::with_config(tools, MIMO_CONFIG, tokenizer.as_ref()),
         }))
     }
 
