@@ -227,6 +227,18 @@ steps:
   commands:
     - pytest -v -s tests/kernels/moe/test_flashinfer_cutedsl_sm90_moe.py
 
+- label: ":nvidia: (B200) SoloSpec Fused Draft Kernels"
+  key: solospec-fused-kernel-test-b200
+  timeout_in_minutes: 20
+  device: b200-k8s
+  source_file_dependencies:
+  - csrc/solospec/
+  - vllm/models/nemotron_h/nvidia/
+  - tests/kernels/test_solospec_fused_kernels.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/kernels/test_solospec_fused_kernels.py
+
 - label: ":nvidia: (B200) DeepSeek V4 Kernels"
   key: deepseek-v4-kernel-test-b200
   automatic_shard: true

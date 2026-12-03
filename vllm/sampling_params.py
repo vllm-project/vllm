@@ -965,6 +965,42 @@ class SamplingParams(
         self._validate_structured_outputs(
             model_config, structured_outputs_config, tokenizer
         )
+        self._validate_spec_decode(speculative_config)
+
+    def _validate_spec_decode(
+        self,
+        speculative_config: SpeculativeConfig | None,
+    ) -> None:
+        if speculative_config is not None and speculative_config.tree_head is not None:
+            self._validate_tree_head()
+
+    def _validate_tree_head(self) -> None:
+        # The verify rows of a TreeFlash step are tree nodes, not a chain. Refused:
+        # processors that rebuild a row's prefix from the row order; logprobs (tree
+        # steps return none); `min_tokens`, `allowed_token_ids`, prompt logprobs (not
+        # validated). All logprobs pass with `max_tokens` 1: prefill steps compute them.
+        single_token = self.max_tokens == 1
+        unsupported = {
+            "presence_penalty": self.presence_penalty != 0.0,
+            "frequency_penalty": self.frequency_penalty != 0.0,
+            "repetition_penalty": self.repetition_penalty != 1.0,
+            "bad_words": bool(self.bad_words or self._bad_words_token_ids),
+            "min_tokens": self.min_tokens > 0,
+            "allowed_token_ids": bool(self.allowed_token_ids),
+            "logprobs": self.logprobs is not None and not single_token,
+            "prompt_logprobs": self.prompt_logprobs is not None and not single_token,
+            "prompt_logprob_token_ids": (
+                self.prompt_logprob_token_ids is not None and not single_token
+            ),
+            "logprob_token_ids": bool(self.logprob_token_ids) and not single_token,
+            "structured_outputs": self.structured_outputs is not None,
+            "thinking_token_budget": self.thinking_token_budget is not None,
+        }
+        if names := [name for name, is_set in unsupported.items() if is_set]:
+            raise VLLMValidationError(
+                "The following sampling parameters are not yet supported with "
+                f"TreeFlash speculative decoding: {', '.join(names)}."
+            )
 
     def _validate_logprobs(self, model_config: ModelConfig) -> None:
         max_logprobs = model_config.max_logprobs

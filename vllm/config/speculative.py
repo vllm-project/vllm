@@ -51,6 +51,8 @@ else:
 
 logger = init_logger(__name__)
 
+# The `tree_head` value of the tree head without a checkpoint.
+HEADLESS_TREE_HEAD = "headless"
 
 # Positional-encoding keys the draft must share with the target (#58080).
 # ``max_position_embeddings`` is deliberately excluded: shared drafts already
@@ -107,6 +109,7 @@ MTPModelTypes = Literal[
 NgramGPUTypes = Literal["ngram_gpu"]
 DFlashModelTypes = Literal["dflash"]
 DSparkModelTypes = Literal["dspark"]
+SoloSpecModelTypes = Literal["solospec"]
 EagleModelTypes = Literal[
     "eagle", "eagle3", "extract_hidden_states", MTPModelTypes, DFlashModelTypes
 ]
@@ -118,6 +121,7 @@ SpeculativeMethod = Literal[
     EagleModelTypes,
     NgramGPUTypes,
     DSparkModelTypes,
+    SoloSpecModelTypes,
 ]
 RejectionSampleMethod = Literal["standard", "synthetic", "block", "fly"]
 DraftSampleMethod = Literal["greedy", "probabilistic"]
@@ -700,6 +704,24 @@ class SpeculativeConfig:
     base-logit candidates. 0 disables the narrowing and scores the full
     vocabulary. Takes precedence over `xpress_topc` in the draft
     checkpoint's config, which is used when this is unset."""
+
+    tree_head: str | None = None
+    """Path to a TreeFlash tree-head checkpoint, or "headless" for a tree
+    built from the drafter's own rows and Markov tables of the request, with
+    no checkpoint. When set, the drafter proposes a draft tree of
+    num_speculative_tokens + 1 nodes (the pending token plus one node per
+    draft token) instead of a chain, the target verifies the tree in one
+    forward pass and drafts are accepted by sample-and-match.
+    num_speculative_tokens must equal the depth of the checkpoint. Only
+    supported for a Nemotron-H target on a GPU with compute capability 10.x or
+    12.x, a single running request and one of two drafters: method="dflash"
+    with a LiLiCorr draft model, or method="solospec"."""
+
+    tree_hedge_weight: float = Field(default=0.5, ge=0.0, le=1.0)
+    """Mixture weight w of the tree head's hedge, (1 - w) * q + w * M * c: q is
+    a candidate's head probability, c its share under the target sampler's
+    noise and M the probability mass of the kept candidates. A constant of the
+    head's training; only read with a tree_head checkpoint."""
 
     speculator_options: dict[str, Any] | None = None
     """Options for a custom speculator, interpreted by its `SpeculatorConfig`,
@@ -2058,7 +2080,42 @@ class SpeculativeConfig:
             )
 
         self.verify_equal_vocab_size_if_draft_model()
+        self._verify_tree_head()
         return self
+
+    def _verify_tree_head(self) -> None:
+        if self.tree_head is None:
+            return
+        requirements = {
+            # The drafters with a tree head.
+            "method='dflash' with a LiLiCorr draft model, or method='solospec'": (
+                self.method == "solospec"
+                or (
+                    self.method == "dflash"
+                    and "LiLiCorrDraftModel" in self.draft_model_config.architectures
+                )
+            ),
+            # The tree fills the verify rows of every step: the pending token
+            # plus one node per draft token. A node's root path is a bit set
+            # in an int32 (treeflash/tree.py): at most 31 nodes.
+            "num_speculative_tokens <= 30": self.num_speculative_tokens <= 30,
+            "enable_adaptive_verification=False": not self.enable_adaptive_verification,
+            "no num_speculative_tokens_per_batch_size": (
+                not self.uses_dynamic_speculative_decoding()
+            ),
+            # The tree nodes are one-hot drafts, and sample-and-match takes the
+            # place of the rejection sampler's acceptance test.
+            "draft_sample_method='greedy'": self.draft_sample_method == "greedy",
+            "rejection_sample_method='standard'": (
+                self.rejection_sample_method == "standard"
+            ),
+            f"an existing checkpoint file or {HEADLESS_TREE_HEAD!r}, got "
+            f"{self.tree_head!r}": (
+                self.tree_head == HEADLESS_TREE_HEAD or os.path.isfile(self.tree_head)
+            ),
+        }
+        if unmet := [name for name, met in requirements.items() if not met]:
+            raise ValueError(f"tree_head requires {'; '.join(unmet)}")
 
     def verify_equal_vocab_size_if_draft_model(self):
         if (

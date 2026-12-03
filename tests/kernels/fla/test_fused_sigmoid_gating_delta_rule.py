@@ -114,6 +114,7 @@ def test_fused_sigmoid_gating_delta_rule_update_non_spec(
 )
 @pytest.mark.parametrize("num_speculative_tokens", [1, 3])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("update_state", [True, False])
 def test_fused_sigmoid_gating_delta_rule_update_spec(
     tp_size: int,
     num_reqs: int,
@@ -124,6 +125,7 @@ def test_fused_sigmoid_gating_delta_rule_update_spec(
     beta_scale: float,
     num_speculative_tokens: int,
     dtype: torch.dtype,
+    update_state: bool,
 ) -> None:
     torch.set_default_device(DEVICE)
     set_random_seed(0)
@@ -182,6 +184,7 @@ def test_fused_sigmoid_gating_delta_rule_update_spec(
         use_qk_l2norm_in_kernel=True,
     )
 
+    ssm_state_before = ssm_state.clone()
     core_attn_out, last_recurrent_state = fused_sigmoid_gating_delta_rule_update(
         beta_scale=beta_scale,
         A_log=A_log,
@@ -197,9 +200,14 @@ def test_fused_sigmoid_gating_delta_rule_update_spec(
         cu_seqlens=cu_seqlens,
         num_accepted_tokens=num_accepted_tokens,
         use_qk_l2norm_in_kernel=True,
+        update_state=update_state,
     )
 
     torch.testing.assert_close(core_attn_out, core_attn_out_ref, atol=1e-2, rtol=1e-2)
-    torch.testing.assert_close(
-        last_recurrent_state, last_recurrent_state_ref, atol=1e-2, rtol=1e-2
-    )
+    if update_state:
+        torch.testing.assert_close(
+            last_recurrent_state, last_recurrent_state_ref, atol=1e-2, rtol=1e-2
+        )
+    else:
+        # A read-only pass gives the same output and stores nothing.
+        assert torch.equal(ssm_state, ssm_state_before)

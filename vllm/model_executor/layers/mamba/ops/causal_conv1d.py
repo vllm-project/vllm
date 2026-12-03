@@ -804,6 +804,7 @@ def _causal_conv1d_update_kernel(
     SILU_ACTIVATION: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     IS_SPEC_DECODING: tl.constexpr,
+    UPDATE_STATE: tl.constexpr,
     NP2_STATELEN: tl.constexpr,
     HAS_NULL_BLOCK: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -948,7 +949,10 @@ def _causal_conv1d_update_kernel(
         idx_tokens * stride_conv_state_tok
     )[:, None]
     mask = (idx_tokens < state_len)[:, None] & (idx_feats < dim)[None, :]
-    tl.store(conv_state_ptrs_target, new_conv_state, mask)
+    # The outputs below come from the state loaded in STEP 1, so a read-only
+    # pass can skip the store.
+    if UPDATE_STATE:
+        tl.store(conv_state_ptrs_target, new_conv_state, mask)
 
     # STEP 3: init accumulator
     if HAS_BIAS:
@@ -1130,6 +1134,7 @@ def causal_conv1d_update(
     null_block_id: int = NULL_BLOCK_ID,
     validate_data=False,
     out: torch.Tensor | None = None,
+    update_state: bool = True,
 ):
     """x: Input tensor which can take the following shapes:
 
@@ -1164,6 +1169,8 @@ def causal_conv1d_update(
             indices 0 and 3
     out: optional output tensor with the same shape as `x`. When omitted,
         the input is overwritten.
+    update_state: whether to store the advanced conv_state. A read-only pass
+        computes the same outputs and leaves conv_state as it was.
     """
     if validate_data:
         assert null_block_id is not None
@@ -1285,6 +1292,7 @@ def causal_conv1d_update(
         SILU_ACTIVATION=activation in ["silu", "swish"],
         IS_VARLEN=query_start_loc is not None,
         IS_SPEC_DECODING=num_accepted_tokens is not None,
+        UPDATE_STATE=update_state,
         NP2_STATELEN=np2_statelen,
         HAS_NULL_BLOCK=null_block_id is not None,
         BLOCK_N=256,

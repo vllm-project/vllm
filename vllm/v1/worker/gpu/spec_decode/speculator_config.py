@@ -21,6 +21,9 @@ if TYPE_CHECKING:
     from transformers import PreTrainedConfig
 
     from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
+    from vllm.model_executor.layers.fused_moe.router.fused_moe_router import (
+        FusedMoERouter,
+    )
 
 _PKG = "vllm.v1.worker.gpu.spec_decode"
 
@@ -135,6 +138,19 @@ class SpeculatorConfig:
     @property
     def uses_aux_hidden_states(self) -> bool:
         """Whether the target must also output intermediate hidden states."""
+        return False
+
+    @property
+    def replayssm_draft_state_blocks(self) -> int:
+        """Mamba state blocks that each request reserves for the draft pass
+        when the target runs ReplaySSM, which itself reserves none."""
+        return 0
+
+    def routes_moe_in_draft(self, router: "FusedMoERouter") -> bool:
+        """Whether the speculator selects the experts of a target MoE layer
+        with this router itself, in its draft pass. Such a layer then uses an
+        expert kernel that takes the selected experts as an input, not one
+        that routes inside the kernel."""
         return False
 
     @property
@@ -370,6 +386,7 @@ _CONFIG_BY_METHOD: dict[str, str] = {
     "dflash": _builtin("dflash.config", "DFlashSpeculatorConfig"),
     "dspark": _builtin("dspark.config", "DSparkSpeculatorConfig"),
     "dfly": _builtin("dfly.config", "DFlySpeculatorConfig"),
+    "solospec": _builtin("solospec.config", "SoloSpecSpeculatorConfig"),
 }
 
 # Combined checkpoints need a model-specific transform before the draft's
@@ -379,6 +396,12 @@ _CONFIG_BY_TARGET_MODEL_TYPE: dict[str, dict[str, str]] = {
         "hy_v4": "vllm.models.hy_v4.dfly_config.HYV4DFlySpeculatorConfig",
         "hy_v4_flash": (
             "vllm.models.hy_v4_flash.dfly_config.HYV4FlashDFlySpeculatorConfig"
+        ),
+    },
+    # The draft pass of a Nemotron-H target runs its own draft forward.
+    "solospec": {
+        "nemotron_h": (
+            "vllm.models.nemotron_h.solospec_config.NemotronHSoloSpecSpeculatorConfig"
         ),
     },
 }

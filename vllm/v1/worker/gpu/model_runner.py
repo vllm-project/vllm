@@ -1763,6 +1763,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         else:
             sample_hidden_states = hidden_states[input_batch.logits_indices]
             logits = self.model_state.compute_sample_logits(sample_hidden_states)
+            if (
+                self.speculator is not None
+                and grammar_output is None
+                and self.masked_token_ids is None
+            ):
+                # Nothing below writes to these logits: sampling reads them
+                # or copies them.
+                self.speculator.observe_target_logits(logits)
 
         if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))

@@ -545,6 +545,70 @@ def test_selective_state_update_with_num_accepted_tokens(
             assert torch.allclose(state[dst_slot], state_ref, rtol=rtol, atol=atol)
 
 
+@pytest.mark.skipif(
+    current_platform.is_cpu(),
+    reason="The CPU kernel has no multi-token update with separate destinations.",
+)
+def test_selective_state_update_without_destinations_stores_nothing():
+    """A multi-token update with no destination slot reads each sequence's
+    initial state, gives the output of a storing update, and changes no state."""
+    set_random_seed(0)
+    batch_size, seq_len, dim, dstate = 3, 4, 2048, 16
+    total_tokens = batch_size * seq_len
+    cu_seqlens = torch.arange(
+        0, total_tokens + 1, seq_len, dtype=torch.int32, device=DEVICE
+    )
+    num_accepted_tokens = torch.tensor([1, 2, 4], device=DEVICE)
+
+    state = torch.randn(30, dim, dstate, device=DEVICE)
+    state_before = state.clone()
+    state_batch_indices = torch.full(
+        (batch_size, seq_len), NULL_BLOCK_ID, dtype=torch.int32, device=DEVICE
+    )
+    for seq_idx in range(batch_size):
+        column = num_accepted_tokens[seq_idx].item() - 1
+        state_batch_indices[seq_idx, column] = 1 + seq_idx
+    no_destinations = torch.full_like(state_batch_indices, NULL_BLOCK_ID)
+    destinations = torch.arange(
+        10, 10 + total_tokens, dtype=torch.int32, device=DEVICE
+    ).view(batch_size, seq_len)
+
+    x = torch.randn(total_tokens, dim, device=DEVICE)
+    dt = torch.randn(total_tokens, dim, device=DEVICE)
+    dt_bias = torch.rand(dim, device=DEVICE) - 4.0
+    A = -torch.rand(dim, dstate, device=DEVICE) - 1.0
+    B = torch.randn(total_tokens, dstate, device=DEVICE)
+    C = torch.randn(total_tokens, dstate, device=DEVICE)
+    D = torch.randn(dim, device=DEVICE)
+
+    def update(dst_state_batch_indices):
+        out = torch.empty_like(x)
+        selective_state_update(
+            state,
+            x,
+            dt,
+            A,
+            B,
+            C,
+            D=D,
+            dt_bias=dt_bias,
+            dt_softplus=True,
+            out=out,
+            cu_seqlens=cu_seqlens,
+            state_batch_indices=state_batch_indices,
+            dst_state_batch_indices=dst_state_batch_indices,
+            num_accepted_tokens=num_accepted_tokens,
+        )
+        return out
+
+    out = update(no_destinations)
+    assert torch.equal(state, state_before)
+
+    out_ref = update(destinations)
+    assert torch.equal(out, out_ref)
+    assert not torch.equal(state, state_before)
+
+
 @pytest.mark.parametrize("itype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("has_z", [False, True])
 @pytest.mark.parametrize("dstate", [16, 64])
