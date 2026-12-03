@@ -28,7 +28,13 @@ class AsyncScheduler(Scheduler):
         )
         for req_id in scheduler_output.num_scheduled_tokens:
             request = self.requests[req_id]
-            if request.is_prefill_chunk:
+            # A repair-only step schedules no output for its request: the step returns
+            # the repair verdict from execute_model instead of sampled tokens, so a
+            # reserved output placeholder would never be filled and the batch-queue
+            # step would trip its None check.
+            if request.is_prefill_chunk or req_id in (
+                scheduler_output.repair_works or ()
+            ):
                 continue
 
             # The request will generate num_sampled_tokens_per_step new tokens
