@@ -2325,8 +2325,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # FP8 MoE with the TritonOrCutlassExperts backend runs batches of at most
     # this many tokens on Triton and larger ones on CUTLASS. Unset picks a
-    # per-device default: 1024 on SM120, 8192 on SM121 (DGX Spark), 32 on other
-    # GPUs from SM100 on. Set to 0 to always use CUTLASS.
+    # per-device default (see `_triton_max_tokens()`). Set to 0 to always use
+    # CUTLASS.
     "VLLM_TRITON_OR_CUTLASS_MOE_MAX_TRITON_TOKENS": lambda: maybe_convert_int(
         os.getenv("VLLM_TRITON_OR_CUTLASS_MOE_MAX_TRITON_TOKENS")
     ),

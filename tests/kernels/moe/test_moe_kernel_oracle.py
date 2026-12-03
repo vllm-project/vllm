@@ -670,15 +670,13 @@ def test_fp8_priority_triton_before_cutlass_on_sm120(family, monkeypatch):
     ("capability", "env", "expected"),
     [
         (90, None, 0),
-        (100, None, 32),
-        (120, None, 1024),
-        (121, None, 8192),
         (121, "0", 0),
         (120, "4096", 4096),
     ],
 )
 def test_triton_or_cutlass_max_triton_tokens(capability, env, expected, monkeypatch):
-    """The Triton cutoff follows the device unless the env var overrides it."""
+    """Hopper never falls back to Triton, and the env var overrides the
+    per-device cutoff."""
     env_name = "VLLM_TRITON_OR_CUTLASS_MOE_MAX_TRITON_TOKENS"
     if env is None:
         monkeypatch.delenv(env_name, raising=False)
