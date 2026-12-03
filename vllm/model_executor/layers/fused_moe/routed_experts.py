@@ -243,7 +243,6 @@ class RoutedExperts(PluggableLayer):
         if loader is not None and loader.stages_shared_experts:
             loader.create_staging(self, params_dtype, weight_loader=self.weight_loader)
 
-        self.lora_base_layer_prefix = ""
         self._flag_padding_for_reload()
 
     def _flag_padding_for_reload(self) -> None:
@@ -1035,20 +1034,13 @@ class RoutedExperts(PluggableLayer):
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterable[str]:
-        # Checkpoint names do not depend on LoRA wrapping: match plain names
-        # and drop PEFT's `base_layer` segment from incoming ones.
-        prefix = self.lora_base_layer_prefix
-        expert_mapping = [
-            (param, weight.replace(prefix, "") if prefix else weight, expert, shard)
-            for param, weight, expert, shard in self.get_expert_mapping(
-                include_fused=True
-            )
-        ]
+        expert_mapping = self.get_expert_mapping(include_fused=True)
         mapping_by_expert = _index_expert_mapping(expert_mapping)
         quant_method = getattr(self, "quant_method", None)
         source_method = getattr(quant_method, "requantization_source", None)
 
         for expert_name, loaded_weight in weights:
+            # checkpoint names do not depend on LoRA wrapping; accept PEFT's too
             qual_name = f"{self.layer_name}.{expert_name.replace('.base_layer.', '.')}"
             expert_key = qual_name.partition("experts.")[2].partition(".")[0]
             named_expert = (
@@ -1173,7 +1165,6 @@ class RoutedExperts(PluggableLayer):
             num_experts=moe_config.num_logical_experts + num_fused_shared_experts,
             num_redundant_experts=num_redundant_experts,
             routed_experts_prefix="",
-            lora_base_layer_prefix=self.lora_base_layer_prefix,
             include_fused=include_fused,
             is_gated=moe_config.is_act_and_mul,
         )

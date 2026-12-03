@@ -620,7 +620,6 @@ class TestLoadWeightsExpertMapping:
         mapping = self._mapping(
             projs,
             num_redundant_experts=4,
-            lora_base_layer_prefix=lora_prefix,
             is_gated=projs[2] is not None,
         )
         for logical_id, physical_ids in [(1, (1, 17)), (10, (10,))]:
@@ -650,9 +649,7 @@ class TestLoadWeightsExpertMapping:
     def test_per_expert_fused_gate_up_keeps_both_halves(
         self, projs, fused_name, lora_prefix
     ):
-        mapping = self._mapping(
-            projs, num_redundant_experts=4, lora_base_layer_prefix=lora_prefix
-        )
+        mapping = self._mapping(projs, num_redundant_experts=4)
         weight = torch.arange(12).reshape(4, 3)
         calls = self._load(mapping, [(f"1.{fused_name}.{lora_prefix}weight", weight)])
         assert [call[:3] for call in calls] == [

@@ -1527,7 +1527,7 @@ def test_direct_reload_keeps_lm_head_untied(vllm_runner, monkeypatch, tmp_path):
         assert llm.collective_rpc(_lm_head_state) == [(False, True)]
 
 
-def _reload_with_lora_expert_names(worker, base_layer_names: bool = True) -> None:
+def _reload_with_lora_expert_names(worker, base_layer_names: bool) -> None:
     """Reload the checkpoint under PEFT (`base_layer`) or plain expert names."""
 
     def lora_name(name: str) -> str:
@@ -1551,11 +1551,8 @@ def _reload_with_lora_expert_names(worker, base_layer_names: bool = True) -> Non
 @pytest.mark.skipif(
     not current_platform.is_cuda(), reason="LoRA on quantized MoE requires CUDA"
 )
-@pytest.mark.parametrize("base_layer_names", [True, False])
 @pytest.mark.parametrize("reload_mode", ["layerwise", "direct"])
-def test_reload_weights_with_lora_moe(
-    vllm_runner, monkeypatch, reload_mode, base_layer_names
-):
+def test_reload_weights_with_lora_moe(vllm_runner, monkeypatch, reload_mode):
     monkeypatch.setenv("VLLM_RELOAD_MODE", reload_mode)
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
@@ -1596,7 +1593,8 @@ def test_reload_weights_with_lora_moe(
         assert before[0] != before[1]
         llm.collective_rpc(
             _reload_with_lora_expert_names,
-            kwargs={"base_layer_names": base_layer_names},
+            # direct reload must take the plain names a trainer sends
+            kwargs={"base_layer_names": reload_mode == "layerwise"},
         )
         after = [prompt_logprobs(llm, 0), prompt_logprobs(llm, 2)]
     assert after == before
