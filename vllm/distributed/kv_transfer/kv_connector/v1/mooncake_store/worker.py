@@ -66,14 +66,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     AttentionStoreLayout,
     KeyMetadata,
     LayerRangeObjects,
-    LayerRangeStoreLayout,
     MambaStoreLayout,
     PoolKey,
     RankLocalStoreLayout,
     StoreLayout,
     StoreShardId,
     TokenMajorStoreLayout,
-    group_compact_kernel_blocks,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
     LOOKUP_MSG,
@@ -96,7 +94,6 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import get_ip, make_zmq_socket
-from vllm.utils.torch_utils import is_non_overlapping_and_dense
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -182,21 +179,18 @@ def _layer_range_index(layer_ranges: Sequence[tuple[int, int]], layer: int) -> i
 def _group_range_objects(
     metadata: KeyMetadata,
     group: KVCacheGroup,
-    layer_ranges: tuple[tuple[int, int], ...] | None,
+    layer_ranges: Sequence[tuple[int, int]],
     draft_layers: frozenset[str],
     range_namespace: Callable[[Sequence[KVCacheSpec]], str] | None = None,
-) -> LayerRangeObjects | None:
+) -> LayerRangeObjects:
     """One Store object per layer range holding some of the group's layers
-    (none if the group has no layers on this stage), or None without layer
-    ranges.
+    (none if the group has no layers on this stage).
 
     Draft layers belong to the last range. Within an object, layers are
     ordered by KV cache spec in order of first appearance, then in group
     order. `range_namespace` maps a range's layer specs to its namespace; by
     default every range uses `metadata`'s.
     """
-    if layer_ranges is None:
-        return None
     specs = group.kv_cache_specs
     last_range = len(layer_ranges) - 1
     range_layers: dict[int, dict[KVCacheSpec, list[str]]] = {}
@@ -2069,7 +2063,7 @@ class MooncakeStoreWorker:
     ) -> tuple[tuple[int, int], ...] | None:
         """Layer ranges this PP stage stores as separate objects: those of
         `store_pp_size`, by default the stage's own layers. None when the
-        Store layout keeps one object per group, keyed by the stage's layers.
+        Store TP layout keeps one object per group, keyed by the stage's layers.
         """
         store_pp_size = extra_config.get("store_pp_size")
         boundaries = (
@@ -2082,9 +2076,7 @@ class MooncakeStoreWorker:
         )
         plan = plans[0] if plans else None
         fallback_reason: str | None = None
-        if self._kv_cache_config.hisparse_host_num_blocks is not None:
-            fallback_reason = "HiSparse host cache registration is per group"
-        elif plans is not None and len(self._kv_cache_groups) != 1:
+        if plans is not None and len(self._kv_cache_groups) != 1:
             fallback_reason = "Store TP sharing has several KV cache groups"
         elif plan is not None and not issubclass(plan.layout_cls, AttentionStoreLayout):
             fallback_reason = "the Store TP layout is not an attention layout"
@@ -2138,22 +2130,21 @@ class MooncakeStoreWorker:
                     ),
                 )
                 range_objects = _group_range_objects(
-                    group_metadata, group, layer_ranges, draft_layers
+                    group_metadata,
+                    group,
+                    layer_ranges or (metadata.layer_range,),
+                    draft_layers,
                 )
                 token_dbs.append(
                     ChunkedTokenDatabase(
                         group_metadata,
                         group.block_size,
                         hash_block_size=hash_block_size,
-                        store_layout=(
-                            LayerRangeStoreLayout(
-                                group_metadata,
-                                group.block_size,
-                                hash_block_size,
-                                range_objects,
-                            )
-                            if range_objects is not None
-                            else None
+                        store_layout=RankLocalStoreLayout(
+                            group_metadata,
+                            group.block_size,
+                            hash_block_size,
+                            range_objects,
                         ),
                     )
                 )
@@ -2189,12 +2180,16 @@ class MooncakeStoreWorker:
                     tp_rank=plan.tp_rank,
                     layer_specs=cast(tuple[AttentionSpec, ...], plan.layer_specs),
                     store_chunk_size=plan.store_chunk_size,
-                    range_objects=_group_range_objects(
-                        group_metadata,
-                        group,
-                        layer_ranges,
-                        draft_layers,
-                        functools.partial(self._store_tp_range_namespace, plan),
+                    range_objects=(
+                        _group_range_objects(
+                            group_metadata,
+                            group,
+                            layer_ranges,
+                            draft_layers,
+                            functools.partial(self._store_tp_range_namespace, plan),
+                        )
+                        if layer_ranges is not None
+                        else None
                     ),
                 )
             else:
@@ -2358,8 +2353,6 @@ class MooncakeStoreWorker:
             assert isinstance(v, torch.Tensor | list)
             return [v] if isinstance(v, torch.Tensor) else v
 
-        self.num_blocks = self._kv_cache_config.num_blocks
-        use_group_regions = self._kv_cache_config.hisparse_host_num_blocks is not None
         register_kv = not self._reuse_pd_transfer_engine
         if not register_kv:
             logger.info(
@@ -2367,172 +2360,61 @@ class MooncakeStoreWorker:
                 "MooncakeConnector already registered the device buffers."
             )
 
-        if not use_group_regions:
-            store_layer_names = {
-                layer_name
-                for group in self._kv_cache_groups
-                for layer_name in group.layer_names
-            }
-            seen_storage_ptrs: set[int] = set()
+        tp_shared = self.store_tp_size is not None
+        cache_by_layer = {
+            name: _layer_views(cache) for name, cache in kv_caches.items()
+        }
+        # Address of each registered region -> whether it is host memory.
+        regions: dict[int, bool] = {}
+        for group_id, (group, db) in enumerate(
+            zip(self._kv_cache_groups, self.token_dbs, strict=True)
+        ):
+            group_views = [
+                (name, views[:1] if tp_shared else views)
+                for name in group.layer_names
+                if (views := cache_by_layer.get(name)) is not None
+            ]
+            if tp_shared and len(group_views) != len(group.layer_names):
+                raise ValueError(
+                    f"Missing KV cache tensors for TP-shared cache group {group_id}"
+                )
+            group_tensors = [cache for _, views in group_views for cache in views]
+            for cache in group_tensors:
+                # A host cache is registered as its own view of the host pool.
+                if group.host_resident:
+                    addr, length = cache.data_ptr(), cache.nbytes
+                else:
+                    storage = cache.untyped_storage()
+                    addr, length = storage.data_ptr(), storage.nbytes()
+                if addr in regions:
+                    continue
+                regions[addr] = group.host_resident
+                if not register_kv:
+                    continue
+                if (ret := self.store.register_buffer(addr, length)) != 0:
+                    raise RuntimeError(
+                        f"Mooncake register_buffer failed for {addr:#x} "
+                        f"len {length}: {ret}"
+                    )
+                if not group.host_resident:
+                    self._device_regions[addr] = length
+            num_blocks = self._kv_cache_config.pool_num_blocks(int(group.host_resident))
             # Kernel-block views: RankLocalStoreLayout groups them itself,
             # after checking that each manager block is one gapless byte run.
-            cache_by_layer = {
-                layer_name: _layer_views(cache)
-                for layer_name, cache in kv_caches.items()
-                if layer_name in store_layer_names
-            }
-            cache_tensors = [
-                cache for views in cache_by_layer.values() for cache in views
-            ]
-            for cache in cache_tensors:
-                cache_storage = cache.untyped_storage()
-                base_addr = cache_storage.data_ptr()
-                if base_addr in seen_storage_ptrs:
-                    continue
-                seen_storage_ptrs.add(base_addr)
-                region_len = cache_storage.nbytes()
-                if register_kv:
-                    ret = self.store.register_buffer(base_addr, region_len)
-                    if ret != 0:
-                        logger.error(
-                            "register_buffer failed for addr %#x len %d: %d",
-                            base_addr,
-                            region_len,
-                            ret,
-                        )
-                    else:
-                        self._device_regions[base_addr] = region_len
-            for group_id, (group, db) in enumerate(
-                zip(self._kv_cache_groups, self.token_dbs, strict=True)
-            ):
-                tp_shared = self.store_tp_size is not None
-                group_views = [
-                    (name, views[:1] if tp_shared else views)
-                    for name in group.layer_names
-                    if (views := cache_by_layer.get(name)) is not None
+            if not isinstance(db.store_layout, RankLocalStoreLayout):
+                group_tensors = [
+                    group_kernel_blocks(cache, num_blocks) for cache in group_tensors
                 ]
-                if tp_shared and len(group_views) != len(group.layer_names):
-                    raise ValueError(
-                        f"Missing KV cache tensors for TP-shared cache group {group_id}"
-                    )
-                group_tensors = [cache for _, views in group_views for cache in views]
-                if not group_tensors and not isinstance(
-                    db.store_layout, LayerRangeStoreLayout
-                ):
-                    group_tensors = cache_tensors
-                if not isinstance(db.store_layout, RankLocalStoreLayout):
-                    group_tensors = [
-                        group_kernel_blocks(cache, self.num_blocks)
-                        for cache in group_tensors
-                    ]
-                db.store_layout.register_kv_caches(
-                    group_tensors,
-                    self.num_blocks,
-                    layer_names=[name for name, views in group_views for _ in views],
-                )
-
-        registered_buffers: dict[int, int] = {}
-        num_host_segments = 0
-        num_device_segments = 0
-
-        for group, db in zip(self._kv_cache_groups, self.token_dbs, strict=True):
-            if not use_group_regions:
-                continue
-            missing_layers = [
-                layer_name
-                for layer_name in group.layer_names
-                if layer_name not in kv_caches
-            ]
-            if missing_layers:
-                raise ValueError(
-                    f"Missing transferable KV caches for layers: {missing_layers}"
-                )
-            group_caches = [
-                (layer_name, kv_caches[layer_name]) for layer_name in group.layer_names
-            ]
-
-            seen_group_ptrs: set[int] = set()
-            addrs: list[int] = []
-            block_lens: list[int] = []
-            for layer_name, value in group_caches:
-                cache = _layer_views(value)[0]
-                is_host_resident = group.host_resident
-                if is_host_resident:
-                    num_blocks = self._kv_cache_config.hisparse_host_num_blocks
-                    assert num_blocks is not None
-                else:
-                    num_blocks = self._kv_cache_config.num_blocks
-                cache, block_compact = group_compact_kernel_blocks(cache, num_blocks)
-                cache_storage = cache.untyped_storage()
-                if is_host_resident:
-                    base_addr = cache.data_ptr()
-                    region_len = cache.nbytes
-                else:
-                    base_addr = cache_storage.data_ptr()
-                    region_len = cache_storage.nbytes()
-                if region_len % num_blocks != 0:
-                    raise ValueError(
-                        f"KV cache region for {layer_name} has size {region_len}, "
-                        f"which is not divisible by its {num_blocks} blocks."
-                    )
-
-                registered_len = registered_buffers.get(base_addr)
-                if registered_len is None:
-                    if register_kv:
-                        ret = self.store.register_buffer(base_addr, region_len)
-                        if ret != 0:
-                            mem_kind = "host" if is_host_resident else "device"
-                            raise RuntimeError(
-                                "Mooncake register_buffer failed for addr "
-                                f"{base_addr:#x} len {region_len} ({mem_kind}): {ret}"
-                            )
-                        if not is_host_resident:
-                            self._device_regions[base_addr] = region_len
-                    registered_buffers[base_addr] = region_len
-                elif registered_len != region_len:
-                    raise ValueError(
-                        f"KV cache views at {base_addr:#x} expose inconsistent "
-                        f"region sizes: {registered_len} and {region_len}."
-                    )
-
-                regions: list[tuple[int, int]] = []
-                if not block_compact:
-                    for head_idx in range(cache.shape[1]):
-                        head_cache = cache[:, head_idx]
-                        assert is_non_overlapping_and_dense(head_cache[0])
-                        regions.append(
-                            (
-                                head_cache.data_ptr(),
-                                head_cache.stride(0) * head_cache.element_size(),
-                            )
-                        )
-                elif cache.stride(0) * cache.element_size() * num_blocks == region_len:
-                    regions.append((base_addr, region_len // num_blocks))
-                else:
-                    regions.append(
-                        (cache.data_ptr(), cache.stride(0) * cache.element_size())
-                    )
-
-                for region_addr, block_len in regions:
-                    if region_addr in seen_group_ptrs:
-                        continue
-                    seen_group_ptrs.add(region_addr)
-                    addrs.append(region_addr)
-                    block_lens.append(block_len)
-                    if is_host_resident:
-                        num_host_segments += 1
-                    else:
-                        num_device_segments += 1
-
-            db.set_kv_caches_base_addr(addrs)
-            db.set_block_len(block_lens)
-
+            db.store_layout.register_kv_caches(
+                group_tensors,
+                num_blocks,
+                layer_names=[name for name, views in group_views for _ in views],
+            )
         logger.info(
-            "Registered KV caches: num_groups=%d, num_segments=%d (host=%d, device=%d)",
+            "Registered KV caches: num_groups=%d, num_regions=%d (host=%d)",
             len(self.token_dbs),
-            num_host_segments + num_device_segments,
-            num_host_segments,
-            num_device_segments,
+            len(regions),
+            sum(regions.values()),
         )
 
         # Start transfer threads
