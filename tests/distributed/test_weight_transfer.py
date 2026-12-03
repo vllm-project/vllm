@@ -2349,7 +2349,7 @@ class TestTrainerClients:
         """The server defaults to `abort`, so the mode must reach it."""
         captured: dict = {}
 
-        def fake_post(self, path, json=None, params=None):
+        def fake_post(self, path, json=None, params=None, wait_forever=False):
             captured.update(path=path, params=params)
 
         monkeypatch.setattr(HTTPVLLMWeightSyncClient, "_post", fake_post)

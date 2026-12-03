@@ -241,18 +241,18 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         # Resumed at the end of the `try` (so a failed resume still frees the
         # communicator) or, on failure, in the `finally`.
         pause = ExitStack()
-        pause.enter_context(self._pause_for_init())
-        if self.is_sender:
-            executor = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="m2n-weight-sync"
-            )
-            init_future = executor.submit(
-                self.client.init_weight_transfer_engine,
-                self._worker_init_info(init_info),
-            )
         handle = None
         group = None
         try:
+            pause.enter_context(self._pause_for_init())
+            if self.is_sender:
+                executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="m2n-weight-sync"
+                )
+                init_future = executor.submit(
+                    self.client.init_weight_transfer_engine,
+                    self._worker_init_info(init_info),
+                )
             reservation = init_info.listen_socket
             try:
                 metadata_group = stateless_init_metadata_group(

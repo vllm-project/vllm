@@ -94,8 +94,11 @@ class HTTPVLLMWeightSyncClient:
     def pause_generation(
         self, mode: "PauseMode" = "keep", clear_cache: bool = True
     ) -> None:
+        # "wait" drains in-flight requests, which can take arbitrarily long.
         self._post(
-            "pause", params={"mode": mode, "clear_cache": str(clear_cache).lower()}
+            "pause",
+            params={"mode": mode, "clear_cache": str(clear_cache).lower()},
+            wait_forever=mode == "wait",
         )
 
     def resume_generation(self) -> None:
