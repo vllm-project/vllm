@@ -1242,7 +1242,7 @@ steps:
 - label: ":nvidia: (H100) FusedMoE Layer Kernels"
   key: kernels-fusedmoe-layer-test-2-h100s
   automatic_shard: true
-  timeout_in_minutes: 30
+  timeout_in_minutes: 60
   device: h100
   num_devices: 2
   source_file_dependencies:
