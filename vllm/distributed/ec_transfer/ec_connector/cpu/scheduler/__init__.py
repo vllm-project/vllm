@@ -163,6 +163,7 @@ class ECCPUScheduler:
                 block_size_bytes=self._region.block_size_bytes,
                 total_size_bytes=self._region.num_blocks
                 * self._region.block_size_bytes,
+                region=self._region.blocks,
             )
         if name == "moriio":
             from vllm import envs
@@ -847,5 +848,11 @@ class ECCPUScheduler:
             try:
                 self._region_in_use = self._data.region_in_use()
             except Exception:
-                logger.debug("ec: region_in_use check failed", exc_info=True)
+                # Fail closed: if we cannot confirm the region is idle, keep it
+                # mapped until exit so an in-flight RDMA write cannot fault.
+                self._region_in_use = True
+                logger.warning(
+                    "ec: region_in_use check failed; keeping region mapped",
+                    exc_info=True,
+                )
             self._data = None

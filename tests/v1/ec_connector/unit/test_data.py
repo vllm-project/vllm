@@ -258,6 +258,103 @@ def test_post_read_calls_make_prepped_xfer_and_transfer():
     assert handle == 999
 
 
+def test_post_read_skips_transfer_and_retries_if_lease_expires_during_prep(monkeypatch):
+    """If the monotonic clock crosses the producer pin lease during
+    make_prepped_xfer(), NixlDataTransport.post_read() must release the
+    unsubmitted handle without calling transfer(), and ConsumerSession must
+    mark the attempt retryable."""
+    import msgspec
+
+    from vllm.distributed.ec_transfer.ec_connector.cpu.session import (
+        PRODUCER_PIN_LEASE_S,
+        ConsumerSession,
+    )
+
+    clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+
+    nixl = _make_nixl_mock(prep_side_effect=[77, 88])
+
+    def slow_make_prepped_xfer(*args, **kwargs):
+        clock[0] = 1000.0 + PRODUCER_PIN_LEASE_S + 1.5
+        return 42
+
+    nixl.make_prepped_xfer.side_effect = slow_make_prepped_xfer
+    t = _make_transport(nixl)
+
+    session = ConsumerSession(
+        addr=("127.0.0.1", 1),
+        zmq_conn=MagicMock(),
+        transport=MagicMock(),
+        data=t,
+        compat_hash="hash-abc",
+    )
+    session.start_xfer("h1", [0, 1], deadline=clock[0] + PRODUCER_PIN_LEASE_S)
+
+    clock[0] = 1000.0 + PRODUCER_PIN_LEASE_S - 0.5
+    raw_ack = msgspec.msgpack.encode(
+        XferAck(
+            mm_hash="h1",
+            status=XferStatus.OK,
+            session_id=session._session_id,
+            request_id=1,
+            src_block_indices=[2, 3],
+            agent_metadata=b"meta",
+            mem_descriptor=serialize_region_layout((0, 4, 64, 0)),
+        )
+    )
+    session.poll([raw_ack], clock[0])
+
+    nixl.make_prepped_xfer.assert_called_once()
+    nixl.transfer.assert_not_called()
+    nixl.release_xfer_handle.assert_called_once_with(42)
+    results = session.take_results()
+    assert "h1" in results.retryable
+    assert not results.tombstoned
+    assert not results.completed
+    assert not session.has_in_flight()
+
+
+def test_moriio_post_read_skips_batch_read_if_deadline_expires_during_uid_alloc(
+    fake_mori, monkeypatch
+):
+    """If allocate_transfer_uid() crosses the lease deadline,
+    MoRIIODataTransport.post_read() must return None without calling
+    batch_read()."""
+    clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+
+    producer = _transport("enc", 7)
+    consumer = _transport("dec", 0)
+    try:
+        agent = consumer.add_remote_peer(
+            producer.get_agent_metadata(), producer.get_mem_descriptor()
+        )
+        session = consumer._peers[agent].session
+        called = []
+        orig_batch_read = session.batch_read
+
+        def spy_batch_read(*args, **kwargs):
+            called.append(args)
+            return orig_batch_read(*args, **kwargs)
+
+        session.batch_read = spy_batch_read
+
+        def slow_uid():
+            clock[0] = 1030.0
+            return 123
+
+        consumer._engine.allocate_transfer_uid = slow_uid
+        handle = consumer.post_read(
+            [0], agent, [0], notif_msg=b"s:1:h1", deadline=1030.0
+        )
+        assert handle is None
+        assert called == []
+    finally:
+        consumer.deregister()
+        producer.deregister()
+
+
 # ── release_xfer_handle / deregister ─────────────────────────────────────────
 
 
@@ -265,6 +362,174 @@ def test_release_xfer_handle_swallows_exceptions():
     t = _make_transport()
     t._nixl.release_xfer_handle.side_effect = RuntimeError("stale")
     t.release_xfer_handle(42)  # must not raise
+
+
+def test_nixl_in_flight_release_defers_until_terminal_and_quarantines():
+    """While check_xfer_state() reports 'PROC', release_xfer_handle() must not
+    call NIXL's release (protecting NIXL <= 1.5.2/UCX where releasing an active
+    handle can silently succeed while RDMA keeps writing), and must keep target
+    blocks quarantined until NIXL reaches a confirmed terminal state."""
+    from vllm.distributed.ec_transfer.ec_connector.cpu.session import (
+        _CONSUMER_QUARANTINE_TIMEOUT_S,
+    )
+
+    nixl = _make_nixl_mock(prep_side_effect=[77, 88])
+    nixl.make_prepped_xfer.return_value = 42
+    nixl.check_xfer_state.return_value = "PROC"
+    t = _make_transport(nixl)
+    agent = t.add_remote_peer(b"meta", serialize_region_layout((0, 4, 64, 0)))
+
+    xfer = ConsumerXfer(
+        mm_hash="h1",
+        block_indices=[0, 1],
+        addr=("127.0.0.1", 1),
+        deadline=time.monotonic() + 60,
+        data=t,
+        consumer_session_id="sess-1",
+    )
+    assert xfer.handle_ack(
+        XferAck(
+            mm_hash="h1",
+            status=XferStatus.OK,
+            session_id="sess-1",
+            request_id=1,
+            src_block_indices=[2, 3],
+            agent_metadata=b"meta",
+            mem_descriptor=b"desc",
+        ),
+        agent,
+    )
+
+    # Read times out -> enters quarantine.
+    t0 = time.monotonic() + 9999
+    assert xfer.poll(t0) == XferState.QUARANTINED
+
+    # Quarantine deadline expires while PROC: NIXL release is deferred and
+    # blocks stay held even when NIXL's release_xfer_handle would not raise.
+    t1 = t0 + _CONSUMER_QUARANTINE_TIMEOUT_S + 1
+    assert xfer.poll(t1) == XferState.QUARANTINED
+    nixl.release_xfer_handle.assert_not_called()
+    assert t.xfer_in_flight(42)
+    assert xfer.poll(t1 + 1) == XferState.QUARANTINED
+
+    # Once NIXL reaches a terminal state, deferred release runs and xfer settles.
+    nixl.check_xfer_state.return_value = "DONE"
+    assert xfer.poll(t1 + 2) == XferState.SETTLED
+    assert not t.xfer_in_flight(42)
+    nixl.release_xfer_handle.assert_called_once_with(42)
+
+
+def test_nixl_check_xfer_state_error_fails_closed_for_quarantine():
+    """Status-query exceptions during release or parked-handle polling must
+    fail closed and keep the handle quarantined until a terminal state is
+    confirmed."""
+    nixl = _make_nixl_mock()
+    t = _make_transport(nixl)
+
+    # Case 1: check_xfer_state raises before release -> parked & in flight.
+    nixl.check_xfer_state.side_effect = RuntimeError("status query failed")
+    t.release_xfer_handle(42)
+    nixl.release_xfer_handle.assert_not_called()
+    assert t.xfer_in_flight(42)
+    assert t.region_in_use()
+
+    # Case 2: check_xfer_state raises after release_xfer_handle raises -> parked.
+    nixl.check_xfer_state.side_effect = ["DONE", RuntimeError("recheck failed")]
+    nixl.release_xfer_handle.side_effect = RuntimeError("release refused")
+    t.release_xfer_handle(43)
+    nixl.check_xfer_state.side_effect = RuntimeError("still failing")
+    assert t.xfer_in_flight(43)
+    assert t.region_in_use()
+
+    # Both clear once NIXL reports a confirmed terminal state.
+    nixl.check_xfer_state.side_effect = None
+    nixl.check_xfer_state.return_value = "DONE"
+    nixl.release_xfer_handle.side_effect = None
+    assert not t.xfer_in_flight(42)
+    assert not t.xfer_in_flight(43)
+    assert not t.region_in_use()
+
+
+def test_nixl_failed_release_on_terminal_handle_does_not_leak_parked():
+    nixl = _make_nixl_mock()
+    nixl.release_xfer_handle.side_effect = RuntimeError("already released")
+    nixl.check_xfer_state.return_value = "DONE"
+    t = _make_transport(nixl)
+
+    t.release_xfer_handle(42)
+    assert not t.xfer_in_flight(42)
+    assert not t.region_in_use()
+
+
+def test_nixl_deregister_keeps_region_and_mmap_alive_when_in_flight():
+    import vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl as nixl_mod
+    import vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region as esr_mod
+    from vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl import (
+        NixlDataTransport,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
+        ECSharedRegion,
+    )
+
+    nixl = _make_nixl_mock()
+    nixl.check_xfer_state.return_value = "PROC"
+    region = ECSharedRegion(
+        engine_id=str(uuid.uuid4()), num_blocks=4, block_size_bytes=64
+    )
+    mmap_ref = weakref.ref(region._mmap_obj)
+    with (
+        patch(f"{_NIXL_PATH}.NixlWrapper", return_value=nixl),
+        patch(f"{_NIXL_PATH}.nixl_agent_config", return_value=MagicMock()),
+    ):
+        t = NixlDataTransport(
+            "agent",
+            region.blocks.data_ptr(),
+            region.num_blocks,
+            region.block_size_bytes,
+            region.num_blocks * region.block_size_bytes,
+            region=region.blocks,
+        )
+    t._nixl = nixl
+
+    try:
+        t.release_xfer_handle(42)
+        assert t.region_in_use()
+
+        t.deregister()
+        # Memory must remain registered while the RDMA read is still running.
+        nixl.deregister_memory.assert_not_called()
+        assert t.region_in_use()
+        assert t in nixl_mod._UNSETTLED
+
+        region.cleanup(keep_mapping=t.region_in_use())
+        assert not os.path.exists(region._mmap_path)
+
+        # Drop all local references to both transport and region: _UNSETTLED
+        # (holding transport._region) and _KEPT_MAPPINGS must keep the mmap
+        # alive while RDMA may still write into it.
+        del t, region
+        gc.collect()
+        assert mmap_ref() is not None
+
+        # Once the transfer finishes, region_in_use() finishes deregistration
+        # automatically before returning False so the caller may safely unmap.
+        unsettled = [obj for obj in nixl_mod._UNSETTLED if obj._nixl is nixl]
+        assert len(unsettled) == 1
+        nixl.check_xfer_state.return_value = "DONE"
+        assert not unsettled[0].region_in_use()
+        nixl.deregister_memory.assert_called_once()
+        assert unsettled[0] not in nixl_mod._UNSETTLED
+        # Calling deregister() again afterwards is a safe no-op.
+        unsettled[0].deregister()
+        nixl.deregister_memory.assert_called_once()
+    finally:
+        for obj in list(nixl_mod._UNSETTLED):
+            if obj._nixl is nixl:
+                nixl_mod._UNSETTLED.remove(obj)
+        for reg in list(esr_mod._KEPT_MAPPINGS):
+            if mmap_ref() is not None and reg._mmap_obj is mmap_ref():
+                esr_mod._KEPT_MAPPINGS.remove(reg)
+                reg.cleanup(keep_mapping=False)
 
 
 def test_deregister_swallows_exceptions():
@@ -748,6 +1013,7 @@ def test_scheduler_shutdown_keeps_unsettled_read_target_alive(fake_mori, monkeyp
                 mm_hash="h1",
                 status=XferStatus.OK,
                 session_id=session._session_id,
+                request_id=1,
                 src_block_indices=[0],
                 agent_metadata=producer.get_agent_metadata(),
                 mem_descriptor=producer.get_mem_descriptor(),
@@ -774,7 +1040,10 @@ def test_scheduler_shutdown_keeps_unsettled_read_target_alive(fake_mori, monkeyp
         assert not os.path.exists(path)
     finally:
         # Let the test process release what a real one would keep until exit.
+        import vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region as esr_mod
+
         moriio_mod._UNSETTLED.clear()
+        esr_mod._KEPT_MAPPINGS.clear()
         fake_mori.sessions.clear()  # the fake's sessions hold views of the region
         fake_mori.tensors.clear()
         gc.collect()

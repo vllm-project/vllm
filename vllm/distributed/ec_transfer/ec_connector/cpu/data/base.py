@@ -48,10 +48,13 @@ class DataTransport(ABC):
         agent_name: str,
         remote_indices: list[int],
         notif_msg: bytes,
+        deadline: float | None = None,
     ) -> Any:
         """Issue a consumer-initiated READ using the stored dlist for agent_name.
 
-        Returns a transfer handle for use with check_xfer_state / release_xfer_handle.
+        Returns a transfer handle for use with check_xfer_state / release_xfer_handle,
+        or None if *deadline* (monotonic seconds) was reached before submitting
+        the transfer.
         """
 
     @abstractmethod

@@ -125,6 +125,9 @@ def test_control_transport_failure_releases_nixl_and_shared_region(monkeypatch):
         def deregister(self):
             self.registered = False
 
+        def region_in_use(self) -> bool:
+            return False
+
     data = RegisteredData()
     error = RuntimeError("control transport failed")
 
