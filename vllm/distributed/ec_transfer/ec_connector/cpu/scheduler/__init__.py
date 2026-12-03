@@ -1002,6 +1002,16 @@ class ECCPUScheduler:
         Entries a load, save or remote read still holds stay allocated until
         released, but are never served again (see `EmbeddingCache.reset`).
         """
+        # Release scheduler-owned admission state before the cache stales the
+        # entries: a stale entry never re-enters the ready path, so its
+        # admission pin is only released here. Waiters without claims are
+        # dropped the same way; every waiting request re-reserves on its next
+        # scheduling pass. In-flight transfers keep their physical ownership
+        # and settle through the regular completion paths (mark_ready, unpin,
+        # discard), which drop their stale entries.
+        for request in list(self._admission_claims):
+            self._release_admission(request)
+        self._capacity_waiters.clear()
         self._cache.reset()
         # Publication pins have no in-flight copy to protect after invalidation.
         for pins in self._publication_pins.values():

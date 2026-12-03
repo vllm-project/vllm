@@ -129,7 +129,12 @@ class EmbeddingCache:
             entry = self._entries.get(key)
             if entry is None:
                 self._reserved_missing_blocks -= blocks
-            elif entry.ready:
+            elif entry._pin_count >= 0:
+                # Unpin whenever the entry is ready or was ready before a
+                # reset staled it: a stale entry never re-enters the ready
+                # path, so this is the only release for its admission pin.
+                # A stale in-flight entry (pin -1) holds no admission pin and
+                # carries no missing-block charge to return.
                 self._unpin(key, entry)
 
     def get(self, key: str) -> CacheEntry | None:
@@ -320,6 +325,12 @@ class EmbeddingCache:
     def _drop(self, key: str) -> None:
         """Remove a held entry and free its blocks. Lock held."""
         self._free_blocks.extend(self._entries.pop(key).block_ids)
+        # A reservation acquired while this entry was held counted no missing
+        # blocks; restore the charge now that the entry is gone, so a later
+        # alloc for the same key consumes it exactly once and a release
+        # returns it — the same contract as `discard` for a failed fill.
+        reserved, _ = self._reservations.get(key, (0, 0))
+        self._reserved_missing_blocks += reserved
 
     def _evict_until(self, n_blocks: int) -> None:
         """Evict ready+unpinned entries FIFO until enough space. Lock held."""

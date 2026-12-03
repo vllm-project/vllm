@@ -18,6 +18,9 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
+from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.embedding_cache import (
+    EmbeddingCache,
+)
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
     MultiModalFieldElem,
@@ -1133,5 +1136,224 @@ def test_request_larger_than_region_fails_without_claiming_capacity(monkeypatch)
         assert session.started == []
         assert not s._cache.has_held_entries()
         assert not s._cache._reservations
+    finally:
+        s.shutdown()
+
+
+# ── reset integration (#70949 x admission state) ────────────────────────────
+
+
+def _reset_cache(num_blocks: int = 8, *, events: bool = False) -> EmbeddingCache:
+    return EmbeddingCache(num_blocks, enable_events=events)
+
+
+def _producer_sched(monkeypatch):
+    def _region(cfg):
+        return ECSharedRegion(
+            engine_id="eng-" + str(uuid.uuid4()), num_blocks=_N, block_size_bytes=_BS
+        )
+
+    monkeypatch.setattr(sched_mod, "create_ec_shared_region", _region)
+    return ECCPUScheduler(
+        create_ec_vllm_config(ec_role="ec_producer", encoder_output_widths={})
+    )
+
+
+def test_reset_release_path_frees_stale_admission_pins():
+    # A stale entry never re-enters the ready path, so releasing its
+    # reservation is the only way its admission pin comes off.
+    cache = _reset_cache()
+    assert cache.alloc("k", 4) is not None
+    cache.mark_ready("k")
+    assert cache.reserve({"k": 4})
+    cache.reset()
+    staled = cache.get("k")
+    assert staled is not None and staled.stale
+    cache.release_reservation("k")
+    assert cache.get("k") is None
+    assert len(cache._free_blocks) == 8
+    assert cache._reserved_missing_blocks == 0
+    assert not cache._reservations
+
+
+def test_reset_with_shared_hash_releases_the_single_admission_pin_once():
+    cache = _reset_cache()
+    cache.alloc("k", 4)
+    cache.mark_ready("k")
+    assert cache.reserve({"k": 4})
+    assert cache.reserve({"k": 4})
+    cache.reset()
+    cache.release_reservation("k")
+    entry = cache.get("k")
+    assert entry is not None and entry._pin_count == 1
+    cache.release_reservation("k")
+    assert cache.get("k") is None
+    assert len(cache._free_blocks) == 8
+    assert cache._reserved_missing_blocks == 0
+
+
+def test_reset_keeps_load_pinned_entry_until_the_load_releases():
+    cache = _reset_cache()
+    cache.alloc("k", 4)
+    cache.mark_ready("k")
+    assert cache.reserve({"k": 4})  # admission pin
+    cache.pin("k")  # a load pin, as pin_if_ready takes
+    cache.reset()
+    cache.release_reservation("k")
+    entry = cache.get("k")
+    assert entry is not None and entry._pin_count == 1 and entry.stale
+    assert len(cache._free_blocks) == 4  # blocks not reused while held
+    cache.unpin("k")
+    assert cache.get("k") is None
+    assert len(cache._free_blocks) == 8
+    assert cache._reserved_missing_blocks == 0
+
+
+def test_stale_read_completion_restores_charge_for_outstanding_reservations():
+    # A reservation taken while the entry is held counts no missing blocks;
+    # the stale drop must restore the charge exactly once so a fresh READ's
+    # alloc consumes it exactly once.
+    cache = _reset_cache()
+    cache.alloc("k", 4)
+    assert cache.reserve({"k": 4})
+    assert cache._reserved_missing_blocks == 0
+    cache.reset()
+    assert cache.reserve({"k": 4})  # a second requester joins the same hash
+    cache.mark_ready("k")  # the in-flight READ lands: stale -> drop
+    assert cache.get("k") is None
+    assert cache._reserved_missing_blocks == 4
+    assert cache.alloc("k", 4) is not None
+    assert cache._reserved_missing_blocks == 0
+    cache.release_reservation("k")
+    cache.release_reservation("k")
+    assert cache._reserved_missing_blocks == 0
+    assert not cache._reservations
+
+
+def test_stale_drop_then_release_returns_charge_without_going_negative():
+    cache = _reset_cache()
+    cache.alloc("k", 4)
+    assert cache.reserve({"k": 4})
+    cache.reset()
+    cache.mark_ready("k")
+    assert cache._reserved_missing_blocks == 4
+    cache.release_reservation("k")  # the requester gives up instead
+    assert cache._reserved_missing_blocks == 0
+
+
+def test_stale_removal_paths_agree_on_reservation_accounting():
+    # mark_ready (stale completion), last unpin and discard must all restore
+    # an outstanding charge exactly once, and never invent one for a
+    # reservation that was already released.
+    # Path A: stale READ/SAVE completion.
+    cache = _reset_cache()
+    cache.alloc("k", 4)
+    cache.reserve({"k": 4})
+    cache.reset()
+    cache.mark_ready("k")
+    assert cache._reserved_missing_blocks == 4
+    # Path B: last unpin of a stale ready entry; the reservation is deleted
+    # before the unpin drops the entry, so no phantom charge appears.
+    cache = _reset_cache()
+    cache.alloc("k", 4)
+    cache.mark_ready("k")
+    cache.reserve({"k": 4})  # admission pin
+    cache.pin("k")  # load pin
+    cache.reset()
+    cache.unpin("k")  # load release: still held by the admission pin
+    cache.release_reservation("k")
+    assert cache.get("k") is None
+    assert cache._reserved_missing_blocks == 0
+    # Path C: discard of a staled in-flight fill (e.g. the READ failed).
+    cache = _reset_cache()
+    cache.alloc("k", 4)
+    cache.reserve({"k": 4})
+    cache.reset()
+    cache.discard("k")
+    assert cache._reserved_missing_blocks == 4
+    cache.release_reservation("k")
+    assert cache._reserved_missing_blocks == 0
+
+
+def test_reset_suppresses_events_for_stale_settlements():
+    cache = _reset_cache(events=True)
+    cache.alloc("k", 4)
+    cache.mark_ready("k")
+    assert cache.take_events()  # the ECStored for the live entry drains
+    cache.alloc("j", 2)
+    cache.reserve({"j": 2})
+    cache.reset()
+    cache.mark_ready("j")  # stale completion: no ECStored, charge restored
+    assert cache.take_events() == []
+    assert cache._reserved_missing_blocks == 2
+
+
+def test_scheduler_reset_releases_claims_waiters_and_held_entries(
+    monkeypatch,
+):
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    owner = _Request([_feature("a", 12)], _params("a", 12), "owner")
+    waiter = _Request([_feature("b", 12)], _params("b", 12), "waiter")
+    late = _Request([_feature("c", 4)], _params("c", 4), "late")
+    try:
+        assert not s.ensure_cache_available(owner, 0)
+        assert session.started == ["a"]
+        # Admit the second read before the waiter queues: once a 12-block
+        # waiter is the FIFO head, a fitting late request is correctly held
+        # behind it (the documented FIFO trade-off).
+        assert not s.ensure_cache_available(late, 0)
+        assert session.started == ["a", "c"]
+        assert not s.ensure_cache_available(waiter, 0)
+        assert "b" not in session.started
+        # Settle the owner's READ so it is ready and admission-pinned at
+        # reset. Polling runs on the batch's first ensure, so re-evaluating
+        # the (still-blocked) waiter is what drains the completion.
+        session._results.completed.add("a")
+        s.build_connector_meta(scheduler_output=None)
+        assert not s.ensure_cache_available(waiter, 0)
+        settled = s._cache.get("a")
+        assert settled is not None and settled.ready
+
+        s.reset()
+        assert not s._admission_claims
+        assert not s._capacity_waiters
+        assert not s._cache._reservations
+        assert s._cache._reserved_missing_blocks == 0
+        # The ready entry was released and freed; the in-flight one keeps its
+        # physical blocks until its transfer settles, then drops.
+        assert s._cache.get("a") is None
+        held = s._cache.get("c")
+        assert held is not None and held.stale
+        session._results.completed.add("c")
+        s.build_connector_meta(scheduler_output=None)
+        # Cancellation of an already-released owner is idempotent.
+        assert s.request_finished(owner) == (False, None)
+        # One ensure drains the settlement (stale entry dropped, blocks
+        # freed) and re-admits the cleared waiter on the freed capacity:
+        # the fresh READ is in flight, so this call still defers.
+        assert not s.ensure_cache_available(waiter, 0)
+        assert s._cache.get("c") is None
+        assert "b" in session.started
+        session._results.completed.add("b")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(waiter, 0)
+        assert s._cache._reserved_missing_blocks == 0
+    finally:
+        s.shutdown()
+
+
+def test_producer_announces_no_metadata_for_stale_entries(monkeypatch):
+    s = _producer_sched(monkeypatch)
+    s._nixl_enabled = True
+    try:
+        request = _Request([_feature("k", 4)], _params("k", 4), "r")
+        s._cache.alloc("k", 4)  # a save still in flight
+        s.reset()
+        _, items = s.request_finished(request)
+        # No descriptor is published for the stale entry, so the media is
+        # never rewritten into a reference no consumer can fetch.
+        assert items["k"]["metadata"] == {}
     finally:
         s.shutdown()
