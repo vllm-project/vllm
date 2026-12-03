@@ -661,6 +661,11 @@ class FusedMoEExperts(ABC):
     def router_weight_application(self) -> RouterWeightApplication:
         return RouterWeightApplication.PREPARE
 
+    def skips_invalid_expert_ids(self) -> bool:
+        """Whether the kernel ignores the top-k slots with expert id -1, so
+        that a token can use fewer experts than the kernel's fixed top-k."""
+        return False
+
     @staticmethod
     @abstractmethod
     def activation_format() -> FusedMoEActivationFormat:

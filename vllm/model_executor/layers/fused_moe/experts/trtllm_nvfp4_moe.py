@@ -330,6 +330,9 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
         """The modular implementation supports all parallel configs."""
         return True
 
+    def skips_invalid_expert_ids(self) -> bool:
+        return True
+
     def workspace_shapes(
         self,
         M: int,

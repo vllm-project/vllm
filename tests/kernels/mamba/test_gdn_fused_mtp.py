@@ -6,6 +6,7 @@ prefill conv kernel."""
 from __future__ import annotations
 
 import types
+from dataclasses import replace
 from typing import cast
 from unittest.mock import MagicMock, patch
 
@@ -192,6 +193,7 @@ def test_fused_mtp_head_ratio_guard(num_v_heads: int, expected: bool) -> None:
             1, SPEC_TOKENS, dtype=torch.int32, device="cuda"
         ),
         spec_sequence_masks=object(),
+        update_state=True,
         num_decodes=0,
         num_spec_decodes=1,
     )
@@ -442,6 +444,42 @@ def test_fused_model_path_matches_reference(
         atol=3e-2,
         rtol=3e-2,
     )
+    if not expected_fused_calls:
+        return
+
+    # A pass that stores no state gives the same output without the fused
+    # kernel, and leaves the conv and recurrent state as they were.
+    read_only_layer = _build_layer(
+        vllm_config,
+        conv_state_seed.clone(),
+        ssm_state_seed.clone(),
+        a_log,
+        dt_bias,
+        conv_weight,
+        norm_weight,
+        output_gate_activation,
+    )
+    context.attn_metadata = {PREFIX: replace(metadata, update_state=False)}
+    context.no_compile_layers = {PREFIX: read_only_layer}
+    read_only_out = torch.zeros_like(output_gate)
+    fused_mock.reset_mock()
+    with (
+        patch.object(qwen_gdn_linear_attn, "get_forward_context", return_value=context),
+        patch.object(
+            qwen_gdn_linear_attn, "fused_mtp_decode_impl", return_value=fused_mock
+        ),
+    ):
+        torch.ops.vllm.qwen_gdn_attention_core_fused_norm_packed(
+            mixed_qkvz.clone(),
+            ba,
+            read_only_out,
+            layer_name=_encode_layer_name(PREFIX),
+        )
+
+    fused_mock.assert_not_called()
+    torch.testing.assert_close(read_only_out, reference_out, atol=3e-2, rtol=3e-2)
+    assert torch.equal(read_only_layer.kv_cache[0], conv_state_seed)
+    assert torch.equal(read_only_layer.kv_cache[1], ssm_state_seed)
 
 
 @pytest.mark.skipif(

@@ -29,6 +29,10 @@ class MambaBase(AttentionLayerBase):
     use_flashinfer_replayssm: bool = False
     use_replayssm_trackers: bool = False
     requires_grid_checkpoint_alignment: bool = False
+    # Whether the layer honors its builder's `read_only_metadata`: it then
+    # reads its committed state and stores none. A layer that sets this needs
+    # a builder with `supports_read_only_pass` too.
+    supports_read_only_pass: bool = False
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         """Unpack a raw `[B, 1, 1, C]` int8 page view into per-state views.
@@ -119,9 +123,14 @@ class MambaBase(AttentionLayerBase):
 def get_mamba_num_speculative_blocks(vllm_config: VllmConfig) -> int:
     """State blocks each request reserves for draft tokens."""
     # ReplaySSM verifies the whole window off one checkpoint, so it never
-    # writes the baseline's per-draft-token state slots.
+    # writes the baseline's per-draft-token state slots. A speculator can
+    # reserve slots for its draft pass (SoloSpec reads the committed state
+    # from one more slot, which it fills from the checkpoint and the ring).
     if vllm_config.cache_config.use_replayssm:
-        return 0
+        speculative_config = vllm_config.speculative_config
+        if speculative_config is None:
+            return 0
+        return speculative_config.speculator_config.replayssm_draft_state_blocks
     return vllm_config.num_speculative_tokens
 
 

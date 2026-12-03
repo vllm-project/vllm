@@ -183,6 +183,37 @@ def test_causal_conv1d_update(dim, width, seqlen, has_bias, silu_activation, ity
     assert torch.allclose(out, out_ref, rtol=rtol, atol=atol)
 
 
+@pytest.mark.parametrize("seqlen", [1, 3])
+def test_causal_conv1d_update_can_leave_state_unchanged(seqlen):
+    """A pass with `update_state=False` gives the output of a normal pass and
+    stores nothing, so a later pass still starts from the same state."""
+    set_random_seed(0)
+    batch, dim, width = 2, 2048, 4
+    itype = torch.bfloat16
+    x = torch.randn(batch, seqlen, dim, device=DEVICE, dtype=itype).transpose(1, 2)
+    conv_state = torch.randn(
+        batch + 1, width - 1, dim, device=DEVICE, dtype=itype
+    ).transpose(1, 2)
+    conv_state_before = conv_state.clone()
+    weight = torch.randn(dim, width, device=DEVICE, dtype=itype)
+    conv_state_indices = torch.arange(1, batch + 1, dtype=torch.int32, device=DEVICE)
+
+    out = causal_conv1d_update(
+        x.clone(),
+        conv_state,
+        weight,
+        conv_state_indices=conv_state_indices,
+        update_state=False,
+    )
+    assert torch.equal(conv_state, conv_state_before)
+
+    out_ref = causal_conv1d_update(
+        x.clone(), conv_state, weight, conv_state_indices=conv_state_indices
+    )
+    assert torch.equal(out, out_ref)
+    assert not torch.equal(conv_state, conv_state_before)
+
+
 @pytest.mark.parametrize("itype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("silu_activation", [False, True])
 @pytest.mark.parametrize("has_bias", [False, True])

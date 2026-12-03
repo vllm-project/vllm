@@ -34,6 +34,7 @@ from vllm.config import (
     CUDAGraphMode,
     VllmConfig,
     get_current_vllm_config_or_none,
+    get_layers_from_vllm_config,
 )
 from vllm.config.cache import CacheDType
 from vllm.distributed.parallel_state import (
@@ -41,6 +42,7 @@ from vllm.distributed.parallel_state import (
     get_dcp_world_size_and_rank,
 )
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8StaticTensorSym,
@@ -80,6 +82,7 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.utils import (
     fill_mm_prefix_query_ranges,
+    find_attention_impl_variant,
     get_dcp_local_seq_lens,
     get_flashinfer_kv_cache_layouts,
     get_flashinfer_layout_string,
@@ -160,6 +163,23 @@ def _nvfp4_kv_on_fa2() -> bool:
 def _use_fa2_native_decode() -> bool:
     # Below SM90, native decode runs fa2, which takes uniform multi-token queries.
     return not current_platform.has_device_capability(90)
+
+
+def _has_sliding_window_layer(vllm_config: VllmConfig) -> bool:
+    """Whether a FlashInfer attention layer of the model has a sliding window.
+    The metadata builders take the window from their layers."""
+    layers = get_layers_from_vllm_config(
+        vllm_config,
+        AttentionLayerBase,  # type: ignore[type-abstract]
+    )
+    for layer in layers.values():
+        impl = getattr(layer, "impl", None)
+        if impl is None:
+            continue
+        variant = find_attention_impl_variant(impl, FlashInferImpl)
+        if variant is not None and variant.window_left >= 0:
+            return True
+    return False
 
 
 _KVPair = tuple[torch.Tensor, torch.Tensor]
@@ -1053,6 +1073,10 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         self._mm_prefill_wrapper: (
             BatchPrefillWithCausalBidirectionalRangesWrapper | None
         ) = None
+        # Block tables and sequence lengths of a non-causal draft block whose
+        # rows run as decode requests (see `_rows_as_requests`).
+        self._row_block_tables: torch.Tensor | None = None
+        self._row_seq_lens: torch.Tensor | None = None
         self._decode_wrapper = None  # Wrapper for decode (general shape)
         # plan() fills the wrapper's page-locked buffer and copies it to the
         # GPU asynchronously, so it must not run again before that copy has.
@@ -1085,6 +1109,8 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             if speculative_config is not None
             else 0
         )
+        # The rows of a draft block: the pending token and each draft token.
+        self._max_draft_block_len = 1 + num_spec_tokens
         self.enable_cuda_graph = (
             self.compilation_config.cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
         )
@@ -1450,10 +1476,50 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             )
         )
 
-        if has_uniform_batch_support and (not use_non_causal or is_xqa_arch):
+        # A non-causal uniform batch runs on XQA (SM90, SM12x).
+        if has_uniform_batch_support and (
+            not use_non_causal
+            or is_xqa_arch
+            or cls._replays_non_causal_on_sm100(vllm_config, kv_cache_spec)
+        ):
             return AttentionCGSupport.UNIFORM_BATCH
         else:
             return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+
+    @staticmethod
+    def _replays_non_causal_on_sm100(
+        vllm_config: VllmConfig, kv_cache_spec: AttentionSpec
+    ) -> bool:
+        """Whether a CUDA graph replays the uniform non-causal batches that
+        `build` plans on SM100 (see `_rows_as_requests`)."""
+        # The uniform batches of a speculative decoding run (draft blocks) have
+        # at most 1 + num_speculative_tokens rows for each request, which run as
+        # trtllm-gen decode requests at any page size. A sliding window keeps
+        # them a prefill.
+        speculative = vllm_config.speculative_config is not None
+        if speculative and not _has_sliding_window_layer(vllm_config):
+            return True
+        # A prefill replays on the trtllm-gen prefill kernel when the page size
+        # or the user forces that kernel, and when its block tables keep their
+        # address: `build` copies them when an FP8 cache is read with queries
+        # that are not FP8_DTYPE, i.e. unquantized or e5m2 (from an e5m2 cache).
+        attention_config = vllm_config.attention_config
+        fp8_cache = kv_cache_spec.kv_quant_mode in (
+            KVQuantMode.FP8_PER_TENSOR,
+            KVQuantMode.FP8_PER_TOKEN_HEAD,
+        )
+        copies_block_tables = fp8_cache and (
+            attention_config.disable_flashinfer_q_quantization
+            or vllm_config.cache_config.cache_dtype == "fp8_e5m2"
+        )
+        return (
+            supports_trtllm_attention(is_prefill=True)
+            and (
+                attention_config.use_trtllm_attention is True
+                or kv_cache_spec.block_size >= 128
+            )
+            and not copies_block_tables
+        )
 
     @override  # type: ignore[misc]
     @classmethod
@@ -1577,6 +1643,29 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             return 1, None, None
 
         return q_len_per_req, qo_indptr[: num_decodes + 1], decode_q_lens
+
+    def _rows_as_requests(
+        self,
+        block_tables: torch.Tensor,
+        seq_lens: torch.Tensor,
+        num_reqs: int,
+        q_len: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The block tables and the sequence lengths of `num_reqs` requests,
+        repeated for each of the `q_len` query rows of a request. The buffers
+        keep their address, as a CUDA graph needs."""
+        num_rows = num_reqs * q_len
+        if self._row_block_tables is None or self._row_seq_lens is None:
+            capacity = self.max_num_reqs * self._max_draft_block_len
+            self._row_block_tables = block_tables.new_empty(
+                (capacity, block_tables.shape[1])
+            )
+            self._row_seq_lens = seq_lens.new_empty(capacity)
+        tables = self._row_block_tables[:num_rows]
+        lens = self._row_seq_lens[:num_rows]
+        tables.view(num_reqs, q_len, -1).copy_(block_tables[:num_reqs, None])
+        lens.view(num_reqs, q_len).copy_(seq_lens[:num_reqs, None])
+        return tables, lens
 
     def _get_decode_mask(
         self,
@@ -1867,6 +1956,32 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         qo_indptr = common_attn_metadata.query_start_loc
         qo_indptr_cpu = common_attn_metadata.query_start_loc_cpu
 
+        # trtllm-gen decode takes no mask, so it cannot run a non-causal block
+        # as one request. A row that is a request of its own, with the sequence
+        # length of its block, sees the whole block. So the rows of a uniform
+        # batch of draft blocks run as single-token decode requests: that
+        # kernel reads a long context much faster than the prefill kernel does.
+        # A longer non-causal batch stays a prefill, and so does a sliding
+        # window, which the decode kernel would place at the block's end.
+        q_len = common_attn_metadata.max_query_len
+        rows_as_requests = (
+            not dynamic_causal
+            and not causal
+            and not self.use_xqa
+            and self.use_trtllm_decode_attention
+            and not self.use_dcp
+            and self.window_left < 0
+            and 0 < num_reqs <= self.max_num_reqs
+            and 0 < q_len <= self._max_draft_block_len
+            and num_actual_tokens == num_reqs * q_len
+        )
+        if rows_as_requests:
+            block_table_tensor, seq_lens = self._rows_as_requests(
+                block_table_tensor, seq_lens, num_reqs, q_len
+            )
+            num_decodes = num_decode_tokens = num_actual_tokens
+            num_prefills = num_prefill_tokens = 0
+
         # Step 1: Decide which dispatch modes to use:
         # - Prefill (FI native or TRTLLM)
         # - Decode (FI native, XQA, or trtllm-gen)
@@ -1875,7 +1990,9 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         prefill_force_trtllm = (
             True if page_size >= 128 else self.attention_config.use_trtllm_attention
         )
-        prefill_use_trtllm = (dynamic_causal or causal) and use_trtllm_attention(
+        # The trtllm-gen prefill kernel (SM100) serves causal, mixed and
+        # non-causal passes.
+        prefill_use_trtllm = use_trtllm_attention(
             self.num_qo_heads,
             self.num_kv_heads,
             num_prefill_tokens,
@@ -1896,20 +2013,26 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         decode_with_flashinfer_trtllm_api = (
             not dynamic_causal
             and self.use_trtllm_decode_attention
-            and (causal or self.use_xqa)
+            and (causal or self.use_xqa or rows_as_requests)
         )
 
         if (dynamic_causal or not causal) and self.use_dcp:
             raise NotImplementedError(
                 "FlashInfer non-causal prefill is not supported with DCP yet."
             )
-        if not dynamic_causal and not causal and self.use_trtllm_decode_attention:
+        if (
+            not dynamic_causal
+            and not causal
+            and self.use_trtllm_decode_attention
+            and not prefill_use_trtllm
+            and not rows_as_requests
+        ):
             logger.warning_once(
                 "Using FlashInfer for draft model non-causal attention; TRTLLM "
                 "can still be used for target model causal attention."
             )
         all_uses_trtllm = dynamic_causal or (
-            causal
+            (causal or prefill_use_trtllm or rows_as_requests)
             and (num_prefills == 0 or prefill_use_trtllm)
             and (num_decodes == 0 or decode_with_flashinfer_trtllm_api)
         )
@@ -2260,7 +2383,9 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                         :num_decodes
                     ]
                 q_len_per_req, q_cu_seq_lens, ragged_q_lens = (
-                    self._compute_decode_query_lens(
+                    (1, None, None)
+                    if rows_as_requests
+                    else self._compute_decode_query_lens(
                         qo_indptr, qo_indptr_cpu, num_decodes, num_decode_tokens
                     )
                 )
@@ -2272,7 +2397,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                         num_decodes,
                         bool(causal),
                     )
-                elif self.use_trtllm_gen_varlen_decode:
+                elif self.use_trtllm_gen_varlen_decode and not rows_as_requests:
                     # CPU placeholders may underestimate query lengths;
                     # use a safe upper bound.
                     q_len_per_req = min(
@@ -3016,6 +3141,10 @@ class FlashInferImpl(AttentionImpl):
                     cum_seq_lens_q=attn_metadata.prefill.cum_seq_lens_q,
                     cum_seq_lens_kv=attn_metadata.prefill.cum_seq_lens_kv,
                     window_left=trtllm_window_left,
+                    # A non-causal pass (False) runs bidirectional. A mixed
+                    # batch (a tensor) runs causal here; its dense rows are
+                    # merged in below.
+                    causal=attn_metadata.causal is not False,
                     sinks=self.sinks,
                     o_sf_scale=self.o_sf_scale,
                     kv_cache_sf=prefill_kv_block_scales,
