@@ -15,6 +15,16 @@ prose instead of JSON still passes if the values are right, and a wrong value
 that happens to contain an expected digit can pass. Treat ``ok`` as "the values
 came back", never as "the answer is correct".
 
+Outcome per task: ``ok`` / ``wrong`` / ``empty`` / ``reasoning-only`` /
+``shape`` (an answer of an unexpected form) / ``no-choice`` / ``http_<code>`` /
+``unparsable`` / ``transport``. A ``shape`` answer counts as a failure, with
+its reason in the report, and never stops the run.
+
+``fold`` + ``found`` are tuned to THIS bench's short values. Do not reuse them
+to compare two real readings (vllm#662, review 6158141849: escaped JSON,
+accents, spacing and decimal commas raise false alarms; short needles match
+inside words). Parse both answers and compare decoded values instead.
+
     python bench_openai_contracts.py --base http://host:8000 --model some-model
     python bench_openai_contracts.py --base http://192.168.0.50:3000 --model frognano-4b \\
         --contracts classify extract --ns 1 8 --out D:\\\\some\\\\report.json
@@ -119,14 +129,19 @@ def answer_text(payload):
         message = payload["choices"][0]["message"]
     except Exception:
         return None, "no-choice"
+    if not isinstance(message, dict):
+        return None, "shape"
     text = message.get("content")
     if isinstance(text, list):  # some servers return content parts
         text = "".join(p.get("text", "") for p in text if isinstance(p, dict))
+    if text is not None and not isinstance(text, str):
+        return None, "shape"
     if fold(text).strip():
         return text, "answer"
     for key in ("reasoning_content", "reasoning"):
-        if fold(message.get(key)).strip():
-            return message.get(key), "reasoning-only"
+        value = message.get(key)
+        if isinstance(value, str) and fold(value).strip():
+            return value, "reasoning-only"
     return None, "empty"
 
 
@@ -165,10 +180,17 @@ class Client:
         except Exception as exc:
             out["stage"], out["detail"] = "unparsable", f"{type(exc).__name__}: {exc}"[:200]
             return out
-        text, stage = answer_text(payload)
-        out["served"] = str(payload.get("model") or "")
-        usage = payload.get("usage") or {}
-        out["completion_tokens"] = usage.get("completion_tokens")
+        # A last resort: "any OpenAI-compatible endpoint" also means shapes this
+        # client did not expect. One such answer must count as a failure, not
+        # stop the run before the report is written.
+        try:
+            text, stage = answer_text(payload)
+            out["served"] = str(payload.get("model") or "")
+            usage = payload.get("usage") or {}
+            out["completion_tokens"] = usage.get("completion_tokens")
+        except Exception as exc:
+            out["stage"], out["detail"] = "shape", f"{type(exc).__name__}: {exc}"[:200]
+            return out
         if text is None or stage != "answer":
             out["stage"] = stage
             out["detail"] = "no usable answer: " + stage
@@ -299,8 +321,6 @@ def main():
               f"{run['ok_per_s']:>6.2f} ok/s | p50 {run['p50_s']:>6.3f}s p95 {run['p95_s']:>7.3f}s | "
               f"fail {100 * (run['fail_rate'] or 0):>5.1f}% | {run['stages']} | "
               f"served {run['served']} | tokens {run['completion_tokens_mean']}", flush=True)
-        if args.pause_s and (n != args.ns[-1] or label != args.contracts[-1]):
-            time.sleep(args.pause_s)
 
     def cycler(contract):
         i = 0
@@ -314,12 +334,13 @@ def main():
             yield ("classify", "extract")[i % 2], i // 2
             i += 1
 
-    for contract in args.contracts:
-        for n in args.ns:
-            execute(contract, n, cycler(contract))
+    plan = [(contract, n, cycler(contract), None) for contract in args.contracts for n in args.ns]
     if len(args.contracts) > 1:
-        for n in args.ns:
-            execute("mix", n, mixer(), extra=tuple(args.contracts))
+        plan += [("mix", n, mixer(), tuple(args.contracts)) for n in args.ns]
+    for place, (label, n, stream, extra) in enumerate(plan):
+        if place and args.pause_s:  # between two runs: never before the first, nor after the last
+            time.sleep(args.pause_s)
+        execute(label, n, stream, extra)
 
     print("\n| contract | N | ok/s | p50 s | p95 s | fail % | stages |")
     print("|---|---:|---:|---:|---:|---:|---|")

@@ -95,6 +95,88 @@ def test_request_carries_the_task_and_the_model():
 
 # ------------------------------------------------------- the client's outcomes
 
+def test_answer_text_handles_the_shapes_directly():
+    assert ob.answer_text({"choices": [{"message": "string"}]}) == (None, "shape")
+    assert ob.answer_text({"choices": [{"message": {"content": {"a": 1}}}]}) == (None, "shape")
+    assert ob.answer_text({"choices": []}) == (None, "no-choice")
+    assert ob.answer_text({"choices": [{"message": {"content": ""}}]}) == (None, "empty")
+    assert ob.answer_text({"choices": [{"message": {"content": "  ", "reasoning": {"a": 1}}}]}) == (
+        None, "empty")
+
+
+def test_a_shape_answer_does_not_stop_the_run(server, monkeypatch):
+    """A 200 whose usage is not an object raised outside the parse guard."""
+    c = client(server)
+    body = json.dumps({"choices": [{"message": {"content": "incident"}}],
+                       "usage": "not-an-object"}).encode()
+
+    class Resp:
+        status = 200
+
+        def read(self):
+            return body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: Resp())
+    r = c.send(("classify", 0))
+    assert r["stage"] == "shape" and not r["ok"] and r["detail"]
+    s = ob.summarize([r], 1.0)
+    assert s["stages"] == {"shape": 1} and s["failures"]["shape"]
+
+
+def run_main_offline(monkeypatch, *argv):
+    """main() without network or waiting: sends succeed at once, pauses are recorded."""
+    events = []
+
+    class Ex:  # synchronous: a run's whole sequence is recorded, then its tasks are sent
+        def __init__(self, max_workers=0):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def map(self, fn, seq):
+            seq = list(seq)
+            events.append(("run", tuple(item[0] for item in seq)))
+            return [fn(item) for item in seq]
+
+    monkeypatch.setattr(ob, "ThreadPoolExecutor", Ex)
+    monkeypatch.setattr(ob.time, "sleep", lambda s: events.append(("pause", s)))
+    monkeypatch.setattr(ob.Client, "send", lambda self, item: {
+        "contract": item[0], "wall": 0.1, "ok": True, "stage": "ok", "served": "m",
+        "detail": "", "completion_tokens": 1})
+    monkeypatch.setattr(ob.sys, "argv", ["bench", "--base", "http://x", "--model", "m",
+                                         "--min-tasks", "1", "--tasks-per-worker", "2"] + list(argv))
+    ob.main()
+    return events
+
+
+def test_a_pause_separates_every_pair_of_runs_including_before_the_mix(monkeypatch):
+    events = run_main_offline(
+        monkeypatch, "--contracts", "classify", "extract", "--ns", "1", "--pause-s", "7")
+    assert events == [
+        ("run", ("classify", "classify")),
+        ("pause", 7),
+        ("run", ("extract", "extract")),
+        ("pause", 7),
+        ("run", ("classify", "extract")),
+    ]
+
+
+def test_no_pause_is_asked_none_is_taken(monkeypatch):
+    events = run_main_offline(monkeypatch, "--contracts", "classify", "extract",
+                              "--ns", "1", "--pause-s", "0")
+    assert [e[0] for e in events] == ["run", "run", "run"]
+
+
 class Handler(BaseHTTPRequestHandler):
     script = {}
 
