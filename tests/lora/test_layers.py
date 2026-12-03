@@ -279,9 +279,11 @@ def test_base_layer_with_lora_delegates_load_weights():
     assert base_layer.loaded_weights == weights
 
 
-def test_hand_rolled_loader_takes_checkpoint_names_under_lora(dist_init):
+@pytest.mark.parametrize("peft_names", [False, True])
+def test_hand_rolled_loader_takes_checkpoint_names_under_lora(dist_init, peft_names):
     """A hand-rolled `load_weights` loads LoRA-wrapped dense and expert layers
-    from plain checkpoint names and reports those names."""
+    from plain or PEFT (`base_layer`) names and reports the plain names."""
+    from vllm.lora.model_manager import load_checkpoint_names
 
     def load_expert(param, weight, name, shard_id, expert_id, return_success):
         param.data[expert_id] = weight
@@ -306,11 +308,13 @@ def test_hand_rolled_loader_takes_checkpoint_names_under_lora(dist_init):
     model.num_redundant_experts = 0
     model.fused_shared_expert_layers = set()
     model.layers = torch.nn.ModuleList([layer])
+    load_checkpoint_names(model)  # as `LoRAModelManager` does
 
+    leaf = "base_layer.weight" if peft_names else "weight"
     loaded = model.load_weights(
         [
-            ("layers.0.self_attn.o_proj.weight", torch.ones(4, 4)),
-            ("layers.0.mlp.experts.1.gate_proj.weight", torch.ones(4)),
+            (f"layers.0.self_attn.o_proj.{leaf}", torch.ones(4, 4)),
+            (f"layers.0.mlp.experts.1.gate_proj.{leaf}", torch.ones(4)),
         ]
     )
 
