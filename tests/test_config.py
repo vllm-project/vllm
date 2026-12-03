@@ -4967,6 +4967,7 @@ def test_attention_feed_forward_overlap_rejects_stream_switching_all2all_backend
     with pytest.raises(ValueError, match="deepep_high_throughput is not supported"):
         make("deepep_high_throughput")
     assert make("deepep_low_latency").parallel_config.use_ubatching
+    assert make("deepep_v2").parallel_config.use_ubatching
 
 
 def test_attention_feed_forward_overlap_needs_no_all2all_without_ep():
