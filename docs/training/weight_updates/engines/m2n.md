@@ -16,11 +16,15 @@ The backend imports the runtime lazily, so vLLM is unaffected unless you select 
 
 ## How It Works
 
-1. During init, trainers declare their generic source metadata. Workers refuse unsupported configurations (pipeline parallelism, anything `check_plannable` rejects, a parameter with no placement on the declared mesh within M2N limits). All participants agree on the source plan, the NCCL data plane and local runtime readiness, then construct the single transfer communicator. Init does not touch the model.
-2. The first update plans destinations: `start_weight_update` calls `start_reload`, and `update_weights` bakes a shared load plan from the model's own loaders. Workers advertise which placements on the trainer's declared destination mesh cover their planned regions; the trainer's first send joins this agreement before any reshard. All participants agree each parameter's placement, validate source/destination geometry and M2N capacity, and check a complete-plan digest. Later updates reuse the agreed plan.
-3. Trainer initialization sends a complete update from its `WeightSource` before returning, so the plan is agreed once it returns. Each update calls `start_reload`, streams weights in metadata order, and calls `finish_reload` after transfer/loading completion. This includes all-direct updates. Direct and staged writes report runtime targets through the existing completeness bookkeeping.
+1. **Init:** trainers declare their source layout. All ranks agree on the source plan, the NCCL unique ID and runtime readiness before creating the communicator. Workers refuse pipeline parallelism, models that `check_plannable` rejects, and parameters with no placement on the declared mesh within M2N limits. Init does not touch the model.
+2. **First update:** workers plan destinations from the model's own loaders, and all ranks agree one placement per parameter on the declared mesh. Later updates reuse the plan.
+3. **Updates:** `trainer_init` performs the first full update before returning. Every update streams weights in declaration order between `start_reload` and `finish_reload`.
 
-**Pause generation around weight updates, including the initial sync in trainer initialization.** A failed init leaves the model serving its current weights. A failed update, including a failed placement agreement in the first update, leaves the model incomplete until a later full update succeeds. If the initial sync fails, `trainer_init` releases the trainer side. When the failure was the placement agreement, workers release their side as well and `trainer_init` can be retried directly; after any other failure, call `shutdown_weight_transfer_engine` on the workers before initializing again. Workers still inside an update (for example when `start_weight_update` succeeded on only some of them) refuse that until `finish_weight_update` ends the update; it fails and leaves the model incomplete. After a loader/finalizer failure, start a new update and resend every parameter; retrying finish alone is not supported. M2N transport failures, including metadata-plane timeouts, require `shutdown_weight_transfer_engine` and a new init before another update.
+**Pause generation during weight updates, including the initial sync in `trainer_init`.**
+
+- A failed init leaves the current weights serving.
+- A failed update leaves the model incomplete until a full update succeeds; resend every parameter, since retrying finish alone is not supported.
+- If the initial placement agreement is rejected, both sides release their transport and `trainer_init` can be retried. After any other failure, call `shutdown_weight_transfer_engine` on the workers before initializing again; workers still inside an update refuse it until `finish_weight_update` ends that update.
 
 ### Receiver loading
 
@@ -28,11 +32,11 @@ The shared plan determines where checkpoint bytes belong, including fused parame
 
 - **Direct:** receive into one contiguous destination in the wire dtype.
 - **Staged:** receive a supported box into reusable storage, then copy into the planned views. Copies preserve loader casts and strides.
-- **Fallback:** receive a full tensor and yield it to the existing single lazy `model.load_weights(...)` call.
+- **Fallback:** receive a full tensor and yield it to a single lazy `model.load_weights(...)` call.
 
-All declared names keep their place in the collective sequence. A worker that needs nothing of a name receives into scratch storage without copying it into the model. Trainers continue consuming `iter_local()`, including any owner-side collectives.
+All declared names keep their place in the collective sequence. A worker that needs nothing of a name receives into scratch storage without copying it into the model. Trainers consume all of `iter_local()`, including any owner-side collectives.
 
-The destination mesh remains common to every parameter. `M2NTrainerInitInfo.dst_mesh_dims` retains its existing behavior: omitted means `(num_workers, 1)`; an explicit value declares the session's mesh, with axis 0 replicating and axis 1 sharding. Parameters can use different placements on that mesh or replicated receives. Per-parameter destination meshes and automatic mesh-factorization selection are outside this integration.
+The destination mesh is common to every parameter. `M2NTrainerInitInfo.dst_mesh_dims` declares it, with axis 0 replicating and axis 1 sharding; omitted, it is `(num_workers, 1)`. Parameters can use different placements on that mesh or replicated receives. Per-parameter destination meshes and automatic mesh factorization are not supported.
 
 With the default `(num_workers, 1)` mesh every TP rank receives full tensors through staging; pass `dst_mesh_dims=(dp, tp)` for direct TP-sharded receives.
 
@@ -93,16 +97,15 @@ See [`examples/rl/rlhf_m2n.py`](../../../../examples/rl/rlhf_m2n.py) for a runna
 
 ## Limitations
 
-- vLLM validates tensor-rank and dtype support while agreeing on the complete
-  plan; the installed M2N runtime validates them again for each reshard.
+- vLLM validates tensor rank and dtype support at init; the installed M2N
+  runtime validates them again for each reshard.
 - **No pipeline-parallel trainers.** Every parameter must be owned by all trainer ranks, in rank order (`owners` unset or `(0, ..., T-1)`), with a 1-D or 2-D mesh. Partitioned owners, such as one group per pipeline stage, are rejected at init.
 - `Partial` placements cannot be sent as shards. `ModuleSource` declares such a parameter replicated and gathers it in `iter_local()`.
 - Requires a model that reloads directly. Layerwise reload, online quantization, EPLB, draft updates and pipeline-parallel inference workers are refused.
 - Each update must resend all declared weights.
 - A model that `plan_loads` or `check_plannable` refuses cannot use `nccl_m2n`; there is no whole-model `load_weights` fallback.
-- Trainer and server must use the same M2N protocol version; this integration uses version 3.
 - A reshard cannot be issued from inside a CUDA graph capture (weight updates run outside capture, so this only matters for custom callers).
 - vLLM checks every parameter's shard overlap against conservative 16-source
-  and 64-target capacities before committing the plan. The installed M2N
+  and 64-target capacities at init. The installed M2N
   runtime remains authoritative and validates each reshard again.
 - Each communicator holds a cached staging pool (~256 MiB by default: 4 channels x 64 MiB).

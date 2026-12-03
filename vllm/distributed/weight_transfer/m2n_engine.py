@@ -55,7 +55,6 @@ from vllm.distributed.weight_transfer.m2n_common import (
     source_plan_digest,
     to_mesh,
     to_placements,
-    validate_transfer_plan,
 )
 from vllm.distributed.weight_transfer.m2n_layout import (
     M2NDestination,
@@ -237,6 +236,7 @@ class M2NWeightTransferEngine(
         self._handle: Any = None
         self._metas: list[M2NParamMeta] = []
         self._dst_mesh: M2NMesh | None = None
+        self._candidates: list[list[Placements | None]] = []
         self._parameter_destinations: list[M2NDestination] = []
         self._index: dict[str, int] = {}
         self._metadata_group: StatelessProcessGroup | None = None
@@ -286,8 +286,11 @@ class M2NWeightTransferEngine(
                     cast(tuple[int, int], tuple(init_info.dst_mesh_dims)),
                     init_info.rank_offset,
                 )
-                for meta in self._metas:
-                    if not candidate_placements(meta, self._dst_mesh):
+                self._candidates = [
+                    candidate_placements(meta, self._dst_mesh) for meta in self._metas
+                ]
+                for meta, options in zip(self._metas, self._candidates):
+                    if not options:
                         raise ValueError(
                             f"nccl_m2n: no placement of '{meta.name}' on "
                             f"destination mesh {self._dst_mesh.dims} fits the "
@@ -331,6 +334,7 @@ class M2NWeightTransferEngine(
             self._metas = []
             self._index = {}
             self._dst_mesh = None
+            self._candidates = []
             if group is not None:
                 try:
                     # Transport cleanup only; reload validity belongs to the
@@ -416,39 +420,37 @@ class M2NWeightTransferEngine(
                 plan = plan_loads(self.model, self._metas)
                 masks = [
                     accepted_placements(
-                        plan.get_boxes(meta.name),
-                        meta,
-                        mesh,
-                        candidate_placements(meta, mesh),
-                        worker,
+                        plan.get_boxes(meta.name), meta, mesh, options, worker
                     )
-                    for meta in self._metas
+                    for meta, options in zip(self._metas, self._candidates)
                 ]
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
         placements = agree_destination_placements(
-            group, self._metas, mesh, masks, error
+            group, self._metas, mesh, self._candidates, masks, error
         )
         destinations: list[M2NDestination] = []
         staging_bytes = 0
         error = None
         try:
             assert plan is not None
-            destinations = [
-                plan_destination(
+            for meta, placement in zip(self._metas, placements):
+                dst = plan_destination(
                     placement, plan.get_dest(meta.name), meta, mesh, worker
                 )
-                for meta, placement in zip(self._metas, placements)
-            ]
+                dst.loaded = tuple(
+                    f"{write.module}.{write.tensor}" if write.module else write.tensor
+                    for write in plan.entries[meta.name].writes or ()
+                )
+                destinations.append(dst)
             staging_bytes = max(
                 (
-                    prod(stop - start for start, stop in dst.box) * meta.dtype.itemsize
+                    prod(dst.shape) * meta.dtype.itemsize
                     for meta, dst in zip(self._metas, destinations)
                     if dst.kind == "staged"
                 ),
                 default=0,
             )
-            validate_transfer_plan(self._metas, mesh, placements)
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
         check_complete_plan_agreement(
@@ -466,7 +468,7 @@ class M2NWeightTransferEngine(
         start_reload(self.model)
 
     def finish_weight_update(self) -> None:
-        """Finalize all planned writes, including an all-direct update."""
+        """Finish the reload and release the staging buffer."""
         from vllm.model_executor.model_loader.reload import finish_reload
 
         try:
@@ -515,15 +517,13 @@ class M2NWeightTransferEngine(
                 # of step; refuse later agreements instead of reusing it.
                 self._metadata_group = None
                 raise
-        plan = self._plan
-        assert plan is not None
+        assert self._plan is not None
         stream = torch.cuda.current_stream()
         if self._staging_bytes and self._staging is None:
             self._staging = torch.empty(
                 self._staging_bytes, dtype=torch.uint8, device=self.device
             )
 
-        # The loader drives transfers lazily and keeps its invocation-local state.
         def reshard_requested_weights() -> Iterator[tuple[str, torch.Tensor]]:
             for name, index in requested:
                 meta = self._metas[index]
@@ -531,9 +531,10 @@ class M2NWeightTransferEngine(
                 buffer = destination.tensor
                 if destination.kind == "staged":
                     assert self._staging is not None
-                    shape = tuple(stop - start for start, stop in destination.box)
-                    nbytes = prod(shape) * meta.dtype.itemsize
-                    buffer = self._staging[:nbytes].view(meta.dtype).view(shape)
+                    nbytes = prod(destination.shape) * meta.dtype.itemsize
+                    buffer = (
+                        self._staging[:nbytes].view(meta.dtype).view(destination.shape)
+                    )
                 elif destination.kind == "fallback":
                     buffer = torch.empty(
                         meta.shape, dtype=meta.dtype, device=self.device
@@ -552,12 +553,7 @@ class M2NWeightTransferEngine(
                     stream.synchronize()
                     yield name, buffer
                 else:
-                    for write in plan.entries[name].writes or ():
-                        target = (
-                            f"{write.module}.{write.tensor}"
-                            if write.module
-                            else write.tensor
-                        )
+                    for target in destination.loaded:
                         mark_loaded(self.model, target)
 
         has_fallback = any(
@@ -568,7 +564,7 @@ class M2NWeightTransferEngine(
         if has_fallback:
             # Some model loaders keep invocation-local state to combine
             # related checkpoint tensors, so preserve one iterable scope.
-            cast(Any, self.model).load_weights(received_weights)
+            self.model.load_weights(received_weights)
         else:
             # The iterator performs the reshards. With nothing to yield to
             # `load_weights`, exhaust it here to execute direct transfers.
@@ -615,6 +611,7 @@ class M2NWeightTransferEngine(
         self._m2n = None
         self._metas = []
         self._dst_mesh = None
+        self._candidates = []
         self._metadata_group = None
         self._parameter_destinations = []
         self._index = {}

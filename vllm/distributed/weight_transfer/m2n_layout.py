@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import torch
 
@@ -18,6 +18,8 @@ from vllm.distributed.weight_transfer.m2n_common import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from vllm.model_executor.model_loader.reload.plan import Box
 
 
@@ -25,11 +27,14 @@ if TYPE_CHECKING:
 class M2NDestination:
     """One worker's receive operation on the session's destination mesh."""
 
-    kind: str  # direct, staged, fallback
+    kind: Literal["direct", "staged", "fallback"]
     placements: Placements | None = REPLICATED
     box: Box = ()
+    shape: tuple[int, ...] = ()
     tensor: torch.Tensor | None = None
     copies: tuple[tuple[tuple[slice, ...], torch.Tensor], ...] = ()
+    loaded: tuple[str, ...] = ()
+    """Runtime targets this receive completes, for `mark_loaded`."""
 
 
 def _destination_box(
@@ -49,10 +54,11 @@ def accepted_placements(
     boxes: tuple[Box, ...] | None,
     meta: M2NParamMeta,
     mesh: M2NMesh,
-    candidates: list[Placements | None],
+    candidates: Sequence[Placements | None],
     worker: int,
 ) -> int:
-    """Placements on the fixed mesh whose box covers every box this worker needs."""
+    """Bitmask over `candidates` whose box on this worker covers every box it
+    needs."""
     mask = 0
     for index, placement in enumerate(candidates):
         box = _destination_box(meta, mesh, placement, worker)
@@ -71,18 +77,21 @@ def plan_destination(
     mesh: M2NMesh,
     worker: int,
 ) -> M2NDestination:
-    """Receive directly when possible; otherwise copy from a wire-dtype box."""
+    """Direct receive when one contiguous wire-dtype target matches the box;
+    staged copies otherwise; fallback when the plan has no destination."""
     box = _destination_box(meta, mesh, placements, worker)
-    if dest is None:
-        return M2NDestination("fallback", placements, box)
     shape = tuple(stop - start for start, stop in box)
+    if dest is None:
+        return M2NDestination("fallback", placements, box, shape)
     if (
         len(dest) == 1
         and dest[0][0] == box
         and dest[0][1].is_contiguous()
         and dest[0][1].dtype == meta.dtype
     ):
-        return M2NDestination("direct", placements, box, dest[0][1].view(shape))
+        return M2NDestination(
+            "direct", placements, box, shape, tensor=dest[0][1].view(shape)
+        )
     copies = tuple(
         (
             tuple(slice(c - a, d - a) for (a, _), (c, d) in zip(box, part)),
@@ -90,4 +99,4 @@ def plan_destination(
         )
         for part, tensor in dest
     )
-    return M2NDestination("staged", placements, box, copies=copies)
+    return M2NDestination("staged", placements, box, shape, copies=copies)

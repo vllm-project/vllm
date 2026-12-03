@@ -33,9 +33,7 @@ MAX_TENSOR_DIMS = 3
 
 MESH_NDIMS = 2
 
-# Destination mesh convention. Keeping these roles named avoids scattering
-# positional axis assumptions through the worker-side planner.
-DESTINATION_REPLICA_AXIS = 0
+# Destination mesh axis that shards; axis 0 replicates.
 DESTINATION_SHARD_AXIS = 1
 
 # Conservative capacities accepted by the supported nccl_m2n algorithms. They
@@ -627,7 +625,7 @@ def check_source_plan_agreement(
 
 
 class M2NAgreementRejected(RuntimeError):
-    """An agreement every participant rejected from the same gathered records."""
+    """Every rank rejected the same agreement, so all ranks can release together."""
 
 
 def check_complete_plan_agreement(
@@ -837,11 +835,12 @@ def agree_destination_placements(
     group: "StatelessProcessGroup",
     metas: Sequence[M2NParamMeta],
     mesh: M2NMesh,
+    candidates: Sequence[Sequence[Placements | None]],
     masks: Sequence[int] | None = None,
     local_error: str | None = None,
 ) -> list[Placements | None]:
-    """Agree per-weight placements on one declared mesh before NCCL init."""
-    candidates = [candidate_placements(meta, mesh) for meta in metas]
+    """Gather every worker's accepted-placement masks and pick, per weight, the
+    first placement all workers accept."""
     gathered = group.all_gather_obj(
         {
             "phase": "destination",

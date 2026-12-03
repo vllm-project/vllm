@@ -34,6 +34,7 @@ from vllm.distributed.weight_transfer.m2n_common import (
     M2NWireParam,
     Placements,
     agree_destination_placements,
+    candidate_placements,
     check_complete_plan_agreement,
     check_data_plane_agreement,
     check_runtime_ready_agreement,
@@ -48,7 +49,6 @@ from vllm.distributed.weight_transfer.m2n_common import (
     source_plan_digest,
     to_mesh,
     to_placements,
-    validate_transfer_plan,
 )
 from vllm.distributed.weight_transfer.nccl_common import (
     decode_nccl_unique_id,
@@ -81,14 +81,8 @@ class M2NTrainerInitInfo(TrainerInitInfo):
     """Trainer ranks + all inference workers."""
     num_trainer_ranks: int = 1
     dst_mesh_dims: tuple[int, int] | None = None
-    """How the inference ranks are laid out: axis 0 replicates and axis 1
-    shards. The trainer declares it so both sides describe the destination
-    identically; defaults to a flat `(num_workers, 1)`, which is all a
-    replicated destination needs.
-
-    Destination meshes remain common to every parameter; per-parameter
-    destination meshes are intentionally future work.
-    """
+    """Inference mesh (axis 0 replicates, axis 1 shards), common to every
+    parameter; defaults to `(num_workers, 1)`."""
     nccl_unique_id_b64: str | None = field(default=None, repr=False)
     """Optional UID for the NCCL data plane; TCP remains the metadata plane."""
     max_cta: int | None = None
@@ -194,16 +188,9 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         client: VLLMWeightSyncClient,
         source: WeightSource | None = None,
     ) -> Self:
-        """Build the engine and install the source weights on the inference side.
-
-        Runs on *every* trainer rank. Rank 0 additionally ships the transfer
-        plan to the workers and drives the control plane; the other ranks only
-        build local state and join the communicator. Every rank participates
-        in every reshard and sends its local shard.
-
-        Init requires unanimous source, data-plane and runtime readiness before
-        constructing NCCL; the initial sync then agrees destination placements.
-        """
+        """Build the engine on every trainer rank, rendezvous with the workers,
+        and run the initial sync that agrees destination placements. Rank 0 also
+        drives the worker control plane."""
         if source is None:
             raise ValueError(
                 "nccl_m2n trainer weight transfer requires a WeightSource."
@@ -484,20 +471,14 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
     def _agree_destination_plan(self) -> list[Placements | None]:
         """Join the workers' first-update placement and complete-plan agreement."""
         assert self._metadata_group is not None and self._dst_mesh is not None
+        candidates = [
+            candidate_placements(meta, self._dst_mesh) for meta in self._metas
+        ]
         placements = agree_destination_placements(
-            self._metadata_group, self._metas, self._dst_mesh
+            self._metadata_group, self._metas, self._dst_mesh, candidates
         )
-        error: str | None = None
-        try:
-            validate_transfer_plan(self._metas, self._dst_mesh, placements)
-        except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
         check_complete_plan_agreement(
-            self._metadata_group,
-            self._source_digest,
-            self._dst_mesh,
-            placements,
-            error,
+            self._metadata_group, self._source_digest, self._dst_mesh, placements
         )
         return placements
 

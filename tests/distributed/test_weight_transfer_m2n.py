@@ -8,7 +8,7 @@ M2N runtime and multiple GPUs, so it is exercised separately.
 """
 
 from contextlib import contextmanager, nullcontext
-from functools import cached_property
+from functools import cached_property, partial
 from math import prod
 from types import SimpleNamespace
 from typing import Any, cast
@@ -583,9 +583,8 @@ class TestWireTypes:
     def test_first_update_agrees_destinations_once(
         self, monkeypatch, worker_init_env, failure
     ):
-        """Init leaves the model alone; the first update agrees the plan once,
-        and a rejection, including a local preflight error, releases every
-        rank's transport together."""
+        """The first update agrees the plan once; any rejection releases every
+        rank's transport."""
         engine = worker_init_env.engine
         phases = []
 
@@ -759,8 +758,7 @@ class TestWireTypes:
                 rank=0,
             )
 
-    @pytest.mark.parametrize("dims", [None, (1, 4)])
-    def test_destination_mesh_keeps_main_configuration(self, dims):
+    def test_destination_mesh_defaults_to_flat(self):
         """A replicated destination does not care how the mesh is factored, so
         callers that do not shard it need not supply one."""
         info = M2NTrainerInitInfo(
@@ -769,9 +767,8 @@ class TestWireTypes:
             world_size=6,
             num_trainer_ranks=2,
             rank=0,
-            dst_mesh_dims=dims,
         )
-        assert info.destination_mesh_dims == ((4, 1) if dims is None else dims)
+        assert info.destination_mesh_dims == (4, 1)
 
     def test_sender_is_trainer_rank_zero(self):
         """Trainer rank 0 drives the inference control plane."""
@@ -1049,6 +1046,20 @@ def _assigned_device() -> "torch.device":
     return device
 
 
+class _NoopClient:
+    def init_weight_transfer_engine(self, init_info):
+        pass
+
+    def start_weight_update(self):
+        pass
+
+    def update_weights(self, update_info):
+        pass
+
+    def finish_weight_update(self, weight_version=None):
+        pass
+
+
 @ray.remote(num_gpus=1)
 def _m2n_trainer_send(
     master_address: str,
@@ -1066,19 +1077,6 @@ def _m2n_trainer_send(
 
     from vllm.distributed.weight_transfer import WeightTransferTrainerFactory
     from vllm.distributed.weight_transfer.m2n_trainer import M2NTrainerInitInfo
-
-    class NoopClient:
-        def init_weight_transfer_engine(self, init_info):
-            pass
-
-        def start_weight_update(self):
-            pass
-
-        def update_weights(self, update_info):
-            pass
-
-        def finish_weight_update(self, weight_version=None):
-            pass
 
     class Tiny(torch.nn.Module):
         def __init__(self):
@@ -1140,7 +1138,7 @@ def _m2n_trainer_send(
             dst_mesh_dims=None if default_mesh else dst_mesh_dims,
             rank=trainer_rank,
         ),
-        client=NoopClient(),
+        client=_NoopClient(),
         source=source,
     )
     torch.accelerator.synchronize()
@@ -1226,11 +1224,10 @@ def _m2n_worker_receive(
         SHAPE[0] * SHAPE[1], dtype=torch.float32, device=device
     ).reshape(SHAPE)
     direct = engine._parameter_destinations[0].kind == "direct"
-    name, got = "weight", recorder.weight
+    got = recorder.weight
     expected = full.chunk(num_workers, dim=0)[worker_rank]
     result = {
         "count": len(recorder.received),
-        "name": name,
         "shape": list(got.shape) if got is not None else None,
         "exact": bool(torch.equal(got, expected)) if got is not None else False,
         "direct": direct,
@@ -1281,7 +1278,6 @@ def test_m2n_weight_transfer_between_processes(data_plane):
 
     assert trainer_ok, "trainer engine did not complete"
     assert result["count"] == 0, "a planned direct write called load_weights"
-    assert result["name"] == "weight"
     assert result["shape"] == SHAPE
     assert result["exact"], "resharded tensor does not match what the trainer sent"
 
@@ -1314,7 +1310,6 @@ def test_m2n_weight_transfer_to_tp2_shards(default_mesh):
     assert trainer_ok, "trainer engine did not complete"
     for rank, result in enumerate(results):
         assert result["count"] == 0, f"worker {rank} unexpectedly called load_weights"
-        assert result["name"] == "weight"
         assert result["shape"] == [SHAPE[0] // 2, SHAPE[1]]
         assert result["direct"] is (not default_mesh)
         assert result["exact"], f"worker {rank} received the wrong shard"
@@ -1383,7 +1378,7 @@ class _ReceiveModel(torch.nn.Module):
 
     def __init__(self, workers=1, rank=0, mixed=False, device="cpu"):
         super().__init__()
-        self.workers, self.rank, self.mixed = workers, rank, mixed
+        self.workers, self.rank = workers, rank
         self.received = []
         shapes = (
             {"row_sharded": (4, 4), "column_sharded": (4, 4)}
@@ -1414,6 +1409,10 @@ class _ReceiveModel(torch.nn.Module):
         return loaded
 
 
+def _destination_envelope(mesh, masks=None):
+    return {"phase": "destination", "mesh": mesh.dims, "masks": masks, "error": None}
+
+
 class TestPlannedDestinations:
     def test_parameters_keep_the_declared_destination_mesh(self):
         meta = M2NParamMeta(
@@ -1424,10 +1423,7 @@ class TestPlannedDestinations:
         )
         mesh = M2NMesh((2, 2), 2)
         options = candidate_placements(meta, mesh)
-        gathered: list[dict[str, Any]] = [
-            {"phase": "destination", "mesh": mesh.dims, "masks": None, "error": None}
-            for _ in range(2)
-        ]
+        gathered = [_destination_envelope(mesh) for _ in range(2)]
         for rank in range(4):
             masks = []
             for shards in (2, 4, 1):
@@ -1439,18 +1435,11 @@ class TestPlannedDestinations:
                     (0, 4),
                 )
                 masks.append(accepted_placements((box,), meta, mesh, options, rank))
-            gathered.append(
-                {
-                    "phase": "destination",
-                    "mesh": mesh.dims,
-                    "masks": masks,
-                    "error": None,
-                }
-            )
+            gathered.append(_destination_envelope(mesh, masks))
         group = Mock(world_size=6)
         group.all_gather_obj.return_value = gathered
         # EP4 boxes cannot use a separate (1, 4) mesh: receive replicas instead.
-        assert agree_destination_placements(group, [meta] * 3, mesh) == [
+        assert agree_destination_placements(group, [meta] * 3, mesh, [options] * 3) == [
             (REPLICATE, 0),
             REPLICATED,
             REPLICATED,
@@ -1476,20 +1465,10 @@ class TestPlannedDestinations:
             )
             for rank in range(2)
         ]
-        envelopes: list[dict[str, Any]] = [
-            {"phase": "destination", "mesh": mesh.dims, "masks": None, "error": None},
-            {
-                "phase": "destination",
-                "mesh": mesh.dims,
-                "masks": [masks[0]],
-                "error": None,
-            },
-            {
-                "phase": "destination",
-                "mesh": mesh.dims,
-                "masks": [masks[1]],
-                "error": None,
-            },
+        envelopes = [
+            _destination_envelope(mesh),
+            _destination_envelope(mesh, [masks[0]]),
+            _destination_envelope(mesh, [masks[1]]),
         ]
         if mutation == "coordinate":
             envelopes[2]["masks"] = [
@@ -1502,10 +1481,12 @@ class TestPlannedDestinations:
         group = Mock(world_size=3)
         group.all_gather_obj.return_value = envelopes
         if mutation == "coordinate":
-            assert agree_destination_placements(group, [meta], mesh) == [REPLICATED]
+            assert agree_destination_placements(group, [meta], mesh, [options]) == [
+                REPLICATED
+            ]
         else:
             with pytest.raises(RuntimeError, match="destination"):
-                agree_destination_placements(group, [meta], mesh)
+                agree_destination_placements(group, [meta], mesh, [options])
 
     def test_cast_and_strided_targets_are_staged(self):
         meta = M2NParamMeta(
@@ -1522,7 +1503,7 @@ class TestPlannedDestinations:
 
 
 def _plan_weights(version, device, all_direct=False):
-    shapes = {"left": (8, 4), "right": (8, 4)}
+    shapes: dict[str, tuple[int, ...]] = {"left": (8, 4), "right": (8, 4)}
     if not all_direct:
         shapes.update(
             {
@@ -1530,11 +1511,10 @@ def _plan_weights(version, device, all_direct=False):
                 "transposed": (4, 8),
                 "fallback": (4, 4),
                 "mirrored": (4, 4),
+                "unused": (4,),
+                "column": (4, 8),
             }
         )
-    if not all_direct:
-        shapes["unused"] = (4,)
-        shapes["column"] = (4, 8)
     return {
         name: torch.arange(prod(shape), device=device, dtype=torch.float32).reshape(
             shape
@@ -1551,7 +1531,7 @@ class _PlanModel(torch.nn.Module):
 
     def __init__(self, workers, rank, device, all_direct=False):
         super().__init__()
-        self.workers, self.rank, self.all_direct = workers, rank, all_direct
+        self.workers, self.rank = workers, rank
         self.fused = torch.nn.Parameter(
             torch.zeros(16 // workers, 4, device=device), requires_grad=False
         )
@@ -1643,20 +1623,6 @@ class _PlanSource(WeightSource):
                 value.div_(self.trainers)
             dim = next(p.dim for p in meta.placements if isinstance(p, Shard))
             yield meta.name, value.chunk(self.trainers, dim)[self.rank].contiguous()
-
-
-class _NoopClient:
-    def init_weight_transfer_engine(self, init_info):
-        pass
-
-    def start_weight_update(self):
-        pass
-
-    def update_weights(self, update_info):
-        pass
-
-    def finish_weight_update(self, weight_version=None):
-        pass
 
 
 @ray.remote(num_gpus=1)
@@ -1843,12 +1809,15 @@ class _LLMTrainer:
                     )
                 super().init_weight_transfer_engine(init_info)
 
-        # A "sync" failure rejects the plan agreed in the first update, after
-        # workers started it.
+        # A "sync" failure rejects the first update's placement agreement,
+        # after workers started the update.
         reject = patch.object(
             m2n_trainer,
-            "validate_transfer_plan",
-            side_effect=RuntimeError("initial sync rejected"),
+            "agree_destination_placements",
+            side_effect=partial(
+                m2n_trainer.agree_destination_placements,
+                local_error="initial sync rejected",
+            ),
         )
         with reject if failure == "sync" else nullcontext():
             self.engine = M2NTrainerWeightTransferEngine.trainer_init(
