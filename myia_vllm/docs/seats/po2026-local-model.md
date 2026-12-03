@@ -106,6 +106,13 @@ sort that returned `60,63,66,36,26` returns `26,36,60,63,66`.
 the perfect score. The size of the gap (+38, no losses) is what carries the
 conclusion, not the 120.
 
+Instrument version, so the numbers can be trusted later: this run used the copy of
+`quality_bench_po2025.py` present at `70937725f5`, driven by this seat's
+`portable_quality_bench.py` runner. The upstream copy has since gained a thinking
+switch, a token budget and `--strip-thinking` (+48/−8 lines); **none of those lines
+touch task generation or `score()`**, so the scores stay comparable. The two JSON
+reports record the corpus hash `ed3016c3775f…` and the seed — a re-run must match both.
+
 For reference only: this seat's earlier Qwen2.5-7B baseline scored 81/120 on the same
 corpus. Mellum without thinking sits at that level; with thinking it is far above.
 
