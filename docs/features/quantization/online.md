@@ -283,7 +283,7 @@ vllm serve amd/Qwen3.6-35B-A3B-Quark-UINT4-G128 \
   `draft_lm_head_quantization` in `--speculative-config`, which gives a
   speculative-decoding drafter a private quantized copy of the target's lm_head
   and leaves the target unchanged. Quantization configs can customize the
-  formats through `QuantizationConfig.get_draft_lm_head_quantization_method`.
+  formats through `OnlineQuantizationConfig.get_draft_lm_head_quantization_method`.
   The default formats are `"fp8"` and `"nvfp4"`. Both
   live in
   `vllm/model_executor/layers/quantization/online/lm_head.py`, where

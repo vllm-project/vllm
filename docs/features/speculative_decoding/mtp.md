@@ -83,6 +83,6 @@ vllm serve XiaomiMiMo/MiMo-7B-Base \
   per lm_head weight, e.g. 0.6 or 0.35 GiB for a 248k x 2560 head; it is
   counted in the model weights, so with `--kv-cache-memory-bytes` leave room
   for it. Quantization configs can customize the available formats through
-  `QuantizationConfig.get_draft_lm_head_quantization_method`. The built-in
+  `OnlineQuantizationConfig.get_draft_lm_head_quantization_method`. The built-in
   `"fp8"` format uses weight-only W8A16 on CUDA GPUs without native FP8 GEMMs.
   Unsupported values raise an error listing the formats available for the copy.

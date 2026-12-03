@@ -535,10 +535,10 @@ class SpeculativeConfig:
     drafter's own lm_head and Markov head on ROCm. "fp8" uses per-row weight
     and per-token activation scales on the platform's FP8 linear kernel,
     with weight-only W8A16 on CUDA devices without FP8 GEMMs. "nvfp4" is
-    weight-only on the platform's W4A16 kernel. The quantization config may
-    define the formats for a shared copy. The format is checked when the
-    copy is built. The target verifies with its
-    own head, so only the acceptance length can change."""
+    weight-only on the platform's W4A16 kernel. The registered online quantization
+    config supplies the formats for a shared copy. The format is checked when
+    the copy is built. The target verifies with its own head, so only the
+    acceptance length can change."""
     use_local_argmax_reduction: bool = False
     """Use vocab-parallel local argmax instead of all-gathering full logits
     for draft token generation. Reduces communication from O(vocab_size) to

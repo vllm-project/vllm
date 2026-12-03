@@ -8,13 +8,12 @@ drafters (`draft_lm_head_quantization`)."""
 from abc import abstractmethod
 from itertools import chain
 from math import lcm
-from typing import ClassVar, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal, cast
 from weakref import WeakKeyDictionary
 
 import torch
 from torch.nn import Module, Parameter
 
-from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     MPLinearKernel,
@@ -23,10 +22,7 @@ from vllm.model_executor.kernels.linear import (
 )
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization import get_quantization_config
-from vllm.model_executor.layers.quantization.base_config import (
-    QuantizationConfig,
-    QuantizeMethodBase,
-)
+from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -38,6 +34,11 @@ from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 from vllm.scalar_type import ScalarType
 from vllm.utils.torch_utils import set_default_torch_dtype
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
 
 logger = init_logger(__name__)
 
@@ -217,7 +218,11 @@ def lm_head_quant_method(quantization: Literal["fp8", "nvfp4"]) -> QuantizeMetho
     """The online method of a `quantization` lm_head, for a drafter that builds
     its own head quantized (`ParallelLMHead(..., quant_method=...)`) instead of
     sharing the target's."""
-    return QuantizationConfig.get_draft_lm_head_quantization_method(quantization)
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+
+    return OnlineQuantizationConfig.get_draft_lm_head_quantization_method(quantization)
 
 
 def lm_head_padding_size(tp_size: int) -> int:
@@ -229,7 +234,7 @@ def lm_head_padding_size(tp_size: int) -> int:
 def _quantize_copy(
     lm_head: ParallelLMHead,
     quantization: str,
-    quant_config: type[QuantizationConfig],
+    quant_config: type["OnlineQuantizationConfig"],
 ) -> ParallelLMHead:
     if (
         not isinstance(
@@ -272,7 +277,7 @@ def _quantize_copy(
 # Keep the method selection with the source so refresh uses the same config.
 # Weak keys avoid making the copy own the source as a submodule.
 _SOURCES: WeakKeyDictionary[
-    Module, tuple[ParallelLMHead, str, type[QuantizationConfig]]
+    Module, tuple[ParallelLMHead, str, type["OnlineQuantizationConfig"]]
 ] = WeakKeyDictionary()
 
 
@@ -284,17 +289,13 @@ def quantized_lm_head_copy(
     "fp8" uses per-row weight and per-token activation scales on the platform's
     FP8 linear kernel. On CUDA devices without FP8 GEMMs, it keeps FP8 weights
     and uses unquantized activations (W8A16). "nvfp4" is weight-only on the
-    platform's W4A16 kernel. The checkpoint quantization config can override
-    these defaults. Without a checkpoint quantization config, the registered
-    online quantization config supplies the formats. `lm_head` is left
+    platform's W4A16 kernel. The registered online quantization config
+    supplies the formats. `lm_head` is left
     unchanged and no bf16 copy of its weight is made. The copy is derived state:
     `refresh_quantized_lm_heads` re-derives it after `lm_head` changes.
     """
-    config = get_current_vllm_config_or_none()
-    quant_config = (
-        type(config.quant_config)
-        if config is not None and config.quant_config is not None
-        else get_quantization_config("online")
+    quant_config = cast(
+        "type[OnlineQuantizationConfig]", get_quantization_config("online")
     )
     head = _quantize_copy(lm_head, quantization, quant_config)
     # Keep it out of layerwise reload, which would re-run

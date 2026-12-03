@@ -13,7 +13,8 @@ from vllm.model_executor.layers.quantization import (
     get_quantization_config,
     register_quantization_config,
 )
-from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.model_executor.layers.quantization.experts_int8 import ExpertsInt8Config
+from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
 from vllm.model_executor.layers.quantization.online.fp8 import (
     Fp8PtpcOnlineLinearMethod,
 )
@@ -104,6 +105,8 @@ def test_builtin_fp8_draft_head_keeps_activations_without_fp8_gemm(
     assert isinstance(draft_head.quant_method, Fp8PtpcOnlineLinearMethod)
     assert draft_head.quant_method.activation_quant_key is None
     assert draft_head.weight.dtype != head.weight.dtype
+    with pytest.raises(ValueError, match="needs an unquantized fp16/bf16 lm_head"):
+        quantized_lm_head_copy(draft_head, "fp8")
 
 
 _FP8_FACTORY = (
@@ -111,19 +114,23 @@ _FP8_FACTORY = (
 )
 
 
-class _DraftFP8Config(QuantizationConfig):
+class _DraftFP8Config(OnlineQuantizationConfig):
     _LM_HEAD_METHODS = {"custom-fp8": _FP8_FACTORY, "nvfp4": _FP8_FACTORY}
 
 
 @requires_cuda
-@pytest.mark.parametrize("format_name", ["custom-fp8", "nvfp4"])
+@pytest.mark.parametrize(
+    ("format_name", "checkpoint_quantized"),
+    [("custom-fp8", False), ("nvfp4", True)],
+)
 def test_quantized_lm_head_copy_uses_quantization_config(
-    default_vllm_config, dist_init, monkeypatch, format_name
+    default_vllm_config, dist_init, monkeypatch, format_name, checkpoint_quantized
 ):
     """An added or overridden format uses the selected config, including refresh."""
     head = _target_head(monkeypatch)
     expected = _tensors(quantized_lm_head_copy(head, "fp8"))
-    assert default_vllm_config.quant_config is None
+    checkpoint_config = ExpertsInt8Config() if checkpoint_quantized else None
+    default_vllm_config.quant_config = checkpoint_config
     with monkeypatch.context() as registry:
         registry.setitem(
             _CUSTOMIZED_METHOD_TO_QUANT_CONFIG,
@@ -132,7 +139,7 @@ def test_quantized_lm_head_copy_uses_quantization_config(
         )
         register_quantization_config("online")(_DraftFP8Config)
         draft_head = quantized_lm_head_copy(head, format_name)
-        assert default_vllm_config.quant_config is None
+        assert default_vllm_config.quant_config is checkpoint_config
     actual = _tensors(draft_head)
     assert actual.keys() == expected.keys()
     for name in actual.keys() - {"workspace"}:
@@ -161,7 +168,7 @@ def test_quantized_lm_head_copy_uses_quantization_config(
 def test_draft_quantization_config_lists_only_supported_formats(
     methods, format_name, available
 ):
-    class DraftConfig(QuantizationConfig):
+    class DraftConfig(OnlineQuantizationConfig):
         _LM_HEAD_METHODS = methods
 
     with pytest.raises(ValueError) as exc_info:
