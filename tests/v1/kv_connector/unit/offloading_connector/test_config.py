@@ -500,6 +500,19 @@ def test_worker_kv_bytes_preserves_tensor_layout(packed: bool):
     assert offloading_config.cache.blocks_per_chunk == 2
 
 
+def test_worker_kv_bytes_uses_model_offload_layout():
+    config = _make_vllm_config(extra_config={"cpu_bytes_to_use": 1 << 30})
+    kv_cache_config = _make_sizing_kv_cache_config(packed=True)
+    # EngineCore installs at least one stage even for PP1. The explicit model
+    # geometry must not be overwritten by these device-pool-derived defaults.
+    kv_cache_config.pipeline_stages = (KVCacheStage(bytes_per_block=16),)
+    kv_cache_config.offload_bytes_per_block = 24
+
+    offloading_config = build_offloading_config(config, kv_cache_config)
+
+    assert offloading_config.worker_kv_bytes_per_block == 24
+
+
 def _make_pp_stage_kv_cache_config(num_layers: int) -> KVCacheConfig:
     """A pipeline stage whose `num_layers` attention layers share one tensor."""
     num_blocks = 4

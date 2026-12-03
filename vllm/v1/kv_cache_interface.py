@@ -863,6 +863,12 @@ class KVCacheConfig:
     """The KV cache of every pipeline stage, by PP rank, resolved by the engine
     core so that both halves of a KV connector see every stage."""
 
+    offload_bytes_per_block: int | None = None
+    """Physical bytes one KV block occupies in each worker's CPU offload tier.
+    Set by model-specific planners whose transfer pages differ from the device
+    backing allocation, for example packed hybrid caches with private banks.
+    """
+
     needs_kv_cache_zeroing: bool = field(init=False)
     """Whether newly allocated attention blocks must be zeroed before use.
 
