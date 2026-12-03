@@ -273,6 +273,13 @@ pub(super) fn prepare_chat_request(
         chat_request,
     })
 }
+/// Resolve `add_generation_prompt` and `continue_final_message` into a
+/// [`GenerationPromptMode`].
+///
+/// Unlike Python vLLM (which echoes the final message's role on responses when
+/// `add_generation_prompt = false`), `vllm-rs` intentionally keeps
+/// `role: "assistant"` on chat completion responses (including zero-token
+/// prefills) for OpenAI SDK compatibility.
 pub(crate) fn normalize_generation_prompt_mode(
     add_generation_prompt: Option<bool>,
     continue_final_message: bool,
@@ -287,12 +294,12 @@ pub(crate) fn normalize_generation_prompt_mode(
     let last_role = messages.last().map(VllmChatMessage::role);
     match (add_generation_prompt, continue_final_message, last_role) {
         (Some(true), true, _) => unreachable!("rejected above"),
-        (_, true, Some(vllm_chat::ChatRole::Assistant)) => {
+        (_, true, Some(vllm_chat::ChatRole::Assistant | vllm_chat::ChatRole::User)) => {
             Ok(GenerationPromptMode::ContinueFinalAssistant)
         }
         (_, true, _) => {
             bail_invalid_request!(
-                "Cannot set `continue_final_message` to True when the last message is not from the assistant."
+                "Cannot set `continue_final_message` to True when the last message is not from the assistant or the user."
             );
         }
         (Some(false), false, _) => Ok(GenerationPromptMode::NoGenerationPrompt),
@@ -2071,8 +2078,12 @@ mod tests {
     }
 
     #[test]
-    fn prepare_chat_request_rejects_continue_final_message_without_final_assistant() {
+    fn prepare_chat_request_rejects_continue_final_message_after_a_system_message() {
         let mut request = base_request();
+        request.messages.push(ChatMessage::System {
+            content: MessageContent::Text("be brief".to_string()),
+            name: None,
+        });
         request.continue_final_message = true;
 
         let error = prepare_chat_request(
@@ -2082,8 +2093,32 @@ mod tests {
         )
         .unwrap_err();
 
-        expect!["Cannot set `continue_final_message` to True when the last message is not from the assistant."]
+        expect!["Cannot set `continue_final_message` to True when the last message is not from the assistant or the user."]
             .assert_eq(&error.to_error_response().error.message);
+    }
+
+    #[test]
+    fn prepare_chat_request_continues_a_final_user_message() {
+        let mut request = base_request();
+        request.add_generation_prompt = Some(false);
+        request.continue_final_message = true;
+        request.echo = true;
+
+        let prepared = prepare_chat_request(
+            request,
+            &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
+            ResolvedRequestContext::default(),
+        )
+        .expect("request is valid");
+
+        assert_eq!(
+            prepared.chat_request.chat_options.generation_prompt_mode,
+            GenerationPromptMode::ContinueFinalAssistant
+        );
+        prepared.chat_request.validate().expect("chat request is valid");
+        // The response message is the assistant's, so a user message is not
+        // echoed into it.
+        assert_eq!(prepared.options.echo, None);
     }
 
     #[test]

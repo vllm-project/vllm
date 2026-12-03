@@ -292,7 +292,7 @@ impl ChatRenderer for InklingChatRenderer {
     fn render(&self, request: &ChatRequest) -> Result<RenderedPrompt> {
         request.validate()?;
         if request.chat_options.continue_final_message() {
-            return Err(Error::ChatTemplate(
+            return Err(Error::UnsupportedContinueFinalMessage(
                 "Inkling renderer does not support continue_final_message".to_string(),
             ));
         }

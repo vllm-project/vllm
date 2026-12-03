@@ -411,6 +411,8 @@ pub enum GenerationPromptMode {
     #[default]
     StartNewAssistant,
     /// Leave the final assistant message open so generation continues it.
+    /// A final user message is left open the same way, without its end-of-turn
+    /// marker, as Python vLLM does.
     ///
     /// Equivalent to `add_generation_prompt = false` and
     /// `continue_final_message = true`.
@@ -689,7 +691,10 @@ impl ChatRequest {
             self.chat_options.generation_prompt_mode,
             self.messages.last().map(ChatMessage::role),
         ) {
-            (GenerationPromptMode::ContinueFinalAssistant, Some(ChatRole::Assistant)) => {}
+            (
+                GenerationPromptMode::ContinueFinalAssistant,
+                Some(ChatRole::Assistant | ChatRole::User),
+            ) => {}
             (GenerationPromptMode::ContinueFinalAssistant, _) => {
                 return Err(Error::ContinueFinalAssistantWithoutFinalAssistant);
             }

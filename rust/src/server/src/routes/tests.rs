@@ -10587,10 +10587,35 @@ async fn detokenize_decodes_known_token_ids() {
     assert_eq!(json["prompt"], "Hello");
 }
 
-/// `continue_final_message` without a trailing assistant message must 400.
+/// `continue_final_message` after a final system message must 400.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn tokenize_chat_continue_without_assistant_returns_400() {
+async fn tokenize_chat_continue_after_system_returns_400() {
+    let mut app = test_app().await;
+
+    let (status, json) = post_json(
+        &mut app,
+        "/tokenize",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "system", "content": "be brief"}
+            ],
+            "add_generation_prompt": false,
+            "continue_final_message": true,
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json["error"]["type"], "BadRequestError");
+}
+
+/// `continue_final_message` on a final user message is accepted, like Python.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn tokenize_chat_continue_final_user_message_returns_200() {
     let mut app = test_app().await;
 
     let (status, json) = post_json(
@@ -10605,8 +10630,8 @@ async fn tokenize_chat_continue_without_assistant_returns_400() {
     )
     .await;
 
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(json["error"]["type"], "BadRequestError");
+    assert_eq!(status, StatusCode::OK);
+    assert!(!json["tokens"].as_array().unwrap().is_empty());
 }
 
 /// `continue_final_message` must not append a new generation suffix vs `add_generation_prompt`.

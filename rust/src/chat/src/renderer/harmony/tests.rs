@@ -234,7 +234,8 @@ fn rejects_continue_final_assistant() {
 
     let error = test_renderer(false).render(&request).unwrap_err();
 
-    expect!["chat template error: Harmony renderer does not support continue_final_message"]
+    assert!(error.is_request_validation_error());
+    expect!["Harmony renderer does not support continue_final_message"]
         .assert_eq(&error.to_report_string());
 }
 

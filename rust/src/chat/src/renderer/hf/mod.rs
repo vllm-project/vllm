@@ -632,16 +632,27 @@ const CONTINUE_FINAL_MESSAGE_TAG: &str = "CONTINUE_FINAL_MESSAGE_TAG ";
 fn append_continue_final_message_tag(message: &mut TemplateMessage<'_>) -> Result<String> {
     let text = match &mut message.content {
         TemplateContent::String(text) => Some(text),
-        // Pick the last text part in the message.
-        TemplateContent::OpenAi(parts) => parts.iter_mut().rev().find_map(|part| match part {
-            TemplateContentPart::Text { text } => Some(text),
-            TemplateContentPart::Image
-            | TemplateContentPart::Video
-            | TemplateContentPart::Audio => None,
-        }),
+        // Continuing a multipart turn requires trailing text: truncating at an
+        // earlier text part would drop trailing media placeholders and break
+        // multimodal expansion.
+        TemplateContent::OpenAi(parts) => match parts.last_mut() {
+            Some(TemplateContentPart::Text { text }) => Some(text),
+            Some(
+                TemplateContentPart::Image
+                | TemplateContentPart::Video
+                | TemplateContentPart::Audio,
+            ) => {
+                return Err(Error::UnsupportedContinueFinalMessage(
+                    "continue_final_message cannot continue a final message ending with \
+                     non-text media content"
+                        .to_string(),
+                ));
+            }
+            None => None,
+        },
     };
     let text = text.ok_or_else(|| {
-        Error::ChatTemplate(
+        Error::UnsupportedContinueFinalMessage(
             "continue_final_message is set but there is no text to continue \
              in the final message"
                 .to_string(),
@@ -723,6 +734,8 @@ mod tests {
     const QWEN3_0_6B_TEMPLATE: &str = include_str!("../../../tests/templates/qwen3.jinja");
     const QWEN3_5_0_8B_TEMPLATE: &str = include_str!("../../../tests/templates/qwen35.jinja");
     const STEP5_VL_TEMPLATE: &str = include_str!("../../../tests/templates/step5_vl.jinja");
+    const GEMMA4_TEMPLATE: &str =
+        include_str!("../../../../../../examples/tool_chat_template_gemma4.jinja");
 
     fn sample_request(messages: Vec<ChatMessage>) -> ChatRequest {
         let tool_context = ResolvedToolContext::new(&messages, Vec::new(), None, true).unwrap();
@@ -1142,15 +1155,10 @@ mod tests {
     }
 
     #[test]
-    fn continue_final_message_appends_to_last_text_part() {
-        // The renderer itself is role-agnostic like transformers (the
-        // assistant-final restriction is enforced by request validation
-        // upstream), so a multimodal user message exercises the part
-        // selection: the sentinel must attach to the last *text* part,
-        // skipping the trailing image.
+    fn continue_final_message_appends_to_trailing_text_part_and_preserves_media() {
         let mut request = sample_request(vec![ChatMessage::user(vec![
-            ChatContentPart::text("Sure,"),
             ChatContentPart::image_url("data:image/png;base64,test"),
+            ChatContentPart::text("Sure,"),
         ])]);
         request.chat_options.generation_prompt_mode = GenerationPromptMode::ContinueFinalAssistant;
 
@@ -1162,10 +1170,74 @@ mod tests {
         .unwrap()
         .prompt;
 
-        // Anything rendered after the continued text (here the image
-        // placeholder and the end marker) is truncated away, matching
-        // transformers.
-        assert_eq!(rendered, Prompt::Text("Sure,".to_string()));
+        assert_eq!(rendered, Prompt::Text("<image>Sure,".to_string()));
+    }
+
+    #[test]
+    fn continue_final_message_rejects_empty_and_media_ending_multipart_turns() {
+        let template = "{% for item in messages[0].content %}{% if item.type == 'image' %}<image>{% else %}{{ item.text }}{% endif %}{% endfor %}<|im_end|>";
+        for parts in [
+            Vec::new(),
+            vec![
+                ChatContentPart::text("Sure,"),
+                ChatContentPart::image_url("data:image/png;base64,test"),
+            ],
+        ] {
+            let mut request = sample_request(vec![ChatMessage::user(parts)]);
+            request.chat_options.generation_prompt_mode =
+                GenerationPromptMode::ContinueFinalAssistant;
+
+            let error =
+                render_mm(template, &request, ChatTemplateContentFormatOption::OpenAi).unwrap_err();
+            assert!(
+                matches!(error, Error::UnsupportedContinueFinalMessage(_)),
+                "unexpected error: {error:?}"
+            );
+            assert!(error.is_request_validation_error());
+        }
+    }
+
+    #[test]
+    fn continue_final_message_leaves_a_gemma4_user_turn_open() {
+        let conversation = |last_user: &str| {
+            sample_request(vec![
+                ChatMessage::text(ChatRole::System, "You tell stories."),
+                ChatMessage::text(ChatRole::User, "Once upon a time"),
+                ChatMessage::text(ChatRole::Assistant, "there was a dragon."),
+                ChatMessage::text(ChatRole::User, last_user),
+            ])
+        };
+        let mut request = conversation("What did the dragon");
+        request.chat_options.generation_prompt_mode = GenerationPromptMode::ContinueFinalAssistant;
+        let open = render(Some(GEMMA4_TEMPLATE), &request).unwrap();
+
+        expect![[r#"
+            <|turn>system
+            You tell stories. <turn|>
+            <|turn>user
+            Once upon a time<turn|>
+            <|turn>model
+            <|channel>thought
+            <channel|>there was a dragon.<turn|>
+            <|turn>user
+            What did the dragon"#]]
+        .assert_eq(&open);
+
+        // Without continuation the user turn ends in `<turn|>\n`.
+        request.chat_options.generation_prompt_mode = GenerationPromptMode::NoGenerationPrompt;
+        let closed = render(Some(GEMMA4_TEMPLATE), &request).unwrap();
+        assert_eq!(closed, format!("{open}<turn|>\n"));
+
+        // The open turn is a strict text prefix of the next prompt, both when
+        // the same text gets a generation prompt and when text is appended on a
+        // token boundary (mid-word extensions can re-merge the final BPE token).
+        for last_user in ["What did the dragon", "What did the dragon eat?"] {
+            let next = render(Some(GEMMA4_TEMPLATE), &conversation(last_user)).unwrap();
+            assert!(
+                next.len() > open.len() && next.starts_with(&open),
+                "{next:?}"
+            );
+        }
     }
 
     #[test]

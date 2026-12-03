@@ -553,3 +553,18 @@ fn k31_accepts_medium_reasoning_effort() {
     };
     assert!(tokenizer.decode(&token_ids, false).unwrap().contains("thinking_effort=medium"));
 }
+
+#[test]
+fn continue_final_message_leaves_user_turn_open() {
+    let mut request = crate::request::ChatRequest::for_test();
+    request.messages = vec![ChatMessage::user("partial question")];
+    request.chat_options.generation_prompt_mode = GenerationPromptMode::ContinueFinalAssistant;
+
+    let open = render_request(&request);
+    assert!(open.ends_with("<|open|>message role=\"user\"<|sep|>partial question"));
+    assert!(!open.ends_with(END_OF_MSG));
+
+    request.chat_options.generation_prompt_mode = GenerationPromptMode::NoGenerationPrompt;
+    let closed = render_request(&request);
+    assert_eq!(closed, format!("{open}<|close|>message<|sep|>{END_OF_MSG}"));
+}

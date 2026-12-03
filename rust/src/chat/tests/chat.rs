@@ -636,8 +636,9 @@ async fn chat_stream_flushes_held_text_on_finish() {
 }
 
 #[test]
-fn chat_request_rejects_conflicting_generation_modes() {
+fn chat_request_rejects_continuing_a_final_system_message() {
     let mut request = sample_request("chat-2");
+    request.messages.push(ChatMessage::text(ChatRole::System, "Be brief."));
     request.chat_options.generation_prompt_mode = GenerationPromptMode::ContinueFinalAssistant;
     let error = request.validate().unwrap_err();
 
@@ -651,6 +652,14 @@ fn chat_request_rejects_conflicting_generation_modes() {
 fn chat_request_accepts_continue_final_assistant_mode_with_final_assistant() {
     let mut request = sample_request("chat-2b");
     request.messages = vec![ChatMessage::assistant_text("hello")];
+    request.chat_options.generation_prompt_mode = GenerationPromptMode::ContinueFinalAssistant;
+
+    request.validate().unwrap();
+}
+
+#[test]
+fn chat_request_accepts_continue_final_assistant_mode_with_final_user() {
+    let mut request = sample_request("chat-2c");
     request.chat_options.generation_prompt_mode = GenerationPromptMode::ContinueFinalAssistant;
 
     request.validate().unwrap();

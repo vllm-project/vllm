@@ -378,7 +378,8 @@ fn rejects_continue_final_message() {
     };
 
     let error = renderer().render(&request).unwrap_err();
-    assert!(matches!(error, Error::ChatTemplate(_)));
+    assert!(matches!(error, Error::UnsupportedContinueFinalMessage(_)));
+    assert!(error.is_request_validation_error());
     assert!(error.as_report().to_string().contains("continue_final_message"));
 }
 

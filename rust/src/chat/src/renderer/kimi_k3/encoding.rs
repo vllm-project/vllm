@@ -179,14 +179,16 @@ pub(super) fn render_request_with_media_order(
             } if !local_tools.is_empty() => {
                 write_tool_declare(&mut out, local_tools, true)?;
                 if !content_is_empty(content) {
-                    write_role_message(&mut out, "system", None, message_index, content)?;
+                    write_role_message(&mut out, "system", None, message_index, content, true)?;
                 }
             }
             ChatMessage::System { content } | ChatMessage::Developer { content, .. } => {
-                write_role_message(&mut out, "system", None, message_index, content)?;
+                write_role_message(&mut out, "system", None, message_index, content, true)?;
             }
             ChatMessage::User { content } => {
-                write_role_message(&mut out, "user", None, message_index, content)?;
+                let close = !(request.chat_options.continue_final_message()
+                    && message_index + 1 == request.messages.len());
+                write_role_message(&mut out, "user", None, message_index, content, close)?;
             }
             ChatMessage::Assistant { content } => {
                 tool_call_id_index.clear();
@@ -359,6 +361,7 @@ fn write_role_message(
     name: Option<&str>,
     message_index: usize,
     content: &ChatContent,
+    close: bool,
 ) -> Result<()> {
     let mut attrs = vec![("role", role.to_string())];
     if let Some(name) = name.filter(|name| !name.is_empty()) {
@@ -367,8 +370,11 @@ fn write_role_message(
     let attr_refs: Vec<(&str, &str)> = attrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
     write_open_tag(out, "message", &attr_refs)?;
     write_content(out, message_index, content)?;
-    write_close_tag(out, "message")?;
-    out.control(END_OF_MSG)
+    if close {
+        write_close_tag(out, "message")?;
+        out.control(END_OF_MSG)?;
+    }
+    Ok(())
 }
 
 fn write_tool_message(

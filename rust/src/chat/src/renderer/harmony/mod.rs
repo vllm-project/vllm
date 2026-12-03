@@ -94,7 +94,7 @@ impl HarmonyChatRenderer {
             request.chat_options.generation_prompt_mode,
             GenerationPromptMode::ContinueFinalAssistant
         ) {
-            return Err(Error::ChatTemplate(
+            return Err(Error::UnsupportedContinueFinalMessage(
                 "Harmony renderer does not support continue_final_message".to_string(),
             ));
         }
