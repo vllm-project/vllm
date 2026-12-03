@@ -399,8 +399,10 @@ class CpuPlatform(Platform):
                     "size_asserts": False,
                     "nan_asserts": False,
                     "epilogue_fusion": True,
-                    "cpp.dynamic_threads": True,
                 }
+            )
+            compilation_config.inductor_compile_config.setdefault(
+                "cpp.dynamic_threads", True
             )
             compilation_config.ir_enable_torch_wrap = False
 
