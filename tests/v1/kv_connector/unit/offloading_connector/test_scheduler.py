@@ -2891,7 +2891,8 @@ def test_abort_queued_request_does_not_build_store_job(
     runner.new_request(token_ids=[1] * (block_size * 4))
     queued_req_id = str(runner.req_id)
     assert any(
-        request.request_id == queued_req_id for request in runner.scheduler.waiting
+        request.request_id == queued_req_id
+        for request in runner.scheduler.added_requests
     )
 
     runner.scheduler.finish_requests(queued_req_id, RequestStatus.FINISHED_ABORTED)

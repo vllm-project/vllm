@@ -101,7 +101,7 @@ def test_engine_core():
 
     # First request.
     engine_core.add_request(*engine_core.preprocess_add_request(make_request()))
-    assert len(scheduler.waiting) == 1
+    assert len(scheduler.added_requests) == 1
     assert len(scheduler.running) == 0
 
     _ = engine_core.step_fn()
@@ -110,7 +110,7 @@ def test_engine_core():
 
     # Second request.
     engine_core.add_request(*engine_core.preprocess_add_request(make_request()))
-    assert len(scheduler.waiting) == 1
+    assert len(scheduler.added_requests) == 1
     assert len(scheduler.running) == 1
 
     _ = engine_core.step_fn()
@@ -120,7 +120,7 @@ def test_engine_core():
     # Add two requests in a row.
     engine_core.add_request(*engine_core.preprocess_add_request(make_request()))
     engine_core.add_request(*engine_core.preprocess_add_request(make_request()))
-    assert len(scheduler.waiting) == 2
+    assert len(scheduler.added_requests) == 2
     assert len(scheduler.running) == 2
 
     _ = engine_core.step_fn()
@@ -144,7 +144,7 @@ def test_engine_core():
     request_id = req.request_id
 
     engine_core.add_request(*engine_core.preprocess_add_request(req))
-    assert len(scheduler.waiting) == 1
+    assert len(scheduler.added_requests) == 1
     assert len(scheduler.running) == 0
     assert engine_core.scheduler.has_unfinished_requests()
     assert not engine_core.scheduler.has_finished_requests()
@@ -172,7 +172,7 @@ def test_engine_core():
 
     engine_core.add_request(*engine_core.preprocess_add_request(req0))
     engine_core.add_request(*engine_core.preprocess_add_request(req1))
-    assert len(scheduler.waiting) == 2
+    assert len(scheduler.added_requests) == 2
     assert len(scheduler.running) == 0
 
     _ = engine_core.step_fn()
@@ -180,7 +180,7 @@ def test_engine_core():
     assert len(scheduler.running) == 2
 
     engine_core.add_request(*engine_core.preprocess_add_request(req2))
-    assert len(scheduler.waiting) == 1
+    assert len(scheduler.added_requests) == 1
     assert len(scheduler.running) == 2
 
     _ = engine_core.step_fn()
@@ -273,7 +273,7 @@ def test_engine_core_advanced_sampling():
     engine_core.add_request(*engine_core.preprocess_add_request(request))
 
     def _check_engine_state():
-        assert len(scheduler.waiting) == 1
+        assert len(scheduler.added_requests) == 1
         assert len(scheduler.running) == 0
         # Loop through until they are all done.
         while engine_core.scheduler.has_requests():
@@ -594,7 +594,7 @@ def test_engine_core_invalid_request_id_type():
     # Verify engine is still functional after errors
     valid_request = make_request()
     engine_core.add_request(*engine_core.preprocess_add_request(valid_request))
-    assert len(scheduler.waiting) == 1
+    assert len(scheduler.added_requests) == 1
     assert len(scheduler.running) == 0
 
 

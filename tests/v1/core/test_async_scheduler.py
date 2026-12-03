@@ -915,6 +915,7 @@ def test_pp_microbatch_cap_cached_backlog(monkeypatch: pytest.MonkeyPatch):
     ids = [f"r{i}" for i in range(6)]
     for request in create_requests(6, 400, max_tokens=1, req_ids=ids):
         scheduler.add_request(request)
+    scheduler._enqueue_added_requests()
     # r1's hit exceeds its tokens, as for a preempted request with cached output.
     hits = {"r0": 384, "r1": 1000, "r2": 384, "r3": 384, "r4": 384, "r5": 0}
     looked_up: list[str] = []
