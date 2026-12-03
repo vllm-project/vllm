@@ -3858,8 +3858,10 @@ def _sparse_attn_decode_reduce_kernel(
 
     head_offsets = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
     head_mask = head_offsets < num_heads
-    # Fused epilogues require an unpadded width.
-    tl.static_assert(COMB_BLOCK == COMB_DIM or not (FUSE_INV_ROPE or QUANT_OUT))
+    tl.static_assert(
+        COMB_BLOCK == COMB_DIM or not (FUSE_INV_ROPE or QUANT_OUT),
+        "fused inv-RoPE/MXFP8 epilogues need a power-of-two COMB_DIM",
+    )
 
     comb_offsets = tl.arange(0, COMB_BLOCK)
 
