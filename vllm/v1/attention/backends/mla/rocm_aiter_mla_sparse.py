@@ -1107,7 +1107,8 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         )
         self.softmax_scale = scale
         if self.dcp_world_size > 1 and (
-            self.kv_cache_dtype != "fp8_ds_mla" or sinks is not None
+            self.kv_cache_dtype not in ("fp8_ds_mla", "fp8", "fp8_e4m3")
+            or sinks is not None
         ):
             raise NotImplementedError(
                 "ROCm sparse DCP requires fp8_ds_mla without sinks"
@@ -1152,14 +1153,15 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
 
     def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
         super().process_weights_after_loading(act_dtype)
-        if self.kv_cache_dtype == "fp8_ds_mla":
+        if self.kv_cache_dtype.startswith("fp8"):
             # JIT the FlyDSL sparse MLA now, not on the first prefill that
             # reaches it (or never, inside a CUDA-graph capture).
-            rocm_aiter_ops.flydsl_sparse_mla_warmup(self.num_heads)
+            plain = self.kv_cache_dtype != "fp8_ds_mla"
+            rocm_aiter_ops.flydsl_sparse_mla_warmup(self.num_heads, plain_fp8=plain)
             if self.dcp_world_size > 1:
                 # The DCP branch attends every rank's heads (query gather).
                 rocm_aiter_ops.flydsl_sparse_mla_warmup(
-                    self.num_heads * self.dcp_world_size
+                    self.num_heads * self.dcp_world_size, plain_fp8=plain
                 )
 
     def _aiter_sparse_mla_unsupported_reason(
@@ -1468,14 +1470,19 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         md = attn_metadata
         if self.dcp_world_size <= 1 or md.num_prefills == 0:
             return False
-        if self.kv_cache_dtype != "fp8_ds_mla" or self.sinks is not None:
+        if not self.kv_cache_dtype.startswith("fp8") or self.sinks is not None:
             return False
         rows = num_tokens - md.num_decode_tokens
         if rows <= 0:
             return False
         w, il = self.dcp_world_size, md.cp_kv_cache_interleave_size
         lloc = cdiv(md.prefill_max_seq_len, il * w) * il
-        kv_bytes = w * md.num_prefills * lloc * DS_MLA_STATE_CONTENT_BYTES["fp8_ds_mla"]
+        kv_bytes = (
+            w
+            * md.num_prefills
+            * lloc
+            * DS_MLA_STATE_CONTENT_BYTES.get(self.kv_cache_dtype, 576)
+        )
         # bf16 query all-gather in + all-heads output all-to-all out
         q_bytes = (
             rows
@@ -1486,12 +1493,17 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         )
         return kv_bytes < q_bytes and kv_bytes <= _DCP_PREFILL_KV_GATHER_MAX_BYTES
 
+    # sparse_dcp_prefill_kvgather also takes the query as (latent, rope).
+    kvgather_split_q = True
+
     def sparse_dcp_prefill_kvgather(
         self,
-        q: torch.Tensor,  # [T, H_local, L + P] bf16, prefill rows only
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],  # [T, H_local, L + P] bf16
         kv_c_and_k_pe_cache: torch.Tensor,
         attn_metadata: ROCMAiterMLASparseMetadata,
         row0: int,
+        kv_scale: torch.Tensor | None = None,
+        kv_scale_is_one: bool = True,
     ) -> torch.Tensor:
         """Sparse MLA for prefill rows under DCP without query gather or
         output all-to-all: all-gather the prefill requests' fp8_ds_mla rows
@@ -1499,6 +1511,9 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         from vllm.distributed import get_dcp_group
 
         md = attn_metadata
+        q_pe = None
+        if isinstance(q, tuple):
+            q, q_pe = q
         assert self.topk_indices_buffer is not None
         w, me = self.dcp_world_size, self.dcp_rank
         il, bs = md.cp_kv_cache_interleave_size, md.block_size
@@ -1550,15 +1565,21 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             (t, q.shape[1], self.kv_lora_rank), dtype=md.attn_out_dtype, device=dev
         )
         with _prefill_sparse_mla_launch():
+            _ds = self.kv_cache_dtype == "fp8_ds_mla"
             rocm_aiter_ops.triton_sparse_mla_fwd(
                 q,
-                gathered.unsqueeze(1),
+                gathered.unsqueeze(1)
+                if _ds
+                else gathered.view(-1, 1, 1, self.kv_lora_rank + self.qk_rope_head_dim),
                 out,
                 self.scale,
                 indptr,
                 idx.flatten(),
                 kv_lora_rank=self.kv_lora_rank,
                 qk_rope_head_dim=self.qk_rope_head_dim,
+                kv_scale=None if _ds else kv_scale,
+                kv_scale_is_one=kv_scale_is_one,
+                q_pe=q_pe,
                 has_invalid=True,
             )
         return out
@@ -1580,7 +1601,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         fp8_ds_mla_cache = self.kv_cache_dtype == "fp8_ds_mla"
         if isinstance(q, tuple):
             ql_nope, q_pe = q
-            if fp8_attention and not fp8_ds_mla_cache:
+            if fp8_attention and not fp8_ds_mla_cache and self.dcp_world_size <= 1:
                 q = layer._decode_concat_quant_fp8_op(  # type: ignore[attr-defined]
                     ql_nope, q_pe, layer._q_scale
                 )
@@ -1600,7 +1621,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         )
 
         if self.dcp_world_size > 1:
-            if not fp8_ds_mla_cache or self.sinks is not None:
+            if not fp8_attention or self.sinks is not None:
                 raise NotImplementedError(
                     "ROCm sparse DCP requires fp8_ds_mla without sinks"
                 )
@@ -1670,13 +1691,17 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             )
             lse = rocm_aiter_ops.triton_sparse_mla_fwd(
                 q,
-                kv_c_and_k_pe_cache.view(torch.uint8).unsqueeze(1),
+                kv_c_and_k_pe_cache.view(torch.uint8).unsqueeze(1)
+                if fp8_ds_mla_cache
+                else kv_c_and_k_pe_cache.view(-1, 1, 1, q.shape[-1]),
                 output,
                 self.scale,
                 indptr,
                 packed,
                 kv_lora_rank=self.kv_lora_rank,
                 qk_rope_head_dim=self.qk_rope_head_dim,
+                kv_scale=None if fp8_ds_mla_cache else layer._k_scale,
+                kv_scale_is_one=layer._k_scale_float == 1.0,
                 has_invalid=not compact,
                 return_lse=True,
             )

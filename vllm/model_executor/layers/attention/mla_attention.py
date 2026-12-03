@@ -1208,21 +1208,38 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             ):
                 # Prefill rows gather the KV instead of every rank's queries:
                 # no query all-gather and no output all-to-all for them.
-                if isinstance(mqa_q, tuple):
-                    # NoPE MLA has an empty rope part: skip the concat copy.
-                    nope, pe = mqa_q
-                    mqa_q = (
-                        nope
-                        if pe.shape[-1] == 0 and nope.is_contiguous()
-                        else torch.cat(mqa_q, dim=-1)
-                    )
                 nd = attn_metadata.num_decode_tokens
+                if (
+                    isinstance(mqa_q, tuple)
+                    and mqa_q[1].shape[-1] > 0
+                    and getattr(self.impl, "kvgather_split_q", False)
+                ):
+                    # The prefill kernel reads the rope part from its own
+                    # tensor: no concat copy of the prefill rows' query.
+                    nope, pe = mqa_q
+                    prefill_q = (nope[nd:num_mqa_tokens], pe[nd:num_mqa_tokens])
+                    mqa_q = (nope[:nd], pe[:nd])
+                else:
+                    if isinstance(mqa_q, tuple):
+                        # NoPE MLA has an empty rope part: skip the concat copy.
+                        nope, pe = mqa_q
+                        mqa_q = (
+                            nope
+                            if pe.shape[-1] == 0 and nope.is_contiguous()
+                            else torch.cat(mqa_q, dim=-1)
+                        )
+                    prefill_q = mqa_q[nd:num_mqa_tokens]
+                    mqa_q = mqa_q[:nd]
                 prefill_out = self.impl.sparse_dcp_prefill_kvgather(  # type: ignore[attr-defined]
-                    mqa_q[nd:num_mqa_tokens], kv_cache, attn_metadata, nd
+                    prefill_q,
+                    kv_cache,
+                    attn_metadata,
+                    nd,
+                    self._k_scale,
+                    self._k_scale_float == 1.0,
                 )
                 self._v_up_proj(prefill_out, out=output[nd:num_mqa_tokens])
                 kvgather_rows = num_mqa_tokens - nd
-                mqa_q = mqa_q[:nd]
                 mqa_output_slice = output[:nd]
             if num_mqa_tokens > kvgather_rows:
                 # concatenate nope + pe -> (B, N, L + P) (fp8 op above may have fused)
