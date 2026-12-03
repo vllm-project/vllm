@@ -141,6 +141,19 @@ Use combined mode on a supported sparse MLA model when you need faster long-prom
     - Always pass `--dcp-comm-backend ag_rs`. GLM-5.2 defaults to `a2a`, which startup rejects in combined PCP + DCP mode.
     - Always set `--kv-cache-dtype` explicitly for your backend (`fp8_ds_mla` for CUDA `FLASHMLA_SPARSE`, `fp8` for ROCm `ROCM_AITER_MLA_SPARSE`). Automatic dtype selection can pick an incompatible FP8 layout on newer NVIDIA GPUs.
 
+### Parallelism Groups
+
+Some layers can use a TP or DCP size that differs from the rest of the model's. They belong to a parallelism group, whose size is set by appending the group's name to the flag: `-tp.<group> <size>` or `-dcp.<group> <size>` (`--tensor-parallel-size.<group>`, `--decode-context-parallel-size.<group>`). A group without a size of its own uses the model-wide `-tp` / `-dcp` size, which is the default for every group.
+
+| Group | Layers | Example |
+| ----- | ------ | ------- |
+| `indexer` | The sparse-attention indexer of models such as GLM-5.3 and Mistral Large 4. | `-tp 4 -dcp.indexer 4` shards only the indexer's key cache along the `T` dimension. The main KV cache stays replicated on every rank, which is what [HiSparse](../design/hisparse.md) requires. |
+| `attention` | The attention layers of GQA models. | `-tp 4 -tp.attention 2 -dcp 2` shards the attention heads over 2 ranks instead of 4, and the 2 ranks holding the same heads shard their KV cache along the `T` dimension. The other layers keep `-tp 4`. |
+
+A group's TP size must be `tp_size` or `tp_size / dcp_size`, and every DCP size above 1 must be the same. `-tp.attention` requires the `FLASH_ATTN` attention backend and, for now, a model served by the [Transformers modeling backend](../models/supported_models.md), such as Llama.
+
+## Technical Discussions
+
 ## CLI options
 
 The flags below control context-parallel sizing, KV interleaving, and DCP communication:
