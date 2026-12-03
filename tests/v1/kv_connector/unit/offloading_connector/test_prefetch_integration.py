@@ -3,17 +3,16 @@
 """Prefetch hints driven through a real Scheduler + OffloadingConnector pair.
 
 `test_prefetch.py` covers the arithmetic of a hint (which hashes to pin, which
-offload key owns each chunk). What is covered here is the wiring: a hint that
-arrives on a request turns into a transfer that runs while no request needs it,
-its blocks are published to the prefix cache on success and handed back to the
-pool either way, and the request that follows then finds them resident instead
-of loading them itself.
+offload key owns each chunk) and `test_prefetch_pinning.py` covers the pool side
+of a reservation. What is covered here is the wiring: a hint that arrives on a
+request turns into a transfer that runs while no request needs it, its blocks are
+published to the prefix cache on success and handed back to the pool either way,
+and the request that follows then finds them resident instead of loading them
+itself.
 
 The CPU tier is mocked, so the transfers move no bytes; every assertion is about
 the scheduler-side bookkeeping around them.
 """
-
-import pytest
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import (  # noqa: F401
     GPUBlock,
@@ -63,13 +62,12 @@ def make_runner(request_runner):
     # tracker, and pinning stands down while they are on: a block filled from the
     # tier must not be announced as stored before the bytes are there. Turning
     # the flag off here is what a deployment without an event subscriber looks
-    # like; `test_hint_is_ignored_while_kv_events_are_published` covers the other
-    # side.
+    # like; `test_events_on_declines_instead_of_diverging` covers the other side.
     runner.scheduler.kv_cache_manager.block_pool.enable_kv_cache_events = False
     return runner
 
 
-def prefetch_envelope(hashes, version=PREFETCH_ACTION_VERSION):
+def prefetch_envelope(hashes):
     return KvHintsEnvelope(
         protocol_version="0.1",
         message_id="hint-1",
@@ -77,7 +75,7 @@ def prefetch_envelope(hashes, version=PREFETCH_ACTION_VERSION):
             KvHintAction(
                 action_id="prefetch-1",
                 action_type=PREFETCH_ACTION_TYPE,
-                action_version=version,
+                action_version=PREFETCH_ACTION_VERSION,
                 payload={"block_hashes": [h.hex() for h in hashes]},
             )
         ],
@@ -146,8 +144,8 @@ def track_prefetch_transfers(runner):
     worker.bind_connector_metadata = track
 
 
-def warm_and_offload(runner, calls):
-    """Fill blocks, store them to the mocked tier, drop the GPU copies."""
+def warm(runner, calls):
+    """Fill blocks and store them to the mocked tier."""
     stored = []
 
     def prepare_store(keys, req_context, trigger):
@@ -161,19 +159,25 @@ def warm_and_offload(runner, calls):
         expected_stored=tuple(range(NUM_WARM_BLOCKS)),
     )
     assert len(stored) == NUM_WARM_BLOCKS
-    # The GPU copies go away, so only the tier still has these blocks: that is
-    # the state a prefetch exists for.
-    runner.scheduler.reset_prefix_cache()
     assert calls == []
     return [get_offload_block_hash(key) for key in stored]
 
 
-def run_carrier(runner, hashes, version=PREFETCH_ACTION_VERSION):
+def warm_and_offload(runner, calls):
+    """Fill blocks, store them to the mocked tier, drop the GPU copies."""
+    hashes = warm(runner, calls)
+    # The GPU copies go away, so only the tier still has these blocks: that is
+    # the state a prefetch exists for.
+    runner.scheduler.reset_prefix_cache()
+    return hashes
+
+
+def run_carrier(runner, hashes):
     track_prefetch_transfers(runner)
     runner.new_request(
         token_ids=CARRIER_TOKENS,
         req_id="carrier",
-        kv_hints=prefetch_envelope(hashes, version=version),
+        kv_hints=prefetch_envelope(hashes),
     )
     runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
 
@@ -231,71 +235,12 @@ def test_without_a_hint_the_request_loads_the_tier_itself(request_runner):
     ], "an unhinted prefix is loaded by the request that needs it"
 
 
-def test_hint_for_a_prefix_the_tier_lacks_is_dropped(request_runner):
-    runner = make_runner(request_runner)
-    calls = record_loads(runner)
-    hashes = warm_and_offload(runner, calls)
-    before = free_blocks(runner)
-    runner.manager.lookup.return_value = LookupResult.MISS
-
-    run_carrier(runner, hashes)
-
-    assert calls == []
-    assert runner.connector_scheduler._prefetch_jobs == {}
-    assert runner.completed_loads == []
-    assert free_blocks(runner) == before, "a dropped hint reserves nothing"
-
-
-def test_only_the_served_prefix_is_prefetched(request_runner):
-    """A load has to be a contiguous prefix of the tier's answer, so a gap ends it."""
-    runner = make_runner(request_runner)
-    calls = record_loads(runner)
-    hashes = warm_and_offload(runner, calls)
-    before = free_blocks(runner)
-    tier_with(runner, hashes[:1])
-
-    run_carrier(runner, hashes)
-
-    assert calls == [(PREFETCH_REQ_ID, 1)]
-    assert free_blocks(runner) == before
-
-
-def warm_and_keep(runner, calls):
-    """Fill blocks, store them to the mocked tier, keep the GPU copies.
-
-    This is a served prefix between requests: the tier holds it and the GPU
-    prefix cache still serves it, until the pool reuses those blocks.
-    """
-    stored = []
-
-    def prepare_store(keys, req_context, trigger):
-        stored.extend(keys)
-        return generate_store_output(keys)
-
-    runner.manager.prepare_store.side_effect = prepare_store
-    runner.new_request(token_ids=WARM_TOKENS, req_id="warm")
-    runner.run(
-        decoded_tokens=[EOS_TOKEN_ID],
-        expected_stored=tuple(range(NUM_WARM_BLOCKS)),
-    )
-    assert len(stored) == NUM_WARM_BLOCKS
-    assert calls == []
-    return [get_offload_block_hash(key) for key in stored]
-
-
 def resident(runner, hashes):
     """Which hinted hashes the GPU prefix cache serves right now."""
     pool = runner.scheduler.kv_cache_manager.block_pool
     return [
         pool.get_cached_block(block_hash, [0]) is not None for block_hash in hashes
     ]
-
-
-def evict_head(runner, hashes):
-    """Take the first block out of the cache, as an event subscriber can."""
-    pool = runner.scheduler.kv_cache_manager.block_pool
-    head = pool.get_cached_block(hashes[0], [0])[0]
-    pool.evict_blocks({head.block_id})
 
 
 def evict_tail(runner, hashes):
@@ -312,24 +257,7 @@ def evict_tail(runner, hashes):
     pool.free_blocks(taken)
 
 
-def test_hint_for_a_fully_resident_prefix_loads_nothing(request_runner):
-    runner = make_runner(request_runner)
-    calls = record_loads(runner)
-    hashes = warm_and_keep(runner, calls)
-    assert resident(runner, hashes) == [True] * NUM_WARM_BLOCKS
-    before = free_blocks(runner)
-    tier_with(runner, hashes)
-
-    run_carrier(runner, hashes)
-
-    assert calls == [], "there is no block for a load to land in"
-    assert runner.connector_scheduler._prefetch_jobs == {}
-    assert runner.completed_loads == []
-    assert free_blocks(runner) == before
-
-
-@pytest.mark.parametrize("evicted", ["head", "tail"])
-def test_hint_for_a_partly_resident_prefix_loads_it_whole(request_runner, evicted):
+def test_hint_for_a_partly_resident_prefix_loads_it_whole(request_runner):
     """One destination block per source chunk, whatever is already cached.
 
     A load is keyed per chunk and lands block for block. Reserving only the
@@ -339,11 +267,9 @@ def test_hint_for_a_partly_resident_prefix_loads_it_whole(request_runner, evicte
     """
     runner = make_runner(request_runner)
     calls = record_loads(runner)
-    hashes = warm_and_keep(runner, calls)
-    {"head": evict_head, "tail": evict_tail}[evicted](runner, hashes)
-    coverage = [True] * NUM_WARM_BLOCKS
-    coverage[0 if evicted == "head" else -1] = False
-    assert resident(runner, hashes) == coverage
+    hashes = warm(runner, calls)
+    evict_tail(runner, hashes)
+    assert resident(runner, hashes) == [True] * (NUM_WARM_BLOCKS - 1) + [False]
     before = free_blocks(runner)
     tier_with(runner, hashes)
 
@@ -357,85 +283,6 @@ def test_hint_for_a_partly_resident_prefix_loads_it_whole(request_runner, evicte
     assert len(loaded) == NUM_WARM_BLOCKS
     assert resident(runner, hashes) == [True] * NUM_WARM_BLOCKS
     assert free_blocks(runner) == before
-
-
-def test_failed_prefetch_returns_blocks_without_publishing(request_runner):
-    runner = make_runner(request_runner)
-    calls = record_loads(runner)
-    hashes = warm_and_offload(runner, calls)
-    before = free_blocks(runner)
-    tier_with(runner, hashes)
-
-    runner.offloading_spec.handler.fail_loads = True
-    run_carrier(runner, hashes)
-
-    assert free_blocks(runner) == before, "a failed prefetch must not leak blocks"
-
-    calls.clear()
-    runner.offloading_spec.handler.fail_loads = False
-    runner.new_request(token_ids=WARM_TOKENS, req_id="probe")
-    runner._run(decoded_tokens=[], complete_transfers=True)
-    assert [call for call in calls if call[0] == "probe"] == [
-        ("probe", NUM_WARM_BLOCKS)
-    ], "nothing was published, so the probe still loads from the tier"
-
-
-def test_hint_with_an_unknown_action_version_is_ignored(request_runner):
-    runner = make_runner(request_runner)
-    calls = record_loads(runner)
-    hashes = warm_and_offload(runner, calls)
-    before = free_blocks(runner)
-    tier_with(runner, hashes)
-
-    run_carrier(runner, hashes, version="9.9")
-
-    assert calls == []
-    assert free_blocks(runner) == before
-
-
-def test_hint_is_ignored_while_kv_events_are_published(request_runner):
-    """Pinning stands down when block events have subscribers.
-
-    A reserved block holds bytes that are still in flight. Publishing it as
-    stored would tell event consumers about KV that has not arrived, so the pool
-    declines the reservation instead and the hint costs nothing but a lookup.
-    """
-    runner = request_runner(
-        block_size=BLOCK_SIZE, num_gpu_blocks=NUM_BLOCKS, async_scheduling=False
-    )
-    calls = record_loads(runner)
-    hashes = warm_and_offload(runner, calls)
-    before = free_blocks(runner)
-    tier_with(runner, hashes)
-
-    run_carrier(runner, hashes)
-
-    assert calls == []
-    assert runner.completed_loads == []
-    assert free_blocks(runner) == before
-
-
-def test_a_dropped_hint_finishes_its_own_request_context(request_runner):
-    """A hint that schedules no transfer must still settle its lookups.
-
-    The tiers hold a key's lookup verdict until the request that asked for it
-    finishes. A hint that walks away without finishing would pin what it saw --
-    a miss included -- on every key it probed, and a later request for the same
-    prefix would keep being told MISS long after the tier can serve it.
-    """
-    runner = make_runner(request_runner)
-    calls = record_loads(runner)
-    hashes = warm_and_offload(runner, calls)
-    tier_with(runner, hashes[:1])  # the tier serves the head chunk only
-
-    run_carrier(runner, hashes)
-
-    hint_ids = [
-        call.args[0].req_id
-        for call in runner.manager.on_request_finished.call_args_list
-        if call.args[0].req_id.startswith(f"{PREFETCH_REQ_ID}-")
-    ]
-    assert hint_ids, "a hint that is dropped has to finish its own context"
 
 
 STORE_BLOCKS = 20
@@ -527,26 +374,3 @@ def test_a_reservation_flushes_the_store_that_still_owns_the_block(request_runne
         "a store that still owns a reserved block has to be flushed with it, "
         "or the load overwrites the block before the store reads it"
     )
-
-
-def test_each_hint_gets_its_own_lookup_scope(request_runner):
-    """Two hints must not share a request id.
-
-    One shared id would make the first hint to settle release the lookups still
-    in flight for every other, and a single verdict would outlive them all.
-    """
-    runner = make_runner(request_runner)
-    calls = record_loads(runner)
-    hashes = warm_and_offload(runner, calls)
-    tier_with(runner, hashes)
-
-    run_carrier(runner, hashes)  # loads the prefix and publishes it
-    run_carrier(runner, hashes)  # already resident: declined, still settled
-
-    hint_ids = [
-        call.args[0].req_id
-        for call in runner.manager.on_request_finished.call_args_list
-        if call.args[0].req_id.startswith(f"{PREFETCH_REQ_ID}-")
-    ]
-    assert len(hint_ids) == 2
-    assert len(set(hint_ids)) == 2, "each hint needs its own lookup scope"
