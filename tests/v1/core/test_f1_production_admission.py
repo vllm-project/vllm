@@ -1,25 +1,19 @@
-"""F1-scope production admission check (test-only port)."""
+"""F1 scheduler-groundwork check: the async+repair config is NOT enabled in production."""
 
 import pytest
 
-from tests.v1.kv_connector.unit.utils import create_scheduler
 from tests.v1.core.test_scheduler_repair_async_schedule_ahead import (
     _vllm_config,
     make_async_scheduler,
 )
+from tests.v1.kv_connector.unit.utils import create_scheduler
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
 
 
-def test_repair_with_async_scheduling_is_admitted_in_production():
-    """Both async flags with the repair policy construct the ordinary
-    AsyncScheduler: no harness permission, no subclass."""
-    scheduler = create_scheduler(_vllm_config("repair"))
+def test_async_repair_requires_the_harness_permission():
+    """Production refuses the combination; only a harness subclass opts in."""
+    with pytest.raises(RuntimeError, match="async scheduling"):
+        create_scheduler(_vllm_config("repair"))
+    scheduler = make_async_scheduler(policy="repair")
     assert scheduler.repair_kv_load_failures is True
-
-
-# ---------------------------------------------------------------------------
-# No phantom output placeholder for repair rows
-# ---------------------------------------------------------------------------
-
-

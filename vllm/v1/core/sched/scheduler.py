@@ -267,6 +267,12 @@ class Scheduler(SchedulerInterface):
             groups[0].kv_cache_spec, AttentionSpec
         )
 
+    # Experiment-only gate: a test-harness subclass may opt in to validating the
+    # async-scheduling repair combination while the engine-side batch-queue shape
+    # lands in the follow-up series. Production leaves it False and the init guard
+    # below stays in force.
+    REPAIR_ASYNC_SCHEDULING_PERMISSION: bool = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -530,6 +536,22 @@ class Scheduler(SchedulerInterface):
                     "kv_load_failure_policy='repair' is not supported with "
                     "context parallelism in v1 (repair spans are expressed "
                     "in absolute positions)"
+                )
+            if (
+                self.repair_kv_load_failures
+                and self.scheduler_config.async_scheduling
+                and not self.REPAIR_ASYNC_SCHEDULING_PERMISSION
+            ):
+                # Repair-only steps return their verdicts from execute_model
+                # without setting execute_model_state; the publication base batch-
+                # queue step calls sample_tokens unconditionally, so the verdicts
+                # would be discarded. The async-aware repair step shape lands with
+                # the follow-up engine series; harness subclasses may opt in for
+                # scheduler-side validation only.
+                raise RuntimeError(
+                    "kv_load_failure_policy='repair' is not supported with "
+                    "async scheduling in v1 (the batch-queue step would "
+                    "discard the repair verdicts)"
                 )
 
 
