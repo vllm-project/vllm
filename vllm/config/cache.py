@@ -321,15 +321,6 @@ class CacheConfig:
     where a sibling request was observed to resume -- instead of only at the
     prompt tail. Off by default; only takes effect with prefix caching enabled
     and a prefix match unit smaller than the Mamba block size."""
-    enable_mamba_resume_state_protection: bool = False
-    """Keep the cached Mamba state a running request resumed from (and, for a
-    hit inside a block, the attention block holding that position) out of LRU
-    eviction until the request finishes. A next turn that diverges from the
-    previous prompt before its last cached state can then resume where the
-    previous turn did instead of recomputing from an earlier boundary.
-    Protected blocks still count as free and are reused when no other block is
-    free, so free-block accounting and admission work as before. Off by
-    default; only takes effect with prefix caching enabled."""
     replayssm_buffer_len: int = Field(default=16, gt=0)
     """ReplaySSM logical history length B. Mamba2 Triton standard decode and
     Gated DeltaNet (Qwen3.5, Qwen4Exp) use B physical rows, at most 32 for Gated
@@ -446,7 +437,6 @@ class CacheConfig:
             # Prefix-caching implementation detail (doesn't affect compiled graph).
             "prefix_match_unit",
             "enable_mamba_shared_prefix_checkpoint",
-            "enable_mamba_resume_state_protection",
             "mamba_page_size_padded",
             "skip_page_size_padded",
             "user_specified_block_size",

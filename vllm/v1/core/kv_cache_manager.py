@@ -145,7 +145,8 @@ class KVCacheManager:
         metrics_collector: KVCacheMetricsCollector | None = None,
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
-        enable_mamba_resume_state_protection: bool = False,
+        # Tests turn this off to compare with unprotected eviction.
+        enable_mamba_resume_state_protection: bool = True,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap

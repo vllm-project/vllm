@@ -7803,7 +7803,9 @@ def test_protected_block_is_reused_last():
     assert manager.allocate_slots(request, 33, hit, blocks)
     manager.free(request)
     # The tail block is freed first, so it is reused before the first one.
-    block = pool.get_cached_block(request.block_hashes[1], [0])[0]
+    cached = pool.get_cached_block(request.block_hashes[1], [0])
+    assert cached is not None
+    (block,) = cached
     num_free = pool.get_num_free_blocks()
     pool.protect(block)
     pool.protect(block)
@@ -7817,13 +7819,20 @@ def test_protected_block_is_reused_last():
 
 
 def test_resume_state_protection_needs_mamba_layers():
-    """In a model without Mamba layers the option protects nothing."""
+    """The protection is on by default in a hybrid model with prefix caching
+    and protects nothing in a model without Mamba layers."""
+    hybrid = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(16, 64, ["full", "mamba"]),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=4,
+    )
+    assert all(m.protect_resume_state for m in hybrid.coordinator.single_type_managers)
     manager = make_kv_cache_manager(
         make_kv_cache_config(16, 8),
         max_model_len=8192,
         enable_caching=True,
         hash_block_size=16,
-        enable_mamba_resume_state_protection=True,
     )
     managers = manager.coordinator.single_type_managers
     assert not any(m.protect_resume_state for m in managers)
@@ -7843,7 +7852,9 @@ def test_protected_block_evicted_from_cache():
     blocks, hit, _ = manager.get_computed_blocks(request)
     assert manager.allocate_slots(request, 33, hit, blocks)
     manager.free(request)
-    block = pool.get_cached_block(request.block_hashes[1], [0])[0]
+    cached = pool.get_cached_block(request.block_hashes[1], [0])
+    assert cached is not None
+    (block,) = cached
     num_free = pool.get_num_free_blocks()
     pool.protect(block)
     pool.evict_blocks({block.block_id})
