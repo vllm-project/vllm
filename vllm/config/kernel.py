@@ -129,6 +129,7 @@ InTreeMoEBackend = Literal[
     "auto",
     "triton",
     "batched_triton",
+    "batched_xpu",
     "deep_gemm",
     "deep_gemm_mega_moe",
     "cutlass",
@@ -354,6 +355,8 @@ class KernelConfig:
     - "triton": Use Triton-based fused MoE kernels
     - "batched_triton": Use batched Triton experts (moe_mmk) on the batched
       activation format ([E_local, max_num_tokens, K])
+    - "batched_xpu": Use native Xe2 batched experts (FP16/BF16, TP/DP/EP;
+      DP communication uses allgather/reduce-scatter)
     - "deep_gemm": Use DeepGEMM kernels (FP8 block-quantized only)
     - "deep_gemm_mega_moe": Use DeepGEMM mega MoE kernels with MXFP4, MXFP8,
       NVFP4 or BF16 experts on SM100, or MXFP4 or 128x128 block-FP8 on SM90
