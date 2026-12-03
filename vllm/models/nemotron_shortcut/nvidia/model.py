@@ -67,6 +67,7 @@ from .sdsa import (
     allocate_sdsa_buffers,
     get_sdsa_config,
 )
+from .sdsa.sdsa_cache import SDSA_LAYER_TYPES
 
 logger = init_logger(__name__)
 
@@ -683,7 +684,7 @@ class NemotronShortcutTextModel(nn.Module):
                 vllm_config.quant_config,
                 vllm_config.parallel_config,
             )
-            if layer_type in ("full_attention", "shortcut_moe_attn"):
+            if layer_type in SDSA_LAYER_TYPES:
                 return ALL_LAYER_TYPES[layer_type](
                     *args, prefix=prefix, sdsa_buffers=self.sdsa_buffers
                 )

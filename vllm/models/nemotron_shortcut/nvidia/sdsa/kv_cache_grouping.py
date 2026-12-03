@@ -12,12 +12,11 @@ its core's group.
 
 from vllm.config import VllmConfig
 from vllm.model_executor.models.interfaces import SupportsKVCacheGrouping
+from vllm.models.nemotron_shortcut.nvidia.sdsa.sdsa_cache import (
+    SDSA_CORE_SUFFIX,
+    SDSA_INDEXER_CACHE_SUFFIX,
+)
 from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
-
-# Suffixes of an SDSA layer's cache names (SdsaAttention's prefix + suffix).
-SDSA_CORE_SUFFIX = ".core"
-SDSA_INDEXER_SUFFIX = ".indexer"
-SDSA_INDEXER_CACHE_SUFFIX = f"{SDSA_INDEXER_SUFFIX}.cache"
 
 
 class SdsaKVCacheGrouping(SupportsKVCacheGrouping):

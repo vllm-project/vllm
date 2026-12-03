@@ -39,11 +39,6 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.dcp import (
     select_dcp,
 )
 from vllm.models.nemotron_shortcut.nvidia.sdsa.flashinfer_ops import check_requirements
-from vllm.models.nemotron_shortcut.nvidia.sdsa.kv_cache_grouping import (
-    SDSA_CORE_SUFFIX,
-    SDSA_INDEXER_CACHE_SUFFIX,
-    SDSA_INDEXER_SUFFIX,
-)
 from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
     INDEXER_FORMATS,
     PAGE,
@@ -58,6 +53,11 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
     union_columns,
     union_group,
     write_index_qk,
+)
+from vllm.models.nemotron_shortcut.nvidia.sdsa.sdsa_cache import (
+    SDSA_CORE_SUFFIX,
+    SDSA_INDEXER_CACHE_SUFFIX,
+    SDSA_INDEXER_SUFFIX,
 )
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv, round_up
