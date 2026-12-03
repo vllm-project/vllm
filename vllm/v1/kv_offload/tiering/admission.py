@@ -36,6 +36,8 @@ class StoreCapacity(NamedTuple):
     request_staged: int
     # The fewest new chunks one aligned unit can need.
     unit_chunks: int
+    # A promotion found the primary tier full a few steps ago.
+    reads_starved: bool = False
 
     @property
     def admissible(self) -> int:
@@ -75,13 +77,21 @@ class StoreAdmissionPolicy(ABC):
 
 
 class BoundedStoreAdmissionPolicy(StoreAdmissionPolicy):
-    """Keeps room for loads and bounds the chunks staged for writing.
+    """Bounds each store, and keeps room for loads while loads are starved.
+
+    Stores take whatever the primary tier can give. Holding chunks back only
+    pays off for loads that would otherwise be refused, so the batch, the
+    in-flight bound and the read reserve apply only while a promotion has
+    recently found the primary tier full. Holding chunks back at other times
+    leaves them idle and loses stores.
 
     Parameters (extra_config):
-      - store_batch_chunks (required): new chunks per store.
-      - store_max_inflight_chunks (default 512): chunks staging at once.
+      - store_batch_chunks (required): new chunks per store, while loads are
+        starved.
+      - store_max_inflight_chunks (default 512): chunks staging at once, while
+        loads are starved.
       - store_read_reserve_chunks (default 128): admissible chunks that a
-        store leaves for promotions.
+        store leaves for promotions, while loads are starved.
       - store_max_request_chunks (default none): chunks one request may have
         staging at once.
 
@@ -124,12 +134,14 @@ class BoundedStoreAdmissionPolicy(StoreAdmissionPolicy):
     def limit(self, cap: StoreCapacity, n_offered_new: int, *, final: bool) -> int:
         if final:
             return min(n_offered_new, cap.admissible)
-        room = min(
-            self.max_inflight - cap.staging_held,
-            cap.admissible - self.read_reserve,
-            # A batch is never smaller than one unit.
-            max(self.batch, cap.unit_chunks),
-        )
+        room = cap.admissible
+        if cap.reads_starved:
+            room = min(
+                # A batch is never smaller than one unit.
+                max(self.batch, cap.unit_chunks),
+                self.max_inflight - cap.staging_held,
+                cap.admissible - self.read_reserve,
+            )
         if self.max_request is not None:
             room = min(room, self.max_request - cap.request_staged)
         return max(0, min(n_offered_new, room))

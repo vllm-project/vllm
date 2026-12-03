@@ -22,7 +22,8 @@ Configuration via kv_connector_extra_config:
     offer ignores the limits and takes what the primary tier can allocate, in
     whole aligned units. "bounded" takes
     store_batch_chunks (required), store_max_inflight_chunks (512),
-    store_read_reserve_chunks (128) and store_max_request_chunks (none).
+    store_read_reserve_chunks (128) and store_max_request_chunks (none). The
+    in-flight bound and the reserve apply only while promotions are refused.
   - store_admission_policy_module_path: (optional) Python import path of that
     class
   - secondary_tiers: (optional) List of secondary tier configurations

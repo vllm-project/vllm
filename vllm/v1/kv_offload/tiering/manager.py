@@ -75,6 +75,10 @@ logger = init_logger(__name__)
 # magnitude below the model step it hides, and matches the pause the p2p tier's
 # own drain loops and EngineCoreProc's GIL-yield sleep already use.
 DEFAULT_TIER_POLL_INTERVAL_S = 0.001
+# Steps, counting the one that saw it, in which a refused promotion makes stores
+# keep room for loads.
+_READ_STARVED_STEPS = 2
+
 # How long a round waits for the manager lock before giving up and retrying.
 # Bounded so the thread stays responsive to shutdown even if a caller holds the
 # lock for a long time, or leaked it.
@@ -362,6 +366,8 @@ class TieringOffloadingManager(OffloadingManager):
         # request that charged them. A charge lasts until the D2H write, the
         # cascade readers and the parked request-level cascades are all done.
         self._staging_keys: dict[OffloadKey, str] = {}
+        # Steps left in which a store keeps room for loads. See StoreCapacity.
+        self._read_starved_steps = 0
         # Job tracking: maps job_id to metadata for all in-flight transfers.
         # TransferJob.is_promotion distinguishes direction:
         #   True:  secondary → primary (promotion)
@@ -937,6 +943,7 @@ class TieringOffloadingManager(OffloadingManager):
             # Primary tier is full; caller should treat the chunk as unavailable
             # rather than retrying indefinitely.
             self._metrics.on_promotion_allocation_failure()
+            self._read_starved_steps = _READ_STARVED_STEPS
             return False
 
         store_spec = primary_write_result.store_spec
@@ -1176,6 +1183,7 @@ class TieringOffloadingManager(OffloadingManager):
                 req_id == req_context.req_id for req_id in self._staging_keys.values()
             ),
             unit_chunks=self._store_unit_chunks,
+            reads_starved=self._read_starved_steps > 0,
         )
 
     def _admit_store_keys(
@@ -1454,6 +1462,7 @@ class TieringOffloadingManager(OffloadingManager):
         self._processed_jobs_this_step = False
 
         self._flush_pending_promotions()
+        self._read_starved_steps = max(0, self._read_starved_steps - 1)
         # Keys parked by this step's prepare_store cannot have completed yet, so
         # they are simply re-parked here and retried on the next step. That is
         # safe: _maybe_finalize_request() holds off while pending_cascade_keys is
@@ -1557,6 +1566,7 @@ class TieringOffloadingManager(OffloadingManager):
 
         self.primary_tier.reset_cache()
         self._staging_keys.clear()
+        self._read_starved_steps = 0
 
         for req_id in finished_req_ids:
             del self._req_state[req_id]

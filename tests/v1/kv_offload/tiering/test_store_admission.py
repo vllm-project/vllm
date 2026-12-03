@@ -84,20 +84,30 @@ def _manager(
 # --- policy ---------------------------------------------------------------
 
 
-def test_bounded_limit_applies_batch_inflight_and_read_reserve():
+def test_bounded_takes_what_the_allocator_has_unless_reads_starve():
     p = _bounded(
         store_batch_chunks=4, store_max_inflight_chunks=6, store_read_reserve_chunks=3
     )
-    assert p.limit(_cap(), 10, final=False) == 4  # batch
+    assert p.limit(_cap(), 10, final=False) == 8  # no batch, bound or reserve
     assert p.limit(_cap(), 2, final=False) == 2  # offer
-    assert p.limit(_cap(staging_held=5), 10, final=False) == 1  # inflight
-    assert p.limit(_cap(free=5), 10, final=False) == 2  # read reserve
-    assert p.limit(_cap(free=2, evictable=1), 10, final=False) == 0
+    assert p.limit(_cap(staging_held=5), 10, final=False) == 8
+    assert p.limit(_cap(free=2, evictable=1), 10, final=False) == 3
+    assert p.limit(_cap(free=0), 10, final=False) == 0
+
+
+def test_bounded_limits_apply_while_reads_starve():
+    p = _bounded(
+        store_batch_chunks=4, store_max_inflight_chunks=6, store_read_reserve_chunks=3
+    )
+    assert p.limit(_cap(reads_starved=True), 10, final=False) == 4  # batch
+    assert p.limit(_cap(staging_held=5, reads_starved=True), 10, final=False) == 1
+    assert p.limit(_cap(free=5, reads_starved=True), 10, final=False) == 2
+    assert p.limit(_cap(free=2, evictable=1, reads_starved=True), 10, final=False) == 0
 
 
 def test_bounded_batch_is_never_smaller_than_one_unit():
     p = _bounded(unit_chunks=3, store_batch_chunks=2, store_max_inflight_chunks=4)
-    assert p.limit(_cap(unit_chunks=3), 10, final=False) == 3
+    assert p.limit(_cap(unit_chunks=3, reads_starved=True), 10, final=False) == 3
 
 
 def test_bounded_request_cap():
@@ -192,6 +202,7 @@ def test_manager_admits_the_lowest_positions_and_retries_the_rest():
     )
     ctx = _ctx("r", 4)
     manager.on_new_request(ctx)
+    manager._read_starved_steps = 1  # a promotion was refused this step
     out = manager.prepare_store(to_keys(range(4)), ctx, trigger=ON_COMPUTE)
     assert out is not None
     assert out.keys_to_store == to_keys([0, 1])
@@ -208,6 +219,7 @@ def test_manager_admits_whole_units_only():
     )
     ctx = _ctx("r", 6)
     manager.on_new_request(ctx)
+    manager._read_starved_steps = 1  # a promotion was refused this step
     out = manager.prepare_store(to_keys(range(6)), ctx, trigger=ON_COMPUTE)
     assert out is not None
     assert out.keys_to_store == to_keys([0, 1])  # 3 chunks fit, 1 unit is 2
@@ -229,10 +241,31 @@ def test_manager_everything_held_back_is_not_an_allocation_failure():
     for i, key in enumerate(to_keys(range(20, 24))):
         c.set_offload_key_position(key, (i + 1) * CHUNK_TOKENS)
     manager.on_new_request(c)
+    manager._read_starved_steps = 1  # a promotion was refused this step
     out = manager.prepare_store(to_keys(range(20, 24)), c, trigger=ON_COMPUTE)
     assert out is not None
     assert out.keys_to_store == []
     assert out.keys_to_retry == to_keys(range(20, 24))
+
+
+def test_manager_stores_keep_room_for_loads_only_while_a_promotion_starved():
+    manager, _ = _manager(
+        store_batch_chunks=8, store_max_inflight_chunks=8, store_read_reserve_chunks=4
+    )
+    ctx, other = _ctx("r", 8), _ctx("o", 8)
+    manager.on_new_request(ctx)
+    manager.on_new_request(other)
+    # Nobody was refused: the store takes the whole pool, despite the reserve.
+    out = manager.prepare_store(to_keys(range(8)), ctx, trigger=ON_COMPUTE)
+    assert out is not None and out.keys_to_store == to_keys(range(8))
+    # With the pool full, a promotion is refused ...
+    assert not manager._initiate_promotion(0, to_keys([99])[0], other)
+    assert manager._store_capacity(other).reads_starved
+    # ... which lasts for this step and the next, and then ends.
+    manager.on_schedule_end(ScheduleEndContext([], ()))
+    assert manager._store_capacity(other).reads_starved
+    manager.on_schedule_end(ScheduleEndContext([], ()))
+    assert not manager._store_capacity(other).reads_starved
 
 
 def test_manager_final_ignores_the_reserve_and_inflight_cap():
@@ -292,6 +325,7 @@ def test_manager_staging_lasts_until_writes_cascades_and_readers_are_done(succes
     keys = to_keys(range(4))
 
     def held_back() -> bool:
+        manager._read_starved_steps = 1  # a promotion was refused this step
         out = manager.prepare_store(to_keys(range(10, 14)), probe, trigger=ON_COMPUTE)
         assert out is not None
         return not out.keys_to_store
@@ -321,6 +355,7 @@ def test_manager_released_charge_counts_as_new_again():
     )
     ctx = _ctx("r", 8)
     manager.on_new_request(ctx)
+    manager._read_starved_steps = 1  # a promotion was refused this step
     k5, k6 = to_keys([5, 6])
     # A stale charge: its chunk is gone from the primary tier.
     manager._staging_keys[k5] = "other"
@@ -355,6 +390,7 @@ def test_manager_admits_a_long_offer_in_one_pass():
     )
     ctx = _ctx("r", num_chunks)
     manager.on_new_request(ctx)
+    manager._read_starved_steps = 1  # a promotion was refused this step
     keys = to_keys(range(num_chunks))
     out = manager.prepare_store(keys, ctx, trigger=ON_COMPUTE)
     assert out is not None
