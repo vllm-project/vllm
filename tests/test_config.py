@@ -6128,6 +6128,35 @@ def test_mamba_ssm_cache_dtype_requires_declaring_decode_backend(
             make_config()
 
 
+@pytest.mark.parametrize("ssm_dtype", ["fp8", "int8"])
+def test_mamba_ssm_cache_dtype_rejected_by_flashinfer_prefill(monkeypatch, ssm_dtype):
+    """FlashInfer prefill writes the SSM state itself, without the scales, so
+    8-bit state fails config validation even with FlashInfer ReplaySSM decode."""
+    from vllm.config.mamba import MambaConfig
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(
+        "vllm.utils.flashinfer.has_flashinfer_replayssm_fp8_checkpoints", lambda: True
+    )
+    # FlashInfer prefill is gated to the SM100 family.
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability_family",
+        lambda family, *args, **kwargs: family == 100,
+    )
+    with pytest.raises(ValueError, match="flashinfer Mamba prefill backend"):
+        VllmConfig(
+            cache_config=CacheConfig(
+                use_replayssm=True, mamba_ssm_cache_dtype=ssm_dtype
+            ),
+            mamba_config=MambaConfig(
+                backend=MambaBackendEnum.FLASHINFER,
+                prefill_backend=MambaBackendEnum.FLASHINFER,
+            ),
+            device_config=DeviceConfig(device="cpu"),
+        )
+
+
 def test_mamba_ssm_cache_dtype_backend_declarations():
     """Only FlashInfer ReplaySSM decode and Triton prefill declare 8-bit state;
     FlashInfer prefill writes the state itself and would skip the scales."""
