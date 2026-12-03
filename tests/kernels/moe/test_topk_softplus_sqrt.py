@@ -122,7 +122,7 @@ def _dsv4_moe_config(monkeypatch, default_vllm_config, has_hash_routing, backend
     "backend,expected_experts",
     [
         ("aiter_triton_mxfp4_bf16", "AiterW4A16ExpertsMonolithic"),
-        ("aiter", "AiterMxfp4Experts"),
+        ("aiter", "AiterMxfp4Mxfp8Experts"),
         ("triton_unfused", "UnfusedOAITritonExperts"),
     ],
 )
