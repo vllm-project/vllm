@@ -2,8 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GeluAndMul(approximate="tanh") fused with dynamic NVFP4 quantization.
 
-Reads ``[M, 2 * d]`` BF16 gate/up rows once and writes what the downstream
-NVFP4 linear consumes: ``[M, d / 2]`` packed E2M1 values (low nibble first)
+Reads ``[M, 2 * d]`` BF16 gate/up rows once, stacked ``[gate | up]`` or
+interleaved in 16-column blocks ``[gate_16, up_16, ...]`` (the output of a
+``gate_up_proj`` whose weights went through
+``interleave_gate_up_nvfp4_weights``), and writes what the downstream NVFP4
+linear consumes: ``[M, d / 2]`` packed E2M1 values (low nibble first)
 and E4M3 scales, one per 16 values, in the 128x4 swizzled layout of
 ``scaled_fp4_quant(..., is_sf_swizzled_layout=True)``. The activation is
 rounded to BF16 once, like the unfused activation output, and quantized with
@@ -38,6 +41,8 @@ FP8_DTYPE = current_platform.fp8_dtype()
 
 # Scale groups (16 values each) per program: 1024 activation values (Triton fallback).
 _GROUPS_PER_PROGRAM = 64
+# Versioned C ABI symbol (v2 adds `gate_up_interleaved` before `stream_ptr`).
+_CUDA_LAUNCHER_SYMBOL = "launch_gelu_tanh_mul_nvfp4_quant_v2"
 
 
 def _find_nvcc() -> str | None:
@@ -49,12 +54,8 @@ def _find_nvcc() -> str | None:
     return str(candidate) if candidate.is_file() else None
 
 
-def _resolve_cuda_so(major: int, minor: int) -> Path | None:
-    """Return a prebuilt or cached SM100+ shared library for the CUDA kernel."""
-    prebuilt = Path(__file__).with_name("_gelu_tanh_nvfp4_cuda.so")
-    if prebuilt.is_file():
-        return prebuilt
-
+def _compile_cuda_so(major: int, minor: int) -> Path | None:
+    """Return a cached SM100+ shared library compiled from the `.cu` source."""
     cu_path = Path(__file__).with_name("gelu_tanh_nvfp4_quant.cu")
     if not cu_path.is_file():
         return None
@@ -104,24 +105,38 @@ def _resolve_cuda_so(major: int, minor: int) -> Path | None:
     return cached_so
 
 
+def _load_symbol(so_path: Path):
+    try:
+        lib = ctypes.CDLL(str(so_path))
+        return getattr(lib, _CUDA_LAUNCHER_SYMBOL)
+    except (OSError, AttributeError) as exc:
+        logger.warning(
+            "Skipping %s without %s (%s).",
+            so_path,
+            _CUDA_LAUNCHER_SYMBOL,
+            exc,
+        )
+        return None
+
+
 @functools.lru_cache(maxsize=1)
 def _load_cuda_launcher():
     """Load the SM100+ CUDA launcher, compiling and caching it on first use."""
     cap = current_platform.get_device_capability()
     if cap is None or cap.major < 10:
         return None
-    so_path = _resolve_cuda_so(cap.major, cap.minor)
-    if so_path is None:
-        return None
-    try:
-        lib = ctypes.CDLL(str(so_path))
-        fn = lib.launch_gelu_tanh_mul_nvfp4_quant
-    except (OSError, AttributeError) as exc:
-        logger.warning(
-            "Failed to load %s (%s); falling back to Triton.",
-            so_path,
-            exc,
-        )
+    prebuilt = Path(__file__).with_name("_gelu_tanh_nvfp4_cuda.so")
+    so_path: Path | None = None
+    fn = None
+    if prebuilt.is_file():
+        fn = _load_symbol(prebuilt)
+        if fn is not None:
+            so_path = prebuilt
+    if fn is None:
+        so_path = _compile_cuda_so(cap.major, cap.minor)
+        if so_path is not None:
+            fn = _load_symbol(so_path)
+    if fn is None:
         return None
     fn.argtypes = [
         ctypes.c_void_p,
@@ -131,6 +146,7 @@ def _load_cuda_launcher():
         ctypes.c_int64,
         ctypes.c_int64,
         ctypes.c_int64,
+        ctypes.c_int,
         ctypes.c_int,
         ctypes.c_void_p,
     ]
@@ -166,6 +182,7 @@ def _gelu_tanh_and_mul_nvfp4_quant_kernel(
     d,
     num_k_tiles,  # round_up(d // 16, 4) // 4
     GROUPS: tl.constexpr,
+    INTERLEAVED: tl.constexpr,  # [gate_16, up_16, ...] instead of [gate | up]
 ):
     row = tl.program_id(0).to(tl.int64)
     groups = tl.program_id(1) * GROUPS + tl.arange(0, GROUPS)
@@ -189,13 +206,21 @@ def _gelu_tanh_and_mul_nvfp4_quant_kernel(
     num_groups = d // 16
     valid = groups < num_groups
 
-    cols = groups[:, None] * 16 + tl.arange(0, 16)[None, :]
+    if INTERLEAVED:
+        gate_cols = groups[:, None] * 32 + tl.arange(0, 16)[None, :]
+        up_cols = gate_cols + 16
+    else:
+        gate_cols = groups[:, None] * 16 + tl.arange(0, 16)[None, :]
+        up_cols = gate_cols + d
     row_ptr = x_ptr + row * 2 * d
     gate = tl.load(
-        row_ptr + cols, mask=valid[:, None], other=0.0, eviction_policy="evict_first"
+        row_ptr + gate_cols,
+        mask=valid[:, None],
+        other=0.0,
+        eviction_policy="evict_first",
     ).to(tl.float32)
     up = tl.load(
-        row_ptr + d + cols,
+        row_ptr + up_cols,
         mask=valid[:, None],
         other=0.0,
         eviction_policy="evict_first",
@@ -245,6 +270,7 @@ def _gelu_tanh_and_mul_nvfp4_quant(
     result_block_scale: torch.Tensor,
     input: torch.Tensor,
     input_global_scale: torch.Tensor,
+    gate_up_interleaved: bool = False,
 ) -> None:
     num_rows, two_d = input.shape
     d = two_d // 2
@@ -277,6 +303,7 @@ def _gelu_tanh_and_mul_nvfp4_quant(
                 d,
                 num_k_tiles,
                 1,  # approx_tanh: SM100+ tanh.approx.f32
+                int(gate_up_interleaved),
                 stream_ptr,
             )
             return
@@ -290,6 +317,7 @@ def _gelu_tanh_and_mul_nvfp4_quant(
         d,
         num_k_tiles,
         GROUPS=_GROUPS_PER_PROGRAM,
+        INTERLEAVED=gate_up_interleaved,
         num_warps=4,
     )
 
@@ -299,6 +327,7 @@ def _gelu_tanh_and_mul_nvfp4_quant_fake(
     result_block_scale: torch.Tensor,
     input: torch.Tensor,
     input_global_scale: torch.Tensor,
+    gate_up_interleaved: bool = False,
 ) -> None:
     return None
 

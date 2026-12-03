@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Vectorized Blackwell (SM100+) CUDA kernel for Gemma 4 GeGLU (tanh) + NVFP4 quantization.
 //
-// Reads [num_rows, 2 * d] BF16 (gate | up) once with 128-bit evict-first loads,
+// Reads [num_rows, 2 * d] BF16 gate/up rows once with 128-bit evict-first loads,
+// either stacked (gate | up) or interleaved in 16-column blocks [gate_16, up_16, ...],
 // writes packed E2M1 nibbles [num_rows, d / 2] uint8 with 64-bit coalesced stores,
 // and writes 128x4-swizzled E4M3 block scales with 128-bit (uint4) coalesced stores
 // covering an entire 512-byte scale tile per CTA.
@@ -63,7 +64,8 @@ __global__ void gelu_tanh_mul_nvfp4_quant_kernel(
     const float* __restrict__ global_scale_ptr,
     int64_t num_rows,
     int64_t d,
-    int64_t num_k_tiles) {
+    int64_t num_k_tiles,
+    bool gate_up_interleaved) {
     const int64_t k_tile = static_cast<int64_t>(blockIdx.x);
     const int64_t m_tile = static_cast<int64_t>(blockIdx.y);
     const int tx = static_cast<int>(threadIdx.x);  // 0..3 (4 groups per k_tile)
@@ -86,11 +88,12 @@ __global__ void gelu_tanh_mul_nvfp4_quant_kernel(
 
         if (row < num_rows && valid_group) {
             const int64_t row_off = row * (d << 1);
-            const int64_t col_off = group << 4;
+            const int64_t gate_off = gate_up_interleaved ? (group << 5) : (group << 4);
+            const int64_t up_off = gate_up_interleaved ? gate_off + 16 : d + gate_off;
             const uint4* gate_v4 =
-                reinterpret_cast<const uint4*>(x_ptr + row_off + col_off);
+                reinterpret_cast<const uint4*>(x_ptr + row_off + gate_off);
             const uint4* up_v4 =
-                reinterpret_cast<const uint4*>(x_ptr + row_off + d + col_off);
+                reinterpret_cast<const uint4*>(x_ptr + row_off + up_off);
 
             const uint4 g0 = ld_global_cs_v4(gate_v4);
             const uint4 g1 = ld_global_cs_v4(gate_v4 + 1);
@@ -164,7 +167,7 @@ __global__ void gelu_tanh_mul_nvfp4_quant_kernel(
 
 }  // namespace
 
-extern "C" void launch_gelu_tanh_mul_nvfp4_quant(
+extern "C" void launch_gelu_tanh_mul_nvfp4_quant_v2(
     const void* x_ptr,
     void* packed_ptr,
     void* sf_ptr,
@@ -173,6 +176,7 @@ extern "C" void launch_gelu_tanh_mul_nvfp4_quant(
     int64_t d,
     int64_t num_k_tiles,
     int approx_tanh,
+    int gate_up_interleaved,
     void* stream_ptr) {
     if (num_rows <= 0) {
         return;
@@ -190,7 +194,8 @@ extern "C" void launch_gelu_tanh_mul_nvfp4_quant(
             global_scale_ptr,
             num_rows,
             d,
-            num_k_tiles);
+            num_k_tiles,
+            gate_up_interleaved != 0);
     } else {
         gelu_tanh_mul_nvfp4_quant_kernel<false><<<grid, block, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(x_ptr),
@@ -199,6 +204,7 @@ extern "C" void launch_gelu_tanh_mul_nvfp4_quant(
             global_scale_ptr,
             num_rows,
             d,
-            num_k_tiles);
+            num_k_tiles,
+            gate_up_interleaved != 0);
     }
 }

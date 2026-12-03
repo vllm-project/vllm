@@ -457,7 +457,7 @@ def _kernel_source() -> str:
     return "\n\n".join(parts).replace(".to(tl.uint8, bitcast=True)", ".view(tl.uint8)")
 
 
-def _run_kernel_on_cpu(x, global_scale, groups_per_program=64):
+def _run_kernel_on_cpu(x, global_scale, groups_per_program=64, interleaved=False):
     num_rows, two_d = x.shape
     d = two_d // 2
     num_k_tiles = -(-(d // 16) // 4)
@@ -479,6 +479,7 @@ def _run_kernel_on_cpu(x, global_scale, groups_per_program=64):
                 d,
                 num_k_tiles,
                 GROUPS=groups_per_program,
+                INTERLEAVED=interleaved,
             )
     return packed, sf, padded_rows, num_k_tiles
 
@@ -547,6 +548,30 @@ def test_gelu_tanh_nvfp4_kernel_body_matches_reference(shape):
     linear = sf_rows.permute(0, 3, 2, 1, 4).reshape(padded_rows, num_k_tiles * 4)
     assert not linear[shape[0] :].any()
     assert not linear[:, shape[1] // 32 :].any()
+
+
+def _interleave_gate_up_columns(x: torch.Tensor) -> torch.Tensor:
+    """The output columns of a gate_up_proj whose weight rows went through
+    interleave_gate_up_nvfp4_weights."""
+    c2_path = ROOT / "vllm/model_executor/layers/fusion/gelu_nvfp4_gemm_cute_dsl.py"
+    fn = _exec_functions(
+        c2_path, ["interleave_gate_up_nvfp4_weights"], {"torch": torch}
+    )["interleave_gate_up_nvfp4_weights"]
+    rows = x.t().contiguous()
+    return fn(rows, rows)[0].t().contiguous()
+
+
+@pytest.mark.parametrize("shape", [(1, 64), (5, 96), (130, 64), (1, 2080)])
+def test_gelu_tanh_nvfp4_kernel_body_reads_interleaved_gate_up(shape):
+    torch.manual_seed(2)
+    x = (torch.randn(shape) * 3).to(torch.bfloat16)
+    global_scale = _global_scale_for(x)
+    stacked = _run_kernel_on_cpu(x, global_scale)
+    interleaved = _run_kernel_on_cpu(
+        _interleave_gate_up_columns(x), global_scale, interleaved=True
+    )
+    assert torch.equal(interleaved[0], stacked[0])
+    assert torch.equal(interleaved[1], stacked[1])
 
 
 def test_gelu_tanh_nvfp4_dequantizes_within_one_block_scale():
@@ -787,3 +812,76 @@ def test_hybrid_nvfp4_kv_cache_resolution():
         ValueError, match="FlashInfer requires a resolved KV cache dtype"
     ):
         fn_none(builder_auto)
+
+
+def test_gate_up_gelu_op_routes_small_row_counts_to_the_unfused_pair():
+    c2_path = ROOT / "vllm/model_executor/layers/fusion/gelu_nvfp4_gemm_cute_dsl.py"
+    limit = next(
+        ast.literal_eval(n.value)
+        for n in ast.parse(c2_path.read_text()).body
+        if isinstance(n, ast.Assign)
+        and getattr(n.targets[0], "id", "") == "_UNFUSED_MAX_ROWS"
+    )
+    calls = []
+    ns = {
+        "_UNFUSED_MAX_ROWS": limit,
+        "_launch_gate_up_then_gelu_nvfp4_into": lambda *a: calls.append("unfused"),
+        "_launch_gelu_nvfp4_gemm_into": lambda *a: calls.append("fused"),
+    }
+    op = _exec_functions(c2_path, ["_gemma4_gate_up_gelu_nvfp4_op"], ns)[
+        "_gemma4_gate_up_gelu_nvfp4_op"
+    ]
+    for rows, path in [
+        (0, "fused"),
+        (1, "unfused"),
+        (limit, "unfused"),
+        (limit + 1, "fused"),
+        (8192, "fused"),
+    ]:
+        calls.clear()
+        x_fp4 = torch.empty(rows, 8, dtype=torch.uint8)
+        op(None, None, x_fp4, None, None, None, None, None)
+        assert calls == [path], rows
+
+
+def test_stale_prebuilt_cuda_so_falls_through_to_versioned_symbol(tmp_path):
+    cu_path = ROOT / "vllm/model_executor/layers/fusion/gelu_tanh_nvfp4_quant.cu"
+    cu_text = cu_path.read_text()
+    symbol = next(
+        ast.literal_eval(n.value)
+        for n in ast.parse(KERNEL_PATH.read_text()).body
+        if isinstance(n, ast.Assign)
+        and getattr(n.targets[0], "id", "") == "_CUDA_LAUNCHER_SYMBOL"
+    )
+    assert symbol == "launch_gelu_tanh_mul_nvfp4_quant_v2"
+    assert f"void {symbol}(" in cu_text
+
+    prebuilt = tmp_path / "_gelu_tanh_nvfp4_cuda.so"
+    rebuilt = tmp_path / "rebuilt.so"
+    prebuilt.write_bytes(b"")
+    rebuilt.write_bytes(b"")
+
+    rebuilt_fn = SimpleNamespace()
+    libs = {
+        str(prebuilt): SimpleNamespace(launch_gelu_tanh_mul_nvfp4_quant=object()),
+        str(rebuilt): SimpleNamespace(**{symbol: rebuilt_fn}),
+    }
+    ns = {
+        "functools": __import__("functools"),
+        "Path": lambda _: tmp_path / "gelu_tanh_nvfp4_quant.py",
+        "__file__": str(tmp_path / "gelu_tanh_nvfp4_quant.py"),
+        "_CUDA_LAUNCHER_SYMBOL": symbol,
+        "ctypes": SimpleNamespace(
+            CDLL=lambda p: libs[p], c_void_p=object, c_int64=object, c_int=object
+        ),
+        "current_platform": SimpleNamespace(
+            get_device_capability=lambda: SimpleNamespace(major=10, minor=0)
+        ),
+        "logger": SimpleNamespace(warning=lambda *a: None, info=lambda *a: None),
+        "_compile_cuda_so": lambda maj, min_: rebuilt,
+    }
+    fns = _exec_functions(KERNEL_PATH, ["_load_symbol", "_load_cuda_launcher"], ns)
+    ns["_load_symbol"] = fns["_load_symbol"]
+    loaded = fns["_load_cuda_launcher"]()
+    assert loaded is rebuilt_fn
+    assert len(loaded.argtypes) == 10

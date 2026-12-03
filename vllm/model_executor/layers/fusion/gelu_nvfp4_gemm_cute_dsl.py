@@ -9,6 +9,10 @@ for Gemma-4-31B).
 
 Requires `gate_up_proj` weights and scales to be interleaved offline in 16-row
 blocks `[gate_16, up_16, ...]` via `interleave_gate_up_nvfp4_weights`.
+
+At decode sizes (`M <= _UNFUSED_MAX_ROWS`) the `gemma4_gate_up_gelu_nvfp4` op
+runs the cute-dsl `gate_up` GEMM and the GeGLU + NVFP4 kernel back to back on
+the same interleaved weights instead, which is faster there on B200.
 """
 
 import functools
@@ -18,6 +22,7 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils.flashinfer import flashinfer_scaled_fp4_mm
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -1367,6 +1372,39 @@ def gemm_gelu_tanh_nvfp4_cute_dsl(
     return packed_out, sf_out
 
 
+# Largest row count served by the unfused pair. On B200 with Gemma 4 31B's MLP
+# shapes the fused kernel is slower up to 48 rows and faster from 52 (measured
+# at M = 1-128); both paths give bit-identical outputs.
+_UNFUSED_MAX_ROWS = 48
+
+
+def _launch_gate_up_then_gelu_nvfp4_into(
+    packed_out: torch.Tensor,
+    sf_out: torch.Tensor,
+    x_fp4: torch.Tensor,
+    x_sf: torch.Tensor,
+    w_interleaved: torch.Tensor,
+    w_sf_interleaved: torch.Tensor,
+    alpha: torch.Tensor,
+    down_global_scale_inv: torch.Tensor,
+) -> None:
+    """The unfused pair on the interleaved weights: cute-dsl NVFP4 GEMM to
+    `[M, 2 * D]` BF16 in `[gate_16, up_16, ...]` column order, then GeGLU +
+    NVFP4 into the same outputs as the fused kernel."""
+    gate_up = flashinfer_scaled_fp4_mm(
+        x_fp4,
+        w_interleaved,
+        x_sf,
+        w_sf_interleaved,
+        alpha,
+        torch.bfloat16,
+        backend="cute-dsl",
+    )
+    torch.ops.vllm.gelu_tanh_and_mul_nvfp4_quant(
+        packed_out, sf_out, gate_up, down_global_scale_inv, True
+    )
+
+
 def _gemma4_gate_up_gelu_nvfp4_op(
     packed_out: torch.Tensor,
     sf_out: torch.Tensor,
@@ -1377,7 +1415,14 @@ def _gemma4_gate_up_gelu_nvfp4_op(
     alpha: torch.Tensor,
     down_global_scale_inv: torch.Tensor,
 ) -> None:
-    _launch_gelu_nvfp4_gemm_into(
+    # The row count is concrete here: torch.compile sees an opaque op, and each
+    # CUDA graph captures the path of its own size.
+    launch = (
+        _launch_gate_up_then_gelu_nvfp4_into
+        if 0 < x_fp4.shape[0] <= _UNFUSED_MAX_ROWS
+        else _launch_gelu_nvfp4_gemm_into
+    )
+    launch(
         packed_out,
         sf_out,
         x_fp4,
@@ -1403,6 +1448,9 @@ def _gemma4_gate_up_gelu_nvfp4_fake(
 
 
 if current_platform.is_cuda():
+    # Registers gelu_tanh_and_mul_nvfp4_quant for the unfused pair.
+    import vllm.model_executor.layers.fusion.gelu_tanh_nvfp4_quant  # noqa: F401
+
     direct_register_custom_op(
         op_name="gemma4_gate_up_gelu_nvfp4",
         op_func=_gemma4_gate_up_gelu_nvfp4_op,
