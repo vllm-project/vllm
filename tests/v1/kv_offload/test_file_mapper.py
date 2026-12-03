@@ -252,7 +252,7 @@ def test_canonical_namespace_does_not_repeat_the_layout():
     fm = make_mapper_from_offloading_spec(
         canonical_layout=True, kv_cache_layout="LBNHC"
     )
-    assert fm.fields["canonical_format"] == "v1-nhd"
+    assert fm.fields["canonical_format"] == "v2-nhd"
     assert "kv_cache_layout" not in fm.fields
 
 
