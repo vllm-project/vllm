@@ -34,7 +34,7 @@ HA  optional: this layer's verify attention (attn_frag.py) at the head; o-norm x
     the owner rank -> attention boundary (post_attn_norm, gated residual, pre-FFN norm) ->
     ffn_in -> router (fp32, 32 experts a rank) and pre_expert_proj (512 rows a rank), K in 8
     parts over 8-CTA groups -> logits and h_raw all-gathered -> top-8 (CTA t routes token t)
-    -> h = pre_expert_norm(h_raw) (CTA t: token t) -> h, top-k ids / weights for HM.
+    -> h = pre_expert_norm(h_raw) (CTA S + t: token t) -> h, top-k ids / weights for HM.
 HB  EP all-reduce of HM's partial (reduce-scatter to the column-block owner + all-gather) ->
     post_expert_proj (this rank's 1024 rows, K in 4 parts) -> post-FFN norm, gated residual,
     next input norm -> xn -> qkv + gate (K eighths) -> head finishers (qk-norm, RoPE,
@@ -95,7 +95,7 @@ from .dev import (
     wave_sum,
     xred,
 )
-from .k3 import _lay, bf_mma_operand, bf_tile_load, o_gate, route_token, sel_peer
+from .k3 import _lay, bf_mma_operand, bf_tile_load, o_gate, route_token_reg, sel_peer
 
 W = 8  # ranks in the TP = EP group
 HID = 8192
@@ -256,7 +256,7 @@ def build(key: Build):
         return _BUILDS[key]
     _KEYSTR = repr(key)  # FlyDSL disk-cache key (see k3.build)
     S = key.S
-    assert S in (32, 64, 96, 128), S
+    assert S in (32, 64, 96, 128) and 2 * S <= BLOCKS, S
     NT = S // 16
     TS = S // W  # tokens a rank owns in the token-owner boundaries
     CO = OK_K // KCH // WAVES  # o_proj chunks a wave
@@ -856,24 +856,11 @@ def build(key: Build):
                 )
 
     @traced
-    def stage_route_h(
-        own_peer,
-        bias,
-        w_pren,
-        h_out,
-        ids_out,
-        sc_out,
-        tag,
-        health,
-        tid,
-        bid,
-        lane,
-        wave,
-        rt,
-        tok,
+    def stage_route(
+        own_peer, bias, ids_out, sc_out, tag, health, tid, bid, lane, wave, rt
     ):
-        """CTA t < S: token t's top-8 (sigmoid + bias, radix top-8, renorm) -> ids / weights,
-        then h = pre_expert_norm(h_raw) of token t."""
+        """CTA t < S: token t's top-8 (sigmoid + bias, top-8, renorm) -> ids /
+        weights (wave 0)."""
         tid = fresh(tid)
         par = tag_par(tag)
         t = bid
@@ -895,7 +882,7 @@ def build(key: Build):
                 for kq in range_constexpr(1, KQ):
                     v = v + got[i * KQ + kq][0].bitcast(fx.Float32)
                 lgs.append(v.bitcast(fx.Int32))
-            route_token([0], bias_v, [lgs], tid, lane, rt)
+            route_token_reg([0], bias_v, [lgs], tid, lane, rt)
             if lane < TOPK:
                 bo.buffer_store(
                     fx.ptr_load(rt["rid"] + lane), rsrc(ids_out), t * TOPK + lane
@@ -903,6 +890,13 @@ def build(key: Build):
                 bo.buffer_store(
                     fx.ptr_load(rt["rw"] + lane), rsrc(sc_out), t * TOPK + lane
                 )
+
+    @traced
+    def stage_h(own_peer, w_pren, h_out, tag, health, tid, t, lane, wave, tok):
+        """CTA S + t: h = pre_expert_norm(h_raw) of token t. A CTA of its own,
+        so the norm does not wait for the token's top-8."""
+        tid = fresh(tid)
+        par = tag_par(tag)
         # h_raw of token t from every rank (4 x 256 producer CTAs)
         specs = [
             (
@@ -2082,20 +2076,20 @@ def build(key: Build):
             sa.x.ptr,
         )
         if bid < S:
-            stage_route_h(
+            stage_route(
+                own_peer, bias, ids_out, sc_out, tag, health, tid, bid, lane, wave, rt
+            )
+        elif bid < 2 * S:
+            stage_h(
                 own_peer,
-                bias,
                 w_pren,
                 h_out,
-                ids_out,
-                sc_out,
                 tag,
                 health,
                 tid,
-                bid,
+                bid - S,
                 lane,
                 wave,
-                rt,
                 sa.tok.ptr,
             )
 

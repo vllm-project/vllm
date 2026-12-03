@@ -962,3 +962,76 @@ def test_compiled_once_traces_the_launcher_once() -> None:
     for v, want in zip(values, plain):
         torch.testing.assert_close(run(once, v), want)
     assert len(traces) == len(values) + 1
+
+
+@requires_gfx950
+@pytest.mark.parametrize("case", ["random", "ties", "nan"])
+def test_register_top8_matches_radix_top8(case) -> None:
+    """HA's register top-8 (`route_token_reg`) gives the ids, rank order and
+    weights of the radix top-8 it replaced (`route_token`, still K3's)."""
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+    from flydsl.expr import gpu
+    from flydsl.expr.typing import Int64
+
+    from vllm.models.muse_spark.amd.mono.kernels import k3
+    from vllm.models.muse_spark.amd.mono.kernels.dev import ld_f32, ld_i32, rsrc
+
+    E, TOPK, N = k3.E, k3.TOPK, 32
+
+    def build(route):
+        @fx.struct
+        class Lds:
+            rid: fx.Array[fx.Int32, TOPK, 16]
+            rw: fx.Array[fx.Float32, TOPK, 16]
+            sel: fx.Array[fx.Int32, 3 * TOPK, 16]
+
+        @flyc.kernel(name=f"test_{route.__name__}", known_block_size=[64, 1, 1])
+        def kern(logits: Int64, bias: Int64, ids: Int64, weights: Int64):
+            lane = fx.thread_idx.x
+            t = fx.block_idx.x
+            lds = fx.SharedAllocator().allocate(Lds).peek()
+            rt = {"rid": lds.rid.ptr, "rw": lds.rw.ptr, "sel": lds.sel.ptr}
+            bias_v = [ld_f32(bias, lane + 64 * i) for i in range(4)]
+            lgs = [ld_i32(logits, t * E + lane + 64 * i) for i in range(4)]
+            route([0], bias_v, [lgs], lane, lane, rt)
+            gpu.barrier()
+            if lane < TOPK:
+                o = t * TOPK + lane
+                bo.buffer_store(fx.ptr_load(rt["rid"] + lane), rsrc(ids), o)
+                bo.buffer_store(fx.ptr_load(rt["rw"] + lane), rsrc(weights), o)
+
+        @flyc.jit
+        def launch(logits: Int64, bias: Int64, ids: Int64, weights: Int64):
+            kern(logits, bias, ids, weights).launch(grid=(N,), block=(64,))
+
+        def run(logits: torch.Tensor, bias: torch.Tensor):
+            ids = torch.zeros(N, TOPK, dtype=torch.int32, device="cuda")
+            weights = torch.zeros(N, TOPK, dtype=torch.float32, device="cuda")
+            launch(
+                logits.data_ptr(), bias.data_ptr(), ids.data_ptr(), weights.data_ptr()
+            )
+            torch.accelerator.synchronize()
+            return ids, weights
+
+        return run
+
+    g = torch.Generator(device="cuda").manual_seed(0)
+    logits = torch.randn(N, E, device="cuda", generator=g)
+    bias = 0.1 * torch.randn(E, device="cuda", generator=g)
+    if case == "ties":
+        # few distinct scores: equal scores straddle the eighth place
+        logits = logits.round()
+        bias = torch.zeros_like(bias)
+        scores = torch.sigmoid(logits)
+        eighth = scores.topk(TOPK).values[:, -1:]
+        assert ((scores >= eighth).sum(dim=1) > TOPK).all()
+    elif case == "nan":
+        # NaN scores rank last; some tokens have fewer than 8 others
+        logits[torch.rand(N, E, device="cuda", generator=g) < 0.3] = float("nan")
+        logits[: N // 4, 3:] = float("nan")
+    ids, weights = build(k3.route_token_reg)(logits, bias)
+    want_ids, want_weights = build(k3.route_token)(logits, bias)
+    assert torch.equal(ids, want_ids)
+    torch.testing.assert_close(weights, want_weights)
