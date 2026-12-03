@@ -8,7 +8,7 @@ import torch
 from transformers.models.qwen3_5 import Qwen3_5Config
 
 from vllm.config import VllmConfig
-from vllm.config.compilation import CUDAGraphMode
+from vllm.config.compilation import CompilationConfig, CUDAGraphMode
 from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn
 from vllm.model_executor.models.qwen3_5_slot import Qwen3_5SlotDecisionModelState
@@ -172,12 +172,16 @@ def test_config_raises_a_budget_below_max_model_len(tmp_path, budget, expected):
 
 
 def test_model_state_keeps_prefills_out_of_full_cudagraphs(tmp_path):
-    config = make_vllm_config(tmp_path, compilation_config={"cudagraph_mode": "FULL"})
+    config = make_vllm_config(tmp_path)
     support = Qwen3_5SlotDecisionModelState(
         config, torch.nn.Module(), None, torch.device("cpu")
     ).get_additional_cg_support()
+    compilation_config = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.FULL,
+        splitting_ops=list(CompilationConfig._attention_ops),
+    )
     assert (
-        config.compilation_config.resolve_cudagraph_mode_and_sizes(*support)
+        compilation_config.resolve_cudagraph_mode_and_sizes(*support)
         == CUDAGraphMode.FULL_AND_PIECEWISE
     )
 

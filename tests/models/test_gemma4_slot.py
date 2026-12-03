@@ -7,7 +7,7 @@ import torch
 from transformers import Gemma4Config
 
 from vllm.config import VllmConfig
-from vllm.config.compilation import CUDAGraphMode
+from vllm.config.compilation import CompilationConfig, CUDAGraphMode
 from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.models.gemma4_slot import Gemma4SlotDecisionModelState
 from vllm.platforms import current_platform
@@ -206,11 +206,15 @@ def test_config_keeps_the_hybrid_kv_cache_manager_on(tmp_path, monkeypatch):
 
 
 def test_model_state_keeps_prefills_out_of_full_cudagraphs(tmp_path):
-    config = make_vllm_config(tmp_path, compilation_config={"cudagraph_mode": "FULL"})
+    config = make_vllm_config(tmp_path)
     support = Gemma4SlotDecisionModelState(
         config, torch.nn.Module(), None, torch.device("cpu")
     ).get_additional_cg_support()
+    compilation_config = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.FULL,
+        splitting_ops=list(CompilationConfig._attention_ops),
+    )
     assert (
-        config.compilation_config.resolve_cudagraph_mode_and_sizes(*support)
+        compilation_config.resolve_cudagraph_mode_and_sizes(*support)
         == CUDAGraphMode.FULL_AND_PIECEWISE
     )

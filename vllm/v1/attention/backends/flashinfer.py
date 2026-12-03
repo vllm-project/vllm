@@ -128,16 +128,20 @@ _MM_PREFIX_READS_SWIZZLED_V_SF = (
 def _native_mm_prefix(vllm_config: VllmConfig | None) -> bool:
     """Whether FlashInfer serves this model's mm-prefix ranges itself; on SM100
     only when FLASHINFER is selected explicitly, globally or per kind."""
+    if (
+        vllm_config is None
+        or vllm_config.model_config is None
+        or not vllm_config.model_config.is_mm_prefix_lm
+    ):
+        return False
+
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-    if vllm_config is None or vllm_config.model_config is None:
-        return False
     model_config = vllm_config.model_config
     attention_config = vllm_config.attention_config
     return (
-        model_config.is_mm_prefix_lm
         # The DCP prefill's context/new-token split breaks the ranges.
-        and vllm_config.parallel_config.decode_context_parallel_size == 1
+        vllm_config.parallel_config.decode_context_parallel_size == 1
         # The wrapper has no logits soft cap (e.g. Gemma 2 language models).
         and not getattr(model_config.hf_text_config, "attn_logit_softcapping", None)
         and (
