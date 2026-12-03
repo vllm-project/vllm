@@ -1886,6 +1886,8 @@ def test_parallel_group_sizes_override_model_wide_sizes():
     assert attention.decode_context_parallel_size == 2
     assert config.for_group("indexer").tensor_parallel_size == 4
     assert config.tensor_parallel_size == 4
+    # MLA layers shard their query projection over the attention TP group.
+    assert config.dcp_q_replicate
 
     config = _parallel_config(
         tensor_parallel_size=4, decode_context_parallel_group_sizes={"indexer": 4}
@@ -1899,6 +1901,14 @@ def test_parallel_group_sizes_override_model_wide_sizes():
     ("sizes", "error"),
     [
         ({"tensor_parallel_group_sizes": {"attention": 2}}, "tp.attention=2"),
+        (
+            {
+                "decode_context_parallel_size": 2,
+                "tensor_parallel_group_sizes": {"attention": 2},
+                "dcp_q_replicate": False,
+            },
+            "dcp_q_replicate=False conflicts",
+        ),
         (
             {
                 "decode_context_parallel_size": 2,

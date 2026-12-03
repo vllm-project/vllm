@@ -601,7 +601,7 @@ class ParallelConfig:
     all-gathers the query every step. Replicating the (small) query projection at load
     time lets each rank materialize the full group-local head set and skip that 
     collective, at the cost of computing the projection redundantly on every rank 
-    in the group.
+    in the group. `-tp.attention` sets it: on when below `tensor_parallel_size`.
     """
 
     cp_kv_cache_interleave_size: int = 1
@@ -784,6 +784,14 @@ class ParallelConfig:
                 raise ValueError(
                     f"tp.{group}={size} must be tp_size={tp} or tp_size / dcp_size."
                 )
+        if "attention" in self.tensor_parallel_group_sizes:
+            q_replicate = self.tensor_parallel_group_sizes["attention"] != tp
+            if self.dcp_q_replicate not in (None, q_replicate):
+                raise ValueError(
+                    f"dcp_q_replicate={self.dcp_q_replicate} conflicts with "
+                    f"tp.attention={self.tensor_parallel_group_sizes['attention']}."
+                )
+            self.dcp_q_replicate = q_replicate
         dcp_sizes = {
             self.decode_context_parallel_size,
             *self.decode_context_parallel_group_sizes.values(),
