@@ -672,6 +672,7 @@ def test_every_pp_rank_runs_a_forward_before_the_sync_check(
             _dummy_sampler_run=lambda hidden_states: log.append("sampler"),
         ),
         _maybe_activate_jit_monitor=lambda: None,
+        _maybe_cap_torch_memory=lambda: None,
     )
 
     gpu_worker.Worker._compile_or_warm_up_model(worker)
@@ -941,6 +942,43 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
 
 
 GiB = GiB_bytes
+
+
+@pytest.mark.parametrize(
+    ("sleep_mode", "capped"),
+    [
+        pytest.param(False, True, id="caps"),
+        pytest.param(True, False, id="sleep-mode"),
+    ],
+)
+def test_fixed_kv_cache_caps_torch_memory(
+    monkeypatch: pytest.MonkeyPatch, sleep_mode, capped
+):
+    """Without the extensible KV cache, warmup still caps torch's caching
+    allocator, keeping the multimodal IPC reservation free; not under sleep
+    mode, which frees memory torch still counts as reserved."""
+    caps: list[tuple[torch.device, int]] = []
+
+    def cap_torch_memory(device, *, keep_free_bytes):
+        caps.append((device, keep_free_bytes))
+        return 7 * GiB
+
+    monkeypatch.setattr(gpu_worker.current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(gpu_worker, "cap_torch_memory", cap_torch_memory)
+    worker = object.__new__(gpu_worker.Worker)
+    worker.device = torch.device("cpu")
+    worker.model_config = SimpleNamespace(enable_sleep_mode=sleep_mode)
+    worker._mm_ipc_reserved_bytes = GiB
+    worker._torch_memory_limit = None
+
+    worker._maybe_cap_torch_memory()
+
+    if capped:
+        assert caps == [(worker.device, GiB)]
+        assert worker._torch_memory_limit == 7 * GiB
+    else:
+        assert caps == []
+        assert worker._torch_memory_limit is None
 
 
 def _weight_update_worker(
