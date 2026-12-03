@@ -2,12 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
-import sys
 from contextlib import nullcontext
-from multiprocessing import connection, get_context
+from multiprocessing import connection
 from multiprocessing.process import BaseProcess
 from threading import Event
-from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -17,7 +15,7 @@ import torch
 import zmq
 
 import vllm.platforms as platforms
-from vllm.config import CacheConfig, ParallelConfig, WatchdogConfig
+from vllm.config import ParallelConfig, WatchdogConfig
 from vllm.config.utils import hash_config
 from vllm.utils import torch_utils
 from vllm.v1.engine import coordinator as coordinator_module
@@ -37,20 +35,8 @@ from vllm.v1.executor import UniProcExecutor, multiproc_executor
 pytestmark = pytest.mark.skip_global_cleanup
 
 
-@pytest.mark.parametrize(
-    "tcp_config",
-    [
-        pytest.param({"data_parallel_size_local": 1}, id="tcp-engines"),
-        pytest.param(
-            {"data_parallel_size_local": 2, "data_parallel_hybrid_lb": True},
-            id="tcp-frontend",
-        ),
-    ],
-)
-def test_dp_coordinator_startup_timeout(
-    monkeypatch: pytest.MonkeyPatch, tcp_config: dict
-):
-    """The configured timeout bounds the TCP address wait."""
+def test_dp_coordinator_startup_timeout(monkeypatch: pytest.MonkeyPatch):
+    """The configured timeout bounds the wait, and expiry stops the child."""
     context = MagicMock()
     context.Pipe.return_value = (MagicMock(), MagicMock())
     monkeypatch.setattr(coordinator_module, "get_mp_context", lambda: context)
@@ -61,123 +47,16 @@ def test_dp_coordinator_startup_timeout(
     monkeypatch.setattr(coordinator_module, "shutdown", shutdown)
     parallel_config = ParallelConfig(
         data_parallel_size=2,
+        data_parallel_size_local=2,
         data_parallel_coordinator_startup_timeout_seconds=300,
-        **tcp_config,
     )
 
+    coordinator = coordinator_module.DPCoordinator(parallel_config)
     with pytest.raises(RuntimeError, match="timeout=300 seconds"):
-        coordinator_module.DPCoordinator(parallel_config)
+        coordinator.wait_for_startup()
 
     assert wait.call_args.kwargs["timeout"] == 300
     shutdown.assert_called_once_with([context.Process.return_value])
-
-
-def _run_coordinator_after_release(release_bind, target, kwargs):
-    if release_bind.wait(timeout=30):
-        target(**kwargs)
-
-
-class _BindGateContext:
-    def __init__(self):
-        # Avoid re-importing torch in the child on Linux.
-        self._context = (
-            get_context("fork") if sys.platform == "linux" else get_context("spawn")
-        )
-        self.release_bind = self._context.Event()
-
-    def Pipe(self, duplex: bool):
-        return self._context.Pipe(duplex=duplex)
-
-    def Process(self, *, target, kwargs, **options):
-        return self._context.Process(
-            target=_run_coordinator_after_release,
-            args=(self.release_bind, target, kwargs),
-            **options,
-        )
-
-
-@pytest.fixture
-def coordinator_bind_gate(monkeypatch: pytest.MonkeyPatch):
-    context = _BindGateContext()
-    monkeypatch.setattr(coordinator_module, "get_mp_context", lambda: context)
-    return context.release_bind
-
-
-def test_dp_coordinator_ipc_connect_before_bind(coordinator_bind_gate):
-    """IPC peers can subscribe before the coordinator binds and receive READY."""
-    coordinator = coordinator_module.DPCoordinator(
-        ParallelConfig(
-            data_parallel_size=2,
-            data_parallel_size_local=2,
-            data_parallel_coordinator_startup_timeout_seconds=1,
-        )
-    )
-    try:
-        engine_input, engine_output = coordinator.get_engine_socket_addresses()
-        assert all(
-            address.startswith("ipc://")
-            for address in (
-                coordinator.get_stats_publish_address(),
-                engine_input,
-                engine_output,
-            )
-        )
-        with (
-            zmq.Context() as zmq_context,
-            zmq_context.socket(zmq.XSUB) as rank0,
-            zmq_context.socket(zmq.XSUB) as rank1,
-        ):
-            for rank in (rank0, rank1):
-                rank.linger = 0
-                rank.rcvtimeo = 30_000
-                rank.connect(engine_input)
-                rank.send(b"\x01")
-            coordinator_bind_gate.set()
-            assert rank0.recv() == b"READY"
-            assert rank1.recv() == b"READY"
-        coordinator.check_bound(block=True)
-    finally:
-        coordinator.shutdown()
-
-
-@pytest.mark.usefixtures("coordinator_bind_gate")
-def test_dp_coordinator_ipc_bind_timeout_fails_startup(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """A live IPC coordinator that never binds is stopped during startup."""
-    monkeypatch.setattr(engine_utils, "STARTUP_POLL_PERIOD_MS", 20)
-    parallel_config = ParallelConfig(
-        data_parallel_size=2,
-        data_parallel_size_local=2,
-        data_parallel_coordinator_startup_timeout_seconds=1,
-    )
-    start = monotonic()
-    coordinator = coordinator_module.DPCoordinator(parallel_config)
-    try:
-        assert coordinator.proc.is_alive()
-        launch = CoreEngineLaunch(
-            engine_manager=None,
-            coordinator=coordinator,
-            addresses=EngineZmqAddresses(inputs=[], outputs=[]),
-            tensor_queue=None,
-        )
-        with (
-            zmq.Context() as context,
-            context.socket(zmq.ROUTER) as handshake_socket,
-            pytest.raises(RuntimeError, match="within timeout=1 seconds"),
-        ):
-            wait_for_engine_startup(
-                handshake_socket,
-                [CoreEngine(index=0), CoreEngine(index=1)],
-                parallel_config,
-                coordinated_dp=False,
-                cache_config=CacheConfig(),
-                launch=launch,
-            )
-        assert monotonic() - start >= 1
-        assert not coordinator.proc.is_alive()
-    finally:
-        coordinator.shutdown()
 
 
 @pytest.mark.parametrize(

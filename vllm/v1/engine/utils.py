@@ -1285,19 +1285,22 @@ def launch_core_engines(
             enable_wave_coordination=vllm_config.model_config.is_moe,
             logging_config=vllm_config.logging_config,
         )
-
-        addresses.coordinator_input, addresses.coordinator_output = (
-            coordinator.get_engine_socket_addresses()
-        )
-        addresses.frontend_stats_publish_address = (
-            coordinator.get_stats_publish_address()
-        )
-
         logger.info("Started DP Coordinator process (PID: %d)", coordinator.proc.pid)
         if coord_store is not None:
             coordinator._coord_store = coord_store
     else:
         coordinator = None
+
+    def wait_for_coordinator() -> None:
+        # Called after starting the engines, so they overlap coordinator startup.
+        if coordinator is not None:
+            coordinator.wait_for_startup()
+            addresses.coordinator_input, addresses.coordinator_output = (
+                coordinator.get_engine_socket_addresses()
+            )
+            addresses.frontend_stats_publish_address = (
+                coordinator.get_stats_publish_address()
+            )
 
     # Hold a coordination TCPStore (alive for this frame) so engines pick DP
     # master ports at bind time; pre-allocated ports can be taken before use.
@@ -1317,9 +1320,7 @@ def launch_core_engines(
 
     if parallel_config.data_parallel_backend == "ray":
         logger.info("Starting ray-based data parallel backend")
-        # Ray starts the actors without the multiprocessing startup poll.
-        if coordinator is not None:
-            coordinator.check_bound(block=True)
+        wait_for_coordinator()
 
         engine_actor_manager = CoreEngineActorManager(
             vllm_config=vllm_config,
@@ -1399,6 +1400,8 @@ def launch_core_engines(
         else:
             local_engine_manager = None
 
+        wait_for_coordinator()
+
         if (
             coord_store is not None
             and coordinator is None
@@ -1450,8 +1453,7 @@ def wait_for_engine_startup(
         for sentinel in launch.engine_manager.sentinels():
             poller.register(sentinel, zmq.POLLIN)
     # 2. DP Coordinator process, if present
-    coordinator = launch.coordinator
-    coord_process = coordinator.proc if coordinator is not None else None
+    coord_process = launch.coordinator.proc if launch.coordinator else None
     if coord_process is not None:
         poller.register(coord_process.sentinel, zmq.POLLIN)
     # 3. Watched frontend processes, if any
@@ -1462,8 +1464,6 @@ def wait_for_engine_startup(
         poller.register(fd, zmq.POLLIN)
 
     while any(conn_pending) or any(start_pending):
-        if coordinator is not None:
-            coordinator.check_bound()
         events = poller.poll(STARTUP_POLL_PERIOD_MS)
         if not events:
             if any(conn_pending):
@@ -1625,6 +1625,3 @@ def wait_for_engine_startup(
             "local" if local else "remote",
             eng_index,
         )
-
-    if coordinator is not None:
-        coordinator.check_bound(block=True)
