@@ -731,10 +731,11 @@ class ModelCudaGraphManager(CudaGraphManager):
                         {
                             k: persistent_like(v)
                             for k, v in intermediate_tensors.tensors.items()
-                        }
+                        },
+                        intermediate_tensors.sequence_parallel,
                     )
                 for k, v in intermediate_tensors.tensors.items():
-                    self.intermediate_tensors[k][:num_tokens] = v
+                    self.intermediate_tensors[k][: v.shape[0]] = v
 
         def create_forward_fn(
             desc: BatchExecutionDescriptor,
@@ -772,7 +773,9 @@ class ModelCudaGraphManager(CudaGraphManager):
                     model_inputs["input_ids"] = None
                 model_inputs["inputs_embeds"] = None
                 assert intermediate_tensors is not None
-                model_inputs["intermediate_tensors"] = intermediate_tensors[:num_tokens]
+                model_inputs["intermediate_tensors"] = intermediate_tensors.narrow(
+                    num_tokens, self.tp_size
+                )
 
             if desc.num_ubatches > 1:
                 # Prepare and park threads before capture; finish runs inside it.
@@ -869,7 +872,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         super().run_fullgraph(desc)
         if not self.is_last_pp_rank:
             assert self.intermediate_tensors is not None
-            return self.intermediate_tensors[: desc.num_tokens]
+            return self.intermediate_tensors.narrow(desc.num_tokens, self.tp_size)
 
         assert self.hidden_states is not None
         hidden_states = self.hidden_states[: desc.num_tokens]

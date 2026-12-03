@@ -294,6 +294,9 @@ class Worker(WorkerBase):
         self._pp_transport: PPTransport | None = None
         # What a non-first PP rank receives into; checked on the NCCL path.
         self._pp_recv_specs: dict[str, RowSpec] = {}
+        # Received tensors that stay sharded across the TP group (sequence
+        # parallel) instead of being all-gathered.
+        self._pp_recv_all_gather: dict[str, bool] = {}
 
         # Resolved lazily on first sleep/wake; persists worker-process state.
         self._sleep_mode_backend: SleepModeBackend | None = None
@@ -673,6 +676,9 @@ class Worker(WorkerBase):
         persistent = self.model_runner.intermediate_tensors
         if persistent is not None:
             self._pp_recv_specs = row_specs(persistent.tensors)
+            self._pp_recv_all_gather = dict.fromkeys(
+                persistent.sequence_parallel, False
+            )
 
         if envs.VLLM_PP_TRANSPORT != "nccl" and self._pp_transport is None:
             # After init_device, so memory profiling counts its buffers.
@@ -1541,6 +1547,7 @@ class Worker(WorkerBase):
             tensor_dict, comm_handles, comm_postprocess = (
                 get_pp_group().irecv_tensor_dict(
                     all_gather_group=get_tp_group(),
+                    all_gather_tensors=self._pp_recv_all_gather,
                 )
             )
             assert tensor_dict is not None
@@ -1581,6 +1588,7 @@ class Worker(WorkerBase):
             handles = get_pp_group().isend_tensor_dict(
                 output.tensors,
                 all_gather_group=get_tp_group(),
+                all_gather_tensors=dict.fromkeys(output.sequence_parallel, False),
             )
             self._pp_send_work = handles[1:]
 
