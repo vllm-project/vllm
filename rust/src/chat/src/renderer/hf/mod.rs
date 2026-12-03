@@ -1695,6 +1695,46 @@ mod tests {
     }
 
     #[test]
+    fn named_custom_role_without_its_content_is_rejected() {
+        // Printing `[observer]` for `m.role == 'observer'` is not the content.
+        let template = "{% for m in messages %}\
+            {% if m.role == 'observer' %}[{{ m.role }}]\
+            {% elif m.role == 'user' %}{{ m.content }}{% endif %}{% endfor %}";
+        assert_dropped_custom_role(
+            template,
+            vec![ChatMessage::custom("observer", "secret")],
+            "observer",
+        );
+    }
+
+    #[test]
+    fn set_and_loop_role_aliases_still_reject_dropped_turns() {
+        for template in [
+            "{% for m in messages %}{% set role = m.role %}\
+                {% if role == 'user' %}{{ m.content }}{% endif %}{% endfor %}",
+            "{% for m in messages %}{% for role in [m.role] %}\
+                {% if role == 'user' %}{{ m.content }}{% endif %}\
+             {% endfor %}{% endfor %}",
+        ] {
+            assert_dropped_custom_role(template, vec![ChatMessage::custom("usr", "secret")], "usr");
+        }
+    }
+
+    #[test]
+    fn probe_marker_does_not_hide_a_length_gated_drop() {
+        let template = "{% for m in messages %}\
+            {% if m.role == 'user' or m.content|length > 4 %}{{ m.content }}\
+            {% endif %}{% endfor %}";
+        assert_dropped_custom_role(template, vec![ChatMessage::custom("usr", "hey")], "usr");
+        let rendered = render(
+            Some(template),
+            &sample_request(vec![ChatMessage::custom("usr", "hello")]),
+        )
+        .unwrap();
+        assert!(rendered.contains("hello"), "{rendered}");
+    }
+
+    #[test]
     fn dropped_standard_role_is_not_rejected() {
         let template = "{% for message in messages %}\
             {% if message['role'] == 'user' %}{{ message.content }}{% endif %}{% endfor %}";

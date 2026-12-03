@@ -26,8 +26,10 @@ const MAX_EXTRA_RENDERS: u32 = 8;
 ///
 /// Looks at real Jinja code only: `.role` or a `['role']` subscript next to
 /// `==`, `!=`, or `in`, or `selectattr` / `rejectattr` whose attribute
-/// argument is `role`. Comments, raw blocks, and string literals do not
-/// count. A template that cannot be tokenized falls back to a substring check.
+/// argument is `role`. A `{% set %}` or `{% for %}` name copied from a role
+/// read counts too, so `{% set role = m.role %}{% if role == 'user' %}` is
+/// still a filter. Comments, raw blocks, and string literals do not count.
+/// A template that cannot be tokenized falls back to a substring check.
 pub(super) fn template_filters_by_role(source: &str) -> bool {
     let tokens = match tokenize(source, false, Default::default(), Default::default())
         .collect::<std::result::Result<Vec<_>, _>>()
@@ -51,6 +53,28 @@ fn filters_by_role_substring(source: &str) -> bool {
 }
 
 fn filters_by_role_tokens(tokens: &[(Token<'_>, minijinja::machinery::Span)]) -> bool {
+    let segments = code_segments(tokens);
+    let mut aliases = HashSet::new();
+    loop {
+        let mut grew = false;
+        for segment in &segments {
+            for name in aliases_assigned(segment, &aliases) {
+                if aliases.insert(name) {
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    segments.iter().any(|segment| segment_filters_by_role(segment, &aliases))
+}
+
+fn code_segments<'a>(
+    tokens: &'a [(Token<'a>, minijinja::machinery::Span)],
+) -> Vec<Vec<&'a Token<'a>>> {
+    let mut segments = Vec::new();
     let mut segment = Vec::new();
     let mut in_code = false;
     for (token, _) in tokens {
@@ -60,22 +84,64 @@ fn filters_by_role_tokens(tokens: &[(Token<'_>, minijinja::machinery::Span)]) ->
                 segment.clear();
             }
             Token::BlockEnd | Token::VariableEnd => {
-                if in_code && segment_filters_by_role(&segment) {
-                    return true;
+                if in_code {
+                    segments.push(std::mem::take(&mut segment));
                 }
                 in_code = false;
-                segment.clear();
             }
             Token::TemplateData(_) => {}
             token if in_code => segment.push(token),
             _ => {}
         }
     }
-    false
+    segments
 }
 
-fn segment_filters_by_role(tokens: &[&Token<'_>]) -> bool {
-    attr_filter_on_role(tokens) || role_access_compared(tokens)
+/// Names bound by `{% set name = <role> %}` or `{% for name in <role> %}`.
+fn aliases_assigned(tokens: &[&Token<'_>], aliases: &HashSet<String>) -> Vec<String> {
+    let mut found = Vec::new();
+    let is_set = matches!(tokens.first(), Some(Token::Ident(name)) if *name == "set");
+    if is_set
+        && let Some(assign_at) = tokens.iter().position(|token| matches!(token, Token::Assign))
+        && rhs_reads_role(&tokens[assign_at + 1..], aliases)
+    {
+        found.extend(bound_names(&tokens[..assign_at]));
+    }
+    let is_for = matches!(tokens.first(), Some(Token::Ident(name)) if *name == "for");
+    if is_for
+        && let Some(in_at) = tokens
+            .iter()
+            .position(|token| matches!(token, Token::Ident(name) if *name == "in"))
+        && rhs_reads_role(&tokens[in_at + 1..], aliases)
+    {
+        found.extend(bound_names(&tokens[1..in_at]));
+    }
+    found
+}
+
+fn bound_names(tokens: &[&Token<'_>]) -> Vec<String> {
+    tokens
+        .iter()
+        .filter_map(|token| match token {
+            Token::Ident(name) if *name != "set" && *name != "for" => Some((*name).to_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn rhs_reads_role(tokens: &[&Token<'_>], aliases: &HashSet<String>) -> bool {
+    contains_role_access(tokens)
+        || tokens
+            .iter()
+            .any(|token| matches!(token, Token::Ident(name) if aliases.contains(*name)))
+}
+
+fn contains_role_access(tokens: &[&Token<'_>]) -> bool {
+    (0..tokens.len()).any(|index| role_access_end(tokens, index, &HashSet::new()).is_some())
+}
+
+fn segment_filters_by_role(tokens: &[&Token<'_>], aliases: &HashSet<String>) -> bool {
+    attr_filter_on_role(tokens) || role_access_compared(tokens, aliases)
 }
 
 fn attr_filter_on_role(tokens: &[&Token<'_>]) -> bool {
@@ -112,11 +178,11 @@ fn first_string_arg_is_role(tokens: &[&Token<'_>], mut index: usize) -> bool {
     false
 }
 
-/// `.role` or `['role']` / `["role"]` next to `==`, `!=`, or `in`.
-fn role_access_compared(tokens: &[&Token<'_>]) -> bool {
+/// `.role`, `['role']`, or a name copied from one of those, next to a comparison.
+fn role_access_compared(tokens: &[&Token<'_>], aliases: &HashSet<String>) -> bool {
     let mut index = 0;
     while index < tokens.len() {
-        let Some(end) = role_access_end(tokens, index) else {
+        let Some(end) = role_access_end(tokens, index, aliases) else {
             index += 1;
             continue;
         };
@@ -129,8 +195,13 @@ fn role_access_compared(tokens: &[&Token<'_>]) -> bool {
 }
 
 /// Index just past a role access starting at `start`.
-fn role_access_end(tokens: &[&Token<'_>], start: usize) -> Option<usize> {
+fn role_access_end(
+    tokens: &[&Token<'_>],
+    start: usize,
+    aliases: &HashSet<String>,
+) -> Option<usize> {
     match tokens.get(start)? {
+        Token::Ident(name) if aliases.contains(*name) => Some(start + 1),
         Token::Dot => match tokens.get(start + 1)? {
             Token::Ident(name) if *name == "role" => Some(start + 2),
             _ => None,
@@ -373,6 +444,18 @@ fn strip_structural_payload(content: &mut TemplateContent) {
     }
 }
 
+fn original_text_in_baseline(content: &TemplateContent, baseline: &str) -> bool {
+    match content {
+        TemplateContent::String(text) => text.trim().is_empty() || baseline.contains(text.as_str()),
+        TemplateContent::OpenAi(parts) => parts.iter().all(|part| match part {
+            TemplateContentPart::Text { text } => {
+                text.trim().is_empty() || baseline.contains(text.as_str())
+            }
+            _ => true,
+        }),
+    }
+}
+
 fn probe_prefix() -> String {
     let hex = Uuid::new_v4().simple().to_string();
     format!("vllmprobe{}", &hex[..12])
@@ -381,8 +464,11 @@ fn probe_prefix() -> String {
 /// Suspects whose text is absent from the prompt.
 ///
 /// A missing marker is not enough: the template may keep the original text
-/// and clip a suffix. Those indexes are dropped only when clearing the text
-/// leaves `baseline` unchanged.
+/// and clip a suffix. A marker is not enough either: appending it can flip a
+/// length or content check and emit a turn the original render dropped. The
+/// marker counts only when the original text is already in `baseline`.
+/// Anything still unresolved is dropped only when clearing the text leaves
+/// `baseline` unchanged.
 fn indexes_missing_text<'a>(
     messages: &[TemplateMessage<'a>],
     suspects: &[usize],
@@ -413,9 +499,11 @@ fn indexes_missing_text<'a>(
     let folded = rendered.to_lowercase();
     let missing = tokens
         .into_iter()
-        .filter(|(_, token)| {
-            let needle = token.to_lowercase();
-            !folded.contains(&needle)
+        .filter(|(index, token)| {
+            let marker_missing = !folded.contains(&token.to_lowercase());
+            // The marker can make `content|length` pass. Trust it only when
+            // the original text is already in the unprobed prompt.
+            marker_missing || !original_text_in_baseline(&messages[*index].content, baseline)
         })
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
@@ -499,9 +587,18 @@ mod tests {
             "{% if 'user' == message.role %}{% endif %}",
             "{{ messages|selectattr('role', 'equalto', 'user') }}",
             "{{ messages|rejectattr(\"role\", 'equalto', 'system') }}",
+            "{% for m in messages %}{% set role = m.role %}{% if role == 'user' %}{% endif %}{% endfor %}",
+            "{% for m in messages %}{% for role in [m.role] %}{% if role == 'user' %}{% endif %}{% endfor %}{% endfor %}",
+            "{% set role = m.role %}{% set other = role %}{% if other == 'user' %}",
         ] {
             assert!(template_filters_by_role(source), "{source}");
         }
+    }
+
+    #[test]
+    fn assigning_a_constant_does_not_invent_a_role_filter() {
+        let source = "{% set role = 'user' %}{% if role == 'user' %}{{ role }}{% endif %}";
+        assert!(!template_filters_by_role(source));
     }
 
     #[test]
