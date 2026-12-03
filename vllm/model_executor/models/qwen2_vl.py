@@ -1175,7 +1175,7 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
 
     def _get_max_video_frames(self, max_tokens: int, start_num_frames: int = 1) -> int:
         return self._get_max_video_frames_for_size(
-            self._get_video_size_with_most_features(), max_tokens, start_num_frames
+            self.get_image_size_with_most_features(), max_tokens, start_num_frames
         )
 
     def _get_max_video_frames_for_size(
@@ -1280,9 +1280,7 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
             return image_size, num_frames
 
         max_size = self._get_video_size_with_most_features()
-        max_size_frames = self.get_num_frames_with_most_features(
-            seq_len, mm_counts.get("video", 0)
-        )
+        _, max_size_frames = frames_on_canvas(max_size)
         video_tokens = seq_len // max(mm_counts.get("video", 0), 1)
         if (
             mm_config.is_multimodal_pruning_enabled()

@@ -196,6 +196,28 @@ def test_processor_flat_video_pixel_aliases_match_scoped_size(model_id: str) -> 
     assert not torch.equal(flat_grid, stock_grid)
 
 
+@pytest.mark.parametrize(
+    ("longest_edge", "num_frames"), [(65536 * 32 * 32, 4), (768 * 32 * 32, 88)]
+)
+def test_scoped_video_size_keeps_encoder_graph_frame_count(
+    longest_edge: int, num_frames: int
+) -> None:
+    ctx = build_model_context(
+        MODEL_ID,
+        mm_processor_kwargs={
+            "videos_kwargs": {
+                "size": {"shortest_edge": 4096, "longest_edge": longest_edge}
+            }
+        },
+        model_config_kwargs={"max_model_len": 32768},
+        limit_mm_per_prompt={"image": 0, "video": 1},
+    )
+    info = MULTIMODAL_REGISTRY.create_processor(ctx.model_config).info
+
+    assert isinstance(info, Qwen3VLProcessingInfo)
+    assert info.get_num_frames_with_most_features(32768, 1) == num_frames
+
+
 @pytest.mark.parametrize("model_id", [MODEL_ID])
 @pytest.mark.parametrize(
     "num_frames",
