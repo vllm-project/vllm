@@ -180,6 +180,20 @@ def _build_worker_with_dict_store(vllm_config, kv_cache_config, store):
     return worker
 
 
+def _register_block_caches(worker, kv_cache_config):
+    """Register one CPU tensor of whole blocks per layer."""
+    _register_with_fake_threads(
+        worker,
+        {
+            name: torch.zeros(
+                kv_cache_config.num_blocks, tensor.block_stride, dtype=torch.int8
+            )
+            for tensor in kv_cache_config.kv_cache_tensors
+            for name in tensor.layers
+        },
+    )
+
+
 def _register_with_fake_threads(worker, kv_caches):
     """Register kv_caches without starting the transfer threads."""
 
@@ -1196,9 +1210,7 @@ def test_worker_lookup_hits_sub_block_partial_tail(num_lookahead):
     assert worker.coord.num_hash_lookahead_tokens == num_lookahead
     assert worker.coord.enable_partial_hash_hits
 
-    for g_idx, db in enumerate(worker.token_dbs):
-        db.set_kv_caches_base_addr([g_idx * 10_000])
-        db.set_block_len([512])
+    _register_block_caches(worker, cfg)
 
     send_thread = KVCacheStoreSendingThread(
         store_service=MooncakeStoreService(store),
@@ -1305,9 +1317,7 @@ def test_worker_setup_tolerates_finer_scratch_group():
     assert len(worker.token_dbs) == 2
     assert all(db.hash_block_size == 8 for db in worker.token_dbs)
 
-    for g_idx, db in enumerate(worker.token_dbs):
-        db.set_kv_caches_base_addr([g_idx * 10_000])
-        db.set_block_len([512])
+    _register_block_caches(worker, cfg)
 
     send_thread = KVCacheStoreSendingThread(
         store_service=MooncakeStoreService(store),
@@ -1507,9 +1517,7 @@ def _full_plus_mamba_worker(store, *, partial_hash_hits=False):
         # Hash unit 4 < Mamba block 16 enables partial hash hits.
         vllm_config.cache_config.prefix_match_unit = 4
     worker = _build_worker_with_dict_store(vllm_config, cfg, store)
-    for g_idx, db in enumerate(worker.token_dbs):
-        db.set_kv_caches_base_addr([g_idx * 10_000])
-        db.set_block_len([512])
+    _register_block_caches(worker, cfg)
     return worker
 
 
