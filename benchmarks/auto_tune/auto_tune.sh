@@ -94,6 +94,7 @@ start_server() {
         "--max-num-batched-tokens" "$max_num_batched_tokens"
         "--tensor-parallel-size" "$TP"
         "--enable-prefix-caching"
+        "--enable-cache-reset"
         "--load-format" "dummy"
         "--download-dir" "$DOWNLOAD_DIR"
         "--max-model-len" "$MAX_MODEL_LEN"
@@ -107,12 +108,10 @@ start_server() {
     if [[ -n "$profile_dir" ]]; then
         # Start server with profiling enabled
         local profile_config_json="{\"profiler\": \"torch\", \"torch_profiler_dir\": \"$profile_dir\"}"
-        VLLM_SERVER_DEV_MODE=1 \
-            vllm serve --profiler-config "$profile_config_json" "${common_args_array[@]}" > "$vllm_log" 2>&1 &
+        vllm serve --profiler-config "$profile_config_json" "${common_args_array[@]}" > "$vllm_log" 2>&1 &
     else
         # Start server without profiling
-        VLLM_SERVER_DEV_MODE=1 \
-            vllm serve "${common_args_array[@]}" > "$vllm_log" 2>&1 &
+        vllm serve "${common_args_array[@]}" > "$vllm_log" 2>&1 &
     fi
     local server_pid=$!
 
@@ -199,7 +198,26 @@ run_benchmark() {
         request_rate=$((${throughput%.*} + 1))
         while ((request_rate > 0)); do
             # clear prefix cache
-            curl -X POST http://"${HOSTNAME}":8004/reset_prefix_cache
+            local reset_response
+            local reset_headers=()
+            if [[ -n "${OPENAI_API_KEY:-}" ]]; then
+                reset_headers=(-H "Authorization: Bearer $OPENAI_API_KEY")
+            fi
+            if ! reset_response=$(curl --fail --silent --show-error -X POST --write-out $'\n%{http_code}' \
+                "${reset_headers[@]}" "http://${HOSTNAME}:8004/reset_prefix_cache"); then
+                echo "Prefix cache reset failed; stopping auto-tune." >&2
+                return 1
+            fi
+            if [[ "${reset_response##*$'\n'}" != 2?? ]]; then
+                echo "Prefix cache reset returned a non-success HTTP status; stopping auto-tune." >&2
+                return 1
+            fi
+            reset_response=${reset_response%$'\n'*}
+            if ! echo "$reset_response" | python -c \
+                'import json, sys; sys.exit(json.load(sys.stdin).get("success") is not True)'; then
+                echo "Prefix cache reset did not succeed; stopping auto-tune." >&2
+                return 1
+            fi
             sleep 5
             bm_log="$LOG_FOLDER/bm_log_${max_num_seqs}_${max_num_batched_tokens}_requestrate_${request_rate}.txt"
             vllm bench serve \
@@ -285,7 +303,10 @@ fi
 
 for num_seqs in "${num_seqs_list[@]}"; do
     for num_batched_tokens in "${num_batched_tokens_list[@]}"; do
-        run_benchmark "$num_seqs" "$num_batched_tokens" "$gpu_memory_utilization"
+        if ! run_benchmark "$num_seqs" "$num_batched_tokens" "$gpu_memory_utilization"; then
+            pkill -if "vllm serve" || true
+            exit 1
+        fi
     done
 done
 echo "finish permutations"

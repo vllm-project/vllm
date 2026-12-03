@@ -4,6 +4,8 @@ import argparse
 import contextlib
 import json
 import shlex
+import tempfile
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -21,6 +23,15 @@ try:
     import pandas as pd
 except ImportError:
     pd = PlaceholderModule("pandas")
+
+
+class _ServerResetError(RuntimeError):
+    def __init__(
+        self, error: Exception, completed_runs: list[dict[str, object]]
+    ) -> None:
+        super().__init__(str(error))
+        self.error = error
+        self.completed_runs = list(completed_runs)
 
 
 @contextlib.contextmanager
@@ -64,6 +75,60 @@ def _update_run_data(
     return run_data
 
 
+def _is_valid_run(
+    run_data: object,
+    validate_result: Callable[[dict[str, object]], bool] | None,
+) -> bool:
+    return (
+        isinstance(run_data, dict)
+        and run_data.get("completed") != 0
+        and (validate_result is None or validate_result(run_data))
+    )
+
+
+def _load_completed_run(
+    output_path: Path,
+    serve_overrides: ParameterSweepItem,
+    bench_overrides: ParameterSweepItem,
+    run_number: int,
+    validate_result: Callable[[dict[str, object]], bool] | None = None,
+) -> dict[str, object] | None:
+    failure_path = output_path.with_name(output_path.stem + ".failure.json")
+    try:
+        if failure_path.exists() or not output_path.exists():
+            return None
+        with output_path.open("rb") as f:
+            run_data = json.load(f)
+        if not _is_valid_run(run_data, validate_result):
+            return None
+    except (OSError, ValueError):
+        return None
+    return _update_run_data(run_data, serve_overrides, bench_overrides, run_number)
+
+
+def _load_completed_runs(
+    base_path: Path,
+    serve_comb: ParameterSweepItem,
+    bench_comb: ParameterSweepItem,
+    num_runs: int,
+    validate_result: Callable[[dict[str, object]], bool] | None = None,
+) -> list[dict[str, object]]:
+    return [
+        run_data
+        for run_number in range(num_runs)
+        if (
+            run_data := _load_completed_run(
+                _get_comb_run_path(base_path, run_number),
+                serve_comb,
+                bench_comb,
+                run_number,
+                validate_result,
+            )
+        )
+        is not None
+    ]
+
+
 def run_benchmark(
     server: ServerProcess | None,
     bench_cmd: list[str],
@@ -73,66 +138,68 @@ def run_benchmark(
     run_number: int,
     output_path: Path,
     dry_run: bool,
+    validate_result: Callable[[dict[str, object]], bool] | None = None,
 ):
-    benchmark_cmd = [
-        *bench_overrides.apply_to_cmd(bench_cmd),
-        "--percentile-metrics",
-        "ttft,tpot,itl,e2el",
-        "--save-result",
-        "--result-dir",
-        str(output_path.parent),
-        "--result-filename",
-        output_path.name,
-    ]
-
     print("[BEGIN BENCHMARK]")
     print(f"Benchmark overrides: {bench_overrides}")
     print(f"Run Number: {run_number}")
-    print(f"Benchmark command: {benchmark_cmd}")
     print(f"Output file: {output_path}")
 
-    run_data: dict[str, object]
-
-    if output_path.exists():
+    failure_path = output_path.with_name(output_path.stem + ".failure.json")
+    completed = _load_completed_run(
+        output_path, serve_overrides, bench_overrides, run_number, validate_result
+    )
+    if completed is not None:
         print("Found existing results.")
         print("[SKIPPED BENCHMARK]")
+        return completed
 
-        with output_path.open("rb") as f:
+    if server is None and not dry_run:
+        raise ValueError(f"Cannot find completed results at {output_path}")
+
+    if server is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with (
+        tempfile.TemporaryDirectory(dir=output_path.parent, prefix=".pending-")
+        if server is not None
+        else contextlib.nullcontext(str(output_path.parent))
+    ) as result_dir:
+        benchmark_cmd = [
+            *bench_overrides.apply_to_cmd(bench_cmd),
+            "--percentile-metrics",
+            "ttft,tpot,itl,e2el",
+            "--save-result",
+            "--result-dir",
+            result_dir,
+            "--result-filename",
+            output_path.name,
+        ]
+        print(f"Benchmark command: {benchmark_cmd}")
+        if server is None:
+            print("[END BENCHMARK]")
+            return None
+
+        server.run_subcommand(benchmark_cmd)
+        server.after_bench(benchmark_cmd)
+
+        pending_path = Path(result_dir) / output_path.name
+        with pending_path.open("rb") as f:
             run_data = json.load(f)
-            return _update_run_data(
-                run_data,
-                serve_overrides,
-                bench_overrides,
-                run_number,
-            )
-
-    if server is None:
-        if not dry_run:
-            raise ValueError(f"Cannot find results at {output_path}")
-
-        print("[END BENCHMARK]")
-        return None
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    server.run_subcommand(benchmark_cmd)
-    server.after_bench()
-
-    with output_path.open("rb") as f:
-        run_data = json.load(f)
-
-    run_data = _update_run_data(
-        run_data,
-        serve_overrides,
-        bench_overrides,
-        run_number,
-    )
-
-    with output_path.open("w") as f:
-        json.dump(run_data, f, indent=4)
+        if not _is_valid_run(run_data, validate_result):
+            raise ValueError(f"Invalid benchmark metrics at {output_path}")
+        run_data = _update_run_data(
+            run_data, serve_overrides, bench_overrides, run_number
+        )
+        with pending_path.open("w") as f:
+            json.dump(run_data, f, indent=4)
+        for artifact in Path(result_dir).iterdir():
+            if artifact != pending_path:
+                artifact.replace(output_path.parent / artifact.name)
+        pending_path.replace(output_path)
+        failure_path.unlink(missing_ok=True)
 
     print("[END BENCHMARK]")
-
     return run_data
 
 
@@ -165,10 +232,26 @@ def _comb_needs_server(
     serve_comb: ParameterSweepItem,
     bench_combs: ParameterSweep,
     experiment_dir: Path,
+    num_runs: int = 3,
+    warmup_num_prompts: int = 0,
 ):
     for bench_comb in bench_combs:
         base_path = _get_comb_base_path(experiment_dir, serve_comb, bench_comb)
-        if not _get_comb_run_path(base_path, run_number=None).exists():
+        if (
+            len(_load_completed_runs(base_path, serve_comb, bench_comb, num_runs))
+            < num_runs
+        ):
+            return True
+        if (
+            warmup_num_prompts > 0
+            and _load_completed_run(
+                base_path / "warmup.json",
+                serve_comb,
+                bench_comb | {"num_prompts": warmup_num_prompts},
+                -1,
+            )
+            is None
+        ):
             return True
 
     return False
@@ -184,8 +267,15 @@ def server_ctx(
     experiment_dir: Path,
     dry_run: bool,
     server_ready_timeout: int = 300,
+    num_runs: int = 3,
+    warmup_num_prompts: int = 0,
+    needs_server: bool | None = None,
 ):
-    if not _comb_needs_server(serve_comb, bench_params, experiment_dir):
+    if needs_server is None:
+        needs_server = _comb_needs_server(
+            serve_comb, bench_params, experiment_dir, num_runs, warmup_num_prompts
+        )
+    if not needs_server:
         return contextlib.nullcontext()
 
     return run_server(
@@ -223,6 +313,7 @@ def run_comb(
     dry_run: bool,
     warmup_num_prompts: int = 0,
     continue_on_error: bool = False,
+    validate_result: Callable[[dict[str, object]], bool] | None = None,
 ):
     if not _comb_is_valid(serve_comb, bench_comb, link_vars):
         return None
@@ -244,6 +335,7 @@ def run_comb(
                 run_number=run_number,
                 output_path=output_path,
                 dry_run=dry_run,
+                validate_result=validate_result,
             )
         except Exception as exc:
             if not continue_on_error:
@@ -267,8 +359,18 @@ def run_comb(
             print(f"[FAILED BENCHMARK] run={run_number}: {type(exc).__name__}: {exc}")
             print(f"Failure details: {failure_path}")
             if server is not None:
-                with contextlib.suppress(Exception):
-                    server.after_bench()
+                try:
+                    server.after_bench(bench_overrides.apply_to_cmd(bench_cmd))
+                except Exception as reset_error:
+                    if not server.after_bench_cmd:
+                        completed = _load_completed_runs(
+                            base_path, serve_comb, bench_comb, num_runs, validate_result
+                        )
+                        with _get_comb_run_path(base_path, run_number=None).open(
+                            "w"
+                        ) as f:
+                            json.dump(completed, f, indent=4)
+                        raise _ServerResetError(reset_error, completed) from reset_error
             return None
 
     if warmup_num_prompts > 0:
@@ -292,6 +394,7 @@ def run_comb(
         return None
 
     if not comb_data:
+        _get_comb_run_path(base_path, run_number=None).unlink(missing_ok=True)
         print("[NO SUCCESSFUL MEASURED RUNS] leaving combination retryable")
         return []
 
@@ -299,6 +402,51 @@ def run_comb(
         json.dump(comb_data, f, indent=4)
 
     return comb_data
+
+
+@contextlib.contextmanager
+def server_error_handler(
+    *,
+    serve_comb: ParameterSweepItem,
+    experiment_dir: Path,
+    continue_on_error: bool,
+    all_data: list[dict[str, object]],
+    completed_runs: Callable[[], list[dict[str, object]]] | None = None,
+):
+    try:
+        yield
+    except Exception as exc:
+        if not continue_on_error:
+            raise
+        if completed_runs is not None:
+            all_data[:] = completed_runs()
+        elif isinstance(exc, _ServerResetError):
+            all_data.extend(exc.completed_runs)
+        if isinstance(exc, _ServerResetError):
+            exc = exc.error
+        failure_name = sanitize_filename(
+            f"SERVE-{serve_comb.name or 'default'}-failure.json"
+        )
+        failure_path = experiment_dir / failure_name
+        failure_path.parent.mkdir(parents=True, exist_ok=True)
+        failure_path.write_text(
+            json.dumps(
+                {
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                    "serve_overrides": dict(serve_comb),
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        print(
+            "[FAILED SERVER COMBINATION] "
+            f"{serve_comb.name or '(default)'}: "
+            f"{type(exc).__name__}: {exc}"
+        )
+        print(f"Failure details: {failure_path}")
 
 
 def run_combs(
@@ -319,8 +467,30 @@ def run_combs(
 ):
     all_data = list[dict[str, object]]()
     for serve_comb in serve_params:
-        try:
-            with server_ctx(
+        server_data: list[dict[str, object]] = []
+
+        def completed_runs(serve_comb: ParameterSweepItem = serve_comb):
+            return [
+                row
+                for bench_comb in bench_params
+                if _comb_is_valid(serve_comb, bench_comb, link_vars)
+                for row in _load_completed_runs(
+                    _get_comb_base_path(experiment_dir, serve_comb, bench_comb),
+                    serve_comb,
+                    bench_comb,
+                    num_runs,
+                )
+            ]
+
+        with (
+            server_error_handler(
+                serve_comb=serve_comb,
+                experiment_dir=experiment_dir,
+                continue_on_error=continue_on_error,
+                all_data=server_data,
+                completed_runs=completed_runs,
+            ),
+            server_ctx(
                 serve_cmd,
                 after_bench_cmd,
                 show_stdout=show_stdout,
@@ -329,53 +499,29 @@ def run_combs(
                 experiment_dir=experiment_dir,
                 dry_run=dry_run,
                 server_ready_timeout=server_ready_timeout,
-            ) as server:
-                for bench_comb in bench_params:
-                    base_path = _get_comb_base_path(
-                        experiment_dir, serve_comb, bench_comb
-                    )
+                num_runs=num_runs,
+                warmup_num_prompts=warmup_num_prompts,
+            ) as server,
+        ):
+            for bench_comb in bench_params:
+                base_path = _get_comb_base_path(experiment_dir, serve_comb, bench_comb)
 
-                    comb_data = run_comb(
-                        server,
-                        bench_cmd,
-                        serve_comb=serve_comb,
-                        bench_comb=bench_comb,
-                        link_vars=link_vars,
-                        base_path=base_path,
-                        num_runs=num_runs,
-                        warmup_num_prompts=warmup_num_prompts,
-                        dry_run=dry_run,
-                        continue_on_error=continue_on_error,
-                    )
-
-                    if comb_data is not None:
-                        all_data.extend(comb_data)
-        except Exception as exc:
-            if not continue_on_error:
-                raise
-            failure_name = sanitize_filename(
-                f"SERVE-{serve_comb.name or 'default'}-failure.json"
-            )
-            failure_path = experiment_dir / failure_name
-            failure_path.parent.mkdir(parents=True, exist_ok=True)
-            failure_path.write_text(
-                json.dumps(
-                    {
-                        "error_type": type(exc).__name__,
-                        "error": str(exc),
-                        "serve_overrides": dict(serve_comb),
-                    },
-                    indent=2,
+                comb_data = run_comb(
+                    server,
+                    bench_cmd,
+                    serve_comb=serve_comb,
+                    bench_comb=bench_comb,
+                    link_vars=link_vars,
+                    base_path=base_path,
+                    num_runs=num_runs,
+                    warmup_num_prompts=warmup_num_prompts,
+                    dry_run=dry_run,
+                    continue_on_error=continue_on_error,
                 )
-                + "\n",
-                encoding="utf-8",
-            )
-            print(
-                "[FAILED SERVER COMBINATION] "
-                f"{serve_comb.name or '(default)'}: "
-                f"{type(exc).__name__}: {exc}"
-            )
-            print(f"Failure details: {failure_path}")
+
+                if comb_data is not None:
+                    server_data.extend(comb_data)
+        all_data.extend(server_data)
 
     if dry_run:
         return None
@@ -571,9 +717,8 @@ class SweepServeArgs:
         parser.add_argument(
             "--resume",
             action="store_true",
-            help="Resume a previous execution of this script, i.e., only run "
-            "parameter combinations for which there are still no output files "
-            "under `output_dir/experiment_name`.",
+            help="Resume a previous execution, reusing completed results and "
+            "retrying missing or failed runs under `output_dir/experiment_name`.",
         )
 
         return parser

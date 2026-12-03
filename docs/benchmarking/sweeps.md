@@ -92,7 +92,30 @@ You can optionally run an unmeasured warmup before each parameter combination by
 
 You can use `--continue-on-error` to record a failed warmup, benchmark run, or server configuration and continue processing the remaining sweep combinations. Failure details are saved in `.failure.json` files.
 
+Run results become complete only after the benchmark and its cleanup succeed.
+Both sweep modes reject results that explicitly report `completed: 0`, even
+when cleanup succeeds. These runs remain retryable with `--resume`; older files
+that omit `completed` remain reusable if their other required metrics are valid.
+Failed attempts do not publish a new final result file. With `--resume`, runs
+marked by `.failure.json` are retried even if an older result file exists;
+successful retries clear that marker. Partial summaries do not prevent retries.
+If a later reset and its recovery both fail, earlier completed runs remain in
+the combination summary and aggregate output. Failed and unattempted runs remain
+retryable with `--resume`.
+This includes completed results from previous invocations that have not yet been
+revisited in the current sweep. If a resumed sweep is interrupted again, another
+`--resume` still retries the remaining missing or failed runs.
+
 Both options are also supported by `vllm bench sweep serve_workload`.
+A fully cached workload sweep can rebuild its summary without starting a model
+server. Missing, failed, or invalid results, including a requested warmup,
+require server startup for the affected workload plan.
+Workload results with missing, nonnumeric, nonfinite, or negative
+`request_throughput` (or `mean_e2el_ms` when exploring `max_concurrency`) are
+rerun rather than reused.
+In either sweep mode, an unrecovered built-in reset failure stops measurements
+on the current server. With `--continue-on-error`, the sweep then starts the next
+server configuration; without it, the error stops the sweep.
 
 When a sweep stops its server, it terminates workers in the same process group,
 even if the server process has already exited, and waits for the server process
@@ -105,7 +128,44 @@ cleanup scope.
 
     We only start the server once for each `--serve-params`, and keep it running for multiple `--bench-params`.
     Between each benchmark run, we call all `/reset_*_cache` endpoints to get a clean slate for the next run.
+    With built-in cleanup, the sweep adds `--enable-cache-reset` to `vllm` server commands
+    unless a cache-reset setting is explicitly supplied in the server YAML
+    (`--config`, for example `enable-cache-reset: false`) or CLI.
+    CLI settings take precedence over YAML. An explicit
+    `--no-enable-cache-reset` (or `--disable-cache-reset`) is preserved;
+    built-in cleanup then fails if reset routes are unavailable.
+    A custom `--after-bench-cmd` does not enable cache-reset routes automatically.
+    When `vllm bench serve` targets the server started by the sweep, cache resets use its explicit
+    `Authorization` header if provided. Otherwise, cache resets use `OPENAI_API_KEY` when set.
+    The selected credential takes precedence over matching `.netrc` credentials
+    for Python cache-reset requests.
+    At the same scheme and port, `localhost` is recognized as an alias for
+    `127.0.0.1` or `::1`. Credentials from other benchmark hosts are not forwarded.
+    This also applies when `VLLM_USE_RUST_BENCH=1` delegates the benchmark to Rust.
+    Python uses the last `--header` group, while Rust combines repeated groups.
+    Python's accepted option abbreviations have the same effect on destination
+    and header selection for inference and cache resets.
+    Use a single `--header` followed by all header values for portable commands.
+    Cache resets do not follow redirects and must return HTTP 2xx directly.
+    Prefix-cache resets must report
+    literal JSON `success: true`. A failed reset prevents
+    further measurements on that server unless cleanup succeeds, including with
+    `--continue-on-error`.
     In case you are using a custom `--serve-cmd`, you can override the commands used for resetting the state by setting `--after-bench-cmd`.
+    With `--continue-on-error`, a failing custom hook records a failed run and
+    allows later runs on that server; the hook is responsible for making those
+    runs safe. Built-in reset failures retain the stricter stop-until-cleanup-succeeds
+    behavior described above.
+
+The [Rust benchmark](https://github.com/vllm-project/vllm/tree/main/rust/src/bench)
+also stops its sweep when `--reset-prefix-cache` receives a failed or malformed
+reset response, rather than measuring the next benchmark point.
+
+The [auto-tune script](https://github.com/vllm-project/vllm/tree/main/benchmarks/auto_tune)
+also uses `OPENAI_API_KEY` for prefix cache resets. For an authenticated server,
+set it to a key accepted by `VLLM_API_KEY`. Auto-tune stops if the reset returns
+a non-2xx HTTP status or does not report `success: true`, so the next measurement does
+not reuse the previous prefix cache.
 
 !!! note
     You should set `_benchmark_name` to provide a human-readable name for parameter combinations involving many variables.

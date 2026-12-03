@@ -900,6 +900,7 @@ async fn test_app_with_dev_mode(dev_mode_enabled: bool) -> (axum::Router, MockEn
         )),
         RouteGates {
             dev_mode: dev_mode_enabled,
+            cache_reset: dev_mode_enabled,
             scale_out: true,
             ..RouteGates::default()
         },
@@ -1796,6 +1797,7 @@ async fn test_dev_mode_app_with_ready(
         ),
         RouteGates {
             dev_mode: true,
+            cache_reset: true,
             ..RouteGates::default()
         },
     );
@@ -1920,6 +1922,7 @@ where
             state,
             RouteGates {
                 dev_mode: true,
+                cache_reset: true,
                 runtime_lora_updating: true,
                 scale_out: true,
             },
@@ -2158,6 +2161,7 @@ async fn static_lora_module_loads_and_lists_with_parent() {
         state,
         RouteGates {
             dev_mode: true,
+            cache_reset: true,
             ..RouteGates::default()
         },
     );
@@ -12086,6 +12090,148 @@ async fn reset_prefix_cache_route_sends_expected_utility_call() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn absent_cache_reset_routes_return_404_with_api_keys() {
+    for (has_engine, enabled, dev_mode) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let (chat, engine_task) = test_chat_with_engine_handle().await;
+        let mut state = AppState::new(vec!["test-model".to_string()], chat)
+            .with_api_keys(vec!["secret".to_string()])
+            .with_api_server_options(ApiServerOptions {
+                enable_cache_reset: enabled,
+                server_dev_mode: dev_mode,
+                ..ApiServerOptions::default()
+            });
+        if has_engine {
+            state = state.with_engine_core_client();
+        }
+        let app = with_root_path(build_router(Arc::new(state)), "/proxy".to_string());
+        for prefix in ["", "/proxy"] {
+            for path in [
+                "/reset_prefix_cache",
+                "/reset_mm_cache",
+                "/reset_encoder_cache",
+            ] {
+                for authorization in [None, Some("Bearer wrong"), Some("Bearer secret")] {
+                    let mut request =
+                        Request::builder().method("POST").uri(format!("{prefix}{path}"));
+                    if let Some(value) = authorization {
+                        request = request.header("authorization", value);
+                    }
+                    let response = app
+                        .clone()
+                        .call(request.body(Body::empty()).expect("request"))
+                        .await
+                        .expect("call app");
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::NOT_FOUND,
+                        "engine={has_engine} enabled={enabled} dev={dev_mode} path={prefix}{path} auth={authorization:?}"
+                    );
+                }
+            }
+        }
+        engine_task.abort_and_join().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn cache_reset_can_be_enabled_without_development_routes_and_requires_auth() {
+    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+        default_ready_response(),
+        Arc::new(FakeChatBackend::new()),
+        |state| {
+            state.with_api_keys(vec!["secret".to_string()]).with_api_server_options(
+                ApiServerOptions {
+                    enable_cache_reset: true,
+                    ..ApiServerOptions::default()
+                },
+            )
+        },
+        |dealer, push| {
+            boxed_test_future(async move {
+                for method in [
+                    "reset_prefix_cache",
+                    "reset_mm_cache",
+                    "reset_encoder_cache",
+                ] {
+                    let utility = recv_engine_message(dealer).await;
+                    let payload = decode_value(&utility[1]).expect("decode utility payload");
+                    let array = payload.as_array().expect("utility payload array");
+                    assert_eq!(array[2], Value::from(method));
+                    let call_id = array[1].as_u64().expect("call id");
+                    let result = if method == "reset_prefix_cache" {
+                        utility_result_value(false)
+                    } else {
+                        utility_none_result()
+                    };
+                    send_outputs(push, utility_outputs(call_id, result)).await;
+                }
+            })
+        },
+    )
+    .await;
+    let app = build_router(state);
+    for path in [
+        "/reset_prefix_cache",
+        "/reset_mm_cache",
+        "/reset_encoder_cache",
+    ] {
+        let unauthorized = app
+            .clone()
+            .call(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("call app");
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        let response = app
+            .clone()
+            .call(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("authorization", "Bearer secret")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("call app");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("body");
+        if path == "/reset_prefix_cache" {
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                json!({"success": false})
+            );
+        }
+    }
+    for path in ["/sleep", "/collective_rpc"] {
+        let response = app
+            .clone()
+            .call(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("call app");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn reset_prefix_cache_route_accepts_python_spelled_bool_query_values() {
     let (app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
         boxed_test_future(async move {
@@ -13670,6 +13816,7 @@ async fn llm_without_engine_core_serves_generation_routes_only() {
         Arc::new(AppState::new(vec!["test-model".to_string()], chat)),
         RouteGates {
             dev_mode: true,
+            cache_reset: true,
             runtime_lora_updating: true,
             ..RouteGates::default()
         },
@@ -13767,6 +13914,7 @@ async fn provided_engine_core_llm_is_opaque() {
         Arc::new(AppState::new(vec!["test-model".to_string()], chat)),
         RouteGates {
             dev_mode: true,
+            cache_reset: true,
             ..RouteGates::default()
         },
     );
