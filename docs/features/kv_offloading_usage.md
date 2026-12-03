@@ -395,12 +395,12 @@ PYTHONHASHSEED=<shared-value> vllm serve ...
 
 ### Object Store
 
-Set `type: "obj"` to use the object-storage tier. The `backend` field selects the NIXL storage backend: `OBJ` (the default) for S3-compatible storage or `AZURE_BLOB` for Azure Blob Storage.
+Set `type: "obj"` to use the object-storage tier. The `client` field selects the storage client: `nixl-obj` (the default) for S3-compatible storage or `nixl-azure` for Azure Blob Storage.
 
 | Key | Required | Default | Notes |
 | --- | --- | --- | --- |
 | `type` | yes | — | Must be `obj`. |
-| `backend` | no | `"OBJ"` | NIXL backend: `OBJ` for S3-compatible storage or `AZURE_BLOB` for Azure Blob Storage. |
+| `client` | no | `"nixl-obj"` | Storage client: `nixl-obj` for S3-compatible storage or `nixl-azure` for Azure Blob Storage. |
 | `store_config` | yes | — | Object store connection parameters (see below). |
 | `prefix` | no | `""` | Key prefix prepended to all object keys. |
 | `io_threads` | no | `4` | Number of storage backend I/O threads. |
@@ -412,7 +412,7 @@ Object keys follow the same run-configuration digest scheme as the filesystem ti
 
 #### S3-Compatible Storage
 
-`store_config` fields for the default `OBJ` backend:
+`store_config` fields for the default `nixl-obj` client (NIXL `OBJ` backend):
 
 | Key | Required | Default | Notes |
 | --- | --- | --- | --- |
@@ -438,7 +438,7 @@ For example, to enable the accelerated (S3-over-RDMA) object-store engine of a s
 
 #### Azure Blob Storage
 
-Set `backend: "AZURE_BLOB"`. The NIXL installation must include the
+Set `client: "nixl-azure"`. The NIXL installation must include the
 `AZURE_BLOB` plugin. Its `store_config` fields are:
 
 | Key | Required | Default | Notes |
@@ -453,7 +453,7 @@ For example, add this entry to `secondary_tiers`:
 ```json
 {
   "type": "obj",
-  "backend": "AZURE_BLOB",
+  "client": "nixl-azure",
   "store_config": {
     "account_url": "https://<account>.blob.core.windows.net",
     "container_name": "kv-cache"

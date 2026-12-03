@@ -61,10 +61,10 @@ _PROBE_LEN: int = 1
 _PROBE_DEV_ID: int = 0
 _CUOBJ_MAX_MEMORY_REG_SIZE_BYTES = 4 * 1024 * 1024 * 1024 - 64 * 1024
 
-# NIXL storage backend name -> its store_config schema.
-_STORE_CONFIGS: dict[str, type[ObjStoreConfig] | type[AzureBlobStoreConfig]] = {
-    "OBJ": ObjStoreConfig,
-    "AZURE_BLOB": AzureBlobStoreConfig,
+# Object store client -> NIXL backend and store_config schema.
+_CLIENTS: dict[str, tuple[str, type[ObjStoreConfig] | type[AzureBlobStoreConfig]]] = {
+    "nixl-obj": ("OBJ", ObjStoreConfig),
+    "nixl-azure": ("AZURE_BLOB", AzureBlobStoreConfig),
 }
 
 
@@ -154,13 +154,13 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         locality: str | None = None,
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
-        backend: str = "OBJ",
+        client: str = "nixl-obj",
     ):
         """Args:
         offloading_spec: Offloading configuration.
         parent_ctx: Handles into the composing tiering manager.
         tier_type: Tier type identifier, set by SecondaryTierFactory.
-        store_config: Connection parameters for the selected backend.
+        store_config: Connection parameters for the selected client.
         prefix: Key prefix prepended to all object keys.
         io_threads: Number of NIXL I/O threads.
         enable_kv_events: Emit BlockStored KV events for blocks
@@ -172,7 +172,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         access_mode: `read` serves loads but never writes blocks, `write`
             writes blocks but never serves loads, and `readwrite` (default)
             does both.
-        backend: NIXL storage backend, either OBJ or AZURE_BLOB.
+        client: Object store client, either nixl-obj or nixl-azure.
 
         """
         super().__init__(
@@ -183,12 +183,12 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             access_mode=access_mode,
         )
         self.locality = Locality(locality) if locality is not None else None
-        if backend not in _STORE_CONFIGS:
+        if client not in _CLIENTS:
             raise ValueError(
-                f"Unsupported object store backend {backend!r}; "
-                f"expected one of {sorted(_STORE_CONFIGS)}"
+                f"Unsupported object store client {client!r}; "
+                f"expected one of {sorted(_CLIENTS)}"
             )
-        self._backend = backend
+        self._backend, config_cls = _CLIENTS[client]
 
         self.events: list[OffloadingEvent] | None = None
         if enable_kv_events:
@@ -209,9 +209,9 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
 
         agent_config = nixl_agent_config(backends=[], capture_telemetry=True)
         self._agent = nixl_agent("ObjAgent", agent_config)
-        obj_config = _STORE_CONFIGS[backend](**store_config)
+        obj_config = config_cls(**store_config)
         params = {**obj_config.to_nixl_params(), "num_threads": str(io_threads)}
-        self._agent.create_backend(backend, params)
+        self._agent.create_backend(self._backend, params)
         self._transfers: dict[int, TransferEntry] = {}
         # Buffered results awaiting the next get_finished_jobs() call:
         # submission-time failures + poll-time completions accumulated

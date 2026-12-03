@@ -301,15 +301,15 @@ def _make_tier(
     return tier, tier._agent
 
 
-@pytest.fixture(params=["OBJ", "AZURE_BLOB"])
+@pytest.fixture(params=["nixl-obj", "nixl-azure"])
 def make_tier(request):
-    backend = request.param
-    store_config = _STORE_CONFIG if backend == "OBJ" else _AZURE_STORE_CONFIG
+    client = request.param
+    store_config = _STORE_CONFIG if client == "nixl-obj" else _AZURE_STORE_CONFIG
     tiers = []
 
     def create_tier(**kwargs):
         tier, agent = _make_tier(
-            **{**kwargs, "backend": backend, "store_config": store_config}
+            **{**kwargs, "client": client, "store_config": store_config}
         )
         tiers.append(tier)
         return tier, agent
@@ -1147,9 +1147,10 @@ def test_azure_config_rejects_missing_storage_location(store_config):
         AzureBlobStoreConfig(**store_config)
 
 
-def test_obj_tier_rejects_unknown_backend():
-    with pytest.raises(ValueError, match="Unsupported object store backend"):
-        _make_tier(backend="UNKNOWN")
+@pytest.mark.parametrize("client", ["UNKNOWN", "OBJ", "AZURE_BLOB"])
+def test_obj_tier_rejects_unknown_client(client):
+    with pytest.raises(ValueError, match="Unsupported object store client"):
+        _make_tier(client=client)
 
 
 def test_obj_tier_defaults_to_obj_backend():
@@ -1161,33 +1162,35 @@ def test_obj_tier_defaults_to_obj_backend():
 
 
 @pytest.mark.parametrize(
-    ("backend", "store_config", "message"),
+    ("client", "store_config", "message"),
     [
-        ("OBJ", _STORE_CONFIG, "check bucket, endpoint_override, and scheme"),
-        ("AZURE_BLOB", _AZURE_STORE_CONFIG, "check container_name"),
+        ("nixl-obj", _STORE_CONFIG, "check bucket, endpoint_override, and scheme"),
+        ("nixl-azure", _AZURE_STORE_CONFIG, "check container_name"),
     ],
 )
 def test_connectivity_probe_failure_reports_backend_config(
-    backend, store_config, message
+    client, store_config, message
 ):
     with (
         patch.object(MockNixlAgent, "_query_memory", side_effect=RuntimeError("error")),
         pytest.raises(RuntimeError, match=message),
     ):
-        _make_tier(backend=backend, store_config=store_config)
+        _make_tier(client=client, store_config=store_config)
 
 
 @pytest.mark.parametrize(
-    ("backend", "store_config", "expected_params"),
+    ("client", "nixl_backend", "store_config", "expected_params"),
     [
-        ("OBJ", _STORE_CONFIG, {**_STORE_CONFIG, "scheme": "http"}),
-        ("AZURE_BLOB", _AZURE_STORE_CONFIG, _AZURE_STORE_CONFIG),
+        ("nixl-obj", "OBJ", _STORE_CONFIG, {**_STORE_CONFIG, "scheme": "http"}),
+        ("nixl-azure", "AZURE_BLOB", _AZURE_STORE_CONFIG, _AZURE_STORE_CONFIG),
     ],
 )
-def test_obj_tier_creates_selected_backend(backend, store_config, expected_params):
-    tier, agent = _make_tier(backend=backend, store_config=store_config, io_threads=2)
+def test_obj_tier_creates_selected_backend(
+    client, nixl_backend, store_config, expected_params
+):
+    tier, agent = _make_tier(client=client, store_config=store_config, io_threads=2)
     try:
-        assert agent.backends == {backend: {**expected_params, "num_threads": "2"}}
+        assert agent.backends == {nixl_backend: {**expected_params, "num_threads": "2"}}
     finally:
         tier.shutdown()
 
