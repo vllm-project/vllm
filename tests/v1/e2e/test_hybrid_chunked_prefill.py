@@ -128,7 +128,7 @@ def _get_mamba_block_size(llm) -> int:
     }
     assert len(block_sizes) == 1
     block_size = block_sizes.pop()
-    assert scheduler.cache_config.block_size == block_size
+    assert scheduler.block_size == block_size
     return block_size
 
 
@@ -165,7 +165,7 @@ def test_qwen_mtp_mamba_prefix_cache_hit_is_bounded(vllm_runner, monkeypatch):
         llm = runner.get_llm()
         block_size = _get_mamba_block_size(llm)
         manual, codes = _build_access_code_manual(
-            llm.get_tokenizer(), 3 * block_size // 2
+            llm.get_tokenizer(), 2 * block_size - 192
         )
         manual_tokens = len(llm.get_tokenizer().encode(manual))
         assert block_size < manual_tokens < 2 * block_size
@@ -175,7 +175,7 @@ def test_qwen_mtp_mamba_prefix_cache_hit_is_bounded(vllm_runner, monkeypatch):
             + f"\nDescribe the audit procedure for vault-{i:02d} in detail.\nAnswer:"
             for i in range(len(codes))
         ]
-        decode_tokens = 2 * block_size - manual_tokens + block_size // 4
+        decode_tokens = 2 * block_size - manual_tokens + 96
         wave1_params = SamplingParams(
             temperature=0.0,
             min_tokens=decode_tokens,

@@ -510,18 +510,9 @@ class SingleTypeKVCacheManager(ABC):
             The new allocated blocks.
 
         """
-        cow_blocks: list[KVCacheBlock] = []
-        if request_id in self._partial_hit_reqs:
-            # Partial hit: redirect the shared tail to a private CoW block.
-            # Replacing in place keeps the length-based allocation below
-            # correct; the extra block was reserved by
-            # get_num_blocks_to_allocate.
-            block_idx, source_block = self._partial_hit_reqs.pop(request_id)
-            cow_block = self.block_pool.get_new_blocks(1)[0]
-            self._apply_cow(request_id, block_idx, source_block, cow_block)
-            self.new_block_ids.append(cow_block.block_id)
-            cow_blocks.append(cow_block)
-
+        # A partial hit redirects the shared tail to a private CoW block, taken
+        # with the new blocks as get_num_blocks_to_allocate reserved it.
+        partial_hit = self._partial_hit_reqs.pop(request_id, None)
         req_blocks = self.req_to_blocks[request_id]
         # The nulls are new block-table entries the worker must append too.
         null_blocks = [self._null_block] * max(
@@ -529,16 +520,23 @@ class SingleTypeKVCacheManager(ABC):
             0,
         )
         req_blocks.extend(null_blocks)
-        num_required_blocks = cdiv(num_tokens, self.block_size)
-        num_new_blocks = num_required_blocks - len(req_blocks)
-        if num_new_blocks <= 0:
-            return null_blocks + cow_blocks
+        num_new_blocks = max(cdiv(num_tokens, self.block_size) - len(req_blocks), 0)
+        if partial_hit is not None:
+            num_new_blocks += 1
+        if num_new_blocks == 0:
+            return null_blocks
+        new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+        if partial_hit is not None:
+            self._apply_cow(request_id, *partial_hit, new_blocks[0])
+            self.new_block_ids.append(new_blocks[0].block_id)
+            req_blocks.extend(new_blocks[1:])
         else:
-            new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
             req_blocks.extend(new_blocks)
-            if self._record_new_block_ids:
-                self.new_block_ids.extend(b.block_id for b in new_blocks)
-            return null_blocks + cow_blocks + new_blocks
+        if self._record_new_block_ids:
+            self.new_block_ids.extend(
+                b.block_id for b in new_blocks[partial_hit is not None :]
+            )
+        return null_blocks + new_blocks
 
     def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
         """Leading blocks that allocations, including external-token ones,

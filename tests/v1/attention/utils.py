@@ -188,6 +188,7 @@ def registered_attention_layers(
         torch.nn.Module.__init__(layer)
         layer.attn_type = attn_type
         layer.impl = SimpleNamespace(sliding_window=sliding_window)
+        layer.kv_cache = torch.empty(vllm_config.cache_config.num_gpu_blocks or 0, 0)
         forward_context[name] = layer
     try:
         yield

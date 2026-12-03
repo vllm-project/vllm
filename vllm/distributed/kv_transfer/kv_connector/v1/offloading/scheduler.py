@@ -12,8 +12,10 @@ from vllm.distributed.kv_events import KVCacheEvent
 from vllm.distributed.kv_transfer.kv_connector.utils import yield_req_data
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    GroupBlock,
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
+    PoolBlock,
     ReqId,
     TransferJob,
     TransferJobStatus,
@@ -248,8 +250,8 @@ class _StoreJobSink:
         src_spec: GPULoadStoreSpec,
         dst_spec: LoadStoreSpec,
         *,
-        fenced_block_ids: list[int] | None = None,
-        deferred_fence_block_ids: list[int] | None = None,
+        fenced_block_ids: list[GroupBlock] | None = None,
+        deferred_fence_block_ids: list[GroupBlock] | None = None,
     ) -> None:
         job_id = self._scheduler._track_store_job(
             req_id,
@@ -290,6 +292,15 @@ class OffloadingConnectorScheduler:
             group_idx
             for group_idx, group in enumerate(kv_cache_config.kv_cache_groups)
             if group.host_resident in offload_pool_kinds
+        )
+        # Groups holding as many blocks per slab share a pool, so a block is
+        # keyed by (blocks per slab, block id).
+        self._blocks_per_slab = tuple(
+            group.blocks_per_slab for group in kv_cache_config.kv_cache_groups
+        )
+        self._pools_blocks_per_slab = frozenset(
+            self._blocks_per_slab[group_idx]
+            for group_idx in self._groups_sharing_offload_pool
         )
         self.manager: OffloadingManager = spec.get_manager()
         # Under async_init the engine serves without offloading until every
@@ -346,7 +357,7 @@ class OffloadingConnectorScheduler:
         # Every step also takes zeroing and CoW ids from SchedulerOutput.
         # A scheduled forward, including a same-step sync load, also adds
         # every post-prefix block in its block table, including MTP reservations.
-        self._current_batch_write_candidate_block_ids: set[int] = set()
+        self._current_batch_write_candidate_block_ids: set[PoolBlock] = set()
         # if GPU prefix caching is enabled,
         # Track loaded chunks to avoid redundant loads.
         self._chunks_being_loaded: set[OffloadKey] | None = (
@@ -366,12 +377,12 @@ class OffloadingConnectorScheduler:
         self._reset_fence_since = 0.0
         self._job_statuses: dict[int, TransferJobStatus] = {}
 
-        # block_id -> pending store job_ids. Used to track jobs that needs
+        # pool block -> pending store job_ids. Used to track jobs that needs
         # flushing in case a block is re-allocated by the KV cache manager.
         # Populated only for finished requests (running-request blocks are
         # protected by their ref_cnt) and for sliding window blocks (which can
         # be freed before a request finishes).
-        self._block_id_to_pending_jobs: dict[int, set[int]] = {}
+        self._block_id_to_pending_jobs: dict[PoolBlock, set[int]] = {}
 
         self._events_tracker = OffloadingEventsTracker(
             spec.kv_events_config,
@@ -472,12 +483,34 @@ class OffloadingConnectorScheduler:
         self._job_counter += 1
         return job_id
 
-    def _remove_pending_job(self, job_id: int, block_ids: list[int] | None) -> None:
+    def _remove_pending_job(
+        self, job_id: int, block_ids: list[PoolBlock] | None
+    ) -> None:
         for bid in block_ids or ():
             pending = self._block_id_to_pending_jobs[bid]
             pending.remove(job_id)
             if not pending:
                 del self._block_id_to_pending_jobs[bid]
+
+    def _add_write_candidates(self, group_idx: int, block_ids: Iterable[int]) -> None:
+        """Add blocks of a group that may be written in the current step.
+
+        Writing a block takes its slab from every other pool, so their blocks
+        in the slab are added too."""
+        if group_idx not in self._groups_sharing_offload_pool:
+            return
+        blocks_per_slab = self._blocks_per_slab[group_idx]
+        candidates = self._current_batch_write_candidate_block_ids
+        for bid in block_ids:
+            if bid == 0:
+                continue
+            candidates.add((blocks_per_slab, bid))
+            slab = bid // blocks_per_slab
+            for other in self._pools_blocks_per_slab - {blocks_per_slab}:
+                candidates.update(
+                    (other, other_bid)
+                    for other_bid in range(slab * other, (slab + 1) * other)
+                )
 
     def _remove_request(self, req_id: ReqId) -> None:
         """Remove the state of a request, and tell each store handler."""
@@ -840,7 +873,7 @@ class OffloadingConnectorScheduler:
 
         # A boundary past the block of anchor_boundary also loads that
         # block's complete chunk. Look it up once, and only if it is needed.
-        # Partial tails use one block per chunk, so a block index is a chunk
+        # block_size is a full-attention chunk's tokens, so this is a chunk
         # index.
         bridge_chunk_idx = anchor_boundary // block_size
         bridge_boundary = (bridge_chunk_idx + 1) * block_size
@@ -1239,15 +1272,12 @@ class OffloadingConnectorScheduler:
         if num_external_tokens == 0:
             # Includes sibling-managed loads, whose destinations are unknown here.
             for group_idx, group_blocks in enumerate(blocks.blocks):
-                if group_idx not in self._groups_sharing_offload_pool:
-                    continue
                 num_prefix_blocks = self._num_prefix_blocks(
                     group_idx, num_locally_computed_tokens
                 )
-                self._current_batch_write_candidate_block_ids.update(
-                    block.block_id
-                    for block in group_blocks[num_prefix_blocks:]
-                    if block.block_id != 0
+                self._add_write_candidates(
+                    group_idx,
+                    (block.block_id for block in group_blocks[num_prefix_blocks:]),
                 )
             # Core dropped the external hit after the connector committed it.
             # Release whatever the commit took; a no-op if nothing was.
@@ -1305,13 +1335,13 @@ class OffloadingConnectorScheduler:
                 assert (
                     num_pending_gpu_blocks
                     <= group_config.sliding_window_size_in_chunks
-                    * self.config.blocks_per_chunk
+                    * group_config.blocks_per_chunk
                     + 1
                 )
 
             if num_pending_gpu_blocks:
                 start_chunk_idx = (
-                    load_start_gpu_block_idx // self.config.blocks_per_chunk
+                    load_start_gpu_block_idx // group_config.blocks_per_chunk
                 )
                 group_keys_to_load = self._group_load_keys(
                     req_status,
@@ -1339,10 +1369,13 @@ class OffloadingConnectorScheduler:
                         )
                         req_status.load_key_ranges.append((range_start, range_end, key))
 
-            dst_block_ids.extend(
+            group_dst_block_ids = [
                 block.block_id
                 for block in group_blocks[load_start_gpu_block_idx:num_gpu_blocks]
-            )
+            ]
+            dst_block_ids.extend(group_dst_block_ids)
+            # Null slots preserve transfer offsets and are excluded from fences.
+            self._add_write_candidates(group_config.group_idx, group_dst_block_ids)
             group_sizes.append(num_pending_gpu_blocks)
             block_indices.append(load_start_gpu_block_idx)
 
@@ -1352,11 +1385,6 @@ class OffloadingConnectorScheduler:
         src_spec = self.manager.prepare_load(keys_to_load, req_status.req_context)
         dst_spec = GPULoadStoreSpec(
             dst_block_ids, group_sizes=group_sizes, block_indices=block_indices
-        )
-
-        # Null slots preserve transfer offsets and are excluded from fences.
-        self._current_batch_write_candidate_block_ids.update(
-            bid for bid in dst_block_ids if bid != 0
         )
 
         load_job_id = self._generate_job_id()
@@ -1414,27 +1442,26 @@ class OffloadingConnectorScheduler:
                             local_prefix_tokens, req_status.req.num_computed_tokens
                         )
                 for group_idx, group_blocks in enumerate(block_id_groups):
-                    if group_idx not in self._groups_sharing_offload_pool:
-                        continue
                     num_prefix_blocks = self._num_prefix_blocks(
                         group_idx, local_prefix_tokens
                     )
-                    self._current_batch_write_candidate_block_ids.update(
-                        bid for bid in group_blocks[num_prefix_blocks:] if bid != 0
+                    self._add_write_candidates(
+                        group_idx, group_blocks[num_prefix_blocks:]
                     )
 
-        self._current_batch_write_candidate_block_ids.update(
-            bid
-            for block_ids in scheduler_output.new_block_ids_to_zero or ()
-            for bid in block_ids
-            if bid != 0
-        )
+        for group_idx, block_ids in enumerate(
+            scheduler_output.new_block_ids_to_zero or ()
+        ):
+            self._add_write_candidates(group_idx, block_ids)
         for copy in scheduler_output.kv_cache_block_copies or ():
-            self._current_batch_write_candidate_block_ids.add(copy.dst_block_id)
+            self._add_write_candidates(copy.kv_cache_group_id, (copy.dst_block_id,))
 
-        for group_ckpts in (scheduler_output.mamba_prefill_checkpoints or {}).values():
-            for _, block_id in group_ckpts.values():
-                self._current_batch_write_candidate_block_ids.add(block_id)
+        for group_idx, group_ckpts in (
+            scheduler_output.mamba_prefill_checkpoints or {}
+        ).items():
+            self._add_write_candidates(
+                group_idx, (block_id for _, block_id in group_ckpts.values())
+            )
 
         # Zero out stale block_ids in sliding window groups' pending-store
         # positions. Only sliding window groups can have stale entries (blocks
@@ -1447,11 +1474,12 @@ class OffloadingConnectorScheduler:
             self._sliding_window_groups
             and self._current_batch_write_candidate_block_ids
         ):
-            blocks_per_chunk = self.config.blocks_per_chunk
             for req_id, req_status in self._req_status.items():
                 ends = new_block_ids_end.get(req_id)
                 for i, config_group_idx in enumerate(self._sliding_window_groups):
                     group_state = req_status.group_states[config_group_idx]
+                    group_config = self.config.kv_group_configs[config_group_idx]
+                    blocks_per_slab = self._blocks_per_slab[group_config.group_idx]
                     first_live_idxs = (
                         handler.first_live_chunk_idx(req_status, config_group_idx)
                         for handler in self._store_handlers.values()
@@ -1461,14 +1489,14 @@ class OffloadingConnectorScheduler:
                             (idx for idx in first_live_idxs if idx is not None),
                             default=0,
                         )
-                        * blocks_per_chunk
+                        * group_config.blocks_per_chunk
                     )
                     end = ends[i] if ends is not None else len(group_state.block_ids)
                     for j in range(start, end):
                         if (
-                            group_state.block_ids[j]
-                            in self._current_batch_write_candidate_block_ids
-                        ):
+                            blocks_per_slab,
+                            group_state.block_ids[j],
+                        ) in self._current_batch_write_candidate_block_ids:
                             group_state.block_ids[j] = 0
 
     def _track_store_job(
@@ -1477,8 +1505,8 @@ class OffloadingConnectorScheduler:
         keys: Collection[OffloadKey],
         *,
         trigger: StoreTrigger,
-        fenced_block_ids: list[int] | None,
-        deferred_fence_block_ids: list[int] | None,
+        fenced_block_ids: list[GroupBlock] | None,
+        deferred_fence_block_ids: list[GroupBlock] | None,
     ) -> int:
         """Give a store job a job ID, track it, and return the ID."""
         job_status = TransferJobStatus(
@@ -1486,8 +1514,14 @@ class OffloadingConnectorScheduler:
             pending_count=self.config.num_workers,
             keys=tuple(dict.fromkeys(keys)),
             is_store=True,
-            deferred_fence_block_ids=deferred_fence_block_ids,
-            fenced_block_ids=fenced_block_ids,
+            deferred_fence_block_ids=[
+                (self._blocks_per_slab[group_idx], bid)
+                for group_idx, bid in deferred_fence_block_ids or ()
+            ],
+            fenced_block_ids=[
+                (self._blocks_per_slab[group_idx], bid)
+                for group_idx, bid in fenced_block_ids or ()
+            ],
             trigger=trigger,
         )
         job_id = self._generate_job_id()

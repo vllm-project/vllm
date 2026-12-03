@@ -1386,6 +1386,32 @@ def test_slab_request_fits_its_block_table_row_after_a_prefix_hit():
     assert len(blocks) <= group.max_num_blocks_per_req(VllmConfig(), max_len=16)
 
 
+def test_slab_partial_hit_copy_comes_with_the_new_blocks():
+    """A hit ending inside a block of a slab group copies it on write into a
+    block of the one slab the copy reserved, and frees every slab after."""
+    layer = AttentionSpec(
+        block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    (manager,) = new_slab_managers(new_slab_group(layer, blocks_per_slab=4))
+    pool = manager.block_pool
+    cached = manager.allocate_new_blocks("a", num_tokens=10, num_tokens_main_model=10)
+    num_free_slabs = pool.get_num_free_blocks()
+
+    # Six hit tokens end inside the second block, which needs one new block.
+    assert manager.get_num_blocks_to_allocate("b", 8, cached[:2], 6, 6, 8) == 1
+    manager.add_local_computed_blocks("b", cached[:2], 6, 0)
+    manager.allocate_new_blocks("b", num_tokens=8, num_tokens_main_model=8)
+
+    assert block_ids(manager.req_to_blocks["b"]) == [4, 8, 9, 10, 11]
+    assert pool.get_num_free_blocks() == num_free_slabs - 1
+    ((source, copy),) = manager.take_pending_cow_copies()
+    assert (source, copy) == (cached[1], manager.req_to_blocks["b"][1])
+    manager.free("b")
+    pool.free_blocks([source, copy])
+    manager.free("a")
+    assert pool.get_num_free_blocks() == num_free_slabs + 1
+
+
 def test_slab_blocks_stay_with_their_request():
     (manager,) = new_slab_managers(new_slab_group(blocks_per_slab=4))
     manager.allocate_new_blocks("a", num_tokens=10, num_tokens_main_model=10)

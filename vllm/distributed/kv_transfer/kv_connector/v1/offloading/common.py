@@ -9,6 +9,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.v1.kv_offload.base import LoadStoreSpec, OffloadKey, StoreTrigger
 
 ReqId = str
+# A block of a KV cache group: (group id, block id).
+GroupBlock = tuple[int, int]
+# A block of a block pool: (blocks per slab, block id). The groups holding as
+# many blocks per slab share the pool.
+PoolBlock = tuple[int, int]
 
 
 @dataclass(slots=True)
@@ -82,9 +87,9 @@ class TransferJobStatus:
     is_sync_load: bool = False
     failed: bool = False
     # Store source blocks fenced after the request finishes.
-    deferred_fence_block_ids: list[int] | None = None
+    deferred_fence_block_ids: list[PoolBlock] | None = None
     # Store source blocks fenced when the transfer is created.
-    fenced_block_ids: list[int] | None = None
+    fenced_block_ids: list[PoolBlock] | None = None
     # The trigger of the handler that made a store job. The scheduler sets it.
     trigger: StoreTrigger | None = None
 

@@ -190,7 +190,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             region_budget = int(cpu_bytes_to_use) // region_copies
             num_copies = self._num_kv_copies()
             kv_bytes_per_block = config.worker_kv_bytes_per_block * num_copies
-            kv_bytes_per_chunk = kv_bytes_per_block * self.blocks_per_chunk
+            kv_bytes_per_chunk = kv_bytes_per_block * config.cache.slabs_per_chunk
 
             # calculate cpu_page_size_per_worker
             self.cpu_page_size_per_worker = kv_bytes_per_chunk // num_copies

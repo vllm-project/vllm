@@ -863,7 +863,11 @@ class OffloadingSpec(ABC):
 
         self.tokens_per_block = tuple(group.tokens_per_block for group in config.groups)
         self.tokens_per_hash = config.cache.tokens_per_hash
-        self.blocks_per_chunk = config.cache.blocks_per_chunk
+        # Blocks of each group in one chunk: the chunk's slabs' worth of blocks.
+        self.blocks_per_chunk = tuple(
+            group.blocks_per_slab * config.cache.slabs_per_chunk
+            for group in config.groups
+        )
 
     @abstractmethod
     def get_manager(self) -> OffloadingManager:

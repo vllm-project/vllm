@@ -294,7 +294,7 @@ def test_external_chunked_local_hit_preserves_absolute_positions(
     for group_id in (0, 1):
         identity = make_block_hash_with_group_id(hashes[0], group_id)
         pool.cached_block_hash_to_block.insert(identity, pool.blocks[group_id + 1])
-    scheduler.bind_gpu_block_pool(pool)
+    scheduler.bind_gpu_block_pools((pool, pool))
     request = make_request(
         "chunked",
         num_tokens=81,
@@ -662,7 +662,7 @@ def test_scheduler_accepts_only_computed_hash_aligned_tail(boundary, monkeypatch
     )
 
     pool = BlockPool(8, True, 4)
-    scheduler.bind_gpu_block_pool(pool)
+    scheduler.bind_gpu_block_pools((pool,))
     assert not scheduler.register_finished_partial_tail(
         request, ([7],), [(0, 7, boundary)]
     )
@@ -809,7 +809,12 @@ def test_partial_hash_hits_default_on_for_mamba_hybrids(
         scheduler.close()
 
 
-def test_finished_hybrid_tail_pins_full_pages_until_all_workers_finish():
+@pytest.mark.parametrize("attention_blocks_per_slab", [1, 2])
+def test_finished_hybrid_tail_pins_full_pages_until_all_workers_finish(
+    attention_blocks_per_slab,
+):
+    """Each block is pinned and freed in its own group's pool, also when the
+    groups' slabs hold different numbers of blocks."""
     scheduler = UMBPStoreConnectorScheduler(
         _vllm_config(
             {"mode": "embedded", "load_async": False},
@@ -832,10 +837,15 @@ def test_finished_hybrid_tail_pins_full_pages_until_all_workers_finish():
         0,
     )
 
-    pool = BlockPool(16, True, 4)
-    scheduler.bind_gpu_block_pool(pool)
-    blocks = [pool.blocks[7], pool.blocks[9]]
-    pool.touch(blocks)
+    mamba_pool = BlockPool(16, True, 4)
+    pools = (
+        mamba_pool.slab_pool.get_block_pool(attention_blocks_per_slab),
+        mamba_pool,
+    )
+    scheduler.bind_gpu_block_pools(pools)
+    blocks = [pools[0].blocks[7], pools[1].blocks[9]]
+    for pool, block in zip(pools, blocks):
+        pool.touch([block])
     assert not scheduler.register_finished_partial_tail(
         request,
         ([7], [9]),
@@ -843,7 +853,7 @@ def test_finished_hybrid_tail_pins_full_pages_until_all_workers_finish():
     )
     assert [block.ref_cnt for block in blocks] == [2, 2]
     assert scheduler.request_finished(request, ([7], [9])) == (False, None)
-    pool.free_blocks(blocks)
+    mamba_pool.free_blocks(blocks)
     assert [block.ref_cnt for block in blocks] == [1, 1]
     assert scheduler.has_pending_push_work()
     metadata = scheduler.build_connector_meta(
@@ -975,7 +985,7 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
         runtime.create_worker_handle("tail", topology, descriptor), layout
     )
     pool = BlockPool(8, True, 4)
-    scheduler.bind_gpu_block_pool(pool)
+    scheduler.bind_gpu_block_pools((pool, pool))
     caches = {
         group.layer_names[0]: torch.zeros(
             (8, group.page_size_bytes), dtype=torch.uint8, device=device

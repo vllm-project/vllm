@@ -89,7 +89,7 @@ def _make_offloading_spec(
         extra_config={},
         engine_id="test-engine",
         model=OffloadingModelConfig(name="test-model", dtype="float32"),
-        cache=OffloadingCacheConfig(tokens_per_hash=16, blocks_per_chunk=1),
+        cache=OffloadingCacheConfig(tokens_per_hash=16, slabs_per_chunk=1),
         parallel=OffloadingParallelConfig(
             rank=rank,
             world_size=world_size,
@@ -105,7 +105,6 @@ def _make_offloading_spec(
         ),
         replicated_layout=replicated_layout,
     )
-    spec.blocks_per_chunk = 1
     spec.kv_events_config = OffloadingKVEventsConfig(
         enable_kv_cache_events=enable_kv_cache_events,
         self_describing_kv_events=False,

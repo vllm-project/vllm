@@ -805,9 +805,22 @@ class KVCacheManager:
             event.kv_cache_spec_sliding_window = sliding_window
         return events
 
-    def get_blocks(self, request_id: str) -> KVCacheBlocks:
-        """Get the blocks of a request."""
-        return self.create_kv_cache_blocks(self.coordinator.get_blocks(request_id))
+    def get_blocks(
+        self, request_id: str, num_tokens: int | None = None
+    ) -> KVCacheBlocks:
+        """Get the blocks of a request, only those that hold its first
+        `num_tokens` tokens if given: the rest of its last slab is left out."""
+        blocks = self.coordinator.get_blocks(request_id)
+        if num_tokens is not None:
+            blocks = tuple(
+                group_blocks[: cdiv(num_tokens, manager.block_size)]
+                if manager.kv_cache_group.blocks_per_slab > 1
+                else group_blocks
+                for group_blocks, manager in zip(
+                    blocks, self.coordinator.single_type_managers
+                )
+            )
+        return self.create_kv_cache_blocks(blocks)
 
     def get_block_ids(self, request_id: str) -> tuple[list[int], ...]:
         """Get the block ids of a request."""

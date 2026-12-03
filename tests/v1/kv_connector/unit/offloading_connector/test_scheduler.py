@@ -256,7 +256,7 @@ def test_swa_offload_window_covers_unaligned_hit(
         ),
         tokens_per_block=(256, 64, 8),
         tokens_per_hash=8,
-        blocks_per_chunk=4,
+        blocks_per_chunk=(4, 4, 4),
         offload_prompt_only=True,
         async_init=False,
         extra_config={},
@@ -349,6 +349,7 @@ def _make_partial_tail_scheduler(
     manager: OffloadingManager | None = None,
     change_config: Callable[[SchedulerOffloadConfig], SchedulerOffloadConfig]
     | None = None,
+    attention_blocks_per_slab: int = 1,
 ) -> OffloadingConnectorScheduler:
     vllm_config = _make_vllm_config(extra_config={"self_describing_kv_events": True})
     vllm_config.cache_config.prefix_match_unit = None if recurrent_only else 4
@@ -358,6 +359,9 @@ def _make_partial_tail_scheduler(
         enable_kv_cache_events=True, publisher="null"
     )
     kv_cache_config = _make_mamba_hybrid_kv_cache_config()
+    kv_cache_config.kv_cache_groups[0] = replace(
+        kv_cache_config.kv_cache_groups[0], blocks_per_slab=attention_blocks_per_slab
+    )
     # Core resolves fine-grained hits for this layout at prefix_match_unit.
     kv_cache_config.cache_hit_alignment_tokens = 4
     if recurrent_only:
@@ -686,8 +690,8 @@ def test_partial_tail_store_uses_attention_and_recurrent_cow_sources():
     assert src_spec.group_sizes == [1, 1]
     assert src_spec.block_indices == [1, 1]
     assert scheduler._block_id_to_pending_jobs == {
-        12: {job_id},
-        99: {job_id},
+        (1, 12): {job_id},
+        (1, 99): {job_id},
     }
     assert scheduler.config.supports_partial_tail
 
@@ -722,6 +726,32 @@ def test_partial_tail_store_uses_attention_and_recurrent_cow_sources():
     assert recurrent_event.parent_block_hash == maybe_convert_block_hash(
         request.block_hashes[5]
     )
+
+
+def test_partial_tail_store_covers_the_boundary_chunk():
+    """With two attention blocks per chunk, the tail at token 60 stores the
+    attention blocks of its chunk up to the boundary, and one recurrent state."""
+    scheduler = _make_partial_tail_scheduler(attention_blocks_per_slab=2)
+    _make_partial_tail_request(scheduler, num_tokens=62)
+    req_status = scheduler._req_status["req"]
+    req_status.group_states[0].block_ids[:] = [11, 12, 13, 14]
+    req_status.group_states[1].block_ids[:] = [0, 0, 0, 21]
+    _as_mock(scheduler.manager.prepare_store).side_effect = (
+        lambda keys, req_context, trigger: generate_store_output(keys)
+    )
+
+    output = SchedulerOutput.make_empty()
+    output.kv_connector_block_state = KVConnectorBlockState(
+        req_ids=set(),
+        resolve_block_ids={}.__getitem__,
+        boundary_state_offloads={"req": [(1, 99, 60)]},
+    )
+    [job] = _partial_tail_store_jobs(scheduler, output).values()
+
+    assert isinstance(job.src_spec, GPULoadStoreSpec)
+    assert job.src_spec.block_ids.tolist() == [13, 14, 99]
+    assert job.src_spec.group_sizes == [2, 1]
+    assert job.src_spec.block_indices == [2, 3]
 
 
 def test_aligned_boundary_store_uses_exact_source_with_partial_tail():
@@ -826,6 +856,36 @@ def test_aligned_boundary_store_flushes_before_block_reuse(reuse_kind):
     assert isinstance(meta, OffloadingConnectorMetadata)
 
     assert meta.jobs_to_flush == {job_id}
+
+
+@pytest.mark.parametrize(("attention_block_id", "flushed"), [(198, True), (99, False)])
+def test_store_fence_follows_slab_reuse_across_pools(attention_block_id, flushed):
+    """Attention holds two blocks per slab and the recurrent group one, so their
+    pools number blocks differently. A recurrent store from block 99 (slab 99) is
+    overwritten by attention block 198 (slab 99), not attention block 99."""
+    scheduler = _make_partial_tail_scheduler(attention_blocks_per_slab=2)
+    _make_partial_tail_request(scheduler)
+    _as_mock(scheduler.manager.prepare_store).side_effect = (
+        lambda keys, req_context, trigger: generate_store_output(keys)
+    )
+
+    output = SchedulerOutput.make_empty()
+    output.kv_connector_block_state = KVConnectorBlockState(
+        req_ids=set(),
+        resolve_block_ids={}.__getitem__,
+        boundary_state_offloads={"req": [(1, 99, 16)]},
+    )
+    meta = scheduler.build_connector_meta(output)
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    [job_id] = meta.store_jobs
+
+    output = SchedulerOutput.make_empty()
+    output.scheduled_cached_reqs.req_ids = ["req"]
+    output.scheduled_cached_reqs.new_block_ids = [([attention_block_id], [])]
+    meta = scheduler.build_connector_meta(output)
+    assert isinstance(meta, OffloadingConnectorMetadata)
+
+    assert meta.jobs_to_flush == ({job_id} if flushed else set())
 
 
 def _make_dcp_shaped_hybrid_scheduler(
@@ -1042,7 +1102,10 @@ def test_partial_tail_store_addresses_each_group_block_size_under_dcp():
     assert src_spec.block_ids.tolist() == [12, 99]
     assert src_spec.group_sizes == [1, 1]
     assert src_spec.block_indices == [1, 2]
-    assert scheduler._block_id_to_pending_jobs == {12: {job_id}, 99: {job_id}}
+    assert scheduler._block_id_to_pending_jobs == {
+        (1, 12): {job_id},
+        (1, 99): {job_id},
+    }
     keys = scheduler._job_statuses[job_id].keys
     assert {get_offload_group_idx(k) for k in keys} == {0, 1}
     assert {get_offload_block_hash(k) for k in keys} == {b"h10"}
@@ -5191,7 +5254,7 @@ def test_hisparse_host_block_id_does_not_flush_gpu_store(async_scheduling):
     scheduler.finish_requests(request_a.request_id, RequestStatus.FINISHED_STOPPED)
     output = scheduler.schedule()
     scheduler.update_from_output(output, create_model_runner_output(scheduler.running))
-    assert jobs <= offloading._block_id_to_pending_jobs[gpu_block_id]
+    assert jobs <= offloading._block_id_to_pending_jobs[(1, gpu_block_id)]
 
     request_b = create_request(
         request_id=2, num_tokens=4, common_prefix_len=0, block_size=4

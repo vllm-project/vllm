@@ -5,6 +5,7 @@
 import contextlib
 import os
 import uuid
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -49,7 +50,7 @@ class GDSOffloadingWorker(ThreadPoolFSWorker):
     def __init__(
         self,
         file_mapper: FileMapper,
-        blocks_per_file: int,
+        blocks_per_file: Sequence[int],
         device: torch.device,
         kv_caches: CanonicalKVCaches,
         root_dir: str,

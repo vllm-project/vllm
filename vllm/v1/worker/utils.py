@@ -201,6 +201,8 @@ class KVBlockZeroer:
             seg_block_strides,
             seg_page_sizes,
         ) in segments.items():
+            if not seg_addrs:
+                continue
             max_page_size_el = max(seg_page_sizes)
             blk_size = min(1 << (max_page_size_el - 1).bit_length(), 1024)
             self._meta[group_id] = (

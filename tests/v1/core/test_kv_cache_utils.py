@@ -1717,6 +1717,9 @@ def test_dcp_target_allocates_replicated_draft_independently(
     assert [len(group) for group in blocks.blocks] == [
         round_up(blocks, g.blocks_per_slab) for blocks, g in zip((2, 5), groups)
     ]
+    # A connector is handed only the blocks that hold the request's tokens.
+    token_blocks = manager.get_blocks(request.request_id, 65).blocks
+    assert [len(group) for group in token_blocks] == [2, 5]
     manager.cache_blocks(request, 64)
     cached_request = make_request(
         "cached-draft", [1] * 65, block_size=16, hash_fn=sha256
@@ -2233,19 +2236,6 @@ def test_prefix_match_unit_allows_supported_and_fallback_unset(
         kv_cache_config, vllm_config, scheduler_bs, hash_bs
     )
     assert (scheduler_bs, hash_bs, hit_align) == expected
-
-
-def test_partial_hits_reject_several_blocks_per_slab():
-    """A hit that ends inside a block is copied on write, one block per slab."""
-    kv_cache_config = _hybrid_prefix_match_config(1024, 8192, None, 1)
-    groups = kv_cache_config.kv_cache_groups
-    groups[0] = replace(groups[0], blocks_per_slab=2)
-    vllm_config = VllmConfig(
-        cache_config=CacheConfig(enable_prefix_caching=True, prefix_match_unit=128)
-    )
-
-    with pytest.raises(ValueError, match="several blocks per slab"):
-        kv_cache_utils.resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
 
 
 def _swa_mla_spec(head_size=576):

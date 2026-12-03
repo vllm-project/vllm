@@ -19,6 +19,7 @@ from vllm.v1.core.kv_cache_config_builder import (
 )
 from vllm.v1.core.kv_cache_utils import (
     _kv_cache_device_name,
+    is_mamba_group,
     update_kv_cache_capacity,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -288,14 +289,9 @@ def _assign_slabs(
     held = [
         group.max_allocated_blocks_per_request(vllm_config) for group in kv_cache_groups
     ]
-    # A request of these managers can hold blocks beyond the ones it uses. A
-    # block of several hash units can be hit in part and copied, by slab id.
-    hash_block_size = vllm_config.cache_config.prefix_match_unit or math.gcd(
-        *(group.block_size for group in kv_cache_groups if group.prefix_cacheable)
-    )
+    # A request of these managers can hold blocks beyond the ones it uses.
     slabbed = [
         issubclass(group.manager_cls, (FullAttentionManager, SlidingWindowManager))
-        and group.block_size == hash_block_size
         for group in kv_cache_groups
     ]
 
@@ -1104,17 +1100,29 @@ def resolve_mamba_block_size(
     """Mamba block size for every worker's prefix-caching Mamba specs, or None if
     the workers already agree.
 
-    Each worker sizes its Mamba blocks from the attention layers it holds, which
-    a pipeline stage may lack, but the scheduler aligns every Mamba group to one
-    size. The result is the largest size that every attention block size of the
+    Without `prefix_match_unit`, a hybrid model's Mamba block holds the tokens
+    of a slab of each other group's blocks. Otherwise, as each worker sizes its
+    Mamba blocks from the attention layers it holds, which a pipeline stage may
+    lack, the result is the largest size that every attention block size of the
     model is a multiple of.
     """
-    if not vllm_config.cache_config.enable_prefix_caching:
+    cache_config = vllm_config.cache_config
+    if not cache_config.enable_prefix_caching:
         return None
     configs = [lc for worker in layer_configs for lc in worker.values()]
     mamba_sizes = {
         lc.spec.block_size for lc in configs if isinstance(lc.spec, MambaSpec)
     }
+    if vllm_config.model_config.is_hybrid and cache_config.prefix_match_unit is None:
+        # Mirrors main's default hit granularity for hybrids; TODO: revisit.
+        size = math.lcm(
+            *(
+                group.block_size * group.blocks_per_slab
+                for group in get_global_kv_cache_groups(vllm_config, layer_configs)
+                if group.prefix_cacheable and not is_mamba_group(group)
+            )
+        )
+        return None if mamba_sizes == {size} else size
     if len(mamba_sizes) <= 1:
         return None
     return math.gcd(
