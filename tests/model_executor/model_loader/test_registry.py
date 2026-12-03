@@ -219,3 +219,63 @@ def test_custom_loader_reload_reaches_the_loader_that_loaded_the_model(monkeypat
     )
 
     assert loader.reloaded is model
+
+
+def test_bind_weight_version_and_engine_core_init():
+    from types import SimpleNamespace
+
+    from vllm.model_executor.model_loader.base_loader import (
+        bind_weight_version,
+        get_bound_weight_version,
+        unbind_model_loader,
+    )
+    from vllm.v1.engine.core import EngineCore
+
+    target_model = nn.Linear(2, 2)
+    draft_model = nn.Linear(2, 2)
+    assert get_bound_weight_version(None) is None
+    assert get_bound_weight_version(target_model) is None
+
+    bind_weight_version(target_model, "step-42")
+    assert get_bound_weight_version(target_model) == "step-42"
+    assert get_bound_weight_version(draft_model) is None
+
+    def _make_stub_core(load_format: str, rpc_fn):
+        core = SimpleNamespace(
+            vllm_config=SimpleNamespace(
+                load_config=LoadConfig(load_format=load_format),
+                weight_transfer_config=None,
+            ),
+            _weight_version="default",
+            collective_rpc=rpc_fn,
+        )
+        EngineCore._init_weight_version(core)  # type: ignore[arg-type]
+        return core._weight_version
+
+    # Standard static load_format without weight_transfer_config skips RPC.
+    assert (
+        _make_stub_core("auto", lambda *_a, **_kw: pytest.fail("unexpected RPC"))
+        == "default"
+    )
+
+    # Custom load_format queries workers via WorkerBase.apply_model.
+    assert (
+        _make_stub_core(
+            "modelexpress",
+            lambda method, args=(): (
+                [args[0](target_model), "step-42"]
+                if method == "apply_model"
+                else pytest.fail(f"unexpected method {method}")
+            ),
+        )
+        == "step-42"
+    )
+    assert _make_stub_core("modelexpress", lambda *_a, **_kw: [None, None]) == "default"
+
+    with pytest.raises(RuntimeError, match="inconsistent initial weight versions"):
+        _make_stub_core("modelexpress", lambda *_a, **_kw: ["step-42", "step-41"])
+    with pytest.raises(RuntimeError, match="inconsistent initial weight versions"):
+        _make_stub_core("modelexpress", lambda *_a, **_kw: ["step-42", None])
+
+    unbind_model_loader(target_model)
+    assert get_bound_weight_version(target_model) is None

@@ -210,6 +210,20 @@ def unbind_model_loader(model: nn.Module | None) -> None:
     model keeps the entry, and so the model, alive until this is called."""
     if model is not None:
         _MODEL_LOADERS.pop(model, None)
+        _MODEL_WEIGHT_VERSIONS.pop(model, None)
+
+
+_MODEL_WEIGHT_VERSIONS: WeakKeyDictionary[nn.Module, str] = WeakKeyDictionary()
+
+
+def bind_weight_version(model: nn.Module, weight_version: str) -> None:
+    """Record `weight_version` as the weight version loaded into `model`."""
+    _MODEL_WEIGHT_VERSIONS[model] = weight_version
+
+
+def get_bound_weight_version(model: nn.Module | None) -> str | None:
+    """Return the weight version recorded for `model`, if any."""
+    return None if model is None else _MODEL_WEIGHT_VERSIONS.get(model)
 
 
 def log_model_inspection(model: nn.Module) -> None:

@@ -40,6 +40,7 @@ from vllm.exceptions import VLLMValidationError
 from vllm.logger import configure_logging, init_logger
 from vllm.logging_utils.dump_input import dump_engine_exception
 from vllm.lora.request import LoRARequest
+from vllm.model_executor.model_loader.base_loader import get_bound_weight_version
 from vllm.multimodal.cache import (
     MultiModalCacheMissError,
     engine_receiver_cache_from_config,
@@ -178,6 +179,7 @@ class EngineCore:
                 self._eep_scale_up_before_kv_init()
 
             measure_encoder_output_widths(vllm_config, self.collective_rpc)
+            self._init_weight_version()
 
             # Setup KV Caches and update CacheConfig after profiling.
             kv_cache_config = self._initialize_kv_caches(vllm_config)
@@ -1290,6 +1292,24 @@ class EngineCore:
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
         return self.model_executor.collective_rpc(method, timeout, args, kwargs)
+
+    def _init_weight_version(self) -> None:
+        load_config = getattr(self.vllm_config, "load_config", None)
+        load_format = getattr(load_config, "load_format", "auto")
+        if getattr(self.vllm_config, "weight_transfer_config", None) is None and (
+            load_format in ("auto", "hf", "pt", "safetensors", "dummy")
+        ):
+            return
+        versions: list[str | None] = self.collective_rpc(
+            "apply_model", args=(get_bound_weight_version,)
+        )
+        if not any(versions):
+            return
+        if len(set(versions)) != 1 or not isinstance(versions[0], str):
+            raise RuntimeError(
+                f"Workers loaded inconsistent initial weight versions: {versions}"
+            )
+        self._weight_version = versions[0]
 
     def set_weight_version(self, weight_version: str) -> None:
         self._weight_version = weight_version
