@@ -268,7 +268,7 @@ vllm serve amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
 The language-model head (`ParallelLMHead`) projects hidden states onto the vocabulary. Both the base language modeling head and draft-only head online quantization are supported:
 
 - `--quantization-config.lm_head` quantizes **only the base model language modeling head**, not any tied weight (draft lm head, input embedding).
-- `--quantization-config.draft_lm_head` quantizes **only the draft language modeling head**. It gives a supported Model Runner V2 drafter (EAGLE, MTP, or DSpark) a copy of the base head if necessary. The base model head and any tied input embeddings stay unchanged.
+- `--quantization-config.draft_lm_head` quantizes **only the draft language modeling head**. It gives a supported Model Runner V2 drafter (EAGLE, MTP, or DSpark) that shares the base head a private copy. The base head and any tied input embeddings stay unchanged. Muse Spark DSpark builds its own head and only accepts the legacy option.
 
 Quantize the target head of a checkpoint that leaves it in BF16:
 
@@ -299,15 +299,16 @@ Supported base model lm-head recipes:
 | Recipe | Notes |
 | ------ | ----- |
 | `fp8_per_channel` | Per-channel FP8 weights with per-token FP8 activations. |
-| `{"weight":"fp8_per_channel_static","activation":null}` | Weight-only FP8, requires an FP8 W8A16 backend. |
+| `{"weight":"fp8_per_channel_static","activation":null}` | Weight-only FP8, requires a CUDA or XPU FP8 W8A16 backend. Use `fp8_per_channel` on ROCm. |
 | `{"weight":"int4_per_group_32_asym"}` | Weight-only INT4. Requires a compatible W4A16 kernel. |
 
 Supported draft lm-head recipes:
 
 | Recipe | Notes |
-| ------ | ----------- | ---------- | ----- |
-| `fp8_per_channel` | Per-channel FP8 weights with per-token FP8 activations. |
-| `nvfp4_weight_only` | Weight-only NVFP4. |
+| ------ | ----- |
+| `fp8_per_channel` | Per-channel FP8 weights with per-token FP8 activations. Requires an FP8 GEMM backend; on CUDA, SM89 or newer. |
+| `nvfp4_weight_only` | Weight-only NVFP4. Requires a compatible W4A16 kernel. |
+| `{"weight":"int4_per_group_32_asym"}` | Weight-only INT4. Requires a compatible W4A16 kernel. |
 
 **The `linear` and `moe` fields do not select either head.**
 
@@ -316,13 +317,13 @@ Supported draft lm-head recipes:
     (`"fp8"`, `"nvfp4"`) still works as an alternative to
     `--quantization-config.draft_lm_head`. Use one or the other, not both.
     - A private draft copy requires the original FP16/BF16 checkpoint weights. When both role fields are set, each head is quantized independently from those weights. Requantizing a head that is already quantized in the checkpoint is not supported.
-    - Weight reload of online-quantized lm-head is unsupported for now.
+    - Weight reload and RL weight updates are unsupported for a tied online-quantized verifier head or when the drafter uses a separate source from an online-quantized verifier. Private draft copies do not support direct reload.
 
 !!! warning
     A lm_head tied to the input embeddings (e.g. small Qwen3 and Gemma models)
     keeps the embeddings' fp16/bf16 weight and adds a quantized lm head copy. It reduces the weight bytes read per decode step, but
     increases memory instead of saving it; the extra size is logged at load.
-    The other online methods reject a tied lm_head.
+    The other online methods reject a tied lm_head. Quantizing only the verifier also adds memory when a sharing drafter keeps the original FP16/BF16 head.
 
 ### Separate Schemes for Dense and MoE Layers
 

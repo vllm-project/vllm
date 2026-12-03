@@ -79,7 +79,7 @@ def reload_weights(
         )
         return
 
-    check_lm_head_weight_reload(vllm_config)
+    check_lm_head_weight_reload(model)
     if not is_checkpoint_format:
         logger.warning(
             "Reloading from disk means that weights will be in checkpoint format. "
@@ -123,7 +123,7 @@ def reload_weights_from_iterator(
     is_checkpoint_format: bool,
 ) -> None:
     """Reload a model's weights in place from `(name, tensor)` pairs."""
-    check_lm_head_weight_reload(vllm_config)
+    check_lm_head_weight_reload(model)
     model_config = vllm_config.model_config
     load_config = vllm_config.load_config
     weights_to_load = {

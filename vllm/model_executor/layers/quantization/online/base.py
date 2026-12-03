@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -100,6 +100,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
 logger = init_logger(__name__)
 
 _verify_head_suppressed = ContextVar["OnlineQuantizationConfig | None"](
@@ -109,10 +112,14 @@ _verify_head_suppressed = ContextVar["OnlineQuantizationConfig | None"](
 
 @contextmanager
 def suppress_verify_head_quantization(
-    config: "OnlineQuantizationConfig | None",
+    vllm_config: "VllmConfig",
 ) -> Iterator[None]:
     """Do not apply the target's head recipes when constructing a drafter."""
-    token = _verify_head_suppressed.set(config)
+    from vllm.model_executor.model_loader.base_loader import (
+        _get_online_quantization_config,
+    )
+
+    token = _verify_head_suppressed.set(_get_online_quantization_config(vllm_config))
     try:
         yield
     finally:

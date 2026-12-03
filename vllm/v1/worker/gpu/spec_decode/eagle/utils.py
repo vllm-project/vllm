@@ -79,17 +79,18 @@ def share_target_lm_head(
             )
         return None
     head = source_head
-    if quantization is not None:
-        if original_head is None:
-            head = quantized_lm_head_copy(source_head, quantization)
-        else:
-            # Both heads are now quantized from the same checkpoint weights.
-            # Reload is unsupported; the full-precision shard is not needed.
+    if original_head is not None:
+        assert target_lm_head is not None
+        if quantization is not None:
             head = quantized_lm_head_copy(
                 original_head, quantization, retain_source=False
             )
-            assert target_lm_head is not None
             discard_unquantized_draft_head(target_lm_head)
+        # Reloading either model cannot refresh the draft from this source.
+        target_lm_head.lm_head_has_separate_draft_source = True
+        head.lm_head_has_separate_draft_source = True
+    elif quantization is not None:
+        head = quantized_lm_head_copy(source_head, quantization)
     if draft_lm_head is not None:
         del draft_model.lm_head
     draft_model.lm_head = head
@@ -142,9 +143,6 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
     from vllm.model_executor.layers.quantization.online.base import (
         suppress_verify_head_quantization,
     )
-    from vllm.model_executor.model_loader.base_loader import (
-        _get_online_quantization_config,
-    )
 
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
@@ -156,10 +154,7 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
     draft_load_config = get_draft_load_config(vllm_config)
     if draft_load_config is not vllm_config.load_config:
         vllm_config = replace(vllm_config, load_config=draft_load_config)
-    with (
-        set_model_tag("eagle_head"),
-        suppress_verify_head_quantization(_get_online_quantization_config(vllm_config)),
-    ):
+    with set_model_tag("eagle_head"), suppress_verify_head_quantization(vllm_config):
         eagle_model = get_model(
             vllm_config=vllm_config, model_config=draft_model_config
         )

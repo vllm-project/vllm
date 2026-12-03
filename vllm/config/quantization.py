@@ -6,7 +6,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import field
-from typing import Annotated, Any, TypedDict, cast
+from typing import Annotated, Any, cast
 
 import regex as re
 from pydantic import (
@@ -413,13 +413,6 @@ def resolve_quantization_config(
     return merge_quantization_config(base, quantization_config)
 
 
-class _RoleSpecs(TypedDict, total=False):
-    linear: QuantSpec | None
-    moe: QuantSpec | None
-    lm_head: QuantSpec | None
-    draft_lm_head: QuantSpec | None
-
-
 def merge_quantization_config(
     base: QuantizationConfigArgs, override: QuantizationConfigArgs | None
 ) -> QuantizationConfigArgs:
@@ -450,14 +443,11 @@ def merge_quantization_config(
             | {name: getattr(override_spec, name) for name in override_spec.fields_set}
         )
 
-    roles = cast(
-        _RoleSpecs,
-        {
-            name: merge_spec(getattr(base, name), getattr(override, name))
-            for name in _ROLE_FIELDS
-            if name in base.fields_set or name in override.fields_set
-        },
-    )
+    roles: dict[str, Any] = {
+        name: merge_spec(getattr(base, name), getattr(override, name))
+        for name in _ROLE_FIELDS
+        if name in base.fields_set or name in override.fields_set
+    }
     return QuantizationConfigArgs(
         ignore=override.ignore or base.ignore,
         targets=override.targets if override.targets is not None else base.targets,

@@ -720,7 +720,6 @@ class Worker(WorkerBase):
         weights_path: str | None = None,
         is_checkpoint_format: bool = True,
     ) -> None:
-        check_lm_head_weight_reload(self.vllm_config)
         # Kernel-format weights are copied into place, needing no room.
         kv_cache_loan = (
             kv_cache_lent_for_weight_update(
@@ -1783,7 +1782,6 @@ class Worker(WorkerBase):
             self._start_weight_update(is_draft=True)
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
-        check_lm_head_weight_reload(self.vllm_config)
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
 
@@ -1810,6 +1808,9 @@ class Worker(WorkerBase):
             )
 
         draft_model = self.get_draft_model() if is_draft else None
+        model = draft_model if is_draft else self.get_model()
+        if model is not None:
+            check_lm_head_weight_reload(model)
         try:
             if is_draft:
                 self._set_draft_weight_update_target()
@@ -1831,7 +1832,7 @@ class Worker(WorkerBase):
         self._weight_update_kv_cache_loan.enter_context(
             kv_cache_lent_for_weight_update(
                 getattr(self.model_runner, "extensible_kv_cache", None),
-                draft_model or self.model_runner.get_model(),
+                model if model is not None else self.get_model(),
                 reclaimable=self._kv_cache_reclaimable,
                 fail_if_short=False,
             )

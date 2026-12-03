@@ -17,9 +17,6 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
     from vllm.model_executor.layers.quantization.online.base import (
         suppress_verify_head_quantization,
     )
-    from vllm.model_executor.model_loader.base_loader import (
-        _get_online_quantization_config,
-    )
     from vllm.model_executor.models.qwen3_dflash import (
         dflash_has_any_non_causal,
     )
@@ -49,9 +46,7 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
     draft_vllm_config = speculative_config.apply_draft_eplb_overrides(draft_vllm_config)
     with (
         set_model_tag("dflash_head"),
-        suppress_verify_head_quantization(
-            _get_online_quantization_config(draft_vllm_config)
-        ),
+        suppress_verify_head_quantization(draft_vllm_config),
     ):
         dflash_model = get_model(
             vllm_config=draft_vllm_config, model_config=draft_model_config

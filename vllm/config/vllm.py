@@ -1333,30 +1333,32 @@ class VllmConfig:
                 "context parallelism (DCP/PCP > 1)."
             )
 
-    def _verify_draft_lm_head_config(self) -> None:
-        from vllm.config.quantization import (
-            DRAFT_LM_HEAD_PREFIX,
-            QuantizationConfigArgs,
-        )
+    def verify_draft_lm_head_config(self, source: str | None = None) -> None:
+        if source is None:
+            from vllm.config.quantization import (
+                DRAFT_LM_HEAD_PREFIX,
+                QuantizationConfigArgs,
+            )
 
-        args = self.model_config.quantization_config if self.model_config else None
-        if not isinstance(args, QuantizationConfigArgs) or (
-            args.draft_lm_head is None
-            and DRAFT_LM_HEAD_PREFIX not in (args.targets or {})
-        ):
-            return
+            args = self.model_config.quantization_config if self.model_config else None
+            if not isinstance(args, QuantizationConfigArgs):
+                return
+            # Other patterns may select the verifier too; defer to load time.
+            target = (args.targets or {}).get(DRAFT_LM_HEAD_PREFIX)
+            if args.draft_lm_head is not None:
+                source = "quantization_config.draft_lm_head"
+            elif isinstance(target, str) or (target is not None and target.weight):
+                source = f"quantization_config.targets[{DRAFT_LM_HEAD_PREFIX!r}]"
+            else:
+                return
         spec = self.speculative_config
         if spec is None:
             raise ValueError(
                 "Draft lm_head quantization requires speculative decoding."
             )
-        if (
-            args.draft_lm_head is not None
-            and spec.draft_lm_head_quantization is not None
-        ):
+        if spec.draft_lm_head_quantization is not None:
             raise ValueError(
-                "draft_lm_head_quantization and quantization_config.draft_lm_head "
-                "are mutually exclusive."
+                f"draft_lm_head_quantization and {source} are mutually exclusive."
             )
         if "draft_lm_head_quantization" not in spec.speculator_config.supported_options:
             raise ValueError(
@@ -1774,7 +1776,7 @@ class VllmConfig:
             self.quant_config = VllmConfig._get_quantization_config(
                 self.model_config, self.load_config
             )
-        self._verify_draft_lm_head_config()
+        self.verify_draft_lm_head_config()
         self._verify_direct_reload_compat()
 
         # "dummy" reads no weights at all, and the sharded formats read a vLLM

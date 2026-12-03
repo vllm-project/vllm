@@ -299,7 +299,7 @@ def _recipe_copy_spec(
     return LMHeadCopySpec(method_cls, spec.activation, name or str(recipe))
 
 
-def _legacy_recipe(quantization: str) -> "QuantSpec":
+def _legacy_copy_spec(quantization: str) -> LMHeadCopySpec:
     from vllm.config.quantization import _ONLINE_SHORTHANDS
 
     shorthand = _DRAFT_LM_HEAD_ALIASES.get(quantization)
@@ -310,13 +310,7 @@ def _legacy_recipe(quantization: str) -> "QuantSpec":
         )
     recipe = _ONLINE_SHORTHANDS[shorthand].linear
     assert recipe is not None
-    return recipe
-
-
-def _legacy_copy_spec(quantization: str) -> LMHeadCopySpec:
-    return _recipe_copy_spec(
-        _legacy_recipe(quantization), "draft_lm_head_quantization", quantization
-    )
+    return _recipe_copy_spec(recipe, "draft_lm_head_quantization", quantization)
 
 
 def resolve_draft_lm_head_copy(
@@ -362,12 +356,11 @@ def resolve_draft_lm_head_copy(
     if request is None:
         if alias_name is None or quantizes_own_lm_head:
             return None  # An own-head loader handles the legacy option itself.
-        request = ("draft_lm_head_quantization", _legacy_recipe(alias_name), alias_name)
+        source = "draft_lm_head_quantization"
+        spec = _legacy_copy_spec(alias_name)
     else:
-        if alias_name is not None:
-            raise ValueError(
-                f"draft_lm_head_quantization and {request[0]} are mutually exclusive."
-            )
+        source, recipe, name = request
+        vllm_config.verify_draft_lm_head_config(source)
         if quantizes_own_lm_head:
             raise NotImplementedError(
                 "This drafter builds its own quantized lm_head; use "
@@ -376,9 +369,8 @@ def resolve_draft_lm_head_copy(
         if args.draft_lm_head is not None and should_ignore_layer(
             DRAFT_LM_HEAD_PREFIX, args.ignore, use_fnmatch=True
         ):
-            raise ValueError(f"{request[0]} conflicts with quantization_config.ignore.")
-    source, recipe, name = request
-    spec = _recipe_copy_spec(recipe, source, name)
+            raise ValueError(f"{source} conflicts with quantization_config.ignore.")
+        spec = _recipe_copy_spec(recipe, source, name)
     if envs.VLLM_RELOAD_MODE == "direct" or target_reloads_directly:
         raise NotImplementedError(
             f"{source}: a quantized draft lm_head copy does not support direct "
@@ -402,26 +394,16 @@ def resolve_draft_lm_head_copy(
     return spec
 
 
-def check_lm_head_weight_reload(config: "VllmConfig") -> None:
-    """Reject online LM-head weight updates before starting a reload session."""
-    model_config = getattr(config, "model_config", None)
-    args = getattr(model_config, "quantization_config", None)
-    spec = getattr(config, "speculative_config", None)
-    if getattr(spec, "draft_lm_head_quantization", None) is not None or (
-        isinstance(args, QuantizationConfigArgs)
-        and (
-            args.lm_head is not None
-            or args.draft_lm_head is not None
-            or any(
-                "lm_head" in pattern
-                and (isinstance(recipe, str) or recipe.weight is not None)
-                for pattern, recipe in (args.targets or {}).items()
-            )
-        )
+def check_lm_head_weight_reload(model: Module) -> None:
+    """Reject reloads that would leave a head derived from stale weights."""
+    if any(
+        getattr(layer, "online_lm_head_tied_weight", False)
+        or getattr(layer, "lm_head_has_separate_draft_source", False)
+        for layer in model.modules()
     ):
         raise NotImplementedError(
-            "Weight reload is not supported with online lm_head or draft_lm_head "
-            "quantization. Restart the model to load new weights."
+            "Weight reload is not supported with an online-quantized tied lm_head "
+            "or a separate draft source. Restart the model to load new weights."
         )
 
 
