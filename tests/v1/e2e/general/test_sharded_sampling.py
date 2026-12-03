@@ -12,6 +12,8 @@ sets the GEMM reduction order and can make near-ties flip. A real sharding
 bug — rows routed to the wrong request, misaligned gathers — produces
 many-nats divergence and scrambled top-k sets."""
 
+import json
+
 import pytest
 import torch
 
@@ -22,6 +24,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
 )
 from vllm.logprobs import Logprob, LogprobsOnePosition
+from vllm.platforms import current_platform
 
 MODEL = "meta-llama/Llama-3.2-1B-Instruct"
 GPT_OSS_MODEL = "trl-internal-testing/tiny-GptOssForCausalLM"
@@ -335,3 +338,38 @@ def test_sharded_sampling_outputs_match(
 
     expected_params = sampling_params + sampling_params[::-1]
     _assert_outputs_match(ref_outputs, shard_outputs, expected_params)
+
+
+@pytest.mark.skipif(current_platform.is_rocm(), reason="Inkling2 has no ROCm backend")
+@multi_gpu_test(num_gpus=2)
+def test_inkling2_sharded_sampling_outputs_match(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+):
+    """Inkling2 (random weights) samples the same with batch sharding."""
+    from tests.models.inkling2.test_model import TINY_CONFIG
+
+    _configure_test_environment(monkeypatch)
+    (tmp_path / "config.json").write_text(json.dumps(TINY_CONFIG))
+    prompts = [
+        {"prompt_token_ids": list(range(2 + 100 * i, 10 + 100 * i + i))}
+        for i in range(len(PROMPTS))
+    ]
+    sampling_params = _sampling_params(len(prompts))
+    ref_outputs, shard_outputs = (
+        _generate(
+            disable_sharding=disable_sharding,
+            model=str(tmp_path),
+            prompts=prompts,
+            sampling_params=sampling_params,
+            revision=None,
+            model_impl="auto",
+            load_format="dummy",
+            skip_tokenizer_init=True,
+            tokenizer_mode="hf",
+            limit_mm_per_prompt={"image": 0},
+        )
+        for disable_sharding in (True, False)
+    )
+    _assert_outputs_match(
+        ref_outputs, shard_outputs, sampling_params + sampling_params[::-1]
+    )
