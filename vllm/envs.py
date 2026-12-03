@@ -256,6 +256,11 @@ if TYPE_CHECKING:
     # Numerical results are wrong when this disagrees with the checkpoint.
     VLLM_KIMI_K3_MEGA_MOE_FORCE_ACTIVATION: str = ""
     VLLM_KIMI_K3_MEGA_MOE_PDL: bool = True
+    # Diagnostic/perf experiment: carry the PP sampled-token broadcast over the
+    # gloo (CPU) group instead of NCCL, so the wait occupies no SM. The NCCL
+    # broadcast parks one CTA on an SM for as long as the peer takes to produce
+    # the tokens, which costs a full-device grid sync one of its SMs.
+    VLLM_PP_SAMPLED_BROADCAST_CPU: bool = False
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
@@ -1820,6 +1825,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ).strip(),
     "VLLM_KIMI_K3_MEGA_MOE_PDL": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_MEGA_MOE_PDL", "1"))
+    ),
+    "VLLM_PP_SAMPLED_BROADCAST_CPU": lambda: bool(
+        int(os.getenv("VLLM_PP_SAMPLED_BROADCAST_CPU", "0"))
     ),
     # Step5 SP dense/shared MLPs: opt into TP-sharded weights with AG/RS
     # instead of replicated weights and local-token computation.

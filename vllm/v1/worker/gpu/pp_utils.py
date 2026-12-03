@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pipeline Parallelism utils for V2 Model Runner."""
 
+import queue
+import threading
 from collections import deque
 from dataclasses import dataclass
 
@@ -10,10 +12,13 @@ import torch
 
 import vllm.envs as envs
 from vllm.distributed.parallel_state import get_pp_group
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.input_batch import InputBatch
+
+logger = init_logger(__name__)
 
 PP_POSITIONS_KEY = "pp_positions"
 
@@ -22,7 +27,7 @@ PP_POSITIONS_KEY = "pp_positions"
 class PendingRecv:
     """Per-step slot data for a deferred postprocess on the main stream."""
 
-    event: torch.cuda.Event
+    event: torch.cuda.Event | None
 
     sampled_tokens: torch.Tensor  # [num_reqs, sample_len]
     num_sampled: torch.Tensor  # [num_reqs]
@@ -35,6 +40,188 @@ class PendingRecv:
     # detect requests aborted since then.
     gen_at_receive_np: np.ndarray  # [num_reqs]
     draft_tokens: torch.Tensor | None = None  # [num_reqs, num_speculative_steps]
+    # Set instead of `event` when the broadcast travelled over gloo.
+    cpu_recv: "_CpuRecv | None" = None
+
+
+class _CpuRecv:
+    """One in-flight gloo broadcast, filled in by the relay's recv thread."""
+
+    __slots__ = ("enqueued", "event", "error")
+
+    def __init__(self) -> None:
+        self.enqueued = threading.Event()
+        self.event = torch.cuda.Event()
+        self.error: BaseException | None = None
+
+    def wait_enqueued(self) -> None:
+        """Block until the H2D copy is on the stream, so `event` is recordable.
+        Only the enqueue is waited on; the copy itself stays a GPU-side
+        dependency of the consuming stream."""
+        self.enqueued.wait()
+        if self.error is not None:
+            raise self.error
+
+
+class _CpuSampledRelay:
+    """Carries the PP sampled-token broadcast over gloo instead of NCCL.
+
+    A NCCL broadcast leaves one CTA resident on an SM until the peer produces
+    the tokens, which under PP decode is most of a step. A kernel that needs
+    every SM at once -- MegaMoE's `grid_sync` over `num_sms` CTAs at one CTA per
+    SM -- cannot become resident while that SM is held, so the two pipeline
+    microbatches serialize. Gloo occupies no SM at all, and the payload is a few
+    KB that is only consumed `pp_size` steps later, so a worker thread hides its
+    latency and the enqueue stays off the calling thread.
+    """
+
+    def __init__(
+        self,
+        group,
+        src_rank: int,
+        device: torch.device,
+        max_num_reqs: int,
+        max_sample_len: int,
+        pool_depth: int,
+    ) -> None:
+        self.group = group
+        self.src_rank = src_rank
+        self.device = device
+        self.stream = torch.cuda.Stream(device)
+        self.max_bytes = self._nbytes(max_num_reqs, max_sample_len)
+        self._free = deque(
+            torch.empty(self.max_bytes, dtype=torch.uint8, pin_memory=True)
+            for _ in range(max(2, pool_depth))
+        )
+        self._free_lock = threading.Condition()
+        # A PP rank either only sends (the last stage) or only receives, so one
+        # worker thread keeps the collectives on `group` strictly ordered.
+        self.tasks: queue.Queue = queue.Queue()
+        self.error: BaseException | None = None
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    @staticmethod
+    def _nbytes(num_reqs: int, sample_len: int) -> int:
+        return num_reqs * sample_len * 8 + 2 * num_reqs * 4
+
+    def _pack(self, buf: torch.Tensor, num_reqs: int, sample_len: int):
+        """Split `buf` into the three fields, laid out back to back. Both sides
+        pack identically, which is what lets them agree on the broadcast length
+        without exchanging it -- as the NCCL path already relies on."""
+        end = self._nbytes(num_reqs, sample_len)
+        sampled = buf[: num_reqs * sample_len * 8].view(torch.int64)
+        rest = buf[num_reqs * sample_len * 8 : end].view(torch.int32)
+        return (
+            sampled.view(num_reqs, sample_len),
+            rest[:num_reqs],
+            rest[num_reqs:],
+            end,
+        )
+
+    def _acquire(self) -> torch.Tensor:
+        with self._free_lock:
+            while not self._free:
+                self._free_lock.wait(1.0)
+                if self.error is not None:
+                    raise self.error
+            return self._free.popleft()
+
+    def _release(self, buf: torch.Tensor) -> None:
+        with self._free_lock:
+            self._free.append(buf)
+            self._free_lock.notify()
+
+    def _serve(self) -> None:
+        # Stream and device selection are thread-local.
+        torch.accelerator.set_device_index(self.device.index)
+        while True:
+            task = self.tasks.get()
+            if task is None:
+                return
+            try:
+                # The caller allocates the device buffers under inference mode,
+                # so writing them from this thread needs it too.
+                with torch.inference_mode():
+                    task()
+            except BaseException as e:  # noqa: BLE001 - surfaced at consume
+                self.error = e
+
+    def post_send(
+        self,
+        sampled_tokens: torch.Tensor,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        main_stream: torch.cuda.Stream,
+    ) -> None:
+        if self.error is not None:
+            raise self.error
+        num_reqs, sample_len = sampled_tokens.shape
+        assert sampled_tokens.dtype == torch.int64
+        assert num_sampled.dtype == num_rejected.dtype == torch.int32
+        buf = self._acquire()
+        dst_sampled, dst_sampled_n, dst_rejected_n, nbytes = self._pack(
+            buf, num_reqs, sample_len
+        )
+        with torch.cuda.stream(self.stream):
+            self.stream.wait_stream(main_stream)
+            dst_sampled.copy_(sampled_tokens, non_blocking=True)
+            dst_sampled_n.copy_(num_sampled, non_blocking=True)
+            dst_rejected_n.copy_(num_rejected, non_blocking=True)
+            ready = self.stream.record_event()
+        for tensor in (sampled_tokens, num_sampled, num_rejected):
+            tensor.record_stream(self.stream)
+
+        def send() -> None:
+            ready.synchronize()
+            try:
+                torch.distributed.broadcast(
+                    buf[:nbytes], src=self.src_rank, group=self.group
+                )
+            finally:
+                self._release(buf)
+
+        self.tasks.put(send)
+
+    def post_recv(
+        self,
+        sampled_tokens: torch.Tensor,
+        combined: torch.Tensor,
+    ) -> _CpuRecv:
+        if self.error is not None:
+            raise self.error
+        num_reqs, sample_len = sampled_tokens.shape
+        buf = self._acquire()
+        handle = _CpuRecv()
+        # Written on the relay stream, read on the main stream.
+        sampled_tokens.record_stream(self.stream)
+        combined.record_stream(self.stream)
+
+        def recv() -> None:
+            try:
+                src_sampled, src_sampled_n, src_rejected_n, nbytes = self._pack(
+                    buf, num_reqs, sample_len
+                )
+                torch.distributed.broadcast(
+                    buf[:nbytes], src=self.src_rank, group=self.group
+                )
+                with torch.cuda.stream(self.stream):
+                    sampled_tokens.copy_(src_sampled, non_blocking=True)
+                    combined[0].copy_(src_sampled_n, non_blocking=True)
+                    combined[1].copy_(src_rejected_n, non_blocking=True)
+                    handle.event.record(self.stream)
+                handle.enqueued.set()
+            except BaseException as e:  # noqa: BLE001
+                handle.error = e
+                handle.enqueued.set()
+                self._release(buf)
+                return
+            # The pinned source must outlive the async copy above.
+            handle.event.synchronize()
+            self._release(buf)
+
+        self.tasks.put(recv)
+        return handle
 
 
 def compute_need_sampled_mask(input_batch: InputBatch) -> np.ndarray | None:
@@ -96,6 +283,37 @@ class PPHandler:
         self.broadcast_group = get_pp_group().make_sibling_device_group(
             group_desc="pp_broadcast"
         )
+        # Carry the broadcast over gloo instead. Gated on the static
+        # spec-decode width so every rank reaches the same decision without
+        # exchanging anything; the draft broadcast has no CPU path yet.
+        self.cpu_relay: _CpuSampledRelay | None = None
+        if envs.VLLM_PP_SAMPLED_BROADCAST_CPU:
+            if num_speculative_steps:
+                logger.warning_once(
+                    "VLLM_PP_SAMPLED_BROADCAST_CPU=1 is ignored with %d "
+                    "speculative steps: the draft-token broadcast has no CPU "
+                    "path, so falling back to NCCL.",
+                    num_speculative_steps,
+                )
+            else:
+                pp_group = get_pp_group()
+                self.cpu_relay = _CpuSampledRelay(
+                    # Its own gloo communicator: the relay thread runs
+                    # concurrently with the metadata traffic on `cpu_group`,
+                    # and interleaved collectives on one group can mismatch.
+                    pp_group.make_sibling_cpu_group(group_desc="pp_broadcast_cpu"),
+                    pp_group.last_rank,
+                    device,
+                    max_num_reqs,
+                    self.max_sample_len,
+                    ring_depth + 2,
+                )
+                logger.info_once(
+                    "PP sampled-token broadcast runs over gloo (%d bytes/step, "
+                    "pool depth %d); no SM is held while waiting on the peer.",
+                    self.cpu_relay.max_bytes,
+                    ring_depth + 2,
+                )
         # Whether sampled tokens were broadcast this step.
         self.sampled_tokens_broadcast = False
         # Aux hidden states taken by earlier stages, and by this non-last stage.
@@ -222,6 +440,11 @@ class PPHandler:
         self.queue.append(None)
         if slot is None:
             return None
+        if slot.cpu_recv is not None:
+            # Host-side wait only for the enqueue; the copy itself stays a
+            # GPU-side dependency of the main stream.
+            slot.cpu_recv.wait_enqueued()
+            self.main_stream.wait_event(slot.cpu_recv.event)
 
         # Skip requests which did not need sampled output and/or those already
         # finished. The post_update kernel skips the -1 entries.
@@ -236,7 +459,8 @@ class PPHandler:
             idx_mapping_np = np.where(exclude_mask, -1, slot.idx_mapping_np)
             idx_mapping = async_tensor_h2d(idx_mapping_np, device=self.device)
 
-        self.main_stream.wait_event(slot.event)
+        if slot.event is not None:
+            self.main_stream.wait_event(slot.event)
         return dict(
             sampled_tokens=slot.sampled_tokens,
             num_sampled=slot.num_sampled,
@@ -271,6 +495,33 @@ class PPHandler:
         gen_at_receive_np = self.req_idx_gen_np[input_batch.idx_mapping_np]
 
         num_reqs = input_batch.num_reqs
+        if self.cpu_relay is not None:
+            # The relay is only built without spec decode, so `_sample_len` is
+            # the static width and there are no drafts to carry.
+            assert not recv_drafts
+            sampled_tokens = torch.empty(
+                num_reqs,
+                self._sample_len(input_batch),
+                dtype=torch.int64,
+                device=self.device,
+            )
+            combined = torch.empty(2, num_reqs, dtype=torch.int32, device=self.device)
+            cpu_recv = self.cpu_relay.post_recv(sampled_tokens, combined)
+            num_sampled, num_rejected = combined.unbind(dim=0)
+            self.queue[-1] = PendingRecv(
+                None,
+                sampled_tokens,
+                num_sampled,
+                num_rejected,
+                input_batch.idx_mapping,
+                input_batch.idx_mapping_np,
+                need_sampled_mask,
+                gen_at_receive_np,
+                None,
+                cpu_recv,
+            )
+            return bool(need_sampled_mask.all())
+
         with torch.cuda.stream(self.broadcast_stream):
             self.broadcast_stream.wait_stream(self.main_stream)
             sample_len = self._sample_len(input_batch)
@@ -328,6 +579,17 @@ class PPHandler:
 
         assert sampled_token_ids.dtype == torch.int64
         self.sampled_tokens_broadcast = True
+
+        if self.cpu_relay is not None:
+            # receive() allocates the same width on the other ranks.
+            assert sampled_token_ids.shape[-1] == self._sample_len(input_batch)
+            self.cpu_relay.post_send(
+                sampled_token_ids.contiguous(),
+                num_sampled,
+                num_rejected,
+                self.main_stream,
+            )
+            return
 
         if current_platform.is_xpu():
             self.main_stream.synchronize()

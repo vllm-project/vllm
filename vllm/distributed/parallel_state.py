@@ -614,6 +614,25 @@ class GroupCoordinator:
         assert sibling is not None
         return sibling
 
+    def make_sibling_cpu_group(self, group_desc: str | None = None) -> ProcessGroup:
+        """Same as `make_sibling_device_group`, but for the gloo group. Used for
+        collectives issued off the main thread, which must not share a
+        communicator with `cpu_group`'s metadata traffic.
+        """
+        from vllm.distributed.utils import get_cpu_distributed_timeout_or_none
+
+        cpu_timeout = get_cpu_distributed_timeout_or_none()
+        sibling: ProcessGroup | None = None
+        for ranks in self.group_ranks:
+            with suppress_stdout():
+                pg = torch.distributed.new_group(
+                    ranks, backend="gloo", group_desc=group_desc, timeout=cpu_timeout
+                )
+            if self.rank in ranks:
+                sibling = pg
+        assert sibling is not None
+        return sibling
+
     def create_mq_broadcaster(
         self, writer_rank=0, external_writer_handle=None, blocking=True
     ):
