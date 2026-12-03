@@ -310,7 +310,9 @@ def _unsupported_moe(layer: "DeepseekV4DecoderLayer", vllm_config) -> str | None
     """Why the kernels cannot run this deployment's MoE, or None. They read every
     one of the 384 experts on each rank, TP-sharded, in AITER's A8W4 MXFP4
     layout."""
-    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        AITER_MXFP4_INTERLEAVED_BACKENDS,
+    )
 
     pc = vllm_config.parallel_config
     if pc.enable_expert_parallel or pc.enable_eplb or pc.data_parallel_size > 1:
@@ -327,8 +329,8 @@ def _unsupported_moe(layer: "DeepseekV4DecoderLayer", vllm_config) -> str | None
         # So the backend matters on gfx950 only.
         return None
     backend = getattr(experts.quant_method, "mxfp4_backend", None)
-    if backend != Mxfp4MoeBackend.AITER_MXFP4_BF16:
-        return f"needs the AITER_MXFP4_BF16 MoE backend, not {backend}"
+    if backend not in AITER_MXFP4_INTERLEAVED_BACKENDS:
+        return f"needs AITER_MXFP4_BF16 or AITER_MXFP4_MXFP8, not {backend}"
     return None
 
 

@@ -143,7 +143,9 @@ def _deployment_error(layer: "DeepseekV4DecoderLayer", vllm_config) -> str | Non
     rank, TP-sharded, in AITER's A8W4 MXFP4 layout, and vLLM's preshuffled FP8
     linears with padded rows."""
     from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        AITER_MXFP4_INTERLEAVED_BACKENDS,
+    )
     from vllm.platforms.rocm import get_cdna_version
 
     if get_cdna_version() != CDNA_VERSION:
@@ -158,8 +160,8 @@ def _deployment_error(layer: "DeepseekV4DecoderLayer", vllm_config) -> str | Non
     experts = getattr(getattr(layer.ffn, "experts", None), "routed_experts", None)
     if experts is not None:  # else not a routed MoE: the layer checks decline it
         backend = getattr(experts.quant_method, "mxfp4_backend", None)
-        if backend != Mxfp4MoeBackend.AITER_MXFP4_BF16:
-            return f"needs the AITER_MXFP4_BF16 MoE backend, not {backend}"
+        if backend not in AITER_MXFP4_INTERLEAVED_BACKENDS:
+            return f"needs AITER_MXFP4_BF16 or AITER_MXFP4_MXFP8, not {backend}"
     if not rocm_aiter_ops.is_linear_fp8_enabled():
         return "needs AITER's FP8 linears (VLLM_ROCM_USE_AITER_LINEAR)"
     if not envs.VLLM_ROCM_FP8_PADDING:

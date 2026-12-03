@@ -7,10 +7,7 @@ from typing import TYPE_CHECKING
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import get_current_vllm_config_or_none
-from vllm.config.quantization import user_activation_override, user_quant_spec
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FUSED_MOE_UNQUANTIZED_CONFIG,
@@ -335,74 +332,13 @@ def derive_aiter_quant_type(quant_config: FusedMoEQuantConfig) -> AiterQuantType
     return AiterQuantType.NO
 
 
-def aiter_mxfp4_activation_keys(
-    moe_config: FusedMoEConfig,
-) -> tuple[QuantKey | None, ...]:
-    """Activations AITER MXFP4 MoE runs for this layer's layout, where AITER
-    selects the dtype itself (`AITER_MXFP4_BF16`)."""
-    from vllm.platforms.rocm import on_gfx950
-
-    if moe_config.use_mxfp4_w4a4_dsv4:
-        # The separated DSv4 path explicitly overrides AITER's dtype to MXFP4.
-        return (kMxfp4Dynamic,) if on_gfx950() else ()
-    if moe_config.activation == MoEActivation.SITU:
-        # SiTUv2 selects its dtype before the interleaved activation switch:
-        # https://github.com/ROCm/aiter/blob/a0c4b69c146d94e393984bbe553b704e8c89a5e4/aiter/fused_moe.py#L1109-L1121
-        mode = rocm_aiter_ops.get_fused_moe_situv2_activation()
-        if mode == "a16w4":
-            return (None,)
-        key = {"a8w4": kMxfp8Dynamic, "a4w4": kMxfp4Dynamic}.get(mode)
-        return (key,) if key is not None and on_gfx950() else ()
-    # AITER's interleaved BF16/MXFP8 activation switch is gated to gfx950:
-    # https://github.com/ROCm/aiter/blob/a0c4b69c146d94e393984bbe553b704e8c89a5e4/aiter/fused_moe.py#L1128-L1132
-    return (None, kMxfp8Dynamic) if on_gfx950() else (None,)
-
-
-def aiter_mxfp4_q_dtype_a(moe_config: FusedMoEConfig) -> torch.dtype | None:
-    """`quant_dtype_a` honouring the layer's activation request on interleaved
-    AITER MXFP4 MoE, or None for AITER's choice from the token count.
-
-    Call while building the layer's kernel, where `user_activation_override` sees
-    the layer's `targets` spec (`layer_target_spec_scope`).
-    """
-    from vllm.platforms.rocm import on_gfx950
-
-    if (
-        # DSv4 A4W4 passes its own dtype, SiTUv2 selects it from AITER_SITUV2_*.
-        moe_config.use_mxfp4_w4a4_dsv4
-        or moe_config.activation == MoEActivation.SITU
-        # AITER only switches interleaved activations on gfx950.
-        or not on_gfx950()
-    ):
-        return None
-    vllm_config = get_current_vllm_config_or_none()
-    key, requested = user_activation_override("moe", vllm_config)
-    if requested or envs.VLLM_STRICT_QUANT_SCHEME:
-        # The requested activation (BF16 or MXFP8 on interleaved AITER). Strict
-        # mode without a request: the checkpoint's, BF16 as these are weight-only.
-        if key not in aiter_mxfp4_activation_keys(moe_config):
-            # The oracle fell back to BF16; strict mode rejects this at selection.
-            key = None
-        return torch.bfloat16 if key is None else key.dtype
-    # Without a request, keep main's activations: AITER's choice for gpt-oss
-    # checkpoint weights, MXFP8 otherwise (e.g. online MXFP4 of BF16 gpt-oss).
-    model_config = vllm_config.model_config if vllm_config else None
-    hf_config = getattr(model_config, "hf_config", None)
-    spec = user_quant_spec("moe", vllm_config)
-    if getattr(hf_config, "model_type", None) == "gpt_oss" and (
-        spec is None or "weight" not in spec.fields_set
-    ):
-        return None
-    return kMxfp8Dynamic.dtype
-
-
 def mxfp4_w4a16_extra_kwargs(
     quant_config: FusedMoEQuantConfig,
     moe_config: FusedMoEConfig,
-    q_dtype_a: torch.dtype | None = None,
+    *,
+    use_mxfp8: bool = False,
 ) -> dict:
-    """`AiterMxfp4Experts._extra_fused_moe_kwargs` for callers that bypass it;
-    `q_dtype_a` from `aiter_mxfp4_q_dtype_a`."""
+    """`AiterMxfp4Experts._extra_fused_moe_kwargs` for callers that bypass it."""
     if not quant_config.use_mxfp4_w4a16:
         return {}
 
@@ -423,8 +359,8 @@ def mxfp4_w4a16_extra_kwargs(
         "bias1": quant_config.w1_bias,
         "bias2": quant_config.w2_bias,
     }
-    if q_dtype_a is not None:
-        kwargs["q_dtype_a"] = q_dtype_a
+    if use_mxfp8 and moe_config.activation != MoEActivation.SITU:
+        kwargs["q_dtype_a"] = kMxfp8Dynamic.dtype
     return kwargs
 
 
@@ -843,21 +779,10 @@ class AiterFp8ChannelExperts(AiterExperts):
 
 
 class AiterMxfp4Experts(AiterExperts):
-    """MXFP4-quantized weights, with either unquantized (bf16/fp16) or
-    MXFP4-quantized dynamic activations. gfx950-only (not gfx1250)."""
+    """MXFP4 weights with AITER's default activation policy, or separated
+    MXFP4 activations. gfx950-only (not gfx1250)."""
 
     _AITER_QUANT_TYPE = AiterQuantType.BLOCK_1X32
-
-    def __init__(
-        self,
-        moe_config: FusedMoEConfig,
-        quant_config: FusedMoEQuantConfig,
-        max_num_tokens: int | None = None,
-        num_dispatchers: int | None = None,
-    ):
-        super().__init__(moe_config, quant_config, max_num_tokens, num_dispatchers)
-        # Built with the layer's weights, where its activation request is visible.
-        self.q_dtype_a = aiter_mxfp4_q_dtype_a(moe_config)
 
     @staticmethod
     def _supports_quant_scheme(
@@ -875,8 +800,25 @@ class AiterMxfp4Experts(AiterExperts):
         return on_gfx950() and not on_gfx1250()
 
     def _extra_fused_moe_kwargs(self) -> dict:
+        return mxfp4_w4a16_extra_kwargs(self.quant_config, self.moe_config)
+
+
+class AiterMxfp4Mxfp8Experts(AiterMxfp4Experts):
+    """Interleaved MXFP4 weights with MXFP8 activations quantized by AITER."""
+
+    @staticmethod
+    def _supports_quant_scheme(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> bool:
+        return (
+            activation_key == kMxfp8Dynamic
+            and AiterMxfp4Experts._supports_quant_scheme(weight_key, None)
+        )
+
+    def _extra_fused_moe_kwargs(self) -> dict:
         return mxfp4_w4a16_extra_kwargs(
-            self.quant_config, self.moe_config, self.q_dtype_a
+            self.quant_config, self.moe_config, use_mxfp8=True
         )
 
 

@@ -56,6 +56,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     mxfp4_round_up_hidden_size_and_intermediate_size,
     select_mxfp4_moe_backend,
     triton_weight,
+    use_fixed_aiter_mxfp8,
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp8 import (
     select_mxfp8_moe_backend,
@@ -1653,6 +1654,12 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
         self.model_type = getattr(
             get_current_vllm_config().model_config.hf_config, "model_type", None
         )
+
+        # GPT-OSS packing never forced MXFP8 in AITER.
+        if self.model_type != "gpt_oss":
+            self.mxfp4_backend, self.experts_cls = use_fixed_aiter_mxfp8(
+                self.mxfp4_backend, self.experts_cls, moe
+            )
 
         # If no native backend available, use emulation.
         if self.mxfp4_backend is Mxfp4MoeBackend.NONE:

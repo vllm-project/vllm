@@ -1824,7 +1824,6 @@ def test_rocm_mxfp4_moe_oracle(
 
     import vllm.distributed.parallel_state as ps
     from vllm.config import VllmConfig, set_current_vllm_config
-    from vllm.config.quantization import QuantSpec, layer_target_spec_scope
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
         Mxfp4MoeBackend,
@@ -1971,14 +1970,7 @@ def test_rocm_mxfp4_moe_oracle(
 
     # Build kernel using oracle
     assert quant_config is not None, "Failed to create quant config"
-    # AITER_MXFP4_BF16 is checked against a BF16 reference: request BF16
-    # activations, which it otherwise only defaults to for gpt-oss models.
-    spec = (
-        QuantSpec(activation=None)
-        if backend == Mxfp4MoeBackend.AITER_MXFP4_BF16
-        else None
-    )
-    with set_current_vllm_config(VllmConfig()), layer_target_spec_scope(spec):
+    with set_current_vllm_config(VllmConfig()):
         kernel = make_mxfp4_moe_kernel(
             moe_quant_config=quant_config,
             moe_config=moe_config,
