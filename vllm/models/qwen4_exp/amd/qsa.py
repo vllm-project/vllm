@@ -166,7 +166,9 @@ class Qwen4ExpQSABackend(Qwen4ExpQSACommonBackend):
 
     @classmethod
     def supports_kv_connector(cls) -> bool:
-        return False
+        # Whole-block restore through a KV connector (UMBPStoreConnector)
+        # matches the GPU prefix cache; see test_gsm8k_offloading.py.
+        return True
 
     def __init__(
         self,

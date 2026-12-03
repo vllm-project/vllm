@@ -165,10 +165,10 @@ class MambaCommonBackend(MambaAttentionBackend):
             else None
         )
         # B_cache shape = (ngroups, replayssm_buffer_len, dstate); the page
-        # layout is (conv_state, ssm_state, x_cache, dt_cache, B_cache).
+        # layout is (conv_state, ssm_state, x_cache, B_cache, dt_cache).
         self._bc_pre_scratch_buf: Final = (
             torch.empty(
-                (plan_bs, kv_cache_spec.shapes[4][0], self.replayssm_buffer_len),
+                (plan_bs, kv_cache_spec.shapes[3][0], self.replayssm_buffer_len),
                 dtype=torch.float32,
                 device=device,
             )

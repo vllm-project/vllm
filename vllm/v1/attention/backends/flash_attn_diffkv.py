@@ -4,7 +4,6 @@
 
 import torch
 
-from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.fa_utils import (
     flash_attn_supports_kv_cache_dtype,
@@ -20,8 +19,6 @@ if is_flash_attn_varlen_func_available():
     from vllm.v1.attention.backends.fa_utils import flash_attn_varlen_func
 
 from .flash_attn import FlashAttentionBackend, FlashAttentionImpl
-
-logger = init_logger(__name__)
 
 
 class FlashAttentionDiffKVBackend(FlashAttentionBackend):

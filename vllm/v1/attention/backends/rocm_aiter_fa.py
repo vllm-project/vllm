@@ -14,7 +14,6 @@ from vllm.config import (
     get_layers_from_vllm_config,
 )
 from vllm.config.cache import CacheDType
-from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.platforms import current_platform
@@ -346,9 +345,6 @@ if current_platform.is_rocm():
             BLOCK_SIZE=head_size,
             QUANT=QUANT,
         )
-
-
-logger = init_logger(__name__)
 
 
 @dataclass(slots=True)
@@ -695,6 +691,7 @@ class AiterFlashAttentionBackend(AttentionBackend):
         kv_sharing_shape = None
         verify_kv_heads = None
         swa_tables_needed = False
+        windowed: list[bool] = []
         layers = get_layers_from_vllm_config(vllm_config, Attention)
         for name, layer in layers.items():
             if name not in layer_names:
@@ -704,6 +701,7 @@ class AiterFlashAttentionBackend(AttentionBackend):
                 "AiterFlashAttentionBackend can only be used with "
                 "AiterFlashAttentionImpl."
             )
+            windowed.append(impl.sliding_window[0] != -1)
             if impl.sliding_window[0] != -1:
                 sliding_windows.add(impl.sliding_window)
             if vllm_config.kernel_config.enable_jit_warmup:
@@ -729,6 +727,10 @@ class AiterFlashAttentionBackend(AttentionBackend):
             "Aiter Flash ATTENTION can only support one valid sliding window!"
         )
         self.aot_sliding_window: Final = next(iter(sliding_windows), None)
+        # Sliding-window layers extend through extend_for_sliding_window, which
+        # reads only swa_metadata. When every layer of this group has a window,
+        # the chunked-context metadata is never read, so prepare skips it.
+        self.all_layers_sliding_window: Final = bool(windowed) and all(windowed)
 
         # Persistent so full CUDA graphs keep reading the same storage. Layers on
         # the `rocm_gqa_verify` kernels apply the window themselves.
@@ -1024,7 +1026,11 @@ class AiterFlashAttentionBackend(AttentionBackend):
         # Split the workspace only among extends that have context to read.
         num_extends_with_context = max(int((computed_kv_lens > 0).sum()), 1)
         max_context_chunk = _CP_TOKENS_PER_ITER_ROCM // num_extends_with_context
-        num_chunks = cdiv(computed_kv_lens.max().item(), max_context_chunk)
+        num_chunks = (
+            0
+            if self.all_layers_sliding_window
+            else cdiv(computed_kv_lens.max().item(), max_context_chunk)
+        )
 
         chunk_starts = (
             torch.arange(num_chunks, dtype=torch.int32)

@@ -133,7 +133,6 @@ class DeepseekV41SparseIndexerBackend(DeepseekV41IndexerBackend):
         num_sparse_blocks = candidate_topk_blocks * (
             candidate_block_size // sparse_block_kv
         )
-        self.num_sparse_blocks: Final = num_sparse_blocks
         num_sparse_cols = num_sparse_blocks * sparse_block_kv
         check_deep_select_layout(num_sparse_cols, topk_tokens)
         # Sparse logits are bf16 [rows, num_sparse_cols]; make the prefill

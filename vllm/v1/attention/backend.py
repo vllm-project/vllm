@@ -902,7 +902,7 @@ class AttentionMetadataBuilder(ABC, Generic[M]):
         """
         return None
 
-    def _init_reorder_batch_threshold(
+    def _init_reorder_batch_threshold(  # unref: ignore[unused-method]
         self,
         reorder_batch_threshold: int | None = 1,
         supports_spec_as_decode: bool = False,

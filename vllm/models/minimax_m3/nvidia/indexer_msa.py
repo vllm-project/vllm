@@ -83,13 +83,6 @@ class MiniMaxM3IndexerMSABackend(MiniMaxM3IndexerBackend):
     # reused across all layers. Pre-filled with the -inf sentinel in
     # ``prepare()``; each layer overwrites its valid tiles before its own top-k.
     unified_scores: torch.Tensor
-    # Batch-wide inputs for the single top-k over the unified buffer (decode +
-    # prefill in one call). ``cu_seqlens_q`` is the per-request query-start
-    # offsets (== query_start_loc, a stable view for cudagraph); ``prefix_lens``
-    # is the per-request context length (== context_lens).
-    topk_cu_seqlens_q: torch.Tensor
-    topk_prefix_lens: torch.Tensor
-    topk_max_query_len: int
     # Per-token causal page count cdiv(seq_pos+1, PAGE_SIZE), [total_q] int32:
     # drives sparse_topk_select force_end_blocks + -1 out-of-range clamp.
     topk_num_valid_pages: torch.Tensor
@@ -230,9 +223,6 @@ class MiniMaxM3IndexerMSABackend(MiniMaxM3IndexerBackend):
         self.decode = decode
         self.prefill_msa = prefill
         self.unified_scores = unified_scores
-        self.topk_cu_seqlens_q = query_start_loc[: num_reqs + 1]
-        self.topk_prefix_lens = context_lens
-        self.topk_max_query_len = common_attn_metadata.max_query_len
         self.topk_num_valid_pages = num_valid_pages
 
 

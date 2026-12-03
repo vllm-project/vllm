@@ -1099,7 +1099,7 @@ class FlashAttentionBackend(AttentionBackend):
                 (
                     max(n, impl.dcp_max_num_tokens),
                     impl.num_heads * self.dcp_world_size,
-                    impl.head_size,
+                    output.shape[-1],
                 ),
                 impl.dcp_dtype,
             ),

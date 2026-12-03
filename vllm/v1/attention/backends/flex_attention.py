@@ -23,7 +23,6 @@ from torch.nn.attention.flex_attention import (
 import vllm.envs as envs
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.cache import CacheDType
-from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
@@ -45,12 +44,10 @@ from vllm.v1.kv_cache_interface import (
     is_quantized_kv_cache,
 )
 
-logger = init_logger(__name__)
-
 torch._dynamo.config.recompile_limit = 16
-create_block_mask_compiled = torch.compile(
-    create_block_mask, fullgraph=True, mode="reduce-overhead"
-)
+# Masks can outlive subsequent builds, so their tensors must not be backed by
+# the reusable output buffers of Inductor CUDA graph trees.
+create_block_mask_compiled = torch.compile(create_block_mask, fullgraph=True)
 flex_attention_compiled = torch.compile(flex_attention, fullgraph=True)
 
 _MAX_DIRECT_BUILD_BLOCK_N = 64
@@ -173,6 +170,9 @@ class FlexAttentionBackend(AttentionBackend):
         sliding_windows = {
             getattr(layer.impl, "sliding_window", None) for layer in layers.values()
         }
+        self.mixed_encoder_windows: Final = (
+            not self.uses_paged_kv and len(sliding_windows) > 1
+        )
         self._group_sliding_window: Final = (
             sliding_windows.pop() if len(sliding_windows) == 1 else None
         )
@@ -388,6 +388,14 @@ class FlexAttentionBackend(AttentionBackend):
         )
         self.mask_mod = self.get_mask_mod()
         self.transformed_score_mod = self.get_transformed_score_mod()
+        # Shared only by encoder layers in this batch that alternate window sizes.
+        self.encoder_masks_by_window: dict[int | None, BlockMask] | None = (
+            {}
+            if self.mixed_encoder_windows
+            and not self.mm_prefix_range
+            and self.rswa_window is None
+            else None
+        )
         # Built here, before CUDA graph capture: building it in forward would run
         # non-graph-safe ops (e.g. torch.nonzero) inside the capture.
         self.block_mask = self._build_block_mask()
@@ -490,10 +498,12 @@ class FlexAttentionBackend(AttentionBackend):
         if self.sliding_window is None:
             raise ValueError("sliding_window must be set for sliding window attention")
 
+        window = self.sliding_window
+
         def sliding_window_mask_mod(
             b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor
         ):
-            return torch.abs(q_idx - kv_idx) < self.sliding_window
+            return torch.abs(q_idx - kv_idx) < window
 
         def final_mask_mod(
             b: torch.Tensor,
@@ -787,11 +797,14 @@ class FlexAttentionBackend(AttentionBackend):
         return BlockMask.from_kv_blocks(**block_mask_kwargs)
 
     def build_block_mask(self) -> BlockMask:
+        cache = self.encoder_masks_by_window
+        if cache is not None and self.sliding_window in cache:
+            return cache[self.sliding_window]
         mask_mod = self.get_mask_mod()
         kv_len = (
             self.total_cache_tokens if self.uses_paged_kv else self.num_actual_tokens
         )
-        return create_block_mask_compiled(
+        mask = create_block_mask_compiled(
             mask_mod,
             None,
             None,
@@ -800,6 +813,9 @@ class FlexAttentionBackend(AttentionBackend):
             device=self.block_table.device,
             BLOCK_SIZE=(self.q_block_size, self.kv_block_size),
         )
+        if cache is not None:
+            cache[self.sliding_window] = mask
+        return mask
 
     def forward(
         self,
@@ -882,6 +898,10 @@ class FlexAttentionBackend(AttentionBackend):
         block_m, block_n = self.block_mask.BLOCK_SIZE
 
         kernel_options = get_kernel_options(query, block_m, block_n, self.direct_build)
+        if impl.use_small_encoder_tiles:
+            kernel_options["BLOCK_M"] = min(block_m, 16)
+            kernel_options["BLOCK_N"] = 16
+            kernel_options["num_stages"] = 1
 
         if impl.block_m is not None:
             kernel_options["BLOCK_M"] = impl.block_m
@@ -1182,6 +1202,15 @@ class FlexAttentionImpl(AttentionImpl):
             self.block_m = block_m
         if block_n is not None:
             self.block_n = block_n
+
+        # Use the smaller Triton configuration reported for 512-wide heads
+        # on B200 (pytorch/pytorch#160018).
+        self.use_small_encoder_tiles = (
+            attn_type == AttentionType.ENCODER_ONLY
+            and head_size == 512
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(100)
+        )
 
         # Optional post-attention epilogue transform
         self.out_transform = kwargs.get("out_transform")

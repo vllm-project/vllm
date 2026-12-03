@@ -12,7 +12,6 @@ from typing import ClassVar
 import torch
 
 from vllm.config.cache import CacheDType
-from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionLayer, AttentionType
 from vllm.v1.attention.backends.triton_attn import (
     TritonAttentionBackend,
@@ -25,8 +24,6 @@ from vllm.v1.attention.ops.triton_unified_attention_diffkv import (
     unified_attention_diffkv,
 )
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
-
-logger = init_logger(__name__)
 
 
 class TritonAttentionDiffKVBackend(TritonAttentionBackend):

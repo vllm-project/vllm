@@ -12,7 +12,6 @@ from typing import Any
 import torch
 
 from vllm.config import VllmConfig
-from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointMetadata,
 )
@@ -22,8 +21,6 @@ from vllm.utils.math_utils import next_power_of_2
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 from vllm.v1.attention.backends.utils import CommonAttentionMetadata
-
-logger = init_logger(__name__)
 
 _BLOCK_T = 256
 _MIN_BLOCK_N = 128

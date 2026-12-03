@@ -1136,17 +1136,15 @@ def update_hisparse_residency(
             block_ids, update.block_ids, strict=True
         ):
             group_block_ids.extend(update_block_ids)
-    host_values = np.empty((len(pages), 2 + num_groups), dtype=np.int32)
-    host_values[:, 0] = np.repeat(
-        rows, [len(update.pages) for update in updates.values()]
-    )
-    host_values[:, 1] = pages
-    host_values[:, 2:] = np.asarray(block_ids, dtype=np.int32).T
+    host_values = np.empty((2 + num_groups, len(pages)), dtype=np.int32)
+    host_values[0] = np.repeat(rows, [len(update.pages) for update in updates.values()])
+    host_values[1] = pages
+    host_values[2:] = block_ids
     values = async_tensor_h2d(
         host_values, device=request_state_indices.device, dtype=torch.int32
     )
-    state_rows = request_state_indices[values[:, 0]]
-    residency[:, state_rows, values[:, 1]] = values[:, 2:].T
+    state_rows = request_state_indices[values[0]]
+    residency[:, state_rows, values[1]] = values[2:]
 
 
 class HiSparseCacheHandle:
