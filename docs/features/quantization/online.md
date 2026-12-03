@@ -82,11 +82,6 @@ for the refused schemes and the NVFP4 delivery rule.
 
 ## Advanced Configuration
 
-For fine-grained control, use a `quantization_config` dictionary. A weight
-recipe selects online quantization for a floating-point checkpoint when
-`--quantization` is omitted. A pre-quantized checkpoint keeps its loader and
-uses the recipe as an online override.
-
 ### Schema
 
 ```yaml

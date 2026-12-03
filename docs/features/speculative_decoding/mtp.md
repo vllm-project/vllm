@@ -77,10 +77,7 @@ vllm serve XiaomiMiMo/MiMo-7B-Base \
 - When the MTP head shares the target's unquantized lm_head (most MTP models),
   [`--quantization-config.draft_lm_head`](../quantization/online.md#quantizing-the-modeling-head-and-draft-head)
   gives the drafter a private quantized copy (Model Runner V2). For example,
-  use `--quantization-config.draft_lm_head fp8_per_channel`, or select the
-  `draft_model.lm_head` target. The legacy `draft_lm_head_quantization` option
-  (`"fp8"` or `"nvfp4"`) still works. The target verifies with its own head,
-  and any tie to its input embeddings is preserved. Only the
+  use `--quantization-config.draft_lm_head fp8_per_channel`. Only the
   acceptance length can move. It helps most on bandwidth-bound GPUs with a
   large vocabulary. The copy costs about one byte (FP8) or 0.56 bytes (NVFP4)
   per lm_head weight, e.g. 0.6 or 0.35 GiB for a 248k x 2560 head; it is
