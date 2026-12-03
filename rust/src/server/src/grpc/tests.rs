@@ -4459,7 +4459,8 @@ async fn video_sampling_defaults_and_overrides_reach_the_engine() {
                 .with_regular_token("<image>", 1018)
                 .with_regular_token("<img>", 1019)
                 .with_regular_token("</img>", 1020)
-                .with_regular_token("<SPECIAL_30>", 1030),
+                .with_regular_token("<SPECIAL_30>", 1030)
+                .with_regular_token("<video>", 1031),
         ),
     )
     .unwrap();
@@ -4535,7 +4536,8 @@ async fn video_sampling_defaults_and_overrides_reach_the_engine() {
             request_id: format!("video-{index}"),
             model: "test-model".into(),
             prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
-                ids: vec![11, 1030, 12],
+                // Case 3 combines rendered-marker normalization with a frame override.
+                ids: vec![11, if index == 3 { 1031 } else { 1030 }, 12],
             })),
             media: vec![pb::MediaItem {
                 modality: pb::Modality::Video as i32,
