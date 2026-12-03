@@ -740,10 +740,13 @@ class Worker(WorkerBase):
             if is_checkpoint_format
             else nullcontext()
         )
+        incomplete = self.__dict__.setdefault("_incomplete_weight_updates", set())
+        incomplete.add(False)
         with kv_cache_loan, set_current_vllm_config(self.vllm_config):
             self.model_runner.reload_weights(
                 weights_iterator, weights_path, is_checkpoint_format
             )
+        incomplete.discard(False)
 
     def reload_draft_weights(
         self,
@@ -767,10 +770,13 @@ class Worker(WorkerBase):
             if is_checkpoint_format
             else nullcontext()
         )
+        incomplete = self.__dict__.setdefault("_incomplete_weight_updates", set())
+        incomplete.add(True)
         with kv_cache_loan, set_current_vllm_config(self.vllm_config):
             self.model_runner.reload_draft_weights(
                 weights_iterator, weights_path, is_checkpoint_format
             )
+        incomplete.discard(True)
 
     def set_kv_cache_reclaimable(self, reclaimable: bool) -> None:
         """Whether the KV cache holds nothing to keep, so that a weight update

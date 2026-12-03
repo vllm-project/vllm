@@ -167,6 +167,42 @@ def test_reload_draft_weights_delegates_and_guards():
         "model_config": draft_cfg,
     }
     draft_model.refresh_derived_weights.assert_called_once()
+    assert not worker.has_incomplete_weight_update()
+
+    # A failed reload_draft_weights leaves draft marked incomplete until a
+    # subsequent full draft reload succeeds.
+    def _fail_reload(*args, **kwargs):
+        raise RuntimeError("disk IO error")
+
+    mr_mod.reload_weights = _fail_reload
+    try:
+        with pytest.raises(RuntimeError, match="disk IO error"):
+            Worker.reload_draft_weights(worker)
+        assert worker.has_incomplete_weight_update()
+        assert worker._incomplete_weight_updates == {True}
+
+        mr_mod.reload_weights = _fake_reload
+        Worker.reload_draft_weights(worker)
+        assert not worker.has_incomplete_weight_update()
+    finally:
+        mr_mod.reload_weights = orig_reload
+
+
+def test_reload_weights_tracks_and_clears_incomplete_state():
+    worker = _make_worker(None)
+
+    def _fail(*args, **kwargs):
+        raise RuntimeError("corrupted shard")
+
+    worker.model_runner.reload_weights = _fail  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="corrupted shard"):
+        Worker.reload_weights(worker)
+    assert worker.has_incomplete_weight_update()
+    assert worker._incomplete_weight_updates == {False}
+
+    worker.model_runner.reload_weights = lambda *a, **kw: None  # type: ignore[method-assign]
+    Worker.reload_weights(worker)
+    assert not worker.has_incomplete_weight_update()
 
 
 @pytest.mark.parametrize(

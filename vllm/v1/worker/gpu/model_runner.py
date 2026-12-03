@@ -67,7 +67,10 @@ from vllm.model_executor.layers.quantization.online.lm_head import (
 )
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.reload.inplace import reload_weights
-from vllm.model_executor.model_loader.utils import log_layer_backends
+from vllm.model_executor.model_loader.utils import (
+    get_draft_load_config,
+    log_layer_backends,
+)
 from vllm.model_executor.models.interfaces import requires_raw_input_tokens
 from vllm.model_executor.offloader import (
     create_offloader,
@@ -690,12 +693,28 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 "prefill_context_kv_only, which frees draft weights."
             )
 
-        with self.draft_context():
+        speculator = getattr(self, "speculator", None)
+        draft_vllm_config = getattr(speculator, "_draft_vllm_config", None)
+        if draft_vllm_config is None:
+            apply_overrides = getattr(speculative_config, "apply_draft_overrides", None)
+            draft_vllm_config = (
+                apply_overrides(self.vllm_config)
+                if apply_overrides is not None
+                else self.vllm_config
+            )
+        if isinstance(draft_vllm_config, VllmConfig):
+            draft_load_config = get_draft_load_config(draft_vllm_config)
+            if draft_load_config is not draft_vllm_config.load_config:
+                draft_vllm_config = replace(
+                    draft_vllm_config, load_config=draft_load_config
+                )
+
+        with self.draft_context(), set_current_vllm_config(draft_vllm_config):
             share_source_lm_heads(draft_model)
             refreshed = False
             try:
                 reload_weights(
-                    self.vllm_config,
+                    draft_vllm_config,
                     draft_model,
                     weights_iterator,
                     weights_path,
