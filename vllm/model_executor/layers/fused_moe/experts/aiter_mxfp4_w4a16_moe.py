@@ -205,7 +205,13 @@ def _aiter_ep_local_routing(
     hist = hist[:num_local_experts]
     expt_data = ExptData(hist, *expt_data_bufs[:3])
     routing_data = RoutingData(
-        block_m, gate_scal, hist, num_local_experts, topk, expt_data
+        block_m,
+        gate_scal,
+        hist,
+        num_local_experts,
+        topk,
+        expt_data,
+        topk_ids=expt_indx,
     )
     return routing_data, gather_idx, scatter_idx, gate_valid
 

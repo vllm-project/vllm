@@ -3007,8 +3007,6 @@ def test_select_mxfp4_moe_backend_respects_checkpoint_activation(
 
 
 def _dsv4_moe_config(monkeypatch, default_vllm_config, has_hash_routing, backend):
-    from dataclasses import replace
-
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory
     from vllm.platforms import rocm
@@ -3037,7 +3035,7 @@ def _dsv4_moe_config(monkeypatch, default_vllm_config, has_hash_routing, backend
     return layer, replace(layer.routed_experts.moe_config, moe_backend=backend)
 
 
-@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm backend selection")
+@pytest.mark.skipif(not ROCM_AVAILABLE, reason="ROCm backend selection")
 @pytest.mark.parametrize("has_hash_routing", [False, True])
 @pytest.mark.parametrize(
     "backend,expected_experts",
@@ -3070,7 +3068,7 @@ def test_hash_routing_backend_selection(
     assert (layer.routed_experts.hash_indices_table is not None) == has_hash_routing
 
 
-@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm backend selection")
+@pytest.mark.skipif(not ROCM_AVAILABLE, reason="ROCm backend selection")
 @override_parallel_groups(SingleRankGroup())
 def test_hash_routing_rejects_monolithic_without_support(
     default_vllm_config, monkeypatch
@@ -3095,7 +3093,7 @@ def test_hash_routing_rejects_monolithic_without_support(
         select_deepseek_v4_mxfp4_moe_backend(config)
 
 
-@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm backend selection")
+@pytest.mark.skipif(not ROCM_AVAILABLE, reason="ROCm backend selection")
 @pytest.mark.parametrize(
     "ep_config,has_hash_routing,rejection",
     [
@@ -3126,8 +3124,6 @@ def test_aiter_w4a16_expert_parallel_selection(
     stays on this kernel; EPLB and a dispatching all2all do not. Hash routing
     stays rejected under DP, whose all-gather does not carry `input_ids`.
     """
-    from dataclasses import replace
-
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
         select_deepseek_v4_mxfp4_moe_backend,
     )
