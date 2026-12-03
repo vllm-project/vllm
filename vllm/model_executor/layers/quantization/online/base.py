@@ -16,7 +16,6 @@ from vllm.config.quantization import (
     QuantizationConfigArgs,
     QuantSpec,
 )
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
 )
@@ -102,8 +101,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-
-logger = init_logger(__name__)
 
 _verify_head_suppressed = ContextVar["OnlineQuantizationConfig | None"](
     "verify_head_suppressed", default=None
