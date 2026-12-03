@@ -160,6 +160,8 @@ pub struct EngineCoreOutput {
     /// set on its final output when `AuxOutputConfig.object_key_prefix` is set.
     #[serde(default)]
     pub aux_objects: Option<Vec<(String, u64, u64)>>,
+    #[serde(default)]
+    pub remaining_prefill_tokens: Option<u64>,
 }
 
 /// A request-level error that does not mark the engine as unhealthy.
@@ -670,6 +672,7 @@ mod tests {
                             error: None,
                             watermarking: None,
                             aux_objects: None,
+                            remaining_prefill_tokens: None,
                         },
                     ],
                     scheduler_stats: None,
