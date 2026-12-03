@@ -53,6 +53,14 @@ def _topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     return impl(scores, k, sorted=True, deterministic=True)
 
 
+def apply_soft_cap(logits: torch.Tensor, soft_cap: float) -> torch.Tensor:
+    """`soft_cap * tanh(logits / soft_cap)`, rounded to the logits dtype at each
+    step."""
+    logits = logits / soft_cap
+    logits = torch.tanh(logits)
+    return logits * soft_cap
+
+
 # --8<-- [start:logits_processor]
 @PluggableLayer.register("logits_processor")
 class LogitsProcessor(PluggableLayer):
@@ -101,6 +109,7 @@ class LogitsProcessor(PluggableLayer):
         hidden_states: torch.Tensor,
         embedding_bias: torch.Tensor | None = None,
         skip_gather: bool = False,
+        skip_soft_cap: bool = False,
     ) -> torch.Tensor | None:
         if self.logits_as_input:
             logits = hidden_states
@@ -110,10 +119,8 @@ class LogitsProcessor(PluggableLayer):
                 hidden_states, lm_head, embedding_bias, skip_gather
             )
         if logits is not None:
-            if self.soft_cap is not None:
-                logits = logits / self.soft_cap
-                logits = torch.tanh(logits)
-                logits = logits * self.soft_cap
+            if self.soft_cap is not None and not skip_soft_cap:
+                logits = apply_soft_cap(logits, self.soft_cap)
 
             if self.scale != 1.0:
                 logits *= self.scale

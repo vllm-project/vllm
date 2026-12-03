@@ -50,6 +50,34 @@ def _make_sampler(custom_logits_processors: Sequence[LogitsProcessor] = ()) -> S
 
 
 @pytest.mark.parametrize(
+    ("sampling_params", "top_k_only"),
+    [
+        pytest.param(
+            SamplingParams(temperature=1.0, top_k=64, top_p=0.9), True, id="reply"
+        ),
+        pytest.param(SamplingParams(top_k=64), True, id="top-k"),
+        pytest.param(SamplingParams(top_p=0.9), False, id="no-top-k"),
+        pytest.param(SamplingParams(temperature=0.0, top_k=64), False, id="greedy"),
+        pytest.param(SamplingParams(top_k=64, min_p=0.1), False, id="min-p"),
+        pytest.param(
+            SamplingParams(top_k=64, frequency_penalty=0.1), False, id="penalty"
+        ),
+        pytest.param(
+            SamplingParams(temperature=0.0, allowed_token_ids=[1, 2]),
+            False,
+            id="safety",
+        ),
+        pytest.param(SamplingParams.for_sampler_warmup(), False, id="warmup"),
+    ],
+)
+def test_samples_top_k_only(sampling_params: SamplingParams, top_k_only: bool):
+    sampler = _make_sampler()
+    sampler.add_request(3, sampling_params=sampling_params)
+
+    assert sampler.samples_top_k_only[3] == top_k_only
+
+
+@pytest.mark.parametrize(
     ("sampling_params", "expected", "may_mask"),
     [
         pytest.param(SamplingParams(), False, False, id="defaults"),

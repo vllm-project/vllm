@@ -144,3 +144,41 @@ def test_sample_allowed_rows_fast_path_and_fallbacks():
     # Union larger than 256 tokens falls back to full lm_head.
     runner.sampler.allowed_rows = [list(range(257)), [5, 12]]
     assert sample_allowed(runner, hidden, batch) is None
+
+
+def test_allowed_rows_model_gate():
+    gate = _method(
+        RUNNER_PATH, "GPUModelRunner", "_allowed_rows_model", {"torch": torch}
+    )
+
+    def runner(enable_trace_replay=False, lora_config=None, watermark_config=None):
+        return SimpleNamespace(
+            model_config=SimpleNamespace(enable_trace_replay=enable_trace_replay),
+            lora_config=lora_config,
+            vllm_config=SimpleNamespace(watermark_config=watermark_config),
+        )
+
+    def language_model(dtype=torch.bfloat16, **processor):
+        defaults = {"head_dtype": dtype, "scale": 1.0}
+        return SimpleNamespace(
+            compute_allowed_argmax=None,
+            lm_head=SimpleNamespace(tp_size=1, weight=torch.zeros(1, dtype=dtype)),
+            logits_processor=SimpleNamespace(**(defaults | processor)),
+        )
+
+    # ModelConfig.head_dtype defaults to the model dtype (bf16/fp16), not None.
+    lm_bf16 = language_model(dtype=torch.bfloat16)
+    assert gate(runner(), lm_bf16) is lm_bf16
+    lm_fp16 = language_model(dtype=torch.float16)
+    assert gate(runner(), lm_fp16) is lm_fp16
+    lm_none = language_model(head_dtype=None)
+    assert gate(runner(), lm_none) is lm_none
+
+    assert gate(runner(), language_model(head_dtype=torch.float32)) is None
+    assert gate(runner(), language_model(head_dtype=torch.float16)) is None
+    assert gate(runner(), language_model(dtype=torch.float32)) is None
+    assert gate(runner(), language_model(scale=2.0)) is None
+    assert gate(runner(enable_trace_replay=True), lm_bf16) is None
+    assert gate(runner(lora_config=object()), lm_bf16) is None
+    assert gate(runner(watermark_config=object()), lm_bf16) is None
+    assert gate(runner(), SimpleNamespace()) is None

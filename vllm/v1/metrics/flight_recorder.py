@@ -108,6 +108,9 @@ STEP_COLUMNS = (
     "spec_drafts",
     "spec_draft_tokens",
     "spec_accepted",
+    # How the model runner sampled: "allowed_rows", "top_k_first", "sampler",
+    # "rejection", or "" when it sampled nothing.
+    "sample_path",
     # GPU time per phase from CUDA events (µs). The gap runs from the end of
     # the previous timed step to the start of this one.
     "gpu_prep_us",
@@ -276,6 +279,7 @@ class FlightRecorder:
         self._cost_ns = [0] * len(COST_CATEGORIES)
         template: list[Any] = [0] * _NUM_STEP_COLUMNS
         template[_S["cg_mode"]] = ""
+        template[_S["sample_path"]] = ""
         template[_S["gpu"]] = GPU_NONE
         for name in (*_GPU_TIME_COLUMNS, "kv_usage"):
             template[_S[name]] = None
@@ -858,10 +862,11 @@ class FlightRecorder:
             self._cuda.record(self._cur[1][2], self._stream)
             self._gpu_spent(start)
 
-    def gpu_sample_end(self) -> None:
+    def gpu_sample_end(self, sample_path: str = "") -> None:
         if self._cur is not None:
             start = perf_counter_ns()
             self._cuda.record(self._cur[1][3], self._stream)
+            self._cur[0][_S["sample_path"]] = sample_path
             self._gpu_spent(start)
 
     def gpu_end(self) -> None:

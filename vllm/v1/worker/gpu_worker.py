@@ -1808,6 +1808,37 @@ class Worker(WorkerBase):
         dead_branches.ENABLED = enabled
         return enabled
 
+    def get_top_k_first(self) -> dict[str, Any]:
+        """Whether speculative verification selects the top-k before the
+        soft-cap (`RejectionSampler.verify_top_k_first`), in dev mode only.
+
+        `applies_from_recorder_step` is the flight recorder's `step` from which
+        a switch made now applies.
+        """
+        if not envs.VLLM_SERVER_DEV_MODE:
+            raise RuntimeError("get_top_k_first requires VLLM_SERVER_DEV_MODE=1")
+        rejection_sampler = getattr(self.model_runner, "rejection_sampler", None)
+        recorder = flight_recorder.get()
+        return {
+            "enabled": getattr(rejection_sampler, "top_k_first_enabled", False),
+            "supported": getattr(rejection_sampler, "top_k_first_soft_cap", None)
+            is not None,
+            "applies_from_recorder_step": (
+                recorder.next_step if recorder is not None else None
+            ),
+        }
+
+    def set_top_k_first(self, enabled: bool) -> dict[str, Any]:
+        """Switch `RejectionSampler.verify_top_k_first`, in dev mode only."""
+        if not envs.VLLM_SERVER_DEV_MODE:
+            raise RuntimeError("set_top_k_first requires VLLM_SERVER_DEV_MODE=1")
+        if not isinstance(enabled, bool):
+            raise ValueError(f"enabled must be a bool, got {type(enabled).__name__}")
+        rejection_sampler = getattr(self.model_runner, "rejection_sampler", None)
+        if rejection_sampler is not None:
+            rejection_sampler.top_k_first_enabled = enabled
+        return self.get_top_k_first()
+
     def flight_profile_python(
         self, seconds: float, rate: int = 50
     ) -> dict[str, Any] | None:

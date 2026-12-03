@@ -562,6 +562,21 @@ def warmup_kernels(
             _warmup_kernels(
                 model_runner, worker_execute_model, worker_sample_tokens, greedy=True
             )
+            rejection_sampler = model_runner.rejection_sampler
+            if (
+                rejection_sampler is not None
+                and rejection_sampler.top_k_first_soft_cap is not None
+            ):
+                # Verification steps of top-k only requests take the logits
+                # before the soft-cap (RejectionSampler.verify_top_k_first).
+                _warmup_kernels(
+                    model_runner,
+                    worker_execute_model,
+                    worker_sample_tokens,
+                    sampling_params=SamplingParams(
+                        temperature=1.0, top_k=64, top_p=0.9
+                    ),
+                )
     adaptive_verification = model_runner.adaptive_verification
     if adaptive_verification is not None:
         adaptive_verification.warmup_budget_kernel()
@@ -577,9 +592,12 @@ def _warmup_kernels(
     worker_execute_model: Callable[[SchedulerOutput], Any],
     worker_sample_tokens: Callable[[GrammarOutput | None], Any],
     greedy: bool = False,
+    sampling_params: SamplingParams | None = None,
 ) -> None:
+    """Run warm-up steps; sampling_params, if given, for every request."""
     if model_runner.vllm_config.is_mm_encoder_only:
         return
+    uniform = sampling_params is not None
 
     num_spec_steps = model_runner.num_speculative_steps
     decode_query_len = model_runner.decode_query_len
@@ -650,14 +668,15 @@ def _warmup_kernels(
         pooling_params = PoolingParams(task=pooling_task)
         pooling_params.verify(model_runner.model_config)
     else:
-        sampling_params = (
-            SamplingParams(temperature=0)
-            if greedy
-            else SamplingParams.for_sampler_warmup()
-        )
         pooling_params = None
+        if sampling_params is None:
+            sampling_params = (
+                SamplingParams(temperature=0)
+                if greedy
+                else SamplingParams.for_sampler_warmup()
+            )
     req_sampling_params = [sampling_params] * num_reqs
-    if not greedy and sampling_params is not None and num_reqs > 1:
+    if not greedy and not uniform and sampling_params is not None and num_reqs > 1:
         # A greedy request with processed logits (e.g. allowed_token_ids) keeps
         # the batch off the fused top-k/top-p sampler and samples FP32 logits
         # without temperature. The last request carries it, so the decode

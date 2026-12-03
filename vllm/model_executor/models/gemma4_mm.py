@@ -2367,6 +2367,14 @@ class Gemma4ForConditionalGeneration(
 
         return hidden_states
 
+    def compute_logits_before_soft_cap(
+        self,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """compute_logits without the final soft-cap, for a sampler that
+        applies it to the logits it keeps. Suppressed tokens are not masked."""
+        return self.language_model.compute_logits_before_soft_cap(hidden_states)
+
     def compute_logits(
         self,
         hidden_states: torch.Tensor,

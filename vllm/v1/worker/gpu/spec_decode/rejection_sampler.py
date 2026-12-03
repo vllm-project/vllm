@@ -19,6 +19,11 @@ from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
 from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
 from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.worker.gpu.sample.top_k_first import (
+    MAX_TOP_K,
+    select_top_k_soft_capped,
+    verify_top_k,
+)
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
     rejection_sample,
@@ -157,6 +162,7 @@ class RejectionSampler:
         device: torch.device,
         *,
         watermark_key: int | None = None,
+        soft_cap: float | None = None,
     ):
         self.sampler = sampler
         self.watermark_key = watermark_key
@@ -184,6 +190,19 @@ class RejectionSampler:
         elif rejection_sample_method == "fly":
             assert spec_config.fly_window_size is not None
             self.fly_window_size = spec_config.fly_window_size
+        # The soft-cap of the raw logits verify_top_k_first takes, if it applies,
+        # and its runtime switch (Worker.set_top_k_first).
+        self.top_k_first_enabled = True
+        self.top_k_first_soft_cap = (
+            soft_cap
+            if rejection_sample_method == "standard"
+            and not self.enable_adaptive_verification
+            and watermark_key is None
+            and sampler.trace_replay_state is None
+            and not sampler.return_sampling_mask
+            and not sampler.compute_nans
+            else None
+        )
 
     def _get_logprobs_tensors(
         self,
@@ -425,6 +444,74 @@ class RejectionSampler:
             else None
         )
         return sampled, num_sampled, logprobs_tensors, sampling_mask_tensors
+
+    def can_verify_top_k_first(self, input_batch: InputBatch) -> bool:
+        """Whether verify_top_k_first can verify this batch."""
+        if not self.top_k_first_enabled or self.top_k_first_soft_cap is None:
+            return False
+        idx_mapping_np = input_batch.idx_mapping_np
+        return (
+            bool(np.all(self.sampler.samples_top_k_only[idx_mapping_np]))
+            and self.sampler.get_logprobs_dims(idx_mapping_np) is None
+            and int(self.sampler.sampling_states.top_k.np[idx_mapping_np].max())
+            <= MAX_TOP_K
+        )
+
+    def verify_top_k_first(
+        self, logits: torch.Tensor, input_batch: InputBatch
+    ) -> SamplerOutput:
+        """__call__ for raw logits, the soft-cap not yet applied.
+
+        Selects each row's top-k first, then soft-caps, applies temperature and
+        top-p, and verifies on those k logits only: the target probability of
+        every other token is zero, so acceptance and the residual are the same.
+        """
+        soft_cap = self.top_k_first_soft_cap
+        assert soft_cap is not None
+        draft_sampled, pos = gather_draft_sampled(
+            input_batch.input_ids,
+            input_batch.positions,
+            input_batch.logits_indices,
+            input_batch.expanded_idx_mapping,
+            input_batch.expanded_local_pos,
+            self.sampler.req_states.prefill_len.gpu,
+        )
+        states = self.sampler.sampling_states
+        target_logits, token_ids = select_top_k_soft_capped(
+            logits,
+            input_batch.expanded_idx_mapping,
+            states.top_k.gpu,
+            states.top_p.gpu,
+            states.temperature.gpu,
+            soft_cap,
+        )
+        sampled, num_sampled = verify_top_k(
+            target_logits,
+            token_ids,
+            draft_sampled,
+            pos,
+            input_batch.expanded_idx_mapping,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            states.temperature.gpu,
+            states.seeds.gpu,
+            self.num_speculative_steps,
+            use_fp64=self.sampler.use_fp64_gumbel,
+        )
+        num_sampled, num_rejected = get_num_sampled_and_rejected(
+            num_sampled,
+            input_batch.seq_lens,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            self.sampler.req_states.prefill_len.gpu,
+        )
+        return SamplerOutput(
+            sampled_token_ids=sampled,
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+        )
 
     def __call__(
         self,
