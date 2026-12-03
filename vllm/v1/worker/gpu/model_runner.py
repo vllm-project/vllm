@@ -91,8 +91,6 @@ from vllm.v1.core.sched.output import (
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
     get_block_table_width,
 )
 from vllm.v1.outputs import (
