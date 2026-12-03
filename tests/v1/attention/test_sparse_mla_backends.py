@@ -6081,6 +6081,7 @@ def test_hisparse_prefill_reuses_builder_staging_plan():
     plan = SimpleNamespace(
         block_table=torch.tensor([[0]], dtype=torch.int32),
         ensure_gpu_sources=MagicMock(),
+        first_request=0,
     )
     staged = torch.empty((1, 1, 8))
     calls = []
@@ -6113,7 +6114,6 @@ def test_hisparse_prefill_reuses_builder_staging_plan():
     metadata = SimpleNamespace(
         num_decodes=0,
         num_decode_tokens=0,
-        shardq_num_decodes=0,
         seq_lens=torch.tensor([1], dtype=torch.int32),
         prefill=SimpleNamespace(host_staging_plan=plan),
         req_id_per_token=torch.tensor([0], dtype=torch.int32),
@@ -6130,63 +6130,12 @@ def test_hisparse_prefill_reuses_builder_staging_plan():
     assert ensure_offsets == [0]
 
     cache.runtime.request_state_indices = torch.tensor([0, 1, 2], dtype=torch.int32)
-    metadata.shardq_num_decodes = 1
+    plan.first_request = 1
     metadata.req_id_per_token = torch.tensor([1, 2], dtype=torch.int32)
     _, _, request_ids = index_group.stage_prefill_rows(0, source, metadata)
     torch.testing.assert_close(request_ids, torch.tensor([0, 1], dtype=torch.int32))
     assert ensure_offsets == [0, 1]
     assert calls[-1] == (source, plan, resident_cache)
-
-
-def test_hisparse_prefill_metadata_without_shardq_num_decodes():
-    """QSA shares the HiSparse index group; its metadata has no ShardQ offset."""
-    plan = SimpleNamespace(
-        block_table=torch.tensor([[0]], dtype=torch.int32),
-        ensure_gpu_sources=MagicMock(),
-    )
-    staged = torch.empty((1, 1, 8))
-    calls = []
-
-    def gather(kv_cache, staging_plan, resident_cache=None):
-        calls.append((kv_cache, staging_plan, resident_cache))
-        return staged
-
-    resident_cache = torch.empty((1, 1, 8))
-    cache = _StubHiSparseCacheHandle(
-        runtime=SimpleNamespace(
-            gather_prefill_cache=gather,
-            request_state_indices=torch.tensor([0, 1], dtype=torch.int32),
-        ),
-        view=SimpleNamespace(cache=resident_cache, block_size=1),
-        block_table=torch.tensor([[1]], dtype=torch.int32),
-    )
-    ensure_offsets = []
-    original_ensure = cache.ensure_prefill_gpu_sources
-
-    def record_ensure(plan, num_decodes):
-        ensure_offsets.append(num_decodes)
-        return original_ensure(plan, num_decodes)
-
-    cache.ensure_prefill_gpu_sources = record_ensure  # type: ignore[method-assign]
-    index_group = object.__new__(HiSparseMLAIndexGroup)
-    index_group.caches = [cache]
-    source = torch.empty((1, 1, 8))
-    metadata = SimpleNamespace(
-        num_decodes=1,
-        num_decode_tokens=1,
-        prefill=SimpleNamespace(host_staging_plan=plan),
-        req_id_per_token=torch.tensor([0, 1, 2], dtype=torch.int32),
-    )
-
-    result, block_table, request_ids = index_group.stage_prefill_rows(
-        0, source, metadata
-    )
-
-    assert result is staged
-    assert block_table is plan.block_table
-    assert ensure_offsets == [1]
-    torch.testing.assert_close(request_ids, torch.tensor([0, 1], dtype=torch.int32))
-    assert calls == [(source, plan, resident_cache)]
 
 
 class _SparseMLACommonBuilder(SparseMLACommonMetadataBuilder[SparseMLACommonMetadata]):
@@ -6334,12 +6283,9 @@ def test_hisparse_fp8_prefill_gather_uses_dedicated_stream(monkeypatch):
         row_ids=torch.arange(8, dtype=torch.int32).view(1, -1),
         gpu_row_ids=torch.full((1, 8), -1, dtype=torch.int32),
         ensure_gpu_sources=MagicMock(),
+        first_request=1,
     )
-    metadata = SimpleNamespace(
-        prefill=SimpleNamespace(host_staging_plan=plan),
-        num_decodes=0,
-        shardq_num_decodes=1,
-    )
+    metadata = SimpleNamespace(prefill=SimpleNamespace(host_staging_plan=plan))
 
     result = index_group.gather_fp8_prefill(
         0,

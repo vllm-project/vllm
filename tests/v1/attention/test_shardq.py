@@ -652,7 +652,7 @@ def _check_builder_shardq_route(rank, world, port, hisparse=False):
                 assert isinstance(local, FlashMLASparseMetadata)
                 assert local.num_decodes == 0
                 assert local.num_decode_tokens == 0
-                assert local.shardq_num_decodes == 1
+                assert local.prefill.host_staging_plan.first_request == 1
 
                 expected_ids = mixed_metadata.req_id_per_token[
                     mixed_metadata.shardq.local_token_ids

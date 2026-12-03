@@ -282,8 +282,6 @@ class SparseMLACommonMetadata(MLACommonMetadata[MLACommonDecodeMetadata]):
     prefill_max_seq_len: int = 0
     prefill: SparseMLAPrefillMetadata | None = None
     cp_kv_cache_interleave_size: int = 1
-    # Full-batch decode count retained when ShardQ narrows the batch.
-    shardq_num_decodes: int = 0
     # Index of the first query token's top-k in the top-k buffer.
     topk_start: int = 0
     # The KV cache holds every DCP rank's KV shard (a DCP ShardQ step's
@@ -328,7 +326,6 @@ def build_shardq_metadata(
         metadata,
         num_decodes=0,
         num_decode_tokens=0,
-        shardq_num_decodes=metadata.num_decodes,
         req_id_per_token=metadata.req_id_per_token[
             shardq.local_token_ids + num_decode_tokens
         ],
@@ -605,6 +602,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                         seq_lens_cpu[num_decodes : num_decodes + num_prefills],
                         self.kv_cache_spec.block_size,
                     ),
+                    first_request=num_decodes,
                 )
                 if chunked_context is not None:
                     block_table = staging_plan.block_table
