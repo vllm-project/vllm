@@ -38,6 +38,7 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 120
   source_file_dependencies:
+  - tests/kernels/test_hierarchical_lm_head.py
   - csrc/
   - tests/kernels/core
   - vllm/kernels/triton/
@@ -52,6 +53,7 @@ steps:
       --ignore=tests/kernels/core/test_minimax_reduce_rms.py
       tests/kernels/test_concat_mla_q.py
       tests/kernels/test_fused_qk_norm_rope_gate.py
+      tests/kernels/test_hierarchical_lm_head.py
   mirror:
     amd:
       label: ":amd: (MI300) Core Operation Kernels"
@@ -78,6 +80,7 @@ steps:
       - vllm/platforms/rocm.py
       - tests/kernels/test_fused_qk_norm_rope_gate.py
       - vllm/model_executor/layers/fused_qk_norm_rope.py
+      - tests/kernels/test_hierarchical_lm_head.py
       commands:
       - >-
         pytest -v -s
@@ -87,6 +90,7 @@ steps:
         tests/kernels/test_concat_mla_q.py
         tests/kernels/test_top_k_per_row.py
         tests/kernels/test_rocm_fp32_router_gemm.py
+        tests/kernels/test_hierarchical_lm_head.py
 
 - label: ":nvidia: (H100) MiniMax Reduce RMS Kernels"
   key: kernels-minimax-reduce-rms-test-2-gpus
