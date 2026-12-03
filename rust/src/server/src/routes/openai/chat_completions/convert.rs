@@ -71,6 +71,8 @@ pub(super) struct ResponseOptions {
     pub return_weight_versions: bool,
     /// Whether the request forces one named function tool.
     pub is_named_tool_choice: bool,
+    /// Whether the request forces a tool call: `required` or a named function.
+    pub forces_tool_calls: bool,
 }
 
 /// Validate and lower one OpenAI chat completion request into the internal chat
@@ -130,6 +132,11 @@ pub(super) fn prepare_chat_request(
         &request.tool_choice,
         Some(ToolChoice::Object(ToolChoiceObject::Function { .. }))
     );
+    let forces_tool_calls = is_named_tool_choice
+        || matches!(
+            &request.tool_choice,
+            Some(ToolChoice::Value(ToolChoiceValue::Required))
+        );
 
     // Auto-enable prompt logprobs for non-streaming echo, matching Python vLLM's
     // behavior. Python's beam search computes none, so echo does not ask for them.
@@ -251,6 +258,7 @@ pub(super) fn prepare_chat_request(
             return_tokens_as_token_ids: request.return_tokens_as_token_ids,
             return_weight_versions: request.return_weight_versions.unwrap_or(false),
             is_named_tool_choice,
+            forces_tool_calls,
         },
         chat_request,
     })

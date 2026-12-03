@@ -12229,6 +12229,98 @@ async fn named_tool_choice_uses_stop_finish_reason() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn non_stream_chat_empty_content_matches_python() {
+    let tools = json!([{
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+        }
+    }]);
+    let named = json!({"type": "function", "function": {"name": "get_weather"}});
+    let empty_reply = || vec![(vec![], Some(EngineCoreFinishReason::Stop))];
+    // `test-model` resolves no parsers; `Qwen/Qwen3-0.6B` resolves the Qwen3
+    // reasoning and tool parsers.
+    let cases = [
+        (
+            "empty reply, no parser",
+            "test-model",
+            empty_reply(),
+            json!({}),
+            json!(""),
+        ),
+        (
+            "empty reply, reasoning parser",
+            "Qwen/Qwen3-0.6B",
+            empty_reply(),
+            json!({}),
+            json!(null),
+        ),
+        (
+            "auto tool call",
+            "Qwen/Qwen3-0.6B",
+            weather_tool_call_output_specs(),
+            json!({"tools": tools}),
+            json!(null),
+        ),
+        (
+            "named tool call",
+            "Qwen/Qwen3-0.6B",
+            weather_tool_call_output_specs(),
+            json!({"tools": tools, "tool_choice": named}),
+            json!(""),
+        ),
+        (
+            "required tool call",
+            "Qwen/Qwen3-0.6B",
+            weather_tool_call_output_specs(),
+            json!({"tools": tools, "tool_choice": "required"}),
+            json!(""),
+        ),
+    ];
+
+    let mut mismatches = Vec::new();
+    for (case, model_id, output_specs, extra, expected_content) in cases {
+        let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
+            Arc::new(FakeChatBackend::with_model_id(model_id)),
+            output_specs,
+        )
+        .await;
+        let mut request = json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        request.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+
+        let response = app
+            .clone()
+            .call(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(request.to_string()))
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app");
+
+        assert_eq!(response.status(), StatusCode::OK, "{case}");
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        engine_task.await.expect("mock engine task");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
+        let message = &json["choices"][0]["message"];
+        if message["content"] != expected_content {
+            mismatches.push(format!(
+                "{case}: expected {expected_content}, got {message}"
+            ));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn tool_call_sse_chunks_can_carry_logprobs() {
     let ipc = IpcNamespace::new().expect("create ipc namespace");
     let handshake_address = ipc.handshake_endpoint();
