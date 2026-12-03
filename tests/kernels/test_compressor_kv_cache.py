@@ -11,6 +11,7 @@ These tests cover:
   F) Indexer fused two-stage Triton kernel: head=512 cr>=128 (no-overlap)
 """
 
+import importlib
 import math
 from types import SimpleNamespace
 
@@ -142,6 +143,18 @@ def test_pipeline_cache_relay_matches_direct_insert(
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA/ROCm only")
 @pytest.mark.parametrize(
+    "platform",
+    [
+        "nvidia",
+        pytest.param(
+            "amd",
+            marks=pytest.mark.skipif(
+                not current_platform.is_rocm(), reason="ROCm only"
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize(
     "cache_dtype,kv_mxfp8",
     [
         (torch.uint8, False),
@@ -153,10 +166,12 @@ def test_pipeline_cache_relay_matches_direct_insert(
 @pytest.mark.parametrize("num_tokens", [1, 17, 1023, 1024])
 @pytest.mark.parametrize("use_graph", [False, True])
 def test_dspark_context_kv_matches_query_insert(
-    cache_dtype, kv_mxfp8, num_tokens, use_graph
+    platform, cache_dtype, kv_mxfp8, num_tokens, use_graph
 ):
     """KV-only insertion must preserve every cache byte, including graph replay."""
-    from vllm.models.deepseek_v41.nvidia.dspark import _insert_context_kv
+    _insert_context_kv = importlib.import_module(
+        f"vllm.models.deepseek_v41.{platform}.dspark"
+    )._insert_context_kv
 
     torch.manual_seed(42)
     block_size = 256
