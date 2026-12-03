@@ -192,7 +192,7 @@ class DefaultModelState(ModelState):
             if layer_name in group.layer_names:
                 self.position_cache = layer
                 self.position_cache_group_id = group_id
-                self.position_cache_block_size = group.kv_cache_spec.block_size
+                self.position_cache_block_size = group.block_size
                 return
 
     def dummy_inputs_embeds(
