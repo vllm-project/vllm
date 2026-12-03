@@ -410,6 +410,7 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
         "humming": [Mxfp4MoeBackend.HUMMING],
         "marlin": [Mxfp4MoeBackend.MARLIN],
         "aiter": [
+            Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
             Mxfp4MoeBackend.AITER_MXFP4_BF16,
             Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
             Mxfp4MoeBackend.AITER_MXFP4_FP8,
@@ -438,6 +439,7 @@ def _get_priority_backends_for_gpt_oss() -> list[Mxfp4MoeBackend]:
     _AVAILABLE_BACKENDS = [
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16,
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
+        Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
         Mxfp4MoeBackend.AITER_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_MXFP4_FP8,
@@ -479,6 +481,7 @@ def _get_priority_backends() -> list[Mxfp4MoeBackend]:
     """
     if current_platform.is_rocm():
         return [
+            Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
             Mxfp4MoeBackend.AITER_MXFP4_BF16,
             Mxfp4MoeBackend.EMULATION,
         ]
@@ -500,15 +503,17 @@ def _get_priority_backends() -> list[Mxfp4MoeBackend]:
 
 
 def _backend_activation_key(backend: Mxfp4MoeBackend) -> QuantKey | None:
-    """Map backend to its activation key (FP8, MXFP8, or None for BF16)."""
+    """Map backend to the activation key used for selection."""
     if backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4:
         return kFp8Dynamic128Sym
     if backend == Mxfp4MoeBackend.B12X_MXFP4_MXFP8:
         return kMxfp8Dynamic
+    if backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP8:
+        # TODO: Use the real activation key once selection can preserve priority.
+        return None
     if backend in (
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
-        Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
     ):
         return kMxfp8Dynamic
     if backend == Mxfp4MoeBackend.AITER_MXFP4_FP8:
@@ -595,6 +600,7 @@ def _warn_on_bf16_fallback(
         requested_activation_key is not None
         and not _applies_requested_activation(backend, requested_activation_key)
         and _backend_activation_key(backend) is None
+        and backend != Mxfp4MoeBackend.AITER_MXFP4_MXFP8
     ):
         logger.warning_once(
             "No Mxfp4 MoE backend supports activation=%s for the deployment "
@@ -651,6 +657,8 @@ def _filter_by_activation(
     list as-is so explicit non-BF16 picks (e.g. the `_afp8` aliases) still
     land."""
     bf16 = [b for b in backends if _backend_activation_key(b) is None]
+
+    # TODO: Mxfp4MoeBackend.AITER_MXFP4_MXFP8 is lying about its activation key.
     if requested_activation_key is not None:
         matching = [
             b
@@ -685,25 +693,6 @@ def _get_requested_backends(
         if requested_activation_key is None:
             return backends
     return _filter_by_activation(backends, requested_activation_key)
-
-
-def _resolve_aiter_mxfp4_backend(
-    backend: Mxfp4MoeBackend, config: FusedMoEConfig
-) -> Mxfp4MoeBackend:
-    if (
-        backend != Mxfp4MoeBackend.AITER_MXFP4_BF16
-        or config.activation == MoEActivation.SITU
-        or config.use_mxfp4_w4a4_dsv4
-    ):
-        return backend
-
-    vllm_config = get_current_vllm_config_or_none()
-    model_config = vllm_config.model_config if vllm_config is not None else None
-    hf_config = getattr(model_config, "hf_config", None)
-    if getattr(hf_config, "model_type", None) == "gpt_oss":
-        # Preserve AITER's token-count heuristic for GPT-OSS, including online MXFP4.
-        return backend
-    return Mxfp4MoeBackend.AITER_MXFP4_MXFP8
 
 
 def select_mxfp4_moe_backend(
@@ -754,8 +743,7 @@ def select_mxfp4_moe_backend(
             )
         oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, requested_activation_key)
         last_error: Exception | None = None
-        for candidate in requested_backends:
-            requested_backend = _resolve_aiter_mxfp4_backend(candidate, config)
+        for requested_backend in requested_backends:
             act_key = (
                 requested_activation_key
                 if requested_backend == Mxfp4MoeBackend.EMULATION
@@ -770,7 +758,7 @@ def select_mxfp4_moe_backend(
             except ValueError as e:
                 last_error = e
             else:
-                _warn_on_bf16_fallback(candidate, requested_activation_key)
+                _warn_on_bf16_fallback(requested_backend, requested_activation_key)
                 return selected
         assert last_error is not None
         raise last_error
@@ -782,8 +770,7 @@ def select_mxfp4_moe_backend(
 
     unsupported_reasons: list[tuple[Mxfp4MoeBackend, str | None]] = []
     oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, requested_activation_key)
-    for candidate in AVAILABLE_BACKENDS:
-        backend = _resolve_aiter_mxfp4_backend(candidate, config)
+    for backend in AVAILABLE_BACKENDS:
         # EMULATION takes the requested key, other backends use their own
         act_key = (
             requested_activation_key
@@ -793,7 +780,7 @@ def select_mxfp4_moe_backend(
         kernel_cls, rejected = oracle.try_backend(backend, activation_key=act_key)
         if kernel_cls is not None:
             logger.debug_once(oracle.make_log_backend(backend))
-            _warn_on_bf16_fallback(candidate, requested_activation_key)
+            _warn_on_bf16_fallback(backend, requested_activation_key)
             return backend, kernel_cls
         unsupported_reasons.extend((backend, reason) for _, reason in rejected)
 
@@ -853,8 +840,7 @@ def select_deepseek_v4_mxfp4_moe_backend(
             ]
         last_error: Exception | None = None
         oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, None)
-        for candidate in requested_backends:
-            requested_backend = _resolve_aiter_mxfp4_backend(candidate, config)
+        for requested_backend in requested_backends:
             try:
                 return oracle.return_or_raise(
                     requested_backend,
@@ -873,6 +859,7 @@ def select_deepseek_v4_mxfp4_moe_backend(
         and config.routing_method == RoutingMethodType.DeepseekV4
     ):
         priority_backends = [
+            Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
             Mxfp4MoeBackend.AITER_MXFP4_BF16,
             Mxfp4MoeBackend.TRITON_UNFUSED,
         ]
@@ -881,8 +868,7 @@ def select_deepseek_v4_mxfp4_moe_backend(
 
     # Iterate priority backends: TRTLLM MXFP8, then Triton.
     oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, None)
-    for candidate in priority_backends:
-        backend = _resolve_aiter_mxfp4_backend(candidate, config)
+    for backend in priority_backends:
         kernel_cls, _ = oracle.try_backend(
             backend, activation_key=_backend_activation_key(backend)
         )

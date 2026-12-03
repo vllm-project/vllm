@@ -179,14 +179,12 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
         self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(
             config=self.moe, activation_key=self.activation_quant_key
         )
-        # Keep override validation unchanged for the renamed AITER path.
-        # EMULATION computes MXFP4.
-        if self.mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP8:
-            backend_key = None
-        elif self.mxfp4_backend == Mxfp4MoeBackend.EMULATION:
-            backend_key = kMxfp4Dynamic
-        else:
-            backend_key = _backend_activation_key(self.mxfp4_backend)
+        # Validate against the oracle's selection tier; EMULATION computes MXFP4.
+        backend_key = (
+            kMxfp4Dynamic
+            if self.mxfp4_backend == Mxfp4MoeBackend.EMULATION
+            else _backend_activation_key(self.mxfp4_backend)
+        )
         if (
             self.activation_quant_key != kMxfp4Dynamic
             and self.activation_quant_key != backend_key
