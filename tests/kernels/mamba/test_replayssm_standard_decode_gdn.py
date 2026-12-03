@@ -20,6 +20,10 @@ import pytest
 import torch
 
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
+from vllm.model_executor.layers.mamba.ops.replayssm_config import (
+    GDN_DECODE_TIERS,
+    _is_blackwell,
+)
 from vllm.third_party.flash_linear_attention.ops import (
     fused_recurrent_gated_delta_rule_packed_decode,
     fused_recurrent_gated_delta_rule_replayssm,
@@ -360,23 +364,29 @@ def test_replayssm_standard_decode_gdn_forced_flush(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Need CUDA device")
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("batch", [2, 16, 64])
-def test_replayssm_standard_decode_gdn_batch_tiers(
-    batch: int, state_dtype: torch.dtype
-):
-    """The launch config is picked by decode rows x value heads; with the two
-    padded rows these batches reach every tier at the Qwen3.5-4B shape."""
+@pytest.mark.parametrize("tier", range(4))
+def test_replayssm_standard_decode_gdn_batch_tiers(tier: int, state_dtype: torch.dtype):
+    """The launch config is picked by decode rows x value heads, per GPU family
+    and ring width; run the smallest batch of each tier at the Qwen3.5-4B
+    shape."""
+    num_v_heads = 32
+    tiers = GDN_DECODE_TIERS[(_is_blackwell(), state_dtype == torch.float32)]
+    if tier >= len(tiers):
+        pytest.skip(f"only {len(tiers)} tiers")
+    lower = tiers[tier - 1][0] if tier else 0
+    assert lower is not None
+    batch = lower // num_v_heads + 1
     _run_gdn_standard_decode(
         state_dtype=state_dtype,
         act_dtype=torch.bfloat16,
         batch=batch,
         num_q_heads=16,
-        num_v_heads=32,
+        num_v_heads=num_v_heads,
         head_k_dim=128,
         head_v_dim=128,
         max_cache_len=16,
         num_steps=17,
-        n_pad=2,
+        n_pad=0,
     )
 
 

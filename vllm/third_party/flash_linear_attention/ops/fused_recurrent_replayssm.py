@@ -319,7 +319,10 @@ def fused_recurrent_gated_delta_rule_replayssm(
 
     # Explicit launch parameters override the defaults for this buffer length.
     cfg_bv, cfg_nw, cfg_ns, cfg_nk = get_replayssm_config(
-        "gdn_decode", L=max_cache_len, num_state_heads=B * HV
+        "gdn_decode",
+        L=max_cache_len,
+        fp32_rings=d_cache.dtype == torch.float32,
+        num_state_heads=B * HV,
     )
     if block_v is None:
         block_v = cfg_bv
