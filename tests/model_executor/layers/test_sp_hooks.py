@@ -154,6 +154,11 @@ def test_column_sp_hook_selects_plain_fallback_or_fused(
     x = _input()
     gathered = torch.cat((x, x + 1))
     monkeypatch.setattr(sp_hooks, "sp_all_gather", lambda _: gathered)
+
+    def unexpected_reduce_scatter(x):
+        raise AssertionError("Column SP output must not be reduce-scattered")
+
+    monkeypatch.setattr(sp_hooks, "sp_reduce_scatter", unexpected_reduce_scatter)
     SPRuntime(lambda: 4).register_projection(layer, hook_factory())
 
     expected = _gemm(layer, x) + 5 if fused else _gemm(layer, gathered)

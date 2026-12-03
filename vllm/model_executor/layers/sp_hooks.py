@@ -154,7 +154,11 @@ class PlainSPHook(TPOnlyHook):
         output: Any,
     ) -> Any:
         output = super().post(layer, context, output)
-        if context.sp_active and not context.skip_reduce_scatter:
+        if (
+            not self._is_column
+            and context.sp_active
+            and not context.skip_reduce_scatter
+        ):
             output = _map_output(output, sp_reduce_scatter)
         return output
 
