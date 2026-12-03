@@ -518,7 +518,21 @@ impl ChatLlm {
         media: impl Into<multimodal::MultimodalInput>,
         token_ids: &mut Vec<u32>,
     ) -> Result<Option<MmFeatures>> {
-        self.processor.prepare_media(media.into(), token_ids).await
+        let mut media = media.into();
+        // A language-model-only server has no multimodal processor, but an
+        // engine that accepts missing embeddings (a KV consumer started with
+        // `--enable-mm-embeds`) still takes items whose embeddings arrive by
+        // transfer. Only their structure can be checked.
+        if !self.supports_multimodal()
+            && self.text.llm().info().allow_missing_mm_embeddings
+            && media.raw.is_empty()
+            && !media.preprocessed.is_empty()
+            && media.preprocessed.iter().all(|feature| feature.is_metadata_only)
+        {
+            multimodal::preprocessed::validate_features(&mut media.preprocessed, token_ids.len())?;
+            return Ok(Some(media.preprocessed));
+        }
+        self.processor.prepare_media(media, token_ids).await
     }
 
     /// Effective tool-call parser name for this model, if parsing is enabled.
