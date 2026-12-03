@@ -116,10 +116,72 @@ run_style_clippy() {
     -D warnings
 }
 
+probe_host() {
+  log_section "PROBE: host"
+  nproc
+  free -g
+  df -h / /tmp || true
+  if [[ -n "${HF_TOKEN:-}" ]]; then
+    echo "HF_TOKEN is set (${#HF_TOKEN} chars)"
+  else
+    echo "HF_TOKEN is unset"
+  fi
+  echo "HF_HOME=${HF_HOME:-<unset>} HF_HUB_CACHE=${HF_HUB_CACHE:-<unset>} UV_CACHE_DIR=${UV_CACHE_DIR:-<unset>}"
+  echo "user=$(id -un) home=$HOME"
+  ls -ld /fsx /fsx/hf_cache /mnt/hf-cache /mnt/ci-cache "$HOME/.cache/huggingface" "$HOME/.cache/uv" 2>&1 || true
+  findmnt -rn -o TARGET,FSTYPE,SOURCE | grep -Ev '^/(proc|sys|dev|run|snap)' || true
+  local imds_token
+  imds_token="$(curl -sf -m 2 -X PUT http://169.254.169.254/latest/api/token \
+    -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' || true)"
+  if [[ -n "$imds_token" ]]; then
+    for key in instance-type placement/availability-zone; do
+      echo "$key=$(curl -sf -m 2 -H "X-aws-ec2-metadata-token: $imds_token" \
+        "http://169.254.169.254/latest/meta-data/$key" || true)"
+    done
+  fi
+}
+
+probe_grammar_replay() {
+  local script=rust/src/chat/tests/grammar_replay.py
+  local python start
+  log_section "PROBE: uv sync --script (cold uv cache)"
+  start=$SECONDS
+  uv sync --script "$script" || true
+  echo "PROBE uv_sync_seconds=$((SECONDS - start))"
+
+  # Same inline metadata, so `uv run` reuses the environment synced above.
+  python="$(mktemp --suffix=.py)"
+  sed -n '1,/^# \/\/\/$/p' "$script" | sed -n '/^# \/\/\/ script$/,$p' > "$python"
+  echo 'import xgrammar, transformers' >> "$python"
+  log_section "PROBE: import xgrammar + transformers"
+  start=$SECONDS
+  uv run --script "$python" || true
+  echo "PROBE import_seconds=$((SECONDS - start))"
+
+  log_section "PROBE: grammar_replay run 1 (cold HF cache)"
+  start=$SECONDS
+  "$script" > /dev/null || true
+  echo "PROBE run1_cold_hf_seconds=$((SECONDS - start))"
+  du -sh "${HF_HOME:-$HOME/.cache/huggingface}" || true
+
+  log_section "PROBE: grammar_replay run 2 (warm, online)"
+  start=$SECONDS
+  "$script" > /dev/null || true
+  echo "PROBE run2_warm_online_seconds=$((SECONDS - start))"
+
+  log_section "PROBE: grammar_replay run 3 (warm, HF_HUB_OFFLINE=1)"
+  start=$SECONDS
+  HF_HUB_OFFLINE=1 "$script" > /dev/null || true
+  echo "PROBE run3_warm_offline_seconds=$((SECONDS - start))"
+}
+
 run_tests() {
   install_uv
   install_cargo_binstall
   install_cargo_nextest
+
+  probe_host
+  probe_grammar_replay
 
   log_section "Running cargo nextest"
   cargo nextest run \
