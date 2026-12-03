@@ -8,7 +8,9 @@ from collections.abc import Callable
 
 import torch
 import torch._inductor.pattern_matcher as pm
+import torch.nn.functional as F
 from torch._higher_order_ops.auto_functionalize import auto_functionalized
+from torch._subclasses.fake_tensor import unset_fake_temporarily
 
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.logger import init_logger
@@ -28,6 +30,69 @@ GATE_UP_OPS = (
 # zentorch_linear_gated_act activation -> GeluAndMul approximate mode.
 GELU_ACTIVATIONS = {"gelu": "none", "gelu_tanh": "tanh"}
 ACTIVATIONS = ("silu", *GELU_ACTIVATIONS)
+PREPACKED_KINDS = ("bf16", "da8w8", "da8w4")
+
+# Kept alive for the process: ZenDNN caches reordered weights by data pointer,
+# so a freed probe weight's address reused by a model weight would hit its entry.
+_PROBE_TENSORS: list[torch.Tensor] = []
+
+
+def _probe_weights(
+    kind: str, n: int, k: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """(plain, prepacked, scales) [n, k] gate/up weight of the given kind."""
+    zt = torch.ops.zentorch
+    if kind == "bf16":
+        w = torch.randn(n, k, dtype=torch.bfloat16) / k**0.5
+        return w, zt.zentorch_weight_prepack_for_linear(w.clone()), None
+    values = torch.randint(-8, 8, (n, k), dtype=torch.int8)
+    if kind == "da8w8":
+        s = torch.rand(n) / (8 * k**0.5)
+        return values, zt.zentorch_weight_prepack_for_dynamic_qlinear(values), s
+    # The int32 [n, k / 8] layout zentorch's vLLM plugin prepacks.
+    w = zt.zentorch_woq_repack_weight(values).view(torch.int32)
+    groups = 2
+    s = (torch.rand(groups, n) / (8 * k**0.5)).to(torch.bfloat16)
+    return w, zt.zentorch_weight_prepack_for_s4_linear(w.clone(), k // groups), s
+
+
+@functools.cache
+def prepacked_fusion_supported(kind: str) -> bool:
+    """Whether zentorch_linear_gated_act runs a prepacked gate/up weight of this
+    kind and matches the unfused result. Depends on the zentorch and ZenDNN
+    builds and on the ZenDNN weight cache, so it is probed, not inferred."""
+    zt = torch.ops.zentorch
+    n, k = 64, 64
+    try:
+        with unset_fake_temporarily(), torch.inference_mode():
+            plain, prepacked, scales = _probe_weights(kind, n, k)
+            _PROBE_TENSORS.extend(
+                t for t in (plain, prepacked, scales) if t is not None
+            )
+            x = torch.randn(8, k, dtype=torch.bfloat16)
+            if scales is None:
+                gate_up = zt.zentorch_linear_unary(x, plain)
+            else:
+                gate_up = zt.zentorch_dynamic_qlinear(x, plain, scales)
+            ref = F.silu(gate_up[:, : n // 2]) * gate_up[:, n // 2 :]
+            fused = zt.zentorch_linear_gated_act(
+                x, prepacked, scales, activation="silu", is_weight_prepacked=True
+            )
+            ok = torch.allclose(fused.float(), ref.float(), atol=2e-2, rtol=2e-2)
+    except Exception:  # missing op, rejected weight or a ZenDNN failure
+        ok = False
+    logger.info(
+        "zentorch gated-act fusion: prepacked %s gate/up weights are %s",
+        kind,
+        "fused" if ok else "left unfused (not supported by this zentorch/ZenDNN)",
+    )
+    return ok
+
+
+def _weight_kind(x: torch.Tensor, weight: torch.Tensor) -> str:
+    if weight.dtype == torch.bfloat16:
+        return "bf16"
+    return "da8w8" if weight.shape[-1] == x.shape[-1] else "da8w4"
 
 
 def _act_and_mul(activation: str) -> Callable[[torch.Tensor], torch.Tensor]:
@@ -94,12 +159,12 @@ class ZentorchLinearGatedActPattern(VllmPatternReplacement):
 class ZentorchQLinearGatedActPattern(VllmPatternReplacement):
     """DA8W8 / DA8W4 zentorch_dynamic_qlinear gate/up + SiluAndMul/GeluAndMul.
     Tracing drops arguments equal to their default, so the calls of both
-    ZentorchInt8ScaledMMLinearKernel and ZentorchWNA16LinearKernel match."""
+    ZentorchInt8ScaledMMLinearKernel and ZentorchWNA16LinearKernel match, and so
+    do those zentorch's vLLM plugin makes with a prepacked weight."""
 
-    is_weight_prepacked = False
-
-    def __init__(self, activation: str) -> None:
+    def __init__(self, activation: str, is_weight_prepacked: bool) -> None:
         self.activation = activation
+        self.is_weight_prepacked = is_weight_prepacked
         self.act_and_mul = _act_and_mul(activation)
 
     def get_inputs(self) -> list[torch.Tensor]:
@@ -115,7 +180,11 @@ class ZentorchQLinearGatedActPattern(VllmPatternReplacement):
             x: torch.Tensor, weight: torch.Tensor, weight_scales: torch.Tensor
         ) -> torch.Tensor:
             gate_up = torch.ops.zentorch.zentorch_dynamic_qlinear.default(
-                x, weight, weight_scales, None
+                x,
+                weight,
+                weight_scales,
+                None,
+                is_weight_prepacked=self.is_weight_prepacked,
             )
             return self.act_and_mul(gate_up)
 
@@ -126,7 +195,9 @@ class ZentorchQLinearGatedActPattern(VllmPatternReplacement):
         def _replacement(
             x: torch.Tensor, weight: torch.Tensor, weight_scales: torch.Tensor
         ) -> torch.Tensor:
-            return _fused_gated_act(x, weight, weight_scales, self.activation, False)
+            return _fused_gated_act(
+                x, weight, weight_scales, self.activation, self.is_weight_prepacked
+            )
 
         return _replacement
 
@@ -140,6 +211,10 @@ def _is_fusable(match: pm.Match, is_weight_prepacked: bool) -> bool:
     # kwarg and so also matches a prepacked call; check the matched value.
     gate_up = next(n for n in match.nodes if n.target in GATE_UP_OPS)
     if gate_up.kwargs.get("is_weight_prepacked", False) != is_weight_prepacked:
+        return False
+    if is_weight_prepacked and not prepacked_fusion_supported(
+        _weight_kind(x, match.kwargs["weight"].meta["val"])
+    ):
         return False
     # The pattern matcher ignores slice bounds, so check that the activation
     # reads act(gate_up[:, :I]) * gate_up[:, I:].
@@ -174,7 +249,9 @@ class ZentorchGatedActFusionPass(VllmFusionPatternMatcherPass):
                 self._register(
                     ZentorchLinearGatedActPattern(activation, is_weight_prepacked)
                 )
-            self._register(ZentorchQLinearGatedActPattern(activation))
+                self._register(
+                    ZentorchQLinearGatedActPattern(activation, is_weight_prepacked)
+                )
 
         self.dump_patterns(config, self.pm_pass)
 
@@ -227,7 +304,11 @@ class ZenCpuPostGradPass(InductorPass):
                     ZentorchQLinearGatedActPattern,
                     _act_and_mul,
                     _is_fusable,
+                    _weight_kind,
                 ),
                 "pass_config": pass_config.compile_factors(),
+                # What this zentorch/ZenDNN setup fuses, so a compiled graph is
+                # not reused on one that cannot run it.
+                "prepacked": [prepacked_fusion_supported(k) for k in PREPACKED_KINDS],
             }
         )

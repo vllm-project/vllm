@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import copy
+import os
 
 import pytest
 import torch
@@ -77,11 +78,21 @@ class QGateUpActModel(torch.nn.Module):
 
     gate_up_op = torch.ops.zentorch.zentorch_dynamic_qlinear.default
 
-    def __init__(self, activation: str, zentorch_op_name: str | None) -> None:
+    def __init__(
+        self, activation: str, zentorch_op_name: str | None, prepacked: bool = False
+    ) -> None:
         super().__init__()
         self.weight = torch.randint(-8, 8, (2 * INTER, HIDDEN), dtype=torch.int8)
         self.weight_scales = torch.rand(2 * INTER) / (8 * HIDDEN**0.5)
         self.kwargs = {"zentorch_op_name": zentorch_op_name} if zentorch_op_name else {}
+        if prepacked:
+            # As zentorch's vLLM plugin prepacks DA8W8 weights at load time.
+            self.weight = (
+                torch.ops.zentorch.zentorch_weight_prepack_for_dynamic_qlinear(
+                    self.weight
+                )
+            )
+            self.kwargs["is_weight_prepacked"] = True
         self.act = _act(activation)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -116,11 +127,18 @@ def test_zentorch_gated_act_fusion(
     enable_act_custom_op: bool,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    if model_class is QGateUpActModel and weight_prepack:
-        pytest.skip("VLLM_ZENTORCH_WEIGHT_PREPACK only affects bf16 linears")
     from vllm.compilation.passes.fusion.zentorch_gated_act_fusion import (
         GATED_ACT_OP,
         ZentorchGatedActFusionPass,
+        prepacked_fusion_supported,
+    )
+
+    quantized = model_class is QGateUpActModel
+    if quantized:
+        model_kwargs = {**model_kwargs, "prepacked": weight_prepack}
+    # A prepacked weight is fused only where this zentorch/ZenDNN supports it.
+    fused = not weight_prepack or prepacked_fusion_supported(
+        "da8w8" if quantized else "bf16"
     )
 
     monkeypatch.setenv("VLLM_ZENTORCH_WEIGHT_PREPACK", "1" if weight_prepack else "0")
@@ -151,9 +169,24 @@ def test_zentorch_gated_act_fusion(
         result2 = torch.compile(model, backend=backend)(x)
 
         torch.testing.assert_close(result, result2, atol=2e-2, rtol=2e-2)
-        assert fusion_pass.matched_count == 1
-        backend.check_before_ops([model.gate_up_op])
-        assert backend.op_count(GATED_ACT_OP) == 1
+        assert fusion_pass.matched_count == int(fused)
+        assert backend.op_count(GATED_ACT_OP) == int(fused)
+        if fused:
+            backend.check_before_ops([model.gate_up_op])
+
+
+def test_prepacked_fusion_probe():
+    """The probe falls back where a prepacked kind cannot run fused."""
+    from vllm.compilation.passes.fusion.zentorch_gated_act_fusion import (
+        PREPACKED_KINDS,
+        prepacked_fusion_supported,
+    )
+
+    supported = {kind: prepacked_fusion_supported(kind) for kind in PREPACKED_KINDS}
+    if os.environ.get("ZENDNNL_MATMUL_WEIGHT_CACHE") != "0":
+        assert supported["bf16"], supported
+    if not has_zentorch_op(["zentorch_weight_prepack_for_s4_linear"]):
+        assert not supported["da8w4"], supported
 
 
 @pytest.mark.parametrize("enable_fusion", [True, False])
