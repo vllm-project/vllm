@@ -3,10 +3,29 @@
 import numpy as np
 import torch
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
+from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
+from vllm.v1.worker.gpu.async_utils import stream
+from vllm.v1.worker.gpu.buffer_utils import UvaBuffer
 from vllm.v1.worker.gpu.input_batch import InputBatch
+
+
+class _UvaGrammarSlot:
+    """One ring slot of UVA-mapped pinned host buffers for zero-copy grammar
+    bitmask reads by `_apply_grammar_bitmask_kernel`."""
+
+    def __init__(
+        self,
+        max_num_logits: int,
+        bitmask_cols: int,
+        device: torch.device,
+    ):
+        self.bitmask = UvaBuffer((max_num_logits, bitmask_cols), dtype=torch.int32)
+        self.logits_indices = UvaBuffer(max_num_logits, dtype=torch.int32)
+        self.event = torch.Event(blocking=True, device=device)
 
 
 class StructuredOutputsWorker:
@@ -16,16 +35,50 @@ class StructuredOutputsWorker:
         vocab_size: int,
         device: torch.device,
         mask_stride: int,
+        num_uva_slots: int = 3,
     ):
-        self.logits_indices = torch.zeros(
-            max_num_logits, dtype=torch.int32, device=device
-        )
-        self.grammar_bitmask = torch.zeros(
-            (max_num_logits, cdiv(vocab_size, 32)), dtype=torch.int32, device=device
-        )
+        self.max_num_logits = max_num_logits
+        self.bitmask_cols = cdiv(vocab_size, 32)
         self.device = device
-        self.copy_stream = torch.cuda.Stream()
         self.mask_stride = mask_stride
+        self._num_uva_slots = max(2, num_uva_slots)
+        self._use_uva = is_uva_available() and current_platform.is_cuda_alike()
+        # Lazily allocate UVA pinned ring buffers on first structured-output
+        # request so workloads without grammar constraints pay zero host memory.
+        self._uva_slots: list[_UvaGrammarSlot] = []
+        self._uva_next_idx = 0
+
+        # Non-UVA fallback buffers (e.g. Confidential Computing or oversized
+        # batches); kept lazy when UVA is enabled to avoid unused VRAM.
+        self.logits_indices: torch.Tensor | None = None
+        self.grammar_bitmask: torch.Tensor | None = None
+        self.copy_stream: torch.Stream | None = None
+        if not self._use_uva:
+            self._init_h2d_buffers()
+
+    def _init_h2d_buffers(self) -> None:
+        if self.logits_indices is None:
+            self.logits_indices = torch.zeros(
+                self.max_num_logits, dtype=torch.int32, device=self.device
+            )
+            self.grammar_bitmask = torch.zeros(
+                (self.max_num_logits, self.bitmask_cols),
+                dtype=torch.int32,
+                device=self.device,
+            )
+            self.copy_stream = torch.Stream(self.device)
+
+    def _acquire_uva_slot(self) -> _UvaGrammarSlot:
+        if not self._uva_slots:
+            self._uva_slots = [
+                _UvaGrammarSlot(self.max_num_logits, self.bitmask_cols, self.device)
+                for _ in range(self._num_uva_slots)
+            ]
+        slot = self._uva_slots[self._uva_next_idx]
+        self._uva_next_idx = (self._uva_next_idx + 1) % len(self._uva_slots)
+        if not slot.event.query():
+            slot.event.synchronize()
+        return slot
 
     def apply_grammar_bitmask(
         self,
@@ -37,12 +90,6 @@ class StructuredOutputsWorker:
         if not grammar_req_ids:
             return
 
-        # Asynchronously copy the bitmask to GPU.
-        with torch.cuda.stream(self.copy_stream):
-            bitmask = async_tensor_h2d(
-                grammar_bitmask, out=self.grammar_bitmask[: grammar_bitmask.shape[0]]
-            )
-
         # Each grammar request owns `mask_stride` bitmask rows. Key them by
         # (request, position); the kernel skips positions beyond the device
         # cu_num_logits, which adaptive verification may trim.
@@ -53,8 +100,46 @@ class StructuredOutputsWorker:
             for position in range(self.mask_stride)
         ]
 
-        # Asynchronously copy the mapping to GPU.
-        with torch.cuda.stream(self.copy_stream):
+        num_masks = grammar_bitmask.shape[0]
+        assert num_masks == len(mapping)
+        vocab_size = logits.shape[-1]
+        grid = lambda meta: (num_masks, triton.cdiv(vocab_size, meta["BLOCK_SIZE"]))
+
+        if (
+            self._use_uva
+            and num_masks <= self.max_num_logits
+            and grammar_bitmask.shape[1] == self.bitmask_cols
+        ):
+            slot = self._acquire_uva_slot()
+            np.copyto(slot.bitmask.np[:num_masks], grammar_bitmask)
+            slot.logits_indices.np[:num_masks] = mapping
+            bitmask_uva = slot.bitmask.uva()
+            _apply_grammar_bitmask_kernel[grid](
+                logits,
+                logits.stride(0),
+                slot.logits_indices.uva(),
+                input_batch.cu_num_logits,
+                bitmask_uva,
+                bitmask_uva.stride(0),
+                vocab_size,
+                MASK_STRIDE=self.mask_stride,
+            )
+            slot.event.record(torch.accelerator.current_stream(self.device))
+            return
+
+        self._init_h2d_buffers()
+        assert (
+            self.copy_stream is not None
+            and self.grammar_bitmask is not None
+            and self.logits_indices is not None
+        )
+
+        # Asynchronously copy the bitmask and mapping to GPU.
+        current_stream = torch.accelerator.current_stream(self.device)
+        with stream(self.copy_stream, current_stream):
+            bitmask = async_tensor_h2d(
+                grammar_bitmask, out=self.grammar_bitmask[:num_masks]
+            )
             logits_indices = torch.tensor(
                 mapping, dtype=torch.int32, device="cpu", pin_memory=PIN_MEMORY
             )
@@ -63,13 +148,8 @@ class StructuredOutputsWorker:
             )
 
         # Ensure all async copies are complete before launching the kernel.
-        current_stream = torch.cuda.current_stream()
         current_stream.wait_stream(self.copy_stream)
 
-        num_masks = bitmask.shape[0]
-        assert num_masks == len(mapping)
-        vocab_size = logits.shape[-1]
-        grid = lambda meta: (num_masks, triton.cdiv(vocab_size, meta["BLOCK_SIZE"]))
         _apply_grammar_bitmask_kernel[grid](
             logits,
             logits.stride(0),
