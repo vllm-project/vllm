@@ -34,6 +34,7 @@ from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
+from vllm.models.nemotron_shortcut.nvidia.sdsa.flashinfer_ops import has_fp8_indexer
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -152,8 +153,8 @@ def get_sdsa_config(
     `--hf-overrides` sets any of them, for example
     `--hf-overrides '{"text_config": {"sdsa_prefill_core": "token"}}'`.
     `sdsa_indexer_dtype` "auto" follows the KV cache dtype: FP8 for an FP8 KV
-    cache, NVFP4 for an NVFP4 KV cache, and BF16 otherwise. The config is
-    frozen."""
+    cache when FlashInfer supports it, NVFP4 for an NVFP4 KV cache, and BF16
+    otherwise. The config is frozen."""
     if text_config.index_topk not in RANK_AND_CAPACITY:
         raise ValueError(
             f"SDSA serves index_topk {list(RANK_AND_CAPACITY)}, "
@@ -165,7 +166,7 @@ def get_sdsa_config(
     source = "config"
     if indexer_dtype == "auto":
         kv_cache_dtype = cache_config.cache_dtype
-        if kv_cache_dtype.startswith("fp8"):
+        if kv_cache_dtype.startswith("fp8") and has_fp8_indexer():
             indexer_dtype, source = "fp8", "KV cache dtype"
         elif kv_cache_dtype == "nvfp4":
             indexer_dtype, source = "nvfp4", "KV cache dtype"

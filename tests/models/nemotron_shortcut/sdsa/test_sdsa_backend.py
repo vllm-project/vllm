@@ -334,6 +334,8 @@ def test_sdsa_matches_reference(
 ) -> None:
     """One step of each shape matches the reference, and its metadata builds do
     not sync with the host. A row with at most K keys attends to all of them."""
+    if indexer_dtype == "fp8" and not sdsa.flashinfer_ops.has_fp8_indexer():
+        pytest.skip("needs FlashInfer 0.7.7+ FP8 indexer (#10234)")
     config = SdsaConfig(
         top_k=top_k, indexer_dtype=indexer_dtype, prefill_core=prefill_core
     )
@@ -436,6 +438,8 @@ def test_decode_cudagraph_replays_changed_metadata(
     """Decode steps of new lengths replay one full CUDA graph and match the
     reference; padding requests (length 0) select nothing. 20 heads take the
     token core, 112 heads with drafts the FA4 core."""
+    if indexer_dtype == "fp8" and not sdsa.flashinfer_ops.has_fp8_indexer():
+        pytest.skip("needs FlashInfer 0.7.7+ FP8 indexer (#10234)")
     context = 131072 if heads == 112 else 8192
     fused = {"dense": False, "fused": True, "split": (context // 2, context)}[route]
     config = SdsaConfig(top_k=top_k, indexer_dtype=indexer_dtype, decode_fused=fused)

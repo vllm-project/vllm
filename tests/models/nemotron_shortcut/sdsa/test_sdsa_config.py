@@ -28,10 +28,15 @@ BF16_PROJ = SimpleNamespace(params_dtype=torch.bfloat16)
 FP16_PROJ = SimpleNamespace(params_dtype=torch.float16)
 
 
-def test_sdsa_config_comes_from_the_model_config() -> None:
+def test_sdsa_config_comes_from_the_model_config(monkeypatch) -> None:
     """K is index_topk and the sdsa_* fields set the rest, "auto" when the
     config does not have them, as checkpoints' configs do not. An "auto" k cache
-    dtype follows the KV cache dtype (FP8 or NVFP4, else BF16); a set one wins."""
+    dtype follows the KV cache dtype (FP8 when FlashInfer supports it, or NVFP4,
+    else BF16); a set one wins."""
+    monkeypatch.setattr(
+        "vllm.models.nemotron_shortcut.nvidia.sdsa.prefill.has_fp8_indexer",
+        lambda: True,
+    )
     config = TextConfig(index_topk=512, sdsa_prefill_core="token")
     expected = SdsaConfig(top_k=512, indexer_dtype="bf16", prefill_core="token")
     assert get_sdsa_config(config, AUTO_KV, BF16_PROJ) == expected
@@ -40,6 +45,14 @@ def test_sdsa_config_comes_from_the_model_config() -> None:
     assert get_sdsa_config(config, NVFP4_KV, BF16_PROJ).indexer_dtype == "nvfp4"
     config = TextConfig(index_topk=2048, sdsa_indexer_dtype="bf16")
     assert get_sdsa_config(config, NVFP4_KV, BF16_PROJ).indexer_dtype == "bf16"
+    monkeypatch.setattr(
+        "vllm.models.nemotron_shortcut.nvidia.sdsa.prefill.has_fp8_indexer",
+        lambda: False,
+    )
+    assert (
+        get_sdsa_config(TextConfig(index_topk=2048), FP8_KV, BF16_PROJ).indexer_dtype
+        == "bf16"
+    )
 
 
 def test_sdsa_config_refuses_what_sdsa_does_not_have() -> None:

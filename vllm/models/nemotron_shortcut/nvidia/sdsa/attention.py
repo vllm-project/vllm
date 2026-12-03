@@ -27,7 +27,10 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import (
     SdsaIndexerBackend,
     SdsaIndexerMetadata,
 )
-from vllm.models.nemotron_shortcut.nvidia.sdsa.flashinfer_ops import check_requirements
+from vllm.models.nemotron_shortcut.nvidia.sdsa.flashinfer_ops import (
+    check_requirements,
+    has_fp8_indexer,
+)
 from vllm.models.nemotron_shortcut.nvidia.sdsa.kv_cache_grouping import (
     SDSA_CORE_SUFFIX,
     SDSA_INDEXER_CACHE_SUFFIX,
@@ -196,6 +199,11 @@ class SdsaAttention(nn.Module):
         self.sdsa_config = sdsa_config
         top_k = sdsa_config.top_k
         check_requirements()
+        if sdsa_config.indexer_dtype == "fp8" and not has_fp8_indexer():
+            raise NotImplementedError(
+                "SDSA's FP8 indexer needs FlashInfer 0.7.7 or later "
+                "(flashinfer-ai/flashinfer#10234)"
+            )
         vllm_config = get_current_vllm_config()
         _split_at_indexer(vllm_config)
         scheduler = vllm_config.scheduler_config

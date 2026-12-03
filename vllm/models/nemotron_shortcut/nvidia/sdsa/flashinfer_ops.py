@@ -68,6 +68,13 @@ def has_nvfp4_kv_conversion() -> bool:
     )
 
 
+@functools.cache
+def has_fp8_indexer() -> bool:
+    """FlashInfer scores FP8 (E4M3) indexer keys and queries
+    (flashinfer-ai/flashinfer#10234)."""
+    return not _missing({"flashinfer.sdsa.indexer": ("FORMATS",)})
+
+
 def check_requirements() -> None:
     """Raise one error listing every SDSA kernel that is not installed."""
     if missing := missing_requirements():
