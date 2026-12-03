@@ -4,6 +4,7 @@ from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.lora.layers.classifier import (
     BaseClassificationHeadWithLoRA,
     ClassificationHeadWithLoRA,
+    SequenceClassifierLinearWithLoRA,
     TokenClassificationHeadWithLoRA,
 )
 from vllm.lora.layers.column_parallel_linear import (
@@ -64,6 +65,7 @@ __all__ = [
     "FusedMoEWithLoRA",
     "FusedMoE3DWithLoRA",
     "ClassificationHeadWithLoRA",
+    "SequenceClassifierLinearWithLoRA",
     "BaseClassificationHeadWithLoRA",
     "TokenClassificationHeadWithLoRA",
 ]

@@ -484,6 +484,8 @@ Note: Default multimodal LoRAs are currently only available for `.generate` and 
 
 vLLM supports PEFT sequence-classification adapters that save a complete, single-layer linear classification head through `modules_to_save`. The saved module must be named `score` or `classifier`.
 
+A classification head with several linear layers, such as RoBERTa's and XLM-RoBERTa's `classifier.dense` and `classifier.out_proj`, cannot be saved this way, but its linear layers accept ordinary LoRA A/B weights.
+
 See [classification_with_lora_offline.py](../../examples/pooling/classify/classification_with_lora_offline.py) for an offline classification example using a LoRA adapter.
 
 To batch adapters with different `num_labels`, set the maximum number of labels:
