@@ -39,10 +39,18 @@ _FIT_WINDOW = 200.0
 # stalls until `_MAX_STALL_REJECTS` consecutive samples indicate a regime shift.
 _STALL_FACTOR = 3.0
 _MAX_STALL_REJECTS = 5
+# Most a single period advances the policy clock by, in seconds; anything
+# longer is an idle gap, which must not age out the pure-decode estimate.
+_MAX_CLOCK_STEP_S = 2.0
+# Floor on the mixed-step fit's error scale, in ms, so that an exact first
+# sample does not zero the Huber weight of every later one.
+_MIN_SIG_MS = 0.1
 # Cold-start pure-decode samples collected before switching to EWMA.
 _DEC_INIT_SAMPLES = 3
 # Upper bound on startable waiting requests scanned per step.
 _MAX_QUEUE_SCAN = 256
+# Upper bound on stale prefix-cache probes refreshed per step.
+_MAX_REPROBES = 16
 # Periodic summary log interval on DP rank 0, in seconds.
 _LOG_INTERVAL_S = 30.0
 
@@ -121,11 +129,8 @@ class _Cost3D:
     def update(self, m_ktok: float, s_ktok: float, y_ms: float) -> None:
         y_ms = max(0.0, y_ms)
         err = abs(y_ms - self.predict_ms(m_ktok, s_ktok))
-        wt = (
-            3.0 * self.sig / err
-            if self.sig is not None and err > 3.0 * self.sig and err > 0.0
-            else 1.0
-        )
+        sig = None if self.sig is None else max(self.sig, _MIN_SIG_MS)
+        wt = 3.0 * sig / err if sig is not None and err > 3.0 * sig else 1.0
         self.sig = err if self.sig is None else 0.95 * self.sig + 0.05 * err
 
         keep = 1.0 - 1.0 / _FIT_WINDOW
@@ -156,12 +161,16 @@ class _Cost3D:
             # Steady-state collinearity (e.g. repeated full batches): preserve
             # the learned (F, a, b) ratios and rescale gently to mean_y.
             pred_bar = self.predict_ms(m_bar, s_bar)
-            if pred_bar > 1e-6 and self.mean_y > 0.0:
-                scale = self.mean_y / pred_bar
-                self.f *= scale
-                self.a *= scale
-                self.b *= scale
-            return
+            if pred_bar > 1e-6:
+                if self.mean_y > 0.0:
+                    scale = self.mean_y / pred_bar
+                    self.f *= scale
+                    self.a *= scale
+                    self.b *= scale
+                return
+            # Rescaling collapsed the fit to ~0, from which it cannot scale
+            # back; refit from the fallback below.
+            self.has_3d = False
 
         # Cold-start fallback before multi-rank variation: 2D (F + a * M) -> 1D (F).
         var_m = self.a_mat[1][1] / self.w - m_bar * m_bar
@@ -322,7 +331,7 @@ class PrefillHoldPolicy:
 
         parsed = [_RankRow(*r) for r in rows]
         period = sum(r.period for r in parsed) / num_ranks
-        self._clock += period
+        self._clock += min(period, _MAX_CLOCK_STEP_S)
         self._learn(parsed, period)
 
         # With async scheduling a released step runs after the next hold has
@@ -460,6 +469,20 @@ class PrefillHoldPolicy:
         self._reasons = {}
 
 
+def _prefill_tokens(request: "Request", num_scheduled: int) -> int:
+    """Prefill tokens among a request's `num_scheduled` in a step, from its
+    state before the step.
+
+    A decode or a full prefix hit has 1 token left, which is not prefill even
+    when spec decode pads it; a resumed preempted request re-prefills.
+    """
+    remaining = (
+        request.num_tokens + request.num_output_placeholders
+        - request.num_computed_tokens
+    )
+    return min(num_scheduled, remaining) if remaining > 1 else 0
+
+
 class PrefillHold:
     """Holds a scheduler's prefills as `PrefillHoldPolicy` decides.
 
@@ -490,15 +513,24 @@ class PrefillHold:
         self.hold = False
 
         self._last_sync: float | None = None
+        # Computed tokens per waiting request after the scheduler's own lookup
+        # (local + external hits), and `(generation, tokens)` of the local
+        # prefix-cache probes of the requests it has not looked up yet.
         self._cached_tokens: dict[str, int] = {}
+        self._probed: dict[str, tuple[int, int]] = {}
+        # Bumped by each finished prefill step, which may have cached blocks
+        # that earlier probes missed.
+        self._cache_gen = 0
         # `(output, prefill_tokens)` of scheduled steps awaiting their output,
         # and the prefill tokens of the last finished step not yet reported.
         self._pending: deque[tuple[SchedulerOutput, int]] = deque()
         self._done_tokens: int | None = None
 
     def on_lookup(self, request: "Request", num_computed_tokens: int) -> None:
-        """Records the prefix hit (local + external) looked up by the scheduler."""
+        """Records the prefix hit (local + external) looked up by the scheduler,
+        net of the tokens prefix replay recomputes."""
         self._cached_tokens[request.request_id] = num_computed_tokens
+        self._probed.pop(request.request_id, None)
 
     def on_scheduled(
         self, output: "SchedulerOutput", requests: Mapping[str, "Request"]
@@ -511,18 +543,17 @@ class PrefillHold:
         if output.preempted_req_ids:
             for req_id in output.preempted_req_ids:
                 self._cached_tokens.pop(req_id, None)
+                self._probed.pop(req_id, None)
         if output.total_num_scheduled_tokens == 0:
             return
         num_scheduled = output.num_scheduled_tokens
         tokens = 0
         for new in output.scheduled_new_reqs:
             self._cached_tokens.pop(new.req_id, None)
-            # A full prefix hit has 1 token left and is never held.
-            if num_scheduled[new.req_id] > 1:
-                tokens += num_scheduled[new.req_id]
+            self._probed.pop(new.req_id, None)
+            tokens += _prefill_tokens(requests[new.req_id], num_scheduled[new.req_id])
         for req_id in output.scheduled_cached_reqs.req_ids:
-            if requests[req_id].is_prefill_chunk:
-                tokens += num_scheduled[req_id]
+            tokens += _prefill_tokens(requests[req_id], num_scheduled[req_id])
         self._pending.append((output, tokens))
 
     def on_step_finished(self, output: "SchedulerOutput") -> None:
@@ -532,6 +563,8 @@ class PrefillHold:
                 for _ in range(i + 1):
                     self._pending.popleft()
                 self._done_tokens = tokens
+                if tokens:
+                    self._cache_gen += 1
                 return
 
     def local_row(self) -> _RankRow:
@@ -553,12 +586,12 @@ class PrefillHold:
             r for r in sched._inflight_prefills if r.status == RequestStatus.RUNNING
         ]
         num_running, num_waiting = sched.get_request_counts()
-        if len(self._cached_tokens) > 2 * num_waiting + 256:
+        if len(self._cached_tokens) + len(self._probed) > 2 * num_waiting + 256:
+            waiting_ids = {r.request_id for r in self._startable_waiting()}
             self._cached_tokens = {
-                r.request_id: self._cached_tokens[r.request_id]
-                for r in self._startable_waiting()
-                if r.request_id in self._cached_tokens
+                k: v for k, v in self._cached_tokens.items() if k in waiting_ids
             }
+            self._probed = {k: v for k, v in self._probed.items() if k in waiting_ids}
         decodes = float(max(0, len(sched.running) - len(chunks)))
         if not chunks and next(self._startable_waiting(), None) is None:
             return _RankRow(done, period, done_tokens, 0.0, 0.0, decodes, 0.0)
@@ -587,7 +620,7 @@ class PrefillHold:
                 yield remaining
         sched = self._scheduler
         cached_tokens = self._cached_tokens
-        probe = sched.kv_cache_manager.get_num_cached_tokens
+        reprobes = _MAX_REPROBES
         # Free KV blocks if the last release stopped for lack of them.
         free = (
             sched.kv_cache_manager.block_pool.get_num_free_blocks()
@@ -604,7 +637,21 @@ class PrefillHold:
                 return
             cached = req.num_computed_tokens or cached_tokens.get(req.request_id)
             if cached is None:
-                cached = cached_tokens[req.request_id] = probe(req)
+                probed = self._probed.get(req.request_id)
+                stale = (
+                    probed is not None
+                    and probed[0] != self._cache_gen
+                    and probed[1] < req.num_tokens - 1
+                )
+                if stale and reprobes > 0:
+                    reprobes -= 1
+                    probed = None
+                if probed is None:
+                    probed = self._probed[req.request_id] = (
+                        self._cache_gen,
+                        self._probe(req),
+                    )
+                cached = probed[1]
             if free is not None:
                 free -= self._num_blocks_to_admit(req, cached)
                 if free < 0:
@@ -612,6 +659,18 @@ class PrefillHold:
             # Full prefix hits leave 1 token, which the scheduler never defers.
             if req.num_tokens - cached > 1:
                 yield req.num_tokens - cached
+
+    def _probe(self, request: "Request") -> int:
+        """A waiting request's local prefix hit, net of the tokens prefix
+        replay recomputes, as the scheduler's lookup would find it.
+
+        External (KV connector) hits are not probed: a connector's lookup may
+        change its state, so they are only seen once the scheduler looks the
+        request up (`on_lookup`).
+        """
+        sched = self._scheduler
+        cached = sched.kv_cache_manager.get_num_cached_tokens(request)
+        return max(0, cached - sched.prefix_replay_tokens)
 
     def _startable_waiting(self) -> Iterator["Request"]:
         """Waiting requests that can start now, in the order `schedule` admits
@@ -637,4 +696,6 @@ class PrefillHold:
             self.policy.reset()
             self._pending.clear()
             self._done_tokens = None
+            # The next period would span the idle gap.
+            self._last_sync = None
         self.hold = self.policy.hold

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
 import random
+from types import SimpleNamespace
 
 import pytest
 
@@ -347,6 +348,13 @@ def test_single_rank_holds_until_the_prefill_step_fills():
     assert not hold.hold
 
 
+def test_dp_rejects_in_process_engines(monkeypatch):
+    """In-process DP ranks run plain engine cores, which never feed the hold."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    with pytest.raises(ValueError, match="multiprocess DP engine core"):
+        create_scheduler(enable_prefill_hold=True, data_parallel_size=2)
+
+
 def test_rejects_pipeline_parallelism():
     """Overlapped pipeline stages break the hold's step-cost model."""
     with pytest.raises(ValueError, match="pipeline_parallel_size"):
@@ -634,3 +642,100 @@ def test_sync_that_finds_every_rank_idle_releases():
         )
     )
     assert not hold.hold
+    # The next row's period does not span the idle gap.
+    assert hold.local_row().period == 0.0
+
+
+@pytest.mark.parametrize(
+    "num_tokens, placeholders, computed, scheduled, expected",
+    [
+        (100, 0, 0, 40, 40),  # prefill chunk
+        (100, 0, 99, 4, 0),  # full prefix hit padded to 1 + 3 spec tokens
+        (100, 2, 101, 4, 0),  # async decode with in-flight outputs
+        (120, 0, 32, 64, 64),  # resumed preempted request re-prefills
+    ],
+)
+def test_prefill_tokens_of_a_step(num_tokens, placeholders, computed, scheduled, expected):
+    """Only tokens below the request's last one are prefill, whatever the
+    scheduler pads or which queue the request was resumed from."""
+    request = SimpleNamespace(
+        num_tokens=num_tokens,
+        num_output_placeholders=placeholders,
+        num_computed_tokens=computed,
+    )
+    assert dph._prefill_tokens(request, scheduled) == expected
+
+
+def test_cost_fit_survives_an_exact_first_sample():
+    """An exact first mixed sample must not zero every later sample's weight,
+    which would keep the policy cold."""
+    cost = dph._Cost3D()
+    cost.update(0.001, 0.001, 0.0)
+    for _ in range(10):
+        cost.update(2.0, 2.0, 15.0)
+    assert cost.w >= 1.0
+
+
+def test_collapsed_collinear_fit_refits():
+    """Rescaling to a ~0 mean cannot scale back up; the fit restarts instead."""
+    cost = dph._Cost3D()
+    cost.has_3d = True
+    cost.w = 10.0
+    cost.a_mat[0][1] = cost.a_mat[0][2] = 10.0
+    cost.update(1.0, 1.0, 20.0)
+    assert not cost.has_3d
+    assert cost.f > 0.0
+
+
+def test_idle_gap_keeps_the_decode_estimate():
+    """A long gap after an idle reset does not age out the decode estimate."""
+    hold = _policy()
+    for _ in range(4):  # 1 skipped + 3 cold-start samples
+        hold.update([_row(done=1, period=T_DEC, decodes=16)] * RANKS)
+    hold.reset()
+    hold.update([_row(done=1, period=60.0, decodes=16)] * RANKS)
+    hold.update([_row(done=1, period=2 * T_DEC, decodes=16)] * RANKS)
+    assert hold._t_dec is not None and hold._t_dec < 1.5 * T_DEC
+
+
+def test_stale_probes_refresh_after_a_prefill_step(monkeypatch):
+    """A waiting request's local probe is redone once a prefill step may have
+    cached its prefix; the scheduler's own lookup is kept."""
+    scheduler, hold = _hold_scheduler(num_blocks=40, block_size=16, max_model_len=512)
+    (dec,) = create_requests(num_requests=1, num_tokens=4, req_ids=["d"])
+    scheduler.add_request(dec)
+    _finish_step(scheduler, scheduler.schedule())
+    (req,) = create_requests(num_requests=1, num_tokens=100, req_ids=["w"])
+    scheduler.add_request(req)
+
+    hits = [0]
+    monkeypatch.setattr(
+        scheduler.kv_cache_manager, "get_num_cached_tokens", lambda r: hits[0]
+    )
+    assert hold.local_row().x == 100
+    hits[0] = 64
+    assert hold.local_row().x == 100  # nothing new can be cached yet
+    hold._cache_gen += 1  # as a finished prefill step does
+    assert hold.local_row().x == 36
+
+    hold.on_lookup(req, 80)
+    hits[0] = 0
+    hold._cache_gen += 1
+    assert hold.local_row().x == 20
+
+
+def test_probe_is_net_of_prefix_replay():
+    """Prefix replay recomputes the end of a hit, which is prefill the
+    scheduler defers."""
+    scheduler, hold = _hold_scheduler(
+        num_blocks=40, block_size=16, max_model_len=512, enable_prefix_caching=True
+    )
+    first, dup = create_requests(
+        num_requests=2, num_tokens=33, req_ids=["r0", "r1"], same_prompt=True
+    )
+    scheduler.add_request(first)
+    _finish_step(scheduler, scheduler.schedule())
+    scheduler.prefix_replay_tokens = 16
+    scheduler.add_request(dup)
+    row = hold.local_row()
+    assert row.queued == 1 and row.x == 17

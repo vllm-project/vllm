@@ -1315,9 +1315,6 @@ class Scheduler(SchedulerInterface):
                         num_computed_tokens = 0
                         load_kv_async = False
 
-                    if self.prefill_hold is not None:
-                        self.prefill_hold.on_lookup(request, num_computed_tokens)
-
                     # Computed tokens after the replay rewind applied later by
                     # _mark_prefix_replay; must match its calculation.
                     # Used for the encoder-input and prefill-deferral checks.
@@ -1325,6 +1322,10 @@ class Scheduler(SchedulerInterface):
                     if not window_loaded:
                         effective_computed_tokens = max(
                             0, num_computed_tokens - self.prefix_replay_tokens
+                        )
+                    if self.prefill_hold is not None:
+                        self.prefill_hold.on_lookup(
+                            request, effective_computed_tokens
                         )
                     if self._ec_transfer_pending(request, effective_computed_tokens):
                         skip_request(request_queue)
