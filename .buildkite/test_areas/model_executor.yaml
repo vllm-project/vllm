@@ -68,6 +68,7 @@ steps:
   - vllm/model_executor
   - vllm/model_executor/warmup
   - vllm/models/deepseek_v32/
+  - vllm/models/nemotron_h/
   - vllm/preload/
   - tests/model_executor
   - tests/single_rank_group.py
@@ -150,7 +151,7 @@ steps:
   - vllm/model_executor/models/deepseek_v2.py
   - vllm/model_executor/models/gpt_oss.py
   - vllm/model_executor/models/llama.py
-  - vllm/model_executor/models/nemotron_h.py
+  - vllm/models/nemotron_h/
   - vllm/model_executor/models/qwen2.py
   - vllm/model_executor/models/qwen3.py
   - vllm/model_executor/models/qwen3_moe.py
