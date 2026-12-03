@@ -9,7 +9,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
 from vllm.platforms import current_platform
 
 from .aiter import AiterFp8BlockScaledMMKernel
-from .BlockScaledMMLinearKernel import Fp8BlockScaledMMLinearKernel
 from .ScaledMMLinearKernel import FP8ScaledMMLinearLayerConfig
 
 _MAX_VALIDATED_M = 5
@@ -70,6 +69,12 @@ def _select_native_launch_config(
     if m == 5 and k == 4096:
         config["waves"] = 16
         config["k_waves"] = 2
+
+    if n % int(config["y_tile"]) != 0:
+        raise ValueError(
+            "validated skinny shapes require a uniform Y tile loop: "
+            f"n={n} y_tile={config['y_tile']}"
+        )
 
     for staging in ("preconverted-bf16", "packed-fp8", "direct"):
         requested_lds = _total_lds_bytes(
@@ -138,7 +143,7 @@ class RocmGfx1151SkinnyFp8BlockScaledMMKernel(AiterFp8BlockScaledMMKernel):
     def can_implement(
         cls, config: FP8ScaledMMLinearLayerConfig
     ) -> tuple[bool, str | None]:
-        supported, reason = Fp8BlockScaledMMLinearKernel.can_implement(config)
+        supported, reason = super().can_implement(config)
         if not supported:
             return False, reason
         n, k = config.weight_shape
@@ -164,21 +169,6 @@ class RocmGfx1151SkinnyFp8BlockScaledMMKernel(AiterFp8BlockScaledMMKernel):
     ) -> bool:
         n, k = self.config.weight_shape
         m = int(A.shape[0])
-        lds_capacity = torch.cuda.get_device_properties(
-            A.device
-        ).shared_memory_per_block
-        try:
-            _select_native_launch_config(
-                m=m,
-                n=n,
-                k=k,
-                launch_budget=torch.cuda.get_device_properties(
-                    A.device
-                ).multi_processor_count,
-                lds_capacity=lds_capacity,
-            )
-        except ValueError:
-            return False
         return (
             not self.use_bpreshuffle
             and tuple(self.weight_group_shape) == (128, 128)

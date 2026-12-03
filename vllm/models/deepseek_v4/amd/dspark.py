@@ -471,6 +471,9 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
 
     def process_weights_after_loading(self) -> None:
         finalize_mega_moe_weights(self)
+        # Reuse the target-model gfx1151 FP8 warmup so draft-only blockscale
+        # linears do not first-hit Triton JIT during DSpark startup/serving.
+        DeepseekV4ForCausalLM._warmup_gfx1151_fp8_blockscale_decode(self)
 
     def _remap_dspark_name(self, name: str) -> str | None:
         """Map a checkpoint `mtp.{i}.*` name to this model's parameter path.

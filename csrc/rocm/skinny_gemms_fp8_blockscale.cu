@@ -105,8 +105,8 @@ ActivationStaging staging_from_code(int staging_code) {
   }
 }
 
-void validate_launch_config(const SkinnyLaunchConfig& config, int m, int k,
-                            int launch_budget, size_t lds_capacity) {
+void validate_launch_config(const SkinnyLaunchConfig& config, int m, int n,
+                            int k, int launch_budget, size_t lds_capacity) {
   TORCH_CHECK(config.waves == 4 || config.waves == 8 || config.waves == 16,
               "waves must be 4, 8 or 16, got ", config.waves);
   TORCH_CHECK(config.y_tile == 2 || config.y_tile == 4,
@@ -119,6 +119,11 @@ void validate_launch_config(const SkinnyLaunchConfig& config, int m, int k,
   TORCH_CHECK(config.waves % config.k_waves == 0,
               "k_waves must divide waves; got waves=", config.waves,
               " k_waves=", config.k_waves);
+  TORCH_CHECK(
+      n % config.y_tile == 0,
+      "N must be divisible by y_tile for the uniform persistent tile loop; "
+      "got N=",
+      n, " y_tile=", config.y_tile);
   TORCH_CHECK(k / kGroupK >= config.k_waves,
               "k_waves exceeds available 128-wide K groups; got k=", k,
               " k_waves=", config.k_waves);
@@ -132,8 +137,7 @@ void validate_launch_config(const SkinnyLaunchConfig& config, int m, int k,
               " lds_capacity=", lds_capacity);
 }
 
-SkinnyLaunchConfig select_launch_config(int m, int /*n*/, int k,
-                                        int launch_budget,
+SkinnyLaunchConfig select_launch_config(int m, int n, int k, int launch_budget,
                                         size_t lds_capacity) {
   SkinnyLaunchConfig config{(m >= 4) ? 8 : 16,         2,    1, launch_budget,
                             ActivationStaging::Direct, false};
@@ -156,19 +160,17 @@ SkinnyLaunchConfig select_launch_config(int m, int /*n*/, int k,
     config.staging = ActivationStaging::Direct;
   }
 
-  validate_launch_config(config, m, k, launch_budget, lds_capacity);
+  validate_launch_config(config, m, n, k, launch_budget, lds_capacity);
   return config;
 }
 
-SkinnyLaunchConfig configured_launch_config(int m, int k, int launch_budget,
-                                            size_t lds_capacity, int waves,
-                                            int y_tile, int k_waves,
-                                            int grid_size, int staging_code,
-                                            bool pipeline) {
+SkinnyLaunchConfig configured_launch_config(
+    int m, int n, int k, int launch_budget, size_t lds_capacity, int waves,
+    int y_tile, int k_waves, int grid_size, int staging_code, bool pipeline) {
   SkinnyLaunchConfig config{
       waves,   y_tile, k_waves, grid_size, staging_from_code(staging_code),
       pipeline};
-  validate_launch_config(config, m, k, launch_budget, lds_capacity);
+  validate_launch_config(config, m, n, k, launch_budget, lds_capacity);
   return config;
 }
 
@@ -406,6 +408,9 @@ __launch_bounds__(kWaveSize* WAVES) void wvSplitKQBlockScaleGfx1151Kernel(
     __syncthreads();
   }
 
+  // Supported N shapes are multiples of 128 and validated y_tile choices are
+  // 2 or 4, so every workgroup follows the same persistent tile schedule even
+  // though the final store still keeps an in-bounds guard.
   int out_n = (blockIdx.x * kNWaves + n_wave) * Y_TILE;
   while (out_n < N) {
     float sum[TOKENS][Y_TILE] = {};
@@ -755,13 +760,13 @@ SkinnyLaunchConfig prepare_default_launch_config(const at::Tensor& weight,
 }
 
 SkinnyLaunchConfig prepare_configured_launch_config(
-    const at::Tensor& activation, int64_t cu_count, int64_t waves,
-    int64_t y_tile, int64_t k_waves, int64_t grid_size, int64_t staging_code,
-    bool pipeline) {
+    const at::Tensor& weight, const at::Tensor& activation, int64_t cu_count,
+    int64_t waves, int64_t y_tile, int64_t k_waves, int64_t grid_size,
+    int64_t staging_code, bool pipeline) {
   const auto lds_capacity = static_cast<size_t>(
       at::cuda::getCurrentDeviceProperties()->sharedMemPerBlock);
   return configured_launch_config(
-      static_cast<int>(activation.size(0)),
+      static_cast<int>(activation.size(0)), static_cast<int>(weight.size(0)),
       static_cast<int>(activation.size(1)), static_cast<int>(cu_count),
       lds_capacity, static_cast<int>(waves), static_cast<int>(y_tile),
       static_cast<int>(k_waves), static_cast<int>(grid_size),
@@ -933,8 +938,8 @@ void wvSplitKQBlockScaleConfigured(
       "fp8 inputs must be 16-byte aligned");
 
   const auto config = prepare_configured_launch_config(
-      activation, CuCount, waves, y_tile, k_waves, grid_size, staging_code,
-      pipeline);
+      weight, activation, CuCount, waves, y_tile, k_waves, grid_size,
+      staging_code, pipeline);
   VLLM_DISPATCH_FP8_TYPES(
       activation.scalar_type(), "wvSplitKQBlockScaleConfigured", [&] {
         dispatch_wvsplitk_blockscale_gfx1151<fp8_t>(
