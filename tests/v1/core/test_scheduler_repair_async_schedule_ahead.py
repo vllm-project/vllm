@@ -36,10 +36,10 @@ from tests.v1.kv_connector.unit.utils import (
     create_vllm_config,
 )
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from tests.v1.core.utils import new_kv_cache_group
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
 )
 from vllm.v1.outputs import KVConnectorOutput, RepairResultReport
 from vllm.v1.request import RequestStatus
@@ -49,7 +49,136 @@ pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
 
 PROMPT = 3328  # a 3072-token external claim plus a 256-token local tail
 CLAIM = 3072
+COMMON_PREFIX = CLAIM  # tokens an independent request shares with the damaged one
 HOLE_BLOCK = 96  # the failed store object -> repair span [96*BS, 97*BS), n_eff == BS
+
+
+def _repair_output(request, verdicts=()):
+    """The worker's output of the request's repair-only step: the request named
+    without sampled tokens, carrying the verdict list (possibly empty)."""
+    output = create_model_runner_output(reqs=[request], use_eos=False)
+    output.sampled_token_ids = None
+    output.kv_connector_output = KVConnectorOutput(
+        repair_results=list(verdicts) or None
+    )
+    return output
+
+
+def _answer_async_hits(scheduler, requests):
+    """One connector Mock answering a full-prompt async external hit for each of
+    the requests (and nothing for any other)."""
+    admit_async_external_hit(scheduler, requests[0], CLAIM)
+    answer = scheduler.connector.get_num_new_matched_tokens.side_effect
+    scheduler.connector.get_num_new_matched_tokens.side_effect = lambda req, arg: (
+        (CLAIM, True) if req in requests else answer(req, arg)
+    )
+
+
+def _start_async_loads(scheduler, requests):
+    """The requests start async external hits: each holds blocks, waits for the
+    remote KV and is not scheduled."""
+    _answer_async_hits(scheduler, requests)
+    for request in requests:
+        scheduler.add_request(request)
+    out_load = scheduler.schedule()
+    for request in requests:
+        assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert request.request_id not in out_load.num_scheduled_tokens
+    return out_load
+
+
+def _terminal_evidence(scheduler, requests, *, reqs=(), healthy_above_span=True):
+    """The load's terminal output for the damaged requests: finished_recving,
+    the structured report of one failed object and the rank's reconciled
+    attestation (one failed of 192 objects, the rest content-certified)."""
+    return _output(
+        reqs=reqs,
+        finished_recving={request.request_id for request in requests},
+        reports=[
+            _structured_report(
+                scheduler,
+                request,
+                failed_block_idx=HOLE_BLOCK,
+                healthy_above_span=healthy_above_span,
+            )
+            for request in requests
+        ],
+        attestations=[
+            _terminal_attestation(
+                request.request_id,
+                loaded=192 - 1,
+                failed=1,
+                certified=192 - 1,
+                generation=scheduler._req_transfer_generation[request.request_id],
+            )
+            for request in requests
+        ],
+    )
+
+
+def _admitted_repair_step(
+    scheduler, request, span=(HOLE_BLOCK * BS, (HOLE_BLOCK + 1) * BS)
+):
+    """The next schedule() promotes the request out of its WAITING state and
+    admits the repair-only step in the same pass."""
+    repair_step = scheduler.schedule()
+    assert repair_step.repair_works is not None
+    plan = scheduler.recovery_plans[request.request_id]
+    assert repair_step.num_scheduled_tokens == {request.request_id: plan.n_eff}
+    assert plan.repair_span == span
+    assert plan.state == "ADMITTED"
+    assert request.status == RequestStatus.RUNNING
+    return repair_step, plan
+
+
+def _block_ids(scheduler, request) -> list[int]:
+    (ids,) = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+    return list(ids)
+
+
+def _published_blocks(scheduler, request) -> list[int]:
+    """Indexes of the request's blocks that carry a prefix-cache hash, i.e.
+    the ranges the prefix cache can hand to another request."""
+    blocks = scheduler.kv_cache_manager.block_pool.blocks
+    return [
+        i
+        for i, bid in enumerate(_block_ids(scheduler, request))
+        if blocks[bid].block_hash
+    ]
+
+
+def _lookup_by_independent_request(scheduler) -> list[int]:
+    """A new request sharing the damaged request's first COMMON_PREFIX tokens
+    goes through the real prefix-cache lookup. Returns the blocks it was
+    given."""
+    other = create_request(num_tokens=PROMPT, common_prefix_len=COMMON_PREFIX)
+    scheduler.add_request(other)
+    scheduler.schedule()
+    return _block_ids(scheduler, other)
+
+
+# ---------------------------------------------------------------------------
+# The production path admits the mandated configuration
+# ---------------------------------------------------------------------------
+
+
+def _repair_admitted_over_an_in_flight_healthy_step(scheduler):
+    """[healthy k in flight] -> the load's terminal evidence -> repair R admitted.
+    Returns (damaged, healthy, k, repair_step, plan): the output of k is still
+    pending when R is admitted, so it is processed before the verdict of R."""
+    damaged = create_request(num_tokens=PROMPT, common_prefix_len=COMMON_PREFIX)
+    healthy = create_request(num_tokens=300)
+    scheduler.add_request(healthy)
+    out_load = _start_async_loads(scheduler, [damaged])
+    assert out_load.num_scheduled_tokens == {healthy.request_id: 300}
+    in_flight = scheduler.schedule()
+    assert in_flight.num_scheduled_tokens == {healthy.request_id: 1}
+    scheduler.update_from_output(
+        out_load, _terminal_evidence(scheduler, [damaged], reqs=[healthy])
+    )
+    assert len(healthy.output_token_ids) == 1
+    repair_step, plan = _admitted_repair_step(scheduler, damaged)
+    return damaged, healthy, in_flight, repair_step, plan
 
 
 class _PermittedAsyncScheduler(AsyncScheduler):
@@ -74,9 +203,8 @@ def _kv_cache_config(block_size: int) -> KVCacheConfig:
         num_blocks=10000,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["layer"],
-                FullAttentionSpec(
+            new_kv_cache_group(
+                ["layer"], AttentionSpec(
                     block_size=block_size,
                     num_kv_heads=1,
                     head_size=1,
@@ -98,7 +226,7 @@ def make_async_scheduler(*, policy: str = "repair") -> AsyncScheduler:
     return scheduler_cls(
         vllm_config=config,
         kv_cache_config=_kv_cache_config(block_size),
-        log_stats=True,
+        collect_stats=True,
         structured_output_manager=StructuredOutputManager(config),
         block_size=block_size,
         hash_block_size=None,
@@ -185,16 +313,12 @@ def drive_to_admitted_repair(scheduler: AsyncScheduler):
 # ---------------------------------------------------------------------------
 
 
-def test_guard_refuses_repair_with_async_scheduling_without_permission():
-    """Every construction that does not carry the explicit harness permission
-    is still refused at init."""
-    with pytest.raises(RuntimeError, match="not supported with async scheduling"):
-        create_scheduler(_vllm_config("repair"))
-
-
-# ---------------------------------------------------------------------------
-# No phantom output placeholder for repair rows
-# ---------------------------------------------------------------------------
+def test_repair_with_async_scheduling_is_admitted_in_production():
+    """The production scheduler admits the repair policy under async scheduling
+    (the experiment-only permission refusal was removed)."""
+    scheduler = make_async_scheduler(policy="repair")
+    assert scheduler.repair_kv_load_failures is True
+    assert scheduler.scheduler_config.async_scheduling is True
 
 
 def test_repair_step_adds_no_output_placeholder_for_a_non_prefill_row():
