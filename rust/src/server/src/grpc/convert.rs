@@ -192,12 +192,8 @@ fn build_sampling_params(
 
     // DecodingParameters
     if let Some(d) = decoding {
-        if d.presence_penalty != 0.0 {
-            params.presence_penalty = Some(d.presence_penalty);
-        }
-        if d.frequency_penalty != 0.0 {
-            params.frequency_penalty = Some(d.frequency_penalty);
-        }
+        params.presence_penalty = d.presence_penalty;
+        params.frequency_penalty = d.frequency_penalty;
         if d.repetition_penalty != 0.0 {
             params.repetition_penalty = Some(d.repetition_penalty);
         }
