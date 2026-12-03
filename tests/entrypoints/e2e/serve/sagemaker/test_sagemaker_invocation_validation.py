@@ -5,8 +5,14 @@ way the endpoint of the matching request type does."""
 
 import pytest
 import requests
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from tests.utils import RemoteOpenAIServer
+from vllm.entrypoints.serve.sagemaker.api_router import (
+    attach_router,
+    sagemaker_standards_bootstrap,
+)
 
 from .conftest import MODEL_NAME_SMOLLM
 
@@ -91,13 +97,6 @@ def test_invocations_routes_structured_decisions():
     catches a regression if that registration is dropped: the body would then
     match no request type and never reach the handler.
     """
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-
-    from vllm.entrypoints.serve.sagemaker.api_router import (
-        attach_router,
-        sagemaker_standards_bootstrap,
-    )
 
     class _Decision:
         def model_dump(self):
