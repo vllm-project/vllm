@@ -147,7 +147,7 @@ Files are named by block content hash, so blocks written by an earlier run or by
 | `cache_policy_module_path` | no | — | both | Python import path for a custom `CachePolicy` not in the built-in registry. Required only when `eviction_policy` is not built-in and wasn't pre-registered via `CachePolicyFactory` (advanced). |
 | `store_threshold` | no | `0` | single-tier | Min lookups before a block is offloaded. Values ≥ 2 are rejected by `TieringOffloadingSpec`. |
 | `max_tracker_size` | no | `64000` | single-tier | Max entries in the lookup tracker. |
-| `async_init` | no | `false` | single-tier | Pre-fault and pin the CPU buffer in the background; the engine serves without offloading until every worker is ready. CUDA only. |
+| `async_init` | no | `false` | single-tier | Pre-fault and pin the CPU buffer in the background; the engine serves without offloading until every worker is ready. CUDA and XPU only. |
 | `async_init_pin_pace` | no | `2.0` | single-tier | Pause after each background pin call, as a multiple of its duration. |
 | `secondary_tiers` | no | `[]` | multi-tier | List of secondary tier configs (see below). |
 | `tier_poll_interval_s` | no | `0.001` | multi-tier | Pause between tier-poll rounds for tiers that must be serviced between engine steps (currently `p2p`). See [Threading model](#threading-model). Set to `0` to disable the thread and service those tiers once per engine step instead. |
@@ -195,6 +195,20 @@ Requirements and limitations:
 - If a layer can't be mapped to the canonical layout, the engine fails at startup with an error that says to remove `canonical_layout`, rather than silently storing non-portable bytes.
 - Every load and store goes through a scatter/gather copy instead of a straight page copy, which adds some transfer overhead. Leave it off if you need none of the capabilities above.
 
+## CPU cache occupancy metrics
+
+The CPU tier publishes five gauges, and they answer different questions. The `usage` family counts chunks that an unfinished transfer pins, so it drops back to 0.0 once the tier is full of KV that nobody is reading. The resident family counts what the pool holds at all. The retained gauge counts the part of it that a `cpu.retain` lease keeps out of eviction.
+
+| Prometheus metric | Numerator | What it measures |
+| --- | --- | --- |
+| `vllm:kv_offload_cpu_cache_usage_perc` | Chunks pinned by in-flight stores and loads | Transfer pressure. Sustained values near 1.0 mean stores or promotions may be dropped for lack of room. |
+| `vllm:kv_offload_cpu_cache_write_usage_perc` | Chunks pinned by in-flight stores | The store half of the gauge above. |
+| `vllm:kv_offload_cpu_cache_read_usage_perc` | Chunks pinned by in-flight loads | The load half of the gauge above. |
+| `vllm:kv_offload_cpu_cache_resident_perc` | Allocated chunks minus free chunks | How full the tier is, whatever the chunks are doing: 1.0 means every chunk slot holds KV. |
+| `vllm:kv_offload_cpu_cache_retained_perc` | Resident chunks that carry a live lease | The share leases keep alive. It is a subset of the resident share, so subtracting it gives the room an unleased store can still claim. |
+
+All five divide by `cpu_num_chunks`, the chunk slot count from `vllm:kv_offload_config_info`, so a chunk counts once however many leases it carries. A retained gauge that falls while the resident gauge stays near 1.0 means leased KV is being evicted to make room.
+
 ## Info Metric Labels
 
 The connector publishes one Prometheus gauge, `vllm:kv_offload_config_info`, and always sets it to 1. The labels hold static facts of the offloading configuration, so a user reads the resolved numbers instead of the launch flags. The gauge appears from the first scheduler step, so an idle engine exposes no series. Each engine reports its own configuration, and not the instance total.
@@ -214,6 +228,21 @@ The gauge holds one series for each configuration that the manager reports. A ma
 The spec declares the label names in the API server process, and the manager fills the values in the engine process. The names of every series bind once, at the declaration. A label that one series owns reads empty on every other series. For a worked example, the `example` secondary tier publishes one label, `example_info`.
 
 A manager adds a label with `config_info_keys()` of its spec and `config_info()` of its own class. A name that a manager fills and the spec does not declare is dropped, and the engine log then holds one warning line.
+
+## CPU chunk eviction metrics
+
+A chunk residency runs from the completion of a store or promotion to the capacity eviction of the chunk. Storing the key again starts a new residency.
+
+A demand is a consumer asking for the chunk: a scheduled CPU-to-GPU load, a peer fetch, or a KVCR pin request. It counts when it is requested, whether or not the transfer later completes. Offering a chunk that is already cached, a cascade, a promotion, and a peer lookup with no fetch are not demands.
+
+| Prometheus metric | Observed | What it measures |
+| --- | --- | --- |
+| `vllm:kv_offload_cpu_chunk_evictions_total` | Capacity eviction | Evicted chunks, split by `ever_used`: whether the residency was demanded at least once. |
+| `vllm:kv_offload_cpu_chunk_lifetime_seconds` | Capacity eviction | Seconds the residency lasted. |
+| `vllm:kv_offload_cpu_chunk_idle_before_evict_seconds` | Capacity eviction of a used chunk | Seconds since the last demand. For an unused chunk this equals the lifetime, so it is not observed. |
+| `vllm:kv_offload_cpu_chunk_time_to_first_demand_seconds` | First demand of a residency | Seconds from readiness to the first demand. |
+
+A failed or partial store and a cache reset record nothing. All times use the monotonic clock of this engine, never the peer's.
 
 ## Custom Eviction Policies
 
@@ -599,6 +628,13 @@ For chunked-local attention, CPU cache reuse requires the GPU-local prefix to
 end at an attention-chunk boundary for every chunked-local cache group. Otherwise,
 the connector keeps the GPU prefix and recomputes the remaining tokens. Requests
 with no GPU-local prefix, or with a chunk-aligned prefix, can still reuse CPU KV.
+
+## Fine-grained CPU hits with lazy `SimpleCPUOffloadConnector`
+
+With prefix caching and a `prefix_match_unit` finer than the Mamba block, lazy
+offload, like eager offload, can serve a CPU hit up to the prompt's last
+`prefix_match_unit` boundary, even when that boundary is not a multiple of the
+scheduler block size.
 
 ## Core dumps
 

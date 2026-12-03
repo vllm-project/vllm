@@ -6,6 +6,7 @@ import copy
 import json
 from typing import Any
 
+import numpy as np
 import pytest
 import torch
 
@@ -397,6 +398,82 @@ def test_tiny_model_routed_experts(tmp_path, enable_pickle, looped):
     if looped:
         # The passes of a core layer route differently (no row is reused).
         assert not torch.equal(captured[:, 1], captured[:, 3])
+
+
+def _tiny_loop_objects_llm(tmp_path, monkeypatch, async_scheduling):
+    """An in-process engine on the tiny loop model, writing to a dict store
+    that `object_store` names."""
+    from tests.distributed.aux_output_connector.utils import DictObjectStore
+
+    # The engine and its worker run in this process, on the store they create.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setattr(DictObjectStore, "created", [])
+    (tmp_path / "config.json").write_text(json.dumps(TINY_LOOP_CONFIG))
+    llm = LLM(
+        model=str(tmp_path),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        tokenizer_mode="hf",
+        gpu_memory_utilization=0.035,
+        max_model_len=2048,
+        max_num_seqs=4,
+        enforce_eager=True,
+        enable_prefix_caching=True,
+        async_scheduling=async_scheduling,
+        aux_output_config={
+            "enable_return_routed_experts": True,
+            "object_key_prefix": "job",
+            "object_store": f"{DictObjectStore.__module__}.DictObjectStore",
+            "object_store_extra_config": {"bucket": "b"},
+        },
+        limit_mm_per_prompt={"image": 0},
+    )
+    [store] = DictObjectStore.created
+    assert store.extra_config == {"bucket": "b"}
+    return llm, store
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False], ids=["async", "sync"])
+def test_tiny_loop_model_routed_experts_objects(
+    tmp_path, enable_pickle, monkeypatch, async_scheduling
+):
+    """Objects hold a row per layer visit, in execution order, each the
+    experts that visit's MoE call routed the prompt token to. The engine runs
+    in-process, so its next step hands the last request's writes to the
+    worker."""
+    from vllm.distributed.aux_output_connector.object_store import (
+        aux_salt_prefix,
+        read_aux_rows,
+    )
+
+    llm, store = _tiny_loop_objects_llm(tmp_path, monkeypatch, async_scheduling)
+    num_visits = llm.llm_engine.model_config.hf_text_config.num_layer_visits
+    assert num_visits == 8
+    llm.apply_model(_record_moe_routing)
+    prompt = list(range(2, 202))
+    params = SamplingParams(max_tokens=1, ignore_eos=True, detokenize=False)
+    output = llm.generate([{"prompt_token_ids": prompt, "cache_salt": "g/1"}], params)[
+        0
+    ].outputs[0]
+    # One prefill forward: one MoE call per layer visit.
+    calls = list(llm.apply_model(_routing_calls)[0])
+    llm.generate([{"prompt_token_ids": [2, 3]}], params)
+    listing = output.aux_objects
+    assert output.routed_experts is None and listing
+    assert all(key.startswith(aux_salt_prefix("job", "g/1")) for key, _, _ in listing)
+    assert [start for _, start, _ in listing][0] == 0
+    assert all(a[2] == b[1] for a, b in zip(listing, listing[1:]))
+    rows = [
+        read_aux_rows(store, [key], "routed_experts", timeout_s=30)[: end - start]
+        for key, start, end in listing
+    ]
+    objects = np.concatenate(rows)
+    assert objects.shape == (len(prompt), num_visits, 8)
+    assert len(calls) == num_visits and all(len(c) == len(prompt) for c in calls)
+    n = len(prompt) - 1  # the last prompt token's row may be the sampled token's
+    captured = torch.from_numpy(objects[:n].astype("int64")).sort(-1).values
+    for visit, call in enumerate(calls):
+        torch.testing.assert_close(captured[:, visit], call[:n], atol=0, rtol=0)
 
 
 def _chunked_mixed_run(model: str, enforce_eager: bool) -> list[list[float]]:
