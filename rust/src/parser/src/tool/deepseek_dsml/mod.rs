@@ -9,7 +9,7 @@ use winnow::token::{rest, take_until};
 
 use super::parameters::ToolSchemas;
 use super::utils::{
-    Attributed, AttributedExt, Marker, MarkerScanState, MarkerToken,
+    Attributed, AttributedExt, Marker, MarkerScanState, MarkerToken, any_marker,
     parse_buffered_event_attributed, safe_text_len, safe_text_len_mul, take_until_marker,
 };
 use super::{JsonStyle, OpenToolCall, Result, ToolParserError, ToolParserOutput};
@@ -31,9 +31,8 @@ const DSML: &str = "｜DSML｜";
 /// Spellings of the DSML markers of one DeepSeek format.
 #[derive(Debug, Clone, Copy)]
 struct DsmlTokens {
-    tool_calls_start: &'static str,
-    framed_tool_calls_start: &'static str,
-    tool_calls_end: &'static str,
+    /// Every spelling of the tool-call block start; the block end mirrors it.
+    tool_calls_starts: &'static [&'static str],
     invoke_start: &'static str,
     invoke_end: &'static str,
     parameter_start: &'static str,
@@ -42,24 +41,19 @@ struct DsmlTokens {
 
 impl DsmlTokens {
     const V32: Self = Self {
-        tool_calls_start: "<｜DSML｜function_calls>",
-        framed_tool_calls_start: "\n\n<｜DSML｜function_calls>",
-        tool_calls_end: "</｜DSML｜function_calls>",
+        tool_calls_starts: &["<｜DSML｜function_calls>"],
         invoke_start: "<｜DSML｜invoke",
         invoke_end: "</｜DSML｜invoke>",
         parameter_start: "<｜DSML｜parameter",
         parameter_end: "</｜DSML｜parameter>",
     };
     const V4: Self = Self {
-        tool_calls_start: "<｜DSML｜tool_calls>",
-        framed_tool_calls_start: "\n\n<｜DSML｜tool_calls>",
-        tool_calls_end: "</｜DSML｜tool_calls>",
+        tool_calls_starts: &["<｜DSML｜tool_calls>"],
         ..Self::V32
     };
     const V41: Self = Self {
-        tool_calls_start: "<｜DSML｜ calls>",
-        framed_tool_calls_start: "\n\n<｜DSML｜ calls>",
-        tool_calls_end: "</｜DSML｜ calls>",
+        // The model sometimes writes V4's block name with V4.1's spacing.
+        tool_calls_starts: &["<｜DSML｜ calls>", "<｜DSML｜ tool_calls>"],
         invoke_start: "<｜DSML｜ invoke",
         invoke_end: "</｜DSML｜ invoke>",
         parameter_start: "<｜DSML｜ parameter",
@@ -76,9 +70,9 @@ impl DsmlTokens {
 /// tokens) leaves the markers matched by spelling.
 #[derive(Debug)]
 struct DsmlMarkers {
-    tool_calls_start: Marker,
-    framed_tool_calls_start: Marker,
-    tool_calls_end: Marker,
+    /// Each start framed by `\n\n`, then each bare.
+    tool_calls_starts: Vec<Marker>,
+    tool_calls_ends: Vec<Marker>,
     invoke_start: Marker,
     invoke_end: Marker,
     parameter_start: Marker,
@@ -100,10 +94,17 @@ impl DsmlMarkers {
                 spelling.split_once(DSML).expect("every DSML marker contains `｜DSML｜`");
             Marker::text(before).then_token(dsml).then_text(after)
         };
+        let starts = tokens.tool_calls_starts;
         Self {
-            tool_calls_start: marker(tokens.tool_calls_start),
-            framed_tool_calls_start: marker(tokens.framed_tool_calls_start),
-            tool_calls_end: marker(tokens.tool_calls_end),
+            tool_calls_starts: starts
+                .iter()
+                .map(|start| marker(&format!("\n\n{start}")))
+                .chain(starts.iter().map(|start| marker(start)))
+                .collect(),
+            tool_calls_ends: starts
+                .iter()
+                .map(|start| marker(&format!("</{}", &start[1..])))
+                .collect(),
             invoke_start: marker(tokens.invoke_start),
             invoke_end: marker(tokens.invoke_end),
             parameter_start: marker(tokens.parameter_start),
@@ -300,7 +301,15 @@ impl DeepSeekDsmlToolParser {
                 };
                 output.push_call(call.finish());
             }
-            DsmlEvent::ToolCallsEnd => self.mode = DsmlMode::Done,
+            DsmlEvent::ToolCallsEnd => {
+                // The model sometimes ends the block without closing its
+                // last invoke.
+                if let DsmlMode::Invoke { call, .. } =
+                    std::mem::replace(&mut self.mode, DsmlMode::Done)
+                {
+                    output.push_call(call.finish());
+                }
+            }
             DsmlEvent::IgnoredRest => {}
         }
         if let DsmlMode::Invoke { call, .. } = &mut self.mode
@@ -379,7 +388,12 @@ fn parse_tool_block_event(input: &mut DsmlInput<'_>) -> ModalResult<DsmlEvent> {
 /// Parse an invoke-body DSML event.
 fn parse_invoke_event(input: &mut DsmlInput<'_>) -> ModalResult<DsmlEvent> {
     ws0.void().parse_next(input)?;
-    alt((parameter_start_event, invoke_end_event)).parse_next(input)
+    alt((
+        parameter_start_event,
+        invoke_end_event,
+        tool_calls_end_event,
+    ))
+    .parse_next(input)
 }
 
 /// Parse a streamed parameter-value DSML event.
@@ -389,15 +403,14 @@ fn parse_parameter_value_event(input: &mut DsmlInput<'_>) -> ModalResult<DsmlEve
 
 /// Parse a DSML function-calls start marker.
 fn tool_calls_start_event(input: &mut DsmlInput<'_>) -> ModalResult<DsmlEvent> {
-    let markers = input.markers();
-    alt((&markers.framed_tool_calls_start, &markers.tool_calls_start))
+    any_marker(&input.markers().tool_calls_starts)
         .value(DsmlEvent::ToolCallsStart)
         .parse_next(input)
 }
 
 /// Parse a DSML function-calls end marker.
 fn tool_calls_end_event(input: &mut DsmlInput<'_>) -> ModalResult<DsmlEvent> {
-    (&input.markers().tool_calls_end)
+    any_marker(&input.markers().tool_calls_ends)
         .value(DsmlEvent::ToolCallsEnd)
         .parse_next(input)
 }
@@ -410,11 +423,7 @@ fn ignored_rest_event(input: &mut DsmlInput<'_>) -> ModalResult<DsmlEvent> {
 /// Parse a safe text run before the next DSML marker.
 fn safe_text_event(input: &mut DsmlInput<'_>) -> ModalResult<DsmlEvent> {
     let markers = input.markers();
-    safe_text_len_mul(
-        input,
-        &[&markers.framed_tool_calls_start, &markers.tool_calls_start],
-    )
-    .map(|len| DsmlEvent::Text { len })
+    safe_text_len_mul(input, &markers.tool_calls_starts).map(|len| DsmlEvent::Text { len })
 }
 
 /// Parse a DSML invoke start tag.

@@ -133,6 +133,33 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_v32_block_end_closes_an_open_invoke() {
+        let call = build_tool_call("get_weather", &[("location", "SF")]);
+        let empty = build_tool_call("get_weather", &[]);
+        for (wire, arguments) in [
+            (
+                call.replace("</｜DSML｜invoke>\n", ""),
+                r#"{"location": "SF"}"#,
+            ),
+            (
+                call.replace("\n</｜DSML｜invoke>\n", ""),
+                r#"{"location": "SF"}"#,
+            ),
+            (empty.replace("\n\n</｜DSML｜invoke>\n", ""), "{}"),
+        ] {
+            for chunks in [vec![wire.as_str()], split_by_chars(&wire, 1)] {
+                let mut parser = DeepSeekV32ToolParser::new(&test_tools(), &tokenizer());
+                let output = collect_stream(&mut parser, &chunks);
+
+                assert!(output.normal_text().is_empty(), "{wire}");
+                assert_eq!(output.calls().len(), 1, "{wire}");
+                assert_eq!(output.calls()[0].name.as_deref(), Some("get_weather"));
+                assert_eq!(output.calls()[0].arguments, arguments, "{wire}");
+            }
+        }
+    }
+
+    #[test]
     fn deepseek_v32_parse_complete_preserves_prefix_text() {
         let mut parser = DeepSeekV32ToolParser::new(&test_tools(), &tokenizer());
         let output = format!(
