@@ -128,7 +128,7 @@ def _worker(
     worker.kv_cache_layout = "LBHNC"
     worker.use_host_buffer = False
     worker._layer_views = {}
-    worker._test_layers = layers
+    worker._test_layers = layers  # type: ignore[attr-defined]
     return worker
 
 
@@ -137,12 +137,13 @@ def _remote_meta(
 ) -> NixlAgentMetadata:
     """Metadata of a remote at `remote_tp_size` holding the worker's layers.
     Its views come from `fake_remote_layer_meta_tensors`."""
+    layers = worker._test_layers  # type: ignore[attr-defined]
     heads = {
         name: _spec(layer, remote_tp_size).num_kv_heads
-        for name, layer in worker._test_layers.items()
+        for name, layer in layers.items()
         if not isinstance(layer, MambaSpec)
     }
-    worker._fake_remote_kv_heads = {_ENGINE: heads}
+    worker._fake_remote_kv_heads = {_ENGINE: heads}  # type: ignore[attr-defined]
     block_lens = [
         remote_layer_spec(
             spec, worker.transfer_tp_size, remote_tp_size, heads.get(name)
@@ -264,7 +265,9 @@ def test_push_to_another_dcp_size_is_refused():
     with pytest.raises(NotImplementedError, match="another DCP size"):
         _map(worker, remote_tp_size=4, remote_dcp_size=1)
     with pytest.raises(NotImplementedError, match="cannot have DCP size 4"):
-        worker.transfer_topo.handshake_target_ranks(remote_tp_size=2, remote_dcp_size=4)
+        worker.transfer_topo.handshake_target_ranks(  # type: ignore[union-attr]
+            remote_tp_size=2, remote_dcp_size=4
+        )
 
 
 # Every (TP size, DCP size); a DCP group may be smaller than the TP size.
@@ -286,11 +289,14 @@ def test_every_remote_rank_hears_from_the_ranks_it_waits_for(
     workers = [
         _worker(tp_rank, tp_size, _MLA, dcp_size=dcp_size) for tp_rank in range(tp_size)
     ]
-    targets = [set(w.transfer_topo.handshake_target_ranks(*sizes)) for w in workers]
+    targets = [
+        set(w.transfer_topo.handshake_target_ranks(*sizes))  # type: ignore[union-attr]
+        for w in workers
+    ]
     sources = [set(_map(w, *sizes)) for w in workers]
     assert set().union(*targets) == set(range(remote_tp_size))
     for worker, ranks, read in zip(workers, targets, sources):
-        consumers = worker.transfer_topo.dcp_consumer_count(*sizes)
+        consumers = worker.transfer_topo.dcp_consumer_count(*sizes)  # type: ignore[union-attr]
         assert read <= ranks
         assert all(consumers == sum(r in other for other in targets) for r in ranks)
         assert all(consumers == sum(r in other for other in sources) for r in read)
@@ -312,7 +318,7 @@ def test_pull_reads_each_block_once_from_a_rank_holding_it(
         worker = _worker(tp_rank, tp_size, _MLA, dcp_size=dcp_size)
         worker.dcp_size, worker.dcp_rank = dcp_size, tp_rank % dcp_size
         worker._remote_physical_blocks_per_group = {_ENGINE: [1]}
-        worker.transfer_topo.register_remote_engine(
+        worker.transfer_topo.register_remote_engine(  # type: ignore[union-attr]
             _ENGINE,
             EngineTransferInfo(
                 remote_tp_size=remote_tp_size,

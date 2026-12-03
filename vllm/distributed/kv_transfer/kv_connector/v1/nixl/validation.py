@@ -128,6 +128,13 @@ def validate_remote_agent_handshake(
         f"DCP sizes must divide one another: local={worker.dcp_size}, "
         f"remote={remote_dcp_size} (engine {remote_engine_id})."
     )
+    if worker._TRANSFER_MODE == "push" and worker.dcp_size != remote_dcp_size:
+        # Push pairs rank to rank and block to block, like no DCP; unequal
+        # shard counts have no such pairing.
+        raise NotImplementedError(
+            "NIXL push mode requires the same DCP size on both sides: "
+            f"local={worker.dcp_size}, remote={remote_dcp_size}."
+        )
     remote_physical_per_logical = max(
         nixl_agent_meta.physical_blocks_per_group, default=1
     )

@@ -66,7 +66,7 @@ def _reads(spec, cache, tp_size, tp_rank, src_spec, src_tp, src_rank) -> bool:
 
 
 def _heads(spec: AttentionSpec, tp_size: int, tp_rank: int) -> range:
-    total = spec.max_tp_shards
+    total = spec.max_tp_shards if spec.max_tp_shards is not None else tp_size
     start = tp_rank * min(tp_size, total) // tp_size * spec.num_kv_heads
     return range(start, start + spec.num_kv_heads)
 
