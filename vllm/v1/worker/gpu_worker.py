@@ -1808,9 +1808,7 @@ class Worker(WorkerBase):
             )
 
         draft_model = self.get_draft_model() if is_draft else None
-        model = draft_model if is_draft else self.get_model()
-        if model is not None:
-            check_lm_head_weight_reload(model)
+        check_lm_head_weight_reload(draft_model or self.model_runner.get_model())
         try:
             if is_draft:
                 self._set_draft_weight_update_target()
@@ -1832,7 +1830,7 @@ class Worker(WorkerBase):
         self._weight_update_kv_cache_loan.enter_context(
             kv_cache_lent_for_weight_update(
                 getattr(self.model_runner, "extensible_kv_cache", None),
-                model if model is not None else self.get_model(),
+                draft_model or self.model_runner.get_model(),
                 reclaimable=self._kv_cache_reclaimable,
                 fail_if_short=False,
             )

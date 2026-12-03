@@ -9,8 +9,8 @@ from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.layers.quantization.online.lm_head import (
     DRAFT_LM_HEAD_PREFIX,
     LMHeadCopySpec,
-    discard_unquantized_draft_head,
-    get_unquantized_draft_head,
+    mark_no_reload,
+    pop_draft_source,
     quantized_lm_head_copy,
     resolve_draft_lm_head_copy,
 )
@@ -61,15 +61,14 @@ def share_target_lm_head(
         # The drafter built its own lm_head with this quantization.
         return None
     draft_lm_head = getattr(draft_model, "lm_head", None)
-    original_head = get_unquantized_draft_head(target_lm_head)
-    source_head = original_head if original_head is not None else target_lm_head
+    # The original head, if only the verifier's is quantized.
+    draft_source = pop_draft_source(target_lm_head)
+    head = draft_source if draft_source is not None else target_lm_head
     if not (
         can_share
-        and source_head is not None
-        and _should_share(draft_model, "has_own_lm_head", draft_lm_head, source_head)
+        and head is not None
+        and _should_share(draft_model, "has_own_lm_head", draft_lm_head, head)
     ):
-        if original_head is not None and target_lm_head is not None:
-            discard_unquantized_draft_head(target_lm_head)
         if quantization is not None:
             raise ValueError(
                 "A quantized drafter lm_head (quantization_config.draft_lm_head, "
@@ -78,19 +77,13 @@ def share_target_lm_head(
                 " needs a drafter that shares the target lm_head."
             )
         return None
-    head = source_head
-    if original_head is not None:
-        assert target_lm_head is not None
-        if quantization is not None:
-            head = quantized_lm_head_copy(
-                original_head, quantization, retain_source=False
-            )
-            discard_unquantized_draft_head(target_lm_head)
+    if quantization is not None:
+        head = quantized_lm_head_copy(
+            head, quantization, retain_source=draft_source is None
+        )
+    if draft_source is not None:
         # Reloading either model cannot refresh the draft from this source.
-        target_lm_head.lm_head_has_separate_draft_source = True
-        head.lm_head_has_separate_draft_source = True
-    elif quantization is not None:
-        head = quantized_lm_head_copy(source_head, quantization)
+        mark_no_reload(target_lm_head, head)
     if draft_lm_head is not None:
         del draft_model.lm_head
     draft_model.lm_head = head

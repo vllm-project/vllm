@@ -55,7 +55,7 @@ from vllm.model_executor.layers.quantization.online.int8 import (
 )
 from vllm.model_executor.layers.quantization.online.lm_head import (
     OnlineLMHeadMethodBase,
-    mark_verifier_only_lm_head,
+    verifier_head_needs_draft_source,
 )
 from vllm.model_executor.layers.quantization.online.loading import (
     checkpoint_method,
@@ -371,9 +371,7 @@ class OnlineQuantizationConfig(QuantizationConfig):
         return cls
 
     def resolve_quant_method_cls(
-        self,
-        layer_cls: type[torch.nn.Module],
-        prefix: str,
+        self, layer_cls: type[torch.nn.Module], prefix: str
     ) -> tuple[OnlineQuantizationSource, str, str | None, QuantSpec, type] | None:
         """Resolve quantization metadata and method class without instantiating it.
 
@@ -390,10 +388,12 @@ class OnlineQuantizationConfig(QuantizationConfig):
         """
         quant_spec: QuantSpec | None
         if self.args.targets is not None:
-            match = self._resolve_targets_quant_method_metadata(prefix, layer_cls)
-            if match is None:
+            resolved_pattern = self._resolve_targets_quant_method_metadata(
+                prefix, layer_cls
+            )
+            if resolved_pattern is None:
                 return None
-            source, quant_key_str, target_pattern, quant_spec, table = match
+            source, quant_key_str, target_pattern, quant_spec, table = resolved_pattern
         else:
             if issubclass(layer_cls, ParallelLMHead):
                 if self.args.lm_head is None or _verify_head_suppressed.get() is self:
@@ -458,15 +458,22 @@ class OnlineQuantizationConfig(QuantizationConfig):
             return None
         assert quant_spec is not None
         assert issubclass(quant_method_cls, (OnlineMoEMethodBase, OnlineLinearBase))
-        if (
-            issubclass(layer_cls, ParallelLMHead)
-            and not lm_head_copy
-            and not getattr(quant_method_cls, "supports_lm_head", False)
+        if issubclass(layer_cls, ParallelLMHead) and not (
+            issubclass(quant_method_cls, OnlineLinearBase)
+            and (
+                quant_method_cls.supports_lm_head_copy
+                if lm_head_copy
+                else quant_method_cls.supports_lm_head
+            )
         ):
             # Per-tensor reduces its amax across TP ranks and per-block assumes
             # 128-aligned shards, neither validated on a padded, sharded vocab.
             raise NotImplementedError(
-                f"{prefix}: {quant_method_cls.__name__} does not support the "
+                f"{prefix}: {quant_method_cls.__name__} cannot quantize a drafter "
+                "lm_head copy; use `fp8_per_channel`, `nvfp4_weight_only` or "
+                "`int4_per_group_32_asym`."
+                if lm_head_copy
+                else f"{prefix}: {quant_method_cls.__name__} does not support the "
                 "lm_head, use `fp8_per_channel` (or `fp8_per_channel_static` "
                 "with `activation: null`) or `int4_per_group_32_asym`."
             )
@@ -589,10 +596,12 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 target_pattern,
             )
             assert issubclass(quant_method_cls, (OnlineMoEMethodBase, OnlineLinearBase))
-            if source is OnlineQuantizationSource.lm_head:
-                mark_verifier_only_lm_head(layer)
+            is_lm_head = source is OnlineQuantizationSource.lm_head
             default = getattr(quant_method_cls, "activation_quant_key", None)
             if envs.VLLM_RELOAD_MODE == "direct":
+                if is_lm_head:
+                    # Raises if a sharing drafter needs a separate source.
+                    verifier_head_needs_draft_source()
                 method = checkpoint_method(layer, quant_spec, default)
                 if method is None:
                     raise NotImplementedError(
@@ -608,13 +617,21 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 return quant_method_cls(moe=layer.moe_config, **kwargs)
 
             assert issubclass(quant_method_cls, OnlineLinearBase)
+            linear_method = quant_method_cls(**kwargs)
+
+            # `quantization_config.lm_head` quantizes only the verifier head: a
+            # drafter sharing it keeps the original FP16/BF16 weight, saved
+            # right before the verifier's online method packs it.
+            if is_lm_head and verifier_head_needs_draft_source():
+                linear_method.keep_lm_head_source = True
+
             if quant_spec.hadamard_size is not None:
                 return InputHadamardLinearMethod(
-                    quant_method_cls(**kwargs),
+                    linear_method,
                     quant_spec.hadamard_size,
                     rotate_weight=True,
                 )
-            return quant_method_cls(**kwargs)
+            return linear_method
 
         if isinstance(layer, LinearBase):
             return UnquantizedLinearMethod()

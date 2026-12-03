@@ -129,7 +129,7 @@ from vllm.model_executor.layers.quantization.online.int4 import (
 )
 from vllm.model_executor.layers.quantization.online.int8 import Int8OnlineMoEMethod
 from vllm.model_executor.layers.quantization.online.lm_head import (
-    get_unquantized_draft_head,
+    _DRAFT_SOURCES,
     resolve_draft_lm_head_copy,
 )
 from vllm.model_executor.layers.quantization.online.mxfp4 import (
@@ -3122,7 +3122,7 @@ def test_draft_lm_head_source_weight_policy(draft_lm_head_config, policy) -> Non
         ):
             resolve_draft_lm_head_copy(config, head)
     else:
-        original = get_unquantized_draft_head(head)
+        original = _DRAFT_SOURCES.get(head)
         assert original is not None and torch.equal(original.weight, weight)
         spec = resolve_draft_lm_head_copy(config, head)
         assert spec is not None

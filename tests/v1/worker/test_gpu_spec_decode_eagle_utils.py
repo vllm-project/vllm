@@ -99,7 +99,7 @@ def test_share_target_lm_head_installs_the_copy_the_caller_resolved(monkeypatch)
     target_head, spec, copy = _UnquantizedHead(torch.ones(4, 8)), object(), object()
     seen = []
 
-    def fake_copy(head, got):
+    def fake_copy(head, got, **_):
         seen.append((head, got))
         return copy
 

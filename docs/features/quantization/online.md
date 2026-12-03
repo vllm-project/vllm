@@ -82,6 +82,8 @@ for the refused schemes and the NVFP4 delivery rule.
 
 ## Advanced Configuration
 
+For fine-grained control, use a `quantization_config` dictionary.
+
 ### Schema
 
 ```yaml
@@ -420,10 +422,10 @@ vllm serve Qwen/Qwen3.5-35B-A3B \
     - A layer name may not match both `targets` and `ignore`, raising an error.
     - A layer may not match more than one `targets` pattern, raising an error.
     - For the target head, use its actual name, such as `lm_head` or
-      `language_model.lm_head`. For a private draft copy, use the fixed name
-      `draft_model.lm_head`, without the legacy `draft_lm_head_quantization`
-      option. A single pattern matching both (such as `"re:.*lm_head$"`)
-      quantizes the target head and a sharing drafter uses it. See
+      `language_model.lm_head`. For a private draft copy, use the exact key
+      `draft_model.lm_head` (not a pattern), without the legacy
+      `draft_lm_head_quantization` option. Patterns such as `"re:.*lm_head$"`
+      only quantize the target head, which a sharing drafter then uses. See
       [Quantizing the modeling head and draft head](#quantizing-the-modeling-head-and-draft-head) for details.
     - `"activation": None` on `fp8_per_channel_static` is valid for any linear
       layer; MoE experts reject it.

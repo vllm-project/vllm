@@ -1333,24 +1333,15 @@ class VllmConfig:
                 "context parallelism (DCP/PCP > 1)."
             )
 
-    def verify_draft_lm_head_config(self, source: str | None = None) -> None:
-        if source is None:
-            from vllm.config.quantization import (
-                DRAFT_LM_HEAD_PREFIX,
-                QuantizationConfigArgs,
-            )
+    def verify_draft_lm_head_config(self) -> None:
+        from vllm.config.quantization import QuantizationConfigArgs
 
-            args = self.model_config.quantization_config if self.model_config else None
-            if not isinstance(args, QuantizationConfigArgs):
-                return
-            # Other patterns may select the verifier too; defer to load time.
-            target = (args.targets or {}).get(DRAFT_LM_HEAD_PREFIX)
-            if args.draft_lm_head is not None:
-                source = "quantization_config.draft_lm_head"
-            elif isinstance(target, str) or (target is not None and target.weight):
-                source = f"quantization_config.targets[{DRAFT_LM_HEAD_PREFIX!r}]"
-            else:
-                return
+        args = self.model_config.quantization_config if self.model_config else None
+        if not isinstance(args, QuantizationConfigArgs) or not (
+            request := args.draft_lm_head_recipe()
+        ):
+            return
+        source = request[0]
         spec = self.speculative_config
         if spec is None:
             raise ValueError(

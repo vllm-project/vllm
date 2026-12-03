@@ -254,6 +254,17 @@ class QuantizationConfigArgs:
             )
         return spec
 
+    def draft_lm_head_recipe(self) -> "tuple[str, QuantSpec] | None":
+        """The option selecting a private draft head copy, and its recipe."""
+        if self.draft_lm_head is not None:
+            return "quantization_config.draft_lm_head", self.draft_lm_head
+        target = (self.targets or {}).get(DRAFT_LM_HEAD_PREFIX)
+        if isinstance(target, str):
+            target = _ONLINE_SHORTHANDS[target].linear
+        if target is None or target.weight is None:
+            return None
+        return f"quantization_config.targets[{DRAFT_LM_HEAD_PREFIX!r}]", target
+
     @field_validator("targets", mode="before")
     @classmethod
     def _validate_targets(cls, v: Any) -> Any:
