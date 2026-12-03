@@ -191,6 +191,21 @@ def get_schema(server):
 schema = schemathesis.pytest.from_fixture("get_schema")
 
 
+def test_streamed_line_separator_stays_in_one_sse_event(get_schema):
+    """JSON keeps U+2028 unescaped and SSE only breaks lines on CR and LF, so a
+    chunk holding it must still validate as one event."""
+    case = get_schema["/v1/chat/completions"]["POST"].Case(
+        body={
+            "model": MODEL_NAME,
+            "messages": [_MESSAGE],
+            "stream": True,
+            "structured_outputs": {"choice": ["\u2028"]},
+        },
+        headers={"Content-Type": "application/json"},
+    )
+    case.call_and_validate(timeout=LONG_TIMEOUT_SECONDS)
+
+
 @schemathesis.hook
 def before_generate_case(context: schemathesis.HookContext, strategy):
     op = context.operation
