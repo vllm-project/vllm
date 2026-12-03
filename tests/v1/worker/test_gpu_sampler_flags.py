@@ -14,8 +14,10 @@ pytest.importorskip("triton")
 if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
     pytest.skip("CUDA or XPU required for sampler flag tests", allow_module_level=True)
 
+import vllm.envs as envs
 from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
 from vllm.sampling_params import SamplingParams
+from vllm.v1.sample.ops.topk_topp_sampler import flashinfer_sampler_supported
 from vllm.v1.worker.gpu.sample.logits_processor import (
     LogitsContext,
     LogitsProcessor,
@@ -199,3 +201,44 @@ def test_logits_processing_cache_only_checks_active_requests():
 
     assert not np.any(sampler.needs_logits_processing[sampling_only])
     assert np.any(sampler.needs_logits_processing[with_processing])
+
+
+@pytest.mark.parametrize("batch_invariant", [False, True], ids=["default", "batch-inv"])
+def test_seeded_request_batch_position_invariance(monkeypatch, batch_invariant):
+    """FlashInfer keys a seeded draw on the row index, so in default mode a
+    seeded request's token depends on its row in the batch. Under
+    VLLM_BATCH_INVARIANT=1 seeded batches take the native (seed, pos) path,
+    where it does not."""
+    if not flashinfer_sampler_supported():
+        pytest.skip("FlashInfer sampler not available on this GPU")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", batch_invariant)
+    sampler = _make_sampler()
+    for req_idx, seed in enumerate([11, 12, 13, 14]):
+        sampler.add_request(
+            req_idx, SamplingParams(temperature=1.0, top_k=4, seed=seed)
+        )
+    sampler.apply_staged_writes()
+    # Near-uniform over the top-4 tokens, so a different RNG stream lands on
+    # the same token with probability 1/4 per draw.
+    logits = torch.full((4, VOCAB_SIZE), -1.0e4, device=DEVICE)
+    logits[:, :4] = 0.0
+
+    def tokens_by_row(order: list[int], pos: int) -> list[int]:
+        idx = torch.tensor(order, dtype=torch.int64, device=DEVICE)
+        sampled, _ = sampler.sample(
+            logits[order],
+            idx,
+            idx,
+            idx.cpu().numpy(),
+            torch.full((4,), pos, dtype=torch.int64, device=DEVICE),
+            torch.zeros(4, dtype=torch.int32, device=DEVICE),
+            torch.zeros(4, dtype=torch.int32, device=DEVICE),
+            np.full(4, pos + 1, dtype=np.int64),
+        )
+        return sampled.tolist()
+
+    invariant = all(
+        tokens_by_row([0, 1, 2, 3], pos) == tokens_by_row([3, 2, 1, 0], pos)[::-1]
+        for pos in range(4)
+    )
+    assert invariant is batch_invariant

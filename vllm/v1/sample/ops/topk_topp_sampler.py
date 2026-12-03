@@ -342,33 +342,39 @@ def flashinfer_sample(
     logits: torch.Tensor,
     k: torch.Tensor | None,
     p: torch.Tensor | None,
-    generators: dict[int, torch.Generator] = {},  # noqa
+    seed: torch.Tensor | None = None,
+    offset: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sample from the logits using FlashInfer.
 
     Statistically, this function is equivalent to top-k/top-p filtering followed by
     weighted random sampling. However, this function is faster because it avoids
     sorting the logits tensor via rejection sampling.
+
+    `seed` and `offset` are per-row int64 tensors; when given, row `i` draws
+    from Philox(seed[i], i, offset[i]), so the stream also depends on the
+    row's position in the batch.
     """
     import flashinfer
 
     assert not (k is None and p is None)
+    rng = {} if seed is None else {"seed": seed, "offset": offset}
     if k is None:
         # Top-p only.
         probs = logits.softmax(dim=-1, dtype=torch.float32)
         next_token_ids = flashinfer.sampling.top_p_sampling_from_probs(
-            probs, p, deterministic=True
+            probs, p, deterministic=True, **rng
         )
     elif p is None:
         # Top-k only.
         probs = logits.softmax(dim=-1, dtype=torch.float32)
         next_token_ids = flashinfer.sampling.top_k_sampling_from_probs(
-            probs, k, deterministic=True
+            probs, k, deterministic=True, **rng
         )
     else:
         # Both top-k and top-p.
         next_token_ids = flashinfer.sampling.top_k_top_p_sampling_from_logits(
-            logits, k, p, deterministic=True
+            logits, k, p, deterministic=True, **rng
         )
 
     return next_token_ids.view(-1)
