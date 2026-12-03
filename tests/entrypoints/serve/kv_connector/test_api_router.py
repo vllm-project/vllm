@@ -10,13 +10,15 @@ Exercises the HTTP status-code mapping of `POST /v1/kv_connector/rpc` (RFC
 * 404 when no KV connector is configured;
 * 501 when the connector returns `None` (not implemented);
 * 500 when the connector handler raises;
-* `?dp_rank=N` forwarding and 400 when target resolution fails.
+* `?dp_rank=N` forwarding and 400 when target resolution fails;
+* `?connector=` validation in the API process (400 before dispatch).
 """
 
 from argparse import Namespace
 from http import HTTPStatus
 from types import SimpleNamespace
 
+import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
@@ -39,12 +41,17 @@ class _FakeEngineClient:
     (drives the 404 branch).
     """
 
-    def __init__(self, result, has_connector: bool = True):
+    def __init__(self, result, has_connector: bool = True, kv_transfer_config=None):
         self.result = result
-        kv_transfer_config = object() if has_connector else None
+        self.calls = []
+        if kv_transfer_config is None and has_connector:
+            kv_transfer_config = SimpleNamespace(
+                kv_connector="FakeConnector", kv_connector_extra_config={}
+            )
         self.vllm_config = SimpleNamespace(kv_transfer_config=kv_transfer_config)
 
-    async def kv_connector_rpc(self, payload: bytes, dp_rank=None):
+    async def kv_connector_rpc(self, payload: bytes, dp_rank=None, connector=None):
+        self.calls.append((payload, dp_rank, connector))
         if isinstance(self.result, Exception):
             raise self.result
         return self.result
@@ -97,7 +104,7 @@ def test_payload_forwarded_verbatim():
     captured = {}
 
     class _Capturing(_FakeEngineClient):
-        async def kv_connector_rpc(self, payload: bytes, dp_rank=None):
+        async def kv_connector_rpc(self, payload: bytes, dp_rank=None, connector=None):
             captured["payload"] = payload
             return b"ok"
 
@@ -110,7 +117,7 @@ def _capture_dp_rank():
     captured = {}
 
     class _Capturing(_FakeEngineClient):
-        async def kv_connector_rpc(self, payload: bytes, dp_rank=None):
+        async def kv_connector_rpc(self, payload: bytes, dp_rank=None, connector=None):
             captured["dp_rank"] = dp_rank
             return b"ok"
 
@@ -139,3 +146,40 @@ def test_target_resolution_error_is_400():
     resp = _post(_FakeEngineClient(ValueError("dp_rank is required")))
     assert resp.status_code == HTTPStatus.BAD_REQUEST.value
     assert "dp_rank is required" in resp.text
+
+
+def _multi_client():
+    ktc = SimpleNamespace(
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={
+            "connectors": [{"kv_connector": "A"}, {"kv_connector": "B"}]
+        },
+    )
+    return _FakeEngineClient(b"ok", kv_transfer_config=ktc)
+
+
+@pytest.mark.parametrize("connector", ["B", "*"])
+def test_multi_connector_target_forwarded(connector):
+    client = _multi_client()
+    resp = _post(client, params={"connector": connector})
+    assert resp.status_code == HTTPStatus.OK.value
+    assert client.calls == [(b"payload", None, connector)]
+
+
+@pytest.mark.parametrize(
+    "params, match",
+    [({}, "is required"), ({"connector": "C"}, "is unknown")],
+)
+def test_bad_multi_connector_target_is_400_without_dispatch(params, match):
+    client = _multi_client()
+    resp = _post(client, params=params)
+    assert resp.status_code == HTTPStatus.BAD_REQUEST.value
+    assert match in resp.text
+    assert client.calls == []
+
+
+def test_connector_param_without_multi_connector_is_400():
+    client = _FakeEngineClient(b"ok")
+    resp = _post(client, params={"connector": "FakeConnector"})
+    assert resp.status_code == HTTPStatus.BAD_REQUEST.value
+    assert client.calls == []

@@ -6,11 +6,13 @@ Covers the `bytes -> bytes` control channel at the layers below the HTTP
 transport:
 
 * `KVConnectorBase_V1.on_rpc` default (not-implemented sentinel).
-* `MultiConnector.on_rpc` envelope addressing (index, unique name, fan-out)
-  and rejection of plain payloads.
+* `MultiConnector` child targeting (`on_rpc_to`, `check_rpc_target`), fan-out,
+  and rejection of untargeted RPCs.
 * `EngineCore.kv_connector_rpc` dispatch via `scheduler.get_kv_connector()`.
 * `AsyncMPClient` DP-rank target resolution (single engine, never broadcast).
 """
+
+from types import SimpleNamespace
 
 import pytest
 
@@ -84,73 +86,88 @@ def test_on_rpc_override_returns_bytes():
     assert _EchoConnector().on_rpc(b"ping") == b"echo:ping"
 
 
-def _make_multi(connectors) -> MultiConnector:
+def _multi_ktc(names):
+    return SimpleNamespace(
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={"connectors": [{"kv_connector": n} for n in names]},
+    )
+
+
+def _make_multi(children) -> MultiConnector:
+    """`children` is a list of (config `kv_connector` name, connector)."""
     mc = object.__new__(MultiConnector)
-    mc._connectors = connectors
+    mc._connectors = [c for _, c in children]
+    mc._kv_transfer_config = _multi_ktc([n for n, _ in children])
     return mc
 
 
-env = MultiConnector.make_rpc_envelope
+FANOUT = MultiConnector.RPC_FANOUT
 
 
-def test_multi_connector_rejects_plain_payload():
-    # A non-envelope payload must not be offered to any child.
-    mc = _make_multi([_EchoConnector()])
-    for payload in (b"x", b"", env(0, b"x")[:-1]):
-        with pytest.raises(ValueError, match="must be an envelope"):
-            mc.on_rpc(payload)
+def test_multi_connector_untargeted_on_rpc_is_rejected():
+    # A payload with no target must not be offered to any child.
+    mc = _make_multi([("Echo", _EchoConnector())])
+    with pytest.raises(ValueError, match="must name a target child"):
+        mc.on_rpc(b"x")
 
 
-def test_multi_connector_targets_child_by_index():
-    mc = _make_multi([_EmptyAckConnector(), _EchoConnector()])
-    assert mc.on_rpc(env(1, b"ping")) == b"echo:ping"
-    assert mc.on_rpc(env(0, b"ping")) == b""
-
-
-def test_multi_connector_targets_child_by_unique_name():
-    mc = _make_multi([_StubConnector(), _EchoConnector()])
-    assert mc.on_rpc(env("_EchoConnector", b"ping")) == b"echo:ping"
-    assert mc.on_rpc(env("_StubConnector", b"ping")) is None
-
-
-@pytest.mark.parametrize(
-    "target, match",
-    [
-        (2, "out of range"),
-        (-1, "out of range"),
-        ("_EchoConnector", "ambiguous"),
-        ("Nope", "unknown"),
-    ],
-)
-def test_multi_connector_rejects_bad_target(target, match):
-    mc = _make_multi([_EchoConnector(), _EchoConnector()])
-    with pytest.raises(ValueError, match=match):
-        mc.on_rpc(env(target, b"x"))
+def test_multi_connector_targets_child_by_name():
+    mc = _make_multi(
+        [
+            ("Stub", _StubConnector()),
+            ("Ack", _EmptyAckConnector()),
+            ("Echo", _EchoConnector()),
+        ]
+    )
+    assert mc.on_rpc_to("Echo", b"ping") == b"echo:ping"
+    assert mc.on_rpc_to("Ack", b"ping") == b""
+    assert mc.on_rpc_to("Stub", b"ping") is None
 
 
 def test_multi_connector_targeted_child_exception_propagates():
-    mc = _make_multi([_RaisingConnector(), _EchoConnector()])
+    mc = _make_multi([("Raise", _RaisingConnector()), ("Echo", _EchoConnector())])
     with pytest.raises(RuntimeError, match="boom"):
-        mc.on_rpc(env(0, b"x"))
+        mc.on_rpc_to("Raise", b"x")
 
 
 def test_multi_connector_fanout_reports_every_child():
     # A raising child is reported in its entry and does not stop the fan-out.
-    mc = _make_multi([_RaisingConnector(), _StubConnector(), _EchoConnector()])
-    replies = MultiConnector.decode_fanout_reply(
-        mc.on_rpc(env(MultiConnector.RPC_FANOUT, b"p"))
+    mc = _make_multi(
+        [
+            ("Raise", _RaisingConnector()),
+            ("Stub", _StubConnector()),
+            ("Echo", _EchoConnector()),
+        ]
     )
+    replies = MultiConnector.decode_fanout_reply(mc.on_rpc_to(FANOUT, b"p"))
     assert [(r.connector, r.result, r.error) for r in replies] == [
-        ("_RaisingConnector", None, "RuntimeError: boom"),
-        ("_StubConnector", None, None),
-        ("_EchoConnector", b"echo:p", None),
+        ("Raise", None, "RuntimeError: boom"),
+        ("Stub", None, None),
+        ("Echo", b"echo:p", None),
     ]
 
 
-def test_multi_connector_nested_envelope():
-    inner = _make_multi([_StubConnector(), _EchoConnector()])
-    outer = _make_multi([_StubConnector(), inner])
-    assert outer.on_rpc(env(1, env(1, b"deep"))) == b"echo:deep"
+@pytest.mark.parametrize(
+    "connector, match",
+    [(None, "is required"), ("Nope", "is unknown"), ("Echo", "is ambiguous")],
+)
+def test_check_rpc_target_rejects_bad_multi_target(connector, match):
+    with pytest.raises(ValueError, match=match):
+        MultiConnector.check_rpc_target(
+            _multi_ktc(["Echo", "Echo", "Other"]), connector
+        )
+
+
+@pytest.mark.parametrize("connector", ["Other", FANOUT])
+def test_check_rpc_target_accepts_valid_multi_target(connector):
+    MultiConnector.check_rpc_target(_multi_ktc(["Echo", "Echo", "Other"]), connector)
+
+
+def test_check_rpc_target_single_connector():
+    ktc = SimpleNamespace(kv_connector="OffloadingConnector")
+    MultiConnector.check_rpc_target(ktc, None)
+    with pytest.raises(ValueError, match="configured KV connector is Offloading"):
+        MultiConnector.check_rpc_target(ktc, "OffloadingConnector")
 
 
 class _FakeScheduler:
@@ -178,6 +195,16 @@ def test_engine_core_rpc_delegates_to_connector():
 def test_engine_core_rpc_propagates_connector_exception():
     with pytest.raises(RuntimeError, match="boom"):
         _make_engine_core(_RaisingConnector()).kv_connector_rpc(b"x")
+
+
+def test_engine_core_rpc_routes_connector_to_multi_child():
+    mc = _make_multi([("Stub", _StubConnector()), ("Echo", _EchoConnector())])
+    assert _make_engine_core(mc).kv_connector_rpc(b"hi", "Echo") == b"echo:hi"
+
+
+def test_engine_core_rpc_rejects_connector_without_multi():
+    with pytest.raises(ValueError, match="configured KV connector is _Echo"):
+        _make_engine_core(_EchoConnector()).kv_connector_rpc(b"x", "Echo")
 
 
 def _make_client(ranks: list[int]) -> AsyncMPClient:
@@ -215,4 +242,4 @@ async def test_rpc_sent_to_exactly_one_engine():
 
     client._call_utility_async = _fake_call
     assert await client.kv_connector_rpc_async(b"p", dp_rank=1) == b"ok"
-    assert calls == [("kv_connector_rpc", (b"p",), (1).to_bytes(2, "little"))]
+    assert calls == [("kv_connector_rpc", (b"p", None), (1).to_bytes(2, "little"))]
