@@ -789,6 +789,10 @@ vllm bench serve \
   --num-prompts 10
 ```
 
+With the Python `openai-chat` backend, `--logprobs N` requests token log
+probabilities and sets the Chat Completions request's `top_logprobs` to `N`.
+Use `--logprobs 0` to get the sampled token's log probability at each position.
+
 #### Running With Ramp-Up Request Rate
 
 The benchmark tool also supports ramping up the request rate over the
