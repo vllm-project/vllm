@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -66,11 +67,12 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     PrepareStoreOutput,
     RequestOffloadingContext,
+    StepEndContext,
+    StepResult,
     TransferResult,
     make_offload_key,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
-from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
@@ -213,6 +215,22 @@ class MockOffloadingWorker(OffloadingWorker):
         self.complete_jobs(job_ids)
 
 
+def record_transfers(manager: MagicMock, context: StepEndContext) -> StepResult:
+    """Record each completed transfer as a complete_load() or complete_store()
+    call on the mocked manager, so tests can assert on single jobs."""
+    for transfer in context.transfers:
+        if transfer.trigger is None:
+            manager.complete_load(transfer.keys, transfer.req_context)
+        else:
+            manager.complete_store(
+                transfer.keys,
+                transfer.req_context,
+                trigger=transfer.trigger,
+                success=transfer.success,
+            )
+    return StepResult()
+
+
 class MockOffloadingSpec(OffloadingSpec):
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
@@ -221,9 +239,12 @@ class MockOffloadingSpec(OffloadingSpec):
         self.manager = MagicMock(spec=OffloadingManager)
         self.manager.prepare_load = lambda keys, req_context: MockLoadStoreSpec(keys)
         self.manager.lookup.return_value = LookupResult.MISS
+        self.manager.commit_hits.return_value = {}
         self.manager.prepare_store.return_value.keys_to_retry = []
-        self.manager.get_load_source.return_value = CacheHitSource.EXTERNAL_UNSPECIFIED
-        self.manager.get_stats.return_value = None
+        self.manager.on_schedule_end.return_value = False
+        self.manager.complete_load = MagicMock()
+        self.manager.complete_store = MagicMock()
+        self.manager.on_step_end.side_effect = partial(record_transfers, self.manager)
         self.manager.config_info.return_value = [{}]
         self.manager.on_new_request.return_value = RequestOffloadingContext()
 
