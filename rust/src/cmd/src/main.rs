@@ -6,6 +6,7 @@ mod cli;
 use std::env;
 use std::ffi::OsStr;
 use std::process::{ExitCode, ExitStatus};
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -13,6 +14,9 @@ use thiserror_ext::AsReport as _;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use vllm_managed_engine::ManagedEngineHandle;
+use vllm_mm_cache::MmProcessorShmCache;
+use vllm_remote_llm::GrpcLlm;
+use vllm_server::{LlmSource, Server};
 use vllm_tracing::LogLevel;
 
 use crate::cli::{BenchCommand, Cli, Command, frontend_ipc_handshake_address};
@@ -84,6 +88,39 @@ fn shutdown_signal() -> CancellationToken {
     token
 }
 
+/// Open-file soft limit the API server raises to, as Python's `set_ulimit`.
+///
+/// Not the hard limit: the managed engine and its workers inherit it, and
+/// Python runs them at this value unless the inherited soft limit is higher.
+const TARGET_NOFILE_SOFT_LIMIT: u64 = 65535;
+
+/// Raise the open-file soft limit (`RLIMIT_NOFILE`) to
+/// [`TARGET_NOFILE_SOFT_LIMIT`], within the hard limit, so high-concurrency
+/// serving does not hit `EMFILE` under a 1024 default. A higher soft limit is
+/// kept.
+fn raise_nofile_limit() {
+    let prev_soft = match rlimit::Resource::NOFILE.get() {
+        Ok((soft, _hard)) => soft,
+        Err(error) => {
+            warn!(%error, "failed to read open-file limit");
+            return;
+        }
+    };
+    match rlimit::increase_nofile_limit(TARGET_NOFILE_SOFT_LIMIT) {
+        Ok(new) if new > prev_soft => {
+            info!(
+                previous = prev_soft,
+                soft_limit = new,
+                "raised open-file soft limit"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            warn!(%error, soft_limit = prev_soft, "failed to raise open-file soft limit");
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let process_label =
         match env::args_os().nth(1).as_deref().and_then(OsStr::to_str).unwrap_or_default() {
@@ -97,6 +134,12 @@ fn main() -> ExitCode {
         Cli::parse()
     };
     vllm_tracing::init_tracing(process_label, cli.log_level(), cli.log_formatter());
+    if matches!(
+        cli.command,
+        Command::Frontend(_) | Command::Serve(_) | Command::Render(_)
+    ) {
+        raise_nofile_limit();
+    }
 
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     runtime.enable_all();
@@ -120,12 +163,23 @@ fn main() -> ExitCode {
 
 async fn async_main(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Frontend(args) => vllm_server::serve(args.into_config(), shutdown_signal()).await,
+        Command::Frontend(args) => args.into_config().into_server().serve(shutdown_signal()).await,
         Command::Bench(BenchCommand::Serve(bench_args)) => {
             vllm_bench::prepare_process();
             vllm_bench::run(bench_args).await
         }
         Command::Serve(args) => {
+            args.check_mm_shm_cache_support().map_err(anyhow::Error::msg)?;
+            let server_config = args.to_server_config();
+            if let Some(url) = &args.remote_generation_url {
+                // Generation runs on a remote gRPC endpoint: no Python engine to
+                // launch and no engine-core handshake, so serve over a `GrpcLlm`.
+                let llm = GrpcLlm::from_url(url.clone(), args.remote_max_model_len()?)?;
+                return Server::new(server_config, LlmSource::Provided(Box::new(llm)))
+                    .serve(shutdown_signal())
+                    .await;
+            }
+
             let topology = args.data_parallel_lb.resolve(&args.managed_engine, args.headless)?;
             let handshake_port = args.managed_engine.resolve_handshake_port()?;
 
@@ -140,8 +194,10 @@ async fn async_main(cli: Cli) -> Result<()> {
                     engine_count = args.managed_engine.data_parallel_size,
                     "running Rust frontend without a managed local Python engine"
                 );
-                let config = args.to_frontend_config(handshake_address, &topology);
-                return vllm_server::serve(config, shutdown_signal()).await;
+                let engine_core_config = args.to_engine_core_config(handshake_address, &topology);
+                return Server::new(server_config, LlmSource::EngineCore(engine_core_config))
+                    .serve(shutdown_signal())
+                    .await;
             }
 
             let shutdown_timeout = args.runtime.shutdown_timeout();
@@ -151,11 +207,19 @@ async fn async_main(cli: Cli) -> Result<()> {
             let client_handshake_address = (!args.headless
                 && topology.frontend_engine_start_index() != 0)
                 .then(frontend_ipc_handshake_address);
+            let mm_cache_config = args.runtime.mm_shm_cache_config(&topology);
             let engine_config = args.to_managed_engine_config(
                 handshake_port,
                 &topology,
                 client_handshake_address.clone(),
+                mm_cache_config.as_ref(),
             );
+            // The workers open the segment during startup.
+            let mm_cache = mm_cache_config
+                .map(MmProcessorShmCache::create)
+                .transpose()
+                .context("failed to create the shm multi-modal processor cache")?
+                .map(Arc::new);
             let handshake_address =
                 client_handshake_address.unwrap_or_else(|| engine_config.handshake_address());
 
@@ -173,10 +237,14 @@ async fn async_main(cli: Cli) -> Result<()> {
                     Ok(())
                 })
             } else {
-                let config = args.to_frontend_config(handshake_address, &topology);
+                let engine_core_config = args.to_engine_core_config(handshake_address, &topology);
                 let shutdown = shutdown.clone();
                 tokio::spawn(async move {
-                    let result = vllm_server::serve(config, shutdown).await;
+                    let result =
+                        Server::new(server_config, LlmSource::EngineCore(engine_core_config))
+                            .with_mm_processor_cache(mm_cache)
+                            .serve(shutdown)
+                            .await;
                     if result.is_ok() {
                         info!("OpenAI server shut down gracefully");
                     }
