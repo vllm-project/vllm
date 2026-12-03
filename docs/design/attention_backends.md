@@ -107,14 +107,18 @@ vllm serve google/gemma-4-31B-it \
 
 ### FlashAttention Prefill in `TRITON_ATTN` (SM 8.x and 9.x)
 
-This applies only when `TRITON_ATTN` is the selected backend, for example with
-`--attention-backend TRITON_ATTN`. Automatic selection prefers other backends
-for multimodal-prefix models on these GPUs (`FLASHINFER` on SM 8.x, the
-Triton/FlashAttention composite on SM 9.x).
+This applies wherever `TritonAttentionImpl` runs a batch with bidirectional
+ranges: with `TRITON_ATTN` selected, for example through
+`--attention-backend TRITON_ATTN`, and on SM 9.x also under the
+`TRITON_FLASH_ATTN` composite, which automatic selection prefers for
+multimodal-prefix models and which sends image steps to `TritonAttentionImpl`.
+A full-attention layer such as a Gemma 3 global layer (head size 256) can
+therefore run an image step on FlashAttention-3; the mask is the same. On
+SM 8.x automatic selection prefers `FLASHINFER` for these models.
 
-With `TRITON_ATTN`, a batch in which every scheduled query token lies in a
-bidirectional range is computed with FlashAttention instead of the Triton
-kernel: FlashAttention-2 on compute capability 8.x, FlashAttention-3 on 9.x.
+A batch in which every scheduled query token lies in a bidirectional range is
+computed with FlashAttention instead of the Triton kernel: FlashAttention-2 on
+compute capability 8.x, FlashAttention-3 on 9.x.
 A query in range `[start, end]` attends to keys `0..end`, so each
 (request, range) piece is one non-causal sequence over the paged KV cache. The
 path also requires:

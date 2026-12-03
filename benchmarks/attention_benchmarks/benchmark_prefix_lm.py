@@ -8,7 +8,11 @@ question, each attending bidirectionally inside its block and to everything
 before it. Two batch shapes cover how such requests are prefilled:
 
 - `state`: every request prefills its state and first question from scratch.
-- `questions`: every question resumes after a prefix-cache hit on its state.
+- `questions`: every question resumes after a prefix-cache hit on its
+  request's state. The questions of one request read the same full state
+  pages; the state's last partial page, if any, is recomputed with each
+  question into that question's own pages, as the prefix cache only reuses
+  full pages.
 
 Backends timed on the same batch and inputs (outputs are checked against the
 first one):
@@ -20,7 +24,7 @@ first one):
 
 Example (a Qwen3.5-9B full-attention layer), from benchmarks/attention_benchmarks:
 
-    python benchmark_prefix_lm.py --state-lens 2048 8192 14336 --num-requests 1 4
+    python benchmark_prefix_lm.py --state-lens 2040 2048 8192 14336 --num-requests 1 4
 """
 
 import argparse
@@ -54,20 +58,35 @@ BACKENDS = {
 
 
 def prefix_lm_batch(
-    shape: str, num_requests: int, state_len: int, question_len: int, questions: int
-) -> tuple[list[int], list[int], dict[int, list[tuple[int, int]]]]:
-    """Query lengths, sequence lengths and bidirectional ranges of a batch."""
+    shape: str,
+    num_requests: int,
+    state_len: int,
+    question_len: int,
+    questions: int,
+    block_size: int,
+) -> tuple[list[int], list[int], dict[int, list[tuple[int, int]]], torch.Tensor]:
+    """Query lengths, sequence lengths, bidirectional ranges and block table."""
     state = (0, state_len - 1)
     question = (state_len, state_len + question_len - 1)
     seq_len = state_len + question_len
+    pages = -(-seq_len // block_size)
     if shape == "state":
-        num_seqs, q_len = num_requests, seq_len
+        num_seqs, q_len, shared = num_requests, seq_len, 0
     else:
-        num_seqs, q_len = num_requests * questions, question_len
+        num_seqs = num_requests * questions
+        shared = state_len // block_size
+        q_len = seq_len - shared * block_size
+    private = pages - shared
+    table = torch.empty(num_seqs, pages, dtype=torch.int32)
+    for i in range(num_seqs):
+        request = i // questions if shape == "questions" else i
+        first_private = num_requests * shared + i * private
+        table[i, :shared] = torch.arange(request * shared, (request + 1) * shared)
+        table[i, shared:] = torch.arange(first_private, first_private + private)
     q_lens = [q_len] * num_seqs
     kv_lens = [seq_len] * num_seqs
     ranges = {i: [state, question] for i in range(num_seqs)}
-    return q_lens, kv_lens, ranges
+    return q_lens, kv_lens, ranges, table
 
 
 def run(
@@ -76,11 +95,12 @@ def run(
     q_lens: list[int],
     kv_lens: list[int],
     ranges: dict[int, list[tuple[int, int]]],
+    table: torch.Tensor,
     reference: torch.Tensor | None,
 ) -> tuple[float, torch.Tensor]:
     device = torch.device(config.device)
     block_size = config.block_size
-    max_blocks = len(q_lens) * -(-max(kv_lens) // block_size)
+    max_blocks = int(table.max()) + 1
     vllm_config = _create_vllm_config(config, max_blocks, max(kv_lens))
     # Builders size their staging buffers by the step budget.
     scheduler = vllm_config.scheduler_config
@@ -97,6 +117,7 @@ def run(
         layout = resolve_kv_cache_layout(vllm_config, [[m.name for m in supported]])
         common = _build_common_attn_metadata(q_lens, kv_lens, block_size, device)
         common.seq_lens_cpu_upper_bound = common.seq_lens.cpu()
+        common.block_table_tensor = table.to(device)
         common.mm_req_doc_ranges = ranges
         spec = backend_class.customize_spec(_kv_cache_spec(config, dtype))
         builder = _create_metadata_builder(
@@ -136,7 +157,10 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--backends", nargs="+", default=list(BACKENDS), choices=BACKENDS)
     p.add_argument("--shapes", nargs="+", default=["state", "questions"])
-    p.add_argument("--state-lens", type=int, nargs="+", default=[2048, 8192, 14336])
+    # 2040 leaves a partial state page for each question to recompute.
+    p.add_argument(
+        "--state-lens", type=int, nargs="+", default=[2040, 2048, 8192, 14336]
+    )
     p.add_argument("--num-requests", type=int, nargs="+", default=[1, 4])
     p.add_argument("--questions", type=int, default=11)
     p.add_argument("--question-len", type=int, default=64)
@@ -154,8 +178,13 @@ def main() -> None:
     for shape in args.shapes:
         for num_requests in args.num_requests:
             for state_len in args.state_lens:
-                q_lens, kv_lens, ranges = prefix_lm_batch(
-                    shape, num_requests, state_len, args.question_len, args.questions
+                q_lens, kv_lens, ranges, table = prefix_lm_batch(
+                    shape,
+                    num_requests,
+                    state_len,
+                    args.question_len,
+                    args.questions,
+                    args.block_size,
                 )
                 row, reference = [], None
                 for name in args.backends:
@@ -172,7 +201,9 @@ def main() -> None:
                         model=args.model,
                     )
                     with log_warnings_and_errors_only():
-                        ms, out = run(name, config, q_lens, kv_lens, ranges, reference)
+                        ms, out = run(
+                            name, config, q_lens, kv_lens, ranges, table, reference
+                        )
                     reference = out if reference is None else reference
                     row.append(f"{ms:.3f}")
                 print(

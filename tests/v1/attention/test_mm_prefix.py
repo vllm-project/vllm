@@ -934,8 +934,13 @@ PREFIX_LM_MM_RANGES = {
 @pytest.mark.parametrize("head_size", [128, 256])
 @pytest.mark.parametrize("with_decode", [False, True])
 @pytest.mark.parametrize("sliding_window", [None, 32])
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.LBHNC])
 def test_triton_prefix_lm_matches_dense_reference(
-    head_size: int, with_decode: bool, sliding_window: int | None, monkeypatch
+    head_size: int,
+    with_decode: bool,
+    sliding_window: int | None,
+    layout: KVCacheLayout,
+    monkeypatch,
 ):
     """A PrefixLM prefill takes the FlashAttention path, anything else Triton.
 
@@ -1008,7 +1013,7 @@ def test_triton_prefix_lm_matches_dense_reference(
         device=DEVICE,
         num_blocks=512,
         common_attn_metadata=common,
-        layout=KVCacheLayout.LBNHC,
+        layout=layout,
         randomize_blocks=True,
     )
 
