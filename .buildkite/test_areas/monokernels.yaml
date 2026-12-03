@@ -155,7 +155,7 @@ steps:
   timeout_in_minutes: 45
   device: mi355_4
   num_devices: 4
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   depends_on:
   - image-build-amd
   source_file_dependencies:
@@ -169,11 +169,11 @@ steps:
   # counts it as covered, so nothing warns. Adding a file here is deliberate.
   - >-
     pytest -v -s
-    models/minimax_m3/amd_specialized_decode/test_ops.py
-    models/minimax_m3/amd_specialized_decode/test_model.py
-    models/minimax_m3/amd_specialized_decode/test_runtime.py
-  - pytest -v -s models/minimax_m3/test_mono_host.py
-  - pytest -v -s models/minimax_m3/test_dspark_drafter.py
+    tests/models/minimax_m3/amd_specialized_decode/test_ops.py
+    tests/models/minimax_m3/amd_specialized_decode/test_model.py
+    tests/models/minimax_m3/amd_specialized_decode/test_runtime.py
+  - pytest -v -s tests/models/minimax_m3/test_mono_host.py
+  - pytest -v -s tests/models/minimax_m3/test_dspark_drafter.py
 
 - label: ':amd: (MI355) Kimi-K3 Specialized Decode'
   key: kimi-k3-specialized-decode-amd
