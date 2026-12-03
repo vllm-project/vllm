@@ -251,12 +251,13 @@ class Base(
         ):
             self.model: PreTrainedModel = self._create_model()
 
+        # Before the pipeline parallel split, which may remove their parent modules
+        self._input_embeddings = set(self.model.get_input_embeddings().modules())
         # LoRA matches embeddings by the last part of their name, which varies by model
-        input_embeddings = set(self.model.get_input_embeddings().modules())
         embedding_modules = {
             name.rpartition(".")[2]: "input_embeddings"
             for name, module in self.model.named_modules()
-            if module in input_embeddings and isinstance(module, nn.Embedding)
+            if module in self._input_embeddings and isinstance(module, nn.Embedding)
         }
         self.embedding_modules = self.embedding_modules | embedding_modules
 
@@ -531,7 +532,6 @@ class Base(
         )
 
         # Layers before module list
-        input_embeddings = set(self.model.get_input_embeddings().modules())
         keep_input_embeddings = (
             self._get_tie_word_embeddings() and self.pp_group.is_last_rank
         ) or spec_decode_needs_target_embed(self.vllm_config)
@@ -539,7 +539,7 @@ class Base(
             if self.pp_group.is_first_rank:
                 break
             child = attrgetter(name)(module)
-            is_input_embedding = not input_embeddings.isdisjoint(child.modules())
+            is_input_embedding = not self._input_embeddings.isdisjoint(child.modules())
             if is_input_embedding and keep_input_embeddings:
                 continue
             missing = (
@@ -624,13 +624,8 @@ class Base(
                     yield value
 
         sizes = set(vocab_sizes(self.config))
-        # `get_input_embeddings` may return a module which composes the `nn.Embedding`,
-        # or a `PPMissingLayer` if the embeddings are not on this pipeline stage
-        embeddings = {
-            module
-            for module in self.model.get_input_embeddings().modules()
-            if isinstance(module, nn.Embedding)
-        }
+        # `get_input_embeddings` may return a module which composes the `nn.Embedding`
+        embeddings = {m for m in self._input_embeddings if isinstance(m, nn.Embedding)}
         embeddings.update(
             module
             for module in self.model.modules()
@@ -682,7 +677,7 @@ class Base(
 
             if (
                 isinstance(fuser, AttentionFuser)
-                and (index := fuser.layer_index(module)) is not None
+                and (index := fuser.layer_index(module, prefix)) is not None
             ):
                 if index in self.attention_fusers:
                     other, _ = self.attention_fusers[index]
@@ -692,6 +687,15 @@ class Base(
                         "layer cannot serve."
                     )
                 self.attention_fusers[index] = (prefix, fuser)
+                arch_config = self.model_config.model_arch_config
+                layer_types = getattr(self.text_config, "layer_types", None)
+                layers_differ = arch_config.per_layer_overrides or layer_types
+                if layers_differ and not hasattr(module, "layer_idx"):
+                    logger.warning_once(
+                        "%s does not declare `layer_idx`, so the layer each one "
+                        "is configured as is inferred from its name.",
+                        type(module).__name__,
+                    )
 
             orig_to_new_stacked.update(fuser.orig_to_new_stacked(prefix))
 
