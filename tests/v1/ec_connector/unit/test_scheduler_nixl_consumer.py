@@ -853,6 +853,232 @@ def test_continuous_small_replacement_does_not_starve_large_waiter(monkeypatch):
     assert not s._cache._reserved_missing_blocks
 
 
+def _running_with_gpu_hit(name, blocks, gpu_blocks):
+    running = _Request(
+        [_feature(name, blocks), _feature("gpu", gpu_blocks)],
+        _params(name, blocks) | _params("gpu", gpu_blocks),
+        "running",
+    )
+    running.status = RequestStatus.RUNNING
+    return running
+
+
+def test_reclaim_does_not_reset_the_remote_wait_budget(monkeypatch):
+    # A running readmission reclaims a waiting owner's ready space while the
+    # owner's other READ is still pending. That pending transfer's wait
+    # budget must survive the revoke/re-acquire cycle; restarting it per
+    # tenure would let repeated reclaims mask a dead transfer indefinitely.
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    now = 1000.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    hit = True
+    running = _running_with_gpu_hit("r", 8, 4)
+    s.bind_encoder_cache_query(
+        lambda req, i: 4 if req is running and i == 1 and hit else None
+    )
+    owner = _Request(
+        [_feature("wr", 4), _feature("wp", 4)],
+        _params("wr", 4) | _params("wp", 4),
+        "owner",
+    )
+    try:
+        assert not s.ensure_cache_available(owner, 0)
+        session._results.completed.add("wr")
+        s.build_connector_meta(scheduler_output=None)
+        assert not s.ensure_cache_available(owner, 0)  # wp still pending
+        assert not s.ensure_cache_available(running, 0)
+        session._results.completed.add("r")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(running, 0)
+
+        now += 0.5 * sched_mod._ADMIT_DEFER_TIMEOUT_S
+        hit = False
+        assert s.requires_encoder_cache_readmission(running, 1)
+        assert not s.ensure_cache_available(running, 0)  # reclaims wr's space
+        assert "gpu" in session.started
+        session._results.completed.add("gpu")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(running, 0)
+        assert s.request_finished(running) == (False, None)
+
+        # A fitting newcomer queues behind the revoked owner.
+        nxt = _Request([_feature("n", 1)], _params("n", 1), "next")
+        assert not s.ensure_cache_available(nxt, 0)
+        assert "n" not in session.started
+
+        # The owner re-acquires capacity; wp's READ is still in flight, is
+        # not posted again, and keeps its original budget start.
+        assert not s.ensure_cache_available(owner, 0)
+        assert session.started.count("wp") == 1
+
+        now += 0.7 * sched_mod._ADMIT_DEFER_TIMEOUT_S
+        assert not s.ensure_cache_available(owner, 0)
+        assert s.take_unavailable_requests() == {"owner"}
+        # The failed head is drained and the gate passes to the next waiter.
+        assert not s.ensure_cache_available(nxt, 0)
+        assert "n" in session.started
+    finally:
+        s.shutdown()
+
+
+def test_reclaim_may_evict_a_ready_entry_and_cause_one_refetch(monkeypatch):
+    # Reclaim releases the admission pin on a ready-but-unconsumed entry,
+    # and the expansion that needed the space may evict it. The revoked
+    # owner then re-reads the hash once it re-acquires capacity.
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    hit = True
+    running = _running_with_gpu_hit("r", 8, 8)
+    s.bind_encoder_cache_query(
+        lambda req, i: 8 if req is running and i == 1 and hit else None
+    )
+    owner = _Request([_feature("o", 6)], _params("o", 6), "owner")
+    try:
+        assert not s.ensure_cache_available(owner, 0)
+        session._results.completed.add("o")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(owner, 0)
+        assert not s.ensure_cache_available(running, 0)
+        session._results.completed.add("r")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(running, 0)
+
+        hit = False
+        assert s.requires_encoder_cache_readmission(running, 1)
+        assert not s.ensure_cache_available(running, 0)
+        assert s._cache.get("o") is None
+        session._results.completed.add("gpu")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(running, 0)
+        assert s.request_finished(running) == (False, None)
+
+        assert not s.ensure_cache_available(owner, 0)
+        assert session.started.count("o") == 2
+        session._results.completed.add("o")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(owner, 0)
+        assert session.started.count("o") == 2
+        assert s.take_unavailable_requests() == set()
+    finally:
+        s.shutdown()
+
+
+def test_reclaimed_owner_requeues_first_and_waiters_keep_order(monkeypatch):
+    # A revoked owner requeues ahead of the ordinary waiters it was revoked
+    # for, and the remaining waiters keep their FIFO order behind it.
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    hit = True
+    running = _running_with_gpu_hit("r", 8, 4)
+    s.bind_encoder_cache_query(
+        lambda req, i: 4 if req is running and i == 1 and hit else None
+    )
+    owner = _Request([_feature("o", 6)], _params("o", 6), "owner")
+    big = _Request([_feature("h", 12)], _params("h", 12), "big")
+    second = _Request([_feature("s2", 1)], _params("s2", 1), "second")
+    third = _Request([_feature("s3", 1)], _params("s3", 1), "third")
+    try:
+        assert not s.ensure_cache_available(owner, 0)
+        session._results.completed.add("o")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(owner, 0)
+        assert not s.ensure_cache_available(running, 0)
+        session._results.completed.add("r")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(running, 0)
+        assert not s.ensure_cache_available(big, 0)
+        assert not s.ensure_cache_available(second, 0)
+        assert not s.ensure_cache_available(third, 0)
+
+        hit = False
+        assert s.requires_encoder_cache_readmission(running, 1)
+        assert not s.ensure_cache_available(running, 0)
+        session._results.completed.add("gpu")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(running, 0)
+        assert s.request_finished(running) == (False, None)
+
+        # The revoked owner is the head again: fitting newcomers stay out.
+        assert not s.ensure_cache_available(second, 0)
+        assert "s2" not in session.started
+        assert not s.ensure_cache_available(big, 0)
+        assert not s.ensure_cache_available(owner, 0)
+        assert session.started.count("o") == 2  # the reclaim evicted its entry
+        session._results.completed.add("o")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(owner, 0)
+        assert s.request_finished(owner) == (False, None)
+
+        # big, then second, then third: the original order holds.
+        assert not s.ensure_cache_available(third, 0)
+        assert not s.ensure_cache_available(second, 0)
+        assert not s.ensure_cache_available(big, 0)
+        session._results.completed.add("h")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(big, 0)
+        assert s.request_finished(big) == (False, None)
+        assert not s.ensure_cache_available(third, 0)
+        assert not s.ensure_cache_available(second, 0)
+        assert "s2" in session.started
+        session._results.completed.add("s2")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(second, 0)
+        assert s.request_finished(second) == (False, None)
+        assert not s.ensure_cache_available(third, 0)
+        assert "s3" in session.started
+    finally:
+        s.shutdown()
+
+
+def test_preempted_owner_is_revocable_for_running_readmission(monkeypatch):
+    # Preemption can leave an EC reservation in place. A RUNNING request
+    # that needs the space must reclaim it whether the owner is WAITING or
+    # PREEMPTED, and the preempted owner must be able to re-acquire after.
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    hit = True
+    running = _running_with_gpu_hit("r", 8, 4)
+    s.bind_encoder_cache_query(
+        lambda req, i: 4 if req is running and i == 1 and hit else None
+    )
+    owner = _Request([_feature("o", 6)], _params("o", 6), "owner")
+    try:
+        assert not s.ensure_cache_available(owner, 0)
+        session._results.completed.add("o")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(owner, 0)
+        owner.status = RequestStatus.PREEMPTED
+        assert not s.ensure_cache_available(running, 0)
+        session._results.completed.add("r")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(running, 0)
+
+        hit = False
+        assert s.requires_encoder_cache_readmission(running, 1)
+        assert not s.ensure_cache_available(running, 0)
+        assert "gpu" in session.started
+        assert owner not in s._admission_claims
+        session._results.completed.add("gpu")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(running, 0)
+        assert s.request_finished(running) == (False, None)
+
+        # The preempted owner re-acquires and refetches its evicted entry.
+        assert not s.ensure_cache_available(owner, 0)
+        assert session.started.count("o") == 2
+        session._results.completed.add("o")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(owner, 0)
+        assert s.take_unavailable_requests() == set()
+    finally:
+        s.shutdown()
+
+
 def test_runner_hit_eviction_readmits_without_holding_partial_capacity(monkeypatch):
     s = _consumer_sched(monkeypatch)
     session = _FakeSession()

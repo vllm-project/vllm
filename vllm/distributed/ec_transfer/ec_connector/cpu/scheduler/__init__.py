@@ -435,7 +435,9 @@ class ECCPUScheduler:
         request_id = request.request_id
         for key in self._admission_claims.pop(request, ()):
             self._cache.release_reservation(key)
-            self._deferred_since.pop((request_id, key), None)
+        # The remote-wait budget measures a pending transfer, not a claim
+        # tenure: it survives a reclaim and is cleared when the item
+        # resolves or the request finishes.
         if not leave_queue:
             self._capacity_waiters.pop(request_id, None)
 
