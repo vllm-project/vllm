@@ -25,6 +25,7 @@ from vllm.multimodal.utils import argsort_mm_positions
 from vllm.platforms import current_platform
 from vllm.pooling_params import PoolingParams
 from vllm.renderers import BaseRenderer, renderer_from_config
+from vllm.renderers.base import shm_cache_hand_outs
 from vllm.renderers.inputs.preprocess import parse_model_prompt
 from vllm.sampling_params import BeamSearchParams, SamplingParams
 from vllm.tasks import GENERATION_TASKS, POOLING_TASKS, SupportedTask
@@ -471,18 +472,7 @@ class InputProcessor:
             # Shared memory cache: the items were written to the ring (or
             # re-referenced) for a request that is never sent, so no worker
             # will read them.
-            self.renderer.queue_mm_cache_releases(
-                [
-                    mm_hash
-                    for singleton in (encoder_input, decoder_input)
-                    if singleton is not None and singleton["type"] == "multimodal"
-                    for modality, mm_hashes in singleton["mm_hashes"].items()
-                    for mm_hash, item in zip(
-                        mm_hashes, singleton["mm_kwargs"][modality]
-                    )
-                    if item is not None and "address" in item
-                ]
-            )
+            self.renderer.queue_mm_cache_releases(shm_cache_hand_outs([engine_input]))
             raise
 
         # Mypy can be conservative for TypedDict unions; normalize access.

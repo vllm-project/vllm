@@ -30,6 +30,7 @@ from vllm.inputs import (
     TokensPrompt,
     build_enc_dec_input,
     embeds_input,
+    split_enc_dec_input,
     tokens_input,
 )
 from vllm.logger import init_logger
@@ -78,6 +79,24 @@ if TYPE_CHECKING:
     )
 
 logger = init_logger(__name__)
+
+
+def shm_cache_hand_outs(engine_inputs: Sequence[EngineInput]) -> list[str]:
+    """Return the hashes of the items that the shared memory cache handed out to
+    the given rendered requests, once per hand-out.
+
+    Items sent with their payload were not written to the ring, so they are
+    skipped.
+    """
+    return [
+        mm_hash
+        for engine_input in engine_inputs
+        for singleton in split_enc_dec_input(engine_input)
+        if singleton is not None and singleton["type"] == "multimodal"
+        for modality, mm_hashes in singleton["mm_hashes"].items()
+        for mm_hash, item in zip(mm_hashes, singleton["mm_kwargs"][modality])
+        if item is not None and "address" in item
+    ]
 
 
 _T = TypeVar("_T", bound=TokenizerLike, default=TokenizerLike)
