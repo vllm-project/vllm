@@ -78,6 +78,8 @@ class ToolCallSlot:
         "_name_parts_seen",
         "_json_name",
         "arg_scan",
+        "coerced_raw_prefix",
+        "coerced_fixed_prefix",
     )
 
     def __init__(self) -> None:
@@ -96,6 +98,8 @@ class ToolCallSlot:
         self._name_parts_seen = 0
         self._json_name: str | None = None
         self.arg_scan: JsonMemberScan | None = None
+        self.coerced_raw_prefix: str = ""
+        self.coerced_fixed_prefix: str = ""
 
     @property
     def args(self) -> str:
@@ -513,6 +517,7 @@ class ParserEngine(Parser):
         streamed: str = "",
         *,
         partial: bool = False,
+        slot: ToolCallSlot | None = None,
     ) -> str:
         """Correct parameter types using the tool schema.
 
@@ -521,7 +526,9 @@ class ParserEngine(Parser):
         With `partial=True`, coerces members already delimited by `,` or `}`
         and leaves any open trailing member untouched. *args_json* is kept
         when the corrected JSON would rewrite `streamed`, the JSON already
-        sent for this call.
+        sent for this call. When `slot` is provided, caches the
+        already-coerced comma-delimited prefix so earlier members are not
+        re-decoded or re-coerced as later fields grow.
         """
         if not self._tools or not func_name:
             return args_json
@@ -536,13 +543,29 @@ class ParserEngine(Parser):
                 pos += 1
             return pos
 
-        i = skip_ws(0)
-        if i >= n or args_json[i] != "{":
-            return args_json
-        i += 1
+        prefix_raw = ""
+        prefix_fixed = ""
+        if (
+            slot is not None
+            and slot.coerced_raw_prefix
+            and args_json.startswith(slot.coerced_raw_prefix)
+        ):
+            prefix_raw = slot.coerced_raw_prefix
+            prefix_fixed = slot.coerced_fixed_prefix
+            i = len(prefix_raw)
+            expect_member = True
+        else:
+            if slot is not None and slot.coerced_raw_prefix:
+                slot.coerced_raw_prefix = ""
+                slot.coerced_fixed_prefix = ""
+            i = skip_ws(0)
+            if i >= n or args_json[i] != "{":
+                return args_json
+            i += 1
+            expect_member = False
 
         replacements: list[tuple[int, int, str]] = []
-        expect_member = False
+        last_comma_end = len(prefix_raw)
         closed = False
         while i < n:
             i = skip_ws(i)
@@ -598,13 +621,48 @@ class ParserEngine(Parser):
                 break
             expect_member = True
             i = j + 1
+            last_comma_end = i
 
-        if not replacements or (not partial and not closed):
+        if not partial and not closed:
             return args_json
 
-        out: list[str] = []
-        pos = 0
-        for start, end, new_val in replacements:
+        prefix_changed = prefix_fixed != prefix_raw
+        new_prefix_raw = prefix_raw
+        new_prefix_fixed = prefix_fixed
+        tail_replacements = replacements
+        if slot is not None and last_comma_end > len(prefix_raw):
+            raw_prefix = args_json[:last_comma_end]
+            if not prefix_changed and (
+                not replacements or replacements[0][1] > last_comma_end
+            ):
+                new_prefix_raw = raw_prefix
+                new_prefix_fixed = raw_prefix
+            else:
+                parts = [prefix_fixed] if prefix_fixed else []
+                pos = len(prefix_raw)
+                split = 0
+                for start, end, new_val in replacements:
+                    if end > last_comma_end:
+                        break
+                    parts.append(args_json[pos:start])
+                    parts.append(new_val)
+                    pos = end
+                    split += 1
+                parts.append(args_json[pos:last_comma_end])
+                new_prefix_raw = raw_prefix
+                new_prefix_fixed = "".join(parts)
+                tail_replacements = replacements[split:]
+            prefix_changed = new_prefix_fixed != new_prefix_raw
+
+        if not tail_replacements and not prefix_changed:
+            if slot is not None and new_prefix_raw != prefix_raw:
+                slot.coerced_raw_prefix = new_prefix_raw
+                slot.coerced_fixed_prefix = new_prefix_fixed
+            return args_json
+
+        out = [new_prefix_fixed] if new_prefix_fixed else []
+        pos = len(new_prefix_raw)
+        for start, end, new_val in tail_replacements:
             out.append(args_json[pos:start])
             out.append(new_val)
             pos = end
@@ -612,6 +670,9 @@ class ParserEngine(Parser):
         fixed = "".join(out)
         if streamed and not fixed.startswith(streamed):
             return args_json
+        if slot is not None and new_prefix_raw != prefix_raw:
+            slot.coerced_raw_prefix = new_prefix_raw
+            slot.coerced_fixed_prefix = new_prefix_fixed
         return fixed
 
     def _is_valid_tool_name(self, name: str) -> bool:
@@ -1319,7 +1380,11 @@ class ParserEngine(Parser):
 
         if slot.name:
             current_json = self._fix_arg_types(
-                current_json, slot.name, slot.streamed_json, partial=True
+                current_json,
+                slot.name,
+                slot.streamed_json,
+                partial=True,
+                slot=slot,
             )
 
         prev = slot.streamed_json
@@ -1356,7 +1421,9 @@ class ParserEngine(Parser):
             return None
 
         if final_json:
-            final_json = self._fix_arg_types(final_json, slot.name, slot.streamed_json)
+            final_json = self._fix_arg_types(
+                final_json, slot.name, slot.streamed_json, slot=slot
+            )
 
         prev = slot.streamed_json
         if final_json and len(final_json) > len(prev):
