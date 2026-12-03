@@ -105,6 +105,31 @@ When the prefill and decode stages use the [Generate API](../serving/online_serv
 
 A decode instance that returns text needs a tokenizer, so start it with `--enable-scale-out` and without `--tokens-only`. Prefill instances can keep `--tokens-only`.
 
+## KV cache checksums
+
+Set `"enable_kv_checksum": true` in `--kv-transfer-config` to verify transferred KV blocks across prefill and decode instances.
+The producer computes per-block checksums after prefill completes, and the consumer computes checksums on the loaded blocks and compares them against the producer values.
+A checksum mismatch or an unverified load follows `kv_load_failure_policy` (`"fail"` or `"recompute"`).
+
+Enable `enable_kv_checksum` on both the producer and the consumer:
+
+```bash
+# Producer (prefill)
+vllm serve <MODEL> \
+  --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer","enable_kv_checksum":true}'
+
+# Consumer (decode)
+vllm serve <MODEL> \
+  --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","enable_kv_checksum":true,"kv_load_failure_policy":"fail"}'
+```
+
+Notes and current limits:
+
+- **Connector support:** Connectors that forward `kv_transfer_params` (such as `NixlConnector` pull mode) carry checksums automatically. `NixlPushConnector` and `MooncakeConnector` carry checksums on their transfer side channels.
+- **Topology support:** Checksums match across different tensor-parallel (TP) sizes, pipeline-parallel (PP) sizes, block sizes, and KV cache layouts.
+- **Platform requirements:** `enable_kv_checksum` requires Triton on CUDA, ROCm, or XPU.
+- **Unsupported setups:** Startup rejects `enable_kv_checksum` when `prefill_context_parallel_size > 1` or `decode_context_parallel_size > 1`. Hybrid models skip Mamba state groups and still verify attention groups, while pure-Mamba models fail verification.
+
 ## Development
 
 We implement disaggregated prefilling by running 2 vLLM instances. One for prefill (we call it prefill instance) and one for decode (we call it decode instance), and then use a connector to transfer the prefill KV caches and results from prefill instance to decode instance.

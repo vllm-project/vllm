@@ -28,6 +28,7 @@ def _make_connector(
     monkeypatch: pytest.MonkeyPatch,
     events: list[str],
     polls: bool = False,
+    checksum_worker: object | None = None,
 ) -> ActiveKVConnector:
     backend = Mock()
     backend.supports_transfer_polling = polls
@@ -48,6 +49,11 @@ def _make_connector(
     backend.clear_connector_metadata.side_effect = lambda: events.append("clear")
     monkeypatch.setattr(kv_connector_module, "get_kv_transfer_group", lambda: backend)
     monkeypatch.setattr(
+        kv_connector_module,
+        "create_kv_checksum_worker",
+        lambda *_args: checksum_worker,
+    )
+    monkeypatch.setattr(
         kv_connector_module, "is_forward_context_available", lambda: True
     )
     monkeypatch.setattr(kv_connector_module, "get_forward_context", object)
@@ -62,7 +68,7 @@ def _make_connector(
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
         model_config=SimpleNamespace(runner_type="generate"),
     )
-    connector = ActiveKVConnector(vllm_config, {})
+    connector = ActiveKVConnector(vllm_config, Mock(), {}, Mock())
     events.clear()
     return connector
 
@@ -172,6 +178,23 @@ def test_polling_only_while_loads_pending(monkeypatch: pytest.MonkeyPatch):
     assert connector.next_poll_time() is None
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
     assert connector.next_poll_time() is not None
+
+
+def test_polling_disabled_when_kv_checksum_worker_active(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Background transfer polling stays off when KV checksums are active so
+    finished loads are always checksummed on the main stream in post_forward."""
+    connector = _make_connector(
+        monkeypatch,
+        [],
+        polls=True,
+        checksum_worker=Mock(post_forward=Mock(return_value=None)),
+    )
+    assert connector._polls is False
+    connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
+    assert connector.next_poll_time() is None
+    assert connector.transfer_results_taker() is None
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=False))
     assert connector.next_poll_time() is None
 
