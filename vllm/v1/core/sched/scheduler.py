@@ -5269,6 +5269,12 @@ class Scheduler(SchedulerInterface):
                 marked_invalid_block = True
                 # Truncate the computed tokens at the first failed block
                 request.num_computed_tokens = idx * self.block_size
+                # The truncation moves the count other than by the ordinary
+                # step advance: flag it so the next SchedulerOutput that
+                # schedules this request tells the worker to stage the value
+                # over its GPU-side count (the recompute fallback otherwise
+                # runs with shifted positions).
+                self._mark_num_computed_tokens_rewound(request)
                 num_affected_tokens = (
                     req_num_computed_tokens - request.num_computed_tokens
                 )
@@ -5289,6 +5295,9 @@ class Scheduler(SchedulerInterface):
                         request.num_computed_tokens - req_num_computed_tokens
                     )
                     request.num_computed_tokens = req_num_computed_tokens
+                    # Same non-ordinary move as the truncation above: the
+                    # worker must restage its count at the next scheduling.
+                    self._mark_num_computed_tokens_rewound(request)
 
                 affected_req_ids.add(request.request_id)
                 # The flat channel vs a pending plan:
