@@ -184,6 +184,7 @@ def _handler(posted, pp_size=2):
     """A non-last rank's PPHandler whose `_post_recv` records the posts."""
     handler = Mock(
         is_last_rank=False,
+        _broadcast_ready=True,
         queue=deque([None] * pp_size),
         req_idx_gen_np=np.zeros(16, dtype=np.int32),
     )
@@ -212,9 +213,24 @@ def _step(handler, batch):
     return outputs
 
 
+def test_first_receive_initializes_broadcast_immediately():
+    """Only the first receive is posted before its outputs are consumed."""
+    posted: list[int] = []
+    handler = _handler(posted)
+    handler._broadcast_ready = False
+
+    _step(handler, _decode_batch(3))
+    assert posted == [3]
+    assert isinstance(handler.queue[-1], pp_utils.PendingRecv)
+
+    _step(handler, _decode_batch(4))
+    assert posted == [3]
+    assert isinstance(handler.queue[-1], pp_utils.DeferredRecv)
+
+
 def test_receive_is_posted_when_consumed():
     """Step T's receive is posted by step T+pp_size, not by step T."""
-    posted = []
+    posted: list[int] = []
     handler = _handler(posted)
 
     _step(handler, _decode_batch(3))
@@ -233,7 +249,7 @@ def test_receive_is_posted_when_consumed():
 def test_receives_are_posted_in_step_order():
     """Every recorded receive is posted, in step order, so the collectives
     match the last rank's broadcasts; a step without one posts nothing."""
-    posted = []
+    posted: list[int] = []
     handler = _handler(posted)
     all_prefill = _batch(
         num_computed=[0, 512],
@@ -251,7 +267,7 @@ def test_receives_are_posted_in_step_order():
 
 def test_receive_of_freed_requests_is_still_posted():
     """A step whose requests all finished still posts its receive."""
-    posted = []
+    posted: list[int] = []
     handler = _handler(posted)
 
     _step(handler, _decode_batch(2))

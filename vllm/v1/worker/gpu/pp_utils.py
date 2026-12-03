@@ -37,10 +37,9 @@ class PendingRecv:
     draft_tokens: torch.Tensor | None = None  # [num_reqs, num_speculative_steps]
 
 
-@dataclass
+@dataclass(slots=True)
 class DeferredRecv:
-    """A step's sampled-token receive, recorded by `receive` and posted on the
-    broadcast stream when `get_prev_sampled_outputs` consumes it."""
+    """Sampled-token receive posted when its outputs are consumed."""
 
     num_reqs: int
     sample_len: int
@@ -97,6 +96,7 @@ class PPHandler:
         self.device = device
         self.main_stream = torch.cuda.current_stream(device)
         self.broadcast_stream = torch.cuda.Stream(device)
+        self._broadcast_ready = False
 
         # On non-last ranks, a FIFO with one entry per in-flight step: the entry
         # pushed by step T's `receive` is consumed pp_size steps later. Pre-seeded
@@ -297,8 +297,7 @@ class PPHandler:
         # these RequestStates request indices is detectable at consume time.
         gen_at_receive_np = self.req_idx_gen_np[input_batch.idx_mapping_np]
 
-        # Posted by `get_prev_sampled_outputs` when it consumes this step.
-        self.queue[-1] = DeferredRecv(
+        recv = DeferredRecv(
             input_batch.num_reqs,
             self._sample_len(input_batch),
             recv_drafts,
@@ -307,6 +306,13 @@ class PPHandler:
             need_sampled_mask,
             gen_at_receive_np,
         )
+        if not self._broadcast_ready:
+            # Initialize pp_broadcast now; a deferred first receive can block
+            # an activation send behind a peer that has not joined it.
+            self._broadcast_ready = True
+            self.queue[-1] = self._post_recv(recv)
+        else:
+            self.queue[-1] = recv
         return bool(need_sampled_mask.all())
 
     def _post_recv(self, recv: DeferredRecv) -> PendingRecv:
