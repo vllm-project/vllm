@@ -8,6 +8,7 @@ and the top-k combine.
 import torch
 
 from vllm.triton_utils import tl, tldevice, triton
+from vllm.utils.platform_utils import num_compute_units
 
 from .linear import _k_group_tile, k_group_partials
 from .mxfp8 import _mxfp8_block, _scale_offsets, _store_mxfp8_block
@@ -653,7 +654,12 @@ def route(
             (groups, tokens, experts), dtype=torch.float32, device=device
         )
         routers = triton.cdiv(experts, block_n) * groups
-        # Token programs wait for the router programs: launch all co-resident.
+        # Token programs spin on the router programs and on each other, so all
+        # programs must be resident at once. When they fit on the GPU (one per
+        # CU), the routers have the lower program ids and are dispatched first,
+        # so a normal launch is safe; else the launch is cooperative, which
+        # guarantees co-residency but adds idle around the kernel in a graph.
+        cooperative = routers + tokens > num_compute_units()
         _fused_route_kernel[(routers + tokens,)](
             x,
             gate_weight,
@@ -683,7 +689,7 @@ def route(
             num_warps=4,
             num_stages=4,
             enable_fp_fusion=False,
-            launch_cooperative_grid=True,
+            launch_cooperative_grid=cooperative,
         )
         return outputs, quantized
 

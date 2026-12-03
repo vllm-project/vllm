@@ -480,6 +480,25 @@ def test_routing_is_deterministic(dist_init, monkeypatch, tokens: int):
             torch.testing.assert_close(a, b, atol=0, rtol=0)
 
 
+@pytest.mark.skipif(not _is_rocm, reason="ROCm's fused route launch modes")
+@pytest.mark.parametrize("tokens", [5, 12])
+def test_fused_routing_cooperative_launch_matches(dist_init, monkeypatch, tokens):
+    """Grids larger than the GPU (here: a one-CU budget) take the cooperative
+    launch; experts, weights and output match the normal launch."""
+    moe = _build_moe(FORMATS[0], _random_moe_weights(FORMATS[0]))
+    x = torch.randn(tokens, 512, device="cuda").bfloat16()
+    plan = moe.experts.plan(tokens)
+
+    def run():
+        (src2dst, gammas, _, tiles), _ = _route(moe, x, plan)
+        return tiles[src2dst.long() // plan.tile], gammas[src2dst.long()], moe(x)
+
+    expected = run()
+    monkeypatch.setattr(route_module, "num_compute_units", lambda: 1)
+    for a, b in zip(run(), expected):
+        torch.testing.assert_close(a, b, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("fmt", FORMATS)
 @pytest.mark.parametrize("tokens", [5, 200, 2100])
 def test_routing_quantizes_tokens_into_their_rows(dist_init, fmt: str, tokens: int):
