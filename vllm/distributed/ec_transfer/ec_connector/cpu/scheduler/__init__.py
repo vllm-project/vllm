@@ -404,6 +404,10 @@ class ECCPUScheduler:
 
         try:
             started = self._start_xfer(mm_hash, remote, size, (shape[0], shape[1]))
+        except _RemoteUnavailable:
+            # E.g. the encoding is larger than the whole region. The caller
+            # falls back instead of retrying a transfer that can never fit.
+            raise
         except Exception as error:
             logger.exception(
                 "EC consumer: failed to start NIXL xfer mm_hash=%s", mm_hash
@@ -472,7 +476,12 @@ class ECCPUScheduler:
         """Allocate a not-ready cache entry and start a NIXL READ into it.
 
         Returns True if the transfer was started. Returns False when the
-        cache cannot accommodate the encoding; admission will retry it.
+        cache cannot accommodate the encoding for now; admission will retry
+        it.
+
+        Raises:
+            _RemoteUnavailable: The encoding can never fit the whole region.
+
         """
         from math import ceil
 
@@ -481,6 +490,13 @@ class ECCPUScheduler:
         )
 
         n_blocks = max(1, ceil(size_bytes / self._region.block_size_bytes))
+        if n_blocks > self._region.num_blocks:
+            # alloc() enforces this as an internal invariant; admission turns
+            # the impossible request into a fallback rather than a crash.
+            raise _RemoteUnavailable(
+                f"the encoding needs {n_blocks} blocks but the shared region "
+                f"holds only {self._region.num_blocks}"
+            )
         entry = self._cache.alloc(mm_hash, n_blocks, shape)
         if entry is None:
             logger.debug(
@@ -611,7 +627,17 @@ class ECCPUScheduler:
                 feature.mm_position.get_num_embeds(),
                 get_encoder_output_width(self._vllm_config, feature.modality),
             )
-            entry = self._cache.alloc(mm_hash, self._num_blocks(shape), shape)
+            n_blocks = self._num_blocks(shape)
+            if n_blocks > self._region.num_blocks:
+                logger.warning_once(
+                    "EC producer: mm_hash=%s needs %d blocks but the shared "
+                    "region holds %d; not saving this encoding",
+                    mm_hash,
+                    n_blocks,
+                    self._region.num_blocks,
+                )
+                return
+            entry = self._cache.alloc(mm_hash, n_blocks, shape)
             if entry is not None:
                 self._pending_saves[mm_hash] = list(entry.block_ids)
 
