@@ -103,8 +103,21 @@ def initialize_model(
     all_params = [param.name for param in signatures.parameters.values()]
     if "vllm_config" in all_params and "prefix" in all_params:
         # new-style model class
+        from vllm.model_executor.layers.quantization.online.loading import (
+            OnlineFallback,
+            build_quantized_on_load,
+            tries_checkpoint_methods,
+        )
+
+        def build() -> nn.Module:
+            if getattr(
+                model_class, "reloads_online_quant_layerwise", False
+            ) and tries_checkpoint_methods(vllm_config):
+                raise OnlineFallback(f"{model_class.__name__} loads around them")
+            return model_class(vllm_config=vllm_config, prefix=prefix)
+
         with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
-            model = model_class(vllm_config=vllm_config, prefix=prefix)
+            model = build_quantized_on_load(build, vllm_config)
             record_metadata_for_reloading(model)
             return model
 
