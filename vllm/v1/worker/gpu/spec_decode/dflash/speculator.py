@@ -51,6 +51,27 @@ class DFlashSpeculator(DraftModelSpeculator):
             and speculator_config.base_method == "dflash"
             and speculator_config.pcp_unsupported_reason(parallel_config) is None
         )
+        if (
+            self._replicated_pcp_draft
+            and parallel_config.enable_eplb
+            and parallel_config.tensor_parallel_size == 1
+            and parallel_config.data_parallel_size == 1
+            and (
+                not speculative_config.draft_enable_eplb
+                or not speculator_config.supports_draft_eplb(
+                    speculative_config.draft_model_config
+                )
+            )
+        ):
+            # Resolve draft EPLB before collapsing the draft topology to one rank.
+            parallel_config = replace(
+                parallel_config,
+                enable_eplb=False,
+                enable_elastic_ep=False,
+                eplb_config=replace(
+                    parallel_config.eplb_config, num_redundant_experts=0
+                ),
+            )
         vllm_config = copy.copy(vllm_config)
         vllm_config.parallel_config = replace(
             parallel_config,
