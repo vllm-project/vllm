@@ -2967,8 +2967,8 @@ class NixlBaseConnectorWorker:
         ):
             raise NotImplementedError(
                 "Pulling KV from a pipeline-parallel producer requires a PP=1 "
-                "consumer without DCP or mixed-memory KV caches, and HMA only "
-                "without MLA or CSA-linear caches."
+                "consumer without DCP or mixed-memory KV caches, and no MLA or "
+                "CSA-linear caches under HMA."
             )
 
     def _validate_remote_agent_handshake(
