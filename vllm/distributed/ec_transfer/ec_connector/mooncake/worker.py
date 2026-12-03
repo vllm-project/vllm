@@ -555,7 +555,7 @@ class ECMooncakeWorker:
                     )
                 )
                 return
-            loaded = self._output_store.load_cached_inputs(
+            loaded = self._output_store.resolve_inputs(
                 metadata.store_candidates,
                 encoder_cache,
                 self._buffer_device,

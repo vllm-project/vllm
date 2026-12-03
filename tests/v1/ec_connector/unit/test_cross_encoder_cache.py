@@ -341,7 +341,7 @@ def test_unloadable_inputs_do_not_allocate_staging(backend, mode):
     if mode == "oversized":
         client.put_tensor(make_embedding_key(KEY, "a"), torch.ones(2, 2))
     native.register_buffer = MagicMock(wraps=native.register_buffer)
-    assert not backend.load_cached_inputs({"a": SPEC}, {}, "cpu")
+    assert not backend.resolve_inputs({"a": SPEC}, {}, "cpu")
     assert client._read_buffer is None
     if mode == "miss":
         assert client._put_header is None
@@ -597,7 +597,7 @@ def test_reuse_pipeline(backend, mode, monkeypatch):
         )
         try:
             loaded: dict[str, torch.Tensor] = {}
-            assert other.load_cached_inputs(
+            assert other.resolve_inputs(
                 dict.fromkeys("abc", SPEC),
                 loaded,
                 "cpu",
@@ -628,13 +628,13 @@ def test_incompatible_output_is_a_miss(backend, mismatch):
         objects[key] += b"extra"
     expected = replace(SPEC, shape=(4, 1)) if mismatch == "shape" else SPEC
     outputs: dict[str, torch.Tensor] = {}
-    assert not backend.load_cached_inputs({"a": expected}, outputs, "cpu")
+    assert not backend.resolve_inputs({"a": expected}, outputs, "cpu")
     assert not outputs
     tensor = torch.ones(2, 2)
     backend.store_client.put_tensor(
         make_embedding_key(backend.namespace, "valid"), tensor
     )
-    assert backend.load_cached_inputs({"valid": SPEC}, outputs, "cpu") == {"valid"}
+    assert backend.resolve_inputs({"valid": SPEC}, outputs, "cpu") == {"valid"}
     assert torch.equal(outputs["valid"], tensor)
     assert len(backend.store_client.store.registered) == 2
 
@@ -643,7 +643,7 @@ def test_loading_cached_inputs_preserves_prepared_publications(backend):
     """Reading other inputs must not replace this step's PUT candidates."""
     tensor = torch.ones(2, 2)
     backend.prepare_saves({"fallback": SPEC})
-    assert not backend.load_cached_inputs({"missing": SPEC}, {}, "cpu")
+    assert not backend.resolve_inputs({"missing": SPEC}, {}, "cpu")
     backend.save_output("fallback", tensor)
     backend.save_output("missing", tensor)
     backend.shutdown()
@@ -772,7 +772,7 @@ def test_publication_budget_charges_and_releases_backing_storage(backend):
 
     backend.prepare_saves({"b": SPEC})
     with patch.object(backend.store_client, "load_tensors", load_after_reaping):
-        assert not backend.load_cached_inputs({"b": SPEC}, {}, "cpu")
+        assert not backend.resolve_inputs({"b": SPEC}, {}, "cpu")
 
 
 @pytest.mark.parametrize("rejected", [False, True])
@@ -960,7 +960,7 @@ def test_lookup_prefetch_stale_hit_and_cached_miss_keep_encoding_fallback(
         assert hints == {"cat": True, "missing": False}
         cache: dict[str, torch.Tensor] = {}
         assert (
-            backend.load_cached_inputs(
+            backend.resolve_inputs(
                 {"cat": SPEC, "missing": SPEC},
                 cache,
                 "cpu",
@@ -989,7 +989,7 @@ def test_expired_lookup_is_rechecked_instead_of_used(backend, monkeypatch):
         hints = lookup.take("request", {"cat": SPEC})
         assert hints is None
         cache: dict[str, torch.Tensor] = {}
-        assert backend.load_cached_inputs(
+        assert backend.resolve_inputs(
             {"cat": SPEC}, cache, "cpu", lookup_hints=hints
         ) == {"cat"}
     finally:
@@ -1174,7 +1174,8 @@ def test_scheduler_starts_lookup_before_worker_step(
     monkeypatch.setitem(sys.modules, "mooncake", ModuleType("mooncake"))
     monkeypatch.setitem(sys.modules, "mooncake.store", module)
     instance = scheduler.ECMooncakeScheduler(config)
-    assert not setups  # Native setup happens in the background on first lookup.
+    assert len(setups) == 1  # Ready before the first request arrives.
+    assert not entered.is_set()
     request = Request(
         "request",
         [1, 2],
@@ -1253,8 +1254,9 @@ def test_lookup_prefetch_default_follows_cross_encoder_cache(reuse):
 
 
 @pytest.mark.parametrize("reuse", [False, True])
+@pytest.mark.parametrize("prefetch", [False, True])
 def test_background_get_admission_follows_cross_encoder_cache(
-    monkeypatch, tmp_path, reuse
+    monkeypatch, tmp_path, reuse, prefetch
 ):
     from vllm.distributed.ec_transfer.ec_connector.mooncake import scheduler
 
@@ -1264,6 +1266,14 @@ def test_background_get_admission_follows_cross_encoder_cache(
     config.lora_config = None
     extra = config.ec_transfer_config.ec_connector_extra_config
     extra["cross_encoder_cache"] = reuse
+    extra["store_lookup_prefetch"] = reuse and prefetch
+    native = MemoryStore()
+    setup = MagicMock(return_value=0)
+    monkeypatch.setattr(native, "setup", setup, raising=False)
+    module: Any = ModuleType("mooncake.store")
+    module.MooncakeDistributedStore = lambda: native
+    monkeypatch.setitem(sys.modules, "mooncake", ModuleType("mooncake"))
+    monkeypatch.setitem(sys.modules, "mooncake.store", module)
     store_config = tmp_path / "store.json"
     store_config.write_text(
         json.dumps({"mode": "standalone-store", "global_segment_size": 0})
@@ -1272,6 +1282,7 @@ def test_background_get_admission_follows_cross_encoder_cache(
     instance = scheduler.ECMooncakeScheduler(config)
     try:
         assert (instance._store_loading is not None) is reuse
+        assert setup.call_count == int(reuse and prefetch)
     finally:
         instance.close()
 

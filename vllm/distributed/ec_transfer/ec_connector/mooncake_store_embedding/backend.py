@@ -72,7 +72,7 @@ class MooncakeEmbeddingStoreBackend:
         self.reap()
         self._step_candidates = set(expected_tensors)
 
-    def load_cached_inputs(
+    def resolve_inputs(
         self,
         expected_tensors: Mapping[str, TensorSpec],
         encoder_cache: dict[str, torch.Tensor],

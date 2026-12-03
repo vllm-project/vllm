@@ -119,6 +119,7 @@ class ECMooncakeScheduler:
         self._lookup_client: MooncakeEmbeddingStoreClient | None = None
         if self._lookup_prefetch:
             self._lookup_namespace = build_embedding_namespace(vllm_config)
+            self._lookup_client = create_mooncake_embedding_lookup_client()
             self._lookup_prefetcher = StoreLookupPrefetcher(
                 self._lookup_store,
                 max_items=config.store_max_pending_items,
@@ -402,8 +403,7 @@ class ECMooncakeScheduler:
 
     def _lookup_store(self, expected: Mapping[str, TensorSpec]) -> dict[str, bool]:
         try:
-            if self._lookup_client is None:
-                self._lookup_client = create_mooncake_embedding_lookup_client()
+            assert self._lookup_client is not None
             keys = list(expected)
             hits = self._lookup_client.batch_exists(
                 [make_embedding_key(self._lookup_namespace, key) for key in keys]
