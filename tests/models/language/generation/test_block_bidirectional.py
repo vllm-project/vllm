@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Block attention of the slot decision models against the transformers block
-mask, on random four-layer models built from BLOCK_ATTN_BASE and
-GEMMA_BLOCK_ATTN_BASE."""
+"""Check slot-model attention against Transformers on random four-layer checkpoints."""
 
 import os
 from dataclasses import replace
@@ -47,8 +45,22 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def save_checkpoint(model: torch.nn.Module, processor: str, path: str) -> None:
+    from transformers import AutoProcessor
+
+    # Sharper weights and stronger attention values/outputs make the mask move
+    # the last token's logits well above bf16 noise.
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if param.dim() > 1:
+                strong = "self_attn.v_proj" in name or "self_attn.o_proj" in name
+                param.normal_(0.0, 0.32 if strong else 0.08)
+    model.save_pretrained(path)
+    AutoProcessor.from_pretrained(processor).save_pretrained(path)
+
+
 def build_tiny_checkpoint(path: str) -> None:
-    from transformers import AutoConfig, AutoProcessor, Qwen3_5ForConditionalGeneration
+    from transformers import AutoConfig, Qwen3_5ForConditionalGeneration
 
     config = AutoConfig.from_pretrained(BASE)
     config.text_config.update({
@@ -65,15 +77,7 @@ def build_tiny_checkpoint(path: str) -> None:
     config.modeling_overrides = OVERRIDES
     torch.manual_seed(0)
     model = Qwen3_5ForConditionalGeneration(config).to(torch.float32)
-    # Sharper weights and stronger attention values/outputs make the mask move
-    # the last token's logits well above bf16 noise.
-    with torch.no_grad():
-        for name, param in model.named_parameters():
-            if param.dim() > 1:
-                strong = "self_attn.v_proj" in name or "self_attn.o_proj" in name
-                param.normal_(0.0, 0.32 if strong else 0.08)
-    model.save_pretrained(path)
-    AutoProcessor.from_pretrained(BASE).save_pretrained(path)
+    save_checkpoint(model, BASE, path)
 
 
 def hf_logprobs(path: str, prompts: dict, prefix_len: int) -> list[dict]:
@@ -102,25 +106,16 @@ def hf_logprobs(path: str, prompts: dict, prefix_len: int) -> list[dict]:
 def build_tiny_gemma4_checkpoint(
     path: str, moe: bool = False, head_dims: tuple[int, int] = (64, 128)
 ) -> None:
-    """A random four-layer Gemma4ForSlotDecision, dense or MoE."""
-    from transformers import AutoProcessor, Gemma4ForConditionalGeneration
+    from transformers import Gemma4ForConditionalGeneration
 
     torch.manual_seed(0)
     config = tiny_gemma4_config(moe, head_dims=head_dims)
     model = Gemma4ForConditionalGeneration(config).to(torch.float32)
-    # As for Qwen; the full layers have K = V, so no v_proj.
-    with torch.no_grad():
-        for name, param in model.named_parameters():
-            if param.dim() > 1:
-                strong = "self_attn.v_proj" in name or "self_attn.o_proj" in name
-                param.normal_(0.0, 0.32 if strong else 0.08)
-    model.save_pretrained(path)
-    AutoProcessor.from_pretrained(GEMMA_BASE).save_pretrained(path)
+    save_checkpoint(model, GEMMA_BASE, path)
 
 
 def gemma4_hf_logprobs(path: str, prompts: dict, prefix_len: int) -> list[dict]:
-    """As hf_logprobs, with causal sliding layers; also returns the logprobs with
-    the blocks on the sliding layers, which vLLM must not match."""
+    """Return logprobs for full-only blocks, causal layers, and blocks in both."""
     from transformers import Gemma4ForConditionalGeneration
     from transformers.masking_utils import (
         create_causal_mask,
@@ -142,7 +137,6 @@ def gemma4_hf_logprobs(path: str, prompts: dict, prefix_len: int) -> list[dict]:
             "past_key_values": None,
             "position_ids": torch.arange(len(prompt), device="cuda")[None],
         }
-        # A prepared mask per layer type, which the model uses as it is.
         masks = {
             "full_attention": create_causal_mask(
                 **mask_kwargs, block_sequence_ids=ids if full else None
@@ -182,7 +176,6 @@ def test_gemma4_block_attention_matches_transformers(
     )
 
 
-# Where the full layers run the PrefixLM blocks as varlen segments.
 SEGMENTS = (
     AttentionBackendEnum.FLASH_ATTN
     if current_platform.is_device_capability_family(90)
@@ -218,8 +211,7 @@ def test_gemma4_full_attention_backend(tmp_path, engine_args, backend):
     reason="PrefixLM blocks run as varlen segments on SM90 and SM100 only",
 )
 def test_gemma4_segments_block_attention_matches_transformers(vllm_runner, tmp_path):
-    """As above, with the checkpoints' head sizes and the full layers on varlen
-    segments, held to Triton in fp16, whose rounding moves the reads past ATOL."""
+    """Use fp16 Triton error to bound rounding at the published head sizes."""
     checkpoint = str(tmp_path)
     build = partial(build_tiny_gemma4_checkpoint, head_dims=(256, 512))
     prefix, questions, expected, wrong = block_attention_references(
@@ -254,13 +246,10 @@ def check_block_attention(
 
 
 def reference_of(name: str, expected: dict, causal: dict) -> torch.Tensor:
-    """The reference of a read named by vllm_reads."""
     return causal["q0"] if name == "q0 causal" else expected[name.split()[0]]
 
 
 def block_attention_references(checkpoint: str, build, reference):
-    """The prompts and their references, block-masked first, which the other
-    masks must move."""
     build(checkpoint)
     g = torch.Generator().manual_seed(1)
 
@@ -287,8 +276,6 @@ def block_attention_references(checkpoint: str, build, reference):
 def vllm_reads(
     vllm_runner, checkpoint, enforce_eager, prefix, questions, dtype, **engine_args
 ) -> dict[str, torch.Tensor]:
-    """The reads of a vLLM run by name: each question, "q0 causal" and, with
-    prefix caching, "q1 cached" and so on."""
     from vllm import SamplingParams
     from vllm.inputs import TokensPrompt
 
@@ -357,7 +344,6 @@ def vllm_reads(
 
 
 SLIDING, FULL = "model.layers.0.self_attn.attn", "model.layers.1.self_attn.attn"
-#: Both kinds of group hold an AttentionSpec.
 KV_CACHE_CONFIG = KVCacheConfig(
     num_blocks=8,
     kv_cache_tensors=[],
@@ -406,6 +392,7 @@ def new_input_batch(req_ids, scheduled, computed) -> InputBatch:
         seq_lens_cpu_upper_bound=seq_lens,
         num_computed_prefill_tokens_np=np.array(computed, dtype=np.int32),
         is_prefilling_np=np.ones(n, dtype=bool),
+        has_prefill=True,
     )
 
 

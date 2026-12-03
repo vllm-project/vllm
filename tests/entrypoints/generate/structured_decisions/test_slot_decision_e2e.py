@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""/v1/systemone and /v1/decisions on the slot decision models, served from the
-random four-layer checkpoints that test_block_bidirectional.py builds."""
+"""/v1/systemone and /v1/decisions with Qwen and Gemma slot checkpoints."""
 
 import json
-from collections.abc import Callable
 from functools import partial
 
 import pytest
@@ -42,16 +40,14 @@ QUESTIONS = {
 }
 
 
-CHECKPOINTS: dict[str, Callable[[str], None]] = {
-    "qwen3_5": build_tiny_checkpoint,
-    "gemma4-moe": partial(build_tiny_gemma4_checkpoint, moe=True),
-}
-
-
-@pytest.fixture(scope="module", params=list(CHECKPOINTS))
+@pytest.fixture(
+    scope="module",
+    params=[build_tiny_checkpoint, partial(build_tiny_gemma4_checkpoint, moe=True)],
+    ids=["qwen3_5", "gemma4-moe"],
+)
 def server(request, tmp_path_factory):
-    checkpoint = str(tmp_path_factory.mktemp(f"slot-decision-{request.param}"))
-    CHECKPOINTS[request.param](checkpoint)
+    checkpoint = str(tmp_path_factory.mktemp("slot-decision"))
+    request.param(checkpoint)
     args = [
         "--dtype",
         "bfloat16",

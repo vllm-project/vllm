@@ -450,13 +450,15 @@ vllm serve baselabs/bison-1 --tensor-parallel-size 2
   bison-1's KV cache does not fit on one H200, so serve it on two GPUs or set a
   lower `--max-model-len`. groundhog-1 fits on one H200.
 - The full attention layers read the prompt as for Mammoth-1, with chunked
-  prefill off, and the sliding window layers stay causal. Prefix caching works
-  with every attention backend.
+  prefill off. Sliding-window layers stay causal for text and keep stock Gemma 4
+  image attention. All supported full-attention backends allow prefix caching.
 - On `/v1/systemone` and `/v1/decisions`, media inputs return 400.
   `/v1/chat/completions` takes images as stock Gemma 4 does.
-- The attention backend is selected automatically: `FLASH_ATTN`
-  (FlashAttention 4) on Hopper, `FLASHINFER` on Blackwell, and `TRITON_ATTN`
-  elsewhere or with an fp32 model or a quantized KV cache. The flags Mammoth-1
-  refuses are refused here too, as is `--disable-hybrid-kv-cache-manager`.
+- With an fp16 or bf16 model dtype and `--kv-cache-dtype auto`, full attention
+  defaults to FlashAttention 4 on Hopper or FlashInfer with TRT-LLM context
+  kernels on SM100 and SM103 when available. Other configurations use Triton,
+  including SM120 and batch-invariant mode. Triton must support the requested
+  cache format. The same serving flags are restricted as for Mammoth-1.
+  Gemma also requires the hybrid KV cache manager.
 - The `choice`, `instructions` and `chat_template_kwargs` limits are those of
   Mammoth-1.

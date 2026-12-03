@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""PrefixLM blocks as varlen segments (`build_doc_range_segments`), against a
-dense reference of the Triton mask `causal OR same block`."""
+"""Compare document-range attention with a dense causal-or-same-block mask."""
 
 import numpy as np
 import pytest
@@ -59,7 +58,6 @@ def _metadata(ranges, q_lens, seq_lens, block_table) -> CommonAttentionMetadata:
     ids=["mixed_batch", "cache_hit", "ends_at_prefix", "past_blocks", "no_blocks"],
 )
 def test_split(ranges, q_lens, seq_lens, expected):
-    # Row i of the block table names request i.
     block_table = torch.arange(len(q_lens), dtype=torch.int32)[:, None]
     seg = build_doc_range_segments(_metadata(ranges, q_lens, seq_lens, block_table))
     if expected is None:
@@ -95,7 +93,6 @@ def test_unordered_ranges_with_gap_and_int64_offsets():
 
 
 def _reference(q, k, v, q_pos, ranges, scale):
-    """fp32 attention of one request with the Triton mm_prefix mask."""
     kp = torch.arange(k.shape[0], device=q.device)
     mask = kp[None, :] <= q_pos[:, None]
     for s, t in ranges:
@@ -134,8 +131,6 @@ def _fa4(q, k_cache, v_cache, seg, scale):
 
 
 def _trtllm(q, k_cache, v_cache, seg, scale):
-    """As FlashInferImpl runs them: one call over all segments, and for a
-    mixed batch a causal and a dense one, picked per token."""
     from flashinfer.prefill import trtllm_batch_context_with_kv_cache
 
     page = k_cache.shape[1]
@@ -171,8 +166,7 @@ def _trtllm(q, k_cache, v_cache, seg, scale):
     return torch.where(token_causal[:, None, None], run(True), run(False))
 
 
-# (seq_len, query_len, ranges): prefill, cache hit, decode, causal prefill, and
-# a step that ends at the prefix.
+# (sequence length, query length, inclusive blocks)
 REQS = [
     (700, 700, [(0, 499), (500, 699)]),
     (900, 500, [(0, 599), (600, 899)]),
@@ -197,7 +191,6 @@ def test_segments_match_reference(ranged_only):
     reqs = [r for r in REQS if r[2] or not ranged_only]
     pages = [(s + page - 1) // page for s, _, _ in reqs]
     num_pages = sum(pages) + 4
-    # NHD: (pages, page, kv heads, head dim).
     shape = (num_pages, page, num_kv_heads, head_dim)
     k_cache = torch.randn(shape, device=dev, dtype=torch.bfloat16)
     v_cache = torch.randn_like(k_cache)

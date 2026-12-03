@@ -1264,6 +1264,16 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 "earlier GPUs."
             )
 
+        layers = vllm_config.compilation_config.static_forward_context
+        self.use_doc_segments = any(
+            getattr(layers.get(name), "doc_range_segments", False)
+            for name in layer_names
+        )
+        native_mm_prefix = _native_mm_prefix(self.vllm_config)
+        if native_mm_prefix and (self.logits_soft_cap or 0) > 0:
+            raise NotImplementedError(
+                "FlashInfer mm-prefix does not support logits_soft_cap"
+            )
         # mm-prefix range rows, sized by scheduled tokens.
         self.mm_prefix_query_ranges = (
             CpuGpuBuffer(
@@ -1273,17 +1283,8 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 device=self.device,
                 pin_memory=False,
             )
-            if _native_mm_prefix(self.vllm_config)
+            if native_mm_prefix and not self.use_doc_segments
             else None
-        )
-        if self.mm_prefix_query_ranges is not None and (self.logits_soft_cap or 0) > 0:
-            raise NotImplementedError(
-                "FlashInfer mm-prefix does not support logits_soft_cap"
-            )
-        layers = vllm_config.compilation_config.static_forward_context
-        self.use_doc_segments = any(
-            getattr(layers.get(name), "doc_range_segments", False)
-            for name in layer_names
         )
         # Rows of the prefill buffers below: a request, or one of its segments.
         max_num_rows = (

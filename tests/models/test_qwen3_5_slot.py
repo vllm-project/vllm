@@ -206,11 +206,13 @@ def make_model_state(monkeypatch):
 def make_batch(req_ids, computed, scheduled):
     """A batch of 10-token prompts; a row with 10 computed tokens decodes."""
     computed = np.array(computed)
+    is_prefilling = computed < 10
     return SimpleNamespace(
         req_ids=req_ids,
         num_computed_prefill_tokens_np=computed,
         num_scheduled_tokens=np.array(scheduled),
-        is_prefilling_np=computed < 10,
+        is_prefilling_np=is_prefilling,
+        has_prefill=bool(is_prefilling.any()),
     )
 
 

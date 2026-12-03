@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""PrefixLMScheduler on full attention + Mamba ("align" cache mode) and on full
-attention + sliding window models."""
+"""Check PrefixLM scheduling with Mamba and sliding-window cache groups."""
 
 import pytest
 import torch
@@ -42,7 +41,6 @@ def make_scheduler(
     layer: KVCacheLayerConfig = MAMBA,
     retention: int | None = None,
 ):
-    """A scheduler for a full attention group and a group of `layer`."""
     return create_scheduler(
         max_num_batched_tokens=budget,
         enable_chunked_prefill=False,
@@ -116,8 +114,6 @@ def test_hits_stop_at_the_prefix_and_prompts_prefill_whole(cls):
 
 
 def test_hits_stop_at_the_prefix_with_sliding_window_layers():
-    """As above, with a sliding window shorter than the prompts and the sparse
-    prefix-cache retention vLLM serves with."""
     sliding = sliding_window_layer(
         AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32),
         sliding_window=32,

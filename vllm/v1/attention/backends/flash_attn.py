@@ -268,7 +268,8 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
                     not use_batch_lookup
                     or (num_splits == 1 and variant in ("", "packed_tile"))
                 )
-                and (mask == "causal" or num_splits == 1)
+                # One split variant covers the forward kernel for each mask.
+                and (mask == "causal" or num_splits in (1, 32))
             ),
             dtype=vllm_config.model_config.dtype,
             num_qo_heads=num_qo_heads,
@@ -913,7 +914,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         self.mm_prefix_query_ranges_cpu: torch.Tensor | None = None
         self.mm_prefix_query_ranges_np: np.ndarray | None = None
         self.mm_prefix_query_ranges_gpu: torch.Tensor | None = None
-        if self.model_config.is_mm_prefix_lm:
+        if self.model_config.is_mm_prefix_lm and not self.use_doc_segments:
             max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
             self.mm_prefix_query_ranges_cpu = torch.empty(
                 (max_num_tokens, 2), dtype=torch.int32, pin_memory=PIN_MEMORY

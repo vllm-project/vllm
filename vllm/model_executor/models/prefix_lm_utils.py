@@ -135,7 +135,7 @@ class PrefixLMMixin(DefaultModelState):
     def _block_ranges(
         self, input_batch: InputBatch
     ) -> dict[int, list[tuple[int, int]]] | None:
-        if not self.blocks:
+        if not self.blocks or not input_batch.has_prefill:
             return None
         ranges: dict[int, list[tuple[int, int]]] = {}
         for i, req_id in enumerate(input_batch.req_ids):

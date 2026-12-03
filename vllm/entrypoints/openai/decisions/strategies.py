@@ -1481,8 +1481,9 @@ class SlotLMStrategy(NextTokenStrategy):
         self.max_model_len = model_config.max_model_len
         hf_config = model_config.hf_config
         overrides = (
-            getattr(hf_config, "baseten_modeling_overrides", None)
-            or hf_config.modeling_overrides
+            hf_config.baseten_modeling_overrides
+            if model_config.architecture == "Gemma4ForSlotDecision"
+            else hf_config.modeling_overrides
         )
         n_slots = overrides.get("n_slots", len(slot_prompt.SLOT_LABELS))
         # Each slot label's own token must also be the reply's first token.

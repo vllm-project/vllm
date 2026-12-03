@@ -1794,13 +1794,13 @@ def _verify_prefix_lm_serving(
             f"full attention, not {backend.name}"
         )
 
+    if backend == AttentionBackendEnum.FLASH_ATTN:
+        attention_config.flash_attn_version = 4
+
     # Each prompt is prefilled from its cache hit in one step, or waits.
-    # PrefixLMScheduler also reads streamed requests causally.
     scheduler_config.enable_chunked_prefill = False
     scheduler_config.scheduler_cls = prefix_lm_schedulers[0]
     scheduler_config.long_prefill_token_threshold = 0
-    # As EngineArgs does with chunked prefill off, raise the step budget to
-    # --max-model-len so a full prompt fits in one step.
     if scheduler_config.max_num_batched_tokens < model_config.max_model_len:
         logger.info(
             "Raising max_num_batched_tokens from %d to %d: %s prefills each "
@@ -1848,7 +1848,6 @@ class Qwen3_5ForSlotDecisionConfig(Qwen3_5ForConditionalGenerationConfig):
 
 
 def _doc_segments_backend(vllm_config: "VllmConfig") -> "AttentionBackendEnum | None":
-    """The backend that runs the full layers' PrefixLM blocks as varlen segments."""
     import torch
 
     from vllm.utils.flashinfer import has_flashinfer, supports_trtllm_attention
@@ -1889,6 +1888,8 @@ class Gemma4ForSlotDecisionConfig(Gemma4Config):
         text_config = hf_config.get_text_config()
         if getattr(text_config, "head_dtype", None) is None:
             text_config.head_dtype = hf_config.head_dtype
+        else:
+            hf_config.head_dtype = text_config.head_dtype
 
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:

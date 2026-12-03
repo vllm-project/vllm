@@ -10,6 +10,7 @@ from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.models.gemma4_slot import Gemma4SlotDecisionModelState
+from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.cpu_test
 
@@ -30,7 +31,6 @@ def tiny_gemma4_config(
     head_dims: tuple[int, int] = (64, 128),
     **config,
 ) -> Gemma4Config:
-    """A small Gemma 4 with the layout of bison-1, or groundhog-1 if `moe`."""
     text_config = {
         "hidden_size": 256,
         "intermediate_size": 512,
@@ -84,7 +84,6 @@ def tiny_gemma4_config(
 def make_vllm_config(
     tmp_path, overrides=OVERRIDES, head_dtype=None, head_dims=(64, 128), **engine_args
 ) -> VllmConfig:
-    """The engine config of a checkpoint with only a config.json."""
     tiny_gemma4_config(
         False, overrides, head_dims=head_dims, head_dtype=head_dtype
     ).save_pretrained(tmp_path)
@@ -98,11 +97,15 @@ def make_vllm_config(
     [
         (None, {}, ("float32", "float32")),
         ("model", {}, ("model", "model")),
-        # A head dtype on the text config wins.
         (
             None,
             {"hf_overrides": {"text_config": {"head_dtype": "model"}}},
-            ("float32", "model"),
+            ("model", "model"),
+        ),
+        (
+            "model",
+            {"hf_overrides": {"text_config": {"head_dtype": "float32"}}},
+            ("float32", "float32"),
         ),
     ],
 )
@@ -117,6 +120,31 @@ def test_the_inner_language_model_gets_the_head_dtype(
     assert (model_config.head_dtype, inner.head_dtype) == tuple(
         dtypes[d] for d in expected
     )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(90),
+    reason="Segmented FlashAttention uses FA4 on Hopper",
+)
+@pytest.mark.parametrize(
+    "head_dims,attention_config",
+    [
+        ((128, 128), {}),
+        (
+            (64, 128),
+            {
+                "backend": "TRITON_ATTN",
+                "backend_per_kind": {"full_attention": "FLASH_ATTN"},
+            },
+        ),
+    ],
+    ids=["equal_head_dims", "per_kind_override"],
+)
+def test_segmented_flash_attention_uses_fa4(tmp_path, head_dims, attention_config):
+    config = make_vllm_config(
+        tmp_path, head_dims=head_dims, attention_config=attention_config
+    )
+    assert config.attention_config.flash_attn_version == 4
 
 
 @pytest.mark.parametrize(

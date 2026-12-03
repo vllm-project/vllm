@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""SlotLMStrategy prompts and reads, against prompts rendered by qev, the
-Qwen3.5 checkpoints' reference runtime (`qev.engine.DecisionEngine`, installed
-by their `setup.sh`), and against the same prompts in the Gemma 4 chat format
-of bison-1 and groundhog-1."""
+"""Check Qwen prompts against qev and Gemma prompts against its chat template."""
 
 import math
 from types import SimpleNamespace
@@ -87,7 +84,6 @@ _GEMMA_PREFIX = (
     + _PREFIX.split("<|im_start|>user\n")[1]
 )
 _GEMMA_TAIL = "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
-#: The PROBE_QUESTIONS prompts in the stock Gemma 4 chat format.
 GEMMA_PROMPTS = {
     k: _GEMMA_PREFIX + p[len(_PREFIX) : -len(_TAIL)] + _GEMMA_TAIL
     for k, p in QEV_PROMPTS.items()
@@ -106,9 +102,15 @@ def gemma_tokenizer():
 
 
 def make_strategy(
-    tokenizer, *, head_dtype=torch.float32, prefix_caching=False, hf_config=None
+    tokenizer,
+    *,
+    head_dtype=torch.float32,
+    prefix_caching=False,
+    hf_config=None,
+    architecture="Qwen3_5ForSlotDecision",
 ):
     model_config = SimpleNamespace(
+        architecture=architecture,
         hf_config=hf_config or SimpleNamespace(modeling_overrides={}),
         head_dtype=head_dtype,
         max_model_len=32768,
@@ -272,12 +274,19 @@ async def test_refuses_a_prompt_without_room_for_the_answer(tokenizer):
     engine.generate.assert_not_called()
 
 
-@pytest.mark.parametrize("key", ["modeling_overrides", "baseten_modeling_overrides"])
-def test_reads_n_slots_from_either_overrides_key(tokenizer, key):
-    hf_config = SimpleNamespace(**{key: {"readout": "slot_lm", "n_slots": 26}})
-    strategy, _ = make_strategy(tokenizer, hf_config=hf_config)
-    assert len(strategy.slot_ids) == 26
-    assert strategy.limits().max_options == 26
+@pytest.mark.parametrize(
+    "architecture,n_slots",
+    [("Qwen3_5ForSlotDecision", 26), ("Gemma4ForSlotDecision", 8)],
+)
+def test_reads_the_validated_slot_count(tokenizer, architecture, n_slots):
+    hf_config = SimpleNamespace(
+        modeling_overrides={"n_slots": 26}, baseten_modeling_overrides={"n_slots": 8}
+    )
+    strategy, _ = make_strategy(
+        tokenizer, hf_config=hf_config, architecture=architecture
+    )
+    assert len(strategy.slot_ids) == n_slots
+    assert strategy.limits().max_options == n_slots
 
 
 @pytest.mark.asyncio
@@ -295,7 +304,6 @@ async def test_gemma_reads_render_the_gemma_chat_format(gemma_tokenizer):
         prompt, params = call.args[0], call.args[1]
         ids = gemma_tokenizer.encode(GEMMA_PROMPTS[q.id], add_special_tokens=False)
         assert prompt["prompt_token_ids"] == ids
-        # The prefix ends at the state block, on a token boundary.
         assert ids[: len(prefix)] == prefix
         assert prompt["cache_salt"] == prefix_lm_salt(prefix, "salt")
         assert params.extra_args == {"prefix_lm_len": len(prefix)}
