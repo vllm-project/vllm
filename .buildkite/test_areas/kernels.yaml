@@ -1266,6 +1266,8 @@ steps:
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
+      amd_run_all_exclude_patterns:
+      - csrc/
       source_file_dependencies:
       - csrc/moe/
       - csrc/rocm/
@@ -1281,6 +1283,25 @@ steps:
       - vllm/utils/torch_utils.py
       - vllm/platforms/
       - vllm/_aiter_ops.py
+      - csrc/core/
+      - csrc/activation_kernels.cu
+      - csrc/async_util.cuh
+      - csrc/cub_helpers.h
+      - csrc/cuda_vec_utils.cuh
+      - csrc/custom_all_reduce.cu
+      - csrc/custom_all_reduce.cuh
+      - csrc/custom_collective_common.cuh
+      - csrc/dispatch_utils.h
+      - csrc/quantization/fused_kernels/fused_silu_mul_block_quant.cu
+      - csrc/quantization/fused_kernels/quant_conversions.cuh
+      - csrc/quantization/utils.cuh
+      - csrc/quantization/vectorization.cuh
+      - csrc/quantization/vectorization_utils.cuh
+      - csrc/quantization/w8a8/fp8/amd/quant_utils.cuh
+      - csrc/quantization/w8a8/fp8/common.cu
+      - csrc/quantization/w8a8/fp8/common.cuh
+      - csrc/quantization/w8a8/fp8/per_token_group_quant.cu
+      - csrc/torch_utils.h
       commands:
       # MoRI graph cases run in the Fault Tolerance group's healthy EP baseline.
       - pytest -v -s tests/kernels/moe/test_moe_layer.py -k "not test_moe_layer_mori_graph"
@@ -1315,6 +1336,8 @@ steps:
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
+      amd_run_all_exclude_patterns:
+      - csrc/
       source_file_dependencies:
       - tests/kernels/moe/test_mori_moe.py
       - tests/kernels/moe/utils.py
@@ -1332,6 +1355,16 @@ steps:
       - vllm/platforms/
       - vllm/_aiter_ops.py
       - requirements/test/rocm.txt
+      - csrc/core/
+      - csrc/cub_helpers.h
+      - csrc/dispatch_utils.h
+      - csrc/quantization/utils.cuh
+      - csrc/quantization/vectorization.cuh
+      - csrc/quantization/vectorization_utils.cuh
+      - csrc/quantization/w8a8/fp8/amd/quant_utils.cuh
+      - csrc/quantization/w8a8/fp8/common.cu
+      - csrc/quantization/w8a8/fp8/common.cuh
+      - csrc/torch_utils.h
       # Same-node MoRI/AITER BF16 and per-token/channel FP8. TODO: the
       # DeepEP v2 FlashInfer backend matrix has no direct AMD implementation.
       commands:

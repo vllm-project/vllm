@@ -250,6 +250,8 @@ steps:
       depends_on:
       - image-build-amd
       working_dir: /vllm-workspace/
+      amd_run_all_exclude_patterns:
+      - csrc/
       source_file_dependencies:
       - csrc/quantization/
       - vllm/compilation/
@@ -259,6 +261,29 @@ steps:
       - tests/compile/fusions_e2e/
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
+      - csrc/core/
+      - csrc/activation_kernels.cu
+      - csrc/async_util.cuh
+      - csrc/attention/merge_attn_states.cu
+      - csrc/cache_kernels.cu
+      - csrc/cache_kernels_fused.cu
+      - csrc/concat_mla_q.cuh
+      - csrc/cub_helpers.h
+      - csrc/cuda_vec_utils.cuh
+      - csrc/dispatch_utils.h
+      - csrc/fused_kimi_k3_mla_key_concat_kv_cache_kernel.cu
+      - csrc/fused_qknorm_rope_kernel.cu
+      - csrc/moe/moe_align_sum_kernels.cu
+      - csrc/moe/topk_softmax_kernels.cu
+      - csrc/pos_encoding_kernels.cu
+      - csrc/rocm/dispatch_utils.h
+      - csrc/rocm/skinny_gemms.cuh
+      - csrc/rocm/skinny_gemms_wvsplitk.cu
+      - csrc/rocm/skinny_gemms_wvsplitkq.cu
+      - csrc/rocm/skinny_gemms_wvsplitkrc.cu
+      - csrc/torch_utils.h
+      - csrc/type_convert.cuh
+      - csrc/cuda_view.cu
       commands:
       - export VLLM_TEST_CLEAN_GPU_MEMORY=1
       - >-
@@ -322,6 +347,8 @@ steps:
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
+      amd_run_all_exclude_patterns:
+      - csrc/
       source_file_dependencies:
       - vllm/compilation/
       - vllm/model_executor/
@@ -333,6 +360,19 @@ steps:
       - tests/utils.py
       - tests/conftest.py
       - csrc/quantization/
+      - csrc/core/
+      - csrc/cache_kernels.cu
+      - csrc/concat_mla_q.cuh
+      - csrc/cub_helpers.h
+      - csrc/cuda_vec_utils.cuh
+      - csrc/dispatch_utils.h
+      - csrc/rocm/dispatch_utils.h
+      - csrc/rocm/skinny_gemms.cuh
+      - csrc/rocm/skinny_gemms_wvsplitk.cu
+      - csrc/rocm/skinny_gemms_wvsplitkq.cu
+      - csrc/rocm/skinny_gemms_wvsplitkrc.cu
+      - csrc/torch_utils.h
+      - csrc/cuda_view.cu
       commands:
       # Existing MI300 jobs own BF16; TP2 Quick owns the excluded Llama cell.
       - amd-smi
