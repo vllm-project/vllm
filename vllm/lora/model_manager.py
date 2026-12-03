@@ -66,7 +66,9 @@ class SupportsLoRAModel(nn.Module, SupportsLoRA): ...
 def load_checkpoint_names(model: nn.Module) -> None:
     """Make `model.load_weights` drop PEFT's `.base_layer.` from incoming names,
     since its loaders take checkpoint names, which LoRA wrapping leaves as is."""
-    load_weights = model.load_weights
+    load_weights = getattr(model, "load_weights", None)
+    if load_weights is None:
+        return
 
     @functools.wraps(load_weights)
     def checkpoint_load_weights(
