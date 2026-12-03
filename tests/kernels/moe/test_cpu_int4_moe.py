@@ -222,6 +222,63 @@ def test_cpu_int4_moe_kernel(M, N, K, E, topk, group_size, seed, activation_dtyp
         rtol=INT4_W4A8_RTOL,
     )
 
+@pytest.mark.parametrize("M", NUM_TOKENS)
+@pytest.mark.parametrize("activation_dtype", ACTIVATION_DTYPES)
+@pytest.mark.parametrize(
+    "K,topk,apply_router_weight_on_input",
+    [
+        (640, 2, False),  # hidden size not a multiple of the combine block
+        (2048, 8, False),
+        (512, 1, True),
+    ],
+)
+def test_cpu_int4_moe_combine(
+    M, activation_dtype, K, topk, apply_router_weight_on_input
+):
+    """Check how expert outputs are combined into each token's output.
+
+    The outputs are small, so the tolerance is relative to their magnitude;
+    the fixed INT4_W4A8_ATOL would also accept a wrong or all-zero result.
+    """
+    set_random_seed(0)
+    N, E, group_size = 256, 16, 128
+    a = torch.randn(M, K, dtype=activation_dtype) / (K**0.5)
+    w13_packed, w2_packed, w13_ref, w2_ref, _, _ = _make_int4_moe_weights(
+        E, N, K, group_size
+    )
+    score = torch.softmax(torch.randn(M, E), dim=-1)
+    topk_weight, topk_ids = torch.topk(score, topk)
+    topk_ids = topk_ids.to(torch.long)
+
+    if apply_router_weight_on_input:
+        ref_out = ref_int4_moe(
+            a * topk_weight.to(activation_dtype),
+            w13_ref,
+            w2_ref,
+            torch.ones_like(topk_weight),
+            topk_ids,
+        )
+    else:
+        ref_out = ref_int4_moe(a, w13_ref, w2_ref, topk_weight, topk_ids)
+
+    out = torch.ops._C.dynamic_4bit_int_moe(
+        a,
+        topk_ids,
+        topk_weight,
+        w13_packed,
+        w2_packed,
+        K,
+        N,
+        group_size,
+        apply_router_weight_on_input,
+        CPUExpertsInt4._activation_kind(MoEActivation.SILU),
+    )
+
+    assert out.dtype == activation_dtype
+    ref_out = ref_out.float()
+    torch.testing.assert_close(
+        out.float(), ref_out, atol=0.05 * ref_out.abs().max().item(), rtol=0
+    )
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
