@@ -136,6 +136,10 @@ def update_dneo(config_dict: dict, pre_trained_config: dict) -> None:
         )
     if config_dict.get("causal_head_rank", 0) <= 0:
         raise ValueError("vLLM serves DNeo with its causal head only")
+    prefix_only = config_dict.get("prefix_only_attention", True)
+    rejection_memory = config_dict.get("rejection_memory", False)
+    if rejection_memory and not prefix_only:
+        raise ValueError("DNeo's rejection memory needs prefix-only attention")
     pre_trained_config["architectures"] = ["DNeoDraftModel"]
     pre_trained_config["draft_vocab_size"] = config_dict.get("draft_vocab_size")
     aux_layer_ids = config_dict["aux_hidden_state_layer_ids"]
@@ -151,8 +155,8 @@ def update_dneo(config_dict: dict, pre_trained_config: dict) -> None:
         "causal": False,
     }
     pre_trained_config["dneo_config"] = {
-        "prefix_only_attention": config_dict.get("prefix_only_attention", True),
-        "rejection_memory": config_dict.get("rejection_memory", False),
+        "prefix_only_attention": prefix_only,
+        "rejection_memory": rejection_memory,
         "causal_head_rank": config_dict["causal_head_rank"],
         "causal_head_folded_rank": config_dict.get(
             "causal_head_folded_rank", config_dict["causal_head_rank"]
