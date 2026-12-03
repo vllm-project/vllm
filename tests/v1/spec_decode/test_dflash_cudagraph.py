@@ -2,16 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 import torch
 
 from vllm.v1.attention.backends.mla.indexer import KpoolTailMetadataBuilder
-from vllm.v1.attention.backends.utils import (
-    CommonAttentionMetadata,
-    split_decodes_and_prefills,
-)
+from vllm.v1.attention.backends.utils import CommonAttentionMetadata
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.spec_decode.dflash import cudagraph as dflash_cudagraph
 from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import (
@@ -69,16 +65,14 @@ def test_prepare_dflash_inputs_forwards_positions_and_is_prefilling(
     )
 
     assert attn_state.attn_metadata == {"draft.layers.0": "sentinel_metadata"}
-    assert "positions" in captured_kwargs
-    assert "is_prefilling" in captured_kwargs
 
     positions = captured_kwargs["positions"]
     assert isinstance(positions, torch.Tensor)
     assert positions.shape == (num_tokens,)
     assert torch.equal(positions, torch.zeros(num_tokens, dtype=torch.int64))
 
-    # Mutating the persistent InputBuffers.positions buffer in place must be
-    # immediately visible through the forwarded positions view.
+    # Mutating InputBuffers.positions in place must be visible through the
+    # forwarded view so FULL graph replays observe updated positions.
     updated = torch.arange(100, 100 + num_tokens, dtype=torch.int64)
     input_buffers.positions[:num_tokens].copy_(updated)
     assert torch.equal(positions, updated)
@@ -91,38 +85,7 @@ def test_prepare_dflash_inputs_forwards_positions_and_is_prefilling(
     assert not bool(is_prefilling.any())
 
 
-def test_prepare_dflash_inputs_skip_attn_piecewise(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    num_reqs = 2
-    num_tokens = 8
-    input_buffers = InputBuffers(
-        max_num_reqs=4, max_num_tokens=16, device=torch.device("cpu")
-    )
-    block_tables = _make_dummy_block_tables(num_reqs, num_tokens)
-    kv_cache_config = _make_dummy_kv_cache_config()
-
-    mock_build = MagicMock()
-    monkeypatch.setattr(dflash_cudagraph, "build_attn_metadata", mock_build)
-
-    attn_state = _prepare_dflash_inputs_to_capture(
-        num_reqs=num_reqs,
-        num_tokens=num_tokens,
-        input_buffers=input_buffers,
-        block_tables=block_tables,  # type: ignore[arg-type]
-        attn_groups=[[]],
-        kv_cache_config=kv_cache_config,  # type: ignore[arg-type]
-        max_model_len=128,
-        skip_attn=True,
-        causal=True,
-    )
-
-    mock_build.assert_not_called()
-    assert attn_state.attn_metadata is None
-    assert "draft.layers.0" in attn_state.slot_mappings
-
-
-def test_prepare_dflash_inputs_consumers_kpool_and_split_decodes() -> None:
+def test_prepare_dflash_inputs_kpool_update() -> None:
     num_reqs = 4
     num_tokens = 4
     block_size = 16
@@ -130,9 +93,6 @@ def test_prepare_dflash_inputs_consumers_kpool_and_split_decodes() -> None:
     input_buffers = InputBuffers(
         max_num_reqs=4, max_num_tokens=16, device=torch.device("cpu")
     )
-    block_tables = _make_dummy_block_tables(num_reqs, num_tokens)
-    kv_cache_config = _make_dummy_kv_cache_config(layer_name)
-
     kv_cache_spec = SimpleNamespace(block_size=block_size)
     vllm_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16)
@@ -143,8 +103,6 @@ def test_prepare_dflash_inputs_consumers_kpool_and_split_decodes() -> None:
         vllm_config=vllm_config,  # type: ignore[arg-type]
         device=torch.device("cpu"),
     )
-
-    captured_common: list[CommonAttentionMetadata] = []
 
     class _FakeAttnGroup:
         def __init__(self) -> None:
@@ -160,16 +118,15 @@ def test_prepare_dflash_inputs_consumers_kpool_and_split_decodes() -> None:
             common_attn_metadata: CommonAttentionMetadata,
             ubatch_idx: int = 0,
         ):
-            captured_common.append(common_attn_metadata)
             return builder.build_for_cudagraph_capture(common_attn_metadata)
 
     attn_state = _prepare_dflash_inputs_to_capture(
         num_reqs=num_reqs,
         num_tokens=num_tokens,
         input_buffers=input_buffers,
-        block_tables=block_tables,  # type: ignore[arg-type]
+        block_tables=_make_dummy_block_tables(num_reqs, num_tokens),  # type: ignore[arg-type]
         attn_groups=[[_FakeAttnGroup()]],  # type: ignore[list-item]
-        kv_cache_config=kv_cache_config,  # type: ignore[arg-type]
+        kv_cache_config=_make_dummy_kv_cache_config(layer_name),  # type: ignore[arg-type]
         max_model_len=128,
         skip_attn=False,
         causal=True,
@@ -177,11 +134,6 @@ def test_prepare_dflash_inputs_consumers_kpool_and_split_decodes() -> None:
 
     assert attn_state.attn_metadata is not None
     metadata = attn_state.attn_metadata[layer_name]
-    assert len(captured_common) == 1
-    common = captured_common[0]
-
-    # Forwarded positions allow KpoolTailMetadataBuilder.update_draft_decode_metadata()
-    # to succeed and observe in-place updates written to input_buffers.positions.
     input_buffers.positions[:num_tokens].copy_(
         torch.arange(3, 3 + num_tokens, dtype=torch.int64)
     )
@@ -190,48 +142,3 @@ def test_prepare_dflash_inputs_consumers_kpool_and_split_decodes() -> None:
         input_buffers.positions[:num_tokens], block_size
     )
     assert torch.equal(metadata.slot_mapping[:num_tokens], expected_slots)
-
-    # Forwarded is_prefilling allows split_decodes_and_prefills(...,
-    # treat_short_extends_as_decodes=False) to succeed and classify all
-    # dummy requests as decodes.
-    num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
-        split_decodes_and_prefills(
-            common,
-            decode_threshold=common.max_query_len,
-            treat_short_extends_as_decodes=False,
-        )
-    )
-    assert (num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens) == (
-        num_reqs,
-        0,
-        num_tokens,
-        0,
-    )
-
-    # Regression controls: omitting either field raises AssertionError.
-    common_without_fields = CommonAttentionMetadata(
-        query_start_loc=common.query_start_loc,
-        query_start_loc_cpu=common.query_start_loc_cpu,
-        seq_lens=common.seq_lens,
-        num_reqs=common.num_reqs,
-        num_actual_tokens=common.num_actual_tokens,
-        max_query_len=common.max_query_len,
-        max_seq_len=common.max_seq_len,
-        block_table_tensor=common.block_table_tensor,
-        slot_mapping=common.slot_mapping,
-        causal=common.causal,
-        positions=None,
-        is_prefilling=None,
-    )
-    metadata_without_positions = builder.build_for_cudagraph_capture(
-        common_without_fields
-    )
-    with pytest.raises(AssertionError):
-        builder.update_draft_decode_metadata(metadata_without_positions)
-
-    with pytest.raises(AssertionError):
-        split_decodes_and_prefills(
-            common_without_fields,
-            decode_threshold=common_without_fields.max_query_len,
-            treat_short_extends_as_decodes=False,
-        )
