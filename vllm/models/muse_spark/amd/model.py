@@ -1344,6 +1344,8 @@ class MuseSparkModel(LlamaModel):
 
 
 class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
+    # its experts build their online method without the online config
+    reloads_online_quant_layerwise = True
     model_cls = MuseSparkModel
     decoder_layer_cls = MuseSparkDecoderLayer
     supported_quantization_configs: tuple[type[QuantizationConfig], ...] = (

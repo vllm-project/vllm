@@ -57,6 +57,8 @@ from vllm.model_executor.layers.quantization.online.lm_head import (
 )
 from vllm.model_executor.layers.quantization.online.loading import (
     checkpoint_method,
+    has_checkpoint_counterpart,
+    keeps_online_methods,
 )
 from vllm.model_executor.layers.quantization.online.lut_b import (
     LutBOnlineMoEMethod,
@@ -500,6 +502,43 @@ class OnlineQuantizationConfig(QuantizationConfig):
             table,
         )
 
+    def _auto_quantizes_on_load(self) -> bool:
+        """Under `VLLM_RELOAD_MODE=auto`, whether every layer gets a checkpoint
+        method to reload directly. Decided for the whole model: layerwise
+        reload cannot run checkpoint methods' quantizing loaders."""
+        from vllm.config import get_current_vllm_config_or_none
+        from vllm.model_executor.model_loader.utils import get_model_cls
+
+        config = get_current_vllm_config_or_none()
+        # not with checkpoint quantization (requantization), targets (lm_head,
+        # overrides), or EPLB (its expert reload is layerwise)
+        if (
+            config is None
+            or config.quant_config is not self
+            or self.args.targets is not None
+            or config.parallel_config.enable_eplb
+            or getattr(
+                get_model_cls(config.model_config),
+                "reloads_online_quant_layerwise",
+                False,
+            )
+        ):
+            return False
+        for spec, table, is_moe in (
+            (self.args.linear, _ONLINE_LINEAR_METHODS, False),
+            (self.args.moe, _ONLINE_MOE_METHODS, True),
+        ):
+            if spec is None or spec.weight is None:
+                continue
+            default = getattr(table.get(spec.weight), "activation_quant_key", None)
+            if (
+                ("activation" in spec.fields_set and spec.activation != default)
+                or spec.hadamard_size is not None
+                or not has_checkpoint_counterpart(spec.weight, is_moe)
+            ):
+                return False
+        return True
+
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> "QuantizeMethodBase | None":
@@ -516,12 +555,24 @@ class OnlineQuantizationConfig(QuantizationConfig):
             )
             assert issubclass(quant_method_cls, (OnlineMoEMethodBase, OnlineLinearBase))
             default = getattr(quant_method_cls, "activation_quant_key", None)
-            if envs.VLLM_RELOAD_MODE == "direct":
+            from vllm.model_executor.model_loader.reload.direct import (
+                direct_reload_enabled,
+            )
+
+            # direct reload quantizes on load through the matching checkpoint
+            # method; otherwise the online method reloads layerwise
+            if (
+                not keeps_online_methods()
+                and direct_reload_enabled()
+                and (
+                    envs.VLLM_RELOAD_MODE == "direct" or self._auto_quantizes_on_load()
+                )
+            ):
                 method = checkpoint_method(layer, quant_spec, default)
                 if method is None:
                     raise NotImplementedError(
                         f"{prefix}: online {quant_key_str} does not support "
-                        "VLLM_RELOAD_MODE=direct"
+                        "direct reload; set VLLM_RELOAD_MODE=layerwise"
                     )
                 return method
             kwargs = {}

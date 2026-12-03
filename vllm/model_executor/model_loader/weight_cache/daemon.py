@@ -115,6 +115,7 @@ from vllm.distributed.device_communicators.flashinfer_all_reduce import (
     destroy_fi_ar_workspace,
 )
 from vllm.logger import configure_logging, init_logger
+from vllm.model_executor.layers.quantization.online.loading import keep_online_methods
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.model_loader.weight_cache.ipc_backends.base import (
@@ -403,7 +404,8 @@ class WeightCacheDaemon:
                 transport=self.d2d,
             )
         loader = get_model_loader(load_config)
-        with set_default_torch_dtype(model_config.dtype):
+        # online methods, as engines build models from the cache
+        with set_default_torch_dtype(model_config.dtype), keep_online_methods():
             with target_device:
                 model = loader.create_model(vllm_config, model_config)
             check_ipc_quant_support(model)

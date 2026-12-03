@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import partial
 from typing import Any
 
@@ -24,8 +26,12 @@ def _load_quantized(layer: torch.nn.Module, name: str, *scale_names: str):
     """Load `(values, *scales)` as a checkpoint of that layout is loaded."""
     load = getattr(getattr(layer, name), "weight_loader", default_weight_loader)
     layer.quantizes_on_load = True
+    # which of these ran: cold start checks no load bypassed them
+    loaded = layer.__dict__.setdefault("_quantized_on_load", {})
+    loaded[name] = False
 
     def load_quantized(param, quantized, *args, **kwargs):
+        loaded[name] = True
         values, *scales = quantized
         for scale_name, scale in zip(scale_names, scales):
             scale_param = getattr(layer, scale_name)
@@ -107,6 +113,40 @@ def _nvfp4_on_load(layer: torch.nn.Module, method: Any) -> None:
     method.process_weights_after_loading = process_weights_after_loading
 
 
+_keep_online_methods: ContextVar[bool] = ContextVar(
+    "keep_online_methods", default=False
+)
+
+
+@contextmanager
+def keep_online_methods() -> Iterator[None]:
+    """Build models with the online methods whatever the reload mode: the
+    weight cache stores and installs their processed layout."""
+    token = _keep_online_methods.set(True)
+    try:
+        yield
+    finally:
+        _keep_online_methods.reset(token)
+
+
+def keeps_online_methods() -> bool:
+    return _keep_online_methods.get()
+
+
+def has_checkpoint_counterpart(weight: Any, is_moe: bool) -> bool:
+    """Whether `checkpoint_method` has a method for this weight key (shapes,
+    activation and Hadamard aside); keep in sync with it."""
+    from vllm.model_executor.layers.quantization.utils import quant_utils as qu
+
+    both = (
+        qu.kFp8StaticTensorSym,
+        qu.kFp8Static128BlockSym,
+        qu.kFp8StaticChannelSym,
+        qu.kMxfp8Static,
+    )
+    return weight in both or (is_moe and weight in (qu.kMxfp4Static, qu.kNvfp4Static))
+
+
 def checkpoint_method(layer: torch.nn.Module, spec: Any, default: Any) -> Any:
     """The pre-quantized checkpoint method that `spec` stands for, if any."""
     from compressed_tensors.quantization import QuantizationArgs
@@ -168,7 +208,16 @@ def checkpoint_method(layer: torch.nn.Module, spec: Any, default: Any) -> Any:
     create_weights = method.create_weights
 
     def create_weights_quantized_on_load(layer, *args, **kwargs):
-        create_weights(layer, *args, **kwargs)
+        try:
+            create_weights(layer, *args, **kwargs)
+        except ValueError as e:
+            if not block:
+                raise
+            # the online method pads partial blocks; this one refuses them
+            raise NotImplementedError(
+                f"{e} Direct reload quantizes online weights in the "
+                "pre-quantized layout; set VLLM_RELOAD_MODE=layerwise."
+            ) from e
         if weight == qu.kNvfp4Static:
             return _nvfp4_on_load(layer, method)
         for p in ("w13_", "w2_") if is_moe else ("",):

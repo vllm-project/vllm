@@ -245,6 +245,28 @@ def _module_refusal(model: torch.nn.Module) -> str | None:
     return None
 
 
+def _quantizing_loaders(model: torch.nn.Module) -> Iterator[tuple[str, dict]]:
+    for name, module in model.named_modules():
+        if ran := module.__dict__.get("_quantized_on_load"):
+            yield name, ran
+
+
+def _check_quantized_on_load(model: torch.nn.Module, preserved=()) -> None:
+    """Raise if a load wrote a weight that quantizes on load without its
+    loader: the tensor would hold unquantized values."""
+    bypassed = [
+        f"{name}.{param}"
+        for name, ran in _quantizing_loaders(model)
+        for param, done in ran.items()
+        if not done and not any(fnmatchcase(f"{name}.{param}", p) for p in preserved)
+    ]
+    if bypassed:
+        raise RuntimeError(
+            f"direct reload: {bypassed[:3]} were loaded without the weight "
+            "loaders that quantize them online; set VLLM_RELOAD_MODE=layerwise"
+        )
+
+
 def record_checkpoint_layout(model: torch.nn.Module) -> None:
     """Cold start, before post-load processing: remember each tensor's
     checkpoint layout and loader metadata, which tensors this model owns (those
@@ -253,16 +275,31 @@ def record_checkpoint_layout(model: torch.nn.Module) -> None:
     Runs once; reloads reuse the cold-start record."""
     if hasattr(model, "_ckpt_param_names"):
         return
+    from vllm.model_executor.layers.quantization.online.loading import (
+        keeps_online_methods,
+    )
+
     reason: str | None
     if is_weights_pre_processed():
         reason = "pre-processed weights"  # already in runtime layout
+    elif keeps_online_methods():
+        reason = "the weight cache"  # its daemon never reloads
     elif (reason := _module_refusal(model)) and envs.VLLM_RELOAD_MODE == "direct":
         raise RuntimeError(f"direct reload: {reason} is not supported")
+    if reason and any(getattr(m, "quantizes_on_load", False) for m in model.modules()):
+        # layerwise reload cannot run these loaders (they quantize on meta)
+        raise RuntimeError(
+            f"direct reload: {reason} is not supported, and the layers it "
+            "quantizes on load cannot reload layerwise; start with "
+            "VLLM_RELOAD_MODE=layerwise"
+        )
     if reason:
         _log_layerwise(reason)
         return
     # what cold start loaded, every update must load again; after a dummy
     # start (nothing loaded) the first update sets it
+    if model.__dict__.get("_loaded_params", set()) != set():  # not a dummy start
+        _check_quantized_on_load(model)
     model._required_params = model.__dict__.pop("_loaded_params", None)
     # a model owns the tensors it records first; `begin` refuses a shared one
     # (a target lm_head in a draft) whose post-load processing re-laid it out
@@ -354,6 +391,8 @@ def begin_direct_reload(model: torch.nn.Module) -> None:
     # nothing above modified the model
     model._direct_reload_begun = True  # one finish per begin
     track_loaded_params(model)
+    for _, ran in _quantizing_loaders(model):
+        ran.update(dict.fromkeys(ran, False))
     for t, view in views:
         t.data = view  # no zeroing: the full sync rewrites the checkpoint region
     for _, t in loadable_tensors(model):
@@ -385,6 +424,8 @@ def finish_direct_reload(
             "direct reload: finish without a begin; start a new full update"
         )
     _check_update_complete(model, model_config)
+    preserved = getattr(model_config, "sleep_preserve_parameter_names", ())
+    _check_quantized_on_load(model, preserved)
     if device.type != "cpu":
         torch.accelerator.synchronize()  # engines may write on other streams
 

@@ -25,14 +25,15 @@ stay valid. Each update must send every weight.
 
 ## Online Quantization
 
-With `VLLM_RELOAD_MODE=direct`, the
+When direct reload applies, the
 [online quantization](../../features/quantization/online.md) schemes below quantize
 each high-precision tensor as it is loaded, into the layout of the matching
 pre-quantized checkpoint; the trainer keeps sending BF16 weights under their
 checkpoint names.
 
 ```bash
-VLLM_RELOAD_MODE=direct vllm serve Qwen/Qwen3-30B-A3B --quantization fp8_per_block
+vllm serve Qwen/Qwen3-30B-A3B --quantization fp8_per_block \
+    --weight-transfer-config '{"backend": "nccl"}'
 ```
 
 | `--quantization` | Linear layers | MoE layers |
@@ -52,12 +53,18 @@ arrives, and an update that delivers only one of them fails at finish.
 - Weight offloading, `torchao` quantization, `draft_lm_head_quantization`, and
   the `sharded_rdt` weight transfer backend.
 - LoRA, in `auto` mode only.
-- Online quantization. With `VLLM_RELOAD_MODE=direct` the schemes in the table
-  above reload directly, except `mxfp4` and `mxfp4_hadamard32` linear layers,
-  `int8_per_channel_weight_only`, `lut_b_moe`, a quantized lm_head, activation
-  overrides, `hadamard_size`, re-quantization of checkpoint-quantized layers,
-  gpt-oss models, and `fp8_per_block` linear layers whose tensor-parallel
-  shards are not multiples of 128.
+- Online quantization, unless the `--quantization` shorthand or the
+  `linear`/`moe` specs of `--quantization-config` use only schemes the table
+  above supports for those layers, without `targets`, activation overrides or
+  `hadamard_size`. Also refused, for the whole model: EPLB, online
+  quantization composed with a pre-quantized checkpoint, and models that load
+  some layers outside the online quantization path (gpt-oss, Step3, K2
+  Horizon, Nemotron-Parse, Muse Spark, OpenAI Privacy Filter). Under `auto`, `fp8_per_block` fails at
+  startup where the pre-quantized method refuses a layer's shard widths (not
+  multiples of 128, also merged layers at TP 1), and so does a model that loads
+  a layer quantized on load without its weight loader; set
+  `VLLM_RELOAD_MODE=layerwise` for them. `VLLM_RELOAD_MODE=direct` decides per
+  layer and raises for any online layer without a supported scheme.
 - Layers using Humming kernels.
 - Pre-processed weights (weight cache), with a log even under
   `VLLM_RELOAD_MODE=direct`.

@@ -31,6 +31,7 @@ from vllm.config.kernel import KernelConfig
 from vllm.config.load import LoadConfig
 from vllm.config.model import ModelConfig
 from vllm.config.quantization import (
+    _ONLINE_SHORTHANDS,
     QUANT_KEY_NAMES,
     QuantizationConfigArgs,
     QuantSpec,
@@ -115,6 +116,7 @@ from vllm.model_executor.layers.quantization.online.fp8 import (
     Fp8PerTensorOnlineMoEMethod,
     Fp8PtpcOnlineLinearMethod,
     Fp8PtpcOnlineMoEMethod,
+    OnlineLinearBase,
     _fp8_channel_scale,
     _fp8_quant_per_channel,
     _fp8_scale,
@@ -125,6 +127,9 @@ from vllm.model_executor.layers.quantization.online.int4 import (
     quantize_int4_per_group_sym,
 )
 from vllm.model_executor.layers.quantization.online.int8 import Int8OnlineMoEMethod
+from vllm.model_executor.layers.quantization.online.moe_base import (
+    OnlineMoEMethodBase,
+)
 from vllm.model_executor.layers.quantization.online.mxfp4 import (
     Mxfp4OnlineLinearMethod,
     Mxfp4OnlineMoEMethod,
@@ -444,6 +449,47 @@ def test_online_hadamard_target_wraps_resolved_method(default_vllm_config) -> No
     assert isinstance(method.quant_method, Mxfp4OnlineLinearMethod)
     assert method.quant_method.activation_quant_key is None
     assert method.size == 32
+
+
+@pytest.mark.parametrize(
+    "case", ["updates", "no-updates", "moe-only-counterpart", "bypass", "block-misfit"]
+)
+@override_parallel_groups(SingleRankGroup())
+def test_auto_reload_quantizes_on_load(default_vllm_config, monkeypatch, case):
+    """Under `VLLM_RELOAD_MODE=auto` with weight updates, a model whose online
+    layers all have checkpoint counterparts gets them (direct reload); any
+    other keeps the online methods everywhere (layerwise reload)."""
+    from vllm.model_executor.model_loader import utils as loader_utils
+
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "auto")
+    model_cls = type("Model", (), {"reloads_online_quant_layerwise": case == "bypass"})
+    monkeypatch.setattr(loader_utils, "get_model_cls", lambda _: model_cls)
+    default_vllm_config.model_config = SimpleNamespace(
+        dtype=torch.bfloat16, quantization="online", quantization_config=None
+    )
+    if case != "no-updates":
+        default_vllm_config.weight_transfer_config = SimpleNamespace(backend="ipc")
+    scheme = "mxfp4" if case == "moe-only-counterpart" else "fp8_per_block"
+    config = OnlineQuantizationConfig(_ONLINE_SHORTHANDS[scheme])
+    default_vllm_config.quant_config = config
+    if case == "moe-only-counterpart":  # its MoE layers alone could reload directly
+        layer: torch.nn.Module = _TestRoutedExperts()
+    else:
+        layer = _TestLinear()
+        # merged output shards: block FP8 needs all but the last whole
+        layer.input_size, layer.tp_size = 256, 1
+        layer.output_partition_sizes = [64 if case == "block-misfit" else 128, 128]
+        layer.output_size = sum(layer.output_partition_sizes)
+    method = config.get_quant_method(layer, "linear")
+    if case == "block-misfit":  # the online method would pad the partial block
+        assert method is not None
+        with pytest.raises(NotImplementedError, match="VLLM_RELOAD_MODE=layerwise"):
+            method.create_weights(
+                layer, 256, layer.output_partition_sizes, 256, 192, torch.bfloat16
+            )
+        return
+    online = (OnlineLinearBase, OnlineMoEMethodBase)
+    assert isinstance(method, online) == (case != "updates")
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Humming requires CUDA.")

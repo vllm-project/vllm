@@ -1375,6 +1375,8 @@ class GptOssForCausalLM(
     nn.Module, SupportsPP, SupportsEagle, SupportsEagle3, SupportsLoRA
 ):
     is_3d_moe_weight: typing.ClassVar[bool] = True
+    # its experts load with `param.copy_`, not their weight loaders
+    reloads_online_quant_layerwise: typing.ClassVar[bool] = True
     packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
 
     hf_to_vllm_mapper = WeightsMapper(

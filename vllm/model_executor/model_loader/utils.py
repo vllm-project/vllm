@@ -441,8 +441,12 @@ def build_model_from_processed_weights(
 ) -> nn.Module:
     """Build a model on meta and install already post-processed weights."""
     target_device, device_index = _load_device(load_config, vllm_config)
+    from vllm.model_executor.layers.quantization.online.loading import (
+        keep_online_methods,
+    )
+
     with set_default_torch_dtype(model_config.dtype):
-        with torch.device("meta"):
+        with torch.device("meta"), keep_online_methods():
             model = initialize_model(
                 vllm_config=vllm_config,
                 model_config=model_config,
