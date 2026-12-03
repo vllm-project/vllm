@@ -704,7 +704,7 @@ steps:
       dind: false
       automatic_shard: true
       device: mi355_dpx
-      timeout_in_minutes: 55
+      timeout_in_minutes: 30
       depends_on:
       - image-build-amd
       working_dir: "/vllm-workspace/"

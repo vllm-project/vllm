@@ -756,7 +756,7 @@ steps:
   - vllm/v1/attention/backends/gdn_attn.py
   working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s tests/kernels/mamba
+    - pytest -v -s tests/kernels/mamba --ignore=tests/kernels/mamba/cpu --ignore=tests/kernels/mamba/test_cpu_short_conv.py
   mirror:
     amd:
       label: ":amd: (MI250) Mamba Kernels"

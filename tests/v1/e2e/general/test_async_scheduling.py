@@ -42,13 +42,23 @@ default_params = dict(
 )
 
 
+# Cache baseline runs within a single shard process so splitting test_configs
+# across parametrized groups avoids redundant baseline runs when co-located.
+_BASELINE_CACHE: dict[tuple[str, str], tuple[str, list, list | None]] = {}
+
+
 @single_gpu_only
+@pytest.mark.parametrize("config_group", ["mp_no_chunk", "uni_no_chunk", "chunked"])
 def test_without_spec_decoding(
+    config_group: str,
     sample_json_schema,
     monkeypatch: pytest.MonkeyPatch,
 ):
     """Test consistency of combos of async scheduling, preemption,
     uni/multiproc executor, prefill chunking."""
+    if current_platform.is_rocm() and config_group == "chunked":
+        pytest.skip("chunked prefill configs are skipped on ROCm")
+
     struct_outputs = StructuredOutputsParams(json=sample_json_schema)
     test_sampling_params: list[dict[str, Any]] = [
         dict(),
@@ -77,38 +87,51 @@ def test_without_spec_decoding(
 
     # test_preemption, executor, async_scheduling,
     # spec_config, test_prefill_chunking[, async_scheduling_depth]
-    test_configs = [
-        (False, "mp", False, None, False),
-        (True, "mp", False, None, True),
-        (False, "mp", True, None, False),
-        (False, "uni", True, None, False),
-        (True, "mp", True, None, False),
-        (True, "uni", True, None, False),
-        (False, "mp", True, None, True),
-        (True, "mp", True, None, True),
-        (True, "uni", True, None, True),
-        (False, "mp", True, None, False, 4),
-        (True, "mp", True, None, True, 4),
-    ]
+    baseline_config = (False, "mp", False, None, False)
+    config_groups: dict[str, list[tuple]] = {
+        "mp_no_chunk": [
+            (False, "mp", True, None, False),
+            (True, "mp", True, None, False),
+            (False, "mp", True, None, False, 4),
+        ],
+        "uni_no_chunk": [
+            (False, "uni", True, None, False),
+            (True, "uni", True, None, False),
+        ],
+        "chunked": [
+            (True, "mp", False, None, True),
+            (False, "mp", True, None, True),
+            (True, "mp", True, None, True),
+            (True, "uni", True, None, True),
+            (True, "mp", True, None, True, 4),
+        ],
+    }
+    test_configs = [baseline_config, *config_groups[config_group]]
 
     if current_platform.is_rocm():
         # On ROCm, Only test with structured_outputs (deterministic)
         # and skip chunk_prefill (more variable).
-        test_configs = [
-            cfg
-            for cfg in test_configs
-            if not cfg[4]  # skip chunk_prefill=True
-        ]
         test_sampling_params = [
             p for p in test_sampling_params if p.get("structured_outputs") is not None
         ]
 
-    run_tests(monkeypatch, MODEL, test_configs, test_sampling_params)
+    run_tests(
+        monkeypatch,
+        MODEL,
+        test_configs,
+        test_sampling_params,
+        baseline_cache_key=(MODEL, "without_spec"),
+    )
 
 
 @single_gpu_only
 @large_gpu_mark(min_gb=16)
-def test_with_eagle3_spec_decoding(sample_json_schema, monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("config_group", ["standard", "chunked_async"])
+def test_with_eagle3_spec_decoding(
+    config_group: str,
+    sample_json_schema,
+    monkeypatch: pytest.MonkeyPatch,
+):
     """Test consistency and acceptance rates with some different combos of
     preemption, executor, async scheduling, prefill chunking,
     spec decoding model length.
@@ -141,24 +164,40 @@ def test_with_eagle3_spec_decoding(sample_json_schema, monkeypatch: pytest.Monke
 
     # test_preemption, executor, async_scheduling,
     # spec_config, test_prefill_chunking[, async_scheduling_depth]
+    baseline_config = (False, "mp", False, None, False)
+    spec_baseline_config = (False, "mp", False, spec_config, False)
+    config_groups: dict[str, list[tuple]] = {
+        "standard": [
+            (True, "mp", False, spec_config, True),
+            (True, "uni", False, spec_config_short, True),
+            (False, "mp", True, spec_config, False),
+            (True, "mp", True, spec_config, False),
+            (True, "uni", True, spec_config, False),
+            (True, "uni", True, spec_config_short, False),
+        ],
+        "chunked_async": [
+            (False, "mp", True, spec_config_short, True),
+            (True, "mp", True, spec_config, True),
+            (True, "uni", True, spec_config_short, True),
+            (False, "mp", True, spec_config, False, 4),
+            (True, "mp", True, spec_config, True, 3),
+            (True, "uni", True, spec_config_short, True, 4),
+        ],
+    }
     test_configs = [
-        (False, "mp", False, None, False),
-        (False, "mp", False, spec_config, False),
-        (True, "mp", False, spec_config, True),
-        (True, "uni", False, spec_config_short, True),
-        (False, "mp", True, spec_config, False),
-        (True, "mp", True, spec_config, False),
-        (False, "mp", True, spec_config_short, True),
-        (True, "uni", True, spec_config, False),
-        (True, "uni", True, spec_config_short, False),
-        (True, "mp", True, spec_config, True),
-        (True, "uni", True, spec_config_short, True),
-        (False, "mp", True, spec_config, False, 4),
-        (True, "mp", True, spec_config, True, 3),
-        (True, "uni", True, spec_config_short, True, 4),
+        baseline_config,
+        spec_baseline_config,
+        *config_groups[config_group],
     ]
 
-    run_tests(monkeypatch, MTP_MODEL, test_configs, test_sampling_params)
+    run_tests(
+        monkeypatch,
+        MTP_MODEL,
+        test_configs,
+        test_sampling_params,
+        baseline_cache_key=(MTP_MODEL, "eagle3"),
+        cache_spec_baseline=True,
+    )
 
 
 @pytest.mark.flaky(reruns=2, only_on=current_platform.is_rocm())
@@ -258,6 +297,8 @@ def run_tests(
     model: str,
     test_configs: list[tuple],
     test_sampling_params: list[dict[str, Any]],
+    baseline_cache_key: tuple[str, str] | None = None,
+    cache_spec_baseline: bool = False,
 ):
     """Test consistency of combos of async scheduling, preemption,
     uni/multiproc executor with spec decoding."""
@@ -276,6 +317,16 @@ def run_tests(
             test_prefill_chunking,
             *async_scheduling_depth,
         ) in enumerate(test_configs, 1):
+            cache_slot: tuple[str, str] | None = None
+            if baseline_cache_key is not None and n == 1:
+                cache_slot = (baseline_cache_key[0], f"{baseline_cache_key[1]}:base")
+            elif baseline_cache_key is not None and cache_spec_baseline and n == 2:
+                cache_slot = (baseline_cache_key[0], f"{baseline_cache_key[1]}:spec")
+
+            if cache_slot is not None and cache_slot in _BASELINE_CACHE:
+                outputs.append(_BASELINE_CACHE[cache_slot])
+                continue
+
             test_str = f"{n}/{len(test_configs)}"
             test_results = run_test(
                 model,
@@ -291,6 +342,8 @@ def run_tests(
                     async_scheduling_depth[0] if async_scheduling_depth else 2
                 ),
             )
+            if cache_slot is not None:
+                _BASELINE_CACHE[cache_slot] = test_results
             outputs.append(test_results)
 
     baseline_config, baseline_tests, _ = outputs[0]
