@@ -4,6 +4,7 @@ depends_on:
 steps:
 - label: ":nvidia: (H200 MIG 35GB) No Runtime JITs E2E"
   key: jit-monitor-no-runtime-jit
+  automatic_shard: true
   device: h200_35gb
   timeout_in_minutes: 45
   source_file_dependencies:
@@ -13,15 +14,17 @@ steps:
   - vllm/config/observability.py
   - tests/jit_monitor/test_no_runtime_jit.py
   - tests/models/registry.py
+  working_dir: "/vllm-workspace/"
   commands:
     # Boot a curated JIT-heavy model set with the JIT monitor in "error" mode
     # and run generation; any post-warmup JIT compilation fails the test.
     # Per-test watchdog so a wedged engine/CUDA init fails with a traceback
     # instead of running until the build timeout.
     - export PYTHONFAULTHANDLER=1
-    - pytest -v -s jit_monitor/test_no_runtime_jit.py --timeout=900 --timeout-method=thread
+    - pytest -v -s tests/jit_monitor/test_no_runtime_jit.py --timeout=900 --timeout-method=thread
   mirror:
     amd:
+      automatic_shard: true
       # Focused MRV2 regression; the broader model/backend matrix is pending.
       label: ':amd: (MI355 DPX) MRV2 Sampler JIT Warmup'
       dind: false
@@ -41,3 +44,4 @@ steps:
       - vllm/envs.py
       commands:
       - pytest -v -s tests/jit_monitor/test_no_runtime_jit_rocm.py --timeout=300
+      - pytest -v -s tests/jit_monitor/test_flydsl_contract.py

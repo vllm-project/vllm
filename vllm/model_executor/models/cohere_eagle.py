@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Iterable
+from typing import cast
 
 import torch
 import torch.nn as nn
@@ -18,6 +19,8 @@ from vllm.model_executor.models.commandr import (
     CohereDecoderLayer,
     CohereForCausalLM,
     LayerNorm,
+    RMSNorm,
+    select_norm_impl,
 )
 
 from .utils import (
@@ -107,11 +110,15 @@ class CohereEagleModel(nn.Module):
             return_bias=False,
         )
 
-        # Cohere EAGLE applies an explicit final LayerNorm to the draft
-        # hidden states before they are consumed by the logits processor.
-        self.norm = LayerNorm(
-            param_shape=(self.config.hidden_size),
-            eps=self.config.layer_norm_eps,
+        # Cohere EAGLE applies the configured final norm to the draft hidden
+        # states before they are consumed by the logits processor.
+        norm_cls, norm_eps = select_norm_impl(self.config)
+        self.norm = cast(
+            LayerNorm | RMSNorm,
+            norm_cls(
+                param_shape=(self.config.hidden_size),
+                eps=norm_eps,
+            ),
         )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -137,22 +144,21 @@ class CohereEagleModel(nn.Module):
 
 
 class EagleCohereForCausalLM(CohereForCausalLM):
+    # Flags checked by the speculative proposer to decide whether to share
+    # embed_tokens / lm_head with the target model. Cohere EAGLE checkpoints
+    # use tied embeddings so these weights are absent from the draft file.
+    has_own_embed_tokens = False
+    has_own_lm_head = False
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         nn.Module.__init__(self)
         assert vllm_config.speculative_config is not None
         self.config = vllm_config.speculative_config.draft_model_config.hf_config
-        # Flags checked by the speculative proposer to decide whether to share
-        # embed_tokens / lm_head with the target model. Cohere EAGLE checkpoints
-        # use tied embeddings so these weights are absent from the draft file.
-        self.has_own_embed_tokens = False
-        self.has_own_lm_head = False
         if self.config.tie_word_embeddings:
             self.hf_to_vllm_mapper = self.hf_to_vllm_mapper | WeightsMapper(
                 orig_to_new_prefix={"model.embed_tokens.": None}
             )
-        target_layer_num = vllm_config.model_config.get_num_layers(
-            vllm_config.parallel_config
-        )
+        target_layer_num = vllm_config.model_config.get_total_num_hidden_layers()
         self.model = CohereEagleModel(
             vllm_config=vllm_config,
             prefix=maybe_prefix(prefix, "model"),
