@@ -804,22 +804,27 @@ class BlockPool:
         return True
 
     def drop_cached_blocks(
-        self, blocks: Iterable[tuple[KVCacheBlock, BlockHashWithGroupId]]
+        self, blocks: Iterable[tuple[int, BlockHashWithGroupId]]
     ) -> int:
         """Drop the cache entries of free blocks no request will read again and
         put them first in the free queue, so they are reused before any cached
-        block. A block is skipped when a request holds it, when the pool reused
-        it since (its hash changed), or when it belongs to another pool.
+        block. Blocks are given by id, with the hash they had. A block is
+        skipped when the id is not one of this pool's blocks, when a request
+        holds it, or when the pool reused it since (its hash changed).
         Returns the blocks dropped.
         """
+        pool_blocks = self.blocks
+        num_blocks = len(pool_blocks)
         dropped = []
-        for block, block_hash in blocks:
+        for block_id, block_hash in blocks:
+            if block_hash is None or not 0 <= block_id < num_blocks:
+                continue
+            block = pool_blocks[block_id]
             if (
                 block.is_null
                 or block.ref_cnt != 0
                 or block.block_hash != block_hash
                 or block.prev_free_block is None
-                or (block.pool is not None and block.pool is not self._weak_self)
             ):
                 continue
             self._maybe_evict_cached_block(block)

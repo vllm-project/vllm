@@ -24,6 +24,7 @@ the identity of its ``SchedulerOutput``. In other executors the model runner
 hooks find no row and record nothing.
 """
 
+import gc
 import json
 import os
 import shutil
@@ -59,6 +60,11 @@ STEP_COLUMNS = (
     "cpu_wait_inputs_us",
     "wait_inputs",
     "cpu_update_us",
+    # Cyclic-GC pause time, in any thread, since the previous step was
+    # scheduled (µs). A pause inside `schedule()` also counts in
+    # `cpu_schedule_us`. Step 0 also counts collections since the recorder
+    # started, such as the startup heap freeze.
+    "gc_us",
     # Batch makeup. Kinds: warm-up (prefill only), short (max_tokens == 1,
     # safety decisions), reply (the rest).
     "reqs",
@@ -295,6 +301,10 @@ class FlightRecorder:
         self.evictions = [0] * 256
         self._num_kv_groups = 1
         self._dead_dropped = 0
+        # Total GC pause time, written by `_on_gc` in whichever thread collects.
+        self._gc_start_ns = 0
+        self._gc_ns = 0
+        self._gc_ns_seen = 0
 
         # Engine-thread accumulators between a step's wait and its update.
         self._in_wait = False
@@ -331,7 +341,33 @@ class FlightRecorder:
     def _fail(self, where: str) -> None:
         """Turn the recorder off after an error in its own code."""
         self.active = False
+        self._time_gc(False)
         logger.exception("Flight recorder failed in %s; recording stopped", where)
+
+    def set_active(self, active: bool) -> None:
+        """Pause or resume recording."""
+        if not active:
+            self.gpu_cancel()
+        self.active = active
+        self._time_gc(active)
+
+    def _time_gc(self, on: bool) -> None:
+        """Add or remove the `gc.callbacks` entry that times collections."""
+        self._gc_start_ns = 0
+        registered = self._on_gc in gc.callbacks
+        if on:
+            self._gc_ns_seen = self._gc_ns
+            if not registered:
+                gc.callbacks.append(self._on_gc)
+        elif registered:
+            gc.callbacks.remove(self._on_gc)
+
+    def _on_gc(self, phase: str, info: dict[str, int]) -> None:
+        if phase == "start":
+            self._gc_start_ns = perf_counter_ns()
+        elif phase == "stop" and self._gc_start_ns:
+            self._gc_ns += perf_counter_ns() - self._gc_start_ns
+            self._gc_start_ns = 0
 
     def attach_engine(self, engine: Any) -> None:
         """Wrap the engine core's step entry points with timers."""
@@ -377,6 +413,7 @@ class FlightRecorder:
         self._wrap(engine.model_executor, "sample_tokens", self._timed_sample)
         self._wrap(engine, "_wait_for_output", self._timed_wait)
         self._wrap(engine, "_handle_client_request", self._timed_client_request)
+        self._time_gc(self.active)
         logger.info("Flight recorder on: %s", self.info)
         self._start_sidecar()
 
@@ -483,6 +520,9 @@ class FlightRecorder:
         self._step += 1
         row[_S["t"]] = now
         row[_S["cpu_schedule_us"]] = schedule_ns / 1000
+        gc_ns = self._gc_ns
+        row[_S["gc_us"]] = (gc_ns - self._gc_ns_seen) / 1000
+        self._gc_ns_seen = gc_ns
 
         scheduler = self._scheduler
         requests = scheduler.requests
@@ -1066,7 +1106,5 @@ def set_active(active: bool) -> bool | None:
     recorder = get()
     if recorder is None:
         return None
-    if not active:
-        recorder.gpu_cancel()
-    recorder.active = active
+    recorder.set_active(active)
     return active
