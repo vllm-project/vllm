@@ -260,11 +260,11 @@ class MuseSparkMoE(nn.Module):
         self.is_sequence_parallel = (
             vllm_config.parallel_config.use_sequence_parallel_moe
         )
-        from vllm.platforms.rocm import on_gfx950
+        from vllm.platforms.rocm import get_cdna_version
 
         pc = vllm_config.parallel_config
         column_shard = (
-            on_gfx950()
+            get_cdna_version() >= 4
             and self.tp_size > 1
             and not self.is_sequence_parallel
             and pc.data_parallel_size == 1
