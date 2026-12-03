@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 import torch.nn as nn
 import transformers
+from transformers.models.auto.modeling_auto import MODEL_MAPPING_NAMES
 
 from vllm import envs
 from vllm.config import (
@@ -76,7 +77,6 @@ _TEXT_GENERATION_MODELS = {
     "AfmoeForCausalLM": ("afmoe", "AfmoeForCausalLM"),
     "AliceAIForCausalLM": ("alice_ai", "AliceAIForCausalLM"),
     "ApertusForCausalLM": ("apertus", "ApertusForCausalLM"),
-    "AXK1ForCausalLM": ("AXK1", "AXK1ForCausalLM"),
     "BailingMoeForCausalLM": ("bailing_moe", "BailingMoeForCausalLM"),
     "BailingMoeV2ForCausalLM": ("bailing_moe", "BailingMoeV2ForCausalLM"),
     "BailingMoeV2_5ForCausalLM": ("bailing_moe_linear", "BailingMoeV25ForCausalLM"),
@@ -88,7 +88,6 @@ _TEXT_GENERATION_MODELS = {
     "CohereForCausalLM": ("commandr", "CohereForCausalLM"),
     "Cohere2ForCausalLM": ("commandr", "CohereForCausalLM"),
     "Cohere2MoeForCausalLM": ("cohere2_moe", "Cohere2MoeForCausalLM"),
-    "DbrxForCausalLM": ("dbrx", "DbrxForCausalLM"),
     "DeciLMForCausalLM": ("nemotron_nas", "DeciLMForCausalLM"),
     "DeepseekForCausalLM": ("deepseek_v2", "DeepseekForCausalLM"),
     "DeepseekV2ForCausalLM": ("deepseek_v2", "DeepseekV2ForCausalLM"),
@@ -154,6 +153,10 @@ _TEXT_GENERATION_MODELS = {
         "LongcatFlashNgramForCausalLM",
     ),
     "Mamba2ForCausalLM": ("mamba2", "Mamba2ForCausalLM"),
+    "MiniCPM5MoEForCausalLM": (
+        "vllm.models.minicpm5_moe",
+        "MiniCPM5MoEForCausalLM",
+    ),
     "MiniCPMForCausalLM": ("minicpm", "MiniCPMForCausalLM"),
     "MiniCPM3ForCausalLM": ("minicpm3", "MiniCPM3ForCausalLM"),
     "MiniMaxM2ForCausalLM": ("minimax_m2", "MiniMaxM2ForCausalLM"),
@@ -225,7 +228,6 @@ _EMBEDDING_MODELS = {
     "Gemma3TextModel": ("gemma3", "Gemma3Model"),
     "GteModel": ("bert_with_rope", "SnowflakeGteNewModel"),
     "GteNewModel": ("bert_with_rope", "GteNewModel"),
-    "JinaEmbeddingsV5Model": ("jina", "JinaEmbeddingsV5Model"),
     "Lfm2BidirectionalModel": ("lfm2", "Lfm2BidirectionalModel"),
     "LlamaBidirectionalModel": ("llama", "LlamaBidirectionalModel"),
     "ModernBertModel": ("modernbert", "ModernBertModel"),
@@ -341,6 +343,7 @@ _SEQUENCE_CLASSIFICATION_MODELS = {
 
 _MULTIMODAL_MODELS = {
     # [Decoder-only]
+    "Alpamayo2Edge": ("alpamayo2_edge", "Alpamayo2EdgeForConditionalGeneration"),
     "Alpamayo2Super": ("alpamayo2_super", "Alpamayo2SuperForConditionalGeneration"),
     "AudioFlamingo3ForConditionalGeneration": (
         "audioflamingo3",
@@ -788,6 +791,7 @@ _SPECULATIVE_DECODING_MODELS = {
 
 _TRANSFORMERS_SUPPORTED_MODELS = {
     # Text generation models
+    "AXK1ForCausalLM": ("transformers", "TransformersMoEForCausalLM"),
     "ArceeForCausalLM": ("transformers", "TransformersForCausalLM"),
     "CwmForCausalLM": ("transformers", "TransformersForCausalLM"),
     "Ernie4_5ForCausalLM": ("transformers", "TransformersForCausalLM"),
@@ -806,6 +810,7 @@ _TRANSFORMERS_SUPPORTED_MODELS = {
     "Kolibri1ForCausalLM": ("transformers", "TransformersMoEForCausalLM"),
     "LlamaForCausalLM": ("transformers", "TransformersForCausalLM"),
     "MellumForCausalLM": ("transformers", "TransformersMoEForCausalLM"),
+    "ModernBertDecoderForCausalLM": ("transformers", "TransformersForCausalLM"),
     "NanbeigeForCausalLM": ("transformers", "TransformersForCausalLM"),
     "OlmoForCausalLM": ("transformers", "TransformersForCausalLM"),
     "Olmo2ForCausalLM": ("transformers", "TransformersForCausalLM"),
@@ -980,6 +985,7 @@ _PREVIOUSLY_SUPPORTED_MODELS = {
     "JambaForSequenceClassification": "0.34.0",
     "MambaForCausalLM": "0.34.0",
     "TeleFLMForCausalLM": "0.34.0",
+    "DbrxForCausalLM": "0.34.0",
 }
 
 _OOT_SUPPORTED_MODELS = {
@@ -1391,6 +1397,15 @@ class _ModelRegistry:
     ) -> str | None:
         if architecture in _TRANSFORMERS_BACKEND_MODELS:
             return architecture
+        if supported := _TRANSFORMERS_SUPPORTED_MODELS.get(architecture):
+            return supported[1]
+
+        if not model_config.trust_remote_code:
+            # `architectures` may name a class that Transformers doesn't have, so use
+            # the class `AutoModel` builds for the config instead.
+            model_type = model_config.hf_config.model_type
+            if name := MODEL_MAPPING_NAMES.get(model_type):
+                architecture = name[0] if isinstance(name, tuple) else name
 
         auto_map: dict[str, str] = (
             getattr(model_config.hf_config, "auto_map", None) or dict()
@@ -1443,7 +1458,13 @@ class _ModelRegistry:
                     "'auto_map' (relevant if the model is custom)."
                 )
 
-        assert issubclass(model_module, transformers.PreTrainedModel)
+        if not issubclass(model_module, transformers.PreTrainedModel):
+            if model_config.model_impl != "transformers":
+                return None
+
+            msg = f"{model_module.__name__!r} is not a Transformers `PreTrainedModel`."
+            raise ValueError(msg)
+
         transformers_model_cls: type[transformers.PreTrainedModel] = model_module
         if not (
             transformers_model_cls.is_backend_compatible()
@@ -1640,14 +1661,6 @@ class _ModelRegistry:
         """Check support for HC SP without changing MoE parallelism."""
         model_info, _ = self.inspect_model_cls(architectures, model_config)
         return model_info.supports_hc_sp
-
-    def is_transcription_only_model(
-        self,
-        architectures: str | list[str],
-        model_config: ModelConfig,
-    ) -> bool:
-        model_info, _ = self.inspect_model_cls(architectures, model_config)
-        return model_info.supports_transcription_only
 
 
 def _resolve_module_name(mod_relname: str) -> str:

@@ -36,7 +36,7 @@ pub struct TextDecodeOptions {
     pub min_tokens: u32,
     /// Whether to detokenize the output. When false, the output is never
     /// decoded: text and logprob token strings stay empty.
-    /// `TextRequest::validate` rejects stop strings in that case.
+    /// [`TextDecodeOptions::validate`] rejects stop strings in that case.
     pub detokenize: bool,
 }
 
@@ -52,7 +52,41 @@ impl Default for TextDecodeOptions {
     }
 }
 
+const MAX_STOP_STRINGS_ENV: &str = "VLLM_MAX_STOP_STRINGS";
+const DEFAULT_MAX_STOP_STRINGS: usize = 4;
+
+fn max_stop_strings() -> usize {
+    std::env::var(MAX_STOP_STRINGS_ENV)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(DEFAULT_MAX_STOP_STRINGS)
+}
+
 impl TextDecodeOptions {
+    /// Validate stop-string and detokenize invariants.
+    pub fn validate(&self, request_id: &str) -> crate::Result<()> {
+        if let Some(stops) = self.stop_strings.as_ref() {
+            if stops.iter().any(String::is_empty) {
+                return Err(Error::EmptyStopString {
+                    request_id: request_id.to_owned(),
+                });
+            }
+            let max = max_stop_strings();
+            if stops.len() > max {
+                return Err(Error::TooManyStopStrings {
+                    count: stops.len(),
+                    max,
+                });
+            }
+            if !self.detokenize && !stops.is_empty() {
+                return Err(Error::StopStringsRequireDetokenize {
+                    request_id: request_id.to_owned(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// If we are excluding stop strings from output, we need to buffer
     /// the output so that we don't return the beginning of a stop string
     /// when streaming the outputs.
@@ -118,6 +152,8 @@ pub enum DecodedTextEvent {
     Start {
         /// The actual prompt token IDs for this request.
         prompt_token_ids: Arc<[u32]>,
+        /// Cache accounting from the first engine output.
+        prompt_cache_usage: PromptCacheUsage,
         /// Once-only prompt logprobs metadata, when requested.
         ///
         /// The first prompt token is carried separately because it has no left
@@ -225,6 +261,7 @@ pub async fn decoded_text_event_stream(
 
             y.yield_ok(DecodedTextEvent::Start {
                 prompt_token_ids: prompt_token_ids.clone(),
+                prompt_cache_usage,
                 prompt_logprobs: output
                     .prompt_logprobs()
                     .map(|logprobs| {
@@ -649,6 +686,7 @@ mod tests {
                 expected: vec![
                     DecodedTextEvent::Start {
                         prompt_token_ids: Arc::clone(&prompt),
+                        prompt_cache_usage: Default::default(),
                         prompt_logprobs: None,
                         prompt_token_id_logprobs: None,
                     },
@@ -694,6 +732,7 @@ mod tests {
                 expected: vec![
                     DecodedTextEvent::Start {
                         prompt_token_ids: Arc::clone(&prompt),
+                        prompt_cache_usage: Default::default(),
                         prompt_logprobs: None,
                         prompt_token_id_logprobs: None,
                     },
