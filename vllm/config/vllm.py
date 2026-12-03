@@ -1312,6 +1312,11 @@ class VllmConfig:
         if not self.cache_config.enable_prefix_caching:
             raise ValueError("AuxOutput Connector requires prefix caching.")
         if (
+            self.aux_output_config.routed_experts_encoding == "elias_fano"
+            and not current_platform.is_cuda()
+        ):
+            raise ValueError("routed_experts_encoding='elias_fano' requires CUDA.")
+        if (
             self.speculative_config is not None
             and self.speculative_config.enable_adaptive_verification
         ):

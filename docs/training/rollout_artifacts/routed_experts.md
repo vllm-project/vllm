@@ -44,7 +44,7 @@ restorer; the existing buffer-write semantics are unchanged.
 | `/v1/completions`, `/v1/chat/completions` | `choices[i].routed_experts`: base64 `.npy`, **non-streaming only** |
 | `/inference/v1/generate` | `routed_experts` per choice (base64 `.npy`); with `stream: true`, on the final chunk |
 
-- **Shape:** `(num_tokens - 1 - routed_experts_prompt_start, num_layer_visits, num_experts_per_tok)`, `num_tokens` = prompt + output. The layer axis has one entry per decoder layer visit, in execution order; the rows of dense layers are 0. The last sampled token has no row.
+- **Shape** (default `routed_experts_encoding: "ids"`; for `elias_fano` see [Elias-Fano encoding](#elias-fano-encoding)): `(num_tokens - 1 - routed_experts_prompt_start, num_layer_visits, num_experts_per_tok)`, `num_tokens` = prompt + output. The layer axis has one entry per decoder layer visit, in execution order; the rows of dense layers are 0. The last sampled token has no row.
 - **Layer visits.** For most models a token visits each decoder layer once: `num_layer_visits` is `num_hidden_layers` and the layer axis is indexed by layer id. A loop transformer (Inkling 2 loop checkpoints) runs its core layers once per pass, so the axis follows `layer_visit_ids`: the prelude layers, every core layer of pass 0, of pass 1, and so on, then the coda. `loop_num_passes` is set for the engine, not per request: every request, and every object the engine writes, has the same number of visits, and objects written with a different pass count do not match the rows of this engine.
 - **Rows:** row `i` is position `routed_experts_prompt_start + i` of `prompt_token_ids + output_token_ids`.
 - **dtype:** `uint8` for at most 256 experts, else `uint16`; logical expert IDs.
@@ -55,6 +55,28 @@ import base64, io
 import numpy as np
 
 experts = np.load(io.BytesIO(base64.b64decode(choice["routed_experts"])))
+```
+
+## Elias-Fano encoding
+
+`--aux-output-config '{"enable_return_routed_experts": true, "routed_experts_encoding": "elias_fano"}'` returns each token's routed experts as one compact record instead of `uint8`/`uint16` ids. Routing replay only needs the set of experts a token routes to in each layer, so the order of the experts within a row is not kept. CUDA only.
+
+- **Shape and dtype:** `uint8 (rows, num_moe_layers * row_bytes)`. Rows follow positions exactly as for `ids`, but the record covers only the MoE layer visits, in layer-visit order; dense, Mamba and attention-only layers take no bytes.
+- **Row:** the sorted top-k ids of one MoE layer, Elias-Fano encoded in `row_bytes` bytes (at most 32); an all-zero row is a missing route. The format is documented in `vllm/distributed/aux_output_connector/routed_experts_codec.py`.
+- **Size:** about half the bytes of `uint16` ids for more than 256 experts and top-k of 8 or more, e.g. 10 instead of 20 bytes per row with top-10 of 512, or 18 instead of 44 with top-22 of 512; little or no saving for small top-k. Hybrid models gain more: for NVIDIA Nemotron 3 Nano (52 layers, 23 MoE, top-6 of 128) a token takes 115 bytes instead of 312. The store, the inline response and the object-store payloads shrink by the same factor.
+- **Encoding:** a CUDA kernel inside the forward (captured by CUDA graphs), compiled with NVRTC when the engine starts. Formats wider than 256 bits per row fail at startup.
+- **`max_bytes`:** converted to a number of blocks counting every layer visit, so a store sized with `max_bytes` uses about `num_moe_layers / num_layer_visits` of it.
+
+Decode the response's array with the reference decoder, which returns sorted `[rows, num_moe_layers, topk]` ids and `-1` for missing rows:
+
+```python
+import torch
+from vllm.distributed.aux_output_connector.routed_experts_codec import (
+    EliasFanoFormat, decode_reference)
+
+fmt = EliasFanoFormat.create(num_experts, num_experts_per_tok)
+records = experts  # the array loaded above
+ids = decode_reference(torch.from_numpy(records), fmt, records.shape[1] // fmt.row_bytes)
 ```
 
 ## `routed_experts_prompt_start`
@@ -103,7 +125,7 @@ Keeping the cache or the connector tier across an update means later turns reuse
 
 ## Sizing `max_bytes`
 
-Rows per token take `num_layer_visits × num_experts_per_tok × itemsize` bytes, with `itemsize` 1 for at most 256 experts and 2 above; every layer visit counts, dense ones included.
+Rows per token take `num_layer_visits × num_experts_per_tok × itemsize` bytes, with `itemsize` 1 for at most 256 experts and 2 above; every layer visit counts, dense ones included. With `routed_experts_encoding: "elias_fano"`, they take `num_moe_layers × row_bytes` bytes ([Elias-Fano encoding](#elias-fano-encoding)).
 
 - **Default (`max_bytes` unset).** One block of rows per KV block: the KV cache token capacity, logged at startup as `KV cache size: N tokens`, times the bytes per token, doubled when a KV connector is configured. The arena is anonymous memory, committed as rows are written.
 - **A smaller `max_bytes` does not save memory.** Rows of blocks in the GPU prefix cache are never evicted. When they outgrow `max_bytes`, the store copies its whole arena into one at least twice as large and logs a warning, a latency spike for the steps that wait on the store. The LRU drops only rows of blocks the scheduler no longer holds, so the rows of a session last as long as its KV does.
