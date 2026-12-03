@@ -2210,12 +2210,23 @@ def test_unify_kv_cache_spec_page_size_mamba():
     assert kv_cache_planning.unify_kv_cache_spec_page_size(specs) == specs
 
 
-def test_unify_kv_cache_spec_page_size_padded_attention():
-    """Unifying padded non-MLA AttentionSpecs (e.g. skip-quant SWA layers)
-    against a larger draft SWA page drops obsolete padding when the unpadded
-    page divides max_page_size, scales padded pages when only the padded size
-    divides, and re-pads otherwise without touching MLA specs."""
-    # Target SWA (bf16, 1 KiB/tok): bs=16 -> 16 KiB unpadded, padded to 18 KiB.
+@pytest.mark.parametrize(
+    "draft_page,expected_block,expected_padded",
+    [
+        # Unpadded (16 KiB) divides 256 KiB: scale block_size and drop padding.
+        (262144, 256, None),
+        # Only padded (18 KiB) divides 36 KiB: scale block_size and padding.
+        (36864, 32, 36864),
+        # Neither divides 50 KiB: keep block_size and pad directly.
+        (51200, 16, 51200),
+    ],
+)
+def test_unify_kv_cache_spec_page_size_padded_attention(
+    draft_page, expected_block, expected_padded
+):
+    """Unifying a padded non-MLA AttentionSpec (16 KiB unpadded, 18 KiB padded)
+    against a larger page prefers unpadded integer scaling, then padded integer
+    scaling, then direct padding."""
     target_swa = sliding_window_layer(
         AttentionSpec(
             block_size=16,
@@ -2226,51 +2237,42 @@ def test_unify_kv_cache_spec_page_size_padded_attention():
         ),
         sliding_window=2048,
     )
-
-    # 1. Unpadded page (16 KiB) divides draft SWA page (256 KiB): scale
-    # block_size to 256 and clear stale padding (0% waste).
-    draft_256k = sliding_window_layer(
-        AttentionSpec(
-            block_size=64,
-            num_kv_heads=8,
-            head_size=128,
-            dtype=torch.bfloat16,
-        ),
-        sliding_window=2048,
-    )
-    unified = kv_cache_planning.unify_kv_cache_spec_page_size(
-        {"target.sw": target_swa, "draft.sw": draft_256k}
-    )
-    sw_spec = unified["target.sw"].spec
-    assert isinstance(sw_spec, AttentionSpec)
-    assert sw_spec.block_size == 256
-    assert sw_spec.page_size_padded is None
-    assert sw_spec.page_size_bytes == 262144
-
-    # 2. Only padded page (18 KiB) divides max_page_size (36 KiB): scale
-    # block_size and page_size_padded together.
-    draft_36k = sliding_window_layer(
+    draft_swa = sliding_window_layer(
         AttentionSpec(
             block_size=16,
             num_kv_heads=2,
             head_size=128,
             dtype=torch.bfloat16,
-            page_size_padded=36864,
+            page_size_padded=draft_page,
         ),
         sliding_window=2048,
     )
     unified = kv_cache_planning.unify_kv_cache_spec_page_size(
-        {"target.sw": target_swa, "draft.sw": draft_36k}
+        {"target.sw": target_swa, "draft.sw": draft_swa}
     )
     sw_spec = unified["target.sw"].spec
     assert isinstance(sw_spec, AttentionSpec)
-    assert sw_spec.block_size == 32
-    assert sw_spec.page_size_padded == 36864
-    assert sw_spec.page_size_bytes == 36864
+    assert sw_spec.block_size == expected_block
+    assert sw_spec.page_size_padded == expected_padded
+    assert sw_spec.page_size_bytes == draft_page
 
-    # 3. Neither unpadded (16 KiB) nor padded (18 KiB) divides max_page_size
-    # (50 KiB): keep block_size and pad directly to max_page_size.
-    draft_50k = sliding_window_layer(
+
+def test_unify_kv_cache_spec_page_size_aligned_mla_not_padded():
+    """An alignment-padded MLAAttentionSpec is never padded to an arbitrary
+    max_page_size."""
+    mla_aligned = full_layer(
+        MLAAttentionSpec(
+            block_size=64,
+            num_kv_heads=1,
+            head_size=656,
+            dtype=torch.uint8,
+            alignment=4096,
+        )
+    )
+    assert isinstance(mla_aligned.spec, MLAAttentionSpec)
+    assert mla_aligned.spec.page_size_padded == 45056
+
+    larger_swa = sliding_window_layer(
         AttentionSpec(
             block_size=16,
             num_kv_heads=2,
@@ -2280,28 +2282,9 @@ def test_unify_kv_cache_spec_page_size_padded_attention():
         ),
         sliding_window=2048,
     )
-    unified = kv_cache_planning.unify_kv_cache_spec_page_size(
-        {"target.sw": target_swa, "draft.sw": draft_50k}
-    )
-    sw_spec = unified["target.sw"].spec
-    assert isinstance(sw_spec, AttentionSpec)
-    assert sw_spec.block_size == 16
-    assert sw_spec.page_size_padded == 51200
-    assert sw_spec.page_size_bytes == 51200
-
-    # 4. Aligned MLAAttentionSpec is never padded to an arbitrary max_page_size.
-    mla_aligned = full_layer(
-        MLAAttentionSpec(
-            block_size=64,
-            num_kv_heads=1,
-            head_size=576,
-            dtype=torch.uint8,
-            alignment=4096,
-        )
-    )
     with pytest.raises(NotImplementedError):
         kv_cache_planning.unify_kv_cache_spec_page_size(
-            {"mla": mla_aligned, "draft.sw": draft_50k}
+            {"mla": mla_aligned, "draft.sw": larger_swa}
         )
 
 
