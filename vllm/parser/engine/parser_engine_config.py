@@ -119,6 +119,14 @@ class ParserEngineConfig:
     # a terminal prefix. Requires ``arg_converter`` and ``stream_arg_deltas``.
     arg_value_extender: Callable[[str], ArgValueExtender | None] | None = None
 
+    # Stream an open value whose schema allows only objects and arrays (and
+    # null) as the JSON it decodes to, instead of holding it until it closes.
+    # Once such a value turns out not to be valid JSON, the rest of its raw
+    # text streams unchanged. Requires ``arg_value_extender``, and a
+    # converter that keeps the open value as a raw string, which the
+    # extender's text JSON-escapes.
+    stream_json_arg_values: bool = False
+
     # Special tokens exempt from auto-drop but not state-machine terminals.
     preserve_tokens: frozenset[str] = field(default_factory=frozenset)
 
@@ -145,6 +153,10 @@ class ParserEngineConfig:
             raise ValueError(
                 f"{self.name}: arg_value_extender requires arg_converter "
                 "and stream_arg_deltas=True"
+            )
+        if self.stream_json_arg_values and self.arg_value_extender is None:
+            raise ValueError(
+                f"{self.name}: stream_json_arg_values requires arg_value_extender"
             )
 
     def terminal_literal(self, name: str) -> str | None:

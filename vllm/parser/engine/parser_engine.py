@@ -30,6 +30,7 @@ from vllm.parser.engine.parser_engine_config import (
     ParserState,
 )
 from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
+from vllm.parser.utils import JsonContainerStreamer
 from vllm.renderers.chat_utils import get_tool_call_id_type, make_tool_call_id
 from vllm.tool_parsers.utils import (
     coerce_to_schema_type,
@@ -69,6 +70,8 @@ class ToolCallSlot:
         "_streamed_joined",
         "extend_open_value",
         "open_value_streams",
+        "json_keys",
+        "json_values",
         "_name_window",
         "_name_parts_seen",
         "_json_name",
@@ -85,6 +88,10 @@ class ToolCallSlot:
         self._streamed_joined: str | None = ""
         self.extend_open_value: ArgValueExtender | None = None
         self.open_value_streams: bool = False
+        self.json_keys: frozenset[str] = frozenset()
+        # Text streamed for values streamed as JSON, which later
+        # conversions must keep.
+        self.json_values: dict[str, str] = {}
         self._name_window = ""
         self._name_parts_seen = 0
         self._json_name: str | None = None
@@ -197,6 +204,7 @@ class ParserEngine(Parser):
         self._arg_structural_chars = parser_engine_config.arg_structural_chars
         self._arg_value_extender = parser_engine_config.arg_value_extender
         self._stream_arg_deltas = parser_engine_config.stream_arg_deltas
+        self._stream_json_arg_values = parser_engine_config.stream_json_arg_values
         self._strip_trailing_reasoning_ws = (
             parser_engine_config.strip_trailing_reasoning_whitespace
         )
@@ -477,6 +485,21 @@ class ParserEngine(Parser):
             if set(extract_types_from_schema(schema)) == {"string"}:
                 streamable.add(key)
         return streamable
+
+    @staticmethod
+    def _streamable_json_keys(properties: dict) -> frozenset[str]:
+        """Return keys whose values `_fix_arg_types` decodes with `json.loads`.
+
+        Coercion to `object` or `array` returns what `json.loads` returns
+        for the value, or keeps the raw string when that fails. `null` only
+        matches the raw text `null`, which cannot start an array or object.
+        """
+        json_keys = set()
+        for key, schema in properties.items():
+            types = set(extract_types_from_schema(schema))
+            if types <= {"object", "array", "null"} and types & {"object", "array"}:
+                json_keys.add(key)
+        return frozenset(json_keys)
 
     def _fix_arg_types(self, args_json: str, func_name: str) -> str:
         """Correct parameter types using the tool schema.
@@ -1018,9 +1041,10 @@ class ParserEngine(Parser):
         slot = self._tool_slots[idx]
         slot.name = name
         slot.name_sent = True
-        slot.string_keys = self._streamable_string_keys(
-            find_tool_properties(self._tools, name)
-        )
+        properties = find_tool_properties(self._tools, name)
+        slot.string_keys = self._streamable_string_keys(properties)
+        if self._stream_json_arg_values:
+            slot.json_keys = self._streamable_json_keys(properties)
         self._ensure_tool_id(slot, name)
         deltas.append(
             DeltaToolCall(
@@ -1164,20 +1188,23 @@ class ParserEngine(Parser):
             return None
 
         try:
-            current_json = converter(slot.args, True)
+            converted_json = converter(slot.args, True)
         except (json.JSONDecodeError, ValueError, TypeError):
             logger.debug("arg converter failed (streaming): %s", slot.args[:80])
             return None
 
-        if not current_json:
+        if not converted_json:
             self._hold_open_value(slot)
             return None
 
+        current_json = converted_json
         if slot.name:
             current_json = self._fix_arg_types(current_json, slot.name)
+        current_json, marks = self._mark_json_values(current_json, slot)
 
         prev = slot.streamed_json
         safe_json, value_streams = self._safe_arg_prefix(current_json, slot.string_keys)
+        safe_json = self._unmark_json_values(safe_json, marks)
 
         if not safe_json:
             self._hold_open_value(slot)
@@ -1190,12 +1217,94 @@ class ParserEngine(Parser):
                 slot.open_value_streams = False
             return None
 
-        slot.streamed_json = safe_json
         if self._arg_value_extender is not None:
             # Deltas that only extend the open value skip the conversion above.
-            slot.extend_open_value = self._arg_value_extender(slot.args)
+            extend = self._arg_value_extender(slot.args)
+            if extend is not None and not value_streams and slot.json_keys:
+                json_extend = self._json_value_extender(slot, extend, converted_json)
+                if json_extend is not None:
+                    extend, head = json_extend
+                    safe_json += head
+                    value_streams = True
+            slot.extend_open_value = extend
             slot.open_value_streams = value_streams
+        slot.streamed_json = safe_json
         return safe_json[len(prev) :] or None
+
+    @staticmethod
+    def _json_value_extender(
+        slot: ToolCallSlot, extend: ArgValueExtender, converted_json: str
+    ) -> tuple[ArgValueExtender, str] | None:
+        """Wrap *extend* to stream its open value as the JSON it decodes to.
+
+        The open value is the last one in *converted_json*, still a raw
+        string. Returns the wrapper and the JSON for the value so far. Once
+        the value closes, the slot keeps the text streamed for it. For a
+        value that turns out not to be valid JSON, that text ends in the raw
+        text, so it fails to parse instead of silently losing part of the
+        value; the raw string that non-streaming falls back to is no longer
+        reachable.
+        """
+        args = json.loads(converted_json)
+        if not isinstance(args, dict) or not args:
+            return None
+        key, raw = next(reversed(args.items()))
+        if (
+            key not in slot.json_keys
+            or key in slot.json_values
+            or not isinstance(raw, str)
+        ):
+            return None
+        streamer = JsonContainerStreamer()
+        head = streamer.feed(raw)
+        if streamer.failed and not head:
+            return None
+
+        def extend_json(delta: str) -> str | None:
+            diff = extend(delta)
+            if diff is None:
+                streamer.close()
+                if streamer.text:
+                    slot.json_values[key] = streamer.text
+                    if streamer.failed:
+                        logger.debug("streamed invalid JSON argument %r", key)
+                return None
+            return streamer.feed(json.loads(f'"{diff}"'))
+
+        return extend_json, head
+
+    @staticmethod
+    def _mark_json_values(
+        args_json: str, slot: ToolCallSlot
+    ) -> tuple[str, dict[str, str]]:
+        """Replace values streamed as JSON in *args_json* with marks.
+
+        Each mark is a JSON string found nowhere else in the result. Returns
+        the result and the streamed text for each mark. The text may be
+        invalid JSON, so it replaces its mark only after scanning.
+        """
+        if not slot.json_values:
+            return args_json, {}
+        args = json.loads(args_json)
+        keys = [key for key in slot.json_values if key in args]
+        if not keys:
+            return args_json, {}
+        n = 0
+        while True:
+            marks = {json.dumps(f"\x00{n + i}\x00"): key for i, key in enumerate(keys)}
+            for mark, key in marks.items():
+                args[key] = json.loads(mark)
+            result = json.dumps(args, ensure_ascii=False)
+            if all(result.count(mark) == 1 for mark in marks):
+                return result, {m: slot.json_values[k] for m, k in marks.items()}
+            n += len(keys)
+
+    @staticmethod
+    def _unmark_json_values(args_json: str, marks: dict[str, str]) -> str:
+        if not marks:
+            return args_json
+        pattern = "|".join(map(re.escape, marks))
+        return re.sub(pattern, lambda m: marks[m.group()], args_json)
 
     def _flush_arg_converter(self, idx: int) -> str | None:
         converter = self._arg_converter
@@ -1211,6 +1320,9 @@ class ParserEngine(Parser):
 
         if final_json:
             final_json = self._fix_arg_types(final_json, slot.name)
+            final_json = self._unmark_json_values(
+                *self._mark_json_values(final_json, slot)
+            )
 
         prev = slot.streamed_json
         if final_json and len(final_json) > len(prev):

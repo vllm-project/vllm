@@ -3,6 +3,7 @@
 # ruff: noqa: E501
 """Tests for the GLM-4.7 tool call parser."""
 
+import dataclasses
 import json
 from unittest.mock import Mock
 
@@ -17,6 +18,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
 )
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.entrypoints.openai.responses.utils import build_response_output_items
+from vllm.parser.glm47_moe import Glm47MoeParser, glm47_moe_config
 from vllm.tokenizers import get_tokenizer
 from vllm.tool_parsers.glm47_moe_tool_parser import Glm47MoeModelToolParser
 
@@ -266,3 +268,215 @@ class TestGlm47Streaming:
         ]
         args = json.loads("".join(arguments))
         assert args["city"] == "Beijing"
+
+
+JSON_TOOL = ChatCompletionToolsParam(
+    function=FunctionDefinition(
+        name="collect",
+        parameters={
+            "type": "object",
+            "properties": {
+                "context": {"type": "string"},
+                "items": {"type": "array"},
+                "options": {"type": ["object", "null"]},
+                "loose": {"type": ["array", "string"]},
+                "limit": {"type": "integer"},
+            },
+        },
+    ),
+)
+
+
+def _xml_call(key: str, value: str, first: bool = False) -> tuple[str, str]:
+    """Head and tail of a call whose open value `key` is `value`."""
+    context = "<arg_key>context</arg_key><arg_value>daily</arg_value>\n"
+    head = f"<tool_call>collect\n{'' if first else context}"
+    head += f"<arg_key>{key}</arg_key><arg_value>{value}"
+    tail = "</arg_value>\n<arg_key>limit</arg_key><arg_value>5</arg_value>\n"
+    tail += f"{'' if not first else context}</tool_call>"
+    return head, tail
+
+
+def _stream_tool_args(parser, request, text: str, size: int) -> str:
+    args = []
+    for i in range(0, len(text), size):
+        delta = parser.extract_tool_calls_streaming(
+            previous_text=text[:i],
+            current_text=text[: i + size],
+            delta_text=text[i : i + size],
+            previous_token_ids=[],
+            current_token_ids=[],
+            delta_token_ids=[],
+            request=request,
+        )
+        for tool_call in (delta and delta.tool_calls) or []:
+            if tool_call.function and tool_call.function.arguments:
+                args.append(tool_call.function.arguments)
+    return "".join(args)
+
+
+def _json_request() -> ChatCompletionRequest:
+    request = Mock(spec=ChatCompletionRequest)
+    request.tools = [JSON_TOOL]
+    request.tool_choice = "auto"
+    return request
+
+
+class TestGlm47StreamingJsonArguments:
+    """Object and array arguments stream while generated, as the JSON the
+    non-streaming parse returns for them."""
+
+    def test_array_argument_streams_before_it_closes(self, glm47_tokenizer):
+        request = _json_request()
+        rows = [{"title": f"t{i}"} for i in range(20)]
+        head, _ = _xml_call("items", json.dumps(rows))
+
+        streamed = _stream_tool_args(
+            Glm47MoeModelToolParser(glm47_tokenizer, tools=[JSON_TOOL]),
+            request,
+            head,
+            size=7,
+        )
+
+        assert streamed.endswith('{"title": "t19"}]')
+
+    @pytest.mark.parametrize("size", [1, 5])
+    @pytest.mark.parametrize("first", [False, True], ids=["middle", "first"])
+    @pytest.mark.parametrize(
+        "key, value",
+        [
+            ("items", '[{"title": "a\\"b\\\\c\\/d", "text": "x <\\n> </arg_ y"}]'),
+            ("items", "[\n  1, -0, 1.50, 1E5, -2e-3,\n  true, null, [], {}\n]"),
+            ("items", '[[[{"a": [1, {"b": []}]}]], {"c": {}}]'),
+            ("options", '{"e": "\\ud83d\\ude00\\u00e9", "raw": "é😀\\u2028\\u0000"}'),
+            ("options", "  {}  "),
+        ],
+        ids=["escapes", "scalars", "nesting", "unicode", "whitespace"],
+    )
+    def test_streams_non_streaming_arguments(
+        self, glm47_tokenizer, key, value, first, size
+    ):
+        request = _json_request()
+        text = "".join(_xml_call(key, value, first))
+
+        streamed = _stream_tool_args(
+            Glm47MoeModelToolParser(glm47_tokenizer, tools=[JSON_TOOL]),
+            request,
+            text,
+            size,
+        )
+        result = Glm47MoeModelToolParser(
+            glm47_tokenizer, tools=[JSON_TOOL]
+        ).extract_tool_calls(text, request)
+
+        assert streamed == result.tool_calls[0].function.arguments
+        assert json.loads(streamed)[key] == json.loads(value)
+
+    def test_duplicate_keys_decode_as_non_streaming(self, glm47_tokenizer):
+        request = _json_request()
+        text = "".join(_xml_call("items", '[{"title": "a", "title": "b"}]'))
+
+        streamed = _stream_tool_args(
+            Glm47MoeModelToolParser(glm47_tokenizer, tools=[JSON_TOOL]),
+            request,
+            text,
+            size=3,
+        )
+        result = Glm47MoeModelToolParser(
+            glm47_tokenizer, tools=[JSON_TOOL]
+        ).extract_tool_calls(text, request)
+
+        assert json.loads(streamed) == json.loads(
+            result.tool_calls[0].function.arguments
+        )
+        assert json.loads(streamed)["items"] == [{"title": "b"}]
+
+    @pytest.mark.parametrize("size", [1, 3, 64])
+    @pytest.mark.parametrize("first", [False, True], ids=["middle", "first"])
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "[{'title': 'a'}]",
+            "[True, 1]",
+            '[{"title": "a"},]',
+            '[{"title": "a\nb"}]',
+            "[1, 2.0, NaN]",
+            "[1, 2",
+            "[1] x",
+        ],
+        ids=[
+            "single_quotes",
+            "python_literal",
+            "trailing_comma",
+            "raw_newline",
+            "nan",
+            "cut",
+            "trailing_text",
+        ],
+    )
+    def test_invalid_json_streams_rest_unchanged(
+        self, glm47_tokenizer, value, first, size
+    ):
+        """Streamed text cannot be retracted, so once an argument turns out
+        not to be valid JSON, the rest of its raw text streams unchanged.
+        The arguments then fail to parse rather than silently lose part of
+        the value."""
+        request = _json_request()
+        text = "".join(_xml_call("items", value, first))
+
+        streamed = _stream_tool_args(
+            Glm47MoeModelToolParser(glm47_tokenizer, tools=[JSON_TOOL]),
+            request,
+            text,
+            size,
+        )
+
+        items = f'"items": {value}'
+        if first:
+            assert streamed == f'{{{items}, "limit": 5, "context": "daily"}}'
+        else:
+            assert streamed == f'{{"context": "daily", {items}, "limit": 5}}'
+
+    def test_value_that_may_stay_a_string_waits_for_close(self, glm47_tokenizer):
+        """`["array", "string"]` keeps a value that is not JSON as a string,
+        which streaming it as JSON could not become."""
+        request = _json_request()
+        head, tail = _xml_call("loose", '[{"title": "a"}]')
+        parser = Glm47MoeModelToolParser(glm47_tokenizer, tools=[JSON_TOOL])
+
+        streamed_head = _stream_tool_args(parser, request, head, size=3)
+        streamed_tail = _stream_tool_args(parser, request, tail, size=3)
+        result = Glm47MoeModelToolParser(
+            glm47_tokenizer, tools=[JSON_TOOL]
+        ).extract_tool_calls(head + tail, request)
+
+        assert streamed_head == '{"context": "daily", "loose": '
+        assert streamed_head + streamed_tail == result.tool_calls[0].function.arguments
+
+    def test_conversions_do_not_grow_with_argument_length(self, glm47_tokenizer):
+        """The open value streams without re-running the converter."""
+        request = _json_request()
+
+        def streaming_conversions(rows: int) -> int:
+            calls = 0
+            base = glm47_moe_config()
+            base_converter = base.arg_converter
+            assert base_converter is not None
+
+            def counting_converter(raw_args: str, partial: bool) -> str:
+                nonlocal calls
+                calls += partial
+                return base_converter(raw_args, partial)
+
+            parser = Glm47MoeParser(
+                glm47_tokenizer,
+                [JSON_TOOL],
+                parser_engine_config=dataclasses.replace(
+                    base, arg_converter=counting_converter
+                ),
+            )
+            value = json.dumps([{"title": "a > b"}] * rows)
+            _stream_tool_args(parser, request, "".join(_xml_call("items", value)), 4)
+            return calls
+
+        assert streaming_conversions(rows=10) == streaming_conversions(rows=100)
