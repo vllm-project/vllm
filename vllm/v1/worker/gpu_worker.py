@@ -985,13 +985,16 @@ class Worker(WorkerBase):
                 self.model_runner.profile_run(
                     randomize_inputs=self.randomize_dummy_inputs
                 )
+                if not kv_cache_memory_bytes:
+                    self._reserve_dbo_workspaces()
             if kv_cache_memory_bytes:
                 # Outside the split limit, so the allocator overhead the
                 # ladder measures comes from the settings serving runs with.
                 self._profile_attention_for_pinned_kv()
-            # Attention backends take workspaces too and only the ladder runs
-            # them, so snapshot the peer microbatch workspaces after it.
-            self._reserve_dbo_workspaces()
+                # Attention backends take workspaces too and only the ladder
+                # runs them, so snapshot the peer microbatch workspaces after
+                # it.
+                self._reserve_dbo_workspaces()
 
         # Profile CUDA graph memory if graphs will be captured. The runner
         # decides itself, since encoder graphs don't depend on cudagraph_mode.
