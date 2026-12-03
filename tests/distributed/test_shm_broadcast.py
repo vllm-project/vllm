@@ -10,6 +10,7 @@ import threading
 import time
 import weakref
 from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 
 import multiprocess as mp
@@ -50,13 +51,14 @@ def distributed_run(fn, world_size, timeout=60, mp_context=None):
         fn: Function to run in each process
         world_size: Number of processes to spawn
         timeout: Maximum time in seconds to wait for processes (default: 60)
-        mp_context: Optional multiprocess context (e.g. ``mp.get_context("spawn")``)
+        mp_context: Optional multiprocess context (e.g. `mp.get_context("spawn")`)
             for workers that must not inherit the parent's thread/CUDA state.
 
     """
     ctx = mp_context or mp
     number_of_processes = world_size
     processes = []
+    master_port = str(get_open_port())
     for i in range(number_of_processes):
         env = {}
         env["RANK"] = str(i)
@@ -64,7 +66,7 @@ def distributed_run(fn, world_size, timeout=60, mp_context=None):
         env["WORLD_SIZE"] = str(number_of_processes)
         env["LOCAL_WORLD_SIZE"] = str(number_of_processes)
         env["MASTER_ADDR"] = "localhost"
-        env["MASTER_PORT"] = "12345"
+        env["MASTER_PORT"] = master_port
         p = ctx.Process(target=fn, args=(env,))
         processes.append(p)
         p.start()
@@ -88,11 +90,14 @@ def distributed_run(fn, world_size, timeout=60, mp_context=None):
             break
         time.sleep(0.1)  # Check every 100ms
 
-    # Check for timeout if no failures detected yet
+    # Reap every child; failures can occur after the last polling iteration.
+    failed_processes.clear()
     for i, p in enumerate(processes):
         if p.is_alive():
             p.kill()
-            p.join()
+        p.join()
+        if p.exitcode != 0:
+            failed_processes.append((i, p.exitcode))
 
     # Report failures
     if failed_processes:
@@ -100,6 +105,11 @@ def distributed_run(fn, world_size, timeout=60, mp_context=None):
         for rank, status in failed_processes:
             error_msg += f"  Rank {rank}: Exit code {status}\n"
         raise AssertionError(error_msg)
+
+
+def test_distributed_run_reports_timeout():
+    with pytest.raises(AssertionError, match="Distributed test failed"):
+        distributed_run(lambda _: time.sleep(60), world_size=1, timeout=0)
 
 
 def worker_fn_wrapper(fn):
@@ -124,7 +134,7 @@ def worker_fn():
     else:
         recv = [None, None]
         dist.broadcast_object_list(recv, src=0)
-        ip, port = recv  # type: ignore
+        ip, port = recv
 
     stateless_pg = StatelessProcessGroup.create(ip, port, rank, dist.get_world_size())
 
@@ -139,7 +149,7 @@ def worker_fn():
         else:
             recv = [None]
             dist.broadcast_object_list(recv, writer_rank)
-            seed = recv[0]  # type: ignore
+            seed = recv[0]
 
         if pg == dist.group.WORLD:
             dist.barrier()
@@ -381,14 +391,10 @@ def worker_fn_tensor_broadcast():
     # Both ranks construct the identical reference payload.
     torch.manual_seed(42)
     payload = {
-        # 2MiB: rides the shm ring as an out-of-band buffer (the receiving
-        # side must copy out of the reusable ring chunk).
         "mid": torch.randn(1024, 512),
-        # 16MiB > max_chunk_bytes: overflows to the zmq socket (the
-        # receiving side aliases the zmq.Frame zero-copy).
-        "big": torch.randn(4096, 2048, dtype=torch.bfloat16),
         "nested": ["plain", 123, {"inner": torch.arange(5)}],
     }
+    big = torch.randn(4096, 2048, dtype=torch.bfloat16)
 
     if rank == writer_rank:
         with mock.patch(
@@ -396,28 +402,23 @@ def worker_fn_tensor_broadcast():
             wraps=_reduce_tensor,
         ) as wrapped_reduce:
             message_queue.enqueue(payload)
+            # Overflow is per message, not per tensor: send this separately.
+            message_queue.enqueue(big)
         assert wrapped_reduce.call_count == 3
-        # Cycle the ring (max_chunks=4) several times over so that aliased
-        # ring chunks would be overwritten.
-        for i in range(16):
-            message_queue.enqueue({"junk": torch.full((1024, 512), float(i))})
     else:
-        received = message_queue.dequeue(timeout=30)
-        for key in ("mid", "big"):
-            assert torch.equal(received[key], payload[key]), key
-            assert received[key].dtype == payload[key].dtype, key
+        with mock.patch.object(MessageQueue, "recv", wraps=MessageQueue.recv) as recv:
+            received = message_queue.dequeue(timeout=30)
+            recv.assert_not_called()
+            received_big = message_queue.dequeue(timeout=30)
+            recv.assert_called_once()
+        assert torch.equal(received["mid"], payload["mid"])
+        assert received["mid"].dtype == payload["mid"].dtype
+        assert torch.equal(received_big, big)
+        assert received_big.dtype == big.dtype
         assert torch.equal(received["nested"][2]["inner"], torch.arange(5))
-
-        snapshot = received["mid"].clone()
-        for i in range(16):
-            junk = message_queue.dequeue(timeout=30)
-            assert torch.equal(junk["junk"], torch.full((1024, 512), float(i)))
-        # Tensors received via the shm ring must not alias chunk memory
-        # that the writer has reused for subsequent messages.
-        assert torch.equal(received["mid"], snapshot)
         # Rebuilt tensors must be writable, like regular tensors.
         received["mid"] += 1.0
-        received["big"][0, 0] = 1.0
+        received_big[0, 0] = 1.0
 
     dist.barrier()
     print(f"tensor broadcast passed the test! Rank {rank}")
@@ -425,6 +426,61 @@ def worker_fn_tensor_broadcast():
 
 def test_tensor_broadcast():
     distributed_run(worker_fn_tensor_broadcast, 2)
+
+
+@pytest.mark.parametrize("kind", ["tensor", "numpy", "numpy_readonly"])
+@pytest.mark.parametrize(
+    "nbytes, overflow, num_oob",
+    [
+        pytest.param(1024 * 1024 - 2, False, 0, id="inline"),
+        pytest.param(1024 * 1024, False, 1, id="shm_oob"),
+        pytest.param(2 * 1024 * 1024, True, 1, id="overflow"),
+    ],
+)
+def test_broadcast_retains_values_after_ring_reuse(kind, nbytes, overflow, num_oob):
+    """Received data belongs to its consumer, not the next queue message."""
+    writer = MessageQueue(
+        n_reader=1,
+        n_local_reader=1,
+        max_chunk_bytes=2 * 1024 * 1024,
+        max_chunks=1,
+        connect_ip="127.0.0.1",
+    )
+    reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
+    writer.wait_until_ready()
+    reader.wait_until_ready()
+    array = np.full(nbytes // 2, 17, dtype=np.uint16)
+    array.flags.writeable = kind != "numpy_readonly"
+    payload = torch.from_numpy(array) if kind == "tensor" else array
+    try:
+        with (
+            mock.patch.object(MessageQueue, "recv", wraps=MessageQueue.recv) as recv,
+            mock.patch.object(pickle, "loads", wraps=pickle.loads) as loads,
+        ):
+            writer.enqueue(payload)
+            received = reader.dequeue(timeout=5)
+            received_oob = len(loads.call_args.kwargs["buffers"])
+            # The spy must not keep the ring's memoryviews alive.
+            loads.reset_mock()
+            assert recv.call_count == int(overflow)
+            assert received_oob == num_oob
+        assert type(received) is type(payload)
+        assert received.dtype == payload.dtype
+        if isinstance(received, np.ndarray):
+            assert received.flags.writeable == array.flags.writeable
+        np.testing.assert_array_equal(received, array)
+        for value in range(4):
+            # Fit the replacement in SHM even when the original overflowed.
+            writer.enqueue(np.full(512 * 1024, value, dtype=np.uint16))
+            replacement = reader.dequeue(timeout=5)
+            np.testing.assert_array_equal(replacement, value)
+            np.testing.assert_array_equal(received, array)
+        if array.flags.writeable:
+            received[0] = 42
+            assert array[0] == 17
+    finally:
+        reader.shutdown()
+        writer.shutdown()
 
 
 def _dumps_oob(obj) -> tuple[bytes, list]:
@@ -613,6 +669,33 @@ def test_reader_rechecks_shm_after_idle_wait_timeout_without_notify():
             socket.close(linger=0)
 
 
+def test_busy_reader_consumes_write_notifications():
+    """A reader that never goes idle must still service its notify socket,
+    otherwise libzmq queues a command per notification and memory grows with
+    every message read.
+    """
+    writer = MessageQueue(
+        n_reader=1,
+        n_local_reader=1,
+        max_chunk_bytes=1024,
+        max_chunks=1,
+    )
+    reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
+    notify_socket = reader._spin_condition.local_notify_socket
+    try:
+        writer.wait_until_ready()
+        reader.wait_until_ready()
+
+        writer.enqueue("payload")
+        assert notify_socket.poll(timeout=5000)
+        with mock.patch.object(shm_broadcast, "SHM_NOTIFY_POLL_INTERVAL_S", 0):
+            assert reader.dequeue(timeout=5) == "payload"
+        assert not notify_socket.poll(timeout=0)
+    finally:
+        writer.shutdown()
+        reader.shutdown()
+
+
 def test_acquire_read_releases_slot_when_reader_raises():
     writer = MessageQueue(
         n_reader=1,
@@ -644,6 +727,83 @@ def test_acquire_read_releases_slot_when_reader_raises():
         reader.shutdown()
 
 
+def test_readable_reports_pending_message_without_consuming():
+    writer = MessageQueue(
+        n_reader=1,
+        n_local_reader=1,
+        max_chunk_bytes=1024 * 1024,
+        max_chunks=2,
+    )
+    reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
+    try:
+        writer.wait_until_ready()
+        reader.wait_until_ready()
+
+        assert not reader.readable()
+        writer.enqueue("first")
+        writer.enqueue("second")
+        # Checking readability doesn't consume the message.
+        assert reader.readable()
+        assert reader.readable()
+        assert reader.dequeue(timeout=5) == "first"
+        assert reader.readable()
+        assert reader.dequeue(timeout=5) == "second"
+        assert not reader.readable()
+
+        reader.shutdown()
+        with pytest.raises(RuntimeError, match="cancelled"):
+            reader.readable()
+    finally:
+        writer.shutdown()
+        reader.shutdown()
+
+
+def test_spin_until_readable_returns_on_each_condition():
+    writer = MessageQueue(
+        n_reader=1,
+        n_local_reader=1,
+        max_chunk_bytes=1024 * 1024,
+        max_chunks=2,
+    )
+    reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
+    try:
+        writer.wait_until_ready()
+        reader.wait_until_ready()
+        far_future = time.monotonic() + 60
+
+        # None of these would return before the deadline if the condition failed.
+        reader.spin_until_readable(["input"], far_future)
+        reader.spin_until_readable([], time.monotonic())
+        assert not reader.readable()
+
+        threading.Timer(0.05, writer.enqueue, args=("message",)).start()
+        reader.spin_until_readable([], far_future)
+        assert reader.readable()
+        # Doesn't consume the message.
+        assert reader.dequeue(timeout=5) == "message"
+    finally:
+        writer.shutdown()
+        reader.shutdown()
+
+
+def test_spin_until_readable_sleeps_on_remote_socket():
+    reader = mock.Mock(_is_local_reader=False, _is_remote_reader=True)
+    MessageQueue.spin_until_readable(reader, [], time.monotonic() + 60)
+    reader.remote_socket.poll.assert_called_once_with(
+        timeout=shm_broadcast.REMOTE_POLL_WAIT_MS
+    )
+    reader.buffer.get_metadata.assert_not_called()
+
+
+def test_readable_does_not_wait_on_remote_socket():
+    reader = mock.Mock(
+        shutting_down=False, _is_local_reader=False, _is_remote_reader=True
+    )
+    reader.remote_socket.poll.return_value = 0
+    assert MessageQueue.readable(reader) is False
+    reader.remote_socket.poll.assert_called_once_with(timeout=0)
+
+
 def test_reader_in_reference_cycle_is_collected_without_blocking():
     writer = MessageQueue(
         n_reader=1,
@@ -652,7 +812,7 @@ def test_reader_in_reference_cycle_is_collected_without_blocking():
         max_chunks=1,
     )
     reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
-    reader.cycle = reader
+    reader.cycle = reader  # type: ignore[attr-defined]
     reader_ref = weakref.ref(reader)
     del reader
 
@@ -858,7 +1018,10 @@ def test_remote_subscribe_addr_unique_concurrent_writers(
 def _make_arena(n_reader: int = 2, slot_bytes: int = 4 << 20, n_slots: int = 3):
     """Writer arena plus attached per-reader arenas (same process)."""
     writer = ShmTensorArena(n_reader, slot_bytes, n_slots)
-    readers = [ShmTensorArena(*writer.handle(), reader_rank=i) for i in range(n_reader)]
+    readers = [
+        ShmTensorArena(*writer.handle(), reader_rank=i)  # type: ignore[misc]
+        for i in range(n_reader)
+    ]
     return writer, readers
 
 
@@ -1224,6 +1387,7 @@ def test_tensor_arena_registry_is_weak_and_survives_shutdown():
     handle = writer_mq.export_handle()
     reader_mq = MessageQueue.create_from_handle(handle, rank=0)
 
+    assert reader_mq.tensor_arena is not None
     name = reader_mq.tensor_arena.shared_memory.name
     assert shm_tensor_arena._TENSOR_ARENAS[name] is reader_mq.tensor_arena
 
@@ -1247,6 +1411,7 @@ def test_create_from_handle_tolerates_arena_attach_failure():
     as the sibling `ShmRingBuffer` path."""
     writer_mq = MessageQueue(n_reader=1, n_local_reader=1, enable_shm_tensor_arena=True)
     handle = writer_mq.export_handle()
+    assert handle.tensor_arena_handle is not None
     n_reader, slot_bytes, n_slots, _real_name = handle.tensor_arena_handle
     bogus_handle = dataclasses.replace(
         handle,
@@ -1282,7 +1447,7 @@ def worker_fn_arena_broadcast():
             max_chunk_bytes=8 * 1024 * 1024,
             enable_shm_tensor_arena=True,
         )
-        handles = [message_queue.export_handle()]
+        handles: list[Any] = [message_queue.export_handle()]
         dist.broadcast_object_list(handles, src=writer_rank)
     else:
         handles = [None]

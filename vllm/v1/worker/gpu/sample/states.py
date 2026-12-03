@@ -103,10 +103,14 @@ class SamplingStates:
         apply_min_p(logits, expanded_idx_mapping, self.min_p.gpu)
 
     def get_top_k_top_p(
-        self, expanded_idx_mapping: torch.Tensor, idx_mapping_np: np.ndarray
+        self,
+        expanded_idx_mapping: torch.Tensor,
+        idx_mapping_np: np.ndarray,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        do_top_k = np.any(self.top_k.np[idx_mapping_np] != self.vocab_size)
-        do_top_p = np.any(self.top_p.np[idx_mapping_np] != 1.0)
+        top_k_np = self.top_k.np[idx_mapping_np]
+        top_p_np = self.top_p.np[idx_mapping_np]
+        do_top_k = np.any(top_k_np != self.vocab_size)
+        do_top_p = np.any(top_p_np != 1.0)
         top_k = self.top_k.gpu[expanded_idx_mapping] if do_top_k else None
         top_p = self.top_p.gpu[expanded_idx_mapping] if do_top_p else None
         return top_k, top_p
@@ -121,6 +125,15 @@ class SamplingStates:
         if top_k is None and top_p is None:
             return logits
         return apply_top_k_top_p(logits, top_k, top_p)
+
+    def masks_logits(self, req_idx: int) -> bool:
+        """Whether min-p, top-k or top-p can set some of this request's logits
+        to -inf."""
+        return self.temperature.np[req_idx] != 0.0 and (
+            self.min_p.np[req_idx] != 0.0
+            or self.top_k.np[req_idx] != self.vocab_size
+            or self.top_p.np[req_idx] != 1.0
+        )
 
     def any_greedy(self, idx_mapping_np: np.ndarray) -> bool:
         return bool(np.any(self.temperature.np[idx_mapping_np] == 0.0))
