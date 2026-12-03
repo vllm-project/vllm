@@ -152,10 +152,17 @@ def test_draft_temperature_scale_preserves_greedy_target(
 
 
 @single_gpu_only
+@pytest.mark.parametrize(
+    ("draft_temperature_scale", "temperatures"),
+    [
+        pytest.param(0.5, [0.0, 0.5, 1.0, 1.5], id="half-scale"),
+        pytest.param(1e-40, [0.0, 0.01, 0.01, 0.01], id="minimum-draft-temperature"),
+    ],
+)
 def test_draft_temperature_scale_handles_mixed_target_temperatures(
-    vllm_runner, monkeypatch
+    vllm_runner, monkeypatch, draft_temperature_scale, temperatures
 ):
-    """Identity scaling preserves seeded output; half scaling changes acceptance."""
+    """Identity scaling and the minimum draft temperature preserve seeded output."""
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     model = "Qwen/Qwen3-0.6B"
     prompts = [
@@ -166,11 +173,11 @@ def test_draft_temperature_scale_handles_mixed_target_temperatures(
     ]
     params = [
         SamplingParams(temperature=t, seed=42 + i, max_tokens=32, ignore_eos=True)
-        for i, t in enumerate((0.0, 0.5, 1.0, 1.5))
+        for i, t in enumerate(temperatures)
     ]
     results = []
     acceptance_rates = []
-    for scale in (None, 1.0, 0.5):
+    for scale in (None, 1.0, draft_temperature_scale):
         options = {} if scale is None else {"draft_temperature_scale": scale}
         with vllm_runner(
             model,
@@ -190,8 +197,12 @@ def test_draft_temperature_scale_handles_mixed_target_temperatures(
             acceptance_rates.append(compute_acceptance_rate(runner.llm.get_metrics()))
     assert results[0] == results[1]
     assert acceptance_rates[0] == acceptance_rates[1]
-    assert 0 < acceptance_rates[2] < acceptance_rates[0]
-    assert [p.temperature for p in params] == [0.0, 0.5, 1.0, 1.5]
+    if draft_temperature_scale == 0.5:
+        assert 0 < acceptance_rates[2] < acceptance_rates[0]
+    else:
+        assert results[2] == results[0]
+        assert acceptance_rates[2] == acceptance_rates[0] > 0
+    assert [p.temperature for p in params] == temperatures
 
 
 cases = [

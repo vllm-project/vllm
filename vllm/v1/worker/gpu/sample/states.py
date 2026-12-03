@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import _MAX_TEMP, SamplingParams
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
 from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
@@ -66,7 +66,9 @@ class SamplingStates:
         self.temperature.np[req_idx] = temperature
         if self.draft_temperature is not self.temperature:
             self.draft_temperature.np[req_idx] = (
-                temperature * self.draft_temperature_scale
+                max(temperature * self.draft_temperature_scale, _MAX_TEMP)
+                if temperature != 0.0 and self.draft_temperature_scale != 0.0
+                else 0.0
             )
         self.top_p.np[req_idx] = top_p
         if top_k <= 0 or top_k > self.vocab_size:

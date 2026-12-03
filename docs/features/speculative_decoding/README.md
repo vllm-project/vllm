@@ -185,7 +185,7 @@ only apply to model-based methods such as `draft_model`, `mtp`, `eagle3`, and
 | `parallel_drafting` | `boolean` | `null` | Deprecated and has no effect. `dflash` and `dspark` always draft in parallel, and no other method supports it. |
 | `rejection_sample_method` | `string` | `standard` | `standard`, `synthetic`, `block`, or the lossy `fly` verifier. |
 | `draft_sample_method` | `string` | `greedy` | `greedy` uses target-only acceptance for random requests; `probabilistic` retains the full draft distribution for probability-ratio acceptance. |
-| `draft_temperature_scale` | `float >= 0` | `None` | Scale each request's target temperature for model-based draft proposals: `T_draft = scale * T_target`. Positive scales require `draft_sample_method="probabilistic"`; zero selects greedy drafting. Unset preserves existing behavior. |
+| `draft_temperature_scale` | `float >= 0` | `None` | Scale each request's target temperature for model-based draft proposals: `T_draft = scale * T_target`, with a minimum of `0.01` for positive draft temperatures. Positive scales require `draft_sample_method="probabilistic"`; zero selects greedy drafting. Unset preserves existing behavior. |
 | `synthetic_acceptance_rates` | `list[float]` | `None` | Per-position unconditional acceptance rates for `synthetic` rejection sampling. Each entry in `[0, 1]`; length must equal `num_speculative_tokens`; must be non-increasing. |
 | `synthetic_acceptance_length` | `float` | `None` | Target mean acceptance length for `synthetic`; in `[1, num_speculative_tokens + 1]`. Mutually exclusive with `synthetic_acceptance_rates`. |
 | `fly_window_size` | `integer >= 1` | `min(6, num_speculative_tokens - 1)` | Number of subsequent native acceptance decisions checked by FLy. FLy requires at least two speculative tokens, and the window must be smaller than `num_speculative_tokens`. With `synthetic`, runs FLy's entropy computation without deferring rejections (see [FLy](fly.md#measuring-fly-cost-with-synthetic-acceptance)). |
@@ -270,6 +270,10 @@ This uses `T_draft = 0.5 * T_target`: target temperatures of `0.75` and `1.0`
 produce draft temperatures of `0.375` and `0.5`, respectively. Requests with
 different target temperatures can share a batch, and a greedy target (`T=0`)
 always gets greedy drafts.
+
+After scaling, positive draft temperatures are clamped to at least `0.01`,
+matching regular temperature handling. A zero target temperature or scale still
+selects greedy drafting.
 
 The target continues to use each request's sampling parameters. With lossless
 verification, changing the draft temperature affects acceptance and performance

@@ -55,8 +55,22 @@ def _make_sampler(custom_logits_processors: Sequence[LogitsProcessor] = ()) -> S
     )
 
 
-@pytest.mark.parametrize("scale", [None, 0.0, 0.5, 1.0, 1.5])
-def test_draft_temperature_scale_preserves_target_and_reused_slots(tmp_path, scale):
+@pytest.mark.parametrize(
+    ("scale", "draft_temperatures", "reused_draft_temperatures"),
+    [
+        (None, (0.0, 1.5), (0.5, 1.5)),
+        (0.0, (0.0, 0.0), (0.0, 0.0)),
+        (0.5, (0.0, 0.75), (0.25, 0.75)),
+        (1.0, (0.0, 1.5), (0.5, 1.5)),
+        (1.5, (0.0, 2.25), (0.75, 2.25)),
+        (0.01, (0.0, 0.015), (0.01, 0.015)),
+        pytest.param(1e-40, (0.0, 0.01), (0.01, 0.01), id="tiny-scale"),
+        pytest.param(5e-324, (0.0, 0.01), (0.01, 0.01), id="subnormal-scale"),
+    ],
+)
+def test_draft_temperature_scale_preserves_target_and_reused_slots(
+    tmp_path, scale, draft_temperatures, reused_draft_temperatures
+):
     """Scaling changes only draft temperatures, including when a slot is reused."""
     from transformers import LlamaConfig
 
@@ -94,7 +108,7 @@ def test_draft_temperature_scale_preserves_target_and_reused_slots(tmp_path, sca
     )
     torch.testing.assert_close(
         states.draft_temperature.gpu,
-        torch.tensor([0.0, 1.5], device=DEVICE) * effective_scale,
+        torch.tensor(draft_temperatures, device=DEVICE),
         rtol=0,
         atol=0,
     )
@@ -105,7 +119,7 @@ def test_draft_temperature_scale_preserves_target_and_reused_slots(tmp_path, sca
     )
     torch.testing.assert_close(
         states.draft_temperature.gpu,
-        torch.tensor([0.5, 1.5], device=DEVICE) * effective_scale,
+        torch.tensor(reused_draft_temperatures, device=DEVICE),
         rtol=0,
         atol=0,
     )

@@ -5369,6 +5369,20 @@ def test_invalid_draft_temperature_scale_is_rejected(scale):
         )
 
 
+@pytest.mark.parametrize("draft_sample_method", ["greedy", "probabilistic"])
+@pytest.mark.skip_global_cleanup
+def test_zero_draft_temperature_scale_logs_override(
+    draft_sample_method, draft_temperature_config, caplog_vllm
+):
+    with caplog_vllm.at_level(logging.INFO, logger="vllm"):
+        draft_temperature_config(
+            draft_sample_method=draft_sample_method, draft_temperature_scale=0.0
+        )
+    assert (
+        "draft_temperature_scale=0 selects greedy drafting" in caplog_vllm.text
+    ) == (draft_sample_method == "probabilistic")
+
+
 @pytest.mark.skip_global_cleanup
 def test_positive_draft_temperature_scale_requires_probabilistic_sampling():
     with pytest.raises(ValueError, match="draft_sample_method='probabilistic'"):

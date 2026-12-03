@@ -699,8 +699,10 @@ class SpeculativeConfig:
     `T_draft = draft_temperature_scale * T_target`. Unset preserves existing
     behavior: greedy drafts use argmax and probabilistic drafts inherit the
     target temperature. Positive scales require draft_sample_method='probabilistic';
-    zero selects greedy drafting without caching draft logits. Only valid for
-    model-based speculators. Target sampling parameters are unchanged."""
+    zero selects greedy drafting without caching draft logits. Positive resolved
+    draft temperatures have a minimum of 0.01, matching regular temperatures.
+    Only valid for model-based speculators. Target sampling parameters are
+    unchanged."""
 
     dspark_draft_topk: int | None = Field(default=None, ge=1)
     """For Qwen3 DSpark drafting, evaluate the Markov projection only for the
@@ -1483,6 +1485,11 @@ class SpeculativeConfig:
 
     def __post_init__(self):
         if self.draft_temperature_scale == 0.0:
+            if self.draft_sample_method == "probabilistic":
+                logger.info(
+                    "draft_temperature_scale=0 selects greedy drafting; "
+                    "overriding draft_sample_method='probabilistic'."
+                )
             self.draft_sample_method = "greedy"
         elif (
             self.draft_temperature_scale is not None
