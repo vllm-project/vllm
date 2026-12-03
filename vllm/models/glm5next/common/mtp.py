@@ -29,9 +29,6 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.models.glm5next.nvidia.ops.fused_eh_norm import fused_eh_norm
-from vllm.models.glm5next.nvidia.specialized_decode.runtime import (
-    specialized_decode_config,
-)
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
@@ -48,6 +45,16 @@ from .model import (
 
 if typing.TYPE_CHECKING:
     from ..nvidia.specialized_decode.runtime.draft import SpecializedDraft
+
+# ROCm's specialized decode runs MTP as the target's verify steps and has no draft
+# executor, so the draft layer always takes the stock path there.
+if current_platform.is_rocm():
+
+    def specialized_decode_config(vllm_config: VllmConfig) -> None:
+        return None
+
+else:
+    from ..nvidia.specialized_decode.runtime import specialized_decode_config
 
 
 class Glm5NextMultiTokenPredictorLayer(nn.Module):
