@@ -482,7 +482,7 @@ def test_convert_moe_weights_to_flashinfer_trtllm_block_layout_values(
     num_experts, intermediate, hidden = 3, 256, 256
     # Two W2 experts per chunk: exercises later and ragged chunks.
     monkeypatch.setattr(
-        flashinfer_utils, "_BLOCK_LAYOUT_CHUNK_BYTES", 2 * hidden * intermediate * 2
+        flashinfer_utils, "_IN_PLACE_GATHER_CHUNK_BYTES", 2 * hidden * intermediate * 2
     )
     w13_multiplier = 2 if is_gated_act_gemm else 1
     w13 = torch.randn(

@@ -137,8 +137,8 @@ def rotate_weights_for_fi_trtllm_fp8_per_tensor_moe(
     gemm2_weights.copy_(gather_rows(gemm2_weights, perm2).view(torch.float8_e4m3fn))
 
 
-# Scratch bound for the in-place block layout conversion (at least one expert).
-_BLOCK_LAYOUT_CHUNK_BYTES = 256 << 20
+# Scratch bound for in-place expert gathers (at least one expert per chunk).
+_IN_PLACE_GATHER_CHUNK_BYTES = 256 << 20
 
 
 def convert_moe_weights_to_flashinfer_trtllm_block_layout(
@@ -194,7 +194,7 @@ def convert_moe_weights_to_flashinfer_trtllm_block_layout(
             )
         permute_indices = permute_indices.to(weight.device)
 
-        chunk = max(1, _BLOCK_LAYOUT_CHUNK_BYTES // (rows * cols))
+        chunk = max(1, _IN_PLACE_GATHER_CHUNK_BYTES // (rows * cols))
         for start in range(0, num_experts, chunk):
             part = weight[start : start + chunk]
             part.view(torch.uint8).view(-1).copy_(

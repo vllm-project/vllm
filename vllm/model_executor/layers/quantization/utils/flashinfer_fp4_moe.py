@@ -390,10 +390,8 @@ def prepare_static_weights_for_trtllm_fp4_moe(
         num_elts_per_sf=16,
     )
 
-    # One gather and one interleave over every expert: the interleave takes
+    # One gather and one interleave over every expert; the interleave takes
     # [E, N, K] and lays experts out one after another.
-    gemm1_weights_fp4_shuffled = gather_rows(gemm1_weights_fp4, gemm1_weight_indices)
-    gemm2_weights_fp4_shuffled = gather_rows(gemm2_weights_fp4, gemm2_weight_indices)
     gemm1_scales_fp4_shuffled = (
         nvfp4_block_scale_interleave(
             gather_rows(gemm1_scales_linear_fp4, gemm1_scale_indices)
@@ -408,6 +406,9 @@ def prepare_static_weights_for_trtllm_fp4_moe(
         .reshape(gemm2_scales_linear_fp4.shape)
         .view(torch.float8_e4m3fn)
     )
+    # weights last, so the scale temporaries are freed before they are copied
+    gemm1_weights_fp4_shuffled = gather_rows(gemm1_weights_fp4, gemm1_weight_indices)
+    gemm2_weights_fp4_shuffled = gather_rows(gemm2_weights_fp4, gemm2_weight_indices)
 
     return (
         gemm1_weights_fp4_shuffled,

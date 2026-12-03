@@ -1636,11 +1636,8 @@ def convert_weight_to_mxfp4_moe_kernel_format(
         if w2_bias is not None:
             w2_bias = w2_bias.data.to(torch.float32)
 
-        # Swap w1/w3 and interleave to match TRTLLM SwiGLU convention.
-        # Standard loading gives contiguous [w1/gate, w3/up].
-        # TRTLLM kernel expects interleaved [w3_0, w1_0, w3_1, w1_1, ...].
-        # Interleaved row 2i is w3 row i (loaded row I + i), row 2i + 1 is w1
-        # row i; folded into the shuffle below so each tensor is gathered once.
+        # TRT-LLM SwiGLU wants rows [w3_0, w1_0, w3_1, ...] from loaded [w1, w3];
+        # folded into the shuffle below so each tensor is gathered once.
         rows = torch.arange(intermediate_size, device=w13_weight.device)
         interleave = torch.stack([rows + intermediate_size, rows], dim=1).reshape(-1)
 
