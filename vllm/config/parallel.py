@@ -298,10 +298,6 @@ class ParallelConfig:
     Currently supported by Qwen4Exp on CUDA/ROCm with TP>1 and PP=1 (ignored when TP=1).
     Does not change MoE parallelism. MoE SP may enable HC SP independently of this flag.
     """
-    enable_residual_sp: bool = False
-    """Enable eager residual sequence parallelism for models that support it.
-    The model runner pads eligible batches to a multiple of the TP size.
-    """
     enable_expert_parallel: bool = False
     """Use expert parallelism instead of tensor parallelism for MoE layers."""
     enable_batch_sharded_sampling: bool | None = None

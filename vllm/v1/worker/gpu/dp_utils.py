@@ -7,12 +7,10 @@ from dataclasses import dataclass, replace
 import torch
 import torch.distributed as dist
 
-import vllm.envs as envs
 from vllm.config import ParallelConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.fault_tolerance import ft_tp_barrier_required
 from vllm.distributed.parallel_state import get_dp_group, get_tp_group
-from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
@@ -231,18 +229,6 @@ def sync_cudagraph_and_dp_padding(
     )
 
 
-def _pad_num_tokens_for_residual_sp(
-    num_tokens: int, parallel_config: ParallelConfig | None
-) -> int:
-    if parallel_config is None or not parallel_config.enable_residual_sp:
-        return num_tokens
-    tp_size = parallel_config.tensor_parallel_size
-    min_tokens = envs.VLLM_RESIDUAL_SP_MIN_TOKENS
-    if tp_size == 1 or min_tokens <= 0 or num_tokens < min_tokens:
-        return num_tokens
-    return cdiv(num_tokens, tp_size) * tp_size
-
-
 def dispatch_cg_and_sync_dp(
     cudagraph_manager: CudaGraphManager | None,
     num_reqs: int,
@@ -284,8 +270,8 @@ def dispatch_cg_and_sync_dp(
         need_eager: Force `CUDAGraphMode.NONE` instead of dispatching.
         num_active_loras: Active LoRA count for this rank. Does not need
             cross-rank agreement; it never changes a bucket's token count.
-        parallel_config: Needed for FT coordination, residual-SP padding, and
-            microbatching; callers that use none of these can leave it out.
+        parallel_config: Only needed for FT coordination and to decide whether
+            to microbatch, so callers that do neither can leave it out.
         allow_ubatching: Whether this rank's batch may be split into
             microbatches. Agreed across ranks before it takes effect.
         uniform_decode: Whether this rank's batch is a uniform decode, used
@@ -304,7 +290,6 @@ def dispatch_cg_and_sync_dp(
         dispatch to reuse. It is None when `dp_size` is 1 or no rank has work.
 
     """
-    num_tokens = _pad_num_tokens_for_residual_sp(num_tokens, parallel_config)
     reuse_eager = dp_sync_state is not None and dp_sync_state.eager
 
     if need_eager or reuse_eager:
