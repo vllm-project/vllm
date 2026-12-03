@@ -92,6 +92,23 @@ mknod /dev/nvidia-caps-imex-channels/channel0 c "$major" 0
 
 Check the transport with `UCX_PROTO_INFO=y`: KV reads should show `cuda_ipc`, not `tcp`. Transfers across hosts use RDMA and need no channel: pass `--enable-extensible-kv-cache` to keep the feature on.
 
+#### Intel XPU
+
+The XPU Docker image builds UCX with Level Zero support, so NIXL can move KV cache directly between XPU device memory:
+
+- **Intra-node:** Level Zero IPC (`ze_ipc`), GPU-to-GPU.
+- **Inter-node:** GPUDirect RDMA over InfiniBand/RoCE (e.g. `UCX_TLS=ib,rc,ze_copy`). Without an RDMA NIC, UCX falls back to host staging over TCP.
+
+`ze_ipc` currently requires:
+
+- **Same `ZE_AFFINITY_MASK` for P and D; pick cards with `--device-ids`** (e.g. both `ZE_AFFINITY_MASK=0,1`, P `--device-ids 0`, D `--device-ids 1`). With per-instance masks, D cannot see P's GPU and the copy fails with `0x70000003` (`GET_ZCOPY failed`).
+- **`--cap-add SYS_PTRACE`** (or `--privileged`) in containers. Otherwise: `pidfd_getfd ... Operation not permitted`.
+- **Separate containers on one node:** also `--pid=host` and all participating GPUs mounted. Otherwise: `pidfd_open(<pid>) failed: No such process`.
+
+See [run_xpu_disagg_accuracy_test.sh](../../tests/v1/kv_connector/nixl_integration/run_xpu_disagg_accuracy_test.sh) for a full example.
+
+If these can't be met, set `UCX_TLS=^ze_ipc`: intra-node transfers are then staged through host memory (`ze_copy` + `cma`), which is slower.
+
 ## Basic Usage (on the same host)
 
 ### Producer (Prefiller) Configuration
@@ -164,6 +181,13 @@ NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require
     - Default: 480
     - In bidirectional mode, the decoder caches KV blocks for multi-turn conversations. This TTL controls how long those blocks are held before being released. Unlike the prefiller lease, this TTL is not renewed via heartbeats.
     - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"decoder_kv_blocks_ttl": 600}}'`
+
+- `mamba_checkpoint_backoff` (via `kv_connector_extra_config`): For a prefix-cached Mamba (recurrent) model, stop the prefiller at the last Mamba prefix-cache checkpoint so the decoder caches that state. (Optional)
+    - Default: `false`
+    - Off, P stops at the plain backoff (N-1 for Mamba) and D's steps stay decode-only, but D holds no prefix-cached state for the prompt, so a follow-up turn routed straight to D (conditional P/D) recomputes the whole history.
+    - On, D recomputes the tail past the checkpoint, up to one checkpoint stride, as a prefill chunk inside its decode steps. Turn it on when follow-up turns go straight to D.
+    - P and D must use the same value; in push mode the handshake rejects a mismatch, unless `enforce_handshake_compat` is `false`.
+    - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"mamba_checkpoint_backoff": true}}'`
 
 ## Bidirectional KV Transfer (Multi-turn)
 
@@ -495,6 +519,7 @@ exported when NixlConnector is active:
 | `vllm:nixl_num_failed_notifications` | Counter | Cumulative count of failed notifications (`send_notif`), retained for compatibility. These failures are also included in `vllm:nixl_num_failed_transfers`; do not sum the two counters. |
 | `vllm:nixl_num_kv_expired_reqs` | Counter | Requests whose KV blocks expired on the prefiller before the decoder read them (tracked on the P instance). Kept separate from the failure counters above: KV expiry is an autoscaler/lease-tuning signal, not a transport issue. |
 | `vllm:nixl_num_notifications_after_expiry` | Counter | Completion notifications that arrive for a request that is no longer tracked, usually because its KV lease expired first. Pull connector: counted on P, where it means the decoder may have read blocks that were already reused; each matches a "Potentially invalid KV blocks" error log. Push connector: counted on whichever instance tracks the request as neither a send nor a receive (P after the lease expired, or D after the receive completed or was abandoned); each matches an "Unrecognized request" error log. Counted per notification, not per request: each remote rank notifies separately, so with TP > 1 or heterogeneous TP one late request counts several times, and the value is not comparable to `vllm:nixl_num_kv_expired_reqs`. |
+| `vllm:nixl_num_declined_expired_reads` | Counter | Remote reads the consumer declined because the producer's lease had run out before the read reached it (the blocks may have been recycled); each one is a request that follows `kv_load_failure_policy`. Tracked on the reading instance; the producer-side view is `vllm:nixl_num_kv_expired_reqs`. |
 
 !!! tip
     High `vllm:nixl_num_kv_expired_reqs` indicates that the prefiller's lease

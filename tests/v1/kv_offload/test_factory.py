@@ -5,6 +5,7 @@
 import logging
 import os
 import uuid
+from dataclasses import replace
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -14,6 +15,7 @@ import torch
 from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
+    OffloadingGaugeMetadata,
     OffloadingHistogramMetadata,
     OffloadingManager,
     OffloadingSpec,
@@ -87,6 +89,33 @@ def test_create_cpu_offloading_spec():
     spec = _create_spec()
     assert isinstance(spec, CPUOffloadingSpec)
     assert spec.num_chunks > 0
+
+
+@pytest.mark.parametrize(
+    "spec_name, extra_config",
+    [
+        ("CPUOffloadingSpec", {}),
+        (
+            "SingleArgExternalOffloadingSpec",
+            {"spec_module_path": "tests.v1.kv_offload.test_factory"},
+        ),
+    ],
+)
+def test_spec_rejects_canonical_layout_by_default(spec_name, extra_config):
+    """Specs that don't apply the canonical mapping, including custom ones,
+    would store local pages under canonical names; fail at startup."""
+    with pytest.raises(
+        ValueError, match=f"canonical_layout is not supported by {spec_name}"
+    ):
+        _create_spec(
+            spec_name=spec_name, canonical_layout=True, extra_config=extra_config
+        )
+
+
+def test_tiering_spec_accepts_canonical_layout():
+    spec = _create_spec(spec_name="TieringOffloadingSpec", canonical_layout=True)
+    assert isinstance(spec, TieringOffloadingSpec)
+    assert spec.config.canonical_layout
 
 
 @pytest.mark.parametrize("shared_region", [False, True])
@@ -175,12 +204,11 @@ def test_cpu_config_info_capacity_accounts_for_tensor_parallel_copies(
     assert _capacity_tokens(spec) == spec.num_chunks * tokens_per_block
 
 
-def test_cpu_config_info_capacity_dedups_a_replicated_layout(monkeypatch):
-    """A replicated layout stores one copy, so capacity does not divide by TP.
-
-    Same TP=4 sizing as the test above, which yields 3 slots; deduplicating to a
-    single copy yields 12.
-    """
+@pytest.mark.parametrize(("local_world_size", "chunks"), [(4, 6), (2, 3)])
+def test_cpu_config_info_capacity_dedups_a_replicated_layout(
+    monkeypatch, local_world_size, chunks
+):
+    """One page-aligned copy per host counts against the engine's budget."""
     import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
 
     monkeypatch.setattr(cpu_spec_module.current_platform, "is_cuda_alike", lambda: True)
@@ -190,16 +218,19 @@ def test_cpu_config_info_capacity_dedups_a_replicated_layout(monkeypatch):
     alignment = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     tokens_per_block = 8
     spec = _create_spec(
-        cpu_bytes_to_use=alignment * 12,
-        worker_kv_bytes_per_block=alignment,
+        cpu_bytes_to_use=alignment * 13,
+        worker_kv_bytes_per_block=alignment + 1,
         world_size=4,
+        local_world_size=local_world_size,
         replicated_layout=True,
         groups=(OffloadingGroupConfig(tokens_per_block, ("layer",), 0),),
     )
 
     assert isinstance(spec, CPUOffloadingSpec)
-    assert spec.num_chunks == 12
-    assert _capacity_tokens(spec) == 12 * tokens_per_block
+    assert spec.num_chunks == chunks
+    assert spec.kv_bytes_per_chunk == 2 * alignment
+    assert spec.cpu_info.cpu_kv_cache_size_bytes == 12 * alignment
+    assert _capacity_tokens(spec) == chunks * tokens_per_block
 
 
 def test_cpu_config_info_mirrors_spec_sizing():
@@ -382,8 +413,9 @@ def test_tiering_spec_create_worker_uses_single_slot_for_replicated_layout(monke
         spec_name="TieringOffloadingSpec",
         cpu_bytes_to_use=worker_kv_bytes_per_block * 8,
         worker_kv_bytes_per_block=worker_kv_bytes_per_block,
-        rank=1,
+        rank=3,
         world_size=4,
+        local_world_size=2,
         replicated_layout=True,
     )
     assert isinstance(spec, TieringOffloadingSpec)
@@ -409,22 +441,33 @@ def test_tiering_spec_create_worker_uses_single_slot_for_replicated_layout(monke
 
     assert region_calls[0]["rank"] == 0
     # Workers share the slot, so each pre-faults only its share of the region.
-    assert region_calls[0]["populate_shard"] == (1, 4)
+    assert region_calls[0]["populate_shard"] == (1, 2)
     assert region_calls[0]["kv_bytes_per_chunk"] == worker_kv_bytes_per_block
     assert worker_calls[0]["kv_caches"] is kv_caches
     assert worker_calls[0]["mmap_region"] is region
 
 
-def test_tiering_spec_create_worker_uses_worker_rank_for_sharded_layout(monkeypatch):
+@pytest.mark.parametrize(
+    "rank,replicas,expected_slot",
+    [(1, 1, 1), (3, 4, 0), (3, 2, 1)],
+    ids=["sharded", "fully-replicated", "partially-replicated"],
+)
+def test_tiering_spec_create_worker_uses_correct_population_slot(
+    monkeypatch, rank, replicas, expected_slot
+):
     import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
 
-    spec = _create_spec(
-        spec_name="TieringOffloadingSpec",
-        worker_kv_bytes_per_block=4096,
-        rank=1,
-        world_size=4,
+    config = replace(
+        make_offloading_config(
+            spec_name="TieringOffloadingSpec",
+            worker_kv_bytes_per_block=32768,
+            rank=rank,
+            world_size=4,
+        ),
+        canonical_layout=replicas > 1,
+        canonical_kv_replicas=replicas,
     )
-    assert isinstance(spec, TieringOffloadingSpec)
+    spec = TieringOffloadingSpec(config)
 
     region_calls: list[dict[str, Any]] = []
 
@@ -442,7 +485,9 @@ def test_tiering_spec_create_worker_uses_worker_rank_for_sharded_layout(monkeypa
 
     spec.create_worker(MagicMock())
 
-    assert region_calls[0]["rank"] == 1
+    args = region_calls[0]
+    assert args["rank"] == expected_slot
+    assert (args["rank"] + 1) * args["cpu_page_size"] <= args["kv_bytes_per_chunk"]
     assert region_calls[0]["populate_shard"] is None
 
 
@@ -491,6 +536,26 @@ def test_tiering_spec_warns_when_secondary_tiers_are_topology_bound(
         and record.levelno == logging.WARNING
     ]
     assert len(warnings) == int(warns)
+
+
+@pytest.mark.parametrize(
+    ("cuda", "xpu", "expected"),
+    [(True, False, True), (False, True, True), (False, False, False)],
+    ids=["cuda", "xpu", "other"],
+)
+def test_cpu_spec_async_init_platform_gate(
+    monkeypatch, cuda: bool, xpu: bool, expected: bool
+):
+    # async_init is honored on CUDA and XPU, and falls back to a synchronous
+    # setup elsewhere.
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
+
+    monkeypatch.setattr(cpu_spec_module.current_platform, "is_cuda", lambda: cuda)
+    monkeypatch.setattr(cpu_spec_module.current_platform, "is_xpu", lambda: xpu)
+    spec = _create_spec(extra_config={"async_init": True})
+
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.async_init is expected
 
 
 @pytest.mark.parametrize("world_size", [2, 4, 8])
@@ -698,6 +763,7 @@ def test_cpu_spec_create_worker_skips_mmap_for_empty_cache(monkeypatch):
     [
         (True, 1, 5, 4, 4, "test-engine", False),
         (True, 0, 0, 4, 4, "test-engine", False),
+        (True, 3, 1, 4, 2, "test-engine", False),
         (False, 1, 5, 4, 4, "test-engine_1", False),
         (False, 0, 5, 4, 4, "test-engine_0", False),
         (False, 3, 6, 4, 4, "test-engine_3", False),
@@ -759,7 +825,7 @@ def test_cpu_spec_create_worker_region_assignment(
     assert region_calls[0]["engine_id"] == expected_engine_id
     assert region_calls[0]["rank"] == 0
     assert region_calls[0]["populate_shard"] == (
-        (rank, world_size) if replicated_layout else None
+        (rank % local_world_size, local_world_size) if replicated_layout else None
     )
     assert region_calls[0]["private"] is not replicated_layout
     if replicated_layout:
@@ -882,6 +948,21 @@ def test_build_metric_definitions_returns_counter_at_threshold():
     metrics = spec_cls.build_metric_definitions(extra_config)
 
     assert CPUOffloadingMetrics.STORES_SKIPPED in metrics
+
+
+def test_build_metric_definitions_retention_gauges():
+    from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
+
+    spec_cls = OffloadingSpecFactory.get_spec_cls({"spec_name": "CPUOffloadingSpec"})
+    metrics = spec_cls.build_metric_definitions({})
+
+    for name in (
+        CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC,
+        CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC,
+    ):
+        metadata = metrics[name]
+        assert isinstance(metadata, OffloadingGaugeMetadata)
+        assert metadata.documentation
 
 
 @pytest.mark.parametrize(

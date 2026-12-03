@@ -86,6 +86,11 @@ def async_tensor_h2d(
 ) -> torch.Tensor:
     if isinstance(data, np.ndarray):
         data = torch.from_numpy(data)
+        if out is None:
+            # Triton specializes on pointer alignment, so a tensor aliasing a
+            # numpy view recompiles the first time a batch arrives unaligned.
+            # Torch allocations are always aligned, so warmup stays valid.
+            return data.to(dtype=dtype, copy=True)
     if not isinstance(data, torch.Tensor):
         data = torch.tensor(data, dtype=dtype, device="cpu")
     elif out is None:
@@ -99,15 +104,7 @@ if HAS_TRITON:
     # Patch model runner APIs used by the Triton CPU runner.
     import vllm.v1.worker.cpu.buffer_utils as cpu_buffer_utils
     import vllm.v1.worker.gpu.buffer_utils as gpu_buffer_utils
-    import vllm.v1.worker.gpu.sample.penalties as gpu_penalties
-    import vllm.v1.worker.gpu.structured_outputs as gpu_structured_outputs
     from vllm.triton_utils import tl
 
     gpu_buffer_utils.UvaBuffer = cpu_buffer_utils.UvaBuffer
-
-    # triton-cpu lowers the bitmask unpack in these kernels to IR quadratic in
-    # the block size: ~70 s per cold compile at 8192, ~2 s at 1024, at no
-    # runtime cost.
-    gpu_penalties.PENALTIES_BLOCK_SIZE = 1024
-    gpu_structured_outputs.GRAMMAR_BITMASK_BLOCK_SIZE = 1024
     tl.debug_barrier = noop
