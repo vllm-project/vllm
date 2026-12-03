@@ -1,4 +1,88 @@
-# Lane po-2025:vllm — instructions du siège (FrogNano-4B, tier mini)
+# Lane po-2025:vllm — instructions du siège (tier mini : SenseNova-Loop-9B depuis le 03/12)
+
+## Migration du 03/12/2026 — SenseNova-Loop-9B-AWQ remplace FrogNano-4B
+
+**Décision par règle pré-enregistrée, pas par impression.** Règle v2 figée le 03/12 ~01:30Z
+**avant** la lecture du premier score candidat : chaque passe candidate ≥ moyenne de
+l'incumbent, gain moyen ≥ +5 items sur 91 (oracles exécutables), test de signe exact poolé
+p ≤ 0,05, deux passes minimum ; portes d'usage ≥ 20 tok/s mono-flux, ≥ 100 tok/s à N=8, ≤ 5 %
+d'items coupés.
+
+| Modèle | Passes (v2) | Moyenne | Gain | Signe poolé | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| **SenseNova-Loop-9B** (thinking) | 85 / 87 / 85 / 80 | **84,2** | **+8,2** | +49/−20, **p = 0,00064** | **ADOPTÉ** |
+| MiMo-V2.6-9B (thinking) | 82 / 79 / 76 / 77 | 78,5 | +2,5 | p = 0,54 | rejeté |
+| Bielik-11B-v3.2 | 71 | — | −5 | p = 0,031 contre | rejeté |
+| FrogNano-4B (incumbent) | 81 / 75 / 78 / 74 / 74 / 74 | 76,0 | — | plancher de bruit 7 | référence |
+
+**Y rester** : nouveau profil `mini-sensenova-9b-po2025.yml`, image
+`vllm-openai-v0320-sensenova:v1` (overlay **reproductible** dans
+`configs/docker/overlay_v0320_sensenova/`, base épinglée par digest = le `v0.32.0` déjà
+servi), checkpoint `C:\Users\jsboi\.cache\myia-checkpoints\sensenova-awq-92509028`
+(préserve, preuve SHA-256 dans `.tmp/sensenova-move-proof-20261129.md`).
+**Rollback armé** : `docker compose -f mini-sensenova-9b-po2025.yml --env-file myia_vllm/.env down`
+puis `… -f mini-frognano-4b-po2025.yml … up -d` (conteneur et volumes FrogNano conservés).
+**Alias servis** : `sensenova-9b`, `mini`, **`frognano-4b`** — les quatre presets flotte
+`mini-*` référencent ce dernier par son nom ; ils ne cassent pas à la bascule. À repointer
+vers `sensenova-9b` quand roo-extensions l'aura décidé.
+**Thinking ON par défaut — deuxième mesure du 03/12, qui corrige le réglage de 06:20Z.** C'est
+le défaut du template vendeur (`chat_template.jinja:149` ne code que la branche `false`) et le
+**seul** mode où SenseNova bat FrogNano :
+
+| Bras (91 items à oracle exécutable, règle v2) | Passes | Moyenne | Gain vs 76,0 | Signe poolé |
+| --- | --- | --- | --- | --- |
+| thinking **OFF**, `max_tokens` 2048 (le réglage servi de 06:20Z à 07:31Z) | 72 / 74 | 73,0 | **−3,0** | — (français 0,50 contre 0,76) |
+| thinking **ON**, `max_tokens` 2048 (= budget des presets `mini-*`) | 84 / 83 / 85 / 82 | 83,5 | **+7,5** | +49/−23, p = 0,0029 |
+| thinking ON, `max_tokens` 16384 (bras d'adoption) | 85 / 87 / 85 / 80 | 84,2 | +8,2 | p = 0,00064 |
+
+Le mode servi entre 06:20Z et 07:31Z ne rapportait donc **rien** : à 2048 tokens le
+raisonnement était coupé et `content` revenait vide. **Coût mesuré du raisonnement**
+(364 items) : médiane **178 tokens** par item, latence médiane **5,4 s** contre 2,4 s sans
+thinking ; **1,6 %** des items (6/364) partent en raisonnement long et sont coupés à 2048
+(`finish_reason=length`, `content` vide, le raisonnement est dans `reasoning`). Un plafond
+client de **4096** en supprime l'essentiel — demandé à roo-extensions pour les presets
+`mini-*`, qui sont à 2048. Un consommateur qui veut la réponse sans délibération l'obtient
+**par requête** : `chat_template_kwargs: {"enable_thinking": false}` (champ de **PREMIER**
+niveau). Sampling par défaut = celui du bras mesuré (`temperature 1.0, top_p 0.95, top_k 20`).
+Capacité mesurée : **43,9 tok/s mono-flux, 282,3 tok/s agrégés à N=8**, TTFT médian 0,87 s,
+VRAM max **14 819 MiB**, 78 °C, 0 erreur, 0 fuite de balise de raisonnement, KV 150 175
+tokens à gpu-util 0,85.
+**Preuve de bout en bout à la bascule** (VÉRIFIÉ, 07:31Z) : génération réelle sans kwarg →
+raisonnement 404 caractères **et** `content` non vide en 3,0 s ; opt-out par requête →
+0 raisonnement, 0,5 s ; appel d'outil `get_weather {"city":"Paris"}` parsé avec thinking ;
+puis un preset flotte `mini-summarizer` servi localement — delta de compteurs moteur
+**586 / 72 tokens exactement** égaux à l'`usage` rapporté par sk-agent, +1 `request_success`.
+⚠ Le mini **duplique une entrée** dans une liste (le `f10` sorti deux fois pour 3 items) :
+tout consommateur recompte, ne fait pas confiance au compte annoncé.
+
+### Suite du 03/12 (après la bascule) — trois faits à connaître
+
+- **Les arrêts de la VM WSL ont une cause nommée (03/12), et ce n'est pas une panne.** Le journal
+  `commit-pressure` en note trois (01:03:47Z, 01:58:48Z, 06:28:46Z). **Les 2ᵉ et 3ᵉ sont l'œuvre de la
+  garde de famine mémoire de la machine**, qui journalise elle-même son geste dans
+  `C:\ProgramData\maint-scripts\logs\guard_commit_famine.log` : mémoire **disponible** sous ~3 Go
+  pendant deux passes consécutives (cadence ~13 s) sans coupable dans sa liste de tuables ⇒
+  `wsl --shutdown` puis relance de Docker Desktop (runners et claudish coupés ~5 min, backstop de la
+  garde de logon). Les deux arrêts sont datés **36 s et 56 s** après ses propres captures de
+  forensique. Le 1ᵉʳ (01:03Z) n'a **pas** cette signature : cause non établie. Conséquence
+  opérationnelle : **avant une fenêtre de boot, mesurer la mémoire DISPONIBLE** (seuil ~3 Go), pas le
+  seul pourcentage de commit — à 72 % de commit on peut n'avoir que 2,9 Go d'utilisable, et la garde
+  ne regarde pas le pourcentage. État courant VÉRIFIÉ : `StartedAt 07:31:09Z`, boot **3 min 11 s**,
+  `Application startup complete` 07:34:31Z, **KV 150 175 tokens identique** au boot précédent,
+  0 erreur, `RestartCount=0`, générations réelles. Ce boot-là a été précédé de la vérification
+  (6,5 Go disponibles) et suivi d'un échantillonnage mémoire continu (5 s, 96 prises) :
+  **minimum 6,96 Go disponibles, commit max 76,7 %, aucun arrêt de VM** — marge de 2,3× sur le
+  seuil de la garde. Fichier `.tmp/boot-memsample-20261203.txt` (non suivi). Les conteneurs
+  reviennent seuls après un arrêt de VM
+  (`unless-stopped`). **Piège de lecture** : `RestartCount=0` ne prouve rien après un arrêt de
+  moteur, et les lignes d'un boot antérieur disparaissent de `docker logs`.
+- **Drafter MTP : piste fermée, ce n'est pas un paramètre.** L'implémentation servie (= PR amont
+  [vllm#64832](https://github.com/vllm-project/vllm/pull/64832), toujours ouverte) **lève `ValueError`
+  dès que `speculative_config` est renseigné** (`sensenova_loop.py:194-206`) et saute les poids `mtp.` ;
+  la fiche modèle annonce le MTP **sans réglage de lancement** ; le checkpoint local n'a pas `mtp/`.
+  Détail et conditions de réouverture : mémoire `reference-sensenova-mtp-drafter-status`.
+- **Cron vigie ramené à 8 h** (décision user du 30/10) : il tournait à 5 h parce que le texte de
+  `.claude/commands/vigie.md` portait encore l'ancienne cadence ; les deux sont alignés.
 
 ## Identité
 
@@ -40,10 +124,12 @@
 - **Cron vigie siège : 8 h à :17** (`17 */8 * * *`, session-only — CronList
   d'abord, réarmer si absent après un reboot ; le prompt du cron porte la
   check-list complète). Cadence relevée de 4 h à **5 h** par le user le 29/10
-  après le reboot de po-2025 (mesure #207), puis portée à **8 h** par le user
-  le 30/10 (cron `5a547920`, remplaçant `b3ccfc28` 5 h ; prochain tir 16:47
-  locale). **Le cron est session-only : il meurt avec la session** — le
-  re-armement après reboot est une action de la session, pas du système.
+  après le reboot de po-2025 (mesure #207), puis portée à **8 h** le 30/10.
+  Cron courant au 03/12 : **`48ce8243`, un seul** (les précédents
+  `5a547920`/`b3ccfc28` sont morts avec leur session) — un doublon se supprime
+  dans la session qui le porte, on ne laisse jamais deux tireurs. **Le cron est
+  session-only : il meurt avec la session** — le re-armement après reboot est
+  une action de la session, pas du système.
 - **Un `/health` 200 ne prouve pas la vivacité du moteur** (30/10, instance
   recréée) : entre **05:03Z et 09:04Z** le GPU est resté à **100 % / 55-56 °C
   / 66 W** alors que **zéro** requête n'atteignait le moteur (dernier POST
@@ -77,7 +163,10 @@
   Le logger user-level est **gardé volontairement** : il logue
   `engine=up`/`max24h`/util%, que le gouverneur ne logue pas. Scripts :
   `scripts/gpu-thermal-{logger,governor}-po2025.ps1`.
-- **Thinking DÉSACTIVÉ PAR DÉFAUT depuis le 08/10 après-midi**
+- **⚠ HISTORIQUE FrogNano (superseded le 03/12 par le tableau du haut : SenseNova est servi
+  avec thinking ON, seul mode où il bat l'incumbent).** Cette entrée garde la raison du
+  réglage FrogNano et sa mesure.
+  **Thinking DÉSACTIVÉ PAR DÉFAUT depuis le 08/10 après-midi**
   (`--default-chat-template-kwargs '{"enable_thinking": false}'`) — correction
   d'**utilité**, pas de performance : le tier mini sert du travail mécanique, le
   raisonnement y est un coût pur. **Mesuré AVANT correctif**, même question et
@@ -106,7 +195,10 @@
   83 °C en banc, 85 °C à vide en avril). Chaque fenêtre de charge est
   **annoncée sur workspace-vllm avant le geste**, effets de bord compris.
 2. **Le hub claudish (même machine) est prioritaire** CPU/RAM — moteur plafonné
-  (OMP_NUM_THREADS=4, mem limit, gpu-util ≤0.80), RAM libre hôte ≥ ~4 Go.
+  (OMP_NUM_THREADS=4, mem limit 14 Go, RAM **disponible** hôte ≥ ~3 Go : c'est le seuil
+  de la garde de famine, pas un confort). gpu-util : 0.80 valait pour le 4B ; **0.85
+  assumé pour le 9B**, mesuré à N=8 à 14 819 MiB sur 16 384 et **78 °C** — sous le seuil
+  thermique de 85 °C et sous les 12/16 Gio de la vigie, gouverneur en place.
 3. **Clés dans `myia_vllm/.env` (gitignored) — JAMAIS dans un commit, dashboard
   ou DM** ; distribution par DM privé autodestructif uniquement.
 4. Jamais de restart Docker automatisé sans cadre user ; jamais de suppression
@@ -118,9 +210,13 @@
 
 ## Documents & chemins du siège
 
-- Profil canonique : `configs/docker/profiles/mini-frognano-4b-po2025.yml`
-  (= le modèle **NVFP4** en production ; contrat + mesures + rollback en
-  en-tête — le lire avant tout geste). Rollback armé :
+- **Profil canonique depuis le 03/12 : `configs/docker/profiles/mini-sensenova-9b-po2025.yml`**
+  (SenseNova-Loop-9B-AWQ ; verdict, alias, piège du thinking et rollback en en-tête — le
+  lire avant tout geste). Overlay image : `configs/docker/overlay_v0320_sensenova/`.
+- Profil FrogNano (production du 08/10 au 03/12, **rollback armé**) :
+  `configs/docker/profiles/mini-frognano-4b-po2025.yml`
+  (= le modèle **NVFP4** ; contrat + mesures + rollback en
+  en-tête — le lire avant tout geste). Son propre rollback :
   `…-bf16-rollback.yml` (même `container_name`, même volume de cache).
 - Essai qui a mené à la promotion : `_iteration_log/nvfp4_trial_po2025/`
   (NOTES.md + rapports de porte + réponses A/B versionnés).
