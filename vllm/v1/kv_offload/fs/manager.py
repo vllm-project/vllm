@@ -3,7 +3,7 @@
 """Scheduler-side manager for direct device <-> filesystem offloading."""
 
 from collections import OrderedDict
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 
 from typing_extensions import override
 
@@ -17,6 +17,8 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     RequestOffloadingContext,
     ScheduleEndContext,
+    StepEndContext,
+    StepResult,
     StoreTrigger,
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
@@ -78,10 +80,15 @@ class FSOffloadingManager(OffloadingManager):
         return LookupResult.HIT
 
     @override
-    def get_load_source(
-        self, key: OffloadKey, req_context: ReqContext
-    ) -> CacheHitSource:
-        return CacheHitSource.DISK
+    def commit_hits(
+        self, keys: Collection[OffloadKey], req_context: ReqContext
+    ) -> Mapping[OffloadKey, CacheHitSource] | None:
+        # Nothing to pin, and the bounded index may already have dropped a key
+        # the lookup just found: trust the lookup, as a missing file fails the
+        # load like any other read error.
+        if not keys:
+            return None
+        return dict.fromkeys(keys, CacheHitSource.DISK)
 
     @override
     def prepare_load(
@@ -108,7 +115,6 @@ class FSOffloadingManager(OffloadingManager):
             evicted_keys=[],
         )
 
-    @override
     def complete_store(
         self,
         keys: Collection[OffloadKey],
@@ -125,8 +131,21 @@ class FSOffloadingManager(OffloadingManager):
             self._fs_lookup.mark_present(keys)
 
     @override
-    def on_schedule_end(self, context: ScheduleEndContext) -> None:
+    def on_step_end(self, context: StepEndContext) -> StepResult:
+        for transfer in context.transfers:
+            if transfer.trigger is not None:
+                self.complete_store(
+                    transfer.keys,
+                    transfer.req_context,
+                    trigger=transfer.trigger,
+                    success=transfer.success,
+                )
+        return StepResult()
+
+    @override
+    def on_schedule_end(self, context: ScheduleEndContext) -> bool:
         self._fs_lookup.flush()
+        return False
 
     @override
     def on_request_finished(self, req_context: ReqContext) -> None:

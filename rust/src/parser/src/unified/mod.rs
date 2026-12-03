@@ -6,6 +6,7 @@
 mod beam;
 mod combined;
 mod gemma4;
+mod harmony;
 mod hf;
 mod hy;
 mod inkling;
@@ -15,6 +16,7 @@ mod muse;
 pub use beam::BeamUnifiedParser;
 pub use combined::CombinedParser;
 pub use gemma4::Gemma4UnifiedParser;
+pub use harmony::HarmonyUnifiedParser;
 pub use hf::{HfPosition, HfTemplateError, HfUnifiedParser, ResponseTemplate};
 pub use hy::{HyV3UnifiedParser, HyV4UnifiedParser};
 pub use inkling::InklingUnifiedParser;
@@ -27,7 +29,7 @@ use vllm_tokenizer::{DecodedText, DynTokenizer};
 use crate::output_grammar::{self, BuiltOutputGrammar, OutputGrammarContext, ToolStrictLevel};
 use crate::reasoning::ReasoningError;
 use crate::tool::{Tool, ToolCallDelta, ToolParserError, ToolParserEvent, ToolParserOutput};
-use crate::utils::SpecialToken;
+use crate::utils::MarkerToken;
 
 /// Result alias for unified parser operations.
 pub type Result<T> = std::result::Result<T, UnifiedParserError>;
@@ -323,9 +325,9 @@ fn token_id(tokenizer: &dyn vllm_tokenizer::Tokenizer, token: &str) -> Result<u3
     })
 }
 
-/// Resolves `token` to a [`SpecialToken`], or an error if it's not found.
-fn special_token(tokenizer: &dyn vllm_tokenizer::Tokenizer, token: &str) -> Result<SpecialToken> {
-    Ok(SpecialToken {
+/// Resolves `token` to a [`MarkerToken`], or an error if it's not found.
+fn marker_token(tokenizer: &dyn vllm_tokenizer::Tokenizer, token: &str) -> Result<MarkerToken> {
+    Ok(MarkerToken {
         id: token_id(tokenizer, token)?,
         text: token.to_string(),
     })
