@@ -18,6 +18,9 @@ from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointBuilder,
     MambaPrefillCheckpointMetadata,
 )
+from vllm.model_executor.layers.mamba.kda_checkpoint import (
+    FLASHINFER_KDA_CHECKPOINT_ALIGNMENT,
+)
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     get_replayssm_align_block_size,
 )
@@ -43,24 +46,29 @@ FLASHINFER_GDN_CHECKPOINT_ALIGNMENT = 64
 
 
 def plan_flashinfer_checkpoints(
-    offsets: list[int], query_lens: list[int]
+    offsets: list[int],
+    query_lens: list[int],
+    *,
+    always_return_slots: bool = False,
 ) -> tuple[int, list[int], list[int], list[int] | None]:
-    """Lay out internal checkpoints as FlashInfer GDN prefill emits them.
+    """Lay out internal checkpoints as FlashInfer prefill kernels emit them.
 
     The interval (gcd of the offsets) can emit states no row uses; `slots`
-    skips writing them. Slots rule out FlashInfer's CP route, so they are
-    returned only when needed.
+    skips writing them. Slots rule out GDN's CP route, so they are returned
+    only when needed unless `always_return_slots` is set.
 
     Args:
         offsets: Checkpoint offset into each checkpoint row's query, 0 for
             none. The last `len(query_lens)` rows are the prefill kernel's.
         query_lens: Query length of each sequence the prefill kernel runs.
+        always_return_slots: Always return `slots` even when every emitted
+            state is used (required by FlashInfer's CuTe DSL KDA kernel).
 
     Returns:
         `(every_n_tokens, cu_starts, rows, slots)`: the interval, cumulative
         per-sequence counts of emitted states, each checkpoint row's buffer
         row, and each emitted state's buffer row (-1: skipped), or None when
-        every emitted state is used.
+        every emitted state is used and `always_return_slots` is False.
 
     """
     every_n_tokens = math.gcd(*offsets)
@@ -76,7 +84,12 @@ def plan_flashinfer_checkpoints(
             slots[cu_starts[i] + offset // every_n_tokens - 1] = num_used
             rows[first + i] = num_used
             num_used += 1
-    return every_n_tokens, cu_starts, rows, slots if -1 in slots else None
+    return (
+        every_n_tokens,
+        cu_starts,
+        rows,
+        slots if always_return_slots or -1 in slots else None,
+    )
 
 
 @dataclass(slots=True)
@@ -88,6 +101,31 @@ class GDNFlashInferCheckpointPlan:
     rows: torch.Tensor
     # Per emitted state, its buffer row or -1 (skipped).
     slots: torch.Tensor | None
+
+
+def build_flashinfer_kda_checkpoint_plan(
+    checkpoint: MambaPrefillCheckpointMetadata,
+    device: torch.device,
+) -> GDNFlashInferCheckpointPlan:
+    """Build the FlashInfer CuTe DSL KDA checkpoint plan for all non-spec rows.
+
+    CuTe DSL KDA requires int64 `checkpoint_cu_starts` and non-None int32
+    `checkpoint_state_indices` to use completed-boundary (`floor(seq_len / N)`)
+    indexing excluding the initial state.
+    """
+    assert checkpoint.offsets is not None and checkpoint.query_lens is not None
+    every_n_tokens, cu_starts, rows, slots = plan_flashinfer_checkpoints(
+        checkpoint.offsets, checkpoint.query_lens, always_return_slots=True
+    )
+    assert slots is not None
+    rows_and_slots = async_tensor_h2d(rows + slots, device, torch.int32)
+    return GDNFlashInferCheckpointPlan(
+        every_n_tokens=every_n_tokens,
+        num_checkpoints=sum(1 for offset in checkpoint.offsets if offset),
+        cu_starts=async_tensor_h2d(cu_starts, device, torch.int64),
+        rows=rows_and_slots[: len(rows)],
+        slots=rows_and_slots[len(rows) :],
+    )
 
 
 class GDNAttentionBackend(AttentionBackend):
@@ -206,11 +244,17 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         ]
         _, self.gdn_prefill_backend = _resolve_gdn_prefill_backend(vllm_config)
         self._check_chunk_metadata_override(type(self), self.gdn_prefill_backend)
-        # Only the Qwen GDN layer opts in on FlashInfer; KDA layers sharing this
-        # backend export checkpoints their own way.
         checkpoint_alignment = self.checkpoint_alignment
+        additional_config = vllm_config.additional_config
+        self.plan_flashinfer_kda_checkpoints = (
+            isinstance(additional_config, dict)
+            and additional_config.get("kda_prefill_backend") == "flashinfer"
+            and checkpoint_alignment is not None
+            and checkpoint_alignment % FLASHINFER_KDA_CHECKPOINT_ALIGNMENT == 0
+        )
         self.plan_flashinfer_checkpoints = (
-            self.gdn_prefill_backend == "flashinfer"
+            not self.plan_flashinfer_kda_checkpoints
+            and self.gdn_prefill_backend == "flashinfer"
             and checkpoint_alignment is not None
             and checkpoint_alignment % FLASHINFER_GDN_CHECKPOINT_ALIGNMENT == 0
         )
@@ -660,7 +704,11 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 )
 
         flashinfer_checkpoint_plan: GDNFlashInferCheckpointPlan | None = None
-        if checkpoint is not None and self.plan_flashinfer_checkpoints:
+        if checkpoint is not None and self.plan_flashinfer_kda_checkpoints:
+            flashinfer_checkpoint_plan = build_flashinfer_kda_checkpoint_plan(
+                checkpoint, query_start_loc.device
+            )
+        elif checkpoint is not None and self.plan_flashinfer_checkpoints:
             assert checkpoint.offsets is not None
             assert checkpoint.query_lens is not None
             # The prefill kernel runs the trailing checkpoint rows.

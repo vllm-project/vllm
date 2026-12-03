@@ -4,7 +4,7 @@ meta:
   provider: "Jina AI"
   description: "Jina AI's fifth-gen multilingual text embedding model (677M, Qwen3-0.6B-Base) with task-specific LoRA adapters for retrieval, text-matching, classification, and clustering."
   date_added: 2026-05-09
-  date_updated: 2026-05-09
+  date_updated: 2026-11-30
   tasks:
     - embedding
   performance_headline: "71.7 MTEB English v2 / 67.7 MMTEB at <1B params, 119+ languages, 32K context"
@@ -19,7 +19,6 @@ model:
   active_parameters: "0.7B"
   context_length: 32768
   base_args:
-    - "--trust-remote-code"
     - "--runner"
     - "pooling"
   base_env: {}
@@ -75,8 +74,7 @@ guide: |
   contrastive losses, it produces 1024-dim embeddings that stay robust under
   truncation (Matryoshka dims: 32–1024) and binary quantization.
 
-  vLLM support landed in [PR #39575](https://github.com/vllm-project/vllm/pull/39575)
-  via the `JinaEmbeddingsV5Model` architecture and the `--runner pooling` API.
+  vLLM serves it as a standard `Qwen3Model` embedding model with the `--runner pooling` API.
 
   ### Task-specific adapters
 
@@ -112,7 +110,6 @@ guide: |
 
   ```bash
   vllm serve jinaai/jina-embeddings-v5-text-small-retrieval \
-    --trust-remote-code \
     --runner pooling \
     --host 0.0.0.0 --port 8000
   ```
@@ -120,21 +117,25 @@ guide: |
   Swap the model id for `-text-matching`, `-classification`, or `-clustering` to
   serve the corresponding task — or just toggle the **Variant** pill above.
 
-  ### Alternative: base repo + `--hf-overrides`
+  ### Alternative: base repo + LoRA adapters
 
-  If you'd rather download a single checkpoint and switch tasks at startup, serve
-  the base `jinaai/jina-embeddings-v5-text-small` repo and pass the task via
-  `--hf-overrides`:
+  To serve all four tasks from one instance, download the base repo and load its
+  adapters with vLLM's LoRA support. The task is then selected per request with the
+  `model` field (e.g. `"model": "retrieval"`). This requires the base repo's
+  `config.json` to declare `Qwen3Model` in `architectures`, so until
+  [jina-embeddings-v5-text-small#23](https://huggingface.co/jinaai/jina-embeddings-v5-text-small/discussions/23)
+  is merged, download it from that PR with `--revision refs/pr/23`:
 
   ```bash
-  vllm serve jinaai/jina-embeddings-v5-text-small \
-    --trust-remote-code \
+  hf download jinaai/jina-embeddings-v5-text-small --revision refs/pr/23 --local-dir jina-v5-small
+  vllm serve jina-v5-small \
     --runner pooling \
-    --hf-overrides '{"jina_task": "retrieval"}'
+    --enable-lora --max-lora-rank 32 \
+    --lora-modules retrieval=jina-v5-small/adapters/retrieval \
+                   text-matching=jina-v5-small/adapters/text-matching \
+                   classification=jina-v5-small/adapters/classification \
+                   clustering=jina-v5-small/adapters/clustering
   ```
-
-  Allowed values: `retrieval`, `text-matching`, `classification`, `clustering`.
-  This loads the base weights and merges the requested adapter at startup.
 
   ## Client usage
 
