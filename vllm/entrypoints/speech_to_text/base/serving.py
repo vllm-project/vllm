@@ -31,6 +31,9 @@ from vllm.inputs import EncoderDecoderInput, EngineInput
 from vllm.logger import init_logger
 from vllm.logprobs import FlatLogprobs, Logprob
 from vllm.model_executor.models import SupportsTranscription
+from vllm.model_executor.models.ming_v3_asr_logits_processor import (
+    NoRepeatNGramLogitsProcessor,
+)
 from vllm.multimodal.audio import AudioResampler, get_audio_duration, split_audio
 from vllm.multimodal.media.audio import load_audio
 from vllm.outputs import RequestOutput
@@ -41,6 +44,7 @@ from vllm.tokenizers import get_tokenizer
 from vllm.utils.async_utils import make_async_with_semaphore, merge_async_iterators
 
 from ..transcription.protocol import (
+    TranscriptionRequest,
     TranscriptionResponse,
     TranscriptionResponseDiarized,
     TranscriptionResponseStreamChoice,
@@ -162,6 +166,13 @@ class SpeechToTextBaseServing(GenerateBaseServing):
 
     def shutdown(self) -> None:
         self._preprocess_executor.shutdown(wait=False)
+
+    @cached_property
+    def _no_repeat_ngram_processor_enabled(self) -> bool:
+        processor = NoRepeatNGramLogitsProcessor
+        name = f"{processor.__module__}:{processor.__name__}"
+        configured = self.model_config.logits_processors or ()
+        return name in configured or processor in configured
 
     def _decode_and_chunk_speech(
         self,
@@ -443,6 +454,18 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             return self.create_error_response(
                 "Streaming is not currently supported with beam search"
             )
+        if isinstance(request, TranscriptionRequest) and request.no_repeat_ngram_size:
+            if request.use_beam_search:
+                return self.create_error_response(
+                    "no_repeat_ngram_size requires standard sampling.",
+                    param="no_repeat_ngram_size",
+                )
+            if not self._no_repeat_ngram_processor_enabled:
+                return self.create_error_response(
+                    "no_repeat_ngram_size requires the server to register "
+                    "NoRepeatNGramLogitsProcessor.",
+                    param="no_repeat_ngram_size",
+                )
 
         error_check_ret = await self._check_model(request)
         if error_check_ret is not None:

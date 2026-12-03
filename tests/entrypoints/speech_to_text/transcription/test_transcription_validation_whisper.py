@@ -131,6 +131,15 @@ async def test_bad_requests(mary_had_lamb, whisper_client):
             model=MODEL_NAME, file=mary_had_lamb, language="hh", temperature=0.0
         )
 
+    mary_had_lamb.seek(0)
+    with pytest.raises(openai.BadRequestError, match="NoRepeatNGramLogitsProcessor"):
+        await whisper_client.audio.transcriptions.create(
+            model=MODEL_NAME,
+            file=mary_had_lamb,
+            language="en",
+            extra_body={"no_repeat_ngram_size": 3},
+        )
+
 
 @pytest.mark.asyncio
 async def test_long_audio_request(mary_had_lamb, whisper_client):

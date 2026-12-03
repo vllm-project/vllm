@@ -82,6 +82,14 @@ The Transcriptions API supports uploading audio files in various formats includi
 
 For the complete list of supported parameters including sampling parameters and vLLM extensions, see the [protocol definitions](https://github.com/vllm-project/vllm/blob/main/vllm/entrypoints/speech_to_text/transcription/protocol.py).
 
+To block repeated token trigrams, send `-F no_repeat_ngram_size=3`.
+Positive values require standard sampling on Model Runner V2 with
+`vllm.model_executor.models.ming_v3_asr_logits_processor:NoRepeatNGramLogitsProcessor`
+registered via `--logits-processors`. The processor checks the decoder
+history for each audio chunk, including any decoder prompt. An explicit
+`no_repeat_ngram_size` overrides the same key in `vllm_xargs`, and zero
+disables blocking.
+
 **Response Format:**
 
 For `verbose_json` response format:
