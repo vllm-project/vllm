@@ -1049,3 +1049,32 @@ def test_synchronous_load_blocks_skip_zeroing(monkeypatch, socket_dir, load_fail
         assert reused.new_block_ids_to_zero == reused_ids
     _run_to_completion(scheduler, worker)
     worker.shutdown()
+
+
+def test_coalesce_load_layout_merges_runs_that_touch_for_every_block():
+    from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.embedded import (
+        _coalesce_load_layout,
+    )
+
+    # Block-outer: three layers' pages sit back to back inside a 300-byte block.
+    assert _coalesce_load_layout(
+        [1000, 1100, 1200], [300, 300, 300], [100, 100, 100], [0, 100, 200], [1000] * 3
+    ) == ([1000], [300], [300], [0])
+    # Layer-outer: other blocks separate the pages of consecutive layers.
+    assert _coalesce_load_layout(
+        [1000, 9000, 17000], [100, 100, 100], [100, 100, 100], [0, 100, 200], [1000] * 3
+    ) == ([1000, 9000, 17000], [100, 100, 100], [100, 100, 100], [0, 100, 200])
+    # Adjacent bases but different strides only touch for block 0.
+    assert _coalesce_load_layout(
+        [0, 100], [200, 400], [100, 100], [0, 100], [0, 0]
+    ) == (
+        [0, 100],
+        [200, 400],
+        [100, 100],
+        [0, 100],
+    )
+    # Runs that touch but belong to different registered storages stay apart.
+    assert _coalesce_load_layout(
+        [0, 100], [200, 200], [100, 100], [0, 100], [0, 100]
+    ) == ([0, 100], [200, 200], [100, 100], [0, 100])
+    assert _coalesce_load_layout([], [], [], [], []) == ([], [], [], [])
