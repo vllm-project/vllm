@@ -1733,6 +1733,18 @@ class D3ForSequenceClassificationConfig(Qwen3_5ForConditionalGenerationConfig):
             pooler_config.use_activation = False
 
 
+class StartLuxDecisionConfig(Qwen3_5ForConditionalGenerationConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        mode = getattr(model_config.hf_config, "jev_prompt_attention", "causal")
+        if mode not in ("causal", "bidirectional"):
+            raise ValueError(f"Unsupported StartLux prompt attention: {mode!r}")
+        # Full-attention layers read the complete Instant prompt. Recurrent
+        # layers retain their causal update rule.
+        model_config.hf_config.is_causal = mode == "causal"
+        model_config.hf_text_config.is_causal = mode == "causal"
+
+
 class Qwen3_5ForSlotDecisionConfig(Qwen3_5ForConditionalGenerationConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -1961,6 +1973,8 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Qwen4ExpForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4ExpMTP": Qwen4ExpForConditionalGenerationConfig,
     "ShieldGemma2ForImageClassification": (ShieldGemma2ForImageClassificationConfig),
+    "StartLuxDecisionForSequenceClassification": StartLuxDecisionConfig,
+    "StartLuxDecisionMoeForSequenceClassification": StartLuxDecisionConfig,
     "UnlimitedOCRForCausalLM": UnlimitedOCRForCausalLMConfig,
     "VoyageQwen3BidirectionalEmbedModel": VoyageQwen3BidirectionalEmbedModelConfig,
     "XLMRobertaModel": JinaRobertaModelConfig,

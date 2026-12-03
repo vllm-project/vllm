@@ -31,6 +31,8 @@ used for classification and routing.
 | `Qwen3_5MoeForConditionalGeneration`    | T + I<sup>E+</sup> + V<sup>E+</sup>   | `NextTokenStrategy`            | `generate`       | N/A               | `Qwen/Qwen3.5-35B-A3B`, etc.             |
 | `DiffusionGemmaForBlockDiffusion`       | T + I<sup>+</sup> + V<sup>+</sup>     | `DiffusionGemmaCanvasStrategy` | `generate`       | N/A               | `google/diffusiongemma-26B-A4B-it`, etc. |
 
+[StartLux Decision](#startlux-decision) uses the classify task with text, images, and video.
+
 ## Online Serving
 
 ### TypeSafe System One Endpoint
@@ -431,3 +433,46 @@ vllm serve baselabs/mammoth-1
   `{"enable_thinking": false}`. On these models, `/v1/decisions` accepts score
   levels with the same label when their descriptions distinguish them. Duplicate
   level text returns 400.
+
+### StartLux Decision
+
+StartLux v1 and v1.1 Instant checkpoints serve `/v1/decisions` and
+`/v1/systemone` through the pooling runner. Keep `decision_config.json` with the
+checkpoint. The server uses its choice, predicate, and score temperatures to
+turn the model's answer-letter logits into probabilities.
+
+```bash
+vllm serve startlux-models/StartLux-Decision-v1.1-0.8B-Instant \
+  --runner pooling \
+  --hf-overrides '{"architectures":["StartLuxDecisionForSequenceClassification"],"num_labels":26}' \
+  --pooler-config '{"task":"classify","use_activation":false}' \
+  --max-model-len 2048 --max-num-batched-tokens 2048 \
+  --no-enable-prefix-caching --no-enable-chunked-prefill
+```
+
+For MoE checkpoints use `StartLuxDecisionMoeForSequenceClassification`.
+Pipeline parallelism must be one. Instant models use bidirectional attention
+over the complete prompt, so prefix caching and chunked prefill must be off.
+
+For `/v1/decisions`, a user message may include
+`{"type":"input_image","image_url":"https://example.com/picture.png"}` or
+`{"type":"input_video","video_url":"https://example.com/clip.mp4"}` with
+`input_text` parts. For `/v1/systemone`, put the same URLs in the top-level
+`images` and `videos` arrays. Both accept data URLs. StartLux places images
+and then videos before the text, preserving the order within each modality.
+The server enforces its media limits and reuses the processed media across
+the reads of a request.
+
+Choice supports 2–255 options. Up to 26 options take one read. Larger lists
+are split into consecutive groups of nearly equal size. Each group promotes
+its top candidates into a final read, capped at 26 finalists. The
+`wide_choice` checkpoint settings default to 25 options per group, 3
+promotions per group, and 0.001 probability mass for eliminated candidates.
+For example, 100 choices take four group reads and one final read. The
+response lists probabilities for the original options in input order.
+Eliminated candidates receive a share of the residual mass proportional to
+their group probabilities. Each request allows up to 256 reads. Input token
+usage includes the group and final reads.
+
+StartLux does not support audio, joint reads, the `allow_none` and `none_check`
+controls, or AutoThink generation.

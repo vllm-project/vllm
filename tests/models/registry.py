@@ -777,6 +777,20 @@ _SEQUENCE_CLASSIFICATION_EXAMPLE_MODELS = {
         "cross-encoder/quora-roberta-base"
     ),
     "ShieldGemma2ForImageClassification": _HfExamplesInfo("google/shieldgemma-2-4b-it"),
+    "StartLuxDecisionForSequenceClassification": _HfExamplesInfo(
+        "startlux-models/StartLux-Decision-v1.1-0.8B-Instant",
+        hf_overrides={"architectures": ["StartLuxDecisionForSequenceClassification"]},
+        enable_prefix_caching=False,
+        max_model_len=8192,
+    ),
+    "StartLuxDecisionMoeForSequenceClassification": _HfExamplesInfo(
+        "startlux-models/StartLux-Decision-35B-A3B",
+        hf_overrides={
+            "architectures": ["StartLuxDecisionMoeForSequenceClassification"]
+        },
+        enable_prefix_caching=False,
+        max_model_len=8192,
+    ),
     "XLMRobertaForSequenceClassification": _HfExamplesInfo("BAAI/bge-reranker-v2-m3"),
 }
 

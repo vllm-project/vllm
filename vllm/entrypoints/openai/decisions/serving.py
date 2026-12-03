@@ -9,7 +9,7 @@ from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.engine.serving import BaseServing
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 
-from .adapters import input_text, make_answer, make_read_question
+from .adapters import input_media, input_text, make_answer
 from .protocol import (
     DecisionRequest,
     DecisionResponse,
@@ -68,12 +68,15 @@ class OpenAIServingDecisions(BaseServingDecisions):
                     f"questions: at most {self.limits.max_questions} for this model"
                 )
             questions = [
-                make_read_question(
-                    i, question, self.limits.max_options, self.limits.labeled
-                )
+                self.strategy.make_question(i, question)
                 for i, question in enumerate(request.questions)
             ]
             lora_request = self._maybe_get_adapters(request)  # type: ignore[arg-type]
+            media = input_media(request.input)
+            if media.keys() - self.strategy.openai_decision_modalities:
+                raise StructuredDecisionError(
+                    "Decisions supports text input only for this model"
+                )
             joint = self._admit(questions, request.joint)
             trace_headers = (
                 None
@@ -93,6 +96,7 @@ class OpenAIServingDecisions(BaseServingDecisions):
                 priority=0,
                 cache_salt=request.cache_salt,
                 trace_headers=trace_headers,
+                media=media,
             )
         except StructuredDecisionError as exc:
             return self.create_error_response(exc)
