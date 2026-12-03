@@ -11,7 +11,11 @@ import torch
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import is_uva_available
-from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
+from vllm.v1.worker.gpu import structured_outputs as structured_outputs_mod
+from vllm.v1.worker.gpu.structured_outputs import (
+    _MAX_UVA_NUM_MASKS,
+    StructuredOutputsWorker,
+)
 
 pytestmark = pytest.mark.skipif(
     not (current_platform.is_cuda_alike() and is_uva_available()),
@@ -128,3 +132,71 @@ def test_uva_grammar_bitmask_ring_stress_no_overwrite():
         assert torch.all(logits[:, allowed_tok] == 1.0)
         unmasked_count = torch.isfinite(logits).sum(dim=-1)
         assert torch.all(unmasked_count == 1)
+
+
+def test_uva_grammar_bitmask_threshold_and_oversized_fallback(monkeypatch):
+    """Batches exceeding `_MAX_UVA_NUM_MASKS` or `max_num_logits`, and
+    non-UVA platforms, must fall back cleanly to H2D with bit-exact parity."""
+    device = torch.device("cuda")
+    vocab_size = 4096
+    mask_stride = 4
+    bitmask_cols = cdiv(vocab_size, 32)
+    rng = np.random.default_rng(2026)
+
+    # Case 1: num_masks > _MAX_UVA_NUM_MASKS but <= max_num_logits -> preallocated H2D.
+    num_reqs = (_MAX_UVA_NUM_MASKS // mask_stride) + 2  # 72 masks > 64
+    num_masks = num_reqs * mask_stride
+    cu_num_logits = torch.arange(
+        0, num_masks + 1, mask_stride, dtype=torch.int32, device=device
+    )
+    req_ids = [f"r{i}" for i in range(num_reqs)]
+    input_batch = SimpleNamespace(req_ids=req_ids, cu_num_logits=cu_num_logits)
+    bitmask = rng.integers(
+        -(2**31), 2**31 - 1, size=(num_masks, bitmask_cols), dtype=np.int32
+    )
+    base_logits = torch.randn(
+        (num_masks, vocab_size), dtype=torch.float32, device=device
+    )
+
+    worker = StructuredOutputsWorker(
+        max_num_logits=num_masks,
+        vocab_size=vocab_size,
+        device=device,
+        mask_stride=mask_stride,
+        num_uva_slots=2,
+    )
+    assert worker._uva_max_num_masks == _MAX_UVA_NUM_MASKS
+    above_thresh_logits = base_logits.clone()
+    worker.apply_grammar_bitmask(above_thresh_logits, input_batch, req_ids, bitmask)
+    assert len(worker._uva_slots) == 0
+    assert worker.copy_stream is not None
+
+    # Case 2: oversized batch (num_masks > max_num_logits) with UVA enabled ->
+    # dynamic H2D fallback without preallocated buffer shape mismatch.
+    small_worker = StructuredOutputsWorker(
+        max_num_logits=8,
+        vocab_size=vocab_size,
+        device=device,
+        mask_stride=mask_stride,
+    )
+    assert small_worker._use_uva
+    assert small_worker._uva_max_num_masks == 8
+    oversized_logits = base_logits.clone()
+    small_worker.apply_grammar_bitmask(oversized_logits, input_batch, req_ids, bitmask)
+    assert len(small_worker._uva_slots) == 0
+
+    # Case 3: reference via explicit non-UVA worker.
+    monkeypatch.setattr(structured_outputs_mod, "is_uva_available", lambda: False)
+    non_uva_worker = StructuredOutputsWorker(
+        max_num_logits=num_masks,
+        vocab_size=vocab_size,
+        device=device,
+        mask_stride=mask_stride,
+    )
+    assert not non_uva_worker._use_uva
+    ref_logits = base_logits.clone()
+    non_uva_worker.apply_grammar_bitmask(ref_logits, input_batch, req_ids, bitmask)
+
+    torch.accelerator.synchronize()
+    assert torch.equal(above_thresh_logits, ref_logits)
+    assert torch.equal(oversized_logits, ref_logits)

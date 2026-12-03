@@ -12,6 +12,12 @@ from vllm.v1.worker.gpu.async_utils import stream
 from vllm.v1.worker.gpu.buffer_utils import UvaBuffer
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
+# Crossover threshold measured on H200 PCIe Gen5: for up to 64 bitmask rows
+# (~1 MiB at 128k vocab), direct UVA reads eliminate H2D DMA + dual cross-stream
+# wait overhead and reduce step latency. Above 64 rows, dedicated H2D DMA copy
+# engine bandwidth outperforms SM-issued PCIe reads inside the Triton kernel.
+_MAX_UVA_NUM_MASKS = 64
+
 
 class _UvaGrammarSlot:
     """One ring slot of UVA-mapped pinned host buffers for zero-copy grammar
@@ -42,6 +48,7 @@ class StructuredOutputsWorker:
         self.device = device
         self.mask_stride = mask_stride
         self._num_uva_slots = max(2, num_uva_slots)
+        self._uva_max_num_masks = min(max_num_logits, _MAX_UVA_NUM_MASKS)
         self._use_uva = is_uva_available() and current_platform.is_cuda_alike()
         # Lazily allocate UVA pinned ring buffers on first structured-output
         # request so workloads without grammar constraints pay zero host memory.
@@ -71,7 +78,7 @@ class StructuredOutputsWorker:
     def _acquire_uva_slot(self) -> _UvaGrammarSlot:
         if not self._uva_slots:
             self._uva_slots = [
-                _UvaGrammarSlot(self.max_num_logits, self.bitmask_cols, self.device)
+                _UvaGrammarSlot(self._uva_max_num_masks, self.bitmask_cols, self.device)
                 for _ in range(self._num_uva_slots)
             ]
         slot = self._uva_slots[self._uva_next_idx]
@@ -107,7 +114,7 @@ class StructuredOutputsWorker:
 
         if (
             self._use_uva
-            and num_masks <= self.max_num_logits
+            and num_masks <= self._uva_max_num_masks
             and grammar_bitmask.shape[1] == self.bitmask_cols
         ):
             slot = self._acquire_uva_slot()
@@ -136,16 +143,28 @@ class StructuredOutputsWorker:
 
         # Asynchronously copy the bitmask and mapping to GPU.
         current_stream = torch.accelerator.current_stream(self.device)
+        use_preallocated = (
+            num_masks <= self.max_num_logits
+            and grammar_bitmask.shape[1] == self.bitmask_cols
+        )
         with stream(self.copy_stream, current_stream):
-            bitmask = async_tensor_h2d(
-                grammar_bitmask, out=self.grammar_bitmask[:num_masks]
-            )
-            logits_indices = torch.tensor(
-                mapping, dtype=torch.int32, device="cpu", pin_memory=PIN_MEMORY
-            )
-            logits_indices = self.logits_indices[: len(mapping)].copy_(
-                logits_indices, non_blocking=True
-            )
+            if use_preallocated:
+                bitmask = async_tensor_h2d(
+                    grammar_bitmask, out=self.grammar_bitmask[:num_masks]
+                )
+                logits_indices_cpu = torch.tensor(
+                    mapping, dtype=torch.int32, device="cpu", pin_memory=PIN_MEMORY
+                )
+                logits_indices = self.logits_indices[: len(mapping)].copy_(
+                    logits_indices_cpu, non_blocking=True
+                )
+            else:
+                bitmask = async_tensor_h2d(
+                    grammar_bitmask, device=self.device, dtype=torch.int32
+                )
+                logits_indices = async_tensor_h2d(
+                    mapping, device=self.device, dtype=torch.int32
+                )
 
         # Ensure all async copies are complete before launching the kernel.
         current_stream.wait_stream(self.copy_stream)
@@ -160,6 +179,9 @@ class StructuredOutputsWorker:
             vocab_size,
             MASK_STRIDE=self.mask_stride,
         )
+        if not use_preallocated:
+            bitmask.record_stream(current_stream)
+            logits_indices.record_stream(current_stream)
 
         # Ensure the copy stream waits for the device tensors to finish being used
         # before it re-uses or deallocates them
