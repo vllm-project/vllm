@@ -161,11 +161,21 @@ def test_failed_later_region_is_never_matchable_by_a_sharing_request():
         verdicts=[region_verdict(x, out, structural_check=False)],
     )
 
-    # The failed region's block is no longer in the prefix cache and a
-    # same-prefix request still does not share it.
-    hashes = block_hashes(scheduler, x)
-    assert hashes[160] is None
+    # The failed region's block is no longer in the prefix cache, and nothing
+    # of X is published after the fallback (the transaction never committed),
+    # so a same-prefix request cannot match its content. Block ids freed by
+    # the eviction return to the pool and may be recycled for unrelated
+    # content, so the invariant is asserted on ownership/hashes, not on the
+    # pre-abort block-id snapshot.
+    failed_block = x_blocks[160]
+    assert scheduler.kv_cache_manager.block_pool.blocks[failed_block].block_hash is None
+    assert not any(block_hashes(scheduler, x))
+    published_x = {
+        b
+        for b in x_blocks
+        if scheduler.kv_cache_manager.block_pool.blocks[b].block_hash is not None
+    }
     other2 = create_request(num_tokens=3328, common_prefix_len=EXTENT)
     scheduler.add_request(other2)
     scheduler.schedule()
-    assert x_blocks[160] not in set(blocks_of(scheduler, other2))
+    assert set(blocks_of(scheduler, other2)) & published_x == set()

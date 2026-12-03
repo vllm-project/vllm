@@ -41,20 +41,27 @@ def test_regions_run_in_order_and_the_gap_is_never_recomputed():
     region 1 rides the next mixed step with positions, context and write
     set of that region only, and the last verdict restores the extent and
     publishes the verified prefix. X yields no token and nothing of it is
-    matchable until the last verdict; the gap is never scheduled."""
+    matchable until the last verdict; the gap is never scheduled.
+
+    A2 production rule: a step that admits a repair does not also admit a
+    WAITING request (one repair per step), so the waiting prefill C is
+    deferred to the next ordinary step while the healthy decodes A and B
+    still ride the repair step. C is admitted with the free budget as soon
+    as the plan closes."""
     scheduler = make_multi_scheduler()
     a, b, c, x = damaged_scenario(scheduler)
     plan = scheduler.recovery_plans[x.request_id]
     (block_ids,) = scheduler.kv_cache_manager.get_block_ids(x.request_id)
 
-    # Region 0: the mixed step.
+    # Region 0: the mixed step. A2's one-repair-per-step rule keeps the
+    # waiting prefill C out of the repair step; the healthy decodes ride it.
     out = scheduler.schedule()
     assert out.num_scheduled_tokens == {
         a.request_id: 1,
         b.request_id: 1,
         x.request_id: BS,
-        c.request_id: BUDGET - 2 - BS,
     }
+    assert c.request_id not in out.num_scheduled_tokens
     assert scheduled_window(out, x) == span_of(64)
     assert plan.region_index == 0 and plan.state == "ADMITTED"
     assert list(out.repair_works) == [x.request_id]
@@ -67,7 +74,7 @@ def test_regions_run_in_order_and_the_gap_is_never_recomputed():
     assert x.num_computed_tokens == 65 * BS
 
     outputs = deliver_step_output(
-        scheduler, out, [a, b, x, c], verdicts=[region_verdict(x, out)]
+        scheduler, out, [a, b, x], verdicts=[region_verdict(x, out)]
     )
 
     # The intermediate commit: the request jumps over the gap to region
@@ -89,14 +96,15 @@ def test_regions_run_in_order_and_the_gap_is_never_recomputed():
     assert {o.request_id for o in outputs[0].outputs} == {a.request_id, b.request_id}
     assert a.num_output_tokens == b.num_output_tokens == 2
 
-    # Region 1: the next mixed step, over that region only.
+    # Region 1: the next mixed step, over that region only (the waiting
+    # prefill is still deferred by the one-repair-per-step rule).
     out = scheduler.schedule()
     assert out.num_scheduled_tokens == {
         a.request_id: 1,
         b.request_id: 1,
         x.request_id: BS,
-        c.request_id: 8000 - (BUDGET - 2 - BS),
     }
+    assert c.request_id not in out.num_scheduled_tokens
     assert scheduled_window(out, x) == span_of(160)
     assert plan.region_index == 1 and plan.state == "ADMITTED"
     assert x.request_id in out.rewound_req_ids
@@ -108,7 +116,7 @@ def test_regions_run_in_order_and_the_gap_is_never_recomputed():
     assert x.num_output_placeholders == 0
 
     outputs = deliver_step_output(
-        scheduler, out, [a, b, x, c], verdicts=[region_verdict(x, out)]
+        scheduler, out, [a, b, x], verdicts=[region_verdict(x, out)]
     )
 
     # The last verdict: the extent is restored, the plan closes, the
@@ -124,12 +132,13 @@ def test_regions_run_in_order_and_the_gap_is_never_recomputed():
     assert {o.request_id for o in outputs[0].outputs} == {
         a.request_id,
         b.request_id,
-        c.request_id,
     }
 
     # The first ordinary forward of X: its own uncached suffix, never the
-    # gap, never the trusted ranges.
+    # gap, never the trusted ranges; the deferred waiting prefill C is
+    # admitted beside it with the free budget.
     out = scheduler.schedule()
     assert out.repair_works is None
     assert scheduled_window(out, x) == (EXTENT, 3328)
+    assert out.num_scheduled_tokens[c.request_id] == BUDGET - (3328 - EXTENT)
     assert x.request_id in out.rewound_req_ids
