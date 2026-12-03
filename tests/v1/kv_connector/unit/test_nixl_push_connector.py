@@ -1257,17 +1257,22 @@ class TestPushSchedulerNegative:
         assert sched._push_registration_deadlines == {}
         assert sched._reqs_need_recv == {}
 
-    def test_update_state_after_alloc_zero_external_tokens_does_not_register(self):
+    def test_update_state_after_alloc_zero_external_tokens_does_not_register(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
         """Zero external tokens clears the remote-prefill handoff cleanly:
         no registration or heartbeat is emitted, rescheduling after preemption
         does not re-request remote KV, and normal finish does not enqueue an
         empty receive."""
+        from vllm.v1.request import RequestStatus
+
         sched = make_nixl_push_scheduler()
         _stub_sw_clipping(sched)
         sched._heartbeat_interval = 5
 
         request = create_request(request_id=42, num_tokens=64, do_remote_prefill=True)
         sched.on_new_request(request)
+        assert request.request_id in sched._heartbeat_req_engine
         assert sched.get_num_new_matched_tokens(request, num_computed_tokens=64) == (
             0,
             False,
@@ -1284,6 +1289,7 @@ class TestPushSchedulerNegative:
         assert meta_after_alloc.reqs_to_recv == {}
         assert meta_after_alloc.heartbeat_by_engine == {}
         assert sched._push_registration_deadlines == {}
+        assert request.request_id not in sched._heartbeat_req_engine
 
         # Simulated preemption with fewer local cached tokens: matching hook
         # must not request remote KV again, and re-entry must not register.
@@ -1301,9 +1307,11 @@ class TestPushSchedulerNegative:
 
         # Normal decode finish must not be treated as a pre-schedule abort
         # or leak an entry into worker._recving_metadata.
+        request.status = RequestStatus.FINISHED_STOPPED
         delay, ret = sched.request_finished(request, ([1, 2, 3],))
         assert delay is False
         assert ret is None
+        assert request.request_id not in sched._bypassed_remote_prefill_reqs
 
         meta_after_finish = sched.build_connector_meta(MagicMock())
         assert isinstance(meta_after_finish, NixlConnectorMetadata)
@@ -1311,9 +1319,83 @@ class TestPushSchedulerNegative:
         assert meta_after_finish.heartbeat_by_engine == {}
 
         worker = _StubWriterWorker.fresh()
-        worker._send_heartbeats = lambda _meta: None
+        monkeypatch.setattr(worker, "_send_heartbeats", lambda _meta: None)
         worker.start_load_kv(meta_after_finish)
         assert worker._recving_metadata == {}
+
+    def test_multi_connector_non_selected_push_preserves_remote_prefill_for_sibling(
+        self,
+    ):
+        """In a MultiConnector, a non-selected NixlPushConnector receives
+        num_external_tokens=0 and must not clear shared `do_remote_prefill`
+        before the selected sibling connector runs."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+            MultiConnector,
+        )
+        from vllm.v1.request import RequestStatus
+
+        push_sched = make_nixl_push_scheduler()
+        _stub_sw_clipping(push_sched)
+        push_sched._heartbeat_interval = 5
+
+        sibling_seen: list[tuple[bool, int]] = []
+
+        class _SiblingConnector:
+            def on_new_request(self, request: Any) -> None:
+                pass
+
+            def get_num_new_matched_tokens(
+                self, request: Any, num_computed_tokens: int
+            ) -> tuple[int, bool]:
+                return 48, True
+
+            def update_state_after_alloc(
+                self, request: Any, blocks: Any, num_external_tokens: int
+            ) -> None:
+                params = request.kv_transfer_params or {}
+                sibling_seen.append(
+                    (bool(params.get("do_remote_prefill")), num_external_tokens)
+                )
+
+            def request_finished(
+                self, request: Any, block_ids: Any
+            ) -> tuple[bool, dict[str, Any] | None]:
+                return False, None
+
+        multi = MultiConnector.__new__(MultiConnector)
+        connectors: list[Any] = [push_sched, _SiblingConnector()]
+        multi._connectors = connectors
+        multi._requests_to_connector = {}
+
+        request = create_request(request_id=43, num_tokens=64, do_remote_prefill=True)
+        multi.on_new_request(request)
+        assert request.request_id in push_sched._heartbeat_req_engine
+
+        # Push reports 0 matched tokens (e.g. full local hit or deferred);
+        # sibling reports 48 and becomes the chosen connector (index 1).
+        toks, load_async = multi.get_num_new_matched_tokens(
+            request, num_computed_tokens=64
+        )
+        assert (toks, load_async) == (48, True)
+        assert multi._requests_to_connector[request.request_id] == 1
+
+        multi.update_state_after_alloc(
+            request, _BlocksMock(([1, 2, 3],)), num_external_tokens=48
+        )
+
+        # Push stopped its own heartbeat without clobbering shared params.
+        assert request.request_id not in push_sched._heartbeat_req_engine
+        assert push_sched._push_pending_registrations == {}
+        assert sibling_seen == [(True, 48)]
+        assert request.kv_transfer_params is not None
+        assert request.kv_transfer_params.get("do_remote_prefill") is True
+
+        # Normal finish cleans up push bypass tracking without enqueuing recv.
+        request.status = RequestStatus.FINISHED_STOPPED
+        delay, ret = push_sched.request_finished(request, ([1, 2, 3],))
+        assert (delay, ret) == (False, None)
+        assert push_sched._reqs_need_recv == {}
+        assert request.request_id not in push_sched._bypassed_remote_prefill_reqs
 
     def test_request_finished_unfinished_status_does_not_stage(self):
         """If a request is still RUNNING, request_finished must not stash
