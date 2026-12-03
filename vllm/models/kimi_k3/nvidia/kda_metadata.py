@@ -26,6 +26,7 @@ from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionBackend,
     GDNAttentionMetadata,
     GDNAttentionMetadataBuilder,
+    build_flashinfer_kda_checkpoint_plan,
 )
 from vllm.v1.attention.backends.recoverssm_metadata import (
     RecoverSSMMetadata,
@@ -613,6 +614,12 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
                 request_rows = active_non_spec_mask_cpu.nonzero().flatten().tolist()
             checkpoint = self.checkpoint_builder.build(m, request_rows)
 
+        flashinfer_checkpoint_plan = (
+            build_flashinfer_kda_checkpoint_plan(checkpoint, query_start_loc.device)
+            if checkpoint is not None and self.plan_flashinfer_kda_checkpoints
+            else None
+        )
+
         return KimiK3KDAMetadata(
             num_prefills=num_prefills,
             num_prefill_tokens=num_prefill_tokens,
@@ -644,6 +651,7 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
             batch_ptr=batch_ptr,
             token_chunk_offset_ptr=token_chunk_offset_ptr,
             checkpoint=checkpoint,
+            flashinfer_checkpoint_plan=flashinfer_checkpoint_plan,
         )
 
 
