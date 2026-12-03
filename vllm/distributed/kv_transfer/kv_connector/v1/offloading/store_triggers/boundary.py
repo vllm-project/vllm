@@ -15,7 +15,54 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base import (  # noqa: E501
     StoreJobSink,
 )
+from vllm.utils.math_utils import round_down
 from vllm.v1.kv_offload.base import GPULoadStoreSpec
+from vllm.v1.request import RequestStatus
+
+
+def collect_finished_decode_states(
+    config: SchedulerOffloadConfig,
+    req_status: RequestOffloadState,
+    block_ids: tuple[list[int], ...],
+) -> list[tuple[int, int, int]]:
+    """Select recurrent block states at the last eligible decode boundary."""
+    request = req_status.req
+    if (
+        request.num_in_flight_tokens
+        or request.num_preemptions
+        or request.resumable
+        or request.status
+        not in (
+            RequestStatus.FINISHED_STOPPED,
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_REPETITION,
+        )
+    ):
+        return []
+
+    confirmed_tokens = request.num_computed_tokens
+    max_boundary = req_status.num_offloadable_tokens(confirmed_tokens)
+    if max_boundary <= request.num_prompt_tokens:
+        return []
+
+    states = []
+    for group in config.kv_group_configs:
+        if not group.requires_cow_source:
+            continue
+        boundary = round_down(confirmed_tokens, group.tokens_per_block)
+        if (
+            boundary <= request.num_prompt_tokens
+            or boundary == confirmed_tokens
+            or boundary > max_boundary
+            or boundary % group.tokens_per_chunk
+            or group.group_idx >= len(block_ids)
+        ):
+            continue
+        group_blocks = block_ids[group.group_idx]
+        block_idx = boundary // group.tokens_per_block - 1
+        if block_idx < len(group_blocks) and (block_id := group_blocks[block_idx]):
+            states.append((group.group_idx, block_id, boundary))
+    return states
 
 
 def build_aligned_boundary_store_jobs(

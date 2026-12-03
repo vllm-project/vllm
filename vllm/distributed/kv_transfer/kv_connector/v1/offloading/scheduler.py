@@ -39,6 +39,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers impo
     OnHandoffStoreHandler,
     StoreTriggerHandler,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
+    collect_finished_decode_states,
+)
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -1480,18 +1483,11 @@ class OffloadingConnectorScheduler:
     ) -> bool:
         if not block_ids or not self._store_finished_decode:
             return False
-        if req_status.req.num_in_flight_tokens:
+        states = collect_finished_decode_states(self.config, req_status, block_ids)
+        if not states:
             return False
 
-        recurrent_block_ids = {
-            group.group_idx: tuple(block_ids[group.group_idx])
-            for group in self.config.kv_group_configs
-            if group.requires_cow_source
-        }
-        if not any(any(group_blocks) for group_blocks in recurrent_block_ids.values()):
-            return False
-
-        req_status.finished_decode_block_ids = recurrent_block_ids
+        req_status.finished_decode_states = states
         self._finished_req_releases[req_status.req.request_id] = (
             _FinishedReqReleaseState.WAITING_FOR_STORES
         )
@@ -1584,7 +1580,7 @@ class OffloadingConnectorScheduler:
             req_status = self._req_status.get(req_id)
             if req_status is None:
                 continue
-            req_status.finished_decode_block_ids = None
+            req_status.finished_decode_states = None
             req_status.finished_signaled = True
             self.manager.on_request_finished(req_status.req_context)
             if not req_status.transfer_jobs:
