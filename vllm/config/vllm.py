@@ -1855,6 +1855,9 @@ class VllmConfig:
 
             self.parallel_config.is_moe_model = self.model_config.is_moe
 
+            if self.ec_transfer_config is not None:
+                self.ec_transfer_config.verify_with_model_config(self.model_config)
+
         if (
             self.model_config is not None
             and self.model_config.multimodal_config is not None
