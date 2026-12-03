@@ -82,21 +82,36 @@ class EncoderCache:
         if not mm_hashes:
             return
         touched: set[int] = set()
+        new_ptrs: set[int] = set()
         for mm_hash, output in zip(mm_hashes, outputs, strict=True):
             old_ptr = self._untrack(mm_hash)
-            if old_ptr is not None:
+            if old_ptr is not None and self.allow_storage_relocation:
                 touched.add(old_ptr)
             self.encoder_outputs[mm_hash] = output
             storage = output.untyped_storage()
             if storage.nbytes() > output.nbytes:
                 ptr = storage.data_ptr()
+                if (
+                    not self.allow_storage_relocation
+                    and ptr in self._storage_groups
+                    and ptr not in new_ptrs
+                ):
+                    continue
                 self._storage_groups.setdefault(ptr, set()).add(mm_hash)
                 self._hash_to_storage[mm_hash] = ptr
                 touched.add(ptr)
+                new_ptrs.add(ptr)
         # Cropped outputs and duplicate hashes can retain unused batch storage.
         # Compact before connectors register the resulting addresses.
         for ptr in touched:
             self._compact_storage(ptr)
+        if not self.allow_storage_relocation:
+            for ptr in new_ptrs:
+                group = self._storage_groups.pop(ptr, None)
+                if group is not None:
+                    for mm_hash in group:
+                        if self._hash_to_storage.get(mm_hash) == ptr:
+                            self._hash_to_storage.pop(mm_hash, None)
 
     def _compact_storage(self, ptr: int) -> None:
         group = self._storage_groups.get(ptr)
@@ -109,6 +124,8 @@ class EncoderCache:
             if tensor is not None and tensor.untyped_storage().data_ptr() == ptr:
                 live_hashes.append(mm_hash)
                 live_tensors.append(tensor)
+            elif self._hash_to_storage.get(mm_hash) == ptr:
+                self._hash_to_storage.pop(mm_hash, None)
         if not live_hashes:
             self._storage_groups.pop(ptr, None)
             return
@@ -133,7 +150,10 @@ class EncoderCache:
             self._hash_to_storage.pop(mm_hash, None)
         self._storage_groups.pop(ptr, None)
 
-    def free_encoder_cache(self, mm_hashes: list[str]) -> None:
+    def free_encoder_cache(self, mm_hash: str) -> None:
+        self.free_encoder_caches((mm_hash,))
+
+    def free_encoder_caches(self, mm_hashes: Sequence[str]) -> None:
         touched: set[int] = set()
         for mm_hash in mm_hashes:
             cached = self.encoder_outputs.pop(mm_hash, None) is not None

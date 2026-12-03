@@ -202,7 +202,7 @@ def test_draft_lookahead_ignores_freed_feature(draft_lookahead, num_computed):
     freed = _feature("freed", offset=0, length=8)
     current = _feature("current", offset=8, length=8)
     runner = _make_runner([freed, current], cached=[freed, current])
-    runner.encoder_cache.free_encoder_cache([freed.identifier])
+    runner.encoder_cache.free_encoder_cache(freed.identifier)
 
     mm_embeds, is_mm_embed = _gather(
         runner,
@@ -477,11 +477,16 @@ def test_encoder_connector_avoids_full_batch_copies_and_never_relocates():
     # External connector pool views are never tracked or relocated on eviction.
     pool_views = list(torch.arange(32).reshape(4, 8).unbind(0))
     cache.encoder_outputs.update(zip(("remote_a", "remote_b"), pool_views[:2]))
+    # Overwriting a hash must not relocate surviving siblings from an earlier batch.
+    replacement = torch.ones(8)
     with _LimitedCloneAllocator(0) as allocator:
-        cache.free_encoder_cache(["local_a", "remote_a"])
+        cache.add_encoder_outputs(["local_a"], [replacement])
+        cache.free_encoder_caches(["local_a", "remote_a"])
     assert allocator.attempts == 0
     assert cache.encoder_outputs["local_b"] is outputs[1]
     assert cache.encoder_outputs["remote_b"] is pool_views[1]
+    assert not cache._storage_groups
+    assert not cache._hash_to_storage
 
 
 @pytest.mark.parametrize("duplicate_hash", [False, True])
@@ -517,7 +522,7 @@ def test_encoder_compaction_oom_preserves_entries_and_releases_partial_copies(
     expected = dict(zip(hashes, outputs))
     with _LimitedCloneAllocator(successful_copies) as allocator:
         if operation == "evict":
-            cache.free_encoder_cache(["a", "b", "c"])
+            cache.free_encoder_caches(["a", "b", "c"])
         else:
             cache.add_encoder_outputs(hashes, outputs)
     assert allocator.attempts == successful_copies + 1
@@ -541,16 +546,26 @@ def test_encoder_compaction_does_not_copy_more_than_it_reclaims(partial_insertio
             keys[1:] if partial_insertion else keys,
             outputs[1:] if partial_insertion else outputs,
         )
-        cache.free_encoder_cache(["a"])
+        cache.free_encoder_cache("a")
     assert allocator.attempts == 0
     assert all(cache.encoder_outputs[keys[i]] is outputs[i] for i in range(1, 4))
 
-    cache.free_encoder_cache(["b"])
+    cache.free_encoder_cache("b")
     for i in range(2, 4):
         current = cache.encoder_outputs[keys[i]]
         torch.testing.assert_close(current, outputs[i])
         assert current.untyped_storage().nbytes() == current.nbytes
     assert cache.encoder_outputs["other"] is independent
+
+    # Evicting an entire shared allocation together needs no copy.
+    full_batch = list(torch.arange(32).reshape(4, 8).unbind(0))
+    full_keys = ["w", "x", "y", "z"]
+    with _LimitedCloneAllocator(0) as allocator:
+        cache.add_encoder_outputs(full_keys, full_batch)
+        cache.free_encoder_caches(full_keys)
+    assert allocator.attempts == 0
+    assert not cache._storage_groups
+    assert not cache._hash_to_storage
 
 
 def test_consumed_cpu_input_updates_are_request_local_and_replayable():
@@ -570,7 +585,7 @@ def test_consumed_cpu_input_updates_are_request_local_and_replayable():
     assert cache.mm_features["b"][0].data is feature.data
     assert source[0].data is not None
     assert "same" in cache.encoder_outputs
-    cache.free_encoder_cache(["same"])
+    cache.free_encoder_cache("same")
     cache.update_encoder_inputs("a", {0: source[0].data})
     runner = EncoderRunner(
         model=torch.nn.Module(),

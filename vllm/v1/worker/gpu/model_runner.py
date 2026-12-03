@@ -1305,7 +1305,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     def free_states(self, scheduler_output: SchedulerOutput) -> None:
         if self.encoder_cache is not None and scheduler_output.free_encoder_mm_hashes:
-            self.encoder_cache.free_encoder_cache(
+            self.encoder_cache.free_encoder_caches(
                 scheduler_output.free_encoder_mm_hashes
             )
 
