@@ -510,8 +510,10 @@ class PrefillHold:
         num_scheduled = output.num_scheduled_tokens
         tokens = 0
         for new in output.scheduled_new_reqs:
-            # A full prefix hit has 1 token left and is never held.
-            if num_scheduled[new.req_id] > 1:
+            request = requests[new.req_id]
+            # A full prefix hit has 1 token left and is never held; spec
+            # decode may pad the step it runs in.
+            if request.num_tokens - request.num_computed_tokens > 1:
                 tokens += num_scheduled[new.req_id]
         for req_id in output.scheduled_cached_reqs.req_ids:
             if requests[req_id].is_prefill_chunk:

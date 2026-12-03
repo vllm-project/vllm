@@ -347,15 +347,18 @@ def test_local_row_effective_budget_and_long_prefill_threshold():
     assert row.queued == 1
 
 
-def test_full_prefix_hit_excluded():
+@pytest.mark.parametrize("num_spec_tokens", [None, 3])
+def test_full_prefix_hit_excluded(num_spec_tokens: int | None):
     """A full prefix hit leaves 1 token (never deferred): it is not reported as
     held prefill work, and the step that runs it during a hold is not a
-    prefill step, which would keep the hold from timing out."""
+    prefill step, which would keep the hold from timing out. Spec decode pads
+    that token to `1 + num_spec_tokens`."""
     scheduler, hold = _hold_scheduler(
         num_blocks=40,
         block_size=16,
         max_model_len=512,
         enable_prefix_caching=True,
+        num_speculative_tokens=num_spec_tokens,
     )
     # 33 tokens = 2 full 16-token blocks + 1 tail token -> 32 cached, 1 left.
     first, dup = create_requests(
@@ -370,7 +373,7 @@ def test_full_prefix_hit_excluded():
 
     hold.hold = True
     output = scheduler.schedule()
-    assert output.num_scheduled_tokens["r1"] == 1
+    assert output.num_scheduled_tokens["r1"] == 1 + (num_spec_tokens or 0)
     _finish_step(scheduler, output)
     row = hold.local_row()
     assert row.done == 1 and row.done_tokens == 0
