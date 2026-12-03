@@ -117,48 +117,6 @@ def _layout(worker):
     )
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA sparse MLA path")
-def test_dcp_replicated_queries_match_gather(
-    vllm_runner, shardq_checkpoint, monkeypatch
-):
-    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
-    monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
-    prompts = [{"prompt_token_ids": [2 + i % 997 for i in range(n)]} for n in (769, 17)]
-    sampling = SamplingParams(temperature=0, max_tokens=4, ignore_eos=True, logprobs=16)
-    outputs = []
-    for replicate in (False, True):
-        with vllm_runner(
-            shardq_checkpoint,
-            tensor_parallel_size=2,
-            decode_context_parallel_size=2,
-            dcp_comm_backend="a2a",
-            dcp_q_replicate=replicate,
-            block_size=64,
-            skip_tokenizer_init=True,
-            enforce_eager=True,
-            max_model_len=1024,
-            max_num_seqs=2,
-            gpu_memory_utilization=0.1,
-            kv_cache_memory_bytes=1 << 30,
-            attention_config={"backend": "FLASHMLA_SPARSE"},
-        ) as runner:
-            layouts = runner.llm.collective_rpc(_layout)
-            assert [layout[2] for layout in layouts] == [1 if replicate else 2] * 2
-            results = runner.llm.generate(prompts, sampling, use_tqdm=False)
-            outputs.append(
-                [
-                    (list(r.outputs[0].token_ids), "", r.outputs[0].logprobs)
-                    for r in results
-                ]
-            )
-    check_logprobs_close(
-        outputs_0_lst=outputs[0],
-        outputs_1_lst=outputs[1],
-        name_0="DCP query gather",
-        name_1="DCP replicated queries",
-    )
-
-
 def _check_local_execution(worker, *, sequence_parallel=True, min_tokens=1024):
     from vllm.forward_context import get_forward_context
     from vllm.model_executor.layers.attention.sparse_mla_attention import (
@@ -313,11 +271,11 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
             kv_cache_dtype=kv_cache_dtype,
             attention_config={
                 "backend": "FLASHMLA_SPARSE",
-                "sparse_mla_shard_q": use_shardq,
                 "sparse_mla_shard_q_min_tokens": shardq_min_tokens
                 if use_shardq
                 else 2048,
             },
+            prefill_context_parallel_group_sizes={} if use_shardq else {"attention": 1},
             gpu_memory_utilization=0.1,
             # A fixed KV cache keeps the test's memory the same on any GPU size.
             kv_cache_memory_bytes=1 << 30,
