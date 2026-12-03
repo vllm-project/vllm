@@ -313,6 +313,19 @@ class PixtralHFProcessingInfo(BaseLlavaProcessingInfo):
     def get_hf_processor(self, **kwargs: object):
         return self.ctx.get_hf_processor(PixtralProcessor, **kwargs)
 
+    def get_vision_encoder_info(
+        self,
+        mm_processor_kwargs: Mapping[str, object] | None = None,
+    ) -> PixtralHFEncoderInfo:
+        size = self.get_hf_processor().image_processor.size
+        merged_mm_kwargs = self._merge_and_resolve_mm_processor_kwargs(
+            mm_processor_kwargs or {}
+        )
+        if override_size := merged_mm_kwargs.get("images_kwargs", {}).get("size"):
+            size = size | override_size
+
+        return PixtralHFEncoderInfo(self.get_hf_config(), size["longest_edge"])
+
 
 class PixtralHFMultiModalProcessor(BaseMultiModalProcessor[PixtralHFProcessingInfo]):
     def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
@@ -367,7 +380,7 @@ class PixtralHFMultiModalProcessor(BaseMultiModalProcessor[PixtralHFProcessingIn
 
         assert isinstance(hf_config.vision_config, PixtralVisionConfig)
         assert isinstance(hf_config, LlavaConfig)
-        encoder_info = PixtralHFEncoderInfo(hf_config)
+        encoder_info = self.info.get_vision_encoder_info(hf_processor_mm_kwargs)
 
         def get_replacement(item_idx: int):
             images = mm_items.get_items("image", ImageProcessorItems)
@@ -738,4 +751,15 @@ class LlavaForConditionalGeneration(
         num_mm_embeds: int,
     ) -> tuple[int, int | None]:
         del modality, mm_kwargs
+        if isinstance(self.config.vision_config, CLIPVisionConfig):
+            encoder_info = get_vision_encoder_info(self.config)
+            image_size = encoder_info.get_image_size()
+            num_vision_tokens = encoder_info.get_num_image_tokens(
+                image_width=image_size, image_height=image_size
+            )
+            num_selected_tokens = get_num_selected_vision_tokens(
+                num_vision_tokens, self.config.vision_feature_select_strategy
+            )
+            num_images = num_mm_embeds // num_selected_tokens
+            return num_images * num_vision_tokens, num_mm_embeds
         return num_mm_embeds, num_mm_embeds
