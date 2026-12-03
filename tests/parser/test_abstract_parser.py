@@ -14,7 +14,11 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionToolsParam,
 )
 from vllm.exceptions import VLLMValidationError
-from vllm.parser.abstract_parser import DelegatingParser, structured_outputs_to_format
+from vllm.parser.abstract_parser import (
+    DelegatingParser,
+    _xgrammar_supports,
+    structured_outputs_to_format,
+)
 from vllm.sampling_params import StructuredOutputsParams
 from vllm.tool_parsers.abstract_tool_parser import ToolParser
 from vllm.tool_parsers.qwen3_engine_tool_parser import Qwen3EngineToolParser
@@ -330,3 +334,9 @@ def test_structured_outputs_to_format_rejects_deeply_nested_string(field):
         )
     with pytest.raises(VLLMValidationError, match="nested too deeply"):
         structured_outputs_to_format(StructuredOutputsParams(**{field: value}))
+
+
+def test_xgrammar_supports_ignores_whitespace_pattern():
+    # Composed tool grammars do not carry the pattern, so it must not block them.
+    params = StructuredOutputsParams(json={"type": "object"}, whitespace_pattern="")
+    assert _xgrammar_supports(params)

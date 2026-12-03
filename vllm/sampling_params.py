@@ -114,6 +114,8 @@ class StructuredOutputsParams:
     other backend is rejected."""
     disable_additional_properties: bool = False
     whitespace_pattern: str | None = None
+    """Regex for the whitespace allowed in `json` and `json_object` output.
+    Supported by the guidance and outlines backends."""
     structural_tag: str | None = None
 
     _backend: str | None = field(default=None, init=False)

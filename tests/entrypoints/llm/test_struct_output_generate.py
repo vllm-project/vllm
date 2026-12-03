@@ -1084,3 +1084,30 @@ def test_request_level_disable_any_whitespace(backend: str, vllm_runner):
 
     outside_strings = re.sub(r'"(?:[^"\\]|\\.)*"', "", compact)
     assert not re.search(r"\s", outside_strings), compact
+
+
+def test_whitespace_pattern(vllm_runner):
+    """`whitespace_pattern=""` yields compact JSON under the `auto` backend."""
+    schema = {
+        "type": "object",
+        "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
+        "required": ["name", "age"],
+    }
+    prompt = (
+        "<|im_start|>user\nGive a pretty-printed JSON object for a person "
+        "named John who is 30.<|im_end|>\n<|im_start|>assistant\n"
+    )
+    sampling_params = SamplingParams(
+        temperature=0,
+        max_tokens=100,
+        structured_outputs=StructuredOutputsParams(json=schema, whitespace_pattern=""),
+    )
+    with vllm_runner(
+        "Qwen/Qwen2.5-1.5B-Instruct",
+        max_model_len=1024,
+    ) as runner:
+        output = runner.llm.generate(prompt, sampling_params=sampling_params)[0]
+    text = output.outputs[0].text
+
+    jsonschema.validate(instance=json.loads(text), schema=schema)
+    assert not re.search(r"\s", re.sub(r'"(?:[^"\\]|\\.)*"', "", text)), text

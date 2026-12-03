@@ -57,6 +57,19 @@ request can override it with `{"structured_outputs": {"disable_any_whitespace": 
 if the field is omitted, the server setting applies. Setting it to
 `true` on a request whose backend is not xgrammar or guidance returns HTTP 400.
 
+`whitespace_pattern` (`{"structured_outputs": {"whitespace_pattern": ...}}`
+online, `StructuredOutputsParams(whitespace_pattern=...)` offline) is a regex for
+the whitespace allowed where JSON allows it, for `json` and `json_object`
+constraints; `""` gives compact JSON. With `outlines`, the pattern matches exactly
+once at each such position (`" "` produces `{ "a" : 1 }`); with `guidance`, it may
+repeat zero or more times (`" "` allows `{"a":1}` and `{"a":   1}`) and takes
+precedence over `disable_any_whitespace`. The `xgrammar` backend rejects it, so
+`auto` selects `guidance` or `outlines` for these requests; for compact JSON with
+`xgrammar`, set `disable_any_whitespace` instead. The pattern is not applied
+to grammars that a model's parser builds (for example for tool calling or
+gpt-oss), to offline beam search, or by the Rust frontend's default backend
+(select `guidance` there).
+
 Now let's see an example for each of the cases, starting with the `choice`, as it's the easiest one:
 
 ??? code

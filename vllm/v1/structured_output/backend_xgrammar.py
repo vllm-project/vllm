@@ -478,6 +478,15 @@ def validate_xgrammar_grammar(sampling_params: SamplingParams) -> None:
 
     so_params = sampling_params.structured_outputs
 
+    if so_params.whitespace_pattern is not None and (
+        so_params.json is not None or so_params.json_object
+    ):
+        raise VLLMValidationError(
+            "structured_outputs.whitespace_pattern is not supported by the xgrammar "
+            "backend; use the 'guidance' or 'outlines' backend, or set "
+            "structured_outputs.disable_any_whitespace for compact JSON."
+        )
+
     if so_params.regex is not None:
         # A NUL byte is never meaningful in a regex pattern and is not handled
         # by xgrammar's native regex converter. Reject it here, before the
