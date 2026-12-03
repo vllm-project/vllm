@@ -1180,6 +1180,20 @@ def _get_max_video_tokens_per_frame(
     return getattr(video_processor, "max_video_tokens", None)
 
 
+def _get_capped_video_max_pixels(
+    max_video_tokens: int,
+    factor: int,
+    size: Mapping[str, int],
+    num_frames: int,
+) -> int:
+    # Mirrors HF `Qwen3VLVideoProcessor.resize` with `cap_pixels_per_frame`.
+    pixels_per_frame = max(
+        min(max_video_tokens * factor**2, size["longest_edge"] // num_frames),
+        int(size["shortest_edge"] * 1.05),
+    )
+    return pixels_per_frame * num_frames
+
+
 class Qwen3VLDummyInputsBuilder(BaseDummyInputsBuilder[Qwen3VLProcessingInfo]):
     def get_dummy_text(self, mm_counts: Mapping[str, int]) -> str:
         num_images = mm_counts.get("image", 0)
@@ -1256,21 +1270,20 @@ class Qwen3VLDummyInputsBuilder(BaseDummyInputsBuilder[Qwen3VLProcessingInfo]):
                 target_num_frames,
                 min(video_processor.max_frames, cdiv(video_max_pixels, per_frame_cap)),
             )
-            # HF pads frames to a multiple of `temporal_patch_size` and counts
-            # the padded frames against the pixel budget, so an odd count
-            # would shrink every frame.
+            # HF counts frames padded to `temporal_patch_size` in the budget.
             target_num_frames = round_up(target_num_frames, temporal_patch_size)
-            # Same per-frame budget as HF's `cap_pixels_per_frame`, including
-            # the shortest-edge floor.
-            pixels_per_frame = max(
-                min(per_frame_cap, video_max_pixels // target_num_frames),
-                int(video_size["shortest_edge"] * 1.05),
+            capped_max_pixels = _get_capped_video_max_pixels(
+                max_video_tokens,
+                patch_size * merge_size,
+                video_size,
+                target_num_frames,
             )
-            capped_max_pixels = pixels_per_frame * target_num_frames
 
         target_video_width, target_video_height = (
             self.info.get_image_size_with_most_features(
                 max_pixels=video_max_pixels // temporal_patch_size
+                if capped_max_pixels is None
+                else capped_max_pixels // target_num_frames
             )
         )
         if capped_max_pixels is None:
@@ -1282,12 +1295,7 @@ class Qwen3VLDummyInputsBuilder(BaseDummyInputsBuilder[Qwen3VLProcessingInfo]):
                 mm_kwargs={},
             )
         else:
-            target_video_width, target_video_height = (
-                self.info.get_image_size_with_most_features(
-                    max_pixels=capped_max_pixels // target_num_frames
-                )
-            )
-            target_video_height, target_video_width = video_smart_resize(
+            height, width = video_smart_resize(
                 num_frames=target_num_frames,
                 height=target_video_height,
                 width=target_video_width,
@@ -1296,9 +1304,7 @@ class Qwen3VLDummyInputsBuilder(BaseDummyInputsBuilder[Qwen3VLProcessingInfo]):
                 min_pixels=video_size["shortest_edge"],
                 max_pixels=capped_max_pixels,
             )
-            target_video_size = ImageSize(
-                width=target_video_width, height=target_video_height
-            )
+            target_video_size = ImageSize(width=width, height=height)
         # NOTE: we need to do this check here since Qwen3-VL resizes video
         # frames depending on how many frames there are.
         target_video_width, target_video_height = (
@@ -1540,12 +1546,9 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                         video_processor, video_kwargs
                     )
                     if max_video_tokens is not None:
-                        frame_cap = max_video_tokens * factor**2
-                        pixels_per_frame = max(
-                            min(frame_cap, max_pixels // frame_count),
-                            int(size["shortest_edge"] * 1.05),
+                        max_pixels = _get_capped_video_max_pixels(
+                            max_video_tokens, factor, size, frame_count
                         )
-                        max_pixels = pixels_per_frame * frame_count
                     height, width = video_smart_resize(
                         num_frames=frame_count,
                         height=height,
