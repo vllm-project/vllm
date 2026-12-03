@@ -11,6 +11,7 @@ from vllm.config import VllmConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES, LogprobsMode
 from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.ops.topk_topp_sampler import (
+    FLASHINFER_RNG_OFFSET_STRIDE,
     apply_top_k_top_p,
     flashinfer_sample,
     flashinfer_sampler_supported,
@@ -319,8 +320,9 @@ class Sampler:
         use_fused_sampler = (
             self.use_flashinfer or self.use_xpu_sampler
         ) and fused_sampler_eligible
-        # The position advances the offset so a request's successive draws
-        # differ; FlashInfer also mixes in the row index.
+        # Successive positions advance the offset by FlashInfer's per-call
+        # reservation so a request's draws never share uniforms; FlashInfer
+        # also mixes in the row index.
         seed = (
             self.sampling_states.seeds.gpu[expanded_idx_mapping]
             if any_explicit_seed and use_fused_sampler
@@ -358,7 +360,9 @@ class Sampler:
                     top_k,
                     top_p,
                     seed=seed,
-                    offset=pos if seed is not None else None,
+                    offset=(
+                        None if seed is None else pos * FLASHINFER_RNG_OFFSET_STRIDE
+                    ),
                 ).to(torch.int64)
             else:  # Use XPU sampler
                 sampled, _ = xpu_sample(processed_logits, top_k, top_p)

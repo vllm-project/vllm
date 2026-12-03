@@ -332,6 +332,11 @@ def apply_top_k_top_p_cpu(
     return logits
 
 
+# FlashInfer's rejection sampler draws one uniform per round from
+# Philox(seed, row, offset) and reserves this many offsets per row per call.
+FLASHINFER_RNG_OFFSET_STRIDE = 32
+
+
 def flashinfer_sample(
     logits: torch.Tensor,
     k: torch.Tensor | None,
@@ -347,7 +352,10 @@ def flashinfer_sample(
 
     `seed` and `offset` are per-row int64 tensors; when given, row `i` draws
     from Philox(seed[i], i, offset[i]), so the stream also depends on the
-    row's position in the batch.
+    row's position in the batch. The kernel takes one uniform per rejection
+    round from that stream, so a caller advancing `offset` between its own
+    calls must leave `FLASHINFER_RNG_OFFSET_STRIDE` per call to keep the
+    streams disjoint.
     """
     import flashinfer
 
