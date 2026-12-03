@@ -1006,6 +1006,9 @@ def _register_kernel_rows_worker(layer, layout, transfer_block_size):
             ),
         )
         worker.use_mla = isinstance(spec, MLAAttentionSpec)
+        # Stage through host buffers as an accelerator does; a CPU platform
+        # would not.
+        worker.use_host_buffer = True
         worker.register_kv_caches(dict(zip(layer_names, caches)))
     return worker, caches
 

@@ -1869,6 +1869,7 @@ class TestNixlHandshake:
         scales, so its spec slices a KV head range into K/V data and scale
         ranges of the block, each moved with its own descriptor.
         """
+        pytest.importorskip("flashinfer")
         from vllm.v1.attention.backends.flashinfer import FlashInferBackend
 
         block_size = maybe_update_block_size(16)
