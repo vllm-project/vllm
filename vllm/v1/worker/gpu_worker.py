@@ -74,6 +74,7 @@ from vllm.distributed.weight_transfer import (
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.model_executor.layers.quantization.online.lm_head import (
+    check_lm_head_weight_reload,
     restore_quantized_lm_heads,
     share_source_lm_heads,
 )
@@ -719,6 +720,7 @@ class Worker(WorkerBase):
         weights_path: str | None = None,
         is_checkpoint_format: bool = True,
     ) -> None:
+        check_lm_head_weight_reload(self.vllm_config)
         # Kernel-format weights are copied into place, needing no room.
         kv_cache_loan = (
             kv_cache_lent_for_weight_update(
@@ -1781,6 +1783,7 @@ class Worker(WorkerBase):
             self._start_weight_update(is_draft=True)
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
+        check_lm_head_weight_reload(self.vllm_config)
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
 

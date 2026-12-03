@@ -6,14 +6,20 @@ from vllm.config import VllmConfig, replace
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
-    _should_share,
     get_target_lm_head,
     maybe_share_target_embed,
+    share_target_lm_head,
 )
 
 
 def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
     from vllm.compilation.backends import set_model_tag
+    from vllm.model_executor.layers.quantization.online.base import (
+        suppress_verify_head_quantization,
+    )
+    from vllm.model_executor.model_loader.base_loader import (
+        _get_online_quantization_config,
+    )
     from vllm.model_executor.models.qwen3_dflash import (
         dflash_has_any_non_causal,
     )
@@ -41,7 +47,12 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
         load_config=get_draft_load_config(vllm_config),
     )
     draft_vllm_config = speculative_config.apply_draft_eplb_overrides(draft_vllm_config)
-    with set_model_tag("dflash_head"):
+    with (
+        set_model_tag("dflash_head"),
+        suppress_verify_head_quantization(
+            _get_online_quantization_config(draft_vllm_config)
+        ),
+    ):
         dflash_model = get_model(
             vllm_config=draft_vllm_config, model_config=draft_model_config
         )
@@ -59,17 +70,11 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
 
     maybe_share_target_embed(dflash_model, draft_inner, target_inner)
 
-    target_lm_head = get_target_lm_head(target_model, target_language_model)
-    draft_lm_head = getattr(dflash_model, "lm_head", None)
-    if (
-        target_lm_head is not None
-        and not getattr(dflash_model.config, "has_own_lm_head", False)
-        and _should_share(
-            dflash_model, "has_own_lm_head", draft_lm_head, target_lm_head
-        )
-    ):
-        if draft_lm_head is not None:
-            del dflash_model.lm_head
-        dflash_model.lm_head = target_lm_head
+    share_target_lm_head(
+        dflash_model,
+        get_target_lm_head(target_model, target_language_model),
+        None,
+        can_share=not getattr(dflash_model.config, "has_own_lm_head", False),
+    )
 
     return dflash_model

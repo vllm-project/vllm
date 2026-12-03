@@ -148,7 +148,14 @@ class OnlineLinearBase(OnlineRequantizationMixin, LinearMethodBase):
 
     def get_weight_for_quantization(self, layer: torch.nn.Module) -> torch.Tensor:
         if self.requantization_source is None:
-            return layer.weight
+            weight = layer.weight
+            if getattr(layer, "keep_unquantized_draft_head", False):
+                from vllm.model_executor.layers.quantization.online.lm_head import (
+                    save_unquantized_draft_head,
+                )
+
+                save_unquantized_draft_head(layer, weight)
+            return weight
         weight = self.requantization_source.dequantize_weight(layer)
         if not isinstance(weight, torch.Tensor):
             raise TypeError("Linear requantization requires a single weight tensor.")

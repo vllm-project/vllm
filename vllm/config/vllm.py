@@ -1350,6 +1350,14 @@ class VllmConfig:
             raise ValueError(
                 "Draft lm_head quantization requires speculative decoding."
             )
+        if (
+            args.draft_lm_head is not None
+            and spec.draft_lm_head_quantization is not None
+        ):
+            raise ValueError(
+                "draft_lm_head_quantization and quantization_config.draft_lm_head "
+                "are mutually exclusive."
+            )
         if "draft_lm_head_quantization" not in spec.speculator_config.supported_options:
             raise ValueError(
                 f"Draft lm_head quantization is not supported with speculative "

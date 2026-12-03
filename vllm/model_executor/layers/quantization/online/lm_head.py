@@ -16,7 +16,7 @@ import torch
 from torch.nn import Module, Parameter
 
 import vllm.envs as envs
-from vllm.config.quantization import DRAFT_LM_HEAD_PREFIX
+from vllm.config.quantization import DRAFT_LM_HEAD_PREFIX, QuantizationConfigArgs
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     MPLinearKernel,
@@ -323,9 +323,8 @@ def resolve_draft_lm_head_copy(
     """Resolve an explicit private draft copy, or leave the sharing unchanged.
 
     A single pattern that selects both roles quantizes only the verify head.
-    Independently selected draft copies require an unquantized verify head.
+    Independently selected draft copies require the original FP16/BF16 weights.
     """
-    from vllm.config.quantization import QuantizationConfigArgs
     from vllm.model_executor.layers.quantization.online.base import (
         OnlineQuantizationConfig,
     )
@@ -352,62 +351,77 @@ def resolve_draft_lm_head_copy(
     from_targets = (
         _target_copy_request(online_config, target_lm_head) if online_config else None
     )
-    draft_is_set = "draft_lm_head" in args.fields_set
-    if quantizes_own_lm_head and (
-        args.draft_lm_head is not None or from_targets is not None
-    ):
-        raise NotImplementedError(
-            "This drafter builds its own quantized lm_head; use "
-            "speculative_config.draft_lm_head_quantization for this drafter."
+    recipe = args.draft_lm_head
+    source = from_targets[0] if from_targets is not None else None
+    if recipe is not None:
+        source = "quantization_config.draft_lm_head"
+    if alias_name is not None and source is not None:
+        raise ValueError(
+            f"draft_lm_head_quantization and {source} are mutually exclusive."
         )
-
-    field_name = "quantization_config.draft_lm_head"
-    requests: list[tuple[str, LMHeadCopySpec | None]] = []
-    if alias_name is not None:
-        requests.append(("draft_lm_head_quantization", _legacy_copy_spec(alias_name)))
-    if draft_is_set:
-        recipe = args.draft_lm_head
-        if recipe is not None and should_ignore_layer(
-            DRAFT_LM_HEAD_PREFIX,
-            ignore=args.ignore,
-            use_fnmatch=True,
-        ):
-            raise ValueError(f"{field_name} conflicts with quantization_config.ignore.")
-        spec = None if recipe is None else _recipe_copy_spec(recipe, field_name)
-        requests.append((field_name, spec))
-    if from_targets is not None:
-        requests.append(from_targets)
-    if not requests:
-        return None
-
-    source, spec = requests[0]
-    for other, candidate in requests[1:]:
-        if spec != candidate:
-            raise ValueError(
-                f"{source} disagrees with {other} for the drafter lm_head."
+    if quantizes_own_lm_head:
+        if source is not None:
+            raise NotImplementedError(
+                "This drafter builds its own quantized lm_head; use "
+                "speculative_config.draft_lm_head_quantization for this drafter."
             )
-    # A drafter with its own head already consumed the legacy option.
-    if spec is None or quantizes_own_lm_head:
+        return None  # Its loader already consumed the legacy option.
+
+    if recipe is not None:
+        assert source is not None
+        if should_ignore_layer(DRAFT_LM_HEAD_PREFIX, args.ignore, use_fnmatch=True):
+            raise ValueError(f"{source} conflicts with quantization_config.ignore.")
+        spec = _recipe_copy_spec(recipe, source)
+    elif from_targets is not None:
+        source, spec = from_targets
+    elif alias_name is not None:
+        source, spec = "draft_lm_head_quantization", _legacy_copy_spec(alias_name)
+    else:
         return None
     if envs.VLLM_RELOAD_MODE == "direct" or target_reloads_directly:
         raise NotImplementedError(
             f"{source}: a quantized draft lm_head copy does not support direct "
-            "reload (including VLLM_RELOAD_MODE=direct). Set "
-            "VLLM_RELOAD_MODE=layerwise to use a draft copy."
+            "reload (including VLLM_RELOAD_MODE=direct)."
         )
     draft = getattr(speculative_config, "draft_model_config", None)
     if draft is not None and draft.head_dtype != draft.dtype:
         raise ValueError(f"{source} requires the draft lm_head to run in model dtype.")
     if target_lm_head is not None:
         target_method = getattr(target_lm_head, "quant_method", None)
-        if not isinstance(
-            target_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
+        if (
+            not isinstance(
+                target_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
+            )
+            and get_unquantized_draft_head(target_lm_head) is None
         ):
-            raise ValueError(
-                f"{source} asks for a draft copy, which needs an unquantized "
-                f"target lm_head; got {type(target_method).__name__}."
+            raise NotImplementedError(
+                f"{source}: creating a private draft copy from a quantized "
+                f"target lm_head ({type(target_method).__name__}) is not supported."
             )
     return spec
+
+
+def check_lm_head_weight_reload(config: "VllmConfig") -> None:
+    """Reject online LM-head weight updates before starting a reload session."""
+    model_config = getattr(config, "model_config", None)
+    args = getattr(model_config, "quantization_config", None)
+    spec = getattr(config, "speculative_config", None)
+    if getattr(spec, "draft_lm_head_quantization", None) is not None or (
+        isinstance(args, QuantizationConfigArgs)
+        and (
+            args.lm_head is not None
+            or args.draft_lm_head is not None
+            or any(
+                "lm_head" in pattern
+                and (isinstance(recipe, str) or recipe.weight is not None)
+                for pattern, recipe in (args.targets or {}).items()
+            )
+        )
+    ):
+        raise NotImplementedError(
+            "Weight reload is not supported with online lm_head or draft_lm_head "
+            "quantization. Restart the model to load new weights."
+        )
 
 
 def lm_head_quant_method(quantization: Literal["fp8", "nvfp4"]) -> OnlineLinearBase:
@@ -421,6 +435,72 @@ def lm_head_padding_size(tp_size: int) -> int:
     """The vocabulary padding of a quantized lm_head sharded over `tp_size`
     ranks: its GEMM kernels need a multiple of 16 output columns per rank."""
     return lcm(DEFAULT_VOCAB_PADDING_SIZE, 16 * tp_size)
+
+
+# The draft may borrow the original precision when only the verifier is
+# quantized. Do not register it as a verifier submodule or checkpoint weight.
+_UNQUANTIZED_DRAFT_HEADS: WeakKeyDictionary[Module, ParallelLMHead] = (
+    WeakKeyDictionary()
+)
+
+
+def mark_verifier_only_lm_head(layer: Module) -> None:
+    from vllm.config.vllm import get_current_vllm_config_or_none
+    from vllm.model_executor.model_loader.reload.direct import direct_reload_enabled
+
+    config = get_current_vllm_config_or_none()
+    spec = config.speculative_config if config is not None else None
+    if spec is None or (
+        spec.method != "dflash"
+        and "draft_lm_head_quantization" not in spec.speculator_config.supported_options
+    ):
+        return
+    if direct_reload_enabled():
+        raise NotImplementedError(
+            "VLLM_RELOAD_MODE=direct is not supported with separate verifier "
+            "and draft lm_heads."
+        )
+    layer.keep_unquantized_draft_head = True
+
+
+@torch.no_grad()
+def save_unquantized_draft_head(layer: Module, weight: torch.Tensor) -> None:
+    """Keep the checkpoint shard before the verifier's online method packs it."""
+    assert isinstance(layer, ParallelLMHead)
+    if layer in _UNQUANTIZED_DRAFT_HEADS:
+        return
+    if layer.bias is not None:
+        raise NotImplementedError(
+            "Keeping an unquantized draft lm_head with bias is not supported."
+        )
+    with torch.device("meta"):
+        head = ParallelLMHead(
+            layer.num_embeddings,
+            layer.embedding_dim,
+            params_dtype=weight.dtype,
+            org_num_embeddings=layer.org_vocab_size,
+            padding_size=layer.padding_size,
+            prefix=layer.prefix,
+            disable_tp=layer.disable_tp,
+        )
+    replace_parameter(head, "weight", weight.detach())
+    set_weight_attrs(head.weight, {"input_dim": 1, "output_dim": 0})
+    head.quant_method.process_weights_after_loading(head)
+    _UNQUANTIZED_DRAFT_HEADS[layer] = head
+
+
+def get_unquantized_draft_head(layer: Module | None) -> ParallelLMHead | None:
+    if layer is None or not getattr(layer, "keep_unquantized_draft_head", False):
+        return None
+    head = _UNQUANTIZED_DRAFT_HEADS.get(layer)
+    if head is None:
+        raise RuntimeError("Failed to preserve the original-precision draft lm_head.")
+    return head
+
+
+def discard_unquantized_draft_head(layer: Module) -> None:
+    _UNQUANTIZED_DRAFT_HEADS.pop(layer, None)
+    layer.keep_unquantized_draft_head = False
 
 
 def _quantize_copy(lm_head: ParallelLMHead, spec: LMHeadCopySpec) -> ParallelLMHead:
@@ -470,16 +550,19 @@ _SOURCES: WeakKeyDictionary[Module, tuple[ParallelLMHead, LMHeadCopySpec]] = (
 
 
 def quantized_lm_head_copy(
-    lm_head: ParallelLMHead, quantization: LMHeadCopySpec | str
+    lm_head: ParallelLMHead,
+    quantization: LMHeadCopySpec | str,
+    *,
+    retain_source: bool = True,
 ) -> ParallelLMHead:
     """A ParallelLMHead holding this rank's shard of `lm_head`, quantized.
 
     `quantization` is a `LMHeadCopySpec`, or a `draft_lm_head_quantization`
     value: "fp8" uses per-row weight and per-token activation scales on the
     platform's FP8 linear kernel; "nvfp4" is weight-only on the platform's
-    W4A16 kernel. `lm_head` is left
-    unchanged and no bf16 copy of its weight is made. The copy is derived state:
-    `refresh_quantized_lm_heads` re-derives it after `lm_head` changes.
+    W4A16 kernel. `lm_head` is left unchanged and no BF16 weight is cloned.
+    Set `retain_source=False` when the caller can release the full-precision
+    source and will not refresh the copy.
     """
     spec = (
         _legacy_copy_spec(quantization)
@@ -490,7 +573,8 @@ def quantized_lm_head_copy(
     # Keep it out of layerwise reload, which would re-run
     # process_weights_after_loading on the already-quantized weight.
     get_layerwise_info(head).reset()
-    _SOURCES[head] = (lm_head, spec)
+    if retain_source:
+        _SOURCES[head] = (lm_head, spec)
     logger.info(
         "Quantized a %s copy of the lm_head (%d x %d per rank).",
         spec.name,

@@ -75,7 +75,7 @@ vllm serve XiaomiMiMo/MiMo-7B-Base \
 - If your model does not support MTP, use another method such as EAGLE or draft
   model speculation.
 - When the MTP head shares the target's unquantized lm_head (most MTP models),
-  [`--quantization-config.draft_lm_head`](../quantization/online.md#quantizing-the-lm_head)
+  [`--quantization-config.draft_lm_head`](../quantization/online.md#quantizing-the-modeling-head-and-draft-head)
   gives the drafter a private quantized copy (Model Runner V2). For example,
   use `--quantization-config.draft_lm_head fp8_per_channel`, or select the
   `draft_model.lm_head` target. The legacy `draft_lm_head_quantization` option

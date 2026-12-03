@@ -3032,12 +3032,12 @@ def test_draft_lm_head_copy_with_a_quantized_target(default_vllm_config) -> None
         },
         target_quant_method=quantized,
     )
-    with pytest.raises(ValueError, match="needs an unquantized target lm_head"):
+    with pytest.raises(NotImplementedError, match="from a quantized target lm_head"):
         resolve_draft_lm_head_copy(config, head)
 
 
 def test_draft_lm_head_quantization_alias(default_vllm_config, monkeypatch) -> None:
-    """`draft_lm_head_quantization` stands for the matching `targets` key."""
+    """The legacy option and a matching draft target are alternatives."""
     from vllm.model_executor.layers.quantization.online.lm_head import (
         DRAFT_LM_HEAD_PREFIX,
         resolve_draft_lm_head_copy,
@@ -3050,16 +3050,14 @@ def test_draft_lm_head_quantization_alias(default_vllm_config, monkeypatch) -> N
     ):
         config, head = _draft_copy_config({}, alias=alias)
         from_alias = resolve_draft_lm_head_copy(config, head)
+        config, head = _draft_copy_config({DRAFT_LM_HEAD_PREFIX: key})
+        from_target = resolve_draft_lm_head_copy(config, head)
+        assert from_alias is not None and from_target is not None
+        assert from_alias.method_cls is from_target.method_cls is method_cls
+        assert from_alias.activation_quant_key == from_target.activation_quant_key
         config, head = _draft_copy_config({DRAFT_LM_HEAD_PREFIX: key}, alias=alias)
-        both = resolve_draft_lm_head_copy(config, head)
-        assert from_alias is not None and both is not None
-        assert from_alias.method_cls is both.method_cls is method_cls
-        assert from_alias.activation_quant_key == both.activation_quant_key
-    config, head = _draft_copy_config(
-        {DRAFT_LM_HEAD_PREFIX: "nvfp4_weight_only"}, alias="fp8"
-    )
-    with pytest.raises(ValueError, match="disagrees with quantization_config.targets"):
-        resolve_draft_lm_head_copy(config, head)
+        with pytest.raises(ValueError, match="mutually exclusive"):
+            resolve_draft_lm_head_copy(config, head)
     monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
     config, head = _draft_copy_config({DRAFT_LM_HEAD_PREFIX: "fp8_per_channel"})
     with pytest.raises(NotImplementedError, match="VLLM_RELOAD_MODE=direct"):

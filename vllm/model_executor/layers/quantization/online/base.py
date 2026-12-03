@@ -56,6 +56,7 @@ from vllm.model_executor.layers.quantization.online.int8 import (
 )
 from vllm.model_executor.layers.quantization.online.lm_head import (
     OnlineLMHeadMethodBase,
+    mark_verifier_only_lm_head,
 )
 from vllm.model_executor.layers.quantization.online.loading import (
     checkpoint_method,
@@ -394,13 +395,6 @@ class OnlineQuantizationConfig(QuantizationConfig):
             and _verify_head_suppressed.get() is not self
             and (head_spec := self.args.lm_head) is not None
         ):
-            if resolved_pattern is not None:
-                pattern, target_spec = resolved_pattern[2:4]
-                if _resolved_target(head_spec) != _resolved_target(target_spec):
-                    raise ValueError(
-                        f"quantization_config.lm_head disagrees with "
-                        f"quantization_config.targets[{pattern!r}] for {prefix}."
-                    )
             if should_ignore_layer(
                 prefix,
                 ignore=self.ignored_layers,
@@ -603,6 +597,8 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 target_pattern,
             )
             assert issubclass(quant_method_cls, (OnlineMoEMethodBase, OnlineLinearBase))
+            if source is OnlineQuantizationSource.lm_head:
+                mark_verifier_only_lm_head(layer)
             default = getattr(quant_method_cls, "activation_quant_key", None)
             if envs.VLLM_RELOAD_MODE == "direct":
                 method = checkpoint_method(layer, quant_spec, default)
