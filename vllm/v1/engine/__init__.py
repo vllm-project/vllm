@@ -174,6 +174,9 @@ class EngineCoreReadyResponse:
     # Whether a disaggregated consumer accepts placeholder metadata without
     # embedding tensors.
     allow_missing_mm_embeddings: bool = False
+    # Whether this engine receives KV cache transferred from another instance
+    # (`kv_role` is `kv_consumer` or `kv_both`).
+    is_kv_consumer: bool = False
     # Encoder cache tokens a request's distinct multimodal items may need in
     # total, for frontends without a VllmConfig (the Rust frontend). Set
     # without chunked prefill, when they are all encoded in one step.
@@ -333,6 +336,8 @@ class EngineCoreOutput(
     # Sent once, on the first output, when watermark_config is set. Appended last
     # for array_like compatibility.
     watermarking: bool | None = None
+
+    aux_objects: list[tuple[str, int, int]] | None = None
 
     @property
     def finished(self) -> bool:
