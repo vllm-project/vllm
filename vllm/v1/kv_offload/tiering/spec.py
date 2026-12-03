@@ -113,8 +113,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 documentation=(
                     "Histogram of blocking time spent in a per-chunk tier lookup "
                     "that resolved as a hit or miss, labeled by tier, in seconds. "
-                    "DEPRECATED in v0.35.0, hidden in v0.36.0 and removed in "
-                    "v0.37.0. Use vllm:kv_offload_tiering_lookup_sync_time_seconds "
+                    "DEPRECATED in v0.36.0, hidden in v0.37.0 and removed in "
+                    "v0.38.0. Use vllm:kv_offload_tiering_lookup_sync_time_seconds "
                     "and vllm:kv_offload_tiering_lookup_keys_queried instead."
                 ),
                 labelnames=(TIER_LABEL,),
