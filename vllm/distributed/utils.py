@@ -49,6 +49,18 @@ def sched_yield():
         time.sleep(0)
 
 
+def join_vocab_shards(
+    received: torch.Tensor, num_shards: int, local_rows: int
+) -> torch.Tensor:
+    """Reorder `[shards, rows, width]` blocks into `[rows, shards * width]`."""
+    width = received.size(-1)
+    return (
+        received.view(num_shards, local_rows, width)
+        .transpose(0, 1)
+        .reshape(local_rows, num_shards * width)
+    )
+
+
 def ensure_divisibility(numerator, denominator):
     """Ensure that numerator is divisible by the denominator."""
     assert numerator % denominator == 0, (
