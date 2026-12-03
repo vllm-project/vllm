@@ -44,6 +44,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.dcp import (
     select_dcp,
 )
 from vllm.models.nemotron_shortcut.nvidia.sdsa.flashinfer_ops import check_requirements
+from vllm.models.nemotron_shortcut.nvidia.sdsa.nvfp4_rows import nvfp4_row_layout
 from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
     INDEXER_FORMATS,
     PAGE,
@@ -419,7 +420,13 @@ class SdsaAttention(nn.Module):
             ).register_layer(
                 True,
                 vllm_config,
-                row_width=2 * SDSA_CORE_HEAD_SIZE,
+                # An NVFP4 token is one 288-byte row (nvfp4_rows.py); FP8 and
+                # BF16 rows are [K | V] elements.
+                row_width=(
+                    nvfp4_row_layout(SDSA_CORE_HEAD_SIZE).row_bytes
+                    if cache_config.cache_dtype == "nvfp4"
+                    else 2 * SDSA_CORE_HEAD_SIZE
+                ),
                 kv_cache_dtype=cache_config.cache_dtype,
             )
         self.core = SdsaCoreAttention(
@@ -714,7 +721,9 @@ class SdsaAttention(nn.Module):
                 valid_counts=self.valid_counts,
                 topk_workspace=topk_workspace,
                 core_table=core.block_table,
-                keep_positions=self.core.kv_cache_dtype == "nvfp4",
+                # An NVFP4 core converts by key position; HiSparse's rows by row id.
+                keep_positions=self.core.kv_cache_dtype == "nvfp4"
+                and self.core.hisparse_cache is None,
                 logical_topk=(
                     self.topk_indices[num_decode_rows:]
                     if prefill_topk is not None
