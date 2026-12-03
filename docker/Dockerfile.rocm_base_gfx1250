@@ -8,8 +8,8 @@ ARG TRITON_VERSION=3.8.0+git4cff872c.rocm10.1.0a20260822
 ARG APEX_VERSION=1.11.0+rocm10.1.0a20260822
 
 
-ARG FA_BRANCH="jpvillam/gfx1250_wip"
-ARG FA_REPO="https://github.com/jpvillam-amd/flash-attention.git"
+ARG FA_BRANCH="a135446e"
+ARG FA_REPO="https://github.com/Dao-AILab/flash-attention.git"
 ARG AITER_BRANCH="v0.1.29.post1"
 ARG AITER_REPO="https://github.com/ROCm/aiter.git"
 ARG MORI_BRANCH="v1.1.0"
