@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
+import threading
 import time
 from unittest.mock import MagicMock, patch
 
@@ -76,6 +77,54 @@ def test_handle_failure_appends_numbered_dumps(tmp_path):
     assert test_handle_failure_appends_numbered_dumps.__name__ in content
     # New per-thread header format: "--- {name}thread {tid} ---".
     assert re.search(r"--- thread \d+ ---", content)
+
+
+def test_dump_includes_host_replay_submission(tmp_path):
+    wd = _make_watch_dog(tmp_path)
+    wd.mark_worker_rpc("execute_model")
+    wd.mark_graph_replay(submitted=False, num_tokens=32)
+    wd.handle_failure("during launch")
+    wd.mark_graph_replay(submitted=True, num_tokens=32)
+    wd.handle_failure("after launch")
+
+    with open(wd.dump_file) as file:
+        before, after = file.read().split(">>> Call stack dump #2")
+    assert "Last worker RPC: execute_model" in before
+    assert "submitting on host, padded_tokens=32" in before
+    assert "submitted on host, padded_tokens=32" in after
+
+
+def test_async_output_stall_is_dumped_while_main_thread_is_idle(tmp_path):
+    wd = _make_watch_dog(tmp_path, timeout=1, check_interval=1)
+    dumped = threading.Event()
+    release_output = threading.Event()
+
+    def signal_dump(reason):
+        if reason == "async output timeout":
+            dumped.set()
+
+    def process_output():
+        with wd.watch_async_output():
+            release_output.wait(5)
+
+    wd.set_handler(signal_dump)
+    output_thread = threading.Thread(target=process_output)
+    wd.start()
+    try:
+        with wd.disable():
+            output_thread.start()
+            assert dumped.wait(5)
+    finally:
+        release_output.set()
+        output_thread.join()
+        wd.stop()
+
+    wd.handle_failure("after output")
+    with open(wd.dump_file) as file:
+        during, after = file.read().split(">>> Call stack dump #2")
+    assert "async output timeout" in during
+    assert "Async output in progress" in during
+    assert "Async output in progress" not in after
 
 
 @pytest.mark.timeout(10)

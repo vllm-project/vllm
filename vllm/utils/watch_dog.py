@@ -64,6 +64,24 @@ class ThreadedWatchDog(WatchDog):
         self.stop_event = threading.Event()
         self.thread: threading.Thread | None = None
         self.main_thread_id = 0
+        self.worker_rpc: tuple[str, float] | None = None
+        self.graph_replay: tuple[bool, int, float] | None = None
+        self.async_output_start: float | None = None
+
+    def mark_worker_rpc(self, method: str) -> None:
+        self.worker_rpc = (method, time.monotonic())
+
+    def mark_graph_replay(self, *, submitted: bool, num_tokens: int) -> None:
+        self.graph_replay = (submitted, num_tokens, time.monotonic())
+
+    @contextmanager
+    def watch_async_output(self) -> Generator[None]:
+        # This lane can stall while the main thread continues feeding or is idle.
+        self.async_output_start = time.monotonic()
+        try:
+            yield
+        finally:
+            self.async_output_start = None
 
     def feed(self) -> None:
         self.last_feed_time = time.monotonic()
@@ -96,6 +114,23 @@ class ThreadedWatchDog(WatchDog):
                     f"\n>>> Call stack dump #{self.dump_seq} at "
                     f"{time.ctime()} due to {reason}\n\n"
                 )
+                rpc = self.worker_rpc
+                replay = self.graph_replay
+                async_output_start = self.async_output_start
+                now = time.monotonic()
+                if rpc is not None:
+                    method, started = rpc
+                    f.write(f"Last worker RPC: {method}, {now - started:.3f}s ago\n")
+                if replay is not None:
+                    submitted, num_tokens, updated = replay
+                    phase = "submitted on host" if submitted else "submitting on host"
+                    f.write(
+                        f"Last CUDA graph replay: {phase}, padded_tokens={num_tokens}, "
+                        f"{now - updated:.3f}s ago\n"
+                    )
+                if async_output_start is not None:
+                    elapsed = now - async_output_start
+                    f.write(f"Async output in progress for {elapsed:.3f}s\n")
                 frames = sys._current_frames()
                 for tid, frame in reversed(list(frames.items())):
                     name = ""
@@ -121,8 +156,17 @@ class ThreadedWatchDog(WatchDog):
             cls.handler = handler
 
     def _check_loop(self) -> None:
+        last_reported_output = None
         while not self.stop_event.wait(self.check_interval):
             now = time.monotonic()
+            started = self.async_output_start
+            if (
+                started is not None
+                and started != last_reported_output
+                and now - started > self.timeout
+            ):
+                last_reported_output = started
+                self.handle_failure("async output timeout")
             # While disabled, treat the watchdog as continuously fed so the
             # timeout window restarts once it is re-enabled.
             if not self.active:

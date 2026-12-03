@@ -43,6 +43,7 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import current_stream
+from vllm.utils.watch_dog import ThreadedWatchDog, get_watch_dog
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.hisparse.binding import unbind_hisparse_caches
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -609,7 +610,12 @@ class CudaGraphManager:
         # cannot see. Without this, replay could overwrite static buffers
         # while those copies are still in flight.
         get_offloader().sync_prev_onload()
+        watchdog = get_watch_dog()
+        if isinstance(watchdog, ThreadedWatchDog):
+            watchdog.mark_graph_replay(submitted=False, num_tokens=desc.num_tokens)
         self.graphs[desc].replay()
+        if isinstance(watchdog, ThreadedWatchDog):
+            watchdog.mark_graph_replay(submitted=True, num_tokens=desc.num_tokens)
 
     def init_breakable_cg_runner(
         self, model: nn.Module, key_fn: Callable[..., Hashable] | None = None

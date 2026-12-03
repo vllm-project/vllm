@@ -63,6 +63,20 @@ If other strategies don't solve the problem, it's likely that the vLLM instance 
 
 The DP coordinator's `Received stats for out-of-order step` diagnostic is logged at DEBUG level. Statistics from different engines can arrive in a different step order; this message alone does not indicate a failed request. Set `VLLM_LOGGING_LEVEL=DEBUG` to inspect these reports.
 
+## Diagnose stalled multiprocessing workers
+
+Set `--watchdog-config '{"dump_dir":"/path/to/watchdog-dumps","timeout":60,"check_interval":5}'`
+to collect rank-local stack dumps. Use a writable directory on each worker host. Set the
+timeout plus check interval below the executor RPC timeout if dumps should be collected before
+the executor times out.
+
+Worker dumps include the last RPC and, for full CUDA graphs, the last host replay
+submission. A submitted replay means the CUDA launch call returned. GPU kernel entry
+and completion require device-side evidence. The watchdog also detects a stalled async
+output thread while the worker's main thread is still processing RPCs or is idle.
+An RPC timeout identifies the worker whose reply was awaited. That worker can be waiting
+on a stalled peer.
+
 ## GPU-CPU synchronization errors
 
 Set `VLLM_GPU_SYNC_CHECK=error` before starting vLLM to check for unexpected
