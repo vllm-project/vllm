@@ -10,6 +10,7 @@ import torch
 import torch.multiprocessing as mp
 
 from vllm.platforms import current_platform
+from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 
 if not (
     current_platform.is_device_capability_family(100)
@@ -24,6 +25,7 @@ from vllm.models.inkling2.nvidia.dspark import (  # noqa: E402
 from vllm.models.inkling2.nvidia.ops.attention import block_decode_attention  # noqa: E402
 from vllm.models.inkling2.nvidia.ops.dspark import (  # noqa: E402
     add_softcap,
+    markov_argmax,
     markov_gate,
     mix_rmsnorm,
 )
@@ -90,6 +92,32 @@ def test_markov_head_fold_and_softcapped_logits(dist_init, default_vllm_config):
     new_state, latent = markov_gate(raw, state)
     assert torch.equal(new_state, gate * state + (1.0 - gate) * torch.tanh(cand_raw))
     assert torch.equal(latent, torch.tanh(out_raw))
+
+
+@pytest.mark.parametrize("rows", [1, 7, 33, 64])
+def test_markov_argmax_matches_softcapped_logits(rows):
+    """The fused argmax picks `greedy_argmax(markov_logits(...))`: ties go to
+    the first index (the softcap saturates), NaN loses and the padded
+    vocabulary is never chosen. Inputs on a coarse grid make the rank-r dot
+    exact in fp32 in any order, so bias rounding matches cuBLAS."""
+    g = torch.Generator().manual_seed(853)
+    rank, padded, vocab, n_spec, cap = 256, 4160, 4100, 3, 30.0
+    latent = torch.randint(-4, 5, (rows, rank), generator=g) / 16
+    weight = torch.randint(-8, 9, (padded, rank), generator=g) / 64
+    bias = torch.randint(-64, 65, (padded,), generator=g) / 32
+    base = torch.randn(rows, n_spec, padded, generator=g) * 40
+    base[0, :, padded - 32 :] = 1e4  # padded columns would win
+    if rows > 1:
+        base[1, :, 17] = float("nan")
+    latent, weight, bias, base = (
+        t.bfloat16().to(DEVICE) for t in (latent, weight, bias, base)
+    )
+    for i in range(n_spec):
+        logits = add_softcap(base[:, i], torch.addmm(bias, latent, weight.T), cap)
+        ref = greedy_argmax(logits[:, :vocab])
+        out = markov_argmax(latent, weight, bias, base[:, i], cap, vocab)
+        assert out.dtype == torch.int64
+        assert torch.equal(out, ref)
 
 
 @pytest.mark.parametrize("is_local", [True, False])

@@ -5,6 +5,7 @@
 import torch
 
 from vllm.triton_utils import tl, tldevice, triton
+from vllm.v1.worker.gpu.sample.greedy_argmax import _argmax_finish
 
 
 @triton.jit
@@ -252,3 +253,117 @@ def markov_gate(
     if rows:
         _markov_gate_kernel[(rows,)](raw, state, out, latent, rank)
     return out, latent
+
+
+@triton.jit
+def _markov_argmax_partial_kernel(
+    LATENT,
+    WEIGHT,
+    BIAS,
+    BASE,
+    PV,
+    PI,
+    rows,
+    stride_base,
+    softcap,
+    VOCAB,
+    SPLITS: tl.constexpr,
+    RANK: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    part = tl.program_id(0)
+    m = tl.program_id(1) * BM + tl.arange(0, BM)
+    n = part * BN + tl.arange(0, BN)
+    m_ok, n_ok = m < rows, n < VOCAB
+    # bf16 `addmm(bias, latent, weight.T)`, then `add_softcap` as in
+    # `markov_logits`, without writing the (rows, vocab) bias or logits.
+    bias = tl.zeros((BM, BN), tl.float32)
+    for k0 in range(0, RANK, BK):
+        k = k0 + tl.arange(0, BK)
+        latent = tl.load(
+            LATENT + m[:, None] * RANK + k[None, :], m_ok[:, None], other=0.0
+        )
+        weight = tl.load(
+            WEIGHT + n[:, None].to(tl.int64) * RANK + k[None, :],
+            n_ok[:, None],
+            other=0.0,
+        )
+        bias = tl.dot(latent, weight.T, bias)
+    bias += tl.load(BIAS + n, n_ok, other=0.0).to(tl.float32)[None, :]
+    base = tl.load(
+        BASE + m[:, None].to(tl.int64) * stride_base + n[None, :],
+        m_ok[:, None] & n_ok[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    x = _round_bf16(base + _round_bf16(bias))
+    x = _round_bf16(tldevice.tanh(x / softcap) * softcap)
+    # NaN as -inf, as `greedy_argmax`; the padded vocabulary never wins.
+    x = tl.where(n_ok[None, :] & (x == x), x, float("-inf"))
+    tl.store(PV + m * SPLITS + part, tl.max(x, axis=1), m_ok)
+    tl.store(PI + m * SPLITS + part, part * BN + tl.argmax(x, axis=1), m_ok)
+
+
+def markov_argmax(
+    latent: torch.Tensor,
+    fold_weight: torch.Tensor,
+    fold_bias: torch.Tensor,
+    base_logits: torch.Tensor,
+    softcap: float,
+    vocab_size: int,
+) -> torch.Tensor:
+    """`greedy_argmax(add_softcap(base_logits, addmm(fold_bias, latent,
+    fold_weight.T), softcap)[:, :vocab_size])` in one pass over
+    `fold_weight`: int64 token ids, ties to the first index."""
+    return _markov_argmax(
+        latent, fold_weight, fold_bias, base_logits, softcap, vocab_size, 64, 64, 8, 3
+    )
+
+
+def _markov_argmax(
+    latent: torch.Tensor,
+    fold_weight: torch.Tensor,
+    fold_bias: torch.Tensor,
+    base_logits: torch.Tensor,
+    softcap: float,
+    vocab_size: int,
+    block_n: int,
+    block_k: int,
+    num_warps: int,
+    num_stages: int,
+) -> torch.Tensor:
+    rows, rank = latent.shape
+    assert latent.is_contiguous() and fold_weight.is_contiguous()
+    assert fold_weight.shape[1] == rank and rank & (rank - 1) == 0
+    assert base_logits.stride(1) == 1 and vocab_size <= fold_weight.shape[0]
+    out = torch.empty(rows, dtype=torch.int64, device=latent.device)
+    if rows == 0:
+        return out
+    block_m, block_k = max(16, triton.next_power_of_2(rows)), min(block_k, rank)
+    splits = triton.cdiv(vocab_size, block_n)
+    values = torch.empty((rows, splits), dtype=torch.float32, device=latent.device)
+    indices = torch.empty((rows, splits), dtype=torch.int32, device=latent.device)
+    _markov_argmax_partial_kernel[(splits, triton.cdiv(rows, block_m))](
+        latent,
+        fold_weight,
+        fold_bias,
+        base_logits,
+        values,
+        indices,
+        rows,
+        base_logits.stride(0),
+        softcap,
+        vocab_size,
+        splits,
+        rank,
+        block_m,
+        block_n,
+        block_k,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+    _argmax_finish[(rows,)](
+        values, indices, out, splits, triton.next_power_of_2(splits), num_warps=4
+    )
+    return out

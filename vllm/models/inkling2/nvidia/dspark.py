@@ -28,6 +28,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionBackend,
@@ -41,6 +42,7 @@ from ..speculator_config import Inkling2DSparkSpeculatorConfig
 from .ops.attention import block_decode_attention, plan_decode_attention
 from .ops.dspark import (
     add_softcap,
+    markov_argmax,
     markov_gate,
     mix_rmsnorm,
     qk_norm_rope_,
@@ -376,13 +378,16 @@ class Inkling2MarkovHead(nn.Module):
     def step(
         self, state: torch.Tensor, prev_tokens: torch.Tensor, context: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """One recurrence step; returns the new state and the TP-local bias."""
-        assert self.fold_weight is not None and self.fold_bias is not None
+        """One recurrence step; returns the new state and the rank-r latent."""
         inputs = torch.cat([state, self.markov_w1(prev_tokens)], dim=-1)
         weight = self.rnn_proj.weight[:, : 2 * self.markov_rank]
         raw = torch.addmm(context, inputs, weight.T, out_dtype=torch.float32)
-        state, latent = markov_gate(raw, state)
-        return state, torch.addmm(self.fold_bias, latent, self.fold_weight.T)
+        return markov_gate(raw, state)
+
+    def bias(self, latent: torch.Tensor) -> torch.Tensor:
+        """The TP-local logit bias of a step's latent."""
+        assert self.fold_weight is not None and self.fold_bias is not None
+        return torch.addmm(self.fold_bias, latent, self.fold_weight.T)
 
 
 class Inkling2DSparkDecoder(nn.Module):
@@ -477,6 +482,13 @@ class Inkling2DSparkModel(nn.Module):
                 "to at most that"
             )
         self.config = config
+        # The fused greedy Markov head wins on SM12x, whose L2 holds the
+        # folded head across draft steps and where cuBLAS's one-row addmm
+        # is slow; elsewhere the GEMM is as fast.
+        self.fused_markov_argmax = (
+            current_platform.is_device_capability_family(120)
+            and get_tensor_model_parallel_world_size() == 1
+        )
         self.model = Inkling2DSparkDecoder(
             config, vllm_config.model_config.max_model_len, f"{prefix}model"
         )
@@ -549,22 +561,36 @@ class Inkling2DSparkModel(nn.Module):
     def markov_step(
         self, state: torch.Tensor, prev_tokens: torch.Tensor, context: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Advance the recurrent head; return the state and TP-local bias."""
+        """Advance the recurrent head; return the state and its latent."""
         return self.model.markov_head.step(state, prev_tokens, context)
 
     def markov_logits(
-        self, base_logits: torch.Tensor, bias: torch.Tensor
+        self, base_logits: torch.Tensor, latent: torch.Tensor
     ) -> torch.Tensor:
         """Full-vocab softcapped logits."""
+        bias = self.model.markov_head.bias(latent)
         logits = add_softcap(base_logits, bias, self.config.final_logit_softcapping)
         logits = tensor_model_parallel_all_gather(logits)
         return logits[:, : self.config.vocab_size]
 
     def markov_argmax(
-        self, base_logits: torch.Tensor, bias: torch.Tensor
+        self, base_logits: torch.Tensor, latent: torch.Tensor
     ) -> torch.Tensor:
         """`markov_logits(...).argmax(-1)`, NaN as -inf."""
-        return greedy_argmax(self.markov_logits(base_logits, bias))
+        head = self.model.markov_head
+        # One pass over the folded head for decode-sized batches, without
+        # writing full-vocab logits. Larger batches keep the GEMM.
+        if self.fused_markov_argmax and latent.shape[0] <= 64:
+            assert head.fold_weight is not None and head.fold_bias is not None
+            return markov_argmax(
+                latent,
+                head.fold_weight,
+                head.fold_bias,
+                base_logits,
+                self.config.final_logit_softcapping,
+                self.config.vocab_size,
+            )
+        return greedy_argmax(self.markov_logits(base_logits, latent))
 
     def map_draft_to_target(self, draft_ids: torch.Tensor) -> torch.Tensor:
         return draft_ids
