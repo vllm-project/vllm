@@ -271,7 +271,7 @@ def test_bind_without_moe_router(tmp_path, monkeypatch, allow_no_router):
     capturer = _cpu_capturer(tmp_path, monkeypatch)
     model = torch.nn.ModuleList([torch.nn.Linear(2, 2)])
     if allow_no_router:
-        bind_routed_experts_capturer(model, capturer, allow_no_router=True)
+        assert not bind_routed_experts_capturer(model, capturer, allow_no_router=True)
         return
     with pytest.raises(ValueError, match="No supported MoE router"):
         bind_routed_experts_capturer(model, capturer)
@@ -766,9 +766,12 @@ def test_get_aux_output_connector_passes_config(monkeypatch):
 
     connector = Mock()
     constructor = Mock(return_value=connector)
-    monkeypatch.setattr(aux_output_worker, "AuxOutputWorkerConnector", constructor)
+    monkeypatch.setattr(
+        aux_output_worker, "InlineAuxOutputWorkerConnector", constructor
+    )
     config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=32)
+        aux_output_config=SimpleNamespace(object_key_prefix=None),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
     )
     model = Mock()
 
@@ -814,7 +817,7 @@ def test_aux_output_worker_connector_binds_capture_on_non_output_rank(
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
     )
     model = Mock()
-    connector = aux_output_worker.AuxOutputWorkerConnector(
+    connector = aux_output_worker.InlineAuxOutputWorkerConnector(
         vllm_config=config, model=model
     )
     connector.initialize_output_storage(
@@ -836,16 +839,21 @@ def test_aux_output_worker_connector_binds_capture_on_non_output_rank(
 
 
 @pytest.mark.parametrize(
-    "bind,others,error",
+    "bind,sent,others,error",
     [
-        (Mock(return_value=0), (0, 0), "No supported MoE router"),
-        (Mock(return_value=0), (3, 0), None),
-        (Mock(return_value=2), (0, 1), "failed on another pipeline stage"),
-        (Mock(side_effect=ValueError("unsupported router")), (2, 0), "unsupported"),
+        (Mock(return_value=0), [0, 0], (0, 0), "No supported MoE router"),
+        (Mock(return_value=0), [0, 0], (3, 0), None),
+        (Mock(return_value=2), [2, 0], (0, 1), "failed on another pipeline stage"),
+        (
+            Mock(side_effect=ValueError("unsupported router")),
+            [0, 1],
+            (2, 0),
+            "unsupported",
+        ),
     ],
     ids=["no-stage-binds", "another-stage-binds", "another-stage-fails", "fails"],
 )
-def test_pp_stages_bind_a_router_together(monkeypatch, bind, others, error):
+def test_pp_stages_bind_a_router_together(monkeypatch, bind, sent, others, error):
     import vllm.distributed.aux_output_connector.worker as aux_output_worker
 
     monkeypatch.setattr(aux_output_worker, "RoutedExpertsCapturer", Mock())
@@ -858,7 +866,7 @@ def test_pp_stages_bind_a_router_together(monkeypatch, bind, others, error):
     reduced = []
 
     def all_reduce(tensor, group):
-        reduced.append(True)
+        reduced.append(tensor.tolist())
         tensor += torch.tensor(others)
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
@@ -866,13 +874,14 @@ def test_pp_stages_bind_a_router_together(monkeypatch, bind, others, error):
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
         max_concurrent_batches=2,
     )
+    connector = aux_output_worker.InlineAuxOutputWorkerConnector
     if error is None:
-        aux_output_worker.AuxOutputWorkerConnector(vllm_config=config, model=Mock())
+        connector(vllm_config=config, model=Mock())
     else:
         with pytest.raises(ValueError, match=error):
-            aux_output_worker.AuxOutputWorkerConnector(vllm_config=config, model=Mock())
+            connector(vllm_config=config, model=Mock())
     # Every stage joins the collective, also the one whose binding failed.
-    assert reduced == [True]
+    assert reduced == [sent]
 
 
 def test_aux_output_worker_connector_default_capacity(monkeypatch):
@@ -904,13 +913,13 @@ def test_aux_output_worker_connector_default_capacity(monkeypatch):
     monkeypatch.setattr(aux_output_worker, "RoutedExpertsBuffer", buffer_constructor)
 
     config = SimpleNamespace(
-        aux_output_config=SimpleNamespace(max_bytes=None, object_key_prefix=None),
+        aux_output_config=SimpleNamespace(max_bytes=None),
         kv_transfer_config=None,
         cache_config=SimpleNamespace(enable_prefix_caching=True),
         scheduler_config=SimpleNamespace(max_num_seqs=8, max_num_batched_tokens=32),
         max_concurrent_batches=2,
     )
-    connector = aux_output_worker.AuxOutputWorkerConnector(
+    connector = aux_output_worker.InlineAuxOutputWorkerConnector(
         vllm_config=config, model=Mock()
     )
     store_constructor.assert_not_called()

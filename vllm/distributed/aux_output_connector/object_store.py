@@ -11,6 +11,7 @@ from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
+from urllib.parse import quote
 
 import numpy as np
 import regex as re
@@ -40,7 +41,7 @@ class AuxObjectStore(Protocol):
 
     def remove_prefix(self, prefix: str) -> None:
         """Remove the objects whose keys start with `prefix`, as built by
-        `aux_prefix` or `aux_namespace_prefix`."""
+        `aux_prefix` or `aux_salt_prefix`."""
 
     def close(self) -> None: ...
 
@@ -146,21 +147,53 @@ def aux_prefix(key_prefix: str) -> str:
     return f"{key_prefix}/"
 
 
-def aux_namespace_prefix(key_prefix: str, namespace: str) -> str:
-    """Key prefix of every object of a namespace and of the namespaces nested
-    in it."""
-    return f"{key_prefix}/{namespace}/"
+DEFAULT_AUX_SALT_DIR = "@none"
+"""The key directory of the objects of requests without a cache salt, shared
+by all of them; `aux_salt_dir` never returns it for a salt."""
+
+EMPTY_AUX_SALT_DIR = "@empty"
+"""The key directory of the objects of requests with the empty cache salt
+`""`, so that every key directory is non-empty."""
 
 
-NAMESPACE_SALT_MARKER = "@"
+def aux_salt_dir(cache_salt: str | None) -> str:
+    """The key directory of the objects of requests with the client cache salt
+    `cache_salt`: the salt percent-encoded (`urllib.parse.quote` with no safe
+    characters), so that a directory is non-empty, holds no `/` and no
+    directory's keys start with another's; `EMPTY_AUX_SALT_DIR` for `""` and
+    `DEFAULT_AUX_SALT_DIR` without a salt."""
+    if cache_salt is None:
+        return DEFAULT_AUX_SALT_DIR
+    return quote(cache_salt, safe="") if cache_salt else EMPTY_AUX_SALT_DIR
 
 
-def aux_namespace_cache_salt(
-    key_prefix: str, namespace: str, cache_salt: str | None
-) -> str:
-    """The cache salt of a request with `aux_namespace`, shared only within its
-    namespace and key prefix; no client salt may contain its leading marker."""
-    return NAMESPACE_SALT_MARKER + json.dumps([key_prefix, namespace, cache_salt])
+def aux_salt_prefix(key_prefix: str, cache_salt: str | None) -> str:
+    """Key prefix of every object of the requests with the client cache salt
+    `cache_salt`."""
+    return f"{key_prefix}/{aux_salt_dir(cache_salt)}/"
+
+
+_SALT_MARKER = "@"
+
+
+def aux_object_cache_salt(key_prefix: str, cache_salt: str | None) -> str:
+    """The cache salt a request that writes objects under `key_prefix` runs
+    with: requests share KV only with the same client cache salt and key
+    prefix, never with requests that write no objects or write under another
+    prefix."""
+    return _SALT_MARKER + json.dumps([key_prefix, cache_salt])
+
+
+def client_cache_salt(cache_salt: str | None) -> str | None:
+    """The client cache salt `aux_object_cache_salt` folded into `cache_salt`.
+    A salt that is no such fold is its own client salt."""
+    if cache_salt is None or not cache_salt.startswith(_SALT_MARKER):
+        return cache_salt
+    try:
+        _, salt = json.loads(cache_salt[len(_SALT_MARKER) :])
+    except (TypeError, ValueError):
+        return cache_salt
+    return salt if salt is None or isinstance(salt, str) else cache_salt
 
 
 def read_aux_rows(
@@ -196,6 +229,7 @@ def _drop_marker(key: str) -> str:
 
 
 _RETRY_INTERVAL_S = 0.2
+_FULL_WARNING_INTERVAL_S = 10.0
 _MAX_QUEUED_BATCHES = 256
 
 AuxObjects = list[tuple[str, dict[str, np.ndarray]]]
@@ -213,7 +247,9 @@ class AuxObjectWriter:
     the store refused it until then (refusals are retried every
     `_RETRY_INTERVAL_S`), or it was still queued behind a put that had not
     returned. A batch whose put fails otherwise is dropped at once. Each of
-    its objects gets a drop marker that readers stop at.
+    its objects gets a drop marker that readers stop at, which names the cause.
+    Once a batch the store refuses has waited `_FULL_WARNING_INTERVAL_S`, a
+    warning at most that often says how long it has waited.
     Queuing waits while `_MAX_QUEUED_BATCHES` batches are queued or being
     written, at most until the first of them is written or misses its deadline.
     Once a batch has missed its deadline, until a put succeeds, queuing never
@@ -232,6 +268,7 @@ class AuxObjectWriter:
         self._unwritten_markers: dict[str, bytes] = {}
         self._marked: set[str] = set()
         self._dropped: list[str] = []
+        self._full_warned_at = float("-inf")
         self._thread = threading.Thread(
             target=self._run, daemon=True, name="vllm-aux-object-writer"
         )
@@ -267,7 +304,7 @@ class AuxObjectWriter:
             self._failing = True
         while self._pending and self._pending[0].deadline <= now:
             batch = self._pending.popleft()
-            self._drop(batch.objects, f"not written within {self._timeout_s:g} s")
+            self._drop(batch.objects, self._queued_too_long())
             self._failing = True
 
     def _run(self) -> None:
@@ -298,11 +335,11 @@ class AuxObjectWriter:
                         break
                     continue
                 self._clear_markers(batch.objects)
-                error: object = None
+                error: str | None = None
                 try:
                     error = self._write(batch.deadline, batch.objects)
                 except Exception as e:
-                    error = e
+                    error = f"the object store failed the write: {e!r}"
                 late = time.monotonic() >= batch.deadline
                 with self._cond:
                     self._active = None
@@ -363,18 +400,43 @@ class AuxObjectWriter:
             logger.error("Drop markers %s are not written yet: %s", list(markers), e)
             self._unwritten_markers.update(markers)
 
-    def _write(self, deadline: float, objects: AuxObjects) -> object:
+    def _queued_too_long(self) -> str:
+        return f"still queued behind another write {self._timeout_s:g} s after queuing"
+
+    def _write(self, deadline: float, objects: AuxObjects) -> str | None:
         keys = [key for key, _ in objects]
         values = [save(fields) for _, fields in objects]
-        error: object = "its deadline passed"
+        refusal: BlockObjectStoreError | None = None
         while (wait := deadline - time.monotonic()) > 0:
             try:
                 self._store.put_batch(keys, values)
                 return None
             except BlockObjectStoreError as e:
-                error = e
+                refusal = e
+                self._warn_full(keys, deadline)
                 time.sleep(min(_RETRY_INTERVAL_S, wait))
-        return error
+        if refusal is None:
+            return self._queued_too_long()
+        return (
+            f"the object store was full until {self._timeout_s:g} s after "
+            f"queuing ({refusal}); raise VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS to "
+            "wait longer, as writes wait 0.8 times it"
+        )
+
+    def _warn_full(self, keys: list[str], deadline: float) -> None:
+        now = time.monotonic()
+        waited = now - deadline + self._timeout_s
+        if min(waited, now - self._full_warned_at) < _FULL_WARNING_INTERVAL_S:
+            return
+        self._full_warned_at = now
+        logger.warning(
+            "The auxiliary-output object store is full: %d objects from %r have "
+            "waited %.1f s of %g s to be written.",
+            len(keys),
+            keys[0],
+            waited,
+            self._timeout_s,
+        )
 
     def close(self) -> None:
         """Write what is queued, waiting until the last deadline at most; the

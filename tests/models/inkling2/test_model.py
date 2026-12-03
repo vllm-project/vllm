@@ -437,27 +437,30 @@ def _tiny_loop_objects_llm(tmp_path, monkeypatch, async_scheduling):
 def test_tiny_loop_model_routed_experts_objects(
     tmp_path, enable_pickle, monkeypatch, async_scheduling
 ):
-    """A namespace request stores a row per layer visit in its objects, as
-    the inline output returns them. The engine runs in-process, so its next
-    step hands the last request's writes to the worker."""
-    from vllm.distributed.aux_output_connector.object_store import read_aux_rows
+    """Objects hold a row per layer visit, in execution order, each the
+    experts that visit's MoE call routed the prompt token to. The engine runs
+    in-process, so its next step hands the last request's writes to the
+    worker."""
+    from vllm.distributed.aux_output_connector.object_store import (
+        aux_salt_prefix,
+        read_aux_rows,
+    )
 
     llm, store = _tiny_loop_objects_llm(tmp_path, monkeypatch, async_scheduling)
     num_visits = llm.llm_engine.model_config.hf_text_config.num_layer_visits
     assert num_visits == 8
     llm.apply_model(_record_moe_routing)
-    prompt = [{"prompt_token_ids": list(range(2, 202))}]
-
-    def generate(**kwargs):
-        params = SamplingParams(
-            max_tokens=4, temperature=0, ignore_eos=True, detokenize=False, **kwargs
-        )
-        return llm.generate(prompt, params)[0].outputs[0]
-
-    inline = generate().routed_experts
-    listing = generate(aux_namespace="g/1").aux_objects
-    generate()
-    assert inline is not None and listing
+    prompt = list(range(2, 202))
+    params = SamplingParams(max_tokens=1, ignore_eos=True, detokenize=False)
+    output = llm.generate([{"prompt_token_ids": prompt, "cache_salt": "g/1"}], params)[
+        0
+    ].outputs[0]
+    # One prefill forward: one MoE call per layer visit.
+    calls = list(llm.apply_model(_routing_calls)[0])
+    llm.generate([{"prompt_token_ids": [2, 3]}], params)
+    listing = output.aux_objects
+    assert output.routed_experts is None and listing
+    assert all(key.startswith(aux_salt_prefix("job", "g/1")) for key, _, _ in listing)
     assert [start for _, start, _ in listing][0] == 0
     assert all(a[2] == b[1] for a, b in zip(listing, listing[1:]))
     rows = [
@@ -465,8 +468,12 @@ def test_tiny_loop_model_routed_experts_objects(
         for key, start, end in listing
     ]
     objects = np.concatenate(rows)
-    assert objects.shape[1:] == (num_visits, 8)
-    np.testing.assert_array_equal(objects, inline)
+    assert objects.shape == (len(prompt), num_visits, 8)
+    assert len(calls) == num_visits and all(len(c) == len(prompt) for c in calls)
+    n = len(prompt) - 1  # the last prompt token's row may be the sampled token's
+    captured = torch.from_numpy(objects[:n].astype("int64")).sort(-1).values
+    for visit, call in enumerate(calls):
+        torch.testing.assert_close(captured[:, visit], call[:n], atol=0, rtol=0)
 
 
 def _chunked_mixed_run(model: str, enforce_eager: bool) -> list[list[float]]:

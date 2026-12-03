@@ -81,8 +81,9 @@ class CompletionOutput:
             single-sequence (`n == 1`) requests.
         weight_versions: Contiguous weight version spans over output-token indexes.
             Set on the final output only.
-        aux_objects: For an `aux_namespace` request, `(key, start, end)`: positions
-            `[start, end)` are the first rows of object `key`. Final output only.
+        aux_objects: With `AuxOutputConfig.object_key_prefix` set,
+            `(key, start, end)`: positions `[start, end)` are the first rows of
+            object `key`. Final output only.
 
     """
 

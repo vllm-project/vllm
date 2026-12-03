@@ -8,6 +8,8 @@ from vllm.distributed.aux_output_connector import worker as worker_module
 from vllm.distributed.aux_output_connector.worker import (
     PP_ROUTED_EXPERTS_KEY,
     AuxOutputWorkerConnector,
+    InlineAuxOutputWorkerConnector,
+    ObjectAuxOutputWorkerConnector,
     add_pp_routes_buffer,
 )
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
@@ -22,13 +24,15 @@ _TOP_K = 2
 _MAX_TOKENS = 8
 
 
-def _stage() -> AuxOutputWorkerConnector:
+def _stage(
+    connector: type[AuxOutputWorkerConnector] = InlineAuxOutputWorkerConnector,
+) -> AuxOutputWorkerConnector:
     capturer = object.__new__(RoutedExpertsCapturer)
     capturer.output_dtype = torch.int16
     capturer.device_buffer = torch.full(
         (_MAX_TOKENS, _NUM_LAYERS, _TOP_K), -1, dtype=torch.int32
     )
-    worker = object.__new__(AuxOutputWorkerConnector)
+    worker = object.__new__(connector)
     worker._capturer = capturer
     return worker
 
@@ -38,12 +42,17 @@ def _stage() -> AuxOutputWorkerConnector:
     [[[0], [1, 2], [3]], [[0, 1, 2], [3]], [[0, 2], [1, 3]]],
     ids=["three-stages", "two-stages", "interleaved-layer-visits"],
 )
-def test_last_stage_holds_the_rows_of_every_layer(stage_layers):
+@pytest.mark.parametrize(
+    "connector",
+    [InlineAuxOutputWorkerConnector, ObjectAuxOutputWorkerConnector],
+    ids=["inline", "objects"],
+)
+def test_last_stage_holds_the_rows_of_every_layer(stage_layers, connector):
     num_tokens = 5
     routing = torch.randint(0, 64, (num_tokens, _NUM_LAYERS, _TOP_K), dtype=torch.int32)
     received = None
     for layers in stage_layers:
-        worker = _stage()
+        worker = _stage(connector)
         if received is not None:
             worker.receive_pp_routes(received, num_tokens)
         # The stage's forward writes the rows of its own layers.
