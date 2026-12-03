@@ -1983,28 +1983,70 @@ class MooncakeConnectorWorker:
         shared_engine = getattr(self, "_shared_engine", None)
         if shared_engine is not None:
             clear_shared_transfer_engine(shared_engine)
+        loops_stopped = True
         if not self.is_kv_consumer:
-            self._sender_executor.shutdown(wait=False)
-            self._stop_loop(self.sender_loop, self._sender_listener_t)
+            loops_stopped = (
+                self._stop_loop(self.sender_loop, self._sender_listener_t)
+                and loops_stopped
+            )
             if hasattr(self, "bootstrap_server") and should_launch_bootstrap_server(
                 self.vllm_config
             ):
                 self.bootstrap_server.shutdown()
         if not self.is_kv_producer:
-            self._stop_loop(self.receiver_loop, self._mooncake_receiver_t)
-        self.async_zmq_ctx.term()
+            loops_stopped = (
+                self._stop_loop(self.receiver_loop, self._mooncake_receiver_t)
+                and loops_stopped
+            )
+        self._shutdown_executors()
+        if loops_stopped:
+            self.async_zmq_ctx.term()
+        else:
+            # A loop thread is still alive, so wait for nothing it may never
+            # deliver and tear the context down directly.
+            self.async_zmq_ctx.destroy(linger=0)
         if hasattr(self, "transfer_backend"):
             self.transfer_backend.shutdown()
 
+    def _shutdown_executors(self) -> None:
+        """Stop the worker pools once the loops that feed them are gone."""
+        sender_executor = getattr(self, "_sender_executor", None)
+        if sender_executor is not None:
+            sender_executor.shutdown(wait=False)
+
     @staticmethod
-    def _stop_loop(loop: asyncio.AbstractEventLoop, thread: threading.Thread) -> None:
+    def _stop_loop(loop: asyncio.AbstractEventLoop, thread: threading.Thread) -> bool:
         """Cancel a background loop's tasks before stopping its thread."""
+        if loop.is_closed():
+            return not thread.is_alive()
         if loop.is_running():
-            asyncio.run_coroutine_threadsafe(_cancel_loop_tasks(), loop).result()
+            try:
+                asyncio.run_coroutine_threadsafe(_cancel_loop_tasks(), loop).result(
+                    timeout=5.0
+                )
+            except (TimeoutError, asyncio.CancelledError) as e:
+                logger.warning(
+                    "Waiting for the tasks of a Mooncake loop to cancel stopped "
+                    "early (%s); stopping it.",
+                    type(e).__name__,
+                )
+            except RuntimeError:
+                pass
+        # The loop may still be starting, so stopping it must not depend on
+        # `is_running()`.
+        with contextlib.suppress(RuntimeError):
             loop.call_soon_threadsafe(loop.stop)
-        thread.join()
+        if thread.is_alive():
+            thread.join(timeout=5.0)
+            if thread.is_alive():
+                logger.warning(
+                    "A Mooncake loop thread did not stop within 5 seconds; "
+                    "leaving its loop open."
+                )
+                return False
         if not loop.is_closed():
             loop.close()
+        return True
 
     async def register_worker_with_bootstrap(self):
         host, port = get_mooncake_bootstrap_addr(self.vllm_config)
@@ -2061,25 +2103,26 @@ class MooncakeConnectorWorker:
         to a thread pool, and sends acknowledgments upon completion.
         """
         sock = self.async_zmq_ctx.socket(zmq.ROUTER)
-        self.side_channel_port = sock.bind_to_random_port(f"tcp://{self.hostname}")
-        logger.debug(
-            "Mooncake sender starting listening on path: tcp://%s:%d",
-            self.hostname,
-            self.side_channel_port,
-        )
-
-        await self.register_worker_with_bootstrap()
-
-        # Create async worker tasks that process items from the queue
-        sender_tasks = [
-            asyncio.create_task(self._sender_worker(sock))
-            for _ in range(self.num_sender_tasks)
-        ]
-        sender_tasks.append(asyncio.create_task(self._expire_sends_periodically()))
-
-        ready_event.set()
-
+        sender_tasks: list[asyncio.Task] = []
         try:
+            self.side_channel_port = sock.bind_to_random_port(f"tcp://{self.hostname}")
+            logger.debug(
+                "Mooncake sender starting listening on path: tcp://%s:%d",
+                self.hostname,
+                self.side_channel_port,
+            )
+
+            await self.register_worker_with_bootstrap()
+
+            # Create async worker tasks that process items from the queue
+            sender_tasks = [
+                asyncio.create_task(self._sender_worker(sock))
+                for _ in range(self.num_sender_tasks)
+            ]
+            sender_tasks.append(asyncio.create_task(self._expire_sends_periodically()))
+
+            ready_event.set()
+
             while True:
                 identity, metadata_bytes = await sock.recv_multipart()
                 # Answer lease control messages here, not in a sender worker:
@@ -2097,7 +2140,7 @@ class MooncakeConnectorWorker:
             for task in sender_tasks:
                 task.cancel()
             await asyncio.gather(*sender_tasks, return_exceptions=True)
-            sock.close()
+            sock.close(linger=0)
 
     def _decode_heartbeat(self, message: bytes) -> MooncakeLeaseHeartbeat | None:
         try:
@@ -2394,7 +2437,7 @@ class MooncakeConnectorWorker:
                 send_meta.sent += 1
                 if (
                     send_meta.sent == send_meta.need_send
-                    and self.reqs_need_send.pop(send_meta.transfer_id, None) is not None
+                    and self._drop_transfer(send_meta.transfer_id) is not None
                 ):
                     self.finished_sending_reqs.add(send_meta.p_req_id)
 
@@ -2852,6 +2895,21 @@ class MooncakeConnectorWorker:
         )
         self._kv_unregistered = False
 
+    def _drop_transfer(
+        self, transfer_id: TransferId, *, abort: bool = False
+    ) -> SendBlockMeta | None:
+        """Remove a transfer and let the connector release what backed it."""
+        send_meta = self.reqs_need_send.pop(transfer_id, None)
+        if send_meta is None:
+            return None
+        if abort:
+            send_meta.aborted.set()
+        self._on_transfer_dropped(transfer_id)
+        return send_meta
+
+    def _on_transfer_dropped(self, transfer_id: TransferId) -> None:
+        """Hook called after a transfer leaves reqs_need_send."""
+
     async def _expire_sends_periodically(self) -> None:
         while True:
             await asyncio.sleep(_SEND_EXPIRY_CHECK_INTERVAL_S)
@@ -2863,36 +2921,39 @@ class MooncakeConnectorWorker:
     def _expire_sends(self) -> None:
         """Handle timeout to avoid stranding blocks on remote. Runs on sender_loop."""
         now = time.perf_counter()
-
-        expired_transfer_id = []
+        orphan_transfer_ids: list[TransferId] = []
+        expired_transfer_ids: list[TransferId] = []
         # Scan every entry: renewals move deadlines, so the map is not in
         # expiry order.
         for transfer_id, send_meta in self.reqs_need_send.items():
-            if (
-                send_meta.p_req_id
-                and send_meta.expire_time < now
-                and self._send_idle(transfer_id)
-            ):
-                if self._kv_lease_duration is None:
-                    logger.warning(
-                        "Request %s timed out after %d seconds without "
-                        "being sent. Freeing its blocks on the producer side.",
-                        send_meta.p_req_id,
-                        envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
-                    )
-                else:
-                    logger.warning(
-                        "KV lease of request %s expired before the decoder "
-                        "pulled it. Freeing its blocks on the producer side.",
-                        send_meta.p_req_id,
-                    )
-                self.xfer_stats.record_kv_expired_req()
-                self.finished_sending_reqs.add(send_meta.p_req_id)
-                expired_transfer_id.append(transfer_id)
+            if send_meta.expire_time >= now or not self._send_idle(transfer_id):
+                continue
+            if not send_meta.p_req_id:
+                # A decoder created this placeholder, but the prefiller never
+                # registered ready blocks for it.
+                orphan_transfer_ids.append(transfer_id)
+                continue
+            if self._kv_lease_duration is None:
+                logger.warning(
+                    "Request %s timed out after %d seconds without "
+                    "being sent. Freeing its blocks on the producer side.",
+                    send_meta.p_req_id,
+                    envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
+                )
+            else:
+                logger.warning(
+                    "KV lease of request %s expired before the decoder "
+                    "pulled it. Freeing its blocks on the producer side.",
+                    send_meta.p_req_id,
+                )
+            self.xfer_stats.record_kv_expired_req()
+            self.finished_sending_reqs.add(send_meta.p_req_id)
+            expired_transfer_ids.append(transfer_id)
 
-        for transfer_id in expired_transfer_id:
-            self.reqs_need_send[transfer_id].aborted.set()
-            del self.reqs_need_send[transfer_id]
+        for transfer_id in orphan_transfer_ids:
+            self._drop_transfer(transfer_id, abort=True)
+        for transfer_id in expired_transfer_ids:
+            self._drop_transfer(transfer_id, abort=True)
             self._expired_transfer_ids[transfer_id] = now
         # A pull later than this falls back to the ready-wait timeout.
         horizon = now - envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
@@ -3330,7 +3391,15 @@ class MooncakeConnectorWorker:
         for p_req_id, (transfer_id, block_ids) in metadata.reqs_to_send.items():
             if block_ids:
                 # Already gone through request_finished()
-                send_meta = self.reqs_need_send[transfer_id]
+                send_meta = self.reqs_need_send.get(transfer_id)
+                if send_meta is None:
+                    send_meta = SendBlockMeta(
+                        p_req_id=p_req_id,
+                        transfer_id=transfer_id,
+                        local_block_ids=block_ids,
+                        ready=asyncio.Event(),
+                    )
+                    self.reqs_need_send[transfer_id] = send_meta
                 send_meta.p_req_id = p_req_id
                 send_meta.local_block_ids = block_ids
                 send_meta.expire_time = time.perf_counter() + (
@@ -3342,18 +3411,24 @@ class MooncakeConnectorWorker:
                 # but not reach request_finished() yet
                 # This may be already created by send_kv_to_decode()
                 # when D is sending MooncakeXferMetadata.
-                if transfer_id not in self.reqs_need_send:
+                existing = self.reqs_need_send.get(transfer_id)
+                if existing is None:
                     self.reqs_need_send[transfer_id] = SendBlockMeta(
                         p_req_id=p_req_id,
                         transfer_id=transfer_id,
                         local_block_ids=[],
                         ready=asyncio.Event(),
                     )
+                elif not existing.p_req_id:
+                    # The prefiller now owns a placeholder a decoder may have
+                    # created before this request reached request_finished().
+                    existing.p_req_id = p_req_id
+                    existing.expire_time = float("inf")
         for transfer_id in metadata.reqs_not_processed:
-            aborted_meta = self.reqs_need_send.pop(transfer_id, None)
-            if aborted_meta is not None:
-                assert not aborted_meta.ready.is_set()
-                aborted_meta.aborted.set()
+            existing = self.reqs_need_send.get(transfer_id)
+            if existing is not None:
+                assert not existing.ready.is_set()
+            self._drop_transfer(transfer_id, abort=True)
             # A pull that arrives after the abort must fail at once instead of
             # creating a placeholder that waits for blocks that never come.
             expired = getattr(self, "_expired_transfer_ids", None)
