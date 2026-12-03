@@ -1630,29 +1630,6 @@ def wait_for_gpu_memory_to_clear(
     unless every device is at or below `idle_bytes`.
     """
     assert threshold_bytes is not None or threshold_ratio is not None
-    if (
-        current_platform.is_rocm()
-        and not torch.cuda.is_initialized()
-        and envs.VLLM_WORKER_MULTIPROC_METHOD != "spawn"
-    ):
-        # HIP memory queries initialize HIP, which forces vLLM to spawn instead
-        # of fork its engine processes; poll from a child instead. Spawn it: HIP
-        # may already be initialized outside torch, and a forked child can't use it.
-        with ProcessPoolExecutor(
-            max_workers=1, mp_context=get_context("spawn")
-        ) as pool:
-            pool.submit(
-                _wait_for_gpu_memory_to_clear_with_hip,
-                devices=devices,
-                threshold_bytes=threshold_bytes,
-                threshold_ratio=threshold_ratio,
-                timeout_s=timeout_s,
-                stable_duration_s=stable_duration_s,
-                stable_tolerance_bytes=stable_tolerance_bytes,
-                poll_interval_s=poll_interval_s,
-                idle_bytes=idle_bytes,
-            ).result()
-        return
     # HIP already applies device visibility; keep logical IDs and threshold keys.
     if not current_platform.is_rocm():
         devices = get_physical_device_indices(devices)
@@ -1675,11 +1652,61 @@ def wait_for_gpu_memory_to_clear(
                 ROCM_IDLE_FOOTPRINT_BYTES if ratio < 0.05 else 0,
             )
 
+    with ExitStack() as stack:
+        read_usage: Callable[[], dict[int, tuple[float, float]]] = functools.partial(
+            record_gpu_memory_usage_stats, devices=devices
+        )
+        if (
+            current_platform.is_rocm()
+            and not torch.cuda.is_initialized()
+            and envs.VLLM_WORKER_MULTIPROC_METHOD != "spawn"
+        ):
+            # HIP memory queries initialize HIP, which forces vLLM to spawn
+            # instead of fork its engine processes; query from a child instead.
+            # Spawn it: HIP may already be initialized outside torch, and a
+            # forked child can't use it.
+            pool = stack.enter_context(
+                ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn"))
+            )
+            read_usage = functools.partial(_read_hip_memory_in_pool, pool, devices)
+        _poll_gpu_memory(
+            read_usage,
+            devices=devices,
+            threshold_bytes=threshold_bytes,
+            threshold_ratio=threshold_ratio,
+            timeout_s=timeout_s,
+            stable_duration_s=stable_duration_s,
+            stable_tolerance_bytes=stable_tolerance_bytes,
+            poll_interval_s=poll_interval_s,
+            idle_bytes=idle_bytes,
+        )
+
+
+def _read_hip_memory_in_pool(
+    pool: ProcessPoolExecutor, devices: list[int]
+) -> dict[int, tuple[float, float]]:
+    from tests.hip_memory import read_hip_memory_usage
+
+    return pool.submit(read_hip_memory_usage, devices).result()
+
+
+def _poll_gpu_memory(
+    read_usage: Callable[[], dict[int, tuple[float, float]]],
+    *,
+    devices: list[int],
+    threshold_bytes: dict[int, int] | None,
+    threshold_ratio: dict[int, float] | None,
+    timeout_s: float,
+    stable_duration_s: float,
+    stable_tolerance_bytes: int,
+    poll_interval_s: float,
+    idle_bytes: int | None,
+) -> None:
     start_time = time.time()
     stable_since: float | None = None
     stable_used_bytes: dict[int, int] | None = None
     while True:
-        output_raw = record_gpu_memory_usage_stats(devices=devices)
+        output_raw = read_usage()
         used_bytes_by_device = {
             device: int(gb_used * 2**30) for device, (gb_used, _) in output_raw.items()
         }
@@ -1774,11 +1801,6 @@ def wait_for_gpu_memory_to_clear(
             )
 
         time.sleep(poll_interval_s)
-
-
-def _wait_for_gpu_memory_to_clear_with_hip(**kwargs) -> None:
-    torch.cuda.init()
-    wait_for_gpu_memory_to_clear(**kwargs)
 
 
 def wait_for_memory_to_settle(
