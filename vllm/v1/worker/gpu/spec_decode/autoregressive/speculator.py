@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import abstractmethod
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -17,6 +17,9 @@ from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
 )
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import AttentionGroup
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
 logger = init_logger(__name__)
 
@@ -96,6 +99,9 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
     def _prefill_capture_slot_mappings(self) -> torch.Tensor | None:
         return None
 
+    def _prefill_capture_pcp_manager(self) -> "PCPManager | None":
+        return None
+
     def _configure_decode_metadata_update(self) -> None:
         if self.num_speculative_steps == 1:
             self.supports_decode_metadata_update = False
@@ -128,17 +134,23 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             self.prefill_cudagraph_manager.init_breakable_cg_runner(self.model)
 
         input_buffers, attn_groups = self._prefill_capture_inputs()
+        pcp_manager = self._prefill_capture_pcp_manager()
         self.on_prefill_begin(self.max_num_reqs)
-        self.prefill_cudagraph_manager.capture(
-            self._prefill,
-            self.model_state,
-            input_buffers,
-            self.block_tables,
-            attn_groups,
-            self.kv_cache_config,
-            progress_bar_desc="Capturing prefill CUDA graphs",
-            slot_mappings_buffer=self._prefill_capture_slot_mappings(),
-        )
+        try:
+            self.prefill_cudagraph_manager.capture(
+                self._prefill,
+                self.model_state,
+                input_buffers,
+                self.block_tables,
+                attn_groups,
+                self.kv_cache_config,
+                progress_bar_desc="Capturing prefill CUDA graphs",
+                pcp_manager=pcp_manager,
+                slot_mappings_buffer=self._prefill_capture_slot_mappings(),
+            )
+        finally:
+            if pcp_manager is not None:
+                pcp_manager.clear_draft_prefill()
         self.on_prefill_end(self.max_num_reqs)
 
         if self.num_speculative_steps == 1:

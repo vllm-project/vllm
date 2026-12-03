@@ -1272,3 +1272,461 @@ def test_cudagraph_candidates_skip_sizes_exceeding_max_model_len(monkeypatch):
     all_descs = [desc for descs in manager._capture_descs.values() for desc in descs]
     assert all(desc.num_tokens <= 448 for desc in all_descs)
     assert any(desc.num_tokens == 8 for desc in all_descs)
+
+
+def _configure_pcp_speculator_vllm_config(
+    vllm_config: MagicMock,
+    *,
+    is_hybrid: bool,
+    num_speculative_tokens: int = 3,
+    max_num_batched_tokens: int = 32,
+    hidden_size: int = 4,
+) -> None:
+    from tests.v1.spec_decode.utils import fake_speculative_config
+
+    vllm_config.model_config.is_hybrid = is_hybrid
+    vllm_config.model_config.dtype = torch.float32
+    vllm_config.model_config.use_fp64_gumbel = False
+    vllm_config.model_config.supports_multimodal_inputs = False
+    vllm_config.scheduler_config.max_num_batched_tokens = max_num_batched_tokens
+    vllm_config.cache_config.kv_sharing_fast_prefill = False
+    vllm_config.watermark_config = None
+    vllm_config.parallel_config = ParallelConfig(
+        prefill_context_parallel_size=2,
+        decode_context_parallel_size=1,
+        distributed_executor_backend="mp",
+    )
+    vllm_config.get_draft_decode_cudagraph_request_sizes = lambda: (
+        VllmConfig.get_draft_decode_cudagraph_request_sizes(vllm_config)
+    )
+    vllm_config.get_decode_cudagraph_query_lens = lambda q: (
+        VllmConfig.get_decode_cudagraph_query_lens(vllm_config, q)
+    )
+    vllm_config.speculative_config = fake_speculative_config(
+        method="mtp",
+        num_speculative_tokens=num_speculative_tokens,
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(),
+            get_hidden_size=lambda: hidden_size,
+            get_vocab_size=lambda: 16,
+        ),
+        draft_decode_context_parallel_size=1,
+        use_local_argmax_reduction=False,
+        draft_sample_method="greedy",
+        enable_adaptive_verification=False,
+        prefill_context_kv_only=False,
+        uses_dynamic_speculative_decoding=lambda: False,
+        use_multi_module_mtp=lambda: False,
+        use_gemma4_mtp=lambda: False,
+        draft_max_model_len=None,
+        moe_backend=None,
+        attention_backend=None,
+        kv_cache_dtype=None,
+    )
+
+
+@pytest.mark.parametrize("is_hybrid", [False, True])
+@pytest.mark.parametrize(
+    "cudagraph_mode",
+    [
+        CUDAGraphMode.PIECEWISE,
+        CUDAGraphMode.FULL_DECODE_ONLY,
+        CUDAGraphMode.FULL_AND_PIECEWISE,
+    ],
+)
+@pytest.mark.parametrize("num_reqs", [1, 2, 3, 4])
+def test_pcp_sharded_decode_target_and_draft_prefill_dispatch_agree(
+    monkeypatch, is_hybrid, cudagraph_mode, num_reqs
+):
+    """Under PCP sharded decode, owner and empty/partial ranks must dispatch the
+    exact same target and draft-prefill CUDA graph descriptor, including hybrid
+    models and multi-request FULL decode graphs."""
+    from dataclasses import replace
+
+    from vllm.v1.worker.gpu import pcp_manager as pcp_manager_module
+    from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.gpu.spec_decode import speculator as base_spec_module
+    from vllm.v1.worker.utils import get_uniform_decode_token_count
+
+    device = torch.device("cpu")
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.current_platform,
+        "get_global_graph_pool",
+        lambda: object(),
+    )
+    monkeypatch.setattr(base_spec_module, "_target_feeds_hc_residual", lambda _: False)
+    monkeypatch.setattr(
+        pcp_manager_module,
+        "async_tensor_h2d",
+        lambda val, device=None, dtype=None, out=None: (
+            out.copy_(torch.as_tensor(val))
+            if out is not None
+            else torch.as_tensor(val, dtype=dtype)
+        ),
+    )
+
+    vllm_config = _create_decode_vllm_config(
+        [1, 2, 4, 8, 16, 32],
+        num_speculative_tokens=3,
+        max_num_seqs=8,
+        decode_sizes=[1, 2, 4, 8],
+    )
+    _configure_pcp_speculator_vllm_config(
+        vllm_config, is_hybrid=is_hybrid, max_num_batched_tokens=32
+    )
+
+    target_manager = gpu_cudagraph_utils.ModelCudaGraphManager(
+        vllm_config=vllm_config,
+        device=device,
+        cudagraph_mode=cudagraph_mode,
+        decode_query_lens=vllm_config.get_decode_cudagraph_query_lens(4),
+    )
+    target_manager._graphs_captured = True
+
+    class _DraftModel(torch.nn.Module):
+        pass
+
+    class _Speculator(spec_module.TargetDependentARSpeculator):
+        def load_draft_model(self, target_model, target_attn_layer_names):
+            return _DraftModel()
+
+    kv_cache_config = KVCacheConfig(
+        num_blocks=8, kv_cache_tensors=[], kv_cache_groups=[]
+    )
+    block_tables = MagicMock()
+    block_tables.cp_size = 1
+
+    query_len = 4
+    total_tokens = num_reqs * query_len
+    scheduled = torch.full((num_reqs,), query_len, dtype=torch.int32).numpy()
+    is_prefilling = torch.zeros(num_reqs, dtype=torch.bool).numpy()
+    uniform_tok = get_uniform_decode_token_count(
+        num_reqs, total_tokens, query_len, decode_graph_eligible=True
+    )
+
+    orig_dispatch = spec_module.dispatch_cg_and_sync_dp
+    rank_descs = []
+    for pcp_rank in range(2):
+        manager = PCPManager(
+            pcp_world_size=2,
+            pcp_rank=pcp_rank,
+            device=device,
+            shard_decode_requests=True,
+            max_num_reqs=8,
+            max_num_tokens=32,
+        )
+        dispatch_tokens = manager.get_num_tokens_for_dispatch(scheduled, is_prefilling)
+        target_desc, _ = dispatch_cg_and_sync_dp(
+            target_manager,
+            num_reqs,
+            dispatch_tokens,
+            uniform_tok,
+            dp_size=1,
+            dp_rank=0,
+            max_query_len=query_len,
+            parallel_config=vllm_config.parallel_config,
+        )
+        global_buffers = InputBuffers(8, 32, device)
+        global_batch = InputBatch.make_dummy(
+            num_reqs, total_tokens, global_buffers, max_query_len=query_len
+        )
+        global_batch = replace(
+            global_batch,
+            is_prefilling_np=is_prefilling,
+            has_prefill=False,
+            decode_graph_eligible=True,
+        )
+        local_batch = manager.partition_batch(global_batch, target_desc)
+
+        speculator = _Speculator(vllm_config, device)
+        speculator.load_model(torch.nn.Module())
+        speculator.pcp_manager = manager
+        speculator.set_attn(
+            MagicMock(),
+            kv_cache_config,
+            block_tables,
+            global_buffers,
+            [],
+            [],
+        )
+        speculator.init_cudagraph_manager(cudagraph_mode)
+        assert speculator.prefill_cudagraph_manager is not None
+        assert speculator.prefill_cudagraph_manager.cudagraph_mode == cudagraph_mode
+        speculator.prefill_cudagraph_manager._graphs_captured = True
+
+        monkeypatch.setattr(spec_module, "prepare_prefill_inputs", lambda *a: None)
+        captured_desc: list[BatchExecutionDescriptor] = []
+
+        class _Stop(Exception):
+            pass
+
+        def intercept_dispatch(
+            *args,
+            _orig=orig_dispatch,
+            _captured=captured_desc,
+            **kwargs,
+        ):
+            desc, _ = _orig(*args, **kwargs)
+            _captured.append(desc)
+            raise _Stop
+
+        monkeypatch.setattr(spec_module, "dispatch_cg_and_sync_dp", intercept_dispatch)
+        with pytest.raises(_Stop):
+            speculator.propose(
+                global_batch,
+                {},
+                {},
+                torch.zeros(local_batch.num_tokens_after_padding, 4),
+                None,
+                num_sampled=torch.ones(num_reqs, dtype=torch.int32),
+                num_rejected=torch.zeros(num_reqs, dtype=torch.int32),
+                last_sampled=torch.zeros(8, dtype=torch.int32),
+                next_prefill_tokens=torch.zeros(8, dtype=torch.int32),
+                temperature=torch.zeros(8, dtype=torch.float32),
+                seeds=torch.zeros(8, dtype=torch.int64),
+            )
+        assert captured_desc == [target_desc]
+        rank_descs.append(captured_desc[0])
+
+    assert rank_descs[0] == rank_descs[1]
+    expected_mode = (
+        CUDAGraphMode.FULL
+        if cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
+        else CUDAGraphMode.PIECEWISE
+    )
+    assert rank_descs[0].cg_mode == expected_mode
+
+
+def test_pcp_speculator_capture_wires_pcp_buffers_and_collectives(monkeypatch):
+    """Speculator prefill capture must build PCP metadata, bind persistent local
+    buffers across warmup + PIECEWISE/FULL capture, and clear draft_prefill_batch
+    before decode capture."""
+    from vllm.v1.worker.gpu import pcp_manager as pcp_manager_module
+    from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.gpu.spec_decode import speculator as base_spec_module
+
+    device = torch.device("cpu")
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.current_platform,
+        "get_global_graph_pool",
+        lambda: object(),
+    )
+    monkeypatch.setattr(base_spec_module, "_target_feeds_hc_residual", lambda _: False)
+    all_gather_calls: list[int] = []
+
+    def fake_all_gather(tensor: torch.Tensor, dim: int = 0) -> torch.Tensor:
+        all_gather_calls.append(tensor.shape[0])
+        return torch.cat([tensor, tensor], dim=dim)
+
+    monkeypatch.setattr(
+        pcp_manager_module,
+        "get_pcp_group",
+        lambda: SimpleNamespace(all_gather=fake_all_gather),
+    )
+    monkeypatch.setattr(
+        spec_module, "set_forward_context", lambda *a, **kw: nullcontext()
+    )
+    monkeypatch.setattr(
+        spec_module,
+        "update_draft_inputs",
+        lambda *a, **kw: None,
+    )
+
+    vllm_config = _create_decode_vllm_config(
+        [4, 8],
+        num_speculative_tokens=3,
+        max_num_seqs=4,
+        decode_sizes=[1, 2],
+    )
+    _configure_pcp_speculator_vllm_config(
+        vllm_config, is_hybrid=True, max_num_batched_tokens=16
+    )
+
+    block_tables = SimpleNamespace(
+        num_kv_cache_groups=1,
+        input_block_tables=(torch.zeros((8, 2), dtype=torch.int32),),
+        block_sizes=(16,),
+        cp_size=1,
+        cp_rank=0,
+        cp_interleave=1,
+        get_dummy_block_tables=lambda n: (torch.zeros((n, 2), dtype=torch.int32),),
+        get_dummy_slot_mappings=lambda t: torch.full((1, t), -1, dtype=torch.int64),
+        compute_slot_mappings=lambda idx, qsl, pos, n, out=None: torch.full(
+            (1, n), -1, dtype=torch.int64
+        ),
+    )
+    pcp_manager = PCPManager(
+        pcp_world_size=2,
+        pcp_rank=0,
+        device=device,
+        shard_decode_requests=True,
+        max_num_reqs=4,
+        max_num_tokens=16,
+        block_tables=block_tables,  # type: ignore[arg-type]
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[],
+    )
+
+    prefill_records: list[tuple[CUDAGraphMode, int, int, int, int]] = []
+    decode_input_ptrs: list[int] = []
+
+    class _DraftModel(torch.nn.Module):
+        def forward(self, input_ids, positions, hidden_states, inputs_embeds=None):
+            return torch.zeros_like(hidden_states)
+
+    class _ModelState:
+        max_model_len = 4096
+
+        def prepare_attn(self, input_batch, cg_mode, bts, slots, groups, kv_cfg, **kw):
+            return {"attn": SimpleNamespace(slots=slots)}
+
+    class _Speculator(spec_module.TargetDependentARSpeculator):
+        def load_draft_model(self, target_model, target_attn_layer_names):
+            return _DraftModel()
+
+        def sample_draft(self, hidden_states, *args, **kwargs):
+            return torch.zeros(hidden_states.shape[0], dtype=torch.int64)
+
+        def _prefill(self, num_reqs, num_tokens, attn_metadata, slot_mappings, *a, **k):
+            cg_mode = a[1] if len(a) > 1 else k.get("cudagraph_runtime_mode")
+            assert self.pcp_manager is not None
+            assert self.pcp_manager.draft_prefill_batch is not None
+            prefill_records.append(
+                (
+                    cg_mode,
+                    num_reqs,
+                    num_tokens,
+                    self.pcp_manager.draft_prefill_batch.input_ids.data_ptr(),
+                    attn_metadata["attn"].slots.shape[1],
+                )
+            )
+            super()._prefill(
+                num_reqs, num_tokens, attn_metadata, slot_mappings, *a, **k
+            )
+
+        def _fused_multi_step_decode(self, num_reqs, num_tokens_padded, *a, **k):
+            assert self.pcp_manager is not None
+            assert self.pcp_manager.draft_prefill_batch is None
+            buf, _ = self.pcp_manager.get_draft_input_buffers(
+                self.input_buffers, num_tokens_padded
+            )
+            decode_input_ptrs.append(buf.input_ids.data_ptr())
+            super()._fused_multi_step_decode(num_reqs, num_tokens_padded, *a, **k)
+
+        def _decode(self, num_reqs, num_tokens_padded, *a, **k):
+            assert self.pcp_manager is not None
+            assert self.pcp_manager.draft_prefill_batch is None
+            buf, _ = self.pcp_manager.get_draft_input_buffers(
+                self.input_buffers, num_tokens_padded
+            )
+            decode_input_ptrs.append(buf.input_ids.data_ptr())
+            super()._decode(num_reqs, num_tokens_padded, *a, **k)
+
+    speculator = _Speculator(vllm_config, device)
+    speculator.load_model(torch.nn.Module())
+    speculator.pcp_manager = pcp_manager
+    speculator.set_attn(
+        _ModelState(),  # type: ignore[arg-type]
+        kv_cache_config,
+        block_tables,  # type: ignore[arg-type]
+        InputBuffers(4, 16, device),
+        [],
+        [],
+    )
+    speculator.init_cudagraph_manager(CUDAGraphMode.FULL_AND_PIECEWISE)
+
+    @contextmanager
+    def fake_graph_capture(_device, stream=None):
+        yield SimpleNamespace(stream=object())
+
+    with (
+        patch.object(gpu_cudagraph_utils, "graph_capture", fake_graph_capture),
+        patch.object(gpu_cudagraph_utils, "current_stream", return_value=object()),
+        patch.object(
+            gpu_cudagraph_utils,
+            "get_offloader",
+            return_value=SimpleNamespace(
+                sync_prev_onload=lambda: None, join_after_forward=lambda: None
+            ),
+        ),
+        patch.object(gpu_cudagraph_utils.torch.cuda, "CUDAGraph"),
+        patch.object(
+            gpu_cudagraph_utils.torch.cuda, "graph", lambda *a, **k: nullcontext()
+        ),
+        patch.object(
+            gpu_cudagraph_utils, "capture_pool", lambda *a, **k: nullcontext()
+        ),
+    ):
+        speculator.capture()
+
+    pcp_input_ptr = pcp_manager.input_buffers.input_ids.data_ptr()
+    # PIECEWISE and FULL capture passes saw persistent PCP input buffers,
+    # expanded PCP slot mappings (2 * num_tokens), and global sample_num_reqs.
+    assert any(mode == CUDAGraphMode.PIECEWISE for mode, *_ in prefill_records)
+    for _mode, _sample_reqs, num_tokens, ptr, slot_len in prefill_records:
+        assert ptr == pcp_input_ptr
+        assert slot_len == num_tokens * 2
+    full_records = [
+        (sample_reqs, num_tokens)
+        for mode, sample_reqs, num_tokens, *_ in prefill_records
+        if mode == CUDAGraphMode.FULL
+    ]
+    assert (2, 4) in full_records
+    assert (4, 8) in full_records
+    assert len(all_gather_calls) == len(prefill_records)
+    assert pcp_manager.draft_prefill_batch is None
+    assert decode_input_ptrs and all(
+        ptr == speculator.input_buffers.input_ids.data_ptr()
+        for ptr in decode_input_ptrs
+    )
+
+    # Post-capture warmup dummy runs (skip_attn_for_dummy_run=False) must stage
+    # draft_prefill_batch on pcp_manager.input_buffers before replaying graphs,
+    # then clear it so subsequent draft decode steps read speculator buffers.
+    dummy_batch = pcp_manager.prepare_inputs_for_capture_or_profile(
+        InputBatch.make_dummy(1, 4, InputBuffers(4, 16, device), max_query_len=4)
+    )
+    monkeypatch.setattr(
+        spec_module,
+        "prepare_prefill_inputs",
+        lambda *a: speculator.input_buffers.input_ids[:4].fill_(7),
+    )
+    replayed_batches: list[InputBatch | None] = []
+    assert speculator.prefill_cudagraph_manager is not None
+    monkeypatch.setattr(
+        speculator.prefill_cudagraph_manager,
+        "run_fullgraph",
+        lambda _desc: replayed_batches.append(pcp_manager.draft_prefill_batch),
+    )
+    speculator.propose(
+        dummy_batch,
+        {},
+        {},
+        torch.zeros(4, 4),
+        None,
+        num_sampled=torch.ones(1, dtype=torch.int32),
+        num_rejected=torch.zeros(1, dtype=torch.int32),
+        last_sampled=torch.zeros(4, dtype=torch.int32),
+        next_prefill_tokens=torch.zeros(4, dtype=torch.int32),
+        temperature=torch.zeros(4, dtype=torch.float32),
+        seeds=torch.zeros(4, dtype=torch.int64),
+        dummy_run=True,
+        skip_attn_for_dummy_run=False,
+        num_speculative_tokens=1,
+    )
+    assert replayed_batches == [dummy_batch]
+    assert torch.all(pcp_manager.input_buffers.input_ids[:4] == 7)
+    assert pcp_manager.draft_prefill_batch is None
