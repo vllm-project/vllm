@@ -293,6 +293,21 @@ def a2a_tokens_to_heads(
     return recv.view(shard.rows * shard.world, cols)[: shard.num_tokens]
 
 
+def a2a_heads_to_tokens_packed(
+    y: torch.Tensor, shard: "TokenShard", head_dim: int
+) -> torch.Tensor:
+    """`a2a_heads_to_tokens` with an FP8 payload, before unpacking: the received
+    `[W, rows, row_bytes]` buffer (`fp8_a2a.quant_pack` layout, one group per
+    source rank)."""
+    send = fp8_a2a.quant_pack(y, 1, shard.rows * shard.world, head_dim)
+    recv = torch.empty_like(send)
+    # torch >= 2.14 requires dim 0 to split evenly across the group.
+    dist.all_to_all_single(
+        recv.view(shard.world, -1), send.view(shard.world, -1), group=_group()
+    )
+    return recv.view(shard.world, shard.rows, -1)
+
+
 def a2a_heads_to_tokens(
     y: torch.Tensor, shard: "TokenShard", head_dim: int | None = None
 ) -> torch.Tensor:
@@ -300,15 +315,8 @@ def a2a_heads_to_tokens(
     With `head_dim`, the payload is FP8 with one scale per token and head."""
     cols = y.shape[1]
     if head_dim is not None:
-        send = fp8_a2a.quant_pack(y, 1, shard.rows * shard.world, head_dim)
-        recv = torch.empty_like(send)
-        # torch >= 2.14 requires dim 0 to split evenly across the group.
-        dist.all_to_all_single(
-            recv.view(shard.world, -1), send.view(shard.world, -1), group=_group()
-        )
-        return fp8_a2a.dequant_unpack(
-            recv.view(shard.world, shard.rows, -1), shard.rows, cols, head_dim, y.dtype
-        )
+        packed = a2a_heads_to_tokens_packed(y, shard, head_dim)
+        return fp8_a2a.dequant_unpack(packed, shard.rows, cols, head_dim, y.dtype)
     send = _pad(y, shard).contiguous()
     recv = torch.empty_like(send)
     dist.all_to_all_single(recv, send, group=_group())
