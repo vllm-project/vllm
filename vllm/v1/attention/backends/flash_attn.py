@@ -56,6 +56,7 @@ if is_flash_attn_varlen_func_available():
     )
 import vllm.envs as envs
 from vllm.config import (
+    ParallelGroup,
     VllmConfig,
     get_current_vllm_config_or_none,
     get_layers_from_vllm_config,
@@ -828,7 +829,9 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         )
         # The DCP context attention covers the query heads of the DCP group,
         # which those of a wider attention TP group already are.
-        attention_parallel_config = self.parallel_config.for_group("attention")
+        attention_parallel_config = self.parallel_config.for_group(
+            ParallelGroup.ATTENTION
+        )
         self.dcp_num_heads_q = (
             self.num_heads_q
             * self.dcp_world_size

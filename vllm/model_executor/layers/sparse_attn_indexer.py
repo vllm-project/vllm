@@ -17,6 +17,7 @@ from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import (
     CUDAGraphMode,
+    ParallelGroup,
     get_current_vllm_config,
     get_current_vllm_config_or_none,
 )
@@ -134,7 +135,7 @@ def _get_direct_dcp_topk_workspace(
 
     # Follows the direct A2A combine it is paired with.
     return get_direct_dcp_topk_workspace(
-        get_dcp_group("indexer"),
+        get_dcp_group(ParallelGroup.INDEXER),
         device,
         max_rows,
         topk_tokens,
@@ -185,7 +186,7 @@ def _merge_dcp_topk_global(
         packed = pack_dcp_candidates(
             logits, topk_indices, dcp_rank, dcp_world_size, cp_interleave, row_starts
         )
-        gathered = get_dcp_group("indexer").all_gather(packed, dim=1)
+        gathered = get_dcp_group(ParallelGroup.INDEXER).all_gather(packed, dim=1)
         select_dcp_candidates(gathered, topk_indices)
         return
 
@@ -229,7 +230,7 @@ def _merge_dcp_topk_global(
     # Gather along dim 0 and let the selector read the rank-major
     # [world_size, rows, topk, 2] result: a dim-1 gather would reorder it into
     # [rows, world_size * topk, 2] with a full extra copy.
-    gathered = get_dcp_group("indexer").all_gather(packed, dim=0)
+    gathered = get_dcp_group(ParallelGroup.INDEXER).all_gather(packed, dim=0)
     stable_topk_from_gathered_candidates_cutedsl(
         gathered.view(dcp_world_size, *packed.shape),
         topk_tokens,
@@ -247,10 +248,12 @@ def dcp_gather_kv_rows(
 ) -> torch.Tensor:
     """All-gather this rank's KV shard and return it in global token order."""
     gathered = gathered_buf[
-        : get_dcp_group("indexer").world_size * local_padded.shape[0]
+        : get_dcp_group(ParallelGroup.INDEXER).world_size * local_padded.shape[0]
     ]
     dist.all_gather_into_tensor(
-        gathered, local_padded.contiguous(), group=get_dcp_group("indexer").device_group
+        gathered,
+        local_padded.contiguous(),
+        group=get_dcp_group(ParallelGroup.INDEXER).device_group,
     )
     return torch.index_select(
         gathered, 0, deinterleave_idx, out=out_buf[: deinterleave_idx.shape[0]]
@@ -1434,7 +1437,7 @@ class SparseAttnIndexer(CustomOp):
         # during model construction) and pass them into the custom op, rather
         # than threading them through per-step metadata.
         vllm_config = get_current_vllm_config()
-        parallel_config = vllm_config.parallel_config.for_group("indexer")
+        parallel_config = vllm_config.parallel_config.for_group(ParallelGroup.INDEXER)
         self.topk_backend = vllm_config.kernel_config.sparse_indexer_topk_backend
         get_indexer_topk(self.topk_backend)
         self.logits_dtype = STR_DTYPE_TO_TORCH_DTYPE[
@@ -1443,7 +1446,9 @@ class SparseAttnIndexer(CustomOp):
         self._parallel_config = parallel_config
         self.dcp_world_size = parallel_config.decode_context_parallel_size
         self.dcp_rank = (
-            get_dcp_group("indexer").rank_in_group if self.dcp_world_size > 1 else 0
+            get_dcp_group(ParallelGroup.INDEXER).rank_in_group
+            if self.dcp_world_size > 1
+            else 0
         )
         self.use_pcp = parallel_config.prefill_context_parallel_size > 1
         self.pcp_shard_decode_requests = parallel_config.pcp_shard_decode_requests

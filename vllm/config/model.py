@@ -21,6 +21,7 @@ from vllm.config.multimodal import (
     MMTensorIPC,
     MultiModalConfig,
 )
+from vllm.config.parallel import ParallelGroup
 from vllm.config.pooler import POOLER_CONFIG_LOG_FIELDS, PoolerConfig
 from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.scheduler import RunnerType
@@ -1711,7 +1712,7 @@ class ModelConfig:
             decode_context_parallel_size > prefill_context_parallel_size
             and not self.use_mla
             # Each DCP group already shares one shard of the attention heads.
-            and parallel_config.for_group("attention").tensor_parallel_size
+            and parallel_config.for_group(ParallelGroup.ATTENTION).tensor_parallel_size
             == tensor_parallel_size
         ):
             if decode_context_parallel_size % prefill_context_parallel_size != 0:
@@ -1929,7 +1930,7 @@ class ModelConfig:
         # the tensor parallel size. We will replicate the KV heads in the
         # case where the number of KV heads is smaller than the tensor
         # parallel size so each GPU has at least one KV head.
-        attention_parallel_config = parallel_config.for_group("attention")
+        attention_parallel_config = parallel_config.for_group(ParallelGroup.ATTENTION)
         return max(
             1, total_num_kv_heads // attention_parallel_config.tensor_parallel_size
         )
@@ -1948,7 +1949,7 @@ class ModelConfig:
         num_heads = arch_config.total_num_attention_heads
         # MLA layers hold a wider TP group's heads in their query projection only.
         if not self.use_mla:
-            parallel_config = parallel_config.for_group("attention")
+            parallel_config = parallel_config.for_group(ParallelGroup.ATTENTION)
         return num_heads // parallel_config.tensor_parallel_size
 
     def get_num_experts(self) -> int:

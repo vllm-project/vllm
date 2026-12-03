@@ -10,6 +10,7 @@ import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import (
     CacheConfig,
+    ParallelGroup,
     get_current_vllm_config,
 )
 from vllm.config.vllm import VllmConfig
@@ -370,7 +371,7 @@ class Attention(nn.Module, AttentionLayerBase):
         parallel_config = vllm_config.parallel_config
         self.num_output_heads = (
             num_heads
-            * parallel_config.for_group("attention").tensor_parallel_size
+            * parallel_config.for_group(ParallelGroup.ATTENTION).tensor_parallel_size
             // parallel_config.tensor_parallel_size
         )
         self.head_size = head_size

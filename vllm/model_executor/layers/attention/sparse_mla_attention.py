@@ -11,7 +11,7 @@ import numpy as np
 import torch
 
 from vllm import _custom_ops as ops
-from vllm.config import CUDAGraphMode, get_current_vllm_config
+from vllm.config import CUDAGraphMode, ParallelGroup, get_current_vllm_config
 from vllm.distributed import (
     get_dcp_group,
     get_tensor_model_parallel_world_size,
@@ -1011,7 +1011,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
         )
         dcp_size = parallel_config.decode_context_parallel_size
-        indexer_parallel_config = parallel_config.for_group("indexer")
+        indexer_parallel_config = parallel_config.for_group(ParallelGroup.INDEXER)
         kv_transfer_config = vllm_config.kv_transfer_config
         # A disaggregated decode instance receives its prefills' KV, so it
         # would hold the gathered-context workspace for nothing.

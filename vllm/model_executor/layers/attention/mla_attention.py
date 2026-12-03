@@ -221,6 +221,7 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import (
     CacheConfig,
     ModelConfig,
+    ParallelGroup,
     VllmConfig,
     get_current_vllm_config,
 )
@@ -692,7 +693,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         self.pcp_shard_decode_requests = parallel_config.pcp_shard_decode_requests
         assert (
             dcp_q_replicate
-            or parallel_config.for_group("attention").tensor_parallel_size
+            or parallel_config.for_group(ParallelGroup.ATTENTION).tensor_parallel_size
             == parallel_config.tensor_parallel_size
         ), f"-tp.attention needs DCP query replication, which {prefix} lacks."
         compilation_config = vllm_config.compilation_config

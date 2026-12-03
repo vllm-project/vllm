@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import copy
+import enum
 import os
 import socket
 from collections.abc import Callable
@@ -42,14 +43,30 @@ def get_min_num_redundant_experts(num_logical_experts: int, ep_size: int) -> int
     return (-num_logical_experts) % ep_size
 
 
+class ParallelGroup(enum.StrEnum):
+    """Layers whose parallelism can differ from the rest of the model's. A group
+    is named by its path, and one without a size of its own uses its parent's."""
+
+    ATTENTION = "attention"
+    INDEXER = "attention.indexer"
+
+    @classmethod
+    def _missing_(cls, value: object) -> "ParallelGroup | None":
+        # `-tp.<group>` names a group by the last component of its path.
+        return next((g for g in cls if g.rpartition(".")[2] == value), None)
+
+    @property
+    def parent(self) -> "ParallelGroup | None":
+        path = self.rpartition(".")[0]
+        return ParallelGroup(path) if path else None
+
+
+ParallelGroupSizes = dict[ParallelGroup, PositiveInt]
 ExpertPlacementStrategy = Literal["linear", "round_robin"]
 DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
 DataParallelBackend = Literal["ray", "mp"]
 EPLBPolicyOption = Literal["default"]
 DCPCommBackend = Literal["ag_rs", "a2a"]
-ParallelGroup = Literal["attention", "indexer"]
-"""Layers whose parallelism can differ from the rest of the model's."""
-ParallelGroupSizes = dict[ParallelGroup, PositiveInt]
 DBOSchedule = Literal["dispatch-combine-overlap", "all-reduce-overlap"]
 EPLBCommunicatorBackend = Literal[
     "torch_nccl", "torch_gloo", "torch_xccl", "nixl", "pynccl", "symm_mem"
@@ -601,7 +618,7 @@ class ParallelConfig:
     all-gathers the query every step. Replicating the (small) query projection at load
     time lets each rank materialize the full group-local head set and skip that 
     collective, at the cost of computing the projection redundantly on every rank 
-    in the group. `-tp.attention` sets it: on when below `tensor_parallel_size`.
+    in the group. `-tp.attention` below `tensor_parallel_size` turns it on.
     """
 
     cp_kv_cache_interleave_size: int = 1
@@ -777,21 +794,21 @@ class ParallelConfig:
             # Only EPLB needs the model's expert count to pick a default.
             self.eplb_config.num_redundant_experts = 0
 
+        attention = self.for_group(ParallelGroup.ATTENTION)
+        # Only attention layers use DCP, so their size is the model's.
+        self.decode_context_parallel_size = attention.decode_context_parallel_size
         tp = self.tensor_parallel_size
         pcp = self.prefill_context_parallel_size
-        for group, size in self.tensor_parallel_group_sizes.items():
-            if size not in (tp, tp / self.decode_context_parallel_size):
-                raise ValueError(
-                    f"tp.{group}={size} must be tp_size={tp} or tp_size / dcp_size."
-                )
-        if "attention" in self.tensor_parallel_group_sizes:
-            q_replicate = self.tensor_parallel_group_sizes["attention"] != tp
-            if self.dcp_q_replicate not in (None, q_replicate):
-                raise ValueError(
-                    f"dcp_q_replicate={self.dcp_q_replicate} conflicts with "
-                    f"tp.attention={self.tensor_parallel_group_sizes['attention']}."
-                )
-            self.dcp_q_replicate = q_replicate
+        attention_tp = attention.tensor_parallel_size
+        if attention_tp not in (tp, tp / self.decode_context_parallel_size):
+            raise ValueError(
+                f"tp.attention={attention_tp} must be tp_size or tp_size / dcp_size."
+            )
+        for group in ParallelGroup:
+            if self.for_group(group).tensor_parallel_size != attention_tp:
+                raise ValueError(f"tp.{group}: only attention layers shard over TP.")
+        if self.dcp_q_replicate is None and attention_tp != tp:
+            self.dcp_q_replicate = True
         dcp_sizes = {
             self.decode_context_parallel_size,
             *self.decode_context_parallel_group_sizes.values(),
@@ -819,16 +836,17 @@ class ParallelConfig:
 
     def for_group(self, group: ParallelGroup | None) -> Self:
         """This config with the TP and DCP sizes of the layers in parallelism
-        group `group`."""
+        group `group`: each its own, or else that of its parent."""
         if group is None:
             return self
+        parent = self.for_group(group.parent)
         config = copy.copy(self)
         config.tensor_parallel_size = self.tensor_parallel_group_sizes.get(
-            group, self.tensor_parallel_size
+            group, parent.tensor_parallel_size
         )
         config.decode_context_parallel_size = (
             self.decode_context_parallel_group_sizes.get(
-                group, self.decode_context_parallel_size
+                group, parent.decode_context_parallel_size
             )
         )
         return config

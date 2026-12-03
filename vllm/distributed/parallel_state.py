@@ -63,6 +63,7 @@ from vllm.utils.torch_utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm.config.parallel import ParallelGroup
     from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 
 
@@ -1608,12 +1609,19 @@ def _replace_active_groups(
 
 
 _TP: GroupCoordinator | None = None
-# The TP and DCP groups of the parallelism groups sized unlike the rest of the model.
-_TP_BY_PARALLEL_GROUP: dict[str | None, GroupCoordinator] = {}
-_DCP_BY_PARALLEL_GROUP: dict[str | None, GroupCoordinator] = {}
+# The TP and DCP groups of the parallelism groups sized unlike the rest of the
+# model. Groups of one size share theirs.
+_TP_BY_PARALLEL_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
+_DCP_BY_PARALLEL_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
 
 
-def get_tp_group(parallel_group: str | None = None) -> GroupCoordinator:
+def _group_of_size(
+    groups: dict["ParallelGroup | None", GroupCoordinator], size: int
+) -> GroupCoordinator | None:
+    return next((g for g in groups.values() if g.world_size == size), None)
+
+
+def get_tp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordinator:
     """The TP group of the layers in `parallel_group`, by default the model's."""
     assert _TP is not None, "tensor model parallel group is not initialized"
     return _TP_BY_PARALLEL_GROUP.get(parallel_group, _TP)
@@ -1648,7 +1656,7 @@ def get_engram_dp_size() -> int:
 _DCP: GroupCoordinator | None = None
 
 
-def get_dcp_group(parallel_group: str | None = None) -> GroupCoordinator:
+def get_dcp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordinator:
     """The DCP group of the layers in `parallel_group`, by default the model's."""
     assert _DCP is not None, "decode context model parallel group is not initialized"
     return _DCP_BY_PARALLEL_GROUP.get(parallel_group, _DCP)
@@ -2176,7 +2184,7 @@ def initialize_model_parallel(
     # Get world size and rank. Ensure some consistencies.
     assert torch.distributed.is_initialized()
 
-    from vllm.config import get_current_vllm_config
+    from vllm.config import ParallelGroup, get_current_vllm_config
 
     config = get_current_vllm_config()
     data_parallel_size = config.parallel_config.data_parallel_size
@@ -2243,15 +2251,18 @@ def initialize_model_parallel(
         group_name="tp",
     )
     tp_ranks = local_all_ranks if enable_elastic_ep else all_ranks
-    for name, size in parallel_config.tensor_parallel_group_sizes.items():
+    for group in ParallelGroup:
+        size = parallel_config.for_group(group).tensor_parallel_size
         if size != tensor_model_parallel_size:
             # Adjacent ranks hold the same shard, so each can form a DCP group.
             ranks = tp_ranks.reshape(-1, size, tensor_model_parallel_size // size)
-            _TP_BY_PARALLEL_GROUP[name] = init_model_parallel_group(
+            _TP_BY_PARALLEL_GROUP[group] = _group_of_size(
+                _TP_BY_PARALLEL_GROUP, size
+            ) or init_model_parallel_group(
                 ranks.transpose(1, 2).reshape(-1, size).tolist(),
                 get_world_group().local_rank,
                 backend,
-                group_name=f"tp.{name}",
+                group_name=f"tp.{group}",
             )
 
     global _ETP
@@ -2352,9 +2363,12 @@ def initialize_model_parallel(
         )
 
     _DCP = init_dcp_group(dcp_size, "dcp")
-    for name, size in parallel_config.decode_context_parallel_group_sizes.items():
+    for group in ParallelGroup:
+        size = parallel_config.for_group(group).decode_context_parallel_size
         if size != dcp_size:
-            _DCP_BY_PARALLEL_GROUP[name] = init_dcp_group(size, f"dcp.{name}")
+            _DCP_BY_PARALLEL_GROUP[group] = _group_of_size(
+                _DCP_BY_PARALLEL_GROUP, size
+            ) or init_dcp_group(size, f"dcp.{group}")
 
     global _PCP
     assert _PCP is None, "prefill context parallel group is already initialized"
@@ -2612,7 +2626,7 @@ def destroy_model_parallel():
     _DCP = None
 
     for groups in (_TP_BY_PARALLEL_GROUP, _DCP_BY_PARALLEL_GROUP):
-        for group in groups.values():
+        for group in set(groups.values()):
             group.destroy()
         groups.clear()
 

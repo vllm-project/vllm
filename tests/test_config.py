@@ -39,6 +39,7 @@ from vllm.config import (
     ModelConfig,
     ObservabilityConfig,
     ParallelConfig,
+    ParallelGroup,
     PoolerConfig,
     SchedulerConfig,
     SpeculativeConfig,
@@ -1881,10 +1882,11 @@ def test_parallel_group_sizes_override_model_wide_sizes():
         tensor_parallel_group_sizes={"attention": 2},
         decode_context_parallel_size=2,
     )
-    attention = config.for_group("attention")
+    attention = config.for_group(ParallelGroup.ATTENTION)
     assert attention.tensor_parallel_size == 2
     assert attention.decode_context_parallel_size == 2
-    assert config.for_group("indexer").tensor_parallel_size == 4
+    # A group without a size of its own uses its parent's.
+    assert config.for_group(ParallelGroup.INDEXER).tensor_parallel_size == 2
     assert config.tensor_parallel_size == 4
     # MLA layers shard their query projection over the attention TP group.
     assert config.dcp_q_replicate
@@ -1892,23 +1894,33 @@ def test_parallel_group_sizes_override_model_wide_sizes():
     config = _parallel_config(
         tensor_parallel_size=4, decode_context_parallel_group_sizes={"indexer": 4}
     )
-    assert config.for_group("indexer").decode_context_parallel_size == 4
+    assert config.for_group(ParallelGroup.INDEXER).decode_context_parallel_size == 4
     assert config.for_group(None).decode_context_parallel_size == 1
     assert config.max_dcp_size == 4
+
+    # Only attention layers use DCP, so `-dcp.attention` is `-dcp`.
+    config = _parallel_config(
+        tensor_parallel_size=4,
+        decode_context_parallel_group_sizes={"attention": 4, "indexer": 1},
+    )
+    assert config.decode_context_parallel_size == 4
+    assert config.for_group(ParallelGroup.INDEXER).decode_context_parallel_size == 1
+
+
+def test_parallel_group_paths():
+    """A group's path names its parent, and its last component names it on
+    the CLI."""
+    for group in ParallelGroup:
+        parent, _, name = group.rpartition(".")
+        assert group.parent == (ParallelGroup(parent) if parent else None)
+        assert ParallelGroup(name) is group
 
 
 @pytest.mark.parametrize(
     ("sizes", "error"),
     [
         ({"tensor_parallel_group_sizes": {"attention": 2}}, "tp.attention=2"),
-        (
-            {
-                "decode_context_parallel_size": 2,
-                "tensor_parallel_group_sizes": {"attention": 2},
-                "dcp_q_replicate": False,
-            },
-            "dcp_q_replicate=False conflicts",
-        ),
+        ({"tensor_parallel_group_sizes": {"indexer": 2}}, "tp.attention.indexer"),
         (
             {
                 "decode_context_parallel_size": 2,
