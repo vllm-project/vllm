@@ -680,6 +680,7 @@ steps:
   - tests/detokenizer
   - tests/multimodal
   - tests/utils_
+  - tools/recipes/
   working_dir: "/vllm-workspace/"
   commands:
   - pytest -v -s tests/detokenizer
