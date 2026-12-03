@@ -419,9 +419,10 @@ function(cuda_archs_loose_intersection OUT_CUDA_ARCHS SRC_CUDA_ARCHS TGT_CUDA_AR
   # TGT entry that another SRC entry matches by name:
   #  1. exact base match: TGT has x.y, output SRC's x.ya / x.yf;
   #  2. cross-suffix match: TGT has x.ya (preferred) or x.yf, output that;
-  #  3. family fallback ('f' only): x.yf code never runs on a lower minor, so
-  #     take the first remaining TGT entry with the same major and a version
-  #     >= x.y, highest x.y first (an approximation of the CUDA family table).
+  #  3. Rubin fallback: reuse a compatible SM100 or SM103 family image.
+  #  4. other family fallback ('f' only): take the first remaining TGT entry
+  #     with the same major and a version >= x.y, highest x.y first
+  #     (an approximation of the CUDA family table).
   #     E.g. SRC="12.0f" matches TGT="12.1a". The output uses TGT's value to
   #     preserve the user's compilation flags.
   set(_CUDA_ARCHS)
@@ -454,13 +455,30 @@ function(cuda_archs_loose_intersection OUT_CUDA_ARCHS SRC_CUDA_ARCHS TGT_CUDA_AR
     endif()
   endforeach()
 
+  # Rubin accepts SM100 and SM103 family cubins. Prefer an image already
+  # selected for another requested device, including in mixed builds.
+  if(("10.7" IN_LIST _TGT_CUDA_ARCHS OR "10.7a" IN_LIST _TGT_CUDA_ARCHS OR
+      "10.7f" IN_LIST _TGT_CUDA_ARCHS) AND NOT "10.7" IN_LIST _SRC_CUDA_ARCHS)
+    if("10.0f" IN_LIST _CUDA_ARCHS OR "10.3f" IN_LIST _CUDA_ARCHS)
+      list(REMOVE_ITEM _TGT_CUDA_ARCHS "10.7" "10.7a" "10.7f")
+    else()
+      foreach(_family_arch "10.3f" "10.0f")
+        if(_family_arch IN_LIST SRC_CUDA_ARCHS OR _family_arch IN_LIST _PTX_ARCHS)
+          list(APPEND _CUDA_ARCHS "${_family_arch}")
+          list(REMOVE_ITEM _TGT_CUDA_ARCHS "10.7" "10.7a" "10.7f")
+          break()
+        endif()
+      endforeach()
+    endif()
+  endif()
+
   list(SORT _family_bases COMPARE NATURAL ORDER DESCENDING)
   foreach(_base ${_family_bases})
     string(REGEX REPLACE "^([0-9]+)\\..*$" "\\1" _src_major "${_base}")
     foreach(_tgt ${_TGT_CUDA_ARCHS})
       string(REGEX REPLACE "[af]$" "" _tgt_base "${_tgt}")
       string(REGEX REPLACE "^([0-9]+)\\..*$" "\\1" _tgt_major "${_tgt_base}")
-      if(_tgt_major STREQUAL _src_major AND
+      if(NOT _tgt_base STREQUAL "10.7" AND _tgt_major STREQUAL _src_major AND
          _tgt_base VERSION_GREATER_EQUAL _base)
         list(REMOVE_ITEM _TGT_CUDA_ARCHS "${_tgt}")
         list(APPEND _CUDA_ARCHS "${_tgt}")
@@ -528,6 +546,21 @@ function(cuda_archs_loose_intersection OUT_CUDA_ARCHS SRC_CUDA_ARCHS TGT_CUDA_AR
   set(_CUDA_ARCHS ${_FINAL_ARCHS})
 
   set(${OUT_CUDA_ARCHS} ${_CUDA_ARCHS} PARENT_SCOPE)
+endfunction()
+
+
+function(cutlass_supports_sm107f OUT_SUPPORTED INCLUDE_DIR)
+  # Local CUTLASS checkouts may predate the native Rubin guards.
+  set(_config "${INCLUDE_DIR}/cutlass/arch/config.h")
+  set(_supported OFF)
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.4 AND EXISTS "${_config}")
+    file(STRINGS "${_config}" _guard
+      REGEX "^[ \t]*#[ \t]*define[ \t]+CUTLASS_ARCH_MMA_SM107F_ENABLED[ \t]")
+    if(_guard)
+      set(_supported ON)
+    endif()
+  endif()
+  set(${OUT_SUPPORTED} ${_supported} PARENT_SCOPE)
 endfunction()
 
 

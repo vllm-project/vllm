@@ -21,6 +21,7 @@ else()
         GIT_REPOSITORY https://github.com/vllm-project/FlashMLA
         GIT_TAG b18ed7442d7da2fdc38eac11436e28acc04cb1e6
         GIT_PROGRESS TRUE
+        GIT_SUBMODULES ""
         CONFIGURE_COMMAND ""
         BUILD_COMMAND ""
   )
@@ -29,6 +30,14 @@ endif()
 
 FetchContent_MakeAvailable(flashmla)
 message(STATUS "FlashMLA is available at ${flashmla_SOURCE_DIR}")
+
+# Use vLLM's CUTLASS for the bundled sources. Local FlashMLA development
+# checkouts continue to use their own CUTLASS submodule.
+if(FLASH_MLA_SRC_DIR)
+    set(FLASH_MLA_CUTLASS_DIR "${flashmla_SOURCE_DIR}/csrc/3rdparty/cutlass")
+else()
+    set(FLASH_MLA_CUTLASS_DIR "${cutlass_SOURCE_DIR}")
+endif()
 
 # Vendor FlashMLA interface into vLLM with torch-ops shim.
 set(FLASHMLA_VENDOR_DIR "${CMAKE_SOURCE_DIR}/vllm/third_party/flashmla")
@@ -48,19 +57,14 @@ install(FILES "${FLASHMLA_VENDOR_DIR}/flash_mla_interface.py"
         DESTINATION vllm/third_party/flashmla/
         COMPONENT _flashmla_C)
 
-# The FlashMLA kernels only work on hopper and require CUDA 12.3 or later.
-# Only build FlashMLA kernels if we are building for something compatible with 
-# sm90a
-
 set(SUPPORT_ARCHS)
 if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.3)
     list(APPEND SUPPORT_ARCHS "9.0a")
 endif()
 if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.9)
-    # CUDA 12.9 has introduced "Family-Specific Architecture Features"
-    # this supports all compute_10x family
     list(APPEND SUPPORT_ARCHS "10.0f")
-    if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.4)
+    cutlass_supports_sm107f(FLASH_MLA_CUTLASS_HAS_SM107F "${FLASH_MLA_CUTLASS_DIR}/include")
+    if(FLASH_MLA_CUTLASS_HAS_SM107F)
         list(APPEND SUPPORT_ARCHS "10.7f")
     endif()
 elseif(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8)
@@ -170,16 +174,16 @@ if(FLASH_MLA_ARCHS)
     set(FlashMLA_INCLUDES
         ${flashmla_SOURCE_DIR}/csrc
         ${flashmla_SOURCE_DIR}/csrc/3rdparty/kerutils/include
-        ${flashmla_SOURCE_DIR}/csrc/3rdparty/cutlass/include
-        ${flashmla_SOURCE_DIR}/csrc/3rdparty/cutlass/tools/util/include
+        ${FLASH_MLA_CUTLASS_DIR}/include
+        ${FLASH_MLA_CUTLASS_DIR}/tools/util/include
     )
 
     set(FlashMLA_Extension_INCLUDES
         ${flashmla_SOURCE_DIR}/csrc
         ${flashmla_SOURCE_DIR}/csrc/3rdparty/kerutils/include
         ${flashmla_SOURCE_DIR}/csrc/extension/sm90/dense_fp8/
-        ${flashmla_SOURCE_DIR}/csrc/3rdparty/cutlass/include
-        ${flashmla_SOURCE_DIR}/csrc/3rdparty/cutlass/tools/util/include
+        ${FLASH_MLA_CUTLASS_DIR}/include
+        ${FLASH_MLA_CUTLASS_DIR}/tools/util/include
     )
 
     set_gencode_flags_for_srcs(
