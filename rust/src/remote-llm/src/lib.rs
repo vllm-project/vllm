@@ -23,7 +23,7 @@ use uuid::Uuid;
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::{
     BoxGenerateOutputStream, Error, FinishReason, GenerateOutput, GeneratePromptInfo,
-    GenerateRequest, Llm, LlmInfo, PromptCacheUsage, Result, WeightVersions,
+    GenerateRequest, Llm, LlmInfo, NotReady, PromptCacheUsage, Result, WeightVersions,
 };
 
 use vllm_proto as pb;
@@ -58,6 +58,7 @@ impl GrpcLlm {
             model_dtype: None,
             supports_lora: false,
             allow_missing_mm_embeddings: false,
+            is_kv_consumer: false,
             vllm_version: "unknown".to_owned(),
             fingerprint: None,
         };
@@ -103,6 +104,15 @@ impl Llm for GrpcLlm {
 
     fn subscribe_readiness(&self) -> watch::Receiver<bool> {
         self.readiness.clone()
+    }
+
+    async fn check_health_generate(&self, _timeout: Duration) -> std::result::Result<(), NotReady> {
+        // The worker decides, and its `vllm.Inference` health, which this
+        // client already watches, is what it publishes.
+        match *self.readiness.borrow() {
+            true => Ok(()),
+            false => Err(NotReady::RemoteNotServing),
+        }
     }
 
     async fn generate_n(
@@ -319,6 +329,37 @@ mod tests {
                 }),
             }),
         ]
+    }
+
+    #[tokio::test]
+    async fn health_generate_follows_the_remote_inference_health() {
+        let (reporter, health) = tonic_health::server::health_reporter();
+        reporter.set_service_status("vllm.Inference", ServingStatus::Serving).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let incoming = futures::stream::unfold(listener, |listener| async move {
+            let stream = listener.accept().await.map(|(stream, _)| stream);
+            Some((stream, listener))
+        });
+        let server = AbortOnDropHandle::new(tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(health)
+                .serve_with_incoming(incoming),
+        ));
+        let llm =
+            GrpcLlm::from_url(format!("http://{address}"), NonZeroU32::new(16).unwrap()).unwrap();
+        let mut readiness = llm.subscribe_readiness();
+        let timeout = Duration::from_secs(1);
+
+        readiness.wait_for(|ready| *ready).await.unwrap();
+        assert_eq!(llm.check_health_generate(timeout).await, Ok(()));
+        reporter.set_service_status("vllm.Inference", ServingStatus::NotServing).await;
+        readiness.wait_for(|ready| !*ready).await.unwrap();
+        assert_eq!(
+            llm.check_health_generate(timeout).await,
+            Err(NotReady::RemoteNotServing)
+        );
+        drop(server);
     }
 
     #[tokio::test]
