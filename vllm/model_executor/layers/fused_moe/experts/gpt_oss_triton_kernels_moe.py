@@ -630,6 +630,7 @@ def triton_kernel_moe_forward(
     unpadded_K_w1=None,
     unpadded_N_w2=None,
     unpadded_K_w2=None,
+    routing_replay_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     sm_first = not renormalize
 
@@ -639,7 +640,12 @@ def triton_kernel_moe_forward(
     # three separate kernels used by the generic path below.
     # Only available in the legacy (v3.5.1) API; the v3.6.0+ path inlines
     # equivalent logic via SparseMatrix in `make_routing_data`.
-    if triton_kernels_version == "3.5.1" and expert_map is None:
+    # The fused routing kernel does not return the selected expert ids.
+    if (
+        triton_kernels_version == "3.5.1"
+        and expert_map is None
+        and routing_replay_out is None
+    ):
         from triton_kernels.routing import routing as fused_routing
 
         routing_data, gather_idx, scatter_idx = fused_routing(
@@ -662,6 +668,9 @@ def triton_kernel_moe_forward(
             topk_ids_raw = topk_result.indx
         else:
             topk_weights, topk_ids_raw, _ = topk_result
+
+        if routing_replay_out is not None:
+            routing_replay_out[: topk_ids_raw.shape[0]].copy_(topk_ids_raw)
 
         if expert_map is not None:
             # topk_ids_raw contains global expert IDs - remap to local.
@@ -1598,6 +1607,9 @@ class OAITritonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
     ) -> bool:
         return True
 
+    def supports_routing_replay_capture(self) -> bool:
+        return True
+
     @property
     def expects_unquantized_inputs(self) -> bool:
         return True
@@ -1631,4 +1643,5 @@ class OAITritonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             expert_map=expert_map,
             quant_config=self.quant_config,
             apply_router_weight_on_input=apply_router_weight_on_input,
+            routing_replay_out=routing_replay_out,
         )
