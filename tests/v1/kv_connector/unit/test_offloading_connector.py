@@ -576,6 +576,70 @@ def test_cpu_offloading_metrics(caplog_vllm) -> None:
         del llm
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_cpu_offloading_lag_store() -> None:
+    """A `lag` store serves the prompt from the CPU after a GPU cache reset.
+
+    `lag` lets a store copy start without the compute stream's current
+    position once the engine is far enough past the step that wrote the data.
+    The copy must still read the written KV, so the run that loads the chunks
+    back must produce the tokens of the cold run.
+
+    Async scheduling is off here on purpose: it defaults to on, which makes
+    `store_lag()` 2, and a store deferred by one step (`diff == 1`) would then
+    still take the fence. With sync scheduling `store_lag()` is 1, so every
+    deferred copy skips the fence and this run exercises that path.
+    """
+    kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 500 << 20,
+            "store_sync_mode": "lag",
+        },
+    )
+    llm = LLM(
+        model="Qwen/Qwen2.5-1.5B-Instruct",
+        max_model_len=2048,
+        gpu_memory_utilization=0.5,
+        async_scheduling=False,
+        kv_transfer_config=kv_transfer_config,
+    )
+    try:
+        block_size = llm.llm_engine.vllm_config.cache_config.block_size
+        sampling_params = SamplingParams(max_tokens=16, temperature=0.0)
+        # The last token stays out of the reusable prefix: a request must
+        # compute at least one token to get logits.
+        prefix_len = 8 * block_size
+        # Real text, so greedy decoding does not pick between near-ties that
+        # the prefill path decides.
+        text = (
+            "The old library stood at the corner of the square. "
+            "Every morning the librarian opened the shutters and set out the chairs. "
+        ) * 40
+        token_ids = llm.get_tokenizer().encode(text)
+        assert len(token_ids) > prefix_len + 1
+        prompt = TokensPrompt(
+            prompt_token_ids=token_ids[:prefix_len] + [token_ids[prefix_len]]
+        )
+
+        [cold] = llm.generate([prompt], sampling_params, use_tqdm=False)
+        assert cold.num_cached_tokens == 0
+
+        # Wait for the async store, then drop the GPU prefix cache so the next
+        # run must load the chunks back from the CPU.
+        _wait_for_prefix_cache_reset(llm)
+
+        [warm] = llm.generate([prompt], sampling_params, use_tqdm=False)
+
+        assert warm.num_cached_tokens == prefix_len, (
+            "the prompt was not loaded from the CPU cache"
+        )
+        assert warm.outputs[0].token_ids == cold.outputs[0].token_ids
+    finally:
+        del llm
+
+
 @pytest.mark.parametrize("multiprocessing", [True, False])
 def test_sleep_keeps_offloaded_blocks_unless_reset(
     monkeypatch: pytest.MonkeyPatch, multiprocessing: bool

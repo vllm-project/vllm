@@ -7835,3 +7835,22 @@ def test_lookahead_partial_store_uses_checkpoint_hash(lookahead):
         make_offload_key(request.block_hashes[boundary // 4 - 1], g) in offered
         for g in [0, 1]
     )
+
+
+# ---------------------------------------------------------------------------
+# The step number of a store job
+# ---------------------------------------------------------------------------
+
+
+def test_every_engine_step_has_a_new_step_number(request_runner):
+    """Empty steps count too: a fence can keep the engine stepping."""
+    runner = request_runner(block_size=4, num_gpu_blocks=10, async_scheduling=False)
+
+    steps = []
+    for _ in range(3):
+        scheduler_output = runner.scheduler.schedule()
+        metadata = scheduler_output.kv_connector_metadata
+        assert isinstance(metadata, OffloadingConnectorMetadata)
+        steps.append(metadata.current_step)
+
+    assert steps == [1, 2, 3]

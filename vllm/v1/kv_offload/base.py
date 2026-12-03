@@ -761,9 +761,19 @@ class OffloadingWorker(ABC):
 
     @abstractmethod
     def submit_store(
-        self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
+        self,
+        job_id: int,
+        device_ptrs: DevicePointers,
+        dst_spec: LoadStoreSpec,
+        *,
+        ready_event: torch.Event | None = None,
     ) -> bool:
-        """Async device -> offloaded medium."""
+        """Async device -> offloaded medium.
+
+        The copy starts only after `ready_event` completes. `None` means the
+        data is already valid, so the copy needs no order against the compute
+        stream.
+        """
 
     @abstractmethod
     def submit_load(
@@ -784,6 +794,15 @@ class OffloadingWorker(ABC):
 
     @abstractmethod
     def wait(self, job_ids: set[int]) -> None: ...
+
+    def fence_stream(self, job_ids: set[int]) -> None:
+        """Make the current stream wait for these transfers to finish.
+
+        A backend with its own device stream inserts a wait on that stream, so
+        the host does not block. The default blocks the host until every job
+        finished.
+        """
+        self.wait(job_ids)
 
     def start_deferred_setup(self) -> None:
         """Start setup deferred by async_init.
