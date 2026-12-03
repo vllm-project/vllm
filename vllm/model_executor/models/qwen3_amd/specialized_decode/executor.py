@@ -109,8 +109,8 @@ class Qwen3DenseSpecializedDecode:
             return False
         rc = backend.bind(
             self._handle,
-            bindings.key_caches,
-            bindings.value_caches,
+            bindings.key_ptrs,
+            bindings.value_ptrs,
             bindings.block_size,
         )
         if rc:

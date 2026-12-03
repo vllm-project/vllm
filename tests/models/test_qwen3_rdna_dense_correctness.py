@@ -36,7 +36,6 @@ from importlib.machinery import ModuleSpec
 from pathlib import Path
 from types import MethodType
 
-import pytest
 import torch
 
 MODEL = "Qwen/Qwen3-1.7B"
@@ -84,13 +83,14 @@ def _install_flash_attn_rotary_stub() -> None:
 
 def _subprocess_command(repo: str) -> list[str]:
     code = f"""
-import sys, types, torch
+import importlib.machinery, importlib.util, sys, types, torch
 from importlib.machinery import ModuleSpec
 def _mkmod(name):
     m = types.ModuleType(name)
     m.__spec__ = ModuleSpec(name, loader=None)
     return m
 sys.path.insert(0, '/opt/rocm/core-7.14/share/amd_smi')
+sys.path[:] = [entry for entry in sys.path if entry != {repo!r}]
 sys.path.insert(0, {repo!r})
 rm = _mkmod('flash_attn.ops.triton.rotary')
 def apply_rotary(x, cos, sin, interleaved=False):
@@ -116,6 +116,12 @@ sys.modules['flash_attn'] = fa
 sys.modules['flash_attn.ops'] = fa.ops
 sys.modules['flash_attn.ops.triton'] = fa.ops.triton
 sys.modules['flash_attn.ops.triton.rotary'] = rm
+path = {repo!r} + '/vllm/_rocm_C.abi3.so'
+loader = importlib.machinery.ExtensionFileLoader('vllm._rocm_C', path)
+spec = importlib.util.spec_from_file_location('vllm._rocm_C', path, loader=loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+sys.modules['vllm._rocm_C'] = mod
 import vllm.platforms as platforms
 from vllm.platforms.rocm import RocmPlatform
 platforms.current_platform = RocmPlatform()
@@ -136,8 +142,8 @@ def _prepare_runtime() -> None:
     if amd_smi_path not in sys.path:
         sys.path.insert(0, amd_smi_path)
     repo_str = str(repo)
-    if repo_str not in sys.path:
-        sys.path.insert(0, repo_str)
+    sys.path[:] = [entry for entry in sys.path if entry != repo_str]
+    sys.path.insert(0, repo_str)
     _install_flash_attn_rotary_stub()
 
     import vllm.platforms as platforms
@@ -458,10 +464,7 @@ def _run_probe() -> dict[str, object]:
         if out is not None:
             with gpu_sync_allowed():
                 torch.cuda.current_stream().synchronize()
-            if self._handle is not None and self.lib.mk_vllm_dense_status(self._handle):
-                raise RuntimeError(
-                    "Qwen3 RDNA dense specialized decode grid barrier timed out"
-                )
+            self._check_status()
         return out
 
     Qwen3DenseSpecializedDecode.maybe_forward = synchronized_maybe_forward
@@ -491,6 +494,8 @@ def _run_probe() -> dict[str, object]:
 
 
 def test_qwen3_teacher_forced_decode_probe():
+    import pytest
+
     if not torch.cuda.is_available():
         pytest.skip("needs a CUDA/ROCm device")
     gcn_arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
@@ -502,13 +507,24 @@ def test_qwen3_teacher_forced_decode_probe():
         env = os.environ.copy()
         env["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
         env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+        script_path = str(Path(__file__).resolve())
+        repo_path = str(Path(__file__).resolve().parents[2])
+        code = (
+            "import importlib.machinery, importlib.util, runpy, sys, torch; "
+            f"path={repo_path!r} + '/vllm/_rocm_C.abi3.so'; "
+            "loader=importlib.machinery.ExtensionFileLoader('vllm._rocm_C', path); "
+            "spec=importlib.util.spec_from_file_location('vllm._rocm_C', path, loader=loader); "
+            "mod=importlib.util.module_from_spec(spec); "
+            "loader.exec_module(mod); "
+            "sys.modules['vllm._rocm_C']=mod; "
+            f"sys.argv={[script_path, '--run-probe', '--output-json', str(output_path)]!r}; "
+            f"runpy.run_path({script_path!r}, run_name='__main__')"
+        )
         proc = subprocess.run(
             [
                 sys.executable,
-                str(Path(__file__).resolve()),
-                "--run-probe",
-                "--output-json",
-                str(output_path),
+                "-c",
+                code,
             ],
             env=env,
             capture_output=True,

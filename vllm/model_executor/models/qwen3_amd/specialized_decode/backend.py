@@ -67,19 +67,53 @@ def create(
     max_pos: int,
 ) -> int:
     ops = _require_ops()
+    matrix_ptrs = torch.tensor(
+        [
+            [
+                layer.q.data_ptr(),
+                layer.k.data_ptr(),
+                layer.v.data_ptr(),
+                layer.o.data_ptr(),
+                layer.gate.data_ptr(),
+                layer.up.data_ptr(),
+                layer.down.data_ptr(),
+            ]
+            for layer in layers
+        ],
+        dtype=torch.int64,
+    )
+    row_stride_vecs = torch.tensor(
+        [
+            [
+                layer.q.stride(0) // 8,
+                layer.k.stride(0) // 8,
+                layer.v.stride(0) // 8,
+                layer.o.stride(0) // 8,
+                layer.gate.stride(0) // 8,
+                layer.up.stride(0) // 8,
+                layer.down.stride(0) // 8,
+            ]
+            for layer in layers
+        ],
+        dtype=torch.int64,
+    )
+    norm_ptrs = torch.tensor(
+        [
+            [
+                layer.attn_norm.data_ptr(),
+                layer.ffn_norm.data_ptr(),
+                layer.q_norm.data_ptr(),
+                layer.k_norm.data_ptr(),
+            ]
+            for layer in layers
+        ],
+        dtype=torch.int64,
+    )
     return int(
         ops.qwen3_dense_create(
-            [layer.q for layer in layers],
-            [layer.k for layer in layers],
-            [layer.v for layer in layers],
-            [layer.o for layer in layers],
-            [layer.gate for layer in layers],
-            [layer.up for layer in layers],
-            [layer.down for layer in layers],
-            [layer.attn_norm for layer in layers],
-            [layer.ffn_norm for layer in layers],
-            [layer.q_norm for layer in layers],
-            [layer.k_norm for layer in layers],
+            matrix_ptrs,
+            row_stride_vecs,
+            norm_ptrs,
             embed,
             out_norm,
             rope_cache,
@@ -90,16 +124,18 @@ def create(
 
 def bind(
     handle: int,
-    key_caches: Sequence[torch.Tensor],
-    value_caches: Sequence[torch.Tensor],
+    key_ptrs: Sequence[int],
+    value_ptrs: Sequence[int],
     block_size: int,
 ) -> int:
     ops = _require_ops()
+    key_ptrs_tensor = torch.tensor(list(key_ptrs), dtype=torch.int64)
+    value_ptrs_tensor = torch.tensor(list(value_ptrs), dtype=torch.int64)
     return int(
         ops.qwen3_dense_bind(
             handle,
-            list(key_caches),
-            list(value_caches),
+            key_ptrs_tensor,
+            value_ptrs_tensor,
             block_size,
         )
     )
