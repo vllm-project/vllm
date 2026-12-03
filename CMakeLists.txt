@@ -198,6 +198,11 @@ elseif(HIP_FOUND OR PYTORCH_FOUND_HIP)
   # .hip extension automatically, HIP must be enabled explicitly.
   enable_language(HIP)
 
+  # Newer rocThrust/hipCUB need libhipcxx, which ROCm ships only in include/hipccl.
+  if(EXISTS "${ROCM_PATH}/include/hipccl")
+    include_directories(SYSTEM "${ROCM_PATH}/include/hipccl")
+  endif()
+
   # ROCm 5.X and 6.X
   if (NOT TORCH_NIGHTLY_BUILD AND ROCM_VERSION_DEV_MAJOR GREATER_EQUAL 5 AND
       Torch_VERSION VERSION_LESS ${TORCH_SUPPORTED_VERSION_ROCM})

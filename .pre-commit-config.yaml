@@ -379,6 +379,15 @@ repos:
     language: python
     types: [python]
     files: ^vllm/
+  - id: check-dead-code
+    name: Check for unused Python code (unref)
+    entry: python tools/pre_commit/check_dead_code.py
+    language: python
+    files: (\.py$|^tools/pre_commit/dead_code_allowlist\.txt$)
+    pass_filenames: false
+    require_serial: true
+    verbose: true # `note:` lines for stale allowlist entries are advisory
+    additional_dependencies: ["unref==0.6.2", regex]
   # Rust hooks. These shell out to `cargo`; tools/pre_commit/rust-check.sh
   # skips with a warning when cargo is not installed.
   - id: rust-cargo-autoinherit
