@@ -479,9 +479,13 @@ fn gemma4_pair(input: &mut &str) -> ModalResult<(String, Value)> {
     Ok((key, value))
 }
 
-/// Parse a Gemma4 bare key.
+/// Parse a Gemma4 key, unwrapping `<|"|>` or stray ASCII quotes around it.
 fn gemma4_key(input: &mut &str) -> ModalResult<String> {
     let key = take_till(1.., |char: char| char == ':').parse_next(input)?.trim();
+    let key = key
+        .strip_prefix(STRING_DELIM)
+        .and_then(|key| key.strip_suffix(STRING_DELIM))
+        .unwrap_or_else(|| key.trim_matches('"'));
     if key.is_empty() {
         return Err(ErrMode::Cut(ContextError::new()));
     }
@@ -807,6 +811,25 @@ mod tests {
     fn gemma4_parse_args_handles_empty_arguments() {
         let parsed = parse_gemma4_args("").unwrap();
         assert_eq!(Value::Object(parsed), json!({}));
+    }
+
+    #[test]
+    fn gemma4_parse_args_unwraps_quoted_keys() {
+        // String-keyed dicts get `<|"|>`-wrapped keys; JSON-style slips leave ASCII quotes.
+        let parsed = parse_gemma4_args(
+            "labels:{<|\"|>3<|\"|>:<|\"|>c<|\"|>},<|\"|>path<|\"|>:<|\"|>a.py<|\"|>,start_line\": 400,\"end_line\":500",
+        )
+        .unwrap();
+
+        assert_eq!(
+            Value::Object(parsed),
+            json!({
+                "labels": { "3": "c" },
+                "path": "a.py",
+                "start_line": 400,
+                "end_line": 500,
+            })
+        );
     }
 
     #[test]
