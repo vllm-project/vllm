@@ -21,6 +21,32 @@ from vllm.parser.glm47_moe import (
     TOOL_CALL_START,
     Glm47MoeParser,
 )
+from vllm.parser.minimax_m2 import (
+    THINK_END as MM_THINK_END,
+)
+from vllm.parser.minimax_m2 import (
+    TOOL_CALL_END as MM_TOOL_CALL_END,
+)
+from vllm.parser.minimax_m2 import (
+    TOOL_CALL_START as MM_TOOL_CALL_START,
+)
+from vllm.parser.minimax_m2 import (
+    MinimaxM2Parser,
+)
+
+
+def make_tools(*names: str):
+    return [
+        ChatCompletionToolsParam(
+            type="function",
+            function={
+                "name": name,
+                "parameters": {"type": "object", "properties": {}},
+            },
+        )
+        for name in names
+    ]
+
 
 WRITE_TOOL = ChatCompletionToolsParam(
     type="function",
@@ -95,11 +121,13 @@ class TestUnclosedToolRegion:
                 f"{TOOL_CALL_START}Nope\n"
                 "<arg_key>file_path</arg_key><arg_value>/b"
                 " unfinished"
-            )
+            ),
         ]
         contents = []
         for i, chunk in enumerate(chunks):
-            delta = parser.parse_delta(chunk, [], mock_request, finished=i == len(chunks) - 1)
+            delta = parser.parse_delta(
+                chunk, [], mock_request, finished=i == len(chunks) - 1
+            )
             contents.append((delta and delta.content) or "")
         assert not any(contents)
 
@@ -142,3 +170,34 @@ class TestUnclosedToolRegion:
         assert content is not None
         assert "WriteNot" in content
         assert "def main():" in content
+
+
+class TestMinimaxUnclosedToolRegion:
+    """The engine-level leak guard is parser-agnostic: minimax_m2 rides
+    the same TOOL_CALL_END path. Pins the minimax_m2 coverage claimed in
+    the PR description (truncated + invalid name must leak, not vanish)."""
+
+    @pytest.fixture
+    def minimax_parser(self):
+        return MinimaxM2Parser(
+            make_mock_tokenizer(
+                {
+                    MM_THINK_END: 99,
+                    MM_TOOL_CALL_START: 100,
+                    MM_TOOL_CALL_END: 101,
+                }
+            )
+        )
+
+    def test_truncated_invalid_name_leaks_to_content(
+        self, minimax_parser, mock_request
+    ):
+        mock_request.tools = make_tools("get_weather")
+        text = (
+            '<minimax:tool_call><invoke name="img_gen"><parameter name="prompt">a cat'
+        )
+        reasoning, content, tool_calls = minimax_parser.parse(text, mock_request)
+        assert not tool_calls
+        assert content is not None
+        assert "img_gen" in content
+        assert "a cat" in content
