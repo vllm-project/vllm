@@ -57,6 +57,15 @@ message ServerInfo {
   string proto_version = 12;
   // Full-attention block size in tokens after initialization; absent if unavailable.
   optional uint64 effective_attention_block_size = 14;
+  // KV-transfer capabilities derived from the configured connector role.
+  KvTransferRole kv_transfer_role = 15;
+}
+
+enum KvTransferRole {
+  KV_TRANSFER_ROLE_NONE = 0;
+  KV_TRANSFER_ROLE_PRODUCER = 1;
+  KV_TRANSFER_ROLE_CONSUMER = 2;
+  KV_TRANSFER_ROLE_BOTH = 3;
 }
 
 message RlCapabilities {

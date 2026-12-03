@@ -185,6 +185,15 @@ fn list_loras_status(error: LoraDisabledError) -> Status {
     Status::failed_precondition(error.to_report_string())
 }
 
+fn kv_transfer_role(ready: &EngineCoreReadyResponse) -> pb::KvTransferRole {
+    match (ready.is_kv_producer, ready.is_kv_consumer) {
+        (false, false) => pb::KvTransferRole::None,
+        (true, false) => pb::KvTransferRole::Producer,
+        (false, true) => pb::KvTransferRole::Consumer,
+        (true, true) => pb::KvTransferRole::Both,
+    }
+}
+
 #[tonic::async_trait]
 impl pb::control_server::Control for ControlServiceImpl {
     async fn shutdown(
@@ -218,6 +227,7 @@ impl pb::control_server::Control for ControlServiceImpl {
             rl_capabilities: Some(self.rl_capabilities()),
             proto_version: pb::VERSION.to_string(),
             effective_attention_block_size: self.client().effective_attention_block_size(),
+            kv_transfer_role: kv_transfer_role(ready).into(),
         }))
     }
 
@@ -560,8 +570,9 @@ pub(super) fn kv_event_sources(response: &EngineCoreReadyResponse) -> Vec<pb::Kv
 #[cfg(test)]
 mod tests {
     use tonic::Code;
+    use vllm_engine_core_client::mock_engine::default_ready_response;
 
-    use super::load_lora_status;
+    use super::{kv_transfer_role, load_lora_status, pb};
     use crate::lora::{LoadLoraError, LoraPathAccessError};
 
     #[test]
@@ -570,5 +581,20 @@ mod tests {
             lora_path: "/not/an/adapter".to_string(),
         }));
         assert_eq!(status.code(), Code::NotFound);
+    }
+
+    #[test]
+    fn maps_kv_transfer_capabilities_to_role() {
+        for (producer, consumer, expected) in [
+            (false, false, pb::KvTransferRole::None),
+            (true, false, pb::KvTransferRole::Producer),
+            (false, true, pb::KvTransferRole::Consumer),
+            (true, true, pb::KvTransferRole::Both),
+        ] {
+            let mut ready = default_ready_response();
+            ready.is_kv_producer = producer;
+            ready.is_kv_consumer = consumer;
+            assert_eq!(kv_transfer_role(&ready), expected);
+        }
     }
 }
