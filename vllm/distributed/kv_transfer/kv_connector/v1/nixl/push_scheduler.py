@@ -61,6 +61,8 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
     """
 
     _TRANSFER_MODE: str = "push"
+    # Set by a decode connector with a worker-side prefix reader.
+    enable_prefix_restore: bool = False
 
     def __init__(
         self,
@@ -186,6 +188,22 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             "remote_tp_size": params["tp_size"],
             "remote_pp_size": params.get("pp_size", 1),
         }
+        if (
+            self.enable_prefix_restore
+            and request.prompt_token_ids is not None
+            and not request.has_encoder_inputs
+            and request.prompt_embeds is None
+            and not request.cache_salt
+            and request.lora_request is None
+            and not request.skip_reading_external_kv
+        ):
+            remote_tokens = self._get_remote_prefill_token_count(request)
+            local_tokens = remote_tokens - num_external_tokens
+            if local_tokens >= 0:
+                self._push_pending_registrations[request.request_id]["prefix_input"] = (
+                    request.prompt_token_ids[:remote_tokens],
+                    local_tokens,
+                )
         self._push_registration_deadlines[request.request_id] = (
             time.perf_counter() + self._push_registration_timeout
         )

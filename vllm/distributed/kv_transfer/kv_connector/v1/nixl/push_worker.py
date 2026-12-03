@@ -34,9 +34,11 @@ the writer drops any leftover `_push_finished_blocks` /
 import queue
 import threading
 import time
+import uuid
 from collections import defaultdict
 from collections.abc import Sequence
 from concurrent.futures import Future
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -58,12 +60,17 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     ReqMeta,
     TransferHandle,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.prefix_restore import (
+    PrefixOffer,
+    PrefixReader,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
     ReadSpec,
     _is_attention_spec,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import get_base_request_id
 from vllm.logger import init_logger
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 if TYPE_CHECKING:
     import torch
@@ -80,6 +87,19 @@ logger = init_logger(__name__)
 _PUSH_WRITER_POLL_INTERVAL_MS = 1.0
 # Interval (s) between warnings about expired leases held for in-flight WRITEs.
 _HELD_LEASE_WARNING_INTERVAL_S = 30.0
+
+
+_PREFIX_FREEZE = b"PREFIX_FREEZE_V1:"
+_PREFIX_FINAL = b"PREFIX_FINAL_V1:"
+_PREFIX_RETRY_S = 0.1
+
+
+@dataclass
+class PendingPrefixPush:
+    request_id: ReqId
+    blocks: BlockIds
+    registration: dict[str, Any]
+    retry_at: float = 0.0
 
 
 class NixlPushConnectorWorker(NixlBaseConnectorWorker):
@@ -126,6 +146,14 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         self._inflight_pushes: dict[ReqId, EngineId] = {}
         self._next_held_lease_check = 0.0
 
+        self._init_prefix_restore()
+        assert vllm_config.kv_transfer_config is not None
+        self._prefix_lifetime = float(
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "kv_lease_duration", 30
+            )
+        )
+
         # Cross-thread channels.
         self._reg_send_inbox: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
         self._finished_blocks_inbox: queue.Queue[tuple[str, BlockIds]] = queue.Queue()
@@ -145,6 +173,15 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         self._push_writer_stop = threading.Event()
         self._push_writer_thread: threading.Thread | None = None
+
+    def _init_prefix_restore(self) -> None:
+        self.prefix_reader: PrefixReader | None = None
+        self._prefix_offers: dict[ReqId, PrefixOffer] = {}
+        self._staging_request: ReqId | None = None
+        self._staging_read: Future | None = None
+        self._pending_prefix_push: dict[str, PendingPrefixPush] = {}
+        self._prefix_freezes = queue.SimpleQueue[tuple[ReqId, str]]()
+        self._prefix_replies = queue.SimpleQueue[tuple[EngineId, bytes]]()
 
     def _validate_remote_parallel_config(
         self, agent_metadata: NixlAgentMetadata
@@ -249,6 +286,10 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # --- D-side: registrations to send to P via NIXL ---
         if metadata.push_registrations:
             for req_id, reg_data in metadata.push_registrations.items():
+                if "prefix_input" in reg_data:
+                    reg_data = reg_data.copy()
+                    tokens, local_tokens = reg_data.pop("prefix_input")
+                    self._offer_prefix(req_id, reg_data, tokens, local_tokens)
                 self._reg_send_inbox.put((req_id, reg_data))
             self._push_writer_wake.set()
 
@@ -327,12 +368,34 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                         break
                     self._push_finished_blocks.pop(rid, None)
                     self._pending_d_registrations.pop(rid, None)
+                    for token, push in list(self._pending_prefix_push.items()):
+                        if push.request_id == rid:
+                            del self._pending_prefix_push[token]
+
+                while not self._prefix_replies.empty():
+                    engine, frame = self._prefix_replies.get_nowait()
+                    self._send_prefix_control(engine, frame)
+
+                if self._pending_prefix_push:
+                    self._retry_prefix_freezes()
 
                 # 4. NIXL notifs: route PUSH_REG; forward the rest.
                 for notifs in self.nixl_wrapper.get_new_notifs().values():
                     for notif in notifs:
                         if notif.startswith(PUSH_REG_NOTIF_PREFIX):
                             self._handle_push_reg_notif(notif)
+                        elif notif.startswith(_PREFIX_FREEZE):
+                            self._prefix_freezes.put(
+                                msgspec.msgpack.decode(
+                                    notif[len(_PREFIX_FREEZE) :], type=tuple[str, str]
+                                )
+                            )
+                        elif notif.startswith(_PREFIX_FINAL):
+                            self._finish_prefix_push(
+                                *msgspec.msgpack.decode(
+                                    notif[len(_PREFIX_FINAL) :], type=tuple[str, int]
+                                )
+                            )
                         else:
                             self._pending_completion_notifs.put(notif)
             except Exception:
@@ -341,7 +404,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             # Self-poll only while there is no other wake source: P-side
             # finished blocks waiting for a D PUSH_REG match. All other
             # progress is event-driven (see module docstring).
-            if self._push_finished_blocks:
+            if self._push_finished_blocks or self._pending_prefix_push:
                 self._push_writer_stop.wait(timeout=sleep_s)
             else:
                 self._push_writer_wake.wait()
@@ -364,6 +427,133 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             self._do_start_push_kv(fin_id, blocks, reg_data)
         else:
             self._pending_d_registrations[rid] = reg_data
+
+    def _offer_prefix(
+        self, rid: ReqId, reg: dict[str, Any], tokens: list[int], local_tokens: int
+    ) -> None:
+        if (
+            self.prefix_reader is None
+            or self._staging_request is not None
+            or self._staging_read is not None
+            or self.device_type != "cuda"
+            or self.world_size != 1
+            or self.pcp_size != 1
+            or self.dcp_size != 1
+            or self.pp_size != 1
+            or reg["remote_tp_size"] != 1
+            or reg["remote_pp_size"] != 1
+            or self.use_host_buffer
+            or self.use_mla
+            or not self._has_mamba
+        ):
+            return
+        groups = self.kv_cache_config.transfer_groups
+        attention = [
+            i
+            for i, group in enumerate(groups)
+            if group.manager_cls is FullAttentionManager
+            and _is_attention_spec(self._group_spec_types[i])
+        ]
+        if len(attention) != 1:
+            return
+        index = attention[0]
+        chunk = groups[index].block_size
+        blocks = reg["local_block_ids"][index]
+        # Only consecutive full blocks starting at the first D miss can be
+        # omitted. Leave at least one attention block in the normal WRITE.
+        if local_tokens % chunk or (len(tokens) + chunk - 1) // chunk != (
+            local_tokens // chunk + len(blocks)
+        ):
+            return
+        limit = min(len(blocks) - 1, (len(tokens) - local_tokens) // chunk)
+        if limit <= 0:
+            return
+        group_id = self.kv_cache_config.transfer_group_ids[index]
+        try:
+            read = self.prefix_reader(rid, tokens, local_tokens, group_id, limit)
+        except Exception:
+            logger.warning("Could not stage a KV prefix for %s", rid, exc_info=True)
+            return
+        if read is None:
+            return
+        token = uuid.uuid4().hex
+        reg["prefix_offer"] = (token, index)
+        self._prefix_offers[rid] = PrefixOffer(
+            token,
+            reg["remote_engine_id"],
+            tuple(blocks[:limit]),
+            time.monotonic() + self._prefix_lifetime,
+            read,
+        )
+        self._staging_request = rid
+        self._staging_read = read
+
+    def _poll_prefix_offers(self) -> None:
+        # A frozen but still running Store read retains the only staging slot.
+        if self._staging_read is not None and self._staging_read.done():
+            self._staging_read = None
+        if self._staging_request is not None:
+            active = self._prefix_offers[self._staging_request]
+            if active.event is not None:
+                self._prefix_freezes.put((self._staging_request, active.token))
+            elif time.monotonic() >= active.expires:
+                active.discard()
+                self._staging_request = None
+        while not self._prefix_freezes.empty():
+            rid, token = self._prefix_freezes.get_nowait()
+            offer = self._prefix_offers.get(rid)
+            if (
+                offer is None
+                or offer.token != token
+                or rid not in self._recving_metadata
+            ):
+                continue
+            count = offer.freeze()
+            if count is None:
+                continue
+            if self._staging_request == rid:
+                self._staging_request = None
+            self._prefix_replies.put(
+                (
+                    offer.engine_id,
+                    _PREFIX_FINAL + msgspec.msgpack.encode((token, count)),
+                )
+            )
+            self._push_writer_wake.set()
+
+    def _send_prefix_control(self, engine: EngineId, frame: bytes) -> None:
+        with self._handshake_lock:
+            agents = tuple((self._remote_agents.get(engine) or {}).values())
+        if len(agents) == 1:
+            try:
+                self.nixl_wrapper.send_notif(agents[0], notif_msg=frame)
+            except Exception:
+                self.xfer_stats.record_failed_notification()
+
+    def _retry_prefix_freezes(self) -> None:
+        now = time.monotonic()
+        for token, push in self._pending_prefix_push.items():
+            if now >= push.retry_at:
+                push.retry_at = now + _PREFIX_RETRY_S
+                reg = push.registration
+                frame = _PREFIX_FREEZE + msgspec.msgpack.encode(
+                    (reg["request_id"], token)
+                )
+                self._send_prefix_control(reg["decode_engine_id"], frame)
+
+    def _finish_prefix_push(self, token: str, count: int) -> None:
+        pending = self._pending_prefix_push.get(token)
+        if pending is None:
+            return
+        reg = pending.registration.copy()
+        _, index = reg.pop("prefix_offer")
+        groups = list(reg["local_block_ids"])
+        if type(count) is not int or not 0 <= count < len(groups[index]):
+            return
+        del self._pending_prefix_push[token]
+        groups[index] = groups[index][count:]
+        reg["local_block_ids"] = groups
+        self._do_start_push_kv(pending.request_id, pending.blocks, reg)
 
     # --- D-side registration send (writer thread) ---------------------- #
 
@@ -591,6 +781,14 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # Keep the engine alive while it is actively receiving pushes, mirroring
         # how pull-mode transfers touch _engine_last_active in start_load_kv.
         self._engine_last_active[decode_engine_id] = time.perf_counter()
+
+        if offer := registration_data.get("prefix_offer"):
+            token, _ = offer
+            self._pending_prefix_push[token] = PendingPrefixPush(
+                request_id, local_block_ids, registration_data
+            )
+            self._retry_prefix_freezes()
+            return
 
         logical_local = self._as_grouped_block_ids(local_block_ids)
         logical_remote = self._as_grouped_block_ids(remote_block_ids)
@@ -892,6 +1090,12 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         self._push_writer_wake.set()
 
         results = super().get_transfer_results()
+        for rid in results.finished_recving:
+            if offer := self._prefix_offers.pop(rid, None):
+                offer.discard()
+                if self._staging_request == rid:
+                    self._staging_request = None
+        self._poll_prefix_offers()
         done_sending = results.finished_sending
 
         # ``_pop_done_transfers`` mutates ``_sending_transfers``; the

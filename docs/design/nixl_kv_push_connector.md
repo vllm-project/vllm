@@ -383,3 +383,39 @@ existing NIXL connector:
 
 Behavior on the engine main thread is otherwise unchanged. The writer
 thread is event-driven and idle when there is no push work.
+
+### Decode-side speculative Store reads
+
+An external decode connector can overlap a Store read with prefill by extending
+`NixlPushConnector`. Its scheduler sets `enable_prefix_restore = True` on
+`connector_scheduler`. Its worker sets `connector_worker.prefix_reader` to a
+nonblocking function with the following signature:
+
+```python
+def read_prefix(request_id, prompt_token_ids, local_tokens, cache_group_id, max_blocks):
+    ...  # Return a Future[StagedPrefix | None], or None to use ordinary push.
+```
+
+The token IDs stop at the remote prefill boundary. The Store hashes the whole
+prefix and stages at most `max_blocks` consecutive full attention blocks after
+`local_tokens`. The group ID indexes `KVCacheConfig.kv_cache_groups`. The reader
+must use private staging memory, bound its outstanding allocations, and retain
+each allocation until all Store writes into it have finished. A completed
+future may provide a `StagedPrefix` only once all its layers are available on
+the GPU. Its `copy_to` callback receives the final destination block IDs and
+enqueues the copies on the current CUDA stream.
+
+D includes an offer in its usual registration. When P is ready to WRITE, it
+freezes the offer. D checks the future once. A pending read, miss, or failed
+read contributes zero blocks. After a successful copy D fences the stream and
+replies with the committed count. P trims just that many blocks from the
+registered attention group and sends every other group, including the final
+Mamba state. If the reply is lost, P repeats the freeze and D replays its
+original decision for that registration.
+
+This path currently covers single-rank CUDA workers with one full attention
+group in a hybrid attention/Mamba model. It reserves at least one attention
+block for NIXL and uses the normal push for ineligible requests. With a peer
+that ignores the offer, D makes no destination writes and P uses the entire
+registration. Permanent peer or transport loss remains subject to the
+existing NIXL receive and lease handling.
