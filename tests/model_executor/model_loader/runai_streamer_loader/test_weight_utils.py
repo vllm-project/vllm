@@ -17,12 +17,6 @@ from vllm.model_executor.model_loader.weight_utils import (
 )
 
 
-@pytest.fixture(autouse=True)
-def two_ranks(monkeypatch):
-    """No group exists outside an engine. Two ranks stream to host memory."""
-    monkeypatch.setattr(weight_utils, "get_tensor_model_parallel_world_size", lambda: 2)
-
-
 def test_runai_safetensors_weights_iterator_yields_owned_tensors(tmp_path, monkeypatch):
     monkeypatch.setenv("RUNAI_STREAMER_MEMORY_LIMIT", "0")
     weights_file = tmp_path / "model.safetensors"
@@ -107,17 +101,22 @@ def test_runai_safetensors_weights_iterator_streamer_versions(
     assert torch.equal(tensors["second"], torch.tensor([3.0, 3.0]))
 
 
-@pytest.mark.parametrize(("tp_size", "expected_device"), [(1, "cuda:3"), (8, "cpu")])
+@pytest.mark.parametrize(
+    ("tp_size", "expected_device"), [(1, "cuda:3"), (8, "cpu"), (None, "cpu")]
+)
 def test_runai_safetensors_weights_iterator_streams_to_the_gpu_on_one_rank(
     monkeypatch, tp_size, expected_device
 ):
+    """`tp_size` None is a call outside an engine, where no group exists."""
     streamer = _FakeOwnedStreamer()
     monkeypatch.setattr(weight_utils, "SafetensorsStreamer", lambda: streamer)
     monkeypatch.setattr(weight_utils.current_platform, "is_cuda_alike", lambda: True)
     monkeypatch.setattr(weight_utils.current_platform, "current_device", lambda: 3)
-    monkeypatch.setattr(
-        weight_utils, "get_tensor_model_parallel_world_size", lambda: tp_size
-    )
+    if tp_size is not None:
+        monkeypatch.setattr(weight_utils, "model_parallel_is_initialized", lambda: True)
+        monkeypatch.setattr(
+            weight_utils, "get_tensor_model_parallel_world_size", lambda: tp_size
+        )
 
     list(runai_safetensors_weights_iterator(["unused"], False))
 

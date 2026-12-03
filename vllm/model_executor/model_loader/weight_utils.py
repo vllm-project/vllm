@@ -42,6 +42,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     get_world_group,
     in_single_pp_stage,
+    model_parallel_is_initialized,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization import (
@@ -1242,10 +1243,13 @@ def runai_safetensors_weights_iterator(
         # A tensor-parallel rank receives whole tensors and keeps one slice of
         # each. Without distributed streaming it streams to host memory, so
         # that only the slice is copied to the GPU, not the whole tensor.
+        one_rank = (
+            model_parallel_is_initialized()
+            and get_tensor_model_parallel_world_size() == 1
+        )
         device = (
             f"cuda:{current_platform.current_device()}"
-            if current_platform.is_cuda_alike()
-            and (is_distributed or get_tensor_model_parallel_world_size() == 1)
+            if current_platform.is_cuda_alike() and (is_distributed or one_rank)
             else "cpu"
         )
 
