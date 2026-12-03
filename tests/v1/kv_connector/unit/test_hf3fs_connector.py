@@ -4,6 +4,7 @@
 - TestHf3fsMockClient      : file-backed mock client I/O correctness
 - TestHF3FSKVConnectorStats: metric collection, aggregation, serialisation
 - test_ptrs_to_int64        : pointers >= 2**63 survive the int64 storage
+- TestHF3FSResetCache      : a reset drops every key from the metadata server
 """
 
 import os
@@ -13,9 +14,15 @@ import numpy as np
 import pytest
 import torch
 
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.hf3fs_connector import (
+    HF3FSKVConnector,
     HF3FSKVConnectorStats,
     _ptrs_to_int64,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.hf3fs_metadata_server import (
+    Hf3fsGlobalMetadataClient,
+    Hf3fsMetadataServer,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.utils.hf3fs_mock_client import (
     Hf3fsClient as MockHf3fsClient,
@@ -257,3 +264,54 @@ def test_ptrs_to_int64(ptr, expected):
     # Must fit in an int64 tensor and round-trip to the original bit pattern.
     t = torch.tensor([converted], dtype=torch.int64)
     assert t.item() & (2**64 - 1) == ptr
+
+
+# ---------------------------------------------------------------------------
+# Cache reset
+# ---------------------------------------------------------------------------
+
+
+class _AppSession:
+    """Routes the metadata client's requests to an in-process server."""
+
+    def __init__(self, app):
+        from fastapi.testclient import TestClient
+
+        self._client = TestClient(app)
+
+    def post(self, url, data, headers):
+        return self._client.post(url, content=data, headers=headers)
+
+
+def _connector(role: KVConnectorRole, metadata_client) -> HF3FSKVConnector:
+    connector = HF3FSKVConnector.__new__(HF3FSKVConnector)
+    connector._role = role
+    connector._metadata_client = metadata_client
+    return connector
+
+
+class TestHF3FSResetCache:
+    def test_reset_drops_stored_keys(self):
+        server = Hf3fsMetadataServer()
+        client = Hf3fsGlobalMetadataClient(base_url="http://testserver")
+        client._session = _AppSession(server.app)
+        num_pages = 4
+        for rank in range(2):
+            client.initialize(rank, num_pages)
+        for rank in range(2):
+            pages = client.allocate_pages_for_keys(rank, [("k0", ""), ("k1", "")])
+            client.confirm_write_for_keys(rank, [tuple(p) for p in pages])
+        assert client.batch_key_exists(["k0", "k1"]) == [True, True]
+
+        assert _connector(KVConnectorRole.SCHEDULER, client).reset_cache() is True
+
+        assert client.batch_key_exists(["k0", "k1"]) == [False, False]
+        # Pages go back to the free pools and the ranks keep saving.
+        for rank in range(2):
+            assert server.state.rank_metadata[rank].get_free_page_count() == num_pages
+            assert len(client.allocate_pages_for_keys(rank, [("k0", "")])) == 1
+
+    def test_reset_reports_server_error(self):
+        client = MagicMock()
+        client.clear_keys.side_effect = RuntimeError("unreachable")
+        assert _connector(KVConnectorRole.SCHEDULER, client).reset_cache() is False

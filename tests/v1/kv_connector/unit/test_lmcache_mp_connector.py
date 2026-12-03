@@ -7,8 +7,12 @@ import pytest
 pytest.importorskip("lmcache")
 
 from vllm import SamplingParams  # noqa: E402
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (  # noqa: E402
+    KVConnectorRole,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.lmcache_mp_connector import (  # noqa: E402
     _LMCACHE_PACKS_TOKEN_IDS,
+    LMCacheMPConnectorUpstream,
     LMCacheMPRequestMetadata,
     LMCacheMPRequestState,
     LMCacheMPRequestTracker,
@@ -79,3 +83,32 @@ def test_packed_token_ids_match_lmcache_codec():
     token_ids = [0, 1, 255, 256, 151_643, 2**31 - 1]
     assert _pack_token_ids(TokenBuffer(token_ids)) == pack_token_ids(token_ids)
     assert _pack_token_ids(token_ids) == pack_token_ids(token_ids)
+
+
+class _FakeSchedulerAdapter:
+    """Holds stored chunks the way an LMCache server would."""
+
+    def __init__(self) -> None:
+        self.stored = {"req": 2}
+
+    def lookup(self, request_id: str) -> int:
+        return self.stored.get(request_id, 0)
+
+
+class _ResettableSchedulerAdapter(_FakeSchedulerAdapter):
+    def reset_cache(self) -> bool:
+        self.stored.clear()
+        return True
+
+
+@pytest.mark.parametrize(
+    "adapter_cls, expected, chunks_after_reset",
+    [(_ResettableSchedulerAdapter, True, 0), (_FakeSchedulerAdapter, False, 2)],
+    ids=["adapter-reset", "adapter-without-reset"],
+)
+def test_reset_cache(adapter_cls, expected, chunks_after_reset):
+    connector = LMCacheMPConnectorUpstream.__new__(LMCacheMPConnectorUpstream)
+    connector._role = KVConnectorRole.SCHEDULER
+    connector.scheduler_adapter = adapter_cls()
+    assert connector.reset_cache() is expected
+    assert connector.scheduler_adapter.lookup("req") == chunks_after_reset

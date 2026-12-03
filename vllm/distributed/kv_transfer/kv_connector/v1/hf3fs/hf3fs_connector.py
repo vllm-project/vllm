@@ -712,6 +712,19 @@ class HF3FSKVConnector(KVConnectorBase_V1):
     ) -> tuple[bool, dict[str, Any] | None]:
         return True, None
 
+    def reset_cache(self) -> bool | None:
+        """Drop every key on the metadata server so no later request loads
+        KV saved before the reset. Pages stay on disk and are reused.
+        """
+        if self._role != KVConnectorRole.SCHEDULER:
+            return None
+        try:
+            self._metadata_client.clear_keys()
+        except Exception as e:
+            logger.warning("Failed to reset the HF3FS KV cache: %s", e)
+            return False
+        return True
+
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int, bool]:
