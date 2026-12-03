@@ -273,6 +273,67 @@ def route_token(tkns, bias_v, lgss, tid, lane, rt):
             fx.ptr_store(mss[x_] / total, rt["rw"] + (tkn * TOPK + ranks[x_]))
 
 
+@traced
+def route_token_reg(tkns, bias_v, lgss, tid, lane, rt):
+    """route_token's result (rid / rw: same selection, order and arithmetic)
+    with the top-8 in registers: 8 rounds of a wave max over the order keys,
+    the lowest expert id among equal keys wins (route_token's tie rule and
+    rank order), the winner's key is cleared. Lane 0 renormalizes in rank
+    order."""
+    T_ = len(tkns)
+    IMIN = fx.Int32(-2147483648)
+    keys, sigs = [], []
+    for x_ in range_constexpr(T_):
+        kx, sx = [], []
+        for i in range_constexpr(4):
+            lg = lgss[x_][i].bitcast(fx.Float32)
+            sg = fx.Float32(1.0) / (fx.Float32(1.0) + hw_exp2(lg * fx.Float32(-LOG2E)))
+            sc = sg + bias_v[i]
+            live = sc == sc  # NaN ranks last
+            b = live.select(sc, fx.Float32(-3.0e38)).bitcast(fx.Int32)
+            # okey's unsigned order as a signed int
+            kx.append((b < fx.Int32(0)).select(b ^ fx.Int32(0x7FFFFFFF), b))
+            sx.append((sg == sg).select(sg, fx.Float32(0.0)))
+        keys.append(kx)
+        sigs.append(sx)
+    es = [[] for _ in range(T_)]
+    ss = [[] for _ in range(T_)]
+    for _ in range_constexpr(TOPK):
+        for x_ in range_constexpr(T_):
+            k = keys[x_]
+            lm = fx.max(fx.max(k[0], k[1]), fx.max(k[2], k[3]))
+            m = uniform(butterfly(lm, (32, 16, 8, 4, 2, 1), fx.max))
+            bs = [ballot(k[i] == m) for i in range(4)]
+            e = fx.Int32(192) + fx.Int32(fx.cttz(bs[3]))
+            for i in range_constexpr(2, -1, -1):
+                e = (bs[i] != fx.Int64(0)).select(
+                    fx.Int32(64 * i) + fx.Int32(fx.cttz(bs[i])), e
+                )
+            e = uniform(e)
+            src = e & 63
+            ii = e >> 6
+            sv = sigs[x_][3]
+            for i in range_constexpr(2, -1, -1):
+                sv = (ii == i).select(sigs[x_][i], sv)
+            es[x_].append(e)
+            ss[x_].append(readlane(sv, src))
+            for i in range_constexpr(4):
+                k[i] = ((lane == src) & (ii == i)).select(IMIN, k[i])
+    if lane == 0:
+        for x_ in range_constexpr(T_):
+            tkn = tkns[x_]
+            total = fx.Float32(0.0)
+            for r in range_constexpr(TOPK):
+                total = total + ss[x_][r]
+            total = total + fx.Float32(ROUTE_EPS)
+            for r in range_constexpr(TOPK):
+                fx.ptr_store(
+                    fx.min(fx.max(es[x_][r], 0), fx.Int32(E - 1)),
+                    rt["rid"] + (tkn * TOPK + r),
+                )
+                fx.ptr_store(ss[x_][r] / total, rt["rw"] + (tkn * TOPK + r))
+
+
 def sel_peer(pl, d):
     p = pl[0]
     for r_ in range_constexpr(1, W):
