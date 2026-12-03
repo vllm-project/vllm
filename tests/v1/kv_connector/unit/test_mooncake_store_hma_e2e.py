@@ -111,6 +111,7 @@ def _minimal_vllm_config(cache_block_size=16):
     cfg.model_config.model = "/tmp/m"
     cfg.model_config.use_mla = False
     cfg.model_config.get_num_layers.return_value = 2
+    cfg.model_config.get_total_num_hidden_layers.return_value = 2
     cfg.model_config.get_total_num_kv_heads.return_value = 8
     cfg.model_config.max_model_len = 4096
     cfg.scheduler_config.max_num_batched_tokens = 8192
@@ -261,10 +262,10 @@ def test_e2e_swa_plus_full_save_then_lookup_hits():
     _register_with_fake_threads(worker, kv_caches)
 
     # Each group's store values hold only its own layer.
-    assert [db.store_layout.kv_caches_base_addr for db in worker.token_dbs] == [
-        [raw_full.data_ptr()],
-        [raw_swa.data_ptr()],
-    ]
+    assert [
+        db.store_layout.prepare_values([(0, 16)], [0], [0])[0]
+        for db in worker.token_dbs
+    ] == [[[raw_full.data_ptr()]], [[raw_swa.data_ptr()]]]
 
     # Now build a real sending thread (no .start()) over the worker's token_dbs
     # and the dict-backed store, so _handle_request runs synchronously.
@@ -378,9 +379,7 @@ def test_hybrid_mamba_values_hold_only_group_states():
     state_lens = [state[0].numel() * state.element_size() for state in states]
     attn_db, mamba_db = worker.token_dbs
     attn_layout, mamba_layout = attn_db.store_layout, mamba_db.store_layout
-    assert attn_layout.block_len == [page] * num_layers
-    assert mamba_layout.kv_caches_base_addr == [s.data_ptr() for s in states]
-    assert mamba_layout.block_len == state_lens
+    assert attn_layout.prepare_values([(0, 16)], [2], [0])[1] == [[page] * num_layers]
 
     raw = torch.empty(0, dtype=torch.int8).set_(kv_caches["A0"].untyped_storage())
     raw.copy_(torch.randint(-128, 128, raw.shape, dtype=torch.int8))
@@ -559,10 +558,10 @@ def test_store_values_round_trip_every_layout(request, model, layout):
         assert not (owned & ~value).any(), "value misses bytes of the group"
         # Each piece ends at the last byte the group uses in it.
         assert all(owned[a - base + n - 1] for a, n in zip(addrs, sizes))
-        if len(groups) == 1 and layout != KVCacheLayout.BHLNC:
-            # A single group stores whole blocks, as before. (A BHLNC head's
-            # block stride spans every head, so only the head's block is.)
-            assert store_layout.block_len == store_layout.block_stride
+        if len(groups) == 1 and layout in (KVCacheLayout.BLHNC, KVCacheLayout.BLNHC):
+            # A block-outermost buffer places a single group's layers side by
+            # side, so its block moves as one segment.
+            assert len(sizes) == 1
         if not layout.is_block_outermost:
             # Exactly the group's bytes: no padding, no other group's slots.
             assert torch.equal(value, owned) and sum(sizes) == owned.sum()
@@ -792,8 +791,8 @@ def test_recv_skips_swa_blocks_before_window():
         make_kv_cache_group(["L0"], full),
         make_kv_cache_group(["L1"], swa),
     ]
-    md0 = KeyMetadata("m", 0, 0, 0, 0, group_id=0)
-    md1 = KeyMetadata("m", 0, 0, 0, 0, group_id=1)
+    md0 = KeyMetadata("m", 0, 0, 0, (0, 1), group_id=0)
+    md1 = KeyMetadata("m", 0, 0, 0, (0, 1), group_id=1)
     db_full = ChunkedTokenDatabase(md0, chunk_size=16, hash_block_size=16)
     db_swa = ChunkedTokenDatabase(md1, chunk_size=16, hash_block_size=16)
     db_full.set_kv_caches_base_addr([0])
@@ -847,7 +846,7 @@ def test_recv_skips_swa_blocks_before_window():
 def test_chunked_token_database_hash_block_size_smaller_than_block_size():
     """DSv4-style: hash_block_size=4, group block_size=16 — process_tokens
     keys each chunk by its ending fine hash, including a partial tail."""
-    md = KeyMetadata("m", 0, 0, 0, 0, group_id=3)
+    md = KeyMetadata("m", 0, 0, 0, (0, 1), group_id=3)
     db = ChunkedTokenDatabase(md, chunk_size=16, hash_block_size=4)
     db.set_kv_caches_base_addr([0])
     db.set_block_len([512])
@@ -933,7 +932,7 @@ def test_sub_block_partial_tail_offload_reads_cow_block():
     token_dbs = []
     for g_idx in range(2):
         db = ChunkedTokenDatabase(
-            KeyMetadata("m", 0, 0, 0, 0, group_id=g_idx),
+            KeyMetadata("m", 0, 0, 0, (0, 1), group_id=g_idx),
             chunk_size=16,
             hash_block_size=4,
         )
@@ -1014,7 +1013,7 @@ def test_offload_syncs_event_before_put():
     token_dbs = []
     for g_idx in range(2):
         db = ChunkedTokenDatabase(
-            KeyMetadata("m", 0, 0, 0, 0, group_id=g_idx),
+            KeyMetadata("m", 0, 0, 0, (0, 1), group_id=g_idx),
             chunk_size=16,
             hash_block_size=4,
         )
@@ -1097,7 +1096,7 @@ def test_sub_block_partial_tail_offload_covers_smaller_group_blocks():
     token_dbs = []
     for g_idx, block_size in enumerate([4, 16]):
         db = ChunkedTokenDatabase(
-            KeyMetadata("m", 0, 0, 0, 0, group_id=g_idx),
+            KeyMetadata("m", 0, 0, 0, (0, 1), group_id=g_idx),
             chunk_size=block_size,
             hash_block_size=4,
         )

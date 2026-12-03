@@ -250,15 +250,14 @@ When `enable_store_tp_lcm` is absent or false, `prefill_tp_sizes` has no effect.
 
 #### Sharing one Store across PP sizes
 
-By default, each PP stage stores one object per block holding only its own
-layers, keyed by its PP rank. Instances with different PP sizes or layer
-partitions then write different layers under the same key, so they must not
-share a Store.
+Keys name the global layer range of the KV each object holds
+(`@layers:<start>-<end>`). By default, each PP stage stores one object per
+block holding its own layers, so instances with different PP sizes or layer
+partitions use different keys and do not reuse each other's entries.
 
 To share entries, set `store_pp_size` to split the model's layers into the
 layer ranges that Store objects hold. Every instance then stores one object per
-layer range, and keys name the global layer range each object holds
-(`@layers:<start>-<end>`):
+layer range:
 
 ```json
 {

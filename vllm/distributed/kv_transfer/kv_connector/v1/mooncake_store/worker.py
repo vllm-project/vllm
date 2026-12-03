@@ -1875,22 +1875,23 @@ class MooncakeStoreWorker:
         self.store_tp_size, rank_local_format, store_group_plans = (
             self._select_store_layout(extra_config)
         )
+        num_layers = model_config.get_total_num_hidden_layers()
+        stages = [
+            get_pp_indices(num_layers, rank, self.pp_size)
+            for rank in range(self.pp_size)
+        ]
         store_layer_ranges = self._resolve_store_layer_ranges(
-            extra_config, model_config.get_total_num_hidden_layers(), store_group_plans
+            extra_config, num_layers, stages, store_group_plans
         )
         metadata = KeyMetadata(
             model_name=model_config.model.rstrip("/").split("/")[-1],
             tp_rank=self.tp_rank,
             pcp_rank=self.pcp_rank,
             dcp_rank=self.dcp_rank,
-            pp_rank=self.pp_rank,
+            layer_range=stages[self.pp_rank],
             cache_prefix=cache_prefix,
             store_namespace=(
-                self._store_namespace(
-                    rank_local_format, pp_shared=store_layer_ranges is not None
-                )
-                if rank_local_format
-                else ""
+                self._store_namespace(rank_local_format) if rank_local_format else ""
             ),
         )
         self.token_dbs = self._build_token_databases(
@@ -2028,19 +2029,16 @@ class MooncakeStoreWorker:
         )
         return None, rank_local_format, None
 
+    @staticmethod
     def _store_namespace(
-        self,
         store_format: str,
         *,
-        pp_shared: bool,
         store_tp_size: int | None = None,
         schema: str | None = None,
     ) -> str:
-        """Namespace of keys with an opt-in Store payload format. Keys shared
-        across PP sizes name their layer range and leave the PP size out."""
+        """Namespace of keys with an opt-in Store payload format."""
         return (
             (f"@store_tp:{store_tp_size}" if store_tp_size is not None else "")
-            + ("" if pp_shared else f"@store_pp:{self.pp_size}")
             + f"@store_format:{store_format}"
             + (f"@store_schema:{schema}" if schema is not None else "")
         )
@@ -2053,7 +2051,6 @@ class MooncakeStoreWorker:
         assert plan.store_chunk_size is not None
         return self._store_namespace(
             plan.layout_cls.store_format,
-            pp_shared=True,
             store_tp_size=self.store_tp_size,
             schema=AttentionStoreLayout.schema_fingerprint(
                 cast(tuple[AttentionSpec, ...], tuple(specs)),
@@ -2067,17 +2064,22 @@ class MooncakeStoreWorker:
         self,
         extra_config: dict[str, Any],
         num_layers: int,
+        stages: Sequence[tuple[int, int]],
         plans: tuple[_StoreGroupPlan | None, ...] | None,
     ) -> tuple[tuple[int, int], ...] | None:
-        """Layer ranges of `store_pp_size` that this PP stage stores as
-        separate objects. None when `store_pp_size` is unset or ignored."""
+        """Layer ranges this PP stage stores as separate objects: those of
+        `store_pp_size`, by default the stage's own layers. None when the
+        Store layout keeps one object per group, keyed by the stage's layers.
+        """
         store_pp_size = extra_config.get("store_pp_size")
-        if store_pp_size is None:
-            return None
-        boundaries = [
-            0,
-            *itertools.accumulate(_store_pp_partition(store_pp_size, num_layers)),
-        ]
+        boundaries = (
+            [start for start, _ in stages] + [num_layers]
+            if store_pp_size is None
+            else [
+                0,
+                *itertools.accumulate(_store_pp_partition(store_pp_size, num_layers)),
+            ]
+        )
         plan = plans[0] if plans else None
         fallback_reason: str | None = None
         if self._kv_cache_config.hisparse_host_num_blocks is not None:
@@ -2091,17 +2093,14 @@ class MooncakeStoreWorker:
         ):
             fallback_reason = "the Store TP layout has layers with different specs"
         if fallback_reason is not None:
-            logger.warning(
-                "Mooncake store ignores store_pp_size=%s because %s",
-                store_pp_size,
-                fallback_reason,
-            )
+            if store_pp_size is not None:
+                logger.warning(
+                    "Mooncake store ignores store_pp_size=%s because %s",
+                    store_pp_size,
+                    fallback_reason,
+                )
             return None
         # Every stage checks every stage boundary, so all stages fail together.
-        stages = [
-            get_pp_indices(num_layers, rank, self.pp_size)
-            for rank in range(self.pp_size)
-        ]
         misaligned = [start for start, _ in stages if start not in boundaries]
         if misaligned:
             raise ValueError(
@@ -2163,7 +2162,6 @@ class MooncakeStoreWorker:
             if layer_ranges is None:
                 group_namespace = self._store_namespace(
                     plan.layout_cls.store_format,
-                    pp_shared=False,
                     store_tp_size=self.store_tp_size,
                     schema=plan.schema_fingerprint,
                 )
@@ -2310,16 +2308,16 @@ class MooncakeStoreWorker:
         )
 
     def _init_lookup_key_prefixes(self) -> None:
-        def rank_namespaces(factor: int) -> tuple[tuple[int, int, int, int], ...]:
+        def rank_namespaces(factor: int) -> tuple[tuple[int, int, int], ...]:
             if self.dcp_size > 1:
                 # DCP is a TP subdivision: dcp_rank == tp_rank % dcp_size.
                 return tuple(
-                    (tp_rank, pcp_rank, tp_rank % self.dcp_size, self.pp_rank)
+                    (tp_rank, pcp_rank, tp_rank % self.dcp_size)
                     for pcp_rank in range(self.pcp_size)
                     for tp_rank in range(self.tp_size)
                 )
             return tuple(
-                (shard_rank, pcp_rank, 0, self.pp_rank)
+                (shard_rank, pcp_rank, 0)
                 for pcp_rank in range(self.pcp_size)
                 for shard_rank in range(self.tp_size // factor)
             )

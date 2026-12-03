@@ -64,11 +64,9 @@ def _make_state_store_layout(
         tp_rank,
         0,
         0,
-        0,
+        (0, 1),
         group_id=1,
-        store_namespace=(
-            "@store_tp:4@store_pp:1@store_format:mamba_state@store_schema:test"
-        ),
+        store_namespace="@store_tp:4@store_format:mamba_state@store_schema:test",
     )
     layout = MambaStoreLayout(
         metadata,
@@ -139,7 +137,7 @@ def _read_segments(addrs: list[int], sizes: list[int]) -> bytes:
 
 
 def test_tp_shared_layout_loads_partial_prefix_from_physical_block():
-    metadata = KeyMetadata("test-model", 0, 0, 0, 0)
+    metadata = KeyMetadata("test-model", 0, 0, 0, (0, 1))
     layout = HeadMajorStoreLayout(
         metadata,
         16,
@@ -244,7 +242,7 @@ def test_gdn_store_shard_segments_preserve_projection_boundaries(
 
 
 def _rank_local_layout(num_regions: int, num_block_lens: int) -> RankLocalStoreLayout:
-    metadata = KeyMetadata("test-model", 1, 0, 0, 0)
+    metadata = KeyMetadata("test-model", 1, 0, 0, (0, 1))
     layout = RankLocalStoreLayout(metadata, BLOCK_SIZE, BLOCK_SIZE)
     layout.set_kv_caches_base_addr(
         [0x7F00_0000_0000 + i * (1 << 30) for i in range(num_regions)]
@@ -308,7 +306,9 @@ def test_rank_local_registers_padded_kernel_blocks_as_one_region():
     num_blocks, ratio, unit, padded = 4, 17, 64 * 788, 50_512
     raw = torch.zeros(num_blocks * ratio * padded, dtype=torch.uint8)
     cache = raw.as_strided((num_blocks * ratio, 1, 64, 788), (padded, unit, 788, 1))
-    layout = RankLocalStoreLayout(KeyMetadata("test-model", 0, 0, 0, 0), 1088, 1088)
+    layout = RankLocalStoreLayout(
+        KeyMetadata("test-model", 0, 0, 0, (0, 1)), 1088, 1088
+    )
 
     layout.register_kv_caches([cache], num_blocks)
 
@@ -327,7 +327,7 @@ def test_rank_local_splits_interleaved_blocks_per_head():
     num_blocks = 4
     kv = torch.zeros(2, num_blocks, BLOCK_SIZE, 64, dtype=torch.uint8)
     layout = RankLocalStoreLayout(
-        KeyMetadata("test-model", 0, 0, 0, 0), BLOCK_SIZE, BLOCK_SIZE
+        KeyMetadata("test-model", 0, 0, 0, (0, 1)), BLOCK_SIZE, BLOCK_SIZE
     )
 
     layout.register_kv_caches([kv.permute(1, 0, 2, 3)], num_blocks)
@@ -353,7 +353,7 @@ def test_rank_local_layout_skips_block_padding():
         for layer in range(num_layers)
     ]
     layout = RankLocalStoreLayout(
-        KeyMetadata("test-model", 0, 0, 0, 0), BLOCK_SIZE, BLOCK_SIZE
+        KeyMetadata("test-model", 0, 0, 0, (0, 1)), BLOCK_SIZE, BLOCK_SIZE
     )
     layout.register_kv_caches(views, num_blocks)
 
@@ -435,7 +435,7 @@ def test_rank_local_layer_ranges_split_a_block_outermost_buffer(
         views.append((outer, inner))
 
     def objects(caches: list[torch.Tensor]) -> list[list[bytes]]:
-        metadata = KeyMetadata("test-model", 0, 0, 0, 0)
+        metadata = KeyMetadata("test-model", 0, 0, 0, (0, 1))
         names = _layer_names(range(num_layers))
         layout = LayerRangeStoreLayout(
             metadata,
@@ -458,7 +458,7 @@ def test_rank_local_layer_ranges_split_a_block_outermost_buffer(
 
 
 def test_rank_local_database_api_rejects_tp_shared_layout():
-    metadata = KeyMetadata("test-model", 0, 0, 0, 0)
+    metadata = KeyMetadata("test-model", 0, 0, 0, (0, 1))
     layout = HeadMajorStoreLayout(
         metadata,
         block_size=16,
@@ -547,7 +547,7 @@ def test_tp_shared_layout_round_trip_across_tp_sizes(
                 + layer_index * 100
             )
         producer_layers.append(layers)
-        metadata = KeyMetadata("test-model", tp_rank, 0, 0, 0)
+        metadata = KeyMetadata("test-model", tp_rank, 0, 0, (0, 1))
         layout = producer_cls(
             metadata,
             block_size,
@@ -569,7 +569,7 @@ def test_tp_shared_layout_round_trip_across_tp_sizes(
             consumer_layout, num_layers, 1, 4, block_size, 4
         )
         physical.zero_()
-        metadata = KeyMetadata("test-model", tp_rank, 0, 0, 0)
+        metadata = KeyMetadata("test-model", tp_rank, 0, 0, (0, 1))
         layout = consumer_cls(
             metadata,
             block_size,
@@ -615,7 +615,7 @@ def test_tp_shared_layer_ranges_round_trip_across_pp_and_tp_sizes(batches: int):
     stored: dict[str, bytes] = {}
     written: dict[int, torch.Tensor] = {}
 
-    for pp_rank, layer_range in enumerate(layer_ranges):
+    for layer_range in layer_ranges:
         num_layers = layer_range[1] - layer_range[0]
         _, layers = _physical_layer_views(
             KVCacheLayout.LBHNC, num_layers, 1, 4, block_size, 4
@@ -626,7 +626,7 @@ def test_tp_shared_layer_ranges_round_trip_across_pp_and_tp_sizes(batches: int):
                 + layer_index * 300
             )
             written[layer_index] = layer
-        metadata = KeyMetadata("test-model", 0, 0, 0, pp_rank)
+        metadata = KeyMetadata("test-model", 0, 0, 0, layer_range)
         names = _layer_names(range(*layer_range))
         layout = HeadMajorStoreLayout(
             metadata,
@@ -657,7 +657,7 @@ def test_tp_shared_layer_ranges_round_trip_across_pp_and_tp_sizes(batches: int):
             KVCacheLayout.LBHNC, 3, 1, 2, block_size, 4
         )
         physical.zero_()
-        metadata = KeyMetadata("test-model", tp_rank, 0, 0, 0)
+        metadata = KeyMetadata("test-model", tp_rank, 0, 0, (0, 1))
         names = _layer_names(range(3))
         layout = HeadMajorStoreLayout(
             metadata,
@@ -701,7 +701,7 @@ def test_tp_shared_layer_ranges_round_trip_across_pp_and_tp_sizes(batches: int):
 def test_attention_store_layout_round_trip_across_local_block_sizes(
     cache_layout, layout_cls
 ):
-    metadata = KeyMetadata("test-model", 0, 0, 0, 0)
+    metadata = KeyMetadata("test-model", 0, 0, 0, (0, 1))
     chunks = [(0, 400), (400, 800)]
 
     _, (small_cache,) = _physical_layer_views(cache_layout, 1, 2, 2, 400, 4)
@@ -798,7 +798,7 @@ def test_chunk_descriptors_preserve_order_across_kernel_blocks(layout_cls, chunk
         cache = cache.transpose(2, 3)
     cache.copy_(torch.arange(cache.numel(), dtype=cache.dtype).reshape(cache.shape))
     layout = layout_cls(
-        KeyMetadata("test-model", 1, 0, 0, 0),
+        KeyMetadata("test-model", 1, 0, 0, (0, 1)),
         block_size=12,
         hash_block_size=1,
         local_tp_size=2,
@@ -845,7 +845,7 @@ def test_tp_shared_layout_handles_kernel_blocked_compressed_states():
     )
     cache = torch.arange(2 * 4 * 8, dtype=torch.uint8).view(8, 1, 1, 8)
     cache = group_kernel_blocks(cache, num_blocks=2)
-    metadata = KeyMetadata("test-model", 0, 0, 0, 0)
+    metadata = KeyMetadata("test-model", 0, 0, 0, (0, 1))
     layout = HeadMajorStoreLayout(
         metadata,
         block_size=16,

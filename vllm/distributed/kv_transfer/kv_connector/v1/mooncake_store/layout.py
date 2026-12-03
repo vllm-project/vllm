@@ -53,7 +53,8 @@ class KeyMetadata:
     tp_rank: int
     pcp_rank: int
     dcp_rank: int
-    pp_rank: int
+    # Global layer range [start, end) of the KV a key holds.
+    layer_range: tuple[int, int]
     group_id: int = 0
     # Optional namespace prepended to every key. Lets separate deployments
     # share one Mooncake master without colliding on identical block hashes.
@@ -62,10 +63,6 @@ class KeyMetadata:
     # Complete namespace for an opt-in Store payload format. Empty keeps
     # historical keys byte-identical.
     store_namespace: str = ""
-    # Global layer range [start, end) of the KV a key holds, named instead of
-    # the PP rank when `store_pp_size` is set. None keeps historical keys
-    # byte-identical.
-    layer_range: tuple[int, int] | None = None
 
 
 @dataclass(order=True, slots=True)
@@ -84,7 +81,6 @@ class PoolKey:
                 self.key_metadata.tp_rank,
                 self.key_metadata.pcp_rank,
                 self.key_metadata.dcp_rank,
-                self.key_metadata.pp_rank,
                 self.key_metadata.layer_range,
                 self.key_metadata.group_id,
                 self.chunk_hash,
@@ -98,15 +94,10 @@ class PoolKey:
         tp_rank: int | None = None,
         pcp_rank: int | None = None,
         dcp_rank: int | None = None,
-        pp_rank: int | None = None,
     ) -> str:
         """Return the stable prefix for a Mooncake pool key."""
         prefix = f"{key_metadata.cache_prefix}@" if key_metadata.cache_prefix else ""
-        if key_metadata.layer_range is not None:
-            start, end = key_metadata.layer_range
-            layers = f"@layers:{start}-{end}"
-        else:
-            layers = f"@pp_rank:{key_metadata.pp_rank if pp_rank is None else pp_rank}"
+        start, end = key_metadata.layer_range
         return (
             f"{prefix}"
             f"{key_metadata.model_name}"
@@ -114,7 +105,7 @@ class PoolKey:
             f"@tp_rank:{key_metadata.tp_rank if tp_rank is None else tp_rank}"
             f"@pcp{key_metadata.pcp_rank if pcp_rank is None else pcp_rank}"
             f"@dcp{key_metadata.dcp_rank if dcp_rank is None else dcp_rank}"
-            f"{layers}"
+            f"@layers:{start}-{end}"
             f"@group:{key_metadata.group_id}"
         )
 
@@ -129,8 +120,8 @@ class PoolKey:
 
 
 StoreShardId = int
-# Physical ranks encoded in a rank-local key: (TP, PCP, DCP, PP).
-RankNamespace = tuple[int, int, int, int]
+# Physical ranks encoded in a rank-local key: (TP, PCP, DCP).
+RankNamespace = tuple[int, int, int]
 
 
 class StoreLayout:
@@ -275,13 +266,9 @@ class RankLocalStoreLayout(StoreLayout):
     ) -> tuple[str, ...]:
         return tuple(
             PoolKey.build_prefix(
-                self.metadata,
-                tp_rank=tp_rank,
-                pcp_rank=pcp_rank,
-                dcp_rank=dcp_rank,
-                pp_rank=pp_rank,
+                self.metadata, tp_rank=tp_rank, pcp_rank=pcp_rank, dcp_rank=dcp_rank
             )
-            for tp_rank, pcp_rank, dcp_rank, pp_rank in rank_namespaces
+            for tp_rank, pcp_rank, dcp_rank in rank_namespaces
         )
 
     def set_kv_caches_base_addr(self, base_addrs: list[int]) -> None:
@@ -416,13 +403,9 @@ class LayerRangeStoreLayout(RankLocalStoreLayout):
     ) -> tuple[str, ...]:
         return tuple(
             PoolKey.build_prefix(
-                metadata,
-                tp_rank=tp_rank,
-                pcp_rank=pcp_rank,
-                dcp_rank=dcp_rank,
-                pp_rank=pp_rank,
+                metadata, tp_rank=tp_rank, pcp_rank=pcp_rank, dcp_rank=dcp_rank
             )
-            for tp_rank, pcp_rank, dcp_rank, pp_rank in rank_namespaces
+            for tp_rank, pcp_rank, dcp_rank in rank_namespaces
             for metadata in self.range_objects.metadata
         )
 
@@ -559,12 +542,10 @@ class TPShardedStoreLayout(StoreLayout):
         self,
         rank_namespaces: Sequence[RankNamespace],
     ) -> tuple[str, ...]:
-        pp_ranks = sorted({namespace[3] for namespace in rank_namespaces})
         return tuple(
-            PoolKey.build_prefix(metadata, tp_rank=shard_id, pp_rank=pp_rank)
+            PoolKey.build_prefix(metadata, tp_rank=shard_id)
             for metadata in self._range_metadata
             for shard_id in range(self.store_tp_size)
-            for pp_rank in pp_ranks
         )
 
     def _slots(self, shard_ids: np.ndarray) -> np.ndarray:
