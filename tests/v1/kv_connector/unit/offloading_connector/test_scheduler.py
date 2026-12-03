@@ -3720,7 +3720,11 @@ def test_req_context_counts_live_until_request_finished(registered):
         num_tokens=80,
     )
     request = RequestStub(
-        request_id="req", kv_transfer_params=None, kv_hints=None, **counts
+        request_id="req",
+        kv_transfer_params=None,
+        kv_hints=None,
+        session_id=None,
+        **counts,
     )
     request_ref = weakref.ref(request)
     scheduler = object.__new__(OffloadingConnectorScheduler)
