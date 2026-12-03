@@ -30,6 +30,7 @@ from vllm.model_executor.models.transformers.utils import (
     replace_linear_class,
 )
 from vllm.model_executor.models.utils import ShardId, maybe_prefix
+from vllm.transformers_utils.config import uses_mrope
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -347,14 +348,19 @@ class QKVFuser(StackedFuser):
             )
             setattr(module, self.o_name, new_o)
             log_replacement(o_proj_prefix, o_proj, new_o)
-        # `None` keeps HF's RoPE (fusion off, or RoPE parameters per layer type)
+        # `None` keeps HF's RoPE (fusion off, M-RoPE, or RoPE parameters per
+        # layer type)
         if self.fuses_rope:
-            config = vllm_config.model_config.hf_text_config
+            config = (
+                getattr(module, "config", None)
+                or vllm_config.model_config.hf_text_config
+            )
             rope_parameters = getattr(config, "rope_parameters", None) or {}
             rope = None
             if (
                 vllm_config.compilation_config.pass_config.fuse_rope_kvcache
                 and "rope_type" in rope_parameters
+                and not uses_mrope(config)
             ):
                 rope = get_rope(
                     fused_head_size(module, vllm_config),

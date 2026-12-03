@@ -1139,6 +1139,43 @@ def test_qkv_hands_over_only_standard_rope():
 
 
 @pytest.mark.parametrize(
+    "config_name, rope_parameters, hands_over",
+    [
+        ("LlamaConfig", None, True),
+        ("Gemma3TextConfig", None, False),
+        (
+            "LlamaConfig",
+            dict(rope_type="default", rope_theta=10000.0, mrope_section=[2, 3, 3]),
+            False,
+        ),
+    ],
+)
+def test_qkv_hands_over_rope_for_one_standard_rope_config(
+    dist_init, default_vllm_config, config_name, rope_parameters, hands_over
+):
+    """The attention's own config decides: M-RoPE and RoPE parameters per layer
+    type keep HF's RoPE."""
+    import transformers
+    from transformers.models.llama.modeling_llama import LlamaAttention
+
+    config = getattr(transformers, config_name)(
+        hidden_size=64,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        rope_parameters=rope_parameters,
+    )
+    config._attn_implementation = "vllm"
+    with torch.device("meta"):
+        module = LlamaAttention(config, 0)
+    fuser = get_fuser(module, QKVFuser)
+    assert fuser is not None and fuser.fuses_rope
+    default_vllm_config.compilation_config.pass_config.fuse_rope_kvcache = True
+    fuser.update_attrs(module, "model.layers.0.self_attn", default_vllm_config)
+    assert (module.vllm_rotary_emb is not None) is hands_over
+
+
+@pytest.mark.parametrize(
     "attn_cls",
     [
         GuardedVAttention,
