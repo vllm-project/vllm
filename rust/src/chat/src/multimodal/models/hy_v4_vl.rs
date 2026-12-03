@@ -29,11 +29,10 @@
 //!   processor-synthesized `video_timestamps` otherwise.
 //!
 //! The engine consumes flat patch rows (`pixel_values`, `pixel_values_videos`)
-//! with per-item grids kept on CPU, mirroring `_get_mm_fields_config`. By
-//! default normalization happens in the processor and rows are f32. When the
-//! model normalizes on device, the frontend clears `do_normalize` and
-//! `do_rescale`, and the processor emits raw u8 rows instead; other flag
-//! combinations remain f32 with the configured transforms applied. Both lanes
+//! with per-item grids kept on CPU, mirroring `_get_mm_fields_config`. Both
+//! processors emit raw `u8` patch rows paired with [`PixelNorm`], so
+//! device-normalizing engines receive raw bytes directly while
+//! frontend-normalizing engines materialize normalized floats. Both lanes
 //! use the image processor's CLIP stats — what the Python serving path's
 //! on-device `FusedMMInputNorm` applies to `pixel_values` and
 //! `pixel_values_videos` alike. The frontend's flat
@@ -1445,71 +1444,36 @@ mod tests {
     }
 
     #[test]
-    fn image_device_normalization_emits_raw_bytes_and_restores_default() {
-        let mut info = hy4_info();
+    fn vision_processors_emit_raw_pixel_bytes() {
+        let info = hy4_info();
+        info.validate_mm_device_do_normalize().unwrap();
+
         let image = solid_rgb(512, 512);
-        info.set_mm_device_do_normalize(true).unwrap();
-        {
-            let processor = &info.image.as_ref().unwrap().processor;
-            assert!(processor.emits_pixel_bytes());
-            let raw = processor.preprocess(&[&image]).unwrap();
-            let llm_multimodal::EncoderInput::U8 { patches, .. } = &raw.encoder_input else {
-                panic!("device normalization must receive raw pixel bytes");
-            };
-            assert_eq!(patches.shape(), &[1024, 768]);
-            for row in patches.rows() {
-                let row = row.as_slice().unwrap();
-                assert!(row[..256].iter().all(|&value| value == 120));
-                assert!(row[256..512].iter().all(|&value| value == 30));
-                assert!(row[512..].iter().all(|&value| value == 200));
-            }
-        }
+        let raw_image = info.image.as_ref().unwrap().processor.preprocess(&[&image]).unwrap();
+        let llm_multimodal::EncoderInput::U8 { patches, .. } = &raw_image.encoder_input else {
+            panic!("image processor must emit raw pixel bytes");
+        };
+        assert_eq!(patches.shape(), &[1024, 768]);
+        let row = patches.rows().into_iter().next().unwrap();
+        let row = row.as_slice().unwrap();
+        assert!(row[..256].iter().all(|&value| value == 120));
+        assert!(row[256..512].iter().all(|&value| value == 30));
+        assert!(row[512..].iter().all(|&value| value == 200));
 
-        info.set_mm_device_do_normalize(false).unwrap();
-        let processor = &info.image.as_ref().unwrap().processor;
-        assert!(!processor.emits_pixel_bytes());
-        let restored = processor.preprocess(&[&image]).unwrap();
-        let expected = HyV4VLImageProcessor::default().preprocess(&[&image]).unwrap();
-        assert!(matches!(
-            &restored.encoder_input,
-            llm_multimodal::EncoderInput::F32(_)
-        ));
-        assert_eq!(restored.encoder_input, expected.encoder_input);
-    }
-
-    #[test]
-    fn video_device_normalization_emits_raw_bytes_and_restores_default() {
-        let mut info = hy4_info();
         let frames =
             vec![DynamicImage::ImageRgb8(RgbImage::from_pixel(512, 512, Rgb([10, 20, 30]))); 2];
         let clip = llm_multimodal::VideoClipOptions::sampled_at(2.0);
-        info.set_mm_device_do_normalize(true).unwrap();
-        {
-            let processor = &info.video.as_ref().unwrap().processor;
-            assert!(processor.emits_pixel_bytes());
-            let raw = processor.preprocess_video(&frames, &clip).unwrap();
-            let llm_multimodal::EncoderInput::U8 { patches, .. } = &raw.encoder_input else {
-                panic!("device normalization must receive raw pixel bytes");
-            };
-            assert_eq!(patches.shape(), &[2048, 768]);
-            for row in patches.rows() {
-                let row = row.as_slice().unwrap();
-                assert!(row[..256].iter().all(|&value| value == 10));
-                assert!(row[256..512].iter().all(|&value| value == 20));
-                assert!(row[512..].iter().all(|&value| value == 30));
-            }
-        }
-
-        info.set_mm_device_do_normalize(false).unwrap();
-        let processor = &info.video.as_ref().unwrap().processor;
-        assert!(!processor.emits_pixel_bytes());
-        let restored = processor.preprocess_video(&frames, &clip).unwrap();
-        let expected = HyV4VLVideoProcessor::default().preprocess_video(&frames, &clip).unwrap();
-        assert!(matches!(
-            &restored.encoder_input,
-            llm_multimodal::EncoderInput::F32(_)
-        ));
-        assert_eq!(restored.encoder_input, expected.encoder_input);
+        let raw_video =
+            info.video.as_ref().unwrap().processor.preprocess_video(&frames, &clip).unwrap();
+        let llm_multimodal::EncoderInput::U8 { patches, .. } = &raw_video.encoder_input else {
+            panic!("video processor must emit raw pixel bytes");
+        };
+        assert_eq!(patches.shape(), &[2048, 768]);
+        let row = patches.rows().into_iter().next().unwrap();
+        let row = row.as_slice().unwrap();
+        assert!(row[..256].iter().all(|&value| value == 10));
+        assert!(row[256..512].iter().all(|&value| value == 20));
+        assert!(row[512..].iter().all(|&value| value == 30));
     }
 
     /// The image lane's primary is declared `Flat` with sizes key
@@ -1528,7 +1492,7 @@ mod tests {
             &spec,
             preprocessed,
             vec!["first".to_string(), "second".to_string()],
-            ModelDtype::Float32,
+            crate::multimodal::TensorEncoding::float(ModelDtype::Float32),
         )
         .unwrap();
 
@@ -1599,7 +1563,7 @@ mod tests {
             .prepare_videos(
                 vec![clip(2, "two"), clip(5, "five")],
                 vec![None, None],
-                ModelDtype::Float32,
+                crate::multimodal::TensorEncoding::float(ModelDtype::Float32),
                 None,
             )
             .await

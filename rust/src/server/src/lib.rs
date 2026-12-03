@@ -56,7 +56,7 @@ use tonic_health::server::health_reporter;
 use tower::ServiceExt as _;
 use tracing::{info, trace, warn};
 use vllm_chat::multimodal::MmProcessorCache;
-use vllm_chat::{ChatLlm, DynChatBackend, LoadModelBackendsOptions, load_model_backends};
+use vllm_chat::{ChatLlm, LoadModelBackendsOptions, load_model_backends};
 pub use vllm_chat::{
     ChatTemplateContentFormatOption, GenerationConfigMode, ParserSelection, RendererSelection,
 };
@@ -158,7 +158,7 @@ async fn build_state(
     .await
     .context("failed to create chat/text backends")?;
     let text_backend = loaded.text_backend;
-    let mut chat_backend = loaded.chat_backend;
+    let chat_backend = loaded.chat_backend;
 
     let (llm, engine_core) = match llm {
         LlmSource::EngineCore(engine_core) => {
@@ -183,7 +183,6 @@ async fn build_state(
             (llm, None)
         }
     };
-    configure_mm_device_do_normalize(&mut chat_backend, llm.info().mm_device_do_normalize)?;
     let system_fingerprint = config.fingerprint_mode.fingerprint(llm.info().fingerprint.as_ref());
     let text = TextLlm::from_boxed(llm, text_backend)
         .with_served_model_name(metrics_model_name)
@@ -201,6 +200,7 @@ async fn build_state(
         )
         .with_exclude_tools_when_tool_choice_none(config.exclude_tools_when_tool_choice_none)
         .with_mm_processor_cache(mm_processor_cache);
+    chat.validate_mm_device_do_normalize()?;
 
     let decisions = match config.decisions_read_strategy {
         Some(DecisionsReadStrategy::NextToken) => (NextTokenReads::probe(&chat))
@@ -239,16 +239,6 @@ async fn build_state(
     }
 
     Ok(state)
-}
-
-fn configure_mm_device_do_normalize(
-    chat_backend: &mut DynChatBackend,
-    enabled: bool,
-) -> Result<()> {
-    Arc::get_mut(chat_backend)
-        .context("chat backend is already shared before multimodal normalization setup")?
-        .set_mm_device_do_normalize(enabled)
-        .context("failed to configure multimodal normalization from engine handshake")
 }
 
 /// Connect to engine-core as `engine_core` describes and drive it through an
@@ -675,57 +665,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::Poll;
 
     use super::*;
-
-    struct RecordingChatBackend {
-        enabled: Arc<AtomicBool>,
-    }
-
-    impl vllm_chat::ChatBackend for RecordingChatBackend {
-        fn chat_renderer(&self) -> vllm_chat::DynChatRenderer {
-            unreachable!()
-        }
-
-        fn new_chat_output_processor(
-            &self,
-            _request: &mut vllm_chat::ChatRequest,
-            _options: vllm_chat::NewChatOutputProcessorOptions,
-        ) -> vllm_chat::Result<vllm_chat::DynChatOutputProcessor> {
-            unreachable!()
-        }
-
-        fn set_mm_device_do_normalize(&mut self, enabled: bool) -> vllm_chat::Result<()> {
-            self.enabled.store(enabled, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn mm_device_do_normalize_is_forwarded_to_exclusive_chat_backend() {
-        let enabled = Arc::new(AtomicBool::new(false));
-        let mut backend: DynChatBackend = Arc::new(RecordingChatBackend {
-            enabled: enabled.clone(),
-        });
-
-        configure_mm_device_do_normalize(&mut backend, true).unwrap();
-
-        assert!(enabled.load(Ordering::SeqCst));
-    }
-
-    #[test]
-    fn mm_device_do_normalize_rejects_shared_chat_backend() {
-        let mut backend: DynChatBackend = Arc::new(RecordingChatBackend {
-            enabled: Arc::new(AtomicBool::new(false)),
-        });
-        let _shared = backend.clone();
-
-        let error = configure_mm_device_do_normalize(&mut backend, true).unwrap_err();
-
-        assert!(format!("{error:#}").contains("chat backend is already shared"));
-    }
 
     #[test]
     fn effective_served_model_names_falls_back_to_backend_model() {

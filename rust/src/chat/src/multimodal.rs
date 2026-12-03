@@ -29,7 +29,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror_ext::AsReport as _;
 use tracing::{Instrument as _, warn};
-use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmFeatures, MmKwargsItem};
 use vllm_mm_cache::MmProcessorShmCache;
 use vllm_text::Prompt;
@@ -54,6 +53,7 @@ mod video;
 
 use self::expand::expand_prompt_token_ids;
 pub use self::input::MultimodalInput;
+pub(crate) use self::tensor::TensorEncoding;
 use self::timing::MM_STAGE_TARGET;
 pub use self::timing::{mm_request_span, mm_timing_layer};
 
@@ -239,7 +239,7 @@ impl ResolvedMultimodalSpec {
         context: &MultimodalModelContext,
         preprocessed: PreprocessedEncoderInputs,
         hashes: Vec<String>,
-        float_dtype: ModelDtype,
+        encoding: TensorEncoding,
     ) -> Result<(Vec<PromptReplacement>, Vec<PreparedItem>)> {
         let replacements = self.prompt_replacements_for(context, &preprocessed)?;
         if replacements.len() != hashes.len() {
@@ -252,7 +252,7 @@ impl ResolvedMultimodalSpec {
         }
         Ok((
             replacements,
-            item::build_batched_items(self, preprocessed, hashes, float_dtype)?,
+            item::build_batched_items(self, preprocessed, hashes, encoding)?,
         ))
     }
 
@@ -324,37 +324,9 @@ struct VisionModalitySupport {
     /// Built by the spec with this modality's preprocessor config resolved
     /// into it; reused across requests.
     processor: Arc<dyn VisionPreProcessor>,
-    /// The original modality preprocessor config, consulted per request by the
+    /// The modality's preprocessor config, consulted per request by the
     /// video sampling policy and media-aware prompt replacements.
     config: PreProcessorConfig,
-}
-
-impl VisionModalitySupport {
-    fn with_mm_device_do_normalize(
-        &self,
-        context: &MultimodalModelContext,
-        enabled: bool,
-    ) -> Result<Self> {
-        let mut config = self.config.clone();
-        if enabled {
-            config.do_normalize = Some(false);
-            config.do_rescale = Some(false);
-        }
-        let modality = self.spec.modality;
-        let processor = context
-            .resolve_vision_processor(self.spec.raw, &config, modality)?
-            .ok_or_else(|| multimodal!("{modality} processor no longer resolves"))?;
-        if enabled && !processor.emits_pixel_bytes() {
-            bail_multimodal!(
-                "model `{}` does not support device normalization for {modality} inputs: processor does not emit raw pixel bytes",
-                context.model_id
-            );
-        }
-
-        let mut updated = self.clone();
-        updated.processor = processor;
-        Ok(updated)
-    }
 }
 
 /// Model-owned audio preprocessor plus the resolved model contract for its output.
@@ -847,19 +819,20 @@ impl MultimodalModelInfo {
         }))
     }
 
-    pub fn set_mm_device_do_normalize(&mut self, enabled: bool) -> Result<()> {
-        let image = self
-            .image
-            .as_ref()
-            .map(|support| support.with_mm_device_do_normalize(&self.context, enabled))
-            .transpose()?;
-        let video = self
-            .video
-            .as_ref()
-            .map(|support| support.with_mm_device_do_normalize(&self.context, enabled))
-            .transpose()?;
-        self.image = image;
-        self.video = video;
+    /// Verify that every enabled vision lane can emit raw pixel bytes for
+    /// device-side normalization.
+    pub fn validate_mm_device_do_normalize(&self) -> Result<()> {
+        for support in self.image.iter().chain(&self.video) {
+            if !support.processor.emits_pixel_bytes() {
+                bail_multimodal!(
+                    "model `{}` does not support device normalization for {} inputs: \
+                     processor does not emit raw pixel bytes; pass --no-mm-device-do-normalize \
+                     to normalize on the frontend",
+                    self.context.model_id,
+                    support.spec.modality,
+                );
+            }
+        }
         Ok(())
     }
 
@@ -941,7 +914,7 @@ pub(crate) async fn finalize_rendered_prompt(
     request: &ChatRequest,
     rendered: RenderedPrompt,
     info: Option<&MultimodalModelInfo>,
-    model_dtype: ModelDtype,
+    encoding: TensorEncoding,
     max_model_len: Option<usize>,
     mm_cache: Option<&MmProcessorCache>,
 ) -> Result<(Prompt, Option<MmFeatures>)> {
@@ -965,7 +938,7 @@ pub(crate) async fn finalize_rendered_prompt(
         .prepare_multimodal(
             media_parts,
             &mut prompt_token_ids,
-            model_dtype,
+            encoding,
             max_model_len,
             mm_cache,
         )
@@ -1178,7 +1151,7 @@ impl MultimodalModelInfo {
         features: &mut MmFeatures,
         media_parts: Vec<MediaContentPart>,
         prompt_token_ids: &mut Vec<u32>,
-        model_dtype: ModelDtype,
+        encoding: TensorEncoding,
         max_model_len: Option<usize>,
         mm_cache: Option<&MmProcessorCache>,
     ) -> Result<()> {
@@ -1201,7 +1174,7 @@ impl MultimodalModelInfo {
             .prepare_multimodal(
                 media_parts,
                 &mut tail,
-                model_dtype,
+                encoding,
                 max_model_len.map(|limit| limit.saturating_sub(start)),
                 mm_cache,
             )
@@ -1243,7 +1216,7 @@ impl MultimodalModelInfo {
         &self,
         media_parts: Vec<MediaContentPart>,
         prompt_token_ids: &mut Vec<u32>,
-        model_dtype: ModelDtype,
+        encoding: TensorEncoding,
         max_model_len: Option<usize>,
         mm_cache: Option<&MmProcessorCache>,
     ) -> Result<MmFeatures> {
@@ -1253,7 +1226,7 @@ impl MultimodalModelInfo {
         self.prepare_multimodal_timed(
             media_parts,
             prompt_token_ids,
-            model_dtype,
+            encoding,
             max_model_len,
             mm_cache,
         )
@@ -1272,7 +1245,7 @@ impl MultimodalModelInfo {
         &self,
         media_parts: Vec<MediaContentPart>,
         prompt_token_ids: &mut Vec<u32>,
-        model_dtype: ModelDtype,
+        encoding: TensorEncoding,
         max_model_len: Option<usize>,
         mm_cache: Option<&MmProcessorCache>,
     ) -> Result<MmFeatures> {
@@ -1287,7 +1260,7 @@ impl MultimodalModelInfo {
                 self.prepare_images(
                     fetched.images,
                     fetched.image_uuids,
-                    model_dtype,
+                    encoding,
                     vision_context,
                     mm_cache,
                 )
@@ -1296,7 +1269,7 @@ impl MultimodalModelInfo {
         }
         if !fetched.videos.is_empty() {
             prepared.push(
-                self.prepare_videos(fetched.videos, fetched.video_uuids, model_dtype, mm_cache)
+                self.prepare_videos(fetched.videos, fetched.video_uuids, encoding, mm_cache)
                     .await?,
             );
         }
@@ -1498,6 +1471,7 @@ mod tests {
     use expect_test::expect;
     use llm_multimodal::TokenId;
     use serde_json::json;
+    use vllm_engine_core_client::protocol::dtype::ModelDtype;
     use vllm_tokenizer::test_utils::TestTokenizer;
 
     use super::*;
@@ -1776,40 +1750,6 @@ mod tests {
         .expect("GLM-5.3-Flash multimodal support")
     }
 
-    pub(super) fn glm53_flash_info_from_paths(
-        preprocessor_config: serde_json::Value,
-        kwargs: HashMap<String, serde_json::Value>,
-    ) -> MultimodalModelInfo {
-        let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("config.json");
-        let preprocessor = dir.path().join("preprocessor_config.json");
-        fs::write(
-            &config,
-            json!({
-                "model_type": "glm53_flash",
-                "image_token_id": GLM53_IMAGE_ID,
-            })
-            .to_string(),
-        )
-        .unwrap();
-        fs::write(&preprocessor, preprocessor_config.to_string()).unwrap();
-
-        MultimodalModelInfo::from_paths(
-            "zai-org/GLM-5.3-Flash".to_string(),
-            Some("glm53_flash".to_string()),
-            MultimodalConfigFiles {
-                config: Some(&config),
-                preprocessor_config: Some(&preprocessor),
-                ..Default::default()
-            },
-            Arc::new(glm53_flash_tokenizer()),
-            HashMap::new(),
-            &kwargs,
-        )
-        .unwrap()
-        .expect("GLM-5.3-Flash multimodal support")
-    }
-
     #[test]
     fn request_video_fps_scopes_the_uuid_and_needs_a_rate_based_sampling() {
         let part = |fps| MediaContentPart::VideoUrl {
@@ -1941,7 +1881,13 @@ mod tests {
             };
             let mut tokens = vec![11, QWEN3_IMAGE_PAD_ID, 12];
             let mut features = info
-                .prepare_multimodal(vec![media], &mut tokens, ModelDtype::Float32, None, None)
+                .prepare_multimodal(
+                    vec![media],
+                    &mut tokens,
+                    TensorEncoding::float(ModelDtype::Float32),
+                    None,
+                    None,
+                )
                 .await
                 .unwrap();
             features.remove(0).data
@@ -2061,7 +2007,13 @@ mod tests {
         tokens.push(1018);
 
         let features = info
-            .prepare_multimodal(vec![media], &mut tokens, ModelDtype::Float32, None, None)
+            .prepare_multimodal(
+                vec![media],
+                &mut tokens,
+                TensorEncoding::float(ModelDtype::Float32),
+                None,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(features.len(), 1);
@@ -2119,7 +2071,7 @@ mod tests {
                 .prepare_multimodal(
                     vec![png_640x480()],
                     &mut tokens,
-                    ModelDtype::Float32,
+                    TensorEncoding::float(ModelDtype::Float32),
                     max_model_len,
                     Some(cache),
                 )
@@ -2167,7 +2119,7 @@ mod tests {
             .prepare_multimodal(
                 vec![small, png_640x480()],
                 &mut tokens,
-                ModelDtype::Float32,
+                TensorEncoding::float(ModelDtype::Float32),
                 None,
                 None,
             )
@@ -2234,7 +2186,7 @@ mod tests {
             .prepare_multimodal(
                 vec![png_640x480()],
                 &mut tokens,
-                ModelDtype::Float32,
+                TensorEncoding::float(ModelDtype::Float32),
                 None,
                 None,
             )
@@ -2256,7 +2208,7 @@ mod tests {
             &mut features,
             vec![png_640x480()],
             &mut tokens,
-            ModelDtype::Float32,
+            TensorEncoding::float(ModelDtype::Float32),
             Some(402 + 303),
             None,
         )
@@ -2288,7 +2240,7 @@ mod tests {
                 &mut features,
                 vec![png_640x480()],
                 &mut tokens,
-                ModelDtype::Float32,
+                TensorEncoding::float(ModelDtype::Float32),
                 None,
                 None,
             )
@@ -2327,19 +2279,14 @@ mod tests {
 
     #[test]
     fn device_normalization_rejects_float_only_processors() {
-        let mut info = llama4_info();
-        let processor = Arc::clone(&info.image.as_ref().unwrap().processor);
-        let error = info.set_mm_device_do_normalize(true).unwrap_err();
+        let info = llama4_info();
+        let error = info.validate_mm_device_do_normalize().unwrap_err();
 
         assert!(matches!(
             error,
             Error::Multimodal(message)
                 if message.contains("does not support device normalization for image inputs")
                     && message.contains("does not emit raw pixel bytes")
-        ));
-        assert!(Arc::ptr_eq(
-            &processor,
-            &info.image.as_ref().unwrap().processor
         ));
     }
 
@@ -2557,7 +2504,12 @@ mod tests {
             2.0,
         ));
         let prepared = info
-            .prepare_videos(vec![clip], vec![None], ModelDtype::Float32, None)
+            .prepare_videos(
+                vec![clip],
+                vec![None],
+                TensorEncoding::float(ModelDtype::Float32),
+                None,
+            )
             .await
             .unwrap();
         let token_ids =
@@ -2748,7 +2700,12 @@ mod tests {
         );
 
         let error = info
-            .prepare_videos(Vec::new(), Vec::new(), ModelDtype::Float32, None)
+            .prepare_videos(
+                Vec::new(),
+                Vec::new(),
+                TensorEncoding::float(ModelDtype::Float32),
+                None,
+            )
             .await
             .err()
             .expect("video input should be rejected");
@@ -3242,7 +3199,13 @@ mod tests {
         tokens.extend([HY4_IMAGE_START_ID, HY4_IMAGE_TOKEN_ID, HY4_IMAGE_END_ID]);
 
         let features = info
-            .prepare_multimodal(vec![media], &mut tokens, ModelDtype::Float32, None, None)
+            .prepare_multimodal(
+                vec![media],
+                &mut tokens,
+                TensorEncoding::float(ModelDtype::Float32),
+                None,
+                None,
+            )
             .await
             .unwrap();
 
@@ -3364,7 +3327,12 @@ mod tests {
             2.0,
         ));
         let prepared = info
-            .prepare_videos(vec![clip], vec![None], ModelDtype::Float32, None)
+            .prepare_videos(
+                vec![clip],
+                vec![None],
+                TensorEncoding::float(ModelDtype::Float32),
+                None,
+            )
             .await
             .unwrap();
 

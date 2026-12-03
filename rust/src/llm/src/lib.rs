@@ -180,7 +180,7 @@ impl EngineCoreLlm {
         let info = LlmInfo {
             max_model_len: client.max_model_len(),
             model_dtype: Some(client.model_dtype()),
-            mm_device_do_normalize: client.mm_device_do_normalize(),
+            mm_device_do_normalize: client.ready_response().mm_device_do_normalize,
             supports_lora: client.ready_response().supports_lora,
             allow_missing_mm_embeddings: client.ready_response().allow_missing_mm_embeddings,
             is_kv_consumer: client.ready_response().is_kv_consumer,

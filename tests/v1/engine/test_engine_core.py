@@ -856,8 +856,12 @@ def test_ready_response_mm_device_do_normalize_from_config(
         enforce_eager=True,
         mm_device_do_normalize=requested,
     ).create_engine_config()
+    proc = MagicMock()
+    proc.vllm_config = vllm_config
+    proc.scheduler = MagicMock()
 
-    assert EngineCoreProc._get_mm_device_do_normalize(vllm_config) is expected
+    response = EngineCoreProc._make_ready_response(proc)
+    assert response.mm_device_do_normalize is expected
 
 
 def _pausable_engine_core_proc() -> tuple[EngineCoreProc, MagicMock]:

@@ -45,9 +45,12 @@ impl MultimodalModelInfo {
             async |misses| {
                 let (clips, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
                 let preprocessed = self.preprocess_audios(support, &clips).await?;
-                support
-                    .spec
-                    .build_batch(&self.context, preprocessed, hashes, ModelDtype::Float32)
+                support.spec.build_batch(
+                    &self.context,
+                    preprocessed,
+                    hashes,
+                    super::tensor::TensorEncoding::float(ModelDtype::Float32),
+                )
             },
         )
         .await
@@ -243,7 +246,7 @@ mod tests {
             &support.spec,
             preprocessed,
             vec!["<hash>".to_string()],
-            ModelDtype::Float32,
+            crate::multimodal::TensorEncoding::float(ModelDtype::Float32),
         )
         .unwrap()
         .pop()
@@ -287,7 +290,7 @@ mod tests {
         info.prepare_multimodal(
             parts,
             &mut vec![AUDIO_PAD_ID],
-            ModelDtype::Float32,
+            crate::multimodal::TensorEncoding::float(ModelDtype::Float32),
             None,
             None,
         )

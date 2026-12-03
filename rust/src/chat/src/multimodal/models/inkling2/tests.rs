@@ -78,7 +78,7 @@ async fn prepares_engine_inputs_like_python_processor() {
         .prepare_multimodal(
             vec![image.clone(), image],
             &mut tokens,
-            ModelDtype::BFloat16,
+            crate::multimodal::TensorEncoding::float(ModelDtype::BFloat16),
             None,
             None,
         )

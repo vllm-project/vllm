@@ -592,11 +592,6 @@ impl EngineCoreClient {
             .ready_response
     }
 
-    /// Return whether engines normalize multimodal encoder inputs on device.
-    pub fn mm_device_do_normalize(&self) -> bool {
-        self.ready_response().mm_device_do_normalize
-    }
-
     /// Whether every engine computes prompt logprobs. A request may go to any
     /// engine, so one engine without them (e.g. under
     /// `--kv-sharing-fast-prefill`) disables them for all.
