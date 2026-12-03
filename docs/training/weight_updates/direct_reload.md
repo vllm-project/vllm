@@ -39,8 +39,12 @@ vllm serve Qwen/Qwen3-30B-A3B --quantization fp8_per_block \
 | `--quantization` | Linear layers | MoE layers |
 | - | - | - |
 | `fp8_per_tensor`, `fp8_per_block`, `fp8_per_channel`, `mxfp8` | Supported | Supported |
-| `mxfp4` (`--quantization-config.moe mxfp4`) | Refused | Supported |
+| `mxfp4` (`--quantization-config.moe mxfp4`) | No (layerwise) | Supported |
 | `nvfp4_per_token` | Stay BF16 | Supported |
+
+`fp8_per_tensor` quantizes each shard of a merged layer (QKV, gate/up) as it
+arrives, then requantizes the layer to one scale, so its values differ slightly
+from the online method's single quantization of the merged weight.
 
 With NVFP4, the w1 and w3 (gate and up) weights of an expert share one global
 scale, so both must arrive in the same update (between one
