@@ -791,6 +791,68 @@ def test_capacity_wait_is_fifo_and_does_not_spend_transfer_timeout(monkeypatch):
         s.shutdown()
 
 
+def test_continuous_small_replacement_does_not_starve_large_waiter(monkeypatch):
+    # A 16-block region starts with eight 1-block owners, so a 12-block
+    # waiter cannot fit and becomes the FIFO head. Every finished small is
+    # immediately replaced by a newcomer that individually fits. Without
+    # the FIFO gate the newcomers would keep starting and the large read
+    # would never begin; with it the head starts on the fourth release.
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+
+    def req(name, blocks):
+        return _Request([_feature(name, blocks)], _params(name, blocks), name)
+
+    active = [req(f"seed{i}", 1) for i in range(8)]
+    large = req("large", 12)
+    try:
+        for owner in active:
+            assert not s.ensure_cache_available(owner, 0)
+            session._results.completed.add(owner.request_id)
+        s.build_connector_meta(scheduler_output=None)
+        assert not s.ensure_cache_available(large, 0)
+
+        queued = []
+        for replacements in range(1, 33):
+            incumbent = active.pop(0)
+            assert s.ensure_cache_available(incumbent, 0)
+            assert s.request_finished(incumbent) == (False, None)
+            assert not s.ensure_cache_available(large, 0)
+            if "large" in session.started:
+                # 16 blocks, 8 held, 12 needed: the fourth release admits it.
+                assert replacements == 4
+                break
+            newcomer = req(f"small{replacements}", 1)
+            assert not s.ensure_cache_available(newcomer, 0)
+            assert newcomer.request_id not in session.started
+            queued.append(newcomer)
+            s.build_connector_meta(scheduler_output=None)
+        else:
+            pytest.fail("large waiter never started under sustained replacement")
+
+        # Once the large request finishes and releases, smalls resume
+        # admission: the ones queued behind it in order, then fresh arrivals.
+        session._results.completed.add("large")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(large, 0)
+        assert s.request_finished(large) == (False, None)
+        for waiter in queued:
+            assert not s.ensure_cache_available(waiter, 0)
+            assert waiter.request_id in session.started
+        resumed = req("resumed", 1)
+        assert not s.ensure_cache_available(resumed, 0)
+        assert resumed.request_id in session.started
+        session._results.completed.add("resumed")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(resumed, 0)
+        assert s.take_unavailable_requests() == set()
+    finally:
+        s.shutdown()
+    assert not s._cache._reservations
+    assert not s._cache._reserved_missing_blocks
+
+
 def test_runner_hit_eviction_readmits_without_holding_partial_capacity(monkeypatch):
     s = _consumer_sched(monkeypatch)
     session = _FakeSession()
