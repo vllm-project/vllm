@@ -166,6 +166,9 @@ class ExpertTokensMetadata:
     rank_expert_offset: int | None = None
     expert_input_alignment: int | None = None
     """Alignment of input rows already grouped by expert, including padding."""
+    expert_input_ends: torch.Tensor | None = None
+    """[E] int32 end row of each expert's live rows in the aligned grouped
+    input (DeepGEMM's prefix-sum layout), when the producer already has it."""
 
     @staticmethod
     def make_from_list(
