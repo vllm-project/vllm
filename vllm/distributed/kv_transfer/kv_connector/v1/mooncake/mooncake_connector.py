@@ -645,6 +645,16 @@ def _get_tensor_dense_flag(tensor: torch.Tensor) -> bool | None:
     return None
 
 
+class MambaStateLayout(msgspec.Struct, frozen=True):
+    shapes: tuple[tuple[int, ...], ...]
+    dtypes: tuple[str, ...]
+    alignment: int
+
+    @classmethod
+    def from_spec(cls, spec: MambaSpec) -> "MambaStateLayout":
+        return cls(spec.shapes, tuple(map(str, spec.dtypes)), spec.state_alignment)
+
+
 class MooncakeXferMetadata(
     msgspec.Struct,
     omit_defaults=True,  # type: ignore[call-arg]
@@ -671,6 +681,10 @@ class MooncakeXferMetadata(
     # 0 means the peer sends the layout on every pull.
     layout_id: int = 0
     requires_draft_context_kv: bool = False
+    # Older peers only describe the padded page, not the states inside it.
+    mamba_state_layouts: dict[str, MambaStateLayout] = msgspec.field(
+        default_factory=dict
+    )
 
 
 class MooncakeXferResponseStatus(IntEnum):
@@ -3250,6 +3264,21 @@ class MooncakeConnectorWorker:
         if meta.requires_draft_context_kv and not self.projects_draft_context_kv:
             msg = "Missing draft context KV. Configure the same drafter on prefill."
             return [], [], msg
+        # Validate before consulting the address/length cache: two different
+        # state layouts can occupy exactly the same padded page.
+        if self.tp_size == meta.remote_tp_size:
+            for name, remote_layout in meta.mamba_state_layouts.items():
+                spec = self._layer_specs.get(name)
+                if not isinstance(spec, MambaSpec):
+                    continue
+                local_layout = MambaStateLayout.from_spec(spec)
+                if local_layout != remote_layout:
+                    msg = (
+                        f"Mooncake Mamba state layout mismatch for {name}: "
+                        f"prefill={local_layout}, decode={remote_layout}. "
+                        "Check speculative decoding settings on both peers."
+                    )
+                    return [], [], msg
         cache_key = (
             meta.remote_hostname,
             meta.remote_port,
@@ -3461,6 +3490,11 @@ class MooncakeConnectorWorker:
             ],
             registered_row_offsets=self.region_row_offsets,
             requires_draft_context_kv=self.projects_draft_context_kv,
+            mamba_state_layouts={
+                name: MambaStateLayout.from_spec(spec)
+                for name in self.registered_layer_names
+                if isinstance(spec := self._layer_specs.get(name), MambaSpec)
+            },
         )
 
     def _validate_head_resharding_layout(

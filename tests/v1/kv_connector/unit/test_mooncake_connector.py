@@ -66,6 +66,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     KVCacheLayout,
+    MambaSpec,
     MLAAttentionSpec,
 )
 from vllm.v1.request import RequestStatus
@@ -3132,6 +3133,61 @@ def test_pp_mismatch_rejects_opaque_row_in_both_directions():
     # Hetero PP with page-contiguous views is not this rejection.
     assert not _pp_mismatch_hides_packed_layers(
         2, 1, local_has_opaque_row=False, **page_view
+    )
+
+
+def test_mamba_handshake_checks_layout_inside_padded_pages():
+    name = "model.layers.0.linear_attn"
+
+    def make_peer(width, dtype=torch.float16, alignment=1, role="kv_consumer"):
+        spec = MambaSpec(
+            block_size=16,
+            shapes=((8, width), (8, 8)),
+            dtypes=(dtype, torch.float32),
+            state_alignment=alignment,
+            page_size_padded=1024,
+        )
+        config = KVCacheConfig(
+            num_blocks=4,
+            kv_cache_tensors=[],
+            kv_cache_groups=[make_kv_cache_group([name], spec)],
+        )
+        with mooncake_register_worker(config, kv_role=role) as (worker, _):
+            worker.register_kv_caches({name: torch.zeros((4, 1024), dtype=torch.uint8)})
+        return worker
+
+    producer = make_peer(3, role="kv_producer")
+    consumer = make_peer(3)
+    meta = consumer._build_pull_metadata({}, include_layout=True)
+
+    # Exercise the actual wire types and prime the successful layout cache.
+    def roundtrip(message):
+        return msgspec.msgpack.decode(
+            msgspec.msgpack.encode(message), type=MooncakeXferMetadata
+        )
+
+    assert producer._prepare_transfer_regions(roundtrip(meta))[2] is None
+    for peer in (
+        make_peer(7),
+        make_peer(3, torch.bfloat16),
+        make_peer(3, alignment=32),
+    ):
+        other = peer._build_pull_metadata({}, include_layout=True)
+        error = producer._prepare_transfer_regions(roundtrip(other))[2]
+        assert error is not None and name in error and "Mamba" in error
+        # Reuse addresses and lengths to catch stale success from the cache.
+        changed = msgspec.structs.replace(
+            meta, mamba_state_layouts=other.mamba_state_layouts
+        )
+        error = producer._prepare_transfer_regions(roundtrip(changed))[2]
+        assert error is not None and name in error and "Mamba" in error
+
+    wire = msgspec.msgpack.decode(msgspec.msgpack.encode(meta))
+    del wire["mamba_state_layouts"]
+    assert producer._prepare_transfer_regions(roundtrip(wire))[2] is None
+    short = consumer._build_pull_metadata({}, include_layout=False)
+    assert "mamba_state_layouts" not in msgspec.msgpack.decode(
+        msgspec.msgpack.encode(short)
     )
 
 
