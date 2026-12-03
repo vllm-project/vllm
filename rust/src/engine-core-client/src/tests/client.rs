@@ -4559,6 +4559,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     legacy_ready.as_object_mut().unwrap().remove("effective_attention_block_size");
     legacy_ready.as_object_mut().unwrap().remove("supports_prompt_logprobs");
     legacy_ready.as_object_mut().unwrap().remove("allow_missing_mm_embeddings");
+    legacy_ready.as_object_mut().unwrap().remove("is_kv_producer");
     legacy_ready.as_object_mut().unwrap().remove("is_kv_consumer");
     legacy_ready.as_object_mut().unwrap().remove("writes_aux_objects");
     legacy_ready.as_object_mut().unwrap().remove("max_mm_embeds_per_request");
@@ -4570,6 +4571,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(legacy_ready.effective_attention_block_size.is_none());
     assert!(legacy_ready.supports_prompt_logprobs);
     assert!(!legacy_ready.allow_missing_mm_embeddings);
+    assert!(!legacy_ready.is_kv_producer);
     assert!(!legacy_ready.is_kv_consumer);
     assert!(!legacy_ready.writes_aux_objects);
     assert!(legacy_ready.max_mm_embeds_per_request.is_none());
@@ -4590,6 +4592,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(ready_response.enable_expert_parallel);
     assert!(!ready_response.supports_prompt_logprobs);
     assert!(ready_response.allow_missing_mm_embeddings);
+    assert!(ready_response.is_kv_producer);
     assert!(ready_response.is_kv_consumer);
     assert!(ready_response.writes_aux_objects);
     assert_eq!(ready_response.max_mm_embeds_per_request, Some(16384));
