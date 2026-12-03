@@ -800,12 +800,18 @@ steps:
   - vllm/models/deepseek_v41/attention.py
   - vllm/models/deepseek_v41/common/
   - vllm/models/deepseek_v41/quant_config.py
+  - vllm/model_executor/layers/sparse_attn_indexer.py
   - tests/models/deepseek_v41/
   working_dir: "/vllm-workspace/"
   commands:
   # The SM80 kernels need SM80 or newer and run here; the eight-GPU all-reduce
   # and rank-major all-gather tests are SM80-only and skip.
-  - pytest -v -s tests/models/deepseek_v41/nvidia/specialized_decode/ampere tests/models/deepseek_v41/nvidia/specialized_decode/hopper tests/models/deepseek_v41/nvidia/specialized_decode/test_metadata_graph_state.py
+  - >-
+    pytest -v -s
+    tests/models/deepseek_v41/nvidia/specialized_decode/ampere
+    tests/models/deepseek_v41/nvidia/specialized_decode/hopper
+    tests/models/deepseek_v41/nvidia/specialized_decode/test_metadata_graph_state.py
+    tests/models/deepseek_v41/nvidia/specialized_decode/test_platform_decode.py
   - pytest -v -s tests/models/deepseek_v41/nvidia/test_mhc_dispatch.py tests/models/deepseek_v41/nvidia/test_mxfp4_marlin_padding.py tests/models/deepseek_v41/nvidia/test_quantization.py tests/models/deepseek_v41/test_quant_config.py
 
 - label: ":nvidia: (B200) Mistral Large 4"

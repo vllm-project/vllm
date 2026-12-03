@@ -82,13 +82,15 @@ SM90_MHC_ALL_REDUCE_MAX_TOKENS = 12
 @cache
 def ampere_mhc_max_tokens() -> int:
     """The most rows an mHC boundary takes the SM80 CuTe DSL kernels for:
-    all of them on SM80, small decode batches on SM90, none elsewhere."""
+    all of them on SM80, small decode batches on SM90, none elsewhere, and
+    none without the specialized decode (`is_ampere`, `is_hopper`)."""
     # Imported here: the specialized_decode package imports this module.
     from ..specialized_decode.ampere import is_ampere
+    from ..specialized_decode.hopper import is_hopper
 
     if is_ampere():
         return AMPERE_MHC_MAX_TOKENS
-    if current_platform.is_cuda() and current_platform.is_device_capability(90):
+    if is_hopper():
         return SM90_MHC_MAX_TOKENS
     return 0
 
@@ -311,12 +313,15 @@ def mhc_pre_delayed_ampere(
 
 def supports_mhc_all_reduce(vllm_config: VllmConfig) -> bool:
     """Whether the mHC boundaries fuse the TP all-reduce (`AllReduceMHC`):
-    at TP4 on SM100, whose overlap path it serves, and at TP8 on SM90, where
-    the boundaries of the SM80 kernels' path take it; both need NVLink
-    multicast."""
+    at TP4 on SM100, whose overlap path it serves, and at TP8 on SM90 with
+    the specialized decode (`is_hopper`), where the boundaries of the SM80
+    kernels' path take it; both need NVLink multicast."""
+    # Imported here: the specialized_decode package imports this module.
+    from ..specialized_decode.hopper import is_hopper
+
     parallel = vllm_config.parallel_config
     config = vllm_config.model_config.hf_config
-    if current_platform.is_device_capability(90):
+    if is_hopper():
         tp_size = 8
     elif current_platform.is_device_capability_family(100):
         tp_size = 4
@@ -329,8 +334,13 @@ def supports_mhc_all_reduce(vllm_config: VllmConfig) -> bool:
         or config.hc_mult != 4
     ):
         return False
-    # The custom all-reduce's MNNVL buffers succeed exactly when NVLink
-    # multicast does, which the fused kernel's own mailbox needs too.
+    return nvlink_multicast()
+
+
+def nvlink_multicast() -> bool:
+    """Whether this rank's custom all-reduce set up NVLink multicast: its
+    MNNVL buffers succeed exactly when multicast does, which the fused
+    all-reduce's own mailbox needs too. Rank-local."""
     comm = cast("CudaCommunicator", get_tp_group().device_communicator).ca_comm
     return comm is not None and bool(comm.mnnvl_lamport_ag_multicast_ptr)
 

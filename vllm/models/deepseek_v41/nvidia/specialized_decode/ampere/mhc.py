@@ -87,7 +87,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from vllm.models.common.ops.moe_tail_fusion.primitives import current_cu_stream
 
-from . import is_ampere
+from . import on_sm80
 from .codecs import f32_from_bits, store_u32
 
 # Residual streams and the projection's mixes: pre (4), post (4), comb (16).
@@ -1480,7 +1480,7 @@ def _uses_mma(streams: int, hidden: int) -> bool:
     layer's broadcast embedding), other widths and SM90 project on CUDA
     cores: on H100 at TP8 with five draft tokens the tensor-core kernel made
     the decode step 1.7% slower at 6 rows and 0.5-0.7% faster at 24 and 48."""
-    return streams == HC and hidden % MMA_SLICE == 0 and is_ampere()
+    return streams == HC and hidden % MMA_SLICE == 0 and on_sm80()
 
 
 def supports(rows: int, hidden: int, hc_mult: int) -> bool:

@@ -635,6 +635,9 @@ class AmpereIndexerCache(DeepseekV4IndexerCache):
 class AmpereSparseAttnIndexer(SparseAttnIndexer):
     """The stock indexer layer on the SM80 indexer op."""
 
+    # The SM80 op scores with its own kernels; no DeepGEMM build runs on SM80.
+    requires_deep_gemm: ClassVar[bool] = False
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         if self.dcp_world_size > 1 or self.use_pcp:

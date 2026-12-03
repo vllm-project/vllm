@@ -203,9 +203,12 @@ def _worker(rank: int, port: str, skip_path: str) -> None:
     from tests.utils import init_test_distributed_environment
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.distributed import cleanup_dist_env_and_memory, get_tp_group
+    from vllm.models.deepseek_v41.nvidia import specialized_decode
     from vllm.models.deepseek_v41.nvidia.ops import mhc
 
     torch.accelerator.set_device_index(rank)
+    # The fused all-reduce at TP8 belongs to the SM90 specialized decode.
+    specialized_decode.set_platform_decode(True)
     with set_current_vllm_config(VllmConfig()), torch.inference_mode():
         init_test_distributed_environment(TP, 1, rank, port, local_rank=rank)
         config = SimpleNamespace(
