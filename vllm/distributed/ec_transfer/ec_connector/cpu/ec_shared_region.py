@@ -187,7 +187,7 @@ class ECSharedRegion:
         if self._is_pinned:
             result = torch.cuda.cudart().cudaHostUnregister(self._blocks_ptr)
             if result.value != 0:
-                logger.warning("cudaHostUnregister failed (code=%d)", result)
+                logger.warning("cudaHostUnregister failed (code=%d)", result.value)
             self._is_pinned = False
         if hasattr(self, "blocks"):
             del self.blocks
