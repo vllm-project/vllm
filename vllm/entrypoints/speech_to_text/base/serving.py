@@ -160,6 +160,39 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         model_cls = get_model_cls(self.model_config)
         return cast(type[SupportsTranscription], model_cls)
 
+    @cached_property
+    def _no_speech_scoring_tokens(self) -> tuple[int, int] | None:
+        if (
+            self.model_config.logprobs_mode != "raw_logprobs"
+            or self.engine_client.vllm_config.cache_config.kv_sharing_fast_prefill
+        ):
+            return None
+        return self.model_cls.get_no_speech_scoring_tokens(self.tokenizer)
+
+    def _with_no_speech_scoring(
+        self, params: SamplingParams, engine_input: EngineInput
+    ) -> SamplingParams:
+        tokens = self._no_speech_scoring_tokens
+        if tokens is None or engine_input["type"] != "enc_dec":
+            return params
+        anchor_id, no_speech_id = tokens
+        prompt_ids = engine_input["decoder_prompt"]["prompt_token_ids"]
+        try:
+            anchor_index = prompt_ids.index(anchor_id)
+        except ValueError:
+            return params
+        if anchor_index == len(prompt_ids) - 1:
+            return params
+
+        # Score the token only at the anchor, before decoding applies any masks.
+        ids = np.full((len(prompt_ids) - anchor_index - 1, 1), -1, dtype=np.int32)
+        ids[0, 0] = no_speech_id
+        params = params.clone()
+        params.prompt_logprob_start = anchor_index
+        params.prompt_logprob_token_ids = ids
+        params.skip_reading_prefix_cache = True
+        return params
+
     def shutdown(self) -> None:
         self._preprocess_executor.shutdown(wait=False)
 
@@ -369,6 +402,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         request: SpeechToTextRequest,
         segment_class: type[SpeechToTextSegment],
         start_time: float = 0,
+        no_speech_prob: float | None = None,
     ) -> list[SpeechToTextSegment]:
         """Convert tokens to verbose segments.
 
@@ -377,8 +411,6 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         If the tokens do not include timestamp information,
         the segments may not be generated correctly.
 
-        Note: No_speech_prob field is not supported
-        in this implementation and will be None. See docs for details.
         """
         BASE_OFFSET = 0.02
         init_token = self.tokenizer.encode("<|0.00|>", add_special_tokens=False)[0]
@@ -420,6 +452,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                         / len(zlib.compress(text_bytes)),
                         tokens=sliced_timestamp_tokens[1:-1],
                         avg_logprob=avg_logprob / (idx - last_timestamp_start),
+                        no_speech_prob=no_speech_prob,
                     ),
                 )
                 segments.append(casting_segment)
@@ -571,9 +604,14 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                         data_parallel_rank=data_parallel_rank,
                     )
                 else:
+                    chunk_params = sampling_params
+                    if request.response_format == "verbose_json":
+                        chunk_params = self._with_no_speech_scoring(
+                            sampling_params, engine_input
+                        )
                     generator = self.engine_client.generate(
                         engine_input,
-                        sampling_params,
+                        chunk_params,
                         request_id_item,
                         lora_request=lora_request,
                         trace_headers=trace_headers,
@@ -629,12 +667,18 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 start_time = chunk_start_offsets[idx]
                 if request.response_format == "verbose_json":
                     assert op.outputs[0].logprobs
+                    no_speech_scores = op.prompt_token_id_logprobs
                     segments: list[SpeechToTextSegment] = self._get_verbose_segments(
                         tokens=tuple(op.outputs[0].token_ids),
                         segment_class=segment_class,
                         request=request,
                         start_time=start_time,
                         log_probs=op.outputs[0].logprobs,
+                        no_speech_prob=(
+                            math.exp(float(no_speech_scores[0, 0]))
+                            if no_speech_scores is not None
+                            else None
+                        ),
                     )
 
                     chunk_segment_parts[idx].extend(segments)
