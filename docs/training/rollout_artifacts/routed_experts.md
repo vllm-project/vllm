@@ -65,7 +65,7 @@ Per-request, default `0`: drops the first N prompt-token rows (e.g. routing alre
 
 The aux output connector (`vllm/distributed/aux_output_connector/`) stores routing rows per engine, keyed by KV block hash, in the host memory of the engine's first tensor-parallel worker. Each row exists once, in the engine that computed it; inline rows need no separate object store. Every data-parallel rank is a separate engine with its own rows.
 
-The scheduler holds the rows of every block it keeps in the GPU prefix cache, and, when a KV connector is configured, of blocks the connector may load back, up to the store capacity. It reuses a cached block only while it holds that block's rows and otherwise computes the block again, producing new rows. Positions before `routed_experts_prompt_start` need no rows: a request reuses cached KV up to that position even when their rows are gone.
+The scheduler holds the rows of every block it keeps in the GPU prefix cache, and, when a KV connector is configured, of blocks the connector may load back, up to the store capacity. It reuses a cached block only while it holds that block's rows and otherwise computes the block again, producing new rows. Positions before `routed_experts_prompt_start` need no rows: a request reuses cached KV up to that position even when their rows are gone. A KV connector hit that reaches past `routed_experts_prompt_start` is refused as a whole unless the engine holds the rows of every block it would load, and the engine logs a warning the first time this happens. To keep such hits, set `routed_experts_prompt_start` to the number of tokens whose rows the client already holds, or size `max_bytes` for the connector tier (see [Sizing `max_bytes`](#sizing-max_bytes)).
 
 ## Replica affinity
 
