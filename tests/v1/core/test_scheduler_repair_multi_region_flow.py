@@ -140,5 +140,6 @@ def test_regions_run_in_order_and_the_gap_is_never_recomputed():
     out = scheduler.schedule()
     assert out.repair_works is None
     assert scheduled_window(out, x) == (EXTENT, 3328)
-    assert out.num_scheduled_tokens[c.request_id] == BUDGET - (3328 - EXTENT)
+    # C gets the free budget beside X's suffix and the two decode rows.
+    assert out.num_scheduled_tokens[c.request_id] == BUDGET - (3328 - EXTENT) - 2
     assert x.request_id in out.rewound_req_ids
