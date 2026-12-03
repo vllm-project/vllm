@@ -825,7 +825,7 @@ def test_timed_out_load_holds_chunks_until_abort_ack(monkeypatch):
     monkeypatch.setattr(client_module.time, "monotonic", lambda: now[0])
     peer = "10.0.0.1:8000"
     p2p_tier = _make_manager()
-    p2p_tier._control = SimpleNamespace(poll=lambda: [])  # type: ignore[assignment]
+    p2p_tier._control = SimpleNamespace(poll=lambda: [])
     region = _mock_mmap_region(4)
     primary = CPUPrimaryTierOffloadingManager(num_chunks=4, mmap_region=region)
     tiering = TieringOffloadingManager(
@@ -933,6 +933,19 @@ class TestOnRequestFinished:
         ctx = _req_context(kv_params=_remote_prefiller_kv_params(kv_request_id="req-1"))
         mgr.on_request_finished(ctx)
         assert session.finishes == ["req-1"]
+        assert session.notify_finishes == ["req-1"]
+
+    def test_decoder_with_submitted_fetch_does_not_send_another_terminal(self):
+        mgr = _make_manager()
+        peer_id = "10.0.0.1:8000"
+        session = _FakeSession(peer_id=peer_id)
+        mgr._sessions[peer_id] = session
+        ctx = _req_context(kv_params=_remote_prefiller_kv_params(kv_request_id="req-1"))
+        job = _job_metadata(1, kv_params=ctx.kv_transfer_params)
+        mgr.submit_load(job)
+        mgr.on_request_finished(job.req_context)
+        assert session.finishes == ["req-1"]
+        assert not session.notify_finishes
 
     def test_p2p_consumer_side_calls_session_finish_request(self):
         """Symmetric-P2P consumer finish (`remote_kv_source` set) routes via peer_id
@@ -945,6 +958,7 @@ class TestOnRequestFinished:
         ctx = _req_context(kv_params=_remote_kv_source_kv_params(kv_request_id="req-1"))
         mgr.on_request_finished(ctx)
         assert session.finishes == ["req-1"]
+        assert not session.notify_finishes
 
     def test_prefiller_bound_id_routes_via_kv_to_session(self):
         """Prefiller-side finish for an id whose session is already bound
@@ -1072,6 +1086,7 @@ class _FakeSession:
         self.stores_added: list[tuple[str, list, object, int]] = []
         self.attached: list[object] = []
         self.finishes: list[str] = []
+        self.notify_finishes: list[str] = []
         self.demand_reports: list[object] = []
         self.last_activity_at: float = (
             last_activity_at if last_activity_at is not None else time.monotonic()
@@ -1113,8 +1128,10 @@ class _FakeSession:
         self.attached.append(conn)
         self.connected = True
 
-    def finish_request(self, kv_request_id):
+    def finish_request(self, kv_request_id, *, notify_peer=False):
         self.finishes.append(kv_request_id)
+        if notify_peer:
+            self.notify_finishes.append(kv_request_id)
 
     def abort_loads(self):
         pass
@@ -1326,6 +1343,7 @@ class TestHasPendingWork:
 
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
             OffloadingConnectorScheduler,
+            _ManagerResults,
         )
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
             OffloadingConnector,
@@ -1352,6 +1370,11 @@ class TestHasPendingWork:
             connector_scheduler.manager = manager
             connector_scheduler._job_statuses = {}
             connector_scheduler._reset_fence = {}
+            connector_scheduler._manager_results = _ManagerResults(
+                pending=manager.on_schedule_end(
+                    ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+                )
+            )
             connector = object.__new__(OffloadingConnector)
             connector.connector_scheduler = connector_scheduler
             scheduler = object.__new__(Scheduler)
@@ -1383,6 +1406,7 @@ class TestHasPendingWork:
 
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
             OffloadingConnectorScheduler,
+            _ManagerResults,
         )
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
             OffloadingConnector,
@@ -1411,6 +1435,11 @@ class TestHasPendingWork:
             connector_scheduler.manager = manager
             connector_scheduler._job_statuses = {}
             connector_scheduler._reset_fence = {}
+            connector_scheduler._manager_results = _ManagerResults(
+                pending=manager.on_schedule_end(
+                    ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+                )
+            )
             connector = object.__new__(OffloadingConnector)
             connector.connector_scheduler = connector_scheduler
             scheduler = object.__new__(Scheduler)
@@ -1789,7 +1818,7 @@ class TestBidirectionalManager:
         assert "B:2" not in mgr_a._data._remote_peers  # type: ignore[attr-defined]  # _FakeData
 
         # A replacement session must not restart the expired request's probes.
-        mgr_a._sessions["B:2"] = _FakeSession(peer_id="B:2")  # type: ignore[assignment]
+        mgr_a._sessions["B:2"] = _FakeSession(peer_id="B:2")
         assert mgr_a.lookup(b"key", ctx) == LookupResult.MISS
         mgr_a.on_request_finished(ctx)
         assert "req-1" not in mgr_a._failed_req_ids
@@ -2282,7 +2311,7 @@ class TestPollOnce:
         mgr = _make_manager()
         peer = "10.0.0.2:9000"
         release = threading.Event()
-        mgr._sessions[peer] = _FakeSession(  # type: ignore[assignment]
+        mgr._sessions[peer] = _FakeSession(
             peer_id=peer,
             loads=[
                 LoadResult(
@@ -2298,7 +2327,7 @@ class TestPollOnce:
             def poll(self_inner):
                 return []
 
-        mgr._control = _Ctrl()  # type: ignore[assignment]
+        mgr._control = _Ctrl()
         mgr._poll_once()
 
         (result,) = mgr._finished_jobs
@@ -2748,8 +2777,8 @@ class TestSessionCapLimit:
             def remove_remote_peer(self, pid):
                 pass
 
-        mgr._control = FakeControl()  # type: ignore[assignment]
-        mgr._data = FakeData()  # type: ignore[assignment]
+        mgr._control = FakeControl()
+        mgr._data = FakeData()
         return mgr, created
 
     def test_outbound_rejected_at_capacity(self, monkeypatch):
@@ -2759,8 +2788,8 @@ class TestSessionCapLimit:
         vllm.envs.__dict__.pop("VLLM_P2P_MAX_PEERS", None)
 
         mgr, created = self._make_with_control()
-        mgr._sessions["peer-a:1"] = _FakeSession(peer_id="peer-a:1")  # type: ignore[assignment]
-        mgr._sessions["peer-b:2"] = _FakeSession(peer_id="peer-b:2")  # type: ignore[assignment]
+        mgr._sessions["peer-a:1"] = _FakeSession(peer_id="peer-a:1")
+        mgr._sessions["peer-b:2"] = _FakeSession(peer_id="peer-b:2")
 
         result = mgr._get_or_create_session("peer-c:3")
         assert result is None
@@ -2774,7 +2803,7 @@ class TestSessionCapLimit:
         vllm.envs.__dict__.pop("VLLM_P2P_MAX_PEERS", None)
 
         mgr, _ = self._make_with_control()
-        mgr._sessions["existing:1"] = _FakeSession(peer_id="existing:1")  # type: ignore[assignment]
+        mgr._sessions["existing:1"] = _FakeSession(peer_id="existing:1")
 
         ctx = _req_context(
             kv_params=_remote_prefiller_kv_params(
@@ -2791,7 +2820,7 @@ class TestSessionCapLimit:
         vllm.envs.__dict__.pop("VLLM_P2P_MAX_PEERS", None)
 
         mgr, _ = self._make_with_control()
-        mgr._sessions["existing:1"] = _FakeSession(peer_id="existing:1")  # type: ignore[assignment]
+        mgr._sessions["existing:1"] = _FakeSession(peer_id="existing:1")
 
         conn = _RecordingConn("new-peer:2")
         mgr._accept_new_peers([conn])
@@ -2806,7 +2835,7 @@ class TestSessionCapLimit:
 
         mgr, _ = self._make_with_control()
         existing = _FakeSession(peer_id="existing:1")
-        mgr._sessions["existing:1"] = existing  # type: ignore[assignment]
+        mgr._sessions["existing:1"] = existing
 
         result = mgr._get_or_create_session("existing:1")
         assert result is existing
@@ -2828,7 +2857,7 @@ class TestGetOrCreateSessionErrorBoundary:
             def poll(self):
                 return []
 
-        mgr._control = FailingControl()  # type: ignore[assignment]
+        mgr._control = FailingControl()
         result = mgr._get_or_create_session("bad:1")
         assert result is None
         assert "bad:1" not in mgr._sessions
@@ -2861,8 +2890,8 @@ class TestGetOrCreateSessionErrorBoundary:
             def get_agent_metadata(self):
                 return b"meta"
 
-        mgr._control = Control()  # type: ignore[assignment]
-        mgr._data = FakeData()  # type: ignore[assignment]
+        mgr._control = Control()
+        mgr._data = FakeData()
         result = mgr._get_or_create_session("bad:2")
         assert result is None
         assert "bad:2" not in mgr._sessions
@@ -2887,8 +2916,8 @@ class TestIdleSessionEviction:
             def remove_remote_peer(self, pid):
                 pass
 
-        mgr._control = FakeControl()  # type: ignore[assignment]
-        mgr._data = FakeData()  # type: ignore[assignment]
+        mgr._control = FakeControl()
+        mgr._data = FakeData()
         return mgr
 
     def test_idle_session_evicted(self, monkeypatch):
@@ -2904,7 +2933,7 @@ class TestIdleSessionEviction:
             peer_id="idle:1",
             last_activity_at=time.monotonic() - 20,
         )
-        mgr._sessions["idle:1"] = idle_session  # type: ignore[assignment]
+        mgr._sessions["idle:1"] = idle_session
 
         mgr._reap_idle_sessions()
         assert "idle:1" not in mgr._sessions
@@ -2921,7 +2950,7 @@ class TestIdleSessionEviction:
             peer_id="idle:1",
             last_activity_at=time.monotonic() - 20,
         )
-        mgr._sessions["idle:1"] = idle_session  # type: ignore[assignment]
+        mgr._sessions["idle:1"] = idle_session
 
         mgr._reap_idle_sessions()
         assert "idle:1" in mgr._sessions
@@ -2939,7 +2968,7 @@ class TestIdleSessionEviction:
             peer_id="active:1",
             last_activity_at=time.monotonic(),
         )
-        mgr._sessions["active:1"] = active  # type: ignore[assignment]
+        mgr._sessions["active:1"] = active
 
         mgr._reap_idle_sessions()
         assert "active:1" in mgr._sessions
@@ -2958,7 +2987,7 @@ class TestIdleSessionEviction:
             last_activity_at=time.monotonic() - 100,
         )
         busy._server._inflight[1] = object()
-        mgr._sessions["busy:1"] = busy  # type: ignore[assignment]
+        mgr._sessions["busy:1"] = busy
 
         mgr._reap_idle_sessions()
         assert "busy:1" in mgr._sessions
@@ -2974,7 +3003,7 @@ class TestIdleSessionEviction:
             peer_id="old:1",
             last_activity_at=time.monotonic() - 999999,
         )
-        mgr._sessions["old:1"] = old  # type: ignore[assignment]
+        mgr._sessions["old:1"] = old
 
         mgr._reap_idle_sessions()
         assert "old:1" in mgr._sessions
@@ -3013,8 +3042,8 @@ class TestRetainedTransfers:
     def _reap(self, retained, close_stores=None):
         mgr = _make_manager()
         data = _RetiringFakeData()
-        mgr._data = data  # type: ignore[assignment]
-        mgr._sessions[self.PEER] = _FakeSession(  # type: ignore[assignment]
+        mgr._data = data
+        mgr._sessions[self.PEER] = _FakeSession(
             peer_id=self.PEER,
             alive=False,
             connected=True,
@@ -3070,8 +3099,8 @@ class TestRetainedTransfers:
         vllm.envs.__dict__.pop("VLLM_P2P_IDLE_TIMEOUT_S", None)
         vllm.envs.__dict__.pop("VLLM_P2P_MAX_PEERS", None)
         mgr = _make_manager()
-        mgr._data = _RetiringFakeData()  # type: ignore[assignment]
-        mgr._sessions[self.PEER] = _FakeSession(  # type: ignore[assignment]
+        mgr._data = _RetiringFakeData()
+        mgr._sessions[self.PEER] = _FakeSession(
             peer_id=self.PEER,
             last_activity_at=time.monotonic() - 20,
             close_retained={7: frozenset({1})},
@@ -3083,8 +3112,8 @@ class TestRetainedTransfers:
 
     def test_shutdown_fails_retained_jobs(self):
         mgr, _ = self._reap({7: frozenset({1})})
-        mgr._data = _ShutdownFakeData()  # type: ignore[assignment]
-        mgr._control = _ShutdownFakeControl()  # type: ignore[assignment]
+        mgr._data = _ShutdownFakeData()
+        mgr._control = _ShutdownFakeControl()
         mgr.shutdown()
         assert JobResult(job_id=1, success=False) in mgr._finished_jobs
         assert mgr._retained == {}
@@ -3098,7 +3127,7 @@ class TestRetainedTransfers:
             def connect(self, peer_id):
                 raise AssertionError("connect() while transfers are retained")
 
-        mgr._control = NoConnect()  # type: ignore[assignment]
+        mgr._control = NoConnect()
         assert mgr._get_or_create_session(self.PEER) is None
 
         data.stopped = [7]
@@ -3117,7 +3146,7 @@ class TestRetainedTransfers:
                 self.sent.append(msg)
 
         conn = Conn(self.PEER)
-        mgr._accept_new_peers([conn])  # type: ignore[list-item]
+        mgr._accept_new_peers([conn])
         assert conn.sent == [{TYPE_KEY: DisconnectMsg.TYPE}]
         assert conn.close_calls == 1
         assert self.PEER not in mgr._sessions
@@ -3134,14 +3163,14 @@ class TestRetainedTransfers:
         """reset_cache() asserts every job finished once drain_jobs()
         returns, so a retained transfer's store jobs must be settled."""
         mgr, data = self._reap({7: frozenset({1})})
-        mgr._control = _DrainCtrl()  # type: ignore[assignment]
+        mgr._control = _DrainCtrl()
         polls = [0]
 
         def poll_retired():
             polls[0] += 1
             return [7] if polls[0] == 3 else []
 
-        data.poll_retired = poll_retired  # type: ignore[method-assign]
+        data.poll_retired = poll_retired
         monkeypatch.setattr(manager_module.time, "sleep", lambda s: None)
         mgr.drain_jobs()
 
@@ -3168,7 +3197,7 @@ def test_reset_cache_aborts_load_from_silent_peer(monkeypatch):
 
     peer = "10.0.0.1:8000"
     p2p_tier = _make_manager()
-    p2p_tier._control = _DrainCtrl()  # type: ignore[assignment]
+    p2p_tier._control = _DrainCtrl()
     primary = CPUPrimaryTierOffloadingManager(
         num_chunks=4, mmap_region=_mock_mmap_region(4)
     )
@@ -3253,10 +3282,10 @@ class TestReconnectBackoff:
             def remove_remote_peer(self, pid):
                 pass
 
-        mgr._data = FakeData()  # type: ignore[assignment]
+        mgr._data = FakeData()
         session = _FakeSession(peer_id=self.PEER, alive=False, connected=True)
         session.data_plane_fault = fault
-        mgr._sessions[self.PEER] = session  # type: ignore[assignment]
+        mgr._sessions[self.PEER] = session
         mgr._reap_dead_sessions()
 
     def test_backoff_doubles_up_to_max(self):
@@ -3329,7 +3358,7 @@ class TestReconnectBackoff:
             def connect(self, peer_id):
                 raise AssertionError("connect() during reconnect backoff")
 
-        mgr._control = NoConnect()  # type: ignore[assignment]
+        mgr._control = NoConnect()
         assert mgr._get_or_create_session(self.PEER) is None
 
     def test_inbound_is_told_to_disconnect_during_backoff(self):
@@ -3968,3 +3997,60 @@ class TestNonDictRoleParamsRejected:
         result = mgr.on_new_request(ctx)
         assert result.policy is OffloadPolicy.CHUNK_LEVEL
         assert mgr.lookup(b"key", ctx) is LookupResult.MISS
+
+
+@pytest.mark.parametrize("park_before_finish", [False, True])
+def test_pd_terminal_rejects_late_stores(monkeypatch, lookup_clock, park_before_finish):
+    """A finished local-hit consumer must not pin later prefill chunks."""
+    controls = {}
+
+    def make_control(local_id, host, port):
+        controls[local_id] = _LoopbackControl(local_id)
+        return controls[local_id]
+
+    monkeypatch.setattr(manager_module, "ZmqTransport", make_control)
+    monkeypatch.setattr(
+        manager_module, "NixlTransport", lambda name, view, **kw: _FakeData(name)
+    )
+    init_none_hash(sha256)
+    spec = CPUOffloadingSpec(make_offloading_config())
+    consumer = P2PSecondaryTierManager(
+        spec, memoryview(bytearray(4096)), host="A", port=1
+    )
+    producer = P2PSecondaryTierManager(
+        spec, memoryview(bytearray(4096)), host="B", port=2
+    )
+    controls["A:1"].pair(controls["B:2"])
+
+    def poll():
+        results: list[JobResult] = []
+        for _ in range(4):
+            results.extend(producer.get_finished_jobs())
+            list(consumer.get_finished_jobs())
+        return results
+
+    try:
+        ctx = _req_context(_remote_prefiller_kv_params("B", 2, "local-hit"))
+        consumer.on_new_request(ctx)
+        poll()
+        if park_before_finish:
+            producer.submit_store(
+                _job_metadata(0, kv_params=_remote_decoder_kv_params("local-hit"))
+            )
+        consumer.on_request_finished(ctx)
+        assert poll() == ([JobResult(0, False)] if park_before_finish else [])
+        for job_id in (1, 2):
+            lookup_clock.now = float(job_id)
+            producer.submit_store(
+                _job_metadata(job_id, kv_params=_remote_decoder_kv_params("local-hit"))
+            )
+            assert poll() == [JobResult(job_id, False)]
+            assert "local-hit" not in producer._unbound_stores
+        producer.submit_store(
+            _job_metadata(3, kv_params=_remote_decoder_kv_params("other"))
+        )
+        assert poll() == []
+        assert "other" in producer._unbound_stores
+    finally:
+        consumer.shutdown()
+        producer.shutdown()

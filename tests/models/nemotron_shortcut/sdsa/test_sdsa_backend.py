@@ -95,7 +95,7 @@ class SdsaFixture:
     """One SDSA layer set up as a worker does, with `history`: 3 requests' keys and
     values at every position, and 7 spare pages per request, as next to Mamba."""
 
-    def __init__(self, config, sdsa_config=NVFP4_KEYS, slack=0) -> None:
+    def __init__(self, config, sdsa_config=NVFP4_KEYS, slack=0, lock=True) -> None:
         self.config, self.sdsa, self.slack = config, sdsa_config, slack
         heads = config.model_config.get_num_attention_heads(config.parallel_config)
         tokens = config.scheduler_config.max_num_batched_tokens
@@ -125,7 +125,7 @@ class SdsaFixture:
             k_cache = torch.zeros(pages, PAGE, key_bytes, dtype=torch.uint8)
             self.layer.indexer_cache.kv_cache = k_cache
             core = self.layer.core
-            if core.impl.fp8_kv:
+            if core.impl.fp8_kv:  # type: ignore[attr-defined]
                 for name, scale in (("_q", Q_SCALE), ("_k", K_SCALE), ("_v", V_SCALE)):
                     getattr(core, f"{name}_scale").fill_(scale)
                     setattr(core, f"{name}_scale_float", scale)
@@ -136,7 +136,9 @@ class SdsaFixture:
         self.builders = []
         for cache, name in zip((self.layer.indexer_cache, core), self.names):
             builder = cache.get_attn_backend().get_builder_cls()
-            spec = cache.get_kv_cache_config(config).spec
+            kv_cache_config = cache.get_kv_cache_config(config)
+            assert kv_cache_config is not None
+            spec = kv_cache_config.spec
             width = {"block_table_width": self.table.shape[1]}
             kwargs = width if builder.requires_block_table_width else {}
             self.builders.append(
@@ -144,7 +146,8 @@ class SdsaFixture:
             )
         with set_forward_context(None, config):  # the profiling run
             self.layer(*self.split_inputs(tokens))
-        current_workspace_manager().lock()
+        if lock:  # else the caller locks it, once every layer has profiled
+            current_workspace_manager().lock()
 
     def split_inputs(self, rows: int) -> list[torch.Tensor]:
         """The layer's inputs: indexer query and key, core query, key, value."""
@@ -232,7 +235,9 @@ class SdsaFixture:
         output is softmax attention over them."""
         rows, top_k, core = len(self.position), self.sdsa.top_k, self.layer.core
         selected = self.selected_positions(rows)
-        current_workspace_manager()._current_workspaces[0].fill_(0xA5)
+        workspace = current_workspace_manager()._current_workspaces[0]
+        assert workspace is not None
+        workspace.fill_(0xA5)
         counts = (self.position + 1).clamp(min=0, max=top_k)
         valid = torch.arange(top_k, device="cuda") < counts[:, None]
         assert torch.equal(selected >= 0, valid)
@@ -242,7 +247,8 @@ class SdsaFixture:
         keys_values = self.history[..., 128:].flatten(0, 1).float()
         query = inputs[2][:rows].float()
         tolerance = dict(rtol=0.02, atol=0.01)
-        if core.impl.fp8_kv:  # the layer rounds Q, K, V and P to E4M3
+        # The layer rounds Q, K, V and P to E4M3.
+        if core.impl.fp8_kv:  # type: ignore[attr-defined]
             kv_scale = torch.tensor([K_SCALE] * HEAD + [V_SCALE] * HEAD, device="cuda")
             keys_values = (keys_values / kv_scale).to(E4M3).float() * kv_scale
             query = (query / Q_SCALE).to(E4M3).float() * Q_SCALE
@@ -389,6 +395,64 @@ def test_selector_repairs_rows_that_miss(
     fixture.run([spec], indexer_query=0 if pattern == "ties" else 6)
 
 
+@pytest.mark.parametrize("indexer_dtype", ["nvfp4", "bf16"])
+@torch.inference_mode()
+def test_fused_selector_gathers_one_panel_at_a_time(
+    indexer_dtype, monkeypatch, workspace_init
+) -> None:
+    """The fused selector gathers the threshold samples of one panel's requests
+    at a time, into an arena sized for one panel, not for every request a step
+    can hold. With panels of one tile, the decode and prefill requests after
+    the first read samples gathered at the arena's first slot."""
+    for module in (prefill, sdsa.attention):
+        monkeypatch.setattr(module, "PANEL_ROWS", 128)
+    requested = []
+    layout = prefill._arena_layout
+
+    def spy(num_requests, *args):
+        requested.append(num_requests)
+        return layout(num_requests, *args)
+
+    for module in (prefill, sdsa.attention):
+        monkeypatch.setattr(module, "_arena_layout", spy)
+    config = SdsaConfig(
+        indexer_dtype=indexer_dtype,
+        decode_fused=True,
+        prefill_fused=True,
+        prefill_core="union",
+    )
+    fixture = SdsaFixture(worker_config(20, 20480, 307), config)
+    steps = [
+        BatchSpec([4097, 8193, 20000], [1, 1, 1]),
+        BatchSpec([9000, 5000, 20000], [129, 7, 171]),
+    ]
+    fixture.run(steps)
+    assert requested and max(requested) == 1
+
+
+@pytest.mark.parametrize("drafts", [0, 3])
+@torch.inference_mode()
+def test_dense_decode_scores_in_chunks(drafts, monkeypatch, workspace_init) -> None:
+    """The dense decode selector scores a rank's decode rows a chunk of whole
+    requests at a time when the workspace budget holds fewer rows than a step
+    has: here one request's rows, so each decode step runs one chunk per
+    request, and still matches the reference."""
+    context = 20480
+    monkeypatch.setattr(
+        sdsa.attention, "_DECODE_SCORE_BYTES", 4 * (1 + drafts) * context
+    )
+    config = SdsaConfig(indexer_dtype="nvfp4", decode_fused=False)
+    rows = 1 + drafts
+    worker = worker_config(20, context, 3 * rows + 300, drafts=drafts)
+    fixture = SdsaFixture(worker, config, slack=drafts)
+    assert fixture.layer.decode_scores[0][0] == rows
+    steps = [
+        BatchSpec([4097, 8193, 20000], [rows, rows, rows]),
+        BatchSpec([9000, 5000, 20000], [rows, rows, 300]),
+    ]
+    fixture.run(steps)
+
+
 @pytest.mark.parametrize("top_k", [2048, 512])
 @pytest.mark.parametrize(
     ("heads", "drafts", "route"),
@@ -430,7 +494,9 @@ def test_decode_cudagraph_replays_changed_metadata(
         with torch.cuda.stream(stream), forward:
             if index == 0:  # captures the graph
                 graph(*inputs)
-            output = graph(*inputs).clone()
+            output = graph(*inputs)
+            assert output is not None
+            output = output.clone()
         torch.cuda.current_stream().wait_stream(stream)
         fixture.check(inputs, output)
     graph.clear_graphs()
