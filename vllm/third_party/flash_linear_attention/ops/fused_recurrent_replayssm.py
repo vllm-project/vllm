@@ -54,7 +54,6 @@ def fused_recurrent_gated_delta_rule_replayssm_kernel(
     SOFTPLUS_THRESHOLD: tl.constexpr,
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
     DOT_INPUT_PRECISION: tl.constexpr,
-    LOW_RANK_READ: tl.constexpr,
 ):
     i_v = tl.program_id(0)
     i_n = tl.program_id(1)
@@ -103,14 +102,6 @@ def fused_recurrent_gated_delta_rule_replayssm_kernel(
     # Cached delta-rule update vectors d (K-independent), scaled by the replay decay.
     p_d_slot = d_cache + state_idx * stride_d_slot + i_hv * MAX_CACHE_LEN * V
     p_k_slot = k_cache + state_idx * stride_k_slot + i_h * MAX_CACHE_LEN * K
-    if not LOW_RANK_READ:
-        p_d_main = p_d_slot + (o_c[None, :] * V + o_v[:, None])
-        b_d_all = tl.load(
-            p_d_main, mask=mask_v[:, None] & cache_valid[None, :], other=0
-        ).to(tl.float32)
-        b_d_scaled_tc = (b_d_all * b_replay_decay[None, :]).to(
-            p_d_main.dtype.element_ty
-        )  # [BV, BC]
 
     # Current token value (for the delta-rule update).
     v_off = (2 * H * K) + i_hv * V + o_v
@@ -133,11 +124,10 @@ def fused_recurrent_gated_delta_rule_replayssm_kernel(
         q_rnorm = 1.0
         k_rnorm = 1.0
 
-    # Reconstruct the state from the checkpoint + cached (d, k) in K tiles and read
-    # it with the current q and k. K-tiling avoids holding a full [BV, BK] tile.
-    # LOW_RANK_READ never builds the state: S = T * S_0 + d_scaled . k_cache, so
-    # S q = T * (S_0 q) + d_scaled . (k_cache q), and likewise for k.
-    # Also append the current key chunk to the ring cache (non-flush only).
+    # Read the state with the current q and k without building it: with
+    # S = T * S_0 + d_scaled . k_cache, S q = T * (S_0 q) + d_scaled . (k_cache q),
+    # and likewise for k, in K tiles. Also append the current key chunk to the
+    # ring cache (non-flush only).
     b_state_q = tl.zeros([BV], dtype=tl.float32)
     b_state_k = tl.zeros([BV], dtype=tl.float32)
     b_cache_q = tl.zeros([BC], dtype=tl.float32)
@@ -161,7 +151,6 @@ def fused_recurrent_gated_delta_rule_replayssm_kernel(
         q_cs = q_c * scale
         cur_kq += tl.sum(k_c * q_cs)
 
-        # Reconstruct this K tile of the state: S = total_decay * S_0 + d_scaled . k_cache.
         p_h0_c = (
             h0
             + state_idx * stride_init_state_token
@@ -176,19 +165,10 @@ def fused_recurrent_gated_delta_rule_replayssm_kernel(
         b_k_all_c = tl.load(
             p_k_c, mask=cache_valid[:, None] & mask_kt[None, :], other=0
         ).to(p_k_c.dtype.element_ty)
-        if LOW_RANK_READ:
-            b_state_q += tl.sum(b_h0_c * q_cs[None, :], axis=1)
-            b_state_k += tl.sum(b_h0_c * k_c[None, :], axis=1)
-            b_cache_q += tl.sum(b_k_all_c * q_cs[None, :], axis=1)
-            b_cache_k += tl.sum(b_k_all_c * k_c[None, :], axis=1)
-        else:
-            b_h_c = b_h0_c * b_total_decay + tl.dot(
-                b_d_scaled_tc, b_k_all_c, input_precision=DOT_INPUT_PRECISION
-            ).to(tl.float32)  # [BV, BKT]
-
-            # Read the state with q and k (accumulated across K tiles).
-            b_state_q += tl.sum(b_h_c * q_cs[None, :], axis=1)
-            b_state_k += tl.sum(b_h_c * k_c[None, :], axis=1)
+        b_state_q += tl.sum(b_h0_c * q_cs[None, :], axis=1)
+        b_state_k += tl.sum(b_h0_c * k_c[None, :], axis=1)
+        b_cache_q += tl.sum(b_k_all_c * q_cs[None, :], axis=1)
+        b_cache_k += tl.sum(b_k_all_c * k_c[None, :], axis=1)
 
         if write_k:
             p_cur_k = p_k_slot + b_write_pos * K + o_kt
@@ -198,18 +178,17 @@ def fused_recurrent_gated_delta_rule_replayssm_kernel(
                 mask=mask_kt & (b_write_pos < MAX_CACHE_LEN),
             )
 
-    if LOW_RANK_READ:
-        # Loaded after the K loop so the tile holds no registers inside it.
-        p_d_main = p_d_slot + (o_c[None, :] * V + o_v[:, None])
-        b_d_scaled_tc = tl.load(
-            p_d_main, mask=mask_v[:, None] & cache_valid[None, :], other=0
-        ).to(tl.float32) * b_replay_decay[None, :]
-        b_state_q = b_state_q * b_total_decay + tl.sum(
-            b_d_scaled_tc * b_cache_q[None, :], axis=1
-        )
-        b_state_k = b_state_k * b_total_decay + tl.sum(
-            b_d_scaled_tc * b_cache_k[None, :], axis=1
-        )
+    # Loaded after the K loop so the tile holds no registers inside it.
+    p_d_main = p_d_slot + (o_c[None, :] * V + o_v[:, None])
+    b_d_scaled = tl.load(
+        p_d_main, mask=mask_v[:, None] & cache_valid[None, :], other=0
+    ).to(tl.float32) * b_replay_decay[None, :]  # [BV, BC]
+    b_state_q = b_state_q * b_total_decay + tl.sum(
+        b_d_scaled * b_cache_q[None, :], axis=1
+    )
+    b_state_k = b_state_k * b_total_decay + tl.sum(
+        b_d_scaled * b_cache_k[None, :], axis=1
+    )
 
     # Current-token output: alpha*(S q) + d_cur * (k . q), with the new update
     # vector d_cur = beta * (v - alpha*(S k)).
@@ -222,6 +201,7 @@ def fused_recurrent_gated_delta_rule_replayssm_kernel(
     if b_is_flush:
         # Flush: fold the current token into the checkpoint, S_t = alpha*S + d_t k_t^T,
         # and persist it. Re-walk K chunks to rebuild S before applying the update.
+        b_d_scaled_tc = b_d_scaled.to(p_d_main.dtype.element_ty)
         for kk in range(NK):
             o_kt = kk * BKT + tl.arange(0, BKT)
             mask_kt = o_kt < K
@@ -336,16 +316,10 @@ def fused_recurrent_gated_delta_rule_replayssm(
             f"(got {write_pos.numel()} and {is_flush.numel()})."
         )
     max_cache_len = d_cache.shape[2]
-    # fp32 rings would need tf32x3 dots to rebuild the state at fp32 precision,
-    # so non-flush rows read it in low-rank form instead (fp32 FMA, no rebuild).
-    low_rank_read = d_cache.dtype == torch.float32
 
     # Explicit launch parameters override the defaults for this buffer length.
     cfg_bv, cfg_nw, cfg_ns, cfg_nk = get_replayssm_config(
-        "gdn_decode",
-        L=max_cache_len,
-        low_rank_read=low_rank_read,
-        num_state_heads=B * HV,
+        "gdn_decode", L=max_cache_len, num_state_heads=B * HV
     )
     if block_v is None:
         block_v = cfg_bv
@@ -436,7 +410,6 @@ def fused_recurrent_gated_delta_rule_replayssm(
         SOFTPLUS_THRESHOLD=20.0,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         DOT_INPUT_PRECISION=dot_input_precision,
-        LOW_RANK_READ=low_rank_read,
         num_warps=num_warps,
         num_stages=num_stages,
     )

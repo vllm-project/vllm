@@ -388,7 +388,6 @@ def _warm_replayssm_decode_kernel(
         launch = get_replayssm_config(
             "gdn_decode",
             L=ring_len,
-            low_rank_read=d_cache.dtype == torch.float32,
             num_state_heads=num_reqs * config.hv,
         )
         request_counts[launch] = num_reqs
