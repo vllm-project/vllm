@@ -373,8 +373,6 @@ def test_build_shardq_split_uses_hisparse_builder_boundary(
     else:
         assert split is None
 
-    # A regular decode step batched with a long prefill has the same boundary in
-    # both derivations and still shards.
     regular = create_common_attn_metadata(
         BatchSpec(seq_lens=[301, 301, 4396], query_lens=[1, 1, 4096]),
         block_size=16,
@@ -628,8 +626,6 @@ def _check_builder_shardq_route(rank, world, port, hisparse=False):
                 assert metadata.prefill.route is expected, metadata.prefill.route
 
             if hisparse:
-                # Mixed decode + prefill: the local ShardQ FP8 metadata must
-                # rebase request ids by the full batch's decode-request offset.
                 mixed = create_common_attn_metadata(
                     BatchSpec(
                         seq_lens=[301, 364, 2347],

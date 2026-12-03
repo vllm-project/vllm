@@ -6129,9 +6129,6 @@ def test_hisparse_prefill_reuses_builder_staging_plan():
     assert calls == [(source, plan, resident_cache)]
     assert ensure_offsets == [0]
 
-    # A ShardQ-narrowed batch reports no decodes but still stages against the
-    # full batch's prefill rows; request ids are rebased by the full decode
-    # count, not the local metadata's (zero) decode count.
     cache.runtime.request_state_indices = torch.tensor([0, 1, 2], dtype=torch.int32)
     metadata.shardq_num_decodes = 1
     metadata.req_id_per_token = torch.tensor([1, 2], dtype=torch.int32)
@@ -6174,7 +6171,6 @@ def test_hisparse_prefill_metadata_without_shardq_num_decodes():
     index_group = object.__new__(HiSparseMLAIndexGroup)
     index_group.caches = [cache]
     source = torch.empty((1, 1, 8))
-    # Qwen4ExpQSAHiSparseMetadata has no shardq_num_decodes.
     metadata = SimpleNamespace(
         num_decodes=1,
         num_decode_tokens=1,

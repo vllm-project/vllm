@@ -376,7 +376,6 @@ class FlashMLASparseMetadata(SparseMLACommonMetadata):
         decode: Decode | None = None
         prefill: Prefill | None = None
 
-        # Set on a ShardQ rank's local call, whose output stays in padded_out.
         is_shardq_local: bool = False
 
     fp8_extra_metadata: FP8SeparatePrefillDecode | FP8KernelMetadata | None = None
@@ -399,13 +398,8 @@ def _localize_prefill_chunks(
     chunks: list["FlashMLASparseMetadata.FP8SeparatePrefillDecode.Prefill.Chunk"],
     local_ids: np.ndarray,
 ) -> tuple[np.ndarray, list[tuple[int, int, int]]]:
-    """Map a ShardQ rank's prefill tokens onto the full batch's chunks.
-
-    Returns this rank's per-token prefill request id and, for every full chunk
-    that owns at least one local token, `(chunk index, start, stop)` in the
-    rank's token order. Request ranges, staged block tables and workspace
-    offsets stay those of the full batch.
-    """
+    """Per-token prefill request ids of a ShardQ rank's tokens, and the
+    `(chunk index, start, stop)` of each full-batch chunk holding some of them."""
     bounds = query_start_loc_cpu[num_decodes:].numpy()
     bounds = bounds - bounds[0]
     request_ids = np.searchsorted(bounds[1:], local_ids, side="right").astype(np.int32)
@@ -738,13 +732,8 @@ class FlashMLASparseMetadataBuilder(
         metadata: FlashMLASparseMetadata,
         shardq: "ShardQMetadata",
     ) -> "FlashMLASparseMetadata.FP8SeparatePrefillDecode":
-        """Narrow the separate prefill metadata to a ShardQ rank's tokens.
-
-        HiSparse stages host KV rows per full-batch prefill request, so the
-        chunk list (request ranges, staged block tables and workspace offsets)
-        is reused as-is. Only the chunk token ranges and the per-token request
-        ids change.
-        """
+        """Narrow the separate prefill metadata to a ShardQ rank's tokens,
+        keeping the full batch's chunks."""
         assert not self.pcp_dcp_kv_gather
         full = metadata.fp8_extra_metadata
         assert isinstance(full, FlashMLASparseMetadata.FP8SeparatePrefillDecode)
@@ -795,18 +784,16 @@ class FlashMLASparseMetadataBuilder(
                 )
         if metadata.shardq is not None:
             # ShardQ's tokens run in their own kernel call, with all heads, so
-            # they need their own lazily initialized metadata. Host-backed KV
-            # cannot feed the mixed-batch kernel, so HiSparse keeps the separate
-            # prefill path, narrowed to this rank's tokens.
+            # they need their own lazily initialized metadata.
             shardq_metadata = metadata.shardq.attn_metadata
             assert isinstance(shardq_metadata, FlashMLASparseMetadata)
-            shardq_metadata.fp8_use_mixed_batch = not self.use_hisparse
+            shardq_metadata.fp8_use_mixed_batch = self.fp8_use_mixed_batch
             shardq_metadata.fp8_extra_metadata = (
-                self._build_fp8_separate_prefill_decode_local(
+                self._build_fp8_mixed_decode_prefill()
+                if self.fp8_use_mixed_batch
+                else self._build_fp8_separate_prefill_decode_local(
                     common_attn_metadata, metadata, metadata.shardq
                 )
-                if self.use_hisparse
-                else self._build_fp8_mixed_decode_prefill()
             )
 
         return metadata
@@ -876,8 +863,6 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             # kv_lora_rank-wide workspace, too narrow for the 576 rows.
             self.supports_dense_mha_prefill = False
 
-        # ShardQ runs on the mixed-batch fp8 kernel, or under HiSparse on the
-        # separate BF16 prefill path.
         self.use_shardq = (
             self.use_shardq
             and kv_cache_dtype in QUANTIZED_DS_MLA_CACHE_FORMATS
@@ -939,13 +924,10 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             prefill_query_heads = num_heads
             if self.pcp_dcp_kv_gather and self.dcp_world_size > self.pcp_world_size:
                 prefill_query_heads *= parallel_config.tensor_parallel_size
-            # The padded q and output workspaces are flat; each call views them
-            # at its own head width.
             padded_head_rows = max_tokens * round_up(
                 prefill_query_heads, self.prefill_padding
             )
-            if self.use_shardq and vllm_config.attention_config.hisparse_config:
-                # HiSparse ShardQ prefills this rank's tokens with every head.
+            if self.use_shardq and not self.fp8_use_mixed_batch:
                 padded_head_rows = max(
                     padded_head_rows,
                     shardq_rank_tokens(vllm_config, max_tokens)
