@@ -1,13 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""One gfx942 specialized-decode layer launch on 8 MI300X GPUs (TP = EP = 8)
-against a float64 reference with the stock rounding points, at random weights
-of the real shapes.
+"""One gfx942 specialized-decode layer launch on 8 MI300X GPUs (TP = EP = 8),
+at random weights of the real shapes, against two float64 references and the
+stock layer.
 
-Every rank builds its own weights (shared seeds for the replicated tensors),
-runs the kernel twice (fresh epochs: bitwise equal), and computes the stock
-layer on its GPU with all-gathers and rank-order sums. Also prints the launch
-time. Run: `pytest -s test_layer_tp8.py` or, from the repo root,
+- The kernel against `reference.STOCK` (float64 with the stock rounding
+  points): tight, within a few times the reference's own one-ulp noise.
+- Two-sided: the kernel's and the stock ops' (the vLLM modules and kernels the
+  stock forward runs, on the same weights) distances from `reference.EXACT`
+  (no rounding at all), on the layer's residual update and the next QKVG; the
+  kernel's top-k agreement with the exact routing is at least stock's.
+
+Every rank builds its own weights (shared seeds for the replicated tensors) and
+runs the kernel twice (fresh epochs: bitwise equal). The references' TP sums
+are rank-order sums of the bf16 partials with one rounding; the stock layer's
+are vLLM's all-reduce. Also prints the launch time. Run:
+`pytest -s test_layer_tp8.py` or, from the repo root,
 `python -m tests.models.muse_spark.amd_specialized_decode.test_layer_tp8 1 8`.
 """
 
@@ -25,6 +33,15 @@ from . import reference as ref
 TP = 8
 FP8 = torch.float8_e4m3fnuz
 
+# Kernel vs `reference.STOCK`: absolute floors, and the multiple of the nudged
+# reference's distance (FP8 midpoint flips compound through the layer).
+X2_TOL = 5e-3
+UPDATE_TOL, QKV_TOL, FLOOR_MULT = 2e-2, 2e-2, 3.0
+# Two-sided: the kernel's distance from `reference.EXACT` over stock's.
+VS_STOCK = 1.10
+# Top-k sets are compared where the exact k-th / (k+1)-th margin exceeds this.
+TIE_MARGIN = 1e-4
+
 
 def _gpus_ok() -> bool:
     if torch.accelerator.device_count() < TP:
@@ -38,33 +55,13 @@ def _gpus_ok() -> bool:
     return get_cdna_version() == 3
 
 
-# --------------------------------------------------------------------------
-# numerics of the kernels' quant sites
-# --------------------------------------------------------------------------
-
-
-def quant_rows(x, q, nudge=False):
-    """Per-row FP8 as the kernels (`layout.Quant`): f32 scale by divide or by
-    `* (1 / max)`, the floor, codes `x * (1 / scale)` saturated. The
-    kernels' `1 / scale` (v_rcp_f32) is within an ulp of this one; with
-    bf16 inputs codes on FP8 rounding midpoints are common, so `nudge` (the
-    factor an ulp down) gives the reference's own noise floor."""
-    amax = x.abs().amax(-1, keepdim=True).float()
-    if q.divide:
-        scale = amax / q.fp8_max
-    else:
-        scale = amax * torch.tensor(1.0 / q.fp8_max, dtype=torch.float32)
-    scale = scale.clamp(min=q.min_scale)
-    factor = 1.0 / scale
-    if nudge:
-        factor = torch.nextafter(factor, torch.zeros_like(factor))
-    codes = (x.float() * factor).clamp(-q.fp8_max, q.fp8_max).to(FP8)
-    return codes.double(), scale.double()
-
-
 def rel(a, b) -> float:
     a, b = a.double(), b.double()
     return float((a - b).norm() / b.norm().clamp(min=1e-30))
+
+
+def same_sets(a, b):
+    return (a.sort(-1).values == b.sort(-1).values).all(-1)
 
 
 # --------------------------------------------------------------------------
@@ -91,23 +88,25 @@ class Gen:
         return q, (s.squeeze(1) * (0.02 / s.mean())).float()
 
 
+NORMS = ("pre_ffn_w", "pre_expert_w", "post_expert_w", "post_ffn_w", "pre_qkv_w")
+
+
 def make_layer(rank: int, dev, seed: int):
-    """The rank's kernel weights, and the replicated tensors the reference
-    needs whole."""
-    from vllm.models.muse_spark.amd.specialized_decode.runtime import router_planes
+    """The rank's weights as the checkpoint has them after loading: FP8 codes
+    with f32 per-channel scales, bf16 zero-centered norm weights, f32 router,
+    connection coefficients and expert bias, bf16 pooler / unpooler (whole:
+    stock replicates them)."""
     from vllm.models.muse_spark.amd.specialized_decode.wide.layout import (
         E_LOCAL,
         HIDDEN,
         INTER,
-        POOL_ROWS,
         POOLED,
         Q_ROWS,
         QKVG,
-        UNPOOL_ROWS,
     )
 
     shared = Gen(seed, dev)
-    full = dict(
+    w = dict(
         router=shared.randn(TP * E_LOCAL, HIDDEN, scale=0.02),
         bias=shared.randn(TP * E_LOCAL, scale=0.01),
         pooler=shared.randn(POOLED, HIDDEN, scale=0.02).bfloat16(),
@@ -116,156 +115,254 @@ def make_layer(rank: int, dev, seed: int):
         attn_beta=shared.rand(HIDDEN, lo=0.5, hi=1.5),
         ffn_alpha=shared.rand(HIDDEN, lo=0.5, hi=1.0),
         ffn_beta=shared.rand(HIDDEN, lo=0.5, hi=1.5),
-        pre_ffn_w1=1.0 + shared.randn(HIDDEN, scale=0.1),
-        pre_expert_w1=1.0 + shared.randn(POOLED, scale=0.1),
-        post_expert_w1=1.0 + shared.randn(POOLED, scale=0.1),
-        post_ffn_w1=1.0 + shared.randn(HIDDEN, scale=0.1),
-        pre_qkv_w1=1.0 + shared.randn(HIDDEN, scale=0.1),
     )
+    for n in NORMS:
+        size = POOLED if "expert" in n else HIDDEN
+        w[n] = shared.randn(size, scale=0.1).bfloat16()
     own = Gen(seed * 1000 + 1 + rank, dev)
-    o_w, o_ws = own.fp8(HIDDEN, Q_ROWS)
-    qkvg_w, qkvg_ws = own.fp8(QKVG, HIDDEN)
-    w13 = torch.empty(E_LOCAL, 2 * INTER, POOLED, dtype=FP8, device=dev)
-    w13s = torch.empty(E_LOCAL, 2 * INTER, dtype=torch.float32, device=dev)
-    w2 = torch.empty(E_LOCAL, POOLED, INTER, dtype=FP8, device=dev)
-    w2s = torch.empty(E_LOCAL, POOLED, dtype=torch.float32, device=dev)
+    w["o_w"], w["o_ws"] = own.fp8(HIDDEN, Q_ROWS)
+    w["qkvg_w"], w["qkvg_ws"] = own.fp8(QKVG, HIDDEN)
+    w["w13"] = torch.empty(E_LOCAL, 2 * INTER, POOLED, dtype=FP8, device=dev)
+    w["w13s"] = torch.empty(E_LOCAL, 2 * INTER, dtype=torch.float32, device=dev)
+    w["w2"] = torch.empty(E_LOCAL, POOLED, INTER, dtype=FP8, device=dev)
+    w["w2s"] = torch.empty(E_LOCAL, POOLED, dtype=torch.float32, device=dev)
     for e in range(E_LOCAL):
-        w13[e], w13s[e] = own.fp8(2 * INTER, POOLED)
-        w2[e], w2s[e] = own.fp8(POOLED, INTER)
-    t = dict(
-        o_w=o_w,
-        o_ws=o_ws,
-        router=router_planes(full["router"][rank * E_LOCAL : (rank + 1) * E_LOCAL]),
-        pooler=full["pooler"][rank * POOL_ROWS : (rank + 1) * POOL_ROWS].contiguous(),
-        unpooler=full["unpooler"][
-            rank * UNPOOL_ROWS : (rank + 1) * UNPOOL_ROWS
-        ].contiguous(),
-        w13=w13,
-        w13s=w13s,
-        w2=w2,
-        w2s=w2s,
-        qkvg_w=qkvg_w,
-        qkvg_ws=qkvg_ws,
+        w["w13"][e], w["w13s"][e] = own.fp8(2 * INTER, POOLED)
+        w["w2"][e], w["w2s"][e] = own.fp8(POOLED, INTER)
+    return w
+
+
+def kernel_tensors(rank: int, w: dict) -> dict:
+    """The kernel's view of the weights (`runtime.LayerTable` takes the same
+    from the stock modules): the rank's pooler / unpooler rows, the router's
+    local rows as bf16 planes, the norm gains as f32 `w + 1`."""
+    from vllm.models.muse_spark.amd.specialized_decode.runtime import router_planes
+    from vllm.models.muse_spark.amd.specialized_decode.wide.layout import (
+        E_LOCAL,
+        POOL_ROWS,
+        UNPOOL_ROWS,
     )
-    for n in (
-        "bias",
-        "attn_alpha",
-        "attn_beta",
-        "ffn_alpha",
-        "ffn_beta",
-        "pre_ffn_w1",
-        "pre_expert_w1",
-        "post_expert_w1",
-        "post_ffn_w1",
-        "pre_qkv_w1",
-    ):
-        t[n] = full[n].float().contiguous()
-    return t, full
+
+    t = {
+        n: w[n]
+        for n in ("o_w", "o_ws", "qkvg_w", "qkvg_ws", "w13", "w13s", "w2", "w2s")
+    }
+    t["router"] = router_planes(w["router"][rank * E_LOCAL : (rank + 1) * E_LOCAL])
+    t["pooler"] = w["pooler"][rank * POOL_ROWS : (rank + 1) * POOL_ROWS].contiguous()
+    t["unpooler"] = w["unpooler"][
+        rank * UNPOOL_ROWS : (rank + 1) * UNPOOL_ROWS
+    ].contiguous()
+    for n in ("bias", "attn_alpha", "attn_beta", "ffn_alpha", "ffn_beta"):
+        t[n] = w[n].float().contiguous()
+    for n in NORMS:
+        t[n + "1"] = (w[n].float() + 1.0).contiguous()
+    return t
 
 
-# --------------------------------------------------------------------------
-# the reference (float64 on the rank's GPU, stock rounding points)
-# --------------------------------------------------------------------------
+def reference_weights(w: dict) -> dict:
+    from vllm.models.muse_spark.amd.specialized_decode.wide.layout import TOPK
+
+    r = {n: w[n] for n in w}
+    r["o"] = ref.dequant(w["o_w"], w["o_ws"])
+    r["qkvg"] = ref.dequant(w["qkvg_w"], w["qkvg_ws"])
+    for n in ("router", "pooler", "unpooler"):
+        r[n] = w[n].double()
+    r["topk"] = TOPK
+    return r
 
 
 def gather_sum(part):
-    """The TP sum of bf16 partials in rank order, one bf16 round."""
+    """The TP sum of the ranks' partials in rank order, in float64."""
     parts = [torch.empty_like(part) for _ in range(TP)]
     dist.all_gather(parts, part.contiguous())
     acc = torch.zeros_like(parts[0], dtype=torch.float64)
     for p in parts:
         acc = acc + p.double()
-    return ref.bf(acc)
+    return acc
 
 
-def reference(rank, t, full, attn, og, stream, nudge=False):
-    from vllm.models.muse_spark.amd.specialized_decode.wide.layout import (
-        DENSE_QUANT,
-        E_LOCAL,
-        INTER,
-        MOE_IN_QUANT,
-        MOE_MID_QUANT,
-        POST_EPS,
-        TOPK,
-    )
+# --------------------------------------------------------------------------
+# the stock layer: the ops the stock forward runs (VLLM_ROCM_USE_AITER=1)
+# --------------------------------------------------------------------------
 
-    d = lambda n: t[n].double()  # noqa: E731
-    out = {}
-    # o-path, o_proj, TP sum
-    x = ref.o_gate_norm(attn.double(), og.double(), 64)
-    q, s = quant_rows(x, DENSE_QUANT, nudge)
-    y = gather_sum(ref.scaled_mm(q, s, t["o_w"].double(), d("o_ws")).bfloat16())
-    # attention boundary (weightless post norm)
-    x2, s1 = ref.boundary(
-        y,
-        stream.double(),
-        None,
-        False,
-        d("attn_alpha"),
-        d("attn_beta"),
-        d("pre_ffn_w1") - 1.0,
-        POST_EPS,
-    )
-    out["x2"] = x2
-    # routing and pooling (replicated)
-    logits = (x2 @ full["router"].double().T).float().double()
-    biased = torch.sigmoid(logits) + full["bias"].double()[None]
-    top = biased.topk(TOPK + 1, dim=-1).values
-    out["margin"] = top[:, TOPK - 1] - top[:, TOPK]
-    ids, tw = ref.route(logits.cpu(), full["bias"].double().cpu(), TOPK)
-    ids, tw = ids.to(x2.device), tw.to(x2.device)
-    out["ids"] = ids
-    pooled = ref.bf(x2 @ full["pooler"].double().T)
-    h = ref.bf(ref.rms(pooled, ref.RMS_EPS) * d("pre_expert_w1"))
-    hq, hs = quant_rows(h, MOE_IN_QUANT, nudge)
-    out.update(hq=hq, hs=hs)
-    # the rank's experts; per local assignment (t, k) its act, y and the
-    # owners' sums of squares (NaN elsewhere), for the stage diagnostics
-    rows = x2.shape[0]
-    nan = float("nan")
-    out["act"] = torch.full(
-        (rows, TOPK, INTER), nan, dtype=torch.float64, device=x2.device
-    )
-    out["y"] = torch.full(
-        (rows, TOPK, pooled.shape[1]), nan, dtype=torch.float64, device=x2.device
-    )
-    out["sq"] = torch.full(
-        (rows, TOPK, pooled.shape[1] // 64), nan, dtype=torch.float64, device=x2.device
-    )
-    part = torch.zeros_like(pooled)
-    first = rank * E_LOCAL
-    for e in range(E_LOCAL):
-        tok, k = (ids == first + e).nonzero(as_tuple=True)
-        if tok.numel() == 0:
-            continue
-        a = ref.expert_act(hq[tok], hs[tok], t["w13"][e].double(), d("w13s")[e], INTER)
-        aq, as_ = quant_rows(a, MOE_MID_QUANT, nudge)
-        ye = ref.scaled_mm(aq, as_, t["w2"][e].double(), d("w2s")[e])
-        xe = ye * d("post_expert_w1")
-        out["act"][tok, k] = a
-        out["y"][tok, k] = ye
-        out["sq"][tok, k] = xe.pow(2).view(len(tok), -1, 64).sum(-1)
-        scale = torch.rsqrt(xe.pow(2).mean(-1, keepdim=True) + POST_EPS)
-        part.index_add_(0, tok, xe * scale * tw[tok, k][:, None])
-    reduced = gather_sum(ref.bf(part).bfloat16())
-    branch = ref.bf(reduced @ full["unpooler"].double().T)
-    out.update(part=ref.bf(part), reduced=reduced, branch=branch)
-    # FFN boundary (input-scaled post norm), next pre_qkv norm, quant, QKVG
-    x3, s2 = ref.boundary(
-        branch,
-        s1,
-        d("post_ffn_w1") - 1.0,
-        True,
-        d("ffn_alpha"),
-        d("ffn_beta"),
-        d("pre_qkv_w1") - 1.0,
-        POST_EPS,
-    )
-    q3, s3 = quant_rows(x3, DENSE_QUANT, nudge)
-    out.update(x3=x3, xq=q3, xqs=s3)
-    out["stream"] = s2
-    out["qkv"] = ref.scaled_mm(q3, s3, t["qkvg_w"].double(), d("qkvg_ws"))
-    return out
+
+class StockLayer:
+    def __init__(self, rank: int, w: dict, dev):
+        from torch.nn import Parameter
+
+        from vllm.model_executor.kernels.linear import init_fp8_linear_kernel
+        from vllm.model_executor.layers.fused_moe.config import (
+            fp8_w8a8_moe_quant_config,
+        )
+        from vllm.model_executor.layers.fused_moe.router.gate_linear import (
+            GateLinear,
+        )
+        from vllm.model_executor.layers.linear import ReplicatedLinear
+        from vllm.model_executor.layers.quantization.utils.quant_utils import (
+            kFp8DynamicTokenSym,
+            kFp8StaticChannelSym,
+        )
+        from vllm.models.muse_spark.amd.ops.router_bf16x3 import (
+            split_fp32_to_bf16x3,
+        )
+        from vllm.models.muse_spark.amd.specialized_decode.wide.layout import (
+            E_LOCAL,
+            EXPERTS,
+            HIDDEN,
+            POOLED,
+        )
+        from vllm.models.muse_spark.common.layers import MuseSparkRMSNorm
+        from vllm.utils.torch_utils import set_default_torch_dtype
+
+        self.w = w
+
+        def fp8_linear(codes, scale):
+            n, k = codes.shape
+            kernel = init_fp8_linear_kernel(
+                activation_quant_key=kFp8DynamicTokenSym,
+                weight_quant_key=kFp8StaticChannelSym,
+                input_dtype=torch.bfloat16,
+                out_dtype=torch.bfloat16,
+                weight_shape=codes.shape,
+                module_name="QuarkW8A8Fp8",
+            )
+            m = torch.nn.Module()
+            m.weight = Parameter(codes.t(), requires_grad=False)
+            m.weight_scale = Parameter(scale.view(-1, 1), requires_grad=False)
+            m.input_scale = m.input_scale_ub = None
+            m.logical_widths = [n]
+            m.input_size_per_partition, m.output_size_per_partition = k, n
+            kernel.process_weights_after_loading(m)
+            self.fp8_kernel = type(kernel).__name__
+            return lambda x: kernel.apply_weights(m, x)
+
+        self.o_proj = fp8_linear(w["o_w"], w["o_ws"])
+        self.qkv_proj = fp8_linear(w["qkvg_w"], w["qkvg_ws"])
+        with set_default_torch_dtype(torch.bfloat16):
+            self.router = GateLinear(
+                HIDDEN,
+                EXPERTS,
+                bias=False,
+                out_dtype=torch.float32,
+                params_dtype=torch.float32,
+            ).to(dev)
+            self.pooler = ReplicatedLinear(HIDDEN, POOLED, bias=False).to(dev)
+            self.unpooler = ReplicatedLinear(POOLED, HIDDEN, bias=False).to(dev)
+            self.pre_expert_norm = MuseSparkRMSNorm(
+                hidden_size=POOLED,
+                eps=ref.RMS_EPS,
+                has_weight=True,
+                zero_centered_gamma=True,
+                post_norm_gain_center_type="one",
+                residual_id=2,
+                output_norm_gain_center_type="zero",
+            ).to(dev)
+        self.router.weight.data.copy_(w["router"])
+        self.planes = split_fp32_to_bf16x3(w["router"])
+        self.pooler.weight.data.copy_(w["pooler"])
+        self.unpooler.weight.data.copy_(w["unpooler"])
+        self.pre_expert_norm.weight.data.copy_(w["pre_expert_w"])
+        self.emap = torch.full((EXPERTS,), -1, dtype=torch.int32, device=dev)
+        self.emap[rank * E_LOCAL : (rank + 1) * E_LOCAL] = torch.arange(
+            E_LOCAL, dtype=torch.int32, device=dev
+        )
+        self.moe_quant = fp8_w8a8_moe_quant_config(
+            w1_scale=w["w13s"].unsqueeze(-1),
+            w2_scale=w["w2s"].unsqueeze(-1),
+            per_act_token_quant=True,
+            per_out_ch_quant=True,
+        )
+
+    def __call__(self, attn, og, stream0) -> dict:
+        from vllm.distributed import tensor_model_parallel_all_reduce
+        from vllm.model_executor.layers.fused_moe import fused_experts
+        from vllm.models.muse_spark.amd.model import _ROUTER_BF16X3_MIN_TOKENS
+        from vllm.models.muse_spark.amd.ops.router_bf16x3 import router_bf16x3_gemm
+        from vllm.models.muse_spark.amd.specialized_decode.wide.layout import (
+            EXPERTS,
+            TOPK,
+        )
+        from vllm.models.muse_spark.common.ops.fused_finalize import (
+            fused_post_expert_finalize,
+        )
+        from vllm.models.muse_spark.common.ops.fused_rmsnorm import (
+            fused_norm_residual_norm_fwd,
+        )
+        from vllm.models.muse_spark.common.ops.fused_routing import (
+            fused_muse_spark_routing,
+        )
+        from vllm.third_party.flash_linear_attention.ops.kda import rms_norm_gated
+
+        w, rows = self.w, attn.shape[0]
+        all_reduce = tensor_model_parallel_all_reduce
+        gated = rms_norm_gated(
+            attn.view(rows, -1, ref.HEAD_DIM),
+            og.reshape(rows, -1, ref.HEAD_DIM),
+            None,
+            None,
+            "sigmoid",
+            eps=ref.RMS_EPS,
+        ).reshape(rows, -1)
+        y = all_reduce(self.o_proj(gated))
+        x2, s1 = fused_norm_residual_norm_fwd(
+            y,
+            stream0.clone(),
+            None,
+            w["pre_ffn_w"],
+            ref.POST_EPS,
+            ref.RMS_EPS,
+            alpha=w["attn_alpha"],
+            beta=w["attn_beta"],
+            pre_gain_center=1.0,
+            out_dtype=torch.bfloat16,
+        )
+        if rows >= _ROUTER_BF16X3_MIN_TOKENS:
+            logits = router_bf16x3_gemm(x2, self.planes, True)
+        else:
+            logits, _ = self.router(x2)
+        tw, ids = fused_muse_spark_routing(
+            logits, w["bias"], TOPK, 1.0, None, "sigmoid", ref.ROUTE_EPS
+        )
+        pooled, _ = self.pooler(x2)
+        h = self.pre_expert_norm(pooled)
+        routed = fused_experts(
+            h.repeat_interleave(TOPK, 0),
+            w["w13"],
+            w["w2"],
+            torch.ones(rows * TOPK, 1, dtype=torch.float32, device=h.device),
+            ids.reshape(-1, 1),
+            global_num_experts=EXPERTS,
+            expert_map=self.emap,
+            quant_config=self.moe_quant,
+        )
+        part = torch.empty_like(h)
+        fused_post_expert_finalize(
+            routed.view(rows, TOPK, -1),
+            w["post_expert_w"],
+            tw,
+            ref.POST_EPS,
+            1.0,
+            True,
+            part,
+            topk_ids=ids,
+            expert_map=self.emap,
+        )
+        branch, _ = self.unpooler(all_reduce(part))
+        x3, s2 = fused_norm_residual_norm_fwd(
+            branch,
+            s1,
+            w["post_ffn_w"],
+            w["pre_qkv_w"],
+            ref.POST_EPS,
+            ref.RMS_EPS,
+            alpha=w["ffn_alpha"],
+            beta=w["ffn_beta"],
+            post_gain_center=1.0,
+            pre_gain_center=1.0,
+            post_input_scale=True,
+            out_dtype=torch.bfloat16,
+        )
+        return dict(x2=x2, ids=ids.long(), stream=s2, qkv=self.qkv_proj(x3))
 
 
 # --------------------------------------------------------------------------
@@ -273,13 +370,14 @@ def reference(rank, t, full, attn, og, stream, nudge=False):
 # --------------------------------------------------------------------------
 
 
-def _width(rank, rows, seed, iters, t, full, wtab, bufs, launches, dev) -> dict:
-    """One width's launches on this rank: the metrics against the reference.
-    `launches` counts every launch of the rank: they alternate barrier slots
-    (a launch zeroes the next one's)."""
+def _width(rank, rows, seed, iters, w, rw, stock, wtab, bufs, launches, dev):
+    """One width's launches on this rank: the metrics. `launches` counts every
+    launch of the rank: they alternate barrier slots (a launch zeroes the next
+    one's)."""
     from vllm.models.muse_spark.amd.specialized_decode.wide import layer as wide
     from vllm.models.muse_spark.amd.specialized_decode.wide.abi import FAILED
     from vllm.models.muse_spark.amd.specialized_decode.wide.layout import (
+        E_LOCAL,
         HIDDEN,
         KV_ROWS,
         Q_ROWS,
@@ -332,25 +430,49 @@ def _width(rank, rows, seed, iters, t, full, wtab, bufs, launches, dev) -> dict:
     ids = ids.view(rows, TOPK).long().clone()
     run(outs[1])
     torch.accelerator.synchronize()
-    stream_b = stream.clone()
+    kern = dict(x2=x2, ids=ids, stream=stream_a, qkv=outs[0])
+    repeat = torch.equal(outs[0], outs[1]) and torch.equal(stream_a, stream)
 
-    r = reference(rank, t, full, attn, og, stream0)
-    ok_tok = r["margin"] > 1e-4
-    same_ids = (ids.sort(-1).values == r["ids"].sort(-1).values).all(-1)
+    args = (rank, attn, og, stream0, gather_sum, E_LOCAL)
+    qdq = ref.layer(ref.STOCK, rw, *args)
+    floor = ref.layer(ref.STOCK_NUDGED, rw, *args)
+    exact = ref.layer(ref.EXACT, rw, *args)
+    stk = stock(attn, og, stream0)
+
+    def update(r):
+        return r["stream"].double() - stream0.double()
+
+    # kernel vs the stock rounding points
+    ok = same_sets(kern["ids"], qdq["ids"])
+    clear = qdq["margin"] > TIE_MARGIN
     m = {
         "health": int(bufs.health[FAILED]),
-        "repeat": bool(torch.equal(outs[0], outs[1]))
-        and bool(torch.equal(stream_a, stream_b)),
-        "x2": rel(x2, r["x2"]),
-        "ids": float(same_ids[ok_tok].float().mean()) if ok_tok.any() else 1.0,
-        "stream": rel(stream_a[same_ids], r["stream"][same_ids]),
-        "qkv": rel(outs[0][same_ids], r["qkv"][same_ids]),
+        "repeat": repeat,
+        "x2": rel(kern["x2"], qdq["x2"]),
+        "ids": float(ok[clear].float().mean()) if clear.any() else 1.0,
+        "update": rel(update(kern)[ok], update(qdq)[ok]),
+        "update_floor": rel(update(floor)[ok], update(qdq)[ok]),
+        "qkv": rel(kern["qkv"][ok], qdq["qkv"][ok]),
+        "qkv_floor": rel(floor["qkv"][ok], qdq["qkv"][ok]),
+        "stock_x2": rel(stk["x2"], qdq["x2"]),
     }
-    floor = reference(rank, t, full, attn, og, stream0, nudge=True)
-    m["stream_floor"] = rel(floor["stream"][same_ids], r["stream"][same_ids])
-    m["qkv_floor"] = rel(floor["qkv"][same_ids], r["qkv"][same_ids])
+    # two-sided: kernel and stock against the exact layer, on the rows both
+    # route as the exact layer does
+    clear = exact["margin"] > TIE_MARGIN
+    k_ok = same_sets(kern["ids"], exact["ids"])
+    s_ok = same_sets(stk["ids"], exact["ids"])
+    both = k_ok & s_ok
+    m.update(
+        ids_vs_exact=int(k_ok[clear].sum()),
+        stock_ids_vs_exact=int(s_ok[clear].sum()),
+        update_vs_exact=rel(update(kern)[both], update(exact)[both]),
+        stock_update_vs_exact=rel(update(stk)[both], update(exact)[both]),
+        qkv_vs_exact=rel(kern["qkv"][both], exact["qkv"][both]),
+        stock_qkv_vs_exact=rel(stk["qkv"][both], exact["qkv"][both]),
+    )
     # back-to-back launches (the stream drifts; only the time matters)
     start, end = torch.Event(enable_timing=True), torch.Event(enable_timing=True)
+    torch.accelerator.synchronize()
     dist.barrier()
     start.record()
     for _ in range(iters):
@@ -362,60 +484,93 @@ def _width(rank, rows, seed, iters, t, full, wtab, bufs, launches, dev) -> dict:
     return m
 
 
+def failures(m: dict) -> list[str]:
+    checks = {
+        "health": m["health"] == 0 and m["health_timed"] == 0,
+        "repeat": m["repeat"],
+        "x2": m["x2"] <= X2_TOL,
+        "ids": m["ids"] == 1.0,
+        "update": m["update"] <= max(UPDATE_TOL, FLOOR_MULT * m["update_floor"]),
+        "qkv": m["qkv"] <= max(QKV_TOL, FLOOR_MULT * m["qkv_floor"]),
+        "ids_vs_exact": m["ids_vs_exact"] >= m["stock_ids_vs_exact"],
+        "update_vs_exact": m["update_vs_exact"]
+        <= VS_STOCK * m["stock_update_vs_exact"],
+        "qkv_vs_exact": m["qkv_vs_exact"] <= VS_STOCK * m["stock_qkv_vs_exact"],
+    }
+    return [k for k, v in checks.items() if not v]
+
+
 def _rank(rank: int, widths, port: int, seed: int, iters: int):
     os.environ.setdefault("FLYDSL_RUNTIME_CACHE_DIR", "/tmp/flydsl_cache")
+    os.environ.setdefault("VLLM_ROCM_USE_AITER", "1")
     torch.accelerator.set_device_index(rank)
     dev = torch.device("cuda", rank)
-    dist.init_process_group(
-        "nccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=TP
-    )
-    cpu_group = dist.new_group(backend="gloo")
 
+    from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
+    from vllm.distributed import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        get_tp_group,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
     from vllm.models.muse_spark.amd.specialized_decode.runtime import Buffers
     from vllm.models.muse_spark.amd.specialized_decode.wide import layer as wide
     from vllm.models.muse_spark.amd.specialized_decode.wide.layout import MAX_TOKENS
 
-    t, full = make_layer(rank, dev, seed)
-    wtab = torch.tensor(
-        [[t[n].data_ptr() for n in wide.WEIGHTS]], dtype=torch.int64, device=dev
+    # the custom ops a ROCm AITER server enables (the FP8 linears' input quant)
+    config = VllmConfig(
+        compilation_config=CompilationConfig(custom_ops=["none", "+quant_fp8"])
     )
-    bufs = Buffers(dev, cpu_group, TP)
-    failures = []
-    launches = itertools.count()
-    for rows in widths:
-        assert rows <= MAX_TOKENS
-        m = _width(rank, rows, seed, iters, t, full, wtab, bufs, launches, dev)
-        bad = (
-            m["health"] != 0
-            or m["health_timed"] != 0
-            or not m["repeat"]
-            or m["x2"] > 5e-3
-            or m["ids"] < 1.0
-            # FP8 midpoint flips compound through the layer: within a few
-            # times the reference's own one-ulp noise
-            or m["stream"] > max(5e-3, 3 * m["stream_floor"])
-            or m["qkv"] > max(2e-2, 3 * m["qkv_floor"])
+    bad = []
+    with set_current_vllm_config(config), torch.inference_mode():
+        init_distributed_environment(
+            world_size=TP,
+            rank=rank,
+            distributed_init_method=f"tcp://127.0.0.1:{port}",
+            local_rank=rank,
+            backend="nccl",
         )
-        if rank == 0 or bad:
-            print(f"rank {rank} rows {rows}: {m}", flush=True)
-        if bad:
-            failures.append((rows, m))
-    bufs.close()
-    dist.barrier()
-    dist.destroy_process_group()
-    if failures:
-        raise AssertionError(f"rank {rank}: {failures}")
+        initialize_model_parallel(tensor_model_parallel_size=TP)
+        cpu_group = get_tp_group().cpu_group
+        w = make_layer(rank, dev, seed)
+        t = kernel_tensors(rank, w)
+        rw = reference_weights(w)
+        stock = StockLayer(rank, w, dev)
+        if rank == 0:
+            print(f"stock FP8 linear: {stock.fp8_kernel}", flush=True)
+        wtab = torch.tensor(
+            [[t[n].data_ptr() for n in wide.WEIGHTS]], dtype=torch.int64, device=dev
+        )
+        bufs = Buffers(dev, cpu_group, TP)
+        launches = itertools.count()
+        for rows in widths:
+            assert rows <= MAX_TOKENS
+            m = _width(rank, rows, seed, iters, w, rw, stock, wtab, bufs, launches, dev)
+            failed = failures(m)
+            if rank == 0 or failed:
+                print(f"rank {rank} rows {rows}: {failed} {m}", flush=True)
+            if failed:
+                bad.append((rows, failed))
+        bufs.close()
+        dist.barrier()
+        destroy_model_parallel()
+        destroy_distributed_environment()
+    if bad:
+        raise AssertionError(f"rank {rank}: {bad}")
 
 
 def run_layer(widths, seed: int = 0, iters: int = 20, port: int = 29517):
     mp.spawn(_rank, args=(list(widths), port, seed, iters), nprocs=TP, join=True)
 
 
+# 1-3 and the edges of the widths serving declares with the default capture
+# sizes (64 = `runtime.MAX_ROWS`); 3 and 63 are built though not declared
 @pytest.mark.skipif(not _gpus_ok(), reason="needs 8 gfx942 GPUs and FlyDSL")
-@pytest.mark.parametrize("rows", [1, 8, 16, 24, 64, 128])
+@pytest.mark.parametrize("rows", [1, 2, 3, 8, 24, 56, 63, 64])
 def test_layer_tp8(rows):
     run_layer([rows], seed=rows)
 
 
 if __name__ == "__main__":
-    run_layer([int(a) for a in sys.argv[1:]] or [1, 8, 32, 128])
+    run_layer([int(a) for a in sys.argv[1:]] or [1, 8, 32, 64])
