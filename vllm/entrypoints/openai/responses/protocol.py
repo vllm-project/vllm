@@ -60,6 +60,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from typing_extensions import TypeAliasType
 
 from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import (
@@ -152,17 +153,6 @@ ResponseInputOutputMessage: TypeAlias = (
 ResponseInputOutputItem: TypeAlias = ResponseInputItemParam | ResponseOutputItem
 
 
-class _HashableFailFast(FailFast):
-    """`FailFast` that can be a union member on Python 3.11.
-
-    Python 3.11 hashes every union member, including `Annotated` metadata, and
-    pydantic's `FailFast` is an unhashable dataclass, so `str | Annotated[...,
-    FailFast()]` raises "unhashable type: 'FailFast'" when the module is imported.
-    """
-
-    __hash__ = object.__hash__
-
-
 def _default_input_image_details(value: Any) -> Any:
     """Set the API default for input images before SDK type validation."""
     if not isinstance(value, dict):
@@ -186,6 +176,21 @@ def _default_input_image_details(value: Any) -> Any:
         new_content.append(new_part)
 
     return {**value, "content": new_content} if changed else value
+
+
+# A named alias avoids hashing FailFast metadata in unions on Python 3.11.
+ResponseInputList = TypeAliasType(
+    "ResponseInputList",
+    Annotated[
+        list[
+            Annotated[
+                ResponseInputOutputItem,
+                BeforeValidator(_default_input_image_details),
+            ]
+        ],
+        FailFast(),
+    ],
+)
 
 
 def _tool_field(tool: Any, field: str) -> Any:
@@ -342,18 +347,7 @@ class ResponsesRequest(OpenAIBaseModel):
         ]
         | None
     ) = None
-    input: (
-        str
-        | Annotated[
-            list[
-                Annotated[
-                    ResponseInputOutputItem,
-                    BeforeValidator(_default_input_image_details),
-                ]
-            ],
-            _HashableFailFast(),
-        ]
-    )
+    input: str | ResponseInputList
     instructions: str | None = None
     max_output_tokens: int | None = None
     max_tool_calls: int | None = None
