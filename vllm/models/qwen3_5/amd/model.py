@@ -60,6 +60,7 @@ from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+    GDN_AITER_TRITON_AVAILABLE,
     QwenGatedDeltaNetAttention,
 )
 from vllm.model_executor.layers.mamba.mamba_utils import (
@@ -68,6 +69,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
 )
+from vllm.model_executor.layers.utils import skinny_gemm_weight_permits
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -185,6 +187,39 @@ class Qwen3_5RMSNorm(nn.Module):
         return self(x, residual)
 
 
+def _fuse_gdn_in_proj(vllm_config: VllmConfig) -> bool:
+    """Run the GDN in_proj_qkvz and in_proj_ba as one GEMM (`in_proj_qkvzba`)?
+
+    gfx1100 / gfx1201 only, on the forward_cuda path (no AITER GDN kernels), for
+    unquantized models without LoRA or spec decode. Fusing must not change the
+    GEMM kernel of in_proj_qkvz: above the skinny-GEMM weight cap, 2-5 token
+    GEMMs leave wvSplitK for hipBLASLt (e.g. Qwen3.5-9B TP1 on gfx1100: qkvz
+    96.0 MiB, fused 96.5 MiB, cap 96 MiB).
+    """
+    if not (
+        (on_gfx1100() or on_gfx1201())
+        and not GDN_AITER_TRITON_AVAILABLE
+        and vllm_config.quant_config is None
+        and vllm_config.lora_config is None
+        and vllm_config.speculative_config is None
+    ):
+        return False
+    config = vllm_config.model_config.hf_text_config
+    tp_size = get_tensor_model_parallel_world_size()
+    key_dim = config.linear_num_key_heads * config.linear_key_head_dim
+    value_dim = config.linear_num_value_heads * config.linear_value_head_dim
+    qkvz_rows = (2 * key_dim + 2 * value_dim) // tp_size
+    fused_rows = qkvz_rows + 2 * config.linear_num_value_heads // tp_size
+
+    def keeps_kernel(rows: int) -> bool:
+        # Default dtype = the model dtype while the model is built.
+        weight = torch.empty(rows, config.hidden_size, device="meta")
+        # Calling this function with any n>1 will give accurate result.
+        return skinny_gemm_weight_permits(weight, n=2)
+
+    return keeps_kernel(qkvz_rows) == keeps_kernel(fused_rows)
+
+
 class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
     def __init__(
         self,
@@ -230,7 +265,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 prefix=f"{prefix}.linear_attn",
                 gqa_interleaved_layout=False,
                 reduce_results=reduce_results,
-                fuse_in_proj_qkvzba=on_gfx1100() or on_gfx1201(),
+                fuse_in_proj_qkvzba=_fuse_gdn_in_proj(vllm_config),
                 # Recover the inductor gated-norm fusion (z read strided
                 # from packed qkvz).
                 fused_gdn_gated_rms_norm=_fused_gdn_gated_rms_norm,
@@ -398,6 +433,7 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
 
         self.config = config
         self.quant_config = vllm_config.quant_config
+        self.fuse_gdn_in_proj = _fuse_gdn_in_proj(vllm_config)
 
         self.vocab_size = config.vocab_size
 
@@ -553,7 +589,7 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
                 ckpt_prefix="mlp.shared_expert",
             )
         mapper = self.hf_to_vllm_mapper
-        if any(getattr(m, "fuse_in_proj_qkvzba", False) for m in self.modules()):
+        if self.fuse_gdn_in_proj:
             # GDN in_proj_qkvz + in_proj_ba fused into in_proj_qkvzba
             # (output shards [q, k, v, z, b, a]).
             mapper = mapper | WeightsMapper(

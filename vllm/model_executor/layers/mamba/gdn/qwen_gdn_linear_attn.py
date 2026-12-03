@@ -75,10 +75,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.auto_awq import AutoAWQConfig
 from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
 from vllm.model_executor.layers.quantization.inc import INCConfig
-from vllm.model_executor.layers.utils import (
-    _skinny_gemm_max_weight_bytes,
-    cuda_unquantized_gemm,
-)
+from vllm.model_executor.layers.utils import cuda_unquantized_gemm
 from vllm.model_executor.model_loader.weight_utils import (
     sharded_weight_loader,
 )
@@ -792,19 +789,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self.conv_dim = self.key_dim * 2 + self.value_dim
         self.conv1d = self.create_conv_proj(prefix)
 
-        # Opt-in: in_proj_qkvz and in_proj_ba read the same hidden_states, so run
-        # them as one GEMM (output [q, k, v, z, b, a]). Unquantized flat layout
-        # on the ROCm forward_cuda fallback only, without LoRA / spec decode.
-        # The caller must load the checkpoint into in_proj_qkvzba.
-        self.fuse_in_proj_qkvzba = (
-            fuse_in_proj_qkvzba
-            and current_platform.is_rocm()
-            and not GDN_AITER_TRITON_AVAILABLE
-            and not gqa_interleaved_layout
-            and self.quant_config is None
-            and vllm_config.lora_config is None
-            and self.speculative_config is None
-            and self._fused_in_proj_fits_skinny_gemm()
+        # If fuse_in_proj_qkvzba is set (by the caller), in_proj_qkvz and
+        # in_proj_ba (which read the same hidden_states) are built as one GEMM,
+        # in_proj_qkvzba, with output [q, k, v, z, b, a]. The caller decides when
+        # to fuse and must load the checkpoint into in_proj_qkvzba. Only
+        # forward_cuda handles the fused projection; the AITER (forward_hip), XPU
+        # and CPU paths call in_proj_qkvz and in_proj_ba directly.
+        self.fuse_in_proj_qkvzba = fuse_in_proj_qkvzba
+        assert not (fuse_in_proj_qkvzba and gqa_interleaved_layout), (
+            "in_proj_qkvzba needs the flat [q, k, v, z] / [b, a] layout"
         )
         if self.fuse_in_proj_qkvzba:
             self.in_proj_qkvzba = MergedColumnParallelLinear(
@@ -1120,16 +1113,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if not supports_fused_mtp_decode():
             return "torch.ops._C.fused_gdn_decode_post_conv_mtp is not built"
         return None
-
-    def _fused_in_proj_fits_skinny_gemm(self) -> bool:
-        """Whether the fused per-rank in_proj weight stays under the skinny-GEMM
-        weight cap, so decode keeps wvSplitK instead of falling to the generic
-        GEMM (e.g. Qwen3.5-9B TP1 on gfx1100: 96.0 MiB qkvz, 96.5 MiB fused)."""
-        rows = (2 * self.key_dim + 2 * self.value_dim + 2 * self.num_v_heads) // (
-            self.tp_size
-        )
-        dtype_size = torch.get_default_dtype().itemsize  # the weights' params_dtype
-        return rows * self.hidden_size * dtype_size <= _skinny_gemm_max_weight_bytes()
 
     def create_conv_proj(self, prefix: str) -> ColumnParallelLinear:
         conv = ColumnParallelLinear(
