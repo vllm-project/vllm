@@ -1864,12 +1864,39 @@ class OffloadingConnectorScheduler:
             if recurrent_sources.setdefault(group_id, block_id) != block_id:
                 return False
 
+        cow_group_ids = {
+            group.group_idx
+            for group in self.config.kv_group_configs
+            if group.requires_cow_source
+        }
+        if recurrent_sources.keys() != cow_group_ids:
+            return False
+
+        group_block_ids = {
+            group.group_idx: list(block_ids[group.group_idx])
+            for group in self.config.kv_group_configs
+            if group.group_idx < len(block_ids)
+        }
+        for group in self.config.kv_group_configs:
+            if not group.requires_cow_source:
+                table = group_block_ids.get(group.group_idx, [])
+                block_index = (boundary - 1) // group.tokens_per_block
+                if block_index >= len(table):
+                    return False
+                continue
+            table = group_block_ids.get(group.group_idx, [])
+            if not table:
+                return False
+            block_index = (boundary - 1) // group.tokens_per_block
+            named_id = recurrent_sources[group.group_idx]
+            if block_index >= len(table) or table[block_index] != named_id:
+                return False
+
         sources = resolve_partial_tail_sources(
             self.config,
             boundary,
             recurrent_sources,
-            dict(enumerate(block_ids)),
-            finished=True,
+            group_block_ids,
         )
         if sources is None or any(bid >= self._num_gpu_blocks for bid, _ in sources):
             return False

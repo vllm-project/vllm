@@ -60,6 +60,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
     get_sliding_window_size_in_chunks,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
+    OffloadingEventGroupSpec,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
     _ConnectorMetricName,
@@ -69,8 +72,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     _create_req_context,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+    GroupOffloadConfig,
     RequestOffloadState,
     SchedulerOffloadConfig,
+    resolve_partial_tail_sources,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers import (
     OnComputeStoreHandler,
@@ -100,7 +105,9 @@ from vllm.v1.core.sched.output import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
+    FullAttentionManager,
     HiSparseSourceManager,
+    MambaManager,
     SlidingWindowManager,
 )
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
@@ -1013,30 +1020,96 @@ def test_finished_partial_tail_does_not_store_duplicate_keys(already_stored):
         assert [block.ref_cnt for block in blocks] == [0, 0]
 
 
+def _assert_no_finished_partial_tail_store(scheduler, request_id: str) -> None:
+    pending = {
+        job.req_id
+        for job in scheduler._pending_connector_store_jobs.values()
+        if job.req_id == request_id
+    }
+    assert not pending
+    req_status = scheduler._req_status.get(request_id)
+    if req_status is None:
+        assert not any(
+            js.req_id == request_id for js in scheduler._job_statuses.values()
+        )
+        return
+    assert not req_status.transfer_jobs
+
+
 @pytest.mark.cpu_test
 def test_finished_partial_tail_rejects_an_invalid_source():
     engine = _make_finished_partial_tail_engine()
     request, (attention, recurrent) = _schedule_partial_tail(engine)
     connector = engine.connector
     assert isinstance(connector, OffloadingConnector)
+    scheduler = connector.scheduler
     request.status = RequestStatus.FINISHED_ABORTED
     block_ids = ([attention.block_id], [recurrent.block_id])
     for source in [(1, 0, 12), (1, attention.block_id, 12), (1, recurrent.block_id, 8)]:
         assert not connector.register_finished_partial_tail(
             request, block_ids, [source]
         )
+        _assert_no_finished_partial_tail_store(scheduler, request.request_id)
     assert not connector.register_finished_partial_tail(
         request, ([], [recurrent.block_id]), [(1, recurrent.block_id, 12)]
     )
+    _assert_no_finished_partial_tail_store(scheduler, request.request_id)
     out_of_range = engine.kv_cache_manager.block_pool.num_gpu_blocks
     assert not connector.register_finished_partial_tail(
         request, ([out_of_range], [recurrent.block_id]), [(1, recurrent.block_id, 12)]
     )
+    _assert_no_finished_partial_tail_store(scheduler, request.request_id)
     assert not connector.register_finished_partial_tail(
         request, block_ids, [(1, recurrent.block_id, 12)]
     )
+    assert scheduler._pending_connector_store_jobs or scheduler._job_statuses
     assert connector.scheduler.request_finished(request) == (False, None)
     assert [attention.ref_cnt, recurrent.ref_cnt] == [1, 1]
+
+
+def test_resolve_partial_tail_sources_uses_cow_at_mid_chunk_boundary():
+    attn_event = OffloadingEventGroupSpec("attention", None)
+    mamba_event = OffloadingEventGroupSpec("mamba", None)
+    attn = GroupOffloadConfig(
+        group_idx=0,
+        tokens_per_block=32,
+        tokens_per_chunk=32,
+        hashes_per_chunk=8,
+        sliding_window_size_in_chunks=None,
+        block_size=32,
+        manager_config=FullAttentionManager.config(),
+        kv_event_group_spec=attn_event,
+        requires_cow_source=False,
+    )
+    mamba = GroupOffloadConfig(
+        group_idx=1,
+        tokens_per_block=16,
+        tokens_per_chunk=16,
+        hashes_per_chunk=4,
+        sliding_window_size_in_chunks=1,
+        block_size=16,
+        manager_config=MambaManager.config(enable_prefix_caching=True),
+        kv_event_group_spec=mamba_event,
+        requires_cow_source=True,
+    )
+    config = SchedulerOffloadConfig(
+        kv_group_configs=(attn, mamba),
+        blocks_per_chunk=1,
+        tokens_per_hash=4,
+        num_workers=1,
+        offload_prompt_only=True,
+        supports_partial_tail=True,
+        alignment_tokens=4,
+        cache_hit_alignment_tokens=4,
+    )
+    boundary = 48
+    sources = resolve_partial_tail_sources(
+        config,
+        boundary,
+        {1: 7},
+        {0: [3, 4], 1: [7]},
+    )
+    assert sources == [(4, 1), (7, 2)]
 
 
 @pytest.mark.cpu_test

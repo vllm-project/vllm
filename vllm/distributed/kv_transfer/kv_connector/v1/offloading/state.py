@@ -254,34 +254,22 @@ def resolve_partial_tail_sources(
     boundary: int,
     recurrent_sources: Mapping[int, int],
     group_block_ids: Mapping[int, list[int]],
-    *,
-    finished: bool = False,
 ) -> list[tuple[int, int]] | None:
-    """Resolve one source per group at the exact token boundary."""
-    if finished and recurrent_sources.keys() != {
-        group.group_idx
-        for group in config.kv_group_configs
-        if group.requires_cow_source
-    }:
-        return None
+    """Resolve one source block per group at the exact token boundary."""
     sources = []
     for group in config.kv_group_configs:
         block_index = (boundary - 1) // group.tokens_per_block
         group_table = group_block_ids.get(group.group_idx, [])
         if group.requires_cow_source:
             block_id = recurrent_sources.get(group.group_idx, 0)
-            if finished and (
-                boundary % group.tokens_per_block == 0
-                or block_index >= len(group_table)
-                or group_table[block_index] != block_id
-            ):
+            if block_id <= 0:
                 return None
         else:
             if block_index >= len(group_table):
                 return None
             block_id = group_table[block_index]
-        if block_id <= 0:
-            return None
+            if block_id <= 0:
+                return None
         sources.append((block_id, block_index))
     return sources
 
