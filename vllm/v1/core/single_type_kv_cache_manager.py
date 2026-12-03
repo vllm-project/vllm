@@ -2514,15 +2514,13 @@ class MambaManager(SingleTypeKVCacheManager):
             self._producer_partial_tail_reqs.pop(request_id, None)
             self._req_hit.pop(request_id, None)
             self._req_tip.pop(request_id, None)
-            # An offer is only guaranteed to hold committed bytes until the end
-            # of the pass that made it. This request's blocks are going back to
-            # the pool now, so drop its not-yet-offered hand-offs rather than
-            # let a connector claim a block another request may already have
-            # been handed.
+            # Offers whose blocks are returning to the pool cannot be stored.
+            # A block just cached for decode resume stays in the prefix cache;
+            # keep that offer so the connector stores the boundary Core retained.
             self._pending_boundary_state_offloads = [
                 entry
                 for entry in self._pending_boundary_state_offloads
-                if entry[0] != request_id
+                if entry[0] != request_id or entry[2].block_hash is not None
             ]
         return super().pop_blocks_for_free(request_id)
 
@@ -2628,7 +2626,19 @@ class MambaManager(SingleTypeKVCacheManager):
                     block_size=self.block_size,
                     kv_cache_group_id=self.kv_cache_group_id,
                 )
-                self._record_tip(request.request_id, blocks[idx])
+                block = blocks[idx]
+                self._record_tip(request.request_id, block)
+                # Publish the block Core just retained so a connector stores
+                # this boundary instead of deriving it again.
+                if block.block_hash_num_tokens is not None:
+                    self._pending_boundary_state_offloads.append(
+                        (
+                            request.request_id,
+                            self.kv_cache_group_id,
+                            block,
+                            block.block_hash_num_tokens,
+                        )
+                    )
         if self.enable_caching:
             self._deprioritize_superseded_state(request)
 

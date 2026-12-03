@@ -38,9 +38,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers impo
     OnHandoffStoreHandler,
     StoreTriggerHandler,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
-    collect_finished_decode_states,
-)
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -298,13 +295,6 @@ class OffloadingConnectorScheduler:
         )
 
         self._req_status: dict[ReqId, RequestOffloadState] = {}
-        self._store_finished_decode = (
-            vllm_config.cache_config.enable_prefix_caching
-            and self.config.retention_interval is not None
-            and self.config.supports_handoff
-            and not self.config.offload_prompt_only
-            and vllm_config.speculative_config is None
-        )
         self._current_batch_load_jobs: dict[int, TransferJob] = {}
         # Requests loading synchronously in the current engine step
         self._current_batch_sync_loads: set[ReqId] = set()
@@ -1554,7 +1544,6 @@ class OffloadingConnectorScheduler:
             req_status = self._req_status.get(req_id)
             if req_status is None:
                 continue
-            req_status.finished_decode_states = None
             req_status.finished_signaled = True
             self.manager.on_request_finished(req_status.req_context)
             if not req_status.transfer_jobs:
@@ -1786,11 +1775,6 @@ class OffloadingConnectorScheduler:
         # Update offload keys with final block hash so the store handlers can
         # create store jobs for the last block(s) on the next schedule step.
         req_status.update_offload_keys()
-        if self._store_finished_decode and block_ids:
-            # Save the exact sources before Core drops the request block table.
-            req_status.finished_decode_states = collect_finished_decode_states(
-                self.config, req_status, block_ids
-            )
 
         # Keep req_status alive: the store handlers process finished_req_ids
         # on the next step, and the cleanup follows their store jobs.

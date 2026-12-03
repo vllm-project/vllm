@@ -67,12 +67,40 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
     ) -> None:
         block_state = scheduler_output.kv_connector_block_state
         handoffs = block_state.boundary_state_offloads if block_state else None
-        if handoffs:
+        if not handoffs:
+            return
+        finished = set(scheduler_output.finished_req_ids or ())
+        # A request that already finished handed off the block Core retained
+        # in cache_blocks_on_free. Its GPU block may be reused this step.
+        finished_handoffs = {
+            req_id: entries
+            for req_id, entries in handoffs.items()
+            if req_id in finished
+        }
+        live_handoffs = {
+            req_id: entries
+            for req_id, entries in handoffs.items()
+            if req_id not in finished
+        }
+        if live_handoffs:
             build_aligned_boundary_store_jobs(
-                self._config, self._events_tracker, handoffs, req_states, sink
+                self._config,
+                self._events_tracker,
+                live_handoffs,
+                req_states,
+                sink,
             )
             if self._config.supports_partial_tail:
-                self._build_partial_tail_store_jobs(handoffs, req_states, sink)
+                self._build_partial_tail_store_jobs(live_handoffs, req_states, sink)
+        if finished_handoffs:
+            build_aligned_boundary_store_jobs(
+                self._config,
+                self._events_tracker,
+                finished_handoffs,
+                req_states,
+                sink,
+                finished_source=True,
+            )
 
     def _build_partial_tail_store_jobs(
         self,
