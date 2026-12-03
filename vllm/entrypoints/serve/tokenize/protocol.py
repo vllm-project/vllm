@@ -18,13 +18,12 @@ from vllm.renderers import (
     ChatParams,
     ReasoningEffort,
     TokenizeParams,
-    map_reasoning_effort,
+    merge_kwargs,
 )
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ChatTemplateContentFormatOption,
 )
-from vllm.renderers.params import merge_template_kwargs_with_reasoning
 
 
 class TokenizeCompletionRequest(OpenAIBaseModel):
@@ -161,23 +160,21 @@ class TokenizeChatRequest(OpenAIBaseModel):
         default_template_content_format: ChatTemplateContentFormatOption,
         reasoning_effort_map: dict[str, str] | None = None,
     ) -> ChatParams:
-        reasoning_effort = map_reasoning_effort(
-            self.reasoning_effort, reasoning_effort_map
-        )
-
         return ChatParams(
             chat_template=self.chat_template or default_template,
             chat_template_content_format=default_template_content_format,
-            chat_template_kwargs=merge_template_kwargs_with_reasoning(
+            chat_template_kwargs=merge_kwargs(
                 self.chat_template_kwargs,
-                reasoning_effort=reasoning_effort,
-                add_generation_prompt=self.add_generation_prompt,
-                continue_final_message=self.continue_final_message,
-                documents=self.documents,
+                dict(
+                    add_generation_prompt=self.add_generation_prompt,
+                    continue_final_message=self.continue_final_message,
+                    documents=self.documents,
+                ),
             ),
             media_io_kwargs=self.media_io_kwargs,
             response_format=self.response_format,
-        )
+            reasoning_effort=self.reasoning_effort,
+        ).resolve_reasoning_effort(reasoning_effort_map)
 
     def build_tok_params(self, model_config: ModelConfig) -> TokenizeParams:
         return TokenizeParams(

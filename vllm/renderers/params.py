@@ -64,24 +64,6 @@ def map_reasoning_effort(
     return effort_map.get(effort, effort)
 
 
-def merge_template_kwargs_with_reasoning(
-    request_kwargs: dict[str, Any] | None,
-    *,
-    reasoning_effort: str | None,
-    **kwargs: Any,
-) -> dict[str, Any]:
-    """Derive thinking from mapped effort when the request leaves it unset."""
-    template_kwargs = merge_kwargs(
-        request_kwargs, dict(kwargs, reasoning_effort=reasoning_effort)
-    )
-    if template_kwargs.get("enable_thinking") in (None, "auto"):
-        if reasoning_effort is None:
-            template_kwargs.pop("enable_thinking", None)
-        else:
-            template_kwargs["enable_thinking"] = reasoning_effort != "none"
-    return template_kwargs
-
-
 def recursively_merge_kwargs(
     defaults: dict[str, Any] | None,
     overrides: dict[str, Any] | None,
@@ -138,6 +120,27 @@ class ChatParams:
     response_format: Any | None = None
     """Request-level response format for renderers that need API metadata."""
 
+    reasoning_effort: str | None = None
+    """Raw request-level reasoning effort, resolved before rendering."""
+
+    def resolve_reasoning_effort(
+        self, effort_map: dict[str, str] | None = None
+    ) -> "ChatParams":
+        """Map the request effort and derive thinking when it is unset."""
+        effort = map_reasoning_effort(self.reasoning_effort, effort_map)
+        template_kwargs = merge_kwargs(
+            self.chat_template_kwargs, {"reasoning_effort": effort}
+        )
+        if template_kwargs.get("enable_thinking") in (None, "auto"):
+            if effort is None:
+                template_kwargs.pop("enable_thinking", None)
+            else:
+                template_kwargs["enable_thinking"] = effort != "none"
+
+        return replace(
+            self, chat_template_kwargs=template_kwargs, reasoning_effort=None
+        )
+
     def with_defaults(
         self,
         default_chat_template_kwargs: dict[str, Any] | None = None,
@@ -151,9 +154,8 @@ class ChatParams:
         ):
             return self
 
-        return ChatParams(
-            chat_template=self.chat_template,
-            chat_template_content_format=self.chat_template_content_format,
+        return replace(
+            self,
             chat_template_kwargs=merge_kwargs(
                 default_chat_template_kwargs,
                 self.chat_template_kwargs,
@@ -166,9 +168,6 @@ class ChatParams:
                 default_mm_processor_kwargs,
                 self.mm_processor_kwargs,
             ),
-            tool_choice=self.tool_choice,
-            parallel_tool_calls=self.parallel_tool_calls,
-            response_format=self.response_format,
         )
 
     def get_apply_chat_template_kwargs(self) -> dict[str, Any]:
