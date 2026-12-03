@@ -110,6 +110,21 @@ vllm serve <model> \
 
 Secondary tiers are not supported yet on engines whose workers span several nodes; such an engine fails at startup.
 
+## Process checkpoints
+
+With `--enable-sleep-mode --checkpoint-prepare-on-startup` on CUDA, native CPU
+and multi-tier offloading wait until restore to allocate the host KV cache and
+start secondary tiers. The orchestrator can capture the process once
+`/checkpoint/status` reports `prepared`. Call `/checkpoint/restore` after
+capture to resume serving on the source, or after restoring a replica.
+
+Preparing an engine that has already served requests drains it and closes its
+offload resources. Restore creates an empty CPU tier. P2P opens a new listener
+at the configured address and port, which must be available on the destination.
+Single-tier CPU offloading with `async_init: true` can serve while workers pin
+host memory. Multi-tier offloading initializes synchronously. HiSparse uses a
+separate cache lifecycle and is outside this support.
+
 ## Direct Storage Setup
 
 Set `spec_name` to `"FSOffloadingSpec"` to transfer blocks directly between GPU memory and files under `root_dir`. The worker backend is selected by `fs_backend`; the only backend is `gds`, which uses NVIDIA GPUDirect Storage (cuFile) and requires an NVIDIA GPU, `libcufile`, and a GDS-capable filesystem.
