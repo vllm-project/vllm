@@ -3586,9 +3586,10 @@ ROCM_MXFP4_ROUNDUP_CASES = [
     ("AITER_MXFP4_MXFP4", "SWIGLUOAI", 6144, 384, 6144, 384),
     # W4A4 hidden_size is still rounded to 256, unlike the intermediate.
     ("AITER_MXFP4_MXFP4", "SILU", 384, 384, 512, 384),
-    # W4A16 CK + SiTU/SILU keeps its own 128/128 carve-out.
+    # Interleaved CK backends keep the 128/128 carve-out for SiTU/SILU.
     ("AITER_MXFP4_BF16", "SITU", 384, 384, 384, 384),
     ("AITER_MXFP4_BF16", "SILU", 384, 384, 384, 384),
+    ("AITER_MXFP4_MXFP8", "SILU", 384, 384, 384, 384),
     # ... but only for those activations; anything else takes the generic ROCm arm.
     ("AITER_MXFP4_BF16", "SWIGLUOAI", 384, 384, 512, 512),
     # Backends that stay on the generic ROCm 256/256 round-up.

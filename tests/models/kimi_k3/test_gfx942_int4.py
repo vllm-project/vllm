@@ -54,7 +54,7 @@ def test_unknown_online_moe_weight_still_raises():
 
 def test_mxfp4_requantization_source_skips_k3_aiter_setup(monkeypatch):
     """As a requantization source, Kimi-K3's MXFP4 experts only dequantize: the
-    gfx950 AITER route stays off."""
+    gfx950 AITER route stays off and does not write the process-wide bound."""
     monkeypatch.delenv("AITER_BF16_FP8_MOE_BOUND", raising=False)
     moe = make_dummy_moe_config(
         num_experts=8,
