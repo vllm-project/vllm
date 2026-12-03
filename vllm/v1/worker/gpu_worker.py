@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """A GPU worker class."""
 
 import copy
@@ -652,11 +653,44 @@ class Worker(WorkerBase):
         assert self.worker_sentinel is not None
         return self.worker_sentinel.handle_command(ft_request)
 
+    def _weight_loading_context(self, load_dummy_weights: bool):
+        model = self.vllm_config.model_config
+        if (
+            current_platform.is_cuda()
+            and model.enable_cumem_allocator
+            and not model.enable_sleep_mode
+            and model.quantization == "modelopt_fp4"
+            and self.vllm_config.kernel_config.moe_backend == "flashinfer_cutedsl"
+            and getattr(self, "localized_resources", None) is not None
+            and envs.VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_FREE_FULL_WEIGHTS
+            and not load_dummy_weights
+            and self.vllm_config.speculative_config is None
+            and self.vllm_config.lora_config is None
+            and self.vllm_config.weight_transfer_config is None
+            and envs.VLLM_RELOAD_MODE == "auto"
+            and not self.vllm_config.parallel_config.enable_eplb
+        ):
+            from vllm.device_allocator.cumem import CuMemAllocator
+            from vllm.model_executor.model_loader import get_model_loader_cls
+            from vllm.model_executor.model_loader.default_loader import (
+                DefaultModelLoader,
+            )
+
+            allocator = get_mem_allocator_instance()
+            if (
+                type(allocator) is CuMemAllocator
+                and get_model_loader_cls(self.vllm_config.load_config)
+                is DefaultModelLoader
+            ):
+                logger.info("Using retired weights pools for localized NVFP4 loading")
+                return allocator.use_weight_loading_pools()
+        return self._maybe_get_memory_pool_context(tag="weights")
+
     # FIXME(youkaichao & ywang96): Use TorchDispatchMode instead of memory pool
     # to hijack tensor allocation.
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         with (
-            self._maybe_get_memory_pool_context(tag="weights"),
+            self._weight_loading_context(load_dummy_weights),
             set_current_vllm_config(self.vllm_config),
             self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB),
             self._external_weight_charges.track(),

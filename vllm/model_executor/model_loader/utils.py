@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """Utilities for selecting and loading models."""
 
 import inspect
@@ -19,6 +20,7 @@ from vllm.config import (
     replace,
     set_current_vllm_config,
 )
+from vllm.device_allocator import weight_loading_phase
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
@@ -195,26 +197,24 @@ def process_weights_after_loading(
                 if isinstance(quant_method, (OnlineLinearBase, OnlineMoEMethodBase))
                 else nullcontext()
             )
-            with loading_context, timing_context:
-                # Quantize the staged fused shared experts into their slots.
-                shared_expert_loader = getattr(
-                    module, "shared_expert_online_loader", None
-                )
-                if shared_expert_loader is not None:
-                    shared_expert_loader.finalize(module)
-                quant_method.process_weights_after_loading(module)
-            # process_weights_after_loading may swap in freshly-created
-            # Parameters (e.g. FP8 requantization), which are stamped with the
-            # global rank in BasevLLMParameter.__init__. Re-reconcile their TP
-            # state to the layer so a later weight reload / RL weight-refit
-            # narrows replicated (disable_tp) weights at the correct offset.
-            if hasattr(module, "update_param_tp_status"):
-                module.update_param_tp_status()
+            with weight_loading_phase():
+                with loading_context, timing_context:
+                    # Quantize the staged fused shared experts into their slots.
+                    shared_expert_loader = getattr(
+                        module, "shared_expert_online_loader", None
+                    )
+                    if shared_expert_loader is not None:
+                        shared_expert_loader.finalize(module)
+                    quant_method.process_weights_after_loading(module)
+                # Reconcile replacement parameters before retiring the phase.
+                if hasattr(module, "update_param_tp_status"):
+                    module.update_param_tp_status()
             # Repacking transients above can leave large amounts of memory in
             # the caching allocator, which starves the OS on UMA devices.
             release_device_memory_under_pressure(target_device)
 
-    finalize_model_weights(model, target_device)
+    with weight_loading_phase():
+        finalize_model_weights(model, target_device)
 
 
 @contextmanager
