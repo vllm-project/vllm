@@ -324,11 +324,58 @@ def _unsupported_moe(layer: "DeepseekV4DecoderLayer", vllm_config) -> str | None
         # The gfx942 kernels read their own copies of the experts. They are
         # made from the loaded tensors before vLLM's MoE backend converts
         # them (_capture_plain_experts), and moe_copies checks those tensors.
-        # So the backend matters on gfx950 only.
+        # So the backend matters on gfx950 only. The weights themselves do:
+        # the copies are MXFP4 with E8M0 scales, and the block quantizes its
+        # activations to MXFP8. A checkpoint whose experts are in another
+        # format, or whose activation key asks for another format, would
+        # otherwise be read with the wrong scales and give wrong numbers
+        # instead of failing at load.
+        why = _other_expert_format(experts)
+        if why is not None:
+            return why
         return None
     backend = getattr(experts.quant_method, "mxfp4_backend", None)
     if backend != Mxfp4MoeBackend.AITER_MXFP4_BF16:
         return f"needs the AITER_MXFP4_BF16 MoE backend, not {backend}"
+    return None
+
+
+def _other_expert_format(experts) -> str | None:
+    """Why this rank's routed experts are not the MXFP4 weights the gfx942
+    kernels copy, or None.
+
+    The copies are made from the checkpoint's MXFP4 expert tensors with E8M0
+    scales (`weights942.moe_copies`), and the block quantizes its activations
+    to MXFP8 itself. A checkpoint whose experts come in another format, such
+    as the Quark PTPC-FP8, MXFP4 or NVFP4 ones, or whose MoE activation key
+    asks for another format, would be read with the wrong weights or scales
+    and give wrong numbers rather than fail. So the method must be vLLM's
+    MXFP4 MoE method for this deployment, and the activation key, when the
+    checkpoint names one, MXFP8."""
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+
+    qm = getattr(experts, "quant_method", None)
+    # Every MoE method names its weight format here: vLLM's MXFP4 one says
+    # "mxfp4", Quark's say "fp8", "int4", "nvfp4" and so on.
+    weight_dtype = getattr(qm, "weight_dtype", None)
+    if weight_dtype != "mxfp4":
+        return (
+            "needs the checkpoint's MXFP4 routed experts, not "
+            f"{weight_dtype!r} experts ({type(qm).__name__})"
+        )
+    act_key = getattr(qm, "activation_key", None)
+    if act_key is not None and act_key != kMxfp8Dynamic:
+        from vllm.model_executor.layers.quantization.utils.quant_utils import (
+            kMxfp4Dynamic,
+        )
+
+        name = "MXFP4" if act_key == kMxfp4Dynamic else "another format"
+        return (
+            "needs an MXFP8 MoE activation, the kernels quantize activations "
+            f"to MXFP8 themselves, not {name}"
+        )
     return None
 
 
@@ -545,10 +592,23 @@ class MonoDecodeLayer:
         logger.info_once("DSv4.1 mono decode: the whole standard backbone layers")
         return MonoDecodeLayer()
 
-    def build_runner(self, device: torch.device) -> None:
+    def build_runner(
+        self, device: torch.device, layer: "DeepseekV4DecoderLayer | None" = None
+    ) -> None:
         """Build the layer's runner after loading rather than at its first
-        decode step, which must not allocate, exchange handles or sync."""
+        decode step, which must not allocate, exchange handles or sync.
+
+        On gfx942 it also gives `layer` (the decoder layer) the large-step MoE
+        block for the decode steps above this layer's row limit
+        (`largestep.moe.LargeStepHook`), which reads the gfx942 weight copies
+        made here."""
         _mono_runner(device, self if self.draft else None)
+        if layer is not None:
+            from vllm.models.deepseek_v41.amd.largestep import gate
+
+            hook = gate.build(layer)
+            if hook is not None:
+                layer.ffn.largestep = hook
 
     def weights(self, layer: "DeepseekV4DecoderLayer"):
         if self._weights is not None:
@@ -676,10 +736,26 @@ class MonoDecodeLayer:
         return None
 
     @staticmethod
-    def _decode_step(layer: "DeepseekV4DecoderLayer", rows: int):
+    def decode_step(
+        layer: "DeepseekV4DecoderLayer", rows: int, max_rows: int
+    ) -> str | None:
+        """Why a step of `rows` rows takes the original path, or None for a
+        decode-only step of at most `max_rows` rows: the same check the mono
+        decode layer makes, for other blocks that take decode-only steps (the
+        gfx942 large-step MoE)."""
+        return MonoDecodeLayer._decode_step(layer, rows, max_rows)[0]
+
+    @staticmethod
+    def _decode_step(
+        layer: "DeepseekV4DecoderLayer", rows: int, max_rows: int | None = None
+    ):
         """(why this step takes the original path -- None for a decode-only step
-        the kernels take -- the layer's SWA metadata, its compressed cache's)."""
-        if not 1 <= rows <= _max_rows():
+        the kernels take -- the layer's SWA metadata, its compressed cache's).
+        `max_rows` defaults to the mono decode layer's limit. The gfx942
+        large-step MoE (`largestep.moe`) passes its own limit, so it takes the
+        same decode-only steps above the mono limit."""
+        limit = _max_rows() if max_rows is None else max_rows
+        if not 1 <= rows <= limit:
             return f"{rows} rows", None, None
         if not is_forward_context_available():
             return "no forward context", None, None

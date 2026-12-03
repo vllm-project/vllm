@@ -25,7 +25,6 @@ from torch.nn.attention.flex_attention import (
 import vllm.envs as envs
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.cache import CacheDType
-from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
@@ -47,8 +46,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayout,
     is_quantized_kv_cache,
 )
-
-logger = init_logger(__name__)
 
 torch._dynamo.config.recompile_limit = 16
 # Masks can outlive subsequent builds, so their tensors must not be backed by

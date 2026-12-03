@@ -57,11 +57,13 @@ steps:
   num_devices: 1
   source_file_dependencies:
   - vllm/distributed/weight_transfer/
-  - tests/distributed/test_sharded_rdt_plan.py
+  - tests/distributed/test_sharded_rdt_engine.py
+  - vllm/model_executor/model_loader/reload/
+  - tests/model_executor/model_loader/test_load_plan.py
   - tests/distributed/test_sharded_rdt_producer.py
   - tests/distributed/test_sharded_rdt_trainer.py
   commands:
-  - pytest -v -s tests/distributed/test_sharded_rdt_plan.py
+  - pytest -v -s tests/distributed/test_sharded_rdt_engine.py
   - pytest -v -s tests/distributed/test_sharded_rdt_producer.py
   - pytest -v -s tests/distributed/test_sharded_rdt_trainer.py
   mirror:
@@ -77,7 +79,9 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - vllm/distributed/weight_transfer/
-      - tests/distributed/test_sharded_rdt_plan.py
+      - tests/distributed/test_sharded_rdt_engine.py
+      - vllm/model_executor/model_loader/reload/
+      - tests/model_executor/model_loader/test_load_plan.py
       - tests/distributed/test_sharded_rdt_producer.py
       - tests/distributed/test_sharded_rdt_trainer.py
       - vllm/platforms/rocm.py
@@ -85,7 +89,7 @@ steps:
         VLLM_WORKER_MULTIPROC_METHOD: "spawn"
       commands:
       - uv pip install --system --no-deps 'ray==2.56.1'
-      - pytest -v -s tests/distributed/test_sharded_rdt_plan.py
+      - pytest -v -s tests/distributed/test_sharded_rdt_engine.py
       - pytest -v -s tests/distributed/test_sharded_rdt_producer.py
       - pytest -v -s tests/distributed/test_sharded_rdt_trainer.py
 
@@ -145,6 +149,9 @@ steps:
       - vllm/v1/worker/
       - tests/v1/distributed
       - tests/entrypoints/launchers/api_server/test_multi_api_servers.py
+      - tests/v1/e2e/general/test_sharded_sampling.py
+      - tests/models/inkling2/test_model.py
+      - vllm/models/inkling2/
       - vllm/platforms/rocm.py
 
 - label: ":nvidia: (L4) Distributed Compile + RPC"
@@ -291,7 +298,7 @@ steps:
   # way, but every trainer rank builds the model before sharding it, and the
   # default does not fit an L4.
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-  - RDT_MODEL=vllm/tiny-random-DeepseekV2ForCausalLM python3 examples/rl/rlhf_sharded_rdt_small_ep.py
+  - VLLM_RELOAD_MODE=direct RDT_MODEL=vllm/tiny-random-DeepseekV2ForCausalLM python3 examples/rl/rlhf_sharded_rdt_small_ep.py
   mirror:
     amd:
       # Run on PRs even when the L4 step is optional (nightly only).
@@ -328,7 +335,7 @@ steps:
       - VLLM_ALLOW_INSECURE_SERIALIZATION=1 python3 examples/rl/rlhf_http_nccl.py
       - VLLM_ALLOW_INSECURE_SERIALIZATION=1 python3 examples/rl/rlhf_http_ipc.py
       - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-      - RDT_MODEL=vllm/tiny-random-DeepseekV2ForCausalLM python3 examples/rl/rlhf_sharded_rdt_small_ep.py
+      - VLLM_RELOAD_MODE=direct RDT_MODEL=vllm/tiny-random-DeepseekV2ForCausalLM python3 examples/rl/rlhf_sharded_rdt_small_ep.py
 
 - label: ":nvidia: (L4) [Nightly] Distributed DP Extended"
   key: distributed-dp-tests-4-gpus
