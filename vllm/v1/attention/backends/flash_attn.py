@@ -828,14 +828,12 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             kv_cache_spec.dcp_sharded
         )
         # The DCP context attention covers the query heads of the DCP group,
-        # which those of a wider attention TP group already are.
-        attention_parallel_config = self.parallel_config.for_group(
-            ParallelGroup.ATTENTION
-        )
+        # which a smaller query projection TP group already holds.
+        q_proj_parallel_config = self.parallel_config.for_group(ParallelGroup.Q_PROJ)
         self.dcp_num_heads_q = (
             self.num_heads_q
             * self.dcp_world_size
-            * attention_parallel_config.tensor_parallel_size
+            * q_proj_parallel_config.tensor_parallel_size
             // self.parallel_config.tensor_parallel_size
         )
 

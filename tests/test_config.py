@@ -1877,18 +1877,25 @@ def _parallel_config(**kwargs) -> ParallelConfig:
 
 
 def test_parallel_group_sizes_override_model_wide_sizes():
+    # The ranks sharing the KV cache hold the same heads.
+    config = _parallel_config(tensor_parallel_size=4, decode_context_parallel_size=4)
+    assert config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size == 4
+    assert config.for_group(ParallelGroup.ATTENTION).tensor_parallel_size == 1
+    assert not config.dcp_q_replicate
+
     config = _parallel_config(
         tensor_parallel_size=4,
-        tensor_parallel_group_sizes={"attention": 2},
+        tensor_parallel_group_sizes={"q_proj": 2},
         decode_context_parallel_size=2,
     )
+    assert config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size == 2
     attention = config.for_group(ParallelGroup.ATTENTION)
     assert attention.tensor_parallel_size == 2
     assert attention.decode_context_parallel_size == 2
     # A group without a size of its own uses its parent's.
     assert config.for_group(ParallelGroup.INDEXER).tensor_parallel_size == 2
     assert config.tensor_parallel_size == 4
-    # MLA layers shard their query projection over the attention TP group.
+    # MLA layers replicate their query projection within each DCP group.
     assert config.dcp_q_replicate
 
     config = _parallel_config(
@@ -1910,10 +1917,19 @@ def test_parallel_group_sizes_override_model_wide_sizes():
         tensor_parallel_size=4, prefill_context_parallel_group_sizes={"attention": 4}
     )
     attention = config.for_group(ParallelGroup.ATTENTION)
-    assert attention.tensor_parallel_size == 4
+    assert attention.tensor_parallel_size == 1
     assert attention.prefill_context_parallel_size == 4
+    # The indexer follows the attention's split of the tokens itself.
+    assert config.for_group(ParallelGroup.INDEXER).prefill_context_parallel_size == 1
     assert config.prefill_context_parallel_size == 1
     assert config.world_size == 4
+
+    # `-tp.attention 1` is that split spelled by the attention's TP size.
+    config = _parallel_config(
+        tensor_parallel_size=4, tensor_parallel_group_sizes={"attention": 1}
+    )
+    assert config.prefill_context_parallel_group_sizes == {ParallelGroup.ATTENTION: 4}
+    assert config.tensor_parallel_group_sizes == {}
 
 
 def test_parallel_group_paths():
@@ -1928,7 +1944,8 @@ def test_parallel_group_paths():
 @pytest.mark.parametrize(
     ("sizes", "error"),
     [
-        ({"tensor_parallel_group_sizes": {"attention": 2}}, "tp.attention=2"),
+        ({"tensor_parallel_group_sizes": {"q_proj": 3}}, "tp.q_proj=3"),
+        ({"tensor_parallel_group_sizes": {"attention": 3}}, "tp.attention=3"),
         ({"tensor_parallel_group_sizes": {"indexer": 2}}, "tp.attention.indexer"),
         (
             {
@@ -1941,7 +1958,7 @@ def test_parallel_group_paths():
         ({"prefill_context_parallel_group_sizes": {"attention": 3}}, "divisible"),
         (
             {"prefill_context_parallel_group_sizes": {"indexer": 4}},
-            "pcp.indexer is not supported",
+            "pcp.attention.indexer is not supported",
         ),
         (
             {

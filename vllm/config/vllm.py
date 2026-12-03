@@ -2059,18 +2059,24 @@ class VllmConfig:
                 )
 
         parallel_config = self.parallel_config
+        tp = parallel_config.tensor_parallel_size
+        dcp = parallel_config.decode_context_parallel_size
+        indexer = parallel_config.for_group(ParallelGroup.INDEXER)
         if (
             self.attention_config.sparse_mla_shard_q
             and self.attention_config.hisparse_config is None
             and self.model_config is not None
             and hasattr(self.model_config.hf_text_config, "index_topk")
             and parallel_config.prefill_context_parallel_size == 1
+            # DCP ShardQ splits the tokens across the DCP group, which the
+            # indexer's must match.
+            and dcp in (1, tp)
+            and indexer.decode_context_parallel_size == dcp
         ):
             # Sparse-MLA (DSA) attention splits prefill queries by token across
-            # its TP ranks (ShardQ).
-            attention = parallel_config.for_group(ParallelGroup.ATTENTION)
+            # the TP ranks (ShardQ).
             parallel_config.prefill_context_parallel_group_sizes.setdefault(
-                ParallelGroup.ATTENTION, attention.tensor_parallel_size
+                ParallelGroup.ATTENTION, tp
             )
 
         self._normalize_piecewise_cudagraph_mode(

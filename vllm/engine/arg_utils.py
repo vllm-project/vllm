@@ -2711,18 +2711,6 @@ class EngineArgs:
             numa_bind_nodes=self.numa_bind_nodes,
             numa_bind_cpus=self.numa_bind_cpus,
         )
-        if self.tensor_parallel_group_sizes or self.decode_context_parallel_group_sizes:
-            groups = {
-                group: parallel_config.for_group(group) for group in ParallelGroup
-            }
-            logger.info(
-                "Parallelism groups: %s",
-                ", ".join(
-                    f"{group}: tp={sizes.tensor_parallel_size} "
-                    f"dcp={sizes.decode_context_parallel_size}"
-                    for group, sizes in groups.items()
-                ),
-            )
         if (
             envs.VLLM_PP_LAYER_PARTITION is not None
             and parallel_config.pipeline_parallel_size == 1
@@ -3031,6 +3019,23 @@ class EngineArgs:
             watchdog_config=self.watchdog_config,
             shutdown_timeout=self.shutdown_timeout,
         )
+        if (
+            self.tensor_parallel_group_sizes
+            or self.prefill_context_parallel_group_sizes
+            or self.decode_context_parallel_group_sizes
+        ):
+            groups = {
+                group: parallel_config.for_group(group) for group in ParallelGroup
+            }
+            logger.info(
+                "Parallelism groups: %s",
+                ", ".join(
+                    f"{group}: tp={sizes.tensor_parallel_size} "
+                    f"pcp={sizes.prefill_context_parallel_size} "
+                    f"dcp={sizes.decode_context_parallel_size}"
+                    for group, sizes in groups.items()
+                ),
+            )
 
         return config
 

@@ -47,6 +47,7 @@ class ParallelGroup(enum.StrEnum):
     """Layers whose parallelism can differ from the rest of the model's. A group
     is named by its path, and one without a size of its own uses its parent's."""
 
+    Q_PROJ = "q_proj"
     ATTENTION = "attention"
     INDEXER = "attention.indexer"
 
@@ -278,7 +279,7 @@ class ParallelConfig:
     tensor_parallel_group_sizes: ParallelGroupSizes = Field(default_factory=dict)
     """Tensor parallel size of a parallelism group's layers, set with
     `-tp.<group> <size>`. Other layers use `tensor_parallel_size`. The ranks
-    sharing a shard of a smaller group form its DCP groups."""
+    sharing a shard of a smaller `q_proj` group form its DCP groups."""
     prefill_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that split prefill sequence computation. PCP expands
     the process world size but does not increase the KV-cache shard count.
@@ -629,7 +630,7 @@ class ParallelConfig:
     all-gathers the query every step. Replicating the (small) query projection at load
     time lets each rank materialize the full group-local head set and skip that 
     collective, at the cost of computing the projection redundantly on every rank 
-    in the group. `-tp.attention` below `tensor_parallel_size` turns it on.
+    in the group. `-tp.q_proj` below `tensor_parallel_size` turns it on.
     """
 
     cp_kv_cache_interleave_size: int = 1
@@ -805,21 +806,30 @@ class ParallelConfig:
             # Only EPLB needs the model's expert count to pick a default.
             self.eplb_config.num_redundant_experts = 0
 
-        attention = self.for_group(ParallelGroup.ATTENTION)
         # Only attention layers use DCP, so their size is the model's.
-        self.decode_context_parallel_size = attention.decode_context_parallel_size
+        self.decode_context_parallel_size = self.for_group(
+            ParallelGroup.ATTENTION
+        ).decode_context_parallel_size
         tp = self.tensor_parallel_size
         pcp = self.prefill_context_parallel_size
-        attention_tp = attention.tensor_parallel_size
-        if attention_tp not in (tp, tp / self.decode_context_parallel_size):
+        dcp = self.decode_context_parallel_size
+        tp_sizes = self.tensor_parallel_group_sizes
+        q_proj_tp = self.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
+        if q_proj_tp not in (tp, tp / dcp):
             raise ValueError(
-                f"tp.attention={attention_tp} must be tp_size or tp_size / dcp_size."
+                f"tp.q_proj={q_proj_tp} must be tp_size or tp_size / dcp_size."
             )
-        for group in ParallelGroup:
-            if self.for_group(group).tensor_parallel_size != attention_tp:
-                raise ValueError(f"tp.{group}: only attention layers shard over TP.")
-        if self.dcp_q_replicate is None and attention_tp != tp:
+        if self.dcp_q_replicate is None and q_proj_tp != tp:
             self.dcp_q_replicate = True
+        # The attention TP size follows from the DCP and PCP sizes.
+        attention_tp = tp_sizes.pop(ParallelGroup.ATTENTION, None)
+        if attention_tp is not None:
+            split = tp // attention_tp
+            self.prefill_context_parallel_group_sizes.setdefault(
+                ParallelGroup.ATTENTION, split if split > dcp else 1
+            )
+        for group in tp_sizes.keys() - {ParallelGroup.Q_PROJ}:
+            raise ValueError(f"tp.{group}: only q_proj and attention take a TP size.")
         for group, qp in self.prefill_context_parallel_group_sizes.items():
             if qp == 1:
                 continue
@@ -827,8 +837,14 @@ class ParallelConfig:
                 raise ValueError(f"pcp.{group} is not supported.")
             if pcp > 1:
                 raise ValueError(f"pcp.{group} cannot be combined with pcp_size.")
-            if attention_tp % qp != 0:
-                raise ValueError(f"tp.{group} must be divisible by pcp.{group}={qp}.")
+            if tp % qp != 0:
+                raise ValueError(f"tp_size must be divisible by pcp.{group}={qp}.")
+        derived_tp = self.for_group(ParallelGroup.ATTENTION).tensor_parallel_size
+        if attention_tp not in (None, derived_tp):
+            raise ValueError(
+                f"tp.attention={attention_tp} must be "
+                "tp_size / max(dcp_size, pcp.attention)."
+            )
         dcp_sizes = {
             self.decode_context_parallel_size,
             *self.decode_context_parallel_group_sizes.values(),
@@ -858,24 +874,30 @@ class ParallelConfig:
         """This config with the TP, PCP and DCP sizes of the layers in
         parallelism group `group`: each its own, or else that of its parent. A
         group's PCP size is not passed down, as the layers below it follow its
-        split of the tokens themselves."""
+        split of the tokens themselves. The attention's TP size is the model's
+        divided by the TP ranks that split its KV cache or its prefill tokens."""
         if group is None:
             return self
         parent = self.for_group(group.parent)
         config = copy.copy(self)
-        config.tensor_parallel_size = self.tensor_parallel_group_sizes.get(
-            group, parent.tensor_parallel_size
-        )
+        group_pcp = self.prefill_context_parallel_group_sizes.get(group)
         config.prefill_context_parallel_size = (
-            self.prefill_context_parallel_group_sizes.get(
-                group, self.prefill_context_parallel_size
-            )
+            group_pcp or self.prefill_context_parallel_size
         )
         config.decode_context_parallel_size = (
             self.decode_context_parallel_group_sizes.get(
                 group, parent.decode_context_parallel_size
             )
         )
+        config.tensor_parallel_size = self.tensor_parallel_group_sizes.get(
+            group, parent.tensor_parallel_size
+        )
+        if group is ParallelGroup.ATTENTION:
+            # Under model-wide PCP, DCP spans the PCP ranks before the TP ranks.
+            dcp_tp_ranks = config.decode_context_parallel_size // (
+                self.prefill_context_parallel_size
+            )
+            config.tensor_parallel_size //= max(dcp_tp_ranks, group_pcp or 1)
         return config
 
     @property

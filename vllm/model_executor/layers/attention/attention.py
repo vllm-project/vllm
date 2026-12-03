@@ -371,7 +371,7 @@ class Attention(nn.Module, AttentionLayerBase):
         parallel_config = vllm_config.parallel_config
         self.num_output_heads = (
             num_heads
-            * parallel_config.for_group(ParallelGroup.ATTENTION).tensor_parallel_size
+            * parallel_config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
             // parallel_config.tensor_parallel_size
         )
         self.head_size = head_size
@@ -405,7 +405,7 @@ class Attention(nn.Module, AttentionLayerBase):
         assert (
             self.num_output_heads == num_heads
             or self.attn_backend.get_name() == "FLASH_ATTN"
-        ), f"-tp.attention is not supported by {self.attn_backend.get_name()}."
+        ), f"-tp.q_proj is not supported by {self.attn_backend.get_name()}."
         backend_supports_alibi_sqrt = self.attn_backend.supports_alibi_sqrt()
         use_alibi_sqrt = use_alibi_sqrt if use_alibi_sqrt else False
         if use_alibi_sqrt and not backend_supports_alibi_sqrt:
