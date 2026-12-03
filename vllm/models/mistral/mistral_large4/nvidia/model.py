@@ -351,6 +351,11 @@ def _map_quant_config_layers(quant_config: QuantizationConfig, prefix: str) -> N
             },
         )
     )
+    _add_stacked_modules(quant_config)
+
+
+def _add_stacked_modules(quant_config: QuantizationConfig) -> None:
+    """Resolve a fused module through the checkpoint modules stacked into it."""
     stacked: dict[str, list[str]] = {}
     for param_part, ckpt_part, _ in _STACKED_PARAMS:
         stacked.setdefault(param_part.strip("."), []).append(ckpt_part.strip("."))

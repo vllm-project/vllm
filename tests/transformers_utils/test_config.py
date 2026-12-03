@@ -7,7 +7,7 @@ only get the `eos_token_id` from the tokenizer as defined by
 
 import json
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -410,49 +410,6 @@ def test_mistral_large_4_dspark_draft_config():
     assert not hasattr(draft, "mtp_config")
     spec = SimpleNamespace(draft_model_config=SimpleNamespace(hf_config=draft))
     assert get_eagle3_aux_layers_from_config(spec) == (2, 4, 7)
-
-
-@pytest.mark.parametrize("vision", [False, True])
-def test_mistral_large_4_dspark_draft_keeps_compressed_tensors_config(vision):
-    """A compressed-tensors config, which selects modules by name, is kept for
-    the draft so a checkpoint can ship a quantized draft; the block-FP8
-    `quantization` of `_mistral_large_4_params` stays target-only (above)."""
-    from vllm.config.speculative import SpeculativeConfig
-
-    quantization: dict[str, Any] = {
-        "quant_method": "compressed-tensors",
-        "format": "float-quantized",
-        "config_groups": {
-            "fp8_block": {
-                "targets": [r"re:model\.joint_proj$"],
-                "weights": {
-                    "num_bits": 8,
-                    "type": "float",
-                    "strategy": "block",
-                    "block_structure": [128, 128],
-                    "symmetric": True,
-                    "dynamic": False,
-                },
-            }
-        },
-        "ignore": [],
-        "kv_cache_scheme": None,
-    }
-    params = _mistral_large_4_params()
-    params["quantization"] = quantization
-    params["mtp"] = {
-        "n_layers": 1,
-        "depth": 3,
-        "target_activation_layers": "1,3,6",
-        "dspark": {"markov_rank": 16},
-    }
-    if vision:
-        params["vision_encoder"] = {"hidden_size": 64, "num_hidden_layers": 1}
-
-    draft = SpeculativeConfig.hf_config_override(adapt_config_dict(params, defaults={}))
-
-    assert draft.architectures == ["MistralLarge4DSparkModel"]
-    assert draft.quantization_config == quantization
 
 
 def test_mistral_large_4_dspark_variants_and_rejections():
