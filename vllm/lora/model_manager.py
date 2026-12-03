@@ -63,7 +63,7 @@ DEFAULT_LANGUAGE_WRAPPER_KEY = "language_model"
 class SupportsLoRAModel(nn.Module, SupportsLoRA): ...
 
 
-def load_checkpoint_names(model: nn.Module) -> None:
+def accept_peft_weight_names(model: nn.Module) -> None:
     """Make `model.load_weights` drop PEFT's `.base_layer.` from incoming names,
     since its loaders take checkpoint names, which LoRA wrapping leaves as is."""
     load_weights = getattr(model, "load_weights", None)
@@ -183,7 +183,7 @@ class LoRAModelManager:
         )
         self._init_punica_wrapper(max_num_batched_tokens, vllm_config)
         self._create_lora_modules()
-        load_checkpoint_names(self.model)
+        accept_peft_weight_names(self.model)
 
         self._classification_head: tuple[str, BaseClassificationHeadWithLoRA] | None = (
             None

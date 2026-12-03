@@ -1191,8 +1191,8 @@ class RoutedExperts(PluggableLayer):
         look parameters up with `checkpoint_params_dict`.
 
         Legacy entry point for models that still hand-roll `load_weights`; the
-        `RoutedExperts` weight loader uses `get_expert_mapping` /
-        `build_expert_params_mapping` instead (which take the prefix directly).
+        `RoutedExperts` weight loader uses `get_expert_mapping` instead, which
+        matches plain checkpoint names whatever the LoRA wrapping.
         See `build_expert_params_mapping` for the returned tuple format.
         """
         mapping = RoutedExperts.build_expert_params_mapping(

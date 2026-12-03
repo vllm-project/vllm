@@ -283,7 +283,7 @@ def test_base_layer_with_lora_delegates_load_weights():
 def test_hand_rolled_loader_takes_checkpoint_names_under_lora(dist_init, peft_names):
     """A hand-rolled `load_weights` loads LoRA-wrapped dense and expert layers
     from plain or PEFT (`base_layer`) names and reports the plain names."""
-    from vllm.lora.model_manager import load_checkpoint_names
+    from vllm.lora.model_manager import accept_peft_weight_names
 
     def load_expert(param, weight, name, shard_id, expert_id, return_success):
         param.data[expert_id] = weight
@@ -308,7 +308,7 @@ def test_hand_rolled_loader_takes_checkpoint_names_under_lora(dist_init, peft_na
     model.num_redundant_experts = 0
     model.fused_shared_expert_layers = set()
     model.layers = torch.nn.ModuleList([layer])
-    load_checkpoint_names(model)  # as `LoRAModelManager` does
+    accept_peft_weight_names(model)  # as `LoRAModelManager` does
 
     leaf = "base_layer.weight" if peft_names else "weight"
     loaded = model.load_weights(
