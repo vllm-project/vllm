@@ -11,6 +11,7 @@ from cuda.bindings.driver import CUstream
 from cutlass import Float32, Int32, Uint32, Uint64
 from quack.compile_utils import make_fake_tensor
 
+from vllm.config import ParallelGroup
 from vllm.cute_utils import recast_val
 from vllm.model_executor.warmup.jit_warmup import kernel_launcher
 from vllm.model_executor.warmup.jit_warmup_cutedsl_helper import (
@@ -215,7 +216,7 @@ class PackDCPTopkCandidatesKernel(
         )
 
     def get_warmup_keys(self, vllm_config: Any) -> list[CompileKey]:
-        parallel_config = vllm_config.parallel_config.for_group("indexer")
+        parallel_config = vllm_config.parallel_config.for_group(ParallelGroup.INDEXER)
         dcp_world_size = parallel_config.decode_context_parallel_size
         if dcp_world_size <= 1:
             return []
@@ -226,7 +227,7 @@ class PackDCPTopkCandidatesKernel(
         try:
             from vllm.distributed.parallel_state import get_dcp_group
 
-            dcp_rank = get_dcp_group("indexer").rank_in_group
+            dcp_rank = get_dcp_group(ParallelGroup.INDEXER).rank_in_group
         except Exception:
             dcp_rank = 0
 
@@ -613,7 +614,7 @@ class StableTopKFromGatheredCandidatesKernel(
         return self.CompileKey(**compile_key_fields)
 
     def get_warmup_keys(self, vllm_config: Any) -> list[CompileKey]:
-        parallel_config = vllm_config.parallel_config.for_group("indexer")
+        parallel_config = vllm_config.parallel_config.for_group(ParallelGroup.INDEXER)
         dcp_world_size = parallel_config.decode_context_parallel_size
         if dcp_world_size <= 1:
             return []
