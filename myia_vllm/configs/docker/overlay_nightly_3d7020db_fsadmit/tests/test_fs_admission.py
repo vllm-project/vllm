@@ -114,7 +114,9 @@ class FakeStorageTierManager(SecondaryTierManager):
         return
 
 
-def _make_manager(extra_storage_tiers: int = 0):
+def _make_manager(
+    extra_storage_tiers: int = 0, fs_policy: OffloadPolicy | None = None
+):
     region = MagicMock()
     view = memoryview(torch.zeros((_NUM_PRIMARY, 16), dtype=torch.int8).numpy())
     region.create_kv_memoryview.return_value = view
@@ -127,6 +129,10 @@ def _make_manager(extra_storage_tiers: int = 0):
     fs_tier = FakeStorageTierManager(
         offloading_spec=MagicMock(), primary_kv_view=view, tier_type="fake_fs"
     )
+    if fs_policy is not None:
+        # The tiering manager reads each tier's policy in on_new_request(),
+        # so it must be set BEFORE the request context exists.
+        fs_tier.policy = fs_policy
     extra = [
         FakeStorageTierManager(
             offloading_spec=MagicMock(), primary_kv_view=view, tier_type=f"fake_fs{i}"
@@ -286,8 +292,9 @@ def test_request_level_cascade_is_gated_too(monkeypatch):
     primary tier; the overlay gates it as well, otherwise it would be a door
     around the admission filter."""
     monkeypatch.setenv("MYIA_FS_ADMIT_MIN_HITS", "2")
-    manager, primary, cpu_tier, fs_tier = _make_manager()
-    fs_tier.policy = OffloadPolicy.REQUEST_LEVEL
+    manager, primary, cpu_tier, fs_tier = _make_manager(
+        fs_policy=OffloadPolicy.REQUEST_LEVEL
+    )
 
     key = _keys([3])[0]
     _store(manager, [key])
