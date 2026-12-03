@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
 import time
+import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Generator
 from weakref import WeakKeyDictionary
@@ -131,13 +132,21 @@ class BaseModelLoader(ABC):
         self, vllm_config: VllmConfig, model_config: ModelConfig, prefix: str = ""
     ) -> nn.Module:
         """Load a model with the given configurations."""
+        from vllm.model_executor.layers.quantization.online.loading import (
+            build_quantized_on_load,
+        )
+
         device_config = vllm_config.device_config
         load_config = vllm_config.load_config
         load_device = (
             device_config.device if load_config.device is None else load_config.device
         )
         target_device = torch.device(load_device)
-        with set_default_torch_dtype(model_config.dtype):
+        # weakly: a discarded first build must be freed before a rebuild
+        built: weakref.ref[nn.Module] | None = None
+
+        def create() -> nn.Module:
+            nonlocal built
             with target_device:
                 time_before_load = time.perf_counter()
                 model = self.create_model(
@@ -150,12 +159,19 @@ class BaseModelLoader(ABC):
                     "Initializing model took %.6f seconds",
                     time_after_load - time_before_load,
                 )
+            built = weakref.ref(model)
+            return model
 
+        def load(model: nn.Module) -> None:
+            logger.debug("Loading weights on %s ...", load_device)
+            if direct_reload_enabled():
+                track_loaded_params(model)  # what every update must load again
+            self.load_weights(model, model_config)
+
+        with set_default_torch_dtype(model_config.dtype):
             try:
-                logger.debug("Loading weights on %s ...", load_device)
-                if direct_reload_enabled():
-                    track_loaded_params(model)  # what every update must load again
-                self.load_weights(model, model_config)
+                # online quantization may build and load it again online
+                model = build_quantized_on_load(create, vllm_config, load)
 
                 # Release transient tensors held by PyTorch's caching allocator
                 # before weight post-processing and raw CUDA driver allocations.
@@ -181,7 +197,8 @@ class BaseModelLoader(ABC):
             except Exception:
                 # The model runner logs the backends of a loaded model. A
                 # failed load never reaches it, but its selections were made.
-                log_layer_backends(model, model_config, load_failed=True)
+                if built is not None and (failed := built()) is not None:
+                    log_layer_backends(failed, model_config, load_failed=True)
                 raise
 
             gc.collect()

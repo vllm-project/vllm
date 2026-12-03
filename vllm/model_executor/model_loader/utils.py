@@ -110,6 +110,8 @@ def initialize_model(
         )
 
         def build() -> nn.Module:
+            # classes that load some weights around their loaders (also after a
+            # dummy start, where no load shows it)
             if getattr(
                 model_class, "reloads_online_quant_layerwise", False
             ) and tries_checkpoint_methods(vllm_config):

@@ -447,7 +447,9 @@ def test_online_hadamard_target_wraps_resolved_method(default_vllm_config) -> No
     assert method.size == 32
 
 
-@pytest.mark.parametrize("case", ["fits", "no-updates", "block-misfit", "mixed"])
+@pytest.mark.parametrize(
+    "case", ["fits", "no-updates", "block-misfit", "mixed", "load-bypass"]
+)
 @override_parallel_groups(SingleRankGroup())
 def test_auto_reload_quantizes_on_load(default_vllm_config, monkeypatch, case):
     """Under `VLLM_RELOAD_MODE=auto` with weight updates, a model quantizes on
@@ -479,7 +481,18 @@ def test_auto_reload_quantizes_on_load(default_vllm_config, monkeypatch, case):
         )
         return model
 
-    model = build_quantized_on_load(build, default_vllm_config)
+    def load(model: torch.nn.Module) -> None:
+        model._loaded_params = {"a.weight"}
+        weight = torch.zeros(256, 256, dtype=torch.bfloat16)
+        if case == "load-bypass":  # as a model writing it with `copy_`
+            model.a.weight.data.copy_(weight)
+        else:
+            model.a.weight.weight_loader(model.a.weight, weight)
+        for shard, size in enumerate(sizes):
+            shard_weight = torch.zeros(size, 256, dtype=torch.bfloat16)
+            model.b.weight.weight_loader(model.b.weight, shard_weight, shard)
+
+    model = build_quantized_on_load(build, default_vllm_config, load)
     online = [isinstance(m.quant_method, OnlineLinearBase) for m in (model.a, model.b)]
     assert online == [case != "fits"] * 2
 

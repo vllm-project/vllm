@@ -181,6 +181,8 @@ class Base(
 ):
     hf_to_vllm_mapper: WeightsMapper
     supports_aux_hidden_states_over_pp = True
+    # its weight converters take only online (meta) or unquantized modules
+    reloads_online_quant_layerwise = True
     _tower_model_names: tuple[str, ...] = ()
     """Read by `recursive_replace`, so text-only models need this empty default."""
 

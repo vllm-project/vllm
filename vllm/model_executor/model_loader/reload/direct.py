@@ -251,16 +251,20 @@ def _quantizing_loaders(model: torch.nn.Module) -> Iterator[tuple[str, dict]]:
             yield name, ran
 
 
-def _check_quantized_on_load(model: torch.nn.Module, preserved=()) -> None:
-    """Raise if a load wrote a weight that quantizes on load without its
-    loader: the tensor would hold unquantized values."""
-    bypassed = [
+def bypassed_loaders(model: torch.nn.Module, preserved=()) -> list[str]:
+    """Weights that quantize on load whose loader the last load did not run."""
+    return [
         f"{name}.{param}"
         for name, ran in _quantizing_loaders(model)
         for param, done in ran.items()
         if not done and not any(fnmatchcase(f"{name}.{param}", p) for p in preserved)
     ]
-    if bypassed:
+
+
+def _check_quantized_on_load(model: torch.nn.Module, preserved=()) -> None:
+    """Raise if a load wrote a weight that quantizes on load without its
+    loader: the tensor would hold unquantized values."""
+    if bypassed := bypassed_loaders(model, preserved):
         raise RuntimeError(
             f"direct reload: {bypassed[:3]} were loaded without the weight "
             "loaders that quantize them online; set VLLM_RELOAD_MODE=layerwise"

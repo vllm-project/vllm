@@ -191,17 +191,34 @@ def _unloadable_reason(model: torch.nn.Module) -> str | None:
     return _module_refusal(model)
 
 
-def build_quantized_on_load(build: Callable[[], torch.nn.Module], vllm_config: Any):
-    """Build a model; if it cannot reload directly with layers that quantize
-    on load, build it again with the online methods everywhere."""
+def build_quantized_on_load(
+    build: Callable[[], torch.nn.Module],
+    vllm_config: Any,
+    load: Callable[[torch.nn.Module], None] | None = None,
+) -> torch.nn.Module:
+    """Build and `load` a model. If a layer cannot quantize on load, or a load
+    went around or failed in a quantizing loader, start again with the online
+    methods everywhere (layerwise reload, as without direct reload)."""
     if _building.get() or not tries_checkpoint_methods(vllm_config):
-        return build()
+        model = build()
+        if load is not None:
+            load(model)
+        return model
     compilation = vllm_config.compilation_config
     layers = dict(compilation.static_forward_context)
     moe_layers = list(compilation.static_all_moe_layers)
     token = _building.set(True)
     try:
-        reason = _unloadable_reason(model := build())
+        model = build()
+        if (reason := _unloadable_reason(model)) is None and load is not None:
+            if not any("_quantizing_loaders" in m.__dict__ for m in model.modules()):
+                load(model)  # nothing quantizes on load
+            else:
+                try:
+                    load(model)
+                    reason = _bypass_reason(model)
+                except Exception as e:
+                    reason = f"{type(e).__name__}: {e}"
     except OnlineFallback as e:
         reason = str(e)
     finally:
@@ -222,7 +239,20 @@ def build_quantized_on_load(build: Callable[[], torch.nn.Module], vllm_config: A
         reason,
     )
     with keep_online_methods():
-        return build()
+        model = build()
+        if load is not None:
+            load(model)
+    return model
+
+
+def _bypass_reason(model: torch.nn.Module) -> str | None:
+    """Which quantizing loaders a real load (not a dummy start) did not run."""
+    from vllm.model_executor.model_loader.reload.direct import bypassed_loaders
+
+    if model.__dict__.get("_loaded_params", set()) == set():
+        return None
+    bypassed = bypassed_loaders(model)
+    return f"{bypassed[:3]} loaded around their loaders" if bypassed else None
 
 
 def checkpoint_method(layer: torch.nn.Module, spec: Any, default: Any) -> Any:
