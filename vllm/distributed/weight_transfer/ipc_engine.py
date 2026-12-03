@@ -197,16 +197,15 @@ class IPCWeightTransferEngine(
                 "start_weight_update / finish_weight_update"
             )
             assert isinstance(update_info.ipc_handles, dict)
-            weights = self._packed_consumer.receive(
+            self._packed_consumer.receive(
                 ipc_handle=update_info.ipc_handles,
                 names=update_info.names,
                 shapes=update_info.shapes,
                 dtype_names=update_info.dtype_names,
                 chunk_capacity=update_info.chunk_capacity,
                 last=update_info.last,
+                post_unpack_func=self.model.load_weights,
             )
-            if not weights:  # a chunk may complete no tensor
-                return
         else:
             assert isinstance(update_info.ipc_handles, list)
             weights = []
@@ -231,8 +230,7 @@ class IPCWeightTransferEngine(
                 list_args[6] = device_index
                 weight = rebuild_cuda_tensor(*list_args)
                 weights.append((name, weight))
-
-        self.model.load_weights(weights)
+            self.model.load_weights(weights)
 
     def shutdown(self) -> None:
         self._packed_consumer = None
