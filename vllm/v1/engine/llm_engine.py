@@ -34,7 +34,7 @@ from vllm.tokenizers import TokenizerLike
 from vllm.tracing import init_tracer
 from vllm.usage.usage_lib import UsageContext
 from vllm.v1.engine import EngineCoreRequest, PauseMode
-from vllm.v1.engine.core_client import EngineCoreClient
+from vllm.v1.engine.core_client import EngineCoreClient, InprocClient
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.engine.output_processor import OutputProcessor
 from vllm.v1.engine.parallel_sampling import ParentRequest
@@ -209,6 +209,20 @@ class LLMEngine:
         if self.dp_group is None:
             return has_unfinished or self.engine_core.dp_engines_running()
         return self.has_unfinished_requests_dp(has_unfinished)
+
+    def has_work(self) -> bool:
+        """Whether an in-process engine needs more steps, including for pending KV
+        transfers. Unlike `has_unfinished_requests`, it does not sync DP ranks."""
+        assert isinstance(self.engine_core, InprocClient), (
+            "has_work() requires an in-process engine core "
+            "(VLLM_ENABLE_V1_MULTIPROCESSING=0)."
+        )
+        core = self.engine_core.engine_core
+        return (
+            self.output_processor.has_unfinished_requests()
+            or core.scheduler.has_requests()
+            or bool(core.batch_queue)
+        )
 
     def has_unfinished_requests_dp(self, has_unfinished: bool) -> bool:
         aggregated_has_unfinished = ParallelConfig.has_unfinished_dp(

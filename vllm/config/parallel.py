@@ -828,6 +828,14 @@ class ParallelConfig:
             self.dcp_q_replicate = q_replicate
 
     @property
+    def world_size_within_dp(self) -> int:
+        """Process world size of one DP replica. `world_size` also counts every
+        DP replica with external_launcher, which runs them in one world."""
+        if self.distributed_executor_backend == "external_launcher":
+            return self.world_size // self.data_parallel_size
+        return self.world_size
+
+    @property
     def world_size_across_dp(self) -> int:
         """Process world size across TP, PCP, PP, and DP."""
         return self.world_size * self.data_parallel_size
