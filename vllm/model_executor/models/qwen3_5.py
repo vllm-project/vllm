@@ -275,7 +275,9 @@ class Qwen3_5Model(Qwen3NextModel):
             enable_eplb=vllm_config.parallel_config.enable_eplb,
         )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states", "residual"], config.hidden_size
+            ["hidden_states", "residual"],
+            config.hidden_size,
+            sequence_parallel=self.use_sequence_parallel,
         )
 
         if get_pp_group().is_last_rank:
