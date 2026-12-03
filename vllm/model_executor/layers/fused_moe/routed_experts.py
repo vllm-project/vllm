@@ -1037,9 +1037,8 @@ class RoutedExperts(PluggableLayer):
     ) -> Iterable[str]:
         # Checkpoint names do not depend on LoRA wrapping: match plain names
         # and drop PEFT's `base_layer` segment from incoming ones.
-        prefix = self.lora_base_layer_prefix
         expert_mapping = [
-            (param, weight.replace(prefix, "") if prefix else weight, expert, shard)
+            (param, weight.replace(".base_layer.", "."), expert, shard)
             for param, weight, expert, shard in self.get_expert_mapping(
                 include_fused=True
             )
