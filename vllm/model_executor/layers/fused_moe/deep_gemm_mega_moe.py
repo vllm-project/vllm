@@ -301,6 +301,9 @@ class DeepGemmMegaMoEExperts(nn.Module):
     """
 
     _symm_buffers: ClassVar[dict[tuple, Any]] = {}
+    # Device buffer that host shards pass through on their way into a strided
+    # kernel-layout slice (see _load_weight); dropped once loading finishes.
+    _load_staging: ClassVar[dict[torch.device, torch.Tensor]] = {}
     _synchronized_ep_groups: ClassVar[set[tuple[int, int]]] = set()
 
     def __init__(
@@ -696,7 +699,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
     @torch.no_grad()
     def process_weights_after_loading(self) -> None:
-        """Requantize newly loaded shared-expert shards to SM90 scales.
+        """Drop the load staging buffer and requantize SM90 shared-expert shards.
 
         Requantization is row-local and leaves requantized rows unchanged, so a
         reloaded shard is exact when both its weight and scale arrived.
@@ -705,6 +708,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
             ValueError: If a shard's weight or scale loaded without the other.
 
         """
+        self._load_staging.clear()
         weights, scales = self._new_shared_weights, self._new_shared_scales
         if weights != scales:
             raise ValueError(
@@ -748,7 +752,30 @@ class DeepGemmMegaMoEExperts(nn.Module):
                     f"match the kernel shard ({rows}, {dst.shape[1]})"
                 )
         dst, src = self._kernel_layout_shard(dst, src, shard_id, is_scale)
+        if src.device.type == "cpu" and dst.is_cuda and not dst.is_contiguous():
+            src = self._stage_on_device(src, dst.device)
         dst.copy_(src)
+
+    @classmethod
+    def _stage_on_device(cls, src: torch.Tensor, device: torch.device) -> torch.Tensor:
+        """Copy a host shard into the reused contiguous staging buffer.
+
+        A host-to-device `copy_` into a strided destination allocates a device
+        temporary per call; a device-to-device one does not. Both copies run on
+        the current stream, so the next shard cannot overwrite the buffer early.
+        """
+        src = src.contiguous()
+        nbytes = src.numel() * src.element_size()
+        buf = cls._load_staging.get(device)
+        if buf is None or buf.numel() < nbytes:
+            # Release the smaller buffer first so both never coexist.
+            buf = None
+            cls._load_staging.pop(device, None)
+            buf = torch.empty(nbytes, dtype=torch.uint8, device=device)
+            cls._load_staging[device] = buf
+        staged = buf[:nbytes].view(src.dtype).view(src.shape)
+        staged.copy_(src)
+        return staged
 
     @staticmethod
     def _sm90_fp4_shard(src: torch.Tensor, is_scale: bool) -> torch.Tensor:
