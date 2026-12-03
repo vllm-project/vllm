@@ -261,14 +261,21 @@ def bypassed_loaders(model: torch.nn.Module, preserved=()) -> list[str]:
     ]
 
 
-def _check_quantized_on_load(model: torch.nn.Module, preserved=()) -> None:
-    """Raise if a load wrote a weight that quantizes on load without its
-    loader: the tensor would hold unquantized values."""
-    if bypassed := bypassed_loaders(model, preserved):
-        raise RuntimeError(
-            f"direct reload: {bypassed[:3]} were loaded without the weight "
-            "loaders that quantize them online; set VLLM_RELOAD_MODE=layerwise"
-        )
+_LAYERWISE_HINT = "; start the engine with VLLM_RELOAD_MODE=layerwise"
+
+
+def _bypass_message(bypassed: list[str]) -> str:
+    return (
+        f"{bypassed[:3]} were loaded without the weight loaders that quantize "
+        "them online, so they hold unquantized values" + _LAYERWISE_HINT
+    )
+
+
+def check_reloadable(model: torch.nn.Module) -> None:
+    """Raise if cold start found the model can reload neither directly nor
+    layerwise (it still started, as without direct reload)."""
+    if reason := model.__dict__.get("_unreloadable"):
+        raise RuntimeError(f"weight update: {reason}")
 
 
 def record_checkpoint_layout(model: torch.nn.Module) -> None:
@@ -292,18 +299,20 @@ def record_checkpoint_layout(model: torch.nn.Module) -> None:
         raise RuntimeError(f"direct reload: {reason} is not supported")
     if reason and any(getattr(m, "quantizes_on_load", False) for m in model.modules()):
         # layerwise reload cannot run these loaders (they quantize on meta)
-        raise RuntimeError(
-            f"direct reload: {reason} is not supported, and the layers it "
-            "quantizes on load cannot reload layerwise; start with "
-            "VLLM_RELOAD_MODE=layerwise"
+        model._unreloadable = (
+            f"direct reload does not support {reason}, and layerwise reload "
+            "cannot run the loaders that quantize other layers" + _LAYERWISE_HINT
         )
     if reason:
         _log_layerwise(reason)
         return
+    loaded = model.__dict__.get("_loaded_params", set())
+    if loaded != set() and (bypassed := bypassed_loaders(model)):  # not dummy
+        model._unreloadable = _bypass_message(bypassed)
+        logger.error("%s", model._unreloadable)
+        return
     # what cold start loaded, every update must load again; after a dummy
     # start (nothing loaded) the first update sets it
-    if model.__dict__.get("_loaded_params", set()) != set():  # not a dummy start
-        _check_quantized_on_load(model)
     model._required_params = model.__dict__.pop("_loaded_params", None)
     # a model owns the tensors it records first; `begin` refuses a shared one
     # (a target lm_head in a draft) whose post-load processing re-laid it out
@@ -429,7 +438,8 @@ def finish_direct_reload(
         )
     _check_update_complete(model, model_config)
     preserved = getattr(model_config, "sleep_preserve_parameter_names", ())
-    _check_quantized_on_load(model, preserved)
+    if bypassed := bypassed_loaders(model, preserved):
+        raise RuntimeError(f"direct reload: {_bypass_message(bypassed)}")
     if device.type != "cpu":
         torch.accelerator.synchronize()  # engines may write on other streams
 

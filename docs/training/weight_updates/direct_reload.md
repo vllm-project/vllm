@@ -57,19 +57,19 @@ arrives, and an update that delivers only one of them fails at finish.
 - Weight offloading, `torchao` quantization, `draft_lm_head_quantization`, and
   the `sharded_rdt` weight transfer backend.
 - LoRA, in `auto` mode only.
-- Online quantization, unless every online layer of the model can quantize on
-  load: a scheme in the table above, no activation override, `hadamard_size`
-  or quantized lm_head, `fp8_per_block` shard widths the pre-quantized method
-  accepts, and a load through each layer's weight loader. Otherwise the model
-  is built and loaded again with the online methods (one log line) and
-  reloads layerwise. Always layerwise: EPLB, online quantization composed with
-  a pre-quantized checkpoint, and model classes that load some layers around
+- Online quantization, unless the config lets every online layer quantize on
+  load: schemes from the table above for `--quantization` or the
+  `linear`/`moe` specs, no `targets`, activation override or `hadamard_size`,
+  and for `fp8_per_block` MLP widths that split into whole 128 blocks per TP
+  shard. Also layerwise: EPLB, online quantization composed with a
+  pre-quantized checkpoint, and model classes that load some layers around
   their weight loaders (gpt-oss, OpenAI Privacy Filter, Step3, K2 Horizon,
   Nemotron-Parse, Muse Spark, Inkling and MiMo-V2 MTP drafts, the
-  Transformers backend). After a dummy start nothing shows a load around a
-  loader, so an unlisted model that does so fails at its first update's
-  finish. `VLLM_RELOAD_MODE=direct` decides per layer and raises for an online
-  layer without a supported scheme.
+  Transformers backend). A model the config check misses (a layer left
+  online, or a load around a quantizing loader) still starts, and its first
+  weight update fails with the cause; start it with `VLLM_RELOAD_MODE=layerwise`.
+  `VLLM_RELOAD_MODE=direct` decides per layer and raises for an online layer
+  without a supported scheme.
 - Layers using Humming kernels.
 - Pre-processed weights (weight cache), with a log even under
   `VLLM_RELOAD_MODE=direct`.

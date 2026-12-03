@@ -435,8 +435,9 @@ class TestRefusals:
             self.online.weight.weight_loader = default_weight_loader
 
         monkeypatch.setattr(_ToyModel, "__init__", with_bypass)
+        model = _cold_start(_checkpoint())  # starts; its first update fails
         with pytest.raises(RuntimeError, match="without the weight loaders"):
-            _cold_start(_checkpoint())
+            start_reload(model)
         # after a dummy start (nothing loaded), the first update checks it
         with _DEVICE:
             model = _ToyModel()
@@ -799,11 +800,13 @@ def test_auto_refused_model_reloads_layerwise(monkeypatch):
     monkeypatch.setenv("VLLM_RELOAD_MODE", "auto")
     config = _config(weight_transfer_config=_IPC)
     monkeypatch.setattr(direct, "get_current_vllm_config_or_none", lambda: config)
-    # with a layer quantized on load, it could reload neither way
+    # with a layer quantized on load it can reload neither way: it starts,
+    # and its first update fails
     mixed = _ToyModel()
     mixed.proj.shared_expert_online_loader = object()  # refused in direct mode
+    record_checkpoint_layout(mixed)
     with pytest.raises(RuntimeError, match="VLLM_RELOAD_MODE=layerwise"):
-        record_checkpoint_layout(mixed)
+        start_reload(mixed)
     target = _ToyModel()
     target.proj.shared_expert_online_loader = object()
     target.online.quantizes_on_load = False

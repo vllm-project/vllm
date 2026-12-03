@@ -7,7 +7,12 @@ import torch
 
 from vllm.config import ModelConfig
 
-from .direct import begin_direct_reload, finish_direct_reload, reloads_directly
+from .direct import (
+    begin_direct_reload,
+    check_reloadable,
+    finish_direct_reload,
+    reloads_directly,
+)
 from .layerwise import finalize_layerwise_reload, initialize_layerwise_reload
 
 __all__ = ["finish_reload", "start_reload", "weight_update_active"]
@@ -26,6 +31,7 @@ def weight_update_active() -> bool:
 def start_reload(model: torch.nn.Module) -> None:
     """Begin a weight update in the configured mode."""
     global _weight_update_active
+    check_reloadable(model)
     if reloads_directly(model):
         begin_direct_reload(model)
     else:

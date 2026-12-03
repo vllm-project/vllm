@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import gc
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -10,17 +9,13 @@ from typing import Any
 
 import torch
 
-import vllm.envs as envs
 from vllm import _custom_ops as ops
-from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.online import fp8 as online_fp8
 from vllm.model_executor.layers.quantization.online.nvfp4 import (
     _quantize_moe_weight_to_nvfp4,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import weight_amax
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-
-logger = init_logger(__name__)
 
 
 def _rename(arg: Any, old: str, new: str) -> Any:
@@ -62,13 +57,7 @@ def quantize_on_load(
         weight = loaded_weight.to(param.device, layer.params_dtype).contiguous()
         return load(param, quantize(weight), *args, **kwargs)
 
-    _install(layer, name, loader)
-
-
-def _install(layer: torch.nn.Module, name: str, loader: Callable) -> None:
     getattr(layer, name).weight_loader = loader
-    # a build that replaces it cannot quantize on load (`_unloadable_reason`)
-    layer.__dict__.setdefault("_quantizing_loaders", {})[name] = loader
 
 
 def _quantize_fp8_per_channel(weight: torch.Tensor) -> tuple:
@@ -107,7 +96,7 @@ def _nvfp4_on_load(layer: torch.nn.Module, method: Any) -> None:
     for p in ("w13_", "w2_"):
         names = (f"{p}weight", f"{p}weight_scale", f"{p}weight_scale_2")
         load = _load_quantized(layer, *names)
-        _install(layer, names[0], partial(loader, load))
+        getattr(layer, names[0]).weight_loader = partial(loader, load)
 
     process = method.process_weights_after_loading
 
@@ -127,13 +116,12 @@ def _nvfp4_on_load(layer: torch.nn.Module, method: Any) -> None:
 _keep_online_methods: ContextVar[bool] = ContextVar(
     "keep_online_methods", default=False
 )
-_building: ContextVar[bool] = ContextVar("building_online_model", default=False)
 
 
 @contextmanager
 def keep_online_methods() -> Iterator[None]:
-    """Build models with the online methods (layerwise reload), as on cold
-    start without direct reload; the weight cache stores their layout."""
+    """Build with the online methods (layerwise reload): for model classes
+    that load around their weight loaders, and the weight cache's layout."""
     token = _keep_online_methods.set(True)
     try:
         yield
@@ -145,108 +133,49 @@ def keeps_online_methods() -> bool:
     return _keep_online_methods.get()
 
 
-def building_model() -> bool:
-    return _building.get()
+def has_checkpoint_counterpart(weight: Any, is_moe: bool) -> bool:
+    """Whether `checkpoint_method` has a method for this weight key (shapes,
+    activation and Hadamard aside); keep in sync with it."""
+    from vllm.model_executor.layers.quantization.utils import quant_utils as qu
 
-
-class OnlineFallback(Exception):
-    """A layer cannot quantize on load: the model keeps the online methods."""
-
-
-def tries_checkpoint_methods(vllm_config: Any) -> bool:
-    """Under `VLLM_RELOAD_MODE=auto`, whether this model's online layers try
-    the pre-quantized methods that quantize on load (direct reload)."""
-    from vllm.model_executor.layers.quantization.online.base import (
-        OnlineQuantizationConfig,
+    both = (
+        qu.kFp8StaticTensorSym,
+        qu.kFp8Static128BlockSym,
+        qu.kFp8StaticChannelSym,
+        qu.kMxfp8Static,
     )
-    from vllm.model_executor.model_loader.reload.direct import direct_reload_enabled
+    return weight in both or (is_moe and weight in (qu.kMxfp4Static, qu.kNvfp4Static))
 
-    return (
-        envs.VLLM_RELOAD_MODE == "auto"
-        # not a checkpoint's config that requantizes some layers online
-        and isinstance(vllm_config.quant_config, OnlineQuantizationConfig)
-        and not keeps_online_methods()
-        and direct_reload_enabled()
-        # EPLB's expert reload is layerwise
-        and not vllm_config.parallel_config.enable_eplb
+
+def block_dims_fit(hf_config: Any, tp_size: int) -> bool:
+    """Whether the MLP widths split into whole 128 blocks per TP shard, which
+    the block FP8 checkpoint methods need (the online ones pad)."""
+    widths = (
+        getattr(hf_config, name, None)
+        for name in ("intermediate_size", "moe_intermediate_size")
+    )
+    return all(w is None or (w // tp_size) % 128 == 0 for w in widths)
+
+
+def _block_shapes_fit(layer: torch.nn.Module) -> bool:
+    """Whether the block FP8 checkpoint linear method accepts this layer's shards."""
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        validate_fp8_block_shape,
     )
 
-
-def _unloadable_reason(model: torch.nn.Module) -> str | None:
-    """Why a model with layers that quantize on load cannot reload directly:
-    layerwise reload cannot run their loaders either."""
-    from vllm.model_executor.model_loader.reload.direct import _module_refusal
-
-    quantizing = [
-        (name, module)
-        for name, module in model.named_modules()
-        if "_quantizing_loaders" in module.__dict__
-    ]
-    if not quantizing:
-        return None
-    for name, module in quantizing:
-        for param, loader in module._quantizing_loaders.items():
-            if getattr(getattr(module, param), "weight_loader", None) is not loader:
-                return f"{name}.{param} replaces its quantizing loader"
-    return _module_refusal(model)
-
-
-def build_quantized_on_load(
-    build: Callable[[], torch.nn.Module],
-    vllm_config: Any,
-    load: Callable[[torch.nn.Module], None] | None = None,
-) -> torch.nn.Module:
-    """Build and `load` a model. If a layer cannot quantize on load, or a load
-    went around or failed in a quantizing loader, start again with the online
-    methods everywhere (layerwise reload, as without direct reload)."""
-    if _building.get() or not tries_checkpoint_methods(vllm_config):
-        model = build()
-        if load is not None:
-            load(model)
-        return model
-    compilation = vllm_config.compilation_config
-    layers = dict(compilation.static_forward_context)
-    moe_layers = list(compilation.static_all_moe_layers)
-    token = _building.set(True)
     try:
-        model = build()
-        if (reason := _unloadable_reason(model)) is None and load is not None:
-            load(model)
-            reason = _bypass_reason(model)
-    except Exception as e:  # e.g. `OnlineFallback`; the online build re-raises
-        reason = f"{type(e).__name__}: {e}"
-    finally:
-        _building.reset(token)
-    if reason is None:
-        return model
-    # free the first build (reference cycles) before allocating the second
-    model = None
-    gc.collect()
-    torch.accelerator.empty_cache()
-    # the first build registered its layers
-    compilation.static_forward_context.clear()
-    compilation.static_forward_context.update(layers)
-    compilation.static_all_moe_layers[:] = moe_layers
-    logger.info_once(
-        "Online quantization cannot quantize on load (%s): weight updates "
-        "reload layerwise.",
-        reason,
-    )
-    with keep_online_methods():
-        model = build()
-        if load is not None:
-            load(model)
-    return model
-
-
-def _bypass_reason(model: torch.nn.Module) -> str | None:
-    """Which quantizing loaders a real load (not a dummy start) did not run."""
-    from vllm.model_executor.model_loader.reload.direct import bypassed_loaders
-
-    if model.__dict__.get("_loaded_params", set()) == set():
-        return None
-    bypassed = bypassed_loaders(model)
-    return f"{bypassed[:3]} loaded around their loaders" if bypassed else None
+        validate_fp8_block_shape(
+            layer,
+            layer.input_size,
+            layer.output_size,
+            # a replicated layer has not set its input partition yet
+            getattr(layer, "input_size_per_partition", layer.input_size),
+            layer.output_partition_sizes,
+            [128, 128],
+        )
+    except ValueError:
+        return False
+    return True
 
 
 def checkpoint_method(layer: torch.nn.Module, spec: Any, default: Any) -> Any:
@@ -273,6 +202,8 @@ def checkpoint_method(layer: torch.nn.Module, spec: Any, default: Any) -> Any:
         return None
     weight, ckpt = spec.weight, modelopt.CkptCtx()
     block = weight == qu.kFp8Static128BlockSym
+    if block and not is_moe and not _block_shapes_fit(layer):
+        return None  # the online method pads partial blocks
     if weight in (qu.kFp8StaticTensorSym, qu.kFp8Static128BlockSym):
         cfg = fp8.Fp8Config(weight_block_size=[128, 128] if block else None)
         method = fp8.Fp8MoEMethod(cfg, layer) if is_moe else fp8.Fp8LinearMethod(cfg)
@@ -310,12 +241,7 @@ def checkpoint_method(layer: torch.nn.Module, spec: Any, default: Any) -> Any:
     create_weights = method.create_weights
 
     def create_weights_quantized_on_load(layer, *args, **kwargs):
-        try:
-            create_weights(layer, *args, **kwargs)
-        except Exception as e:  # e.g. block FP8 shards, which the online method pads
-            if not _building.get():
-                raise
-            raise OnlineFallback(str(e)) from e
+        create_weights(layer, *args, **kwargs)
         if weight == qu.kNvfp4Static:
             return _nvfp4_on_load(layer, method)
         for p in ("w13_", "w2_") if is_moe else ("",):

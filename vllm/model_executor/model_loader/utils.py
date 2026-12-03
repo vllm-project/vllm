@@ -104,17 +104,16 @@ def initialize_model(
     if "vllm_config" in all_params and "prefix" in all_params:
         # new-style model class
         from vllm.model_executor.layers.quantization.online.loading import (
-            OnlineFallback,
-            building_model,
+            keep_online_methods,
         )
 
-        # classes that load some weights around their loaders (also after a
-        # dummy start, where no load shows it) keep the online methods
-        if building_model() and getattr(
-            model_class, "reloads_online_quant_layerwise", False
+        # classes that load some weights around their loaders keep the
+        # online methods, which those loads fill (layerwise reload)
+        flagged = getattr(model_class, "reloads_online_quant_layerwise", False)
+        with (
+            keep_online_methods() if flagged else nullcontext(),
+            set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix),
         ):
-            raise OnlineFallback(f"{model_class.__name__} loads around them")
-        with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
             model = model_class(vllm_config=vllm_config, prefix=prefix)
             record_metadata_for_reloading(model)
             return model
