@@ -280,6 +280,110 @@ def test_custom_role_that_template_renders_is_kept():
     )
 
 
+def test_named_custom_role_without_content_is_rejected():
+    """`m.role == 'observer'` must not skip a turn that drops the text."""
+    template = """
+    {% for m in messages %}
+    {% if m.role == 'observer' %}[{{ m.role }}]
+    {% elif m.role == 'user' %}{{ m.content }}
+    {% endif %}
+    {% endfor %}
+    """
+
+    def render_text(messages):
+        return _render_chat_template(template, messages)
+
+    rendered = render_text([{"role": "observer", "content": "secret"}])
+    assert "secret" not in rendered
+    assert "[observer]" in rendered
+    with pytest.raises(VLLMValidationError, match="'observer'"):
+        assert_chat_template_rendered_messages(
+            [{"role": "observer", "content": "secret"}],
+            template,
+            render_text,
+        )
+
+    kept = """
+    {% for m in messages %}
+    {% if m.role == 'observer' or m.role == 'user' %}{{ m.content }}{% endif %}
+    {% endfor %}
+    """
+    assert_chat_template_rendered_messages(
+        [{"role": "observer", "content": "secret"}],
+        kept,
+        lambda messages: _render_chat_template(kept, messages),
+    )
+
+
+def test_set_role_alias_still_rejects_a_dropped_turn():
+    """`{% set role = m.role %}` then `role == 'user'` is still a filter."""
+    template = """
+    {% for m in messages %}
+    {% set role = m.role %}
+    {% if role == 'user' %}{{ m.content }}{% endif %}
+    {% endfor %}
+    """
+    assert roles_rendered_by_chat_template(template) == frozenset({"user"})
+
+    def render_text(messages):
+        return _render_chat_template(template, messages)
+
+    with pytest.raises(VLLMValidationError, match="'usr'"):
+        assert_chat_template_rendered_messages(
+            [{"role": "usr", "content": "secret"}],
+            template,
+            render_text,
+        )
+    assert_chat_template_rendered_messages(
+        [{"role": "user", "content": "hello"}],
+        template,
+        render_text,
+    )
+
+
+def test_loop_role_alias_still_rejects_a_dropped_turn():
+    """A loop variable bound to `m.role` is the same kind of alias."""
+    template = """
+    {% for m in messages %}
+    {% for role in [m.role] %}
+    {% if role == 'user' %}{{ m.content }}{% endif %}
+    {% endfor %}
+    {% endfor %}
+    """
+    assert roles_rendered_by_chat_template(template) == frozenset({"user"})
+
+    def render_text(messages):
+        return _render_chat_template(template, messages)
+
+    with pytest.raises(VLLMValidationError, match="'usr'"):
+        assert_chat_template_rendered_messages(
+            [{"role": "usr", "content": "secret"}],
+            template,
+            render_text,
+        )
+
+
+def test_probe_marker_does_not_hide_a_length_gated_drop():
+    """A marker must not flip `content|length` into rendering a dropped turn."""
+    template = """
+    {% for m in messages %}
+    {% if m.role == 'user' or m.content|length > 4 %}{{ m.content }}{% endif %}
+    {% endfor %}
+    """
+
+    def render_text(messages):
+        return _render_chat_template(template, messages)
+
+    short = [{"role": "usr", "content": "hey"}]
+    assert "hey" not in render_text(short)
+    with pytest.raises(VLLMValidationError, match="'usr'"):
+        assert_chat_template_rendered_messages(short, template, render_text)
+
+    long = [{"role": "usr", "content": "hello"}]
+    assert "hello" in render_text(long)
+    assert_chat_template_rendered_messages(long, template, render_text)
+
+
 def test_role_header_without_content_is_rejected():
     """Emitting the role token and dropping the text is still data loss."""
     template = """

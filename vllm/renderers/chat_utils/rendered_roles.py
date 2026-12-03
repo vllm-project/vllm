@@ -103,6 +103,62 @@ def _is_role_access(node: jinja2.nodes.Node) -> bool:
     return False
 
 
+def _stored_names(node: jinja2.nodes.Node) -> list[str]:
+    """Names a `{% set %}` or `{% for %}` target binds."""
+    if isinstance(node, jinja2.nodes.Name):
+        return [node.name]
+    if isinstance(node, (jinja2.nodes.Tuple, jinja2.nodes.List)):
+        names: list[str] = []
+        for item in node.items:
+            names.extend(_stored_names(item))
+        return names
+    return []
+
+
+def _expr_reads_role(node: jinja2.nodes.Node, aliases: set[str]) -> bool:
+    """Whether `node` reads `.role` or a name copied from one."""
+    if isinstance(node, jinja2.nodes.Name) and node.name in aliases:
+        return True
+    if _is_role_access(node):
+        return True
+    return any(_expr_reads_role(child, aliases) for child in node.iter_child_nodes())
+
+
+def _role_aliases(parsed: jinja2.nodes.Node) -> set[str]:
+    """Names assigned from a role read, including through another alias.
+
+    `{% set role = m.role %}` and `{% for role in [m.role] %}` both hide the
+    `.role` access from the comparison that follows. Treat those names as
+    role reads so the later `role == 'user'` still counts.
+    """
+    assigns = list(parsed.find_all(jinja2.nodes.Assign))
+    blocks = list(parsed.find_all(jinja2.nodes.AssignBlock))
+    loops = list(parsed.find_all(jinja2.nodes.For))
+    aliases: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for node in assigns:
+            if not _expr_reads_role(node.node, aliases):
+                continue
+            for name in _stored_names(node.target):
+                changed |= name not in aliases
+                aliases.add(name)
+        for node in blocks:
+            if not any(_expr_reads_role(child, aliases) for child in node.body):
+                continue
+            for name in _stored_names(node.target):
+                changed |= name not in aliases
+                aliases.add(name)
+        for node in loops:
+            if not _expr_reads_role(node.iter, aliases):
+                continue
+            for name in _stored_names(node.target):
+                changed |= name not in aliases
+                aliases.add(name)
+    return aliases
+
+
 def _literal_role_names(node: jinja2.nodes.Node) -> list[str] | None:
     """String literal, or a list/tuple of them. `None` if not pure literals."""
     if isinstance(node, jinja2.nodes.Const) and isinstance(node.value, str):
@@ -211,6 +267,7 @@ def _roles_from_compare(
     node: jinja2.nodes.Compare,
     *,
     negated: bool = False,
+    aliases: set[str] | None = None,
 ) -> tuple[_RoleFinding, set[str]]:
     """Classify one comparison that might select rendered roles.
 
@@ -239,8 +296,9 @@ def _roles_from_compare(
     if op not in _ROLE_COMPARE_OPS:
         return "ignore", set()
 
-    left_is_role = _is_role_access(node.expr)
-    right_is_role = _is_role_access(operand.expr)
+    known_aliases = aliases or set()
+    left_is_role = _expr_reads_role(node.expr, known_aliases)
+    right_is_role = _expr_reads_role(operand.expr, known_aliases)
     if op in {"eq", "ne"}:
         if not left_is_role and not right_is_role:
             return "ignore", set()
@@ -281,8 +339,9 @@ def _template_roles(chat_template: str) -> _TemplateRoles:
     excluded: set[str] = set()
     saw_role_filter = False
     negated = _negated_compare_ids(parsed)
+    aliases = _role_aliases(parsed)
     findings = [
-        _roles_from_compare(node, negated=id(node) in negated)
+        _roles_from_compare(node, negated=id(node) in negated, aliases=aliases)
         for node in parsed.find_all(jinja2.nodes.Compare)
     ]
     findings.extend(
@@ -489,6 +548,27 @@ def _unique_roles(roles: Iterable[str]) -> list[str]:
     return seen
 
 
+def _iter_text_parts(value: Any) -> Iterable[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        text = value.get("text")
+        if isinstance(text, str):
+            yield text
+    elif isinstance(value, list):
+        for part in value:
+            yield from _iter_text_parts(part)
+
+
+def _original_text_in_baseline(message: Mapping[str, Any], baseline: str) -> bool:
+    """Whether the unprobed text already shows up in the original prompt."""
+    return all(
+        text in baseline
+        for text in _iter_text_parts(message.get("content"))
+        if text.strip()
+    )
+
+
 def _role_probe_token(prefix: str, index: int) -> str:
     """Build a probe token that is not a substring of another index's token."""
     return f"{prefix}_{index:06d}_"
@@ -571,11 +651,13 @@ def _indexes_missing_text_marker(
 ) -> set[int]:
     """Suspects whose text is absent, confirmed by clearing that text.
 
-    One render appends a marker to every suspect. A marker in the prompt
-    means that content was rendered. A missing marker is not enough: the
-    template may keep the original text and clip the suffix. Those indexes
-    are dropped only when clearing the original text leaves the prompt
-    unchanged.
+    One render appends a marker to every suspect. A missing marker is not
+    enough: the template may keep the original text and clip the suffix.
+    A present marker is not enough either. Appending it can flip a
+    `content|length` check and emit a turn the original prompt dropped, so
+    the marker counts only when that original text is already in
+    `baseline`. Indexes still in doubt are dropped only when clearing the
+    text leaves the prompt unchanged.
     """
     try:
         probed = copy.deepcopy(list(conversation))
@@ -616,7 +698,12 @@ def _indexes_missing_text_marker(
     if rendered is None:
         return set()
     folded = rendered.lower()
-    missing_ids = {index for index, token in tokens if token.lower() not in folded}
+    missing_ids = {
+        index
+        for index, token in tokens
+        if token.lower() not in folded
+        or not _original_text_in_baseline(conversation[index], baseline)
+    }
     if not missing_ids:
         return set()
     missing = [(index, role) for index, role in suspects if index in missing_ids]
@@ -663,11 +750,13 @@ def assert_chat_template_rendered_messages(
 ) -> None:
     """Raise if a non-empty message contributed no prompt content.
 
-    Roles named by the template are trusted. Any other non-standard role
-    with content is probed: one render appends a marker to each suspect.
-    A missing marker is checked by clearing the original text. Tool calls
-    and multimodal parts are checked by stripping them in place, so a
-    neighbor lookup by index stays put. Each check stops after
+    Standard roles named by the template are trusted. A custom role is
+    probed even when a comparison names it, because printing the role is
+    not the same as printing its content. One render appends a marker to
+    each suspect. The marker counts only when the original text is already
+    in the prompt; otherwise the text is cleared and the prompt must
+    change. Tool calls and multimodal parts are checked by stripping them
+    in place, so a neighbor lookup by index stays put. Each check stops after
     `_MAX_EXTRA_RENDERS` extra renders and keeps whatever is still
     unresolved.
 
@@ -703,11 +792,14 @@ def assert_chat_template_rendered_messages(
     soft: list[tuple[int, str]] = []
     for index, message in enumerate(conversation):
         role = message.get("role")
-        if not isinstance(role, str) or _named_by_template(info, role):
+        if not isinstance(role, str) or not message_has_nonempty_payload(message):
             continue
-        if not message_has_nonempty_payload(message):
-            continue
+        # Naming a custom role in a comparison does not mean its content
+        # was emitted. Probe it. Standard roles named by the template stay
+        # trusted.
         if role in _STANDARD_CHAT_ROLES:
+            if _named_by_template(info, role):
+                continue
             if _standard_role_needs_probe(info, role):
                 soft.append((index, role))
         else:
