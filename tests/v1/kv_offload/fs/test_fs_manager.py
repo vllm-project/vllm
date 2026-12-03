@@ -10,10 +10,13 @@ from collections.abc import Iterator
 import pytest
 
 from vllm.v1.kv_offload.base import (
+    CompletedTransfer,
     LookupResult,
     OffloadKey,
     ReqContext,
     ScheduleEndContext,
+    StepEndContext,
+    StepResult,
     StoreTrigger,
     make_offload_key,
 )
@@ -178,3 +181,22 @@ def test_reset_cache_drops_index_and_in_flight_stores(manager):
     output = manager.prepare_store([stored, in_flight], _CTX, trigger=_TRIGGER)
     assert output is not None
     assert output.keys_to_store == [stored, in_flight]
+
+
+def test_on_step_end_completes_stores_and_ignores_loads(manager):
+    stored, failed, loaded = _key(1), _key(2), _key(3)
+    manager.prepare_store([stored, failed], _CTX, trigger=_TRIGGER)
+
+    result = manager.on_step_end(
+        StepEndContext(
+            transfers=[
+                CompletedTransfer([loaded], _CTX, trigger=None),
+                CompletedTransfer([stored], _CTX, trigger=_TRIGGER, success=True),
+                CompletedTransfer([failed], _CTX, trigger=_TRIGGER, success=False),
+            ]
+        )
+    )
+
+    assert result == StepResult()
+    assert manager.lookup(stored, _CTX) is LookupResult.HIT
+    assert _resolve(manager, failed) is LookupResult.MISS
