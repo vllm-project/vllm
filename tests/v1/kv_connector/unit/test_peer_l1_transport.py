@@ -5,6 +5,7 @@
 import os
 import threading
 from dataclasses import replace
+from functools import partial
 
 import pytest
 import torch
@@ -198,9 +199,7 @@ def receive(tcp_members, monkeypatch, request):
     assert grant is not None
     now = [grant.acquired_before]
     monkeypatch.setattr(async_load, "monotonic", lambda: now[0])
-    receives = async_load.AsyncReceives(
-        lambda grant: release_grant(channel.cleanup, grant)
-    )
+    receives = async_load.AsyncReceives(partial(release_grant, channel.cleanup))
     read = receives.add(CopyJob("source", grant, ((0, 1, 17),), "read", member), 1)
     return owner, member, tcp_members[3], receives, read, now
 
@@ -208,6 +207,7 @@ def receive(tcp_members, monkeypatch, request):
 @pytest.mark.parametrize("mode", ["success", "failed", "late", "raise_post", "before"])
 def test_generic_executor_keeps_failure_separate_from_quiescence(receive, mode):
     owner, member, credential, receives, read, now = receive
+    assert owner.absorb()[0] == [1]
     backend = FakeTransport(torch.UntypedStorage(128), "host", mode)
     session = rdma.RdmaReadSession(
         backend,
@@ -247,8 +247,21 @@ def test_generic_executor_keeps_failure_separate_from_quiescence(receive, mode):
         assert bool(receives.metadata(0).drained) == (mode != "raise_post")
     if mode != "raise_post":
         wait_until(lambda: owner.refs == 0)
+        _, free, _, served = owner.absorb()
+        assert (free, served) == (([], [1]) if mode == "success" else ([1], []))
     else:
         assert owner.refs == 1
+
+
+def test_aborted_request_does_not_demote_source_after_post(receive):
+    owner, _, _, receives, read, _ = receive
+    assert owner.absorb()[0] == [1]
+    assert read.begin()
+    assert not receives.poll({"read"}).finished_recving
+    read.complete(True, drained=True)
+    receives.poll()
+    wait_until(lambda: owner.refs == 0)
+    assert owner.absorb() == ([], [1], [], [])
 
 
 def test_worker_drain_query_does_not_wait_for_a_transport_lock(receive):

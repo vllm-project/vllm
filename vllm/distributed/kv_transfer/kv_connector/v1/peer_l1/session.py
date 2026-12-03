@@ -29,14 +29,15 @@ class Grant:
     lease_s: float | None = None
 
 
-def release_grant(cleanup: CleanupQueue, grant: Grant) -> None:
-    """Queue source release; the caller must first prove DMA has drained."""
+def release_grant(cleanup: CleanupQueue, grant: Grant, consumed: bool = True) -> None:
+    """Release a drained grant, marking whether the reader copied its rows."""
     cleanup.enqueue(
         cleanup.create(
             grant.endpoint,
             grant.epoch,
             grant.reader,
             grant.sequence,
+            consumed=consumed,
             lease_ms=int((grant.lease_s or 0) * 1000),
         )
     )

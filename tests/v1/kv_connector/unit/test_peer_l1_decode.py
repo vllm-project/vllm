@@ -7,6 +7,7 @@ import threading
 from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 from uuid import uuid4
 
 import numpy as np
@@ -306,7 +307,7 @@ def test_native_deferred_budget_includes_reserve_and_release_ack(cap):
         with pytest.raises(OwnerDeferred) as queued:
             channel.acquire_exact(keys[:demand], defer=True)
         owner.deferred_rows()
-        touched, _, _ = owner.absorb(free_blocks=1000)
+        touched, _, _, _ = owner.absorb(free_blocks=1000)
         grant = channel.acquire_exact(
             keys[:demand],
             defer=True,
@@ -323,7 +324,7 @@ def test_native_deferred_budget_includes_reserve_and_release_ack(cap):
         owner.complete_absorb(1000 - demand)
         channel.cancel_unsubmitted(grant.sequence)
         wait_until(lambda: not channel.cleanup.pending)
-        _, freed, _ = owner.absorb(free_blocks=1000 - demand)
+        _, freed, _, _ = owner.absorb(free_blocks=1000 - demand)
         assert len(freed) == demand
         # Pool references still exist until the scheduler acknowledges its actions.
         assert not owner.freeze()
@@ -443,17 +444,17 @@ def test_shared_rows_charge_once_and_gated_deferred_plans_are_rejected():
         second = channel.acquire_exact(keys[1:2])
         assert first is not None and second is not None
         assert first.rows == (1, 1) and second.rows == (1,)
-        touched, _, _ = owner.absorb(free_blocks=100)
+        touched, _, _, _ = owner.absorb(free_blocks=100)
         assert touched == [1]
         owner.complete_absorb(99)
         assert (
             owner.absorb_stats()["owner_protected_blocks"]
             == 1 + owner.admission_reserve()
         )
-        channel.cancel_unsubmitted(first.sequence)
+        release_grant(cleanup, first)
         channel.cancel_unsubmitted(second.sequence)
         wait_until(lambda: not channel.cleanup.pending)
-        owner.absorb(free_blocks=99)
+        assert owner.absorb(free_blocks=99) == ([], [], [], [1])
         assert not owner.freeze()
         owner.thaw()
         owner.complete_absorb(100)
@@ -490,7 +491,7 @@ def test_prefill_accepts_decode_owners_and_reports_read_failures(
         tcp_members[2],
         lease_s=30,
     )
-    receives = AsyncReceives(lambda grant: release_grant(channel.cleanup, grant), stats)
+    receives = AsyncReceives(partial(release_grant, channel.cleanup), stats)
     read = receives.add(job, 1.0)
     assert read.begin(4096)
     read.complete(False, drained=True)
@@ -542,9 +543,11 @@ def decode_prefill_peer(scheduler_resources, tcp_members, monkeypatch, request):
 
 
 @pytest.mark.parametrize("decode_prefill_peer", [20000], indirect=True)
-def test_decode_scheduler_keeps_lendable_rows_with_empty_capacity(decode_prefill_peer):
+def test_decode_scheduler_keeps_lendable_rows_with_empty_capacity(
+    decode_prefill_peer, tcp_members
+):
     """Redundant decode KV stays hittable while unused pool capacity remains."""
-    peer, manager, source, _, _ = decode_prefill_peer
+    peer, manager, source, local, member = decode_prefill_peer
     pool = manager.block_pool
     blocks = pool.get_new_blocks(4)
     request = make_request("spare-capacity", list(range(64)), 4, sha256)
@@ -562,8 +565,18 @@ def test_decode_scheduler_keeps_lendable_rows_with_empty_capacity(decode_prefill
     peer.update(
         KVConnectorOutput(kv_connector_worker_meta=PeerWorkerMetadata(peer.step))
     )
-    pool.free_blocks(blocks[::-1])
+    pool.free_blocks(blocks)
+    channel = NativeOwnerChannel(
+        local.endpoint, local.epoch, member.epoch, tcp_members[2]
+    )
+    grant = channel.acquire_exact(keys[:1])
+    assert grant is not None
     peer.build()
+    assert blocks[0].ref_cnt == 1
+    release_grant(channel.cleanup, grant)
+    wait_until(lambda: not channel.cleanup.pending)
+    peer.build()
+    assert cached(pool) == blocks[1:] + blocks[:1]
     pool.get_new_blocks(8)
     assert [b.block_hash for b in blocks] == hashes
     for block, key in zip(blocks, hashes):

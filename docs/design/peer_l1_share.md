@@ -146,6 +146,12 @@ The new-pin window bounds all rows that could still become withheld before
 absorb. Absorbed pins hold pool references. Retiring a pinned in-use row adopts
 its pool reference before the local reference can be freed.
 
+If any reader successfully copied a pinned row, a full-role owner deprioritizes
+it when the owner's release drops its reference count to zero. Allocation uses
+uncached rows first, then served rows in FIFO order, then other cached rows in
+LRU order. A surviving local reference or a cancel-only release keeps the usual
+ordering. Decode owners apply their eviction policy to served rows.
+
 At absorb, the window is bounded by 16384 rows and free headroom. It need not
 reserve the configured maximum in a busy pool. Owner pins never block eviction
 or force the owner to wait for a reader.

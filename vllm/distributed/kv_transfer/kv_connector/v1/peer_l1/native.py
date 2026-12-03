@@ -281,9 +281,11 @@ class NativeOwner:
         free_blocks: int | None = None,
         *,
         in_use_rows: list[int] | None = None,
-    ) -> tuple[list[int], list[int], list[int]]:
-        """Return rows to touch, free and return from withholding, in that order.
+    ) -> tuple[list[int], list[int], list[int], list[int]]:
+        """Return rows to touch, free, return from withholding, and free after serving.
 
+        Without a pool policy, newly free served rows are deprioritized:
+        after uncached rows, before other cached rows.
         The scheduler must apply all actions without allocation interleaving.
         `in_use_rows` must describe the preceding deferred-row snapshot.
         """
@@ -303,7 +305,7 @@ class NativeOwner:
             self._deferred_snapshot,
         )
         self._deferred_snapshot = 0
-        result: tuple[list[int], list[int], list[int]] = ([], [], [])
+        result: tuple[list[int], list[int], list[int], list[int]] = ([], [], [], [])
         for action, row in self._absorbed[:n].reshape(-1, 2):
             result[action - 1].append(int(row))
         return result
@@ -495,6 +497,7 @@ class CleanupQueue:
         reader: int,
         seq: int,
         *,
+        consumed: bool = False,
         next_node: int = 0,
         lease_ms: int = 0,
     ) -> int:
@@ -506,7 +509,7 @@ class CleanupQueue:
         return self._lib.l1_cleanup_create(
             self._handle,
             endpoint.encode(),
-            Operation.RELEASE,
+            Operation.RELEASE if consumed else Operation.CANCEL,
             epoch,
             reader,
             seq,

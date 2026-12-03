@@ -1111,7 +1111,7 @@ class PeerScheduler:
         if self._owner is not None:
             assert self._pool is not None
             self._update_decode_gate()
-            touch, free, withheld = self._owner.absorb(
+            touch, free, withheld, served = self._owner.absorb(
                 free_blocks=self._pool.free_block_queue.num_free_blocks,
                 in_use_rows=[
                     row
@@ -1121,6 +1121,11 @@ class PeerScheduler:
             )
             self._pool.touch([self._pool.blocks[i] for i in touch])
             self._pool.free_blocks(self._pool.blocks[i] for i in free)
+            if served:
+                served_blocks = [self._pool.blocks[i] for i in served]
+                self._pool.free_blocks(served_blocks)
+                if self._pool.eviction_order_policy is None:
+                    self._pool.deprioritize_blocks(served_blocks)
             self._pool.return_withheld([self._pool.blocks[i] for i in withheld])
             physical_free = self._pool.free_block_queue.num_free_blocks
             owner_stats = self._owner.absorb_stats()

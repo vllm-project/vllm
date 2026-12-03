@@ -176,7 +176,7 @@ class Owner {
       ++first_chunk_;
     }
   }
-  void finish(Identity id) {
+  void finish(Identity id, bool consumed = false) {
     auto saved = grants_.find(id);
     if (saved != grants_.end()) {
       auto& grant = saved->second;
@@ -186,10 +186,15 @@ class Owner {
         expirations_.erase(
             {grant.created + std::chrono::milliseconds(lease_ms_), id});
       for (auto row : grant.unique_rows) {
-        --rows_[row].pins;
+        auto& state = rows_[row];
+        --state.pins;
         --refs_;
-        if (!rows_[row].pins) changed(row);
-        unprotect(rows_[row]);
+        if (!state.pins && !state.absorbed)
+          state.served = false;  // No pool reference to release.
+        else if (consumed && !state.aliases.empty())
+          state.served = true;
+        if (!state.pins) changed(row);
+        unprotect(state);
       }
       grants_.erase(saved);
     }
@@ -214,7 +219,7 @@ class Owner {
       return members_.size() <= request.n ? members_ : std::vector<int64_t>{};
     Identity id{request.reader, request.seq};
     if (request.op == Cleanups) {
-      for (auto& key : keys) finish({key[0], key[1]});
+      for (auto& key : keys) finish({key[0], key[1]}, key[2] == 1);
       return {};
     }
     if (request.op == Release || request.op == Cancel) {
@@ -698,6 +703,7 @@ class Owner {
       event(key, false);
     }
     row.aliases.clear();
+    row.served = false;
     published_[row_id] = 0;
     // ABI retirement modes: 0 = aliases only, 1 = withhold, 2 = adopt pool ref.
     if (row.pins && mode == 1 && !row.withheld) {
@@ -804,7 +810,9 @@ class Owner {
       auto& row = rows_[id];
       row.dirty = false;
       // ABI actions consumed by Python: 1 = touch, 2 = free, 3 = return
-      // withheld.
+      // withheld, 4 = free served rows. Without a pool policy, newly free
+      // served rows are deprioritized: after uncached rows, before other cached
+      // rows.
       int action = 0;
       if (row.withheld) {
         if (!row.pins) {
@@ -817,11 +825,11 @@ class Owner {
         action = 1;
       } else if (!row.pins && row.absorbed) {
         row.absorbed = false;
-        action = 2;
+        action = row.served ? 4 : 2;
+        row.served = false;
       }
       if (action) {
-        if (budget_enabled() && (action == 2 || action == 3) &&
-            !row.budget_pending) {
+        if (budget_enabled() && action != 1 && !row.budget_pending) {
           row.budget_pending = true;
           budget_releases_.push_back(id);
         }
@@ -1032,8 +1040,8 @@ class CleanupQueue {
                 item->request.epoch == first->request.epoch &&
                 Clock::now() >= item->retry) {
               positions.push_back(j);
-              requests.push_back(
-                  {item->request.reader, item->request.seq, 0, 0});
+              requests.push_back({item->request.reader, item->request.seq,
+                                  item->request.op == Release, 0});
             }
           }
           Request request = first->request;

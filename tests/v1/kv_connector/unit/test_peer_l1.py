@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from contextlib import ExitStack, suppress
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -202,10 +203,10 @@ def test_group_keys_aliases_and_duplicate_rows(owner_resources):
     grant = channel.acquire_exact([a, b])
     assert grant.rows == (1, 1)
     assert owner.refs == 1
-    assert owner.absorb() == ([1], [], [])
+    assert owner.absorb() == ([1], [], [], [])
     channel.cancel_unsubmitted(grant.sequence)
     wait_until(lambda: not channel.cleanup.pending)
-    assert owner.absorb() == ([], [1], [])
+    assert owner.absorb() == ([], [1], [], [])
     assert not owner.retire(1, withhold=False)
     assert channel.acquire_exact([a]) is None
     assert channel.acquire_exact([b]) is None
@@ -224,15 +225,13 @@ def test_window_absorb_release_and_wakeup(owner_resources):
     for row in grant.rows:
         assert owner.retire(row, withhold=True)
     assert owner.admission_reserve() == 0
-    assert owner.absorb() == ([], [], [])
+    assert owner.absorb() == ([], [], [], [])
     assert not owner.pending()
     # A stable pin does not force endless empty engine steps.
-    cleanup.enqueue(
-        cleanup.create(grant.endpoint, grant.epoch, grant.reader, grant.sequence)
-    )
+    release_grant(cleanup, grant)
     wait_until(owner.pending)
-    touch, free, returned = owner.absorb()
-    assert touch == free == []
+    touch, free, returned, served = owner.absorb()
+    assert touch == free == served == []
     assert set(returned) == set(grant.rows)
     assert owner.refs == 0
     assert owner.admission_reserve() == 10
@@ -269,13 +268,13 @@ def test_absorb_preserves_acquires_and_releases(owner_resources, action, before_
     if not before_absorb:
         grant = rpc()
     second = owner.absorb()
-    touched, freed, withheld = [a + b for a, b in zip(first, second)]
-    assert not withheld
+    touched, freed, withheld, served = [a + b for a, b in zip(first, second)]
+    assert not withheld and not served
     if action == "acquire":
         assert touched == [1] and not freed
         channel.cancel_unsubmitted(grant.sequence)
         wait_until(lambda: not channel.cleanup.pending)
-        assert owner.absorb() == ([], [1], [])
+        assert owner.absorb() == ([], [1], [], [])
     else:
         assert touched == freed
     assert not owner.refs
@@ -639,7 +638,7 @@ def test_peer_copy_ranges_with_unequal_pools(
         rdma, "description", lambda *args, **kw: msgspec.json.encode(remote)
     )
     grant = Grant(remote.endpoint, remote.epoch, 1, 1, (), time.monotonic(), 30)
-    receives = AsyncReceives(lambda grant: None)
+    receives = AsyncReceives(lambda grant, consumed: None)
     read = receives.add(CopyJob(1, grant, rows, "copy", remote), 1)
     session = rdma.RdmaReadSession(
         Provider(),
@@ -794,6 +793,49 @@ def test_idle_owner_applies_late_cleanup_to_real_pool(scheduler_resources, withh
         assert pool.get_cached_block(request.block_hashes[3], [0]) == [block]
     pool.free_blocks(allocated)
     assert pool.reset_prefix_cache()
+
+
+@pytest.mark.parametrize(
+    ("consumed", "local_ref"),
+    [
+        ((True,), False),
+        ((False,), False),
+        ((True,), True),
+        ((True, False), False),
+        ((False, True), False),
+    ],
+)
+def test_peer_release_orders_only_newly_free_source_rows(
+    adaptive_peer, consumed, local_ref
+):
+    peer, pool, channel = adaptive_peer(32, 2)
+    (block, ordinary), keys = _publish_blocks(peer, pool, 2)
+    empty = pool.free_block_queue.get_all_free_blocks()
+    pool.free_blocks([ordinary])
+    if not local_ref:
+        pool.free_blocks([block])
+    grants = [channel.acquire_exact(keys[:1]) for _ in consumed]
+    peer.build()
+    for grant, copied in zip(grants, consumed, strict=True):
+        assert block.ref_cnt == 1 + local_ref
+        if copied:
+            release_grant(channel.cleanup, grant)
+        else:
+            channel.cancel_unsubmitted(grant.sequence)
+        wait_until(lambda: not channel.cleanup.pending)
+        peer.build()
+
+    assert block.ref_cnt == local_ref
+    if local_ref:
+        assert block not in pool.free_block_queue.get_all_free_blocks()
+        pool.free_blocks([block])
+    assert pool.get_new_blocks(len(empty)) == empty
+    assert block.block_hash is not None and ordinary.block_hash is not None
+    peer.build()
+    expected = (
+        [block, ordinary] if any(consumed) and not local_ref else [ordinary, block]
+    )
+    assert pool.get_new_blocks(2) == expected
 
 
 @pytest.mark.parametrize("peer_count", [2, 64, 65])
@@ -1238,7 +1280,7 @@ def test_deferred_enqueue_wakes_and_revalidates_after_snapshot(adaptive_peer):
     # Interleave the RPC after the scheduler snapshot, before its native absorb.
     assert source._owner.absorb(
         free_blocks=pool.free_block_queue.num_free_blocks, in_use_rows=[]
-    ) == ([], [], [])
+    ) == ([], [], [], [])
     assert source._owner.pending() and source._owner.refs == 0
     source.build()
     grant = channel.acquire_exact(keys, defer=True, sequence=pending.value.sequence)
@@ -1268,9 +1310,7 @@ def test_async_receives_keep_uncertain_dma_targets_and_grants(
     now = [time.monotonic()]
     assert grant is not None
     monkeypatch.setattr(async_load, "monotonic", lambda: now[0])
-    receives = async_load.AsyncReceives(
-        lambda grant: release_grant(channel.cleanup, grant)
-    )
+    receives = async_load.AsyncReceives(partial(release_grant, channel.cleanup))
     read = receives.add(
         CopyJob(0, grant, ((0, 1, 17),), "async-rid"),
         0.1 if outcome == "step" else 1.0,
@@ -1548,8 +1588,8 @@ def test_real_hma_scheduler_resumes_async_pro_and_flash(
         (4,) if flash else (0, 1, 2, 3, 4)
     )
     job = scheduled.kv_connector_metadata.jobs[0]
-    released: list[Grant] = []
-    receives = AsyncReceives(released.append)
+    released: list[tuple[Grant, bool]] = []
+    receives = AsyncReceives(lambda grant, consumed: released.append((grant, consumed)))
     read = receives.add(job, 1.0)
     assert read.begin()
     read.complete(True, drained=True)
@@ -1569,7 +1609,7 @@ def test_real_hma_scheduler_resumes_async_pro_and_flash(
     assert request.request_id in resumed.num_scheduled_tokens
     assert request.status == RequestStatus.RUNNING
     assert request.replay_start > 0 if flash else request.replay_start == 0
-    assert released == [job.grant]
+    assert released == [(job.grant, True)]
 
 
 @pytest.mark.parametrize("scheduler_resources", [{"mtp": True}], indirect=True)
@@ -1588,8 +1628,8 @@ def test_real_scheduler_quarantines_late_dma_across_request_lifecycles(
     scheduler, request, scheduled, _, _ = async_scheduler()
     job = scheduled.kv_connector_metadata.jobs[0]
     targets = {target for _, _, target in job.blocks}
-    released: list[Grant] = []
-    receives = AsyncReceives(released.append)
+    released: list[tuple[Grant, bool]] = []
+    receives = AsyncReceives(lambda grant, consumed: released.append((grant, consumed)))
     read = receives.add(job, 1.0)
     assert read.begin()
     late: Future[bool] = Future()
@@ -1640,7 +1680,7 @@ def test_real_scheduler_quarantines_late_dma_across_request_lifecycles(
         scheduler.kv_cache_manager.block_pool.blocks[row].ref_cnt == 0
         for row in targets
     )
-    assert released == [job.grant]
+    assert released == [(job.grant, False)]
 
 
 @pytest.mark.parametrize("scheduler_resources", [{"mtp": True}], indirect=True)
@@ -1704,9 +1744,7 @@ def test_pro_async_read_starts_transfer_budget_after_the_step_fence(
     channel = NativeOwnerChannel(
         memory.endpoint, memory.epoch, job.grant.reader, cleanup, lease_s=30.0
     )
-    receives = async_load.AsyncReceives(
-        lambda grant: release_grant(channel.cleanup, grant)
-    )
+    receives = async_load.AsyncReceives(partial(release_grant, channel.cleanup))
     now = [job.grant.acquired_before]
     monkeypatch.setattr(async_load, "monotonic", lambda: now[0])
     # save() hands this real admission and an incomplete main-stream fence to
@@ -1824,8 +1862,8 @@ def test_failed_rdma_admission_retries_ipc_without_reusing_quarantined_rows(
     now = [time.monotonic()]
     monkeypatch.setattr(policy, "monotonic", lambda: now[0])
     first_job = scheduled.kv_connector_metadata.jobs[0]
-    released: list[Grant] = []
-    receives = AsyncReceives(released.append)
+    released: list[tuple[Grant, bool]] = []
+    receives = AsyncReceives(lambda grant, consumed: released.append((grant, consumed)))
     first = receives.add(first_job, 1.0)
     assert first.begin()
     first.complete(False, drained=False)
@@ -1884,7 +1922,7 @@ def test_quarantine_budget_stops_rdma_but_preserves_ipc_and_recovers_on_drain(
     )
     now = [0.0]
     monkeypatch.setattr(policy, "monotonic", lambda: now[0])
-    receives = AsyncReceives(lambda grant: None)
+    receives = AsyncReceives(lambda grant, consumed: None)
     read = receives.add(scheduled.kv_connector_metadata.jobs[0], 1.0)
     assert read.begin()
     late: Future[bool] = Future()
@@ -2261,6 +2299,7 @@ def test_native_accepts_largest_acquire_body_and_cleanup_batch():
         grant = channel.acquire_exact([key] * 65536)
         assert grant is not None and grant.rows == (1,) * 65536
         assert owner.refs == 1
+        assert owner.absorb()[0] == [1]
         with control_socket(owner.endpoint) as sock:
             sock.sendall(
                 control_header(6, owner.epoch, n=64, credential=cleanup.credential)
@@ -2273,6 +2312,8 @@ def test_native_accepts_largest_acquire_body_and_cleanup_batch():
                 reply.extend(chunk)
             assert struct.unpack("<2Q", reply) == (owner.epoch, 0)
         assert owner.refs == 0
+        # Legacy senders leave the consumed bit clear.
+        assert owner.absorb() == ([], [1], [], [])
 
 
 @pytest.mark.parametrize("snapshot", [True, False])

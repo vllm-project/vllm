@@ -96,7 +96,8 @@ ITL impact: remote reads also consume HBM and network bandwidth. Increase the
 cap only after choosing an acceptable admission-loss budget.
 
 Decode eviction order is a best-effort preference: under memory pressure,
-newly freed rows with another copy on prefill are preferred for reuse. Spare
+newly freed rows with another copy on prefill are preferred for reuse. Source
+rows freed by completed peer reads follow the same policy. Spare
 empty capacity preserves normal LRU placement, and bounded maintenance lowers
 that eviction preference when a prefill copy disappears. Hints may lag; losing
 the last cached copy costs a later miss. See the [ordering contract](

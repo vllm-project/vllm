@@ -25,7 +25,8 @@ Finding fewer than K leading empty rows opens the gate. Redundant rows released
 from then on prepend to the standard queue front; other cached rows are appended.
 Newer release batches precede older ones, preserving order within each batch.
 Rows released while the gate was closed retain their LRU positions even after
-pressure begins. Explicit `evict_first` bypasses classification and retirement.
+pressure begins. The policy also classifies source rows freed by completed peer
+reads. Explicit `evict_first` bypasses classification and retirement.
 Full-role schedulers leave the policy unset, costing one `None` check in
 `free_blocks` and in the zero-reference branch of `touch`.
 

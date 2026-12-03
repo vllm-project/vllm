@@ -35,6 +35,7 @@ class AsyncRead:
     failed: bool = False
     drained: bool = False
     reported: bool = False
+    request_finished: bool = False
     quarantined: bool = False
     released: bool = False
     num_bytes: int = 0
@@ -138,7 +139,7 @@ class AsyncReceives:
 
     def __init__(
         self,
-        release: Callable[[Grant], None],
+        release: Callable[[Grant, bool], None],
         stats: PeerL1Stats | None = None,
         retire: Callable[[str], None] | None = None,
     ):
@@ -181,6 +182,7 @@ class AsyncReceives:
         result = KVConnectorTransferResults()
         for identity, read in list(self.reads.items()):
             if read.job.request_id in finished:
+                read.request_finished = True
                 read.cancel_unsubmitted()
             terminal, failed, drained = read.snapshot()
             if not terminal:
@@ -234,7 +236,7 @@ class AsyncReceives:
                 read.reported = True
             if drained:
                 if not read.released:
-                    self.release(read.job.grant)
+                    self.release(read.job.grant, not (failed or read.request_finished))
                     read.released = True
                 if read.quarantined:
                     self.drained.add(identity)

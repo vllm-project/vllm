@@ -238,7 +238,7 @@ class LoadStoreMover:
         node = 0
         for g in reversed(grants):
             node = self.cleanup.create(
-                g.endpoint, g.epoch, g.reader, g.sequence, next_node=node
+                g.endpoint, g.epoch, g.reader, g.sequence, consumed=True, next_node=node
             )
         # A recycled target can still have speculative writes queued on the
         # model stream. Finish them before the copy stream overwrites that memory.
@@ -484,9 +484,9 @@ class PeerWorker:
     def transfer_results(self, finished_req_ids: set[str]):
         return self._receives.poll(finished_req_ids)
 
-    def _release(self, grant: Grant) -> None:
+    def _release(self, grant: Grant, consumed: bool) -> None:
         assert self.cleanup is not None
-        release_grant(self.cleanup, grant)
+        release_grant(self.cleanup, grant, consumed)
 
     def _retire(self, identity: str) -> None:
         if self._rdma is not None:

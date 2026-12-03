@@ -149,6 +149,7 @@ def _descriptor_rank(rank):
         channel = NativeOwnerChannel(owner.endpoint, 1, 42, cleanup)
         grant = channel.acquire_exact([key])
         assert grant is not None
+        assert owner.absorb()[0] == [1]
         source = torch.arange(8193, device="cuda", dtype=torch.int64)
         target = torch.full_like(source, -1)
         mover = LoadStoreMover(cleanup, stream)
@@ -166,6 +167,7 @@ def _descriptor_rank(rank):
         while not transfer.query() or owner.refs or cleanup.pending:
             assert time.monotonic() < deadline
             threading.Event().wait(0.001)
+        assert owner.absorb() == ([], [], [], [1])
     finally:
         stream.synchronize()
         cleanup.close()
