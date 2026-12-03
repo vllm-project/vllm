@@ -3570,6 +3570,7 @@ def test_req_context_counts_live_until_request_finished(registered):
     scheduler._events_tracker = SimpleNamespace(on_new_request=lambda *_: None)
     scheduler._step_region = None
     scheduler._req_status = {}
+    scheduler._store_finished_decode = False
 
     def on_new_request(ctx):
         assert {name: getattr(ctx, name) for name in counts} == counts
