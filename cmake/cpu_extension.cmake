@@ -577,6 +577,7 @@ if (ENABLE_X86_ISA)
         "csrc/cpu/sgl-kernels/decode.cpp"
         "csrc/cpu/sgl-kernels/extend.cpp"
         "csrc/cpu/sgl-kernels/mla_cache.cpp"
+        "csrc/cpu/sgl-kernels/mla_extend.cpp"
         "csrc/cpu/sgl-kernels/mhc.cpp"
         "csrc/cpu/sgl-kernels/store_cache.cpp"
         "csrc/cpu/sgl-kernels/flash_mla.cpp"

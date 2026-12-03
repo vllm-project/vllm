@@ -21,16 +21,22 @@ both explained in the CPU MLA design plan:
 - `forward_mha` is fully overridden (not inherited from
   `MLACommonBaseImpl`): the GPU "compute-friendly" prefill path depends on
   a pluggable `MLAPrefillBackend` and CUDA-only chunked-context gather ops,
-  neither of which exist on CPU. Instead, this attends directly in
-  latent-MQA space via the `extend_attention_cpu` kernel, which handles
-  cached-prefix continuation and fresh prefill in one causal pass (the KV
-  cache already contains the new tokens by the time this runs, since
-  `do_kv_cache_update` executes first).
-- Weight absorption for the prefill path is done with this impl's own
-  VNNI-packed copies of `W_UK`/`W_UV` (computed in
-  `process_weights_after_loading`, using `bmm_cpu`), rather than reading
-  the generic `layer.W_UK_T`/`layer.W_UV`/`layer._v_up_proj` the way
-  GPU backends do, since `forward_mha`'s abstract signature has no
+  neither of which exist on CPU. Instead, it reads the latent cache
+  directly (the KV cache already contains the new tokens by the time this
+  runs, since `do_kv_cache_update` executes first) and handles
+  cached-prefix continuation and fresh prefill in one causal pass, in one
+  of two forms chosen per step by `AMXMLAMetadataBuilder`: in latent-MQA
+  space via the `extend_attention_cpu` kernel, or per head via
+  `mla_extend_attention_cpu`, which up-projects each key block of the
+  latent cache with `W_UK`/`W_UV` inside the kernel. The per-head form
+  does about 3.4x fewer multiply-adds per (query, key) pair but
+  up-projects every key once per head, so it is used when the new tokens
+  are many compared with the cached prefix.
+- The prefill path uses this impl's own VNNI-packed copies of
+  `W_UK`/`W_UV` (computed in `process_weights_after_loading`) for
+  absorption with `bmm_cpu` and for the per-head kernel, rather than
+  reading the generic `layer.W_UK_T`/`layer.W_UV`/`layer._v_up_proj` the
+  way GPU backends do, since `forward_mha`'s abstract signature has no
   `layer` parameter (only `forward_mqa` does) and that signature is left
   untouched. The decode path needs no such packing: `MLAAttention.forward_impl`
   already absorbs/de-absorbs Q around the `forward_mqa` call using the
@@ -59,6 +65,10 @@ from vllm.v1.attention.backend import AttentionLayer, AttentionType, MultipleOf
 
 _MIN_WORK_PER_SPLIT = 512
 _SPLIT_OCCUPANCY_MULTIPLIER = 2
+# mla_extend_attention_cpu up-projects every cached key once per head, which
+# costs about what extend_attention_cpu spends packing it twice (it packs it
+# once per head and 32-row query block when no extend exceeds 256 tokens).
+_PER_HEAD_MIN_PAIRS_PER_CACHED_KEY = 33
 
 
 def _block_quant_to_tensor_quant(
@@ -107,6 +117,16 @@ def _compute_num_kv_splits(max_seq_len: int, num_threads: int) -> int:
         ideal_splits *= 2
     max_splits = num_threads * _SPLIT_OCCUPANCY_MULTIPLIER
     return min(ideal_splits, max_splits)
+
+
+def _use_per_head_prefill(
+    seq_lens: torch.Tensor, extend_seq_lens: torch.Tensor
+) -> bool:
+    """Whether `forward_mha` attends per head (`mla_extend_attention_cpu`)
+    rather than in latent space (`extend_attention_cpu`)."""
+    prefix_lens = seq_lens - extend_seq_lens
+    pairs = extend_seq_lens * prefix_lens + extend_seq_lens * (extend_seq_lens + 1) // 2
+    return bool(pairs.sum() >= _PER_HEAD_MIN_PAIRS_PER_CACHED_KEY * prefix_lens.sum())
 
 
 def _expand_block_table(block_table: torch.Tensor, block_size: int) -> torch.Tensor:
@@ -197,6 +217,10 @@ class AMXMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetadata]):
             prefill.extend_seq_lens = extend_seq_lens  # type: ignore[attr-defined]
             prefill.extend_start_loc = query_start_loc_i64[:-1]  # type: ignore[attr-defined]
             prefill.max_len_extend = int(extend_seq_lens.max().item())  # type: ignore[attr-defined]
+            prefill.use_per_head = _use_per_head_prefill(  # type: ignore[attr-defined]
+                prefill.cpu_seq_lens,  # type: ignore[attr-defined]
+                extend_seq_lens,
+            )
         return attn_metadata
 
 
@@ -246,6 +270,8 @@ class AMXMLAImpl(MLACommonImpl[MLACommonMetadata]):
             )
         self._w_uk_packed: torch.Tensor | None = None
         self._w_uv_packed: torch.Tensor | None = None
+        # W_UK for the per-head kernel: bf16 only, None for block-FP8 kv_b_proj
+        self._w_uk_up_packed: torch.Tensor | None = None
         self._w_scale: torch.Tensor | None = (
             None  # per-tensor dequant scale (FP8 W8A16)
         )
@@ -302,6 +328,11 @@ class AMXMLAImpl(MLACommonImpl[MLACommonMetadata]):
         w_uv_for_bmm = w_uv.permute(1, 2, 0).contiguous()  # (N, V, L)
         self._w_uk_packed = torch.ops._C.convert_weight_packed(w_uk_for_bmm)
         self._w_uv_packed = torch.ops._C.convert_weight_packed(w_uv_for_bmm)
+        if self._w_scale is None and act_dtype == torch.bfloat16:
+            # up-projection: k_nope(N,S,P) = kv_c(S,L) @ w_uk_up(N,P,L)^T
+            self._w_uk_up_packed = torch.ops._C.convert_weight_packed(
+                w_uk.permute(1, 2, 0).contiguous()
+            )
 
     def do_kv_cache_update(
         self,
@@ -408,6 +439,32 @@ class AMXMLAImpl(MLACommonImpl[MLACommonMetadata]):
         num_tokens = q.shape[0]
         num_heads = self.num_heads
 
+        kv_cache_flat = kv_c_and_k_pe_cache.view(-1, 1, self.head_size)
+        req_to_token = prefill.req_to_token  # type: ignore[attr-defined]
+        req_pool_indices = prefill.req_pool_indices  # type: ignore[attr-defined]
+        seq_lens = prefill.cpu_seq_lens  # type: ignore[attr-defined]
+        extend_seq_lens = prefill.extend_seq_lens  # type: ignore[attr-defined]
+        extend_start_loc = prefill.extend_start_loc  # type: ignore[attr-defined]
+        max_len_extend = prefill.max_len_extend  # type: ignore[attr-defined]
+        use_per_head = prefill.use_per_head  # type: ignore[attr-defined]
+
+        if self._w_uk_up_packed is not None and use_per_head:
+            ops.cpu_mla_extend_per_head(
+                q,
+                output.view(num_tokens, num_heads, self.v_head_dim),
+                kv_cache_flat,
+                self._w_uk_up_packed,
+                self._w_uv_packed,
+                req_to_token,
+                req_pool_indices,
+                seq_lens,
+                extend_seq_lens,
+                extend_start_loc,
+                max_len_extend,
+                self.scale,
+            )
+            return
+
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
 
         # Absorb: (N, B, P) x (N, L, P)^T -> (N, B, L)
@@ -422,17 +479,7 @@ class AMXMLAImpl(MLACommonImpl[MLACommonMetadata]):
             ql_nope.transpose(0, 1), q_nope_t, self._w_uk_packed, True, self._w_scale
         )
         mqa_q = torch.cat([ql_nope, q_pe], dim=-1)
-
-        kv_cache_flat = kv_c_and_k_pe_cache.view(-1, 1, self.head_size)
         v_buffer = kv_cache_flat[..., : self.kv_lora_rank]
-
-        req_to_token = prefill.req_to_token  # type: ignore[attr-defined]
-        req_pool_indices = prefill.req_pool_indices  # type: ignore[attr-defined]
-
-        seq_lens = prefill.cpu_seq_lens  # type: ignore[attr-defined]
-        extend_seq_lens = prefill.extend_seq_lens  # type: ignore[attr-defined]
-        extend_start_loc = prefill.extend_start_loc  # type: ignore[attr-defined]
-        max_len_extend = prefill.max_len_extend  # type: ignore[attr-defined]
 
         # k_extend/v_extend: the new tokens' own latent K/V, aliased in one
         # 576-wide buffer (v_extend is a view of k_extend's first
