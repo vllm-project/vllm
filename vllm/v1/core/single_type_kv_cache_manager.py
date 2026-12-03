@@ -249,9 +249,9 @@ class SingleTypeKVCacheManager(ABC):
         # ``CacheConfig.enable_mamba_shared_prefix_checkpoint``, narrowed and set
         # by ``KVCacheManager``; only a prefix-caching Mamba group ever gets it.
         self.shared_prefix_checkpoint = False
-        # `CacheConfig.enable_mamba_resume_state_protection`, set by
-        # `KVCacheManager`. Per request, the hit block it released while running
-        # and that block's hash when protected (`_protect_resume_block`).
+        # Set by `KVCacheManager` for every group of a hybrid model with prefix
+        # caching. Per request, the hit block it released while running and that
+        # block's hash when protected (`_protect_resume_block`).
         self.protect_resume_state = False
         self._resume_blocks: dict[str, tuple[KVCacheBlock, BlockHashWithGroupId]] = {}
         # Partial-hit copy-on-write bookkeeping. Populated only by fine-grained

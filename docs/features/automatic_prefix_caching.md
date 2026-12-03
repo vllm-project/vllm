@@ -41,7 +41,7 @@ With prefix caching enabled, vLLM automatically deprioritizes superseded Mamba c
 
 ### Running-turn resume state protection
 
-While a turn runs, the state it resumed from (the `t-1` fallback above) is already back in the LRU, together with the attention block holding the same position when the hit ended inside a block. A long turn under memory pressure can lose both, and a next turn that rolls back its tail (for example a client that re-renders the end of the previous prompt) then recomputes from an earlier boundary, often from the start. `--enable-mamba-resume-state-protection` keeps these blocks until the running request finishes. They still count as free and are reused only when no other block is free, so free-block accounting and admission work as before; a protection also ends when its block leaves the prefix cache. It is off by default and takes effect only with prefix caching enabled.
+While a turn runs, the state it resumed from (the `t-1` fallback above) is already back in the LRU, together with the attention block holding the same position when the hit ended inside a block. A long turn under memory pressure can lose both, and a next turn that rolls back its tail (for example a client that re-renders the end of the previous prompt) then recomputes from an earlier boundary, often from the start. With prefix caching enabled, vLLM keeps these blocks until the running request finishes, with no extra configuration. They still count as free and are reused only when no other block is free, so free-block accounting and admission work as before; a protection also ends when its block leaves the prefix cache.
 
 ### FlashInfer ReplaySSM
 
