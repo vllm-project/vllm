@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import uuid
+from types import SimpleNamespace
 
 import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
@@ -70,6 +71,7 @@ def _make_scheduler(
     *,
     ec_role: ECRole = "ec_both",
     tensor_parallel_size=1,
+    executor_backend="mp",
 ) -> ECCPUScheduler:
     region = ECSharedRegion(
         engine_id=str(uuid.uuid4()),
@@ -78,12 +80,20 @@ def _make_scheduler(
     )
     monkeypatch.setattr(sched_mod, "create_ec_shared_region", lambda cfg: region)
 
-    return ECCPUScheduler(
-        create_ec_vllm_config(
-            ec_role=ec_role,
-            tensor_parallel_size=tensor_parallel_size,
-        )
+    vllm_config = create_ec_vllm_config(
+        ec_role=ec_role,
+        tensor_parallel_size=tensor_parallel_size,
     )
+    if executor_backend != "mp":
+        # ParallelConfig validates Ray availability; the scheduler only reads
+        # the backend name when deriving the per-load report count.
+        vllm_config.parallel_config = SimpleNamespace(
+            tensor_parallel_size=tensor_parallel_size,
+            prefill_context_parallel_size=1,
+            distributed_executor_backend=executor_backend,
+            data_parallel_index=0,
+        )
+    return ECCPUScheduler(vllm_config)
 
 
 def _load_ids(meta) -> list[int]:
@@ -317,6 +327,30 @@ def test_load_needs_every_participant_before_unpin(monkeypatch):
     assert s.has_pending_push_work() is True
 
     # Second rank reports: now it is genuinely free.
+    s.update_connector_output(_WorkerOutput(loads=[transfer_id]))
+    assert s.has_pending_push_work() is False
+    assert _can_evict(s, "c", 2) is True
+    s.shutdown()
+
+
+def test_ray_load_needs_every_participant_before_unpin(monkeypatch):
+    """RayExecutorV2 aggregates one report per TP x PCP rank, so a single
+    report must not release the pin either."""
+    s = _make_scheduler(
+        monkeypatch,
+        num_blocks=2,
+        tensor_parallel_size=2,
+        executor_backend="ray",
+    )
+    _seed_cached(s, "a", n_blocks=2)
+
+    s.update_state_after_alloc(_Request([_Feature("a")]), 0)
+    (transfer_id,) = _load_ids(s.build_connector_meta(scheduler_output=None))
+
+    s.update_connector_output(_WorkerOutput(loads=[transfer_id]))
+    assert _can_evict(s, "b", 2) is False
+    assert s.has_pending_push_work() is True
+
     s.update_connector_output(_WorkerOutput(loads=[transfer_id]))
     assert s.has_pending_push_work() is False
     assert _can_evict(s, "c", 2) is True

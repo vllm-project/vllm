@@ -85,11 +85,12 @@ class ECCPUScheduler:
         pc = vllm_config.parallel_config
         # Reports to expect per load. Only pipeline stage 0 runs the EC
         # connector, so the participants are the tp × pcp ranks of that stage.
-        # Other executors deliver a single rank's output, and expecting reports
-        # that cannot arrive would hold the pin forever.
+        # MultiprocExecutor and RayExecutorV2 (which inherits it) aggregate all
+        # ranks' reports; other executors deliver a single rank's output, and
+        # expecting reports that cannot arrive would hold the pin forever.
         self._expected_load_reports = (
             pc.tensor_parallel_size * pc.prefill_context_parallel_size
-            if pc.distributed_executor_backend == "mp"
+            if pc.distributed_executor_backend in ("mp", "ray")
             else 1
         )
 
