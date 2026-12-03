@@ -161,6 +161,9 @@ def test_python_error():
 
 @pytest.mark.parametrize("register_error", [0, 1], ids=["pinned", "register-fails"])
 @create_new_process_for_each_test("fork" if current_platform.is_cuda() else "spawn")
+@pytest.mark.skipif(
+    current_platform.is_xpu(), reason="Requires CUDA host registration APIs"
+)
 def test_basic_cumem(register_error, monkeypatch):
     # some tensors from default memory pool
     shape = (1024, 1024)
