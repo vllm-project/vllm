@@ -164,6 +164,7 @@ class FlashAttnMLASparseMetadataBuilder(
 class FlashAttnMLASparseImpl(SparseMLACommonImpl[FlashAttnMLASparseMetadata]):
     group_conversion_decode_only: ClassVar[bool] = True
     supports_shardq: ClassVar[bool] = True
+    supports_shardq_with_hisparse: ClassVar[bool] = True
 
     def __init__(
         self,

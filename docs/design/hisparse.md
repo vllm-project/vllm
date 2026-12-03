@@ -197,12 +197,11 @@ the shorter prefix they share.
 
 ## Prefill ShardQ
 
-On FlashMLA sparse with a quantized DS-MLA KV cache, HiSparse composes with
-token-sharded prefill (`sparse_mla_shard_q`): each TP rank prefills its token
-shard with all heads, while host rows are still staged per full-batch prefill
-chunk. Model-level sequence parallelism stays off under HiSparse, as do DCP
-and PCP. A speculative-verification step whose decode lengths are not uniform
-skips ShardQ.
+HiSparse composes with token-sharded prefill (`sparse_mla_shard_q`): each TP
+rank prefills its token shard with all heads, while host rows are still staged
+for the full batch's prefill requests. Model-level sequence parallelism stays
+off under HiSparse, as do DCP and PCP. A speculative-verification step whose
+decode lengths are not uniform skips ShardQ.
 
 ## Spill transaction
 

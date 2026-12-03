@@ -680,7 +680,7 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
             decode_rows = split.num_decode_tokens
             local = split.attn_metadata
             assert isinstance(local, FlashInferMLASparseSM90Metadata)
-            local.state = self.shardq_state
+            local.state = local.prefill_state = self.shardq_state
             cpu_rows = torch.from_numpy(split.local_token_ids_cpu)
             local_lens = kv_lens[decode_rows:][cpu_rows]
             self.shardq_state.plan(
@@ -740,6 +740,7 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
 
 class FlashInferMLASparseSM90Impl(SparseMLACommonImpl[FlashInferMLASparseSM90Metadata]):
     supports_shardq: ClassVar[bool] = True
+    supports_shardq_with_hisparse: ClassVar[bool] = True
     use_index_group_remap: Callable[[], bool] | None = None
 
     def __init__(
