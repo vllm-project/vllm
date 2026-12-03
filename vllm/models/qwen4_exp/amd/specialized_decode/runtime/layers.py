@@ -52,12 +52,13 @@ from vllm.platforms import current_platform
 TRACE = False
 
 
-def allreduce_codec(rows: int = L.MAX_TOKENS) -> str:
-    """The TP exchange's line codec for `rows` tokens at TP2: QuickReduce's
-    INT4 codec only when `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION == "INT4"` and
-    the bf16 payload (`rows * L.HIDDEN * 2`) satisfies QuickReduce's TP2
-    byte-size thresholds, else exact bf16 lines."""
-    if envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION != "INT4":
+def allreduce_codec(rows: int, tp: int) -> str:
+    """The TP exchange's line codec for `rows` tokens: QuickReduce's INT4 codec
+    only at TP2 when `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION == "INT4"` and the
+    bf16 payload (`rows * L.HIDDEN * 2`) satisfies QuickReduce's TP2 byte-size
+    thresholds, else exact bf16 lines. At TP1 the exchange is a round trip
+    through the rank's own mailbox and vLLM runs no all-reduce: bf16."""
+    if tp == 1 or envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION != "INT4":
         return "bf16"
     payload_bytes = rows * L.HIDDEN * 2
     max_mb = envs.VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB
@@ -96,13 +97,16 @@ class Launcher:
         from vllm.models.qwen4_exp.amd.specialized_decode.runtime.peer import PeerBuffer
 
         self.model, self.widths, self.tp, self.rank = model, widths, tp, rank
+        self.shard = L.shard(tp)
         # zeroed: the MoE's split-unit marks are compared against step tags
         self.scratch = torch.zeros(
-            K.scratch_bytes(max(widths)), dtype=torch.uint8, device=dev
+            K.scratch_bytes(self.shard, max(widths)), dtype=torch.uint8, device=dev
         )
         self.x = torch.empty(max(widths), L.HIDDEN, dtype=torch.bfloat16, device=dev)
         # qsa_front's projections of x: qkv_proj's and index_qk_proj's outputs
-        self.qkv = torch.empty(max(widths), qsa_.QKV, dtype=torch.bfloat16, device=dev)
+        self.qkv = torch.empty(
+            max(widths), self.shard.QKV, dtype=torch.bfloat16, device=dev
+        )
         self.ixqk = torch.empty(max(widths), qsa_.IX, dtype=torch.bfloat16, device=dev)
         # vLLM's skinny GEMMs create their workspace pool on first use, which
         # must not be inside a graph capture; the decode steps no longer run
@@ -125,7 +129,7 @@ class Launcher:
         self.folds = base + 4 * FOLD_BASE
         self.rip = experts_rip(next(ly.mlp for ly in model.layers))
         self.traced = TRACE
-        codecs = {w: allreduce_codec(w) for w in widths}
+        codecs = {w: allreduce_codec(w, tp) for w in widths}
         int4_widths = [w for w, c in codecs.items() if c == "int4"]
         if not int4_widths:
             self.allreduce = "bf16"
@@ -213,7 +217,7 @@ class Launcher:
             rip=self.rip,
             hc_eps=layer.attn_hyper_connection.config.rms_norm_eps,
             trace=self.traced,
-            allreduce=allreduce_codec(rows),
+            allreduce=allreduce_codec(rows, self.tp),
         )
         if layer.layer_type == "linear_attention":
             g = layer.linear_attn
@@ -341,8 +345,8 @@ def qsa_core(attn, x, qkv, ixqk, positions) -> tuple[torch.Tensor, torch.Tensor]
     and indexer caches; `indexer.Prep`), scores the compressed blocks and
     selects them (the decode top-k's set; a row within the budget takes all
     of its blocks unscored), and `wide.attention` attends their tokens in
-    place (other cache formats run vLLM's whole QSA; other ropes or metadata
-    vLLM's prepare)."""
+    place (other cache formats, and TP1's two kv heads a rank, run vLLM's
+    whole QSA; other ropes or metadata vLLM's prepare)."""
     from vllm.models.qwen4_exp.amd import qsa
 
     n = x.shape[0]

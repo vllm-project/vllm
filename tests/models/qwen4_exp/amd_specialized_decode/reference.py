@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pure-torch float64 references of the wide decode's stages, at
-Qwen3.8-Flash-Next's TP2 shapes."""
+Qwen3.8-Flash-Next's TP1 or TP2 shapes."""
 
 import torch
 import torch.nn.functional as F
