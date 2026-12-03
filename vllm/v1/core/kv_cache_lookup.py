@@ -175,9 +175,9 @@ class JointCacheHit:
             return
         gpu_blocks, cpu_blocks = self._partition_blocks()
         if gpu_blocks:
-            self.lookup.gpu.free_blocks(gpu_blocks)
+            self.lookup.gpu.free_blocks(reversed(gpu_blocks))
         if cpu_blocks:
-            self.lookup.cpu.free_blocks(cpu_blocks)
+            self.lookup.cpu.free_blocks(reversed(cpu_blocks))
         self.pinned = False
 
     def allocation_blocks(self) -> tuple[list[KVCacheBlock], ...]:

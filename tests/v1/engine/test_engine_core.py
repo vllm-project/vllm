@@ -7,6 +7,7 @@ import time
 import uuid
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
+from functools import partial
 from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
@@ -49,12 +50,13 @@ from vllm.v1.outputs import ModelRunnerOutput
 
 from ...utils import create_new_process_for_each_test, multi_gpu_test
 
-if not current_platform.is_cuda_alike():
+if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
     pytest.skip(
-        reason="V1 currently only supported on CUDA and ROCm.", allow_module_level=True
+        reason="V1 is currently supported only on CUDA, ROCm, and XPU.",
+        allow_module_level=True,
     )
 
-MODEL_NAME = "vllm-project/tiny-random-LlamaForCausalLM"
+MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 TOKENIZER = AutoTokenizer.from_pretrained(MODEL_NAME)
 # test_engine_core_concurrent_batches assumes exactly 12 tokens per prompt.
 # Adjust prompt if changing model to maintain 12-token length.
@@ -456,16 +458,24 @@ def test_engine_core_concurrent_batches():
         expected_num_tokens[request_id] += 1
 
 
-@pytest.mark.parametrize("encoder_only", [True, False])
-def test_async_step_skips_sampling_for_mm_encoder_only(encoder_only):
-    """Encoder outputs are complete; only language-model steps need sampling."""
+def _mock_batch_queue_core() -> MagicMock:
+    """A mock EngineCore for step_with_batch_queue, without PP admission."""
     core = MagicMock()
     core.batch_queue = deque()
     core.batch_queue_size = 2
     core.deferred_step = None
+    core._pp_admission = False
+    core._wait_for_new_request = partial(EngineCore._wait_for_new_request, core)
+    return core
+
+
+@pytest.mark.parametrize("encoder_only", [True, False])
+def test_async_step_skips_sampling_for_mm_encoder_only(encoder_only):
+    """Encoder outputs are complete; only language-model steps need sampling."""
+    core = _mock_batch_queue_core()
     core.is_mm_encoder_only = encoder_only
     core.is_pooling_model = False
-    core.scheduler.has_requests.side_effect = [True, False, False]
+    core.scheduler.should_schedule.side_effect = [True, False, False]
     scheduled = core.scheduler.schedule.return_value
     scheduled.total_num_scheduled_tokens = 16
     scheduled.pending_structured_output_tokens = False
@@ -493,15 +503,13 @@ def test_async_step_skips_sampling_for_mm_encoder_only(encoder_only):
 @pytest.mark.parametrize("step_fn", [EngineCore.step, EngineCore.step_with_batch_queue])
 def test_prefill_interval_counts_only_executed_steps(step_fn):
     """Prefills run every Nth executed step; empty schedules don't advance it."""
-    core = MagicMock()
-    core.batch_queue = deque()
-    core.batch_queue_size = 2
-    core.deferred_step = None
+    core = _mock_batch_queue_core()
     core.is_mm_encoder_only = False
     core.is_pooling_model = False
     core.prefill_schedule_interval = 3
     core.num_executed_steps = 0
     core.scheduler.has_requests.return_value = True
+    core.scheduler.should_schedule.return_value = True
     core._should_throttle_prefills = lambda: EngineCore._should_throttle_prefills(core)
 
     scheduled_tokens = [16, 0, 0, 16, 16, 16]
@@ -1015,7 +1023,7 @@ def test_kv_cache_discard_resets_connector_unless_kept(entry, kwargs, expected):
     core.model_executor.is_sleeping = False
     reset_calls: list[bool] = []
 
-    def _reset_caches(reset_connector: bool) -> None:
+    def _reset_caches(reset_connector: bool, reset_mm_cache: bool = True) -> None:
         reset_calls.append(reset_connector)
 
     core._reset_caches = _reset_caches  # type: ignore[method-assign]
@@ -1050,7 +1058,7 @@ def test_inproc_sleep_drains_before_keeping_connector_cache(reset_connector):
 
     core.step_fn = step
 
-    def _reset_caches(reset_connector: bool) -> None:
+    def _reset_caches(reset_connector: bool, reset_mm_cache: bool = True) -> None:
         order.append("reset_caches")
 
     core._reset_caches = _reset_caches  # type: ignore[method-assign]
@@ -1086,3 +1094,22 @@ def test_pause_synchronizes_device_before_cache_reset(deferred: bool):
     else:
         assert result is None
     assert order == ["synchronize_device", "reset_caches"]
+
+
+@pytest.mark.parametrize("mode", ["abort", "wait", "keep"])
+def test_clearing_pause_keeps_mm_cache_only_for_keep(mode: str):
+    """Every clearing pause preempts running requests and clears the prefix
+    and encoder caches, which new weights make stale. Only "keep" keeps the
+    multimodal processor cache, which the requests it keeps may still read."""
+    core, scheduler = _pausable_engine_core_proc()
+    core.reject_new_requests = False
+    core.mm_receiver_cache = None
+
+    core.pause_generation(mode=mode, clear_cache=True)
+
+    scheduler.reset_prefix_cache.assert_called_once_with(True, True)
+    resets = [name for name in _executor_calls(core) if name.startswith("reset_")]
+    if mode == "keep":
+        assert resets == ["reset_encoder_cache"]
+    else:
+        assert resets == ["reset_mm_cache", "reset_encoder_cache"]
