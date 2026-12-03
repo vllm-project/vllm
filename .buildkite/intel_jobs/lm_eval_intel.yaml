@@ -8,7 +8,7 @@ steps:
   device: intel_gpu_k8s
   num_devices: 1
   resource_claim_template: b70-1
-  working_dir: "/workspace/vllm/"
+  working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
   source_file_dependencies:
@@ -16,8 +16,7 @@ steps:
     - vllm/model_executor/layers/quantization
     - tests/evals/gpt_oss/
   commands:
-    - cd tests
-    - pytest -s -v evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-xpu.txt
+    - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-xpu.txt
 
 - label: ":intel: (BMG) LM Eval Large Models(2 GPUs)"
   key: lm-eval-large-models-2-gpus
@@ -25,7 +24,7 @@ steps:
   device: intel_gpu_k8s
   num_devices: 2
   resource_claim_template: b70-2
-  working_dir: "/workspace/vllm/"
+  working_dir: "/vllm-workspace/"
   optional: true
   env:
     VLLM_TEST_DEVICE: "xpu"
