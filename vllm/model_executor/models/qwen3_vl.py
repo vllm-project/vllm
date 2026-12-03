@@ -1244,6 +1244,7 @@ class Qwen3VLDummyInputsBuilder(BaseDummyInputsBuilder[Qwen3VLProcessingInfo]):
         max_video_tokens = _get_max_video_tokens_per_frame(
             video_processor, video_mm_kwargs
         )
+        capped_max_pixels = None
         if max_video_tokens is not None and video_mm_kwargs.get(
             "do_resize", video_processor.do_resize
         ):
@@ -1255,19 +1256,49 @@ class Qwen3VLDummyInputsBuilder(BaseDummyInputsBuilder[Qwen3VLProcessingInfo]):
                 target_num_frames,
                 min(video_processor.max_frames, cdiv(video_max_pixels, per_frame_cap)),
             )
+            # HF pads frames to a multiple of `temporal_patch_size` and counts
+            # the padded frames against the pixel budget, so an odd count
+            # would shrink every frame.
+            target_num_frames = round_up(target_num_frames, temporal_patch_size)
+            # Same per-frame budget as HF's `cap_pixels_per_frame`, including
+            # the shortest-edge floor.
+            pixels_per_frame = max(
+                min(per_frame_cap, video_max_pixels // target_num_frames),
+                int(video_size["shortest_edge"] * 1.05),
+            )
+            capped_max_pixels = pixels_per_frame * target_num_frames
 
         target_video_width, target_video_height = (
             self.info.get_image_size_with_most_features(
                 max_pixels=video_max_pixels // temporal_patch_size
             )
         )
-        target_video_size, _ = self.info._get_vision_info(
-            image_width=target_video_width,
-            image_height=target_video_height,
-            num_frames=target_num_frames,
-            image_processor=video_processor,
-            mm_kwargs={},
-        )
+        if capped_max_pixels is None:
+            target_video_size, _ = self.info._get_vision_info(
+                image_width=target_video_width,
+                image_height=target_video_height,
+                num_frames=target_num_frames,
+                image_processor=video_processor,
+                mm_kwargs={},
+            )
+        else:
+            target_video_width, target_video_height = (
+                self.info.get_image_size_with_most_features(
+                    max_pixels=capped_max_pixels // target_num_frames
+                )
+            )
+            target_video_height, target_video_width = video_smart_resize(
+                num_frames=target_num_frames,
+                height=target_video_height,
+                width=target_video_width,
+                factor=patch_size * merge_size,
+                temporal_factor=temporal_patch_size,
+                min_pixels=video_size["shortest_edge"],
+                max_pixels=capped_max_pixels,
+            )
+            target_video_size = ImageSize(
+                width=target_video_width, height=target_video_height
+            )
         # NOTE: we need to do this check here since Qwen3-VL resizes video
         # frames depending on how many frames there are.
         target_video_width, target_video_height = (
