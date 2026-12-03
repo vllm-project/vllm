@@ -1528,6 +1528,13 @@ def finalize_model_weights(
             with device_loading_context(module, device):
                 hook()
 
+    # Derived MXFP8 scales of block-FP8 MLPs (QuACK FP8 MLP fusion): built or
+    # refreshed here, once the weights are in their final storage. A no-op
+    # unless that fusion is enabled.
+    from vllm.model_executor.layers.quack_fp8_mlp import refresh_fp8_mlp_weights
+
+    refresh_fp8_mlp_weights(model)
+
 
 def default_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
     """Default weight loader."""

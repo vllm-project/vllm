@@ -256,6 +256,12 @@ class DFlashSpeculator(DraftModelSpeculator):
             if id(param) not in keep:
                 freed_bytes += param.nbytes
                 param.data = param.data.new_empty(0)
+        # Derived kernel operands reference the weight storage.
+        from vllm.model_executor.layers.quack_fp8_mlp import (
+            release_freed_fp8_mlp_weights,
+        )
+
+        release_freed_fp8_mlp_weights(self.model)
         logger.info(
             "%s drafter only stores its context K/V (prefill_context_kv_only); "
             "freed %.2f GiB of its weights.",

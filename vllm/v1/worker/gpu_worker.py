@@ -741,6 +741,16 @@ class Worker(WorkerBase):
         self._kv_cache_reclaimable = reclaimable
 
     @torch.inference_mode()
+    def _release_unused_fusion_operands(self) -> int:
+        """Release operands the QuACK FP8 MLP fusion built at load if the
+        profile run, which compiled the model, did not use them; returns the
+        bytes freed. A no-op unless that fusion is enabled."""
+        from vllm.model_executor.layers.quack_fp8_mlp import (
+            release_unused_fp8_mlp_weights,
+        )
+
+        return release_unused_fp8_mlp_weights(self.model_runner.get_model())
+
     def determine_available_memory(self) -> int:
         """Profiles the peak memory usage of the model to determine how much
         memory can be used for KV cache without OOMs.
@@ -763,6 +773,7 @@ class Worker(WorkerBase):
                 self.model_runner.profile_run(
                     randomize_inputs=self.randomize_dummy_inputs
                 )
+                self._release_unused_fusion_operands()
 
             msg = (
                 f"Initial free memory {format_gib(self.init_snapshot.free_memory)} "
@@ -801,6 +812,13 @@ class Worker(WorkerBase):
             set_current_vllm_config(self.vllm_config),
         ):
             self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
+            released = self._release_unused_fusion_operands()
+        if released:
+            # The released operands were resident through the whole profile
+            # run, so they are in the allocated peak; without this they would
+            # count as transient activation memory and stay unused.
+            profile_result.transient_peak_headroom -= released
+            profile_result.non_kv_cache_memory -= released
 
         # Profile CUDA graph memory if graphs will be captured. The runner
         # decides itself, since encoder graphs don't depend on cudagraph_mode.

@@ -198,6 +198,37 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
                     ]
                 self.passes += [RMSNormQuantFusionPass(config)]
 
+            if self.pass_config.fuse_gemm_swiglu_quack:
+                from vllm.model_executor.layers.quack_swiglu import (
+                    quack_swiglu_available,
+                )
+
+                if envs.VLLM_BATCH_INVARIANT:
+                    # The fused and unfused paths round differently, so a
+                    # token's output would depend on its step's batch size.
+                    logger.warning_once(
+                        "fuse_gemm_swiglu_quack is disabled with "
+                        "VLLM_BATCH_INVARIANT=1."
+                    )
+                elif quack_swiglu_available():
+                    from .fusion.quack_swiglu_fusion import QuackSwigluFusionPass
+
+                    self.passes += [QuackSwigluFusionPass(config)]
+                    from vllm.model_executor.layers.quack_fp8_mlp import (
+                        quack_fp8_mlp_available,
+                    )
+                    from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
+
+                    if quack_fp8_mlp_available() and is_deep_gemm_e8m0_used():
+                        from .fusion.quack_fp8_mlp_fusion import QuackFp8MlpFusionPass
+
+                        self.passes += [QuackFp8MlpFusionPass(config)]
+                else:
+                    logger.warning_once(
+                        "fuse_gemm_swiglu_quack needs SM100/SM103 and "
+                        "quack-kernels; the fusion is disabled."
+                    )
+
             if self.pass_config.fuse_act_quant:
                 self.passes += [ActivationQuantFusionPass(config)]
                 if (

@@ -3035,6 +3035,29 @@ class VllmConfig:
                         compile_range_end,
                     )
 
+        if compilation_config.pass_config.fuse_gemm_swiglu_quack and (
+            self.model_config is None or self.model_config.quantization is None
+        ):
+            from vllm.model_executor.layers.quack_swiglu import (
+                quack_swiglu_available,
+            )
+
+            use_quack_swiglu = (
+                quack_swiglu_available() and not envs.VLLM_BATCH_INVARIANT
+            )
+        else:
+            use_quack_swiglu = False
+        if use_quack_swiglu:
+            # Ranges are [1, e0], [e0 + 1, e1], ...; the fused GEMM only runs
+            # in ranges that start at quack_swiglu_min_tokens. The range is
+            # only added when the pass will run (same conditions as the pass
+            # manager) and the model is unquantized: the pass only matches
+            # unquantized gate_up GEMMs, so a quantized model would compile
+            # an extra range with nothing to fuse.
+            split = compilation_config.pass_config.quack_swiglu_min_tokens - 1
+            if compile_range_end is not None and 0 < split < compile_range_end:
+                computed_compile_ranges_endpoints.append(split)
+
         if compilation_config.compile_ranges_endpoints is not None:
             for x in compilation_config.compile_ranges_endpoints:
                 assert isinstance(x, int)

@@ -55,15 +55,23 @@ steps:
   - tests/compile/passes/test_mla_attn_quant_fusion.py
   - tests/compile/passes/test_silu_mul_quant_fusion.py
   - tests/compile/passes/test_silu_mul_quant_manual_fusion.py
+  - tests/compile/passes/test_quack_fp8_mlp_fusion.py
+  - tests/model_executor/model_loader/test_reload_quack_fp8_mlp.py
+  - vllm/model_executor/layers/quack_fp8_mlp.py
   - tests/compile/passes/distributed/test_fusion_all_reduce.py
   - tests/compile/fullgraph/test_full_graph.py
+  - vllm/model_executor/layers/quack_swiglu.py
+  - tests/compile/passes/test_quack_swiglu_fusion.py
+  - tests/kernels/test_quack_swiglu.py
   commands:
     # b200 runners are limited, so we limit the tests to the minimum set only supported on Blackwell
     - nvidia-smi
+    - pytest -v -s tests/compile/passes/test_quack_swiglu_fusion.py tests/kernels/test_quack_swiglu.py
     - pytest -v -s tests/compile/passes/test_fusion_attn.py -k FLASHINFER
     - pytest -v -s tests/compile/passes/test_mla_attn_quant_fusion.py
     - pytest -v -s tests/compile/passes/test_silu_mul_quant_fusion.py
     - pytest -v -s tests/compile/passes/test_silu_mul_quant_manual_fusion.py
+    - pytest -v -s tests/compile/passes/test_quack_fp8_mlp_fusion.py tests/model_executor/model_loader/test_reload_quack_fp8_mlp.py
     # this runner has 2 GPUs available even though num_devices=2 is not set
     - pytest -v -s tests/compile/passes/distributed/test_fusion_all_reduce.py
   mirror:
