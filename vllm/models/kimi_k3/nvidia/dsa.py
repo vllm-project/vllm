@@ -684,7 +684,7 @@ class KimiK3DSAAttention(nn.Module):
         indexer = self.dsa_indexer
         if not indexer.use_pcp:
             indexer.dense_mha_metadata_layer_name = self.mla_attn.mla_attn.layer_name
-        # ShardQ (sparse_mla_shard_q): the indexer is not an indexer_op, so
+        # ShardQ (-pcp.attention): the indexer is not an indexer_op, so
         # its cache follows the MLA layer's split here.
         if self.mla_attn.mla_attn.use_shardq:
             indexer.k_cache.use_shardq = True

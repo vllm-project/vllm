@@ -142,27 +142,6 @@ class AttentionConfig:
     MQA-logits path (`indexer_sparse_logits`) emits BF16 on SM100 and FP32
     on SM90 and ROCm, independently of this setting."""
 
-    sparse_mla_shard_q: bool = True
-    """Under tensor parallelism, shard sparse-MLA (DSA) prefill by token
-    instead of by head (ShardQ), by defaulting `-pcp.attention` to the attention
-    layers' TP size: each rank runs the indexer and the sparse attention for
-    its slice of the tokens with all heads, and all-to-all exchanges move the
-    query and the attention output between the layouts. An explicit
-    `-pcp.attention` takes precedence; `-pcp.attention 1` disables it. Applies
-    to steps with at least `sparse_mla_shard_q_min_tokens` prefill tokens on
-    the FlashInfer sparse MLA or FlashAttention sparse MLA backend, or on
-    FlashMLA sparse with an FP8 DeepSeek KV cache, without PCP or HiSparse.
-    Under DCP (on FlashInfer and SM100, with the DCP and `-pcp.attention`
-    groups equal to the TP group), each rank attends a gathered copy of
-    its tokens' context instead of the DCP-local cache. A mixed step's decode
-    tokens stay sharded by head in the default mode (on the DCP path under
-    DCP). On ROCm, models that opt in (currently HY4) shard on
-    `ROCM_AITER_MLA_SPARSE` with an `fp8_ds_mla` KV cache or
-    `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1`, and only with fewer than 16
-    local heads (e.g. HY4 at TP8). DeepSeek-V4.1 on ROCm shards only its
-    indexer prefill this way and all-gathers the top-k back, with its
-    attention sharded by head."""
-
     sparse_mla_shard_q_mode: Literal["default", "fuse_sp"] = "default"
     """ShardQ projection and communication mode. "default" uses head-sharded
     projections followed by query and output all-to-all exchanges. "fuse_sp"
@@ -172,13 +151,13 @@ class AttentionConfig:
     gathered for complete caches, and only the attention output is exchanged.
     Mixed steps then shard decode rows by token too. This trades additional
     Q/UK weight memory and less balanced causal indexer work for eliminating
-    the hidden-state all-gather and query all-to-all. Requires
-    `sparse_mla_shard_q=True`; unsupported configurations and ineligible
-    steps retain the default path."""
+    the hidden-state all-gather and query all-to-all. Requires ShardQ
+    (`-pcp.attention` at the TP size); unsupported configurations and
+    ineligible steps retain the default path."""
 
     sparse_mla_shard_q_min_tokens: int = Field(default=1024, ge=1)
     """Minimum number of tokens after a step's decodes (requests of at most
-    1 + num_speculative_tokens tokens) for `sparse_mla_shard_q` to apply. Below
+    1 + num_speculative_tokens tokens) for ShardQ to apply. Below
     it the all-to-all exchanges can cost more than they save."""
 
     minimax_m3_indexer_cp: bool = False

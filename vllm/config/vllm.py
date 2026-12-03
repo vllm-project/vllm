@@ -2063,8 +2063,7 @@ class VllmConfig:
         dcp = parallel_config.decode_context_parallel_size
         indexer = parallel_config.for_group(ParallelGroup.INDEXER)
         if (
-            self.attention_config.sparse_mla_shard_q
-            and self.attention_config.hisparse_config is None
+            self.attention_config.hisparse_config is None
             and self.model_config is not None
             and hasattr(self.model_config.hf_text_config, "index_topk")
             and parallel_config.prefill_context_parallel_size == 1

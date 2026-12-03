@@ -274,26 +274,19 @@ class ParallelConfig:
     pipeline_parallel_size: int = Field(default=1, ge=1)
     """Number of pipeline parallel groups."""
     tensor_parallel_size: int = Field(default=1, ge=1)
-    """Number of tensor parallel groups. `-tp.<group> <size>` sets it for the
-    layers of a parallelism group."""
+    """Number of tensor parallel groups."""
     tensor_parallel_group_sizes: ParallelGroupSizes = Field(default_factory=dict)
-    """Tensor parallel size of a parallelism group's layers, set with
-    `-tp.<group> <size>`. Other layers use `tensor_parallel_size`. The ranks
-    sharing a shard of a smaller `q_proj` group form its DCP groups."""
+    """TP size of a parallelism group's layers (`-tp.<group>`). Only `q_proj`
+    takes one."""
     prefill_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that split prefill sequence computation. PCP expands
-    the process world size but does not increase the KV-cache shard count.
-    `-pcp.<group> <size>` (alias `-qp.<group>`) sets it for the layers of a
-    parallelism group."""
+    the process world size but does not increase the KV-cache shard count."""
     prefill_context_parallel_group_sizes: ParallelGroupSizes = Field(
         default_factory=dict
     )
-    """Prefill context parallel size of a parallelism group's layers, set with
-    `-pcp.<group> <size>`. Unlike the model-wide size, it reuses the group's TP
-    ranks: their projections stay sharded by head, and the attention between
-    them splits prefill queries by token across `pcp.<group>` of those ranks,
-    each attending `pcp.<group>` times the heads. Only the `attention` group
-    takes one."""
+    """PCP size of a parallelism group's layers (`-pcp.<group>`). Unlike the
+    model-wide size, it splits the prefill tokens across TP ranks. Only
+    `attention` takes one (ShardQ)."""
     data_parallel_size: int = Field(default=1, ge=1)
     """Number of data parallel groups. MoE layers will be sharded according to
     the product of the tensor, prefill-context, and data parallel sizes."""
@@ -595,14 +588,11 @@ class ParallelConfig:
     decode_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that shard the decode KV cache. DCP does not expand
     the process world size. Without PCP, DCP reuses TP ranks. With PCP, DCP
-    either spans the PCP axis or the full TP x PCP block. `-dcp.<group> <size>`
-    sets it for the layers of a parallelism group."""
+    either spans the PCP axis or the full TP x PCP block."""
     decode_context_parallel_group_sizes: ParallelGroupSizes = Field(
         default_factory=dict
     )
-    """Decode context parallel size of a parallelism group's layers, set with
-    `-dcp.<group> <size>`. Other layers use `decode_context_parallel_size`,
-    whose constraints apply to each size. Every size above 1 must be the same."""
+    """DCP size of a parallelism group's layers (`-dcp.<group>`)."""
 
     dcp_kv_cache_interleave_size: int = 1
     """
@@ -620,17 +610,6 @@ class ParallelConfig:
 
     `None` selects the model default, which is "ag_rs" unless the model
     overrides it via [`set_dcp_defaults`][vllm.config.ParallelConfig.set_dcp_defaults].
-    """
-
-    dcp_q_replicate: bool | None = None
-    """Replicate the MLA query projection within each DCP group so decode can skip the
-    query all-gather.
-
-    With DCP the KV cache is sharded across the group, so the standard MLA decode path
-    all-gathers the query every step. Replicating the (small) query projection at load
-    time lets each rank materialize the full group-local head set and skip that 
-    collective, at the cost of computing the projection redundantly on every rank 
-    in the group. `-tp.q_proj` below `tensor_parallel_size` turns it on.
     """
 
     cp_kv_cache_interleave_size: int = 1
@@ -813,23 +792,13 @@ class ParallelConfig:
         tp = self.tensor_parallel_size
         pcp = self.prefill_context_parallel_size
         dcp = self.decode_context_parallel_size
-        tp_sizes = self.tensor_parallel_group_sizes
         q_proj_tp = self.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
         if q_proj_tp not in (tp, tp / dcp):
             raise ValueError(
                 f"tp.q_proj={q_proj_tp} must be tp_size or tp_size / dcp_size."
             )
-        if self.dcp_q_replicate is None and q_proj_tp != tp:
-            self.dcp_q_replicate = True
-        # The attention TP size follows from the DCP and PCP sizes.
-        attention_tp = tp_sizes.pop(ParallelGroup.ATTENTION, None)
-        if attention_tp is not None:
-            split = tp // attention_tp
-            self.prefill_context_parallel_group_sizes.setdefault(
-                ParallelGroup.ATTENTION, split if split > dcp else 1
-            )
-        for group in tp_sizes.keys() - {ParallelGroup.Q_PROJ}:
-            raise ValueError(f"tp.{group}: only q_proj and attention take a TP size.")
+        for group in self.tensor_parallel_group_sizes.keys() - {ParallelGroup.Q_PROJ}:
+            raise ValueError(f"tp.{group}: only q_proj takes a TP size.")
         for group, qp in self.prefill_context_parallel_group_sizes.items():
             if qp == 1:
                 continue
@@ -839,12 +808,6 @@ class ParallelConfig:
                 raise ValueError(f"pcp.{group} cannot be combined with pcp_size.")
             if tp % qp != 0:
                 raise ValueError(f"tp_size must be divisible by pcp.{group}={qp}.")
-        derived_tp = self.for_group(ParallelGroup.ATTENTION).tensor_parallel_size
-        if attention_tp not in (None, derived_tp):
-            raise ValueError(
-                f"tp.attention={attention_tp} must be "
-                "tp_size / max(dcp_size, pcp.attention)."
-            )
         dcp_sizes = {
             self.decode_context_parallel_size,
             *self.decode_context_parallel_group_sizes.values(),
@@ -871,11 +834,10 @@ class ParallelConfig:
         return self
 
     def for_group(self, group: ParallelGroup | None) -> Self:
-        """This config with the TP, PCP and DCP sizes of the layers in
-        parallelism group `group`: each its own, or else that of its parent. A
-        group's PCP size is not passed down, as the layers below it follow its
-        split of the tokens themselves. The attention's TP size is the model's
-        divided by the TP ranks that split its KV cache or its prefill tokens."""
+        """This config with the sizes of the layers in parallelism group
+        `group`: each its own, or else its parent's (PCP: the model's). The
+        attention's TP size is the model's over the TP ranks that split its KV
+        cache or its prefill tokens."""
         if group is None:
             return self
         parent = self.for_group(group.parent)
@@ -943,7 +905,6 @@ class ParallelConfig:
     def set_dcp_defaults(
         self,
         comm_backend: DCPCommBackend = "ag_rs",
-        q_replicate: bool = False,
     ) -> None:
         """Fill in the DCP options the user left unset.
 
@@ -952,8 +913,6 @@ class ParallelConfig:
         """
         if self.dcp_comm_backend is None:
             self.dcp_comm_backend = comm_backend
-        if self.dcp_q_replicate is None:
-            self.dcp_q_replicate = q_replicate
 
     @property
     def world_size_across_dp(self) -> int:

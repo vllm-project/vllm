@@ -270,11 +270,11 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
             kv_cache_dtype=kv_cache_dtype,
             attention_config={
                 "backend": "FLASHMLA_SPARSE",
-                "sparse_mla_shard_q": use_shardq,
                 "sparse_mla_shard_q_min_tokens": shardq_min_tokens
                 if use_shardq
                 else 2048,
             },
+            prefill_context_parallel_group_sizes={} if use_shardq else {"attention": 1},
             gpu_memory_utilization=0.1,
         ) as runner:
             caplog_vllm.clear()

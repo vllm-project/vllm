@@ -1881,7 +1881,6 @@ def test_parallel_group_sizes_override_model_wide_sizes():
     config = _parallel_config(tensor_parallel_size=4, decode_context_parallel_size=4)
     assert config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size == 4
     assert config.for_group(ParallelGroup.ATTENTION).tensor_parallel_size == 1
-    assert not config.dcp_q_replicate
 
     config = _parallel_config(
         tensor_parallel_size=4,
@@ -1895,8 +1894,6 @@ def test_parallel_group_sizes_override_model_wide_sizes():
     # A group without a size of its own uses its parent's.
     assert config.for_group(ParallelGroup.INDEXER).tensor_parallel_size == 2
     assert config.tensor_parallel_size == 4
-    # MLA layers replicate their query projection within each DCP group.
-    assert config.dcp_q_replicate
 
     config = _parallel_config(
         tensor_parallel_size=4, decode_context_parallel_group_sizes={"indexer": 4}
@@ -1924,13 +1921,6 @@ def test_parallel_group_sizes_override_model_wide_sizes():
     assert config.prefill_context_parallel_size == 1
     assert config.world_size == 4
 
-    # `-tp.attention 1` is that split spelled by the attention's TP size.
-    config = _parallel_config(
-        tensor_parallel_size=4, tensor_parallel_group_sizes={"attention": 1}
-    )
-    assert config.prefill_context_parallel_group_sizes == {ParallelGroup.ATTENTION: 4}
-    assert config.tensor_parallel_group_sizes == {}
-
 
 def test_parallel_group_paths():
     """A group's path names its parent, and its last component names it on
@@ -1945,8 +1935,7 @@ def test_parallel_group_paths():
     ("sizes", "error"),
     [
         ({"tensor_parallel_group_sizes": {"q_proj": 3}}, "tp.q_proj=3"),
-        ({"tensor_parallel_group_sizes": {"attention": 3}}, "tp.attention=3"),
-        ({"tensor_parallel_group_sizes": {"indexer": 2}}, "tp.attention.indexer"),
+        ({"tensor_parallel_group_sizes": {"attention": 1}}, "tp.attention:"),
         (
             {
                 "decode_context_parallel_size": 2,

@@ -76,25 +76,15 @@ constraints described above.
 
 ### Parallelism Groups
 
-Some layers can use a TP, PCP or DCP size that differs from the rest of the model's. They belong to a parallelism group, whose size is set by appending the group's name to the flag: `-tp.<group> <size>`, `-pcp.<group> <size>` or `-dcp.<group> <size>` (`--tensor-parallel-size.<group>`, `--prefill-context-parallel-size.<group>`, `--decode-context-parallel-size.<group>`). `-qp` and `-kvp` are aliases of `-pcp` and `-dcp`.
+Some layers can use a TP, PCP or DCP size that differs from the rest of the model's. They belong to a parallelism group, whose size is set by appending the group's name to the flag: `-tp.<group>`, `-pcp.<group>` or `-dcp.<group>`. `-qp` and `-kvp` are aliases of `-pcp` and `-dcp`. Groups are nested, and a group without a size of its own uses its parent's. When a group flag is passed, the server logs each group's resolved sizes at startup, and each worker warns about a TP or DCP size that no layer of the model uses.
 
-Groups are nested, and a group without a size of its own uses its parent's: the indexer follows `attention`. `q_proj`, the query projection of the attention layers, uses the model-wide `-tp` size unless given its own. The attention's TP size follows from the others: the ranks that split its KV cache (`-dcp`) or its prefill tokens (`-pcp.attention`) hold the same heads, so it is `tp_size / max(dcp_size, pcp.attention)`. When a group flag is passed, the server logs each group's resolved sizes at startup under its full path, for example `attention.indexer: tp=4 pcp=1 dcp=4`. If no layer of the loaded model uses a group that was given a different TP or DCP size, such as `-dcp.indexer` on a model without an indexer, each worker logs a warning.
+| Group | Layers | Example |
+| ----- | ------ | ------- |
+| `q_proj` | The query projection of the attention layers (on GQA models, the whole QKV projection). | `-tp 4 -tp.q_proj 2 -dcp 2` shards the heads over 2 ranks, so the 2 ranks of each DCP group hold the same heads and shard their KV cache along `T` without gathering the query: Helix attention on GQA models (`FLASH_ATTN` and Llama or the Transformers modeling backend only), query replication on MLA models (`deepseek_v2.py`, dots3). |
+| `attention` | The attention between the projections. Its TP size is `tp_size / max(dcp_size, pcp.attention)` and cannot be set. | `-tp 4 -pcp.attention 2` splits the prefill queries of sparse-MLA (DSA) models by token across pairs of ranks, each attending twice the heads (ShardQ). |
+| `attention.indexer` | The sparse-attention indexer of models such as GLM-5.3 and Mistral Large 4. | `-tp 4 -dcp.indexer 4` shards only the indexer's key cache along `T`; the main KV cache stays replicated, as [HiSparse](../design/hisparse.md) requires. |
 
-| Group | Path | Layers | Example |
-| ----- | ---- | ------ | ------- |
-| `q_proj` | `q_proj` | The query projection of GQA and MLA attention layers (on GQA models, the whole QKV projection). | `-tp 4 -tp.q_proj 2 -dcp 2` shards the heads over 2 ranks instead of 4, so the 2 ranks of each DCP group compute the same heads and shard their KV cache along the `T` dimension without gathering the query (Helix attention on GQA models, query replication on MLA models). The other layers keep `-tp 4`. |
-| `attention` | `attention` | The attention of GQA and MLA layers, between their projections. | `-tp 4 -pcp.attention 4`, or `-tp 4 -tp.attention 1`, splits the prefill queries of sparse-MLA models by token across the 4 ranks, each attending all heads (ShardQ). |
-| `indexer` | `attention.indexer` | The sparse-attention indexer of models such as GLM-5.3 and Mistral Large 4. | `-tp 4 -dcp.indexer 4` shards only the indexer's key cache along the `T` dimension. The main KV cache stays replicated on every rank, which is what [HiSparse](../design/hisparse.md) requires. |
-
-Constraints:
-
-- `-tp.q_proj` must be `tp_size` or `tp_size / dcp_size`. `-tp.attention N` sets `-pcp.attention` to `tp_size / N` when that is above `dcp_size`, and must equal `tp_size / max(dcp_size, pcp.attention)`. Other groups do not take a TP size.
-- Every DCP size above 1 must be the same.
-- Only attention layers use DCP, so `-dcp.attention` is the same as `-dcp`.
-- On GQA models `-tp.q_proj` requires the `FLASH_ATTN` attention backend and, for now, a model served by the [Transformers modeling backend](../models/supported_models.md), such as Llama.
-- On MLA models `-tp.q_proj` at `tp_size / dcp_size` turns query replication (`--dcp-q-replicate`) on. Models whose MLA layers do not support query replication, such as GLM-5.3, reject it.
-
-A group's PCP size reuses the TP ranks instead of adding ranks: the projections stay sharded by head, and the attention between them splits prefill queries by token across `pcp.<group>` adjacent ranks, each attending `pcp.<group>` times as many heads. Only the `attention` group of sparse-MLA (DSA) models supports it (ShardQ): all-to-all exchanges move the query and the attention output between the two layouts. These models default to `-pcp.attention` equal to `tp_size` when DCP is off or spans the whole TP group and the indexer uses the same DCP size (`--attention-config.sparse_mla_shard_q false` turns the default off), so `-tp 4` serves them as `-tp 4 -pcp.attention 4`; `-pcp.attention 2` splits the queries over pairs of ranks, and `-pcp.attention 1` keeps them sharded by head. `pcp.attention` must divide `tp_size` and cannot be combined with a model-wide `-pcp`.
+`-tp.q_proj` must be `tp_size` or `tp_size / dcp_size`, every DCP size above 1 must be the same, and `-dcp.attention` is `-dcp`. ShardQ defaults to `-pcp.attention` at `tp_size` for sparse-MLA models without HiSparse, with DCP off or spanning the TP group; `-pcp.attention 1` turns it off. It applies to prefill steps of at least `sparse_mla_shard_q_min_tokens` tokens on the FlashInfer and FlashAttention sparse MLA backends, FlashMLA sparse with an FP8 DeepSeek KV cache, and on ROCm for models that opt in. `pcp.attention` must divide `tp_size` and cannot be combined with a model-wide `-pcp`.
 
 ## Technical Discussions
 

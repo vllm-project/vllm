@@ -547,7 +547,6 @@ class EngineArgs:
         ParallelConfig, "decode_context_parallel_group_sizes"
     )
     dcp_comm_backend: DCPCommBackend | None = ParallelConfig.dcp_comm_backend
-    dcp_q_replicate: bool | None = ParallelConfig.dcp_q_replicate
     dcp_kv_cache_interleave_size: int = ParallelConfig.dcp_kv_cache_interleave_size
     cp_kv_cache_interleave_size: int | None = None
     data_parallel_size: int = ParallelConfig.data_parallel_size
@@ -1255,10 +1254,6 @@ class EngineArgs:
         parallel_group.add_argument(
             "--dcp-comm-backend",
             **parallel_kwargs["dcp_comm_backend"],
-        )
-        parallel_group.add_argument(
-            "--dcp-q-replicate",
-            **parallel_kwargs["dcp_q_replicate"],
         )
         parallel_group.add_argument(
             "--dcp-kv-cache-interleave-size",
@@ -2692,7 +2687,6 @@ class EngineArgs:
                 self.decode_context_parallel_group_sizes
             ),
             dcp_comm_backend=self.dcp_comm_backend,
-            dcp_q_replicate=self.dcp_q_replicate,
             dcp_kv_cache_interleave_size=self.dcp_kv_cache_interleave_size,
             cp_kv_cache_interleave_size=(
                 self.cp_kv_cache_interleave_size

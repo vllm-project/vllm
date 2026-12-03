@@ -1610,18 +1610,12 @@ def _replace_active_groups(
 
 _TP: GroupCoordinator | None = None
 # The TP, PCP and DCP groups of the parallelism groups sized unlike the rest
-# of the model. Groups of one size share theirs.
+# of the model.
 _TP_BY_PARALLEL_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
 _PCP_BY_PARALLEL_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
 _DCP_BY_PARALLEL_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
 # Those of them that a layer has asked for.
 _QUERIED_GROUPS: set[GroupCoordinator] = set()
-
-
-def _group_of_size(
-    groups: dict["ParallelGroup | None", GroupCoordinator], size: int
-) -> GroupCoordinator | None:
-    return next((g for g in groups.values() if g.world_size == size), None)
 
 
 def get_tp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordinator:
@@ -1773,9 +1767,7 @@ def get_eplb_group() -> GroupCoordinator:
 _PCP: GroupCoordinator | None = None
 
 
-def get_pcp_group(
-    parallel_group: "ParallelGroup | None" = None,
-) -> GroupCoordinator:
+def get_pcp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordinator:
     """The PCP group of the layers in `parallel_group`, by default the model's."""
     assert _PCP is not None, "prefill context parallel group is not initialized"
     return _PCP_BY_PARALLEL_GROUP.get(parallel_group, _PCP)
@@ -2401,9 +2393,7 @@ def initialize_model_parallel(
     for group in ParallelGroup:
         size = parallel_config.for_group(group).decode_context_parallel_size
         if size != dcp_size:
-            _DCP_BY_PARALLEL_GROUP[group] = _group_of_size(
-                _DCP_BY_PARALLEL_GROUP, size
-            ) or init_dcp_group(size, f"dcp.{group}")
+            _DCP_BY_PARALLEL_GROUP[group] = init_dcp_group(size, f"dcp.{group}")
 
     global _PCP
     assert _PCP is None, "prefill context parallel group is already initialized"

@@ -9,8 +9,7 @@ from dataclasses import replace
 import torch
 from torch import nn
 
-import vllm.envs as envs
-from vllm.config import VllmConfig
+from vllm.config import ParallelGroup, VllmConfig
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
@@ -393,10 +392,11 @@ class Dots3NoteSlidingAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.fused_qkv_a_proj",
         )
+        parallel_config = vllm_config.parallel_config
         qrep_enabled = (
-            envs.VLLM_DCP_Q_REPLICATE
-            and vllm_config.parallel_config.decode_context_parallel_size > 1
-            and vllm_config.parallel_config.prefill_context_parallel_size <= 1
+            parallel_config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
+            < parallel_config.tensor_parallel_size
+            and parallel_config.prefill_context_parallel_size <= 1
         )
         q_proj_cls = (
             DCPGroupColumnParallelLinear if qrep_enabled else ColumnParallelLinear
