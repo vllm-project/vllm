@@ -84,6 +84,11 @@ class TensorizerLoader(BaseModelLoader):
         if is_vllm_tensorized(self.tensorizer_config):
             tensorizer_config = self._patch_tensorizer_config(model_config)
             deserialize_tensorizer_model(model, tensorizer_config)
+            # Tensorized weights are already in kernel format.
+            for module in model.modules():
+                validate = getattr(module, "validate_weights_after_loading", None)
+                if callable(validate):
+                    validate()
         else:
             model.load_weights(self._get_weights_iterator())
 

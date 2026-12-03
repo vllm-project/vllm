@@ -454,6 +454,27 @@ class DeepseekV4MoE(nn.Module):
             is_sequence_parallel=self.use_sequence_parallel,
         )
 
+    def validate_weights_after_loading(self) -> None:
+        table = self.gate.tid2eid
+        if table is None or table.numel() == 0:
+            return
+        if table.dtype != self.hash_indices_dtype:
+            raise ValueError(
+                f"{self.prefix}.gate.tid2eid must have dtype "
+                f"{self.hash_indices_dtype}, got {table.dtype}."
+            )
+
+        minimum, maximum = torch.aminmax(table)
+        min_id, max_id = int(minimum.item()), int(maximum.item())
+        if min_id < 0 or max_id >= self.n_routed_experts:
+            raise ValueError(
+                f"{self.prefix}.gate.tid2eid expert IDs must be in "
+                f"[0, {self.n_routed_experts}), got range [{min_id}, {max_id}]."
+            )
+
+    def process_weights_after_loading(self) -> None:
+        self.validate_weights_after_loading()
+
     def forward(
         self,
         hidden_states: torch.Tensor,
