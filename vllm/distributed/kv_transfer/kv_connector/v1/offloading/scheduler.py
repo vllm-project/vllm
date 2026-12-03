@@ -1786,16 +1786,6 @@ class OffloadingConnectorScheduler:
 
         return False, None
 
-    def register_finished_decode_checkpoint(
-        self,
-        request: Request,
-        checkpoints: list[tuple[int, int, int]],
-    ) -> None:
-        req_status = self._req_status.get(request.request_id)
-        if req_status is None or not checkpoints:
-            return
-        req_status.finished_decode_checkpoints = checkpoints
-
     def take_events(self) -> Iterable[KVCacheEvent]:
         """Drain pending KV cache events.
 
@@ -1850,7 +1840,6 @@ class OffloadingConnectorScheduler:
         for status in self._req_status.values():
             status.transfer_jobs.clear()
             status.partial_tail_boundary = None
-            status.finished_decode_checkpoints = None
 
         # Discard jobs and save job_counter to be able to discard worker responses
         self._stale_job_threshold = self._job_counter

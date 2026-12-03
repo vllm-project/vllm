@@ -709,12 +709,6 @@ class SingleTypeKVCacheManager(ABC):
         """
         return None
 
-    def finished_decode_checkpoint(
-        self, request: Request
-    ) -> tuple[int, int, int] | None:
-        """Checkpoint this request still owns, before its blocks are freed."""
-        return None
-
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         """Pop the request's bookkeeping and return its blocks without yet
         returning them to the block pool. The caller is responsible for
@@ -2520,15 +2514,13 @@ class MambaManager(SingleTypeKVCacheManager):
             self._producer_partial_tail_reqs.pop(request_id, None)
             self._req_hit.pop(request_id, None)
             self._req_tip.pop(request_id, None)
-            # An offer is only guaranteed to hold committed bytes until the end
-            # of the pass that made it. This request's blocks are going back to
-            # the pool now, so drop its not-yet-offered hand-offs rather than
-            # let a connector claim a block another request may already have
-            # been handed.
+            # Offers whose blocks are returning to the pool cannot be stored.
+            # A block just cached for decode resume stays in the prefix cache;
+            # keep that offer so the connector stores the boundary Core retained.
             self._pending_boundary_state_offloads = [
                 entry
                 for entry in self._pending_boundary_state_offloads
-                if entry[0] != request_id
+                if entry[0] != request_id or entry[2].block_hash is not None
             ]
         return super().pop_blocks_for_free(request_id)
 
@@ -2606,28 +2598,6 @@ class MambaManager(SingleTypeKVCacheManager):
             return None
         return idx
 
-    def finished_decode_checkpoint(
-        self, request: Request
-    ) -> tuple[int, int, int] | None:
-        if not self.keep_decode_resume_state:
-            return None
-        blocks = self.req_to_blocks.get(request.request_id, [])
-        idx = self._decode_resume_block_idx(
-            request.request_id,
-            max(0, request.num_computed_tokens - request.num_in_flight_tokens),
-            request.num_prompt_tokens,
-        )
-        num_hashed_tokens = len(request.block_hashes) * self.block_pool.hash_block_size
-        if (
-            idx is None
-            or idx >= len(blocks)
-            or blocks[idx].is_null
-            or blocks[idx].block_id == 0
-            or num_hashed_tokens < (idx + 1) * self.block_size
-        ):
-            return None
-        return self.kv_cache_group_id, blocks[idx].block_id, (idx + 1) * self.block_size
-
     def cache_blocks_on_free(self, request: Request) -> None:
         """Cache the held latest decode-crossed boundary state and deprioritize
         superseded states."""
@@ -2656,7 +2626,19 @@ class MambaManager(SingleTypeKVCacheManager):
                     block_size=self.block_size,
                     kv_cache_group_id=self.kv_cache_group_id,
                 )
-                self._record_tip(request.request_id, blocks[idx])
+                block = blocks[idx]
+                self._record_tip(request.request_id, block)
+                # Publish the block Core just retained so a connector stores
+                # this boundary instead of deriving it again.
+                if block.block_hash_num_tokens is not None:
+                    self._pending_boundary_state_offloads.append(
+                        (
+                            request.request_id,
+                            self.kv_cache_group_id,
+                            block,
+                            block.block_hash_num_tokens,
+                        )
+                    )
         if self.enable_caching:
             self._deprioritize_superseded_state(request)
 

@@ -296,8 +296,6 @@ class RequestOffloadState:
     # Sources returned by the commit, kept for
     # get_external_cache_hit_sources().
     load_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
-    # (group_id, block_id, boundary_tokens) captured before the blocks are freed.
-    finished_decode_checkpoints: list[tuple[int, int, int]] | None = None
 
     def __post_init__(self) -> None:
         self.group_states = tuple(
