@@ -19,6 +19,7 @@ def layer_attn_metadata(attn_metadata: Any, layer_name: str | None) -> Any:
         return attn_metadata.get(layer_name)
     return attn_metadata
 
+
 @dataclass(frozen=True, slots=True)
 class StepDecision:
     use_specialized: bool

@@ -12,7 +12,7 @@
 #include "rocm/ops.h"
 
 #ifdef CHECK
-#undef CHECK
+  #undef CHECK
 #endif
 
 #define MK_MODEL_QWEN3_1_7B
@@ -41,9 +41,8 @@ DenseState lookup_qwen3_dense(int64_t handle) {
   std::lock_guard<std::mutex> lock(qwen3_dense_mutex());
   auto& states = qwen3_dense_states();
   auto it = states.find(handle);
-  TORCH_CHECK(it != states.end(),
-              "Qwen3 RDNA dense specialized decode handle ", handle,
-              " is not valid");
+  TORCH_CHECK(it != states.end(), "Qwen3 RDNA dense specialized decode handle ",
+              handle, " is not valid");
   return it->second;
 }
 
@@ -53,10 +52,10 @@ void check_same_device(const torch::Tensor& tensor, const torch::Device& device,
               ", got ", tensor.device());
 }
 
-void check_bf16_row_major_matrix(const torch::Tensor& tensor, const char* name) {
+void check_bf16_row_major_matrix(const torch::Tensor& tensor,
+                                 const char* name) {
   TORCH_CHECK(tensor.is_cuda(), name, " must be a CUDA/ROCm tensor");
-  TORCH_CHECK(tensor.scalar_type() == torch::kBFloat16, name,
-              " must use BF16");
+  TORCH_CHECK(tensor.scalar_type() == torch::kBFloat16, name, " must use BF16");
   TORCH_CHECK(tensor.dim() == 2, name, " must be rank-2");
   TORCH_CHECK(tensor.stride(1) == 1, name, " must have contiguous columns");
   TORCH_CHECK(tensor.stride(0) >= tensor.size(1), name,
@@ -74,23 +73,20 @@ void check_bf16_row_major_matrix(const torch::Tensor& tensor, const char* name) 
 
 void check_fp32_vector(const torch::Tensor& tensor, const char* name) {
   TORCH_CHECK(tensor.is_cuda(), name, " must be a CUDA/ROCm tensor");
-  TORCH_CHECK(tensor.scalar_type() == torch::kFloat32, name,
-              " must use FP32");
+  TORCH_CHECK(tensor.scalar_type() == torch::kFloat32, name, " must use FP32");
   TORCH_CHECK(tensor.dim() == 1, name, " must be rank-1");
   TORCH_CHECK(tensor.is_contiguous(), name, " must be contiguous");
 }
 
 void check_bf16_contiguous(const torch::Tensor& tensor, const char* name) {
   TORCH_CHECK(tensor.is_cuda(), name, " must be a CUDA/ROCm tensor");
-  TORCH_CHECK(tensor.scalar_type() == torch::kBFloat16, name,
-              " must use BF16");
+  TORCH_CHECK(tensor.scalar_type() == torch::kBFloat16, name, " must use BF16");
   TORCH_CHECK(tensor.is_contiguous(), name, " must be contiguous");
 }
 
 void check_bf16_tensor(const torch::Tensor& tensor, const char* name) {
   TORCH_CHECK(tensor.is_cuda(), name, " must be a CUDA/ROCm tensor");
-  TORCH_CHECK(tensor.scalar_type() == torch::kBFloat16, name,
-              " must use BF16");
+  TORCH_CHECK(tensor.scalar_type() == torch::kBFloat16, name, " must use BF16");
 }
 
 mk_vllm_dense_matrix_view matrix_view_from_tensor(const torch::Tensor& tensor) {
@@ -103,8 +99,7 @@ mk_vllm_dense_matrix_view matrix_view_from_tensor(const torch::Tensor& tensor) {
 void check_descriptor_tensor(const torch::Tensor& tensor, const char* name,
                              int64_t rows, int64_t cols) {
   TORCH_CHECK(!tensor.is_cuda(), name, " must be a CPU tensor");
-  TORCH_CHECK(tensor.scalar_type() == torch::kInt64, name,
-              " must use int64");
+  TORCH_CHECK(tensor.scalar_type() == torch::kInt64, name, " must use int64");
   TORCH_CHECK(tensor.dim() == 2, name, " must be rank-2");
   TORCH_CHECK(tensor.is_contiguous(), name, " must be contiguous");
   TORCH_CHECK(tensor.size(0) == rows && tensor.size(1) == cols, name,
@@ -115,8 +110,7 @@ void check_descriptor_tensor(const torch::Tensor& tensor, const char* name,
 void check_vector_descriptor(const torch::Tensor& tensor, const char* name,
                              int64_t rows) {
   TORCH_CHECK(!tensor.is_cuda(), name, " must be a CPU tensor");
-  TORCH_CHECK(tensor.scalar_type() == torch::kInt64, name,
-              " must use int64");
+  TORCH_CHECK(tensor.scalar_type() == torch::kInt64, name, " must use int64");
   TORCH_CHECK(tensor.dim() == 1, name, " must be rank-1");
   TORCH_CHECK(tensor.is_contiguous(), name, " must be contiguous");
   TORCH_CHECK(tensor.size(0) == rows, name, " has length ", tensor.size(0),
@@ -130,8 +124,7 @@ int64_t qwen3_dense_create(const torch::Tensor& matrix_ptrs,
                            const torch::Tensor& norm_ptrs,
                            const torch::Tensor& embed,
                            const torch::Tensor& out_norm,
-                           const torch::Tensor& rope_cache,
-                           int64_t max_pos) {
+                           const torch::Tensor& rope_cache, int64_t max_pos) {
   const int64_t n_layers = matrix_ptrs.size(0);
   TORCH_CHECK(n_layers > 0, "Qwen3 dense decode needs at least one layer");
   check_descriptor_tensor(matrix_ptrs, "matrix_ptrs", n_layers, 7);

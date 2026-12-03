@@ -103,11 +103,11 @@ def build_layer_bindings(owner, qk_norm: bool, keep: list[torch.Tensor]):
         layers.append(
             LayerBinding(
                 q=qkv[:q],
-                k=qkv[q:q + kv],
-                v=qkv[q + kv:q + 2 * kv],
+                k=qkv[q : q + kv],
+                v=qkv[q + kv : q + 2 * kv],
                 o=o_proj,
                 gate=gate_up[:intermediate_size],
-                up=gate_up[intermediate_size:2 * intermediate_size],
+                up=gate_up[intermediate_size : 2 * intermediate_size],
                 down=down_proj,
                 attn_norm=attn_norm,
                 ffn_norm=ffn_norm,

@@ -9,12 +9,12 @@ from collections.abc import Sequence
 
 import torch
 
+from vllm.platforms.rocm import _get_gcn_arch
+
 
 @functools.cache
 def arch() -> str:
-    return torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(
-        ":"
-    )[0]
+    return _get_gcn_arch().split(":")[0]
 
 
 def _ops():
@@ -182,15 +182,18 @@ def kv_planes(
     if not isinstance(kv, torch.Tensor) or kv.dtype != torch.bfloat16:
         return None
     row = kv_heads * head_dim
-    if kv.dim() == 5 and kv.shape[0] == 2 and tuple(kv.shape[3:]) == (
-        kv_heads,
-        head_dim,
+    if (
+        kv.dim() == 5
+        and kv.shape[0] == 2
+        and tuple(kv.shape[3:])
+        == (
+            kv_heads,
+            head_dim,
+        )
     ):
         kv_dim, blk_dim, block_size = 0, 1, kv.shape[2]
         inner_ok = (
-            kv.stride(4) == 1
-            and kv.stride(3) == head_dim
-            and kv.stride(2) == row
+            kv.stride(4) == 1 and kv.stride(3) == head_dim and kv.stride(2) == row
         )
     elif kv.dim() == 4 and kv.shape[1] == 2 and kv.shape[3] == row:
         kv_dim, blk_dim, block_size = 1, 0, kv.shape[2]

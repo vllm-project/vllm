@@ -25,7 +25,7 @@ def _gather_one_layer_binding(
     kv: torch.Tensor,
     num_kv_heads: int,
     head_dim: int,
-) -> tuple[torch.Tensor, torch.Tensor, int, int] | None:
+) -> tuple[torch.Tensor, torch.Tensor, int, int, int, int] | None:
     if (
         not isinstance(kv, torch.Tensor)
         or kv.dtype != torch.bfloat16

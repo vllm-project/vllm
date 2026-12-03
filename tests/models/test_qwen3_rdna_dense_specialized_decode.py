@@ -22,8 +22,8 @@ from vllm.model_executor.models.qwen3_amd.specialized_decode.planning import (
 )
 from vllm.model_executor.models.qwen3_amd.specialized_decode.weights import (
     LayerBinding,
-    build_layer_bindings,
     _row_major_bf16,
+    build_layer_bindings,
 )
 
 
@@ -539,8 +539,12 @@ def test_build_layer_bindings_preserves_padded_row_stride():
             gate_up_proj=SimpleNamespace(weight=gate_up),
             down_proj=SimpleNamespace(weight=down_proj),
         ),
-        input_layernorm=SimpleNamespace(weight=torch.ones((2048,), dtype=torch.bfloat16)),
-        post_attention_layernorm=SimpleNamespace(weight=torch.ones((2048,), dtype=torch.bfloat16)),
+        input_layernorm=SimpleNamespace(
+            weight=torch.ones((2048,), dtype=torch.bfloat16)
+        ),
+        post_attention_layernorm=SimpleNamespace(
+            weight=torch.ones((2048,), dtype=torch.bfloat16)
+        ),
     )
     owner = SimpleNamespace(
         model=SimpleNamespace(layers=[layer]),
@@ -562,15 +566,24 @@ def test_build_layer_bindings_preserves_padded_row_stride():
     assert isinstance(bindings[0], LayerBinding)
     assert bindings[0].q.data_ptr() == qkv.data_ptr()
     assert bindings[0].q.stride(0) // 8 == row_stride_vec
-    assert bindings[0].k.data_ptr() == qkv.data_ptr() + 2048 * qkv.stride(0) * qkv.element_size()
+    assert (
+        bindings[0].k.data_ptr()
+        == qkv.data_ptr() + 2048 * qkv.stride(0) * qkv.element_size()
+    )
     assert bindings[0].k.stride(0) // 8 == row_stride_vec
-    assert bindings[0].v.data_ptr() == qkv.data_ptr() + 3072 * qkv.stride(0) * qkv.element_size()
+    assert (
+        bindings[0].v.data_ptr()
+        == qkv.data_ptr() + 3072 * qkv.stride(0) * qkv.element_size()
+    )
     assert bindings[0].v.stride(0) // 8 == row_stride_vec
     assert bindings[0].o.data_ptr() == o_proj.data_ptr()
     assert bindings[0].o.stride(0) // 8 == o_stride_vec
     assert bindings[0].gate.data_ptr() == gate_up.data_ptr()
     assert bindings[0].gate.stride(0) // 8 == gate_stride_vec
-    assert bindings[0].up.data_ptr() == gate_up.data_ptr() + 6144 * gate_up.stride(0) * gate_up.element_size()
+    assert (
+        bindings[0].up.data_ptr()
+        == gate_up.data_ptr() + 6144 * gate_up.stride(0) * gate_up.element_size()
+    )
     assert bindings[0].up.stride(0) // 8 == gate_stride_vec
     assert bindings[0].down.data_ptr() == down_proj.data_ptr()
     assert bindings[0].down.stride(0) // 8 == down_stride_vec
@@ -580,13 +593,17 @@ def _executor_stub(off_reason: str):
     executor = object.__new__(Qwen3DenseSpecializedDecode)
     executor.owner = SimpleNamespace(
         model=SimpleNamespace(
-            layers=[SimpleNamespace(self_attn=SimpleNamespace(attn=SimpleNamespace(layer_name=None)))]
+            layers=[
+                SimpleNamespace(
+                    self_attn=SimpleNamespace(attn=SimpleNamespace(layer_name=None))
+                )
+            ]
         )
     )
     executor._off_reason = off_reason
     executor._warned = False
     executor._steps = 0
-    executor._setup = lambda: False
+    executor._setup = lambda: False  # type: ignore[method-assign]
     return executor
 
 
@@ -609,11 +626,13 @@ def test_maybe_forward_allows_stock_before_kv_cache_bind(monkeypatch):
 
 def test_maybe_forward_raises_on_native_setup_failure(monkeypatch):
     executor = _executor_stub("bind_failed:7")
-    executor._setup = lambda: (_ for _ in ()).throw(
-        RuntimeError(
+
+    def fail_setup():
+        raise RuntimeError(
             "Qwen3 RDNA dense specialized decode initialization failed: bind_failed:7"
         )
-    )
+
+    executor._setup = fail_setup  # type: ignore[method-assign]
     monkeypatch.setattr(
         "vllm.model_executor.models.qwen3_amd.specialized_decode.executor.get_forward_context",
         lambda: SimpleNamespace(attn_metadata=object()),
@@ -624,7 +643,9 @@ def test_maybe_forward_raises_on_native_setup_failure(monkeypatch):
     )
     with pytest.raises(
         RuntimeError,
-        match="Qwen3 RDNA dense specialized decode initialization failed: bind_failed:7",
+        match=(
+            "Qwen3 RDNA dense specialized decode initialization failed: bind_failed:7"
+        ),
     ):
         executor.maybe_forward(
             input_ids=torch.zeros((1,), dtype=torch.int32),

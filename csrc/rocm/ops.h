@@ -98,11 +98,12 @@ void rdna35_gdn_chunked(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
                         torch::Tensor& cu_seqlens, torch::Tensor& out,
                         torch::Tensor& final_state, double scale);
 
-int64_t qwen3_dense_create(
-    const torch::Tensor& matrix_ptrs, const torch::Tensor& row_stride_vecs,
-    const torch::Tensor& norm_ptrs, const torch::Tensor& embed,
-    const torch::Tensor& out_norm, const torch::Tensor& rope_cache,
-    int64_t max_pos);
+int64_t qwen3_dense_create(const torch::Tensor& matrix_ptrs,
+                           const torch::Tensor& row_stride_vecs,
+                           const torch::Tensor& norm_ptrs,
+                           const torch::Tensor& embed,
+                           const torch::Tensor& out_norm,
+                           const torch::Tensor& rope_cache, int64_t max_pos);
 
 int64_t qwen3_dense_bind(int64_t handle, const torch::Tensor& key_ptrs,
                          const torch::Tensor& value_ptrs, int64_t block_size);

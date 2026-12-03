@@ -35,6 +35,7 @@ import types
 from importlib.machinery import ModuleSpec
 from pathlib import Path
 from types import MethodType
+from typing import Any
 
 import torch
 
@@ -181,8 +182,8 @@ def _dispose_llm(llm) -> None:
     llm.llm_engine.engine_core.shutdown(timeout=60.0)
     del llm
     gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    if torch.accelerator.is_available():
+        torch.accelerator.empty_cache()
 
 
 def _capture_model(worker):
@@ -228,7 +229,7 @@ def _capture_install(worker) -> None:
         old_hook.remove()
     old_compute_logits = getattr(model, "_qwen3_dense_capture_compute_logits", None)
     if old_compute_logits is not None:
-        model.compute_logits = old_compute_logits
+        model.compute_logits = old_compute_logits  # type: ignore[method-assign]
 
     model._qwen3_dense_records = []
     model._qwen3_dense_pending = None
@@ -266,7 +267,9 @@ def _capture_install(worker) -> None:
 
     original_compute_logits = model.compute_logits
 
-    def wrapped_compute_logits(this, hidden_states: torch.Tensor) -> torch.Tensor | None:
+    def wrapped_compute_logits(
+        this, hidden_states: torch.Tensor
+    ) -> torch.Tensor | None:
         logits = original_compute_logits(hidden_states)
         pending = this._qwen3_dense_pending
         if pending is not None and logits is not None:
@@ -281,7 +284,9 @@ def _capture_install(worker) -> None:
         forward_hook, with_kwargs=True
     )
     model._qwen3_dense_capture_compute_logits = original_compute_logits
-    model.compute_logits = MethodType(wrapped_compute_logits, model)
+    model.compute_logits = MethodType(  # type: ignore[method-assign]
+        wrapped_compute_logits, model
+    )
 
 
 def _capture_fetch(worker):
@@ -388,7 +393,7 @@ def _extract_logical_kv(
 
 def _compare_records(stock_records, mono_records) -> dict[str, object]:
     assert len(stock_records) == len(mono_records)
-    per_step = []
+    per_step: list[dict[str, Any]] = []
     for stock, mono in zip(stock_records, mono_records, strict=True):
         meta = {
             key: int(stock[key])
@@ -463,11 +468,13 @@ def _run_probe() -> dict[str, object]:
         out = original_maybe_forward(self, *args, **kwargs)
         if out is not None:
             with gpu_sync_allowed():
-                torch.cuda.current_stream().synchronize()
+                torch.accelerator.current_stream().synchronize()
             self._check_status()
         return out
 
-    Qwen3DenseSpecializedDecode.maybe_forward = synchronized_maybe_forward
+    Qwen3DenseSpecializedDecode.maybe_forward = (  # type: ignore[method-assign]
+        synchronized_maybe_forward
+    )
     try:
         trace = _greedy_trace()
         stock_output, stock_capture = _teacher_forced_capture(
@@ -490,16 +497,19 @@ def _run_probe() -> dict[str, object]:
             ),
         }
     finally:
-        Qwen3DenseSpecializedDecode.maybe_forward = original_maybe_forward
+        Qwen3DenseSpecializedDecode.maybe_forward = (  # type: ignore[method-assign]
+            original_maybe_forward
+        )
 
 
 def test_qwen3_teacher_forced_decode_probe():
     import pytest
 
-    if not torch.cuda.is_available():
+    if not torch.accelerator.is_available():
         pytest.skip("needs a CUDA/ROCm device")
-    gcn_arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
-    if not gcn_arch.startswith("gfx1151"):
+    from vllm.platforms.rocm import on_gfx1151
+
+    if not on_gfx1151():
         pytest.skip("needs a single gfx1151 ROCm GPU")
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -509,15 +519,18 @@ def test_qwen3_teacher_forced_decode_probe():
         env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
         script_path = str(Path(__file__).resolve())
         repo_path = str(Path(__file__).resolve().parents[2])
+        argv = [script_path, "--run-probe", "--output-json", str(output_path)]
         code = (
             "import importlib.machinery, importlib.util, runpy, sys, torch; "
             f"path={repo_path!r} + '/vllm/_rocm_C.abi3.so'; "
             "loader=importlib.machinery.ExtensionFileLoader('vllm._rocm_C', path); "
-            "spec=importlib.util.spec_from_file_location('vllm._rocm_C', path, loader=loader); "
+            "spec=importlib.util.spec_from_file_location("
+            "'vllm._rocm_C', path, loader=loader"
+            "); "
             "mod=importlib.util.module_from_spec(spec); "
             "loader.exec_module(mod); "
             "sys.modules['vllm._rocm_C']=mod; "
-            f"sys.argv={[script_path, '--run-probe', '--output-json', str(output_path)]!r}; "
+            f"sys.argv={argv!r}; "
             f"runpy.run_path({script_path!r}, run_name='__main__')"
         )
         proc = subprocess.run(

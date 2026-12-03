@@ -4,10 +4,13 @@
 
 from __future__ import annotations
 
+import contextlib
+
 import torch
 
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 
 from . import backend
 from .caches import gather_kv_bindings
@@ -107,6 +110,7 @@ class Qwen3DenseSpecializedDecode:
         if bindings is None:
             self._off_reason = "kv_cache_layout"
             return False
+        assert self._handle is not None
         rc = backend.bind(
             self._handle,
             bindings.key_ptrs,
@@ -127,7 +131,7 @@ class Qwen3DenseSpecializedDecode:
             return False
         if self._handle is not None and self._kv_ptr == kv0.data_ptr():
             return True
-        if torch.cuda.is_current_stream_capturing():
+        if current_platform.is_current_stream_capturing():
             self._off_reason = "graph_capture_before_bind"
             return False
         if self._handle is None and not self._create():
@@ -165,6 +169,7 @@ class Qwen3DenseSpecializedDecode:
         if not self._setup():
             return None
         assert input_ids.dtype == torch.int32 and positions.dtype == torch.int64
+        assert self._handle is not None and self._out is not None
         rc = backend.launch(
             self._handle,
             input_ids,
@@ -178,7 +183,7 @@ class Qwen3DenseSpecializedDecode:
         if self._steps == 0:
             log.info(
                 "Qwen3 RDNA dense specialized decode engaged (graph capture: %s)",
-                torch.cuda.is_current_stream_capturing(),
+                current_platform.is_current_stream_capturing(),
             )
         self._steps += 1
         return self._out
@@ -202,7 +207,5 @@ class Qwen3DenseSpecializedDecode:
         self._kv_binding = None
 
     def __del__(self):
-        try:
+        with contextlib.suppress(Exception):
             self.close()
-        except Exception:
-            pass

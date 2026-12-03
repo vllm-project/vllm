@@ -3,32 +3,32 @@
 Current scope of the Qwen3 RDNA dense specialized decode path:
 
 - model architecture:
-  - Qwen3 1.7B shape
-  - `hidden_size=2048`
-  - `intermediate_size=6144`
-  - `num_hidden_layers=28`
-  - `num_attention_heads=16`
-  - `num_key_value_heads=8`
-  - `head_dim=128`
-  - `qk_norm=True`
-  - `hidden_act="silu"`
+    - Qwen3 1.7B shape
+    - `hidden_size=2048`
+    - `intermediate_size=6144`
+    - `num_hidden_layers=28`
+    - `num_attention_heads=16`
+    - `num_key_value_heads=8`
+    - `head_dim=128`
+    - `qk_norm=True`
+    - `hidden_act="silu"`
 - device:
-  - ROCm
-  - `gfx1151`
+    - ROCm
+    - `gfx1151`
 - parallelism:
-  - `TP=1`
-  - `PP=1`
-  - `DP=1`
-  - no context parallel decode/prefill split
+    - `TP=1`
+    - `PP=1`
+    - `DP=1`
+    - no context parallel decode/prefill split
 - precision:
-  - BF16 model weights
-  - BF16 activations
-  - BF16 KV cache
+    - BF16 model weights
+    - BF16 activations
+    - BF16 KV cache
 - decode routing:
-  - single request
-  - single decode token
-  - eager-only
-  - async scheduling disabled
+    - single request
+    - single decode token
+    - eager-only
+    - async scheduling disabled
 
 ## Enablement
 
@@ -49,13 +49,13 @@ bind.
 ## Fallback and refusal
 
 - monokernel disabled:
-  - stock vLLM
+    - stock vLLM
 - monokernel enabled but deployment unsupported:
-  - explicit initialization error
+    - explicit initialization error
 - monokernel enabled, deployment supported, step unsupported:
-  - stock execution for that step
+    - stock execution for that step
 - native setup failure after specialized routing:
-  - explicit error
+    - explicit error
 
 ## Current limitations
 
