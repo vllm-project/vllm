@@ -229,12 +229,9 @@ class _StoreJobSink:
     def prepare_store(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> PrepareStoreOutput | None:
-        output = self._scheduler.manager.prepare_store(
+        return self._scheduler.manager.prepare_store(
             keys, req_context, trigger=self._trigger
         )
-        if output is None:
-            self.record_allocation_failure()
-        return output
 
     def record_allocation_failure(self) -> None:
         self._scheduler._connector_stats.increase_counter(
@@ -365,6 +362,13 @@ class OffloadingConnectorScheduler:
         self._reset_fence: dict[int, int] = {}
         self._reset_fence_since = 0.0
         self._job_statuses: dict[int, TransferJobStatus] = {}
+        # Whether a transfer completed while a drain was pending, so one more
+        # idle step may advance it.
+        self._retry_drains: bool = False
+        # The finished requests a handler still offers each step, refreshed
+        # after every store pass. Zeroing reads the previous step's set, since
+        # it runs before the pass that refreshes it.
+        self._draining_req_ids: set[ReqId] = set()
 
         # block_id -> pending store job_ids. Used to track jobs that needs
         # flushing in case a block is re-allocated by the KV cache manager.
@@ -1382,6 +1386,19 @@ class OffloadingConnectorScheduler:
             self._chunks_being_loaded.update(keys_to_load)
         req_status.partial_tail_boundary = None
 
+    def _first_live_block_idx(
+        self, req_status: RequestOffloadState, config_group_idx: int
+    ) -> int:
+        """The first block position a handler may still read."""
+        first_idxs = (
+            handler.first_live_chunk_idx(req_status, config_group_idx)
+            for handler in self._store_handlers.values()
+        )
+        return (
+            min((idx for idx in first_idxs if idx is not None), default=0)
+            * self.config.blocks_per_chunk
+        )
+
     def _update_req_states(self, scheduler_output: SchedulerOutput) -> None:
         """Update request states from the Scheduler's output."""
         # new_block_ids_end[req_id][i] = end of pre-existing block_ids for
@@ -1429,40 +1446,60 @@ class OffloadingConnectorScheduler:
         for copy in scheduler_output.kv_cache_block_copies or ():
             self._current_batch_write_candidate_block_ids.add(copy.dst_block_id)
 
-        # Zero out stale block_ids in sliding window groups' pending-store
-        # positions. Only sliding window groups can have stale entries (blocks
-        # freed by remove_skipped_blocks then reallocated). Only positions in
-        # [first pending chunk * bsf, end) need checking, where the first
-        # pending chunk is the lowest over the handlers and end is the
-        # pre-extend length: earlier positions were already offloaded, later
-        # ones are fresh allocations from this step.
-        if (
-            self._sliding_window_groups
-            and self._current_batch_write_candidate_block_ids
-        ):
+        # Zero out stale block_ids in pending-store positions.
+        # A running request keeps its blocks, so only sliding window groups
+        # can have stale entries (blocks freed by remove_skipped_blocks then
+        # reallocated). A draining request's blocks are free, so every group
+        # can hold stale entries. A request that finished this step is already
+        # draining in effect: its blocks were freed after the previous step,
+        # so this step's allocations can reuse them. Only positions from the
+        # first live block on need checking: earlier ones were offloaded.
+        if self._current_batch_write_candidate_block_ids:
+            write_candidates = self._current_batch_write_candidate_block_ids
             blocks_per_chunk = self.config.blocks_per_chunk
-            for req_id, req_status in self._req_status.items():
-                ends = new_block_ids_end.get(req_id)
-                for i, config_group_idx in enumerate(self._sliding_window_groups):
-                    group_state = req_status.group_states[config_group_idx]
-                    first_live_idxs = (
-                        handler.first_live_chunk_idx(req_status, config_group_idx)
-                        for handler in self._store_handlers.values()
-                    )
-                    start = (
-                        min(
-                            (idx for idx in first_live_idxs if idx is not None),
-                            default=0,
-                        )
-                        * blocks_per_chunk
-                    )
-                    end = ends[i] if ends is not None else len(group_state.block_ids)
-                    for j in range(start, end):
-                        if (
-                            group_state.block_ids[j]
-                            in self._current_batch_write_candidate_block_ids
+            drains = set(scheduler_output.finished_req_ids or ()) | (
+                self._draining_req_ids
+            )
+            for req_id in drains:
+                drain_status = self._req_status.get(req_id)
+                if drain_status is None:
+                    continue
+                for config_group_idx, group_state in enumerate(
+                    drain_status.group_states
+                ):
+                    block_ids = group_state.block_ids
+                    start = self._first_live_block_idx(drain_status, config_group_idx)
+                    # A drained chunk is copied whole, null pages included as
+                    # placeholders, so one reused block must drop the chunk.
+                    for chunk_start in range(start, len(block_ids), blocks_per_chunk):
+                        chunk_end = min(chunk_start + blocks_per_chunk, len(block_ids))
+                        if any(
+                            bid in write_candidates
+                            for bid in block_ids[chunk_start:chunk_end]
                         ):
-                            group_state.block_ids[j] = 0
+                            block_ids[chunk_start:chunk_end] = [0] * (
+                                chunk_end - chunk_start
+                            )
+            if self._sliding_window_groups:
+                for req_id, req_status in self._req_status.items():
+                    if req_id in drains:
+                        continue
+                    # ends is the pre-extend length: later positions are fresh
+                    # allocations from this step.
+                    ends = new_block_ids_end.get(req_id)
+                    for group_pos, config_group_idx in enumerate(
+                        self._sliding_window_groups
+                    ):
+                        group_state = req_status.group_states[config_group_idx]
+                        start = self._first_live_block_idx(req_status, config_group_idx)
+                        end = (
+                            len(group_state.block_ids)
+                            if ends is None
+                            else ends[group_pos]
+                        )
+                        for j in range(start, end):
+                            if group_state.block_ids[j] in write_candidates:
+                                group_state.block_ids[j] = 0
 
     def _track_store_job(
         self,
@@ -1587,6 +1624,16 @@ class OffloadingConnectorScheduler:
                 sink = _StoreJobSink(self, handler.trigger)
                 handler.build_store_jobs(scheduler_output, self._req_status, sink)
                 store_jobs |= sink.jobs
+
+        previous_drains = self._draining_req_ids
+        self._draining_req_ids = {
+            req_id
+            for handler in self._store_handlers.values()
+            for req_id in handler.draining_req_ids()
+        }
+        # An in-flight drain job keeps the engine stepping by itself. A
+        # completion wakes a drain below, since it can free tier room.
+        self._retry_drains = False
         meta = OffloadingConnectorMetadata(
             load_jobs=self._current_batch_load_jobs,
             store_jobs=store_jobs,
@@ -1594,16 +1641,23 @@ class OffloadingConnectorScheduler:
             offloading_enabled=self._offloading_enabled,
         )
 
-        # All prepare_store calls for finished requests have been issued.
-        # Signal on_request_finished and clean up state where possible.
-        for req_id in scheduler_output.finished_req_ids or ():
-            req_status = self._req_status.get(req_id)
-            if req_status is None:
-                continue
-            req_status.finished_signaled = True
-            self.manager.on_request_finished(req_status.req_context)
-            if not req_status.transfer_jobs:
-                self._remove_request(req_id)
+        # A finished request outlives its schedule slot while a handler still
+        # offers its tail. Once none does, no more prepare_store will be issued
+        # for it, so the manager is told it is over.
+        if (
+            scheduler_output.finished_req_ids
+            or previous_drains
+            or self._draining_req_ids
+        ):
+            for req_id, req_status in list(self._req_status.items()):
+                if not req_status.req.is_finished() or req_status.finished_signaled:
+                    continue
+                if req_id in self._draining_req_ids:
+                    continue
+                req_status.finished_signaled = True
+                self.manager.on_request_finished(req_status.req_context)
+                if not req_status.transfer_jobs:
+                    self._remove_request(req_id)
         self._current_batch_load_jobs = {}
         self._current_batch_sync_loads = set()
         self._current_batch_sync_load_bytes = 0
@@ -1634,10 +1688,14 @@ class OffloadingConnectorScheduler:
 
         A cache reset fence also keeps it stepping: the flush must reach the
         workers and their reports come back before on_reset_flushed().
+
+        A drain keeps it stepping when a transfer completed while it was
+        pending, since a completion can free room for it.
         """
         return (
             bool(self._job_statuses)
             or bool(self._reset_fence)
+            or self._retry_drains
             or self._manager_results.pending
         )
 
@@ -1779,6 +1837,9 @@ class OffloadingConnectorScheduler:
             if req_status.finished_signaled and not req_status.transfer_jobs:
                 done_req_ids.append(job_status.req_id)
 
+        if transfers and self._draining_req_ids:
+            # A completion can free tier room for a drain a pass declined.
+            self._retry_drains = True
         self._manager_results.add(
             self.manager.on_step_end(StepEndContext(transfers=transfers))
         )
@@ -1939,6 +2000,8 @@ class OffloadingConnectorScheduler:
             self.manager.on_reset_flushed()
         self._job_statuses.clear()
         self._block_id_to_pending_jobs.clear()
+        self._retry_drains = False
+        self._draining_req_ids.clear()
         for handler in self._store_handlers.values():
             handler.reset()
 

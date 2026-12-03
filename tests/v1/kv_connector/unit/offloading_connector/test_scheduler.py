@@ -2747,9 +2747,9 @@ def test_scheduler_reports_allocation_failure(request_runner):
     runner.run(decoded_tokens=[EOS_TOKEN_ID])
 
     reduced = _reduce_kv_connector_stats(runner)
-    # Two attempts: once while running (block becomes full during prefill),
-    # once from finished_req_ids on the next step.
-    assert reduced[_ConnectorMetricName.ALLOCATION_FAILURE] == 2
+    # One attempt, while the request runs. The finished request's declined
+    # offer is a deferral: its drain is offered again on later steps.
+    assert reduced[_ConnectorMetricName.ALLOCATION_FAILURE] == 1
 
 
 def _consume_at_most(capacities: Iterable[int]):
@@ -2795,23 +2795,277 @@ def test_store_beyond_manager_capacity_continues_on_later_steps(
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])
-def test_chunks_left_unstored_by_a_finished_request_are_reported(
+def test_finished_request_tail_is_drained_on_later_steps(
     request_runner, async_scheduling: bool
 ):
-    """A finished request is not offered again, so its leftover is a loss."""
+    """A finished request keeps being offered until its whole tail is stored.
+
+    The finished pass is the first drain pass: it takes what fits and the
+    remaining chunks are offered again on later steps, still as ON_COMPUTE
+    stores, not reported as an allocation failure.
+    """
     block_size = 4
     runner = request_runner(
         block_size=block_size,
         num_gpu_blocks=10,
         async_scheduling=async_scheduling,
     )
-    runner.new_request(token_ids=[0] * (6 * block_size))
-    runner.manager.prepare_store.side_effect = _consume_at_most(chain([2], repeat(0)))
+    triggers: list[StoreTrigger] = []
 
-    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=(0, 1))
+    def prepare_store(keys, req_context, trigger):
+        triggers.append(trigger)
+        capacity = 2 if request.is_finished() else 0
+        output = generate_store_output(keys[:capacity])
+        output.keys_to_retry = list(keys[capacity:])
+        return output
+
+    runner.new_request(token_ids=[0] * (6 * block_size))
+    request = runner.scheduler.requests[str(runner.req_id)]
+    runner.manager.prepare_store.side_effect = prepare_store
+
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=(0, 1, 2, 3, 4, 5))
 
     reduced = _reduce_kv_connector_stats(runner)
+    assert not reduced.get(_ConnectorMetricName.ALLOCATION_FAILURE)
+    assert set(triggers) == {StoreTrigger.ON_COMPUTE}
+    assert len(triggers) > 1
+    assert str(runner.req_id) not in runner.connector_scheduler._req_status
+
+
+def _make_dense_drain_scheduler(
+    blocks_per_chunk: int = 1, retention_interval: int | None = None
+):
+    """One dense full-attention group whose chunks hold `blocks_per_chunk`
+    4-token blocks."""
+    vllm_config = _make_vllm_config(extra_config={"blocks_per_chunk": blocks_per_chunk})
+    vllm_config.cache_config.block_size = 4
+    vllm_config.cache_config.prefix_match_unit = 4
+    vllm_config.cache_config.prefix_cache_retention_interval = retention_interval
+    vllm_config.speculative_config = None
+    vllm_config.num_hash_lookahead_tokens = 0
+    vllm_config.kv_events_config = KVEventsConfig(
+        enable_kv_cache_events=True, publisher="null"
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=0,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["layer"],
+                AttentionSpec(
+                    block_size=4,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            )
+        ],
+    )
+    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
+    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+    _as_mock(scheduler.manager.prepare_store).side_effect = (
+        lambda keys, req_context, trigger: generate_store_output(keys)
+    )
+    return scheduler
+
+
+def _finish_drain_request(scheduler, num_chunks: int, blocks_per_chunk: int = 1):
+    num_tokens = num_chunks * blocks_per_chunk * 4
+    request = _make_partial_tail_request(scheduler, num_tokens=num_tokens)
+    request.num_computed_tokens = num_tokens
+    request.status = RequestStatus.FINISHED_STOPPED
+    request.is_finished.return_value = True
+    req_status = scheduler._req_status["req"]
+    req_status.update_offload_keys()
+    req_status.group_states[0].block_ids[:] = list(
+        range(11, 11 + num_chunks * blocks_per_chunk)
+    )
+    scheduler.request_finished(request)
+
+
+def _drain_step(scheduler, output: SchedulerOutput):
+    meta = scheduler.build_connector_meta(output)
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    triggers = [scheduler._job_statuses[jid].trigger for jid in meta.store_jobs]
+    blocks = []
+    for job in meta.store_jobs.values():
+        assert isinstance(job.src_spec, GPULoadStoreSpec)
+        blocks.append(job.src_spec.block_ids.tolist())
+    scheduler.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                completed_jobs={jid: 1 for jid in meta.store_jobs}
+            )
+        )
+    )
+    return triggers, blocks
+
+
+def test_drain_drops_a_chunk_whose_middle_block_was_reused():
+    """A drained chunk is copied whole, placeholder blocks included, so one
+    reused block must drop the chunk instead of storing a zero under its key.
+
+    The reuse happens on the finish step, whose allocations are the first to
+    take the freed blocks.
+    """
+    scheduler = _make_dense_drain_scheduler(blocks_per_chunk=3)
+    _finish_drain_request(scheduler, num_chunks=3, blocks_per_chunk=3)
+    _as_mock(scheduler.manager.prepare_store).side_effect = _consume_at_most([1, 3])
+
+    # Block 15 is the middle of the second chunk, handed to another request
+    # this step. The chunk must be dropped even though its last block is not.
+    finish = SchedulerOutput.make_empty()
+    finish.finished_req_ids = {"req"}
+    finish.new_block_ids_to_zero = [15]
+    assert _drain_step(scheduler, finish) == ([StoreTrigger.ON_COMPUTE], [[11, 12, 13]])
+
+    assert _drain_step(scheduler, SchedulerOutput.make_empty()) == (
+        [StoreTrigger.ON_COMPUTE],
+        [[17, 18, 19]],
+    )
+    assert "req" not in scheduler._req_status
+    _as_mock(scheduler.manager.on_request_finished).assert_called_once()
+    # The dropped chunk is one lost store, reported once.
+    reduced = scheduler._connector_stats.reduce()
     assert reduced[_ConnectorMetricName.ALLOCATION_FAILURE] == 1
+
+
+def test_handoff_partial_tail_skips_a_zeroed_source():
+    """A finish-step reuse can zero a partial-tail source block. The hand-off
+    store must skip it rather than assert."""
+    scheduler = _make_partial_tail_scheduler()
+    request = _make_partial_tail_request(scheduler)
+    request.num_computed_tokens = 30
+    request.status = RequestStatus.FINISHED_STOPPED
+    request.is_finished.return_value = True
+    req_status = scheduler._req_status["req"]
+    req_status.update_offload_keys()
+    req_status.group_states[0].block_ids[:] = [11, 12]
+    req_status.group_states[1].block_ids[:] = [0, 21]
+    _as_mock(scheduler.manager.prepare_store).side_effect = (
+        lambda keys, req_context, trigger: generate_store_output(keys)
+    )
+    scheduler.request_finished(request)
+
+    output = SchedulerOutput.make_empty()
+    output.finished_req_ids = {"req"}
+    # Block 12 is the full-attention source of the boundary at token 28, and
+    # core hands it to another request this step.
+    output.new_block_ids_to_zero = [12]
+    output.kv_connector_block_state = KVConnectorBlockState(
+        req_ids=set(),
+        resolve_block_ids={}.__getitem__,
+        boundary_state_offloads={"req": [(1, 99, 28)]},
+    )
+    meta = scheduler.build_connector_meta(output)
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    stored = [
+        job.src_spec.block_ids.tolist()
+        for job in meta.store_jobs.values()
+        if isinstance(job.src_spec, GPULoadStoreSpec)
+    ]
+    assert stored == [[11]]
+
+
+def test_store_completion_retries_a_stalled_drain():
+    """A completion can free tier room, so it wakes a drain that just
+    declined rather than letting the engine quiesce."""
+    scheduler = _make_dense_drain_scheduler()
+    _finish_drain_request(scheduler, num_chunks=2)
+    # A running request whose store job completes after the drain declines.
+    other = _make_partial_tail_request(scheduler, request_id="other", num_tokens=8)
+    other.num_computed_tokens = 0
+    other_status = scheduler._req_status["other"]
+    other_status.update_offload_keys()
+    other_status.group_states[0].block_ids[:] = [21, 22]
+
+    def prepare_store(keys, req_context, trigger):
+        if req_context.req_id == "req":
+            return None
+        return generate_store_output(keys)
+
+    _as_mock(scheduler.manager.prepare_store).side_effect = prepare_store
+
+    output = SchedulerOutput.make_empty()
+    output.finished_req_ids = {"req"}
+    output.num_scheduled_tokens = {"other": 8}
+    meta = scheduler.build_connector_meta(output)
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    [job_id] = meta.store_jobs
+    # The declined drain alone would not keep the engine stepping.
+    assert not scheduler._retry_drains
+
+    scheduler.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                completed_jobs={job_id: 1}
+            )
+        )
+    )
+    assert scheduler.has_pending_push_work()
+
+    _as_mock(scheduler.manager.prepare_store).side_effect = (
+        lambda keys, req_context, trigger: generate_store_output(keys)
+    )
+    assert _drain_step(scheduler, SchedulerOutput.make_empty()) == (
+        [StoreTrigger.ON_COMPUTE],
+        [[11, 12]],
+    )
+    _as_mock(scheduler.manager.on_request_finished).assert_called_once()
+
+
+def test_drain_with_retention_interval_reports_nothing():
+    """Chunks the retention mask keeps out of a pass are not lost chunks: a
+    drain that stores its whole tail reports no failure."""
+    scheduler = _make_dense_drain_scheduler(retention_interval=8)
+    _finish_drain_request(scheduler, num_chunks=3)
+    _as_mock(scheduler.manager.prepare_store).side_effect = _consume_at_most([1, 2])
+
+    finish = SchedulerOutput.make_empty()
+    finish.finished_req_ids = {"req"}
+    assert _drain_step(scheduler, finish) == ([StoreTrigger.ON_COMPUTE], [[11]])
+
+    assert _drain_step(scheduler, SchedulerOutput.make_empty()) == (
+        [StoreTrigger.ON_COMPUTE],
+        [[12, 13]],
+    )
+    assert "req" not in scheduler._req_status
+    _as_mock(scheduler.manager.on_request_finished).assert_called_once()
+    assert not scheduler._connector_stats.reduce().get(
+        _ConnectorMetricName.ALLOCATION_FAILURE
+    )
+
+
+def test_declined_drain_offer_is_retried_without_a_failure():
+    """A manager with no room defers a drain: no failure is counted and the
+    request is offered again on the next step."""
+    scheduler = _make_dense_drain_scheduler()
+    _finish_drain_request(scheduler, num_chunks=2)
+    calls = 0
+
+    def prepare_store(keys, req_context, trigger):
+        nonlocal calls
+        calls += 1
+        return None if calls == 1 else generate_store_output(keys)
+
+    _as_mock(scheduler.manager.prepare_store).side_effect = prepare_store
+
+    finish = SchedulerOutput.make_empty()
+    finish.finished_req_ids = {"req"}
+    assert _drain_step(scheduler, finish) == ([], [])
+    assert "req" in _on_compute(scheduler).draining_req_ids()
+    assert "req" in scheduler._req_status
+    _as_mock(scheduler.manager.on_request_finished).assert_not_called()
+    assert not scheduler._connector_stats.reduce().get(
+        _ConnectorMetricName.ALLOCATION_FAILURE
+    )
+
+    assert _drain_step(scheduler, SchedulerOutput.make_empty()) == (
+        [StoreTrigger.ON_COMPUTE],
+        [[11, 12]],
+    )
+    assert "req" not in scheduler._req_status
+    _as_mock(scheduler.manager.on_request_finished).assert_called_once()
 
 
 def test_partially_stored_handoff_is_reported():
