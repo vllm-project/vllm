@@ -5,7 +5,6 @@ from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 
 
 class XPressSpeculatorConfig(DFlashSpeculatorConfig):
-    supports_pcp = False
     speculator_class = (
         "vllm.v1.worker.gpu.spec_decode.xpress.speculator.XPressSpeculator"
     )

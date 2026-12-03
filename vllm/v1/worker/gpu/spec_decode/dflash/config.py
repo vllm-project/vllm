@@ -18,15 +18,17 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
     )
     uses_target_hidden_states = True
     parallel_drafting = True
-    supports_pcp = True
     supports_watermarking = True
     # Its context K/V is projected from the target's hidden states.
     projects_context_kv = True
 
     def pcp_unsupported_reason(self, parallel_config: "ParallelConfig") -> str | None:
-        reason = super().pcp_unsupported_reason(parallel_config)
-        if reason is not None or self.base_method != "dflash":
-            return reason
+        from vllm.v1.worker.gpu.spec_decode.dflash2.config import (
+            DFlash2SpeculatorConfig,
+        )
+
+        if type(self) not in (DFlashSpeculatorConfig, DFlash2SpeculatorConfig):
+            return super().pcp_unsupported_reason(parallel_config)
         if parallel_config.decode_context_parallel_size > 1:
             return "MRV2 DFlash/DFlash2 with PCP requires DCP=1."
         if self.spec_config.enable_adaptive_verification:

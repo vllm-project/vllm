@@ -49,7 +49,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         self._replicated_pcp_draft = (
             parallel_config.prefill_context_parallel_size > 1
             and speculator_config.base_method == "dflash"
-            and speculator_config.supports_pcp
+            and speculator_config.pcp_unsupported_reason(parallel_config) is None
         )
         vllm_config = copy.copy(vllm_config)
         vllm_config.parallel_config = replace(

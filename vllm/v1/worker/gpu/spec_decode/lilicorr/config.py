@@ -4,7 +4,6 @@ from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 
 
 class LiLiCorrSpeculatorConfig(DFlashSpeculatorConfig):
-    supports_pcp = False
     speculator_class = (
         "vllm.v1.worker.gpu.spec_decode.lilicorr.speculator.LiLiCorrSpeculator"
     )
