@@ -131,10 +131,12 @@ def test_hybrid_gdn_remote_prefill_uses_mamba_n_minus_one():
 @pytest.mark.parametrize(
     "kv_role,expected_attn_pull_blocks",
     [
-        # The local attention prefix is kept; only the suffix and GDN state move.
-        ("kv_consumer", 2),
-        # Roles that prefill locally keep the reconciled lookup: no local hit.
-        ("kv_both", 6),
+        # The local attention prefix (4 blocks = 64) is kept; only the suffix
+        # up to the Mamba checkpoint C=80 (1 block) and GDN state move.
+        ("kv_consumer", 1),
+        # Roles that prefill locally keep the reconciled lookup: no local hit,
+        # pulling up to C=80 (5 blocks).
+        ("kv_both", 5),
     ],
 )
 def test_hybrid_gdn_remote_prefill_keeps_local_attention_prefix(
@@ -265,6 +267,10 @@ def test_lookahead_hashes_follow_truncated_prefill(
         enable_prefix_caching=True
     )
     scheduler = scheduler_cls(config, "test-engine", kv_config)
+    # No Mamba checkpoint cut: only the lookahead backoff truncates.
+    scheduler.bind_kv_cache_manager(
+        SimpleNamespace(get_state_checkpoint_tokens=lambda num_tokens: 0)
+    )
     init_none_hash(sha256)
     hasher = get_request_block_hasher(hash_block_size, sha256, num_lookahead)
     tokens = list(range(3 * hash_block_size + num_lookahead))
@@ -284,8 +290,7 @@ def test_lookahead_hashes_follow_truncated_prefill(
 
     scheduler.on_new_request(request)
 
-    kept = 2 if scheduler_cls is MooncakeConnectorScheduler else nixl_kept
-    assert request.block_hashes == original_hashes[:kept]
+    assert request.block_hashes == original_hashes[:nixl_kept]
     assert all(a is b for a, b in zip(request.block_hashes, original_hashes))
     shortened_tokens = list(request.all_token_ids)
     request.append_output_token_ids(999)
@@ -800,3 +805,57 @@ def test_hybrid_gdn_keeps_packed_fa_and_gdn_regions_whole(
         worker.shutdown()
         _stub_worker_shutdown(worker, noop_shutdown)
         connector.connector_worker = None
+
+
+def _bind_mooncake_mamba_checkpoints(scheduler: MooncakeConnectorScheduler) -> None:
+    block_size = scheduler.block_size
+    scheduler.bind_kv_cache_manager(
+        SimpleNamespace(
+            get_state_checkpoint_tokens=lambda num_tokens: (
+                (num_tokens - 1) // block_size * block_size
+            )
+        )
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "num_tokens,expected",
+    [(50, 48), (49, 48), (10, 9)],
+    ids=["cut_to_checkpoint", "n1_is_checkpoint", "no_checkpoint"],
+)
+def test_mooncake_mamba_checkpoint_cut(num_tokens: int, expected: int):
+    """P stops at the Mamba checkpoint a local prefill would cache, and D
+    loads up to it without relying on P's `remote_num_tokens`."""
+    p_sched = make_hybrid_gdn_scheduler(kv_role="kv_producer")
+    d_sched = make_hybrid_gdn_scheduler(kv_role="kv_consumer")
+    _bind_mooncake_mamba_checkpoints(p_sched)
+    _bind_mooncake_mamba_checkpoints(d_sched)
+
+    p_req = create_request(num_tokens=num_tokens, do_remote_decode=True)
+    p_sched.on_new_request(p_req)
+    assert p_req.num_prompt_tokens == expected
+
+    d_req = create_request(num_tokens=num_tokens, do_remote_prefill=True)
+    assert d_sched.get_num_new_matched_tokens(d_req, 0) == (expected, True)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "remote_num_tokens,expected",
+    [(48, 48), (32, 32), (49, 49), (50, 0)],
+    ids=["agree", "p_cut_lower", "p_without_cut", "p_past_backoff"],
+)
+def test_mooncake_mamba_checkpoint_cut_d_follows_prefiller(
+    remote_num_tokens: int, expected: int
+):
+    """D loads what P computed when `remote_num_tokens` disagrees with D's cut,
+    and recomputes locally when P's recurrent state is past D's backoff."""
+    d_sched = make_hybrid_gdn_scheduler(kv_role="kv_consumer")
+    _bind_mooncake_mamba_checkpoints(d_sched)
+    req = create_request(num_tokens=50, do_remote_prefill=True)
+    assert req.kv_transfer_params is not None
+    req.kv_transfer_params["remote_num_tokens"] = remote_num_tokens
+
+    count, _ = d_sched.get_num_new_matched_tokens(req, num_computed_tokens=0)
+    assert count == expected

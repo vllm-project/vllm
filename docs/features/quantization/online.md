@@ -107,7 +107,7 @@ declares. An explicitly configured `activation: null` is not the same as an
 omitted activation: it requests unquantized (BF16) activations instead of the
 method's default.
 
-On XPU, non-block FP8 scaled-mm linear layers default to W8A16; setting `--linear-backend xpu` forces W8A8. Use `--linear-backend xpu_woq` to explicitly select weight-only quantization (W8A16). Setting `--linear-backend torch` also forces W8A8 but runs the GEMM through `torch._scaled_mm` instead of the custom XPU kernel.
+On XPU, FP8 scaled-mm linear layers (both non-block and block) use W8A8 on Xe3p (native FP8) and default to W8A16 elsewhere; on XPUs without native FP8, setting `--linear-backend xpu` forces W8A8 and `--linear-backend xpu_woq` explicitly selects weight-only quantization (W8A16). Setting `--linear-backend torch` also forces W8A8 but runs the GEMM through `torch._scaled_mm` instead of the custom XPU kernel.
 
 The CLI accepts the same shape as JSON or as dotted keys:
 
@@ -177,6 +177,7 @@ Currently supported combinations are:
 | Serialized ModelOpt NVFP4 MoE | any online MoE method | Target-specific hardware requirements |
 | Serialized Quark NVFP4 MoE | any online MoE method | Target-specific hardware requirements |
 | Serialized FP8 MoE with dynamic activation quantization (`fp8`, compressed-tensors, Quark; per-tensor, per-channel or block weight scales) | any online MoE method | Target-specific hardware requirements |
+| Serialized MXFP4 MoE (`mxfp4` such as Kimi-K3's, and compressed-tensors W4A8 MXFP4; not GPT-OSS) | any online MoE method | Target-specific hardware requirements |
 
 For example, serialized ModelOpt MXFP8 linears can be converted to
 per-channel-weight/per-token-activation FP8 at load time:
@@ -208,6 +209,16 @@ vllm serve ricursiveAI/Ripple-65B-Preview-NVFP4 \
 Unconverted checkpoint-quantized layers require native support for their
 checkpoint format. NVFP4-to-MXFP4 conversion can reduce accuracy; validate it
 per model or consider MXFP8 for dense and attention linears.
+
+The MoE weight `int4_per_group_32` (ROCm only) quantizes routed experts to
+symmetric int4 with one scale per 32 input channels and BF16 activations. It
+runs on AITER's a16wi4 kernels on gfx942 with `VLLM_ROCM_USE_AITER=1`, and on
+Triton otherwise:
+
+```bash
+VLLM_ROCM_USE_AITER=1 vllm serve mistralai/Mistral-Large-4-1T-A52B \
+  --tensor-parallel-size 4 --quantization-config.moe.weight int4_per_group_32
+```
 
 !!! info
 
