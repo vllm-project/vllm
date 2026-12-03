@@ -48,19 +48,31 @@
     healthcheck can be attached to a running container with `docker update` (the
     flag does not exist on Docker 29.9.3): it takes effect at the next recreate.
 
-    SECURITY: bound to 127.0.0.1 only and unauthenticated. Nothing outside this
-    host can reach it, and that is deliberate. Publishing the port (for the
-    Claudish hub) requires an API key and an announced window - do not add
-    `-p 5002:` style bindings here without both.
+    SECURITY: defaults to 127.0.0.1 (loopback only). Publishing for the fleet
+    (Claudish hub / sk-agent harnesses on other seats) is an explicit, guarded
+    gesture: -BindAddress 0.0.0.0 -EnvFile <file>, where the env file carries
+    VLLM_API_KEY. The launcher refuses a non-loopback binding without a key, and
+    the recreate must be announced on the `global` dashboard beforehand (fleet
+    rule: announce any engine window). Bearer auth is enforced by vLLM on
+    /v1/*; /health stays open for liveness probes. Measured on 2026-12-03:
+    200 + dims with key, 401 without. The key lives OUTSIDE the repo
+    (C:\Production\vllm-po2026\mellum.env), is never committed, and is
+    distributed by DM attachment only (fingerprint sha256[:12] on dashboards).
 
 .EXAMPLE
     .\start-mellum-po2026.ps1 -RemoveExisting
-    Recreates the service with the current parameters.
+    Recreates the service with the current parameters (loopback, no key).
+
+.EXAMPLE
+    .\start-mellum-po2026.ps1 -RemoveExisting -BindAddress 0.0.0.0 -EnvFile C:\Production\vllm-po2026\mellum.env
+    Recreates the service published on all interfaces with bearer auth.
 #>
 param(
     [string]$ModelDir = 'C:\Users\jsboi\.cache\huggingface\hub\models--cyankiwi--Mellum2.1-12B-A2.5B-Thinking-AWQ-INT4\snapshots\27089ca421c27c0b6289c1317c10ec974a8254d7',
     [string]$ContainerName = 'po2026-mellum-awq',
     [int]$Port = 5027,
+    [string]$BindAddress = '127.0.0.1',
+    [string]$EnvFile = '',
     [string]$ModelPathInContainer = '/model',
     [int]$MaxModelLen = 131072,
     [int]$MaxNumSeqs = 4,
@@ -79,6 +91,17 @@ $UtcNow = { (Get-Date).ToUniversalTime().ToString('o') }
 # --- preflight -------------------------------------------------------------
 if (-not (Test-Path $ModelDir)) { throw "model directory not found: $ModelDir" }
 if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw 'docker not on PATH' }
+
+# SECURITY GUARD (2026-12-03): an interface other than loopback is only allowed
+# with an API key. Fleet rule: never expose an unauthenticated model on the network.
+if ($BindAddress -ne '127.0.0.1') {
+    if (-not $EnvFile) { throw "BindAddress '$BindAddress' requires -EnvFile carrying VLLM_API_KEY - never expose an unauthenticated model." }
+    if (-not (Test-Path $EnvFile)) { throw "EnvFile not found: $EnvFile" }
+    $hasKey = @(Get-Content $EnvFile | Where-Object { $_ -match '^VLLM_API_KEY=.+' }).Count -gt 0
+    if (-not $hasKey) { throw "EnvFile $EnvFile has no VLLM_API_KEY line - never expose an unauthenticated model." }
+} elseif ($EnvFile -and -not (Test-Path $EnvFile)) {
+    throw "EnvFile not found: $EnvFile"
+}
 
 $cap = (nvidia-smi --query-gpu=compute_cap --format=csv,noheader | Select-Object -First 1).Trim()
 Write-Output "GPU compute_cap=$cap  (fp8 KV needs 8.9+; requested kv-cache-dtype=$KvDtype)"
@@ -132,14 +155,23 @@ $vllmArgs = @(
     '--tool-call-parser', 'hermes'
 )
 
-$runOut = docker run -d --name $ContainerName `
-    --restart unless-stopped `
-    --health-cmd 'curl -f -s http://127.0.0.1:8000/health || exit 1' `
-    --health-interval 30s --health-timeout 10s --health-retries 3 --health-start-period 420s `
-    --gpus all `
-    -p "127.0.0.1:${Port}:8000" `
-    -v "${ModelDir}:/model:ro" `
-    $Image @vllmArgs 2>&1
+# Assembled as one array: `--env-file` is only appended when an EnvFile is given, so
+# no empty/null argument can reach `docker run` (a $null splat element would be passed
+# as an empty string and break the image reference).
+$dockerArgs = @(
+    'run', '-d', '--name', $ContainerName,
+    '--restart', 'unless-stopped',
+    '--health-cmd', 'curl -f -s http://127.0.0.1:8000/health || exit 1',
+    '--health-interval', '30s', '--health-timeout', '10s', '--health-retries', '3',
+    '--health-start-period', '420s',
+    '--gpus', 'all',
+    '-p', "${BindAddress}:${Port}:8000",
+    '-v', "${ModelDir}:/model:ro"
+)
+if ($EnvFile) { $dockerArgs += @('--env-file', $EnvFile) }
+$dockerArgs += @($Image) + $vllmArgs
+
+$runOut = docker @dockerArgs 2>&1
 if ($LASTEXITCODE -ne 0) {
     throw "docker run failed for ${ContainerName}: $($runOut -join ' ')"
 }
