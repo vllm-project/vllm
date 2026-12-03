@@ -27,6 +27,7 @@ from vllm.models.muse_spark.common.layers import (
 )
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
+from .. import fp8_dense
 from ..muse_moe_runner import MuseSparkQuarkOCPMXFusedMoE
 from .peer import PeerBuffer
 
@@ -40,6 +41,9 @@ K5_ROWS = (32, 64, 96, 128)
 WORLD_SIZE = 8
 NUM_CUS = 256
 KV_BLOCK_SIZE = 16
+# The dtype of `fp8_per_channel` qkv / pooler / unpooler weights the launches
+# read W8A16 (with their fp32 row scales).
+FP8_DENSE_DTYPE = torch.float8_e4m3fn
 # Attention types whose verify attention runs inside the launch, per build.
 # Other builds and layer 1 run vLLM's attention op.
 FUSED_ATTENTION = {8: ("swa", "full"), 16: ("swa", "full"), 32: ("swa", "full")}
@@ -208,6 +212,15 @@ class LayerWeights:
     w_in: torch.Tensor
     w_qkvg: torch.Tensor
     next_rope: bool
+    # fp32 row scales of e4m3 pooler / unpooler / qkvg rows (fp8_per_channel);
+    # None for bf16 weights
+    w_pre_s: torch.Tensor | None = None
+    w_pp_s: torch.Tensor | None = None
+    w_qkvg_s: torch.Tensor | None = None
+
+    @property
+    def fp8(self) -> bool:
+        return self.w_qkvg_s is not None
 
     def __post_init__(self) -> None:
         def ptrs(names: str) -> tuple[int, ...]:
@@ -221,6 +234,8 @@ class LayerWeights:
         self.hm = ptrs("w13 w13s w2 w2s w_post")
         self.hb = ptrs("w_pp w_pff alpha beta w_in w_qkvg")
         self.replicas = ptrs("w13 w13s w2 w2s w13")
+        # The row scales (read by fp8 builds only).
+        self.scales = ptrs("w_pre_s w_pp_s w_qkvg_s") if self.fp8 else (0, 0, 0)
 
 
 def effective_norm_weight(norm: nn.Module) -> torch.Tensor:
@@ -240,6 +255,21 @@ def _rows(t: torch.Tensor, rank: int, n: int) -> torch.Tensor:
     return t.detach()[rank * n : (rank + 1) * n]
 
 
+def _scale_rows(lin: nn.Module, rank: int, n: int | None) -> torch.Tensor | None:
+    """The fp32 row scales of an e4m3 linear (this rank's n rows, or all); None
+    for bf16."""
+    if not fp8_dense.is_fp8(lin):
+        return None
+    scale = lin.weight_scale.detach().view(-1)
+    return scale if n is None else scale[rank * n : (rank + 1) * n]
+
+
+def dense_fp8(model: nn.Module) -> bool:
+    """Whether the launches read e4m3 qkv / pooler / unpooler weights
+    (`fp8_per_channel`); `layer_refusals` checks that every layer agrees."""
+    return fp8_dense.is_fp8(model.layers[FIRST_LAYER].self_attn.qkv_proj)
+
+
 def collect_layer_weights(
     layers: Sequence[nn.Module], i: int, rank: int, dims: MonoDims
 ) -> LayerWeights:
@@ -256,20 +286,23 @@ def collect_layer_weights(
         w_pffn=effective_norm_weight(layer.pre_ffn_norm),
         w_r=_rows(moe.router.weight, rank, dims.num_experts // w),
         bias=moe.expert_bias,
-        w_pre=_rows(moe.pooler.weight, rank, dims.pooled_size // w),
+        w_pre=_rows(fp8_dense.nk_weight(moe.pooler), rank, dims.pooled_size // w),
         w_pren=effective_norm_weight(moe.pre_expert_norm),
         w13=experts.w13_weight.detach().view(torch.uint8),
         w13s=experts.w13_weight_scale.detach().view(torch.uint8),
         w2=experts.w2_weight.detach().view(torch.uint8),
         w2s=experts.w2_weight_scale.detach().view(torch.uint8),
         w_post=effective_norm_weight(moe.post_expert_norm),
-        w_pp=_rows(moe.unpooler.weight, rank, dims.hidden_size // w),
+        w_pp=_rows(fp8_dense.nk_weight(moe.unpooler), rank, dims.hidden_size // w),
         w_pff=effective_norm_weight(layer.post_ffn_norm),
         alpha=layer.add_ffn.alpha,
         beta=layer.add_ffn.beta,
         w_in=effective_norm_weight(nxt.self_attn.pre_qkv_proj_norm),
-        w_qkvg=nxt.self_attn.qkv_proj.weight.detach(),
+        w_qkvg=fp8_dense.nk_weight(nxt.self_attn.qkv_proj).detach(),
         next_rope=nxt.self_attn.rotary_emb is not None,
+        w_pre_s=_scale_rows(moe.pooler, rank, dims.pooled_size // w),
+        w_pp_s=_scale_rows(moe.unpooler, rank, dims.hidden_size // w),
+        w_qkvg_s=_scale_rows(nxt.self_attn.qkv_proj, rank, None),
     )
 
 
@@ -353,9 +386,34 @@ def layer_refusals(model: nn.Module, dims: MonoDims) -> list[str]:
     bad = reasons.append
     h, p = dims.hidden_size, dims.pooled_size
 
+    # qkv_proj / pooler / unpooler: all bf16, or all e4m3 with fp32 row scales
+    # (fp8_per_channel) on every layer: one build set serves every layer.
+    fp8 = dense_fp8(model)
+
     def check_bf16(i: int, name: str, w: torch.Tensor, shape: tuple) -> None:
         if _shape(w) != shape or w.dtype != torch.bfloat16 or not w.is_contiguous():
             bad(f"layer {i}: {name} {_shape(w)} {w.dtype}")
+
+    def check_dense(i: int, name: str, lin: nn.Module, shape: tuple) -> None:
+        w = fp8_dense.nk_weight(lin)
+        if not fp8:
+            check_bf16(i, name, w, shape)
+            return
+        scale = getattr(lin, "weight_scale", None)
+        if (
+            _shape(w) != shape
+            or w.dtype != FP8_DENSE_DTYPE
+            or not w.is_contiguous()
+            or scale is None
+            or scale.dtype != torch.float32
+            or scale.numel() != shape[0]
+            or not scale.is_contiguous()
+        ):
+            bad(
+                f"layer {i}: {name} {_shape(w)} {w.dtype} scale {_shape(scale)} "
+                f"{getattr(scale, 'dtype', None)} (FP8 dense needs qkv_proj, "
+                "pooler and unpooler in e4m3 with fp32 row scales on every layer)"
+            )
 
     for i in range(FIRST_LAYER, LAST_LAYER + 2):
         layer, attn = layers[i], layers[i].self_attn
@@ -370,7 +428,7 @@ def layer_refusals(model: nn.Module, dims: MonoDims) -> list[str]:
         backend = getattr(getattr(attn.attn, "attn_backend", None), "__name__", None)
         if backend != "AiterFlashAttentionBackend":
             bad(f"layer {i}: attention backend {backend}")
-        check_bf16(i, "qkv_proj", attn.qkv_proj.weight, (dims.qkvg_rows, h))
+        check_dense(i, "qkv_proj", attn.qkv_proj, (dims.qkvg_rows, h))
         rope = attn.rotary_emb
         if rope is not None and (
             rope.cos_sin_cache.dtype != torch.float32
@@ -405,8 +463,8 @@ def layer_refusals(model: nn.Module, dims: MonoDims) -> list[str]:
             moe, "_router_multiplier_folded", False
         ):
             bad(f"layer {i}: router multiplier not folded")
-        check_bf16(i, "pooler", moe.pooler.weight, (p, h))
-        check_bf16(i, "unpooler", moe.unpooler.weight, (h, p))
+        check_dense(i, "pooler", moe.pooler, (p, h))
+        check_dense(i, "unpooler", moe.unpooler, (h, p))
         experts = _routed_experts(layer)
         if experts is None or not isinstance(
             getattr(experts, "quant_method", None), MuseSparkQuarkOCPMXFusedMoE
@@ -680,17 +738,20 @@ class _K3Bucket(_Bucket):
         health: torch.Tensor,
         fa: _FusedAttention | None = None,
         fused_kinds: Sequence[tuple[bool, str]] = (),
+        fp8: bool = False,
     ) -> None:
         w = dims.world_size
         super().__init__(k3, k3.peer_layout(rows, w)[1], dims, device, group, health)
         self.launchers = {
-            next_rope: k3.build(k3.build_vllm(S=rows, W=w, next_rope=next_rope))
+            next_rope: k3.build(
+                k3.build_vllm(S=rows, W=w, next_rope=next_rope, fp8=fp8)
+            )
             for next_rope in (True, False)
         }
         self.fa = fa
         self.fused_launchers = {
             (next_rope, kind): k3.build(
-                k3.build_vllm(S=rows, W=w, next_rope=next_rope, attn=kind)
+                k3.build_vllm(S=rows, W=w, next_rope=next_rope, attn=kind, fp8=fp8)
             )
             for next_rope, kind in fused_kinds
         }
@@ -738,6 +799,7 @@ class _K3Bucket(_Bucket):
             mono.rank,
             g.stride(0),
             *a.replicas,
+            *a.scales,
             stream=torch.cuda.current_stream(),
         )
         return out["stream"], out["q"], out["g"]
@@ -760,9 +822,10 @@ class _K5Bucket(_Bucket):
         health: torch.Tensor,
         fa: _FusedAttention | None = None,
         fused_kinds: Sequence[str] = (),
+        fp8: bool = False,
     ) -> None:
         w = dims.world_size
-        key = k5.build_vllm(S=rows, W=w, next_rope=True)
+        key = k5.build_vllm(S=rows, W=w, next_rope=True, fp8=fp8)
         peer_bytes = k5.peer_layout(rows, w, key.bnd)[1]
         super().__init__(k5, peer_bytes, dims, device, group, health)
         self.bnd = key.bnd
@@ -774,7 +837,9 @@ class _K5Bucket(_Bucket):
         self.launch_m = k5m.build(k5m.build_vllm(S=rows, W=w))
         self.fa = fa
         self.fused_launch_a = {
-            kind: k5.build(k5.build_vllm(S=rows, W=w, next_rope=True, attn=kind))[0]
+            kind: k5.build(
+                k5.build_vllm(S=rows, W=w, next_rope=True, attn=kind, fp8=fp8)
+            )[0]
             for kind in fused_kinds
         }
         i32, f32, bf16 = torch.int32, torch.float32, torch.bfloat16
@@ -823,6 +888,7 @@ class _K5Bucket(_Bucket):
             g.stride(0),
             s_full,
             nrows,
+            *a.scales[:1],
             stream=cur,
         )
         self.launch_m(
@@ -860,15 +926,18 @@ class _K5Bucket(_Bucket):
             0,
             gather,
             nrows,
+            *a.scales[1:],
             stream=cur,
         )
         self.next_in = (self.sfull, 1) if self.bnd == 1 else (ts, int(self.bnd >= 2))
         return self.sfull[:nrows], q_out[:nrows], g_out[:nrows]
 
 
-def built_buckets(max_num_seqs: int) -> list[int]:
-    """The builds a server with `max_num_seqs` requests can use."""
-    max_rows = min(max_num_seqs, K5_ROWS[-1] // ROWS_PER_REQUEST) * ROWS_PER_REQUEST
+def built_buckets(max_num_seqs: int, fp8: bool = False) -> list[int]:
+    """The builds a server with `max_num_seqs` requests can use. With FP8 dense
+    weights, steps above the first HA + HB build run the stock FP8 layers."""
+    top = K5_ROWS[0] if fp8 else K5_ROWS[-1]
+    max_rows = min(max_num_seqs, top // ROWS_PER_REQUEST) * ROWS_PER_REQUEST
     return sorted(
         {
             b
@@ -894,6 +963,7 @@ class MuseSparkMono:
     ) -> None:
         self.rank = rank
         self.dims = dims
+        self.fp8 = dense_fp8(model)
         self.refresh_weights(model)
         self.health = HealthWords(
             "Muse Spark monokernel",
@@ -927,6 +997,7 @@ class MuseSparkMono:
                     self.health.rows[b],
                     fa,
                     k3_kinds,
+                    self.fp8,
                 )
             else:
                 self.buckets[b] = _K5Bucket(
@@ -939,6 +1010,7 @@ class MuseSparkMono:
                     self.health.rows[b],
                     fa,
                     sorted(set(layers.values())),
+                    self.fp8,
                 )
         self._validated: set[int] = set()
         self._fallbacks: set[str] = set()
@@ -948,10 +1020,16 @@ class MuseSparkMono:
 
     def refresh_weights(self, model: nn.Module) -> None:
         """Re-take the views, e.g. after a weight reload replaced parameters."""
-        self.weights = {
+        weights = {
             i: collect_layer_weights(model.layers, i, self.rank, self.dims)
             for i in range(FIRST_LAYER, LAST_LAYER + 1)
         }
+        if any(lw.fp8 != self.fp8 for lw in weights.values()):
+            raise RuntimeError(
+                "Muse Spark monokernel: a reload changed the qkv / pooler / "
+                "unpooler weight dtype (the builds read one dtype on every layer)"
+            )
+        self.weights = weights
 
     def _step_refusal(
         self, model: nn.Module, positions: torch.Tensor, x: Any
@@ -1017,11 +1095,18 @@ class MuseSparkMono:
             aux_hidden_states.append(norm_then_gated_residual(y))
         from ..model import norm_residual_then_norm  # model.py imports this package
 
-        attn = layers[FIRST_LAYER].self_attn
-        attn_input, stream = norm_residual_then_norm(
-            y, attn.pre_qkv_proj_norm, out_dtype=layers[FIRST_LAYER].default_dtype
-        )
-        qkv, _ = attn.qkv_proj(attn_input)
+        first = layers[FIRST_LAYER]
+        attn = first.self_attn
+        if fp8_dense.takes_fp8_input(attn.qkv_proj):
+            # The stock FP8 layer's input: the norm quantizes it.
+            xq, xs, stream = first._pre_attention_fp8(y)
+            dtype = attn.o_proj.weight.dtype
+            qkv, _ = attn.qkv_proj(fp8_dense.fp8_input(xq, xs, dtype))
+        else:
+            attn_input, stream = norm_residual_then_norm(
+                y, attn.pre_qkv_proj_norm, out_dtype=first.default_dtype
+            )
+            qkv, _ = attn.qkv_proj(attn_input)
         q, _, _, g = attn._qk_norm_rope_kv_insert(qkv, positions)
         o = attn.attn(q, None, None)
         self._validate(o, g, stream)
