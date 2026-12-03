@@ -1450,6 +1450,7 @@ class Gfx942FlyDslDecodeTopKKernel(
             dtype=torch.int32,
             device=logits.device,
         )
+        # FlyDSL compiles on first launch; AITER has no compile-only entry for it.
         rocm_aiter_ops.indexer_top_k_decode(
             logits, 1, seq_lens, indices, compile_key.topk_tokens
         )
