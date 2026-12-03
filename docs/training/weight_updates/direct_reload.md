@@ -23,9 +23,9 @@ those refusals; `VLLM_RELOAD_MODE=layerwise` turns it off.
 No layer is buffered and no tensor changes address, so captured CUDA graphs
 stay valid. Each update must send every weight.
 
-LoRA engines reload directly from the base model's checkpoint names. Models
-whose `load_weights` looks parameters up by name itself (e.g. DeepSeek-V2,
-gpt-oss, Llama 4) load LoRA-wrapped layers only under PEFT names
+LoRA engines reload directly from the base model's checkpoint names. Some
+models whose `load_weights` looks parameters up by name itself (e.g.
+DeepSeek-V2, Llama 4) load LoRA-wrapped layers only under PEFT names
 (`...base_layer.weight`).
 
 ## Online Quantization

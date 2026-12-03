@@ -442,7 +442,7 @@ REFIT_CASES = [
         "qwen3-lora",
         "bf16",
         "Qwen/Qwen3-0.6B",
-        engine=dict(enable_lora=True),
+        engine=dict(enable_lora=True, enable_lora_embedding_modules=True),
         marks=NIGHTLY,
     ),
     RefitCase("qwen3", "fp8-block", "inference-optimization/Qwen3-0.6B-FP8_BLOCK"),
