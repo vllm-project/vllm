@@ -639,6 +639,8 @@ class DeepseekV2Attention(nn.Module):
 
 
 class DeepseekV32IndexerCache(torch.nn.Module, AttentionLayerBase):
+    parallel_group = "indexer"
+
     def __init__(
         self, head_dim: int, dtype: torch.dtype, prefix: str, cache_config: CacheConfig
     ):

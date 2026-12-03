@@ -1746,6 +1746,9 @@ class ModelConfig:
         if (
             decode_context_parallel_size > prefill_context_parallel_size
             and not self.use_mla
+            # Each DCP group already shares one shard of the attention heads.
+            and parallel_config.for_group("attention").tensor_parallel_size
+            == tensor_parallel_size
         ):
             if decode_context_parallel_size % prefill_context_parallel_size != 0:
                 raise ValueError(
@@ -1978,7 +1981,10 @@ class ModelConfig:
         # the tensor parallel size. We will replicate the KV heads in the
         # case where the number of KV heads is smaller than the tensor
         # parallel size so each GPU has at least one KV head.
-        return max(1, total_num_kv_heads // parallel_config.tensor_parallel_size)
+        attention_parallel_config = parallel_config.for_group("attention")
+        return max(
+            1, total_num_kv_heads // attention_parallel_config.tensor_parallel_size
+        )
 
     def get_num_attention_heads(
         self,
@@ -1992,7 +1998,7 @@ class ModelConfig:
         """
         arch_config = arch_config or self.model_arch_config
         num_heads = arch_config.total_num_attention_heads
-        return num_heads // parallel_config.tensor_parallel_size
+        return num_heads // parallel_config.for_group("attention").tensor_parallel_size
 
     def get_num_experts(self) -> int:
         return self.model_arch_config.num_experts
