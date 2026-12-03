@@ -182,7 +182,6 @@ class AuxOutputSchedulerConnector:
             self._sent_hash_counts.setdefault(request_id, 0)
             request = requests[request_id]
             self._computed_from.setdefault(request_id, request.num_computed_tokens)
-            self._mark_mid_block_start(request)
             packed = self._take_new_hashes(
                 request, request.num_computed_tokens + num_tokens
             )
@@ -386,21 +385,6 @@ class AuxOutputSchedulerConnector:
             or any(maybe_convert_block_hash(k) in self._cpu_cached for k in keys[:-1])
         )
 
-    def _mark_mid_block_start(self, request: Request) -> None:
-        """The block a request starts computing inside has no rows here for its
-        earlier tokens. Mark it once its hash exists, before the scheduler can
-        cache it, unless retained rows cover it."""
-        computed_from = self._computed_from.get(request.request_id)
-        if computed_from is None:
-            return
-        index, offset = divmod(computed_from, self._block_size)
-        last = (index + 1) * (self._block_size // self._hash_block_size) - 1
-        if offset and last < len(request.block_hashes):
-            block_hash = request.block_hashes[last]
-            block = maybe_convert_block_hash(block_hash)
-            if block not in self._kv_cached:
-                self._rowless[block] = block_hash
-
     def _is_gpu_removal(self, event: KVCacheEvent) -> bool:
         return (
             isinstance(event, BlockRemoved)
@@ -456,7 +440,19 @@ class AuxOutputSchedulerConnector:
     ) -> np.ndarray | None:
         """Return the accepted R3 rows for one scheduled request."""
         request_id = request.request_id
-        self._mark_mid_block_start(request)
+        # The block this request started mid-block has no rows here. Its hash
+        # exists only once its last token is known; record the block before
+        # the scheduler can cache it.
+        computed_from = self._computed_from.get(request_id, 0)
+        index, offset = divmod(computed_from, self._block_size)
+        last = (index + 1) * (self._block_size // self._hash_block_size) - 1
+        if offset and self._sent_hash_counts[request_id] <= last < len(
+            request.block_hashes
+        ):
+            block_hash = request.block_hashes[last]
+            block = maybe_convert_block_hash(block_hash)
+            if block not in self._kv_cached:
+                self._rowless[block] = block_hash
         assert output is not None and request_id in output, (
             f"auxiliary output worker output is missing {request_id}"
         )
@@ -490,7 +486,6 @@ class AuxOutputSchedulerConnector:
                 request, request.num_computed_tokens
             )
             del self._sent_hash_counts[request_id]
-        self._mark_mid_block_start(request)
         computed_from = self._computed_from.pop(request_id, request.num_tokens)
         num_blocks = request.num_computed_tokens // self._block_size
         blocks = islice(self._kv_blocks(request.block_hashes), num_blocks)

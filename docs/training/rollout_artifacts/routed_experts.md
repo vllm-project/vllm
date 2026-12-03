@@ -107,7 +107,7 @@ Rows per token take `num_hidden_layers × num_experts_per_tok × itemsize` bytes
 - **Default (`max_bytes` unset).** One block of rows per KV block: the KV cache token capacity, logged at startup as `KV cache size: N tokens`, times the bytes per token, doubled when a KV connector is configured. The arena is anonymous memory, committed as rows are written.
 - **A smaller `max_bytes` does not save memory.** Rows of blocks in the GPU prefix cache are never evicted. When they outgrow `max_bytes`, the store copies its whole arena into one at least twice as large and logs a warning, a latency spike for the steps that wait on the store. The LRU drops only rows of blocks the scheduler no longer holds, so the rows of a session last as long as its KV does.
 - **Size the KV cache for the sessions.** Later turns hit only while `sessions per engine × average context ≤ KV cache token capacity`, with headroom for the peaks; past that, KV evicts and turns recompute whatever `max_bytes` is.
-- **Set `max_bytes` only with a KV offload tier larger than the GPU cache.** Use `(GPU KV tokens + offload tier tokens) × bytes per token × 1.25`, so rows stay for every block the tier can load back.
+- **Set `max_bytes` only with a KV offload tier larger than the GPU cache.** Use `(GPU KV tokens + offload tier tokens) × bytes per token × 1.25`, so rows stay for every block the tier can load back. The native CPU tier (`--kv-offloading-backend native`) needs no `max_bytes`: rows stay while the tier holds their blocks, and the store is sized for it.
 
 | Model | Bytes per token | Sessions × context per engine | Rows |
 | --- | --- | --- | --- |

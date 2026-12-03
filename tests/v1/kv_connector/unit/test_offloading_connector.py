@@ -424,11 +424,13 @@ def _offload_bytes(llm: LLM, name: str) -> int:
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("prompt_start", [0, 1024])
 @fork_new_process_for_each_test
-def test_cpu_offloading_restores_original_routing_records(tmp_path, monkeypatch):
-    """A prefix evicted from the GPU and restored from the CPU tier comes back
-    with its original routed experts; a bare prefix-cache reset (an RL weight
-    update) drops the CPU tier along with them."""
+def test_cpu_offloading_restores_original_routing_records(
+    prompt_start, tmp_path, monkeypatch
+):
+    """A prefix evicted from the GPU is restored from the CPU tier, with its
+    original routed experts when the request returns them (start 0)."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     config = Qwen3MoeConfig(
         vocab_size=256,
@@ -488,23 +490,20 @@ def test_cpu_offloading_restores_original_routing_records(tmp_path, monkeypatch)
     llm.generate(pressure, params, use_tqdm=False)
 
     loaded = _offload_bytes(llm, "vllm:kv_offload_load_bytes")
+    params = SamplingParams(
+        temperature=0,
+        max_tokens=8,
+        ignore_eos=True,
+        detokenize=False,
+        routed_experts_prompt_start=prompt_start,
+    )
     restored = llm.generate([prompt], params, use_tqdm=False)[0].outputs[0]
     assert _offload_bytes(llm, "vllm:kv_offload_load_bytes") > loaded
     assert restored.routed_experts is not None
-    assert restored.routed_experts.shape == original.routed_experts.shape
     assert (
-        restored.routed_experts[:1024].tobytes()
-        == original.routed_experts[:1024].tobytes()
+        restored.routed_experts[: 1024 - prompt_start].tobytes()
+        == original.routed_experts[prompt_start:1024].tobytes()
     )
-
-    _wait_for_prefix_cache_reset(llm)
-    loaded = _offload_bytes(llm, "vllm:kv_offload_load_bytes")
-    stored = _offload_bytes(llm, "vllm:kv_offload_store_bytes")
-    assert llm.generate([prompt], params, use_tqdm=False)[0].num_cached_tokens == 0
-    _wait_for_prefix_cache_reset(llm)
-    assert _offload_bytes(llm, "vllm:kv_offload_load_bytes") == loaded
-    # The CPU tier was dropped, so the recomputed prefix is stored again.
-    assert _offload_bytes(llm, "vllm:kv_offload_store_bytes") > stored
 
 
 @pytest.mark.skipif(

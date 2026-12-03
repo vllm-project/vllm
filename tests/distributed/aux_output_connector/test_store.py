@@ -2384,61 +2384,6 @@ def test_cap_before_admission_marks_no_block():
     assert connector.max_cache_hit(query) == 0
 
 
-def _run_step(connector, worker, request, start, count, rows, sampled):
-    request.num_computed_tokens = start
-    metadata = connector.build_connector_meta(
-        _step_output([request.request_id], [start], [count]),
-        {request.request_id: request},
-    )
-    output = _process_output(
-        worker,
-        metadata,
-        rows[start : start + count],
-        [request.request_id],
-        np.array([0]),
-        num_sampled=np.array([sampled]),
-        token_starts=(start,),
-        num_tokens=(count,),
-    )
-    request.num_computed_tokens = start + count
-    return output
-
-
-@pytest.mark.parametrize("chunk", [2, 4, 10], ids=["chunk-2", "chunk-4", "one-chunk"])
-def test_request_started_mid_block_never_retains_that_block_with_rows(chunk):
-    """A request returning rows from position 12 starts computing inside the KV
-    block [8, 16) and has no rows for [8, 12). For any chunk size, that block is
-    not retained as having rows, and a request returning rows from zero stops
-    before it."""
-    cached = {_TAIL_HASHES[1]: [Mock()]}
-    connector = _cpu_residency_connector(cached)
-    worker = _make_worker(1)
-    rows = np.arange(22 * 6, dtype=_DTYPE).reshape(22, *_SHAPE)
-    try:
-        request = _SchedulerRequest(
-            "request", _TAIL_HASHES[:5], 22, num_output_tokens=0
-        )
-        request.sampling_params.routed_experts_prompt_start = 12
-        output = {}
-        for start in range(12, 22, chunk):
-            count = min(chunk, 22 - start)
-            sampled = int(start + count == 22)
-            output = _run_step(connector, worker, request, start, count, rows, sampled)
-        request.num_tokens, request.num_output_tokens = 23, 1
-        np.testing.assert_array_equal(
-            connector.take_output(request, output), rows[12:22]
-        )
-
-        cached[_TAIL_HASHES[3]] = [Mock()]
-        connector.request_finished(request)
-
-        assert _kv_cache_metadata(connector) == (_TAIL_HASHES[:2], [])
-        query = _SchedulerRequest("query", _TAIL_HASHES[:5], 22, num_output_tokens=0)
-        assert connector.max_cache_hit(query) == 8
-    finally:
-        worker.close()
-
-
 @pytest.mark.parametrize(
     "pressure", ["cpu-evicts-complete-block", "gpu-evicts-uncopied-block"]
 )

@@ -3545,8 +3545,7 @@ class Scheduler(SchedulerInterface):
                 "which is not supported yet."
             )
 
-        # Routed experts are reset below; CPU KV must not outlive them.
-        if reset_connector or (reset_successful and self.aux_output_offloading):
+        if reset_connector:
             reset_successful = self.reset_connector_cache() and reset_successful
 
         if reset_successful and self.aux_output_connector is not None:
