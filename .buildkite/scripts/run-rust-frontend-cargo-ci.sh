@@ -124,17 +124,8 @@ run_tests() {
   log_section "Running cargo nextest"
   local status=0
   export GRAMMAR_REPLAY_TIMING=/tmp/grammar-replay-timing.log
-  # Wrap uv so the test's `uv run --script` leaves a timestamped debug trace.
-  local real_uv
-  real_uv="$(command -v uv)"
-  mkdir -p /tmp/probe-bin
-  cat > /tmp/probe-bin/uv <<WRAPPER
-#!/usr/bin/env bash
-echo "\$(date +%s.%N) uv \$*" >> /tmp/uv-trace.log
-RUST_LOG=uv=debug "$real_uv" "\$@" 2> >(while IFS= read -r line; do printf '%s %s\n' "\$(date +%s.%N)" "\$line"; done >> /tmp/uv-trace.log)
-WRAPPER
-  chmod +x /tmp/probe-bin/uv
-  export PATH="/tmp/probe-bin:$PATH"
+  # PROBE: keep the uv cache and script environments on tmpfs.
+  export UV_CACHE_DIR=/tmp/uv-cache
   date +%s.%N > "$GRAMMAR_REPLAY_TIMING"
   cargo nextest run \
     --manifest-path rust/Cargo.toml \
@@ -146,8 +137,6 @@ WRAPPER
   log_section "PROBE: grammar replay timing"
   cat "$GRAMMAR_REPLAY_TIMING"
   uptime
-  log_section "PROBE: uv trace"
-  cat /tmp/uv-trace.log || true
 
   log_section "PROBE: cold uv sync with a fresh uv cache (triton excluded)"
   local start=$SECONDS
