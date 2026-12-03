@@ -3162,15 +3162,19 @@ async fn kv_connector_rpc_targets_exactly_one_engine() {
             move |dealer, push| {
                 Box::pin(async move {
                     if engine_index == 1 {
-                        for reply in [Value::Binary(b"pong".to_vec()), Value::Nil] {
+                        for (reply, connector) in [
+                            (Value::Binary(b"pong".to_vec()), Value::from("B")),
+                            (Value::Nil, Value::Nil),
+                        ] {
                             let utility = recv_engine_message(dealer).await;
                             let payload = decode_value(&utility[1]);
                             let array = payload.as_array().expect("utility payload array");
                             assert_eq!(array[2], Value::from("kv_connector_rpc"));
-                            // The payload must reach Python as `bytes`.
+                            // The payload must reach Python as `bytes`, and an
+                            // absent connector as `None`.
                             assert_eq!(
                                 array[3],
-                                Value::Array(vec![Value::Binary(b"ping".to_vec())])
+                                Value::Array(vec![Value::Binary(b"ping".to_vec()), connector])
                             );
                             let call_id = array[1].as_u64().expect("call_id");
                             reply_utility(
@@ -3205,7 +3209,7 @@ async fn kv_connector_rpc_targets_exactly_one_engine() {
     let ping = bytes::Bytes::from_static(b"ping");
     let mut messages = Vec::new();
     for dp_rank in [None, Some(2), Some(u32::from(u16::MAX) + 1)] {
-        let error = client.kv_connector_rpc(ping.clone(), dp_rank).await.unwrap_err();
+        let error = client.kv_connector_rpc(ping.clone(), dp_rank, None).await.unwrap_err();
         assert!(
             matches!(error, Error::InvalidUtilityTarget { .. }),
             "{dp_rank:?}: {error:?}"
@@ -3223,10 +3227,13 @@ async fn kv_connector_rpc_targets_exactly_one_engine() {
     assert_eq!(client.pending_utility_call_count(), 0);
 
     assert_eq!(
-        client.kv_connector_rpc(ping.clone(), Some(1)).await.unwrap(),
+        client.kv_connector_rpc(ping.clone(), Some(1), Some("B")).await.unwrap(),
         Some(bytes::Bytes::from_static(b"pong"))
     );
-    assert_eq!(client.kv_connector_rpc(ping, Some(1)).await.unwrap(), None);
+    assert_eq!(
+        client.kv_connector_rpc(ping, Some(1), None).await.unwrap(),
+        None
+    );
     assert!(!client.is_sleeping().await.unwrap());
 
     for (shutdown_tx, engine_task) in engines {
