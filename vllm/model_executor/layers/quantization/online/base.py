@@ -59,7 +59,6 @@ from vllm.model_executor.layers.quantization.online.loading import (
     building_model,
     checkpoint_method,
     keeps_online_methods,
-    tries_checkpoint_methods,
 )
 from vllm.model_executor.layers.quantization.online.lut_b import (
     LutBOnlineMoEMethod,
@@ -519,9 +518,6 @@ class OnlineQuantizationConfig(QuantizationConfig):
             )
             assert issubclass(quant_method_cls, (OnlineMoEMethodBase, OnlineLinearBase))
             default = getattr(quant_method_cls, "activation_quant_key", None)
-            from vllm.config import get_current_vllm_config_or_none
-
-            config = get_current_vllm_config_or_none()
             if envs.VLLM_RELOAD_MODE == "direct" and not keeps_online_methods():
                 method = checkpoint_method(layer, quant_spec, default)
                 if method is None:
@@ -530,11 +526,13 @@ class OnlineQuantizationConfig(QuantizationConfig):
                         "VLLM_RELOAD_MODE=direct"
                     )
                 return method
+            from vllm.config import get_current_vllm_config_or_none
+
+            config = get_current_vllm_config_or_none()
             if (
                 building_model()  # whose build falls back to online methods
                 and config is not None
                 and config.quant_config is self
-                and tries_checkpoint_methods(config)
             ):
                 # direct reload quantizes on load through the checkpoint method;
                 # without one, the model is built again online (layerwise)

@@ -211,16 +211,10 @@ def build_quantized_on_load(
     try:
         model = build()
         if (reason := _unloadable_reason(model)) is None and load is not None:
-            if not any("_quantizing_loaders" in m.__dict__ for m in model.modules()):
-                load(model)  # nothing quantizes on load
-            else:
-                try:
-                    load(model)
-                    reason = _bypass_reason(model)
-                except Exception as e:
-                    reason = f"{type(e).__name__}: {e}"
-    except OnlineFallback as e:
-        reason = str(e)
+            load(model)
+            reason = _bypass_reason(model)
+    except Exception as e:  # e.g. `OnlineFallback`; the online build re-raises
+        reason = f"{type(e).__name__}: {e}"
     finally:
         _building.reset(token)
     if reason is None:

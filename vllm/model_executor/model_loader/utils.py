@@ -105,21 +105,17 @@ def initialize_model(
         # new-style model class
         from vllm.model_executor.layers.quantization.online.loading import (
             OnlineFallback,
-            build_quantized_on_load,
-            tries_checkpoint_methods,
+            building_model,
         )
 
-        def build() -> nn.Module:
-            # classes that load some weights around their loaders (also after a
-            # dummy start, where no load shows it)
-            if getattr(
-                model_class, "reloads_online_quant_layerwise", False
-            ) and tries_checkpoint_methods(vllm_config):
-                raise OnlineFallback(f"{model_class.__name__} loads around them")
-            return model_class(vllm_config=vllm_config, prefix=prefix)
-
+        # classes that load some weights around their loaders (also after a
+        # dummy start, where no load shows it) keep the online methods
+        if building_model() and getattr(
+            model_class, "reloads_online_quant_layerwise", False
+        ):
+            raise OnlineFallback(f"{model_class.__name__} loads around them")
         with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
-            model = build_quantized_on_load(build, vllm_config)
+            model = model_class(vllm_config=vllm_config, prefix=prefix)
             record_metadata_for_reloading(model)
             return model
 
