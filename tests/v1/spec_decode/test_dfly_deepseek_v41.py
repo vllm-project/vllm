@@ -16,8 +16,11 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda()
-    or not current_platform.is_device_capability_family(90),
-    reason="DeepSeek-V4.1 DFly2 on Hopper",
+    or not (
+        current_platform.is_device_capability_family(90)
+        or current_platform.is_device_capability_family(100)
+    ),
+    reason="DeepSeek-V4.1 DFly2 on Hopper or Blackwell",
 )
 
 
@@ -214,6 +217,8 @@ def test_b6_requires_five_proposals(checkpoint_configs):
 @torch.inference_mode()
 def test_split_context_attention_preserves_sparse_masks_and_empty_rows(batch, heads):
     """An emptied request must not read the previous request's scratch values."""
+    if heads < 64 and current_platform.is_device_capability_family(100):
+        pytest.skip("FlashMLA's SM100 sparse kernel takes 64 or 128 heads")
     from vllm.models.deepseek_v41.nvidia.ops.dfly import dfly_context_attention
     from vllm.v1.attention.ops.flashmla import flash_mla_sparse_fwd
 

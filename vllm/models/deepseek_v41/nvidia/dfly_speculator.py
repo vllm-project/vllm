@@ -16,6 +16,8 @@ from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.models.deepseek_v41.attention import DeepseekV4Attention
 from vllm.models.hy_v4.common.dfly_speculator import HYV4DFlySpeculator
+from vllm.platforms import current_platform
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
     get_target_lm_head,
@@ -232,6 +234,10 @@ class DeepseekV41DFlySpeculator(HYV4DFlySpeculator):
         config.kernel_config = copy(config.kernel_config)
         if config.kernel_config.moe_backend in MEGA_MOE_BACKENDS:
             config.kernel_config.moe_backend = "auto"
+        if current_platform.is_device_capability_family(100):
+            # DFlyAttention replaces the parent attention, but SM100's default
+            # mega attention cannot be built over the BF16 draft wq_b.
+            config.attention_config.backend = AttentionBackendEnum.FLASHMLA_SPARSE_DSV41
         parallel = config.parallel_config
         self._use_dp_head = (
             parallel.enable_expert_parallel

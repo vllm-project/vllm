@@ -142,7 +142,7 @@ class DFlyContext(nn.Module):
                 self.indices[:batch, : self.context_width],
                 sink,
             )
-        padded_heads = max(8, next_power_of_2(heads))
+        padded_heads = sink.shape[0]
         if heads != padded_heads:
             q = torch.nn.functional.pad(q, (0, 0, 0, padded_heads - heads))
         keys = self.indices[:batch]
@@ -206,7 +206,10 @@ class DFlyMLA(nn.Module):
             quant_config=config.quant_config if correction else None,
             prefix=f"{prefix}.wq_b",
         )
-        padded_heads = max(8, next_power_of_2(self.local_heads))
+        # FlashMLA's BF16 sparse kernel takes 8 to 128 heads on SM90, 64 or 128
+        # on SM100.
+        min_heads = 64 if current_platform.is_device_capability_family(100) else 8
+        padded_heads = max(min_heads, next_power_of_2(self.local_heads))
         self.attn_sink = make_attention_sink(padded_heads, torch.float32)
         self.wo_a = DeepseekV4GroupedWoA(
             hf.num_attention_heads * hf.head_dim // hf.o_groups,
