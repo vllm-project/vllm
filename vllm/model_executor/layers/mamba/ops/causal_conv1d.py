@@ -104,9 +104,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     # writes the row before conv_states.
     skip_padded_seq = conv_states_input_coord == pad_slot_id
     if HAS_NULL_BLOCK:  # noqa
-        skip_padded_seq = skip_padded_seq or (
-            conv_states_input_coord == null_block_id
-        )
+        skip_padded_seq = skip_padded_seq or (conv_states_input_coord == null_block_id)
     if skip_padded_seq:
         if launch_pdl:
             tl.extra.cuda.gdc_launch_dependents()

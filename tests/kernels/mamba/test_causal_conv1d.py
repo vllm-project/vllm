@@ -384,10 +384,10 @@ def test_causal_conv1d_varlen(
 def test_causal_conv1d_varlen_pad_slot_id_skips_sequence():
     """Regression test for #68412.
 
-    A sequence whose ``cache_indices`` entry equals ``pad_slot_id`` must be
+    A sequence whose `cache_indices` entry equals `pad_slot_id` must be
     skipped: the documented contract says such entries are not processed. A
     negative cache index otherwise forms an out-of-bounds state pointer that
-    reads and writes the row before ``conv_states``.
+    reads and writes the row before `conv_states`.
     """
     device = DEVICE
     torch.accelerator.empty_cache()
@@ -400,12 +400,7 @@ def test_causal_conv1d_varlen_pad_slot_id_skips_sequence():
     backing[0] = 1000
     conv_states = backing[1:]
 
-    x = (
-        torch.arange(1.0, 11.0, device=device)
-        .repeat(dim, 1)
-        .T.contiguous()
-        .T
-    )
+    x = torch.arange(1.0, 11.0, device=device).repeat(dim, 1).T.contiguous().T
     out = causal_conv1d_fn(
         x,
         torch.ones(dim, width, device=device),
@@ -421,11 +416,18 @@ def test_causal_conv1d_varlen_pad_slot_id_skips_sequence():
 
     # The guard row must be untouched by the out-of-bounds padded access.
     assert torch.all(backing[0] == 1000)
-    # The padded sequence is skipped: its output is left unwritten.
-    assert torch.all(out[:, :5] == 0)
-    # The real sequence is processed and produces finite convolution outputs.
-    assert torch.isfinite(out[:, 5:]).all()
-    assert not torch.all(out[:, 5:] == 0)
+    # The real sequence is processed: x = 6..10, all-ones weights, no initial
+    # state. The padded sequence's rows of `out` are not checked, since
+    # causal_conv1d_fn allocates `out` with torch.empty_like.
+    torch.testing.assert_close(
+        out[:, 5:],
+        torch.tensor([6.0, 13.0, 21.0, 30.0, 34.0], device=device).expand(dim, 5),
+    )
+    # Its final state holds the last width - 1 inputs.
+    torch.testing.assert_close(
+        conv_states[1],
+        torch.tensor([8.0, 9.0, 10.0], device=device).expand(dim, width - 1),
+    )
 
 
 @pytest.mark.parametrize("itype", [torch.bfloat16])
