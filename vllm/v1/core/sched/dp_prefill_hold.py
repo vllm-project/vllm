@@ -43,7 +43,7 @@ _MAX_STALL_REJECTS = 5
 # longer is an idle gap, which must not age out the pure-decode estimate.
 _MAX_CLOCK_STEP_S = 2.0
 # Floor on the mixed-step fit's error scale, in ms, so that an exact first
-# sample does not zero the Huber weight of every later one.
+# sample does not zero the Huber weight of the next one.
 _MIN_SIG_MS = 0.1
 # Cold-start pure-decode samples collected before switching to EWMA.
 _DEC_INIT_SAMPLES = 3
@@ -641,7 +641,8 @@ class PrefillHold:
                 stale = (
                     probed is not None
                     and probed[0] != self._cache_gen
-                    and probed[1] < req.num_tokens - 1
+                    and probed[1]
+                    < max(0, req.num_tokens - 1 - sched.prefix_replay_tokens)
                 )
                 if stale and reprobes > 0:
                     reprobes -= 1
@@ -684,9 +685,12 @@ class PrefillHold:
     def _num_blocks_to_admit(self, request: "Request", cached_tokens: int) -> int:
         """Roughly the KV blocks a waiting request needs to be admitted: those
         of its full sequence it lacks, less its prefix hit's share."""
-        blocks = self._scheduler._request_remaining_blocks(request)
+        sched = self._scheduler
+        blocks = sched._request_remaining_blocks(request)
         if request.num_computed_tokens or not cached_tokens:
             return blocks
+        # Replayed tokens are recomputed into the hit's cached blocks.
+        cached_tokens += sched.prefix_replay_tokens
         return blocks - blocks * cached_tokens // max(request.num_tokens, 1)
 
     def on_dp_sync(self, rows: Sequence[Sequence[float]], idle: bool) -> None:

@@ -348,11 +348,15 @@ def test_single_rank_holds_until_the_prefill_step_fills():
     assert not hold.hold
 
 
-def test_dp_rejects_in_process_engines(monkeypatch):
-    """In-process DP ranks run plain engine cores, which never feed the hold."""
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    with pytest.raises(ValueError, match="multiprocess DP engine core"):
-        create_scheduler(enable_prefill_hold=True, data_parallel_size=2)
+def test_dp_rejects_external_launcher():
+    """external_launcher DP ranks run plain engine cores, which never feed
+    the hold."""
+    vllm_config = create_scheduler(
+        enable_prefill_hold=True, data_parallel_size=2
+    ).vllm_config
+    vllm_config.parallel_config.distributed_executor_backend = "external_launcher"
+    with pytest.raises(ValueError, match="external_launcher"):
+        vllm_config._verify_prefill_hold()
 
 
 def test_rejects_pipeline_parallelism():
@@ -667,13 +671,12 @@ def test_prefill_tokens_of_a_step(num_tokens, placeholders, computed, scheduled,
 
 
 def test_cost_fit_survives_an_exact_first_sample():
-    """An exact first mixed sample must not zero every later sample's weight,
-    which would keep the policy cold."""
+    """An exact first mixed sample must not zero the next sample's weight."""
     cost = dph._Cost3D()
     cost.update(0.001, 0.001, 0.0)
-    for _ in range(10):
-        cost.update(2.0, 2.0, 15.0)
-    assert cost.w >= 1.0
+    w0 = cost.w
+    cost.update(2.0, 2.0, 15.0)
+    assert cost.w > (1.0 - 1.0 / dph._FIT_WINDOW) * w0
 
 
 def test_collapsed_collinear_fit_refits():

@@ -1366,17 +1366,17 @@ class VllmConfig:
                 "enable_prefill_hold with data parallelism "
                 "(data_parallel_size > 1) requires a MoE model."
             )
-        if self.parallel_config.data_parallel_size > 1 and (
-            self.parallel_config.distributed_executor_backend == "external_launcher"
-            or not envs.VLLM_ENABLE_V1_MULTIPROCESSING
+        if (
+            self.parallel_config.data_parallel_size > 1
+            and self.parallel_config.distributed_executor_backend
+            == "external_launcher"
         ):
-            # These run each DP rank in a plain engine core, which feeds the
-            # hold neither the other ranks' state nor its own.
+            # Each DP rank runs a plain engine core, which feeds the hold
+            # neither the other ranks' state nor its own.
             raise ValueError(
                 "enable_prefill_hold with data parallelism "
-                "(data_parallel_size > 1) requires the multiprocess DP engine "
-                "core; it is not supported with the external_launcher backend "
-                "or with VLLM_ENABLE_V1_MULTIPROCESSING=0."
+                "(data_parallel_size > 1) is not supported with the "
+                "external_launcher backend."
             )
         if self.parallel_config.pipeline_parallel_size > 1:
             raise ValueError(
