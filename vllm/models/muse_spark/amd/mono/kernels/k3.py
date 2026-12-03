@@ -1172,11 +1172,34 @@ def build(key: Build):
                 )
                 oks.append(ok)
                 dsts.append(buf + (m * AROW + 4 * sidx) // 2)
-        got = mb_poll(tag, health, specs, REGION_IDS["a"], batch=16, oks=oks)
-        for n in range_constexpr(len(specs)):
-            fx.ptr_store(
-                fx.Vector.from_elements([got[n][0], got[n][1]], fx.Int32), dsts[n]
+        # S = 16: two poll batches of 8 rows; the real rows fill from row 0, so
+        # the second batch is skipped when it holds none (its LDS rows only
+        # feed output columns that are never stored).
+        if const_expr(S == 16):
+            nreal = n1 if second else fit.select(n0 + n1, n0)
+            half = len(specs) // 2
+            got = mb_poll(
+                tag, health, specs[:half], REGION_IDS["a"], batch=16, oks=oks[:half]
             )
+            for n in range_constexpr(half):
+                fx.ptr_store(
+                    fx.Vector.from_elements([got[n][0], got[n][1]], fx.Int32), dsts[n]
+                )
+            if nreal > S // 2:
+                got2 = mb_poll(
+                    tag, health, specs[half:], REGION_IDS["a"], batch=16, oks=oks[half:]
+                )
+                for n in range_constexpr(half):
+                    fx.ptr_store(
+                        fx.Vector.from_elements([got2[n][0], got2[n][1]], fx.Int32),
+                        dsts[half + n],
+                    )
+        else:
+            got = mb_poll(tag, health, specs, REGION_IDS["a"], batch=16, oks=oks)
+            for n in range_constexpr(len(specs)):
+                fx.ptr_store(
+                    fx.Vector.from_elements([got[n][0], got[n][1]], fx.Int32), dsts[n]
+                )
 
     @traced
     def dn_switch(scratch, tag, health, rt, task, u0, u1, buf, tid):
