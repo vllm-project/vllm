@@ -639,3 +639,27 @@ class TestVllmMaxNSequences:
 
         with pytest.raises(VLLMValidationError, match="n must be at most 128"):
             SamplingParams(n=129)
+
+
+class TestVllmResponsesToolBudgets:
+    def test_defaults(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.delenv("VLLM_RESPONSES_MAX_TOOL_CALLS", raising=False)
+        monkeypatch.delenv("VLLM_RESPONSES_TOOL_CALL_TIMEOUT_S", raising=False)
+        monkeypatch.delenv("VLLM_RESPONSES_TOOL_TOTAL_TIMEOUT_S", raising=False)
+        if hasattr(envs.__getattr__, "cache_clear"):
+            envs.__getattr__.cache_clear()
+
+        assert envs.VLLM_RESPONSES_MAX_TOOL_CALLS == 64
+        assert envs.VLLM_RESPONSES_TOOL_CALL_TIMEOUT_S == 60.0
+        assert envs.VLLM_RESPONSES_TOOL_TOTAL_TIMEOUT_S == 300.0
+
+    def test_custom_values(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setenv("VLLM_RESPONSES_MAX_TOOL_CALLS", "12")
+        monkeypatch.setenv("VLLM_RESPONSES_TOOL_CALL_TIMEOUT_S", "15.5")
+        monkeypatch.setenv("VLLM_RESPONSES_TOOL_TOTAL_TIMEOUT_S", "45.0")
+        if hasattr(envs.__getattr__, "cache_clear"):
+            envs.__getattr__.cache_clear()
+
+        assert envs.VLLM_RESPONSES_MAX_TOOL_CALLS == 12
+        assert envs.VLLM_RESPONSES_TOOL_CALL_TIMEOUT_S == 15.5
+        assert envs.VLLM_RESPONSES_TOOL_TOTAL_TIMEOUT_S == 45.0

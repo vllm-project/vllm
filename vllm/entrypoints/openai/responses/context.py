@@ -638,8 +638,13 @@ class ParsableContext(ConversationContext):
                 logger.info(
                     "Cleaning up tool session for %s", tool_session._client_info
                 )
+                timeout_s = envs.VLLM_RESPONSES_TOOL_CALL_TIMEOUT_S
                 with contextlib.suppress(Exception):
-                    await tool_session.call_tool("cleanup_session", {})
+                    coro = tool_session.call_tool("cleanup_session", {})
+                    if timeout_s > 0:
+                        await asyncio.wait_for(coro, timeout=timeout_s)
+                    else:
+                        await coro
 
         await asyncio.gather(
             *(
@@ -1044,8 +1049,13 @@ class HarmonyContext(ConversationContext):
                 logger.info(
                     "Cleaning up tool session for %s", tool_session._client_info
                 )
+                timeout_s = envs.VLLM_RESPONSES_TOOL_CALL_TIMEOUT_S
                 with contextlib.suppress(Exception):
-                    await tool_session.call_tool("cleanup_session", {})
+                    coro = tool_session.call_tool("cleanup_session", {})
+                    if timeout_s > 0:
+                        await asyncio.wait_for(coro, timeout=timeout_s)
+                    else:
+                        await coro
 
         await asyncio.gather(
             *(

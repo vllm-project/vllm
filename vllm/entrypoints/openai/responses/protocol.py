@@ -65,6 +65,7 @@ from pydantic import (
     model_validator,
 )
 
+import vllm.envs as envs
 from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import (
     PRIORITY_MAX,
@@ -732,6 +733,28 @@ class ResponsesRequest(OpenAIBaseModel):
     @classmethod
     def _normalize_prompt_cache_retention(cls, value: object) -> object:
         return "in_memory" if value == "in-memory" else value
+
+    @field_validator("max_tool_calls")
+    @classmethod
+    def _validate_max_tool_calls(cls, value: int | None) -> int | None:
+        if value is None:
+            return None
+        if value < 0:
+            raise VLLMValidationError(
+                f"max_tool_calls must be non-negative, got {value}.",
+                parameter="max_tool_calls",
+                value=value,
+            )
+        server_max = max(0, envs.VLLM_RESPONSES_MAX_TOOL_CALLS)
+        if value > server_max:
+            raise VLLMValidationError(
+                f"max_tool_calls ({value}) exceeds the server limit of "
+                f"{server_max}. To increase this limit, set the "
+                "VLLM_RESPONSES_MAX_TOOL_CALLS environment variable.",
+                parameter="max_tool_calls",
+                value=value,
+            )
+        return value
 
     @field_validator("top_logprobs", mode="before")
     @classmethod

@@ -631,3 +631,20 @@ def test_loaded_tools_never_shadow_declared_names() -> None:
         ("function", "jira_search"),
         ("function", "gh__open_pr"),
     ]
+
+
+def test_max_tool_calls_budget_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm import envs
+
+    monkeypatch.setenv("VLLM_RESPONSES_MAX_TOOL_CALLS", "5")
+    if hasattr(envs.__getattr__, "cache_clear"):
+        envs.__getattr__.cache_clear()
+
+    assert ResponsesRequest(input="hi", max_tool_calls=None).max_tool_calls is None
+    assert ResponsesRequest(input="hi", max_tool_calls=5).max_tool_calls == 5
+
+    with pytest.raises(VLLMValidationError, match="non-negative"):
+        ResponsesRequest(input="hi", max_tool_calls=-1)
+
+    with pytest.raises(VLLMValidationError, match="VLLM_RESPONSES_MAX_TOOL_CALLS"):
+        ResponsesRequest(input="hi", max_tool_calls=6)
