@@ -951,6 +951,10 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     "Glm4vForConditionalGeneration": _HfExamplesInfo(
         "zai-org/GLM-4.1V-9B-Thinking",
         extras={"4.6V": "zai-org/GLM-4.6V-Flash"},
+        min_transformers_version="5.18.0",
+        transformers_version_reason={
+            "vllm": "The Transformers modeling backend needs 5.18.0 for video inputs"
+        },
     ),
     "Glm4vMoeForConditionalGeneration": _HfExamplesInfo("zai-org/GLM-4.5V"),
     "GlmOcrForConditionalGeneration": _HfExamplesInfo(

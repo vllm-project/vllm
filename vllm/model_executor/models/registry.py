@@ -422,9 +422,9 @@ _MULTIMODAL_MODELS = {
     ),
     "GlmAsrForConditionalGeneration": ("glmasr", "GlmAsrForConditionalGeneration"),
     "GLM4VForCausalLM": ("glm4v", "GLM4VForCausalLM"),
-    "Glm4vForConditionalGeneration": ("glm4_1v", "Glm4vForConditionalGeneration"),
+    "Glm4vForConditionalGeneration": ("transformers", "TransformersMultiModalForCausalLM"),
     "Glm4vMoeForConditionalGeneration": ("glm4_1v", "Glm4vMoeForConditionalGeneration"),
-    "GlmOcrForConditionalGeneration": ("glm_ocr", "GlmOcrForConditionalGeneration"),
+    "GlmOcrForConditionalGeneration": ("transformers", "TransformersMultiModalForCausalLM"),
     "Glm5NextForConditionalGeneration": (
         "vllm.models.glm5next",
         "Glm5NextForConditionalGeneration",
