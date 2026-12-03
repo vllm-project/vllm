@@ -9,6 +9,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_with::{DefaultOnNull, SerializeDisplay};
+use vllm_chat::ChatDocument;
 use vllm_engine_core_client::protocol::multimodal::MmModality;
 use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
 use vllm_llm::WeightVersionSpan;
@@ -20,7 +21,7 @@ use crate::routes::openai::utils::structured_outputs::ResponseFormat;
 use crate::routes::openai::utils::types::{
     ChatLogProbs, ChatMessage, ContentPart, FunctionCallResponse, PromptLogprobs, ReasoningEffort,
     StreamOptions, StreamResponseEnvelope, StringOrArray, Tool, ToolCall, ToolCallDelta,
-    ToolChoice, Usage, default_true, deserialize_request_top_k,
+    ToolChoice, Usage, VllmXargs, default_true, deserialize_request_top_k,
 };
 
 /// vLLM-compatible request type for the Chat Completions API.
@@ -207,7 +208,7 @@ pub struct ChatCompletionRequest {
     pub add_special_tokens: bool,
 
     /// Documents for RAG (retrieval-augmented generation)
-    pub documents: Option<Vec<Value>>,
+    pub documents: Option<Vec<ChatDocument>>,
 
     /// Jinja chat template override
     pub chat_template: Option<String>,
@@ -262,7 +263,7 @@ pub struct ChatCompletionRequest {
 
     /// Additional request parameters with string or numeric values for custom
     /// extensions
-    pub vllm_xargs: Option<HashMap<String, Value>>,
+    pub vllm_xargs: Option<VllmXargs>,
 
     /// Parameters for detecting repetitive N-gram patterns in output tokens
     pub repetition_detection: Option<RepetitionDetectionParams>,
