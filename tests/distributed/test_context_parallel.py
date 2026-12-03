@@ -21,9 +21,10 @@ from tests.models.utils import check_logprobs_close
 from tests.utils import (
     RemoteOpenAIServer,
     create_new_process_for_each_test,
+    large_gpu_mark,
     multi_gpu_test,
 )
-from vllm import SamplingParams, TokensPrompt
+from vllm import SamplingParams, TextPrompt, TokensPrompt
 from vllm.config.model import RunnerOption
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -333,6 +334,57 @@ def test_cp_generation(
         num_gpus_available,
         method="generate",
         is_multimodal=False,
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Kimi-VL PCP requires CUDA")
+@large_gpu_mark(min_gb=48)
+@multi_gpu_test(num_gpus=2)
+def test_kimi_vl_image_pcp_matches_unpartitioned(
+    vllm_runner, image_assets, monkeypatch
+):
+    """Compare generation when an image spans multiple prefill chunks."""
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    model = HF_EXAMPLE_MODELS.get_hf_info("KimiVLForConditionalGeneration").default
+    prompt = TextPrompt(
+        prompt=(
+            "<|im_user|>user<|im_middle|>"
+            "<|media_start|>image<|media_content|><|media_pad|><|media_end|>"
+            "What text is on the sign?"
+            "<|im_end|><|im_assistant|>assistant<|im_middle|>"
+        ),
+        multi_modal_data={"image": image_assets[0].pil_image.resize((560, 560))},
+    )
+    sampling = SamplingParams(temperature=0, max_tokens=8, logprobs=5)
+    max_num_batched_tokens = 128
+    results = []
+    for pcp_size in (1, 2):
+        with vllm_runner(
+            model,
+            trust_remote_code=True,
+            dtype="bfloat16",
+            prefill_context_parallel_size=pcp_size,
+            distributed_executor_backend="mp",
+            enforce_eager=True,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=False,
+            max_num_batched_tokens=max_num_batched_tokens,
+            max_num_seqs=1,
+        ) as runner:
+            output = runner.llm.generate(prompt, sampling)[0]
+            assert output.prompt_token_ids is not None
+            assert output.prompt_token_ids.count(163605) > max_num_batched_tokens
+            completion = output.outputs[0]
+            assert completion.token_ids
+            results.append(
+                (list(completion.token_ids), completion.text, completion.logprobs)
+            )
+
+    check_logprobs_close(
+        outputs_0_lst=[results[0]],
+        outputs_1_lst=[results[1]],
+        name_0="PCP1",
+        name_1="PCP2",
     )
 
 
