@@ -1527,25 +1527,12 @@ def test_direct_reload_keeps_lm_head_untied(vllm_runner, monkeypatch, tmp_path):
         assert llm.collective_rpc(_lm_head_state) == [(False, True)]
 
 
-def _reload_with_lora_expert_names(worker, base_layer_names: bool) -> None:
-    """Reload the checkpoint under PEFT (`base_layer`) or plain expert names."""
-
-    def lora_name(name: str) -> str:
-        parts = name.split(".")
-        if (
-            base_layer_names
-            and "experts" in parts[:-2]
-            and parts[parts.index("experts") + 1].isdigit()
-        ):
-            parts.insert(parts.index("experts") + 3, "base_layer")
-        return ".".join(parts)
-
+def _reload_checkpoint(worker) -> None:
+    """Reload the checkpoint under its own (plain) names, as a trainer sends."""
     path = Path(hf_api().snapshot_download(worker.vllm_config.model_config.model))
     files = sorted(str(f) for f in path.glob("*.safetensors"))
     weights = safetensors_weights_iterator(files, use_tqdm_on_load=False)
-    worker.reload_weights(
-        weights_iterator=((lora_name(name), weight) for name, weight in weights)
-    )
+    worker.reload_weights(weights_iterator=weights)
 
 
 @pytest.mark.skipif(
@@ -1591,11 +1578,7 @@ def test_reload_weights_with_lora_moe(vllm_runner, monkeypatch, reload_mode):
     ) as llm:
         before = [prompt_logprobs(llm, 0), prompt_logprobs(llm, 1)]
         assert before[0] != before[1]
-        llm.collective_rpc(
-            _reload_with_lora_expert_names,
-            # direct reload must take the plain names a trainer sends
-            kwargs={"base_layer_names": reload_mode == "layerwise"},
-        )
+        llm.collective_rpc(_reload_checkpoint)
         after = [prompt_logprobs(llm, 0), prompt_logprobs(llm, 2)]
     assert after == before
 
