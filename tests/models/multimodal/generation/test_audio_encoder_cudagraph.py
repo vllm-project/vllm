@@ -7,6 +7,7 @@ from functools import partial
 import pytest
 import torch
 
+from tests.v1.cudagraph.test_encoder_cudagraph import fireredasr2_token_len
 from vllm.assets.audio import AudioAsset
 from vllm.platforms import current_platform
 
@@ -68,12 +69,22 @@ def _fireredasr2_dummy_hf_overrides(hf_config):
     return hf_config
 
 
-def _fireredasr2_token_len(num_frames: int) -> int:
-    # As FireRedASR2FeatureExtractor: subsample the frame mask of the input
-    # padded by 6 frames twice, then halve (adapter), at least 1.
-    mask = torch.zeros(num_frames + 6)
-    mask[:num_frames] = 1
-    return max(1, int(mask[:-2:2][:-2:2].sum()) // 2)
+def _init_fireredasr2_audio_tower(worker):
+    # Dummy weights (uniform in +-1e-3) make the tower output nearly the
+    # adapter bias, whatever the input. Initialize the tower again in place
+    # (the graphs read the same storage): unit-variance matmuls, norms at
+    # weight 1 and bias 0.
+    from vllm.utils.torch_utils import set_random_seed
+
+    model = worker.model_runner.model
+    set_random_seed(0)
+    with torch.no_grad():
+        for module in (model.model.encoder, model.model.encoder_projector):
+            for name, param in module.named_parameters():
+                if param.dim() > 1:
+                    param.normal_(0.0, param[0].numel() ** -0.5)
+                else:
+                    param.fill_(1.0 if name.endswith("weight") else 0.0)
 
 
 def _check_fireredasr2_replay_and_fallback(worker, frame_lens, hits, misses):
@@ -89,11 +100,7 @@ def _check_fireredasr2_replay_and_fallback(worker, frame_lens, hits, misses):
     from vllm.utils.torch_utils import set_random_seed
 
     runner = worker.model_runner
-    manager = (
-        runner.model_state.encoder_runner.cudagraph_manager
-        if hasattr(runner, "model_state")
-        else runner.encoder_cudagraph_manager
-    )
+    manager = runner.model_state.encoder_runner.cudagraph_manager
     assert manager is not None and manager.is_captured()
     assert manager.config.capture_axes == (
         (8, 4, 2, 1),
@@ -102,21 +109,11 @@ def _check_fireredasr2_replay_and_fallback(worker, frame_lens, hits, misses):
     model = runner.model
     set_random_seed(0)
     with torch.inference_mode():
-        # Dummy weights (uniform in +-1e-3) make the tower output nearly the
-        # adapter bias, whatever the input. Initialize the tower again in
-        # place (the graphs read the same storage): unit-variance matmuls,
-        # norms at weight 1 and bias 0.
-        for module in (model.model.encoder, model.model.encoder_projector):
-            for name, param in module.named_parameters():
-                if param.dim() > 1:
-                    param.normal_(0.0, param[0].numel() ** -0.5)
-                else:
-                    param.fill_(1.0 if name.endswith("weight") else 0.0)
         features = [
             torch.randn(n, 80, device=runner.device, dtype=torch.bfloat16)
             for n in frame_lens
         ]
-        tokens = [_fireredasr2_token_len(n) for n in frame_lens]
+        tokens = [fireredasr2_token_len(n) for n in frame_lens]
         kwargs = {
             # The batched field stacks audios of the same length.
             "input_features": (
@@ -184,7 +181,8 @@ def test_fireredasr2_audio_encoder_cudagraph_replay_and_fallback(
         load_format="dummy",
         hf_overrides=_fireredasr2_dummy_hf_overrides,
     ) as vllm_model:
-        # One server for all batches: each starts from the stats it left.
+        vllm_model.llm.collective_rpc(_init_fireredasr2_audio_tower)
+        # Hits and misses are checked as deltas, so the batches share a server.
         for frame_lens, hits, misses in _FIREREDASR2_BATCHES:
             vllm_model.llm.collective_rpc(
                 partial(
