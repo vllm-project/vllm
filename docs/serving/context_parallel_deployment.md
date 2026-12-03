@@ -78,7 +78,7 @@ constraints described above.
 
 Some layers can use a TP or DCP size that differs from the rest of the model's. They belong to a parallelism group, whose size is set by appending the group's name to the flag: `-tp.<group> <size>` or `-dcp.<group> <size>` (`--tensor-parallel-size.<group>`, `--decode-context-parallel-size.<group>`).
 
-Groups are nested, and a group without a size of its own uses its parent's: the indexer follows `attention`, which follows the model-wide `-tp` / `-dcp` size. When a group flag is passed, the server logs each group's resolved sizes at startup under its full path, for example `attention.indexer: tp=4 dcp=4`.
+Groups are nested, and a group without a size of its own uses its parent's: the indexer follows `attention`, which follows the model-wide `-tp` / `-dcp` size. When a group flag is passed, the server logs each group's resolved sizes at startup under its full path, for example `attention.indexer: tp=4 dcp=4`. If no layer of the loaded model uses a group that was given a different size, such as `-dcp.indexer` on a model without an indexer, each worker logs a warning.
 
 | Group | Path | Layers | Example |
 | ----- | ---- | ------ | ------- |

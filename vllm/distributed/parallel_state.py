@@ -1613,6 +1613,8 @@ _TP: GroupCoordinator | None = None
 # model. Groups of one size share theirs.
 _TP_BY_PARALLEL_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
 _DCP_BY_PARALLEL_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
+# Those of them that a layer has asked for.
+_QUERIED_GROUPS: set[GroupCoordinator] = set()
 
 
 def _group_of_size(
@@ -1624,7 +1626,23 @@ def _group_of_size(
 def get_tp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordinator:
     """The TP group of the layers in `parallel_group`, by default the model's."""
     assert _TP is not None, "tensor model parallel group is not initialized"
-    return _TP_BY_PARALLEL_GROUP.get(parallel_group, _TP)
+    group = _TP_BY_PARALLEL_GROUP.get(parallel_group)
+    if group is None:
+        return _TP
+    _QUERIED_GROUPS.add(group)
+    return group
+
+
+def warn_unqueried_parallel_groups() -> None:
+    """Warn about each parallelism group sized unlike the rest of the model
+    that no layer of the model has asked for."""
+    groups = {*_TP_BY_PARALLEL_GROUP.values(), *_DCP_BY_PARALLEL_GROUP.values()}
+    for group in groups - _QUERIED_GROUPS:
+        logger.warning(
+            "No layer of the model uses the parallelism group %s; its size has "
+            "no effect.",
+            group.unique_name.partition(":")[0],
+        )
 
 
 _ETP: GroupCoordinator | None = None
@@ -1659,7 +1677,11 @@ _DCP: GroupCoordinator | None = None
 def get_dcp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordinator:
     """The DCP group of the layers in `parallel_group`, by default the model's."""
     assert _DCP is not None, "decode context model parallel group is not initialized"
-    return _DCP_BY_PARALLEL_GROUP.get(parallel_group, _DCP)
+    group = _DCP_BY_PARALLEL_GROUP.get(parallel_group)
+    if group is None:
+        return _DCP
+    _QUERIED_GROUPS.add(group)
+    return group
 
 
 def get_max_dcp_group() -> GroupCoordinator:
@@ -2629,6 +2651,7 @@ def destroy_model_parallel():
         for group in set(groups.values()):
             group.destroy()
         groups.clear()
+    _QUERIED_GROUPS.clear()
 
     global _PCP
     if _PCP:

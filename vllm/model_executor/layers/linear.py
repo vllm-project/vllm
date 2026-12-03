@@ -679,6 +679,11 @@ class DCPGroupColumnParallelLinear(ColumnParallelLinear):
         rank = get_tensor_model_parallel_rank()
         world_size = get_tensor_model_parallel_world_size()
         self.group_size = max(dcp_world_size, 1)
+        # A smaller attention TP group is the one this layer shards over.
+        assert get_tp_group(ParallelGroup.ATTENTION).world_size in (
+            world_size,
+            world_size // self.group_size,
+        )
         self.qrep_active = self.group_size > 1
         self.rank_in_group = rank % self.group_size
         super().__init__(
