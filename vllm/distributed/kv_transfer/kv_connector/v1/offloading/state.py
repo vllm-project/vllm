@@ -11,7 +11,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.kv_cache_utils import is_mamba_align_group
+from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
 from vllm.v1.core.single_type_kv_cache_manager import (
     SingleTypeKVCacheManager,
     SlidingWindowManager,
@@ -24,6 +24,7 @@ from vllm.v1.kv_offload.base import (
     RequestOffloadingContext,
     make_offload_key,
 )
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
@@ -77,14 +78,16 @@ def resolve_mamba_align_size(
     """Scan all KV cache groups in *spec* and return the single mamba alignment
     size, or None if no group requires mamba alignment.
 
-    For Mamba groups in "align" cache mode the hit window must be
-    rounded down to a multiple of the offloaded chunk size. Asserts that all
-    such groups agree on the same value.
+    For Mamba groups with prefix caching the hit window must be rounded down
+    to a multiple of the offloaded chunk size. Asserts that all such groups
+    agree on the same value.
     """
     mamba_align_size: int | None = None
     for group in spec.config.groups:
         tokens_per_block = group.tokens_per_block
-        if is_mamba_align_group(kv_cache_config.kv_cache_groups[group.group_id]):
+        if is_mamba_prefix_caching_group(
+            kv_cache_config.kv_cache_groups[group.group_id]
+        ):
             tokens_per_chunk = tokens_per_block * spec.blocks_per_chunk
             assert mamba_align_size is None or mamba_align_size == tokens_per_chunk
             mamba_align_size = tokens_per_chunk
@@ -175,7 +178,7 @@ class SchedulerOffloadConfig(NamedTuple):
                     block_size=kv_cache_group.block_size,
                     manager_config=kv_cache_group.manager_config,
                     kv_event_group_spec=get_offloading_event_group_spec(kv_cache_group),
-                    requires_cow_source=is_mamba_align_group(kv_cache_group),
+                    requires_cow_source=is_mamba_prefix_caching_group(kv_cache_group),
                 )
             )
         kv_group_configs = tuple(kv_group_configs_list)
@@ -279,6 +282,9 @@ class RequestOffloadState:
     # Fine-grained token boundary selected beyond the last complete offload
     # chunk. It is consumed when the corresponding load is scheduled.
     partial_tail_boundary: int | None = None
+    # The last walk's full-attention hit boundary, so a refused commit can
+    # still pin the junction for the recompute.
+    junction_boundary: int | None = None
     # Loaded attention keys cover their token positions. Recurrent state
     # supports the whole reused external prefix.
     load_key_ranges: list[tuple[int, int, OffloadKey]] = field(default_factory=list)
@@ -287,6 +293,9 @@ class RequestOffloadState:
     # A load for this request failed; all its later lookups, including after
     # preemption, skip the offloaded cache so a faulting load is not retried.
     load_failed: bool = False
+    # Sources returned by the commit, kept for
+    # get_external_cache_hit_sources().
+    load_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.group_states = tuple(

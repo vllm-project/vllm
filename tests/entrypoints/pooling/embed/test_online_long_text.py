@@ -4,7 +4,7 @@
 
 This test suite validates vLLM's automatic chunking functionality for handling
 text inputs that exceed the model's maximum token length, specifically targeting
-the vllm-project/multilingual-e5-small model (max token length: 512).
+the vllm/multilingual-e5-small model (max token length: 512).
 """
 
 import random
@@ -196,7 +196,7 @@ def _generate_random_text(word_count: int) -> str:
     return " ".join(result)
 
 
-MODEL_NAME = "vllm-project/multilingual-e5-small"
+MODEL_NAME = "vllm/multilingual-e5-small"
 DTYPE = "bfloat16"
 
 # Test text: Generate text with approximately 1500 words to exceed 1024 tokens
@@ -480,3 +480,19 @@ async def test_pooling_endpoint_with_chunked_processing(
         torch.tensor(embeddings.data[0].embedding),
         atol=1e-6,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_name", [MODEL_NAME])
+async def test_truncate_prompt_tokens_above_max_model_len(
+    client_with_chunked_processing: openai.AsyncOpenAI, model_name: str
+):
+    """With chunked processing, truncation is bounded by max_embed_len rather
+    than max_model_len, as it already is for truncate_prompt_tokens=-1."""
+    embedding_response = await client_with_chunked_processing.embeddings.create(
+        model=model_name,
+        input=[LONG_TEXT_1500_WORDS],
+        extra_body={"truncate_prompt_tokens": 600},
+    )
+
+    assert embedding_response.usage.prompt_tokens == 600
