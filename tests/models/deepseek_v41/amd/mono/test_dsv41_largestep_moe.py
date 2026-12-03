@@ -16,13 +16,13 @@ bit. The vLLM MoE against the same reference, on the same weights, is in
 `tests/models/test_dsv41_mono_numerics.py::test_largestep_hook_matches_moe`
 (it needs the layer, so 4 GPUs).
 
-    pytest -s tests/kernels/models/amd/test_dsv41_largestep_moe.py
+    pytest -s tests/models/deepseek_v41/amd/mono/test_dsv41_largestep_moe.py
 """
 
 import pytest
 import torch
 
-from tests.kernels.models.amd import dsv41_largestep_reference as R
+from tests.models.deepseek_v41.amd.mono import dsv41_largestep_reference as R
 from vllm.platforms import current_platform
 
 E, TOPK, HID = R.EXPERTS, R.TOPK, R.HIDDEN

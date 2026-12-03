@@ -942,7 +942,7 @@ def _check_largestep_hook(rank: int, tp: int, device, rows: int, image: bool) ->
     load (the gfx942 copies of the routed experts, `mono942`, then the hook).
     Three implementations of the same layer on the same input:
 
-    - ref: `tests/kernels/models/amd/dsv41_largestep_reference.py`, torch only,
+    - ref: `tests/models/deepseek_v41/amd/mono/dsv41_largestep_reference.py`, torch only,
       float64, no activation quantization, the exact weight values;
     - stock: `DeepseekV4MoE.forward`, vLLM's a16w4 MoE (the layer has no hook);
     - block: this PR's `LargeStepHook.forward`.
@@ -964,7 +964,7 @@ def _check_largestep_hook(rank: int, tp: int, device, rows: int, image: bool) ->
     below LS_BLOCK_RTOL. The block quantizes x and the intermediate to MXFP8 (as the
     mono decode layer does), stock keeps them in bf16, so the block is further
     from the float64 reference than stock by design; both errors are printed."""
-    from tests.kernels.models.amd import dsv41_largestep_reference as R
+    from tests.models.deepseek_v41.amd.mono import dsv41_largestep_reference as R
     from vllm.config import set_current_vllm_config
     from vllm.distributed import tensor_model_parallel_all_reduce
     from vllm.engine.arg_utils import EngineArgs
