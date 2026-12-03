@@ -226,6 +226,16 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_connector_output(connector_output)
 
+    def register_finished_decode_checkpoint(
+        self,
+        request: "Request",
+        checkpoints: list[tuple[int, int, int]],
+    ) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.register_finished_decode_checkpoint(
+            request, checkpoints
+        )
+
     def request_finished(
         self,
         request: "Request",

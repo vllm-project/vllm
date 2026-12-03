@@ -972,6 +972,21 @@ class KVCacheManager:
                 )
         return offloads
 
+    def finished_decode_checkpoints(
+        self, request: Request
+    ) -> list[tuple[int, int, int]]:
+        """Decode checkpoints a finishing request still owns.
+
+        Called before its blocks return to the pool. Only managers with a
+        decode-resume block contribute.
+        """
+        checkpoints: list[tuple[int, int, int]] = []
+        for mgr in self.coordinator.single_type_managers:
+            checkpoint = mgr.finished_decode_checkpoint(request)
+            if checkpoint is not None:
+                checkpoints.append(checkpoint)
+        return checkpoints
+
     def finalize_partial_tail_offloads(
         self, request: Request
     ) -> list[tuple[int, int, int]]:
