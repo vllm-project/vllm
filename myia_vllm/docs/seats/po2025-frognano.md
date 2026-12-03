@@ -33,6 +33,25 @@ Sampling par défaut = celui du bras mesuré (`temperature 1.0, top_p 0.95, top_
 Capacité mesurée : 43,6 tok/s mono-flux, 273,9 à N=8, TTFT 1,07 s, VRAM 14 457 MiB max,
 78 °C, KV 150 440 tokens à gpu-util 0,85, 0 coupé.
 
+### Suite du 03/12 (après la bascule) — trois faits à connaître
+
+- **Le moteur en service est le boot de 06:27:57Z, pas celui que la migration avait lancé.** Le journal
+  `commit-pressure` note un **3ᵉ redémarrage de la VM WSL à 06:28:46Z** (les deux premiers : 01:03:47Z,
+  01:58:48Z), pendant le boot de la migration ; les conteneurs sont revenus seuls (`unless-stopped`).
+  VÉRIFIÉ sur le conteneur : `StartedAt 06:27:17Z`, boot **2 min 39 s** (`Application startup
+  complete` 06:30:36Z, poids 4,48 Gio en 40,4 s, `init engine` 113,9 s), **KV 150 175 tokens** —
+  identique au premier boot —, **0 erreur**, puis générations réelles. **Piège de lecture** : les lignes du
+  boot de la migration (06:16-06:20Z) ne sont plus dans `docker logs`, seul le boot de 06:27 y figure ;
+  ne pas en conclure que le premier boot n'a pas eu lieu. `RestartCount=0` ne prouve rien après un
+  redémarrage de moteur.
+- **Drafter MTP : piste fermée, ce n'est pas un paramètre.** L'implémentation servie (= PR amont
+  [vllm#64832](https://github.com/vllm-project/vllm/pull/64832), toujours ouverte) **lève `ValueError`
+  dès que `speculative_config` est renseigné** (`sensenova_loop.py:194-206`) et saute les poids `mtp.` ;
+  la fiche modèle annonce le MTP **sans réglage de lancement** ; le checkpoint local n'a pas `mtp/`.
+  Détail et conditions de réouverture : mémoire `reference-sensenova-mtp-drafter-status`.
+- **Cron vigie ramené à 8 h** (décision user du 30/10) : il tournait à 5 h parce que le texte de
+  `.claude/commands/vigie.md` portait encore l'ancienne cadence ; les deux sont alignés.
+
 ## Identité
 
 - **Ce siège** (clone `D:\dev\vllm`, branche de travail `po2025/frognano-seat`)
