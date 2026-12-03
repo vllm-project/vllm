@@ -1331,8 +1331,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_USE_AITER": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER", "False").lower() in ("true", "1")
     ),
-    # Use the split-KV MFMA decode kernel for head_size 512 GQA 8Q/2KV
-    # full-attention layers on gfx942 pure-decode batches (default: false).
+    # Use the split-KV MFMA decode kernel for head_size 512 GQA 8Q/2KV,
+    # block-size-16 full-attention layers on gfx942 pure-decode batches
+    # (default: false).
     "VLLM_ROCM_USE_HD512_MFMA_DECODE": lambda: (
         os.getenv("VLLM_ROCM_USE_HD512_MFMA_DECODE", "False").lower() in ("true", "1")
     ),
