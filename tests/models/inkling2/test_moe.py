@@ -24,6 +24,7 @@ if not (
     )
 
 import vllm.models.inkling2.nvidia.ops.moe_sm120 as moe_sm120  # noqa: E402
+from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry  # noqa: E402
 from vllm.models.inkling2.nvidia.ops import use_sm100_kernels  # noqa: E402
 from vllm.models.inkling2.nvidia.ops.block_scales import (  # noqa: E402
     shuffle_rows,
@@ -545,6 +546,26 @@ def test_linear_k_groups_fp32(tokens: int, hidden: int):
     out = linear_k_groups(x, w)
     assert out.dtype == torch.float32
     torch.testing.assert_close(out, x.double() @ w.double().T, check_dtype=False)
+
+
+@pytest.mark.skipif(_is_rocm, reason="JIT warmup of the NVIDIA linear kernels")
+@pytest.mark.parametrize("hidden", [960, 6208])
+def test_linear_k_groups_warmup_covers_row_counts(monkeypatch, hidden: int):
+    """After JIT warmup, no row count below the TMA threshold compiles a kernel."""
+    from vllm.models.inkling2.nvidia.ops.linear import warm_linear_k_groups
+
+    registry = JitWarmupRegistry(vllm_config=None)
+    with registry.activate():
+        warm_linear_k_groups(320, hidden)
+    registry.warmup()
+
+    def fail_compile(**kwargs):
+        pytest.fail(f"Compiled after warmup: {kwargs['fn'].name}")
+
+    monkeypatch.setattr(triton.knobs.runtime, "jit_post_compile_hook", fail_compile)
+    w = torch.zeros(320, hidden, device="cuda", dtype=torch.bfloat16)
+    for tokens in (1, 2, 16, 17, 128, 129, 256, 257, 2047):
+        linear_k_groups(w.new_zeros(tokens, hidden), w)
 
 
 def _moe_reference(
