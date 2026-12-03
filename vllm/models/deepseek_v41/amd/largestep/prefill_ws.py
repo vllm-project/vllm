@@ -31,7 +31,6 @@ the stock routed MoE: 1K rows 0.76x, 4K 0.64x, 16K 0.74x of its time.
 
 import functools
 import os
-import weakref
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -842,7 +841,9 @@ class PrefillWsHook:
     `largestep.moe.LargeStepHook`."""
 
     def __init__(self, layer, moe_layer, tp: int, max_rows: int, device):
-        self._layer = weakref.ref(layer)
+        # The layer keeps no reference to this hook's owner: `takes` decides from
+        # the step's shape alone, unlike the large-step hook, which also reads
+        # the layer's attention metadata.
         self.max_rows = max_rows
         self.block = PrefillWsMoE(
             moe_layer.experts.routed_experts, tp, max_rows, device
