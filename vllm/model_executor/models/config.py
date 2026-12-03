@@ -1366,6 +1366,24 @@ class MiniMaxM3SparseForConditionalGenerationConfig(MiniMaxM3SparseConfig):
             )
 
 
+class NemotronShortcutConfig(VerifyAndUpdateConfig):
+    """Default Nemotron Shortcut EP to `allgather_reducescatter`."""
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        parallel_config = vllm_config.parallel_config
+        if (
+            parallel_config._all2all_backend_auto_one_sided
+            and parallel_config.all2all_backend == "flashinfer_nvlink_one_sided"
+        ):
+            logger.info_once(
+                "Nemotron Shortcut requires every EP rank to see every token, "
+                "including with NVFP4 experts. Using 'allgather_reducescatter' "
+                "for all2all_backend='auto'."
+            )
+            parallel_config.all2all_backend = "allgather_reducescatter"
+
+
 class NemotronHForCausalLMConfig(VerifyAndUpdateConfig):
     DEFAULT_MAMBA_SSM_CACHE_DTYPE: "MambaDType" = "float32"
     """Only `float32` is known to have no accuracy issues by default."""
@@ -1916,6 +1934,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "MistralLarge4ForCausalLM": MistralLarge4ForCausalLM,
     "MuseGlimmerForCausalLM": MuseGlimmerAttentionConfig,
     "MuseGlimmerForConditionalGeneration": MuseGlimmerAttentionConfig,
+    "Nemotron4ForConditionalGeneration": NemotronShortcutConfig,
     "NemotronHForCausalLM": NemotronHForCausalLMConfig,
     "NemotronHPuzzleForCausalLM": NemotronHForCausalLMConfig,
     "NemotronH_Nano_VL_V2": NemotronHNanoVLV2Config,
