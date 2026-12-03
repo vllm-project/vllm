@@ -324,11 +324,58 @@ def _unsupported_moe(layer: "DeepseekV4DecoderLayer", vllm_config) -> str | None
         # The gfx942 kernels read their own copies of the experts. They are
         # made from the loaded tensors before vLLM's MoE backend converts
         # them (_capture_plain_experts), and moe_copies checks those tensors.
-        # So the backend matters on gfx950 only.
+        # So the backend matters on gfx950 only. The weights themselves do:
+        # the copies are MXFP4 with E8M0 scales, and the block quantizes its
+        # activations to MXFP8. A checkpoint whose experts are in another
+        # format, or whose activation key asks for another format, would
+        # otherwise be read with the wrong scales and give wrong numbers
+        # instead of failing at load.
+        why = _other_expert_format(experts)
+        if why is not None:
+            return why
         return None
     backend = getattr(experts.quant_method, "mxfp4_backend", None)
     if backend != Mxfp4MoeBackend.AITER_MXFP4_BF16:
         return f"needs the AITER_MXFP4_BF16 MoE backend, not {backend}"
+    return None
+
+
+def _other_expert_format(experts) -> str | None:
+    """Why this rank's routed experts are not the MXFP4 weights the gfx942
+    kernels copy, or None.
+
+    The copies are made from the checkpoint's MXFP4 expert tensors with E8M0
+    scales (`weights942.moe_copies`), and the block quantizes its activations
+    to MXFP8 itself. A checkpoint whose experts come in another format, such
+    as the Quark PTPC-FP8, MXFP4 or NVFP4 ones, or whose MoE activation key
+    asks for another format, would be read with the wrong weights or scales
+    and give wrong numbers rather than fail. So the method must be vLLM's
+    MXFP4 MoE method for this deployment, and the activation key, when the
+    checkpoint names one, MXFP8."""
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+
+    qm = getattr(experts, "quant_method", None)
+    # Every MoE method names its weight format here: vLLM's MXFP4 one says
+    # "mxfp4", Quark's say "fp8", "int4", "nvfp4" and so on.
+    weight_dtype = getattr(qm, "weight_dtype", None)
+    if weight_dtype != "mxfp4":
+        return (
+            "needs the checkpoint's MXFP4 routed experts, not "
+            f"{weight_dtype!r} experts ({type(qm).__name__})"
+        )
+    act_key = getattr(qm, "activation_key", None)
+    if act_key is not None and act_key != kMxfp8Dynamic:
+        from vllm.model_executor.layers.quantization.utils.quant_utils import (
+            kMxfp4Dynamic,
+        )
+
+        name = "MXFP4" if act_key == kMxfp4Dynamic else "another format"
+        return (
+            "needs an MXFP8 MoE activation, the kernels quantize activations "
+            f"to MXFP8 themselves, not {name}"
+        )
     return None
 
 
