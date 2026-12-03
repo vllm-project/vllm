@@ -129,12 +129,14 @@ class EmbeddingCache:
             entry = self._entries.get(key)
             if entry is None:
                 self._reserved_missing_blocks -= blocks
-            elif entry._pin_count >= 0:
-                # Unpin whenever the entry is ready or was ready before a
-                # reset staled it: a stale entry never re-enters the ready
-                # path, so this is the only release for its admission pin.
-                # A stale in-flight entry (pin -1) holds no admission pin and
-                # carries no missing-block charge to return.
+            elif entry.ready:
+                # Only a live ready entry carries this reservation's
+                # admission pin (taken at reserve time or at mark_ready).
+                # A stale entry never does: the scheduler releases every
+                # admission claim before the cache stales its entries, so a
+                # reservation on a stale entry was acquired after the reset
+                # and never pinned. Its physical pins belong to in-flight
+                # loads and are released by their own completion paths.
                 self._unpin(key, entry)
 
     def get(self, key: str) -> CacheEntry | None:
@@ -312,6 +314,12 @@ class EmbeddingCache:
         Queued events are discarded and none are reported for the dropped
         entries: the scheduler publishes `AllECCleared` for the same reset, and
         a pre-reset event published after it would announce a stale entry.
+
+        Callers must release every admission claim before resetting (the
+        scheduler does): `release_reservation` only unpins a live ready entry,
+        so a reservation that survives into a stale entry must be one acquired
+        after the reset, which never pinned and must not release the physical
+        pin an in-flight load still holds.
         """
         with self._lock:
             self._events.clear()

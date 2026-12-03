@@ -1159,34 +1159,38 @@ def _producer_sched(monkeypatch):
     )
 
 
-def test_reset_release_path_frees_stale_admission_pins():
-    # A stale entry never re-enters the ready path, so releasing its
-    # reservation is the only way its admission pin comes off.
+def test_pre_reset_claim_release_lets_reset_free_the_entry():
+    # The scheduler releases every admission claim before staling the cache:
+    # the release unpins the live ready entry onto the free list, and the
+    # reset frees it from there. A stale entry carries no admission pin, so
+    # no release path exists for one (see the post-reset reservation tests).
     cache = _reset_cache()
     assert cache.alloc("k", 4) is not None
     cache.mark_ready("k")
     assert cache.reserve({"k": 4})
-    cache.reset()
-    staled = cache.get("k")
-    assert staled is not None and staled.stale
+    pinned = cache.get("k")
+    assert pinned is not None and pinned._pin_count == 1
     cache.release_reservation("k")
+    entry = cache.get("k")
+    assert entry is not None and entry.ready  # back on the free list
+    cache.reset()
     assert cache.get("k") is None
     assert len(cache._free_blocks) == 8
     assert cache._reserved_missing_blocks == 0
     assert not cache._reservations
 
 
-def test_reset_with_shared_hash_releases_the_single_admission_pin_once():
+def test_shared_hash_releases_its_single_admission_pin_before_reset():
     cache = _reset_cache()
     cache.alloc("k", 4)
     cache.mark_ready("k")
     assert cache.reserve({"k": 4})
     assert cache.reserve({"k": 4})
-    cache.reset()
-    cache.release_reservation("k")
+    cache.release_reservation("k")  # shared ref: the pin stays
     entry = cache.get("k")
     assert entry is not None and entry._pin_count == 1
-    cache.release_reservation("k")
+    cache.release_reservation("k")  # last ref: unpin -> free list
+    cache.reset()
     assert cache.get("k") is None
     assert len(cache._free_blocks) == 8
     assert cache._reserved_missing_blocks == 0
@@ -1198,10 +1202,12 @@ def test_reset_keeps_load_pinned_entry_until_the_load_releases():
     cache.mark_ready("k")
     assert cache.reserve({"k": 4})  # admission pin
     cache.pin("k")  # a load pin, as pin_if_ready takes
-    cache.reset()
-    cache.release_reservation("k")
+    cache.release_reservation("k")  # pre-reset: admission off, load holds
     entry = cache.get("k")
-    assert entry is not None and entry._pin_count == 1 and entry.stale
+    assert entry is not None and entry._pin_count == 1
+    cache.reset()
+    staled = cache.get("k")
+    assert staled is not None and staled._pin_count == 1 and staled.stale
     assert len(cache._free_blocks) == 4  # blocks not reused while held
     cache.unpin("k")
     assert cache.get("k") is None
@@ -1252,17 +1258,19 @@ def test_stale_removal_paths_agree_on_reservation_accounting():
     cache.reset()
     cache.mark_ready("k")
     assert cache._reserved_missing_blocks == 4
-    # Path B: last unpin of a stale ready entry; the reservation is deleted
-    # before the unpin drops the entry, so no phantom charge appears.
+    # Path B: last unpin of a stale entry with a post-reset reservation
+    # outstanding. That reservation never acquired a pin, and the drop
+    # restores its missing-block charge exactly once.
     cache = _reset_cache()
     cache.alloc("k", 4)
     cache.mark_ready("k")
-    cache.reserve({"k": 4})  # admission pin
     cache.pin("k")  # load pin
     cache.reset()
-    cache.unpin("k")  # load release: still held by the admission pin
-    cache.release_reservation("k")
+    cache.reserve({"k": 4})  # post-reset reservation: no pin, no charge
+    cache.unpin("k")  # load release: 1 -> 0, stale -> drop, restore +4
     assert cache.get("k") is None
+    assert cache._reserved_missing_blocks == 4
+    cache.release_reservation("k")
     assert cache._reserved_missing_blocks == 0
     # Path C: discard of a staled in-flight fill (e.g. the READ failed).
     cache = _reset_cache()
@@ -1286,6 +1294,79 @@ def test_reset_suppresses_events_for_stale_settlements():
     cache.mark_ready("j")  # stale completion: no ECStored, charge restored
     assert cache.take_events() == []
     assert cache._reserved_missing_blocks == 2
+
+
+def test_post_reset_reservation_cancel_keeps_the_foreign_load_pin():
+    # A reservation acquired after the reset never pinned the stale entry;
+    # cancelling it must not release the load's physical pin, or the entry
+    # would be dropped and its blocks reused while the H2D copy is still
+    # in flight.
+    cache = _reset_cache()
+    cache.alloc("k", 4)
+    cache.mark_ready("k")
+    cache.pin("k")  # H2D/load pin, as pin_if_ready takes
+    cache.reset()
+    assert cache.reserve({"k": 4})  # post-reset: no admission pin
+    cache.release_reservation("k")  # cancel before the load settles
+    entry = cache.get("k")
+    assert entry is not None and entry._pin_count == 1  # load pin intact
+    assert len(cache._free_blocks) == 4  # blocks still physically owned
+    cache.unpin("k")  # the actual H2D completion
+    assert cache.get("k") is None
+    assert len(cache._free_blocks) == 8
+    assert cache._reserved_missing_blocks == 0
+    assert not cache._reservations
+
+
+def test_post_reset_reservation_settlement_then_cancel_returns_charge():
+    cache = _reset_cache()
+    cache.alloc("k", 4)
+    cache.mark_ready("k")
+    cache.pin("k")  # load pin
+    cache.reset()
+    assert cache.reserve({"k": 4})  # post-reset, no charge yet
+    cache.unpin("k")  # H2D settles: stale drop restores the charge
+    assert cache.get("k") is None
+    assert cache._reserved_missing_blocks == 4
+    cache.release_reservation("k")  # cancel after settlement
+    assert cache._reserved_missing_blocks == 0
+    assert not cache._reservations
+
+
+def test_multiple_post_reset_owners_share_a_stale_hash():
+    cache = _reset_cache()
+    cache.alloc("k", 4)
+    cache.mark_ready("k")
+    cache.pin("k")  # load pin
+    cache.reset()
+    assert cache.reserve({"k": 4})  # owner 1
+    assert cache.reserve({"k": 4})  # owner 2, shared
+    cache.release_reservation("k")  # owner 1 cancels: refs 2 -> 1
+    cache.release_reservation("k")  # owner 2 cancels: last ref, stale entry
+    entry = cache.get("k")
+    assert entry is not None and entry._pin_count == 1  # load pin intact
+    cache.unpin("k")  # H2D settles: no reservation outstanding, no charge
+    assert cache.get("k") is None
+    assert cache._reserved_missing_blocks == 0
+    assert len(cache._free_blocks) == 8
+
+
+def test_second_reset_with_outstanding_post_reset_reservation():
+    cache = _reset_cache()
+    cache.alloc("k", 4)
+    cache.mark_ready("k")
+    cache.pin("k")  # load pin
+    cache.reset()
+    assert cache.reserve({"k": 4})  # post-reset reservation
+    cache.reset()  # a second reset; the scheduler releases the claim first
+    cache.release_reservation("k")
+    entry = cache.get("k")
+    assert entry is not None and entry._pin_count == 1  # load pin intact
+    cache.unpin("k")
+    assert cache.get("k") is None
+    assert cache._reserved_missing_blocks == 0
+    assert not cache._reservations
+    assert len(cache._free_blocks) == 8
 
 
 def test_scheduler_reset_releases_claims_waiters_and_held_entries(
