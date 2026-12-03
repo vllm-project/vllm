@@ -60,8 +60,6 @@ class HYV4FlashMLASparseImpl(FlashMLASparseImpl):
 
     # ShardQ computes every head for each rank's token slice.
     supports_shardq: ClassVar[bool] = True
-    # Not validated with HiSparse's host-backed prefill path.
-    supports_shardq_with_hisparse: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -447,10 +445,16 @@ class HYV4FlashMLASparseImpl(FlashMLASparseImpl):
                 *_, q_padded, _, _ = current_workspace_manager().get_simultaneous(
                     *self.workspace_specs
                 )
-                q_padded = q_padded[:num_tokens]
+                q_padded = q_padded[:num_tokens, :padded_num_heads]
                 q_padded[:, actual_num_heads:].zero_()
             q_padded[:, :actual_num_heads, :] = q
             q = q_padded
+        if out is not None and out.shape[1] > q.shape[1]:
+            # The padded kernel needs a contiguous out; a wider workspace is
+            # only scratch here, so use its leading elements.
+            out = out.view(-1)[: q.shape[0] * q.shape[1] * out.shape[-1]].view(
+                q.shape[0], q.shape[1], -1
+            )
 
         topk_indices = topk_indices.view(num_tokens, 1, -1)
         output, _, lse = flash_mla_sparse_fwd(

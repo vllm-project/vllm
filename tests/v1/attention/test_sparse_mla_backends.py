@@ -5650,10 +5650,14 @@ def test_fp8_separate_prefill_route_uses_is_shardq_local(is_shardq_local, monkey
         assert torch.all(compact_out == 3)
 
 
-def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(workspace_init):
+@pytest.mark.parametrize("hy_v4_sinks", [False, True])
+def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(
+    workspace_init, hy_v4_sinks
+):
     """A non-ShardQ HiSparse step must not consume the full ShardQ workspace
     width. Run the same 16-head call with 64- and 128-head workspaces and
-    compare the results."""
+    compare the results, also through HY V4's sink-aware kernel wrapper."""
+    from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseImpl
     from vllm.v1.attention.ops import flashmla
 
     supported, reason = flashmla.is_flashmla_sparse_supported()
@@ -5667,10 +5671,14 @@ def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(workspace_init):
     q_head_size = 576
     device = torch.device("cuda")
 
-    impl = object.__new__(FlashMLASparseImpl)
+    impl = object.__new__(HYV4FlashMLASparseImpl if hy_v4_sinks else FlashMLASparseImpl)
     impl.prefill_padding = 64
     impl.softmax_scale = 0.1
     impl._sm_count = 128  # 16 tokens <= 128 forces the padding branch
+    if hy_v4_sinks:
+        impl.sinks = torch.linspace(-1, 1, local_heads, device=device)
+        impl._sinks_full = None
+        impl._decode_rows = 0
     impl.workspace_specs = [
         ((num_tokens, 128, q_head_size), torch.bfloat16),
         ((num_tokens, padded_heads, head_dim), torch.bfloat16),

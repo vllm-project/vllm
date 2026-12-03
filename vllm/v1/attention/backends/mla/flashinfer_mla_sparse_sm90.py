@@ -740,7 +740,6 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
 
 class FlashInferMLASparseSM90Impl(SparseMLACommonImpl[FlashInferMLASparseSM90Metadata]):
     supports_shardq: ClassVar[bool] = True
-    supports_shardq_with_hisparse: ClassVar[bool] = True
     use_index_group_remap: Callable[[], bool] | None = None
 
     def __init__(

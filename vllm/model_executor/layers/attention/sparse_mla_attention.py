@@ -934,8 +934,6 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
     # Whether forward_mqa also runs a DCP ShardQ step's gathered context
     # (kv_gathered metadata) and is validated.
     supports_dcp_shardq: ClassVar[bool] = False
-    # Whether forward_mqa can run ShardQ metadata on a host-backed cache.
-    supports_shardq_with_hisparse: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -1027,10 +1025,6 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         self.use_shardq = (
             self.supports_shardq
             and vllm_config.attention_config.sparse_mla_shard_q
-            and (
-                vllm_config.attention_config.hisparse_config is None
-                or self.supports_shardq_with_hisparse
-            )
             and parallel_config.tensor_parallel_size > 1
             and (
                 dcp_size == 1
