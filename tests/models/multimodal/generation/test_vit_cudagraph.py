@@ -508,6 +508,25 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         needs_video_metadata=True,
         marks=[pytest.mark.core_model],
     ),
+    "diffusion_gemma": VitCudagraphTestConfig(
+        model="google/diffusiongemma-26B-A4B-it",
+        image_prompt=gemma3_chat_template("<|image|>\nWhat is in this image?"),
+        video_prompt=gemma3_chat_template(
+            "<|video|>\nDescribe this video in one sentence."
+        ),
+        compilation_config_overrides={
+            "encoder_cudagraph_token_budgets": [1120],
+        },
+        needs_video_metadata=True,
+        vllm_runner_kwargs={
+            "load_format": "dummy",
+            "hf_overrides": partial(
+                dummy_hf_overrides,
+                model_arch="DiffusionGemmaForBlockDiffusion",
+            ),
+        },
+        marks=[pytest.mark.core_model],
+    ),
     "minicpmv_25": VitCudagraphTestConfig(
         model="openbmb/MiniCPM-Llama3-V-2_5",
         modalities=["image"],
