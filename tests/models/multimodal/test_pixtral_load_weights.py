@@ -362,3 +362,13 @@ def test_unmapped_pixtral_weight_is_rejected(dist_init, checkpoint_name: str) ->
     weight = torch.randn(4, 4)
     with pytest.raises(ValueError, match="Unrecognized Pixtral checkpoint weight"):
         model.load_weights([(checkpoint_name, weight)])
+
+
+@pytest.mark.core_model
+def test_hf_vision_qk_weight_with_odd_head_dim_is_rejected(dist_init) -> None:
+    model = _build_model()
+    # 2D q_proj.weight whose rows do not form an even head dim.
+    weight = torch.randn(_VISION_HEADS * 5, _VISION_HIDDEN)
+    name = "vision_tower.transformer.layers.0.attention.q_proj.weight"
+    with pytest.raises(ValueError, match="Cannot invert HF RoPE layout"):
+        model.load_weights([(name, weight)])
