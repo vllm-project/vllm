@@ -48,8 +48,9 @@ PAIR = 8  # a mailbox (value, tag) pair
 COPIES = 8
 # Tuned, from this many rows at widths ending in a partial token tile: wo_a's
 # ready flags a (task, token tile), wo_b taking a tile once every task
-# published it (18 / 24 rows measured a loss).
+# published it (TP2: 18 / 24 rows measured a loss; TP4: 24 a gain, 18 a loss).
 ARDY_MIN_S = 30
+ARDY_MIN_S_TP4 = 20
 
 
 def flag_stride(n: int) -> int:
@@ -67,10 +68,11 @@ def on_copy(copy, i):
     return i if isinstance(copy, int) and copy == 0 else copy + i
 
 
-def ardy_tiles(s: int, tuned: bool = False) -> int:
+def ardy_tiles(s: int, tuned: bool = False, tp: int = 2) -> int:
     """Token tiles wo_a publishes ready flags for (1: one flag a task)."""
     nt = len(token_tiles(s))
-    return nt if tuned and nt > 1 and s >= ARDY_MIN_S and s % TILE != 0 else 1
+    min_s = ARDY_MIN_S_TP4 if tp == 4 else ARDY_MIN_S
+    return nt if tuned and nt > 1 and s >= min_s and s % TILE != 0 else 1
 
 
 def cdiv(a, b):
@@ -192,7 +194,7 @@ def back_scratch(s: int, d: Dims, start: int = 0, tuned: bool = False) -> dict:
     )  # back.chunk_keys
     nchunk = cdiv(KEYS, ck)
     crdy = s * d.heads // 8
-    ardy = (COPIES * ardy_tiles(s, True) if tuned else 1) * d.woa_tasks
+    ardy = (COPIES * ardy_tiles(s, True, d.tp) if tuned else 1) * d.woa_tasks
     return byte_layout(
         [
             ("part", s * nchunk * d.heads * HEAD_DIM * 2),  # bf16 partials

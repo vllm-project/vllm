@@ -38,7 +38,7 @@ from .layer import (
     build_mono_k1,
     build_mono_k2,
     build_mono_k2k1,
-    peer_half_bytes,
+    peer_alloc_bytes,
     scratch_bytes,
 )
 from .stages.dims import Dims as MoeDims
@@ -257,7 +257,7 @@ class DSV41MonoLayer:
         if self.merge_widths:
             self._k1_sets.append(self._k1_set(dev))
             self._out_sets = [self._new_outs(MAX_TOKENS, dev) for _ in range(2)]
-        self.peer = PeerBuffer(2 * peer_half_bytes(tp), group, rank, tp, dev)
+        self.peer = PeerBuffer(peer_alloc_bytes(tp), group, rank, tp, dev)
         self.peer.bytes.zero_()
         self._qk_scale = (
             torch.tensor([HEAD_DIM**-0.5 * _LOG2E], dtype=torch.float32)

@@ -27,10 +27,12 @@ import math
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import T
 
+from vllm.models.deepseek_v41.amd.mono.common.mx import udiv, umod
 from vllm.models.deepseek_v41.amd.mono.common.ops import (
     batched_rounds,
     bf2_f32,
@@ -48,7 +50,7 @@ from vllm.models.deepseek_v41.amd.mono.common.ops import (
     traced,
 )
 from vllm.models.deepseek_v41.amd.mono.common.plan import THREADS, WAVES, pair_layout
-from vllm.models.deepseek_v41.amd.mono.common.sync import preg
+from vllm.models.deepseek_v41.amd.mono.common.sync import dense_poll, preg
 from vllm.models.deepseek_v41.amd.mono.stages.gemv import (
     ld_bf,
     ld_f32,
@@ -90,6 +92,18 @@ def attn_peer_bytes(tokens: int, tp: int) -> int:
 
 def attn_region_pair(src, t, s, col):
     return (src * s + t) * (HIDDEN // 2) + col // 2
+
+
+def dense_pair(src, t, s, col):
+    """Word of a tag-free region (`common.sync.dense_put`): `[source
+    rank][16-column group][token][8 words]`, so the 8 lanes of a wo_b / down
+    task and the next tokens' lanes push 512 B of contiguous lines."""
+    return (
+        src * s * (HIDDEN // 2)
+        + udiv(col, 16) * (s * 8)
+        + t * 8
+        + udiv(umod(col, 16), 2)
+    )
 
 
 def fma(a, b, c):
@@ -271,6 +285,7 @@ def stage_reduce_slice(c, task, reduce=True):
     n = s * COLS // QUAD
     assert n <= THREADS
     fused = c.get("fused")
+    dense = c.get("dense_own")
     fs = []
     for i in range_constexpr(-(-MIX * KT // THREADS)):
         e = fx.min(tid + THREADS * i, MIX * KT - 1)
@@ -296,12 +311,22 @@ def stage_reduce_slice(c, task, reduce=True):
         prev = ld_vec(a["pre_in"], t * HC, 4, True)
         if const_expr(reduce):
             if tid < n:
-                own = preg(c["sym"], 0, "attn")
-                ws = [
-                    (own, attn_region_pair(src, t, s, col), 2)
-                    for src in range(c["d"].tp)
-                ]
-                reduce_slice_quad(c, task, t, col, c["poll"](ws), rw, cmv, postv, prev)
+                if const_expr(dense is not None):
+                    ws = dense_poll(
+                        [
+                            (dense, dense_pair(src, t, s, col), 2)
+                            for src in range(c["d"].tp)
+                        ]
+                    )
+                else:
+                    own = preg(c["sym"], 0, "attn")
+                    ws = c["poll"](
+                        [
+                            (own, attn_region_pair(src, t, s, col), 2)
+                            for src in range(c["d"].tp)
+                        ]
+                    )
+                reduce_slice_quad(c, task, t, col, ws, rw, cmv, postv, prev)
         else:
             # K1: the owed post's sublayer output is the caller's ``pend`` row
             pw = ld_vec(a["pend"], (t * HIDDEN + col) // 2, 2)
@@ -450,6 +475,30 @@ def _col(v, lane, q):
     return lane_f32(v, 8 + 4 * q + (lane - 8) % 4)
 
 
+def _perm(v, ctrl):
+    x = v.bitcast(fx.Int32)
+    return fx.Int32(update_dpp_i32(x, x, ctrl, 0xF, 0xF, False)).bitcast(fx.Float32)
+
+
+def _rows(v, lane, dpp):
+    """The four elements of this lane's comb row, in the sum's order. `dpp`: the
+    comb on lanes 0..15 at lane 4 r + c, a row's elements lanes ^ 1 / 2 / 3, read by
+    DPP (VALU latency) instead of ds_bpermute round trips. Each sum's two pairs are
+    those of the lane-gather form with the operands of an add swapped: bit-exact."""
+    if const_expr(dpp):
+        return [v, _perm(v, 0xB1), _perm(v, 0x4E), _perm(v, 0x1B)]
+    return [_row(v, lane, q) for q in range(4)]
+
+
+def _cols(v, lane, dpp):
+    """`_rows` for the column: lanes ^ 4 / 8 / 12 (row_ror 4 / 8 / 12)."""
+    if const_expr(dpp):
+        r4, r8, r12 = _perm(v, 0x124), _perm(v, 0x128), _perm(v, 0x12C)
+        even = (lane % 8) < 4
+        return [v, even.select(r12, r4), r8, even.select(r4, r12)]
+    return [_col(v, lane, q) for q in range(4)]
+
+
 @traced
 def stage_gate(c, t):
     """Token t's 160 slices, in slice order, -> post / comb / next pre."""
@@ -458,6 +507,7 @@ def stage_gate(c, t):
     a = c["args"]
     groups = SLICES // GATE_BLOCK  # 20
     fmix = c.get("fmix")
+    dpp = c.get("gate_dpp", False)
     if tid < groups * PART:
         g = tid // PART
         j = tid % PART
@@ -505,24 +555,28 @@ def stage_gate(c, t):
                     t * HC + lane - HC,
                 )
         cv = fma(v, sc[2], base)
-        row = [_row(cv, lane, q) for q in range(4)]
+        if const_expr(dpp):
+            cv = lane_f32(cv, lane % 16 + 8)
+        row = _rows(cv, lane, dpp)
         # Triton's exp: exp2 of (x - max) log2(e)
         m = fx.max(fx.max(row[0], row[1]), fx.max(row[2], row[3]))
         cv = hw_exp2((cv - m) * fx.Float32(LOG2E))
         # fast_dividef is x rcp(y); its first "+ eps" contracts into the fma
-        row = [_row(cv, lane, q) for q in range(4)]
+        row = _rows(cv, lane, dpp)
         cv = fma(cv, hw_rcp((row[0] + row[1]) + (row[2] + row[3])), fx.Float32(HC_EPS))
-        col = [_col(cv, lane, q) for q in range(4)]
+        col = _cols(cv, lane, dpp)
         cv = cv * hw_rcp(((col[0] + col[1]) + (col[2] + col[3])) + fx.Float32(HC_EPS))
         for _ in range_constexpr(SINKHORN - 1):
-            row = [_row(cv, lane, q) for q in range(4)]
+            row = _rows(cv, lane, dpp)
             cv = cv * hw_rcp(
                 ((row[0] + row[1]) + (row[2] + row[3])) + fx.Float32(HC_EPS)
             )
-            col = [_col(cv, lane, q) for q in range(4)]
+            col = _cols(cv, lane, dpp)
             cv = cv * hw_rcp(
                 ((col[0] + col[1]) + (col[2] + col[3])) + fx.Float32(HC_EPS)
             )
+        if const_expr(dpp):
+            cv = lane_f32(cv, (lane + 8) % 16)
         if (lane >= 2 * HC) & (lane < MIX):
             bo.buffer_store(cv, rsrc(a["comb_out"]), t * HC * HC + lane - 2 * HC)
         if const_expr(fmix is not None):

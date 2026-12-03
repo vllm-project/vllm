@@ -104,7 +104,13 @@ from vllm.models.deepseek_v41.amd.mono.common.plan import (
     first_task,
     pair_layout,
 )
-from vllm.models.deepseek_v41.amd.mono.common.sync import preg, publish, sreg
+from vllm.models.deepseek_v41.amd.mono.common.sync import (
+    dense_poll,
+    dense_put,
+    preg,
+    publish,
+    sreg,
+)
 from vllm.models.deepseek_v41.amd.mono.stages import moe_plan as mplan
 from vllm.models.deepseek_v41.amd.mono.stages.dims import UG_PART
 
@@ -136,7 +142,11 @@ from vllm.models.deepseek_v41.amd.mono.stages.router import (
     router_weight_loads,
     router_x_loads,
 )
-from vllm.models.deepseek_v41.amd.mono.stages.seam import HIDDEN, attn_peer_bytes
+from vllm.models.deepseek_v41.amd.mono.stages.seam import (
+    HIDDEN,
+    attn_peer_bytes,
+    dense_pair,
+)
 
 # a pick tile is a token tile's MFMA N: ``gather_x8r`` fills one from the other
 assert mplan.TILE == TILE
@@ -245,6 +255,9 @@ def scratch_layout(key: MoeBuild) -> dict[str, tuple[int, int]]:
         # each two-task CTA's own tile by its rank (``dsh_offload``)
         pairs["sdx"] = DSH_UNITS * tokens * ROWS
         pairs["dpb"] = DOWN_TASKS - BLOCKS
+    if rs.tp4_tuned and rs.router_groups[0] > 1:
+        # the FFN seam's normed rows as tagged bf16 pairs (``stage_router``)
+        pairs["xtag"] = tokens * HIDDEN // 2
     return pair_layout(pairs.items())
 
 
@@ -368,6 +381,8 @@ def put_mxfp8_group_vllm(c, words_mb, codes_mb, t, g, v, amax):
 def router_task_weights(c, task):
     """`stage_router`'s weight operands of task `task`: loads only, issued
     before the x wait (the gate weight needs nothing of this step)."""
+    if const_expr("router_wvs" in c):
+        return c["router_wvs"]
     experts = c["rs"].experts
     per_group = experts // ROWS * ROUTER_PARTS
     tile, part = task % per_group // ROUTER_PARTS, task % ROUTER_PARTS
@@ -405,7 +420,13 @@ def stage_router(c, task, wvs=None):
     ]
     if const_expr(wvs is None):
         wvs = router_weight_loads(a["gate_w"], tile, part, lane, wave, CM_NT)
-    xs = [router_x_loads(a["x"], part, n, lane, wave, c["x_cm"], t0) for t0, n in tiles]
+    tagged = None
+    if const_expr("xtag" in c):
+        tagged = (c["poll"], c["xtag"])
+    xs = [
+        router_x_loads(a["x"], part, n, lane, wave, c["x_cm"], t0, tagged)
+        for t0, n in tiles
+    ]
     for (t0, n), xvs in zip(tiles, xs):
         router_tile_mfma(wvs, xvs, lane, wave, red)
         gpu.barrier()
@@ -2164,6 +2185,7 @@ def down_combine(c, task, j, t0, n):
     (`down_shared`), the sum pushed to every rank."""
     s, tid, d, tab = c["S"], c["tid"], c["d"], c["tab"]
     topk, tuned = c["rs"].topk, c["rs"].tuned
+    dense = "dense_own" in c
     if tid < ROWS * n:
         r = umod(tid, ROWS, tuned)
         tl = udiv(tid, ROWS, tuned)
@@ -2189,9 +2211,14 @@ def down_combine(c, task, j, t0, n):
         v0 = fx.ptr_load(c["pair"] + (tl * ROWS + 2 * rp))
         v1 = fx.ptr_load(c["pair"] + (tl * ROWS + 2 * rp + 1))
         col = task * ROWS + 2 * rp
-        for p in range_constexpr(d.tp):
-            dst = preg(c["peer_addr"](p), c["ffn_off"], "ffn")
-            c["put_bf"](dst, 2 * region_pair(c["rank"], t, s, col), [v0, v1])
+        if const_expr(dense):
+            w = bf16_pair(v0, v1).bitcast(fx.Int32)
+            for p in range_constexpr(d.tp):
+                dense_put(c["dense_peers"][p], dense_pair(c["rank"], t, s, col), [w])
+        else:
+            for p in range_constexpr(d.tp):
+                dst = preg(c["peer_addr"](p), c["ffn_off"], "ffn")
+                c["put_bf"](dst, 2 * region_pair(c["rank"], t, s, col), [v0, v1])
     gpu.barrier()
 
 
@@ -2344,14 +2371,20 @@ def reduce_pair(c, task, idx):
     """Thread `idx`'s column pair of token idx / 64."""
     s, tp = c["S"], c["d"].tp
     a = c["args"]
+    dense = "dense_own" in c
     if idx < s * RED_COLS // 2:
         tuned = c["rs"].tuned
         t = udiv(idx, RED_COLS // 2, tuned)
         col = task * RED_COLS + 2 * umod(idx, RED_COLS // 2, tuned)
-        own = preg(c["sym"], c["ffn_off"], "ffn")
-        acc0, acc1 = sum_partials(
-            c["poll"], own, lambda src: region_pair(src, t, s, col), tp
-        )
+        if const_expr(dense):
+            acc0, acc1 = sum_partials(
+                dense_poll, c["dense_own"], lambda src: dense_pair(src, t, s, col), tp
+            )
+        else:
+            own = preg(c["sym"], c["ffn_off"], "ffn")
+            acc0, acc1 = sum_partials(
+                c["poll"], own, lambda src: region_pair(src, t, s, col), tp
+            )
         bo.buffer_store(acc0.to(fx.BFloat16), rsrc(a["out"]), t * HIDDEN + col)
         bo.buffer_store(acc1.to(fx.BFloat16), rsrc(a["out"]), t * HIDDEN + col + 1)
 
@@ -2487,6 +2520,12 @@ def moe_context(s, rs, lds, mb, bases, layout, scratch, args, rank, sym):
     c["pipe_picks"] = stage_lds(s, rs).get("pipe_picks", 0)
     for region, (off, _) in layout.items():
         c[region] = sreg(scratch, off, region)
+    if rs.tp4_tuned and rs.router_tasks <= BLOCKS and rs.router_groups[0] > 1:
+        # the router CTA's gate weights go out now, ahead of the FFN seam's
+        # polls (nothing in them waits on this step); the task index is clamped
+        # for a CTA without a router task
+        task = fx.min(first_task(c["bid"], rs.router0), rs.router_tasks - 1)
+        c["router_wvs"] = router_task_weights(c, task)
     return c
 
 
@@ -2529,7 +2568,8 @@ def run_moe(c, key, bid, tls, tl0):
     for task in range(first_task(bid, c["rs"].router0), router_tasks, BLOCKS):
         # tuned: the gate weights in flight before x's wait
         wvs = router_task_weights(c, task) if key.tuned else None
-        await_x(c, list(range(s)))
+        if const_expr("xtag" not in c):  # else the router polls its rows' pairs
+            await_x(c, list(range(s)))
         stage_router(c, task, wvs)
     stamp(timeline, tls, tid, tl0 + 2)
     for t in range(first_task(bid, route0), s, BLOCKS):
