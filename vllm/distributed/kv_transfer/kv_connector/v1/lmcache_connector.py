@@ -369,3 +369,17 @@ class LMCacheConnectorV1(KVConnectorBase_V1):
             yield from kv_cache_events
             self._kv_cache_events.clear_events()
             self._kv_cache_events = None
+
+    def reset_cache(self) -> bool | None:
+        """LMCache stores KV in the workers, out of reach of the scheduler
+        that runs a reset. Report the reset as failed so KV it stored before
+        the reset is not silently reused.
+        """
+        if self.role != KVConnectorRole.SCHEDULER:
+            return None
+        logger.warning(
+            "LMCacheConnectorV1 cannot clear the KV that LMCache stores, so "
+            "KV stored before this reset can still be loaded. Use "
+            "LMCacheMPConnector to reset the LMCache store."
+        )
+        return False

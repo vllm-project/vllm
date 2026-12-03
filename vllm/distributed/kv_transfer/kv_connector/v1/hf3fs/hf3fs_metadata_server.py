@@ -89,6 +89,22 @@ class GlobalMetadataState:
             self.key_metadata.clear()
             logger.info("Cleared all metadata state")
 
+    def clear_keys(self) -> None:
+        """Forget every stored key and return its pages to the free pools.
+
+        Unlike `clear`, rank registrations stay, so running workers keep
+        saving. Callers must quiesce saves first: a save allocated before
+        the reset and confirmed after it re-registers its key.
+        """
+        with self.global_lock:
+            for key_meta in self.key_metadata.values():
+                for rank, page_index in key_meta.get_all_pages():
+                    if rank in self.rank_metadata:
+                        self.rank_metadata[rank].release_pages([page_index])
+            num_keys = len(self.key_metadata)
+            self.key_metadata.clear()
+            logger.info("Cleared %d keys from metadata state", num_keys)
+
     def initialize_rank(self, rank: int, num_pages: int) -> None:
         """Initialize a new rank with specified number of pages."""
         with self.global_lock:
@@ -253,6 +269,7 @@ class Hf3fsMetadataServer:
         self.app.post("/keys/confirm_write")(self.confirm_write_for_keys)
         self.app.post("/keys/batch_exists")(self.batch_key_exists)
         self.app.post("/keys/get_locations")(self.get_key_locations)
+        self.app.post("/keys/clear")(self.clear_keys)
         self.app.post("/clear")(self.clear)
 
     async def initialize_rank(self, rank: int, request: Request):
@@ -361,6 +378,11 @@ class Hf3fsMetadataServer:
             raise HTTPException(
                 status_code=500, detail=f"Failed to get key locations: {str(e)}"
             ) from e
+
+    async def clear_keys(self, request: Request):
+        """Drop all stored keys, keeping rank registrations."""
+        self.state.clear_keys()
+        return Response(status_code=204)
 
     async def clear(self, request: Request):
         """Clear the metadata server."""
@@ -481,6 +503,10 @@ class Hf3fsGlobalMetadataClient(Hf3fsMetadataInterface):
         """Get page indices for keys on a specific rank."""
         response = self._post("keys/get_locations", {"rank": rank, "keys": keys})
         return response.get("locations", [])
+
+    def clear_keys(self) -> None:
+        """Drop all stored keys on the metadata server."""
+        self._post("keys/clear", {})
 
 
 def run_metadata_server(
