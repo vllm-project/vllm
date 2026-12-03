@@ -4073,10 +4073,10 @@ def test_pd_terminal_rejects_late_stores(monkeypatch, lookup_clock, park_before_
     init_none_hash(sha256)
     spec = CPUOffloadingSpec(make_offloading_config())
     consumer = P2PSecondaryTierManager(
-        spec, memoryview(bytearray(4096)), host="A", port=1
+        spec, _parent_ctx(memoryview(bytearray(4096))), host="A", port=1
     )
     producer = P2PSecondaryTierManager(
-        spec, memoryview(bytearray(4096)), host="B", port=2
+        spec, _parent_ctx(memoryview(bytearray(4096))), host="B", port=2
     )
     controls["A:1"].pair(controls["B:2"])
 
