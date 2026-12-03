@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
+
 import torch
 from torch.nn import Module
 
 from vllm._custom_ops import scaled_fp4_quant
+from vllm.model_executor.kernels.linear import init_nvfp4_linear_kernel
+from vllm.model_executor.kernels.linear.nvfp4.base import NvFp4LinearKernel
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -15,6 +19,14 @@ from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
     make_nvfp4_moe_kernel,
     make_nvfp4_moe_quant_config,
     select_nvfp4_moe_backend,
+)
+from vllm.model_executor.layers.fusion.quant_activation import (
+    expose_input_quant_key,
+)
+from vllm.model_executor.layers.linear import (
+    LinearBase,
+    LinearMethodBase,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.quantization.online.moe_base import (
     OnlineMoEMethodBase,
@@ -31,6 +43,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Static,
     weight_amax,
 )
+from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 
@@ -222,3 +235,107 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
             swiglu_limit=getattr(layer, "swiglu_limit", None),
             layer=layer,
         )
+
+
+# The largest activation magnitude an NVFP4 block can hold with a unit global
+# scale: the largest E2M1 value times the largest E4M3 block scale.
+NVFP4_UNIT_SCALE_AMAX = FLOAT4_E2M1_MAX * FLOAT8_E4M3_MAX
+
+
+class Nvfp4LoadedLinearMethod(LinearMethodBase):
+    """NVFP4 W4A4 linear over a weight quantized after loading.
+
+    The weight gets per-tensor and per-16 E4M3 block scales. The activation's
+    block scales are computed at run time under a static global scale, set from
+    the largest activation magnitude its blocks must hold.
+    """
+
+    def __init__(self, input_amax: float) -> None:
+        super().__init__()
+        if not math.isfinite(input_amax) or input_amax <= 0:
+            raise ValueError(
+                f"input_amax must be positive and finite, got {input_amax}."
+            )
+        self.input_amax = input_amax
+        self.kernel: NvFp4LinearKernel | None = None
+
+    def create_weights(self, layer: Module, *args, **kwargs) -> None:
+        raise NotImplementedError(
+            "Nvfp4LoadedLinearMethod quantizes a loaded layer; see "
+            "quantize_loaded_linear_nvfp4."
+        )
+
+    def process_weights_after_loading(self, layer: Module) -> None:
+        # Imported here: lm_head imports the online FP8 methods, which import
+        # this package.
+        from vllm.model_executor.layers.quantization.online.lm_head import (
+            _quantize_nvfp4,
+        )
+
+        packed, block_scales, weight_global_scale = _quantize_nvfp4(layer.weight)
+        weight_global_scale = weight_global_scale.reshape(()).float()
+        input_global_scale = torch.tensor(
+            self.input_amax / NVFP4_UNIT_SCALE_AMAX,
+            dtype=torch.float32,
+            device=packed.device,
+        )
+        # New parameters rather than `replace_parameter`, which would keep the
+        # bf16 weight's storage alive under the packed codes.
+        for name, tensor in (
+            ("weight", packed),
+            ("weight_scale", block_scales),
+            ("weight_global_scale", weight_global_scale),
+            ("input_global_scale", input_global_scale),
+            ("input_global_scale_inv", 1.0 / input_global_scale),
+            ("alpha", input_global_scale * weight_global_scale),
+        ):
+            if hasattr(layer, name):
+                delattr(layer, name)
+            layer.register_parameter(
+                name, torch.nn.Parameter(tensor, requires_grad=False)
+            )
+        self.kernel = init_nvfp4_linear_kernel()
+        self.kernel.process_weights_after_loading(layer)
+        expose_input_quant_key(layer, self.kernel)
+
+    def apply(
+        self, layer: Module, x: torch.Tensor, bias: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        assert self.kernel is not None
+        return self.kernel.apply_weights(layer, x, bias)
+
+
+def quantize_loaded_linear_nvfp4(layer: LinearBase, input_amax: float) -> None:
+    """Quantize a loaded, unquantized linear layer to NVFP4 W4A4 in place.
+
+    `input_amax` is the largest input magnitude the activation quantization
+    holds without clipping; `NVFP4_UNIT_SCALE_AMAX` gives a unit global scale.
+    The layer is no longer loadable afterwards: its weight loaders are dropped
+    and layerwise reload skips it.
+    """
+    weight = getattr(layer, "weight", None)
+    if (
+        not isinstance(layer.quant_method, UnquantizedLinearMethod)
+        or weight is None
+        or weight.dtype not in (torch.float16, torch.bfloat16)
+    ):
+        raise ValueError(
+            f"NVFP4 quantization after loading needs an unquantized fp16/bf16 "
+            f"linear layer, got {type(layer.quant_method).__name__} for "
+            f"{getattr(layer, 'prefix', type(layer).__name__)}."
+        )
+    if weight.ndim != 2 or weight.shape[1] % 16 != 0:
+        raise ValueError(
+            f"NVFP4 quantization after loading needs a 2-D weight with K "
+            f"divisible by 16, got shape {tuple(weight.shape)} for "
+            f"{getattr(layer, 'prefix', type(layer).__name__)}."
+        )
+    method = Nvfp4LoadedLinearMethod(input_amax)
+    method.process_weights_after_loading(layer)
+    layer.quant_method = method
+    for param in layer.parameters(recurse=False):
+        if hasattr(param, "weight_loader"):
+            del param.weight_loader
+    info = get_layerwise_info(layer)
+    info.restore_metadata = ({}, {})
+    info.reset()

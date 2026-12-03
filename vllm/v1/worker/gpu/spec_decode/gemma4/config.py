@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
 
@@ -25,6 +25,9 @@ class Gemma4MTPSpeculatorConfig(MTPSpeculatorConfig):
         "vllm.v1.worker.gpu.spec_decode.gemma4.prompt_lookup."
         "Gemma4PromptLookupSpeculator"
     )
+    supported_options = MTPSpeculatorConfig.supported_options | {
+        "draft_body_quantization"
+    }
 
     @classmethod
     def apply_options(cls, spec: "SpeculativeConfig") -> None:
@@ -40,3 +43,11 @@ class Gemma4MTPSpeculatorConfig(MTPSpeculatorConfig):
                 "draft_lm_head_quantization is not supported for Gemma 4 MTP "
                 "drafters with ordered embeddings."
             )
+
+    def hash_factors(self) -> list[Any]:
+        factors = super().hash_factors()
+        # The quantized layers run inside the drafter's compiled forward.
+        quantization = self.spec_config.draft_body_quantization
+        if quantization is not None:
+            factors.append(("draft_body_quantization", quantization))
+        return factors

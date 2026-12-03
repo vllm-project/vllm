@@ -355,6 +355,10 @@ class Gemma4Speculator(TargetDependentARSpeculator):
             draft_model.lm_head = quantized_lm_head_copy(
                 draft_model.lm_head, quantization
             )
+        body_quantization = self.speculative_config.draft_body_quantization
+        if body_quantization is not None:
+            # Verification is unchanged, as with the head above.
+            draft_model.quantize_body(body_quantization)
         if not self.use_draft_logits and not self.use_acceptance_estimator:
             # Draft tokens are argmax picks and nothing reads draft probabilities.
             draft_model.drop_final_logit_softcap()

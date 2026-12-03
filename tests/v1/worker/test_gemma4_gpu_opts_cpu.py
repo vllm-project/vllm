@@ -130,6 +130,7 @@ def _load_draft_model_flags(use_draft_logits, use_estimator):
     draft = SimpleNamespace(
         lm_head="head",
         drop_final_logit_softcap=lambda: calls.append("drop_softcap"),
+        quantize_body=lambda q: calls.append(f"quantize_body:{q}"),
     )
     method = _methods(
         GEMMA4_SPEC_PATH, "Gemma4Speculator", ["load_draft_model"], namespace
@@ -140,6 +141,7 @@ def _load_draft_model_flags(use_draft_logits, use_estimator):
         _share_embeddings=lambda *a: None,
         speculative_config=SimpleNamespace(
             draft_lm_head_quantization="nvfp4",
+            draft_body_quantization="nvfp4",
             draft_model_config=None,
         ),
         use_draft_logits=use_draft_logits,
@@ -153,10 +155,10 @@ def _load_draft_model_flags(use_draft_logits, use_estimator):
 @pytest.mark.parametrize(
     ("use_draft_logits", "use_estimator", "expected"),
     [
-        (False, False, ["drop_softcap"]),
+        (False, False, ["quantize_body:nvfp4", "drop_softcap"]),
         # Probabilistic drafts and the acceptance estimator read probabilities.
-        (True, False, []),
-        (False, True, []),
+        (True, False, ["quantize_body:nvfp4"]),
+        (False, True, ["quantize_body:nvfp4"]),
     ],
 )
 def test_softcap_dropped_only_for_argmax_drafts(

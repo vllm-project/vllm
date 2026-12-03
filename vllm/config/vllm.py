@@ -1193,6 +1193,9 @@ class VllmConfig:
             raise ValueError(
                 "Direct reload does not support draft_lm_head_quantization."
             )
+        if spec is not None and spec.draft_body_quantization is not None:
+            # the quantized draft layers no longer take checkpoint weights
+            raise ValueError("Direct reload does not support draft_body_quantization.")
         transfer = self.weight_transfer_config
         if transfer is not None and transfer.backend == "sharded_rdt":
             # its replay plan is baked by a layerwise (meta) dry run

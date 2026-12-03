@@ -108,6 +108,7 @@ _QWEN3_OMNI_DSPARK_ARCHITECTURE = "Qwen3OmniDSparkModel"
 # See `SpeculatorConfig.supported_options`.
 _METHOD_SPECIFIC_OPTIONS = (
     "dspark_draft_topk",
+    "draft_body_quantization",
     "draft_lm_head_quantization",
     "index_share_for_mtp_iteration",
     "xpress_topc",
@@ -541,6 +542,11 @@ class SpeculativeConfig:
     activation scales on the platform's FP8 linear kernel; "nvfp4" is
     weight-only on the platform's W4A16 kernel. The target verifies with its
     own head, so only the acceptance length can change."""
+    draft_body_quantization: Literal["nvfp4"] | None = None
+    """Quantize the drafter's decoder layers and projections after loading
+    (Gemma 4 MTP). "nvfp4" runs them in NVFP4 weights and activations on the
+    platform's W4A4 kernel (SM100). The target verifies every draft, so only
+    the acceptance length can change."""
     use_local_argmax_reduction: bool = False
     """Use vocab-parallel local argmax instead of all-gathering full logits
     for draft token generation. Reduces communication from O(vocab_size) to
@@ -732,6 +738,8 @@ class SpeculativeConfig:
             "index_share_for_mtp_iteration",
             "disable_eagle_block_drop",
             "disable_lookahead_block_hashes",
+            # Part of the speculator's hash factors where it applies.
+            "draft_body_quantization",
             "draft_lm_head_quantization",
             "use_local_argmax_reduction",
             "prompt_lookup_max",

@@ -20,6 +20,7 @@ Checkpoint layout (``gemma4_assistant``)::
 """
 
 from collections.abc import Iterable
+from typing import Literal
 
 import torch
 from torch import nn
@@ -35,16 +36,22 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
+    LinearBase,
     RowParallelLinear,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.online.nvfp4 import (
+    NVFP4_UNIT_SCALE_AMAX,
+    quantize_loaded_linear_nvfp4,
+)
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
 from vllm.model_executor.utils import refill_derived
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.gpu.spec_decode.gemma4.config import Gemma4MTPSpeculatorConfig
 
@@ -550,6 +557,36 @@ class Gemma4MTP(nn.Module):
 
     def project_to_backbone(self, draft_hidden_states: torch.Tensor) -> torch.Tensor:
         return self.model.project_to_backbone(draft_hidden_states)
+
+    def body_linears(self) -> dict[str, LinearBase]:
+        """The linear layers of the projections and decoder layers, by name."""
+        return {
+            name: module
+            for name, module in self.model.named_modules()
+            if isinstance(module, LinearBase)
+        }
+
+    def quantize_body(self, quantization: Literal["nvfp4"]) -> None:
+        """Quantize `body_linears` in place after loading.
+
+        "nvfp4" is W4A4 on the platform's NVFP4 kernel, under a unit
+        activation global scale: each 16-value block's E4M3 scale alone holds
+        input magnitudes up to `NVFP4_UNIT_SCALE_AMAX`.
+        """
+        if quantization != "nvfp4":
+            raise ValueError(f"Unknown draft body quantization {quantization!r}.")
+        if not (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability_family(100)
+        ):
+            raise ValueError("draft_body_quantization='nvfp4' needs an SM100 GPU.")
+        linears = self.body_linears()
+        for linear in linears.values():
+            quantize_loaded_linear_nvfp4(linear, NVFP4_UNIT_SCALE_AMAX)
+        logger.info(
+            "Quantized the Gemma 4 MTP body to NVFP4 W4A4 (%d linear layers).",
+            len(linears),
+        )
 
     def drop_final_logit_softcap(self) -> None:
         """Compute draft logits without the final tanh softcap.

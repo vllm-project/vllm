@@ -571,6 +571,15 @@ _ONLINE = object.__new__(OnlineQuantizationConfig)
         ),
         (
             "direct",
+            {
+                "speculative_config": SimpleNamespace(
+                    draft_lm_head_quantization=None, draft_body_quantization="nvfp4"
+                )
+            },
+            "draft_body_quantization",
+        ),
+        (
+            "direct",
             {"weight_transfer_config": SimpleNamespace(backend="sharded_rdt")},
             "sharded_rdt",
         ),
@@ -586,6 +595,7 @@ _ONLINE = object.__new__(OnlineQuantizationConfig)
         "online-composed",
         "lora",
         "draft-lm-head-quant",
+        "draft-body-quant",
         "sharded-rdt",
     ],
 )
