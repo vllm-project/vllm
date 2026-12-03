@@ -226,15 +226,16 @@ class PPHandler:
         sp_rows = cdiv(num_tokens_padded, self.tp_size)
         for k, dst in persistent.items():
             src = received[k]
-            # Some PP transports receive into the persistent tensors.
-            if src.data_ptr() == dst.data_ptr():
-                continue
-            if k not in persistent.sequence_parallel:
-                src = src[:num_tokens]
-            elif src.shape[0] != sp_rows:
+            sp = k in persistent.sequence_parallel
+            if sp and src.shape[0] != min(sp_rows, num_tokens):
                 # The previous stage padded the batch to another size.
                 src = get_tp_group().all_gather(src, 0)[:num_tokens]
                 src = src[get_tp_group().rank_in_group * sp_rows :][:sp_rows]
+            elif src.data_ptr() == dst.data_ptr():
+                # Some PP transports receive into the persistent tensors.
+                continue
+            elif not sp:
+                src = src[:num_tokens]
             dst[: src.shape[0]].copy_(src)
 
     def add_upstream_aux_hidden_states(
