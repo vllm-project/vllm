@@ -22,7 +22,7 @@ et le **gain de temps** (le service gère réparation + escalade tout seul).
 | --- | --- |
 | URL | `http://127.0.0.1:5029` par défaut (po-2028, bind local). `VOLTRON_BIND` non-loopback = écoute LAN **avec clé entrante obligatoire** (§4ter) |
 | Moteur | `voltron-harness` (docker, `--restart unless-stopped`, config fp8 validée : KV 159K tok, ~7,1/8 Gio VRAM ; **tier RAM retiré 24/11** — 4 Gio de shm pour 0 octet relu sur ~24 h, conteneur ~7 Gio → ~3 Gio) |
-| Endpoints | `GET /health` · `GET /v1/capabilities` · `GET /openapi.json` (24/11 — découverte OpenAPI 3.1, sans `servers` : le chargeur d'outils ne montait pas le service, 404 mesurés 23/11) · `POST /v1/task` · `POST /v1/jobs` + `GET /v1/jobs/<id>` (reprise au restart serveur, 21/11) · `GET /v1/usage` (compteurs durables — l'instrument d'adoption) · **façade OpenAI 26/11** : `GET /v1/models` + `POST /v1/chat/completions` (JSON et SSE — §6c) · `OPTIONS` sur chaque route (204 + `Allow`, **aucun en-tête CORS** : service sans clé qui dépense des tokens hub, une page web ne doit pas pouvoir l'appeler) |
+| Endpoints | `GET /health` · `GET /v1/capabilities` · `GET /openapi.json` (24/11 — découverte OpenAPI 3.1, sans `servers` : le chargeur d'outils ne montait pas le service, 404 mesurés 23/11) · `POST /v1/task` · **`POST /v1/tasks` (lot synchrone, 03/12 — §2bis)** · `POST /v1/jobs` + `GET /v1/jobs/<id>` (reprise au restart serveur, 21/11) · `GET /v1/usage` (compteurs durables — l'instrument d'adoption) · **façade OpenAI 26/11** : `GET /v1/models` + `POST /v1/chat/completions` (JSON et SSE — §6c) · `OPTIONS` sur chaque route (204 + `Allow`, **aucun en-tête CORS** : service sans clé qui dépense des tokens hub, une page web ne doit pas pouvoir l'appeler) |
 | Auto-guérison | engine muet → `docker start voltron-harness` (un seul partagé entre threads, puis ≤1/30 s pendant l'attente) + attente ≤240 s (boot mesuré 115-150 s ; un `docker start` bloqué ne fait plus renoncer — la politique de restart du conteneur ramène l'engine pendant l'attente ; `returncode`/`stderr` sont rapportés dans le résultat et journalisés seulement au changement d'erreur) |
 | Démarrage | `pwsh -File myia_vllm/scripts/testing/start_voltron_service.ps1` (résout la clé hub en mémoire depuis `~/.claude.json`) |
 | Config locale | `VOLTRON_HUB_URL` / `VOLTRON_JOBS_DIR` / `VOLTRON_USAGE_PATH` / `VOLTRON_DUO_MODEL` / `VOLTRON_BIND` / `VOLTRON_INBOUND_KEY` (env ; sur po-2028 via `D:\vllm-data\bench\v2_service.env`, hors dépôt — aucune adresse LAN ni chemin machine dans le code). Sans eux : `~/.voltron_harness/`, phase C désactivée ; `VOLTRON_DUO_MODEL` vide = étage `b` absent (§4bis) |
@@ -118,6 +118,35 @@ niveau, le MODÈLE rédige le rapport (chaque clé divergente + ses deux valeurs
 Gate : chaque clé citée avec ses deux valeurs (valeurs sérialisées >60 chars
 exemptées de citation — mention de clé + qualificatif de divergence) ; zéro
 clé inventée.
+
+## 2bis. Lots en un appel — `POST /v1/tasks` (03/12)
+
+**L'aléa mesuré** (03/12 06:01Z, jsboige/vllm#624) : `POST /v1/task` rend **un
+objet par appel**. Un `data` qui contient plusieurs éléments (8 lignes, 12
+messages) rend **un** objet avec `ok=true` — `ok` valide la présence des clés,
+**pas la couverture**. L'unité du contrat est l'appel, pas l'élément.
+
+```json
+
+POST /v1/tasks
+{"type": "extract", "fields": ["score"], "verbatim": false,
+ "items": ["ligne 1 …", "ligne 2 …", "ligne 3 …"]}
+→ {"ok": true, "stage": "batch", "n": 3, "failed": [],
+   "results": [{"item": 0, "ok": true, "stage": "a", "answer": "{…}", …}, …],
+   "dt_s": 1.9}
+
+```
+
+- Même contrat partagé pour tous les éléments ; `data` de `/v1/task` = l'élément.
+- `len(results) == n` **toujours**, dans l'ordre ; `failed` = indices en échec ;
+  `ok` du lot = aucun échec. Un élément en échec ne fait pas tomber les autres.
+- 400 **avant toute exécution** si le lot est invalide (`items` vide / non-chaîne
+  / >32 / élément >20000 chars / contrat partagé invalide / `diff`, qui ne lit
+  pas `data`). `items` posté sur `/v1/task` → 400 qui renvoie ici.
+- Compteur d'adoption : **+1 par élément** (même unité que `/v1/task`), sous le
+  nom de l'appelant ; `X-Voltron-Probe: 1` reste hors compteur.
+- Au-delà de 32 éléments (ou si l'appelant ne peut pas attendre) : `/v1/jobs`,
+  qui n'a pas de borne client.
 
 ## 3. Tâches longues en background
 

@@ -96,7 +96,8 @@ propriétaire a nommé le prérequis (écoute LAN **avec** garde de clé), livr�
 
   | Appel | Usage |
   |---|---|
-  | `POST /v1/task` | contrat natif : une tâche gatée (`classify`, `extract`, `numbers`, `diff`, …) |
+  | `POST /v1/task` | contrat natif : une tâche gatée (`classify`, `extract`, `numbers`, `diff`, …) — **un objet par appel** |
+  | `POST /v1/tasks` | lot synchrone (≤32 éléments) : **une tâche gatée par élément** de `items`, résultats dans l'ordre, `failed` explicite |
   | `POST /v1/jobs` | lot en arrière-plan, persisté et repris au redémarrage |
   | `POST /v1/chat/completions` | façade OpenAI — **une tâche par appel** : l'objet JSON de `/v1/task` dans le contenu du dernier message `user` ; `choices[0].message.content` = JSON du résultat |
   | `GET /v1/models` | un seul id : `voltron-harness` |
