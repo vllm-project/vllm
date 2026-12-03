@@ -718,6 +718,7 @@ class SdsaPrefillPlan:
         heads: int,
         config: SdsaConfig,
         kv_cache_dtype: str = "auto",
+        hisparse: bool = False,
     ) -> None:
         num_requests = len(query_lens)
         self.block_table = block_table
@@ -819,8 +820,10 @@ class SdsaPrefillPlan:
         self.group = union_group(heads) if self.core == "union" else 1
         self.union_requests = tile_requests.repeat_interleave(128 // self.group)
         # NVFP4 cores convert by key position: each token's row of `unions`
-        # then holds its Top-K key positions, not slots.
-        self.keep_positions = kv_cache_dtype == "nvfp4"
+        # then holds its Top-K key positions, not slots. Under HiSparse the
+        # NVFP4 rows are converted by row id (nvfp4_rows.py), so the unions hold
+        # the rows, as for FP8.
+        self.keep_positions = kv_cache_dtype == "nvfp4" and not hisparse
         # The core's NVFP4 conversion launches for this step, set by its first
         # layer (SdsaAttentionImpl).
         self.nvfp4_launches: list | None = None

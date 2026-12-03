@@ -26,7 +26,9 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.dcp import (
 )
 from vllm.models.nemotron_shortcut.nvidia.sdsa.flashinfer_ops import (
     has_nvfp4_kv_conversion,
+    has_nvfp4_row_write,
 )
+from vllm.models.nemotron_shortcut.nvidia.sdsa.nvfp4_rows import nvfp4_row_views
 from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
     GROUP_UNION_MASKS_KERNEL,
     PAGE,
@@ -421,6 +423,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
                 heads=self.heads,
                 config=self.sdsa_config,
                 kv_cache_dtype=self.vllm_config.cache_config.cache_dtype,
+                hisparse=self.vllm_config.attention_config.hisparse_config is not None,
             )
         key_slots = None
         if self.key_slots is not None:
@@ -653,8 +656,9 @@ class SdsaHiSparseAttentionBackend(SdsaAttentionBackend):
     pages, which the core reads as token rows through the layer's cache handle;
     the layer's standard KV cache is not used. So no KV cache layout is
     required of the core, and HiSparse's connector picks the block-outermost
-    layout it needs. NVFP4 K/V are not supported: their pages keep K and V in
-    separate head slots, not in one row per token.
+    layout it needs. NVFP4 K/V are kept as one 288-byte row per token
+    (`nvfp4_rows.py`: K data, K scales, V data, V scales), not in the plain
+    cache's pages that keep K and V in separate head slots.
     """
 
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
@@ -662,6 +666,7 @@ class SdsaHiSparseAttentionBackend(SdsaAttentionBackend):
         "bfloat16",
         "fp8",
         "fp8_e4m3",
+        "nvfp4",
     ]
 
     @staticmethod
@@ -687,6 +692,34 @@ _CORE_MAX_HEADS = 128
 # FlashInfer's recommended trtllm-gen workspace size (decode.py: "The
 # recommended size is 128MB"); the launcher's multi-CTA scratch takes it all.
 _CORE_WORKSPACE_BYTES = 128 << 20
+
+
+# NVFP4 under HiSparse converts the rows the resolver picked. The gather takes a
+# page table and per-token positions; here each token is its own request, its page
+# table is the token's resolved rows, and its positions are 0..top_k-1. The two
+# helper tensors depend only on (rows per launch, top_k), never on the KV pool size
+# (which grows after warmup), so they are plain device tensors made once.
+_NVFP4_STEP_HELPERS: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _nvfp4_row_helpers(
+    num_tokens: int, top_k: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """(positions (n, top_k), request ids (n,)), int32, for at most num_tokens."""
+    key = (device, top_k)
+    helpers = _NVFP4_STEP_HELPERS.get(key)
+    if helpers is None or helpers[1].shape[0] < num_tokens:
+        positions = (
+            torch.arange(top_k, dtype=torch.int32, device=device)
+            .expand(num_tokens, top_k)
+            .contiguous()
+        )
+        ids = torch.arange(num_tokens, dtype=torch.int32, device=device)
+        helpers = (positions, ids)
+        _NVFP4_STEP_HELPERS[key] = helpers
+    return helpers
+
+
 # NVFP4 K/V converted to FP8 (rows of [K | V]): workspace shared by the decode
 # and prefill conversions; one launch converts as many rows as fit.
 _NVFP4_FAST_WORKSPACE_BYTES = 512 << 20
@@ -914,6 +947,11 @@ class SdsaAttentionImpl(AttentionImpl):
         self.decode_core = sdsa_config.decode(
             heads=num_heads, drafts=drafts, kv_cache_dtype=kv_cache_dtype
         )
+        if self.nvfp4_kv and index_group is not None and not has_nvfp4_row_write():
+            raise NotImplementedError(
+                "SDSA with NVFP4 K/V under HiSparse needs FlashInfer's "
+                "flashinfer.page.nvfp4_quantize_append_paged_kv_cache_with_slot_mapping"
+            )
         # Key positions are below the context length; the compaction bitmap
         # takes a bit per possible key.
         self.max_keys = vllm_config.model_config.max_model_len + drafts + 1
@@ -1003,6 +1041,29 @@ class SdsaAttentionImpl(AttentionImpl):
         resident, slots, num_rows = cache.write_target(
             key.shape[0], slot_mapping.shape[0]
         )
+        if self.nvfp4_kv:
+            # One 288 B row per token [K data | K scales | V data | V scales]
+            # (nvfp4_rows.py), written through FlashInfer's page views of the
+            # resident blocks; the slots are `block * block_size + row`, as the
+            # plain cache's. The global scales are the layer's, applied back by the
+            # core's BMM scales.
+            from flashinfer.page import (
+                nvfp4_quantize_append_paged_kv_cache_with_slot_mapping,
+            )
+
+            data, scales = nvfp4_row_views(resident, self.head_size)
+            nvfp4_quantize_append_paged_kv_cache_with_slot_mapping(
+                key[:num_rows],
+                value[:num_rows],
+                slots,
+                data,
+                scales,
+                layer._k_scale,
+                layer._v_scale,
+                kv_layout="HND",
+            )
+            cache.finish_kv_update()
+            return
         # (B, N, 2*D) rows -> ((B, N, 1, D), (B, N, 1, D)), as the plain cache's.
         key_cache, value_cache = resident.unsqueeze(2).split(self.head_size, dim=-1)
         ops.reshape_and_cache_flash(
@@ -1128,11 +1189,19 @@ class SdsaAttentionImpl(AttentionImpl):
             # The hot cache's token rows [K | V]; the resolver's row ids index it.
             assert self.index_group is not None
             rows = _flat_rows(self.index_group.physical_kv_cache(0))
-            rows = rows.reshape(-1, 1, 1, 2 * self.head_size)
-            if self.fp8_kv:
-                rows = rows.view(torch.float8_e4m3fn)
-            kv_dtype = rows.dtype
-            key_cache, value_cache = rows.split(self.head_size, dim=-1)
+            if self.nvfp4_kv:
+                # NVFP4 rows [K data | K scales | V data | V scales]: page-size-1
+                # pages of FlashInfer's NVFP4 K/V cache, a row id being a page id.
+                (key_cache, value_cache), block_scales = nvfp4_row_views(
+                    rows, self.head_size
+                )
+                kv_dtype = torch.float8_e4m3fn
+            else:
+                rows = rows.reshape(-1, 1, 1, 2 * self.head_size)
+                if self.fp8_kv:
+                    rows = rows.view(torch.float8_e4m3fn)
+                kv_dtype = rows.dtype
+                key_cache, value_cache = rows.split(self.head_size, dim=-1)
         elif self.nvfp4_kv:
             # (B, 2, N, C): the K and V head slots, values then block scales.
             key_cache, value_cache = kv_cache.chunk(2, dim=1)
@@ -1297,9 +1366,13 @@ class SdsaAttentionImpl(AttentionImpl):
                 block_stride_rows=None,
                 return_valid_counts=True,
             )
-        assert not (hisparse and self.nvfp4_kv), (
-            "HiSparse does not support NVFP4 KV cache yet"
-        )
+        if hisparse and self.nvfp4_kv:
+            # Each token is its own request: its page table is its resolved rows
+            # (entries past the valid count are -1, never read: lengths=valid), and
+            # its positions are 0..top_k-1 (see _nvfp4_row_helpers).
+            row_positions, row_ids = _nvfp4_row_helpers(
+                max(fast_rows // top_k, 1), top_k, query.device
+            )
         if self.nvfp4_kv and decode_tokens:
             from flashinfer.sdsa.token_sparse import (
                 compact_nvfp4_kv_cache,
@@ -1309,7 +1382,13 @@ class SdsaAttentionImpl(AttentionImpl):
             # Decode request i owns tokens i * n .. i * n + n - 1 (token_requests).
             rows_per_request = indexer.decode_rows
             requests = -(-decode_tokens // rows_per_request)
-            union = rows_per_request > 1 and requests >= _NVFP4_UNION_MIN_DECODES
+            # Under HiSparse the rows are converted one by one: the hot rows have
+            # no key-position block table to compact over.
+            union = (
+                rows_per_request > 1
+                and requests >= _NVFP4_UNION_MIN_DECODES
+                and not hisparse
+            )
             logger.info_once(
                 "SDSA NVFP4 decode: %s conversion (%d+ requests x %d rows), "
                 "FMHA launches of %s rows",
@@ -1360,18 +1439,30 @@ class SdsaAttentionImpl(AttentionImpl):
                 for start in range(0, decode_tokens, per_launch):
                     tokens = slice(start, min(start + per_launch, decode_tokens))
                     num_rows = (tokens.stop - tokens.start) * split
+                    if hisparse:
+                        count = tokens.stop - tokens.start
+                        positions = row_positions[:count]
+                        position_requests = row_ids[:count]
+                        page_table = physical[tokens].clamp_min(0)
+                        extra = dict(lengths=valid[tokens], v_sf_swizzled=False)
+                    else:
+                        positions = self.topk_indices_buffer[tokens]
+                        position_requests = indexer.token_requests[tokens]
+                        page_table = indexer.block_table
+                        extra = {}
                     gather_nvfp4_kv_cache_by_position(
                         (key_cache, value_cache),
                         block_scales,
-                        self.topk_indices_buffer[tokens],
-                        indexer.token_requests[tokens],
-                        indexer.block_table,
+                        positions,
+                        position_requests,
+                        page_table,
                         out=converted,
                         block_tables=block_tables,
                         seq_lens=counts,
                         requests_per_row=split,
                         tokens_per_program=_NVFP4_CONVERT_TOKENS,
                         num_warps=_NVFP4_CONVERT_WARPS,
+                        **extra,
                     )
                     converted_attention(
                         tokens,
@@ -1411,7 +1502,61 @@ class SdsaAttentionImpl(AttentionImpl):
             if self.decode_core == "fa4":
                 slots = slots[:, 0]
             per_token(self.decode_core, slice(start, stop), slots, counts[:num_rows])
-        if prefill is not None and self.nvfp4_kv:
+        if prefill is not None and self.nvfp4_kv and hisparse:
+            from flashinfer.sdsa.token_sparse import gather_nvfp4_kv_cache_by_position
+
+            # Each token's Top-K rows, in the resident cache or, when the context is
+            # not all resident, in the pages staged from the host source (as for
+            # FP8, below): converted row by row, then attended by the token core.
+            assert self.index_group is not None
+            cache = self.index_group.cache(0)
+            prefill_k, prefill_v, prefill_scales = key_cache, value_cache, block_scales
+            if not cache.all_context_pages_resident:
+                plan = attn_metadata.prefill_staging
+                host_rows = cache.runtime.host_cache.view(
+                    -1, attn_metadata.block_size, cache.runtime.row_width
+                )
+                staged = cache.stage_prefill_rows(
+                    host_rows, plan, attn_metadata.num_decodes
+                ).reshape(-1, cache.runtime.row_width)
+                (prefill_k, prefill_v), prefill_scales = nvfp4_row_views(
+                    staged, self.head_size
+                )
+            row_positions, row_ids = _nvfp4_row_helpers(
+                max(fast_rows // top_k, 1), top_k, query.device
+            )
+            unions = prefill.unions
+            sizes = self.valid_counts_buffer[: len(unions)]
+            logger.info_once(
+                "SDSA NVFP4 prefill under HiSparse: per-row conversion, FMHA "
+                "launches of %s rows",
+                _NVFP4_PREFILL_FMHA_ROWS or "all",
+            )
+            per_launch = min(_CORE_MAX_ROWS, fast_rows // top_k)
+            for begin in range(0, len(unions), per_launch):
+                part = slice(begin, min(begin + per_launch, len(unions)))
+                num_rows = part.stop - part.start
+                gather_nvfp4_kv_cache_by_position(
+                    (prefill_k, prefill_v),
+                    prefill_scales,
+                    row_positions[:num_rows],
+                    row_ids[:num_rows],
+                    unions[part].clamp_min(0),
+                    out=converted,
+                    block_tables=block_tables,
+                    seq_lens=counts,
+                    lengths=sizes[part],
+                    v_sf_swizzled=False,
+                    tokens_per_program=_NVFP4_CONVERT_TOKENS,
+                    num_warps=_NVFP4_CONVERT_WARPS,
+                )
+                converted_attention(
+                    slice(decode_tokens + part.start, decode_tokens + part.stop),
+                    block_tables[:num_rows],
+                    counts[:num_rows],
+                    _NVFP4_PREFILL_FMHA_ROWS,
+                )
+        elif prefill is not None and self.nvfp4_kv:
             from flashinfer.sdsa.token_sparse import compact_nvfp4_kv_cache
 
             # The step's plan, made by its first layer: each request's selected

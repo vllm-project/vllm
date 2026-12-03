@@ -47,6 +47,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.kv_cache_grouping import (
     SDSA_INDEXER_CACHE_SUFFIX,
     SDSA_INDEXER_SUFFIX,
 )
+from vllm.models.nemotron_shortcut.nvidia.sdsa.nvfp4_rows import nvfp4_row_layout
 from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
     INDEXER_FORMATS,
     PAGE,
@@ -350,7 +351,13 @@ class SdsaAttention(nn.Module):
             ).register_layer(
                 True,
                 vllm_config,
-                row_width=2 * SDSA_CORE_HEAD_SIZE,
+                # An NVFP4 token is one 288-byte row (nvfp4_rows.py); FP8 and
+                # BF16 rows are [K | V] elements.
+                row_width=(
+                    nvfp4_row_layout(SDSA_CORE_HEAD_SIZE).row_bytes
+                    if cache_config.cache_dtype == "nvfp4"
+                    else 2 * SDSA_CORE_HEAD_SIZE
+                ),
                 kv_cache_dtype=cache_config.cache_dtype,
             )
         self.core = SdsaCoreAttention(
