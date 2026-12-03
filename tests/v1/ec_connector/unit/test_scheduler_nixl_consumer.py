@@ -8,6 +8,7 @@ import torch
 
 import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
+from vllm.distributed.ec_transfer.ec_connector.cpu.common import ECCPUWorkerMetadata
 from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
 )
@@ -20,6 +21,8 @@ from vllm.multimodal.inputs import (
     PlaceholderRange,
 )
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
+from vllm.v1.outputs import ECConnectorOutput
+from vllm.v1.request import RequestStatus
 
 _N, _BS, _HID, _ES = 16, 64, 32, 2
 
@@ -41,6 +44,7 @@ class _Request:
         self.mm_features = features
         self.request_id = req_id
         self.ec_transfer_params = params
+        self.status = RequestStatus.WAITING
 
     def get_num_encoder_embeds(self, input_id):
         return self.mm_features[input_id].mm_position.get_num_embeds()
@@ -225,6 +229,7 @@ def test_runner_cache_hit_skips_remote_read(
         if not cpu_ready:
             assert s._cache.alloc("replacement", _N) is not None
             assert s._cache.get("cached") is None
+            s._cache.mark_ready("replacement")
         assert s.ensure_cache_available(req, 0) is (not missing_remote_item)
         assert started == (["missing"] if missing_remote_item else [])
         assert s.take_unavailable_requests() == (
@@ -279,6 +284,7 @@ def test_failed_read_falls_back_only_with_local_input(monkeypatch, payload):
     assert s._cache.get("h1") is None
     assert "h1" not in s._in_flight
     assert s.take_unavailable_requests() == (set() if can_fallback else {"r1"})
+    assert not s._cache._reservations
     # Drained by the read, so the scheduler cannot abort it twice.
     assert s.take_unavailable_requests() == set()
     if can_fallback:
@@ -556,3 +562,187 @@ def test_peer_down_frees_blocks_once_the_read_settles(monkeypatch):
     assert s._cache.get("h1") is None
     assert s._orphaned_xfers == []
     s.shutdown()
+
+
+@pytest.mark.parametrize("second_blocks", [4, 8])
+def test_admission_protects_partial_reads_and_preserves_parallelism(
+    monkeypatch, second_blocks
+):
+    """Reserve a complete request before starting any of its reads."""
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    first = _Request(
+        [_feature("a", 6), _feature("b", 6)],
+        _params("a", 6) | _params("b", 6),
+        "first",
+    )
+    second = _Request(
+        [_feature("c", second_blocks)],
+        _params("c", second_blocks),
+        "second",
+    )
+    fits = second_blocks == 4
+
+    try:
+        assert not s.ensure_cache_available(first, 0)
+        assert session.started == ["a", "b"]
+        session._results.completed.add("a")
+        s.build_connector_meta(scheduler_output=None)
+
+        assert not s.ensure_cache_available(second, 0)
+        assert s.has_cache_item("a")
+        assert session.started == (["a", "b", "c"] if fits else ["a", "b"])
+
+        session._results.completed.add("b")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(first, 0)
+        assert not s.ensure_cache_available(second, 0)
+        assert s.has_cache_item("a")
+        assert s.has_cache_item("b")
+        assert s.request_finished(first) == (False, None)
+
+        assert not s.ensure_cache_available(second, 0)
+        assert session.started == ["a", "b", "c"]
+    finally:
+        s.shutdown()
+
+
+def test_shared_admission_keeps_cpu_hit_until_last_request_and_load_release(
+    monkeypatch,
+):
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    assert s._cache.alloc("shared", 8, (8, _HID)) is not None
+    s._cache.mark_ready("shared")
+    first = _Request(
+        [_feature("shared", 8), _feature("shared", 8), _feature("a", 4)],
+        _params("shared", 8) | _params("a", 4),
+        "first",
+    )
+    second = _Request(
+        [_feature("shared", 8), _feature("b", 4)],
+        _params("shared", 8) | _params("b", 4),
+        "second",
+    )
+    third = _Request([_feature("c", 9)], _params("c", 9), "third")
+    try:
+        assert not s.ensure_cache_available(first, 0)
+        assert not s.ensure_cache_available(second, 0)
+        assert session.started == ["a", "b"]
+        assert s.request_finished(first) == (False, None)
+        assert not s.ensure_cache_available(third, 0)
+        assert s.has_cache_item("shared")
+        assert session.started == ["a", "b"]
+
+        session._results.completed.update(("a", "b"))
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(second, 0)
+        s.update_state_after_alloc(second, 0)
+        meta = s.build_connector_meta(scheduler_output=None)
+        transfer_id, _, _ = meta.loads["shared"]
+        assert s.request_finished(second) == (False, None)
+        assert not s.ensure_cache_available(third, 0)
+        assert session.started == ["a", "b"]
+        assert s.has_cache_item("shared")
+
+        output = ECConnectorOutput(
+            ec_connector_worker_meta=ECCPUWorkerMetadata(completed_loads=[transfer_id])
+        )
+        s.update_connector_output(output)
+        s.update_connector_output(output)
+        assert not s.ensure_cache_available(third, 0)
+        assert session.started == ["a", "b", "c"]
+    finally:
+        s.shutdown()
+    assert not s._cache._reservations
+    assert not s._cache._reserved_missing_blocks
+
+
+def test_capacity_wait_is_fifo_and_does_not_spend_transfer_timeout(monkeypatch):
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    active = _Request([_feature("a", 8)], _params("a", 8), "active")
+    oldest = _Request([_feature("b", 9)], _params("b", 9), "oldest")
+    later = _Request([_feature("c", 1)], _params("c", 1), "later")
+    now = 1000.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    try:
+        assert not s.ensure_cache_available(active, 0)
+        assert not s.ensure_cache_available(oldest, 0)
+        assert not s.ensure_cache_available(later, 0)
+        assert session.started == ["a"]
+
+        now += 2 * sched_mod._ADMIT_DEFER_TIMEOUT_S
+        session._results.completed.add("a")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(active, 0)
+        assert not s.ensure_cache_available(oldest, 0)
+        assert s.take_unavailable_requests() == set()
+        assert s.request_finished(active) == (False, None)
+        assert not s.ensure_cache_available(later, 0)
+        assert not s.ensure_cache_available(oldest, 0)
+        assert session.started == ["a", "b"]
+        assert not s.ensure_cache_available(later, 0)
+        assert session.started == ["a", "b", "c"]
+    finally:
+        s.shutdown()
+
+
+def test_runner_hit_eviction_readmits_without_holding_partial_capacity(monkeypatch):
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    first = _Request(
+        [_feature("a", 6), _feature("gpu", 6)],
+        _params("a", 6) | _params("gpu", 6),
+        "first",
+    )
+    first.status = RequestStatus.RUNNING
+    second = _Request([_feature("b", 8)], _params("b", 8), "second")
+    hit = True
+    s.bind_encoder_cache_query(
+        lambda req, i: 6 if req is first and i == 1 and hit else None
+    )
+    try:
+        assert not s.ensure_cache_available(first, 0)
+        assert not s.ensure_cache_available(second, 0)
+        assert session.started == ["a", "b"]
+        session._results.completed.update(("a", "b"))
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(first, 0)
+
+        hit = False
+        assert s.requires_encoder_cache_readmission(first, 1)
+        assert not s.ensure_cache_available(first, 0)
+        assert s.ensure_cache_available(second, 0)
+        assert s._cache.get("a").evictable
+        assert s.request_finished(second) == (False, None)
+
+        assert not s.ensure_cache_available(first, 0)
+        assert session.started == ["a", "b", "gpu"]
+        session._results.completed.add("gpu")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(first, 0)
+    finally:
+        s.shutdown()
+
+
+def test_request_larger_than_region_fails_without_claiming_capacity(monkeypatch):
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    req = _Request(
+        [_feature("a", 9), _feature("b", 9)],
+        _params("a", 9) | _params("b", 9),
+    )
+    try:
+        assert not s.ensure_cache_available(req, 0)
+        assert s.take_unavailable_requests() == {req.request_id}
+        assert session.started == []
+        assert not s._cache.has_held_entries()
+        assert not s._cache._reservations
+    finally:
+        s.shutdown()
