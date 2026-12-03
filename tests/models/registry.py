@@ -280,8 +280,8 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
             "layer_types": ["sliding_attention", "mlp"] * 3 + ["full_attention", "mlp"],
         },
     ),
-    "Dory1_5ForCausalLM": _HfExamplesInfo(
-        "nvidia/NVIDIA-Nemotron-Labs-Dory1.5-4B-BF16",
+    "Dory2ForCausalLM": _HfExamplesInfo(
+        "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16",
         use_original_num_layers=True,
         max_model_len=128,
         hf_overrides={
