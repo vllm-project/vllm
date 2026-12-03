@@ -2435,7 +2435,7 @@ class TestQwen3OmniAudioEncoderCudaGraphReplay:
 _FIREREDASR2_FRAME_BUCKETS = (128, 256, 384, 512, 640, 768, 896, 1024)
 
 
-def _fireredasr2_token_len(num_frames: int) -> int:
+def fireredasr2_token_len(num_frames: int) -> int:
     # As FireRedASR2FeatureExtractor: subsample the frame mask of the input
     # padded by 6 frames twice, then halve (adapter), at least 1.
     mask = torch.zeros(num_frames + 6)
@@ -2477,7 +2477,7 @@ def _make_fireredasr2_mm_kwargs(
         ],
         "speech_lengths": torch.tensor(frame_lens, device=device),
         "fake_token_lengths": torch.tensor(
-            [_fireredasr2_token_len(n) for n in frame_lens]
+            [fireredasr2_token_len(n) for n in frame_lens]
         ),
     }
 
@@ -2522,7 +2522,7 @@ class TestFireRedASR2EncoderCudaGraphBuckets:
         # (context 7, adapter downsample 2).
         for num_frames in range(1, 1025):
             bucket = next(b for b in _FIREREDASR2_FRAME_BUCKETS if b >= num_frames)
-            assert _subsampled_frames(bucket, 7) // 2 >= _fireredasr2_token_len(
+            assert _subsampled_frames(bucket, 7) // 2 >= fireredasr2_token_len(
                 num_frames
             )
 
@@ -2610,7 +2610,7 @@ class TestFireRedASR2EncoderCudaGraph:
         specs = self.model.get_encoder_cudagraph_item_specs(mm_kwargs)
         assert [s.input_size for s in specs] == [1000, 250, 37]
         assert [s.output_tokens for s in specs] == [
-            _fireredasr2_token_len(n) for n in (1000, 250, 37)
+            fireredasr2_token_len(n) for n in (1000, 250, 37)
         ]
 
     @pytest.mark.parametrize(

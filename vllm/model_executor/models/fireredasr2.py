@@ -323,11 +323,8 @@ _ENCODER_CUDAGRAPH_DEFAULT_MAX_ITEMS = 8
 
 
 def _copy_into_zeroed_prefix(dst: torch.Tensor, src: torch.Tensor) -> None:
-    """Zero a capture buffer and copy `src` into its leading corner.
-
-    Replay batches are smaller than the captured batch and frame buckets in
-    both dimensions, so a copy along dim 0 only is not enough.
-    """
+    # Replays can be shorter than the buffer in the frame dim too, not only
+    # in dim 0 as the manager's default padding assumes.
     dst.zero_()
     dst[tuple(slice(0, n) for n in src.shape)].copy_(src)
 
@@ -365,13 +362,12 @@ def _subsampled_frames(num_frames: int, context: int) -> int:
 
 
 class FireRedASR2EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
-    """Encoder CUDA graph support for the FireRedASR2 audio tower.
+    """Encoder CUDA graphs for the FireRedASR2 audio tower.
 
-    Features are padded to the longest audio in the batch, so one graph is
-    captured per (batch size bucket, frame bucket) and a batch replays the
-    smallest graph that holds it. The conv subsampling frontend runs eagerly
-    while the replay buffers are prepared. The graph covers the Conformer
-    blocks and the adapter, which launch many small kernels.
+    One graph per (batch size, frame) bucket; a batch replays the smallest
+    graph that holds it. The conv subsampling runs eagerly while the replay
+    buffers are prepared; the graph covers the Conformer blocks and the
+    adapter.
     """
 
     model: "FireRedASR2Model"
@@ -415,7 +411,7 @@ class FireRedASR2EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         self,
         vllm_config: VllmConfig,
     ) -> tuple[int, int]:
-        # min / max = the largest captured batch size.
+        # The manager takes max // min as the largest batch size.
         per_item = self._max_tokens_per_item()
         return per_item, per_item * self._encoder_cudagraph_max_items
 
@@ -671,6 +667,7 @@ class FireRedASR2ForConditionalGeneration(
         )
         self._encoder_cudagraph_max_frames = 0
         if compilation_config.cudagraph_mm_encoder:
+            # max_length is in the feature extractor config, not the HF config.
             processor = cached_processor_from_config(vllm_config.model_config)
             self._encoder_cudagraph_max_frames = processor.feature_extractor.max_length
 
