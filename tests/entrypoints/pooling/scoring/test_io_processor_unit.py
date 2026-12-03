@@ -724,8 +724,10 @@ class TestCrossEncoderRenderExtrasAndCacheFlags:
         )
         target_prompt = llm_reranker_processor.render(render_params)["prompts"]
 
-        assert target_prompt["mm_processor_kwargs"] == {"do_rescale": False}
-        assert target_prompt["cache_salt"] == "tenant-salt-01"
+        assert target_prompt["mm_processor_kwargs"] == {  # type: ignore[typeddict-item]
+            "do_rescale": False,
+        }
+        assert target_prompt["cache_salt"] == "tenant-salt-01"  # type: ignore[typeddict-item]
 
 
 class TestOfflineScoreContextForwarding:

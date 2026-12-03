@@ -3,6 +3,7 @@
 
 from collections.abc import Iterator
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -16,6 +17,7 @@ from vllm.entrypoints.pooling.base.io_processor import PoolingIOProcessor
 from vllm.entrypoints.pooling.base.protocol import ChatRequestOptionsMixin
 from vllm.entrypoints.pooling.classify.protocol import ClassificationChatRequest
 from vllm.entrypoints.pooling.types import (
+    EncodeChatRenderParams,
     OfflineEncodeInputsContext,
     PoolingServeContext,
 )
@@ -90,17 +92,17 @@ def test_pooling_chat_uses_current_renderer_config(renderer: HfRenderer):
     )
 
     (first,) = processor.get_request_factory_online(ctx)
-    assert "chat_params" in first
+    first = cast(EncodeChatRenderParams, first)
     assert first["chat_params"].chat_template == "first"
 
     renderer.set_chat_template_config(ChatTemplateConfig(chat_template="second"))
     (second,) = processor.get_request_factory_online(ctx)
-    assert "chat_params" in second
+    second = cast(EncodeChatRenderParams, second)
     assert second["chat_params"].chat_template == "second"
 
     renderer.set_chat_template_config(None)
     (cleared,) = processor.get_request_factory_online(ctx)
-    assert "chat_params" in cleared
+    cleared = cast(EncodeChatRenderParams, cleared)
     assert cleared["chat_params"].chat_template is None
 
 
