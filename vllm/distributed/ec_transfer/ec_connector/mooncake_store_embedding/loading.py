@@ -136,7 +136,7 @@ class _Read:
     token: str
     spec: StoreLoadSpec
     waiters: set[str] = field(default_factory=set)
-    release: Callable[[bool], None] | None = None
+    releases: dict[str, Callable[[bool], None]] = field(default_factory=dict)
 
 
 class EncoderCacheAllocator:
@@ -174,6 +174,19 @@ class EncoderCacheAllocator:
         ):
             return None
 
+        shared = {
+            i
+            for i in input_ids
+            if request.mm_features[i].identifier in manager.num_embeds_by_hash
+        }
+        if any(
+            manager.num_embeds_by_hash[request.mm_features[i].identifier]
+            != request.get_num_encoder_embeds(i)
+            for i in shared
+        ):
+            return None
+        new = [i for i in input_ids if i not in shared]
+
         hold = copy_request(request)
         hold.request_id = f"ec-store-load:{uuid.uuid4()}"
         cached = [i for i in remaining if i not in input_ids]
@@ -188,17 +201,17 @@ class EncoderCacheAllocator:
             manager.check_and_update_cache(hold, i)
         admitted = False
         try:
-            sizes = [request.get_num_encoder_embeds(i) for i in input_ids]
+            sizes = [request.get_num_encoder_embeds(i) for i in new]
             if sum(sizes) > manager.num_freeable_slots or any(
                 size > self._compute_budget for size in sizes
             ):
                 return None
             planned = 0
-            for i in input_ids:
+            for i in new:
                 if not manager.can_allocate(request, i, self._compute_budget, planned):
                     return None
                 planned += request.get_num_encoder_embeds(i)
-            for i in input_ids:
+            for i in new:
                 manager.reserve(hold, i)
             admitted = True
         finally:
@@ -211,12 +224,15 @@ class EncoderCacheAllocator:
         def release(success: bool, i: int) -> None:
             completed[i] = success
             if success:
-                manager.cache_output(hold, i)
-            else:
-                if not manager.try_rollback_allocations(hold, [i]):
-                    raise RuntimeError(
-                        "Cannot roll back an unfinished Store allocation"
-                    )
+                if i in shared:
+                    # The owning load publishes first. Pending shared loads
+                    # have no extra cache reference, so a miss can roll back.
+                    if not manager.check_and_update_cache(hold, i):
+                        raise RuntimeError("Shared Store output was not published")
+                else:
+                    manager.cache_output(hold, i)
+            elif i not in shared and not manager.try_rollback_allocations(hold, [i]):
+                raise RuntimeError("Cannot roll back an unfinished Store allocation")
             # Keep every admitted target pinned while siblings are queued or
             # transferring. CPU ranges can be recycled independently.
             if len(completed) != len(input_ids):
@@ -255,20 +271,16 @@ class StoreLoadScheduler:
         reserve: Callable[[set[str]], dict[str, Callable[[bool], None]] | None],
     ) -> bool:
         """Admit a GPU group, then dispatch reads as CPU ranges become available."""
-        all_ready = True
         new: dict[str, _Read] = {}
         tried = self._tried.setdefault(request_id, set())
         shared = set(expected) & self._entries.keys()
         if shared:
-            # Finish shared loads before pinning a new dependent group. A
-            # failed shared load must remain free to roll back its allocation.
             for identifier in shared:
                 entry = self._entries[identifier]
                 if entry.spec.output != expected[identifier]:
                     raise ValueError("Conflicting Store output specifications")
                 entry.waiters.add(request_id)
                 tried.add(identifier)
-            return False
         for identifier, output in expected.items():
             if identifier in tried:
                 continue
@@ -283,15 +295,16 @@ class StoreLoadScheduler:
             new[identifier] = self._entries[identifier]
         # Admit the GPU group atomically; CPU ranges are assigned per batch.
         if new:
-            releases = reserve(set(new)) if set(new) == set(expected) else None
+            releases = (
+                reserve(set(expected)) if set(new) | shared == set(expected) else None
+            )
             if releases is None:
                 for identifier in new:
                     del self._entries[identifier]
             else:
-                for identifier, entry in new.items():
-                    entry.release = releases[identifier]
-                all_ready = False
-        return all_ready
+                for identifier, release in releases.items():
+                    self._entries[identifier].releases[request_id] = release
+        return not any(identifier in self._entries for identifier in expected)
 
     def pending(self, identifier: str) -> bool:
         return identifier in self._entries
@@ -308,13 +321,19 @@ class StoreLoadScheduler:
 
     def _drop(self, identifier: str, *, success: bool = False) -> None:
         entry = self._entries.pop(identifier)
-        assert entry.release is not None
-        entry.release(success)
+        assert entry.releases
+        # Publish or roll back the owning reservation before notifying sharers.
+        for release in entry.releases.values():
+            release(success)
         self._releases.add(entry.token)
 
     def request_finished(self, request_id: str) -> None:
         self._tried.pop(request_id, None)
         for identifier, entry in tuple(self._entries.items()):
+            if entry.spec.request_id != request_id:
+                release = entry.releases.pop(request_id, None)
+                if release is not None:
+                    release(False)
             entry.waiters.discard(request_id)
             if not entry.waiters and (
                 entry.spec.offset < 0 or entry.token in self._starts

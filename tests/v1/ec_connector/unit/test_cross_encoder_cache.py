@@ -2536,17 +2536,234 @@ def test_batched_store_reset_drops_queued_old_tokens():
     assert not admission.loader.metadata()[0]
 
 
-def test_batched_store_waits_for_shared_load_before_allocating_dependent_group():
+@pytest.mark.parametrize("buffer_bytes", [40, 80])
+def test_merged_store_reads_keep_request_order_and_batch_by_receive_capacity(
+    buffer_bytes,
+):
+    admission = _read_admission(buffer_bytes=buffer_bytes)
+    assert not admission.ensure("R1", dict.fromkeys("ab", SPEC))
+    assert not admission.ensure("R2", dict.fromkeys("bc", SPEC))
+    assert not admission.ensure("R3", {"d": SPEC})
+    assert admission.manager.num_free_slots == 24  # b is reserved only once.
+    assert not admission.ensure("R2", dict.fromkeys("bc", SPEC))
+    order: list[str] = []
+    while admission.loader.pending("d"):
+        starts, _ = admission.loader.metadata()
+        assert starts
+        order.extend(spec.identifier for spec in starts.values())
+        assert len(starts) <= buffer_bytes // 40
+        admission.loader.complete({}, set(starts))
+    assert order == list("abcd")
+    assert admission.manager.num_freeable_slots == 32
+    assert not admission.manager.request_cached_ids
+
+
+@pytest.mark.parametrize("first", ["a", "b"])
+def test_merged_store_group_protects_successes_until_shared_dependencies_finish(first):
+    admission = _read_admission()
+    assert not admission.ensure("R1", {"a": SPEC})
+    assert not admission.ensure("R2", dict.fromkeys("ab", SPEC))
+    starts, _ = admission.loader.metadata()
+    tokens = {spec.identifier: token for token, spec in starts.items()}
+    assert set(tokens) == {"a", "b"}
+    admission.loader.complete({}, {tokens[first]})
+    assert admission.manager.num_freeable_slots == 28
+    other = "b" if first == "a" else "a"
+    admission.loader.complete({}, {tokens[other]})
+    assert admission.manager.num_freeable_slots == 32
+    assert not admission.manager.request_cached_ids
+    assert sorted(event.mm_hashes[0] for event in admission.manager.take_events()) == [
+        "a",
+        "b",
+    ]
+
+
+def test_batched_store_shared_miss_rolls_back_without_waiting_for_new_picture():
     admission = _read_admission(buffer_bytes=40)
     assert not admission.ensure("B", {"B1": SPEC})
     starts, _ = admission.loader.metadata()
     assert not admission.ensure("C", {"B1": SPEC, "C1": SPEC})
-    assert admission.manager.num_free_slots == 30
+    assert admission.manager.num_free_slots == 28
     assert not admission.loader.metadata()[0]
-    # C must not add a cache reference that prevents B1's empty allocation
-    # from rolling back after a safe miss.
+    admission.loader.complete(dict.fromkeys(starts, False), set())
+    assert admission.manager.num_free_slots == 30
+    assert (
+        admission.manager.get_cached_num_encoder_embeds(admission.requests["C"], 0)
+        is None
+    )
+    following, _ = admission.loader.metadata()
+    assert [spec.identifier for spec in following.values()] == ["C1"]
+    admission.loader.complete({}, set(following))
+    assert admission.ensure("C", {"B1": SPEC, "C1": SPEC})
+    assert admission.manager.num_freeable_slots == 32
+    assert not admission.manager.request_cached_ids
+
+
+@pytest.mark.parametrize("cancel", ["owner", "dependent", "both"])
+@pytest.mark.parametrize("dispatch", [False, True])
+def test_merged_store_cancellation_releases_groups_after_last_io(cancel, dispatch):
+    admission = _read_admission()
+    assert not admission.ensure("R1", {"a": SPEC})
+    assert not admission.ensure("R2", dict.fromkeys("ab", SPEC))
+    starts = admission.loader.metadata()[0] if dispatch else {}
+    if cancel in ("owner", "both"):
+        admission.request_finished("R1")
+    if cancel in ("dependent", "both"):
+        admission.request_finished("R2")
+    if dispatch:
+        assert admission.manager.num_freeable_slots == 28
+        admission.loader.complete({}, set(starts))
+    else:
+        remaining, _ = admission.loader.metadata()
+        identifiers = [spec.identifier for spec in remaining.values()]
+        assert identifiers == (
+            list("ab") if cancel == "owner" else ["a"] if cancel == "dependent" else []
+        )
+        admission.loader.complete({}, set(remaining))
+    assert admission.manager.num_freeable_slots == 32
+    assert not admission.manager.request_cached_ids
+
+
+def test_merged_store_capacity_rejection_does_not_pin_partial_dependencies():
+    # 31 new positions cannot fit alongside the 2 already reserved for a.
+    large = TensorSpec((31, 2), "torch.float32", 248)
+    # Use a separate slab large enough for the image so this tests GPU capacity.
+    admission = _read_admission(buffer_bytes=512)
+    assert not admission.ensure("R1", {"a": SPEC})
+    assert not admission.ensure("R2", {"a": SPEC, "large": large})
+    assert admission.manager.num_free_slots == 30
+    starts, _ = admission.loader.metadata()
+    assert [spec.identifier for spec in starts.values()] == ["a"]
     admission.loader.complete(dict.fromkeys(starts, False), set())
     assert admission.manager.num_free_slots == 32
-    assert admission.ensure("C", {"B1": SPEC, "C1": SPEC})
-    assert admission.manager.num_free_slots == 32
-    assert not admission.loader.metadata()[0]
+    assert not admission.manager.request_cached_ids
+    assert admission.ensure("R2", {"a": SPEC, "large": large})
+
+
+def test_shared_get_does_not_delay_new_picture_on_real_scheduler(
+    store_admission_scheduler,
+):
+    """A blocked native GET must not prevent the next request's new GET."""
+    from vllm.v1.outputs import ECConnectorOutput
+
+    scheduler, manager = store_admission_scheduler
+    first = _store_request("R1", {"a": SPEC})
+    second = _store_request("R2", dict.fromkeys("ab", SPEC))
+    native = _GatedReadStore("ab")
+    client = store_client.MooncakeEmbeddingStoreClient(native, read_buffer_bytes=80)
+    worker = store_loading.StoreLoadWorker(client, KEY)
+    cache: dict[str, torch.Tensor] = {}
+    for identifier in "ab":
+        client.put_tensor(make_embedding_key(KEY, identifier), torch.ones(2, 2))
+    try:
+        assert not scheduler.ensure_cache_available(first, 0)
+        meta = scheduler.build_connector_meta(_empty_store_step())
+        token_a, spec_a = next(iter(meta.store_loads.items()))
+        worker.submit(token_a, spec_a, "cpu", lookup_hint=True)
+        assert native.entered[make_embedding_key(KEY, "a")].wait(5)
+        assert not scheduler.ensure_cache_available(second, 0)
+        meta = scheduler.build_connector_meta(_empty_store_step())
+        assert [spec.identifier for spec in meta.store_loads.values()] == ["b"]
+        token_b, spec_b = next(iter(meta.store_loads.items()))
+        worker.submit(token_b, spec_b, "cpu", lookup_hint=True)
+        assert native.entered[make_embedding_key(KEY, "b")].wait(5)
+        assert manager.num_free_slots == 12  # a is not charged twice.
+        native.release[make_embedding_key(KEY, "b")].set()
+        _wait_store_reads(worker, {token_b})
+        results, copied = worker.progress(cache, "cpu", lambda tensor, key: None)
+        scheduler.update_connector_output(
+            ECConnectorOutput(
+                ec_connector_worker_meta=ECMooncakeWorkerMetadata(
+                    store_read_results=results, store_copy_done=copied
+                )
+            )
+        )
+        assert set(cache) == {"b"}
+        assert manager.num_freeable_slots == 12
+        assert not scheduler.ensure_cache_available(second, 0)
+        native.release[make_embedding_key(KEY, "a")].set()
+        _wait_store_reads(worker, {token_a})
+        results, copied = worker.progress(cache, "cpu", lambda tensor, key: None)
+        scheduler.update_connector_output(
+            ECConnectorOutput(
+                ec_connector_worker_meta=ECMooncakeWorkerMetadata(
+                    store_read_results=results, store_copy_done=copied
+                )
+            )
+        )
+        assert set(cache) == {"a", "b"}
+        assert scheduler.ensure_cache_available(first, 0)
+        assert scheduler.ensure_cache_available(second, 0)
+        assert manager.num_freeable_slots == 16
+        assert not manager.request_cached_ids
+    finally:
+        for release in native.release.values():
+            release.set()
+        worker.shutdown()
+        client.close()
+
+
+@pytest.mark.parametrize("failed", ["a", "b"])
+def test_merged_store_failure_releases_only_its_own_reservation(failed):
+    admission = _read_admission()
+    assert not admission.ensure("R1", {"a": SPEC})
+    assert not admission.ensure("R2", dict.fromkeys("ab", SPEC))
+    starts, _ = admission.loader.metadata()
+    tokens = {spec.identifier: token for token, spec in starts.items()}
+    assert set(tokens) == {"a", "b"}
+    admission.loader.complete({tokens[failed]: False}, set())
+    assert admission.manager.num_free_slots == 30
+    missing_index = 0 if failed == "a" else 1
+    assert (
+        admission.manager.get_cached_num_encoder_embeds(
+            admission.requests["R2"], missing_index
+        )
+        is None
+    )
+    assert not admission.manager.take_events()
+    succeeded = "b" if failed == "a" else "a"
+    admission.loader.complete({}, {tokens[succeeded]})
+    assert admission.manager.num_freeable_slots == 32
+    assert not admission.manager.request_cached_ids
+    assert admission.manager.take_events() == [ECStored([succeeded], "GPU")]
+    # A new request can reuse the failed key without a stale group reference.
+    assert not admission.ensure("R3", {failed: SPEC})
+    following, _ = admission.loader.metadata()
+    admission.loader.complete({}, set(following))
+    assert admission.manager.num_freeable_slots == 32
+    assert not admission.manager.request_cached_ids
+
+
+def test_cancelled_sharer_releases_completed_sibling_without_waiting_for_owner():
+    admission = _read_admission()
+    assert not admission.ensure("R1", {"a": SPEC})
+    assert not admission.ensure("R2", dict.fromkeys("ab", SPEC))
+    starts, _ = admission.loader.metadata()
+    tokens = {spec.identifier: token for token, spec in starts.items()}
+    admission.loader.complete({}, {tokens["b"]})
+    assert admission.manager.num_freeable_slots == 28
+    admission.request_finished("R2")
+    assert admission.manager.num_freeable_slots == 30
+    assert admission.loader.pending("a")
+    admission.loader.complete({}, {tokens["a"]})
+    assert admission.manager.num_freeable_slots == 32
+    assert not admission.manager.request_cached_ids
+
+
+def test_merged_store_reset_ignores_completions_from_discarded_groups():
+    admission = _read_admission()
+    assert not admission.ensure("R1", {"a": SPEC})
+    assert not admission.ensure("R2", dict.fromkeys("ab", SPEC))
+    old, _ = admission.loader.metadata()
+    admission.reset()
+    assert admission.manager.take_events() == [AllECCleared()]
+    assert not admission.ensure("R1", {"a": SPEC})
+    assert not admission.ensure("R2", dict.fromkeys("ab", SPEC))
+    current, _ = admission.loader.metadata()
+    assert set(old).isdisjoint(current)
+    admission.loader.complete(dict.fromkeys(old, False), set(old))
+    assert admission.manager.num_free_slots == 28
+    assert not admission.manager.take_events()
+    admission.loader.complete({}, set(current))
+    assert admission.manager.num_freeable_slots == 32
+    assert not admission.manager.request_cached_ids
