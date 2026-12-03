@@ -21,6 +21,11 @@ COMMAND_RUN_CI_ALL = "/ci run all"
 COMMAND_RUN_CI_NIGHTLY = "/ci run nightly"
 COMMAND_RETRY_FAILED = "/ci retry"
 COMMAND_CANCEL_CI = "/ci cancel"
+COMMAND_RUN_INTEL_CI = "/intel-ci run"
+COMMAND_RUN_INTEL_CI_ALL = "/intel-ci run all"
+COMMAND_RUN_INTEL_CI_NIGHTLY = "/intel-ci run nightly"
+COMMAND_RETRY_INTEL_FAILED = "/intel-ci retry"
+COMMAND_CANCEL_INTEL_CI = "/intel-ci cancel"
 COMMAND_RUN_AMD_CI = "/amd-ci run"
 COMMAND_RUN_AMD_CI_ALL = "/amd-ci run all"
 COMMAND_RUN_AMD_CI_NIGHTLY = "/amd-ci run nightly"
@@ -31,6 +36,9 @@ RUN_CI_COMMAND_ENV = {
     COMMAND_RUN_CI: {},
     COMMAND_RUN_CI_ALL: {"RUN_ALL": "1"},
     COMMAND_RUN_CI_NIGHTLY: {"RUN_ALL": "1", "NIGHTLY": "1"},
+    COMMAND_RUN_INTEL_CI: {},
+    COMMAND_RUN_INTEL_CI_ALL: {"RUN_ALL": "1"},
+    COMMAND_RUN_INTEL_CI_NIGHTLY: {"RUN_ALL": "1", "NIGHTLY": "1"},
     COMMAND_RUN_AMD_CI: {},
     COMMAND_RUN_AMD_CI_ALL: {"RUN_ALL": "1"},
     COMMAND_RUN_AMD_CI_NIGHTLY: {"RUN_ALL": "1", "NIGHTLY": "1"},
@@ -51,6 +59,17 @@ UPSTREAM_CI_COMMANDS = frozenset(
         COMMAND_CANCEL_CI,
     }
 )
+INTEL_CI_COMMANDS = frozenset(
+    {
+        *(
+            command
+            for command in RUN_CI_COMMAND_ENV
+            if command.startswith("/intel-ci ")
+        ),
+        COMMAND_RETRY_INTEL_FAILED,
+        COMMAND_CANCEL_INTEL_CI,
+    }
+)
 AMD_CI_COMMANDS = frozenset(
     {
         *(command for command in RUN_CI_COMMAND_ENV if command.startswith("/amd-ci ")),
@@ -58,10 +77,14 @@ AMD_CI_COMMANDS = frozenset(
         COMMAND_CANCEL_AMD_CI,
     }
 )
-RETRY_COMMANDS = frozenset({COMMAND_RETRY_FAILED, COMMAND_RETRY_AMD_FAILED})
-CANCEL_COMMANDS = frozenset({COMMAND_CANCEL_CI, COMMAND_CANCEL_AMD_CI})
-ALL_CI_COMMANDS = UPSTREAM_CI_COMMANDS | AMD_CI_COMMANDS
-CI_COMMAND_PREFIXES = frozenset({"/ci", "/amd-ci"})
+RETRY_COMMANDS = frozenset(
+    {COMMAND_RETRY_FAILED, COMMAND_RETRY_AMD_FAILED, COMMAND_RETRY_INTEL_FAILED}
+)
+CANCEL_COMMANDS = frozenset(
+    {COMMAND_CANCEL_CI, COMMAND_CANCEL_AMD_CI, COMMAND_CANCEL_INTEL_CI}
+)
+ALL_CI_COMMANDS = UPSTREAM_CI_COMMANDS | AMD_CI_COMMANDS | INTEL_CI_COMMANDS
+CI_COMMAND_PREFIXES = frozenset({"/ci", "/amd-ci", "/intel-ci"})
 CI_AUTHORIZED_COMMENT_MARKER = "<!-- vllm-ci-authorized -->"
 READY_LABELS = {"ready", "ready-run-all-tests"}
 TRUSTED_PERMISSIONS = {"admin", "maintain", "write"}
@@ -88,7 +111,12 @@ SHARD_COVERAGE_STEP_KEY = "runtime-shard-coverage-check"
 # A PR to main that changes these builds a new ROCm base image. Its
 # rocm-image-cache-check step fails until reconcile_rocm_cache caches the image
 # a trusted user's CI build pushed, so main reuses it after the merge.
-ROCM_STACK_INPUTS = ("docker/Dockerfile.rocm_base", "tools/vllm-rocm/therock_wheels.py")
+ROCM_STACK_INPUTS = (
+    "docker/Dockerfile.rocm_base",
+    "tools/vllm-rocm/amdsmi/amdsmi_wrapper.patch",
+    "tools/vllm-rocm/amdsmi/pyproject.toml",
+    "tools/vllm-rocm/therock_wheels.py",
+)
 ROCM_CACHE_YAML = ".buildkite/image_build/amd_rocm_cache.yaml"
 ROCM_CACHE_CHECK_KEY = "rocm-image-cache-check"
 ROCM_PROMOTE_KEY = "rocm-promote"
@@ -605,10 +633,13 @@ def pipeline_for_command(
     command: str,
     *,
     amd_ci_pipeline: str = "amd-ci",
+    intel_ci_pipeline: str = "intel-ci",
     upstream_ci_pipeline: str = "ci",
 ) -> str:
     if command in AMD_CI_COMMANDS:
         return amd_ci_pipeline
+    if command in INTEL_CI_COMMANDS:
+        return intel_ci_pipeline
     if command in UPSTREAM_CI_COMMANDS:
         return upstream_ci_pipeline
     raise ValueError(f"Unsupported CI command: {command}")
@@ -617,6 +648,8 @@ def pipeline_for_command(
 def ci_name_for_command(command: str) -> str:
     if command in AMD_CI_COMMANDS:
         return "AMD CI"
+    if command in INTEL_CI_COMMANDS:
+        return "Intel CI"
     if command in UPSTREAM_CI_COMMANDS:
         return "CI"
     raise ValueError(f"Unsupported CI command: {command}")
@@ -625,6 +658,8 @@ def ci_name_for_command(command: str) -> str:
 def run_command_for_command(command: str) -> str:
     if command in AMD_CI_COMMANDS:
         return COMMAND_RUN_AMD_CI
+    if command in INTEL_CI_COMMANDS:
+        return COMMAND_RUN_INTEL_CI
     if command in UPSTREAM_CI_COMMANDS:
         return COMMAND_RUN_CI
     raise ValueError(f"Unsupported CI command: {command}")
@@ -633,6 +668,8 @@ def run_command_for_command(command: str) -> str:
 def retry_command_for_command(command: str) -> str:
     if command in AMD_CI_COMMANDS:
         return COMMAND_RETRY_AMD_FAILED
+    if command in INTEL_CI_COMMANDS:
+        return COMMAND_RETRY_INTEL_FAILED
     if command in UPSTREAM_CI_COMMANDS:
         return COMMAND_RETRY_FAILED
     raise ValueError(f"Unsupported CI command: {command}")
@@ -963,6 +1000,7 @@ def notify_authorized(
         (
             f"✅ @{author}, CI is now available for this PR.\n\n"
             "- `/ci run` starts upstream CI; `/amd-ci run` starts AMD CI only.\n"
+            "- `/intel-ci run` starts Intel CI only.\n"
             "- Run commands test your branch with every commit currently on its "
             "upstream target branch. If it is behind, the bot merges the target "
             "branch into it first (pull before pushing again). Append "
@@ -974,8 +1012,12 @@ def notify_authorized(
             "the latest earlier CI build for this PR.\n"
             "- `/amd-ci retry` retries failed jobs in AMD CI for the current PR "
             "head. Use `/amd-ci run` when the current head has no AMD CI build.\n"
+            "- `/intel-ci retry` retries failed jobs in Intel CI for the current "
+            "PR head. Use `/intel-ci run` when the current head has no Intel CI "
+            "build.\n"
             "- `/ci cancel` cancels scheduled or running CI builds for this PR "
-            "branch; `/amd-ci cancel` does the same for AMD CI only.\n\n"
+            "branch; `/amd-ci cancel` does the same for AMD CI only.\n"
+            "- `/intel-ci cancel` cancels scheduled or running Intel CI builds.\n\n"
             f"{CI_AUTHORIZED_COMMENT_MARKER}"
         ),
     )
@@ -1915,8 +1957,10 @@ def main() -> None:
     organization = os.environ.get("BUILDKITE_ORGANIZATION", "vllm")
     ci_pipeline = os.environ.get("BUILDKITE_PIPELINE", "ci")
     amd_pipeline = os.environ.get("BUILDKITE_AMD_PIPELINE", "amd-ci")
+    intel_pipeline = os.environ.get("BUILDKITE_INTEL_PIPELINE", "intel-ci")
     ci_buildkite = BuildkiteClient(buildkite_token, organization, ci_pipeline)
     amd_buildkite = BuildkiteClient(buildkite_token, organization, amd_pipeline)
+    intel_buildkite = BuildkiteClient(buildkite_token, organization, intel_pipeline)
     if event_name == "status":
         print(
             handle_buildkite_status(
@@ -1962,13 +2006,20 @@ def main() -> None:
         return
 
     pipeline = pipeline_for_command(
-        command, amd_ci_pipeline=amd_pipeline, upstream_ci_pipeline=ci_pipeline
+        command,
+        amd_ci_pipeline=amd_pipeline,
+        intel_ci_pipeline=intel_pipeline,
+        upstream_ci_pipeline=ci_pipeline,
     )
     branch_update_token = os.environ.get("GH_BRANCH_UPDATE_TOKEN", "")
     run(
         event,
         github,
-        amd_buildkite if pipeline == amd_pipeline else ci_buildkite,
+        {
+            ci_pipeline: ci_buildkite,
+            amd_pipeline: amd_buildkite,
+            intel_pipeline: intel_buildkite,
+        }[pipeline],
         os.environ.get("CI_TRUSTED_USERS", ""),
         GitHubClient(branch_update_token, os.environ["GITHUB_REPOSITORY"])
         if branch_update_token
