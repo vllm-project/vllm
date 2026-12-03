@@ -829,6 +829,7 @@ steps:
   - image-build-cpu
   timeout_in_minutes: 35
   source_file_dependencies: &cpu-async-engine-deps
+  - rust/src/chat/src/multimodal/gpu_video_worker.py
   - vllm/assets/
   - vllm/config/
   - vllm/device_allocator/
