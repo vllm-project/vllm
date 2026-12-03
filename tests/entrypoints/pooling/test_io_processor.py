@@ -14,7 +14,11 @@ from tests.entrypoints.openai.chat_completion.test_serving_chat import (
 from vllm import PoolingParams
 from vllm.entrypoints.pooling.base.io_processor import PoolingIOProcessor
 from vllm.entrypoints.pooling.base.protocol import ChatRequestOptionsMixin
-from vllm.entrypoints.pooling.types import OfflineEncodeInputsContext
+from vllm.entrypoints.pooling.classify.protocol import ClassificationChatRequest
+from vllm.entrypoints.pooling.types import (
+    OfflineEncodeInputsContext,
+    PoolingServeContext,
+)
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers import TokenizeParams
 from vllm.renderers.hf import HfRenderer
@@ -38,11 +42,8 @@ def renderer() -> Iterator[HfRenderer]:
         renderer.shutdown()
 
 
-def test_rejects_untrusted_request_chat_template(
-    processor: PoolingIOProcessor, renderer: HfRenderer
-):
-    processor.renderer = renderer
-    processor.chat_template_config = ChatTemplateConfig()
+def test_rejects_untrusted_request_chat_template(renderer: HfRenderer):
+    processor = PoolingIOProcessor(renderer.config, renderer, None)
     request = ChatRequestOptionsMixin(chat_template="template")
     with pytest.raises(VLLMValidationError) as exc_info:
         processor._resolve_chat_params(request.build_chat_params())
@@ -56,17 +57,15 @@ def test_rejects_untrusted_request_chat_template(
     assert exc_info.value.value is None
 
 
-def test_pooling_chat_uses_explicit_template_config(
-    processor: PoolingIOProcessor, renderer: HfRenderer
-):
+def test_pooling_chat_uses_explicit_template_config(renderer: HfRenderer):
     renderer.set_chat_template_config(ChatTemplateConfig(chat_template="server"))
-    processor.renderer = renderer
-    processor.chat_template_config = ChatTemplateConfig(
+    config = ChatTemplateConfig(
         chat_template="pooling",
         chat_template_content_format="string",
         trust_request_chat_template=True,
         default_chat_template_kwargs={"enable_thinking": False},
     )
+    processor = PoolingIOProcessor(renderer.config, renderer, config)
 
     request = ChatRequestOptionsMixin(chat_template="")
     params = processor._resolve_chat_params(request.build_chat_params())
@@ -74,6 +73,35 @@ def test_pooling_chat_uses_explicit_template_config(
     assert params.chat_template == "pooling"
     assert params.chat_template_content_format == "string"
     assert params.chat_template_kwargs["enable_thinking"] is False
+
+
+def test_pooling_chat_uses_current_renderer_config(renderer: HfRenderer):
+    renderer.set_chat_template_config(ChatTemplateConfig(chat_template="first"))
+    processor = PoolingIOProcessor(renderer.config, renderer, None)
+    request = ClassificationChatRequest(messages=[{"role": "user", "content": "Hi"}])
+    ctx = PoolingServeContext(
+        request=request,
+        model_name="test-model",
+        request_id="test",
+        pooling_params=request.to_pooling_params(),
+        lora_request=None,
+        priorities=None,
+        prompt_extras=None,
+    )
+
+    (first,) = processor.get_request_factory_online(ctx)
+    assert "chat_params" in first
+    assert first["chat_params"].chat_template == "first"
+
+    renderer.set_chat_template_config(ChatTemplateConfig(chat_template="second"))
+    (second,) = processor.get_request_factory_online(ctx)
+    assert "chat_params" in second
+    assert second["chat_params"].chat_template == "second"
+
+    renderer.set_chat_template_config(None)
+    (cleared,) = processor.get_request_factory_online(ctx)
+    assert "chat_params" in cleared
+    assert cleared["chat_params"].chat_template is None
 
 
 def test_rejects_mismatched_pooling_params(processor: PoolingIOProcessor):

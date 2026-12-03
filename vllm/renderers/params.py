@@ -129,20 +129,19 @@ class ChatParams:
         default_media_io_kwargs: dict[str, dict[str, Any]] | None = None,
         default_mm_processor_kwargs: dict[str, Any] | None = None,
     ):
+        template_kwargs = merge_kwargs(
+            default_chat_template_kwargs, self.chat_template_kwargs
+        )
         if (
             not default_chat_template_kwargs
             and not default_media_io_kwargs
             and not default_mm_processor_kwargs
         ):
-            return self
+            return replace(self, chat_template_kwargs=template_kwargs)
 
-        return ChatParams(
-            chat_template=self.chat_template,
-            chat_template_content_format=self.chat_template_content_format,
-            chat_template_kwargs=merge_kwargs(
-                default_chat_template_kwargs,
-                self.chat_template_kwargs,
-            ),
+        return replace(
+            self,
+            chat_template_kwargs=template_kwargs,
             media_io_kwargs=merge_media_io_kwargs(
                 default_media_io_kwargs,
                 self.media_io_kwargs,
@@ -151,10 +150,6 @@ class ChatParams:
                 default_mm_processor_kwargs,
                 self.mm_processor_kwargs,
             ),
-            tool_choice=self.tool_choice,
-            parallel_tool_calls=self.parallel_tool_calls,
-            response_format=self.response_format,
-            reasoning_effort=self.reasoning_effort,
         )
 
     def get_apply_chat_template_kwargs(self) -> dict[str, Any]:

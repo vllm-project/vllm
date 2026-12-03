@@ -56,11 +56,7 @@ class PoolingBaseServing(ABC, BaseServing):
         self.vllm_config = engine_client.vllm_config
         self.return_tokens_as_token_ids = return_tokens_as_token_ids
         self.log_error_stack = log_error_stack
-        self.chat_template_config = (
-            chat_template_config
-            or self.renderer.chat_template_config
-            or ChatTemplateConfig()
-        )
+        self.chat_template_config = chat_template_config
 
         # Shared thread pool executor for preprocessing and postprocessing.
         self._executor: Executor = self.renderer._executor
@@ -256,7 +252,7 @@ class PoolingServing(PoolingBaseServing, ABC):
         self,
         vllm_config: VllmConfig,
         renderer: BaseRenderer,
-        chat_template_config: ChatTemplateConfig,
+        chat_template_config: ChatTemplateConfig | None,
     ) -> PoolingIOProcessor:
         raise NotImplementedError
 

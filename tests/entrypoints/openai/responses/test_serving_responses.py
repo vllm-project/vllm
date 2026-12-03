@@ -2703,3 +2703,14 @@ async def test_streaming_parallel_tool_calls(
         if event.type == "response.output_item.done"
     ] == args[:num_calls]
     assert [item.arguments for item in events[-1].response.output] == args[:num_calls]
+
+
+@pytest.mark.asyncio
+async def test_null_enable_thinking_uses_model_default(client):
+    response = await client.responses.create(
+        input="What is 13 * 24?",
+        temperature=0.0,
+        extra_body={"chat_template_kwargs": {"enable_thinking": None}},
+    )
+    assert response.output[0].type == "reasoning"
+    assert "312" in response.output_text

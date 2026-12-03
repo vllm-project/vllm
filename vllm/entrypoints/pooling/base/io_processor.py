@@ -3,8 +3,7 @@
 
 from collections.abc import Sequence
 from concurrent.futures import Executor
-from functools import cached_property
-from typing import Any, cast
+from typing import cast
 
 from vllm import PoolingParams, PoolingRequestOutput
 from vllm.config import VllmConfig
@@ -13,7 +12,6 @@ from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.renderers import BaseRenderer, ChatParams
 from vllm.renderers.chat_utils import ChatTemplateConfig
-from vllm.renderers.chat_utils.chat_template import has_request_chat_template
 from vllm.renderers.chat_utils.item_tracker import (
     MediaRequestBudgets,
     use_media_request_budgets,
@@ -59,12 +57,12 @@ class PoolingIOProcessor:
         self,
         vllm_config: VllmConfig,
         renderer: BaseRenderer,
-        chat_template_config: ChatTemplateConfig,
+        chat_template_config: ChatTemplateConfig | None,
     ):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
         self.renderer = renderer
-        self.chat_template_config = chat_template_config
+        self._chat_template_config_override = chat_template_config
 
         # Shared thread pool executor for preprocessing
         self._executor: Executor = self.renderer._executor
@@ -84,6 +82,14 @@ class PoolingIOProcessor:
 
     def create_pooling_params(self, request):
         return request.to_pooling_params()
+
+    @property
+    def chat_template_config(self) -> ChatTemplateConfig:
+        return (
+            self._chat_template_config_override
+            or self.renderer.chat_template_config
+            or ChatTemplateConfig()
+        )
 
     def _resolve_chat_params(self, chat_params: ChatParams) -> ChatParams:
         renderer = self.renderer
@@ -314,33 +320,18 @@ class PoolingIOProcessor:
 
         return dict(prompt)  # type: ignore[return-value]
 
-    @cached_property
+    @property
     def has_chat_template(self) -> bool:
+        config = self.chat_template_config
         return (
             resolve_chat_template(
                 self.renderer.tokenizer,
-                chat_template=self.chat_template_config.chat_template,
-                tools=self.chat_template_config.tool_dicts,
+                chat_template=config.chat_template,
+                tools=config.tool_dicts,
                 model_config=self.model_config,
             )
             is not None
         )
-
-    def _validate_chat_template(
-        self,
-        request_chat_template: str | None,
-        chat_template_kwargs: dict[str, Any] | None,
-        trust_request_chat_template: bool,
-    ):
-        if has_request_chat_template(request_chat_template, chat_template_kwargs):
-            if not trust_request_chat_template:
-                raise VLLMValidationError(
-                    "Chat template is passed with request, but "
-                    "--trust-request-chat-template is not set. "
-                    "Refused request with untrusted chat template."
-                )
-            self.renderer.validate_request_chat_template()
-        self.renderer.validate_request_chat_template_kwargs(chat_template_kwargs)
 
     def _params_to_seq(
         self,

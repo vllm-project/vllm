@@ -39,7 +39,7 @@ def init_pooling_io_processors(
     supported_tasks: tuple[SupportedTask, ...],
     vllm_config: VllmConfig,
     renderer: BaseRenderer,
-    chat_template_config: ChatTemplateConfig,
+    chat_template_config: ChatTemplateConfig | None,
 ) -> dict[str, PoolingIOProcessor]:
     model_config = vllm_config.model_config
     processors: dict[str, type[PoolingIOProcessor]] = {}
