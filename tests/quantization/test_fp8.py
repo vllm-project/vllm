@@ -23,7 +23,6 @@ from vllm.config.cache import CacheConfig
 from vllm.config.kernel import KernelConfig
 from vllm.config.model import ModelConfig
 from vllm.forward_context import set_forward_context
-from vllm.model_executor.kernels.linear import RocmGfx1151SkinnyFp8BlockScaledMMKernel
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import (
     set_default_quant_scales,
@@ -879,7 +878,6 @@ def test_scaled_fp8_quant(dtype) -> None:
 
 
 @pytest.mark.parametrize("backend", ["auto", "aiter"])
-@pytest.mark.parametrize("weight_block_size", ([128, 128], (128, 128)))
 @pytest.mark.parametrize(
     "prefix",
     [
@@ -887,8 +885,8 @@ def test_scaled_fp8_quant(dtype) -> None:
         "model.layers.0.self_attn.wo_b",
     ],
 )
-def test_deepseek_v4_gfx1151_skinny_force_kernel_for_target_projections(
-    default_vllm_config, monkeypatch, backend, weight_block_size, prefix
+def test_deepseek_v4_target_projections_do_not_force_kernel(
+    default_vllm_config, monkeypatch, backend, prefix
 ):
     import vllm.platforms.rocm as rocm_platform
     from vllm._aiter_ops import rocm_aiter_ops
@@ -904,35 +902,28 @@ def test_deepseek_v4_gfx1151_skinny_force_kernel_for_target_projections(
     config = quant_module.DeepseekV4FP8Config(
         is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128]
     )
-    config.weight_block_size = weight_block_size
     with set_current_vllm_config(default_vllm_config):
         method = config.get_quant_method(MagicMock(spec=LinearBase), prefix)
 
     assert type(method) is Fp8LinearMethod
-    assert method.force_kernel is RocmGfx1151SkinnyFp8BlockScaledMMKernel
+    assert method.force_kernel is None
 
 
 @pytest.mark.parametrize(
-    "prefix,backend,batch_invariant",
+    "prefix,backend",
     [
-        ("model.layers.0.self_attn.q_proj", "auto", False),
-        ("model.layers.0.self_attn.fused_wqa_wkv", "triton", False),
-        ("model.layers.0.self_attn.wo_b", "auto", True),
+        ("model.layers.0.self_attn.q_proj", "auto"),
+        ("model.layers.0.self_attn.fused_wqa_wkv", "triton"),
+        ("model.layers.0.self_attn.wo_b", "auto"),
     ],
 )
-def test_deepseek_v4_gfx1151_skinny_force_kernel_respects_guards(
-    default_vllm_config, monkeypatch, prefix, backend, batch_invariant
+def test_deepseek_v4_uses_generic_fp8_linear_method_without_force_kernel(
+    default_vllm_config, prefix, backend
 ):
-    import vllm.platforms.rocm as rocm_platform
-    from vllm._aiter_ops import rocm_aiter_ops
     from vllm.models.deepseek_v4 import quant_config as quant_module
 
     default_vllm_config.model_config = ModelConfig()
     default_vllm_config.kernel_config = KernelConfig(linear_backend=backend)
-    monkeypatch.setattr(quant_module.current_platform, "is_rocm", lambda: True)
-    monkeypatch.setattr(quant_module.envs, "VLLM_BATCH_INVARIANT", batch_invariant)
-    monkeypatch.setattr(rocm_platform, "on_gfx1151", lambda: True)
-    monkeypatch.setattr(rocm_aiter_ops, "is_rdna_linear_enabled", lambda: True)
 
     config = quant_module.DeepseekV4FP8Config(
         is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128]

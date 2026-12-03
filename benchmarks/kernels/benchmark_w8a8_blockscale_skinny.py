@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""gfx1151 native-AITER vs skinny FP8 blockscale GEMM benchmark.
+"""gfx1151 FP8 blockscale GEMM benchmark.
 
 Extends the original graph-replay microbenchmark with:
 
+- direct AITER vs native-auto comparisons
+- provider-selected AUTO / upstream-AUTO / explicit-AITER comparisons
 - isolated mode
 - rotating-weight mode
 - memory-contention mode
@@ -15,13 +17,24 @@ import csv
 import json
 import math
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 
 import vllm._custom_ops as ops
+from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.model_executor.kernels.linear import (
+    RocmGfx1151SkinnyFp8BlockScaledMMKernel,
+    init_fp8_linear_kernel,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8Dynamic128Sym,
+    kFp8Static128BlockSym,
+)
 from vllm.platforms.rocm import on_gfx1151
 
 try:
@@ -249,9 +262,412 @@ def make_provider_call(
     raise ValueError(f"unknown provider: {provider}")
 
 
+Case = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+
+_PROVIDER_CANDIDATE_IDS = (
+    "PROVIDER_UPSTREAM_AUTO",
+    "PROVIDER_AUTO",
+    "PROVIDER_AITER",
+)
+_PROVIDER_BASELINE_ID = _PROVIDER_CANDIDATE_IDS[0]
+_PROVIDER_CANDIDATES = frozenset(_PROVIDER_CANDIDATE_IDS)
+
+
+@dataclass(frozen=True)
+class DispatchSpec:
+    candidate_id: str
+    dispatch_path: str
+    selected_kernel: str | None
+    linear_backend: str | None
+    skinny_enabled: bool | None
+    waves: int | None
+    y_tile: int | None
+    k_waves: int | None
+    staging: str | None
+    call_factory: Callable[[Case], Callable[[], torch.Tensor]] | None
+
+
+@dataclass(frozen=True)
+class MeasurementContext:
+    baseline_dispatch: DispatchSpec
+    baseline_fn: Callable[[], torch.Tensor]
+    captured_calls: int
+    baseline_calls: list[Callable[[], torch.Tensor]] | None = None
+    rotating_pool: list[Case] | None = None
+    stressor_fn: Callable[[], None] | None = None
+    stressor_us: float | None = None
+    stressor_repeat: int | None = None
+
+
 def _mean_us(measure: Callable[[], float], rounds: int) -> tuple[float, list[float]]:
     samples = [measure() for _ in range(rounds)]
     return sum(samples) / len(samples), samples
+
+
+def _json_samples(samples: list[float] | None) -> str | None:
+    if samples is None:
+        return None
+    return json.dumps([round(sample, 4) for sample in samples])
+
+
+def _is_provider_candidate(candidate_id: str) -> bool:
+    return candidate_id in _PROVIDER_CANDIDATES
+
+
+def _is_native_direct_candidate(candidate_id: str) -> bool:
+    return (
+        candidate_id == "AUTO"
+        or candidate_id == "MANUAL"
+        or candidate_id in _CANDIDATE_REGISTRY
+    )
+
+
+def _provider_dispatch_settings(candidate_id: str) -> tuple[str, bool | None]:
+    if candidate_id == "PROVIDER_AUTO":
+        return "auto", True
+    if candidate_id == _PROVIDER_BASELINE_ID:
+        return "auto", False
+    if candidate_id == "PROVIDER_AITER":
+        return "aiter", None
+    raise ValueError(f"unknown provider candidate: {candidate_id}")
+
+
+def _provider_kernel_config(backend: str) -> KernelConfig:
+    if backend == "auto":
+        return KernelConfig(linear_backend="auto")
+    return KernelConfig(
+        linear_backend="auto",
+        linear_backend_per_quant={"fp8_block_w8a8": backend},
+    )
+
+
+def _placeholder_provider_dispatch(candidate_id: str) -> DispatchSpec:
+    backend, skinny_enabled = _provider_dispatch_settings(candidate_id)
+    return DispatchSpec(
+        candidate_id=candidate_id,
+        dispatch_path="provider_selected",
+        selected_kernel=None,
+        linear_backend=backend,
+        skinny_enabled=skinny_enabled,
+        waves=None,
+        y_tile=None,
+        k_waves=None,
+        staging=None,
+        call_factory=None,
+    )
+
+
+def _make_provider_dispatch_spec(candidate_id: str, base_case: Case) -> DispatchSpec:
+    backend, skinny_enabled = _provider_dispatch_settings(candidate_id)
+    config = VllmConfig(kernel_config=_provider_kernel_config(backend))
+    weight = base_case[1]
+    with ExitStack() as stack:
+        if skinny_enabled is False:
+            stack.enter_context(
+                patch.object(
+                    RocmGfx1151SkinnyFp8BlockScaledMMKernel,
+                    "is_supported",
+                    return_value=(
+                        False,
+                        "disabled for upstream-provider baseline attribution",
+                    ),
+                )
+            )
+        stack.enter_context(set_current_vllm_config(config))
+        kernel = init_fp8_linear_kernel(
+            activation_quant_key=kFp8Dynamic128Sym,
+            weight_quant_key=kFp8Static128BlockSym,
+            input_dtype=torch.bfloat16,
+            out_dtype=torch.bfloat16,
+            weight_shape=(weight.shape[0], weight.shape[1]),
+            module_name=f"benchmark:{candidate_id.lower()}",
+        )
+
+    if (
+        skinny_enabled is False
+        and type(kernel) is RocmGfx1151SkinnyFp8BlockScaledMMKernel
+    ):
+        raise RuntimeError(
+            "provider baseline disabled skinny during selection, but the selector "
+            "still instantiated RocmGfx1151SkinnyFp8BlockScaledMMKernel"
+        )
+
+    def call_factory(case: Case, kernel=kernel) -> Callable[[], torch.Tensor]:
+        a, w, a_scale, w_scale = case
+
+        def selected_kernel_call() -> torch.Tensor:
+            return kernel.apply_block_scaled_mm(A=a, B=w, As=a_scale, Bs=w_scale)
+
+        return selected_kernel_call
+
+    return DispatchSpec(
+        candidate_id=candidate_id,
+        dispatch_path="provider_selected",
+        selected_kernel=type(kernel).__name__,
+        linear_backend=backend,
+        skinny_enabled=skinny_enabled,
+        waves=None,
+        y_tile=None,
+        k_waves=None,
+        staging=None,
+        call_factory=call_factory,
+    )
+
+
+def _make_direct_dispatch_spec(
+    candidate_id: str,
+    cu_count: int,
+    *,
+    candidate: CandidateConfig | None,
+    configured_launch: dict[str, int | str | bool] | None = None,
+    resolved_staging: str | None = None,
+) -> DispatchSpec:
+    if candidate_id == "AITER":
+        return DispatchSpec(
+            candidate_id=candidate_id,
+            dispatch_path="direct_aiter",
+            selected_kernel="rocm_aiter_ops.triton_gemm_a8w8_blockscale",
+            linear_backend=None,
+            skinny_enabled=None,
+            waves=None,
+            y_tile=None,
+            k_waves=None,
+            staging=None,
+            call_factory=lambda case: make_provider_call("aiter", case, cu_count),
+        )
+
+    dispatch_path = "native_auto" if candidate is None else "native_configured"
+    selected_kernel = (
+        "wvSplitKQBlockScale"
+        if candidate is None
+        else "wvSplitKQBlockScaleConfigured"
+    )
+    return DispatchSpec(
+        candidate_id=candidate_id,
+        dispatch_path=dispatch_path,
+        selected_kernel=selected_kernel,
+        linear_backend=None,
+        skinny_enabled=None,
+        waves=None if candidate is None else candidate.waves,
+        y_tile=None if candidate is None else candidate.y_tile,
+        k_waves=None if candidate is None else candidate.k_waves,
+        staging=resolved_staging,
+        call_factory=lambda case: make_provider_call(
+            "skinny",
+            case,
+            cu_count,
+            configured_launch=configured_launch,
+        ),
+    )
+
+
+def _measure_baseline_dispatch(
+    dispatch: DispatchSpec,
+    base_case: Case,
+    *,
+    m: int,
+    n: int,
+    k: int,
+    cu_count: int,
+    aux_stream: torch.cuda.Stream,
+    args: argparse.Namespace,
+) -> tuple[float, list[float], MeasurementContext]:
+    assert dispatch.call_factory is not None
+    baseline_fn = dispatch.call_factory(base_case)
+    captured_calls = args.graph_calls
+    baseline_calls = None
+    rotating_pool = None
+    stressor_fn = None
+    stressor_us = None
+    stressor_repeat = None
+
+    if args.mode == "isolated":
+        baseline_us, baseline_samples = _mean_us(
+            lambda baseline_fn=baseline_fn: bench_graph(
+                baseline_fn,
+                graph_calls=args.graph_calls,
+                replays=args.replays,
+            ),
+            args.rounds,
+        )
+    elif args.mode == "rotating":
+        rotating_pool = make_weight_pool(m, n, k, args.pad_cols, args.weight_pool_mib)
+        baseline_calls = [dispatch.call_factory(case) for case in rotating_pool]
+        captured_calls = len(baseline_calls)
+        baseline_us, baseline_samples = _mean_us(
+            lambda baseline_calls=baseline_calls: bench_graph_calls(
+                baseline_calls,
+                replays=args.replays,
+            ),
+            args.rounds,
+        )
+    else:
+        isolated_baseline_us, _ = _mean_us(
+            lambda baseline_fn=baseline_fn: bench_graph(
+                baseline_fn,
+                graph_calls=args.graph_calls,
+                replays=args.replays,
+            ),
+            args.rounds,
+        )
+        if args.mode == "memory-contention":
+            stressor_factory = lambda: make_memory_stressor(cu_count, args.contention)
+        else:
+            stressor_factory = lambda: make_compute_stressor(cu_count, args.contention)
+        target_scale = 1.0 if args.contention == "moderate" else 1.5
+        stressor_fn, stressor_us, stressor_repeat = calibrate_stressor(
+            stressor_factory,
+            target_us=isolated_baseline_us * target_scale,
+            replays=args.replays,
+        )
+
+        def baseline_concurrent(
+            baseline_fn=baseline_fn, stressor_fn=stressor_fn
+        ) -> None:
+            assert stressor_fn is not None
+            concurrent_call(baseline_fn, stressor_fn, aux_stream)
+
+        baseline_us, baseline_samples = _mean_us(
+            lambda baseline_concurrent=baseline_concurrent: bench_graph(
+                baseline_concurrent,
+                graph_calls=args.graph_calls,
+                replays=args.replays,
+            ),
+            args.rounds,
+        )
+
+    return baseline_us, baseline_samples, MeasurementContext(
+        baseline_dispatch=dispatch,
+        baseline_fn=baseline_fn,
+        captured_calls=captured_calls,
+        baseline_calls=baseline_calls,
+        rotating_pool=rotating_pool,
+        stressor_fn=stressor_fn,
+        stressor_us=stressor_us,
+        stressor_repeat=stressor_repeat,
+    )
+
+
+def _measure_candidate_dispatch(
+    dispatch: DispatchSpec,
+    context: MeasurementContext,
+    base_case: Case,
+    *,
+    aux_stream: torch.cuda.Stream,
+    args: argparse.Namespace,
+) -> tuple[float, list[float]]:
+    assert dispatch.call_factory is not None
+    candidate_fn = dispatch.call_factory(base_case)
+
+    if args.mode == "isolated":
+        torch.testing.assert_close(
+            candidate_fn(), context.baseline_fn(), rtol=5e-2, atol=1e-1
+        )
+        return _mean_us(
+            lambda candidate_fn=candidate_fn: bench_graph(
+                candidate_fn,
+                graph_calls=args.graph_calls,
+                replays=args.replays,
+            ),
+            args.rounds,
+        )
+
+    if args.mode == "rotating":
+        assert context.rotating_pool is not None
+        assert context.baseline_calls is not None
+        candidate_calls = [
+            dispatch.call_factory(case) for case in context.rotating_pool
+        ]
+        torch.testing.assert_close(
+            candidate_calls[0](), context.baseline_calls[0](), rtol=5e-2, atol=1e-1
+        )
+        return _mean_us(
+            lambda candidate_calls=candidate_calls: bench_graph_calls(
+                candidate_calls,
+                replays=args.replays,
+            ),
+            args.rounds,
+        )
+
+    assert context.stressor_fn is not None
+    torch.testing.assert_close(candidate_fn(), context.baseline_fn(), rtol=5e-2, atol=1e-1)
+
+    def candidate_concurrent(
+        candidate_fn=candidate_fn, stressor_fn=context.stressor_fn
+    ) -> None:
+        concurrent_call(candidate_fn, stressor_fn, aux_stream)
+
+    return _mean_us(
+        lambda candidate_concurrent=candidate_concurrent: bench_graph(
+            candidate_concurrent,
+            graph_calls=args.graph_calls,
+            replays=args.replays,
+        ),
+        args.rounds,
+    )
+
+
+def _build_row(
+    *,
+    args: argparse.Namespace,
+    base_case: Case,
+    baseline_dispatch: DispatchSpec,
+    candidate_dispatch: DispatchSpec,
+    baseline_us: float | None,
+    baseline_samples: list[float] | None,
+    candidate_us: float | None,
+    candidate_samples: list[float] | None,
+    skip_reason: str | None,
+    captured_calls: int,
+    stressor_us: float | None,
+    stressor_repeat: int | None,
+) -> dict[str, object]:
+    speedup = None
+    candidate_faster = None
+    if baseline_us is not None and candidate_us is not None:
+        speedup = round(baseline_us / candidate_us, 4)
+        candidate_faster = candidate_us < baseline_us
+
+    return {
+        "mode": args.mode,
+        "comparison_group": (
+            "provider" if baseline_dispatch.candidate_id == _PROVIDER_BASELINE_ID else "direct"
+        ),
+        "contention": args.contention,
+        "baseline": baseline_dispatch.candidate_id,
+        "candidate": candidate_dispatch.candidate_id,
+        "baseline_dispatch_path": baseline_dispatch.dispatch_path,
+        "candidate_dispatch_path": candidate_dispatch.dispatch_path,
+        "baseline_selected_kernel": baseline_dispatch.selected_kernel,
+        "candidate_selected_kernel": candidate_dispatch.selected_kernel,
+        "baseline_linear_backend": baseline_dispatch.linear_backend,
+        "candidate_linear_backend": candidate_dispatch.linear_backend,
+        "baseline_skinny_enabled": baseline_dispatch.skinny_enabled,
+        "candidate_skinny_enabled": candidate_dispatch.skinny_enabled,
+        "waves": candidate_dispatch.waves,
+        "y_tile": candidate_dispatch.y_tile,
+        "k_waves": candidate_dispatch.k_waves,
+        "staging": candidate_dispatch.staging,
+        "pipeline": args.pipeline,
+        "grid_pct": args.grid_pct,
+        "grid_rounds": args.grid_rounds,
+        "n": base_case[1].shape[0],
+        "m": base_case[0].shape[0],
+        "k": base_case[0].shape[1],
+        "pad_cols": args.pad_cols,
+        "weight_stride_n": base_case[1].stride(0),
+        "captured_calls": captured_calls,
+        "rounds": args.rounds,
+        "baseline_us": None if baseline_us is None else round(baseline_us, 4),
+        "candidate_us": None if candidate_us is None else round(candidate_us, 4),
+        "baseline_samples_us": _json_samples(baseline_samples),
+        "candidate_samples_us": _json_samples(candidate_samples),
+        "speedup": speedup,
+        "candidate_faster": candidate_faster,
+        "skip_reason": skip_reason,
+        "stressor_us": None if stressor_us is None else round(stressor_us, 4),
+        "stressor_repeat": stressor_repeat,
+    }
 
 
 def _resolve_candidates(args: argparse.Namespace) -> list[str]:
@@ -476,7 +892,7 @@ def main():
     parser.add_argument(
         "--candidate",
         nargs="+",
-        choices=("AITER", "AUTO", *tuple(_CANDIDATE_REGISTRY)),
+        choices=("AITER", "AUTO", *_PROVIDER_CANDIDATE_IDS, *tuple(_CANDIDATE_REGISTRY)),
     )
     parser.add_argument("--waves", type=int, choices=(4, 8, 16))
     parser.add_argument("--y-tile", type=int, choices=(2, 4))
@@ -525,6 +941,12 @@ def main():
     lds_capacity = device_props.shared_memory_per_block
     rows = []
     aux_stream = torch.cuda.Stream()
+    needs_provider_group = any(
+        _is_provider_candidate(candidate_id) for candidate_id in candidate_ids
+    )
+    needs_direct_group = any(
+        not _is_provider_candidate(candidate_id) for candidate_id in candidate_ids
+    )
 
     for k in args.k_values:
         if k <= 0 or k % 128 != 0:
@@ -537,150 +959,179 @@ def main():
         for n in args.n_values:
             for m in args.m_values:
                 base_case = make_case(m, n, args.pad_cols, k)
-                aiter_fn = make_provider_call("aiter", base_case, cu)
-                captured_calls = args.graph_calls
-                stressor_us = None
-                stressor_repeat = None
-                stressor_fn = None
-                rotating_pool = None
-                aiter_calls = None
+                direct_baseline_dispatch = None
+                direct_baseline_us = None
+                direct_baseline_samples = None
+                direct_context = None
+                if needs_direct_group:
+                    direct_baseline_dispatch = _make_direct_dispatch_spec(
+                        "AITER",
+                        cu,
+                        candidate=None,
+                    )
+                    (
+                        direct_baseline_us,
+                        direct_baseline_samples,
+                        direct_context,
+                    ) = _measure_baseline_dispatch(
+                        direct_baseline_dispatch,
+                        base_case,
+                        m=m,
+                        n=n,
+                        k=k,
+                        cu_count=cu,
+                        aux_stream=aux_stream,
+                        args=args,
+                    )
 
-                if args.mode == "isolated":
-                    aiter_us, aiter_samples = _mean_us(
-                        lambda aiter_fn=aiter_fn: bench_graph(
-                            aiter_fn,
-                            graph_calls=args.graph_calls,
-                            replays=args.replays,
-                        ),
-                        args.rounds,
-                    )
-                elif args.mode == "rotating":
-                    rotating_pool = make_weight_pool(
-                        m, n, k, args.pad_cols, args.weight_pool_mib
-                    )
-                    aiter_calls = [
-                        make_provider_call("aiter", case, cu) for case in rotating_pool
-                    ]
-                    captured_calls = len(aiter_calls)
-                    aiter_us, aiter_samples = _mean_us(
-                        lambda aiter_calls=aiter_calls: bench_graph_calls(
-                            aiter_calls,
-                            replays=args.replays,
-                        ),
-                        args.rounds,
-                    )
-                else:
-                    isolated_aiter_us, _ = _mean_us(
-                        lambda aiter_fn=aiter_fn: bench_graph(
-                            aiter_fn,
-                            graph_calls=args.graph_calls,
-                            replays=args.replays,
-                        ),
-                        args.rounds,
-                    )
-                    if args.mode == "memory-contention":
-                        stressor_factory = lambda: make_memory_stressor(
-                            cu, args.contention
+                provider_baseline_dispatch = _placeholder_provider_dispatch(
+                    _PROVIDER_BASELINE_ID
+                )
+                provider_baseline_us = None
+                provider_baseline_samples = None
+                provider_context = None
+                provider_baseline_error = None
+                if needs_provider_group:
+                    try:
+                        provider_baseline_dispatch = _make_provider_dispatch_spec(
+                            _PROVIDER_BASELINE_ID,
+                            base_case,
                         )
-                    else:
-                        stressor_factory = lambda: make_compute_stressor(
-                            cu, args.contention
+                        (
+                            provider_baseline_us,
+                            provider_baseline_samples,
+                            provider_context,
+                        ) = _measure_baseline_dispatch(
+                            provider_baseline_dispatch,
+                            base_case,
+                            m=m,
+                            n=n,
+                            k=k,
+                            cu_count=cu,
+                            aux_stream=aux_stream,
+                            args=args,
                         )
-                    target_scale = 1.0 if args.contention == "moderate" else 1.5
-                    stressor_fn, stressor_us, stressor_repeat = calibrate_stressor(
-                        stressor_factory,
-                        target_us=isolated_aiter_us * target_scale,
-                        replays=args.replays,
-                    )
+                    except (RuntimeError, ValueError) as error:
+                        provider_baseline_error = str(error)
 
-                    def aiter_concurrent(aiter_fn=aiter_fn, stressor_fn=stressor_fn):
-                        concurrent_call(aiter_fn, stressor_fn, aux_stream)
-
-                    aiter_us, aiter_samples = _mean_us(
-                        lambda aiter_concurrent=aiter_concurrent: bench_graph(
-                            aiter_concurrent,
-                            graph_calls=args.graph_calls,
-                            replays=args.replays,
-                        ),
-                        args.rounds,
-                    )
-
-                reference = aiter_fn()
                 for candidate_id in candidate_ids:
-                    if candidate_id == "AITER":
-                        row = {
-                            "mode": args.mode,
-                            "contention": args.contention,
-                            "candidate": "AITER",
-                            "provider": "aiter",
-                            "waves": None,
-                            "y_tile": None,
-                            "k_waves": None,
-                            "staging": None,
-                            "pipeline": args.pipeline,
-                            "grid_pct": args.grid_pct,
-                            "grid_rounds": args.grid_rounds,
-                            "n": n,
-                            "m": m,
-                            "k": k,
-                            "pad_cols": args.pad_cols,
-                            "weight_stride_n": base_case[1].stride(0),
-                            "captured_calls": captured_calls,
-                            "rounds": args.rounds,
-                            "aiter_us": round(aiter_us, 4),
-                            "candidate_us": round(aiter_us, 4),
-                            "aiter_samples_us": json.dumps(
-                                [round(sample, 4) for sample in aiter_samples]
-                            ),
-                            "candidate_samples_us": json.dumps(
-                                [round(sample, 4) for sample in aiter_samples]
-                            ),
-                            "speedup": 1.0,
-                            "candidate_faster": False,
-                            "skip_reason": None,
-                            "stressor_us": None
-                            if stressor_us is None
-                            else round(stressor_us, 4),
-                            "stressor_repeat": stressor_repeat,
-                        }
+                    if _is_provider_candidate(candidate_id):
+                        baseline_dispatch = provider_baseline_dispatch
+                        baseline_us = provider_baseline_us
+                        baseline_samples = provider_baseline_samples
+                        context = provider_context
+                        baseline_error = provider_baseline_error
+                    else:
+                        assert direct_baseline_dispatch is not None
+                        assert direct_baseline_us is not None
+                        assert direct_baseline_samples is not None
+                        assert direct_context is not None
+                        baseline_dispatch = direct_baseline_dispatch
+                        baseline_us = direct_baseline_us
+                        baseline_samples = direct_baseline_samples
+                        context = direct_context
+                        baseline_error = None
+
+                    if baseline_error is not None or context is None:
+                        candidate_dispatch = (
+                            _placeholder_provider_dispatch(candidate_id)
+                            if _is_provider_candidate(candidate_id)
+                            else _make_direct_dispatch_spec(
+                                candidate_id,
+                                cu,
+                                candidate=None
+                                if candidate_id == "AUTO"
+                                else manual_candidate
+                                if candidate_id == "MANUAL"
+                                else _CANDIDATE_REGISTRY.get(candidate_id),
+                            )
+                        )
+                        row = _build_row(
+                            args=args,
+                            base_case=base_case,
+                            baseline_dispatch=baseline_dispatch,
+                            candidate_dispatch=candidate_dispatch,
+                            baseline_us=baseline_us,
+                            baseline_samples=baseline_samples,
+                            candidate_us=None,
+                            candidate_samples=None,
+                            skip_reason=f"baseline setup failed: {baseline_error}",
+                            captured_calls=args.graph_calls,
+                            stressor_us=None,
+                            stressor_repeat=None,
+                        )
                         rows.append(row)
                         print(json.dumps(row), flush=True)
                         continue
 
-                    if m not in CANDIDATE_M:
-                        row = {
-                            "mode": args.mode,
-                            "contention": args.contention,
-                            "candidate": candidate_id,
-                            "provider": "skinny",
-                            "waves": None,
-                            "y_tile": None,
-                            "k_waves": None,
-                            "staging": None,
-                            "pipeline": args.pipeline,
-                            "grid_pct": args.grid_pct,
-                            "grid_rounds": args.grid_rounds,
-                            "n": n,
-                            "m": m,
-                            "k": k,
-                            "pad_cols": args.pad_cols,
-                            "weight_stride_n": base_case[1].stride(0),
-                            "captured_calls": captured_calls,
-                            "rounds": args.rounds,
-                            "aiter_us": round(aiter_us, 4),
-                            "candidate_us": None,
-                            "aiter_samples_us": json.dumps(
-                                [round(sample, 4) for sample in aiter_samples]
-                            ),
-                            "candidate_samples_us": None,
-                            "speedup": None,
-                            "candidate_faster": None,
-                            "skip_reason": "native kernel supports M in [1,8]",
-                            "stressor_us": None
-                            if stressor_us is None
-                            else round(stressor_us, 4),
-                            "stressor_repeat": stressor_repeat,
-                        }
+                    if candidate_id == baseline_dispatch.candidate_id:
+                        row = _build_row(
+                            args=args,
+                            base_case=base_case,
+                            baseline_dispatch=baseline_dispatch,
+                            candidate_dispatch=baseline_dispatch,
+                            baseline_us=baseline_us,
+                            baseline_samples=baseline_samples,
+                            candidate_us=baseline_us,
+                            candidate_samples=baseline_samples,
+                            skip_reason=None,
+                            captured_calls=context.captured_calls,
+                            stressor_us=context.stressor_us,
+                            stressor_repeat=context.stressor_repeat,
+                        )
+                        rows.append(row)
+                        print(json.dumps(row), flush=True)
+                        continue
+
+                    if _is_provider_candidate(candidate_id):
+                        try:
+                            candidate_dispatch = _make_provider_dispatch_spec(
+                                candidate_id,
+                                base_case,
+                            )
+                        except (RuntimeError, ValueError) as error:
+                            candidate_dispatch = _placeholder_provider_dispatch(
+                                candidate_id
+                            )
+                            row = _build_row(
+                                args=args,
+                                base_case=base_case,
+                                baseline_dispatch=baseline_dispatch,
+                                candidate_dispatch=candidate_dispatch,
+                                baseline_us=baseline_us,
+                                baseline_samples=baseline_samples,
+                                candidate_us=None,
+                                candidate_samples=None,
+                                skip_reason=str(error),
+                                captured_calls=context.captured_calls,
+                                stressor_us=context.stressor_us,
+                                stressor_repeat=context.stressor_repeat,
+                            )
+                            rows.append(row)
+                            print(json.dumps(row), flush=True)
+                            continue
+
+                        candidate_us, candidate_samples = _measure_candidate_dispatch(
+                            candidate_dispatch,
+                            context,
+                            base_case,
+                            aux_stream=aux_stream,
+                            args=args,
+                        )
+                        row = _build_row(
+                            args=args,
+                            base_case=base_case,
+                            baseline_dispatch=baseline_dispatch,
+                            candidate_dispatch=candidate_dispatch,
+                            baseline_us=baseline_us,
+                            baseline_samples=baseline_samples,
+                            candidate_us=candidate_us,
+                            candidate_samples=candidate_samples,
+                            skip_reason=None,
+                            captured_calls=context.captured_calls,
+                            stressor_us=context.stressor_us,
+                            stressor_repeat=context.stressor_repeat,
+                        )
                         rows.append(row)
                         print(json.dumps(row), flush=True)
                         continue
@@ -696,95 +1147,83 @@ def main():
                         None
                         if candidate is None
                         else resolve_staging(
-                            candidate, m=m, k=k, lds_capacity=lds_capacity
+                            candidate,
+                            m=m,
+                            k=k,
+                            lds_capacity=lds_capacity,
                         )
                     )
+                    candidate_dispatch = _make_direct_dispatch_spec(
+                        candidate_id,
+                        cu,
+                        candidate=candidate,
+                        resolved_staging=resolved_staging,
+                    )
 
-                    if (
-                        candidate is not None
-                        and candidate.waves % candidate.k_waves != 0
-                    ):
-                        row = {
-                            "mode": args.mode,
-                            "contention": args.contention,
-                            "candidate": candidate_id,
-                            "provider": "skinny",
-                            "waves": candidate.waves,
-                            "y_tile": candidate.y_tile,
-                            "k_waves": candidate.k_waves,
-                            "staging": resolved_staging,
-                            "pipeline": args.pipeline,
-                            "grid_pct": args.grid_pct,
-                            "grid_rounds": args.grid_rounds,
-                            "n": n,
-                            "m": m,
-                            "k": k,
-                            "pad_cols": args.pad_cols,
-                            "weight_stride_n": base_case[1].stride(0),
-                            "captured_calls": captured_calls,
-                            "rounds": args.rounds,
-                            "aiter_us": round(aiter_us, 4),
-                            "candidate_us": None,
-                            "aiter_samples_us": json.dumps(
-                                [round(sample, 4) for sample in aiter_samples]
-                            ),
-                            "candidate_samples_us": None,
-                            "speedup": None,
-                            "candidate_faster": None,
-                            "skip_reason": (
+                    if _is_native_direct_candidate(candidate_id) and m not in CANDIDATE_M:
+                        row = _build_row(
+                            args=args,
+                            base_case=base_case,
+                            baseline_dispatch=baseline_dispatch,
+                            candidate_dispatch=candidate_dispatch,
+                            baseline_us=baseline_us,
+                            baseline_samples=baseline_samples,
+                            candidate_us=None,
+                            candidate_samples=None,
+                            skip_reason="native kernel supports M in [1,8]",
+                            captured_calls=context.captured_calls,
+                            stressor_us=context.stressor_us,
+                            stressor_repeat=context.stressor_repeat,
+                        )
+                        rows.append(row)
+                        print(json.dumps(row), flush=True)
+                        continue
+
+                    if candidate is not None and candidate.waves % candidate.k_waves != 0:
+                        row = _build_row(
+                            args=args,
+                            base_case=base_case,
+                            baseline_dispatch=baseline_dispatch,
+                            candidate_dispatch=candidate_dispatch,
+                            baseline_us=baseline_us,
+                            baseline_samples=baseline_samples,
+                            candidate_us=None,
+                            candidate_samples=None,
+                            skip_reason=(
                                 f"k_waves={candidate.k_waves} does not divide "
                                 f"waves={candidate.waves}"
                             ),
-                            "stressor_us": None
-                            if stressor_us is None
-                            else round(stressor_us, 4),
-                            "stressor_repeat": stressor_repeat,
-                        }
+                            captured_calls=context.captured_calls,
+                            stressor_us=context.stressor_us,
+                            stressor_repeat=context.stressor_repeat,
+                        )
                         rows.append(row)
                         print(json.dumps(row), flush=True)
                         continue
 
                     if candidate is not None and k // 128 < candidate.k_waves:
-                        row = {
-                            "mode": args.mode,
-                            "contention": args.contention,
-                            "candidate": candidate_id,
-                            "provider": "skinny",
-                            "waves": candidate.waves,
-                            "y_tile": candidate.y_tile,
-                            "k_waves": candidate.k_waves,
-                            "staging": resolved_staging,
-                            "pipeline": args.pipeline,
-                            "grid_pct": args.grid_pct,
-                            "grid_rounds": args.grid_rounds,
-                            "n": n,
-                            "m": m,
-                            "k": k,
-                            "pad_cols": args.pad_cols,
-                            "weight_stride_n": base_case[1].stride(0),
-                            "captured_calls": captured_calls,
-                            "rounds": args.rounds,
-                            "aiter_us": round(aiter_us, 4),
-                            "candidate_us": None,
-                            "aiter_samples_us": json.dumps(
-                                [round(sample, 4) for sample in aiter_samples]
-                            ),
-                            "candidate_samples_us": None,
-                            "speedup": None,
-                            "candidate_faster": None,
-                            "skip_reason": (
+                        row = _build_row(
+                            args=args,
+                            base_case=base_case,
+                            baseline_dispatch=baseline_dispatch,
+                            candidate_dispatch=candidate_dispatch,
+                            baseline_us=baseline_us,
+                            baseline_samples=baseline_samples,
+                            candidate_us=None,
+                            candidate_samples=None,
+                            skip_reason=(
                                 f"k_waves={candidate.k_waves} exceeds available "
                                 f"128-wide K groups for k={k}"
                             ),
-                            "stressor_us": None
-                            if stressor_us is None
-                            else round(stressor_us, 4),
-                            "stressor_repeat": stressor_repeat,
-                        }
+                            captured_calls=context.captured_calls,
+                            stressor_us=context.stressor_us,
+                            stressor_repeat=context.stressor_repeat,
+                        )
                         rows.append(row)
                         print(json.dumps(row), flush=True)
                         continue
 
+                    configured_launch = None
                     if candidate is not None:
                         assert resolved_staging is not None
                         lds_bytes = total_lds_bytes(
@@ -795,50 +1234,28 @@ def main():
                             k=k,
                             y_tile=candidate.y_tile,
                         )
-                    if candidate is not None and lds_bytes > lds_capacity:
-                        row = {
-                            "mode": args.mode,
-                            "contention": args.contention,
-                            "candidate": candidate_id,
-                            "provider": "skinny",
-                            "waves": candidate.waves,
-                            "y_tile": candidate.y_tile,
-                            "k_waves": candidate.k_waves,
-                            "staging": resolved_staging,
-                            "pipeline": args.pipeline,
-                            "grid_pct": args.grid_pct,
-                            "grid_rounds": args.grid_rounds,
-                            "n": n,
-                            "m": m,
-                            "k": k,
-                            "pad_cols": args.pad_cols,
-                            "weight_stride_n": base_case[1].stride(0),
-                            "captured_calls": captured_calls,
-                            "rounds": args.rounds,
-                            "aiter_us": round(aiter_us, 4),
-                            "candidate_us": None,
-                            "aiter_samples_us": json.dumps(
-                                [round(sample, 4) for sample in aiter_samples]
-                            ),
-                            "candidate_samples_us": None,
-                            "speedup": None,
-                            "candidate_faster": None,
-                            "skip_reason": (
-                                f"total LDS footprint "
-                                f"{lds_bytes} "
-                                f"exceeds device limit {lds_capacity}"
-                            ),
-                            "stressor_us": None
-                            if stressor_us is None
-                            else round(stressor_us, 4),
-                            "stressor_repeat": stressor_repeat,
-                        }
-                        rows.append(row)
-                        print(json.dumps(row), flush=True)
-                        continue
+                        if lds_bytes > lds_capacity:
+                            row = _build_row(
+                                args=args,
+                                base_case=base_case,
+                                baseline_dispatch=baseline_dispatch,
+                                candidate_dispatch=candidate_dispatch,
+                                baseline_us=baseline_us,
+                                baseline_samples=baseline_samples,
+                                candidate_us=None,
+                                candidate_samples=None,
+                                skip_reason=(
+                                    f"total LDS footprint {lds_bytes} exceeds device "
+                                    f"limit {lds_capacity}"
+                                ),
+                                captured_calls=context.captured_calls,
+                                stressor_us=context.stressor_us,
+                                stressor_repeat=context.stressor_repeat,
+                            )
+                            rows.append(row)
+                            print(json.dumps(row), flush=True)
+                            continue
 
-                    configured_launch = None
-                    if candidate is not None:
                         configured_launch = {
                             "waves": candidate.waves,
                             "y_tile": candidate.y_tile,
@@ -853,97 +1270,35 @@ def main():
                             "staging": resolved_staging,
                             "pipeline": args.pipeline,
                         }
+                        candidate_dispatch = _make_direct_dispatch_spec(
+                            candidate_id,
+                            cu,
+                            candidate=candidate,
+                            configured_launch=configured_launch,
+                            resolved_staging=resolved_staging,
+                        )
 
-                    skinny_fn = make_provider_call(
-                        "skinny",
+                    candidate_us, candidate_samples = _measure_candidate_dispatch(
+                        candidate_dispatch,
+                        context,
                         base_case,
-                        cu,
-                        configured_launch=configured_launch,
+                        aux_stream=aux_stream,
+                        args=args,
                     )
-                    actual = skinny_fn()
-                    torch.testing.assert_close(actual, reference, rtol=5e-2, atol=1e-1)
-                    if args.mode == "isolated":
-                        candidate_us, candidate_samples = _mean_us(
-                            lambda skinny_fn=skinny_fn: bench_graph(
-                                skinny_fn,
-                                graph_calls=args.graph_calls,
-                                replays=args.replays,
-                            ),
-                            args.rounds,
-                        )
-                    elif args.mode == "rotating":
-                        assert rotating_pool is not None
-                        assert aiter_calls is not None
-                        skinny_calls = [
-                            make_provider_call(
-                                "skinny",
-                                case,
-                                cu,
-                                configured_launch=configured_launch,
-                            )
-                            for case in rotating_pool
-                        ]
-                        torch.testing.assert_close(
-                            skinny_calls[0](), aiter_calls[0](), rtol=5e-2, atol=1e-1
-                        )
-                        candidate_us, candidate_samples = _mean_us(
-                            lambda skinny_calls=skinny_calls: bench_graph_calls(
-                                skinny_calls, replays=args.replays
-                            ),
-                            args.rounds,
-                        )
-                    else:
-                        assert stressor_fn is not None
-
-                        def skinny_concurrent(
-                            skinny_fn=skinny_fn, stressor_fn=stressor_fn
-                        ):
-                            concurrent_call(skinny_fn, stressor_fn, aux_stream)
-
-                        candidate_us, candidate_samples = _mean_us(
-                            lambda skinny_concurrent=skinny_concurrent: bench_graph(
-                                skinny_concurrent,
-                                graph_calls=args.graph_calls,
-                                replays=args.replays,
-                            ),
-                            args.rounds,
-                        )
-
-                    row = {
-                        "mode": args.mode,
-                        "contention": args.contention,
-                        "candidate": candidate_id,
-                        "provider": "skinny",
-                        "waves": None if candidate is None else candidate.waves,
-                        "y_tile": None if candidate is None else candidate.y_tile,
-                        "k_waves": None if candidate is None else candidate.k_waves,
-                        "staging": resolved_staging,
-                        "pipeline": args.pipeline,
-                        "grid_pct": args.grid_pct,
-                        "grid_rounds": args.grid_rounds,
-                        "n": n,
-                        "m": m,
-                        "k": k,
-                        "pad_cols": args.pad_cols,
-                        "weight_stride_n": base_case[1].stride(0),
-                        "captured_calls": captured_calls,
-                        "rounds": args.rounds,
-                        "aiter_us": round(aiter_us, 4),
-                        "candidate_us": round(candidate_us, 4),
-                        "aiter_samples_us": json.dumps(
-                            [round(sample, 4) for sample in aiter_samples]
-                        ),
-                        "candidate_samples_us": json.dumps(
-                            [round(sample, 4) for sample in candidate_samples]
-                        ),
-                        "speedup": round(aiter_us / candidate_us, 4),
-                        "candidate_faster": candidate_us < aiter_us,
-                        "skip_reason": None,
-                        "stressor_us": None
-                        if stressor_us is None
-                        else round(stressor_us, 4),
-                        "stressor_repeat": stressor_repeat,
-                    }
+                    row = _build_row(
+                        args=args,
+                        base_case=base_case,
+                        baseline_dispatch=baseline_dispatch,
+                        candidate_dispatch=candidate_dispatch,
+                        baseline_us=baseline_us,
+                        baseline_samples=baseline_samples,
+                        candidate_us=candidate_us,
+                        candidate_samples=candidate_samples,
+                        skip_reason=None,
+                        captured_calls=context.captured_calls,
+                        stressor_us=context.stressor_us,
+                        stressor_repeat=context.stressor_repeat,
+                    )
                     rows.append(row)
                     print(json.dumps(row), flush=True)
 
