@@ -13,7 +13,10 @@ import websockets
 
 from tests.utils import ROCM_EXTRA_ARGS, RemoteOpenAIServer
 from vllm.assets.audio import AudioAsset
+from vllm.config import ModelConfig
+from vllm.config.speech_to_text import SpeechToTextParams
 from vllm.entrypoints.speech_to_text.realtime.connection import RealtimeConnection
+from vllm.model_executor.models.qwen3_asr import Qwen3ASRForConditionalGeneration
 from vllm.multimodal.media.audio import load_audio
 
 MISTRAL_FORMAT_ARGS = [
@@ -351,7 +354,8 @@ async def test_commit_without_session_update_returns_error(model_name):
 @pytest.mark.asyncio
 async def test_qwen3_asr_session_language_and_prompt(mary_had_lamb_audio_chunks):
     """`language` and `prompt` from session.update must reach the Qwen3-ASR
-    realtime prompt, as they do on /v1/audio/transcriptions."""
+    realtime prompt as `get_generation_prompt()` builds it for
+    /v1/audio/transcriptions."""
     model_name = "Qwen/Qwen3-ASR-0.6B"
     server_args = [
         "--enforce-eager",
@@ -360,11 +364,16 @@ async def test_qwen3_asr_session_language_and_prompt(mary_had_lamb_audio_chunks)
         "--hf-overrides",
         json.dumps({"architectures": ["Qwen3ASRRealtimeGeneration"]}),
     ] + ROCM_EXTRA_ARGS
+    sessions = {
+        "language": {"language": "en"},
+        "prompt": {"prompt": "Edison's phonograph."},
+        "language+prompt": {"language": "en", "prompt": "Edison's phonograph."},
+    }
 
     with RemoteOpenAIServer(model_name, server_args) as remote_server:
         ws_url = _get_websocket_url(remote_server)
 
-        async def transcribe(**session) -> dict:
+        async def prompt_tokens(**session) -> int:
             async with websockets.connect(ws_url) as ws:
                 event = await receive_event(ws, timeout=30.0)
                 assert event["type"] == "session.created"
@@ -383,14 +392,32 @@ async def test_qwen3_asr_session_language_and_prompt(mary_had_lamb_audio_chunks)
                 while True:
                     event = await receive_event(ws, timeout=360.0)
                     if event["type"] == "transcription.done":
-                        return event
+                        return event["usage"]["prompt_tokens"]
                     assert event["type"] != "error", event
 
-        default = await transcribe()
-        conditioned = await transcribe(language="en", prompt="Edison's phonograph.")
+        default = await prompt_tokens()
+        realtime = {name: await prompt_tokens(**s) for name, s in sessions.items()}
 
-    # A forced language is part of the prompt, so the model skips its own
-    # `language English<asr_text>` header.
-    assert "<asr_text>" not in conditioned["text"]
-    assert conditioned["text"].strip()
-    assert conditioned["usage"]["prompt_tokens"] > default["usage"]["prompt_tokens"]
+    # Every session streams the same audio, so the audio tokens cancel out and
+    # each session must add exactly the text tokens of the REST prompt.
+    model_config = ModelConfig(model=model_name)
+    stt_config = Qwen3ASRForConditionalGeneration.get_speech_to_text_config(
+        model_config, "transcribe"
+    )
+
+    def rest_prompt_len(language: str | None = None, prompt: str = "") -> int:
+        rest_prompt = Qwen3ASRForConditionalGeneration.get_generation_prompt(
+            SpeechToTextParams(
+                audio=np.zeros(1, dtype=np.float32),
+                stt_config=stt_config,
+                model_config=model_config,
+                language=language,
+                request_prompt=prompt,
+            )
+        )
+        return len(rest_prompt["prompt_token_ids"])
+
+    for name, session in sessions.items():
+        expected = rest_prompt_len(**session) - rest_prompt_len()
+        assert expected > 0, name
+        assert realtime[name] - default == expected, name
