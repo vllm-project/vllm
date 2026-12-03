@@ -795,9 +795,11 @@ Some models are supported only via the [Transformers modeling backend](#transfor
 
 !!! note
     On ROCm, `Inkling2ForConditionalGeneration` requires CDNA3 (MI300 series) or CDNA4
-    (MI350 series) and a checkpoint whose routed experts are all MXFP8, such as
-    `thinkingmachines/Inkling-2-Small-MXFP8`: the NVFP4 experts of
-    `thinkingmachines/Inkling-2-Small` run on CUDA only. It is validated at
+    (MI350 series). CDNA3 needs a checkpoint whose routed experts are all MXFP8, such as
+    `thinkingmachines/Inkling-2-Small-MXFP8`. On CDNA4 the NVFP4 experts of
+    `thinkingmachines/Inkling-2-Small` also load: they are requantized to MXFP4 at load
+    time and run with MXFP8 activations (validated at `--tensor-parallel-size 8` on
+    MI355X). The MXFP8 checkpoint is validated at
     `--tensor-parallel-size 4` on MI355X and `--tensor-parallel-size 8` on MI300X, with
     DSpark speculative decoding enabled by the same `--speculative-config` as on CUDA.
     LoRA, `--enable-return-routed-experts` and Inkling 2 Mini

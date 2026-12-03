@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Triton MXFP8 batched expert GEMMs (`tl.dot_scaled`, gfx942 and gfx950)
-for the Inkling2 MoE.
+"""Triton MX batched expert GEMMs (`tl.dot_scaled`) for the Inkling2 MoE:
+MXFP8 weights (gfx942 and gfx950) or MXFP4 weights (gfx950).
 
 The GEMMs read expert-sorted activation rows whose expert segments are padded
 to the token tile, with block scales in the R8c4 (tile < 128) or R128c4 layout
-(`mxfp8`), and the expert weights and their block scales as stored in the
-checkpoint (row-major). Outputs are bf16.
+(`mxfp8`), and the expert weights and their block scales row-major, as stored
+in the checkpoint (MXFP8) or requantized in place at load (`mxfp4`).
+Outputs are bf16.
 """
 
 import functools
@@ -78,7 +79,10 @@ def _mxfp8_bmm_kernel(
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    W_FMT: tl.constexpr = "e4m3",
 ):
+    # W_FMT "e2m1": MXFP4 weights packed two per byte along K (A8W4).
+    WPACK: tl.constexpr = 2 if W_FMT == "e2m1" else 1
     # Program (n, m) computes BM rows of token tile m // SUB: a part of it, or
     # (for tiles below BM rows) the whole tile. Only routed rows are read and
     # written: past them are the next tile's.
@@ -98,7 +102,8 @@ def _mxfp8_bmm_kernel(
     ks = tl.arange(0, BK)
     groups = tl.arange(0, BK // 32)
     a_ptrs = A + rows[:, None].to(tl.int64) * K + ks[None, :]
-    w_ptrs = W + (expert * N + cols[:, None]) * K + ks[None, :]
+    wks = tl.arange(0, BK // WPACK)
+    w_ptrs = W + (expert * N + cols[:, None]) * (K // WPACK) + wks[None, :]
     ws_ptrs = WScale + (expert * N + cols[:, None]) * (K // 32) + groups[None, :]
     acc = tl.zeros((BM, BN), tl.float32)
     for k in range(0, K, BK):
@@ -106,9 +111,9 @@ def _mxfp8_bmm_kernel(
         a_scale_ptrs = AScale + _scale_offsets(rows[:, None], scale_cols, K // 32, TILE)
         a = tl.load(a_ptrs + k, row_mask, other=0.0)
         a_scale = tl.load(a_scale_ptrs, row_mask, other=0)
-        w = tl.load(w_ptrs + k)
+        w = tl.load(w_ptrs + k // WPACK)
         w_scale = tl.load(ws_ptrs + k // 32)
-        acc = tl.dot_scaled(a, a_scale, "e4m3", tl.trans(w), w_scale, "e4m3", acc)
+        acc = tl.dot_scaled(a, a_scale, "e4m3", tl.trans(w), w_scale, W_FMT, acc)
     out_ptrs = Out + rows[:, None].to(tl.int64) * N + cols[None, :]
     tl.store(out_ptrs, acc.to(tl.bfloat16), row_mask)
 
@@ -125,11 +130,15 @@ def bmm(
     with their swizzled block scales `act_scale`, by each tile's expert
     (`tiles`: the `moe.route` metadata). Rows past each tile's routed rows
     are left uninitialized."""
-    num_experts, n, k = weight.shape
+    # uint8 weights are MXFP4 (e2m1) packed two per byte along K.
+    fp4 = weight.dtype == torch.uint8
+    num_experts, n, k_w = weight.shape
+    k = act.shape[1]
     # The kernel addresses every operand as packed rows.
     assert act.shape == (plan.rows, k) and act.dtype == torch.float8_e4m3fn
     assert act_scale.shape == (plan.rows, k // 32) and act_scale.dtype == torch.uint8
-    assert weight.dtype == torch.float8_e4m3fn
+    assert weight.dtype == torch.float8_e4m3fn or fp4
+    assert k_w == (k // 2 if fp4 else k)
     assert weight_scale.shape == (num_experts, n, k // 32)
     assert act.is_contiguous() and act_scale.is_contiguous()
     assert weight.is_contiguous() and weight_scale.is_contiguous()
@@ -154,6 +163,7 @@ def bmm(
         BM=bm,
         BN=bn,
         BK=bk,
+        W_FMT="e2m1" if fp4 else "e4m3",
         num_warps=8 if bm == 128 and bk == 256 else 4,
         # Two stages of the 128 x 128 x 256 block need 66,560 B of LDS: gfx950
         # has 160 KB, gfx942 64 KB. gfx942's smaller blocks fit two stages,
