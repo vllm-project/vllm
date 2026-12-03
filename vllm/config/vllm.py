@@ -96,47 +96,55 @@ _QWEN3_5_ARCHITECTURES = frozenset(
     }
 )
 
-DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
+_QWEN4_EXP_ARCHITECTURES = frozenset(
     {
-        "AliceAIForCausalLM",
-        "BeamForCausalLM",
-        "DeepseekV32MTPModel",
-        "DeepseekV32ForCausalLM",
-        "DeepseekV4ForCausalLM",
-        "DeepseekV4ForConditionalGeneration",
-        "DeepSeekV4MTPModel",
-        "DeepseekV41ForCausalLM",
-        "Dots3NoteForCausalLM",
-        "Dots3NoteMTPModel",
-        "Glm5NextForCausalLM",
-        "Glm5NextForConditionalGeneration",
-        "Glm5NextMTPModel",
-        "GlmMoeDsaForCausalLM",
-        "HYV4ForCausalLM",
-        "HYV4FlashForCausalLM",
-        "HYV4FlashVLForConditionalGeneration",
-        "HYV4MTPModel",
-        "HYV4DFlyModel",
-        "InklingForCausalLM",
-        "InklingForConditionalGeneration",
-        "Inkling2ForConditionalGeneration",
-        "Inkling2LoopForConditionalGeneration",
-        "KimiK3ForConditionalGeneration",
-        "KimiK3MTPModel",
-        "KimiK31ForConditionalGeneration",
-        "KimiLinearForCausalLM",
-        "MiniCPM5MoEForCausalLM",
-        "MiniMaxM3SparseForCausalLM",
-        "MiniMaxM3SparseForConditionalGeneration",
-        "MistralLarge4ForCausalLM",
-        "MuseSparkForCausalLM",
-        "MuseSparkForConditionalGeneration",
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
         "Qwen4ExpMTP",
-        "Step5ForCausalLM",
-        "Step5ForConditionalGeneration",
     }
+)
+
+DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = (
+    frozenset(
+        {
+            "AliceAIForCausalLM",
+            "BeamForCausalLM",
+            "DeepseekV32MTPModel",
+            "DeepseekV32ForCausalLM",
+            "DeepseekV4ForCausalLM",
+            "DeepseekV4ForConditionalGeneration",
+            "DeepSeekV4MTPModel",
+            "DeepseekV41ForCausalLM",
+            "Dots3NoteForCausalLM",
+            "Dots3NoteMTPModel",
+            "Glm5NextForCausalLM",
+            "Glm5NextForConditionalGeneration",
+            "Glm5NextMTPModel",
+            "GlmMoeDsaForCausalLM",
+            "HYV4ForCausalLM",
+            "HYV4FlashForCausalLM",
+            "HYV4FlashVLForConditionalGeneration",
+            "HYV4MTPModel",
+            "HYV4DFlyModel",
+            "InklingForCausalLM",
+            "InklingForConditionalGeneration",
+            "Inkling2ForConditionalGeneration",
+            "Inkling2LoopForConditionalGeneration",
+            "KimiK3ForConditionalGeneration",
+            "KimiK3MTPModel",
+            "KimiK31ForConditionalGeneration",
+            "KimiLinearForCausalLM",
+            "MiniCPM5MoEForCausalLM",
+            "MiniMaxM3SparseForCausalLM",
+            "MiniMaxM3SparseForConditionalGeneration",
+            "MistralLarge4ForCausalLM",
+            "MuseSparkForCausalLM",
+            "MuseSparkForConditionalGeneration",
+            "Step5ForCausalLM",
+            "Step5ForConditionalGeneration",
+        }
+    )
+    | _QWEN4_EXP_ARCHITECTURES
 )
 
 
@@ -174,6 +182,10 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
         return DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES | _QWEN3_5_ARCHITECTURES
     if current_platform.is_xpu():
         return DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES | _QWEN3_5_ARCHITECTURES
+    if current_platform.is_cpu():
+        # Keep Qwen4Exp on CPU torch.compile (DYNAMO_TRACE_ONCE) rather than
+        # forcing eager mode via breakable CUDA graphs.
+        return DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES - _QWEN4_EXP_ARCHITECTURES
     return DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES
 
 

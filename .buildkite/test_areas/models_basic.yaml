@@ -584,7 +584,9 @@ steps:
   device: cpu-small
   source_file_dependencies:
   - vllm/models/qwen4_exp/
+  - vllm/model_executor/models/config.py
   - vllm/config/compilation.py
+  - vllm/config/vllm.py
   - vllm/v1/attention/backends/short_conv_attn.py
   - tests/models/qwen4_exp/
   working_dir: "/vllm-workspace/"
@@ -592,7 +594,11 @@ steps:
     - >-
       pytest -v -s
       tests/models/qwen4_exp/test_config.py
+      tests/models/qwen4_exp/test_config_cpu.py
+      tests/models/qwen4_exp/test_hc_ops_cpu.py
       tests/models/qwen4_exp/test_ple.py
+      tests/models/qwen4_exp/test_ple_cpu.py
+      tests/models/qwen4_exp/test_qsa_cpu.py
 
 - label: ":nvidia: (B200) Qwen3.5"
   key: qwen3-5-unit-tests-b200
