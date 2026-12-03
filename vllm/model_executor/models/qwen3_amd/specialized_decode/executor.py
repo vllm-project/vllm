@@ -14,7 +14,7 @@ from vllm.platforms import current_platform
 
 from . import backend
 from .caches import gather_kv_bindings
-from .planning import decide_step
+from .planning import decide_step, layer_attn_metadata
 from .weights import _head_dim, build_layer_bindings, final_norm, rope_cache
 
 log = init_logger(__name__)
@@ -39,6 +39,7 @@ class Qwen3DenseSpecializedDecode:
         self._warned = False
         self._steps = 0
         self._pending_output_check = False
+        self._short_prefix_request = False
 
     def _check_lib_shape(self) -> None:
         shape = backend.shape()
@@ -172,6 +173,11 @@ class Qwen3DenseSpecializedDecode:
     ):
         metadata = get_forward_context().attn_metadata
         layer_name = self.owner.model.layers[0].self_attn.attn.layer_name
+        layer_metadata = layer_attn_metadata(metadata, layer_name)
+        if getattr(layer_metadata, "num_prefills", 0):
+            self._short_prefix_request = False
+        if self._short_prefix_request:
+            return None
         decision = decide_step(
             input_ids=input_ids,
             positions=positions,
@@ -181,6 +187,8 @@ class Qwen3DenseSpecializedDecode:
             layer_name=layer_name,
         )
         if not decision.use_specialized:
+            if decision.reason.startswith("seq_len="):
+                self._short_prefix_request = True
             return None
         if not self._setup():
             return None

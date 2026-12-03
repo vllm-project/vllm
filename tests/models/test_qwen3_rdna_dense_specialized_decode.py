@@ -235,12 +235,12 @@ def test_decide_step_accepts_one_token_decode():
         num_actual_tokens=1,
         max_query_len=1,
         block_table=torch.zeros((1, 8), dtype=torch.int32),
-        slot_mapping=torch.zeros((1,), dtype=torch.int64),
-        seq_lens=torch.ones((1,), dtype=torch.int32),
+        slot_mapping=torch.tensor([33], dtype=torch.int64),
+        seq_lens=torch.tensor([34], dtype=torch.int32),
     )
     decision = decide_step(
         input_ids=torch.zeros((1,), dtype=torch.int32),
-        positions=torch.zeros((1,), dtype=torch.int64),
+        positions=torch.tensor([33], dtype=torch.int64),
         intermediate_tensors=None,
         inputs_embeds=None,
         metadata=metadata,
@@ -282,12 +282,12 @@ def test_decide_step_accepts_runtime_line_rocm_metadata():
         max_query_len=1,
         block_table=torch.zeros((1, 8), dtype=torch.int32),
         query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
-        seq_lens=torch.tensor([5], dtype=torch.int32),
-        slot_mapping=torch.tensor([20], dtype=torch.int64),
+        seq_lens=torch.tensor([34], dtype=torch.int32),
+        slot_mapping=torch.tensor([33], dtype=torch.int64),
     )
     decision = decide_step(
         input_ids=torch.zeros((1,), dtype=torch.int32),
-        positions=torch.zeros((1,), dtype=torch.int64),
+        positions=torch.tensor([33], dtype=torch.int64),
         intermediate_tensors=None,
         inputs_embeds=None,
         metadata=metadata,
@@ -340,6 +340,28 @@ def test_decide_step_rejects_pad_slot_mapping():
     )
     assert not decision.use_specialized
     assert decision.reason == "slot_mapping=-1"
+
+
+def test_decide_step_rejects_short_seq_len():
+    metadata = SimpleNamespace(
+        num_decodes=1,
+        num_prefills=0,
+        num_actual_tokens=1,
+        max_query_len=1,
+        block_table=torch.zeros((1, 8), dtype=torch.int32),
+        slot_mapping=torch.tensor([32], dtype=torch.int64),
+        seq_lens=torch.tensor([32], dtype=torch.int32),
+    )
+    decision = decide_step(
+        input_ids=torch.zeros((1,), dtype=torch.int32),
+        positions=torch.tensor([31], dtype=torch.int64),
+        intermediate_tensors=None,
+        inputs_embeds=None,
+        metadata=metadata,
+        layer_name=None,
+    )
+    assert not decision.use_specialized
+    assert decision.reason == "seq_len=32"
 
 
 def test_decide_step_rejects_missing_positions():
@@ -698,6 +720,8 @@ def _executor_stub(off_reason: str):
     executor._off_reason = off_reason
     executor._warned = False
     executor._steps = 0
+    executor._pending_output_check = False
+    executor._short_prefix_request = False
     executor._setup = lambda: False  # type: ignore[method-assign]
     return executor
 
@@ -746,3 +770,60 @@ def test_maybe_forward_raises_on_native_setup_failure(monkeypatch):
             input_ids=torch.zeros((1,), dtype=torch.int32),
             positions=torch.zeros((1,), dtype=torch.int64),
         )
+
+
+def test_maybe_forward_keeps_short_prefix_request_on_stock(monkeypatch):
+    executor = _executor_stub("ok")
+    executor._setup = lambda: True  # type: ignore[method-assign]
+    executor._handle = 1
+    executor._out = torch.zeros((1, 2048), dtype=torch.bfloat16)
+
+    metadata = SimpleNamespace(num_prefills=0)
+    monkeypatch.setattr(
+        "vllm.model_executor.models.qwen3_amd.specialized_decode.executor.get_forward_context",
+        lambda: SimpleNamespace(attn_metadata=metadata),
+    )
+    decisions = iter(
+        (
+            StepDecision(False, "seq_len=32"),
+            StepDecision(False, "num_prefills=1"),
+            StepDecision(True),
+        )
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.models.qwen3_amd.specialized_decode.executor.decide_step",
+        lambda **_: next(decisions),
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.models.qwen3_amd.specialized_decode.executor.backend.launch",
+        lambda *args, **kwargs: 0,
+    )
+
+    first = executor.maybe_forward(
+        input_ids=torch.zeros((1,), dtype=torch.int32),
+        positions=torch.zeros((1,), dtype=torch.int64),
+    )
+    assert first is None
+    assert executor._short_prefix_request is True
+
+    second = executor.maybe_forward(
+        input_ids=torch.zeros((1,), dtype=torch.int32),
+        positions=torch.zeros((1,), dtype=torch.int64),
+    )
+    assert second is None
+    assert executor._short_prefix_request is True
+
+    metadata.num_prefills = 1
+    third = executor.maybe_forward(
+        input_ids=torch.zeros((1,), dtype=torch.int32),
+        positions=torch.zeros((1,), dtype=torch.int64),
+    )
+    assert third is None
+    assert executor._short_prefix_request is False
+
+    metadata.num_prefills = 0
+    fourth = executor.maybe_forward(
+        input_ids=torch.zeros((1,), dtype=torch.int32),
+        positions=torch.zeros((1,), dtype=torch.int64),
+    )
+    assert fourth is executor._out

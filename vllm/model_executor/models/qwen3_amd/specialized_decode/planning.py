@@ -9,6 +9,8 @@ from typing import Any
 
 import torch
 
+MIN_SPECIALIZED_SEQ_LEN = 34
+
 
 def layer_attn_metadata(attn_metadata: Any, layer_name: str | None) -> Any:
     if attn_metadata is None or isinstance(attn_metadata, list):
@@ -97,6 +99,9 @@ def decide_step(
         or seq_lens.numel() != 1
     ):
         return StepDecision(False, "seq_lens_invalid")
+    seq_len = int(seq_lens[0].item())
+    if seq_len < MIN_SPECIALIZED_SEQ_LEN:
+        return StepDecision(False, f"seq_len={seq_len}")
     return StepDecision(
         True,
         block_table=block_table,
