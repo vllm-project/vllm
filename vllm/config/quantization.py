@@ -6,7 +6,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import field
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, TypedDict, cast
 
 import regex as re
 from pydantic import (
@@ -176,12 +176,16 @@ class QuantSpec:
         return name
 
 
+# The synthetic name used by targets for private copies of shared heads.
+DRAFT_LM_HEAD_PREFIX = "draft_model.lm_head"
+
+
 @config
 class QuantizationConfigArgs:
     """User-facing quantization configuration.
 
     See `docs/features/quantization/online.md` for the schema and shorthand
-    string forms accepted on `linear` and `moe`.
+    string forms accepted on `linear`, `moe`, `lm_head`, and `draft_lm_head`.
     """
 
     linear: QuantSpec | None = None
@@ -203,7 +207,23 @@ class QuantizationConfigArgs:
     Mutually exclusive with `linear` and `moe`.
     """
 
-    @field_validator("linear", "moe", mode="before")
+    lm_head: QuantSpec | None = None
+    """Online quantization recipe for the target's `ParallelLMHead`."""
+
+    draft_lm_head: QuantSpec | None = cast(QuantSpec | None, _UNSET)
+    """Recipe for a private quantized draft head. Explicit null requests no copy."""
+
+    fields_set: frozenset[str] = field(init=False, repr=False)
+    """Tracks whether `draft_lm_head` was explicitly provided, including null."""
+
+    def __post_init__(self) -> None:
+        if self.draft_lm_head is _UNSET:
+            self.draft_lm_head = None
+            self.fields_set = frozenset()
+        else:
+            self.fields_set = frozenset({"draft_lm_head"})
+
+    @field_validator("linear", "moe", "lm_head", "draft_lm_head", mode="before")
     @classmethod
     def _coerce_spec(cls, v: Any, info: ValidationInfo) -> Any:
         if not isinstance(v, str):
@@ -212,13 +232,25 @@ class QuantizationConfigArgs:
         field_name = info.field_name
         assert field_name is not None
         if v in _ONLINE_SHORTHANDS:
-            spec = getattr(_ONLINE_SHORTHANDS[v], field_name)
+            kind = (
+                "linear" if field_name in ("lm_head", "draft_lm_head") else field_name
+            )
+            spec = getattr(_ONLINE_SHORTHANDS[v], kind)
             if spec is None:
                 raise ValueError(
                     f"online shorthand {v!r} does not define a {field_name} spec"
                 )
             return spec
         return QuantSpec(weight=_coerce_quant_key(v))
+
+    @field_validator("lm_head", "draft_lm_head")
+    @classmethod
+    def _validate_head_spec(cls, spec: QuantSpec | None) -> QuantSpec | None:
+        if spec is not None and spec.weight is None:
+            raise ValueError(
+                "An lm_head quantization recipe must specify a weight key."
+            )
+        return spec
 
     @field_validator("targets", mode="before")
     @classmethod
@@ -381,6 +413,10 @@ def resolve_quantization_config(
     return merge_quantization_config(base, quantization_config)
 
 
+class _DraftLMHeadKwargs(TypedDict, total=False):
+    draft_lm_head: QuantSpec | None
+
+
 def merge_quantization_config(
     base: QuantizationConfigArgs, override: QuantizationConfigArgs | None
 ) -> QuantizationConfigArgs:
@@ -411,11 +447,17 @@ def merge_quantization_config(
             | {name: getattr(override_spec, name) for name in override_spec.fields_set}
         )
 
+    draft = override if "draft_lm_head" in override.fields_set else base
+    draft_kwargs: _DraftLMHeadKwargs = {}
+    if "draft_lm_head" in draft.fields_set:
+        draft_kwargs["draft_lm_head"] = draft.draft_lm_head
     return QuantizationConfigArgs(
         linear=merge_spec(base.linear, override.linear),
         moe=merge_spec(base.moe, override.moe),
         ignore=override.ignore or base.ignore,
         targets=override.targets or base.targets,
+        lm_head=merge_spec(base.lm_head, override.lm_head),
+        **draft_kwargs,
     )
 
 

@@ -3062,7 +3062,7 @@ def test_draft_lm_head_quantization_alias(default_vllm_config, monkeypatch) -> N
         resolve_draft_lm_head_copy(config, head)
     monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
     config, head = _draft_copy_config({DRAFT_LM_HEAD_PREFIX: "fp8_per_channel"})
-    with pytest.raises(ValueError, match="VLLM_RELOAD_MODE=direct"):
+    with pytest.raises(NotImplementedError, match="VLLM_RELOAD_MODE=direct"):
         resolve_draft_lm_head_copy(config, head)
 
 

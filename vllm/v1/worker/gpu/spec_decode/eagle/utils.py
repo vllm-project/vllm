@@ -13,6 +13,7 @@ from vllm.model_executor.layers.quantization.online.lm_head import (
     resolve_draft_lm_head_copy,
 )
 from vllm.model_executor.model_loader import get_model
+from vllm.model_executor.model_loader.reload.direct import reloads_directly
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.model_executor.models.utils import PPMissingLayer
 
@@ -64,8 +65,9 @@ def share_target_lm_head(
     ):
         if quantization is not None:
             raise ValueError(
-                "A quantized drafter lm_head (draft_lm_head_quantization, or a "
-                f"quantization_config.targets pattern for {DRAFT_LM_HEAD_PREFIX!r})"
+                "A quantized drafter lm_head (quantization_config.draft_lm_head, "
+                "draft_lm_head_quantization, or a quantization_config.targets "
+                f"pattern for {DRAFT_LM_HEAD_PREFIX!r})"
                 " needs a drafter that shares the target lm_head."
             )
         return None
@@ -121,6 +123,12 @@ def maybe_share_target_embed(
 
 def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
     from vllm.compilation.backends import set_model_tag
+    from vllm.model_executor.layers.quantization.online.base import (
+        suppress_verify_head_quantization,
+    )
+    from vllm.model_executor.model_loader.base_loader import (
+        _get_online_quantization_config,
+    )
 
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
@@ -132,7 +140,10 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
     draft_load_config = get_draft_load_config(vllm_config)
     if draft_load_config is not vllm_config.load_config:
         vllm_config = replace(vllm_config, load_config=draft_load_config)
-    with set_model_tag("eagle_head"):
+    with (
+        set_model_tag("eagle_head"),
+        suppress_verify_head_quantization(_get_online_quantization_config(vllm_config)),
+    ):
         eagle_model = get_model(
             vllm_config=vllm_config, model_config=draft_model_config
         )
@@ -151,7 +162,11 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
     draft_head = share_target_lm_head(
         eagle_model,
         target_lm_head,
-        resolve_draft_lm_head_copy(target_vllm_config, target_lm_head),
+        resolve_draft_lm_head_copy(
+            target_vllm_config,
+            target_lm_head,
+            target_reloads_directly=reloads_directly(target_model),
+        ),
     )
     if draft_head is not None:
         # MTP layers route logits through layer.shared_head.head, not

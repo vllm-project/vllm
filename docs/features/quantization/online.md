@@ -82,7 +82,10 @@ for the refused schemes and the NVFP4 delivery rule.
 
 ## Advanced Configuration
 
-For fine-grained control, use a `quantization_config` dictionary.
+For fine-grained control, use a `quantization_config` dictionary. A weight
+recipe selects online quantization for a floating-point checkpoint when
+`--quantization` is omitted. A pre-quantized checkpoint keeps its loader and
+uses the recipe as an online override.
 
 ### Schema
 
@@ -268,7 +271,9 @@ linear methods. Decode reads the whole lm_head every step, so on
 bandwidth-bound GPUs a full-precision head can be one of the largest per-token
 costs, even when a checkpoint quantizes every other linear layer.
 
-Select the lm_head with a [`targets`](#fine-grained-per-layer-quantization-schemes)
+Use `--quantization-config.lm_head fp8_per_channel` to select the target head
+without knowing its module name. This may be used with `linear` and `moe`.
+Alternatively, select it with a [`targets`](#fine-grained-per-layer-quantization-schemes)
 pattern that contains its module name. Patterns match the full layer name, so
 `"lm_head"` only selects a top-level head; use `"re:.*lm_head$"` for models
 that nest it, such as `language_model.lm_head` in multimodal wrappers. Broad
@@ -293,21 +298,29 @@ vllm serve amd/Qwen3.6-35B-A3B-Quark-UINT4-G128 \
 - A pattern naming the target's own lm_head quantizes that head. A
   speculative-decoding drafter that shares the target's lm_head shares the
   quantized head too. To give the drafter its own quantized copy and leave the
-  target's head unchanged, add a pattern for `draft_model.lm_head`:
+  target's head and any tied input embeddings unchanged, use the draft role:
 
   ```bash
+  --quantization-config.draft_lm_head fp8_per_channel
+  # Equivalent, using a target pattern instead:
   --quantization-config '{"targets":{"draft_model.lm_head":"fp8_per_channel"}}'
   ```
 
+  For verify-only targeting, use the target head's actual name (e.g. `lm_head`
+  or `language_model.lm_head`). A broad pattern such as `re:.*lm_head$` also
+  matches the draft key, so combining it with the exact draft key is an error:
+  each name can match at most one pattern.
+
   The key is this exact name for every drafter; a shell-style pattern such as
-  `*draft_model.*.lm_head` does not match it. The copy takes `fp8_per_channel`
-  (weight-only on GPUs without FP8 GEMMs such as SM80/SM86, or anywhere with
-  `"activation": null`), `nvfp4_weight_only`, or the lm_head-only weight above. It needs an
+  `*draft_model.*.lm_head` does not match it. The copy takes `fp8_per_channel`,
+  `nvfp4_weight_only`, or the lm_head-only weight above. It needs an
   unquantized target lm_head, so a pattern that also names the target head
   (such as `re:.*lm_head$`) quantizes the target head and the drafter shares it.
   `draft_lm_head_quantization` in `--speculative-config` (`"fp8"`,
-  `"nvfp4"`) still works as an alias for the matching key and must agree with
-  it if both are set. `OnlineLMHeadMethodBase`, in
+  `"nvfp4"`) still works as an alias for `draft_lm_head`. If multiple settings
+  select a draft copy, they must agree. Set `"draft_lm_head": null` to request
+  no private copy. Draft copies require layerwise weight reload if reload is
+  used. `OnlineLMHeadMethodBase`, in
   `vllm/model_executor/layers/quantization/online/lm_head.py`, implements the
   weight-only methods above that are specific to the lm_head.
 
@@ -422,8 +435,8 @@ vllm serve Qwen/Qwen3.5-35B-A3B \
     - A layer that matches no `targets` pattern is left unchanged from its checkpoint dtype.
     - A layer name may not match both `targets` and `ignore`, raising an error.
     - A layer may not match more than one `targets` pattern, raising an error.
-    - The lm_head (`ParallelLMHead`) is neither a linear nor an MoE layer. It is
-      quantized only when the text of a `targets` pattern contains its module name
+    - The lm_head (`ParallelLMHead`) is neither a linear nor an MoE layer. When
+      using `targets`, the pattern text must contain its module name
       (`lm_head`), so `"re:.*"` and `"*"` do not select it, for example
       weight-only FP8:
       `"re:.*lm_head$": {"weight": "fp8_per_channel_static", "activation": None}`.

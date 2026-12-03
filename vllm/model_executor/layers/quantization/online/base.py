@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Any
@@ -99,6 +101,22 @@ from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
 logger = init_logger(__name__)
 
+_verify_head_suppressed = ContextVar["OnlineQuantizationConfig | None"](
+    "verify_head_suppressed", default=None
+)
+
+
+@contextmanager
+def suppress_verify_head_quantization(
+    config: "OnlineQuantizationConfig | None",
+) -> Iterator[None]:
+    """Do not apply the target's head recipes when constructing a drafter."""
+    token = _verify_head_suppressed.set(config)
+    try:
+        yield
+    finally:
+        _verify_head_suppressed.reset(token)
+
 
 class OnlineQuantizationSource(StrEnum):
     """Supported online quantization configuration sources."""
@@ -106,6 +124,7 @@ class OnlineQuantizationSource(StrEnum):
     linear = "linear"  # LinearBase
     moe = "moe"  # RoutedExperts
     targets = "targets"
+    lm_head = "lm_head"
 
 
 # Online dispatch tables, keyed by the QuantSpec.weight QuantKey.
@@ -226,11 +245,17 @@ class OnlineQuantizationConfig(QuantizationConfig):
         args: QuantizationConfigArgs,
     ) -> None:
         super().__init__()
-        if args.linear is None and args.moe is None and args.targets is None:
+        if (
+            args.linear is None
+            and args.moe is None
+            and args.targets is None
+            and args.lm_head is None
+            and args.draft_lm_head is None
+        ):
             raise ValueError(
                 "OnlineQuantizationConfig requires at least one of "
-                "quantization_config.linear, quantization_config.moe, or "
-                "quantization_config.targets to be set."
+                "quantization_config.linear, moe, targets, lm_head, or "
+                "draft_lm_head to be set."
             )
         self.args = args
         self.ignored_layers: list[str] = args.ignore
@@ -292,8 +317,8 @@ class OnlineQuantizationConfig(QuantizationConfig):
             "quantization='fp8_per_tensor'/'fp8_per_block' instead."
         )
 
+    @staticmethod
     def _get_method_cls(
-        self,
         spec: QuantSpec | None,
         table: dict[QuantKey, type],
         layer_cls: type[torch.nn.Module],
@@ -344,18 +369,12 @@ class OnlineQuantizationConfig(QuantizationConfig):
         self,
         layer_cls: type[torch.nn.Module],
         prefix: str,
-        *,
-        lm_head_copy: bool = False,
     ) -> tuple[OnlineQuantizationSource, str, str | None, QuantSpec, type] | None:
         """Resolve quantization metadata and method class without instantiating it.
 
         Args:
             layer_cls: Type of layer for which to resolve online quantization.
             prefix: Fully qualified layer name.
-            lm_head_copy: Resolve for a private quantized copy of an already
-                loaded lm_head (a drafter's), which is not loaded through the
-                method and so skips the load-time `supports_lm_head` check.
-                The caller validates the method class.
 
         Returns:
             A tuple of source, quantization key string, target pattern, spec
@@ -365,13 +384,40 @@ class OnlineQuantizationConfig(QuantizationConfig):
 
         """
         quant_spec: QuantSpec | None
-        if self.args.targets is not None:
-            resolved_pattern = self._resolve_targets_quant_method_metadata(
-                prefix, layer_cls
-            )
-            if resolved_pattern is None:
-                return None
+        resolved_pattern = (
+            self._resolve_targets_quant_method_metadata(prefix, layer_cls)
+            if self.args.targets is not None
+            else None
+        )
+        if (
+            issubclass(layer_cls, ParallelLMHead)
+            and _verify_head_suppressed.get() is not self
+            and (head_spec := self.args.lm_head) is not None
+        ):
+            if resolved_pattern is not None:
+                pattern, target_spec = resolved_pattern[2:4]
+                if _resolved_target(head_spec) != _resolved_target(target_spec):
+                    raise ValueError(
+                        f"quantization_config.lm_head disagrees with "
+                        f"quantization_config.targets[{pattern!r}] for {prefix}."
+                    )
+            if should_ignore_layer(
+                prefix,
+                ignore=self.ignored_layers,
+                fused_mapping=self.packed_modules_mapping,
+                use_fnmatch=True,
+            ):
+                raise ValueError(
+                    f"Layer {prefix} matches both quantization_config.ignore "
+                    "and quantization_config.lm_head."
+                )
+            source = OnlineQuantizationSource.lm_head
+            quant_key_str, target_pattern = str(head_spec), None
+            quant_spec, table = head_spec, _ONLINE_LINEAR_METHODS
+        elif resolved_pattern is not None:
             source, quant_key_str, target_pattern, quant_spec, table = resolved_pattern
+        elif self.args.targets is not None:
+            return None
         else:
             if issubclass(layer_cls, LinearBase):
                 source = OnlineQuantizationSource.linear
@@ -394,7 +440,34 @@ class OnlineQuantizationConfig(QuantizationConfig):
             quant_key_str = str(quant_spec)
             target_pattern = None
 
-        quant_method_cls = self._get_method_cls(quant_spec, table, layer_cls)
+        resolved = self._resolve_method(quant_spec, table, layer_cls, prefix)
+        if resolved is None:
+            return None
+        quant_spec, quant_method_cls = resolved
+        return source, quant_key_str, target_pattern, quant_spec, quant_method_cls
+
+    @classmethod
+    def resolve_lm_head_copy_recipe(
+        cls, spec: QuantSpec, prefix: str
+    ) -> tuple[QuantSpec, type]:
+        """Resolve a role-specific recipe with the same dispatch as a target."""
+        resolved = cls._resolve_method(
+            spec, _ONLINE_LINEAR_METHODS, ParallelLMHead, prefix, lm_head_copy=True
+        )
+        assert resolved is not None
+        return resolved
+
+    @classmethod
+    def _resolve_method(
+        cls,
+        quant_spec: QuantSpec | None,
+        table: dict[QuantKey, type],
+        layer_cls: type[torch.nn.Module],
+        prefix: str,
+        *,
+        lm_head_copy: bool = False,
+    ) -> tuple[QuantSpec, type] | None:
+        quant_method_cls = cls._get_method_cls(quant_spec, table, layer_cls)
         if quant_method_cls is None:
             return None
         assert quant_spec is not None
@@ -424,7 +497,7 @@ class OnlineQuantizationConfig(QuantizationConfig):
             # `InputHadamardLinearMethod`.
             hadamard_size=quant_spec.hadamard_size,
         )
-        return source, quant_key_str, target_pattern, quant_spec, quant_method_cls
+        return quant_spec, quant_method_cls
 
     def _resolve_targets_quant_method_metadata(
         self, prefix: str, layer_cls: type[torch.nn.Module]
@@ -445,6 +518,11 @@ class OnlineQuantizationConfig(QuantizationConfig):
 
         """
         assert self.args.targets is not None
+        if (
+            issubclass(layer_cls, ParallelLMHead)
+            and _verify_head_suppressed.get() is self
+        ):
+            return None
         ignored = should_ignore_layer(
             prefix,
             ignore=self.ignored_layers,
