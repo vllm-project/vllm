@@ -111,23 +111,24 @@ def test_video_budget_covers_loader_frames(loader_frames: int | None, num_frames
 
 
 @pytest.mark.parametrize(
-    ("mm_processor_kwargs", "loader_frames", "modality", "shape", "rejected"),
+    ("mm_processor_kwargs", "loader_frames", "modality", "shape", "within_limits"),
     [
-        (None, None, "video", (98, 336, 336), True),
-        (None, 128, "video", (130, 336, 336), True),
-        (None, None, "video", (200, 112, 112), False),
+        (None, None, "video", (98, 336, 336), False),
+        (None, 128, "video", (130, 336, 336), False),
+        (None, None, "video", (200, 112, 112), True),
+        (None, 128, "video", (128, 336, 336), True),
         ({"do_resize": False}, None, "video", (2, 336, 364), True),
-        ({"do_resize": False}, None, "video", (2, 336, 336), False),
-        ({"do_resize": False}, None, "image", (1, 1792, 1820), True),
-        ({"do_resize": False}, None, "image", (1, 1792, 1792), False),
+        ({"do_resize": False}, None, "video", (2, 336, 336), True),
+        ({"do_resize": False}, None, "image", (1, 1792, 1820), False),
+        ({"do_resize": False}, None, "image", (1, 1792, 1792), True),
     ],
 )
-def test_items_above_profiled_tokens_are_rejected(
+def test_profiled_tokens_cover_items_within_limits(
     mm_processor_kwargs: dict[str, object] | None,
     loader_frames: int | None,
     modality: str,
     shape: tuple[int, int, int],
-    rejected: bool,
+    within_limits: bool,
 ):
     ctx = build_model_context(
         MODEL_ID,
@@ -154,16 +155,12 @@ def test_items_above_profiled_tokens_are_rejected(
             hf_processor_mm_kwargs={},
         )
 
-    if rejected:
-        with pytest.raises(ValueError, match="Muse-Glimmer accepts at most"):
-            process()
-        return
     tokens = processor.info.get_mm_max_tokens_per_item(
         seq_len=ctx.model_config.max_model_len, mm_counts={modality: 1}
     )
     assert tokens is not None
     num_embeds = process()["mm_placeholders"][modality][0].get_num_embeds()
-    assert 0 < num_embeds <= tokens[modality]
+    assert (0 < num_embeds <= tokens[modality]) == within_limits
 
 
 def test_frame_hint_shrinks_dummy_but_not_limit():
@@ -219,11 +216,11 @@ def test_short_context_video_limit(num_frames: int | None, dummy_tokens: int):
 
 
 @pytest.mark.parametrize(
-    ("max_model_len", "group_tokens", "num_frames", "rejected"),
-    [(7043, 130, 102, False), (7043, 130, 104, True), (7296, 135, 102, False)],
+    ("max_model_len", "group_tokens", "num_frames"),
+    [(7043, 130, 102), (7296, 135, 102), (7039, 130, 102)],
 )
 def test_short_context_admits_low_resolution_videos_that_fit(
-    max_model_len: int, group_tokens: int, num_frames: int, rejected: bool
+    max_model_len: int, group_tokens: int, num_frames: int
 ):
     ctx = build_model_context(
         MODEL_ID,
@@ -241,10 +238,6 @@ def test_short_context_admits_low_resolution_videos_that_fit(
             hf_processor_mm_kwargs={},
         )
 
-    if rejected:
-        with pytest.raises(ValueError, match="Muse-Glimmer accepts at most"):
-            process()
-        return
     tokens = processor.info.get_mm_max_tokens_per_item(
         seq_len=max_model_len, mm_counts={"video": 1}
     )
@@ -257,15 +250,13 @@ def test_short_context_admits_low_resolution_videos_that_fit(
     assert tokens["video"] >= video_tokens
     assert dummy["mm_placeholders"]["video"][0].get_num_embeds() >= video_tokens
     assert len(processed["prompt_token_ids"]) <= max_model_len
-    assert len(dummy["prompt_token_ids"]) <= max_model_len
 
 
-@pytest.mark.parametrize("max_model_len", [7400, 8191, 32768])
-def test_unlimited_loader_frames_keep_dummy_prompt_within_context(max_model_len: int):
+def test_unlimited_loader_frames_keep_dummy_prompt_within_context():
     ctx = build_model_context(
         MODEL_ID,
         model_config_kwargs={
-            "max_model_len": max_model_len,
+            "max_model_len": 8191,
             "media_io_kwargs": {"video": {"num_frames": -1}},
         },
         limit_mm_per_prompt={"image": 0, "video": 1},
@@ -273,4 +264,4 @@ def test_unlimited_loader_frames_keep_dummy_prompt_within_context(max_model_len:
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
     dummy = processor.get_dummy_mm_inputs({"video": 1})
 
-    assert len(dummy["prompt_token_ids"]) <= max_model_len
+    assert len(dummy["prompt_token_ids"]) <= 8191

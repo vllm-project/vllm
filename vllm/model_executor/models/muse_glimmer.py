@@ -189,46 +189,13 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
         mm_counts: Mapping[str, int],
     ) -> Mapping[str, int]:
         mm_kwargs = self._get_effective_mm_processor_kwargs({})
-        _, max_tokens = self._get_max_tokens(
-            mm_kwargs, seq_len, mm_counts.get("video", 0)
-        )
-        return max_tokens
-
-    def _get_max_tokens(
-        self,
-        mm_kwargs: Mapping[str, Any],
-        seq_len: int,
-        num_videos: int,
-    ) -> tuple[dict[str, int], dict[str, int]]:
-        video_kwargs = mm_kwargs["videos_kwargs"]
-        group_tokens = {
-            "image": int(mm_kwargs["images_kwargs"]["max_image_tokens"]),
-            "video": int(video_kwargs["max_video_frame_tokens"]),
-        }
         num_groups, tokens_per_group = self._get_video_groups(
-            seq_len, num_videos, video_kwargs
+            seq_len, mm_counts.get("video", 0), mm_kwargs["videos_kwargs"]
         )
-        return group_tokens, {
-            **group_tokens,
+        return {
+            "image": int(mm_kwargs["images_kwargs"]["max_image_tokens"]),
             "video": num_groups * tokens_per_group,
         }
-
-    def _is_video_admitted(
-        self,
-        video_kwargs: Mapping[str, Any],
-        num_groups: int,
-        group_tokens: int,
-    ) -> bool:
-        max_group_tokens = int(video_kwargs["max_video_frame_tokens"])
-        budget, max_groups, text_tokens = self._get_video_limits(
-            self.ctx.model_config.max_model_len, 1, video_kwargs
-        )
-        return (
-            group_tokens <= max_group_tokens
-            and num_groups * group_tokens <= max_groups * max_group_tokens
-            and num_groups
-            <= self._get_fitting_groups(budget, text_tokens, group_tokens)
-        )
 
     def get_image_size_with_most_features(self) -> ImageSize:
         image_kwargs = self._get_effective_mm_processor_kwargs({})["images_kwargs"]
@@ -244,7 +211,7 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
 
     @cached_property
     def _video_text_tokens(self) -> list[int]:
-        return [2]
+        return [1]
 
     def _get_video_limits(
         self,
@@ -378,34 +345,7 @@ class MuseGlimmerMultiModalProcessor(
     ) -> BatchFeature:
         # vLLM samples video frames before processing
         hf_kwargs = {**hf_kwargs, "do_sample_frames": False}
-        processed = super()._call_hf_processor(hf_data, hf_kwargs)
-        mm_kwargs = self.info._get_effective_mm_processor_kwargs({})
-        max_group_tokens, max_tokens = self.info._get_max_tokens(
-            mm_kwargs, self.info.ctx.model_config.max_model_len, 1
-        )
-        merge_length = self.info.get_hf_config().vision_config.merge_size ** 2
-        for modality in ("image", "video"):
-            grid_thw = processed.get(f"{modality}_grid_thw")
-            if grid_thw is None:
-                continue
-            for num_groups, grid_height, grid_width in grid_thw.tolist():
-                group_tokens = grid_height * grid_width // merge_length
-                if (
-                    not self.info._is_video_admitted(
-                        mm_kwargs["videos_kwargs"], num_groups, group_tokens
-                    )
-                    if modality == "video"
-                    else group_tokens > max_group_tokens[modality]
-                ):
-                    raise ValueError(
-                        f"The {modality} has {num_groups * group_tokens} tokens "
-                        f"({group_tokens} per temporal group), but Muse-Glimmer "
-                        f"accepts at most {max_tokens[modality]} "
-                        f"({max_group_tokens[modality]} per group). "
-                        "Reduce its size or frame count, or for videos raise "
-                        "`num_frames` in `--media-io-kwargs`."
-                    )
-        return processed
+        return super()._call_hf_processor(hf_data, hf_kwargs)
 
     def _get_mm_fields_config(
         self,
