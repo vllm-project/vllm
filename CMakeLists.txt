@@ -1390,6 +1390,19 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/rocm/mxfp4_w4a8_gemv_rdna3.cu")
   endif()
 
+  # The Muse Spark kernels (gfx950 only): the fused all-reduces, one unit per
+  # world size (the kernels are shared through fused_allreduce_rocm.cuh) and an
+  # entry-point unit that only checks arguments and dispatches. Their ops are
+  # registered only when gfx950 is in the arch list.
+  set(VLLM_ROCM_HAS_MUSE_SPARK OFF)
+  if(VLLM_GPU_ARCHES MATCHES "gfx950")
+    set(VLLM_ROCM_HAS_MUSE_SPARK ON)
+    list(APPEND VLLM_ROCM_EXT_SRC
+      "csrc/muse_spark/fused_allreduce_rocm.cu"
+      "csrc/muse_spark/fused_allreduce_w4_rocm.cu"
+      "csrc/muse_spark/fused_allreduce_w8_rocm.cu")
+  endif()
+
   set(VLLM_ROCM_HAS_GFX115X OFF)
   if(VLLM_GPU_ARCHES MATCHES "gfx115[0-3]")
     set(VLLM_ROCM_HAS_GFX115X ON)
@@ -1451,6 +1464,9 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   endif()
   if(VLLM_ROCM_HAS_GFX115X)
     target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_GFX115X)
+  endif()
+  if(VLLM_ROCM_HAS_MUSE_SPARK)
+    target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_MUSE_SPARK)
   endif()
   if(VLLM_ROCM_HAS_RDNA_ATTN)
     target_link_libraries(_rocm_C PRIVATE _rocm_C_rdna_attn)
