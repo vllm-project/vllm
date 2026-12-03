@@ -205,7 +205,9 @@ def _hisparse_mla_layout_inputs(
             distributed_executor_backend="mp",
             nnodes_within_dp=1,
         ),
-        cache_config=SimpleNamespace(num_gpu_blocks_override=7, kv_cache_layout=None),
+        cache_config=SimpleNamespace(
+            num_gpu_blocks_override=7, kv_cache_layout=None, cache_dtype="auto"
+        ),
         kv_transfer_config=kv_transfer_config,
     )
     groups = get_hisparse_kv_cache_groups(
@@ -501,7 +503,9 @@ def test_hisparse_rejects_deepseek_v4():
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=HiSparseConfig()),
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=512)),
-        cache_config=SimpleNamespace(num_gpu_blocks_override=7, kv_cache_layout=None),
+        cache_config=SimpleNamespace(
+            num_gpu_blocks_override=7, kv_cache_layout=None, cache_dtype="auto"
+        ),
     )
 
     with pytest.raises(ValueError, match="does not support DeepSeek V4"):
