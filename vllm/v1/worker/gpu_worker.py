@@ -71,6 +71,7 @@ from vllm.distributed.weight_transfer import (
     WeightTransferEngine,
     WeightTransferEngineFactory,
 )
+from vllm.distributed.weight_transfer.lora_sink import LoRAWeightSink
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.model_executor.layers.quantization.online.lm_head import (
@@ -276,7 +277,7 @@ class Worker(WorkerBase):
         # Update targets (is_draft) whose weights may be incomplete.
         self._incomplete_weight_updates: set[bool] = set()
         self._weight_update_is_draft = False
-        self._weight_update_lora_sink: Any | None = None
+        self._weight_update_lora_sink: LoRAWeightSink | None = None
         # Set by the engine while a pause has emptied the KV cache.
         self._kv_cache_reclaimable = False
         # Keeps the KV cache lent to the active weight update until it ends.
@@ -1764,18 +1765,18 @@ class Worker(WorkerBase):
     def has_incomplete_weight_update(self) -> bool:
         return bool(self._incomplete_weight_updates)
 
-    def start_weight_update(
-        self,
-        lora_adapter: dict[str, Any] | None = None,
-    ) -> None:
+    def start_weight_update(self, lora_adapter: dict[str, Any] | None = None) -> None:
         """Start a new weight update session.
 
         Delegates engine-specific preparation (e.g. layerwise reload setup) to
-        the configured weight transfer engine. When `lora_adapter` is provided,
-        retargets the engine to a LoRA sink without touching base weights.
+        the configured weight transfer engine. With `lora_adapter`, the session
+        collects that adapter's tensors instead and leaves the base model as is.
         """
         with set_current_vllm_config(self.vllm_config):
-            self._start_weight_update(lora_adapter=lora_adapter)
+            if lora_adapter is None:
+                self._start_weight_update()
+            else:
+                self._start_lora_weight_update(lora_adapter)
 
     def start_draft_weight_update(self) -> None:
         """Like start_weight_update, but retargets the engine at the speculative
@@ -1784,18 +1785,10 @@ class Worker(WorkerBase):
         with set_current_vllm_config(self.vllm_config):
             self._start_weight_update(is_draft=True)
 
-    def _start_weight_update(
-        self,
-        is_draft: bool = False,
-        lora_adapter: dict[str, Any] | None = None,
-    ) -> None:
+    def _start_weight_update(self, is_draft: bool = False) -> None:
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
 
-        if lora_adapter is not None and self.lora_config is None:
-            raise RuntimeError(
-                "LoRA is not enabled on this worker. Start vLLM with --enable-lora."
-            )
         if is_draft and not self.weight_transfer_engine.supports_draft_weight_update:
             raise RuntimeError(
                 f"{type(self.weight_transfer_engine).__name__} does not support "
@@ -1818,47 +1811,58 @@ class Worker(WorkerBase):
                 "active. Call finish_weight_update first."
             )
 
-        lora_sink = None
-        if lora_adapter is not None:
-            from vllm.distributed.weight_transfer.lora_sink import LoRAWeightSink
-
-            lora_sink = LoRAWeightSink.from_dict(lora_adapter)
         draft_model = self.get_draft_model() if is_draft else None
         try:
-            if lora_sink is not None:
-                self.weight_transfer_engine.set_weight_update_target(
-                    lora_sink, self.model_config
-                )
-            elif is_draft:
+            if is_draft:
                 self._set_draft_weight_update_target()
             if draft_model is not None:
                 # Load through the unquantized target head, as without
                 # draft_lm_head_quantization; finish re-derives the copies.
                 share_source_lm_heads(draft_model)
             # Starting may already move weights; only a successful finish
-            # restores them. LoRA updates leave base/draft weights untouched.
-            if lora_sink is None:
-                self._incomplete_weight_updates.add(is_draft)
+            # restores them.
+            self._incomplete_weight_updates.add(is_draft)
             self.weight_transfer_engine.start_weight_update()
         except BaseException:
             self.weight_transfer_engine.reset_weight_update_target()
             if draft_model is not None:
                 restore_quantized_lm_heads(draft_model, refresh=False)
             raise
-        if lora_sink is None:
-            # Engines may receive kernel-format weights, needing no room; so warn
-            # rather than fail when short.
-            self._weight_update_kv_cache_loan.enter_context(
-                kv_cache_lent_for_weight_update(
-                    getattr(self.model_runner, "extensible_kv_cache", None),
-                    draft_model or self.model_runner.get_model(),
-                    reclaimable=self._kv_cache_reclaimable,
-                    fail_if_short=False,
-                )
+        # Engines may receive kernel-format weights, needing no room; so warn
+        # rather than fail when short.
+        self._weight_update_kv_cache_loan.enter_context(
+            kv_cache_lent_for_weight_update(
+                getattr(self.model_runner, "extensible_kv_cache", None),
+                draft_model or self.model_runner.get_model(),
+                reclaimable=self._kv_cache_reclaimable,
+                fail_if_short=False,
             )
+        )
         self._weight_update_active = True
         self._weight_update_is_draft = is_draft
-        self._weight_update_lora_sink = lora_sink
+
+    def _start_lora_weight_update(self, lora_adapter: dict[str, Any]) -> None:
+        self._check_weight_transfer_engine()
+        assert self.weight_transfer_engine is not None
+        if self.lora_config is None:
+            raise RuntimeError("LoRA weight updates require --enable-lora.")
+        if self._weight_update_active:
+            raise RuntimeError(
+                "start_weight_update called while a weight update is already "
+                "active. Call finish_weight_update first."
+            )
+        sink = LoRAWeightSink(lora_adapter)
+        try:
+            self.weight_transfer_engine.set_weight_update_target(
+                sink, self.model_config
+            )
+            self.weight_transfer_engine.start_weight_update()
+        except BaseException:
+            self.weight_transfer_engine.reset_weight_update_target()
+            raise
+        self._weight_update_active = True
+        self._weight_update_is_draft = False
+        self._weight_update_lora_sink = sink
 
     def update_weights(self, update_info: dict | list[dict]) -> None:
         """Receive one weight update chunk from the trainer.
@@ -1917,16 +1921,15 @@ class Worker(WorkerBase):
                 "finish_weight_update called without a matching start_weight_update."
             )
 
-        lora_sink = getattr(self, "_weight_update_lora_sink", None)
+        lora_sink = self._weight_update_lora_sink
         with set_current_vllm_config(self.vllm_config):
             try:
                 self.weight_transfer_engine.finish_weight_update()
-                if lora_sink is not None and not self.model_runner.add_lora(
+                if lora_sink is not None and not self.add_lora(
                     lora_sink.to_lora_request()
                 ):
-                    raise RuntimeError(
-                        f"Failed to load LoRA adapter {lora_sink.lora_name!r}"
-                    )
+                    name = lora_sink.lora_adapter["lora_name"]
+                    raise RuntimeError(f"Failed to load LoRA adapter {name!r}.")
             except BaseException:
                 # a failed finish cannot be retried: end the session so that
                 # a new full update can start
@@ -1935,11 +1938,12 @@ class Worker(WorkerBase):
             finally:
                 self._weight_update_kv_cache_loan.close()
             self._end_weight_update(refresh=True)
-            if lora_sink is None:
-                self._incomplete_weight_updates.discard(self._weight_update_is_draft)
+            if lora_sink is not None:
+                return
+            self._incomplete_weight_updates.discard(self._weight_update_is_draft)
 
         # Weight transfer bypasses GPUModelRunner.reload_weights().
-        if not self._weight_update_is_draft and lora_sink is None:
+        if not self._weight_update_is_draft:
             self.model_runner.on_target_weights_replaced()
 
     def shutdown(self) -> None:

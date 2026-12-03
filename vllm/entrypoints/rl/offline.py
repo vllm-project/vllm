@@ -32,13 +32,13 @@ class RLOfflineMixin(OfflineInferenceMixin):
         """Release the trainer connection without shutting down inference."""
         self.llm_engine.collective_rpc("shutdown_weight_transfer_engine")
 
-    def start_weight_update(
-        self,
-        lora_adapter: dict[str, Any] | None = None,
-    ) -> None:
-        """Start a new weight update."""
-        kwargs = {"lora_adapter": lora_adapter} if lora_adapter is not None else None
-        self.llm_engine.collective_rpc("start_weight_update", kwargs=kwargs)
+    def start_weight_update(self, lora_adapter: dict[str, Any] | None = None) -> None:
+        """Start a new weight update, of `lora_adapter` if given: a dict with
+        `lora_name`, `lora_int_id`, `lora_path`, `peft_config` and
+        `is_3d_lora_weight`."""
+        self.llm_engine.collective_rpc(
+            "start_weight_update", kwargs={"lora_adapter": lora_adapter}
+        )
 
     def start_draft_weight_update(self) -> None:
         """Start a new weight update targeting the speculative draft model."""

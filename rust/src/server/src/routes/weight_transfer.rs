@@ -12,7 +12,7 @@ use serde_json::Value as JsonValue;
 use vllm_metrics::METRICS;
 
 use crate::error::{ApiError, invalid_request};
-use crate::lora::{LoadedLora, LoraWeightUpdateSpec};
+use crate::lora::LoadedLora;
 use crate::routes::lora::load_lora_api_error;
 use crate::routes::weight_checker::{mismatches, weight_checksums};
 use crate::state::AppState;
@@ -26,11 +26,7 @@ pub(crate) struct InitWeightTransferRequest {
 #[derive(Deserialize)]
 pub(crate) struct LoraAdapterUpdateRequest {
     lora_name: String,
-    peft_config: JsonValue,
-    #[serde(default)]
-    lora_int_id: Option<u64>,
-    #[serde(default)]
-    base_model_name: Option<String>,
+    peft_config: serde_json::Map<String, JsonValue>,
     #[serde(default)]
     is_3d_lora_weight: bool,
 }
@@ -50,8 +46,6 @@ pub(crate) struct UpdateWeightsRequest {
 pub(crate) struct FinishWeightUpdateRequest {
     weight_version: Option<String>,
     baseline: Option<BTreeMap<String, String>>,
-    #[serde(default)]
-    reset_prefix_cache: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -151,8 +145,7 @@ pub async fn shutdown_weight_transfer_engine(
     }))
 }
 
-/// Start a weight update transaction (base model when body is empty, or one
-/// LoRA adapter when `lora_adapter` is provided).
+/// Start a weight update transaction of the base model, or of `lora_adapter`.
 pub async fn start_weight_update(
     State(state): State<Arc<AppState>>,
     body: Result<Option<Json<StartWeightUpdateRequest>>, JsonRejection>,
@@ -165,6 +158,7 @@ pub async fn start_weight_update(
             .start_weight_update()
             .await
             .map_err(|error| utility_call_error("start_weight_update", error))?;
+        // Workers accepted a base update, so no LoRA session is active.
         state.set_pending_lora_weight_update(None).await;
 
         return Ok(Json(StartWeightUpdateResponse {
@@ -173,24 +167,27 @@ pub async fn start_weight_update(
         }));
     };
 
-    let spec = LoraWeightUpdateSpec {
-        lora_name: adapter.lora_name,
-        lora_int_id: adapter.lora_int_id,
-        peft_config: adapter.peft_config,
-        base_model_name: adapter.base_model_name,
-        is_3d_lora_weight: adapter.is_3d_lora_weight,
-    };
-    let prepared = state.prepare_lora_weight_update(&spec).await.map_err(load_lora_api_error)?;
+    let lora = state
+        .prepare_lora_weight_update(adapter.lora_name, adapter.is_3d_lora_weight)
+        .await
+        .map_err(load_lora_api_error)?;
+    let worker_spec = serde_json::json!({
+        "lora_name": lora.lora_name,
+        "lora_int_id": lora.lora_int_id,
+        "lora_path": lora.lora_path,
+        "peft_config": adapter.peft_config,
+        "is_3d_lora_weight": lora.is_3d_lora_weight,
+    });
 
     let _recorder = METRICS.api_server.record_weight_operation("start");
     state
         .engine_core_client()
-        .start_lora_weight_update(prepared.worker_spec)
+        .start_lora_weight_update(worker_spec)
         .await
         .map_err(|error| utility_call_error("start_weight_update", error))?;
 
-    let summary = LoraAdapterSummary::from(&prepared.loaded);
-    state.set_pending_lora_weight_update(Some(prepared.loaded)).await;
+    let summary = LoraAdapterSummary::from(&lora);
+    state.set_pending_lora_weight_update(Some(lora)).await;
 
     Ok(Json(StartWeightUpdateResponse {
         message: "Weight update started",
@@ -234,10 +231,11 @@ pub async fn update_weights(
         })?;
 
     let _recorder = METRICS.api_server.record_weight_operation("update");
-    if let Err(error) = state.engine_core_client().update_weights(update_info).await {
-        state.set_pending_lora_weight_update(None).await;
-        return Err(utility_call_error("update_weights", error));
-    }
+    state
+        .engine_core_client()
+        .update_weights(update_info)
+        .await
+        .map_err(|error| utility_call_error("update_weights", error))?;
 
     Ok(Json(MessageResponse {
         message: "Weights updated",
@@ -268,13 +266,6 @@ pub async fn finish_weight_update(
     } else {
         None
     };
-
-    if request.reset_prefix_cache == Some(true) {
-        client
-            .reset_prefix_cache(false, false)
-            .await
-            .map_err(|error| utility_call_error("reset_prefix_cache", error))?;
-    }
 
     if let Some(version) = request.weight_version {
         client

@@ -18,8 +18,7 @@ use vllm_llm::{EngineCoreLlm, Llm};
 
 use crate::config::{AccessLogConfig, ApiServerOptions, CorsConfig, LoraModulePath};
 use crate::lora::{
-    LoadLoraError, LoadedLora, LoraDisabledError, LoraManager, LoraModelResolution,
-    LoraWeightUpdateSpec, PreparedLoraWeightUpdate, UnloadLoraError,
+    LoadLoraError, LoadedLora, LoraDisabledError, LoraManager, LoraModelResolution, UnloadLoraError,
 };
 use crate::model_names::ServedModelNames;
 use crate::routes::decisions::NextTokenReads;
@@ -307,13 +306,16 @@ impl AppState {
             .await
     }
 
-    /// Validate and prepare one LoRA adapter spec for `/start_weight_update`.
+    /// Adapter for a LoRA weight update session; see `LoraManager::prepare_weight_update`.
     pub(crate) async fn prepare_lora_weight_update(
         &self,
-        spec: &LoraWeightUpdateSpec,
-    ) -> Result<PreparedLoraWeightUpdate, LoadLoraError> {
+        lora_name: String,
+        is_3d_lora_weight: bool,
+    ) -> Result<LoadedLora, LoadLoraError> {
         self.ensure_lora_enabled()?;
-        self.lora_manager.prepare_weight_update(&self.served_model_names, spec).await
+        self.lora_manager
+            .prepare_weight_update(&self.served_model_names, lora_name, is_3d_lora_weight)
+            .await
     }
 
     pub(crate) async fn set_pending_lora_weight_update(&self, pending: Option<LoadedLora>) {
@@ -324,7 +326,7 @@ impl AppState {
         self.lora_manager.take_pending_weight_update().await
     }
 
-    /// Commit a LoRA adapter from a completed `/finish_weight_update` session.
+    /// Serve the adapter that a finished LoRA weight update loaded.
     pub(crate) async fn commit_lora_weight_update(&self, adapter: LoadedLora) {
         self.lora_manager.commit_weight_update(adapter).await;
     }

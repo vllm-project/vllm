@@ -334,10 +334,9 @@ class EngineClient(ABC):
         raise NotImplementedError
 
     async def start_weight_update(
-        self,
-        lora_adapter: dict[str, Any] | None = None,
+        self, lora_adapter: dict[str, Any] | None = None
     ) -> None:
-        """Start a new weight update."""
+        """Start a new weight update, of `lora_adapter` if given."""
         raise NotImplementedError
 
     async def start_draft_weight_update(self) -> None:
