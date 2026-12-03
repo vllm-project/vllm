@@ -20,6 +20,14 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers, set_dummy_c
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.eagle.config import (
+    Eagle3SpeculatorConfig,
+    EagleSpeculatorConfig,
+)
+from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.config import (
+    MultiModuleMTPSpeculatorConfig,
+)
 
 
 def _copy_to_cpu(value, device=None, dtype=None, out=None):
@@ -98,6 +106,54 @@ def test_validate_config_dcp_for_dspark(draft_uses_mla, dcp_size):
             PCPManager.validate_config(config, supports_mm_inputs=False)
         return
     PCPManager.validate_config(config, supports_mm_inputs=False)
+
+
+@pytest.mark.parametrize("config_cls", [EagleSpeculatorConfig, Eagle3SpeculatorConfig])
+@pytest.mark.parametrize("dcp_size", [1, 2])
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_validate_config_pcp_for_eagle(config_cls, dcp_size, adaptive):
+    config = _make_config(CUDAGraphMode.NONE)
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.parallel_config.decode_context_parallel_size = dcp_size
+    if dcp_size > 1:
+        config.model_config.hf_text_config.index_topk = 1
+    config.speculative_config = fake_speculative_config(
+        config_cls,
+        enable_adaptive_verification=adaptive,
+    )
+    if dcp_size > 1:
+        with pytest.raises(NotImplementedError, match="requires DCP=1"):
+            PCPManager.validate_config(config, supports_mm_inputs=False)
+        return
+    if adaptive:
+        with pytest.raises(
+            NotImplementedError, match="requires fixed-length verification"
+        ):
+            PCPManager.validate_config(config, supports_mm_inputs=False)
+        return
+    PCPManager.validate_config(config, supports_mm_inputs=False)
+
+
+def test_eagle_pcp_guard_preserves_mtp_subclasses():
+    """MTPSpeculatorConfig and MultiModuleMTPSpeculatorConfig subclass
+    EagleSpeculatorConfig; their PCP policies must stay intact."""
+    config = _make_config(CUDAGraphMode.NONE)
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.parallel_config.decode_context_parallel_size = 2
+    config.model_config.hf_text_config.index_topk = 1
+    config.speculative_config = fake_speculative_config(
+        MTPSpeculatorConfig,
+        enable_adaptive_verification=False,
+    )
+    PCPManager.validate_config(config, supports_mm_inputs=False)
+
+    config.parallel_config.decode_context_parallel_size = 1
+    config.speculative_config = fake_speculative_config(
+        MultiModuleMTPSpeculatorConfig,
+        enable_adaptive_verification=False,
+    )
+    with pytest.raises(NotImplementedError, match="MultiModuleMTPSpeculatorConfig"):
+        PCPManager.validate_config(config, supports_mm_inputs=False)
 
 
 def test_sharded_decode_piecewise_graph_padding(monkeypatch):

@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from typing import TYPE_CHECKING
+
 from vllm.config import ModelConfig, SpeculativeConfig
 from vllm.transformers_utils.configs.eagle import EAGLEConfig
 from vllm.transformers_utils.configs.speculators import SpeculatorsConfig
 from vllm.v1.worker.gpu.spec_decode.speculator_config import (
     DraftModelSpeculatorConfig,
 )
+
+if TYPE_CHECKING:
+    from vllm.config import ParallelConfig
 
 
 def wrap_eagle_hf_config(spec: SpeculativeConfig, method: str) -> None:
@@ -62,6 +67,15 @@ class EagleSpeculatorConfig(DraftModelSpeculatorConfig):
     @property
     def num_lookahead_tokens(self) -> int:
         return self.num_speculative_tokens
+
+    def pcp_unsupported_reason(self, parallel_config: "ParallelConfig") -> str | None:
+        if type(self) not in (EagleSpeculatorConfig, Eagle3SpeculatorConfig):
+            return super().pcp_unsupported_reason(parallel_config)
+        if parallel_config.decode_context_parallel_size > 1:
+            return "MRV2 Eagle/Eagle3 with PCP requires DCP=1."
+        if getattr(self.spec_config, "enable_adaptive_verification", False):
+            return "MRV2 Eagle/Eagle3 with PCP requires fixed-length verification."
+        return None
 
 
 class Eagle3SpeculatorConfig(EagleSpeculatorConfig):

@@ -2438,8 +2438,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.speculator.prepare_propose(
                     input_batch, num_sampled, num_rejected, self.sampler
                 )
+            raw_draft_hidden_states = (
+                hidden_states
+                if self.speculator.replicated_pcp_draft
+                else draft_hidden_states
+            )
             spec_hidden_states = get_drafter_hidden_states(
-                self.model, draft_hidden_states
+                self.model, raw_draft_hidden_states
             )
             with self.draft_context():
                 draft_tokens = self.speculator.propose(
