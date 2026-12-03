@@ -13,10 +13,10 @@ import torch.nn as nn
 
 from vllm.compilation.backends import set_model_tag
 from vllm.config import VllmConfig, replace
-from vllm.distributed.parallel_state import in_single_pp_stage
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
+from vllm.v1.worker.gpu.spec_decode.eagle.utils import maybe_share_target_embed
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
@@ -180,8 +180,6 @@ class Gemma4Speculator(TargetDependentARSpeculator):
             if hasattr(target_model, "get_language_model")
             else target_model
         )
-        if not in_single_pp_stage():
-            target_embed = getattr(target_language_model.model, "embed_tokens", None)
-            if target_embed is not None:
-                del draft_model.model.embed_tokens
-                draft_model.model.embed_tokens = target_embed
+        maybe_share_target_embed(
+            draft_model, draft_model.model, target_language_model.model
+        )

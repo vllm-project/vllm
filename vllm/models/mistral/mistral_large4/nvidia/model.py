@@ -40,7 +40,6 @@ from vllm.model_executor.models.utils import (
     make_empty_intermediate_tensors_factory,
     make_layers,
     maybe_prefix,
-    spec_decode_needs_target_embed,
 )
 from vllm.models.common.ops.fused_allreduce_rms_norm import fused_allreduce_rms_norm
 from vllm.models.mistral.common.layer_spec import MistralLayerSpec, get_layer_specs
@@ -164,7 +163,7 @@ class MistralLarge4Model(nn.Module, EagleModelMixin):
         self.defer_allreduce = defers_allreduce(vllm_config)
 
         # Under PP the last stage also embeds the drafter's inputs.
-        if get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config):
+        if get_pp_group().is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size, config.hidden_size, prefix=f"{prefix}.embed_tokens"
             )
