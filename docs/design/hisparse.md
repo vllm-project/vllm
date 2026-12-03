@@ -88,8 +88,11 @@ vllm serve NEMOTRON_SHORTCUT_MODEL \
   --kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":320}}'
 ```
 
-- The KV cache dtype must be FP8 or BF16. NVFP4 KV cache is not supported with
-  HiSparse.
+- The KV cache dtype can be FP8, BF16 or NVFP4. With NVFP4 a token's K and V are
+  one 288-byte row (data and block scales) that HiSparse moves like any other row;
+  the GDP state groups then hold 6 layers (not as many as there are SDSA layers),
+  which keeps the attention block at 704 tokens instead of 1152. NVFP4 uses
+  FlashInfer's NVFP4 K/V write and gather functions.
 - The K/V head is replicated across tensor-parallel ranks, so the host pool is
   one shared allocation per replica in `/dev/shm`. Size `/dev/shm` for
   `host_pool_gib` plus headroom.
