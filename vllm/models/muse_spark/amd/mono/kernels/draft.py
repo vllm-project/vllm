@@ -42,7 +42,7 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
-from . import attn_frag
+from . import attn_frag, compiled_once
 from .dev import (
     BLOCKS,
     CM_DEV,
@@ -1231,8 +1231,8 @@ def build(key: Build):
             x_in, out, wtab, dtab, pos, slot_tab, scratch, epoch, health, rank
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
-    _BUILDS[key] = launch
-    return launch
+    _BUILDS[key] = compiled_once(launch)
+    return _BUILDS[key]
 
 
 def build_vllm(S=8, W=8):
