@@ -1216,21 +1216,19 @@ def test_reset_keeps_load_pinned_entry_until_the_load_releases():
 
 
 def test_stale_read_completion_restores_charge_for_outstanding_reservations():
-    # A reservation taken while the entry is held counts no missing blocks;
-    # the stale drop must restore the charge exactly once so a fresh READ's
-    # alloc consumes it exactly once.
+    # A post-reset reservation counts no missing blocks while the staled
+    # entry is still held; the stale drop must restore the charge exactly
+    # once so a fresh READ's alloc consumes it exactly once.
     cache = _reset_cache()
-    cache.alloc("k", 4)
-    assert cache.reserve({"k": 4})
+    cache.alloc("k", 4)  # in-flight READ
+    cache.reset()  # the scheduler released every claim before this
+    assert cache.reserve({"k": 4})  # post-reset requester: no charge
     assert cache._reserved_missing_blocks == 0
-    cache.reset()
-    assert cache.reserve({"k": 4})  # a second requester joins the same hash
     cache.mark_ready("k")  # the in-flight READ lands: stale -> drop
     assert cache.get("k") is None
     assert cache._reserved_missing_blocks == 4
-    assert cache.alloc("k", 4) is not None
+    assert cache.alloc("k", 4) is not None  # fresh READ consumes the charge
     assert cache._reserved_missing_blocks == 0
-    cache.release_reservation("k")
     cache.release_reservation("k")
     assert cache._reserved_missing_blocks == 0
     assert not cache._reservations
@@ -1239,8 +1237,8 @@ def test_stale_read_completion_restores_charge_for_outstanding_reservations():
 def test_stale_drop_then_release_returns_charge_without_going_negative():
     cache = _reset_cache()
     cache.alloc("k", 4)
-    assert cache.reserve({"k": 4})
     cache.reset()
+    assert cache.reserve({"k": 4})  # post-reset reservation
     cache.mark_ready("k")
     assert cache._reserved_missing_blocks == 4
     cache.release_reservation("k")  # the requester gives up instead
@@ -1251,11 +1249,11 @@ def test_stale_removal_paths_agree_on_reservation_accounting():
     # mark_ready (stale completion), last unpin and discard must all restore
     # an outstanding charge exactly once, and never invent one for a
     # reservation that was already released.
-    # Path A: stale READ/SAVE completion.
+    # Path A: stale READ/SAVE completion with a post-reset reservation.
     cache = _reset_cache()
     cache.alloc("k", 4)
-    cache.reserve({"k": 4})
     cache.reset()
+    cache.reserve({"k": 4})
     cache.mark_ready("k")
     assert cache._reserved_missing_blocks == 4
     # Path B: last unpin of a stale entry with a post-reset reservation
@@ -1272,11 +1270,12 @@ def test_stale_removal_paths_agree_on_reservation_accounting():
     assert cache._reserved_missing_blocks == 4
     cache.release_reservation("k")
     assert cache._reserved_missing_blocks == 0
-    # Path C: discard of a staled in-flight fill (e.g. the READ failed).
+    # Path C: discard of a staled in-flight fill with a post-reset
+    # reservation (e.g. the READ failed after the reset).
     cache = _reset_cache()
     cache.alloc("k", 4)
-    cache.reserve({"k": 4})
     cache.reset()
+    cache.reserve({"k": 4})
     cache.discard("k")
     assert cache._reserved_missing_blocks == 4
     cache.release_reservation("k")
@@ -1289,8 +1288,8 @@ def test_reset_suppresses_events_for_stale_settlements():
     cache.mark_ready("k")
     assert cache.take_events()  # the ECStored for the live entry drains
     cache.alloc("j", 2)
-    cache.reserve({"j": 2})
-    cache.reset()
+    cache.reset()  # stales the in-flight entry; queued events cleared
+    cache.reserve({"j": 2})  # post-reset reservation
     cache.mark_ready("j")  # stale completion: no ECStored, charge restored
     assert cache.take_events() == []
     assert cache._reserved_missing_blocks == 2
@@ -1358,8 +1357,8 @@ def test_second_reset_with_outstanding_post_reset_reservation():
     cache.pin("k")  # load pin
     cache.reset()
     assert cache.reserve({"k": 4})  # post-reset reservation
-    cache.reset()  # a second reset; the scheduler releases the claim first
-    cache.release_reservation("k")
+    cache.release_reservation("k")  # the scheduler releases it before...
+    cache.reset()  # ...a second reset
     entry = cache.get("k")
     assert entry is not None and entry._pin_count == 1  # load pin intact
     cache.unpin("k")
