@@ -973,6 +973,34 @@ def cpu_unquantized_gemm(
     return layer.cpu_linear(x, weight, bias)
 
 
+def uses_flashinfer_bf16_dispatch(linear_backend: str) -> bool:
+    """Whether `linear_backend` is the JSON-tuned FlashInfer BF16 backend
+    (`--linear-backend=flashinfer`) and FlashInfer's BF16 auto backend runs on
+    this GPU. Ordinary BF16 GEMMs then use `dispatch_unquantized_gemm`, with
+    torch for GEMMs the tuning file lacks, instead of skinny GEMM plans."""
+    return (
+        linear_backend == "flashinfer"
+        and current_platform.is_cuda()
+        and is_flashinfer_auto_bf16_gemm_supported()
+    )
+
+
+def get_flashinfer_bf16_dispatch() -> Callable[..., torch.Tensor] | None:
+    """The unified BF16 GEMM dispatch, `fn(layer, x, weight, bias=None)`, when
+    the current config selects `--linear-backend=flashinfer` on supported
+    hardware (see `uses_flashinfer_bf16_dispatch`), else None. For model code
+    whose ordinary BF16 GEMMs would otherwise use hardcoded plans; call it
+    while the model is built."""
+    from vllm.config import get_current_vllm_config_or_none
+
+    config = get_current_vllm_config_or_none()
+    if config is None or not uses_flashinfer_bf16_dispatch(
+        config.kernel_config.linear_backend
+    ):
+        return None
+    return dispatch_unquantized_gemm("flashinfer")
+
+
 def dispatch_unquantized_gemm(
     linear_backend: str = "auto",
 ) -> Callable[..., torch.Tensor]:

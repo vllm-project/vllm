@@ -153,9 +153,12 @@ class BeamAttention(nn.Module):
         if not self.merged_qkv_gate:
             return
         projection = self.qkv_gate_proj
-        self.low_latency_projection = isinstance(
-            projection.quant_method, UnquantizedLinearMethod
-        ) and use_low_latency_gemm(projection.weight)
+        # --linear-backend=flashinfer keeps the layer on the unified dispatch.
+        self.low_latency_projection = (
+            isinstance(projection.quant_method, UnquantizedLinearMethod)
+            and not projection.quant_method.uses_flashinfer_bf16_dispatch
+            and use_low_latency_gemm(projection.weight)
+        )
         if self.low_latency_projection:
             warmup_packed_projection(projection.weight)
 

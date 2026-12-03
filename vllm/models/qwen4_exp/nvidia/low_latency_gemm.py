@@ -17,6 +17,7 @@ from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
     shape_dynamic_skinny_gemm,
 )
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.utils import get_flashinfer_bf16_dispatch
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     UnquantizedEmbeddingMethod,
@@ -520,6 +521,9 @@ def enable_qwen4_exp_low_latency_gemm(
     if dtype != torch.bfloat16 or not plans:
         return
     if not shape_dynamic_skinny_gemm.is_available():
+        return
+    if get_flashinfer_bf16_dispatch() is not None:
+        # --linear-backend=flashinfer: the layers keep the unified dispatch.
         return
 
     warmup_configs: set[SkinnyGemmConfig] = set()
