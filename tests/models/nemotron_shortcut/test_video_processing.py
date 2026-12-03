@@ -242,7 +242,11 @@ def test_image_size_uses_checkpoint_and_explicit_override(
     )
     pixels = result["mm_kwargs"]["image"][0]["pixel_values"].data
     assert pixels.shape[-2:] == (expected // 2, expected)
-    assert result["prompt_token_ids"].count(1) == expected // 28 * (expected // 56)
+    hf_processor = mm_processor.info.get_hf_processor()
+    image = hf_processor.replace_image_token({"image_sizes": [pixels.shape[-2:]]}, 0)
+    assert result["prompt_token_ids"] == hf_processor.tokenizer.encode(
+        image, add_special_tokens=False
+    )
 
 
 def test_video_aspect_ratio_cannot_exceed_profiled_patch_budget(tmp_path):

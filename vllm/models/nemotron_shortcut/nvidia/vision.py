@@ -11,7 +11,7 @@ import bisect
 import copy
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from functools import cached_property, partial
+from functools import cached_property, lru_cache, partial
 from typing import Any, cast
 
 import cv2
@@ -556,6 +556,44 @@ def video_prompt_token_ids(
     return token_ids
 
 
+@lru_cache(maxsize=8)
+def _markers_are_single_tokens(processor: ProcessorMixin) -> bool:
+    """Whether the tokenizer keeps the image markers as single tokens in every
+    pair of adjacent markers in a grid: image-image, image-break, break-image
+    and image-end."""
+    image, image_break, image_end = (
+        processor.image_token,
+        processor.image_break_token,
+        processor.image_end_token,
+    )
+    probe = image + image + image_break + image + image_end
+    expected = [processor.image_token_id] * 2 + [
+        processor.image_break_token_id,
+        processor.image_token_id,
+        processor.image_end_token_id,
+    ]
+    return processor.tokenizer.encode(probe, add_special_tokens=False) == expected
+
+
+def image_grid_token_ids(
+    processor: ProcessorMixin, height: int, width: int
+) -> list[int]:
+    """Token IDs of `processor.replace_image_token` for one image, without
+    building and tokenizing its text: one image token per merged patch, an
+    image break after each row, and an image end in place of the last break."""
+    if not _markers_are_single_tokens(processor):
+        # The tokenizer does not keep the markers as single tokens: tokenize the text.
+        text = processor.replace_image_token({"image_sizes": [(height, width)]}, 0)
+        return processor.tokenizer.encode(text, add_special_tokens=False)
+    multiple = processor.patch_size * processor.spatial_merge_size
+    cols = width // multiple
+    tokens = ([processor.image_token_id] * cols + [processor.image_break_token_id]) * (
+        height // multiple
+    )
+    tokens[-1] = processor.image_end_token_id
+    return tokens
+
+
 def profile_video_num_frames(
     seq_len: int, tokens_per_tubelet: int, max_frames: int, temporal_patch_size: int
 ) -> int:
@@ -894,11 +932,7 @@ class NemotronShortcutMultiModalProcessor(Mistral3MultiModalProcessor):
             pixels = out_mm_kwargs["image"][item_idx]["pixel_values"].data
             assert isinstance(pixels, torch.Tensor)
             height, width = pixels.shape[-2:]
-            image_tokens = processor.replace_image_token(
-                {"image_sizes": [(height, width)]},
-                0,
-            )
-            tokens = processor.tokenizer.encode(image_tokens, add_special_tokens=False)
+            tokens = image_grid_token_ids(processor, height, width)
             return PromptUpdateDetails.select_token_id(tokens, processor.image_token_id)
 
         temporal_patch_size = cast(
@@ -926,10 +960,7 @@ class NemotronShortcutMultiModalProcessor(Mistral3MultiModalProcessor):
                 assert isinstance(pixels, torch.Tensor)
                 height, width = pixels.shape[-2:]
                 # A tubelet embeds as one frame's patch grid.
-                image_tokens = processor.replace_image_token(
-                    {"image_sizes": [(height, width)]}, 0
-                )
-                tubelet_tokens.append(encode(image_tokens))
+                tubelet_tokens.append(image_grid_token_ids(processor, height, width))
             tokens = video_prompt_token_ids(
                 encode, timestamps.tolist(), temporal_patch_size, tubelet_tokens
             )
