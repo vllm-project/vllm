@@ -139,7 +139,7 @@ class ECCPUScheduler:
         self._tombstones: set[str] = set()
         self._step_completed: set[str] = set()
         self._enable_admission_reservations = enable_admission_reservations
-        self._admission_claims: dict[str, set[str]] = {}
+        self._admission_claims: dict[Request, set[str]] = {}
         self._capacity_waiters: dict[str, None] = {}
         # Per-request clocks survive retries and are cleared on completion.
         self._deferred_since: dict[tuple[str, str], float] = {}
@@ -373,9 +373,8 @@ class ECCPUScheduler:
             item is pending or the request must be aborted.
 
         """
-        request_id = request.request_id
         if not request.ec_transfer_params:
-            self._release_admission(request_id)
+            self._release_admission(request)
             return True
         if self._enable_admission_reservations and not self._reserve_request(
             request, num_computed_tokens
@@ -390,9 +389,9 @@ class ECCPUScheduler:
                     pending = True
             except _RemoteUnavailable as error:
                 if not self._fail_or_fallback(request, feature, str(error)):
-                    self._release_admission(request_id)
+                    self._release_admission(request)
                     return False
-                claims = self._admission_claims.get(request_id)
+                claims = self._admission_claims.get(request)
                 if claims is not None and feature.identifier in claims:
                     claims.remove(feature.identifier)
                     self._cache.release_reservation(feature.identifier)
@@ -400,7 +399,6 @@ class ECCPUScheduler:
 
     def _reserve_request(self, request: "Request", num_computed_tokens: int) -> bool:
         """Size the request's distinct remote inputs before starting any READ."""
-        request_id = request.request_id
         required: dict[str, int] = {}
         for input_id, feature in enumerate(request.mm_features):
             pos = feature.mm_position
@@ -418,13 +416,13 @@ class ECCPUScheduler:
                 size, _ = self._read_layout(mm_hash, remote, pos.get_num_embeds())
             except _RemoteUnavailable as error:
                 if not self._fail_or_fallback(request, feature, str(error)):
-                    self._release_admission(request_id)
+                    self._release_admission(request)
                     return False
             else:
                 required[mm_hash] = size // self._region.block_size_bytes
 
         if sum(required.values()) > self._region.num_blocks:
-            self._release_admission(request_id)
+            self._release_admission(request)
             for feature in request.mm_features:
                 if required.pop(
                     feature.identifier, None
@@ -438,33 +436,58 @@ class ECCPUScheduler:
     def _reserve_admission(self, request: "Request", required: dict[str, int]) -> bool:
         request_id = request.request_id
         if not required:
-            self._release_admission(request_id)
+            self._release_admission(request)
             return True
-        claims = self._admission_claims.get(request_id, set())
+        claims = self._admission_claims.get(request, set())
         for key in claims.difference(required):
             self._cache.release_reservation(key)
             claims.remove(key)
         extra = {key: blocks for key, blocks in required.items() if key not in claims}
         head = next(iter(self._capacity_waiters), request_id)
-        # A running request must be able to readmit even when all scheduler
-        # slots are occupied and the head waiter cannot run yet.
-        can_claim = (
-            claims or head == request_id or request.status == RequestStatus.RUNNING
-        )
-        if not extra or (can_claim and self._cache.reserve(extra)):
+        running = request.status == RequestStatus.RUNNING
+        can_claim = bool(claims) or head == request_id or running
+        reserved = not extra or (can_claim and self._cache.reserve(extra))
+        if not reserved and running:
+            reserved = self._reclaim_waiting_admissions(extra)
+        if reserved:
             claims.update(extra)
-            self._admission_claims[request_id] = claims
+            self._admission_claims[request] = claims
             self._capacity_waiters.pop(request_id, None)
             return True
 
         # A runner hit can disappear after admission. If the request cannot
         # extend its claim, let existing owners drain before trying again.
-        self._release_admission(request_id, leave_queue=True)
-        self._capacity_waiters[request_id] = None
+        self._release_admission(request, leave_queue=True)
+        if running:
+            # Keep waiting requests from reacquiring the space before the
+            # running request can retry after in-flight copies settle.
+            self._capacity_waiters = {request_id: None} | self._capacity_waiters
+        else:
+            self._capacity_waiters[request_id] = None
         return False
 
-    def _release_admission(self, request_id: str, *, leave_queue: bool = False) -> None:
-        for key in self._admission_claims.pop(request_id, ()):
+    def _reclaim_waiting_admissions(self, extra: dict[str, int]) -> bool:
+        # A waiting owner may need a scheduler slot held by the running
+        # request. Revoke its admission claims while copies retain their pins.
+        revoked: list[str] = []
+        reserved = False
+        for owner in tuple(self._admission_claims):
+            if owner.status == RequestStatus.RUNNING:
+                continue
+            self._release_admission(owner)
+            revoked.append(owner.request_id)
+            if self._cache.reserve(extra):
+                reserved = True
+                break
+        if revoked:
+            self._capacity_waiters = dict.fromkeys(revoked) | self._capacity_waiters
+        return reserved
+
+    def _release_admission(
+        self, request: "Request", *, leave_queue: bool = False
+    ) -> None:
+        request_id = request.request_id
+        for key in self._admission_claims.pop(request, ()):
             self._cache.release_reservation(key)
             self._deferred_since.pop((request_id, key), None)
         if not leave_queue:
@@ -910,7 +933,7 @@ class ECCPUScheduler:
     def request_finished(
         self, request: "Request"
     ) -> tuple[bool, "dict[str, Any] | None"]:
-        self._release_admission(request.request_id)
+        self._release_admission(request)
         for feature in request.mm_features:
             self._deferred_since.pop((request.request_id, feature.identifier), None)
             claim = self._publication_rows.get(feature.identifier)
@@ -986,8 +1009,8 @@ class ECCPUScheduler:
         self._publication_rows.clear()
 
     def shutdown(self) -> None:
-        for request_id in tuple(self._admission_claims):
-            self._release_admission(request_id)
+        for request in tuple(self._admission_claims):
+            self._release_admission(request)
         self._capacity_waiters.clear()
         self._pending_saves.clear()
         self._publication_pins.clear()

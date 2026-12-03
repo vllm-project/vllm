@@ -7,8 +7,13 @@ import pytest
 import torch
 
 import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
+from tests.v1.core.utils import create_requests, create_scheduler
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
-from vllm.distributed.ec_transfer.ec_connector.cpu.common import ECCPUWorkerMetadata
+from vllm.config.ec_transfer import ECTransferConfig
+from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
+    ECCPUConnectorMetadata,
+    ECCPUWorkerMetadata,
+)
 from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
 )
@@ -23,6 +28,101 @@ from vllm.multimodal.inputs import (
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.outputs import ECConnectorOutput
 from vllm.v1.request import RequestStatus
+
+
+def test_ec_connector_running_readmission_with_one_scheduler_slot(monkeypatch):
+    """A waiting READ owner must not block the only running request."""
+    session = _FakeSession()
+
+    def setup_transport(connector, config):
+        connector._transport = _FakeTransport()
+        connector._sessions["h", 1] = session
+
+    monkeypatch.setattr(
+        sched_mod,
+        "create_ec_shared_region",
+        lambda config: ECSharedRegion(str(uuid.uuid4()), _N, _BS),
+    )
+    monkeypatch.setattr(ECCPUScheduler, "_setup_nixl", setup_transport)
+    scheduler = create_scheduler(
+        use_ec_connector=ECTransferConfig(
+            ec_connector="ECCPUConnector",
+            ec_role="ec_consumer",
+            ec_connector_extra_config={"ec_enable_p2p": True},
+        ),
+        skip_tokenizer_init=True,
+        max_num_seqs=1,
+        max_num_batched_tokens=4,
+        max_model_len=64,
+    )
+    connector = scheduler.get_ec_connector()
+    assert connector is not None
+    manager = EncoderCacheManager(cache_size=8)
+    scheduler.encoder_cache_manager = manager
+    scheduler.max_num_encoder_input_tokens = 8
+    connector.bind_encoder_cache_query(manager.get_cached_num_encoder_embeds)
+    waiting, running = create_requests(
+        num_requests=2,
+        num_tokens=16,
+        mm_hashes_list=[["waiting1", "waiting2"], ["first", "later"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=0, length=6),
+                PlaceholderRange(offset=8, length=6),
+            ],
+            [
+                PlaceholderRange(offset=0, length=4),
+                PlaceholderRange(offset=8, length=8),
+            ],
+        ],
+    )
+    waiting.ec_transfer_params = _params("waiting1", 6) | _params("waiting2", 6)
+    running.ec_transfer_params = _params("first", 4) | _params("later", 8)
+
+    initial_reads = ["waiting1", "waiting2", "first"]
+    try:
+        manager.allocate(running, 1)
+        manager.free(running)
+        scheduler.add_request(waiting)
+        scheduler.add_request(running)
+        assert not scheduler.schedule().num_scheduled_tokens
+        assert session.started == initial_reads
+
+        session._results.completed.add("first")
+        step = scheduler.schedule()
+        assert step.num_scheduled_tokens == {running.request_id: 4}
+        assert running.status == RequestStatus.RUNNING
+        assert waiting.status == RequestStatus.WAITING
+        assert manager.get_cached_num_encoder_embeds(running, 1) is None
+
+        # The in-flight READ still owns its physical blocks.
+        assert not scheduler.schedule().num_scheduled_tokens
+        assert session.started == initial_reads
+        meta = step.ec_connector_metadata
+        assert isinstance(meta, ECCPUConnectorMetadata)
+        (transfer_id, _, _) = meta.loads["first"]
+        connector.update_connector_output(
+            ECConnectorOutput(
+                ec_connector_worker_meta=ECCPUWorkerMetadata(
+                    completed_loads=[transfer_id]
+                )
+            )
+        )
+
+        session._results.completed.update(("waiting1", "waiting2"))
+        assert not scheduler.schedule().num_scheduled_tokens
+        assert session.started == [*initial_reads, "later"]
+        session._results.completed.add("later")
+        assert scheduler.schedule().num_scheduled_tokens == {running.request_id: 4}
+        scheduler.finish_requests(running.request_id, RequestStatus.FINISHED_ABORTED)
+        assert not scheduler.schedule().num_scheduled_tokens
+        restarted = session.started[4:]
+        assert restarted and set(restarted) <= {"waiting1", "waiting2"}
+        session._results.completed.update(restarted)
+        assert scheduler.schedule().num_scheduled_tokens == {waiting.request_id: 4}
+    finally:
+        scheduler.shutdown()
+
 
 _N, _BS, _HID, _ES = 16, 64, 32, 2
 
@@ -702,6 +802,7 @@ def test_runner_hit_eviction_readmits_without_holding_partial_capacity(monkeypat
     )
     first.status = RequestStatus.RUNNING
     second = _Request([_feature("b", 8)], _params("b", 8), "second")
+    second.status = RequestStatus.RUNNING
     hit = True
     s.bind_encoder_cache_query(
         lambda req, i: 6 if req is first and i == 1 and hit else None
