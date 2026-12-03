@@ -33,7 +33,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
 )
 from vllm.models.muse_spark.amd import staged_moe
 from vllm.models.muse_spark.amd.muse_moe_runner import (
-    MuseSparkAiterExperts,
+    MuseSparkAiterMxfp4Experts,
     MuseSparkQuarkOCPMXMoEQuantConfig,
 )
 from vllm.platforms import current_platform
@@ -196,7 +196,7 @@ def rank(request):
             )
             assert expert_map is not None and expert_mask is not None
             expert_map, expert_mask = expert_map.cuda(), expert_mask.cuda()
-        native = MuseSparkAiterExperts(config, quant_config)
+        native = MuseSparkAiterMxfp4Experts(config, quant_config)
         native.process_weights_after_loading(
             SimpleNamespace(w13_weight=w13, w2_weight=w2, _expert_map=expert_map)
         )
@@ -205,7 +205,7 @@ def rank(request):
             w13=w13,
             w2=w2,
             native=native,
-            expanded=MuseSparkAiterExperts(config, quant_config),
+            expanded=MuseSparkAiterMxfp4Experts(config, quant_config),
             expert_map=expert_map,
             expert_mask=expert_mask,
         )

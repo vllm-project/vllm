@@ -29,6 +29,8 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
 )
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+    AiterExperts,
+    AiterFp8ChannelExperts,
     AiterMxfp4Experts,
     rocm_aiter_fused_experts,
 )
@@ -166,9 +168,9 @@ def validate_mxfp4_deployment(moe_config: FusedMoEConfig) -> None:
 def validate_fp8_deployment(moe_config: FusedMoEConfig) -> None:
     """Reject deployments whose FP8 finalization is not implemented."""
     _validate_tp_post_norm_deployment(moe_config, "FP8")
-    if moe_config.moe_backend != "triton":
+    if moe_config.moe_backend not in ("triton", "aiter"):
         raise NotImplementedError(
-            "Muse Spark FP8 on ROCm requires the Triton MoE backend; got "
+            "Muse Spark FP8 on ROCm requires the Triton or AITER MoE backend; got "
             f"{moe_config.moe_backend!r}."
         )
 
@@ -556,18 +558,17 @@ class MuseSparkUnquantizedFusedMoE(UnquantizedFusedMoEMethod):
         )
 
 
-# Unit route weights of MuseSparkAiterExperts by (width, device), shared across
-# instances and kept for the process lifetime.
+# Unit route weights of MuseSparkAiterRouteExperts by (width, device), shared
+# across instances and kept for the process lifetime.
 _UNIT_WEIGHTS_BUFS: dict[tuple[int, torch.device], list[torch.Tensor]] = {}
 
 
-class MuseSparkAiterExperts(_RouteOutputHandoff, AiterMxfp4Experts):
-    """AITER experts that return one unweighted output per selected route.
+class MuseSparkAiterRouteExperts(_RouteOutputHandoff, AiterExperts):
+    """AITER experts that return one unweighted output per selected route."""
 
-    Batch sizes for which `uses_staged_moe` holds take one input row
-    per token and run on the native `[T, top_k]` routes; the others take the
-    input repeated `top_k` times, with one top-1 route per row.
-    """
+    _MUSE_QUANT_CONFIG: (
+        type[MuseSparkQuarkOCPMXMoEQuantConfig] | type[MuseSparkQuarkFp8MoEQuantConfig]
+    )
 
     def __init__(
         self,
@@ -575,65 +576,29 @@ class MuseSparkAiterExperts(_RouteOutputHandoff, AiterMxfp4Experts):
         quant_config: FusedMoEQuantConfig,
     ) -> None:
         super().__init__(moe_config, quant_config)
-        if not isinstance(quant_config, MuseSparkQuarkOCPMXMoEQuantConfig):
+        if not isinstance(quant_config, self._MUSE_QUANT_CONFIG):
             raise TypeError(
-                "MuseSparkAiterExperts requires MuseSparkQuarkOCPMXMoEQuantConfig."
+                f"{type(self).__name__} requires {self._MUSE_QUANT_CONFIG.__name__}."
             )
         if quant_config.post_expert_norm_fn is None:
             raise ValueError("Muse Spark post-expert norm is not configured.")
-        self._column_sharded_down: ColumnShardedDownWeights | None = None
-        self._weights: tuple[torch.Tensor, torch.Tensor] | None = None
-        self._expert_map: torch.Tensor | None = None
-        self._staged_cache: dict[int, bool] = {}
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        super().process_weights_after_loading(layer)
-        column_shard = getattr(layer, "w2_column_shard", None)
-        if column_shard is not None:
-            del layer.w2_column_shard
-        moe = self.moe_config
-        padded = (
-            moe.hidden_dim != moe.hidden_dim_unpadded
-            or moe.intermediate_size_per_partition
-            != moe.intermediate_size_per_partition_unpadded
-            or bool(moe.intermediate_pad)
-        )
-        if (
-            padded
-            or moe.activation != MoEActivation.SILU
-            or moe.in_dtype != torch.bfloat16
-        ):
-            return
-        self._weights = (layer.w13_weight, layer.w2_weight)
-        if moe.moe_parallel_config.use_ep:
-            # The canonical -1/local-slot map; apply() receives AITER's mask.
-            self._expert_map = layer._expert_map
-        quant_config = self.quant_config
-        assert isinstance(quant_config, MuseSparkQuarkOCPMXMoEQuantConfig)
-        assert quant_config.post_expert_norm_fn is not None
-        # The column-sharded finalize has only the fused norm kernels.
-        if _fused_post_expert_norm(quant_config.post_expert_norm_fn) is not None:
-            self._column_sharded_down = column_shard
 
     def uses_staged_moe(self, num_tokens: int) -> bool:
-        """Whether a batch of `num_tokens` runs on the native routes through
-        AITER's two-stage API, so the pre-expert norm writes one row per token
-        instead of one per route."""
-        if self._weights is None or num_tokens == 0:
-            return False
-        cached = self._staged_cache.get(num_tokens)
-        if cached is None:
-            use_ep = self._expert_map is not None
-            cached = (
-                use_ep or num_tokens >= _STAGED_TP_MIN_TOKENS
-            ) and staged_moe_supported(
-                num_tokens,
-                self.moe_config.experts_per_token,
-                *self._weights,
-                is_ep=use_ep,
-            )
-            self._staged_cache[num_tokens] = cached
-        return cached
+        """Whether a batch of `num_tokens` takes one input row per token
+        instead of one per route. Only `MuseSparkAiterMxfp4Experts` does."""
+        return False
+
+    def _apply_staged(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_ids: torch.Tensor,
+        expert_map: torch.Tensor | None,
+    ) -> None:
+        """Run a batch for which `uses_staged_moe` holds and park its routes."""
+        raise NotImplementedError
 
     def _unit_weights(
         self, num_routes: int, width: int, device: torch.device
@@ -718,30 +683,7 @@ class MuseSparkAiterExperts(_RouteOutputHandoff, AiterMxfp4Experts):
             and expert_tokens_meta is None
             and self.uses_staged_moe(num_tokens)
         ):
-            quant_config = self.quant_config
-            assert quant_config.w1_scale is not None
-            assert quant_config.w2_scale is not None
-            column_weights = self._column_sharded_down
-            if (
-                num_tokens < _COLUMN_SHARDED_MIN_TOKENS
-                or torch.cuda.is_current_stream_capturing()
-                or not output.is_contiguous()
-            ):
-                column_weights = None
-            route_output = staged_fused_moe(
-                hidden_states.contiguous(),
-                w1,
-                w2,
-                topk_ids.to(torch.int32),
-                self._unit_weights(num_tokens, top_k, topk_ids.device),
-                quant_config.w1_scale,
-                quant_config.w2_scale,
-                output,
-                expert_mask=expert_map,
-                moe_sorting_dispatch_policy=rocm_aiter_ops.get_moe_dispatch_policy(),
-                column_weights=column_weights,
-            )
-            self._park_route_output(route_output, self._expert_map)
+            self._apply_staged(output, hidden_states, w1, w2, topk_ids, expert_map)
             return
 
         if prequant is not None:
@@ -809,7 +751,7 @@ class MuseSparkAiterExperts(_RouteOutputHandoff, AiterMxfp4Experts):
 
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         quant_config = self.quant_config
-        assert isinstance(quant_config, MuseSparkQuarkOCPMXMoEQuantConfig)
+        assert isinstance(quant_config, self._MUSE_QUANT_CONFIG)
         assert quant_config.post_expert_norm_fn is not None
         return MuseSparkTopKWeightAndReduce(
             quant_config.post_expert_norm_fn,
@@ -819,8 +761,120 @@ class MuseSparkAiterExperts(_RouteOutputHandoff, AiterMxfp4Experts):
         )
 
 
+class MuseSparkAiterMxfp4Experts(MuseSparkAiterRouteExperts, AiterMxfp4Experts):
+    """AITER MXFP4 experts that return one unweighted output per route.
+
+    Batch sizes for which `uses_staged_moe` holds take one input row
+    per token and run on the native `[T, top_k]` routes; the others take the
+    input repeated `top_k` times, with one top-1 route per row.
+    """
+
+    _MUSE_QUANT_CONFIG = MuseSparkQuarkOCPMXMoEQuantConfig
+
+    def __init__(
+        self,
+        moe_config: FusedMoEConfig,
+        quant_config: FusedMoEQuantConfig,
+    ) -> None:
+        super().__init__(moe_config, quant_config)
+        self._column_sharded_down: ColumnShardedDownWeights | None = None
+        self._weights: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._expert_map: torch.Tensor | None = None
+        self._staged_cache: dict[int, bool] = {}
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        super().process_weights_after_loading(layer)
+        column_shard = getattr(layer, "w2_column_shard", None)
+        if column_shard is not None:
+            del layer.w2_column_shard
+        moe = self.moe_config
+        padded = (
+            moe.hidden_dim != moe.hidden_dim_unpadded
+            or moe.intermediate_size_per_partition
+            != moe.intermediate_size_per_partition_unpadded
+            or bool(moe.intermediate_pad)
+        )
+        if (
+            padded
+            or moe.activation != MoEActivation.SILU
+            or moe.in_dtype != torch.bfloat16
+        ):
+            return
+        self._weights = (layer.w13_weight, layer.w2_weight)
+        if moe.moe_parallel_config.use_ep:
+            # The canonical -1/local-slot map; apply() receives AITER's mask.
+            self._expert_map = layer._expert_map
+        quant_config = self.quant_config
+        assert isinstance(quant_config, MuseSparkQuarkOCPMXMoEQuantConfig)
+        assert quant_config.post_expert_norm_fn is not None
+        # The column-sharded finalize has only the fused norm kernels.
+        if _fused_post_expert_norm(quant_config.post_expert_norm_fn) is not None:
+            self._column_sharded_down = column_shard
+
+    def uses_staged_moe(self, num_tokens: int) -> bool:
+        """Whether a batch of `num_tokens` runs on the native routes through
+        AITER's two-stage API, so the pre-expert norm writes one row per token
+        instead of one per route."""
+        if self._weights is None or num_tokens == 0:
+            return False
+        cached = self._staged_cache.get(num_tokens)
+        if cached is None:
+            use_ep = self._expert_map is not None
+            cached = (
+                use_ep or num_tokens >= _STAGED_TP_MIN_TOKENS
+            ) and staged_moe_supported(
+                num_tokens,
+                self.moe_config.experts_per_token,
+                *self._weights,
+                is_ep=use_ep,
+            )
+            self._staged_cache[num_tokens] = cached
+        return cached
+
+    def _apply_staged(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_ids: torch.Tensor,
+        expert_map: torch.Tensor | None,
+    ) -> None:
+        num_tokens, top_k = topk_ids.shape
+        quant_config = self.quant_config
+        assert quant_config.w1_scale is not None
+        assert quant_config.w2_scale is not None
+        column_weights = self._column_sharded_down
+        if (
+            num_tokens < _COLUMN_SHARDED_MIN_TOKENS
+            or torch.cuda.is_current_stream_capturing()
+            or not output.is_contiguous()
+        ):
+            column_weights = None
+        route_output = staged_fused_moe(
+            hidden_states.contiguous(),
+            w1,
+            w2,
+            topk_ids.to(torch.int32),
+            self._unit_weights(num_tokens, top_k, topk_ids.device),
+            quant_config.w1_scale,
+            quant_config.w2_scale,
+            output,
+            expert_mask=expert_map,
+            moe_sorting_dispatch_policy=rocm_aiter_ops.get_moe_dispatch_policy(),
+            column_weights=column_weights,
+        )
+        self._park_route_output(route_output, self._expert_map)
+
+
+class MuseSparkAiterFp8Experts(MuseSparkAiterRouteExperts, AiterFp8ChannelExperts):
+    """AITER per-token FP8 experts that return one unweighted output per route."""
+
+    _MUSE_QUANT_CONFIG = MuseSparkQuarkFp8MoEQuantConfig
+
+
 class MuseSparkQuarkW8A8Fp8FusedMoE(QuarkW8A8Fp8MoEMethod):
-    """Quark W8A8 FP8 method using route-preserving Triton experts."""
+    """Quark W8A8 FP8 method using route-preserving Triton or AITER experts."""
 
     def __init__(
         self,
@@ -830,12 +884,16 @@ class MuseSparkQuarkW8A8Fp8FusedMoE(QuarkW8A8Fp8MoEMethod):
     ) -> None:
         validate_fp8_deployment(moe)
         super().__init__(moe, weight_quant_key, activation_quant_key)
-        if self.fp8_backend is not Fp8MoeBackend.TRITON:
+        if self.fp8_backend is Fp8MoeBackend.TRITON:
+            self.experts_cls = MuseSparkTritonExperts
+        elif self.experts_cls is AiterFp8ChannelExperts:
+            self.experts_cls = MuseSparkAiterFp8Experts
+        else:
             raise NotImplementedError(
-                "Muse Spark FP8 on ROCm requires the Triton FP8 MoE backend; "
-                f"got {self.fp8_backend.value}."
+                "Muse Spark FP8 on ROCm requires the Triton FP8 MoE backend, or "
+                "the AITER backend with per-channel weight and per-token "
+                f"activation scales; got {self.fp8_backend.value}."
             )
-        self.experts_cls = MuseSparkTritonExperts
 
     def get_fused_moe_quant_config(
         self, layer: RoutedExperts
@@ -876,12 +934,12 @@ class MuseSparkQuarkOCPMXFusedMoE(QuarkOCP_MX_MoEMethod):
                 "AITER_MXFP4_MXFP4 backend; got "
                 f"{self.mxfp4_backend.value}."
             )
-        self.experts_cls = MuseSparkAiterExperts
+        self.experts_cls = MuseSparkAiterMxfp4Experts
 
     def uses_staged_moe(self, num_tokens: int) -> bool:
-        """See `MuseSparkAiterExperts.uses_staged_moe`."""
+        """See `MuseSparkAiterMxfp4Experts.uses_staged_moe`."""
         experts = getattr(self.moe_kernel, "fused_experts", None)
-        return isinstance(experts, MuseSparkAiterExperts) and (
+        return isinstance(experts, MuseSparkAiterMxfp4Experts) and (
             experts.uses_staged_moe(num_tokens)
         )
 
@@ -1178,7 +1236,9 @@ class MuseMoERunner(MoERunner):
 __all__ = [
     "MuseMoERunner",
     "MuseSparkRouter",
-    "MuseSparkAiterExperts",
+    "MuseSparkAiterFp8Experts",
+    "MuseSparkAiterMxfp4Experts",
+    "MuseSparkAiterRouteExperts",
     "MuseSparkQuarkFp8MoEQuantConfig",
     "MuseSparkQuarkOCPMXFusedMoE",
     "MuseSparkQuarkW8A8Fp8FusedMoE",
