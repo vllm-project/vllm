@@ -271,6 +271,9 @@ pub struct RenderArgs {
     /// checkpoint configuration before its processor is constructed.
     #[arg(long, value_parser = parse_json::<HashMap<String, Value>>, value_name = "JSON", default_value = "{}")]
     mm_processor_kwargs: HashMap<String, Value>,
+    /// Video sampling defaults; supports fps and num_frames with CPU decoding.
+    #[arg(long, value_parser = parse_json::<vllm_chat::multimodal::MediaIoKwargs>, value_name = "JSON", default_value = "{}")]
+    media_io_kwargs: vllm_chat::multimodal::MediaIoKwargs,
     /// Python's media fetching and decoding settings, each set only through
     /// its environment variable; the render server fetches media too.
     #[command(flatten)]
@@ -321,6 +324,7 @@ impl RenderArgs {
             dtype: self.dtype.model_dtype(),
             limit_mm_per_prompt: self.limit_mm_per_prompt,
             mm_processor_kwargs: self.mm_processor_kwargs,
+            media_io_kwargs: self.media_io_kwargs,
             tls,
         }
     }
@@ -597,6 +601,10 @@ pub struct SharedRuntimeArgs {
     #[arg(long, value_parser = parse_json::<HashMap<String, Value>>, value_name = "JSON", default_value = "{}")]
     #[serde(default)]
     pub mm_processor_kwargs: HashMap<String, Value>,
+    /// Video sampling defaults; supports fps and num_frames with CPU decoding.
+    #[arg(long, value_parser = parse_json::<vllm_chat::multimodal::MediaIoKwargs>, value_name = "JSON", default_value = "{}")]
+    #[serde(default)]
+    pub media_io_kwargs: vllm_chat::multimodal::MediaIoKwargs,
 
     /// Python's media fetching and decoding settings, each set only through
     /// its environment variable.
@@ -1245,6 +1253,7 @@ impl SharedRuntimeArgs {
             exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
             limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: self.mm_processor_kwargs.clone(),
+            media_io_kwargs: self.media_io_kwargs,
             chat_template_content_format: self.chat_template_content_format,
             max_logprobs: self.max_logprobs,
             api_server_options: self.api_server_options(),
@@ -1901,6 +1910,13 @@ impl ServeArgs {
             managed_engine
                 .python_args
                 .extend(["--mm-processor-kwargs".to_string(), mm_processor_kwargs]);
+        }
+        if !self.runtime.media_io_kwargs.video.is_empty() {
+            managed_engine.python_args.extend([
+                "--media-io-kwargs".to_string(),
+                serde_json::to_string(&self.runtime.media_io_kwargs)
+                    .expect("validated media settings serialize"),
+            ]);
         }
         // Without a segment, the engine keeps the launcher's
         // `--mm-processor-cache-gb 0`.

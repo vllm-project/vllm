@@ -191,7 +191,11 @@ impl ChatRequestProcessor {
             .backend
             .multimodal_model_info()
             .ok_or(Error::UnsupportedMultimodalRenderer)?;
-        let multimodal::MultimodalInput { preprocessed, raw } = media;
+        let multimodal::MultimodalInput {
+            preprocessed,
+            raw,
+            media_io_kwargs,
+        } = media;
         let mut features = info.prepare_preprocessed(preprocessed, token_ids.len())?;
         if !raw.is_empty() {
             let model_dtype = self.model_dtype.ok_or(Error::UnsupportedMultimodalRenderer)?;
@@ -202,6 +206,7 @@ impl ChatRequestProcessor {
                 model_dtype,
                 self.max_model_len,
                 self.mm_processor_cache.as_deref(),
+                media_io_kwargs.video,
             )
             .await?;
         }

@@ -1101,6 +1101,9 @@ async fn unary_generate_prepares_multimodal_input_for_engine_core() {
     client
         .generate(pb::GenerateRequest {
             request_id: "test-multimodal".to_string(),
+            media_io_kwargs: super::convert::json_to_proto_struct(
+                &serde_json::json!({"video":{"fps":1}}),
+            ),
             model: "test-model".to_string(),
             prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
                 ids: vec![11, QWEN_IMAGE_TOKEN_ID, 12, QWEN_IMAGE_TOKEN_ID, 13],
@@ -4346,4 +4349,231 @@ async fn render_grpc_server_shutdown_ends_health_watches() {
         .expect("server task")
         .expect("server result");
     drop(client);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn video_sampling_rejects_unsupported_models_as_invalid_argument() {
+    let (inference, control, health, _engine) = setup_grpc_service_with_backend(
+        b"engine-grpc-video-options",
+        default_stream_output_specs(),
+        multimodal_backend(),
+        |_| panic!("invalid options reached engine"),
+    )
+    .await;
+    let (channel, server) = start_grpc_test_server(
+        inference,
+        control,
+        health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = InferenceClient::new(channel);
+    let request = pb::GenerateRequest {
+        request_id: "unsupported-video-settings".into(),
+        model: "test-model".into(),
+        prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+            ids: vec![11, QWEN_IMAGE_TOKEN_ID, 12],
+        })),
+        media: vec![pb::MediaItem {
+            modality: pb::Modality::Video as i32,
+            source: Some(pb::media_item::Source::RawBytes(vec![1])),
+            ..Default::default()
+        }],
+        media_io_kwargs: super::convert::json_to_proto_struct(
+            &serde_json::json!({"video":{"num_frames":8}}),
+        ),
+        ..Default::default()
+    };
+    let error = tokio::time::timeout(Duration::from_secs(5), client.generate(request))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(error.message().contains("video sampling options"));
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn video_sampling_defaults_and_overrides_reach_the_engine() {
+    use base64::Engine as _;
+    use vllm_chat::{HfChatBackend, LoadModelBackendsOptions};
+    use vllm_text::backend::hf::ResolvedModelFiles;
+    if std::process::Command::new("ffmpeg").arg("-version").output().is_err() {
+        eprintln!("skipped real-video preparation: ffmpeg unavailable");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("clip.mp4");
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=64x48:rate=6",
+                "-frames:v",
+                "12",
+                "-filter_threads",
+                "1",
+                "-threads",
+                "1",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&clip)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let bytes = fs::read(clip).unwrap();
+    // Super VL's public architecture and the processor configuration it reads.
+    fs::write(dir.path().join("config.json"), r#"{
+        "model_type":"nemotron_h_omni", "architectures":["NemotronH_Omni_Reasoning_V3"],
+        "patch_size":16,"downsample_ratio":0.5,"force_image_size":512,
+        "norm_mean":[0.48145466,0.4578275,0.40821073],"norm_std":[0.26862954,0.26130258,0.27577711],
+        "vision_config":{"args":{"min_num_patches":1024,"max_num_patches":13312},"video_temporal_patch_size":2}
+    }"#).unwrap();
+    fs::write(
+        dir.path().join("tokenizer_config.json"),
+        r#"{"chat_template":"{{ messages }}"}"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
+    let files = ResolvedModelFiles::new(dir.path().to_str().unwrap(), None).await.unwrap();
+    let backend = HfChatBackend::from_resolved_model_files(
+        files,
+        "test-model".into(),
+        LoadModelBackendsOptions {
+            media_io_kwargs: serde_json::from_value(
+                serde_json::json!({"video":{"fps":2,"num_frames":8}}),
+            )
+            .unwrap(),
+            ..Default::default()
+        },
+        Arc::new(
+            TestTokenizer::new()
+                .with_regular_token("<image>", 1018)
+                .with_regular_token("<img>", 1019)
+                .with_regular_token("</img>", 1020)
+                .with_regular_token("<SPECIAL_30>", 1030)
+                .with_regular_token("<video>", 1031),
+        ),
+    )
+    .unwrap();
+    let model_info = backend.multimodal_model_info().unwrap().clone();
+    let mut observed = Vec::new();
+    for (index, (options, expected)) in [
+        (None, vec![0, 3, 7, 11]),
+        (
+            Some(serde_json::json!({"video":{"num_frames":2}})),
+            vec![0, 11],
+        ),
+        (Some(serde_json::json!({"video":{"fps":1}})), vec![0, 11]),
+        (
+            Some(serde_json::json!({"video":{"num_frames":2}})),
+            vec![0, 11],
+        ),
+        (Some(serde_json::json!({"video":{"fps":1}})), vec![0, 11]),
+        (
+            Some(serde_json::json!({"video":{"num_frames":2}})),
+            vec![0, 11],
+        ),
+        (
+            Some(serde_json::json!({"video":{"num_frames":2}})),
+            vec![0, 11],
+        ),
+        (Some(serde_json::json!({"video":{"fps":1}})), vec![0, 11]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (inference, control, health, engine) = setup_grpc_service_with_backend(
+            format!("engine-video-settings-{index}").into_bytes(),
+            default_stream_output_specs(),
+            Arc::new(FakeMultimodalBackend {
+                model_info: model_info.clone(),
+            }),
+            move |request| {
+                let feature = &request.mm_features.as_ref().unwrap()[0];
+                let data = feature.data.as_ref().unwrap();
+                let MmKwargValue::Tensor(indices) = data["frames_indices"].data.as_ref().unwrap()
+                else {
+                    panic!("frame indices")
+                };
+                let indices: Vec<_> = indices
+                    .data
+                    .as_raw_view()
+                    .unwrap()
+                    .chunks_exact(8)
+                    .map(|chunk| i64::from_ne_bytes(chunk.try_into().unwrap()))
+                    .collect();
+                assert_eq!(indices, expected);
+                tx.send((feature.identifier.clone(), feature.mm_position.length)).unwrap();
+            },
+        )
+        .await;
+        let (channel, server) = start_grpc_test_server(
+            inference,
+            control,
+            health,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        let source = if index == 0 || index == 4 || index == 6 {
+            pb::media_item::Source::RawBytes(bytes.clone())
+        } else {
+            pb::media_item::Source::DataUri(format!(
+                "data:video/mp4;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(&bytes)
+            ))
+        };
+        let request = pb::GenerateRequest {
+            request_id: format!("video-{index}"),
+            model: "test-model".into(),
+            prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+                // Case 3 combines rendered-marker normalization with a frame override.
+                ids: vec![11, if index == 3 { 1031 } else { 1030 }, 12],
+            })),
+            media: vec![pb::MediaItem {
+                modality: pb::Modality::Video as i32,
+                source: Some(source),
+                uuid: if index == 5 || index == 7 {
+                    String::new()
+                } else {
+                    "same-clip".into()
+                },
+                ..Default::default()
+            }],
+            media_io_kwargs: options.as_ref().and_then(super::convert::json_to_proto_struct),
+            stopping: Some(pb::StoppingCriteria {
+                max_new_tokens: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            InferenceClient::new(channel).generate(request),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        observed.push(rx.await.unwrap());
+        engine.await.unwrap();
+        server.abort();
+    }
+    assert!(observed[0].1 > observed[1].1);
+    assert_ne!(observed[0].0, observed[1].0);
+    assert_eq!(observed[1], observed[3]);
+    assert_eq!(observed[2], observed[4]);
+    assert_eq!(observed[1], observed[6]);
+    assert_ne!(observed[1].0, observed[2].0);
+    assert!(observed[5].0.starts_with("content:"));
+    assert!(observed[7].0.starts_with("content:"));
+    assert_ne!(observed[5].0, observed[7].0);
 }

@@ -118,6 +118,7 @@ pub struct LoadModelBackendsOptions {
     pub limit_mm_per_prompt: MmLimitPerPrompt,
     /// Default overrides for multimodal processor options.
     pub mm_processor_kwargs: HashMap<String, Value>,
+    pub media_io_kwargs: crate::multimodal::MediaIoKwargs,
 }
 
 /// Shared backends loaded from a model id.

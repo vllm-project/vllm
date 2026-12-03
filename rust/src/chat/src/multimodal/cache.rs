@@ -152,7 +152,11 @@ pub(super) mod tests {
     }
 
     fn test_replacement() -> PromptReplacement {
-        PromptReplacement::repeated(llm_multimodal::Modality::Image, "<|image_pad|>", 151_655, 2)
+        PromptReplacement::sequence(
+            llm_multimodal::Modality::Image,
+            "<|image_pad|>",
+            vec![151_655; 2],
+        )
     }
 
     fn test_item(value: i64) -> MmKwargsItem {

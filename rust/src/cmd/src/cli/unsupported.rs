@@ -289,10 +289,6 @@ pub struct EngineUnsupportedArgs {
     )]
     pub enable_tower_connector_lora: Option<Unsupported>,
 
-    /// Additional args passed to process media inputs, keyed by modalities.
-    #[arg(long)]
-    pub media_io_kwargs: Option<Unsupported>,
-
     /// Hash algorithm to use for multi-modal input caching. Use `"sha256"` or
     /// `"sha512"` for FIPS-compliant deployments.
     #[arg(long)]

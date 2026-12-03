@@ -473,14 +473,14 @@ mod tests {
                 })
                 .collect(),
         );
-        let clip = VideoClip::new_rgb_with_sample_fps(
+        let mut clip = VideoClip::new_rgb(
             video,
             bytes::Bytes::new(),
             VideoSource::InlineBytes,
             "<hash>".to_string(),
-            1.0,
-        )
-        .with_sampling(Some(VideoSamplingInfo {
+        );
+        clip.sample_fps = 1.0;
+        let clip = clip.with_sampling(Some(VideoSamplingInfo {
             source_fps: 30.0,
             frame_indices: vec![0, 30, 60, 90],
         }));
