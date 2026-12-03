@@ -126,6 +126,10 @@ def _qwen_gdn_warmup_config(
         h = int(layer.num_k_heads) // tp_size
         hv = int(layer.num_v_heads) // tp_size
         norm = layer.norm
+        replayssm_cache = None
+        if getattr(layer, "use_replayssm", False):
+            _, _, d_cache, k_cache, g_cache, _ = layer.kv_cache
+            replayssm_cache = (ssm_state, d_cache, k_cache, g_cache)
 
         return _QwenGDNWarmupConfig(
             h=h,
@@ -146,11 +150,7 @@ def _qwen_gdn_warmup_config(
                 getattr(layer, "enable_fused_gdn_spec_decode", False)
             ),
             post_conv_g_exp=getattr(layer, "gdn_prefill_backend", None) == "flashinfer",
-            replayssm_cache=(
-                tuple(layer.kv_cache[1:5])
-                if getattr(layer, "use_replayssm", False)
-                else None
-            ),
+            replayssm_cache=replayssm_cache,
         )
 
     if found_layer:
