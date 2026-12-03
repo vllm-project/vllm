@@ -60,8 +60,8 @@ class KeyMetadata:
     # share one Mooncake master without colliding on identical block hashes.
     # Empty (the default) keeps keys byte-identical to the unprefixed format.
     cache_prefix: str = ""
-    # Complete namespace for an opt-in Store payload format. Empty keeps
-    # historical keys byte-identical.
+    # Complete namespace for an opt-in Store payload format; empty for the
+    # rank-local format.
     store_namespace: str = ""
 
 
