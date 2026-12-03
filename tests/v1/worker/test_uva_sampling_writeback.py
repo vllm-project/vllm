@@ -105,6 +105,42 @@ def test_uva_output_buffers_ring_rotation_and_growth():
     assert not slot.in_use
 
 
+def test_uva_output_buffers_acquire_prefers_retired_slot():
+    class FakeEvent:
+        def __init__(self, ready: bool):
+            self.ready = ready
+            self.sync_calls = 0
+
+        def query(self) -> bool:
+            return self.ready
+
+        def synchronize(self) -> None:
+            self.sync_calls += 1
+            self.ready = True
+
+    buffers = UvaOutputBuffers(
+        max_num_reqs=4, max_sampled_tokens=2, has_speculator=False, num_slots=2
+    )
+    ev0 = FakeEvent(ready=False)
+    ev1 = FakeEvent(ready=True)
+    buffers._slots[0].event = ev0  # type: ignore[assignment]
+    buffers._slots[1].event = ev1  # type: ignore[assignment]
+
+    # Pass 1 should select retired slot 1 without synchronizing on slot 0.
+    acquired = buffers.acquire()
+    assert acquired is buffers._slots[1]
+    assert ev0.sync_calls == 0
+    assert ev1.sync_calls == 0
+
+    # Pass 2 should fall back to synchronizing on slot 0 when no retired slot
+    # remains free.
+    acquired2 = buffers.acquire()
+    assert acquired2 is buffers._slots[0]
+    assert ev0.sync_calls == 1
+    acquired.release()
+    acquired2.release()
+
+
 @pytest.mark.parametrize(
     "num_reqs,num_spec_steps,has_draft_stats,num_bonus_tokens",
     [
@@ -479,10 +515,21 @@ def test_uva_async_ring_stress_no_torn_reads():
     a = torch.randn((512, 512), device=device, dtype=torch.float16)
     b = torch.randn((512, 512), device=device, dtype=torch.float16)
 
-    pending: list[tuple[AsyncOutput, list[list[int]], list[int], list[int]]] = []
+    # Pre-allocate per-step GPU inputs outside the loop so the loop does not
+    # issue synchronous host-to-device copies and genuinely overlaps two
+    # in-flight UVA writes.
+    step_inputs: list[
+        tuple[
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            list[list[int]],
+            list[int],
+            list[int],
+        ]
+    ] = []
     for step in range(64):
-        _ = a @ b
-        # Unique deterministic token IDs per (step, req, col).
         base = step * 100
         sampled_list = [
             [base + r * 10 + c for c in range(max_sampled)] for r in range(num_reqs)
@@ -497,13 +544,36 @@ def test_uva_async_ring_stress_no_torn_reads():
         draft_rows = [
             [1 if c < d else -1 for c in range(num_spec)] for d in expected_drafted
         ]
-
         sampled_gpu = torch.tensor(sampled_list, dtype=torch.int64, device=device)
         num_sampled_gpu = torch.tensor(
             num_sampled_list, dtype=torch.int32, device=device
         )
         num_rejected_gpu = max_sampled - num_sampled_gpu
         draft_state = torch.tensor(draft_rows, dtype=torch.int64, device=device)
+        step_inputs.append(
+            (
+                sampled_gpu,
+                num_sampled_gpu,
+                num_rejected_gpu,
+                draft_state,
+                expected_tokens,
+                expected_drafted,
+                expected_verified,
+            )
+        )
+    torch.accelerator.synchronize()
+
+    pending: list[tuple[AsyncOutput, list[list[int]], list[int], list[int]]] = []
+    for (
+        sampled_gpu,
+        num_sampled_gpu,
+        num_rejected_gpu,
+        draft_state,
+        expected_tokens,
+        expected_drafted,
+        expected_verified,
+    ) in step_inputs:
+        _ = a @ b
 
         slot = buffers.acquire()
         post_update(

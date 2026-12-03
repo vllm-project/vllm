@@ -2413,7 +2413,34 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.aux_output_connector is not None:
             pending_aux_output = self.aux_output_connector.prepare_output(input_batch)
 
+        sampled_width = sampler_output.sampled_token_ids.shape[1]
+        use_uva_writeback = (
+            self.uva_output_buffers is not None
+            and input_batch.num_reqs <= self.uva_output_buffers.max_num_reqs
+            and sampled_width <= self.uva_output_buffers.max_sampled_tokens
+        )
         take_kv_transfer_results = self.kv_connector.transfer_results_taker()
+        async_output: AsyncOutput | None = None
+        if not use_uva_writeback:
+            num_drafted_tokens_per_req, num_verified_tokens_per_req = (
+                self._get_num_drafted_and_verified(input_batch)
+            )
+            # Start async output copy here so that it can overlap with
+            # kv_connector.post_forward, postprocess_sampled, and speculator
+            # proposal.
+            async_output = AsyncOutput(
+                model_runner_output=model_runner_output,
+                sampler_output=sampler_output,
+                num_sampled_tokens=num_sampled,
+                main_stream=self.main_stream,
+                copy_stream=self.output_copy_stream,
+                check_ep_fault=self.check_ep_fault,
+                pending_aux_output=pending_aux_output,
+                num_drafted_tokens_per_req=num_drafted_tokens_per_req,
+                num_verified_tokens_per_req=num_verified_tokens_per_req,
+                take_kv_transfer_results=take_kv_transfer_results,
+            )
+
         # Collect KV transfer results now; finalize saves after the drafter runs.
         defer_kv_finalize = self.speculator is not None
         model_runner_output.kv_connector_output = self.kv_connector.post_forward(
@@ -2438,12 +2465,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 input_batch, draft_lookahead=1
             )
 
-        sampled_width = sampler_output.sampled_token_ids.shape[1]
-        use_uva_writeback = (
-            self.uva_output_buffers is not None
-            and input_batch.num_reqs <= self.uva_output_buffers.max_num_reqs
-            and sampled_width <= self.uva_output_buffers.max_sampled_tokens
-        )
         if use_uva_writeback:
             assert self.uva_output_buffers is not None
             has_draft_stats = (
@@ -2485,24 +2506,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 uva_slot.release()
                 raise
         else:
-            num_drafted_tokens_per_req, num_verified_tokens_per_req = (
-                self._get_num_drafted_and_verified(input_batch)
-            )
-            # Start async output copy here so that it can overlap with speculator
-            # proposal.
-            async_output = AsyncOutput(
-                model_runner_output=model_runner_output,
-                sampler_output=sampler_output,
-                num_sampled_tokens=num_sampled,
-                main_stream=self.main_stream,
-                copy_stream=self.output_copy_stream,
-                check_ep_fault=self.check_ep_fault,
-                pending_aux_output=pending_aux_output,
-                num_drafted_tokens_per_req=num_drafted_tokens_per_req,
-                num_verified_tokens_per_req=num_verified_tokens_per_req,
-                take_kv_transfer_results=take_kv_transfer_results,
-            )
-
             # Postprocess results and update request states.
             # NOTE: This is intentionally done after creating the AsyncOutput,
             # ensuring that `copy_event` is recorded before calling postprocess.
@@ -2515,6 +2518,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_rejected,
                 input_batch.query_start_loc,
             )
+        assert async_output is not None
 
         if self.speculator is not None:
             assert self.sampler is not None

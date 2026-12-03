@@ -178,14 +178,23 @@ class UvaOutputBuffers:
 
     def acquire(self) -> UvaOutputSlot:
         num_slots = len(self._slots)
+        # Pass 1: prefer an unused slot whose previous GPU write has already
+        # retired so host submission never stalls when another slot is ready.
+        for offset in range(num_slots):
+            idx = (self._next_idx + offset) % num_slots
+            slot = self._slots[idx]
+            if not slot.in_use and slot.event.query():
+                slot.in_use = True
+                self._next_idx = (idx + 1) % num_slots
+                return slot
+
+        # Pass 2: all unused slots still have in-flight GPU writes retiring;
+        # synchronize on the next available slot before reusing it.
         for offset in range(num_slots):
             idx = (self._next_idx + offset) % num_slots
             slot = self._slots[idx]
             if not slot.in_use:
-                # Defensive guard in case a previous step's GPU write is still
-                # retiring on the stream.
-                if not slot.event.query():
-                    slot.event.synchronize()
+                slot.event.synchronize()
                 slot.in_use = True
                 self._next_idx = (idx + 1) % num_slots
                 return slot
