@@ -248,7 +248,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
         let prompt_info = convert::to_prompt_info(
             &collected.prompt_token_ids,
             collected.prompt_logprobs.as_ref(),
-            collected.usage.prompt_cache_usage.cached_token_count,
+            collected.usage.prompt_cache_usage,
             &response_opts,
         );
 
@@ -343,7 +343,7 @@ async fn generate_stream_responses(
                 let prompt_info = convert::to_prompt_info(
                     &prompt_token_ids,
                     prompt_logprobs.as_ref(),
-                    prompt_cache_usage.cached_token_count,
+                    prompt_cache_usage,
                     &response_opts,
                 );
                 Ok(pb::GenerateResponse {

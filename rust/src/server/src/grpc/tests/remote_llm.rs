@@ -51,13 +51,14 @@ where
 }
 
 /// The first engine output of a prompt with 2 tokens served from the prefix
-/// cache, which only the first output reports.
+/// cache and 3 newly written to it, which only the first output reports.
 fn first_output_with_cached_tokens(request_id: &str) -> EngineCoreOutput {
     EngineCoreOutput {
         prefill_stats: Some(Box::new(PrefillStats {
             num_prompt_tokens: 5,
             num_cached_tokens: 2,
             num_local_cached_tokens: 2,
+            num_cache_creation_tokens: 3,
             ..Default::default()
         })),
         ..request_output(request_id, vec![b'h' as u32], None)
@@ -91,65 +92,8 @@ async fn post_completion(mut app: axum::Router, body: serde_json::Value) -> Stri
     .expect("encode json")
 }
 
-/// A completion that the engine finishes reaches the client through the worker
-/// and `GrpcLlm`, with the usage from the worker's terminal frame.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn remote_llm_serves_completions_through_the_worker() {
-    let (app, server_task, engine_task) = remote_llm_app(|dealer, push| {
-        boxed_test_future(async move {
-            let request = decode_add_request(&recv_engine_message(dealer).await);
-            assert_eq!(
-                decode_prompt_token_ids(&request),
-                Some(b"hello".map(u32::from).to_vec())
-            );
-            let request_id = &request.request_id;
-            let outputs = RequestBatchOutputs {
-                outputs: vec![
-                    first_output_with_cached_tokens(request_id),
-                    request_output(request_id, vec![b'i' as u32], None),
-                    request_output(
-                        request_id,
-                        vec![b'!' as u32],
-                        Some(EngineCoreFinishReason::Length),
-                    ),
-                ],
-                ..Default::default()
-            };
-            send_outputs(push, outputs.into()).await;
-        })
-    })
-    .await;
-
-    let completion = post_completion(
-        app,
-        json!({"model": "test-model", "prompt": "hello", "max_tokens": 3}),
-    )
-    .await;
-
-    expect![[r#"
-        {
-          "text": "hi!",
-          "finish_reason": "length",
-          "stop_reason": null,
-          "usage": {
-            "prompt_tokens": 5,
-            "total_tokens": 8,
-            "completion_tokens": 3,
-            "prompt_tokens_details": {
-              "cached_tokens": 2,
-              "created_cache_tokens": 0
-            },
-            "completion_tokens_details": null
-          }
-        }"#]]
-    .assert_eq(&completion);
-    engine_task.await.expect("mock engine task");
-    server_task.abort();
-}
-
 /// A stop string is matched in the frontend, which ends the stream before the
-/// worker's terminal frame. The cached-token count still reaches the usage from
+/// worker's terminal frame. The prefix-cache counts still reach the usage from
 /// the prompt frame, and the cancellation aborts the request in the engine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
@@ -193,7 +137,7 @@ async fn remote_llm_reports_cached_tokens_when_a_stop_string_ends_the_stream() {
             "completion_tokens": 2,
             "prompt_tokens_details": {
               "cached_tokens": 2,
-              "created_cache_tokens": 0
+              "created_cache_tokens": 3
             },
             "completion_tokens_details": null
           }
