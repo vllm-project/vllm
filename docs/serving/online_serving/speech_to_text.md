@@ -84,6 +84,10 @@ For the complete list of supported parameters including sampling parameters and 
 
 **Response Format:**
 
+Both `json` and `verbose_json` report duration-based usage for non-streaming
+transcriptions. The `usage.seconds` value is the input audio duration rounded
+up to the nearest whole second.
+
 For `verbose_json` response format:
 
 ??? code
@@ -93,6 +97,7 @@ For `verbose_json` response format:
       "text": "Hello, this is a transcription of the audio file.",
       "language": "en",
       "duration": 5.42,
+      "usage": {"type": "duration", "seconds": 6},
       "segments": [
         {
           "id": 0,

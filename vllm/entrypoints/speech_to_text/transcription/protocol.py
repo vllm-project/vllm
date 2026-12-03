@@ -392,6 +392,9 @@ class TranscriptionResponseVerbose(OpenAIBaseModel):
     duration: float
     """The duration of the input audio."""
 
+    usage: TranscriptionUsageAudio | None = None
+    """Usage based on the duration of the input audio."""
+
     language: str
     """The language of the input audio."""
 
