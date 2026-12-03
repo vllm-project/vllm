@@ -243,9 +243,26 @@ const DEFINITIONS: &[Definition] = &[
     Definition {
         name: "vllm:kv_offload_tiering_lookup_sync_delay_seconds",
         help: "Histogram of blocking time spent in a per-chunk tier lookup that resolved as a \
-               hit or miss, labeled by tier, in seconds",
+               hit or miss, labeled by tier, in seconds. DEPRECATED in v0.36.0, hidden in \
+               v0.37.0 and removed in v0.38.0. Use \
+               vllm:kv_offload_tiering_lookup_sync_time_seconds and \
+               vllm:kv_offload_tiering_lookup_keys_queried instead",
         labels: &["tier"],
         kind: Kind::Histogram(LOOKUP_SYNC_DELAY_BUCKETS),
+    },
+    Definition {
+        name: "vllm:kv_offload_tiering_lookup_sync_time_seconds",
+        help: "Total blocking time spent in tier lookup calls, whatever their result, in \
+               seconds, labeled by tier",
+        labels: &["tier"],
+        kind: Kind::Counter,
+    },
+    Definition {
+        name: "vllm:kv_offload_tiering_lookup_keys_queried",
+        help: "Number of keys covered by the lookup calls timed in \
+               vllm:kv_offload_tiering_lookup_sync_time_seconds, labeled by tier",
+        labels: &["tier"],
+        kind: Kind::Counter,
     },
     Definition {
         name: "vllm:kv_offload_tiering_lookup_async_delay_seconds",
