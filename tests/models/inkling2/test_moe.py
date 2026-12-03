@@ -52,6 +52,7 @@ if _is_rocm:
     import vllm.models.inkling2.amd.ops.triton_bmm as bmm_module
     from vllm.models.inkling2.amd.ops.linear import linear_k_groups
     from vllm.models.inkling2.amd.ops.mxfp8 import mxfp8_quantize
+    from vllm.platforms.rocm import on_gfx950
 else:
     import vllm.models.inkling2.nvidia.moe as moe_module
     import vllm.models.inkling2.nvidia.ops.activation as _activation
@@ -64,9 +65,12 @@ _sigmoid_approx = _activation._sigmoid_approx
 swiglu_quantize = _activation.swiglu_quantize
 route = route_module.route
 
-# ROCm runs MXFP8 experts only, in the checkpoint's layout (rows not shuffled,
-# weight scales not swizzled), on token tiles of 16 rows or more.
+# ROCm runs MXFP8 experts in the checkpoint's layout (rows not shuffled, weight
+# scales not swizzled), on token tiles of 16 rows or more; NVFP4 checkpoints run
+# on gfx950 as MXFP4 weights (A8W4), requantized in place at load.
 FORMATS = ["mxfp8"] if _is_rocm else ["nvfp4", "mxfp8"]
+_gfx950 = _is_rocm and on_gfx950()
+requires_gfx950 = pytest.mark.skipif(not _gfx950, reason="ROCm MXFP4 weights")
 MIN_TILE = 16 if _is_rocm else 8
 TILES = [tile for tile in (8, 16, 32, 64, 128, 256) if tile >= MIN_TILE]
 # Rows per expert; on ROCm also experts spanning several token tiles.
@@ -100,6 +104,18 @@ def r8c4_block_scales(scales: torch.Tensor) -> torch.Tensor:
     rows, cols = scales.shape
     tiles = scales.reshape(rows // 8, 8, cols // 4, 4).permute(0, 2, 1, 3)
     return tiles.reshape(scales.shape).contiguous()
+
+
+def dequant_mxfp4(values: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    lut = torch.tensor(E2M1, device=values.device)
+    v = torch.stack([lut[(values & 0xF).long()], lut[(values >> 4).long()]], -1)
+    return v.flatten(-2) * torch.exp2(scales.float() - 127).repeat_interleave(32, -1)
+
+
+def random_mxfp4(*shape: int) -> tuple[torch.Tensor, torch.Tensor]:
+    values = torch.randint(0, 256, (*shape[:-1], shape[-1] // 2), device="cuda")
+    scales = torch.randint(118, 124, (*shape[:-1], shape[-1] // 32), device="cuda")
+    return values.to(torch.uint8), scales.to(torch.uint8)
 
 
 def random_nvfp4(*shape: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -284,7 +300,8 @@ requires_packed_experts = pytest.mark.skipif(
 
 
 @requires_packed_experts
-@pytest.mark.parametrize("fmt", FORMATS)
+# "mxfp4": MXFP8 activations against MXFP4 weights (gfx950, A8W4).
+@pytest.mark.parametrize("fmt", FORMATS + (["mxfp4"] if _gfx950 else []))
 @pytest.mark.parametrize("tile", TILES)
 @pytest.mark.parametrize("n,k", [(256, 1024), (2304, 1152), (1152, 2304)])
 @pytest.mark.parametrize("counts", COUNTS)
@@ -296,7 +313,8 @@ def test_bmm_matches_dequantized_matmul(
     torch.manual_seed(0)
     nvfp4 = fmt == "nvfp4"
     random_q = random_nvfp4 if nvfp4 else random_mxfp8
-    weight, weight_scale = random_q(len(counts), n, k)
+    random_w = random_mxfp4 if fmt == "mxfp4" else random_q
+    weight, weight_scale = random_w(len(counts), n, k)
     if _is_rocm:
         plan = bmm_module.expert_plan(sum(counts), 1, len(counts), tile)
     else:
@@ -344,7 +362,8 @@ def test_bmm_matches_dequantized_matmul(
     index = torch.tensor([r for r, _ in rows], device="cuda")
     expert = torch.tensor([e for _, e in rows], device="cuda")
     a = dequant(act, act_scale).double()[index]
-    w = dequant(weight, weight_scale).double()[expert]
+    dequant_w = dequant_mxfp4 if fmt == "mxfp4" else dequant
+    w = dequant_w(weight, weight_scale).double()[expert]
     ref = torch.einsum("rk,rnk->rn", a, w)
     if row_scale is not None:
         ref = ref * row_scale[index, None].double()
@@ -560,7 +579,7 @@ def _moe_reference(
         cfg.route_scale,
     )
     exp = moe.experts
-    # ROCm's experts are MXFP8.
+    # ROCm's experts are MXFP8, or MXFP4 (uint8) requantized from NVFP4.
     nvfp4 = not _is_rocm and exp.nvfp4
     quantize = _is_rocm or exp.sm100 or exp.sm120
 
@@ -575,7 +594,8 @@ def _moe_reference(
                 av, as_, aa = nvfp4_quantize(a)
                 a = dequant_nvfp4(av, as_) * (aa / 1536)[:, None]
         else:
-            w = dequant_mxfp8(w, s).double()
+            dequant = dequant_mxfp4 if w.dtype == torch.uint8 else dequant_mxfp8
+            w = dequant(w, s).double()
             if quantize:
                 a = dequant_mxfp8(*mxfp8_quantize(a))
         return (a.double() @ w.T).bfloat16()
@@ -630,15 +650,27 @@ def _random_moe_weights(fmt: str) -> dict[str, torch.Tensor]:
 
 
 def _build_moe(fmt: str, weights: dict[str, torch.Tensor]) -> "Inkling2MoE":
-    args = (MOE_CONFIG,) if _is_rocm else (MOE_CONFIG, fmt)
+    args = (MOE_CONFIG, fmt == "nvfp4") if _is_rocm else (MOE_CONFIG, fmt)
     with torch.device("cuda"):
         moe = moe_module.Inkling2MoE(*args)
     for name, param in moe.named_parameters():
         param.weight_loader(param, weights[name])
-    # ROCm runs the experts in the checkpoint's layout.
-    if not _is_rocm:
-        moe.experts.process_weights_after_loading()
+    moe.experts.process_weights_after_loading()
     return moe
+
+
+def _mxfp4_weights(moe: "Inkling2MoE") -> dict[str, torch.Tensor]:
+    """A ROCm NVFP4 layer's requantized experts, as `_moe_reference` weights."""
+    from vllm.models.inkling2.amd.ops.mxfp4 import mx_scale_view
+
+    weights = {}
+    for name in ("w13", "w2"):
+        prefix = f"experts.{name}_weight"
+        weights[prefix] = getattr(moe.experts, f"{name}_weight")
+        weights[f"{prefix}_scale"] = mx_scale_view(
+            getattr(moe.experts, f"{name}_weight_scale")
+        )
+    return weights
 
 
 @pytest.mark.parametrize("fmt", FORMATS)
@@ -700,6 +732,50 @@ def test_humming_experts_reload_in_place(dist_init, monkeypatch, fmt: str):
         kernel_tensors(moe.experts), kernel_tensors(fresh.experts), strict=True
     ):
         torch.testing.assert_close(reloaded, expected, atol=0, rtol=0)
+
+
+@requires_gfx950
+@pytest.mark.parametrize("tokens", [5, 33])
+def test_nvfp4_layer_runs_requantized_mxfp4_experts(dist_init, tokens: int):
+    """ROCm NVFP4 layer: the experts are requantized in place at load (within
+    MXFP4's error of the NVFP4 checkpoint) and run A8W4 like the reference."""
+    weights = _random_moe_weights("nvfp4")
+    moe = _build_moe("nvfp4", weights)
+    mxfp4 = _mxfp4_weights(moe)
+    for name in ("w13", "w2"):
+        prefix = f"experts.{name}_weight"
+        outer = weights[f"{prefix}_amax"] / weights[f"{prefix}_outer_scale_denominator"]
+        raw = dequant_nvfp4(weights[prefix], weights[f"{prefix}_scale"])
+        raw = raw * outer[:, None, None]
+        requantized = dequant_mxfp4(mxfp4[prefix], mxfp4[f"{prefix}_scale"])
+        assert (requantized - raw).norm() / raw.norm() < 0.15
+    x = torch.randn(tokens, 512, device="cuda").bfloat16()
+    out = moe(x)
+    ref = _moe_reference(moe, mxfp4, x, MOE_CONFIG)
+    scale = ref.abs().max().item()
+    assert scale > 0.1
+    torch.testing.assert_close(out, ref, atol=1e-2 * scale, rtol=2e-2)
+
+
+@requires_gfx950
+@torch.inference_mode()
+def test_nvfp4_layer_reload_keeps_parameters(dist_init):
+    """Reloading an NVFP4 layer refills its parameters in place (graphs keep
+    their addresses) and requantizes once; a second hook call is a no-op."""
+    moe = _build_moe("nvfp4", _random_moe_weights("nvfp4"))
+    params = {name: (p, p.data_ptr()) for name, p in moe.named_parameters()}
+    weights = _random_moe_weights("nvfp4")
+    for name in ("w13", "w2"):
+        prefix = f"experts.{name}_weight"
+        weights[prefix] = weights[prefix] ^ 0x11
+    for name, param in moe.named_parameters():
+        param.weight_loader(param, weights[name])
+    moe.experts.process_weights_after_loading()
+    moe.experts.process_weights_after_loading()
+    assert {n: (p, p.data_ptr()) for n, p in moe.named_parameters()} == params
+    fresh = _build_moe("nvfp4", weights)
+    x = torch.randn(33, 512, device="cuda").bfloat16()
+    torch.testing.assert_close(moe(x), fresh(x), atol=0, rtol=0)
 
 
 @pytest.mark.parametrize(

@@ -72,7 +72,7 @@ TINY_CONFIG: dict[str, Any] = {
         "target_layer_ids": [1, 2],
     },
 }
-# Experts default to NVFP4; ROCm runs MXFP8 experts only.
+# Experts default to NVFP4; ROCm runs MXFP8 experts here (NVFP4 is gfx950-only).
 MXFP8_QUANT_CONFIG = {
     "quant_method": "inkling2",
     "model": {
