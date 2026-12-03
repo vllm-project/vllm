@@ -180,6 +180,7 @@ def _make_pooling_serving(lora_name: str) -> _ConcretePoolingServing:
     mock_models = MagicMock()
     mock_models.lora_requests = {lora_name: lora_request}
     mock_models.is_base_model.side_effect = lambda name: name == MODEL_NAME
+    mock_models.skip_model_name_validation = False
 
     serving = object.__new__(_ConcretePoolingServing)
     serving.models = mock_models

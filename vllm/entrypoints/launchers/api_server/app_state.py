@@ -7,7 +7,10 @@ from typing import cast
 from starlette.datastructures import State
 
 from vllm.engine.protocol import EngineClient
-from vllm.entrypoints.common.cli_args import resolve_default_chat_template_kwargs
+from vllm.entrypoints.common.cli_args import (
+    resolve_default_chat_template_kwargs,
+    resolve_skip_model_name_validation,
+)
 from vllm.entrypoints.mcp.tool_server import init_tool_server
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
@@ -85,6 +88,9 @@ async def init_app_state(
         engine_client=engine_client,
         base_model_paths=base_model_paths,
         lora_modules=lora_modules,
+        skip_model_name_validation=resolve_skip_model_name_validation(
+            args.skip_model_name_validation
+        ),
     )
     await state.openai_serving_models.init_static_loras()
 
