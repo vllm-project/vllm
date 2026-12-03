@@ -38,11 +38,38 @@ import json
 import multiprocessing
 import os
 import sys
+import time
 from functools import cache
 from pathlib import Path
 
-import xgrammar as xgr
-from transformers import AutoTokenizer, TokenizersBackend
+_PROBE = os.environ.get("GRAMMAR_REPLAY_TIMING")
+
+
+def probe(event: str) -> None:
+    if _PROBE:
+        with open(_PROBE, "a") as f:
+            f.write(f"{time.time():.3f} pid={os.getpid()} {event}\n")
+
+
+def _proc_start(pid: int) -> float:
+    stat = Path(f"/proc/{pid}/stat").read_text()
+    ticks = int(stat.rsplit(")", 1)[1].split()[19])
+    lines = Path("/proc/stat").read_text().splitlines()
+    boot = next(float(x.split()[1]) for x in lines if x.startswith("btime"))
+    return boot + ticks / os.sysconf("SC_CLK_TCK")
+
+
+probe(
+    f"python start; parent {os.getppid()} started at {_proc_start(os.getppid()):.3f}, "
+    f"self started at {_proc_start(os.getpid()):.3f}"
+)
+
+import xgrammar as xgr  # noqa: E402
+
+probe("imported xgrammar")
+from transformers import AutoTokenizer, TokenizersBackend  # noqa: E402
+
+probe("imported transformers")
 
 CASES_DIR = Path(__file__).parent / "grammar_replay"
 
@@ -107,6 +134,7 @@ def replay(
 def check_model(path: Path) -> tuple[list[str], list[str]]:
     """Check every grammar of one model file and return its stdout and stderr lines."""
     model = json.loads(path.read_text())
+    probe(f"start {path.name}")
     out, err = [], []
     for case in model["grammars"]:
         grammar = case["grammar"]
@@ -124,6 +152,7 @@ def check_model(path: Path) -> tuple[list[str], list[str]]:
                 err.append(f"FAIL {path.name} {name} [{coverage}]: {error}")
             else:
                 out.append(f"PASS {path.name} {name}: {summary}")
+    probe(f"done {path.name}")
     return out, err
 
 
@@ -140,6 +169,7 @@ def main() -> int:
     with multiprocessing.get_context("fork").Pool(workers) as pool:
         results = pool.map(check_model, paths, chunksize=1)
 
+    probe("pool done")
     failures = 0
     for out, err in results:
         print("\n".join(out))

@@ -123,12 +123,18 @@ run_tests() {
 
   log_section "Running cargo nextest"
   local status=0
+  export GRAMMAR_REPLAY_TIMING=/tmp/grammar-replay-timing.log
+  date +%s.%N > "$GRAMMAR_REPLAY_TIMING"
   cargo nextest run \
     --manifest-path rust/Cargo.toml \
     --workspace \
     --all-features \
     --locked \
     --no-fail-fast || status=$?
+
+  log_section "PROBE: grammar replay timing"
+  cat "$GRAMMAR_REPLAY_TIMING"
+  uptime
 
   log_section "PROBE: cold uv sync with a fresh uv cache (triton excluded)"
   local start=$SECONDS
