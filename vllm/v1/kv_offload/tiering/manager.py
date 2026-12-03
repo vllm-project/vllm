@@ -1000,11 +1000,20 @@ class TieringOffloadingManager(OffloadingManager):
 
         # A recorded key can be evicted while the plan waits; check every key.
         for key in keys:
-            if (
-                self.primary_tier.lookup(key, req_context) is LookupResult.MISS
-            ) and key not in self._inflight_promotion_keys:
+            result = self.primary_tier.lookup(key, req_context)
+            promotion_pending = key in self._inflight_promotion_keys
+
+            if result is LookupResult.MISS and not promotion_pending:
                 self._release_plan(req_id)
                 return None
+
+            if (
+                result is LookupResult.HIT
+                and promotion_pending
+                and key in state.plan_sources
+            ):
+                # The CPU copy became ready before the promotion finished.
+                state.plan_sources[key] = CacheHitSource.HOST
 
         # Only keys new to the plan need classifying.
         new_keys = [key for key in keys if key not in state.plan_sources]
