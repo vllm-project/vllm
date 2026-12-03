@@ -67,36 +67,39 @@ vllm serve XiaomiMiMo/MiMo-7B-Base \
     --speculative-config '{"method":"mtp","num_speculative_tokens":1}'
 ```
 
-## Nemotron Shortcut index sharing
+## Nemotron Shortcut Index Sharing
 
-Nemotron Shortcut (Nemotron 4) can reuse the first MTP step's SDSA index
-selections for later draft steps. The first draft step after each target
-verification selects fresh keys. Attention K/V caching continues on every step.
-Sharing requires SDSA and one physical MTP block, including checkpoints that
-reuse one block with `mtp_use_repeated_layer`.
+Nemotron Shortcut can reuse SDSA key selections across MTP draft steps. The
+first draft step after each target verification selects fresh keys; later
+steps reuse them. Sharing follows the checkpoint's
+`index_share_for_mtp_iteration` setting and is off when that setting is absent.
 
-Sharing follows the checkpoint's `index_share_for_mtp_iteration` setting and is
-disabled when the setting is absent. Override it with the speculative config:
-
-```bash
-vllm serve /path/to/checkpoint --tensor-parallel-size 2 \
-    --speculative-config '{"method":"mtp","num_speculative_tokens":5,"index_share_for_mtp_iteration":true}'
-```
-
-Set `index_share_for_mtp_iteration` to `false` to compare without sharing.
-Shared selections remain fixed until the next target verification. To include
-new draft keys, set `SdsaConfig.mtp_include_draft_tokens` through the target's
-`sdsa_mtp_include_draft_tokens` text-config field (default `false`):
+Enable sharing with the speculative config below. Replace
+`your-org/Nemotron-Shortcut` with an SDSA checkpoint whose MTP head uses one
+block (`mtp_use_repeated_layer` checkpoints are also supported).
 
 ```bash
-vllm serve /path/to/checkpoint --tensor-parallel-size 2 \
-    --hf-overrides '{"text_config":{"sdsa_mtp_include_draft_tokens":true}}' \
-    --speculative-config '{"method":"mtp","num_speculative_tokens":5,"index_share_for_mtp_iteration":true}'
+vllm serve your-org/Nemotron-Shortcut --trust-remote-code \
+    --speculative-config '{
+        "method": "mtp",
+        "num_speculative_tokens": 5,
+        "index_share_for_mtp_iteration": true
+    }'
 ```
 
-New draft keys fill unused slots, then replace the oldest selected logical
-positions. The selection budget remains `index_topk`; the next verification
-starts a fresh selection. It has no effect when index sharing is disabled.
+Set `index_share_for_mtp_iteration` to `false` to disable sharing.
+
+By default, shared selections stay fixed until the next target verification.
+To let draft steps attend to earlier draft tokens, add this option to the
+command:
+
+```bash
+--hf-overrides '{"text_config": {"sdsa_mtp_include_draft_tokens": true}}'
+```
+
+New draft tokens fill unused selection slots, then replace the oldest selected
+tokens when the `index_topk` budget is full. This option defaults to `false`
+and only applies when index sharing is enabled.
 
 ## Notes
 
