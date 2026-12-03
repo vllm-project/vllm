@@ -690,8 +690,8 @@ def test_cumem_with_cudagraph():
     not current_platform.is_cuda_alike(), reason="cuMem CUDA graph pool"
 )
 def test_cudagraph_pool_sleep(level):
-    """Routing, and the graph pool backed up at both sleep levels and restored
-    in place by any wake."""
+    """Routing; sleep backs up only graph pool allocations holding a live tensor
+    and releases the rest; any wake maps the pool back in place for replay."""
     from contextlib import nullcontext
     from types import SimpleNamespace
 
@@ -709,7 +709,8 @@ def test_cudagraph_pool_sleep(level):
         with ctx, capture_pool(handle, cfg) as used:
             assert used == handle and allocator.current_tag != "cudagraph"
     with allocator.use_memory_pool("weights"):
-        weight = torch.full((1 << 20,), 2.0, device=DEVICE_TYPE)
+        # 16 MiB: each tensor gets its own allocation.
+        weight = torch.full((4 << 20,), 2.0, device=DEVICE_TYPE)
     x = torch.ones_like(weight)
 
     def capture() -> list:
@@ -732,7 +733,14 @@ def test_cudagraph_pool_sleep(level):
 
     held, backend = capture(), CuMemBackend()
     mapped = graph_pool()
+    live = {t.data_ptr() for t in held[1:]}
     backend.suspend({weight.data_ptr()} if level == 2 else ())
+    data = {p: d for p, d in allocator.pointer_to_data.items() if d.tag == "cudagraph"}
+    holds_live = {
+        p: any(p <= t < p + d.handle[1] for t in live) for p, d in data.items()
+    }
+    assert {p: d.cpu_backup_tensor is not None for p, d in data.items()} == holds_live
+    assert not all(holds_live.values())  # x * weight was scratch: released.
     backend.resume(tags=["kv_cache"])
     assert graph_pool() == mapped
     backend.resume(tags=["weights"])

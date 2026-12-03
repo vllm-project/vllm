@@ -30,15 +30,19 @@ def discardable_allocations(
     allocator_and_pools: Mapping[str, Iterable[tuple[Any, Any]]],
     tensors: Collection[int],
 ) -> set[int]:
-    """Weights allocations whose live tensors all start at these addresses."""
-    if not tensors:
-        return set()
+    """Allocations with nothing to keep: no live tensor, or, in the weights
+    pool, only tensors starting at these addresses (rewritten after waking).
+
+    A CUDA graph pool holds no live tensor between replays, only scratch that
+    every replay writes before it reads, so it is released, not backed up."""
     return {
         allocation["address"]
-        for pool, _ in allocator_and_pools.get("weights", ())
+        for tag, pools in allocator_and_pools.items()
+        for pool, _ in pools
         for allocation in pool.snapshot()
         if all(
-            block["state"] == "inactive" or block["address"] in tensors
+            block["state"] == "inactive"
+            or (tag == "weights" and block["address"] in tensors)
             for block in allocation["blocks"]
         )
     }
