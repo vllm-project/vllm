@@ -15,7 +15,6 @@ from tests.models.inkling2.xpu.utils import (
     device_graph,
     ref_attention,
     requires_first_config,
-    requires_xpu,
     shear_rel_logits,
 )
 from vllm.models.inkling2.xpu.ops import attention as attention_ops
@@ -32,8 +31,6 @@ from vllm.models.inkling2.xpu.ops.rel_attention import (
 )
 from vllm.models.inkling2.xpu.ops.sconv import attention_prologue, shift_rel_proj
 from vllm.triton_utils import triton
-
-pytestmark = requires_xpu
 
 SCENARIOS = {
     "prefill": [(1500, 1500), (37, 37), (300, 300)],

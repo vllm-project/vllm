@@ -45,22 +45,6 @@ Note: Online FP8 = [Online Quantization](https://docs.vllm.ai/en/latest/features
 | RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic | LlamaForCausalLM                                 | FP8                   |
 | thinkingmachines/Inkling-2-Mini                 | Inkling2LoopForConditionalGeneration             | NVFP4                 |
 
-Inkling 2 models (`Inkling2ForConditionalGeneration`,
-`Inkling2LoopForConditionalGeneration`) run on XPU with the checkpoints'
-NVFP4 or MXFP8 experts, image inputs (the vision encoder runs eagerly: the
-encoder CUDA graphs are CUDA-only) and DSpark speculative decoding
-(`--speculative-config '{"method": "dspark", "num_speculative_tokens": 7}'`,
-the checkpoint's block size minus one, with a BF16 draft KV cache). DSpark
-was validated on Inkling-2-Mini with text prompts; DSpark together with image
-inputs and DSpark on Inkling-2-Small have not been run on XPU yet. Serve
-them with a BF16 KV cache (the default `--kv-cache-dtype auto`). FP8 KV cache,
-LoRA, pipeline parallelism and FP16 weights (`--dtype float16`) are not
-supported on XPU. MXFP8 experts need
-`vllm-xpu-kernels` 0.1.18 or later. The Triton kernels autotune
-each new shape class on first use, which delays the engine step that meets it
-by up to tens of seconds; the picks are stored in the Triton cache directory
-(`TRITON_CACHE_DIR`) and reused by later runs.
-
 ### Multimodal Language Models
 
 | Model                         | Architecture                         | Dtype           |

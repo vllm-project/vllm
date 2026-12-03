@@ -8,7 +8,7 @@ attention is tested in `test_attention.py`."""
 import pytest
 import torch
 
-from tests.models.inkling2.xpu.utils import DEVICE, requires_xpu
+from tests.models.inkling2.xpu.utils import DEVICE
 from vllm.models.inkling2.configs import Inkling2DSparkConfig
 from vllm.models.inkling2.xpu.dspark import (
     Inkling2MarkovHead,
@@ -24,8 +24,6 @@ from vllm.models.inkling2.xpu.ops.dspark import (
     rope_,
     silu_and_mul,
 )
-
-pytestmark = requires_xpu
 
 
 @pytest.mark.parametrize("rows,taps,width", [(1, 3, 128), (17, 8, 4608)])

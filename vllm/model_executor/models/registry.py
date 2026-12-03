@@ -1115,15 +1115,8 @@ class _LazyRegisteredModel(_BaseRegisteredModel):
         return Path(envs.VLLM_CACHE_ROOT) / "modelinfos"
 
     def _get_cache_filename(self) -> str:
-        from vllm.platforms import current_platform
-
-        # The class a module exports can depend on the platform (the
-        # hardware-isolated `vllm.models.<name>` packages), and hosts on
-        # different platforms can share one cache directory. `device_name`
-        # also tells out-of-tree platforms apart.
-        platform = getattr(current_platform, "device_name", "") or "unspecified"
-        cls_name = f"{self.module_name}-{self.class_name}-{platform}"
-        return f"{cls_name.replace('.', '-')}.json"
+        cls_name = f"{self.module_name}-{self.class_name}".replace(".", "-")
+        return f"{cls_name}.json"
 
     @staticmethod
     def _get_modelinfo_module_hash(model_path: Path) -> str:

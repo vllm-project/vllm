@@ -19,7 +19,6 @@ from tests.models.inkling2.xpu.utils import (
     device_graph,
     pad_rows,
     requires_first_config,
-    requires_xpu,
     shear_rel_logits,
 )
 from vllm.models.inkling2.xpu import conv_state
@@ -36,8 +35,6 @@ from vllm.models.inkling2.xpu.ops.sconv import (
 )
 from vllm.triton_utils import tensor_descriptor_compatible, triton
 from vllm.triton_utils.allocation import set_triton_allocator
-
-pytestmark = requires_xpu
 
 
 def _ordered_groups(x, w):

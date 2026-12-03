@@ -8,7 +8,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from tests.models.inkling2.xpu.utils import DEVICE, requires_xpu
+from tests.models.inkling2.xpu.utils import DEVICE
 from vllm.models.inkling2.xpu.ops.vision import gather_patches
 from vllm.models.inkling2.xpu.vision import (
     _CLIP_MEAN,
@@ -16,8 +16,6 @@ from vllm.models.inkling2.xpu.vision import (
     _PROCESSOR_CLIP_STD,
     Inkling2VisionEncoder,
 )
-
-pytestmark = requires_xpu
 
 CONFIG = {
     "temporal_patch_size": 2,

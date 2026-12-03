@@ -17,7 +17,6 @@ from tests.models.inkling2.xpu.utils import (
     DEVICE,
     TINY_CONFIG,
     TINY_LOOP_CONFIG,
-    requires_xpu,
     write_config,
 )
 from vllm import SamplingParams
@@ -29,8 +28,6 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.platforms import current_platform
-
-pytestmark = requires_xpu
 
 _ISOLATION_PROBE = """
 import json, sys

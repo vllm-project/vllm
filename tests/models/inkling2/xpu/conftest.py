@@ -2,6 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import pytest
 
+from vllm.platforms import current_platform
+
+
+@pytest.fixture(autouse=True)
+def require_xpu() -> None:
+    if not current_platform.is_xpu():
+        pytest.skip("requires XPU")
+
 
 @pytest.fixture
 def kernel_env(monkeypatch):

@@ -15,7 +15,7 @@ import pytest
 import torch
 
 from tests.models.inkling2.xpu import test_attention, test_moe, test_ops
-from tests.models.inkling2.xpu.utils import LONG_STEPS, REL_EXTENT, requires_xpu
+from tests.models.inkling2.xpu.utils import LONG_STEPS, REL_EXTENT
 from vllm.models.inkling2.xpu.ops import attention as attention_ops
 from vllm.models.inkling2.xpu.ops import linear as linear_ops
 from vllm.models.inkling2.xpu.ops import moe as moe_ops
@@ -24,7 +24,6 @@ from vllm.models.inkling2.xpu.ops import rel_attention as rel_ops
 from vllm.models.inkling2.xpu.ops import sconv as sconv_ops
 from vllm.triton_utils import force_first_config
 
-pytestmark = requires_xpu
 requires_tuning = pytest.mark.skipif(
     force_first_config.is_installed(),
     reason="VLLM_TRITON_FORCE_FIRST_CONFIG=1 replaces the autotuner",

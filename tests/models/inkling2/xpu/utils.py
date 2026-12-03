@@ -14,16 +14,12 @@ from typing import Any
 import pytest
 import torch
 
-from vllm.platforms import current_platform
 from vllm.triton_utils import force_first_config
 
 DEVICE = "xpu"
 HEAD_DIM = 128
 REL_EXTENT = 1024
 
-requires_xpu = pytest.mark.skipif(
-    not current_platform.is_xpu(), reason="Inkling2 XPU kernels"
-)
 # The descriptor and pointer paths of a tuned launch run the same tile only
 # when the tuned launches take their first config; tuning may pick a
 # different tile for each path.

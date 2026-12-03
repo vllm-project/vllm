@@ -18,7 +18,6 @@ from tests.models.inkling2.xpu.utils import (
     dequant_mxfp8,
     dequant_nvfp4,
     requires_first_config,
-    requires_xpu,
 )
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
@@ -39,8 +38,6 @@ from vllm.models.inkling2.xpu.ops.nvfp4_moe import (
     nvfp4_moe_w4a16,
     use_nvfp4_moe_td,
 )
-
-pytestmark = requires_xpu
 
 GATE_CAP, UP_CAP, TOPK = 4.0, 25.0, 8
 # hidden, intermediate, experts, local experts (EP rank 1 of 4 for Small).
