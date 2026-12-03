@@ -5,7 +5,6 @@ from collections import Counter
 from collections.abc import Collection, Generator, Iterable, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
-from enum import Enum, auto
 from typing import Any, NamedTuple
 
 from vllm.config import VllmConfig
@@ -74,11 +73,6 @@ logger = init_logger(__name__)
 
 # A cache reset fence held this long is reported once.
 _RESET_FENCE_WARN_S = 60
-
-
-class _FinishedReqReleaseState(Enum):
-    WAITING_FOR_STORES = auto()
-    WAITING_FOR_CORE = auto()
 
 
 KV_LOAD_TIERS_KEY = "kv_load_tiers"
@@ -311,7 +305,6 @@ class OffloadingConnectorScheduler:
             and not self.config.offload_prompt_only
             and vllm_config.speculative_config is None
         )
-        self._finished_req_releases: dict[ReqId, _FinishedReqReleaseState] = {}
         self._current_batch_load_jobs: dict[int, TransferJob] = {}
         # Requests loading synchronously in the current engine step
         self._current_batch_sync_loads: set[ReqId] = set()
@@ -1469,29 +1462,12 @@ class OffloadingConnectorScheduler:
         )
 
         if req_status.req.is_finished():
-            # Register non-sliding-window blocks for flush detection.
+            # A finished request's source can already be allocated this step.
             for bid in job_status.deferred_fence_block_ids or ():
                 self._block_id_to_pending_jobs.setdefault(bid, set()).add(job_id)
                 if bid in self._current_batch_write_candidate_block_ids:
                     self._current_batch_jobs_to_flush.add(job_id)
         return job_id
-
-    def _hold_finished_decode_blocks(
-        self,
-        req_status: RequestOffloadState,
-        block_ids: tuple[list[int], ...],
-    ) -> bool:
-        if not block_ids or not self._store_finished_decode:
-            return False
-        states = collect_finished_decode_states(self.config, req_status, block_ids)
-        if not states:
-            return False
-
-        req_status.finished_decode_states = states
-        self._finished_req_releases[req_status.req.request_id] = (
-            _FinishedReqReleaseState.WAITING_FOR_STORES
-        )
-        return True
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
@@ -1508,8 +1484,6 @@ class OffloadingConnectorScheduler:
     def _build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
-        # Every step reaches here, including the empty steps a held fence
-        # keeps the engine taking when no request is left.
         if (
             self._reset_fence
             and time.monotonic() - self._reset_fence_since > _RESET_FENCE_WARN_S
@@ -1586,19 +1560,6 @@ class OffloadingConnectorScheduler:
             if not req_status.transfer_jobs:
                 self._remove_request(req_id)
 
-        # Emit each ready release once. Keep blocks held until the worker echo
-        # arrives in update_connector_output(). A reset removes request state
-        # early, so wait for its flush reports before allowing block reuse.
-        if not self._reset_fence:
-            for req_id, state in self._finished_req_releases.items():
-                if (
-                    state is _FinishedReqReleaseState.WAITING_FOR_STORES
-                    and req_id not in self._req_status
-                ):
-                    meta.finished_store_reqs.add(req_id)
-                    self._finished_req_releases[req_id] = (
-                        _FinishedReqReleaseState.WAITING_FOR_CORE
-                    )
         self._current_batch_load_jobs = {}
         self._current_batch_sync_loads = set()
         self._current_batch_sync_load_bytes = 0
@@ -1632,9 +1593,6 @@ class OffloadingConnectorScheduler:
         with self._manager_locked():
             return self.manager.has_pending_work()
 
-    def has_pending_block_frees(self) -> bool:
-        return bool(self._finished_req_releases)
-
     def update_connector_output(self, connector_output: KVConnectorOutput):
         """Update KVConnector state from worker-side connectors output.
 
@@ -1647,14 +1605,6 @@ class OffloadingConnectorScheduler:
             self._update_connector_output(connector_output)
 
     def _update_connector_output(self, connector_output: KVConnectorOutput):
-        # Keep the source blocks held until the core echoes the release IDs.
-        for req_id in connector_output.finished_sending or ():
-            if (
-                self._finished_req_releases.get(req_id)
-                is _FinishedReqReleaseState.WAITING_FOR_CORE
-            ):
-                del self._finished_req_releases[req_id]
-
         meta = connector_output.kv_connector_worker_meta
         if not isinstance(meta, OffloadingWorkerMetadata):
             assert meta is None
@@ -1836,7 +1786,11 @@ class OffloadingConnectorScheduler:
         # Update offload keys with final block hash so the store handlers can
         # create store jobs for the last block(s) on the next schedule step.
         req_status.update_offload_keys()
-        hold_blocks = self._hold_finished_decode_blocks(req_status, block_ids)
+        if self._store_finished_decode and block_ids:
+            # Save the exact sources before Core drops the request block table.
+            req_status.finished_decode_states = collect_finished_decode_states(
+                self.config, req_status, block_ids
+            )
 
         # Keep req_status alive: the store handlers process finished_req_ids
         # on the next step, and the cleanup follows their store jobs.
@@ -1847,7 +1801,7 @@ class OffloadingConnectorScheduler:
             for bid in job_status.deferred_fence_block_ids or ():
                 self._block_id_to_pending_jobs.setdefault(bid, set()).add(job_id)
 
-        return hold_blocks, None
+        return False, None
 
     def take_events(self) -> Iterable[KVCacheEvent]:
         """Drain pending KV cache events.

@@ -226,9 +226,6 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_connector_output(connector_output)
 
-    def has_pending_block_frees(self) -> bool:
-        return self.scheduler.has_pending_block_frees()
-
     def request_finished(
         self,
         request: "Request",

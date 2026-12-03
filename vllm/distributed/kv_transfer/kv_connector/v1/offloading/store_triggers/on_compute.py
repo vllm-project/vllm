@@ -278,4 +278,5 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 finished_decode_states,
                 req_states,
                 sink,
+                finished_source=True,
             )

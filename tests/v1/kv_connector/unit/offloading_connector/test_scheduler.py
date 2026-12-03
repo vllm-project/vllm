@@ -7651,10 +7651,11 @@ class TestMambaHybridOffloadServing:
 
 
 def _make_sparse_mamba_offload_engine(
-    offload_prompt_only=False, *, async_scheduling=False
+    offload_prompt_only=False, *, async_scheduling=False, num_blocks=100
 ):
     config = create_vllm_config(
         block_size=16,
+        max_num_batched_tokens=160,
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
         kv_connector_extra_config={
@@ -7663,14 +7664,20 @@ def _make_sparse_mamba_offload_engine(
         },
     )
     config.scheduler_config.async_scheduling = async_scheduling
+    config.scheduler_config.scheduler_reserve_full_isl = False
     config.cache_config.prefix_cache_retention_interval = 0
     caches = make_kv_cache_config(
-        block_size=16, mamba_enabled=True, enable_prefix_caching=True
+        block_size=16,
+        num_blocks=num_blocks,
+        mamba_enabled=True,
+        enable_prefix_caching=True,
     )
     caches.prefix_cache_retention_interval = 0
     caches.cache_hit_alignment_tokens = 16
     init_none_hash(sha256)
-    return create_scheduler(config, kv_cache_config=caches, hash_block_size=16)
+    return create_scheduler(
+        config, num_blocks=num_blocks, kv_cache_config=caches, hash_block_size=16
+    )
 
 
 def _sparse_mamba_runner_output(request, completed_stores=()):
@@ -7743,7 +7750,6 @@ def test_sparse_mamba_decode_checkpoint_roundtrip(
                 output,
                 create_model_runner_output(
                     [],
-                    finished_sending=meta.finished_store_reqs,
                     kv_connector_worker_meta=OffloadingWorkerMetadata(
                         completed_jobs=dict.fromkeys(meta.store_jobs, 1),
                     ),
@@ -7808,17 +7814,79 @@ def test_sparse_mamba_decode_checkpoint_roundtrip(
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("reset_in_flight", [False, True])
-def test_sparse_mamba_decode_checkpoint_releases_source(reset_in_flight: bool):
-    """Hold source blocks until the store completes or a reset flushes it."""
+@pytest.mark.parametrize("reuse_in_store_step", [True, False])
+def test_sparse_mamba_decode_checkpoint_fences_reuse(reuse_in_store_step):
+    """The checkpoint can be reallocated before its store reports completion."""
+    engine = _make_sparse_mamba_offload_engine(num_blocks=12)
+    try:
+        producer = _finish_sparse_mamba_producer(engine)
+        pool = engine.kv_cache_manager.block_pool
+        assert pool.get_num_free_blocks() == 11
+        block_hash = producer.block_hashes[5]
+        sources = pool.get_cached_block(block_hash, [1])
+        assert sources is not None
+        [source] = sources
+        assert source.ref_cnt == 0
+
+        connector = engine.connector
+        assert isinstance(connector, OffloadingConnector)
+        manager = connector.scheduler.manager
+        context = ReqContext(req_id="probe")
+        key = make_offload_key(block_hash, 1)
+        if not reuse_in_store_step:
+            store_step = engine.schedule()
+            store_meta = store_step.kv_connector_metadata
+            assert isinstance(store_meta, OffloadingConnectorMetadata)
+            [checkpoint_job] = [
+                job_id
+                for job_id, job in store_meta.store_jobs.items()
+                if isinstance(job.src_spec, GPULoadStoreSpec)
+                and job.src_spec.block_ids.tolist() == [source.block_id]
+            ]
+            assert checkpoint_job not in (store_meta.jobs_to_flush or ())
+            _report_jobs(engine, store_step, set())
+
+        consumer = create_request(
+            request_id=97, num_tokens=161, block_size=16, max_tokens=1
+        )
+        engine.add_request(consumer)
+        reuse_step = engine.schedule()
+        [scheduled] = reuse_step.scheduled_new_reqs
+        assert scheduled.req_id == consumer.request_id
+        assert source.block_id in chain.from_iterable(scheduled.block_ids)
+        meta = reuse_step.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        if reuse_in_store_step:
+            [checkpoint_job] = [
+                job_id
+                for job_id, job in meta.store_jobs.items()
+                if isinstance(job.src_spec, GPULoadStoreSpec)
+                and job.src_spec.block_ids.tolist() == [source.block_id]
+                and job.req_id == producer.request_id
+            ]
+        assert checkpoint_job in (meta.jobs_to_flush or ())
+        assert manager.lookup(key, context) is LookupResult.HIT_PENDING
+        engine.update_from_output(
+            reuse_step,
+            _sparse_mamba_runner_output(consumer, {checkpoint_job, *meta.store_jobs}),
+        )
+        assert manager.lookup(key, context) is LookupResult.HIT
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.cpu_test
+def test_sparse_mamba_decode_checkpoint_reset_flushes_store():
+    """A connector reset drains the store after Core has freed the request."""
     engine = _make_sparse_mamba_offload_engine()
     try:
         producer = _finish_sparse_mamba_producer(engine)
         block_hash = producer.block_hashes[5]
-        block_ids = engine.kv_cache_manager.get_block_ids(producer.request_id)
-        source_id = block_ids[1][5]
-        assert source_id != 0
-        assert not engine.reset_prefix_cache(reset_connector=False)
+        pool = engine.kv_cache_manager.block_pool
+        sources = pool.get_cached_block(block_hash, [1])
+        assert sources is not None
+        [source] = sources
+        assert engine.reset_prefix_cache(reset_connector=False)
 
         connector = engine.connector
         assert isinstance(connector, OffloadingConnector)
@@ -7830,38 +7898,16 @@ def test_sparse_mamba_decode_checkpoint_releases_source(reset_in_flight: bool):
         [job_id] = [
             job_id
             for job_id, job in jobs.items()
-            if job.src_spec.block_ids.tolist() == [source_id]
+            if job.src_spec.block_ids.tolist() == [source.block_id]
         ]
         assert manager.lookup(key, context) is LookupResult.HIT_PENDING
         _report_jobs(engine, output, set(jobs) - {job_id})
-        assert not engine.reset_prefix_cache(reset_connector=False)
 
-        if reset_in_flight:
-            assert engine.reset_connector_cache()
-            output = engine.schedule()
-            assert job_id in output.kv_connector_metadata.jobs_to_flush
-            assert not output.kv_connector_metadata.finished_store_reqs
-
+        assert engine.reset_connector_cache()
+        output = engine.schedule()
+        assert job_id in output.kv_connector_metadata.jobs_to_flush
         _report_jobs(engine, output, {job_id})
-        release = engine.schedule()
-
-        assert not engine.reset_prefix_cache(reset_connector=False)
-        meta = release.kv_connector_metadata
-        assert isinstance(meta, OffloadingConnectorMetadata)
-        assert meta.finished_store_reqs == {producer.request_id}
-        assert connector.has_pending_block_frees()
-        queued = engine.schedule()
-        assert not queued.kv_connector_metadata.finished_store_reqs
-        assert connector.has_pending_block_frees()
-        engine.update_from_output(
-            release,
-            create_model_runner_output([], finished_sending=meta.finished_store_reqs),
-        )
-        assert not connector.has_pending_block_frees()
-        assert manager.lookup(key, context) is (
-            LookupResult.MISS if reset_in_flight else LookupResult.HIT
-        )
-        assert engine.reset_prefix_cache(reset_connector=False)
+        assert manager.lookup(key, context) is LookupResult.MISS
         assert not engine.has_requests()
     finally:
         engine.shutdown()
@@ -7906,7 +7952,6 @@ def test_sparse_mamba_decode_checkpoint_skips_in_flight_stop():
         assert producer.num_in_flight_tokens == 1
         connector = engine.connector
         assert isinstance(connector, OffloadingConnector)
-        assert not connector.has_pending_block_frees()
 
         _report_jobs(
             engine, later_step, set(later_step.kv_connector_metadata.store_jobs)
