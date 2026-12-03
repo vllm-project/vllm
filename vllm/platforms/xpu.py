@@ -3,6 +3,7 @@
 
 import contextlib
 import os
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import torch
@@ -14,11 +15,16 @@ import vllm_xpu_kernels._xpu_C  # noqa
 
 import vllm.envs as envs
 from vllm.logger import init_logger
-from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.attention.backends.registry import (
+    AttentionBackendEnum,
+    register_backend,
+)
 
 from .interface import DeviceCapability, Platform, PlatformEnum
 
 if TYPE_CHECKING:
+    from torch.distributed import PrefixStore, ProcessGroup
+
     from vllm.config import VllmConfig
     from vllm.config.kernel import IrOpPriorityConfig
     from vllm.v1.attention.selector import AttentionSelectorConfig
@@ -26,6 +32,13 @@ else:
     VllmConfig = None
 
 logger = init_logger(__name__)
+
+# On XPU, FLASH_ATTN_MLA resolves to the XPU-specific subclass everywhere
+# (get_path()/get_class()), not only in the platform's backend selection.
+register_backend(
+    AttentionBackendEnum.FLASH_ATTN_MLA,
+    "vllm.v1.attention.backends.mla.flashattn_mla.XPUFlashAttnMLABackend",
+)
 
 
 def get_mem_info_wrapper(
@@ -127,6 +140,7 @@ class XPUPlatform(Platform):
         "online",
         "gpt_oss_mxfp4",
         "modelopt",
+        "modelopt_mxfp8",
         "compressed-tensors",
     ]
 
@@ -158,7 +172,7 @@ class XPUPlatform(Platform):
                 "a multiple of 64, performance may be lower.",
                 block_size,
             )
-        logger.info_once("Using Flash Attention backend.")
+        logger.debug_once("Using Flash Attention backend.")
         return AttentionBackendEnum.FLASH_ATTN.get_path()
 
     @classmethod
@@ -171,16 +185,16 @@ class XPUPlatform(Platform):
         # TurboQuant KV cache: route directly to TQ backend
         kv_cache_dtype = attn_selector_config.kv_cache_dtype
         if kv_cache_dtype is not None and kv_cache_dtype.startswith("turboquant_"):
-            logger.info_once("Using TurboQuant attention backend.")
+            logger.debug_once("Using TurboQuant attention backend.")
             return AttentionBackendEnum.TURBOQUANT.get_path()
 
         dtype = attn_selector_config.dtype
         if attn_selector_config.use_sparse:
-            logger.info_once("Using XPU MLA Sparse backend.")
+            logger.debug_once("Using XPU MLA Sparse backend.")
             return AttentionBackendEnum.XPU_MLA_SPARSE.get_path()
         if attn_selector_config.use_mla:
             if selected_backend == AttentionBackendEnum.TRITON_MLA:
-                logger.info_once("Using Triton MLA backend on V1 engine.")
+                logger.debug_once("Using Triton MLA backend on V1 engine.")
                 return AttentionBackendEnum.TRITON_MLA.get_path()
             if selected_backend not in (None, AttentionBackendEnum.FLASH_ATTN_MLA):
                 raise ValueError(
@@ -207,10 +221,10 @@ class XPUPlatform(Platform):
                     tuple(invalid_reasons),
                 )
                 return AttentionBackendEnum.TRITON_MLA.get_path()
-            logger.info_once("Using Flash Attention MLA backend on XPU.")
-            return "vllm.v1.attention.backends.mla.flashattn_mla.XPUFlashAttnMLABackend"
+            logger.debug_once("Using Flash Attention MLA backend on XPU.")
+            return AttentionBackendEnum.FLASH_ATTN_MLA.get_path()
         if selected_backend == AttentionBackendEnum.TRITON_ATTN:
-            logger.info_once("Using Triton backend.")
+            logger.debug_once("Using Triton backend.")
             return AttentionBackendEnum.TRITON_ATTN.get_path()
         elif attn_selector_config.use_batch_invariant:
             # Flash Attention on XPU has not been validated for batch
@@ -317,10 +331,10 @@ class XPUPlatform(Platform):
                 f"Supported backends are: "
                 f"{cls.get_supported_vit_attn_backends()}."
             )
-            logger.info_once(f"Using backend {backend} for vit attention")
+            logger.debug_once(f"Using backend {backend} for vit attention")
             return backend
 
-        logger.info_once(
+        logger.debug_once(
             f"Using backend {AttentionBackendEnum.FLASH_ATTN} for vit attention"
         )
         return AttentionBackendEnum.FLASH_ATTN
@@ -349,7 +363,9 @@ class XPUPlatform(Platform):
 
     @classmethod
     def get_punica_wrapper(cls) -> str:
-        xpu_use_triton_kernel = os.getenv("XPU_USE_TRITON_KERNEL", "0") == "1"
+        xpu_use_triton_kernel = (
+            envs.VLLM_BATCH_INVARIANT or os.getenv("XPU_USE_TRITON_KERNEL", "0") == "1"
+        )
         if not xpu_use_triton_kernel:
             return "vllm.lora.punica_wrapper.punica_xpu.PunicaWrapperXPU"
         else:
@@ -369,6 +385,10 @@ class XPUPlatform(Platform):
         return "vllm.compilation.cuda_graph.CUDAGraphWrapper"
 
     @classmethod
+    def is_current_stream_capturing(cls) -> bool:
+        return torch.xpu.is_current_stream_capturing()
+
+    @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         # lazy import to avoid circular import
         from vllm.config import CUDAGraphMode
@@ -379,11 +399,24 @@ class XPUPlatform(Platform):
                 model_config.quantization is not None
                 or vllm_config.quant_config is not None
             ):
-                raise ValueError(
-                    "XPU batch invariance currently supports only unquantized "
-                    f"models; got quantization={model_config.quantization!r}. "
-                    "Use an unquantized model or disable VLLM_BATCH_INVARIANT."
+                from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+
+                quant_config = vllm_config.quant_config
+                # Without online overrides, block FP8 uses the W8A8 BI path.
+                # Overrides can change the activation scheme or execution kernel.
+                supported_fp8 = (
+                    isinstance(quant_config, Fp8Config)
+                    and quant_config.weight_block_size is not None
+                    and quant_config.online_quantization_config is None
                 )
+                if not supported_fp8:
+                    raise ValueError(
+                        "XPU batch invariance currently supports only unquantized "
+                        "models or block-wise FP8 models without online overrides; "
+                        f"got quantization={model_config.quantization!r}. "
+                        "Use a supported configuration or disable "
+                        "VLLM_BATCH_INVARIANT."
+                    )
 
             cache_dtype = vllm_config.cache_config.cache_dtype
             if cache_dtype not in ("auto", "float16", "bfloat16"):
@@ -397,16 +430,6 @@ class XPUPlatform(Platform):
         compilation_config = vllm_config.compilation_config
         if compilation_config.compile_sizes is None:
             compilation_config.compile_sizes = []
-
-        # lazy import to avoid circular import
-        from vllm.utils.torch_utils import supports_xpu_graph
-
-        if not supports_xpu_graph():
-            compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-            logger.warning_once(
-                "XPU Graph is not supported in the current PyTorch version, "
-                "disabling cudagraph_mode."
-            )
 
         if (
             vllm_config.model_config is not None
@@ -430,6 +453,12 @@ class XPUPlatform(Platform):
             "fuse_rope_kvcache_cat_mla": "RoPE + KV cache + MLA fusion",
         }
         if compilation_config.mode != CompilationMode.NONE:
+            if envs.VLLM_BATCH_INVARIANT and pass_config.fuse_norm_quant:
+                logger.warning_once(
+                    "Disabling RMSNorm + quant fusion on XPU because its "
+                    "token-count-dependent reductions are not batch invariant."
+                )
+                pass_config.fuse_norm_quant = False
             for flag, feature_name in fusion_passes_to_disable.items():
                 if getattr(pass_config, flag):
                     logger.warning_once(
@@ -542,7 +571,7 @@ class XPUPlatform(Platform):
             return
 
         pre_block_size = cache_config.block_size
-        if cache_config.mamba_cache_mode == "align":
+        if cache_config.enable_prefix_caching:
             cache_config.mamba_block_size = new_block_size
         original_mamba_page_size_padded = cache_config.mamba_page_size_padded
         if cache_config.mamba_page_size_padded is not None:
@@ -597,6 +626,18 @@ class XPUPlatform(Platform):
     def is_data_center_gpu(cls) -> bool:
         device_name = cls.get_device_name().lower()
         return device_name.count("data center gpu") > 0
+
+    @classmethod
+    def support_fp8_query(cls) -> bool:
+        """Whether XPU attention takes an FP8 query.
+
+        VLLM_XPU_SUPPORT_FP8_QUERY overrides; if unset, on for Xe3p only.
+        """
+        if envs.VLLM_XPU_SUPPORT_FP8_QUERY is not None:
+            return envs.VLLM_XPU_SUPPORT_FP8_QUERY
+        from vllm._xpu_ops import xpu_ops
+
+        return xpu_ops.supports_fp8_compute()
 
     @classmethod
     def get_device_communicator_cls(cls) -> str:
@@ -670,6 +711,34 @@ class XPUPlatform(Platform):
         """Copy blocks from XPU to host (CPU)."""
         _src_cache = src_cache[src_block_indices]
         dst_cache[dst_block_indices] = _src_cache.cpu()
+
+    @classmethod
+    def stateless_init_device_torch_dist_pg(
+        cls,
+        backend: str,
+        prefix_store: "PrefixStore",
+        group_rank: int,
+        group_size: int,
+        timeout: timedelta,
+    ) -> "ProcessGroup":
+        assert torch.distributed.is_xccl_available()
+        from torch.distributed import ProcessGroup
+        from torch.distributed.distributed_c10d import ProcessGroupXCCL
+
+        pg: ProcessGroup = ProcessGroup(prefix_store, group_rank, group_size)
+
+        backend_options = ProcessGroupXCCL.Options()
+        backend_options._timeout = timeout
+
+        backend_class = ProcessGroupXCCL(
+            prefix_store, group_rank, group_size, backend_options
+        )
+        backend_type = ProcessGroup.BackendType.XCCL
+        pg._set_default_backend(backend_type)
+        backend_class._set_sequence_number_for_group()
+
+        pg._register_backend(torch.device("xpu"), backend_type, backend_class)
+        return pg
 
     @classmethod
     def num_compute_units(cls, device_id: int = 0) -> int:

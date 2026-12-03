@@ -24,13 +24,14 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     OffloadPolicy,
     ReqContext,
-    RequestOffloadingContext,
     ScheduleEndContext,
 )
+from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     SecondaryTierManager,
+    SecondaryTierRequestContext,
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.p2p.control import ControlTransport, ZmqTransport
@@ -98,20 +99,25 @@ def _remote_prefiller_params(kv_params: dict | None) -> dict | None:
     Set on decoder requests to name the remote prefiller they pull from;
     carries kv_request_id, remote_host, remote_port.
     """
-    if not kv_params:
+    if not isinstance(kv_params, dict):
         return None
-    return kv_params.get("remote_prefiller")
+    val = kv_params.get("remote_prefiller")
+    return val if isinstance(val, dict) else None
 
 
 def _remote_decoder_params(kv_params: dict | None) -> dict | None:
-    """Return the `remote_decoder` sub-dict, or None if absent.
+    """Return the `remote_decoder` sub-dict, or None if absent or null.
 
     Set on prefiller requests to name the remote decoder they serve;
-    carries kv_request_id.
+    carries kv_request_id. A present but non-dict value is treated as an
+    empty dict so submit_store fails closed instead of storing locally.
     """
-    if not kv_params:
+    if not isinstance(kv_params, dict):
         return None
-    return kv_params.get("remote_decoder")
+    val = kv_params.get("remote_decoder")
+    if val is None:
+        return None
+    return val if isinstance(val, dict) else {}
 
 
 def _remote_kv_source_params(kv_params: dict | None) -> dict | None:
@@ -120,9 +126,10 @@ def _remote_kv_source_params(kv_params: dict | None) -> dict | None:
     Set on symmetric-P2P consumer requests to name the remote source they
     pull from; carries kv_request_id, remote_host, remote_port.
     """
-    if not kv_params:
+    if not isinstance(kv_params, dict):
         return None
-    return kv_params.get("remote_kv_source")
+    val = kv_params.get("remote_kv_source")
+    return val if isinstance(val, dict) else None
 
 
 def _peer_id_from_params(role_params: dict) -> str | None:
@@ -134,6 +141,11 @@ def _peer_id_from_params(role_params: dict) -> str | None:
     return None
 
 
+def _request_id_from_params(role_params: dict) -> str | None:
+    request_id = role_params.get("kv_request_id")
+    return request_id if isinstance(request_id, str) and request_id else None
+
+
 @dataclass(slots=True)
 class P2PSourceInfo:
     """Consumer side: this request fetches from a remote (prefiller or peer)."""
@@ -141,6 +153,8 @@ class P2PSourceInfo:
     kv_request_id: str
     peer_id: str
     do_probe: bool  # False for remote_prefiller (PD), True for remote_kv_source
+    # Mutable per-request state; retained across decoder preemptions.
+    pd_fetch_submitted: bool = False
 
 
 @dataclass(slots=True)
@@ -166,8 +180,8 @@ def _parse_source(kv_params: dict | None) -> P2PSourceInfo | None:
     if not role:
         return None
     peer_id = _peer_id_from_params(role)
-    kv_request_id = role.get("kv_request_id")
-    if peer_id is None or not kv_request_id:
+    kv_request_id = _request_id_from_params(role)
+    if peer_id is None or kv_request_id is None:
         return None
     return P2PSourceInfo(
         kv_request_id=kv_request_id,
@@ -182,7 +196,7 @@ def _parse_dest(kv_params: dict | None) -> P2PDestInfo | None:
     role = _remote_decoder_params(kv_params)
     if role is None:
         return None
-    return P2PDestInfo(kv_request_id=role.get("kv_request_id") or None)
+    return P2PDestInfo(kv_request_id=_request_id_from_params(role))
 
 
 def _annotate_req_context(req_context: ReqContext) -> None:
@@ -200,7 +214,7 @@ def _annotate_req_context(req_context: ReqContext) -> None:
         req_context.set_state(dest)
 
 
-@dataclass
+@dataclass(slots=True)
 class _UnboundStoreBatch:
     """A submit_store batch parked at the manager before any peer has fetched.
 
@@ -249,6 +263,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         backends: list[str] | None = None,
         num_threads: int = 4,
         unbound_store_timeout_s: float = _UNBOUND_STORE_TIMEOUT_S,
+        access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
         **kwargs: Any,
     ) -> None:
         """Initialize the P2P secondary tier manager.
@@ -291,6 +306,11 @@ class P2PSecondaryTierManager(SecondaryTierManager):
                 `_reap_unbound_stores` drops them. Raise it for
                 deployments whose prefills outlast the default; the blocks
                 keep primary-tier slots pinned for the whole window.
+            access_mode: Direction(s) in which this tier may transfer data.
+                `read` fetches blocks from peers but never stages local
+                blocks for them; `write` stages blocks for peers but never
+                fetches. The tiering manager skips the directions the mode
+                disables.
             **kwargs: Reserved for future tier-specific options.
 
         Raises:
@@ -316,6 +336,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
             offloading_spec,
             primary_kv_view,
             tier_type,
+            access_mode=access_mode,
         )
         try:
             timeout_s = float(unbound_store_timeout_s)
@@ -410,6 +431,8 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         # at the top of the next ``serve_external_requests`` where the
         # handle is valid.
         self._failed_serve_ctxs: list[ReqContext] = []
+        # Reaped sessions whose queued demands are not reported yet.
+        self._reaped_sessions: list[P2PSession] = []
         # transfer_id → (peer_id, store job_ids, retained_at) for transfers
         # of reaped sessions that may still be writing; see _poll_retained.
         self._retained: dict[int, tuple[str, frozenset[int], float]] = {}
@@ -432,7 +455,6 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         # key) entry and returns RETRY; flush_pending_lookups()
         # in on_schedule_end batches the LookupMsg; a later step's
         # lookup() returns HIT/MISS once LookupRespMsg has arrived.
-        # PD path (``remote_prefiller`` sub-dict only) keeps the eager HIT.
         # Until the peer acks the handshake, prefill locally rather than wait
         # up to VLLM_P2P_HANDSHAKE_TIMEOUT_S on a peer that may be gone.
         if source.do_probe:
@@ -446,12 +468,14 @@ class P2PSecondaryTierManager(SecondaryTierManager):
                 return LookupResult.MISS
             return LookupResult.RETRY
 
-        # PD consumer (we are the decoder): all kv blocks should be on the
-        # prefiller side. Return HIT immediately.
+        # PD stores bind to round 0. A later fetch after preemption or partial
+        # promotion cannot be supplied and would wait out the PD load timeout.
+        if source.pd_fetch_submitted:
+            return LookupResult.MISS
         return LookupResult.HIT
 
     @override
-    def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
+    def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
         """Parse kv_transfer_params once and open the outbound session.
 
         Parses the P2P routing state onto `req_context` (cached for the
@@ -466,6 +490,9 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         Producer-leg requests (`remote_decoder` present) ask for
         REQUEST_LEVEL: the peer needs every block of the request, not just
         the ones this request computed.
+
+        Requests without a `remote_decoder` opt out of cascades of newly
+        stored primary chunks, since there is no destination to receive them.
         """
         _annotate_req_context(req_context)
         source = req_context.get_state(P2PSourceInfo)
@@ -475,8 +502,8 @@ class P2PSecondaryTierManager(SecondaryTierManager):
                 self._failed_req_ids.add(source.kv_request_id)
         dest = req_context.get_state(P2PDestInfo)
         if dest is not None and dest.kv_request_id:
-            return RequestOffloadingContext(policy=OffloadPolicy.REQUEST_LEVEL)
-        return RequestOffloadingContext()
+            return SecondaryTierRequestContext(policy=OffloadPolicy.REQUEST_LEVEL)
+        return SecondaryTierRequestContext(receives_stores=dest is not None)
 
     @override
     def on_request_finished(self, req_context: ReqContext) -> None:
@@ -487,6 +514,8 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         producer's address is what addresses the client-role load to
         cancel; also drops any pending symmetric-P2P lookup state via
         `session.finish_request`.
+        A PD consumer that never fetched sends a terminal empty fetch to
+        release the prefiller's unused stores.
         Prefiller side (`remote_decoder` set): looks up via kv_request_id
         because peer_id is no longer carried on store-time
         kv_transfer_params; if a session has bound the id, finish it. If
@@ -516,7 +545,12 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         if source is not None:
             source_session = self._sessions.get(source.peer_id)
             if source_session is not None:
-                source_session.finish_request(source.kv_request_id)
+                # A submitted PD fetch closes its own round; symmetric
+                # consumers send their terminal via ClientRole.finish.
+                source_session.finish_request(
+                    source.kv_request_id,
+                    notify_peer=not source.do_probe and not source.pd_fetch_submitted,
+                )
 
         if dest_id is not None:
             # Prefiller-side finish: identify the session via kv_request_id.
@@ -663,6 +697,8 @@ class P2PSecondaryTierManager(SecondaryTierManager):
             session.ready,
         )
         session.request_blocks(job_id, kv_request_id, keys, block_ids)
+        if not source.do_probe:
+            source.pd_fetch_submitted = True
 
     @override
     def get_finished_jobs(self) -> Iterable[JobResult]:
@@ -758,6 +794,12 @@ class P2PSecondaryTierManager(SecondaryTierManager):
             self._failed_serve_ctxs = []
         for session in self._sessions.values():
             session.serve_external_requests(parent)
+
+    @override
+    def report_demand(self, parent: ParentManager) -> None:
+        for session in (*self._reaped_sessions, *self._sessions.values()):
+            session.report_demand(parent)
+        self._reaped_sessions.clear()
 
     @override
     def on_schedule_end(self, context: ScheduleEndContext) -> None:
@@ -913,6 +955,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
             return
         for pid in dead:
             session = self._sessions.pop(pid)
+            self._reaped_sessions.append(session)
             # Purge any kv_request_id → session entries pointing at this
             # session so subsequent submit_stores fall back to the unbound
             # path (which will time out into failure if no peer rebinds).
@@ -1118,6 +1161,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
             return
         for pid in idle:
             session = self._sessions.pop(pid)
+            self._reaped_sessions.append(session)
             stale_kv_ids = [
                 kid for kid, s in self._kv_to_session.items() if s is session
             ]
@@ -1189,6 +1233,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
             # match that demand and submit transfers immediately.
             for kv_request_id in result.new_fetch_ids:
                 if kv_request_id in result.terminal_fetch_ids:
+                    self._reaped_stores[kv_request_id] = time.monotonic()
                     self._kv_to_session.pop(kv_request_id, None)
                     for batch in self._unbound_stores.pop(kv_request_id, ()):
                         self._finished_jobs.append(
