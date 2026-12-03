@@ -315,6 +315,7 @@ class MultiModalDummyOptions(dict[str, BaseDummyOptions]):
 MMEncoderTPMode = Literal["weights", "data"]
 MMCacheType = Literal["shm", "lru"]
 VideoPruningMethod = Literal["evs", "vidcom2"]
+ImagePruningMethod = Literal["cosine", "random"]
 MMTensorIPC = Literal["direct_rpc", "torch_shm"]
 MMHasherAlgorithm = Literal["blake3", "sha256", "sha512"]
 MMProcessorDevice: TypeAlias = str
@@ -471,6 +472,16 @@ class MultiModalConfig:
     - "evs": Efficient Video Sampling.
     - "vidcom2": Video Compression Commander.
     """
+    image_pruning_rate: float | None = Field(default=None, ge=0.0, lt=1.0)
+    """Fraction of each image's tokens to prune after the vision encoder, for
+    supported models. Value sits in range [0;1). The retained tokens keep their
+    original positions. The scoring is selected by `image_pruning_method`.
+    """
+    image_pruning_method: ImagePruningMethod = "cosine"
+    """How image tokens are scored when `image_pruning_rate` is set:
+    - "cosine": drop the tokens most similar to the rest of the image.
+    - "random": drop tokens at random with a fixed seed.
+    """
     mm_tensor_ipc: MMTensorIPC = "direct_rpc"
     """IPC (inter-process communication) method for multimodal tensors.
     - "direct_rpc": Use msgspec serialization via RPC
@@ -542,6 +553,10 @@ class MultiModalConfig:
 
     @model_validator(mode="after")
     def _validate_multimodal_config(self):
+        if self.image_pruning_rate is not None and self.is_multimodal_pruning_enabled():
+            raise ValueError(
+                "'image_pruning_rate' cannot be combined with 'video_pruning_rate'."
+            )
         if self.mm_processor_cache_type != "shm" and (
             self.mm_shm_cache_max_object_size_mb
             != MultiModalConfig.mm_shm_cache_max_object_size_mb

@@ -202,6 +202,31 @@ Multi-image input can be extended to perform video captioning. We show this with
         print(generated_text)
     ```
 
+#### Image Token Pruning
+
+For supported models, vLLM can prune image tokens after the vision encoder to
+reduce prefill time and KV cache usage, at some cost in accuracy. Set
+`--image-pruning-rate <q>` to drop the fraction `q` of the tokens of each image
+(disabled by default), and `--image-pruning-method` to choose how tokens are
+scored:
+
+- **`cosine`** (default): drops the tokens with the highest mean cosine
+  similarity to the other tokens of the same image.
+- **`random`**: drops tokens at random with a fixed seed, as a baseline.
+
+The retained tokens keep their original row and column in the M-RoPE position
+grid, so models that output coordinates still see each token where it was in
+the image.
+
+```bash
+vllm serve Qwen/Qwen3-VL-8B-Instruct --image-pruning-rate 0.5
+```
+
+!!! note
+    Supported by Qwen2.5-VL, Qwen3-VL (including Qwen3.5) and GLM-4.1V; other
+    models are rejected at startup. Image pruning cannot be combined with
+    `--video-pruning-rate` or with pipeline parallelism.
+
 #### Custom RGBA Background Color
 
 When loading images with transparency (including RGBA images and PNGs with a tRNS chunk), vLLM converts them to RGB format. By default, transparent pixels are replaced with white background. You can customize this background color using the `rgba_background_color` parameter in `media_io_kwargs`.
