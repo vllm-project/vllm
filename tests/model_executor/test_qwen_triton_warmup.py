@@ -115,8 +115,9 @@ def test_qwen_gdn_replayssm_warmup_covers_serving_launches(
     ring_dtype: torch.dtype,
 ) -> None:
     """After the warmup, ReplaySSM decode at any request count with either
-    `mixed_qkv` layout (packed QKVZ view or contiguous slice) compiles nothing:
-    fp32 rings pick the launch config by request count."""
+    `mixed_qkv` layout (packed QKVZ view or contiguous slice) and contiguous or
+    strided state indices compiles nothing: the launch config follows the
+    request count."""
     h, hv, k, v, ring_len, max_num_reqs = 2, 32, 128, 128, 16, 128
     device = torch.device("cuda")
     state = torch.zeros(2, hv, v, k, dtype=torch.float32, device=device)
@@ -147,7 +148,11 @@ def test_qwen_gdn_replayssm_warmup_covers_serving_launches(
         ba = torch.zeros(num_reqs, 2 * hv, dtype=torch.bfloat16, device=device)
         b, a = ba.chunk(2, dim=-1)
         packed_qkv = qkvz[:, : config.conv_dim]
-        for mixed_qkv in (packed_qkv, packed_qkv.contiguous()):
+        block_table = torch.zeros(num_reqs, 4, dtype=torch.int32, device=device)
+        for mixed_qkv, indices in (
+            (packed_qkv, block_table[:, 0].contiguous()),
+            (packed_qkv.contiguous(), block_table[:, 0]),
+        ):
             replayssm_ops.fused_recurrent_gated_delta_rule_replayssm(
                 mixed_qkv=mixed_qkv,
                 a=a,
@@ -162,9 +167,7 @@ def test_qwen_gdn_replayssm_warmup_covers_serving_launches(
                 out=torch.empty(
                     num_reqs, 1, hv, v, dtype=torch.bfloat16, device=device
                 ),
-                ssm_state_indices=torch.zeros(
-                    num_reqs, dtype=torch.int32, device=device
-                ),
+                ssm_state_indices=indices,
                 write_pos=torch.zeros(num_reqs, dtype=torch.int32, device=device),
                 is_flush=torch.zeros(num_reqs, dtype=torch.int8, device=device),
                 use_qk_l2norm_in_kernel=True,

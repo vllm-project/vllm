@@ -15,7 +15,7 @@ from vllm.triton_utils import tl, triton
 from .fused_recurrent import validate_packed_decode_inputs
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["stride_indices_seq"])
 def fused_recurrent_gated_delta_rule_replayssm_kernel(
     mixed_qkv,
     a,
@@ -37,7 +37,7 @@ def fused_recurrent_gated_delta_rule_replayssm_kernel(
     stride_b_tok: tl.constexpr,
     stride_init_state_token: tl.constexpr,
     stride_final_state_token: tl.constexpr,
-    stride_indices_seq: tl.constexpr,
+    stride_indices_seq,
     stride_d_slot: tl.constexpr,
     stride_k_slot: tl.constexpr,
     stride_g_slot: tl.constexpr,
