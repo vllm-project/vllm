@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Muse Spark PTPC FP8 specialized decode on MI300X / MI325X (gfx942, TP8 = EP8):
-persistent FlyDSL launches, one a decoder layer, for plain decode steps of
-1-16 rows (`--monokernel` on gfx942). See README.md."""
+persistent FlyDSL launches, one a decoder layer, for plain decode steps of up
+to `runtime.MAX_ROWS` rows (`--monokernel` on gfx942). See README.md."""
 
 import importlib
 

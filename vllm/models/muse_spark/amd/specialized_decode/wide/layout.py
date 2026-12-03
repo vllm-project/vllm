@@ -62,7 +62,8 @@ class Quant:
 # ``dynamic_per_token_scaled_quant`` (max 240, scale ``amax * (1/240)``); the
 # expert input through vLLM's ``scaled_fp8_quant`` and the expert
 # intermediate through ``silu_mul_token_quant`` (both max 224, floor
-# ``1/(224*512)``). The GPU stage tests pin each against its op.
+# ``1/(224*512)``). The layer test's reference states the same rules from
+# the formats (tests/models/muse_spark/amd_specialized_decode/reference.py).
 DENSE_QUANT = Quant(240.0, 0.0, divide=False)
 MOE_IN_QUANT = Quant(224.0, 1.0 / (224.0 * 512.0), divide=False)
 MOE_MID_QUANT = Quant(224.0, 1.0 / (224.0 * 512.0), divide=True)

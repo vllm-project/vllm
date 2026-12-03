@@ -5,17 +5,12 @@
 A rank's health words: word FAILED is set once any in-kernel wait of the rank
 gave up (sticky: its later waits exit at once, so a failed step runs to its
 end), then a record a CTA of the first wait it gave up on: flag, site, the
-counter or flag seen, the target, CTA, clock.
-
-The output rank's flags: one int32 word a TP rank in the first PEER_HEAD bytes
-of rank 0's peer buffer. A rank whose wait gives up raises its word there and
-drains the store before it sets FAILED. `runtime.guards.FailStop` reads
-them after every step.
+counter or flag seen, the target, CTA, clock. `SpecializedDecode.poll_health`
+copies them to the host and raises on FAILED.
 """
 
 RECORD_WORDS = 8
 FAILED = 0
-PEER_HEAD = 256  # bytes: the output rank's flags, a word a rank
 WAIT_SECONDS = 10  # an in-kernel wait gives up after this long
 WAIT_TICKS = WAIT_SECONDS * 100_000_000  # s_memrealtime ticks at 100 MHz
 
