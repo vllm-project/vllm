@@ -102,6 +102,9 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.worker.utils import select_common_block_size
 
+if TYPE_CHECKING:
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+
 logger = init_logger(__name__)
 
 _BOOTSTRAP_MAX_ATTEMPTS: Final[int] = 3
@@ -898,6 +901,11 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.build_connector_meta(scheduler_output)
 
+    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
+        super().bind_kv_cache_manager(kv_cache_manager)
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.bind_kv_cache_manager(kv_cache_manager)
+
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.on_new_request(request)
@@ -1055,11 +1063,22 @@ class MooncakeConnectorScheduler:
                 for g in kv_cache_config.transfer_groups
             )
         )
+        # Set by `bind_kv_cache_manager`, see `_num_prefill_backoff_tokens`.
+        self._kv_cache_manager: KVCacheManager | None = None
         # GDN is represented as a MambaSpec in vLLM. This Mooncake MambaSpec
         # path is currently tested with GDN; Mamba2 is not validated yet.
         self._has_mamba = kv_cache_config.has_mamba_layers
         self._bounded_replay = any(
             g.prefix_replay_tokens > 0 for g in kv_cache_config.kv_cache_groups
+        )
+        # Opt-in: widen the backoff down to the last Mamba prefix-cache
+        # checkpoint, see `_num_prefill_backoff_tokens`. Off by default because
+        # the decoder then prefills the tail inside its decode steps. P and D
+        # must agree on it.
+        self._mamba_checkpoint_backoff = bool(
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "mamba_checkpoint_backoff", False
+            )
         )
 
         # Requests that need to start recv/send.
@@ -1110,40 +1129,107 @@ class MooncakeConnectorScheduler:
             for i, blocks in enumerate(selected)
         ]
 
-    def _get_remote_prefill_token_count(self, num_prompt_tokens: int) -> int:
-        """D-side only. Returns N-1 for Mamba models since the decoder
-        always recomputes the last token and must start from h(N-1), and for
-        DSV41 SWA bounded replay, whose window is not replayed after a P/D load
-        and must be laid out for that token."""
-        if (self._has_mamba or self._bounded_replay) and num_prompt_tokens > 1:
-            return num_prompt_tokens - 1
-        return num_prompt_tokens
+    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
+        self._kv_cache_manager = kv_cache_manager
+
+    def _prefill_backoff(self) -> int:
+        """Trailing prompt tokens the prefiller must not compute; the decoder
+        recomputes them locally."""
+        return max(
+            1 if self._has_mamba or self._bounded_replay else 0,
+            self.vllm_config.num_reprefillable_tokens,
+        )
+
+    def _num_prefill_backoff_tokens(self, num_prompt_tokens: int) -> int:
+        """Trailing prompt tokens the prefiller skips and the decoder
+        recomputes: `_prefill_backoff()`. With `mamba_checkpoint_backoff`, it
+        is widened for a prefix-cached Mamba model down to the last checkpoint
+        a local prefill would cache. Without it, D holds no prefix-cached
+        state for the prompt, but its steps stay decode-only."""
+        backoff = self._prefill_backoff()
+        if backoff and num_prompt_tokens <= backoff:
+            return 0
+        if not self._mamba_checkpoint_backoff:
+            return backoff
+        if self._kv_cache_manager is not None:
+            checkpoint = self._kv_cache_manager.get_state_checkpoint_tokens(
+                num_prompt_tokens - backoff + 1
+            )
+            if checkpoint > 0:
+                return num_prompt_tokens - checkpoint
+        return backoff
+
+    def _get_remote_prefill_token_count(self, request: "Request") -> int:
+        """D-side only. The number of prompt tokens to load from the prefiller:
+        the prompt minus `_num_prefill_backoff_tokens()`, mirroring P's cut.
+
+        If `remote_num_tokens` is provided in `kv_transfer_params` and
+        disagrees with the mirrored cut, follow it unless a recurrent state
+        sits past what this decoder must recompute."""
+        num_prompt_tokens = len(request.prompt_token_ids or [])
+        backoff = self._prefill_backoff()
+        max_tokens = (
+            num_prompt_tokens - backoff
+            if backoff and num_prompt_tokens > backoff
+            else num_prompt_tokens
+        )
+        if request.skip_reading_external_kv:
+            return max_tokens
+        expected = num_prompt_tokens - self._num_prefill_backoff_tokens(
+            num_prompt_tokens
+        )
+        params = request.kv_transfer_params or {}
+        remote_num_tokens = params.get("remote_num_tokens")
+        if not remote_num_tokens or remote_num_tokens == expected:
+            return expected
+        if remote_num_tokens <= max_tokens or not self._has_mamba:
+            logger.warning_once(
+                "Prefiller stopped at %d of %d prompt tokens, but this decoder "
+                "expected %d; outputs are correct but the transferred state may "
+                "not be prefix-cached. Check that P and D run the same vLLM "
+                "version, block size and speculative config.",
+                remote_num_tokens,
+                num_prompt_tokens,
+                expected,
+            )
+            return min(remote_num_tokens, max_tokens)
+        logger.warning_once(
+            "Prefiller computed %d of %d prompt tokens, more than this decoder "
+            "can load (%d) for a recurrent model; recomputing the prompt "
+            "locally. Check that P and D agree on the speculative config.",
+            remote_num_tokens,
+            num_prompt_tokens,
+            max_tokens,
+        )
+        return 0
 
     def _truncate_mamba_request_for_prefill(self, request: "Request") -> None:
-        """P-side only: drop the last prompt token so the prefiller computes
-        h(N-1) instead of h(N). The decoder recomputes the last token to
-        derive h(N) correctly.
+        """P-side only: drop the trailing `_num_prefill_backoff_tokens()`
+        prompt tokens so the prefiller stops short of what the decoder
+        recomputes locally. For Mamba that is the single token needed to yield
+        h(N-1), or the tail past a prefix-cache checkpoint.
 
         Guarded by `_p_side_truncated` to avoid repeated truncation if the
         request is preempted and rescheduled."""
+        backoff = self._num_prefill_backoff_tokens(request.num_prompt_tokens)
         params = request.kv_transfer_params
         if (
-            params is not None
+            backoff
+            and params is not None
             and not params.get("_p_side_truncated")
-            and request.num_prompt_tokens > 1
             # A request that skips reading external KV (prompt logprobs)
             # loads nothing on the decoder, which recomputes past its local hit.
             and not request.skip_reading_external_kv
         ):
             if request.prompt_token_ids is not None:
-                request.prompt_token_ids.pop()
+                del request.prompt_token_ids[-backoff:]
             elif request.prompt_embeds is not None:
-                request.prompt_embeds = request.prompt_embeds[:-1]
+                request.prompt_embeds = request.prompt_embeds[:-backoff]
             else:
                 return
 
-            request._all_token_ids.pop()
-            request.num_prompt_tokens -= 1
+            del request._all_token_ids[-backoff:]
+            request.num_prompt_tokens -= backoff
             request.max_tokens = 1
             hash_block_size = self.kv_cache_config.hash_block_size
             assert hash_block_size is not None
@@ -1157,7 +1243,7 @@ class MooncakeConnectorScheduler:
         if (
             params is not None
             and params.get("do_remote_decode")
-            and (self._has_mamba or self._bounded_replay)
+            and self._prefill_backoff() > 0
         ):
             self._truncate_mamba_request_for_prefill(request)
 
@@ -1212,10 +1298,7 @@ class MooncakeConnectorScheduler:
         if params.get("do_remote_prefill"):
             # Remote prefill: get all prompt blocks from remote.
             assert not self.is_kv_producer
-            token_ids = request.prompt_token_ids or []
-            count = self._get_remote_prefill_token_count(len(token_ids)) - (
-                num_computed_tokens
-            )
+            count = self._get_remote_prefill_token_count(request) - num_computed_tokens
             if count > 0:
                 return count, True
 
