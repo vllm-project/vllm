@@ -274,6 +274,13 @@ class AttentionGroup:
     # Persistent per ubatch: CUDA graphs capture the mapped block table.
     kernel_block_table: torch.Tensor | None = None
     kernel_block_offsets: torch.Tensor | None = None
+    # For backends that write at kernel-block slots: where in the kernel blocks
+    # each of the step's new tokens is written (reads go through the block
+    # table). They differ from the manager's slots when other layers' pages sit
+    # between blocks (kernel_block_stride). Mapped once per forward pass for
+    # all the group's layers, into a persistent GPU buffer per ubatch of 8 B per
+    # token, since CUDA graphs read it.
+    kernel_slot_mapping: torch.Tensor | None = None
     # When ubatching is enabled we will have a metadata builder for each ubatch
     # so that if they use internal persistent buffers for cudagraphs, and they
     # won't have to worry about conflicting with the other ubatches.
@@ -327,6 +334,16 @@ class AttentionGroup:
                 dtype=torch.int32,
                 device=device,
             )
+            if self.backend.writes_kernel_block_slots:
+                self.kernel_slot_mapping = torch.full(
+                    (
+                        num_metadata_builders,
+                        vllm_config.scheduler_config.max_num_batched_tokens,
+                    ),
+                    -1,
+                    dtype=torch.int64,
+                    device=device,
+                )
         self.metadata_builders = [
             builder_cls(
                 kv_cache_spec_builder,
@@ -363,12 +380,36 @@ class AttentionGroup:
     ) -> CommonAttentionMetadata:
         if self.kernel_block_size is None:
             return common_attn_metadata
+        slot_mapping = common_attn_metadata.slot_mapping
+        if self.kernel_slot_mapping is not None and self.kernel_block_stride:
+            slot_mapping = self.map_to_kernel_slots(slot_mapping, ubatch_idx)
         return replace(
             common_attn_metadata,
             block_table_tensor=self.map_to_kernel_block_table(
                 common_attn_metadata.block_table_tensor, ubatch_idx
             ),
+            slot_mapping=slot_mapping,
         )
+
+    def map_to_kernel_slots(
+        self, slot_mapping: torch.Tensor, ubatch_idx: int = 0
+    ) -> torch.Tensor:
+        """The manager slots b * block_size + o as slots of the kernel blocks:
+        (b * kernel_block_stride + o // K) * K + o % K, that is
+        slot + b * (kernel_block_stride * K - block_size); -1 stays -1. The rows
+        past the step's, which a CUDA graph captured over more rows reads, are
+        -1."""
+        assert self.kernel_slot_mapping is not None
+        assert self.kernel_block_size is not None
+        block_size = self.kv_cache_spec.block_size
+        buffer = self.kernel_slot_mapping[ubatch_idx]
+        num_tokens = len(slot_mapping)
+        buffer[num_tokens:].fill_(-1)
+        out = buffer[:num_tokens]
+        torch.floor_divide(slot_mapping, block_size, out=out)
+        out.mul_(self.kernel_block_stride * self.kernel_block_size - block_size)
+        out.add_(slot_mapping)
+        return out.masked_fill_(slot_mapping < 0, -1)
 
     def map_to_kernel_block_table(
         self, block_table: torch.Tensor, ubatch_idx: int = 0
@@ -403,10 +444,15 @@ class AttentionGroup:
             // (spec.num_states * row_bytes)
         )
         # Token and pooled caches are written through manager-block slot
-        # mappings unless self-addressed, so only those and compressed caches
-        # (written from their block table) can be mapped.
+        # mappings unless self-addressed or their backend writes kernel-block
+        # slots, so only those and compressed caches (written from their block
+        # table) can be mapped.
         if (
-            (spec.tokens_per_state <= 1 and spec.uses_slot_mapping)
+            (
+                spec.tokens_per_state <= 1
+                and spec.uses_slot_mapping
+                and not self.backend.writes_kernel_block_slots
+            )
             or kv_cache.shape[1] != 1
             or kv_cache.stride(0) % page_stride
         ):

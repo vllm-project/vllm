@@ -56,6 +56,7 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.sequence import IntermediateTensors
 
+from .block_outer import SDSA_LAYER_TYPES, packed_sdsa_block_size
 from .gdp import NemotronShortcutGDPMixer, gdp_state_dtype, gdp_state_shape
 from .mlp import NemotronShortcutMLP
 from .moe import NemotronShortcutMoE
@@ -682,7 +683,7 @@ class NemotronShortcutTextModel(nn.Module):
                 vllm_config.quant_config,
                 vllm_config.parallel_config,
             )
-            if layer_type in ("full_attention", "shortcut_moe_attn"):
+            if layer_type in SDSA_LAYER_TYPES:
                 return ALL_LAYER_TYPES[layer_type](
                     *args, prefix=prefix, sdsa_buffers=self.sdsa_buffers
                 )
@@ -831,6 +832,19 @@ class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGr
     @classmethod
     def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
         return MambaStateCopyFuncCalculator.gated_delta_net_state_copy_func()
+
+    @classmethod
+    def get_packed_hybrid_block_size(
+        cls,
+        vllm_config: VllmConfig,
+        attn_page_size_1_token: int,
+        mamba_page_size: int,
+        alignment: int,
+    ) -> int | None:
+        # Block-outer rows of SDSA pages hold several GDP states each.
+        return packed_sdsa_block_size(
+            vllm_config, attn_page_size_1_token, mamba_page_size, alignment
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return load_nemotron_shortcut_weights(

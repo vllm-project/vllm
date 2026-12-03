@@ -12,7 +12,12 @@ its core's group.
 
 from vllm.config import VllmConfig
 from vllm.model_executor.models.interfaces import SupportsKVCacheGrouping
-from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheGroup,
+    KVCacheLayerConfig,
+    MambaSpec,
+)
 
 # Suffixes of an SDSA layer's cache names (SdsaAttention's prefix + suffix).
 SDSA_CORE_SUFFIX = ".core"
@@ -32,11 +37,19 @@ class SdsaKVCacheGrouping(SupportsKVCacheGrouping):
     ) -> list[KVCacheGroup]:
         from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 
+        layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+        if layout.is_block_outermost:
+            # A block-outer row packs a group's pages side by side, so the
+            # indexers group with their cores by default and size the row with
+            # them.
+            return get_kv_cache_groups(vllm_config, layer_configs)
+
         others = {
             name: config
             for name, config in layer_configs.items()
             if not name.endswith(SDSA_INDEXER_CACHE_SUFFIX)
         }
+        _check_layer_compact_pages(others)
         groups = get_kv_cache_groups(vllm_config, others)
         for group in groups:
             indexers = [
@@ -55,3 +68,28 @@ class SdsaKVCacheGrouping(SupportsKVCacheGrouping):
                 ), f"{name} cannot share its core's block table"
                 group.kv_cache_specs[name] = config.spec
         return groups
+
+
+def _check_layer_compact_pages(layer_configs: dict[str, KVCacheLayerConfig]) -> None:
+    """A layer-compact layout overlays each GDP state on one core page, so the
+    platform sizes the block for a core page to hold a GDP state. A GDP state
+    larger than every attention page means the block was sized for block-outer
+    rows instead (`block_outer_kv_supported` predicted the wrong layout). Other
+    page differences, such as an MTP head's KV dtype, are padded as usual."""
+
+    def largest(spec_type: type) -> int:
+        return max(
+            (
+                config.spec.page_size_bytes
+                for config in layer_configs.values()
+                if isinstance(config.spec, spec_type)
+            ),
+            default=0,
+        )
+
+    attention, state = largest(AttentionSpec), largest(MambaSpec)
+    if attention and state > attention:
+        raise ValueError(
+            "The KV cache layout is layer-compact, but the block was sized for "
+            f"block-outer rows (a {state} B GDP state exceeds every core page)."
+        )

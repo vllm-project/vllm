@@ -79,6 +79,7 @@ def worker_config(
     config.model_config = SimpleNamespace(
         dtype=torch.bfloat16,
         hf_config=SimpleNamespace(model_type="sdsa"),
+        hf_text_config=SimpleNamespace(),  # no GDP layers: LBHNC
         is_mm_prefix_lm=False,
         max_model_len=max_model_len,
         multimodal_config=None,

@@ -686,10 +686,11 @@ GROUP_UNION_MASKS_KERNEL = GroupUnionMasksKernel()
 class SdsaPrefillPlan:
     """Tile layout for one scheduler step; `run` is called once per layer.
     `block_table` holds the planned requests' pages of PAGE tokens in order,
-    which locate both the indexer's keys and the core's K/V. `core` is the
-    step's core attention for layers of `heads` heads. The step's query rows
-    are its `first_row` decode rows, then the tiles' rows; `query_slots` maps
-    the step's query tokens to them."""
+    which locate the indexer's keys and, unless block-outer (`core_pages`),
+    the core's K/V; they are rows `table_rows` of the step's block tables.
+    `core` is the step's core attention for layers of `heads` heads. The
+    step's query rows are its `first_row` decode rows, then the tiles' rows;
+    `query_slots` maps the step's query tokens to them."""
 
     def __init__(
         self,
@@ -699,6 +700,7 @@ class SdsaPrefillPlan:
         context_lens: tuple[int, ...],
         seq_lens: torch.Tensor,
         block_table: torch.Tensor,
+        table_rows: slice,
         sample_offsets: torch.Tensor,
         heads: int,
         config: SdsaConfig,
@@ -706,6 +708,7 @@ class SdsaPrefillPlan:
     ) -> None:
         num_requests = len(query_lens)
         self.block_table = block_table
+        self.table_rows = table_rows
         self.config = config
         self.query_lens, self.context_lens = query_lens, context_lens
         device = block_table.device
@@ -796,6 +799,13 @@ class SdsaPrefillPlan:
         # layer (SdsaAttentionImpl).
         self.nvfp4_launches: list | None = None
 
+    def core_pages(self, core_table: torch.Tensor | None) -> torch.Tensor:
+        """The planned requests' core K/V pages: their rows of the core's own
+        block table `core_table` (block-outer), else the indexer's pages."""
+        if core_table is None:
+            return self.block_table
+        return core_table[self.table_rows]
+
     def run(
         self,
         query: torch.Tensor,
@@ -807,6 +817,7 @@ class SdsaPrefillPlan:
         valid_counts: torch.Tensor,
         mask: torch.Tensor,
         topk_workspace: torch.Tensor,
+        core_table: torch.Tensor | None = None,
     ) -> None:
         """Select each row's Top-K keys, given the query in tiled rows (row r
         is query query_rows[r]) and the keys, both in the config's indexer
@@ -820,6 +831,7 @@ class SdsaPrefillPlan:
         per-token cores take no masks: a token's union is its Top-K keys'
         slots (key positions if keep_positions), in Top-K order, -1 last.
         `topk_workspace` is gvr_2's zeroed scratch, shared with the decode rows.
+        `core_table` is the core's own block table, if block-outer (`core_pages`).
 
         Initial and cached prefill are one pipeline: cached context is just
         more keys before the row's causal end. The step's threshold sample is
@@ -829,6 +841,7 @@ class SdsaPrefillPlan:
         from flashinfer.token_sparse import group_union_masks
 
         tiles = self.tiles
+        core_pages = self.core_pages(core_table)
         num_tiles = len(tiles.tile_requests)
         if self.arena is None:  # every layer of the step reuses the views
             layout = _arena_layout(
@@ -908,7 +921,7 @@ class SdsaPrefillPlan:
                     positions,
                     self.query_rows[rows],
                     self.union_requests[rows],
-                    self.block_table,
+                    core_pages,
                     self.unions,
                     valid_counts,
                     keep_positions=self.keep_positions,
@@ -921,7 +934,7 @@ class SdsaPrefillPlan:
                 self.query_rows[rows],
                 self.group_batches[groups],
                 self.union_requests[groups],
-                self.block_table,
+                core_pages,
                 union=self.unions,
                 union_sizes=valid_counts,
                 mask=mask,

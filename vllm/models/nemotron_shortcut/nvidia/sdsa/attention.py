@@ -23,9 +23,10 @@ from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.models.common.ops.sequence_parallel import sp_all_gather
 from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import (
     SDSA_CORE_HEAD_SIZE,
-    SdsaAttentionBackend,
     SdsaIndexerBackend,
     SdsaIndexerMetadata,
+    SdsaPagesMetadata,
+    sdsa_attention_backend,
 )
 from vllm.models.nemotron_shortcut.nvidia.sdsa.flashinfer_ops import check_requirements
 from vllm.models.nemotron_shortcut.nvidia.sdsa.kv_cache_grouping import (
@@ -243,7 +244,7 @@ class SdsaAttention(nn.Module):
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}{SDSA_CORE_SUFFIX}",
-            attn_backend=SdsaAttentionBackend,
+            attn_backend=sdsa_attention_backend(vllm_config),
             topk_indices_buffer=self.topk_indices,
             valid_counts_buffer=self.valid_counts,
             indexer_name=indexer_cache_name,
@@ -352,7 +353,8 @@ class SdsaAttention(nn.Module):
         assert isinstance(attn_metadata, dict)
         metadata = attn_metadata[self.indexer_cache.prefix]
         assert isinstance(metadata, SdsaIndexerMetadata)
-        # The indexer cache and the core share one block table and slot mapping.
+        # The indexer cache and the core share one KV cache group. Block-outer,
+        # each has its own pages, so its own block table and kernel-page slots.
         block_table = metadata.block_table
         num_decodes, rows_per_decode = metadata.num_decodes, metadata.decode_rows
         num_decode_rows, prefill = num_decodes * rows_per_decode, metadata.prefill
@@ -362,10 +364,8 @@ class SdsaAttention(nn.Module):
         key_cache, key_scales = indexer_pages(
             self.indexer_cache.kv_cache, self.sdsa_config.indexer_dtype
         )
-        slot_mapping = get_forward_context().slot_mapping
-        assert isinstance(slot_mapping, dict)
         num_keys = metadata.num_actual_tokens
-        slots = slot_mapping[self.indexer_cache.prefix][:num_keys]
+        slots = metadata.slot_mapping[:num_keys]  # this cache's own
         query_slots = metadata.query_slots  # the query tokens' rows
         query = query[: len(query_slots)]
         num_query_rows = num_decode_rows
@@ -444,6 +444,11 @@ class SdsaAttention(nn.Module):
                 gathered = sp_all_gather(own.view(torch.float32))[:num_decode_rows]
                 self.topk_indices[:num_decode_rows] = gathered.view(torch.int32)
         if prefill is not None:
+            core_table = None  # block-outer, the core's own pages
+            if metadata.block_outer:
+                core = attn_metadata[self.core.layer_name]
+                assert isinstance(core, SdsaPagesMetadata) and core.block_outer
+                core_table = core.block_table
             prefill.run(
                 packed_query[num_decode_rows:],
                 _rows(query_scales, slice(num_decode_rows, None)),
@@ -453,6 +458,7 @@ class SdsaAttention(nn.Module):
                 valid_counts=self.valid_counts,
                 mask=self.mask,
                 topk_workspace=topk_workspace,
+                core_table=core_table,
             )
 
     def _fused_decode(

@@ -380,6 +380,7 @@ def test_no_attn_metadata_layers_keep_their_layout_without_builders(monkeypatch)
             get_supported_kernel_block_sizes=lambda _spec=None: kernel_block_sizes,
             get_supported_kernel_block_sizes_for_layers=lambda *_: kernel_block_sizes,
             get_builder_cls=lambda: Builder,
+            writes_kernel_block_slots=False,
         )
 
     target = backend("Target", [MultipleOf(16)], AttentionCGSupport.ALWAYS, False)
@@ -1280,7 +1281,11 @@ _VLLM_CONFIG = SimpleNamespace(
 
 
 def _packed_group(
-    tokens_per_state, row_bytes, supported_sizes, spec_cls=MLAAttentionSpec
+    tokens_per_state,
+    row_bytes,
+    supported_sizes,
+    spec_cls=MLAAttentionSpec,
+    writes_kernel_block_slots=False,
 ):
     spec = spec_cls(
         block_size=1024,
@@ -1296,6 +1301,7 @@ def _packed_group(
         get_supported_kernel_block_sizes_for_layers=lambda *_: supported_sizes,
         get_name=lambda: "FAKE",
         customize_spec=lambda spec: spec,
+        writes_kernel_block_slots=writes_kernel_block_slots,
     )
     return AttentionGroup(backend, ["layer.0"], spec, 0)
 
@@ -1356,6 +1362,7 @@ class _DraftAwareBackend:
 
     get_builder_cls = staticmethod(lambda: _TableBuilder)
     get_name = staticmethod(lambda: "DRAFT_AWARE")
+    writes_kernel_block_slots = False
 
 
 def test_kernel_block_sizes_follow_each_groups_layers():
@@ -1423,6 +1430,43 @@ def test_packed_token_cache_without_slot_mapping_is_split():
     assert group.get_metadata_builder().kv_cache_spec.block_size == 64
     second_block = pages[table[0, 16:], 0].flatten(0, 1)
     assert torch.equal(second_block, manager[2, 0])
+
+
+def test_packed_token_cache_written_at_kernel_block_slots_is_split():
+    """A packed token cache whose backend writes kernel-block slots is split: a
+    token's kernel slot, from the kernel block table or mapped from its manager
+    slot b * block_size + o, addresses the row the manager slot does."""
+    row, stride_rows = 8, 20 * 64  # other layers' pages sit between blocks
+    group = _packed_group(1, row, [64], writes_kernel_block_slots=True)
+    group.create_metadata_builders(
+        _VLLM_CONFIG,
+        "cpu",
+        kernel_block_size=1024,
+        kv_cache_group=_kv_cache_group(group),
+    )
+    backing = torch.arange(3 * stride_rows).repeat_interleave(row)
+    manager = backing.view(3, 1, stride_rows, row)[:, :, :1024]
+    pages = map_kv_caches_to_kernel_blocks({"layer.0": manager}, [group])["layer.0"]
+    assert group.kernel_block_stride == 20
+    # The pool ends with the last block's last kernel page, inside the buffer.
+    assert pages.shape == (2 * 20 + 16, 1, 64, row)
+    end = pages.storage_offset() + (pages.shape[0] - 1) * pages.stride(0)
+    assert end + 64 * row <= backing.numel()
+    metadata = create_common_attn_metadata(BatchSpec([2048], [1]), 1024, "cpu")
+    metadata.block_table_tensor = torch.tensor([[2, 0]], dtype=torch.int32)
+    table = group.build_metadata(metadata)
+    blocks = metadata.block_table_tensor[0]
+    positions = (0, 700, 1023, 1024, 2047)
+    manager_slots = torch.tensor(
+        [int(blocks[p // 1024]) * 1024 + p % 1024 for p in positions] + [-1]
+    )
+    mapped = group.map_to_kernel_slots(manager_slots)
+    assert mapped[-1] == -1
+    for position, mapped_slot in zip(positions, mapped.tolist()):
+        block, offset = blocks[position // 1024], position % 1024
+        slot = int(table[0, position // 64]) * 64 + position % 64
+        assert mapped_slot == slot
+        assert torch.equal(pages[slot // 64, 0, slot % 64], manager[block, 0, offset])
 
 
 def test_packed_token_cache_cannot_be_split():
