@@ -340,7 +340,11 @@ Two stages are configurable:
   `lplb`, `ultraep`) with an optional shared-expert policy (`+waterfill`), e.g. `lplb+waterfill`.
   `waterfill` dispatches the shared expert through the expert-parallel all-to-all so that it can be
   assigned to the least-loaded rank; this widens the expert space by one slot per rank and can be
-  enabled on its own with `VLLM_FUSE_SHARED_EXPERTS=1`. L2 routing is skipped automatically when
+  enabled on its own with `VLLM_FUSE_SHARED_EXPERTS=1`. EvenMoE reads two options for it from the
+  environment: `WATERFILL_LOAD_VIEW` (`global` by default) balances against every rank's load,
+  gathered with one EP all-reduce per MoE layer on every forward, while `local` routes from this
+  rank's own load without a collective; `WATERFILL_CANDIDATES` (`routed` by default, or `all`)
+  limits which ranks may take a token's shared expert. L2 routing is skipped automatically when
   there are no redundant experts, where it could only reproduce the built-in choice, and when a
   policy's layout preconditions cannot hold on the configured EP group (`ultraep` needs the redundant
   experts and the logical experts to split evenly across the EP ranks), or when the expression requires
