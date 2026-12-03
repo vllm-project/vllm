@@ -24,6 +24,9 @@ GET_META_MSG = b"get_meta_msg"
 # Sent worker-to-worker over NIXL: D worker -> P worker, encoded as
 # PUSH_REG_NOTIF_PREFIX + msgpack(registration_data).
 PUSH_REG_NOTIF_PREFIX = b"PUSH_REG:"
+
+# Lease renewal notification, D worker -> P worker: HB_NOTIF_PREFIX + "req1,req2".
+HB_NOTIF_PREFIX = "HB:"
 #
 # NIXL Connector Version
 #
@@ -48,11 +51,18 @@ PUSH_REG_NOTIF_PREFIX = b"PUSH_REG:"
 #  10: Add dense virtual transfer pages for compressed MLA caches
 #  11: Add per-region transfer geometry and memory types to NixlAgentMetadata
 #  12: Add per-region member names for PP push
+#  13: Add packed-member layouts and order-independent packed-push backend hashes
+#  14: Add Qwen3.8-Flash-Next PLE page length - #59997
+#  15: Add remote_registration_generation to kv_transfer_params
+#  16: Pair regions by the layers both sides hold: every peer advertises
+#      region_members and the cache group of each layer
+#  17: Export remote_blocks_expiry_time for P blocks too, plus
+#      remote_lease_extension; the consumer gates every remote read on it
 #
-NIXL_CONNECTOR_VERSION: int = 12
+NIXL_CONNECTOR_VERSION: int = 17
 
 
-@dataclass
+@dataclass(slots=True)
 class NixlAgentMetadata:
     engine_id: str
     agent_metadata: bytes
@@ -72,14 +82,19 @@ class NixlAgentMetadata:
     region_mem_types: list[str] | None = None
     dcp_size: int = 1
     pcp_size: int = 1
+    # Page length of the PLE short-conv state (None when the model has none).
+    ple_block_len: int | None = None
     # Layer names sharing each advertised region, in region order.
     region_members: list[list[str]] = field(default_factory=list)
+    # Cache group of each layer in region_members.
+    layer_group_ids: dict[str, int] = field(default_factory=dict)
+    # Packed member -> (byte offset in its region's block, bytes per page).
+    packed_member_layouts: dict[str, tuple[int, int]] = field(default_factory=dict)
 
 
 @dataclass
 class NixlHandshakePayload(KVConnectorHandshakeMetadata):
-    """
-    Wrapper for NIXL handshake sent over the wire.
+    """Wrapper for NIXL handshake sent over the wire.
 
     Enables two-phase decoding for graceful compatibility checking:
     1. Decode NixlHandshakePayload to get compatibility_hash
@@ -99,7 +114,7 @@ def _get_speculative_compatibility_factors(
 ) -> dict[str, Any] | None:
     """Return NIXL compatibility factors for hidden-state-based speculators."""
     speculative_config = vllm_config.speculative_config
-    if speculative_config is None or not speculative_config.use_eagle():
+    if speculative_config is None or not speculative_config.uses_target_hidden_states:
         return None
 
     draft_model_config = speculative_config.draft_model_config
@@ -129,7 +144,6 @@ def _get_speculative_compatibility_factors(
         "model": draft_model_config.model,
         "revision": draft_model_config.revision,
         "code_revision": draft_model_config.code_revision,
-        "parallel_drafting": speculative_config.parallel_drafting,
         "kv_cache_dtype": str(kv_cache_dtype),
         "auxiliary_layer_ids": (
             tuple(auxiliary_layer_ids) if auxiliary_layer_ids is not None else None
@@ -142,8 +156,7 @@ def compute_nixl_compatibility_hash(
     attn_backend_name: str,
     transfer_mode: str = "pull",
 ) -> str:
-    """
-    Compute compatibility hash for NIXL KV transfer.
+    """Compute compatibility hash for NIXL KV transfer.
 
     Hash only the factors that affect whether two NIXL instances can
     successfully transfer KV cache data.
@@ -155,6 +168,7 @@ def compute_nixl_compatibility_hash(
     - Attention backend
     - EAGLE/MTP configuration that affects transferred state
     - Transfer mode (push vs pull)
+    - Push mode: the Mamba checkpoint backoff, when enabled
 
     The transfer mode is included because the push (WRITE) and pull (READ)
     connectors use incompatible transfer protocols; a push connector and a
@@ -169,6 +183,7 @@ def compute_nixl_compatibility_hash(
 
     Returns:
         SHA-256 hex digest
+
     """
     from vllm import __version__ as vllm_version
     from vllm.config.utils import hash_factors
@@ -195,6 +210,16 @@ def compute_nixl_compatibility_hash(
         # push (WRITE) and pull (READ) connectors are protocol-incompatible
         "transfer_mode": transfer_mode,
     }
+    # Push mode registers the decoder's blocks at the cut it mirrors before the
+    # prefiller computes, so both must agree on the Mamba checkpoint backoff
+    # (pull mode follows the prefiller's count). Off, the hash is unchanged.
+    kv_transfer_config = vllm_config.kv_transfer_config
+    if (
+        transfer_mode == "push"
+        and kv_transfer_config is not None
+        and kv_transfer_config.get_from_extra_config("mamba_checkpoint_backoff", False)
+    ):
+        factors["mamba_checkpoint_backoff"] = True
 
     compat_hash = hash_factors(factors)
     logger.debug(
@@ -210,7 +235,7 @@ def compute_nixl_compatibility_hash(
     return compat_hash
 
 
-@dataclass
+@dataclass(slots=True)
 class HeartbeatInfo:
     """Heartbeat data for a single remote engine, sent from D worker to P."""
 
@@ -220,9 +245,12 @@ class HeartbeatInfo:
     tp_size: int
     dcp_size: int = 1
     pp_size: int = 1
+    # remote req id -> (exported lease deadline, seconds per renewal), when the
+    # remote exports both; used to model the lease (`_record_heartbeat_sent`).
+    leases: dict[ReqId, tuple[float, int]] = field(default_factory=dict)
 
 
-@dataclass
+@dataclass(slots=True)
 class RemoteMeta:
     block_ids: BlockIds
     host: str
@@ -230,9 +258,12 @@ class RemoteMeta:
     engine_id: str
     request_id: str
     blocks_expiry_time: float | None = None
+    num_tokens: int | None = None
+    # Bumped each time the remote publishes a changed KV cache registration.
+    registration_generation: int = 0
 
 
-@dataclass
+@dataclass(slots=True)
 class ReqMeta:
     local_block_ids: BlockIds
     # To be used when logical block size does not match the kernel block size
@@ -252,6 +283,12 @@ class ReqMeta:
     # True only when the scheduler parked the request in WAITING_FOR_REMOTE_KVS
     # and expects it in finished_recving; notify-only recvs must not be reported.
     awaiting_kvs: bool = False
+    # Worker-only, per-region physical pages to zero after a successful pull.
+    # None selects group-based completion; empty lists mean no zeroing.
+    region_blocks_to_zero: BlockIds | None = None
+    # Worker-only, per-group range of the remote-sized sub-blocks of each local
+    # group a pull covers. None derives it from the block counts.
+    covered_sub_blocks: list[range] | None = None
 
 
 class NixlConnectorMetadata(KVConnectorMetadata):
@@ -326,5 +363,9 @@ class NixlConnectorMetadata(KVConnectorMetadata):
             host=kv_transfer_params["remote_host"],
             port=kv_transfer_params["remote_port"],
             blocks_expiry_time=kv_transfer_params.get("remote_blocks_expiry_time"),
+            num_tokens=kv_transfer_params.get("remote_num_tokens"),
+            registration_generation=kv_transfer_params.get(
+                "remote_registration_generation", 0
+            ),
         )
         self.reqs_to_recv[request_id] = req

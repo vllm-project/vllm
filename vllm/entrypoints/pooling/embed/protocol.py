@@ -14,11 +14,19 @@ from typing import Annotated, Any, Literal, TypeAlias
 
 import numpy as np
 import pybase64 as base64
-from pydantic import BaseModel, BeforeValidator, Field, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    Field,
+    ValidationError,
+    ValidatorFunctionWrapHandler,
+    WrapValidator,
+    model_validator,
+)
 
 from vllm import PoolingParams
-from vllm.entrypoints.chat_utils import ChatCompletionMessageParam
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
+from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.utils import random_uuid
 
 from ..base.protocol import (
@@ -27,6 +35,7 @@ from ..base.protocol import (
     CompletionRequestMixin,
     EmbeddingTokenizeParamsMixin,
     EmbedRequestMixin,
+    MultimodalRequestMixin,
     PoolingBasicRequestMixin,
     reject_removed_pooling_parameters,
 )
@@ -90,8 +99,8 @@ class EmbeddingBatchChatRequest(
 ):
     """OpenAI embeddings request with batched top-level chat conversations.
 
-    Mirrors ``BatchChatCompletionRequest`` by keeping batched conversations in
-    ``messages`` instead of introducing a separate batch-specific field.
+    Mirrors `BatchChatCompletionRequest` by keeping batched conversations in
+    `messages` instead of introducing a separate batch-specific field.
     """
 
     messages: Sequence[
@@ -109,7 +118,7 @@ class EmbeddingBatchChatRequest(
 class EmbeddingChatInputRequest(
     EmbeddingChatRequest,
 ):
-    """OpenAI embeddings request with one chat conversation in ``input``."""
+    """OpenAI embeddings request with one chat conversation in `input`."""
 
     input: list[ChatCompletionMessageParam]
 
@@ -132,7 +141,7 @@ class EmbeddingChatInputRequest(
 
 
 class EmbeddingBatchChatInputRequest(EmbeddingBatchChatRequest):
-    """OpenAI embeddings request with batched chat conversations in ``input``."""
+    """OpenAI embeddings request with batched chat conversations in `input`."""
 
     input: Sequence[
         Annotated[list[ChatCompletionMessageParam], Field(min_length=1)]
@@ -156,12 +165,36 @@ class EmbeddingBatchChatInputRequest(EmbeddingBatchChatRequest):
         return normalized
 
 
+_CHAT_ONLY_FIELDS = frozenset(EmbeddingChatRequest.model_fields).difference(
+    EmbeddingCompletionRequest.model_fields
+)
+
+
+def _validate_embedding_request(data: Any, handler: ValidatorFunctionWrapHandler):
+    # Smart-mode union validation tries every member, and the chat members are
+    # slow to reject plain inputs, so try the completion request first when no
+    # chat member could accept the body.
+    if (
+        isinstance(data, dict)
+        and "input" in data
+        and _CHAT_ONLY_FIELDS.isdisjoint(data)
+        and not _is_chat_messages(data["input"])
+        and not _is_batched_chat_messages(data["input"])
+    ):
+        try:
+            return EmbeddingCompletionRequest.model_validate(data)
+        except ValidationError:
+            pass
+    return handler(data)
+
+
 EmbeddingRequest: TypeAlias = Annotated[
     EmbeddingCompletionRequest
     | EmbeddingChatRequest
     | EmbeddingBatchChatRequest
     | EmbeddingChatInputRequest
     | EmbeddingBatchChatInputRequest,
+    WrapValidator(_validate_embedding_request),
     BeforeValidator(reject_removed_pooling_parameters),
 ]
 
@@ -226,8 +259,28 @@ class CohereEmbedInput(BaseModel):
     content: list[CohereEmbedContent]
 
 
-class CohereEmbedRequest(BaseModel):
+class CohereEmbedRequest(MultimodalRequestMixin):
     model: str | None = None
+    user: str | None = None
+    request_id: str = Field(
+        default_factory=random_uuid,
+        description=(
+            "The request_id related to this request. If the caller does "
+            "not set it, a random_uuid will be generated. This id is used "
+            "through out the inference process and return in response."
+        ),
+    )
+    priority: int = Field(
+        default=0,
+        ge=-(2**63),
+        le=2**63 - 1,
+        description=(
+            "The priority of the request (lower means earlier handling; "
+            "default: 0). Any priority other than 0 will raise an error "
+            "if the served model does not use priority scheduling."
+        ),
+    )
+
     input_type: str | None = None
     texts: list[str] | None = None
     images: list[str] | None = None
@@ -236,7 +289,6 @@ class CohereEmbedRequest(BaseModel):
     embedding_types: list[CohereEmbeddingType] | None = None
     truncate: CohereTruncate = "END"
     max_tokens: int | None = None
-    priority: int = Field(default=0, ge=-(2**63), le=2**63 - 1)
 
     @model_validator(mode="after")
     def validate_input_fields(self):

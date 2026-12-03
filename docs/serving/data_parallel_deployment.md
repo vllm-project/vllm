@@ -20,6 +20,13 @@ This document focuses on online deployments (with the API server). DP + EP is al
 
 There are two distinct modes supported for online deployments - self-contained with internal load balancing, or externally per-rank process deployment and load balancing.
 
+## Coordinator startup timeout
+
+At startup, the frontend waits up to 120 seconds for the DP coordinator to report its ZMQ socket addresses. To change this limit, set `--data-parallel-coordinator-startup-timeout-seconds` on the rank 0 node, or `data-parallel-coordinator-startup-timeout-seconds` in the [serve YAML config](../configuration/serve_args.md). It applies to every online DP deployment that starts a coordinator, including non-MoE models with internal or hybrid load balancing.
+
+!!! note
+    With multi-node DP and the multiprocessing backend, each engine on a remote node waits at most 5 minutes for rank 0 to reply, and rank 0 can only reply after its coordinator has started. Raising the coordinator timeout does not extend this limit. If rank 0 needs longer, start the remote nodes later.
+
 ## Internal Load Balancing
 
 vLLM supports "self-contained" data parallel deployments that expose a single API endpoint.
@@ -125,6 +132,14 @@ vllm serve $MODEL --data-parallel-size 2 --data-parallel-rank 0 \
 vllm serve $MODEL --data-parallel-size 2 --data-parallel-rank 1 \
                   --data-parallel-address 10.99.48.128 --data-parallel-rpc-port 13345
 ```
+
+When using `--data-parallel-external-lb` with `--nnodes`, the data parallel rank
+can be inferred from `--node-rank` only when `--nnodes` is evenly divisible by
+`--data-parallel-size`. If it is not evenly divisible, automatic rank inference
+is rejected and `--data-parallel-rank` must be set explicitly. When multiple
+external-LB ranks are co-located on a node, assign each process a disjoint
+device set with `CUDA_VISIBLE_DEVICES` or `--device-ids`; devices are not
+partitioned automatically between processes.
 
 The coordinator process also runs in this scenario, co-located with the DP rank 0 engine.
 

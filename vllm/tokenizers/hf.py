@@ -6,7 +6,7 @@ import queue
 from pathlib import Path
 from typing import TypeAlias, TypeVar
 
-from transformers import AutoTokenizer, PythonBackend, TokenizersBackend
+from transformers import AutoTokenizer, BatchEncoding, PythonBackend, TokenizersBackend
 
 from vllm.transformers_utils.config import get_sentence_transformer_tokenizer_config
 
@@ -16,6 +16,20 @@ HfTokenizer: TypeAlias = PythonBackend | TokenizersBackend
 _T = TypeVar("_T", bound=TokenizerLike)
 
 
+def encode_with_special_tokens_mask(
+    tokenizer: TokenizerLike, text: str, **kwargs
+) -> BatchEncoding:
+    """Encode text with a best-effort mask of tokenizer-added special tokens."""
+    kwargs["return_special_tokens_mask"] = True
+    try:
+        return tokenizer(text, **kwargs)
+    except (TypeError, NotImplementedError):
+        kwargs.pop("return_special_tokens_mask")
+        encoding = copy.copy(tokenizer(text, **kwargs))
+        encoding.pop("special_tokens_mask", None)
+        return encoding
+
+
 class ThreadSafeHFTokenizerMixin:
     """Mixin class for thread-safe HF fast tokenizers."""
 
@@ -23,15 +37,14 @@ class ThreadSafeHFTokenizerMixin:
 
 
 def maybe_make_thread_pool(tokenizer: _T, copies: int = 1):
-    """
-    If `tokenizer` is a `TokenizersBackend`, modify the tokenizer
+    """If `tokenizer` is a `TokenizersBackend`, modify the tokenizer
     in-place to make the public interface thread-safe by routing calls
     through a deep-copied tokenizer pool.
 
     Note that:
-    - Only ``TokenizerLike``'s public interface is thread-safe.
-      This doesn't include ``_tokenizer`` property nor any mutation
-      methods like ``add_special_tokens`` or ``add_tokens``.
+    - Only `TokenizerLike`'s public interface is thread-safe.
+      This doesn't include `_tokenizer` property nor any mutation
+      methods like `add_special_tokens` or `add_tokens`.
     - Adjacent method calls could happen on different deep copies.
     """
     if not isinstance(tokenizer, TokenizersBackend) or isinstance(
@@ -105,8 +118,7 @@ def maybe_make_thread_pool(tokenizer: _T, copies: int = 1):
 
 
 def get_cached_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
-    """
-    By default, transformers will recompute multiple tokenizer properties
+    """By default, transformers will recompute multiple tokenizer properties
     each time they are called, leading to a significant slowdown.
     This proxy caches these properties for faster access.
     """
@@ -126,10 +138,11 @@ def get_cached_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
     # Some tokenizers (e.g., QwenTokenizer) have special tokens that
     # are added and included in the implementation of the vocab_size
     # property, but not in get_vocab(); if there is an implementation
-    # of vocab size, we should take the greater value.
+    # of vocab size, we should take the greater value. vocab_size is a
+    # count, so the largest id it implies is vocab_size - 1.
     if hasattr(tokenizer, "vocab_size"):
         with contextlib.suppress(NotImplementedError):
-            max_token_id = max(max_token_id, tokenizer.vocab_size)
+            max_token_id = max(max_token_id, tokenizer.vocab_size - 1)
 
     class CachedTokenizer(tokenizer.__class__):  # type: ignore
         @property

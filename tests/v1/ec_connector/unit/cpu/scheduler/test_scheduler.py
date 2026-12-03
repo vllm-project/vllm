@@ -4,14 +4,18 @@ import uuid
 
 import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
+from vllm.config.ec_events import ECEventsConfig
 from vllm.config.ec_transfer import ECRole
+from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUWorkerMetadata,
 )
+from vllm.distributed.ec_transfer.ec_connector.cpu.connector import ECCPUConnector
 from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
+from vllm.distributed.ec_transfer.ec_events import ECRemoved, ECStored
 
 _N = 16
 _BS = 64
@@ -22,12 +26,16 @@ class _Pos:
         self.offset = offset
         self.length = length
 
+    def get_num_embeds(self):
+        return self.length
+
 
 class _Feature:
     def __init__(self, mm_hash, length=1, identifier=None):
         self.mm_hash = mm_hash
         self.identifier = identifier if identifier is not None else mm_hash
         self.mm_position = _Pos(0, length)
+        self.modality = "image"
 
 
 class _Request:
@@ -80,7 +88,7 @@ def _make_scheduler(
 
 def _load_ids(meta) -> list[int]:
     """Transfer ids the scheduler dispatched in this step's metadata."""
-    return [transfer_id for transfer_id, _ in meta.loads.values()]
+    return [transfer_id for transfer_id, _, _ in meta.loads.values()]
 
 
 def _load_blocks(meta, mm_hash: str) -> list[int]:
@@ -90,7 +98,7 @@ def _load_blocks(meta, mm_hash: str) -> list[int]:
 
 def _seed_cached(s: ECCPUScheduler, mm_hash: str, n_blocks: int):
     """Pre-populate a ready cache entry backed by real blocks."""
-    s._cache.alloc(mm_hash, n_blocks)
+    s._cache.alloc(mm_hash, n_blocks, (n_blocks, _BS // s._dtype.itemsize))
     s._cache.mark_ready(mm_hash)
 
 
@@ -164,6 +172,40 @@ def test_cpu_region_fifo_eviction(monkeypatch):
     s.build_connector_meta(scheduler_output=None)
     assert s.has_cache_item("A") is False  # evicted
     assert s.has_cache_item("B") is True
+
+
+def test_events_follow_save_completion_and_eviction(monkeypatch):
+    # Go through the connector: the engine scheduler drains its take_events().
+    region = ECSharedRegion(
+        engine_id=str(uuid.uuid4()), num_blocks=1, block_size_bytes=_BS
+    )
+    monkeypatch.setattr(sched_mod, "create_ec_shared_region", lambda cfg: region)
+    s = ECCPUConnector(
+        create_ec_vllm_config(
+            ec_events_config=ECEventsConfig(enable_ec_cache_events=True)
+        ),
+        ECConnectorRole.SCHEDULER,
+    )
+    s.update_state_after_alloc(_Request([_Feature("A", length=1)]), 0)
+    s.build_connector_meta(scheduler_output=None)
+    # The save is not loadable until the worker confirms the copy.
+    assert s.take_events() == []
+    s.update_connector_output(_WorkerOutput(saves=["A"]))
+    assert s.take_events() == [ECStored(["A"], "CPU")]
+
+    s.update_state_after_alloc(_Request([_Feature("B", length=1)]), 0)
+    s.build_connector_meta(scheduler_output=None)
+    assert s.take_events() == [ECRemoved(["A"], "CPU")]
+    s.shutdown()
+
+
+def test_events_disabled_without_config(monkeypatch):
+    s = _make_scheduler(monkeypatch, num_blocks=1)
+    s.update_state_after_alloc(_Request([_Feature("A", length=1)]), 0)
+    s.build_connector_meta(scheduler_output=None)
+    s.update_connector_output(_WorkerOutput(saves=["A"]))
+    assert s.take_events() == []
+    s.shutdown()
 
 
 def test_multiple_mm_items_per_request(monkeypatch):
