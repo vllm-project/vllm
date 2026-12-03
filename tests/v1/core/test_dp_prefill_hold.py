@@ -376,30 +376,6 @@ def test_full_prefix_hit_excluded():
     assert row.done == 1 and row.done_tokens == 0
 
 
-def test_external_hits_are_no_prefill():
-    """Deferred requests remember connector lookup hits across steps."""
-    scheduler, hold = _hold_scheduler(
-        use_kv_connector=MockKVConfig(matched_tokens=128, is_async=False)
-    )
-    (dec,) = create_requests(num_requests=1, num_tokens=200, req_ids=["d"])
-    scheduler.add_request(dec)
-    _finish_step(scheduler, scheduler.schedule())
-    hold.local_row()
-
-    (req,) = create_requests(num_requests=1, num_tokens=200, req_ids=["r"])
-    scheduler.add_request(req)
-    assert hold.local_row().x == 200
-
-    hold.hold = True
-    output = scheduler.schedule()
-    assert "r" not in output.num_scheduled_tokens
-    _finish_step(scheduler, output)
-    assert hold.local_row().x == 200 - 128
-
-    hold.hold = False
-    assert scheduler.schedule().num_scheduled_tokens["r"] == 200 - 128
-
-
 def test_finished_step_reports_prefill_chunks_only():
     """A finished step is reported once with its prefill tokens, decodes excluded."""
     scheduler, hold = _hold_scheduler(

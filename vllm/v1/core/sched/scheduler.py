@@ -58,6 +58,7 @@ from vllm.v1.core.sched.output import (
     SchedulerOutput,
 )
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
+from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
 from vllm.v1.core.sched.request_queue import (
     RequestQueue,
     SchedulingPolicy,
@@ -102,9 +103,6 @@ logger = init_logger(__name__)
 
 
 class Scheduler(SchedulerInterface):
-    # Cross-DP prefill hold; replaces `throttle_prefills` when set. A class
-    # default, so schedulers built without `__init__` (as tests do) have it.
-    prefill_hold: PrefillHold | None = None
     _encoder_cache_epoch: int = 0
 
     def __init__(
@@ -435,8 +433,13 @@ class Scheduler(SchedulerInterface):
         self.prefill_capacity_bound = False
         # Whether the last release stopped for lack of KV blocks, or preempted.
         self.prefill_kv_stopped = False
-        if self.scheduler_config.enable_prefill_hold:
-            self.prefill_hold = PrefillHold(self)
+        # Shared by the scheduling policies that size decisions from the
+        # prefill backlog.
+        self.prefill_estimator = WaitingPrefillEstimator(self.kv_cache_manager)
+        # Cross-DP prefill hold; replaces `throttle_prefills` when set.
+        self.prefill_hold = (
+            PrefillHold(self) if self.scheduler_config.enable_prefill_hold else None
+        )
         self.scheduler_reserve_full_isl = (
             self.scheduler_config.scheduler_reserve_full_isl
         )
@@ -1291,9 +1294,6 @@ class Scheduler(SchedulerInterface):
                         connector_prefix_cache_hits = 0
                         num_computed_tokens = 0
                         load_kv_async = False
-
-                    if self.prefill_hold is not None:
-                        self.prefill_hold.on_lookup(request, num_computed_tokens)
 
                     # Computed tokens after the replay rewind applied later by
                     # _mark_prefix_replay; must match its calculation.

@@ -492,33 +492,24 @@ class PrefillHold:
         self.hold = False
 
         self._last_sync: float | None = None
-        self._cached_tokens: dict[str, int] = {}
         # `(output, prefill_tokens)` of scheduled steps awaiting their output,
         # and the prefill tokens of the last finished step not yet reported.
         self._pending: deque[tuple[SchedulerOutput, int]] = deque()
         self._done_tokens: int | None = None
 
-    def on_lookup(self, request: "Request", num_computed_tokens: int) -> None:
-        """Records the prefix hit (local + external) looked up by the scheduler."""
-        self._cached_tokens[request.request_id] = num_computed_tokens
-
     def on_scheduled(
         self, output: "SchedulerOutput", requests: Mapping[str, "Request"]
     ) -> None:
-        """Records a scheduled step's prefill tokens and trims cached hits.
+        """Records a scheduled step's prefill tokens.
 
         Must run before the scheduler advances `num_computed_tokens`, so that
         `is_prefill_chunk` reflects the pre-step state.
         """
-        if output.preempted_req_ids:
-            for req_id in output.preempted_req_ids:
-                self._cached_tokens.pop(req_id, None)
         if output.total_num_scheduled_tokens == 0:
             return
         num_scheduled = output.num_scheduled_tokens
         tokens = 0
         for new in output.scheduled_new_reqs:
-            self._cached_tokens.pop(new.req_id, None)
             # A full prefix hit has 1 token left and is never held.
             if num_scheduled[new.req_id] > 1:
                 tokens += num_scheduled[new.req_id]
@@ -555,12 +546,6 @@ class PrefillHold:
             r for r in sched._inflight_prefills if r.status == RequestStatus.RUNNING
         ]
         num_running, num_waiting = sched.get_request_counts()
-        if len(self._cached_tokens) > 2 * num_waiting + 256:
-            self._cached_tokens = {
-                r.request_id: self._cached_tokens[r.request_id]
-                for r in self._startable_waiting()
-                if r.request_id in self._cached_tokens
-            }
         decodes = float(max(0, len(sched.running) - len(chunks)))
         if not chunks and next(self._startable_waiting(), None) is None:
             return _RankRow(done, period, done_tokens, 0.0, 0.0, decodes, 0.0)
@@ -582,14 +567,13 @@ class PrefillHold:
         )
 
     def _prefill_queue(self, chunks: list["Request"]) -> Iterator[int]:
-        """Yield queued requests' uncached tokens in admission order."""
+        """Yield queued requests' tokens left to prefill in admission order."""
         for req in sorted(chunks, key=lambda r: r.arrival_time):
             remaining = req.num_tokens - req.num_computed_tokens
             if remaining > 0:
                 yield remaining
         sched = self._scheduler
-        cached_tokens = self._cached_tokens
-        probe = sched.kv_cache_manager.get_num_cached_tokens
+        num_prefill_tokens = sched.prefill_estimator.num_prefill_tokens
         # Free KV blocks if the last release stopped for lack of them.
         free = (
             sched.kv_cache_manager.block_pool.get_num_free_blocks()
@@ -604,16 +588,14 @@ class PrefillHold:
             slots -= 1
             if slots < 0:
                 return
-            cached = req.num_computed_tokens or cached_tokens.get(req.request_id)
-            if cached is None:
-                cached = cached_tokens[req.request_id] = probe(req)
+            remaining = num_prefill_tokens(req)
             if free is not None:
-                free -= self._num_blocks_to_admit(req, cached)
+                free -= self._num_blocks_to_admit(req, req.num_tokens - remaining)
                 if free < 0:
                     return
             # Full prefix hits leave 1 token, which the scheduler never defers.
-            if req.num_tokens - cached > 1:
-                yield req.num_tokens - cached
+            if remaining > 1:
+                yield remaining
 
     def _startable_waiting(self) -> Iterator["Request"]:
         """Waiting requests that can start now, in the order `schedule` admits
