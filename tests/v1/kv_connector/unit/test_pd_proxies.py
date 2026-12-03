@@ -9,6 +9,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from fastapi import FastAPI
 
 pytestmark = pytest.mark.cpu_test
 
@@ -90,3 +91,36 @@ async def test_multiturn_proxy(prompt_token_ids):
         "kv_transfer_params": _with_ids(p_kv, prompt_token_ids),
         "stream": True,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prefill_response,prompt_token_ids",
+    [
+        (json.dumps({"prompt_token_ids": IDS}), IDS),
+        (f"data: {json.dumps({'prompt_token_ids': IDS})}\n\ndata: [DONE]\n\n", IDS),
+        (json.dumps({"choices": []}), None),
+    ],
+    ids=["json", "sse", "no-ids"],
+)
+async def test_demo_proxy(monkeypatch, prefill_response, prompt_token_ids):
+    proxy = runpy.run_path(str(EXAMPLES / "disagg_proxy_demo.py"))
+    demo = proxy["Proxy"](
+        ["prefill:8100"], ["decode:8200"], "m", proxy["RoundRobinSchedulingPolicy"]()
+    )
+    seen = {}
+
+    async def forward_request(url, data):
+        host = url.split("//")[1].split(":")[0]
+        seen[host] = data
+        yield prefill_response.encode() if host == "prefill" else b""
+
+    monkeypatch.setattr(demo, "forward_request", forward_request)
+    app = FastAPI()
+    app.include_router(demo.router)
+
+    await _post(app)
+
+    assert seen["prefill"]["return_token_ids"] is True
+    with_ids = {**BODY, "kv_transfer_params": {"prompt_token_ids": IDS}}
+    assert seen["decode"] == (BODY if prompt_token_ids is None else with_ids)
