@@ -20,13 +20,16 @@ namespace vllm::muse_far {
 // layout does not depend on the world size.
 constexpr int MAX_NR = 8;
 
-// Communication modes. The one-block-per-row kernels take the first three;
-// MULTI_BLOCK selects the kernels that serve each row with three blocks.
+// Communication modes. MULTI_BLOCK selects the kernels that serve each row
+// with three blocks; the one-block-per-row kernels take the others.
+// TWO_HOP_INT8 is TWO_HOP with the first hop's partials sent as INT8 with
+// per-64-value scales (the kernels see TWO_HOP; see fused_allreduce_rocm.cuh).
 enum Mode : int32_t {
   TWO_HOP = 0,
   ONE_HOP = 1,
   TWO_HOP_CHUNKED = 2,
   MULTI_BLOCK = 3,
+  TWO_HOP_INT8 = 4,
 };
 
 struct Comm {

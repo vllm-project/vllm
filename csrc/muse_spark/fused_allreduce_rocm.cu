@@ -38,7 +38,7 @@ Comm make_comm(const std::vector<int64_t>& inboxes, torch::Tensor& state,
   TORCH_CHECK(world == 4 || world == 8, "world size must be 4 or 8, got ",
               world);
   TORCH_CHECK(0 <= rank && rank < world, "rank out of range");
-  TORCH_CHECK(Mode::TWO_HOP <= mode && mode <= Mode::MULTI_BLOCK,
+  TORCH_CHECK(Mode::TWO_HOP <= mode && mode <= Mode::TWO_HOP_INT8,
               "unknown communication mode ", mode);
   TORCH_CHECK(0 < rows && rows <= max_rows, "rows must be in [1, max_rows]");
   // The kernels address an op's region with 32-bit buffer offsets.

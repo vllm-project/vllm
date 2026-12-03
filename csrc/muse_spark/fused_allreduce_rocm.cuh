@@ -180,6 +180,44 @@ __device__ __forceinline__ uint4 pack_acc(const float* acc) {
 }
 
 template <int CTRL>
+__device__ __forceinline__ float dpp(float v);
+
+// INT8 first hop (TWO_HOP_INT8): a partial row's record holds HID code bytes
+// in [-127, 127] (0x80, the empty byte, never occurs) followed by HID / 64
+// fp32 scales (positive; an empty scale has its sign bit set). Pack p (8
+// values) has its codes at p * 8 and shares the scale of its 64 values, which
+// sit in 8 consecutive lanes, at HID + (p / 8) * 4. The record fits in the
+// bf16 one, so the bf16 empty pattern resets either.
+__device__ __forceinline__ float group8_max(float v) {
+  v = fmaxf(v, dpp<0xb1>(v));
+  v = fmaxf(v, dpp<0x4e>(v));
+  return fmaxf(v, dpp<0x141>(v));  // row_half_mirror: the other quad
+}
+__device__ __forceinline__ uint2 q8_encode(uint4 v, float& s) {
+  float x[8];
+  unpack8(v, x);
+  float a = 0.f;
+  #pragma unroll
+  for (int k = 0; k < 8; ++k) a = fmaxf(a, fabsf(x[k]));
+  a = group8_max(a);
+  s = fmaxf(a * (1.0f / 127.0f), 1e-30f);
+  const float inv = 1.0f / s;
+  uint32_t w[2] = {0u, 0u};
+  #pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const int c = (int)rintf(fminf(fmaxf(__fmul_rn(x[k], inv), -127.f), 127.f));
+    w[k / 4] |= ((uint32_t)c & 0xffu) << (8 * (k % 4));
+  }
+  return make_uint2(w[0], w[1]);
+}
+__device__ __forceinline__ void q8_decode(uint2 q, float s, float* x) {
+  const uint32_t w[2] = {q.x, q.y};
+  #pragma unroll
+  for (int k = 0; k < 8; ++k)
+    x[k] = __fmul_rn((float)(int8_t)((w[k / 4] >> (8 * (k % 4))) & 0xffu), s);
+}
+
+template <int CTRL>
 __device__ __forceinline__ float dpp(float v) {
   return __builtin_bit_cast(
       float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), CTRL,
@@ -247,6 +285,29 @@ __device__ __forceinline__ void block_maxes(float (&v)[N], float* red) {
   #pragma unroll
     for (int q = 0; q < NT / 64; ++q) t = fmaxf(t, red[j * (NT / 64) + q]);
     v[j] = t;
+  }
+}
+
+template <int HID>
+__device__ __forceinline__ void q8_store(rsrc_t r, uint32_t rec, int p, uint2 q,
+                                         float s) {
+  bst_x2(r, rec + p * 8, q);
+  if ((p & 7) == 0) bst_x1(r, rec + HID + (p / 8) * 4, __float_as_uint(s));
+}
+// Waits for pack p of an INT8 record and returns its values.
+template <int HID>
+__device__ __forceinline__ void q8_poll(rsrc_t r, uint32_t rec, int p,
+                                        float* x) {
+  for (;;) {
+    asm volatile("" ::: "memory");
+    const auto q =
+        __builtin_amdgcn_raw_buffer_load_b64(r, rec + p * 8, 0, CPOL_SYS);
+    const uint32_t s = __builtin_amdgcn_raw_buffer_load_b32(
+        r, rec + HID + (p / 8) * 4, 0, CPOL_SYS);
+    if (!has_sentinel8(q[0]) && !has_sentinel8(q[1]) && !(s >> 31)) {
+      q8_decode(make_uint2(q[0], q[1]), __uint_as_float(s), x);
+      return;
+    }
   }
 }
 
@@ -319,8 +380,11 @@ struct RowState {
   int32_t owner;  // owner of the previous call (| OWNER_FP8), -1: none
 };
 // CHUNKS: support the chunked two-hop (TWO_HOP_CHUNKED); off, its branches stay
-// out of the kernel.
-template <int NR, int HID, int NT, bool FP8_HOP = false, bool CHUNKS = false>
+// out of the kernel. I8: the two-hop first hop sends INT8 partials
+// (TWO_HOP_INT8); the owner adds its own exact partial and the peers'
+// dequantized ones in rank order.
+template <int NR, int HID, int NT, bool FP8_HOP = false, bool CHUNKS = false,
+          bool I8 = false>
 struct RowAllReduce {
   static_assert(NR >= 2 && NR <= MAX_NR, "unsupported world size");
   static constexpr uint32_t ROW_BYTES = HID * 2;
@@ -413,8 +477,18 @@ struct RowAllReduce {
       }
     } else if (x.owner != c.rank) {
       const rsrc_t dst = make_rsrc(c.inbox[x.owner]);
+      if constexpr (I8) {
+        const uint32_t rec = s1_off(c, x.slot, c.rank, r);
   #pragma unroll
-      for (int i = 0; i < PPT; ++i) bst_x4(dst, base + i * NT * 16, v[i]);
+        for (int i = 0; i < PPT; ++i) {
+          float s;
+          const uint2 q = q8_encode(v[i], s);
+          q8_store<HID>(dst, rec, threadIdx.x + i * NT, q, s);
+        }
+      } else {
+  #pragma unroll
+        for (int i = 0; i < PPT; ++i) bst_x4(dst, base + i * NT * 16, v[i]);
+      }
     }
     return x;
   }
@@ -439,7 +513,24 @@ struct RowAllReduce {
   #pragma unroll
     for (int i = 0; i < PPT; ++i) {
       const uint32_t off = (threadIdx.x + i * NT) * 16;
-      v[i] = sum_pack(c, my, x.slot, r, off, v[i]);
+      if constexpr (I8) {
+        float acc[8];
+  #pragma unroll
+        for (int src = 0; src < NR; ++src) {
+          float x8[8];
+          if (src == c.rank)
+            unpack8(v[i], x8);
+          else
+            q8_poll<HID>(my, s1_off(c, x.slot, src, r), threadIdx.x + i * NT,
+                         x8);
+  #pragma unroll
+          for (int e = 0; e < 8; ++e)
+            acc[e] = src == 0 ? x8[e] : acc[e] + x8[e];
+        }
+        v[i] = pack_acc(acc);
+      } else {
+        v[i] = sum_pack(c, my, x.slot, r, off, v[i]);
+      }
       if (c.mode == TWO_HOP && !x.fp8) {
   #pragma unroll
         for (int k = 1; k < NR; ++k)
@@ -543,9 +634,9 @@ struct RowAllReduce {
 
 // READ_ALL: load all 8 route rows (no ids -> load dependency); else only the
 // local ones.
-template <int NR, bool READ_ALL>
+template <int NR, bool READ_ALL, bool I8 = false>
 __device__ __forceinline__ void finalize_row(const FinalizeArgs& a) {
-  using AR = RowAllReduce<NR, FIN_HID, FIN_NT, true, true>;
+  using AR = RowAllReduce<NR, FIN_HID, FIN_NT, true, true, I8>;
   constexpr int PPT = AR::PPT;
   constexpr int PACKS = FIN_HID / 8;
   constexpr int NW = FIN_NT / 64;
@@ -812,10 +903,10 @@ __device__ __forceinline__ void load_stream(const BoundaryArgs& a, int r,
 // and blocks are dispatched in order, so a grid of any size completes. The
 // caller keeps it within one block per CU so that every row's exchange is in
 // flight at once, instead of later rows waiting for earlier ones to leave a CU.
-template <int NR>
+template <int NR, bool I8 = false>
 __device__ __forceinline__ void boundary_row(const BoundaryArgs& a) {
   constexpr int NT = BND_NT;
-  using AR = RowAllReduce<NR, BND_HID, NT>;
+  using AR = RowAllReduce<NR, BND_HID, NT, false, false, I8>;
   constexpr int PPT = AR::PPT;
   const int r = blockIdx.x;
   uint4 v[PPT];
@@ -1327,19 +1418,19 @@ __device__ __forceinline__ void mb_finalize(const FinalizeArgs& a) {
 
 #endif  // defined(__gfx950__)
 
-template <int NR, bool READ_ALL>
+template <int NR, bool READ_ALL, bool I8 = false>
 __global__ void __launch_bounds__(FIN_NT) finalize_kernel(FinalizeArgs a) {
 #if defined(__gfx950__)
-  finalize_row<NR, READ_ALL>(a);
+  finalize_row<NR, READ_ALL, I8>(a);
 #else
   __builtin_trap();
 #endif
 }
 
-template <int NR>
+template <int NR, bool I8 = false>
 __global__ void __launch_bounds__(BND_NT) boundary_kernel(BoundaryArgs a) {
 #if defined(__gfx950__)
-  boundary_row<NR>(a);
+  boundary_row<NR, I8>(a);
 #else
   __builtin_trap();
 #endif
@@ -1372,6 +1463,13 @@ void launch_finalize(const FinalizeArgs& a, bool read_all,
       mb_finalize_kernel<NR, true><<<3 * m, FIN_NT, 0, stream>>>(a);
     else
       mb_finalize_kernel<NR, false><<<3 * m, FIN_NT, 0, stream>>>(a);
+  } else if (a.comm.mode == TWO_HOP_INT8) {
+    FinalizeArgs b = a;
+    b.comm.mode = TWO_HOP;
+    if (read_all)
+      finalize_kernel<NR, true, true><<<m, FIN_NT, 0, stream>>>(b);
+    else
+      finalize_kernel<NR, false, true><<<m, FIN_NT, 0, stream>>>(b);
   } else if (read_all) {
     finalize_kernel<NR, true><<<m, FIN_NT, 0, stream>>>(a);
   } else {
@@ -1382,10 +1480,15 @@ void launch_finalize(const FinalizeArgs& a, bool read_all,
 template <int NR>
 void launch_boundary(const BoundaryArgs& a, cudaStream_t stream) {
   const int m = a.comm.rows;
-  if (a.comm.mode == MULTI_BLOCK)
+  if (a.comm.mode == MULTI_BLOCK) {
     mb_boundary_kernel<NR><<<3 * m, BND_NT, 0, stream>>>(a);
-  else
+  } else if (a.comm.mode == TWO_HOP_INT8) {
+    BoundaryArgs b = a;
+    b.comm.mode = TWO_HOP;
+    boundary_kernel<NR, true><<<m, BND_NT, 0, stream>>>(b);
+  } else {
     boundary_kernel<NR><<<m, BND_NT, 0, stream>>>(a);
+  }
 }
 
 }  // namespace vllm::muse_far
