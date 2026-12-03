@@ -66,6 +66,7 @@ from .ernie45_moe import Ernie4_5_MoeMLP
 from .interfaces import SupportsPP
 from .utils import (
     PPMissingLayer,
+    checkpoint_params_dict,
     extract_layer_index,
     is_pp_missing_parameter,
     make_empty_intermediate_tensors_factory,
@@ -661,7 +662,7 @@ class Ernie4_5_VLMoeForCausalLM(nn.Module, SupportsPP):
             num_experts=max(self.config.moe_num_experts),
         )
 
-        params_dict = dict(self.named_parameters())
+        params_dict = checkpoint_params_dict(self)
         loaded_params: set[str] = set()
         for name, loaded_weight in weights:
             if self.config.tie_word_embeddings and name.endswith("lm_head.weight"):

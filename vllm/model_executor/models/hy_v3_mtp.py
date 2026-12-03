@@ -50,6 +50,7 @@ from vllm.sequence import IntermediateTensors
 
 from .hy_v3 import HYV3DecoderLayer
 from .utils import (
+    checkpoint_params_dict,
     get_spec_layer_idx_from_weight_name,
     is_pp_missing_parameter,
     maybe_prefix,
@@ -305,7 +306,7 @@ class HYV3MTP(nn.Module):
         else:
             expert_params_mapping = []
 
-        params_dict = dict(self.named_parameters())
+        params_dict = checkpoint_params_dict(self)
 
         # V3 shared weights mapping:
         # - embed_tokens: from main model's model.embed_tokens.weight

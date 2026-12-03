@@ -90,6 +90,7 @@ from .interfaces import (
 from .utils import (
     AutoWeightsLoader,
     WeightsMapper,
+    checkpoint_params_dict,
     maybe_prefix,
     scatter_output_slices,
 )
@@ -587,7 +588,7 @@ class Ernie4_5_VisionTransformer(nn.Module):
         return final_output
 
     def load_weights(self, weights) -> set[str]:
-        params_dict = dict(self.named_parameters(remove_duplicate=False))
+        params_dict = checkpoint_params_dict(self, remove_duplicate=False)
         loaded_params: set[str] = set()
 
         for name, loaded_weight in weights:
@@ -863,7 +864,7 @@ class VariableResolutionResamplerModel(nn.Module):
         return x
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        params_dict = dict(self.named_parameters(remove_duplicate=False))
+        params_dict = checkpoint_params_dict(self, remove_duplicate=False)
         loaded_params: set[str] = set()
 
         for name, loaded_weight in weights:

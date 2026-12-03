@@ -77,6 +77,7 @@ from .interfaces import (
     SupportsPP,
 )
 from .utils import (
+    checkpoint_params_dict,
     extract_layer_index,
     make_empty_intermediate_tensors_factory,
     make_layers,
@@ -1321,7 +1322,7 @@ class Moondream3ForCausalLM(nn.Module, SupportsMultiModal, SupportsPP):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load weights with remapping from HuggingFace format."""
-        params_dict = dict(self.named_parameters())
+        params_dict = checkpoint_params_dict(self)
         loaded_params: set[str] = set()
 
         # Get expert intermediate size for fc1 splitting

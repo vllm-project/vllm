@@ -55,6 +55,7 @@ from vllm.model_executor.models.qwen3_next import (
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
+    checkpoint_params_dict,
     extract_layer_index,
     get_fused_shared_expert_layers,
     make_layers,
@@ -712,7 +713,7 @@ class AliceAIForCausalLM(
         manually_loaded: set[str] = set()
         weights = _load_split_kda_conv_weights(
             weights=weights,
-            params=dict(self.named_parameters()),
+            params=checkpoint_params_dict(self),
             loaded=manually_loaded,
         )
         loader = AutoWeightsLoader(self)

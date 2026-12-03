@@ -72,6 +72,7 @@ from .interfaces import MixtureOfExperts, SupportsLoRA, SupportsPP
 from .utils import (
     AutoWeightsLoader,
     PPMissingLayer,
+    checkpoint_params_dict,
     get_spec_layer_idx_from_weight_name,
     is_pp_missing_parameter,
     make_empty_intermediate_tensors_factory,
@@ -565,7 +566,7 @@ class HYV3Model(nn.Module, MixtureOfExperts):
             (".gate_up_proj", ".gate_proj", 0),
             (".gate_up_proj", ".up_proj", 1),
         ]
-        params_dict = dict(self.named_parameters())
+        params_dict = checkpoint_params_dict(self)
         expert_params_mapping = self.get_expert_mapping()
         loaded_params: set[str] = set()
         for name, loaded_weight in weights:

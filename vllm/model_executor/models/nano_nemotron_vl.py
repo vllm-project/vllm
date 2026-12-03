@@ -51,6 +51,7 @@ from vllm.model_executor.models.radio import (
 )
 from vllm.model_executor.models.utils import (
     WeightsMapper,
+    checkpoint_params_dict,
     init_vllm_registered_model,
     maybe_prefix,
 )
@@ -1688,9 +1689,9 @@ class NemotronH_Nano_VL_V2(
             mm_config.get_limit_per_prompt(modality) == 0
             for modality in ("image", "video", "audio")
         )
-        adapter_dict = dict(self.mlp1.named_parameters())
+        adapter_dict = checkpoint_params_dict(self.mlp1)
         vision_norm_params = (
-            dict(self.vision_final_layernorm.named_parameters())
+            checkpoint_params_dict(self.vision_final_layernorm)
             if load_multimodal_weights and self.vision_final_layernorm is not None
             else {}
         )

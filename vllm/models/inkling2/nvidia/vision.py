@@ -17,6 +17,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.models.utils import checkpoint_params_dict
 from vllm.models.inkling2.nvidia.ops import use_sm100_kernels
 from vllm.models.inkling2.nvidia.ops.linear import linear_k_groups
 from vllm.models.inkling2.nvidia.ops.vision import (
@@ -282,7 +283,7 @@ class Inkling2VisionEncoder(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load `model.visual.*` checkpoint tensors with that prefix stripped."""
-        params = dict(self.named_parameters())
+        params = checkpoint_params_dict(self)
         loaded: set[str] = set()
         qkv_shards: Counter[str] = Counter()
         for name, weight in weights:

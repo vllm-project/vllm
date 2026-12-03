@@ -41,6 +41,7 @@ from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     PPMissingLayer,
     WeightsMapper,
+    checkpoint_params_dict,
     extract_layer_index,
     is_pp_missing_parameter,
     make_layers,
@@ -588,7 +589,7 @@ _EXPERT_PARAMS = tuple(
 def load_step5_weights(
     model: nn.Module, weights: Iterable[tuple[str, torch.Tensor]]
 ) -> set[str]:
-    params = dict(model.named_parameters())
+    params = checkpoint_params_dict(model)
     loaded: set[str] = set()
     for name, weight in weights:
         for param_name, ckpt_name, shard in _EXPERT_PARAMS:

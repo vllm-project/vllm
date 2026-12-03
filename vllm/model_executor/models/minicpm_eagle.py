@@ -50,6 +50,7 @@ from .minicpm import MiniCPMMLP as EagleMiniCPMMLP
 from .minicpm import MiniCPMMoE as EagleMiniCPMMoE
 from .utils import (
     AutoWeightsLoader,
+    checkpoint_params_dict,
     is_pp_missing_parameter,
     make_empty_intermediate_tensors_factory,
     maybe_prefix,
@@ -250,7 +251,7 @@ class EagleMiniCPMModel(nn.Module):
             for expert_id in range(self.num_experts)
             for weight_name in ["w1", "w2", "w3"]
         ]
-        params_dict = dict(self.named_parameters())
+        params_dict = checkpoint_params_dict(self)
 
         loaded_params: set[str] = set()
         for name, loaded_weight in weights:

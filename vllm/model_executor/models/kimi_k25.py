@@ -76,6 +76,7 @@ from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from .utils import (
     AutoWeightsLoader,
     WeightsMapper,
+    checkpoint_params_dict,
     init_vllm_registered_model,
     maybe_prefix,
 )
@@ -693,7 +694,7 @@ class KimiK25ForConditionalGeneration(
         if self.quant_config is not None:
             scale_mapper |= self.quant_config.get_cache_scale_mapper()
 
-        params_dict = dict(self.named_parameters())
+        params_dict = checkpoint_params_dict(self)
         loaded_params: set[str] = set()
 
         def non_scale_weights():

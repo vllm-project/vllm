@@ -52,6 +52,7 @@ from vllm.v1.attention.backend import AttentionType
 
 from .utils import (
     AutoWeightsLoader,
+    checkpoint_params_dict,
     extract_layer_index,
     make_layers,
     maybe_prefix,
@@ -495,7 +496,7 @@ class IQuestLoopCoderModel(nn.Module):
             ("gate_up_proj", "gate_proj", 0),
             ("gate_up_proj", "up_proj", 1),
         ]
-        params_dict = dict(self.named_parameters(remove_duplicate=False))
+        params_dict = checkpoint_params_dict(self, remove_duplicate=False)
         loaded_params: set[str] = set()
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:

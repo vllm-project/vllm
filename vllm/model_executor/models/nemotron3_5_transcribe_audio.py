@@ -33,7 +33,7 @@ from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.utils.torch_utils import async_tensor_h2d
 
-from .utils import maybe_prefix
+from .utils import checkpoint_params_dict, maybe_prefix
 from .vision import get_multimodal_config
 
 # Checkpoint tensors that the inference path does not use. The speaker
@@ -1077,7 +1077,7 @@ class Nemotron3_5TranscribeAudioTower(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load NeMo `perception.*` tensors, named without the `perception.`."""
-        targets = dict(self.named_parameters())
+        targets = checkpoint_params_dict(self)
         targets.update(dict(self.named_buffers()))
         targets.pop("encoder.diar_kernel", None)
         loaded: set[str] = set()

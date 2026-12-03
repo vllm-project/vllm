@@ -63,7 +63,7 @@ from vllm.transformers_utils.processors.voxtral import (
 )
 
 from .interfaces import SupportsLoRA, SupportsMultiModal, SupportsTranscription
-from .utils import init_vllm_registered_model, maybe_prefix
+from .utils import checkpoint_params_dict, init_vllm_registered_model, maybe_prefix
 
 logger = init_logger(__name__)
 
@@ -510,12 +510,8 @@ class VoxtralForConditionalGeneration(
             ),
         ]
 
-        audio_params = dict(
-            nn.ModuleDict(
-                {
-                    "audio_language_adapter": self.audio_language_adapter,
-                }
-            ).named_parameters()
+        audio_params = checkpoint_params_dict(
+            nn.ModuleDict({"audio_language_adapter": self.audio_language_adapter})
         )
         weights = _create_fake_bias_for_k_proj(weights, ".wk.weight")
 
@@ -857,7 +853,7 @@ class VoxtralEncoderModel(nn.Module):
                     (".mlp.down_proj", ".mlp.fc2"),
                 ]
             )
-        params_dict = dict(self.named_parameters())
+        params_dict = checkpoint_params_dict(self)
 
         name, loaded_weight = weight
         for pattern, repl in self.mistral_remapping:

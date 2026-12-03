@@ -30,7 +30,11 @@ from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.qwen3_dspark import DSparkMarkovHead
-from vllm.model_executor.models.utils import get_draft_quant_config, maybe_prefix
+from vllm.model_executor.models.utils import (
+    checkpoint_params_dict,
+    get_draft_quant_config,
+    maybe_prefix,
+)
 from vllm.models.mistral.common.layer_spec import MistralLayerSpec
 from vllm.models.mistral.common.rope import MistralRotaryEmbedding
 from vllm.models.mistral.mistral_large4.nvidia.model import (
@@ -350,7 +354,7 @@ class MistralLarge4DSparkForCausalLM(nn.Module):
         return self.model.markov_head.bias(markov_embed, self.markov_logits_processor)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        params = dict(self.named_parameters())
+        params = checkpoint_params_dict(self)
         loaded: set[str] = set()
         for ckpt_name, weight in weights:
             if not ckpt_name.startswith(_DSPARK_PREFIX):

@@ -16,6 +16,7 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
+    checkpoint_params_dict,
     is_pp_missing_parameter,
 )
 from vllm.models.hy_v4.weight_utils import HYV4_WEIGHTS_MAPPER
@@ -69,7 +70,7 @@ class HYV4FlashModelMixin(nn.Module):
         parts.add(part)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        parameters = dict(self.named_parameters())
+        parameters = checkpoint_params_dict(self)
         expert_mapping = {
             weight_name: (param_name, expert_id, shard)
             for param_name, weight_name, expert_id, shard in self.get_expert_mapping()

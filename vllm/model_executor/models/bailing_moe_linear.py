@@ -57,6 +57,7 @@ from .interfaces import HasInnerState, IsHybrid, SupportsPP
 from .utils import (
     AutoWeightsLoader,
     PPMissingLayer,
+    checkpoint_params_dict,
     is_pp_missing_parameter,
     make_layers,
     maybe_prefix,
@@ -570,7 +571,7 @@ class BailingMoeV25Model(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load checkpoint weights with simplified mapping."""
-        params_dict = dict(self.named_parameters(remove_duplicate=False))
+        params_dict = checkpoint_params_dict(self, remove_duplicate=False)
         loaded_params: set[str] = set()
 
         # Stacked parameter mappings (fused projections)
