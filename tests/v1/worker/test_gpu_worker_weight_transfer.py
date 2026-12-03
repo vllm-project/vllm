@@ -68,6 +68,10 @@ class _RecordingModelRunner:
     def reload_weights(self, *args) -> None:
         self.seen_config = get_current_vllm_config()
 
+    def reload_draft_weights(self, *args) -> None:
+        self.seen_config = get_current_vllm_config()
+        self.draft_reload_args = args
+
     def get_model(self) -> nn.Module:
         return nn.Module()
 
@@ -99,6 +103,70 @@ def test_reload_weights_sets_current_config():
     Worker.reload_weights(worker)
 
     assert model_runner.seen_config is worker.vllm_config
+
+
+def test_reload_draft_weights_delegates_and_guards():
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    worker = _make_worker(None)
+    with pytest.raises(RuntimeError, match="no draft model is configured"):
+        Worker.reload_draft_weights(worker)
+
+    draft_model = nn.Module()
+    draft_model.refresh_derived_weights = Mock()  # type: ignore[attr-defined]
+    draft_cfg = SimpleNamespace(
+        model="org/old-draft",
+        model_weights="s3://old",
+        revision="rev1",
+        quantization=None,
+    )
+    runner = object.__new__(GPUModelRunner)
+    runner.vllm_config = worker.vllm_config
+    runner.speculative_config = SimpleNamespace(
+        draft_model_config=draft_cfg,
+        prefill_context_kv_only=False,
+    )
+    runner.get_draft_model = lambda: draft_model  # type: ignore[method-assign]
+    runner.draft_context = nullcontext  # type: ignore[method-assign]
+
+    seen: dict[str, object] = {}
+
+    def _fake_reload(
+        vllm_cfg,
+        model,
+        weights_iterator,
+        weights_path,
+        is_checkpoint_format,
+        model_config=None,
+    ):
+        seen["model"] = model
+        seen["weights_path"] = weights_path
+        seen["is_checkpoint_format"] = is_checkpoint_format
+        seen["model_config"] = model_config
+
+    import vllm.v1.worker.gpu.model_runner as mr_mod
+
+    orig_reload = mr_mod.reload_weights
+    mr_mod.reload_weights = _fake_reload
+    try:
+        worker.model_runner = runner  # type: ignore[assignment]
+        Worker.reload_draft_weights(
+            worker, weights_path="org/new-draft", is_checkpoint_format=True
+        )
+    finally:
+        mr_mod.reload_weights = orig_reload
+
+    assert seen == {
+        "model": draft_model,
+        "weights_path": "org/new-draft",
+        "is_checkpoint_format": True,
+        "model_config": draft_cfg,
+    }
+    draft_model.refresh_derived_weights.assert_called_once()
 
 
 @pytest.mark.parametrize(

@@ -6,7 +6,7 @@ from collections.abc import Iterable
 import torch
 import torch.nn as nn
 
-from vllm.config import VllmConfig
+from vllm.config import ModelConfig, VllmConfig
 from vllm.config.load import LoadConfig
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader import get_model_loader, get_model_loader_cls
@@ -46,6 +46,7 @@ def reload_weights(
     weights_iterator: Iterable[tuple[str, torch.Tensor]] | None,
     weights_path: str | None,
     is_checkpoint_format: bool,
+    model_config: ModelConfig | None = None,
 ) -> None:
     """Reload a model's weights in place from a weights iterator, or else
     through the model loader's `reload_model`.
@@ -56,15 +57,19 @@ def reload_weights(
 
     Args:
         vllm_config: config of the model being reloaded. If `weights_path` is
-            given, `vllm_config.model_config` is updated to point at it.
+            given, the target `ModelConfig` is updated to point at it.
         model: model to load weights into
         weights_iterator: weights to load into model
         weights_path: path to load weights from if weights_iterator is not
             provided. Use path of original model if neither is provided.
         is_checkpoint_format: set to False if weights have already been
             processed into kernel format (repacking, renaming, etc.)
+        model_config: optional explicit `ModelConfig` (for example
+            `speculative_config.draft_model_config`). Defaults to
+            `vllm_config.model_config`.
 
     """
+    resolved_model_config = model_config or vllm_config.model_config
     for module in model.modules():
         if isinstance(module, WeightReloadValidator):
             module.validate_weight_reload()
@@ -72,7 +77,11 @@ def reload_weights(
     # TODO(@kylesayrs): generalize to all runners and loaders
     if weights_iterator is not None:
         reload_weights_from_iterator(
-            vllm_config, model, weights_iterator, is_checkpoint_format
+            vllm_config,
+            model,
+            weights_iterator,
+            is_checkpoint_format,
+            model_config=resolved_model_config,
         )
         return
 
@@ -83,18 +92,20 @@ def reload_weights(
             "to avoid weight reloading errors"
         )
 
-    model_config = vllm_config.model_config
     if weights_path is not None:
         # The revision and any object-storage `model_weights` source
         # belong to the model we are reloading away from, so they must
         # not be carried over to the new path.
-        model_config.model = weights_path
-        model_config.model_weights = ""
-        model_config.revision = None
+        resolved_model_config.model = weights_path
+        resolved_model_config.model_weights = ""
+        resolved_model_config.revision = None
 
     model_loader = _get_reload_loader(model, vllm_config.load_config)
     model_loader.reload_model(
-        vllm_config, model_config, model, is_checkpoint_format=is_checkpoint_format
+        vllm_config,
+        resolved_model_config,
+        model,
+        is_checkpoint_format=is_checkpoint_format,
     )
 
 
@@ -117,9 +128,10 @@ def reload_weights_from_iterator(
     model: nn.Module,
     weights_iterator: Iterable[tuple[str, torch.Tensor]],
     is_checkpoint_format: bool,
+    model_config: ModelConfig | None = None,
 ) -> None:
     """Reload a model's weights in place from `(name, tensor)` pairs."""
-    model_config = vllm_config.model_config
+    resolved_model_config = model_config or vllm_config.model_config
     load_config = vllm_config.load_config
     weights_to_load = {
         name.replace(".base_layer.", ".") if vllm_config.lora_config else name
@@ -134,7 +146,7 @@ def reload_weights_from_iterator(
         device = torch.device(load_config.device or vllm_config.device_config.device)
         start_reload(model)
         loaded_weights = model.load_weights(weights_iterator)
-        finish_reload(model, model_config, device)
+        finish_reload(model, resolved_model_config, device)
 
     else:
         # load weights from kernel format
@@ -158,7 +170,7 @@ def reload_weights_from_iterator(
         "Reloading and processing weights took %.2f seconds",
         diff_seconds,
     )
-    if model_config.quantization is None and loaded_weights is not None:
+    if resolved_model_config.quantization is None and loaded_weights is not None:
         weights_not_loaded = weights_to_load - loaded_weights
         if weights_not_loaded:
             logger.warning(

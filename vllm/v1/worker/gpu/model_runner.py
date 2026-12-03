@@ -62,6 +62,8 @@ from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
 )
 from vllm.model_executor.layers.quantization.online.lm_head import (
     refresh_quantized_lm_heads,
+    restore_quantized_lm_heads,
+    share_source_lm_heads,
 )
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.reload.inplace import reload_weights
@@ -663,6 +665,50 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.on_target_weights_replaced()
         self.reset_encoder_cache()
         self.reset_mm_cache()
+
+    def reload_draft_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
+        """Reload speculative draft model weights in place."""
+        draft_model = self.get_draft_model()
+        if draft_model is None:
+            raise RuntimeError(
+                "Draft model weight reload requested, but no draft model is configured."
+            )
+        speculative_config = self.speculative_config
+        if speculative_config is None or speculative_config.draft_model_config is None:
+            raise RuntimeError(
+                "Draft model weight reload requested, but no draft model "
+                "config is configured."
+            )
+        if speculative_config.prefill_context_kv_only:
+            raise RuntimeError(
+                "Draft model weight reload is not supported with "
+                "prefill_context_kv_only, which frees draft weights."
+            )
+
+        with self.draft_context():
+            share_source_lm_heads(draft_model)
+            refreshed = False
+            try:
+                reload_weights(
+                    self.vllm_config,
+                    draft_model,
+                    weights_iterator,
+                    weights_path,
+                    is_checkpoint_format,
+                    model_config=speculative_config.draft_model_config,
+                )
+                refreshed = True
+            finally:
+                restore_quantized_lm_heads(draft_model, refresh=refreshed)
+                if refreshed:
+                    refresh = getattr(draft_model, "refresh_derived_weights", None)
+                    if refresh is not None:
+                        refresh()
 
     @functools.cached_property
     def main_stream(self) -> torch.cuda.Stream:
