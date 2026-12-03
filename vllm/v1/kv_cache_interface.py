@@ -601,6 +601,46 @@ def get_reusable_prefix_length(
     return token_limit // alignment_tokens * alignment_tokens
 
 
+def get_mamba_prefill_checkpoint_position(
+    num_tokens: int,
+    hash_block_size: int,
+    drop_eagle_block: bool,
+    num_hash_lookahead_tokens: int = 0,
+) -> int:
+    """Return the reusable Mamba checkpoint boundary for a prefill.
+
+    Compatibility helper for code written against the pre-flush contract,
+    retired upstream by 7fb48d1567 ("Remove EAGLE block dropping and default
+    to lookahead hashes"). The publication base keeps only the lookahead-hash
+    form, `get_reusable_prefix_length`; this wrapper reproduces the retired
+    contract from it exactly, so ported call sites keep their Mamba
+    alignment/checkpoint behavior:
+
+    - ``drop_eagle_block=False``: the base lookahead form,
+      ``get_reusable_prefix_length(num_tokens, num_hash_lookahead_tokens,
+      alignment_tokens=hash_block_size)``.
+    - ``drop_eagle_block=True``: the retired form floored the prompt length
+      and then dropped one hash block. Flooring after reserving a full hash
+      block of lookahead yields the same position for every input
+      (``get_reusable_prefix_length(num_tokens, hash_block_size,
+      alignment_tokens=hash_block_size)``).
+
+    Every result is a non-negative multiple of ``hash_block_size``; no
+    allocation policy or cache-kind decision is made here.
+    """
+    if drop_eagle_block:
+        return get_reusable_prefix_length(
+            num_tokens,
+            hash_block_size,
+            alignment_tokens=hash_block_size,
+        )
+    return get_reusable_prefix_length(
+        num_tokens,
+        num_hash_lookahead_tokens,
+        alignment_tokens=hash_block_size,
+    )
+
+
 def is_mamba_prefill_checkpoint_valid(
     query_start: int,
     query_end: int,
