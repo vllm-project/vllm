@@ -52,11 +52,11 @@ import flydsl.expr as fx
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl._mlir.dialects import llvm
-from flydsl.expr import const_expr, gpu
+from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr import math as fmath
-from flydsl.expr import range_constexpr
 from flydsl.expr.typing import Int32, Int64, T
 
+from vllm.models.qwen3_5.amd.mono import dense_ffn as D
 from vllm.models.qwen3_5.amd.mono.common.ops import (
     CM_DEV,
     CM_NT,
@@ -80,7 +80,6 @@ from vllm.models.qwen3_5.amd.mono.common.plan import (
     pair_layout,
 )
 from vllm.models.qwen3_5.amd.mono.common.sync import Mailbox, publish, sreg
-from vllm.models.qwen3_5.amd.mono import dense_ffn as D
 from vllm.models.qwen3_5.amd.mono.helpers import step_tag
 from vllm.models.qwen3_5.amd.mono.sources import digest
 
@@ -165,7 +164,7 @@ class Geo(NamedTuple):
 
     @property
     def qg_cta(self) -> int:
-        """qkvz groups of 16 rows a CTA (4 at TP1, 2 at TP2): wave w group w / 2."""
+        """The qkvz groups of 16 rows a CTA (4 at TP1, 2 at TP2): wave w group w / 2."""
         return self.qkvz // ROWS // BLOCKS
 
     @property
@@ -366,7 +365,7 @@ def front_loads(c):
 
 @traced
 def front_z(c, raw):
-    """z = h + residual (fp32; h on the first layer) -> res_out; the chunk's sum
+    """Form z = h + residual (fp32; h on the first layer) -> res_out; the chunk's sum
     of squares -> NSUM. Returns z, 1 + w."""
     s, tid, bid = c["S"], c["tid"], c["bid"]
     t, j = D.o_lane(c)
