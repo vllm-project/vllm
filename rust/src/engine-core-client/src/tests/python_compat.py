@@ -140,6 +140,7 @@ class EngineCoreOutput(
     prompt_token_id_logprobs: object | None = None
     error: RequestError | None = None
     watermarking: bool | None = None
+    aux_objects: list[tuple[str, int, int]] | None = None
 
 
 class ExtendedEngineCoreOutput(EngineCoreOutput):
@@ -299,6 +300,7 @@ outputs = EngineCoreOutputs(
             finish_reason=FinishReason.ERROR,
             error=RequestError("engine_paused", "Generation is paused.", True),
             watermarking=True,
+            aux_objects=[("job/@none/ab", 0, 16)],
             routed_experts=[
                 np.arange(4, dtype=np.uint8).reshape(2, 1, 2).dtype.str,
                 [2, 1, 2],
