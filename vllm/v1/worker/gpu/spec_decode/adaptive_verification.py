@@ -13,8 +13,10 @@ import vllm.envs as envs
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.utils import CpuGpuBuffer
@@ -23,6 +25,7 @@ from vllm.v1.worker.gpu.attn_utils import (
     get_query_lens_mismatch_unsupported_backend,
     get_varlen_cudagraph_unsupported_backend,
 )
+from vllm.v1.worker.gpu.buffer_utils import UvaBuffer
 
 logger = init_logger(__name__)
 _PROFILE_REPLAYS = 5
@@ -32,6 +35,57 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBatch
     from vllm.v1.worker.gpu.states import RequestState
     from vllm.v1.worker.utils import AttentionGroup
+
+
+@triton.jit
+def _scatter_confidences_uva_kernel(
+    src_ptr,
+    src_stride,
+    idx_mapping_ptr,
+    gpu_dst_ptr,
+    gpu_dst_stride,
+    uva_dst_ptr,
+    uva_dst_stride,
+    num_steps,
+    BLOCK_STEPS: tl.constexpr,
+):
+    row = tl.program_id(0)
+    req_state_idx = tl.load(idx_mapping_ptr + row)
+    offs = tl.arange(0, BLOCK_STEPS)
+    mask = offs < num_steps
+    vals = tl.load(src_ptr + row * src_stride + offs, mask=mask)
+    tl.store(gpu_dst_ptr + req_state_idx * gpu_dst_stride + offs, vals, mask=mask)
+    if uva_dst_ptr is not None:
+        tl.store(uva_dst_ptr + req_state_idx * uva_dst_stride + offs, vals, mask=mask)
+
+
+@triton.jit
+def _copy_2d_to_uva_kernel(
+    src_ptr,
+    src_stride,
+    dst_ptr,
+    dst_stride,
+    num_cols,
+    BLOCK_COLS: tl.constexpr,
+):
+    row = tl.program_id(0)
+    offs = tl.arange(0, BLOCK_COLS)
+    mask = offs < num_cols
+    vals = tl.load(src_ptr + row * src_stride + offs, mask=mask)
+    tl.store(dst_ptr + row * dst_stride + offs, vals, mask=mask)
+
+
+@triton.jit
+def _copy_1d_to_uva_kernel(
+    src_ptr,
+    dst_ptr,
+    n,
+    BLOCK_SIZE: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offs < n
+    vals = tl.load(src_ptr + offs, mask=mask)
+    tl.store(dst_ptr + offs, vals, mask=mask)
 
 
 def resolve_adaptive_cudagraph_mode(
@@ -267,30 +321,47 @@ class AdaptiveVerificationManager:
 
         # Batch-sharded sampling sizes its all-to-all from host counts, so it
         # needs the admitted split on the host.
+        self._use_uva = is_uva_available() and current_platform.is_cuda_alike()
         self._copy_admitted_drafts_to_host = copy_admitted_drafts_to_host
+        self._admitted_drafts_uva: UvaBuffer | None = None
         if copy_admitted_drafts_to_host:
-            self._admitted_drafts_cpu = torch.empty(
-                max_num_reqs, dtype=torch.int32, pin_memory=True
-            )
+            if self._use_uva:
+                self._admitted_drafts_uva = UvaBuffer(max_num_reqs, dtype=torch.int32)
+                self._admitted_drafts_cpu = self._admitted_drafts_uva.cpu
+            else:
+                self._admitted_drafts_cpu = torch.empty(
+                    max_num_reqs, dtype=torch.int32, pin_memory=True
+                )
             self._admitted_drafts_event = torch.Event(blocking=True, device=device)
 
         # A ring of D2H slots, one per in-flight step, preserves stale inputs for
         # budget selection; budgets read the oldest, so its copy rarely blocks.
         num_slots = max(2, max_concurrent_batches)
-        self._stale_confidences = [
-            CpuGpuBuffer(
-                max_num_reqs,
-                self.num_speculative_steps,
-                dtype=torch.float32,
-                device=device,
-            )
-            for _ in range(num_slots)
-        ]
+        if self._use_uva:
+            self._stale_confidences: list[CpuGpuBuffer | UvaBuffer] = [
+                UvaBuffer(
+                    (max_num_reqs, self.num_speculative_steps), dtype=torch.float32
+                )
+                for _ in range(num_slots)
+            ]
+        else:
+            self._stale_confidences = [
+                CpuGpuBuffer(
+                    max_num_reqs,
+                    self.num_speculative_steps,
+                    dtype=torch.float32,
+                    device=device,
+                )
+                for _ in range(num_slots)
+            ]
         self._copy_events = [
             torch.Event(blocking=True, device=device) for _ in range(num_slots)
         ]
         # Per slot, rows of requests added since its last copy was issued.
         self._pending_resets: list[list[int]] = [[] for _ in range(num_slots)]
+        # Per slot (UVA path), rows updated on other slots since this slot was
+        # last written, so steady-state decode only writes active rows.
+        self._dirty_slots: list[set[int]] = [set() for _ in range(num_slots)]
         self._stale_idx = 0
         for slot in self._stale_confidences:
             slot.np.fill(1.0)
@@ -305,9 +376,11 @@ class AdaptiveVerificationManager:
 
     def add_request(self, req_idx: int) -> None:
         self._stale_confidences[self._stale_idx].np[req_idx].fill(1.0)
+        self._dirty_slots[self._stale_idx].discard(req_idx)
         for i, resets in enumerate(self._pending_resets):
             if i != self._stale_idx:
                 resets.append(req_idx)
+                self._dirty_slots[i].discard(req_idx)
         self._confidence_probs[req_idx].fill_(1.0)
 
     def batches_to_profile(self, capture_sizes: list[int]) -> Iterator[dict[str, int]]:
@@ -394,8 +467,78 @@ class AdaptiveVerificationManager:
         # overwrites the slot they were reading before.
         self._stale_idx, write_idx = ready_idx, self._stale_idx
 
-        self._confidence_probs[input_batch.idx_mapping] = confidence_probs[:num_reqs]
         write_slot = self._stale_confidences[write_idx]
+        if self._use_uva and isinstance(write_slot, UvaBuffer):
+            uva_dst = write_slot.uva()
+            block_steps = max(
+                16, triton.next_power_of_2(max(1, self.num_speculative_steps))
+            )
+            idx_mapping_np = getattr(input_batch, "idx_mapping_np", None)
+            if idx_mapping_np is not None:
+                curr_rows = set(idx_mapping_np[:num_reqs].tolist())
+                carryover = self._dirty_slots[write_idx] - curr_rows
+                self._dirty_slots[write_idx].clear()
+                for i, dirty in enumerate(self._dirty_slots):
+                    if i != write_idx:
+                        dirty.update(curr_rows)
+                if num_reqs > 0:
+                    src = confidence_probs[:num_reqs]
+                    if src.stride(1) != 1:
+                        src = src.contiguous()
+                    _scatter_confidences_uva_kernel[(num_reqs,)](
+                        src,
+                        src.stride(0),
+                        input_batch.idx_mapping,
+                        self._confidence_probs,
+                        self._confidence_probs.stride(0),
+                        None if carryover else uva_dst,
+                        uva_dst.stride(0),
+                        self.num_speculative_steps,
+                        BLOCK_STEPS=block_steps,
+                        num_warps=1,
+                    )
+                if carryover:
+                    _copy_2d_to_uva_kernel[(self._confidence_probs.shape[0],)](
+                        self._confidence_probs,
+                        self._confidence_probs.stride(0),
+                        uva_dst,
+                        uva_dst.stride(0),
+                        self.num_speculative_steps,
+                        BLOCK_COLS=block_steps,
+                        num_warps=1,
+                    )
+            else:
+                if num_reqs > 0:
+                    src = confidence_probs[:num_reqs]
+                    if src.stride(1) != 1:
+                        src = src.contiguous()
+                    _scatter_confidences_uva_kernel[(num_reqs,)](
+                        src,
+                        src.stride(0),
+                        input_batch.idx_mapping,
+                        self._confidence_probs,
+                        self._confidence_probs.stride(0),
+                        None,
+                        uva_dst.stride(0),
+                        self.num_speculative_steps,
+                        BLOCK_STEPS=block_steps,
+                        num_warps=1,
+                    )
+                _copy_2d_to_uva_kernel[(self._confidence_probs.shape[0],)](
+                    self._confidence_probs,
+                    self._confidence_probs.stride(0),
+                    uva_dst,
+                    uva_dst.stride(0),
+                    self.num_speculative_steps,
+                    BLOCK_COLS=block_steps,
+                    num_warps=1,
+                )
+            current_stream = torch.accelerator.current_stream(self.req_states.device)
+            self._copy_events[write_idx].record(current_stream)
+            return
+
+        assert isinstance(write_slot, CpuGpuBuffer)
+        self._confidence_probs[input_batch.idx_mapping] = confidence_probs[:num_reqs]
         write_slot.gpu.copy_(self._confidence_probs)
 
         current_stream = torch.accelerator.current_stream(self.req_states.device)
@@ -579,10 +722,21 @@ class AdaptiveVerificationManager:
         ):
             admitted_cpu = self._admitted_drafts_cpu[:num_reqs]
             current_stream = torch.accelerator.current_stream(self.req_states.device)
-            self._copy_stream.wait_stream(current_stream)
-            with stream(self._copy_stream, current_stream):
-                admitted_cpu.copy_(capacities, non_blocking=True)
-                self._admitted_drafts_event.record()
+            if self._admitted_drafts_uva is not None:
+                block_size = 256
+                _copy_1d_to_uva_kernel[(triton.cdiv(num_reqs, block_size),)](
+                    capacities,
+                    self._admitted_drafts_uva.uva(),
+                    num_reqs,
+                    BLOCK_SIZE=block_size,
+                    num_warps=1,
+                )
+                self._admitted_drafts_event.record(current_stream)
+            else:
+                self._copy_stream.wait_stream(current_stream)
+                with stream(self._copy_stream, current_stream):
+                    admitted_cpu.copy_(capacities, non_blocking=True)
+                    self._admitted_drafts_event.record()
             admitted_drafts = AdmittedDraftCounts(
                 admitted_cpu, self._admitted_drafts_event
             )
