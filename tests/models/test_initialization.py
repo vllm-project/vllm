@@ -136,7 +136,7 @@ def can_initialize(
         self.model_executor.set_kv_cache_layout(
             layout.name, vllm_config.parallel_config.cp_kv_cache_interleave_size
         )
-        scheduler_kv_cache_config = get_scheduler_kv_cache_config(
+        scheduler_kv_cache_config, _ = get_scheduler_kv_cache_config(
             vllm_config,
             layer_configs,
             [10 * GiB_bytes],

@@ -1322,10 +1322,10 @@ def _combine_kv_cache_configs(
     global_kv_cache_groups: list[KVCacheGroup],
     kv_cache_configs: list[KVCacheConfig],
 ) -> KVCacheConfig:
-    """The scheduler's configuration of the whole model: its groups, and the
-    tensors of each pipeline stage from the workers' configurations. The
-    workers of a stage hold the same layers, and the stages come in PP rank
-    order, as the workers do."""
+    """The scheduler's configuration of the whole model: its groups, and each
+    pipeline stage from the workers' configurations. The workers of a stage
+    hold the same layers, and the stages come in PP rank order, as the workers
+    do."""
     counts = {(c.num_blocks, c.hisparse_host_num_blocks) for c in kv_cache_configs}
     assert len(counts) == 1, counts
     stages: dict[frozenset[str], KVCacheConfig] = {}
@@ -1333,7 +1333,7 @@ def _combine_kv_cache_configs(
         layers = frozenset(
             name for group in config.kv_cache_groups for name in group.layer_names
         )
-        # Workers receive these groups projected onto their stage (`for_stage`).
+        # Workers receive these groups projected onto their stage (`for_workers`).
         assert config.kv_cache_groups == [
             group.for_layers(layers) for group in global_kv_cache_groups
         ]
@@ -1355,7 +1355,6 @@ def _combine_kv_cache_configs(
                     builder, vllm_config, config.kv_cache_groups
                 ),
                 layers=layers,
-                kv_cache_tensors=tuple(config.kv_cache_tensors),
             )
             for layers, config in stages.items()
         ),
@@ -1372,7 +1371,7 @@ def get_scheduler_kv_cache_config(
     layer_configs: list[dict[str, KVCacheLayerConfig]],
     available_memory: list[int],
     global_kv_cache_groups: list[KVCacheGroup],
-) -> KVCacheConfig:
+) -> tuple[KVCacheConfig, list[list[KVCacheTensor]]]:
     """Generates the KV cache configuration of a model.
     Since we use a shared centralized controller for all workers, we need the
     `kv_cache_config` to be consistent across all workers to make sure
@@ -1393,7 +1392,8 @@ def get_scheduler_kv_cache_config(
     5. Change the num_blocks of each worker to the smallest among all workers
        and shrink tensor sizes proportionally to avoid allocating unused memory.
     6. Combine them into the scheduler's configuration of the whole model,
-       from which each worker's is made (`KVCacheConfig.for_workers`).
+       from which each worker's is made with the worker's own tensors
+       (`KVCacheConfig.for_workers`).
 
     Args:
         vllm_config: The global VllmConfig
@@ -1404,7 +1404,7 @@ def get_scheduler_kv_cache_config(
         global_kv_cache_groups: From `get_global_kv_cache_groups`.
 
     Returns:
-        The scheduler's KVCacheConfig.
+        The scheduler's KVCacheConfig, and the KV cache tensors of each worker.
 
     """
     builder = get_kv_cache_config_builder(vllm_config)
@@ -1499,9 +1499,10 @@ def get_scheduler_kv_cache_config(
             min_num_blocks,
         )
 
-    return _combine_kv_cache_configs(
+    scheduler_kv_cache_config = _combine_kv_cache_configs(
         builder, vllm_config, global_kv_cache_groups, kv_cache_configs
     )
+    return scheduler_kv_cache_config, [c.kv_cache_tensors for c in kv_cache_configs]
 
 
 def resolve_mamba_block_size(
@@ -1624,9 +1625,8 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
 def shrink_kv_cache_config(
     vllm_config: VllmConfig, kv_cache_config: KVCacheConfig, num_blocks: int
 ) -> None:
-    """Lower the scheduler's num_blocks in place after measured sizing; the
-    stages' placements keep describing the reservation. Raises if
-    max_model_len no longer fits.
+    """Lower the scheduler's num_blocks in place after measured sizing. Raises
+    if max_model_len no longer fits.
     """
     builder = get_kv_cache_config_builder(vllm_config)
     assert num_blocks <= kv_cache_config.num_blocks

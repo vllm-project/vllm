@@ -243,7 +243,6 @@ def as_single_stage(kv_cache_config: KVCacheConfig) -> KVCacheConfig:
             if tensors and kv_cache_config.num_blocks
             else sum(group.page_size_bytes for group in groups),
             layers=frozenset(name for g in groups for name in g.layer_names),
-            kv_cache_tensors=tuple(kv_cache_config.kv_cache_tensors),
         ),
     )
     return kv_cache_config

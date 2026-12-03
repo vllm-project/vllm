@@ -1064,15 +1064,15 @@ def _pp_stage_kv_cache_config(
             if name in layers
         ),
         layers=layers,
-        kv_cache_tensors=tuple(tensors),
     )
-    return KVCacheConfig(
+    [kv_cache_config] = KVCacheConfig(
         num_blocks,
         [],
         groups,
         global_kv_cache_groups=tuple(groups),
         pipeline_stages=(stage,),
-    ).for_stage(stage)
+    ).for_workers([layers], [tensors])
+    return kv_cache_config
 
 
 # Kimi K3 with a FLASH_ATTN DSpark draft, scaled down: the MLA target takes
@@ -2775,9 +2775,12 @@ def _real_model_side(model, layout):
     vllm_config.cache_config.num_gpu_blocks_override = 2 + sum(
         _blocks_per_request(g) for g in groups
     )
-    kv_cache_config = get_scheduler_kv_cache_config(
+    scheduler_kv_cache_config, worker_kv_cache_tensors = get_scheduler_kv_cache_config(
         vllm_config, [layer_configs], [1 << 40], groups
-    ).for_workers([layer_configs])[0]
+    )
+    [kv_cache_config] = scheduler_kv_cache_config.for_workers(
+        [layer_configs], worker_kv_cache_tensors
+    )
     kv_cache_config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
     caches = allocate_kv_cache(
         kv_cache_config,

@@ -820,9 +820,6 @@ class KVCacheStage:
     stage: the size the engine core plans that worker's `num_blocks` with."""
     layers: frozenset[str]
     """The stage's layers."""
-    kv_cache_tensors: tuple[KVCacheTensor, ...]
-    """How each worker of the stage places its layers' KV cache in the
-    allocation planned for it."""
 
 
 @dataclass
@@ -883,20 +880,24 @@ class KVCacheConfig:
         """Bytes per block of the pipeline stage with the largest blocks."""
         return max(stage.bytes_per_block for stage in self.pipeline_stages)
 
-    def for_stage(self, stage: KVCacheStage) -> KVCacheConfig:
-        """The configuration of the workers of pipeline stage `stage`."""
-        return replace(
-            self,
-            kv_cache_tensors=list(stage.kv_cache_tensors),
-            kv_cache_groups=self.stage_groups(stage),
-        )
-
     def for_workers(
-        self, worker_layers: Iterable[Iterable[str]]
+        self,
+        worker_layers: Iterable[Iterable[str]],
+        worker_kv_cache_tensors: Iterable[list[KVCacheTensor]],
     ) -> list[KVCacheConfig]:
-        """The configuration of each worker, given the layers it holds."""
+        """The configuration of each worker, given the layers it holds and its
+        KV cache tensors."""
         stages = {stage.layers: stage for stage in self.pipeline_stages}
-        return [self.for_stage(stages[frozenset(layers)]) for layers in worker_layers]
+        return [
+            replace(
+                self,
+                kv_cache_tensors=kv_cache_tensors,
+                kv_cache_groups=self.stage_groups(stages[frozenset(layers)]),
+            )
+            for layers, kv_cache_tensors in zip(
+                worker_layers, worker_kv_cache_tensors, strict=True
+            )
+        ]
 
     @cached_property
     def transfer_group_ids(self) -> tuple[int, ...]:

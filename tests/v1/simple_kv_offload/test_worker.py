@@ -606,7 +606,7 @@ def test_cpu_blocks_follow_the_planned_pipeline_stages(
     vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=512))
     vllm_config.cache_config.kv_cache_layout = layout.name
     vllm_config.parallel_config.pipeline_parallel_size = 2
-    kv_cache_config = get_scheduler_kv_cache_config(
+    kv_cache_config, worker_kv_cache_tensors = get_scheduler_kv_cache_config(
         vllm_config, layer_configs, [2**22] * 2
     )
     stages = kv_cache_config.pipeline_stages
@@ -614,7 +614,8 @@ def test_cpu_blocks_follow_the_planned_pipeline_stages(
     assert [stage.bytes_per_block for stage in stages] == [page, 2 * page]
 
     monkeypatch.setattr("vllm.v1.simple_kv_offload.worker.PIN_MEMORY", False)
-    for config, stage in zip(kv_cache_config.for_workers(layer_configs), stages):
+    worker_configs = kv_cache_config.for_workers(layer_configs, worker_kv_cache_tensors)
+    for config, stage in zip(worker_configs, stages):
         kv_caches = allocate_kv_cache(config, torch.device("cuda"), layout)
         worker = _make_worker(config, 4 * 2 * page)
         try:

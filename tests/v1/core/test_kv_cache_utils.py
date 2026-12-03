@@ -1962,11 +1962,13 @@ def test_pp_stages_share_the_zeroing_contract(first_dtype, second_dtype, needs_z
             "layer_3": full_layer(new_kv_cache_spec(dtype=second_dtype)),
         },
     ]
-    kv_cache_config = get_scheduler_kv_cache_config(
+    kv_cache_config, worker_kv_cache_tensors = get_scheduler_kv_cache_config(
         config, layer_configs, [2**20, 2**20]
     )
     assert kv_cache_config.needs_kv_cache_zeroing is needs_zeroing
-    for worker_config in kv_cache_config.for_workers(layer_configs):
+    for worker_config in kv_cache_config.for_workers(
+        layer_configs, worker_kv_cache_tensors
+    ):
         assert worker_config.needs_kv_cache_zeroing is needs_zeroing
 
 
