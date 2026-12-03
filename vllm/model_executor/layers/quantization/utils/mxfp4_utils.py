@@ -5,13 +5,10 @@ from typing import Any
 
 import torch
 
-from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.import_utils import get_triton_kernels_version, has_triton_kernels
 from vllm.utils.torch_utils import direct_register_custom_op
-
-logger = init_logger(__name__)
 
 
 def should_use_gfx1250_mx_scale_swizzle() -> bool:

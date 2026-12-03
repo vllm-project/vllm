@@ -7,7 +7,6 @@ import torch
 from torch.nn import Module
 
 from vllm.config import get_current_vllm_config
-from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     init_fp8_linear_kernel,
 )
@@ -38,8 +37,6 @@ from vllm.model_executor.parameter import (
 )
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
-
-logger = init_logger(__name__)
 
 
 class FBGEMMFp8Config(QuantizationConfig):
