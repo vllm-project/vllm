@@ -24,12 +24,12 @@ from tests.v1.core.test_scheduler_repair_mixed import (
     N_LAYERS,
     sampled_tokens,
 )
+from tests.v1.core.utils import new_kv_cache_group
 from tests.v1.kv_connector.unit.utils import (
     create_model_runner_output,
     create_request,
     create_vllm_config,
 )
-from tests.v1.core.utils import new_kv_cache_group
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
