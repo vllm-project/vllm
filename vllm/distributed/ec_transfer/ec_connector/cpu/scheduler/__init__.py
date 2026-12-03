@@ -744,15 +744,12 @@ class ECCPUScheduler:
         for feature in request.mm_features:
             mm_hash = feature.identifier
             entry = self._cache.get(mm_hash)
-            if entry is None:
-                # Never saved, or evicted since. Publishing placeholder
-                # metadata without an address invites an orchestrator to
-                # rewrite the media into a reference to an encoding no
-                # consumer can fetch, leaving the decoder nothing to embed.
-                # Publish neither, so the media stays on the request.
+            if entry is None or entry.stale:
+                # Keep the original media when the consumer cannot fetch
+                # the encoding, including if a reset invalidated it.
                 items[mm_hash]["metadata"] = {}
                 logger.debug(
-                    "EC producer: mm_hash=%s absent at request_finished; "
+                    "EC producer: mm_hash=%s unavailable at request_finished; "
                     "announcing no metadata so the media is not rewritten away",
                     mm_hash,
                 )

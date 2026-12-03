@@ -27,8 +27,8 @@ from vllm.distributed.kv_events import MEDIUM_CPU
 
 
 class CacheEntry:
-    """A single cache entry. Read `.block_ids`, `.shape` and `.ready` freely;
-    mutations only through EmbeddingCache methods.
+    """A single cache entry. Read `.block_ids`, `.shape`, `.ready` and `.stale`
+    freely; mutations only through EmbeddingCache methods.
 
     `shape` is the encoder output the blocks hold, so a load can restore it
     without knowing how wide this model's encoder output is.
@@ -47,6 +47,10 @@ class CacheEntry:
     @property
     def ready(self) -> bool:
         return self._pin_count >= 0 and not self._stale
+
+    @property
+    def stale(self) -> bool:
+        return self._stale
 
     @property
     def evictable(self) -> bool:
