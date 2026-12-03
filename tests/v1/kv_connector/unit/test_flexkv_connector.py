@@ -81,7 +81,11 @@ def _install_flexkv_mock(impl_mock: MagicMock):
     return patch.dict(sys.modules, mods)
 
 
-def _build_connector(vllm_config: VllmConfig, impl_mock: MagicMock):
+def _build_connector(
+    vllm_config: VllmConfig,
+    impl_mock: MagicMock,
+    role: KVConnectorRole = KVConnectorRole.WORKER,
+):
     """Instantiate FlexKVConnectorV1 with faked flexkv modules."""
     from vllm.distributed.kv_transfer.kv_connector.v1.flexkv_connector import (
         FlexKVConnectorV1,
@@ -90,7 +94,7 @@ def _build_connector(vllm_config: VllmConfig, impl_mock: MagicMock):
     with _install_flexkv_mock(impl_mock):
         connector = FlexKVConnectorV1(
             vllm_config=vllm_config,
-            role=KVConnectorRole.WORKER,
+            role=role,
             kv_cache_config=_make_kv_cache_config(),
         )
     return connector
@@ -229,3 +233,38 @@ class TestFlexKVConnectorDelegation:
         connector, impl = connector_and_impl
         connector.wait_for_layer_load("layer_0")
         impl.wait_for_layer_load.assert_called_once_with("layer_0")
+
+
+class TestFlexKVConnectorResetCache:
+    """A reset must clear FlexKV so later lookups miss the old KV."""
+
+    @staticmethod
+    def _impl(has_reset: bool) -> MagicMock:
+        stored = {"req": 32}
+        spec = ["get_num_new_matched_tokens"] + (["reset_cache"] if has_reset else [])
+        impl = MagicMock(spec=spec)
+        impl.get_num_new_matched_tokens.side_effect = lambda req, n: (
+            stored.get(req.request_id, 0),
+            False,
+        )
+        if has_reset:
+            impl.reset_cache.side_effect = lambda: stored.clear() or True
+        return impl
+
+    @pytest.mark.parametrize(
+        "has_reset, expected, tokens_after_reset",
+        [(True, True, 0), (False, False, 32)],
+        ids=["flexkv-reset", "flexkv-without-reset"],
+    )
+    def test_reset(self, has_reset, expected, tokens_after_reset):
+        connector = _build_connector(
+            _make_vllm_config(), self._impl(has_reset), KVConnectorRole.SCHEDULER
+        )
+        req = MagicMock(request_id="req")
+        assert connector.get_num_new_matched_tokens(req, 0) == (32, False)
+
+        assert connector.reset_cache() is expected
+        assert connector.get_num_new_matched_tokens(req, 0) == (
+            tokens_after_reset,
+            False,
+        )

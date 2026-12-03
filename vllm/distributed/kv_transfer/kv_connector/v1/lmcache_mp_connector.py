@@ -757,6 +757,23 @@ class LMCacheMPConnectorUpstream(KVConnectorBase_V1):
     # Scheduler-side methods
     # ==============================
 
+    def reset_cache(self) -> bool | None:
+        """Ask the LMCache servers to clear their KV.
+
+        Returns True when every server confirms, False otherwise, and None
+        for worker-role connectors.
+        """
+        if self.role != KVConnectorRole.SCHEDULER:
+            return None
+        reset_cache = getattr(self.scheduler_adapter, "reset_cache", None)
+        if reset_cache is None:
+            logger.warning(
+                "The installed LMCache cannot clear its KV, so KV stored "
+                "before this reset can still be loaded. Upgrade LMCache."
+            )
+            return False
+        return reset_cache()
+
     def get_num_new_matched_tokens(
         self,
         request: "Request",

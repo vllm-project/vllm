@@ -12,6 +12,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
+from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import KVConnectorOutput
 
@@ -22,6 +23,8 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
+
+logger = init_logger(__name__)
 
 
 # FlexKV is a distributed KV Store and multi-level cache management system for
@@ -271,3 +274,16 @@ class FlexKVConnectorV1(KVConnectorBase_V1):
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Get the block ids that have failed to load."""
         return self._flexkv_connector.get_block_ids_with_load_errors()
+
+    def reset_cache(self) -> bool | None:
+        """Drop every KV block held by FlexKV, on all of its tiers."""
+        if self.role != KVConnectorRole.SCHEDULER:
+            return None
+        reset_cache = getattr(self._flexkv_connector, "reset_cache", None)
+        if reset_cache is None:
+            logger.warning(
+                "The installed FlexKV has no reset_cache(), so KV it stored "
+                "before this reset can still be loaded. Upgrade FlexKV."
+            )
+            return False
+        return reset_cache()
