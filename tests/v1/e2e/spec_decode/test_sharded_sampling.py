@@ -187,6 +187,28 @@ def _is_vocab_sharded_verification_active(worker) -> bool:
     return worker.model_runner.vocab_sharded_verifier is not None
 
 
+def _record_vocab_sharded_compiles(worker) -> None:
+    """Record compiles of the vocab-sharded verification kernels from now on."""
+    from triton import knobs
+
+    from vllm.v1.worker.gpu.spec_decode import vocab_sharded_verify
+
+    previous = knobs.runtime.jit_post_compile_hook
+    worker.vocab_sharded_compiles = compiles = []
+
+    def hook(**kwargs):
+        fn = kwargs["fn"]  # triton.runtime.jit.JitFunctionInfo
+        if fn.module == vocab_sharded_verify.__name__:
+            compiles.append(fn.name)
+        return previous(**kwargs) if previous is not None else None
+
+    knobs.runtime.jit_post_compile_hook = hook
+
+
+def _vocab_sharded_late_compiles(worker) -> list[str]:
+    return worker.vocab_sharded_compiles
+
+
 @pytest.mark.parametrize("draft_sample_method", ["greedy", "probabilistic"])
 def test_vocab_sharded_verification_equivalence(
     monkeypatch: pytest.MonkeyPatch, draft_sample_method: str
@@ -236,10 +258,16 @@ def test_vocab_sharded_verification_equivalence(
                     _is_vocab_sharded_verification_active
                 )
                 assert all(mode == enabled for mode in modes)
-                return {
+                llm.llm_engine.collective_rpc(_record_vocab_sharded_compiles)
+                outputs = {
                     name: llm.chat(test_prompts, params)
                     for name, params in sampling.items()
                 }
+                # The verifier warms up its kernels at startup, so serving
+                # does not compile them.
+                late = llm.llm_engine.collective_rpc(_vocab_sharded_late_compiles)
+                assert late == [[]] * len(late), late
+                return outputs
             finally:
                 del llm
                 torch.accelerator.empty_cache()

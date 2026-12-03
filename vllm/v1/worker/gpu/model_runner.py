@@ -571,15 +571,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.speculative_config is not None
                 and self.speculative_config.vocab_sharded_verification
             ):
-                self.vocab_sharded_verifier = VocabShardedVerifier.create(
-                    self.model,
-                    self.sampler,
-                    self.rejection_sampler,
-                    self.model_config.get_hidden_size(),
-                    self.vocab_size,
-                    self.dtype,
-                    self.device,
-                )
+                with self.jit_warmup_registry.activate():
+                    self.vocab_sharded_verifier = VocabShardedVerifier.create(
+                        self.model,
+                        self.sampler,
+                        self.rejection_sampler,
+                        self.speculator,
+                        self.model_config.get_hidden_size(),
+                        self.vocab_size,
+                        self.dtype,
+                        self.device,
+                    )
             self.prompt_logprobs_worker = PromptLogprobsWorker(
                 self.max_num_reqs,
                 self.device,
