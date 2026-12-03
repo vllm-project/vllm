@@ -263,7 +263,7 @@ def test_v41_dspark_loads_linear_scales(
             ],
             confidence_head=None,
         ),
-        named_parameters=lambda: params.items(),
+        named_parameters=lambda **kwargs: params.items(),
         process_weights_after_loading=lambda: None,
     )
     draft._remap_dspark_name = lambda name: (
@@ -317,7 +317,7 @@ def test_dsv4_dspark_fused_moe_expert_mapping_includes_redundant_experts(
             ],
             confidence_head=None,
         ),
-        named_parameters=lambda: [],
+        named_parameters=lambda **kwargs: [],
         process_weights_after_loading=lambda: None,
     )
     draft._remap_dspark_name = lambda name: (
@@ -395,7 +395,7 @@ def test_v41_context_wkv_loads_each_layer_into_both_projections(monkeypatch):
             ],
             confidence_head=None,
         ),
-        named_parameters=lambda: params.items(),
+        named_parameters=lambda **kwargs: params.items(),
     )
     draft._remap_dspark_name = lambda name: (
         dsv41_dspark.DSparkDeepseekV4ForCausalLM._remap_dspark_name(draft, name)

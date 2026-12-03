@@ -947,7 +947,7 @@ class _LanguageModel:
 
 
 class _MissingMultiModalModule:
-    def named_parameters(self):
+    def named_parameters(self, **kwargs):
         raise AssertionError("multimodal weights should not be inspected")
 
     def load_weights(self, weights):
@@ -955,7 +955,7 @@ class _MissingMultiModalModule:
 
 
 class _AdapterModule:
-    def named_parameters(self):
+    def named_parameters(self, **kwargs):
         return []
 
 
