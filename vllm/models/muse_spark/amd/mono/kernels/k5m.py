@@ -53,7 +53,7 @@ from aiter.ops.flydsl.kernels.kernels_common import LOG2E
 from flydsl.expr import gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64
 
-from . import k5
+from . import compiled_once, k5
 from .dev import (
     BLOCKS,
     CM_DEV,
@@ -694,5 +694,5 @@ def build(key: BuildM):
             eptab,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
-    _BUILDS[key] = launch
-    return launch
+    _BUILDS[key] = compiled_once(launch)
+    return _BUILDS[key]
