@@ -10,8 +10,8 @@ attn-output, mlp-output), packed head-major into one block:
     D = head_dim(K) + head_dim(V) + hidden/H(attn) + hidden/H(mlp)
 
 `D` is TP-invariant; per rank we store `H/TP` heads of width `D`. The conv
-reads/writes this cache out-of-band via a custom backend; its page is smaller
-than the attention page.
+reads/writes this cache out-of-band via a custom backend; its block is smaller
+than an attention block.
 """
 
 from __future__ import annotations

@@ -22,6 +22,5 @@ class SharedEventQueueBlockPool(BlockPool):
 
     @kv_event_queue.setter
     def kv_event_queue(self, events: list[KVCacheEvent]) -> None:
-        # ``BlockPool.__init__`` seeds an empty queue and ``take_events``
-        # swaps in a fresh one; both belong to the owner, which drains it.
+        # ``take_events`` swaps in a fresh queue, which belongs to the owner.
         assert not events

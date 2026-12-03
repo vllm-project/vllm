@@ -202,7 +202,8 @@ class KVCacheSpec:
 
     block_stride_alignment: int | MultipleOf | None = field(default=None, kw_only=True)
     """Required byte alignment between physical blocks, including packed layers.
-    `MultipleOf(n)`: whole pages of up to `n` tokens, when a block holds several."""
+    `MultipleOf(n)`: whole kernel blocks of up to `n` tokens, when a block holds
+    several."""
 
     tokens_per_state: int | Fraction = field(default=-1, kw_only=True)
     """Tokens covered by one stored state. Ints > 1 compress multiple tokens
@@ -645,7 +646,7 @@ class MambaSpec(MultiComponentSpec):
 
     @property
     def state_content_size_bytes(self) -> int:
-        # Whole elements of every state, each viewed with its dtype across pages.
+        # Whole elements of every state, each viewed with its dtype across blocks.
         return round_up(
             super().state_content_size_bytes,
             math.lcm(*map(get_dtype_size, self.dtypes)),

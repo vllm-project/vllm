@@ -1882,7 +1882,7 @@ class NixlBaseConnectorWorker:
         not a multiple of the remote one.
 
         Hybrid blocks are sized to cover the TP-sharded SSM page, so P and D
-        differ with TP. Backends that accept any kernel block size keep them
+        differ with TP. Backends that accept any block size keep them
         whole, and non-multiples cannot otherwise be paired.
         """
         if self.block_size % meta.block_size == 0:
