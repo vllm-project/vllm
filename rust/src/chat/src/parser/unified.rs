@@ -6,9 +6,9 @@
 use std::sync::{Arc, LazyLock};
 
 pub use vllm_parser::unified::{
-    BeamUnifiedParser, Gemma4UnifiedParser, HfTemplateError, HfUnifiedParser, HyV3UnifiedParser,
-    HyV4UnifiedParser, InklingUnifiedParser, KimiK3UnifiedParser, MuseUnifiedParser,
-    ResponseTemplate, UnifiedParser,
+    BeamUnifiedParser, Gemma4UnifiedParser, HarmonyUnifiedParser, HfTemplateError, HfUnifiedParser,
+    HyV3UnifiedParser, HyV4UnifiedParser, InklingUnifiedParser, KimiK3UnifiedParser,
+    MuseUnifiedParser, ResponseTemplate, UnifiedParser,
 };
 use vllm_tokenizer::DynTokenizer;
 
@@ -26,6 +26,10 @@ pub mod names {
     pub const MUSE: &str = "muse";
     /// Alias of [`MUSE`]: the parser name of the original Muse Spark plugin.
     pub const MUSE_SPARK: &str = "musespark";
+    /// Harmony (gpt-oss), under Python's reasoning parser name.
+    pub const OPENAI_GPTOSS: &str = "openai_gptoss";
+    /// Alias of [`OPENAI_GPTOSS`]: Python's gpt-oss tool parser name.
+    pub const OPENAI: &str = "openai";
 
     /// Executes the checkpoint's Hugging Face `response_template`; built from the
     /// model's template, never by the parser's named constructor.
@@ -66,6 +70,8 @@ impl UnifiedParserFactory {
         factory.register_parser::<KimiK3UnifiedParser>(names::KIMI_K3);
         factory.register_parser::<MuseUnifiedParser>(names::MUSE);
         factory.register_alias(names::MUSE_SPARK, names::MUSE);
+        factory.register_parser::<HarmonyUnifiedParser>(names::OPENAI_GPTOSS);
+        factory.register_alias(names::OPENAI, names::OPENAI_GPTOSS);
         // Opt-in only: no model patterns map to it.
         factory.register_creator(names::HF, |tools, tokenizer, response_template| {
             Ok(Box::new(HfUnifiedParser::new(
@@ -90,7 +96,8 @@ impl UnifiedParserFactory {
             .register_pattern("inkling", names::INKLING)
             .register_pattern("kimi-k3", names::KIMI_K3)
             .register_pattern("kimi_k3", names::KIMI_K3)
-            .register_pattern("muse-spark", names::MUSE);
+            .register_pattern("muse-spark", names::MUSE)
+            .register_pattern("gpt-oss", names::OPENAI_GPTOSS);
 
         factory
     }
