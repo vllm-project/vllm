@@ -60,7 +60,7 @@ from .model import (
     ShortcutMoEAttentionLayer,
     load_nemotron_shortcut_weights,
 )
-from .sdsa import SdsaAttention, SdsaBuffers, allocate_sdsa_buffers
+from .sdsa import SdsaAttention, SdsaBuffers, SdsaConfig, allocate_sdsa_buffers
 
 
 class NemotronShortcutMTPLayer(nn.Module):
@@ -265,7 +265,9 @@ class NemotronShortcutMTP(
         config.sdsa_prefill_core = getattr(target_config, "sdsa_prefill_core", "auto")
         config.sdsa_prefill_fused = getattr(target_config, "sdsa_prefill_fused", "auto")
         config.sdsa_mtp_include_draft_tokens = getattr(
-            target_config, "sdsa_mtp_include_draft_tokens", False
+            target_config,
+            "sdsa_mtp_include_draft_tokens",
+            SdsaConfig.mtp_include_draft_tokens,
         )
 
         self.model = NemotronShortcutMultiTokenPredictor(

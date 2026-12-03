@@ -581,7 +581,10 @@ def test_sdsa_mtp_reuses_last_query_selection_until_refresh(
 ):
     """Reuse logical selections, keep writing attention K/V, then refresh."""
     config = SdsaConfig(
-        indexer_dtype="bf16", prefill_core=prefill_core, prefill_fused=prefill_fused
+        indexer_dtype="bf16",
+        prefill_core=prefill_core,
+        prefill_fused=prefill_fused,
+        mtp_include_draft_tokens=False,
     )
     fixture = SdsaFixture(
         worker_config(16, 8192, sum(query_lens), kv_cache_dtype, drafts=3), config

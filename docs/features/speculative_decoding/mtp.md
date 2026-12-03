@@ -89,17 +89,19 @@ vllm serve your-org/Nemotron-Shortcut --trust-remote-code \
 
 Set `index_share_for_mtp_iteration` to `false` to disable sharing.
 
-By default, shared selections stay fixed until the next target verification.
-To let draft steps attend to earlier draft tokens, add this option to the
-command:
+By default, shared selections include new draft tokens so later draft steps
+can attend to them. New draft tokens fill unused selection slots, then replace
+the oldest selected tokens when the `index_topk` budget is full.
+
+To keep shared selections fixed until the next target verification, add this
+option to the command:
 
 ```bash
---hf-overrides '{"text_config": {"sdsa_mtp_include_draft_tokens": true}}'
+--hf-overrides '{"text_config": {"sdsa_mtp_include_draft_tokens": false}}'
 ```
 
-New draft tokens fill unused selection slots, then replace the oldest selected
-tokens when the `index_topk` budget is full. This option defaults to `false`
-and only applies when index sharing is enabled.
+`sdsa_mtp_include_draft_tokens` defaults to `true` and only applies when index
+sharing is enabled.
 
 ## Notes
 

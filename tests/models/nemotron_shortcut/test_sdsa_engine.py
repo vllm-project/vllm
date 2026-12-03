@@ -5,6 +5,7 @@ no checkpoint is needed: build, compile, the KV cache shared with GDP layers,
 chunked prefill, CUDA graphs, TP2 and MTP. The sdsa/ tests check the selection."""
 
 import random
+from copy import deepcopy
 
 import torch
 
@@ -147,9 +148,11 @@ def test_mtp_index_sharing_preserves_target_outputs(tmp_path, monkeypatch) -> No
         tie_word_embeddings=False,
     )
     outputs = []
-    for sharing, include_drafts in ((False, False), (True, False), (True, True)):
-        text.sdsa_mtp_include_draft_tokens = include_drafts
-        save_checkpoint_config(tmp_path, text, image_token_id=VOCAB - 1)
+    for sharing, include_drafts in ((False, None), (True, False), (True, None)):
+        case_text = deepcopy(text)
+        if include_drafts is not None:
+            case_text.sdsa_mtp_include_draft_tokens = include_drafts
+        save_checkpoint_config(tmp_path, case_text, image_token_id=VOCAB - 1)
         output, metrics = run(
             tmp_path,
             K,
@@ -164,7 +167,7 @@ def test_mtp_index_sharing_preserves_target_outputs(tmp_path, monkeypatch) -> No
         )
         assert metrics["vllm:spec_decode_num_accepted_tokens"].value > 0
     for name, output in zip(
-        ("frozen selections", "draft-inclusive selections"), outputs[1:]
+        ("frozen selections", "default draft-token inclusion"), outputs[1:]
     ):
         check_logprobs_close(
             outputs_0_lst=outputs[0],

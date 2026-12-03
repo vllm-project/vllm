@@ -42,14 +42,16 @@ def test_sdsa_config_comes_from_the_model_config() -> None:
     assert get_sdsa_config(config, QUANTIZED).indexer_dtype == "bf16"
 
 
-@pytest.mark.parametrize("include_drafts", [False, True])
+@pytest.mark.parametrize("include_drafts", [None, False, True])
 def test_mtp_draft_token_inclusion_comes_from_text_config(include_drafts) -> None:
-    config = TextConfig(index_topk=512, sdsa_mtp_include_draft_tokens=include_drafts)
+    config = TextConfig(index_topk=512)
+    if include_drafts is not None:
+        config.sdsa_mtp_include_draft_tokens = include_drafts
     projection = LinearBase(
         16, 128, bias=False, params_dtype=torch.bfloat16, disable_tp=True
     )
     resolved = get_sdsa_config(config, projection)
-    assert resolved.mtp_include_draft_tokens is include_drafts
+    assert resolved.mtp_include_draft_tokens is (include_drafts is not False)
     assert resolved.top_k == 512
 
 

@@ -86,7 +86,7 @@ class SdsaConfig:
     prefill_fused: bool | tuple[int, int] | Literal["auto"] = "auto"
     """Which prefill requests take the fused selector: all, none, or those with
     context in [lo, hi). "auto" fuses all."""
-    mtp_include_draft_tokens: bool = False
+    mtp_include_draft_tokens: bool = True
     """Include causal draft keys during MTP index sharing, filling unused slots
     before evicting the oldest selected key. Requires index sharing."""
 
@@ -175,7 +175,9 @@ def get_sdsa_config(text_config: Any, k_proj: LinearBase) -> SdsaConfig:
         prefill_core=getattr(text_config, "sdsa_prefill_core", "auto"),
         prefill_fused=getattr(text_config, "sdsa_prefill_fused", "auto"),
         mtp_include_draft_tokens=getattr(
-            text_config, "sdsa_mtp_include_draft_tokens", False
+            text_config,
+            "sdsa_mtp_include_draft_tokens",
+            SdsaConfig.mtp_include_draft_tokens,
         ),
     )
     logger.info_once(
