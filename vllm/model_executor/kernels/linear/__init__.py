@@ -12,6 +12,7 @@ or kernel implementation, add it to this __init__.py to maintain
 import stability.
 """
 
+from collections.abc import Callable
 from typing import Any, TypeVar
 
 import torch
@@ -19,6 +20,7 @@ import torch
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.base import (
+    LinearKernel,
     LinearKernelOracle,
     MMLinearKernel,
     MMLinearLayerConfig,
@@ -110,8 +112,9 @@ from vllm.model_executor.kernels.linear.mxfp8 import (
     Mxfp8LinearKernel,
     Mxfp8LinearLayerConfig,
 )
-from vllm.model_executor.kernels.linear.mxfp8.aiter_flydsl import (
+from vllm.model_executor.kernels.linear.mxfp8.aiter import (
     AiterFlyDSLMxfp8LinearKernel,
+    AiterTritonMxfp8LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp8.b12x import (
     B12xMxfp8LinearKernel,
@@ -199,6 +202,7 @@ from vllm.model_executor.kernels.linear.scaled_mm.aiter import (
     AiterInt8ScaledMMLinearKernel,
     AiterPerTokenFp8ScaledMMLinearKernel,
     AiterPreshuffledPerTokenFp8ScaledMMLinearKernel,
+    AiterTritonPerTensorFp8ScaledMMLinearKernel,
 )
 from vllm.model_executor.kernels.linear.scaled_mm.b12x import (
     B12xFp8BlockScaledMMKernel,
@@ -247,6 +251,7 @@ from vllm.model_executor.kernels.linear.scaled_mm.triton import (
 )
 from vllm.model_executor.kernels.linear.scaled_mm.xpu import (
     XPUFp8BlockScaledMMKernel,
+    XPUFp8W8A16BlockScaledMMKernel,
     XPUW8A8FP8LinearKernel,
     XPUW8A16FP8LinearKernel,
 )
@@ -266,6 +271,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8StaticTensorSym,
     kMxfp4Static,
     kMxfp8Dynamic,
+    kMxfp8Static,
     kNvfp4Dynamic,
 )
 from vllm.platforms import PlatformEnum, current_platform
@@ -291,7 +297,7 @@ def _get_linear_backend(*, quantization: str) -> str:
 def _batch_invariant_fp8_kernel(kernel, config, quantization: str):
     can_implement, reason = is_supported_and_can_implement_kernel(kernel, config, None)
     if not can_implement:
-        raise ValueError(f"Batch invariance on ROCm: {reason}")
+        raise ValueError(f"Batch-invariant FP8: {reason}")
     linear_backend = _get_linear_backend(quantization=quantization)
     if linear_backend not in ("auto", "triton"):
         logger.warning_once(
@@ -303,7 +309,7 @@ def _batch_invariant_fp8_kernel(kernel, config, quantization: str):
 
 
 # Kernel classes covered by each --linear-backend value.
-_LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type]] = {
+_LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
     "b12x": {
         B12xFp8BlockScaledMMKernel,
         B12xMxFp4LinearKernel,
@@ -380,6 +386,9 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type]] = {
         AiterFp8BlockScaledMMKernel,
         AiterPerTokenFp8ScaledMMLinearKernel,
         AiterPreshuffledPerTokenFp8ScaledMMLinearKernel,
+        AiterTritonPerTensorFp8ScaledMMLinearKernel,
+        AiterFlyDSLMxfp8LinearKernel,
+        AiterTritonMxfp8LinearKernel,
         AiterMxfp4LinearKernel,
     },
     "machete": {
@@ -406,6 +415,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type]] = {
     },
     "xpu_woq": {
         XPUW8A16FP8LinearKernel,
+        XPUFp8W8A16BlockScaledMMKernel,
     },
 }
 
@@ -489,6 +499,7 @@ _POSSIBLE_FP8_KERNELS: dict[PlatformEnum, list[type[FP8ScaledMMLinearKernel]]] =
         AiterHipbMMPerTokenFp8ScaledMMLinearKernel,
         AiterPreshuffledPerTokenFp8ScaledMMLinearKernel,
         AiterPerTokenFp8ScaledMMLinearKernel,
+        AiterTritonPerTensorFp8ScaledMMLinearKernel,
         ROCmFP8ScaledMMLinearKernel,
         PerTensorTorchFP8ScaledMMLinearKernel,
         RowWiseTorchFP8ScaledMMLinearKernel,
@@ -533,6 +544,7 @@ _POSSIBLE_FP8_BLOCK_KERNELS: dict[
         CPUFp8BlockScaledMMKernel,
     ],
     PlatformEnum.XPU: [
+        XPUFp8W8A16BlockScaledMMKernel,
         XPUFp8BlockScaledMMKernel,
         TritonFp8BlockScaledMMKernel,
         BlockWiseTorchFP8ScaledMMLinearKernel,
@@ -597,11 +609,9 @@ _POSSIBLE_MXFP8_KERNELS: dict[PlatformEnum, list[type[Mxfp8LinearKernel]]] = {
         TorchMxFp8LinearKernel,
     ],
     PlatformEnum.ROCM: [
-        # AITER's FlyDSL GEMM; can_implement() claims only the (N, K) shapes
-        # AITER has tuned, the rest fall through to the next kernel. Kept out
-        # of the "aiter" --linear-backend set, which would leave those shapes
-        # without a kernel.
+        # AITER FlyDSL, then AITER Triton: each claims only its tuned (N, K).
         AiterFlyDSLMxfp8LinearKernel,
+        AiterTritonMxfp8LinearKernel,
         # Native CDNA4 (gfx950) MX linear; is_supported() gates to gfx95x and
         # falls through to BF16 emulation (hipBLASLt) elsewhere / on regression.
         RocmDotScaledMxfp8LinearKernel,
@@ -666,20 +676,68 @@ _POSSIBLE_MXFP4_KERNELS: dict[PlatformEnum, list[type[MxFp4LinearKernel]]] = {
     ],
 }
 
-# TODO make all kernels inherit from MMLinearKernel
-# then bound _KernelT only to MMLinearKernel
 _KernelT = TypeVar("_KernelT", bound=ScaledMMLinearKernel | MMLinearKernel)
+_LinearKernelT = TypeVar("_LinearKernelT", bound=LinearKernel)
 _KernelConfigT = TypeVar("_KernelConfigT", bound=MMLinearLayerConfig)
 
 
 def _check_activation_fallback(
-    kernel: type[Any], activation_quant_key: QuantKey | None
+    kernel: type[LinearKernel], activation_quant_key: QuantKey | None
 ) -> str | None:
     return check_activation_quant_fallback(
         kernel.__name__,
         activation_quant_key,
         kernel.executed_activation_key(activation_quant_key),
     )
+
+
+def _quant_scheme_check(
+    weight_key: QuantKey, activation_key: QuantKey | None
+) -> Callable[[type[MxFp4LinearKernel | Mxfp8LinearKernel]], str | None]:
+    def check(kernel_cls: type[MxFp4LinearKernel | Mxfp8LinearKernel]) -> str | None:
+        if kernel_cls._supports_quant_scheme(weight_key, activation_key):
+            return None
+        return f"quantization scheme {weight_key}x{activation_key} not supported"
+
+    return check
+
+
+def _first_usable_kernel(
+    kernels: list[type[_LinearKernelT]],
+    config: Any,
+    activation_quant_key: QuantKey | None,
+    extra_check: Callable[[type[_LinearKernelT]], str | None] | None = None,
+) -> tuple[type[_LinearKernelT] | None, list[str]]:
+    """The first kernel in priority order that is enabled, supported, implements
+    `config` and may run `activation_quant_key`, plus why earlier ones were skipped."""
+    failure_reasons = []
+    for kernel_cls in kernels:
+        if kernel_cls.__name__ in envs.VLLM_DISABLED_KERNELS:
+            failure_reasons.append(
+                f" {kernel_cls.__name__} disabled by environment variable"
+            )
+            continue
+
+        is_supported, reason = kernel_cls.is_supported()
+        if not is_supported:
+            failure_reasons.append(f"{kernel_cls.__name__}: {reason}")
+            continue
+
+        if extra_check is not None and (reason := extra_check(kernel_cls)):
+            failure_reasons.append(f"{kernel_cls.__name__}: {reason}")
+            continue
+
+        can_implement, reason = kernel_cls.can_implement(config)
+        if not can_implement:
+            failure_reasons.append(f"{kernel_cls.__name__}: {reason}")
+            continue
+
+        if reason := _check_activation_fallback(kernel_cls, activation_quant_key):
+            failure_reasons.append(reason)
+            continue
+
+        return kernel_cls, failure_reasons
+    return None, failure_reasons
 
 
 def _int8_activation_quant_key(config: Int8ScaledMMLinearLayerConfig) -> QuantKey:
@@ -816,7 +874,9 @@ def init_fp8_linear_kernel(
     )
 
     if activation_quant_key.scale.group_shape.is_per_group():
-        if envs.VLLM_BATCH_INVARIANT and current_platform.is_rocm():
+        if envs.VLLM_BATCH_INVARIANT and (
+            current_platform.is_rocm() or current_platform.is_xpu()
+        ):
             force_kernel = _batch_invariant_fp8_kernel(
                 TritonFp8BlockScaledMMKernel,
                 scaled_mm_linear_kernel_config,
@@ -831,7 +891,7 @@ def init_fp8_linear_kernel(
             activation_quant_key=activation_quant_key,
         )
         if module_name:
-            logger.info_once(
+            logger.debug_once(
                 "Selected %s for %s",
                 kernel_type.__name__,
                 module_name,
@@ -871,7 +931,7 @@ def init_fp8_linear_kernel(
             activation_quant_key=activation_quant_key,
         )
         if module_name:
-            logger.info_once(
+            logger.debug_once(
                 "Selected %s for %s",
                 kernel_type.__name__,
                 module_name,
@@ -930,7 +990,7 @@ def init_int8_linear_kernel(
         activation_quant_key=_int8_activation_quant_key(config),
     )
 
-    logger.info_once(
+    logger.debug_once(
         "Selected %s for %s",
         kernel_type.__name__,
         module_name,
@@ -991,6 +1051,12 @@ def choose_mp_linear_kernel(
         compute_capability=compute_capability,
     )
 
+    prefer_batch_invariant = envs.VLLM_BATCH_INVARIANT and current_platform.is_cuda()
+    if prefer_batch_invariant:
+        platform_kernels = sorted(
+            platform_kernels, key=lambda k: not k.supports_batch_invariance()
+        )
+
     failure_reasons = []
     for kernel in platform_kernels:
         if kernel.__name__ in envs.VLLM_DISABLED_KERNELS:
@@ -998,20 +1064,14 @@ def choose_mp_linear_kernel(
                 f" {kernel.__name__} disabled by environment variable"
             )
             continue
-        if (
-            compute_capability is not None
-            and kernel.get_min_capability() > compute_capability
-        ):
-            failure_reasons.append(
-                f"{kernel.__name__} requires capability "
-                f"{kernel.get_min_capability()}, current compute "
-                f" capability is {compute_capability}"
-            )
+        is_supported, failure_reason = kernel.is_supported(compute_capability)
+        if not is_supported:
+            failure_reasons.append(f"{kernel.__name__} {failure_reason}")
             continue
 
         can_implement, failure_reason = kernel.can_implement(config)
         if can_implement:
-            logger.info_once("Using %s for mixed-precision linear", kernel.__name__)
+            logger.debug_once("Using %s for mixed-precision linear", kernel.__name__)
             return kernel
         else:
             failure_reasons.append(
@@ -1033,14 +1093,19 @@ def init_mxfp8_linear_kernel(
     """Select and instantiate the best MXFP8 linear kernel for the
     current platform and `(N, K)` weight shape.
 
-    Returns a placeholder for requantization sources, which have no kernel."""
+    Omitted activation keys preserve the existing W8A8 selection and A16
+    fallback. Explicit None requests weight-only execution.
+    Returns a placeholder for requantization sources, which have no kernel.
+    """
     # TODO: migrate to oracle base method.
     if LinearKernelOracle.maybe_skip_for_requantization_source():
         return FakeMxFp8LinearKernel()
 
+    activation_quant_key = _resolve_linear_activation_key(activation_quant_key)
     config = Mxfp8LinearLayerConfig(
         weight_shape=weight_shape,
         bmm_batch_size=bmm_batch_size,
+        activation_quant_key=activation_quant_key,
     )
 
     platform = current_platform._enum
@@ -1054,6 +1119,14 @@ def init_mxfp8_linear_kernel(
     else:
         possible = list(_POSSIBLE_MXFP8_KERNELS.get(platform, []))
 
+    if (
+        envs.VLLM_BATCH_INVARIANT
+        and platform is PlatformEnum.CUDA
+        and bmm_batch_size is None
+    ):
+        possible = prioritize_humming(possible)
+        possible = [k for k in possible if k.supports_batch_invariance()]
+
     # Apply --linear-backend filtering when set.
     possible = _resolve_backend_kernels(
         possible,
@@ -1061,29 +1134,14 @@ def init_mxfp8_linear_kernel(
         quantization="mxfp8",
     )
 
-    failure_reasons = []
-    for kernel_cls in possible:
-        if kernel_cls.__name__ in envs.VLLM_DISABLED_KERNELS:
-            failure_reasons.append(
-                f" {kernel_cls.__name__} disabled by environment variable"
-            )
-            continue
-
-        is_supported, reason = kernel_cls.is_supported()
-        if not is_supported:
-            failure_reasons.append(f"{kernel_cls.__name__}: {reason}")
-            continue
-
-        can_implement, reason = kernel_cls.can_implement(config)
-        if not can_implement:
-            failure_reasons.append(f"{kernel_cls.__name__}: {reason}")
-            continue
-
-        if reason := _check_activation_fallback(kernel_cls, activation_quant_key):
-            failure_reasons.append(reason)
-            continue
-
-        logger.info_once("Using %s for MXFP8 GEMM", kernel_cls.__name__)
+    kernel_cls, failure_reasons = _first_usable_kernel(
+        possible,
+        config,
+        activation_quant_key,
+        _quant_scheme_check(kMxfp8Static, activation_quant_key),
+    )
+    if kernel_cls is not None:
+        logger.debug_once("Using %s for MXFP8 GEMM", kernel_cls.__name__)
         return kernel_cls(config)
 
     raise ValueError(
@@ -1149,6 +1207,9 @@ def init_mxfp4_linear_kernel(
     platform = current_platform._enum
     possible = list(_POSSIBLE_MXFP4_KERNELS.get(platform, []))
 
+    if envs.VLLM_BATCH_INVARIANT and platform is PlatformEnum.CUDA:
+        possible = [k for k in possible if k.supports_batch_invariance()]
+
     # Apply --linear-backend filtering when set.
     possible = _resolve_backend_kernels(
         possible,
@@ -1156,36 +1217,14 @@ def init_mxfp4_linear_kernel(
         quantization="mxfp4",
     )
 
-    failure_reasons = []
-    for kernel_cls in possible:
-        if kernel_cls.__name__ in envs.VLLM_DISABLED_KERNELS:
-            failure_reasons.append(
-                f" {kernel_cls.__name__} disabled by environment variable"
-            )
-            continue
-
-        is_supported, reason = kernel_cls.is_supported()
-        if not is_supported:
-            failure_reasons.append(f"{kernel_cls.__name__}: {reason}")
-            continue
-
-        if not kernel_cls._supports_quant_scheme(kMxfp4Static, activation_quant_key):
-            failure_reasons.append(
-                f"{kernel_cls.__name__}: quantization scheme "
-                f"{kMxfp4Static}x{activation_quant_key} not supported"
-            )
-            continue
-
-        can_implement, reason = kernel_cls.can_implement(config)
-        if not can_implement:
-            failure_reasons.append(f"{kernel_cls.__name__}: {reason}")
-            continue
-
-        if reason := _check_activation_fallback(kernel_cls, activation_quant_key):
-            failure_reasons.append(reason)
-            continue
-
-        logger.info_once("Using %s for MXFP4 GEMM", kernel_cls.__name__)
+    kernel_cls, failure_reasons = _first_usable_kernel(
+        possible,
+        config,
+        activation_quant_key,
+        _quant_scheme_check(kMxfp4Static, activation_quant_key),
+    )
+    if kernel_cls is not None:
+        logger.debug_once("Using %s for MXFP4 GEMM", kernel_cls.__name__)
         return kernel_cls(config)
 
     raise ValueError(
@@ -1226,29 +1265,11 @@ def init_mxfp6_linear_kernel(
             )
         possible = filtered
 
-    failure_reasons = []
-    for kernel_cls in possible:
-        if kernel_cls.__name__ in envs.VLLM_DISABLED_KERNELS:
-            failure_reasons.append(
-                f" {kernel_cls.__name__} disabled by environment variable"
-            )
-            continue
-
-        is_supported, reason = kernel_cls.is_supported()
-        if not is_supported:
-            failure_reasons.append(f"{kernel_cls.__name__}: {reason}")
-            continue
-
-        can_implement, reason = kernel_cls.can_implement(config)
-        if not can_implement:
-            failure_reasons.append(f"{kernel_cls.__name__}: {reason}")
-            continue
-
-        if reason := _check_activation_fallback(kernel_cls, activation_quant_key):
-            failure_reasons.append(reason)
-            continue
-
-        logger.info_once("Using %s for MXFP6 GEMM", kernel_cls.__name__)
+    kernel_cls, failure_reasons = _first_usable_kernel(
+        possible, config, activation_quant_key
+    )
+    if kernel_cls is not None:
+        logger.debug_once("Using %s for MXFP6 GEMM", kernel_cls.__name__)
         return kernel_cls(config)
 
     raise ValueError(
@@ -1286,7 +1307,7 @@ def init_wfp8_a16_linear_kernel(
     )
 
     if module_name:
-        logger.info_once(
+        logger.debug_once(
             "Selected %s for %s",
             kernel_type.__name__,
             module_name,
@@ -1383,7 +1404,7 @@ def init_nvfp4_linear_kernel(
                 f"Forced NVFP4 kernel {force_kernel.__name__} is not "
                 f"supported: {reason}"
             )
-        logger.info_once("Using %s for NVFP4 GEMM", force_kernel.__name__)
+        logger.debug_once("Using %s for NVFP4 GEMM", force_kernel.__name__)
         return force_kernel(config)
 
     # Auto-select from registry (or --linear-backend filtered).
@@ -1399,30 +1420,10 @@ def init_nvfp4_linear_kernel(
         quantization=quantization,
     )
 
-    failure_reasons = []
-    for kernel_cls in possible:
-        if kernel_cls.__name__ in envs.VLLM_DISABLED_KERNELS:
-            failure_reasons.append(
-                f" {kernel_cls.__name__} disabled by environment variable"
-            )
-            continue
-
-        is_supported, reason = kernel_cls.is_supported()
-        if not is_supported:
-            failure_reasons.append(f"{kernel_cls.__name__}: {reason}")
-            continue
-
-        can_implement, reason = kernel_cls.can_implement(config)
-        if not can_implement:
-            failure_reasons.append(f"{kernel_cls.__name__}: {reason}")
-            continue
-
-        if reason := _check_activation_fallback(
-            kernel_cls, None if use_a16 else kNvfp4Dynamic
-        ):
-            failure_reasons.append(reason)
-            continue
-
+    kernel_cls, failure_reasons = _first_usable_kernel(
+        possible, config, None if use_a16 else kNvfp4Dynamic
+    )
+    if kernel_cls is not None:
         if kernel_cls is EmulationNvFp4LinearKernel and failure_reasons:
             logger.warning_once(
                 "NVFP4 linear falling back to the slow and unoptimized "
@@ -1433,7 +1434,7 @@ def init_nvfp4_linear_kernel(
                 "\n - ".join(failure_reasons),
             )
 
-        logger.info_once("Using %s for NVFP4 GEMM", kernel_cls.__name__)
+        logger.debug_once("Using %s for NVFP4 GEMM", kernel_cls.__name__)
         return kernel_cls(config)
 
     raise ValueError(
@@ -1496,6 +1497,7 @@ def register_linear_kernel(
 
 
 __all__ = [
+    "LinearKernel",
     "HummingHadamardNvFp4LinearKernel",
     "fp8_scaled_mm_is_batch_invariant",
     "init_fp8_linear_kernel",
@@ -1513,6 +1515,7 @@ __all__ = [
     "AiterHipbMMPerTokenFp8ScaledMMLinearKernel",
     "AiterPreshuffledPerTokenFp8ScaledMMLinearKernel",
     "AiterPerTokenFp8ScaledMMLinearKernel",
+    "AiterTritonPerTensorFp8ScaledMMLinearKernel",
     "NvFp4LinearKernel",
     "NvFp4LinearLayerConfig",
     "AiterInt8ScaledMMLinearKernel",

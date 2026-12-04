@@ -2268,7 +2268,11 @@ def initialize_model_parallel(
             # spreads the table's vocab over the DP ranks, so they hold different rows.
             or (
                 config.model_config.architecture
-                in ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
+                in (
+                    "Qwen4ExpForCausalLM",
+                    "Qwen4ExpForConditionalGeneration",
+                    "Qwen4MoeForConditionalGeneration",
+                )
                 and engram_config.dp_shared_memory
                 and not engram_config.embedding_across_dp
             )
@@ -2663,12 +2667,7 @@ def cleanup_dist_env_and_memory(shutdown_ray: bool = False):
 
             reset_buffer_cache()
         torch.accelerator.empty_cache()
-        try:
-            torch.accelerator.empty_host_cache()
-        except AttributeError:
-            logger.warning(
-                "torch.accelerator.empty_host_cache() only available in Pytorch >=2.9"
-            )
+        torch.accelerator.empty_host_cache()
 
     logger.debug_once("[shutdown] Distributed: cleanup complete")
 

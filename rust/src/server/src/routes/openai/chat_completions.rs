@@ -11,6 +11,7 @@ use std::sync::Arc;
 use asynk_strim_attr::{TryYielder, try_stream};
 use axum::Json;
 use axum::extract::State;
+use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use futures::{StreamExt as _, future};
@@ -24,18 +25,21 @@ use vllm_chat::{
 };
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::WeightVersionSpan;
+use vllm_text::DecodedLogprobs;
 
 use self::convert::{ResponseOptions, prepare_chat_request};
 pub(crate) use self::types::ChatCompletionRequest;
-use crate::config::{ApiServerOptions, OutputLogConfig};
-use crate::error::{ApiError, bail_server_error, chat_submit_error, engine_error, server_error};
+use crate::config::ApiServerOptions;
+use crate::error::{ApiError, bail_server_error, chat_request_error, engine_error};
 use crate::lora::LoraModelResolution;
 use crate::routes::openai::chat_completions::types::{
     AssistantRole, ChatCompletionChoice, ChatCompletionMessage, ChatCompletionResponse,
     ChatCompletionStreamChoice, ChatCompletionStreamPrompt, ChatCompletionStreamResponse,
     ChatMessageDelta,
 };
-use crate::routes::openai::utils::choices::{ChoiceChunk, merge_choice_chunk_streams};
+use crate::routes::openai::utils::choices::{
+    ChoiceChunk, ChoiceResponse, merge_choice_chunk_streams, merge_choice_responses,
+};
 use crate::routes::openai::utils::logprobs::{
     decoded_logprobs_to_openai_chat, prompt_logprobs_to_maps,
 };
@@ -45,9 +49,10 @@ use crate::routes::openai::utils::types::{
     ToolCallDelta, Usage,
 };
 use crate::routes::openai::utils::usage::ContinuousUsage;
-use crate::routes::openai::utils::validated_json::ValidatedJson;
 use crate::routes::openai::utils::{validate_max_output_tokens, validate_n_limit};
-use crate::routes::output_log::{LoggedOutput, chat_output_text};
+use crate::routes::output_log::{
+    LoggedOutput, StreamDeltaLog, assistant_output_text, chat_output_text,
+};
 use crate::state::AppState;
 use crate::utils::npy_base64;
 use crate::utils::{
@@ -68,10 +73,12 @@ pub(crate) fn lower_chat_request(
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    ValidatedJson(body): ValidatedJson<ChatCompletionRequest>,
+    body: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
+    let Json(body) = body?;
     let stream = body.stream;
-    let request_context = resolve_request_context(&headers, body.request_id.as_deref())?;
+    let request_context =
+        resolve_request_context(&headers, "chatcmpl-", body.request_id.as_deref())?;
     let requested_model = body.model.as_deref().filter(|model| !model.is_empty());
     let lora_resolution = state
         .resolve_model_with_default_mm_loras(requested_model, body.media_modalities())
@@ -102,7 +109,7 @@ pub async fn chat_completions(
         .chat_n(prepared.chat_request, n)
         .instrument(request_span.clone())
         .await
-        .map_err(|error| chat_submit_error("failed to submit chat request", error))?;
+        .map_err(|error| chat_request_error("failed to submit chat request", error))?;
 
     if stream {
         let chunk_streams = chat_streams
@@ -148,24 +155,24 @@ pub async fn chat_completions(
     }
 }
 
-/// Merge the responses of a request's choices, in index order, like Python's
-/// non-streaming response for `n > 1`: the prompt-level fields come from the
-/// first choice, usage adds up per [`Usage::add_choice`], and per-request
-/// metrics, which describe a single sample, are reported only for `n = 1`.
-fn merge_choice_responses(responses: Vec<ChatCompletionResponse>) -> ChatCompletionResponse {
-    let mut responses = responses.into_iter();
-    let mut merged = responses.next().expect("a request has at least one choice");
-    for (index, response) in (1..).zip(responses) {
-        merged.metrics = None;
-        if let (Some(usage), Some(other)) = (&mut merged.usage, &response.usage) {
-            usage.add_choice(other);
-        }
-        merged.choices.extend(response.choices.into_iter().map(|mut choice| {
+impl ChoiceResponse for ChatCompletionResponse {
+    fn set_choice_index(&mut self, index: u32) {
+        for choice in &mut self.choices {
             choice.index = index;
-            choice
-        }));
+        }
     }
-    merged
+
+    fn usage_mut(&mut self) -> Option<&mut Usage> {
+        self.usage.as_mut()
+    }
+
+    fn clear_metrics(&mut self) {
+        self.metrics = None;
+    }
+
+    fn append_choices(&mut self, other: Self) {
+        self.choices.extend(other.choices);
+    }
 }
 
 impl ChoiceChunk for ChatCompletionStreamResponse {
@@ -218,12 +225,10 @@ async fn collect_chat_completion(
 ) -> Result<ChatCompletionResponse, ApiError> {
     let return_tokens_as_token_ids =
         return_tokens_as_token_ids.unwrap_or(default_return_tokens_as_token_ids);
-    let collected = stream.collect_message().await.map_err(|error| {
-        server_error!(
-            "failed to collect chat completion response: {}",
-            error.to_report_string()
-        )
-    })?;
+    let collected = stream
+        .collect_message()
+        .await
+        .map_err(|error| chat_request_error("failed to collect chat completion response", error))?;
     let CollectedAssistantMessage {
         message,
         prompt_token_ids,
@@ -263,10 +268,19 @@ async fn collect_chat_completion(
         })
         .collect::<Vec<_>>();
     let logprobs = if requested_logprobs && include_output_metadata {
+        let logprobs = match logprobs {
+            Some(logprobs) => logprobs,
+            // A request that generated nothing, such as one aborted during
+            // prefill, has no positions to report.
+            None if token_ids.is_empty() => DecodedLogprobs {
+                positions: Vec::new(),
+            },
+            None => {
+                bail_server_error!("chat response requested logprobs but generation returned none")
+            }
+        };
         Some(decoded_logprobs_to_openai_chat(
-            logprobs.as_ref().ok_or_else(|| {
-                server_error!("chat response requested logprobs but generation returned none")
-            })?,
+            &logprobs,
             output_top_logprobs,
             return_tokens_as_token_ids,
         )?)
@@ -274,10 +288,7 @@ async fn collect_chat_completion(
         None
     };
     let prompt_logprobs = if include_prompt_logprobs {
-        Some(prompt_logprobs_to_maps(
-            prompt_logprobs.as_ref(),
-            &prompt_token_ids,
-        )?)
+        Some(prompt_logprobs_to_maps(prompt_logprobs.as_ref()))
     } else {
         None
     };
@@ -286,6 +297,7 @@ async fn collect_chat_completion(
         timestamps,
         usage.output_token_count,
         spec_decode_metrics,
+        None,
     );
     let usage = Usage::from_token_usage(
         usage.engine,
@@ -572,6 +584,7 @@ async fn chat_completion_chunk_stream(
                 message,
                 usage: final_usage,
                 timestamps,
+                first_content_token_ts,
                 spec_decode_metrics,
                 finish_reason,
                 kv_transfer_params,
@@ -623,12 +636,7 @@ async fn chat_completion_chunk_stream(
                         if log_outputs.logs_complete() {
                             log_outputs.log(
                                 LoggedOutput::StreamComplete,
-                                &chat_output_text(
-                                    &message.text(),
-                                    message
-                                        .tool_calls()
-                                        .map(|call| (call.name.as_str(), call.arguments.as_str())),
-                                ),
+                                &assistant_output_text(&message),
                                 None,
                                 finish_reason,
                             );
@@ -650,6 +658,7 @@ async fn chat_completion_chunk_stream(
                         timestamps,
                         final_usage.output_token_count,
                         spec_decode_metrics.map(|value| *value),
+                        first_content_token_ts,
                     );
                     y.yield_ok(usage_chunk(
                         &envelope,
@@ -671,7 +680,7 @@ async fn chat_completion_chunk_stream(
                     error = %error.as_report(),
                     "chat stream failed"
                 );
-                bail_server_error!("{}", error.to_report_string());
+                return Err(chat_request_error("chat stream failed", error));
             }
         }
     }
@@ -689,114 +698,6 @@ fn usage_chunk(
     chunk.metrics = metrics.map(Into::into);
     chunk.system_fingerprint = system_fingerprint;
     chunk
-}
-
-/// Visible output of one decoded chat update, logged as one delta line by
-/// `--enable-log-outputs`.
-#[derive(Debug, Default)]
-struct UpdateOutput {
-    content: String,
-    reasoning: String,
-    tool_arguments: String,
-}
-
-impl UpdateOutput {
-    /// Record one visible text or reasoning block delta.
-    fn push_block_delta(&mut self, kind: AssistantBlockKind, delta: &str) {
-        match kind {
-            AssistantBlockKind::Text => self.content.push_str(delta),
-            AssistantBlockKind::Reasoning => self.reasoning.push_str(delta),
-            AssistantBlockKind::ToolCall => {
-                unreachable!("tool calls must flow through dedicated tool-call events")
-            }
-        }
-    }
-
-    /// Append output released after this update ended.
-    fn append(&mut self, other: Self) {
-        self.content.push_str(&other.content);
-        self.reasoning.push_str(&other.reasoning);
-        self.tool_arguments.push_str(&other.tool_arguments);
-    }
-
-    /// Describe the update like Python: content, `[reasoning: ...]` and
-    /// `[tool_calls: <arguments>]` joined by spaces. `None` when nothing was
-    /// visible.
-    fn describe(&self) -> Option<String> {
-        let mut parts = Vec::new();
-        if !self.content.is_empty() {
-            parts.push(self.content.clone());
-        }
-        if !self.reasoning.is_empty() {
-            parts.push(format!("[reasoning: {}]", self.reasoning));
-        }
-        if !self.tool_arguments.is_empty() {
-            parts.push(format!("[tool_calls: {}]", self.tool_arguments));
-        }
-        (!parts.is_empty()).then(|| parts.join(" "))
-    }
-}
-
-/// Per-update delta logging of one chat stream (`--enable-log-deltas`).
-///
-/// Each update is held until the next one ends or the stream finishes, so the
-/// last delta line carries the finish reason: `vllm-chat` emits `Done` after
-/// the last update's `LogprobsDelta`, and a parser may release held-back output
-/// in between, which belongs to that last update.
-#[derive(Debug)]
-struct StreamDeltaLog {
-    /// Where the deltas are logged.
-    log_outputs: OutputLogConfig,
-    /// Output of the update in progress.
-    current: UpdateOutput,
-    /// The last ended update and its output token IDs.
-    ended: Option<(UpdateOutput, Vec<u32>)>,
-}
-
-impl StreamDeltaLog {
-    fn new(log_outputs: OutputLogConfig) -> Self {
-        Self {
-            log_outputs,
-            current: UpdateOutput::default(),
-            ended: None,
-        }
-    }
-
-    /// End the update in progress, whose output token IDs are `token_ids`,
-    /// and log the update before it.
-    fn end_update(&mut self, token_ids: &[u32]) {
-        if let Some((output, token_ids)) = self.ended.take()
-            && let Some(delta) = output.describe()
-        {
-            self.log_outputs.log(LoggedOutput::StreamDelta, &delta, Some(&token_ids), None);
-        }
-        self.ended = Some((std::mem::take(&mut self.current), token_ids.to_vec()));
-    }
-
-    /// Log the held update, with the stream's finish reason when it finished.
-    fn finish(&mut self, finish_reason: Option<&str>) {
-        let (mut output, token_ids) = match self.ended.take() {
-            Some((output, token_ids)) => (output, Some(token_ids)),
-            None => (UpdateOutput::default(), None),
-        };
-        output.append(std::mem::take(&mut self.current));
-        if let Some(delta) = output.describe() {
-            self.log_outputs.log(
-                LoggedOutput::StreamDelta,
-                &delta,
-                token_ids.as_deref(),
-                finish_reason,
-            );
-        }
-    }
-}
-
-impl Drop for StreamDeltaLog {
-    /// A stream that fails or is dropped before `Done` still logs the output
-    /// already sent to the client.
-    fn drop(&mut self) {
-        self.finish(None);
-    }
 }
 
 /// One in-flight chat-completions SSE chunk being assembled at the route layer.
@@ -1081,7 +982,7 @@ mod tests {
 
     use super::{
         ApiServerOptions, ChatCompletionStreamResponse, ResponseOptions, StreamResponseEnvelope,
-        UpdateOutput, block_delta_chunk, chat_completion_chunk_stream, final_chunk,
+        block_delta_chunk, chat_completion_chunk_stream, final_chunk,
     };
 
     /// Terminal usage with the given engine-level counts and zero reasoning tokens.
@@ -1132,28 +1033,6 @@ mod tests {
         assert_eq!(
             chunk.choices[0].delta.reasoning.as_deref(),
             Some("thinking")
-        );
-    }
-
-    #[test]
-    fn update_output_describes_parts_and_appends_released_output() {
-        let mut update = UpdateOutput::default();
-        assert_eq!(update.describe(), None);
-        update.push_block_delta(AssistantBlockKind::Reasoning, "Need tool.");
-        update.push_block_delta(AssistantBlockKind::Text, "Hello");
-        update.tool_arguments.push_str("{\"city\": ");
-        assert_eq!(
-            update.describe().as_deref(),
-            Some("Hello [reasoning: Need tool.] [tool_calls: {\"city\": ]")
-        );
-
-        // Output a parser releases at finish continues the same parts.
-        let mut released = UpdateOutput::default();
-        released.push_block_delta(AssistantBlockKind::Text, "<tool_ca");
-        update.append(released);
-        assert_eq!(
-            update.describe().as_deref(),
-            Some("Hello<tool_ca [reasoning: Need tool.] [tool_calls: {\"city\": ]")
         );
     }
 
@@ -1227,6 +1106,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::BlockStart {
@@ -1261,6 +1141,7 @@ mod tests {
                     first_token_ts: 10.5,
                     last_token_ts: 11.0,
                 },
+                first_content_token_ts: Some(10.75),
                 spec_decode_metrics: Some(Box::new(RequestSpecDecodeMetrics {
                     num_spec_tokens: 3,
                     histogram: vec![0, 1, 1, 0],
@@ -1319,6 +1200,7 @@ mod tests {
         );
         assert!(chunks[..3].iter().all(|chunk| chunk.metrics.is_none()));
         let metrics = chunks[3].metrics.as_ref().expect("per-request metrics");
+        assert!((metrics.time_to_first_content_token_ms.unwrap() - 550.0).abs() < 1e-9);
         assert!((metrics.time_to_first_token_ms.unwrap() - 300.0).abs() < 1e-9);
         assert!((metrics.tokens_per_second.unwrap() - 1.25).abs() < 1e-9);
         assert_eq!(
@@ -1336,6 +1218,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::BlockStart {
@@ -1365,6 +1248,7 @@ mod tests {
                 message: Default::default(),
                 usage: done_usage(1, 1, 0),
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
@@ -1408,6 +1292,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::BlockDelta {
@@ -1420,6 +1305,7 @@ mod tests {
                 message: Default::default(),
                 usage: done_usage(1, 1, 0),
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 weight_versions: None,
                 routed_experts: None,
@@ -1470,6 +1356,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::BlockDelta {
@@ -1488,6 +1375,7 @@ mod tests {
                 message: Default::default(),
                 usage: done_usage(1, 2, 0),
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
@@ -1531,6 +1419,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::BlockDelta {
@@ -1575,6 +1464,7 @@ mod tests {
                 message: Default::default(),
                 usage: done_usage(1, 2, 0),
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
@@ -1630,6 +1520,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::BlockStart {
@@ -1714,6 +1605,7 @@ mod tests {
                 message: Default::default(),
                 usage: done_usage(1, 4, 0),
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
@@ -1776,6 +1668,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::ToolCallStart {
@@ -1799,6 +1692,7 @@ mod tests {
                 message: Default::default(),
                 usage: done_usage(1, 1, 0),
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
@@ -1851,6 +1745,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![7, 8, 9].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::BlockDelta {
@@ -1867,6 +1762,7 @@ mod tests {
                 message: Default::default(),
                 usage: done_usage(3, 1, 0),
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
@@ -1923,6 +1819,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![7, 8, 9].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::BlockDelta {
@@ -1953,6 +1850,7 @@ mod tests {
                     reasoning_tokens: 2,
                 },
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
@@ -2012,6 +1910,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::BlockDelta {
@@ -2031,6 +1930,7 @@ mod tests {
                     reasoning_tokens: 2,
                 },
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
@@ -2086,6 +1986,7 @@ mod tests {
             let stream = stream::iter(vec![
                 Ok(ChatEvent::Start {
                     prompt_token_ids: vec![].into(),
+                    prompt_cache_usage: Default::default(),
                     prompt_logprobs: None,
                 }),
                 Ok(ChatEvent::BlockDelta {
@@ -2098,6 +1999,7 @@ mod tests {
                     message: Default::default(),
                     usage: done_usage(1, 1, 0),
                     timestamps: Default::default(),
+                    first_content_token_ts: None,
                     spec_decode_metrics: None,
                     finish_reason: FinishReason::stop_eos(),
                     kv_transfer_params: None,
