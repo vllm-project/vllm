@@ -447,6 +447,7 @@ class Worker(WorkerBase):
         return compute_worker_weight_checksums(self, model)
 
     def reset_weights(self, model: WeightCheckerModel = "target") -> None:
+        kernel_packages.refuse_weight_rewrites("reset_weights")
         reset_worker_weights(self, model)
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
