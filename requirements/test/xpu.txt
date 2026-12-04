@@ -7342,8 +7342,8 @@ traitlets==5.16.1 \
     #   jupyter-client
     #   jupyter-core
 transformers==5.26.0 \
-    --hash=sha256:0465a77e99685ac4770c6d5d1eb259556378f3a48ad9a59726e4dd148d65d666 2d004b7a9b721d2ce91cacdedc938215cdf5627a1cb4bf86a0e9c3d314a62dd1 \
-    --hash=sha256:
+    --hash=sha256:0465a77e99685ac4770c6d5d1eb259556378f3a48ad9a59726e4dd148d65d666 \
+    --hash=sha256:2d004b7a9b721d2ce91cacdedc938215cdf5627a1cb4bf86a0e9c3d314a62dd1
     # via
     #   -c requirements/common.txt
     #   -r requirements/test/../common.txt
