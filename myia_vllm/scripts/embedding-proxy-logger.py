@@ -43,12 +43,25 @@ def _write_log(entry):
 
 
 class RequestTracker:
-    def __init__(self):
+    """Numbers every embedding request; caps only the payload log.
+
+    `received` has no ceiling (#657): once MAX_LOG payloads have been written,
+    the sidecar keeps numbering requests so the stdout line never goes silent.
+    """
+
+    def __init__(self, max_log=None):
+        self.max_log = MAX_LOG if max_log is None else max_log
         self.count = 0
+        self.received = 0
         self.logged = 0
 
-    def should_log(self):
-        return self.logged < MAX_LOG
+    def next_sequence(self):
+        """Number one embedding request; return True if its payload should be logged."""
+        self.received += 1
+        if self.logged < self.max_log:
+            self.logged += 1
+            return True
+        return False
 
 
 tracker = RequestTracker()
@@ -66,53 +79,58 @@ async def handle(request: web.Request):
 
     body = await request.read()
 
-    # Log embedding requests
-    if method == "POST" and "/v1/embeddings" in path and tracker.should_log():
-        tracker.logged += 1
-        try:
-            payload = json.loads(body)
-            entry = {
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "seq": tracker.logged,
-                "size_bytes": len(body),
-                "model": payload.get("model", ""),
-                "input_count": 0,
-                "input_preview": None,
-                "input_lengths": [],
-            }
+    # Log embedding requests. Past MAX_LOG payloads the line keeps counting (#657).
+    if method == "POST" and "/v1/embeddings" in path:
+        if tracker.next_sequence():
+            try:
+                payload = json.loads(body)
+                entry = {
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "seq": tracker.logged,
+                    "size_bytes": len(body),
+                    "model": payload.get("model", ""),
+                    "input_count": 0,
+                    "input_preview": None,
+                    "input_lengths": [],
+                }
 
-            inp = payload.get("input", "")
-            if isinstance(inp, list):
-                entry["input_count"] = len(inp)
-                entry["input_lengths"] = [len(str(s)) for s in inp[:20]]
-                entry["input_preview"] = [
-                    str(s)[:300] for s in inp[:3]
-                ]
-                entry["input_hashes"] = [
-                    hashlib.sha256(str(s).encode("utf-8", "replace")).hexdigest()[:16]
-                    for s in inp[:64]
-                ]
-            elif isinstance(inp, str):
-                entry["input_count"] = 1
-                entry["input_lengths"] = [len(inp)]
-                entry["input_preview"] = inp[:300]
-                entry["input_hashes"] = [
-                    hashlib.sha256(inp.encode("utf-8", "replace")).hexdigest()[:16]
-                ]
+                inp = payload.get("input", "")
+                if isinstance(inp, list):
+                    entry["input_count"] = len(inp)
+                    entry["input_lengths"] = [len(str(s)) for s in inp[:20]]
+                    entry["input_preview"] = [
+                        str(s)[:300] for s in inp[:3]
+                    ]
+                    entry["input_hashes"] = [
+                        hashlib.sha256(str(s).encode("utf-8", "replace")).hexdigest()[:16]
+                        for s in inp[:64]
+                    ]
+                elif isinstance(inp, str):
+                    entry["input_count"] = 1
+                    entry["input_lengths"] = [len(inp)]
+                    entry["input_preview"] = inp[:300]
+                    entry["input_hashes"] = [
+                        hashlib.sha256(inp.encode("utf-8", "replace")).hexdigest()[:16]
+                    ]
 
-            extra_keys = [k for k in payload if k not in ("input", "model")]
-            if extra_keys:
-                entry["extra_params"] = {k: payload[k] for k in extra_keys}
+                extra_keys = [k for k in payload if k not in ("input", "model")]
+                if extra_keys:
+                    entry["extra_params"] = {k: payload[k] for k in extra_keys}
 
-            LOG_POOL.submit(_write_log, entry)
+                LOG_POOL.submit(_write_log, entry)
 
+                print(
+                    f"[{tracker.received}/{tracker.max_log}] {entry['input_count']} input(s), "
+                    f"model={entry['model']}, sizes={entry['input_lengths'][:5]}, "
+                    f"total={len(body)} bytes"
+                )
+            except Exception as e:
+                print(f"[LOG ERROR] {e}")
+        else:
             print(
-                f"[{tracker.logged}/{MAX_LOG}] {entry['input_count']} input(s), "
-                f"model={entry['model']}, sizes={entry['input_lengths'][:5]}, "
-                f"total={len(body)} bytes"
+                f"[{tracker.received}/{tracker.max_log}] payload log full, "
+                f"counting only, total={len(body)} bytes"
             )
-        except Exception as e:
-            print(f"[LOG ERROR] {e}")
 
     tracker.count += 1
 
@@ -145,8 +163,9 @@ async def handle(request: web.Request):
 async def stats(request: web.Request):
     return web.json_response({
         "total_requests": tracker.count,
+        "received": tracker.received,
         "logged": tracker.logged,
-        "max_log": MAX_LOG,
+        "max_log": tracker.max_log,
         "target": TARGET,
     })
 
