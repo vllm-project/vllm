@@ -48,9 +48,9 @@ steps:
     mem: 16+
   automatic_shard: true
   _raw_old_commands:
-  - pytest -v -s entrypoints/unit_tests
-  - pytest -v -s entrypoints/launchers
-  - pytest -v -s entrypoints/common
+  - pytest -v -s tests/entrypoints/unit_tests
+  - pytest -v -s tests/entrypoints/launchers
+  - pytest -v -s tests/entrypoints/common
   source_file_dependencies:
   - vllm/entrypoints
   - vllm/utils/flashinfer.py
@@ -60,10 +60,9 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s entrypoints/unit_tests || true &&
-    pytest --continue-on-collection-errors -v -s entrypoints/launchers || true &&
-    pytest --continue-on-collection-errors -v -s entrypoints/common || true'
+    'pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests || true &&
+    pytest --continue-on-collection-errors -v -s tests/entrypoints/launchers || true &&
+    pytest --continue-on-collection-errors -v -s tests/entrypoints/common || true'
 - label: ':nvidia: (H200 MIG 35GB) Entrypoints Integration (LLM)'
   key: entrypoints-integration-llm
   device: intel_gpu
@@ -82,9 +81,9 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s entrypoints/llm --ignore=entrypoints/llm/test_generate.py --ignore=entrypoints/llm/test_collective_rpc.py --ignore=entrypoints/llm/offline_mode
-  - pytest -v -s entrypoints/llm/test_generate.py
-  - pytest -v -s entrypoints/llm/offline_mode
+  - pytest -v -s tests/entrypoints/llm --ignore=tests/entrypoints/llm/test_generate.py --ignore=tests/entrypoints/llm/test_collective_rpc.py --ignore=tests/entrypoints/llm/offline_mode
+  - pytest -v -s tests/entrypoints/llm/test_generate.py
+  - pytest -v -s tests/entrypoints/llm/offline_mode
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
@@ -93,10 +92,9 @@ steps:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
-    cd tests &&
-    pytest --continue-on-collection-errors -v -s entrypoints/llm --ignore=entrypoints/llm/test_generate.py --ignore=entrypoints/llm/test_collective_rpc.py --ignore=entrypoints/llm/offline_mode || true &&
-    pytest --continue-on-collection-errors -v -s entrypoints/llm/test_generate.py || true &&
-    pytest --continue-on-collection-errors -v -s entrypoints/llm/offline_mode || true'
+    pytest --continue-on-collection-errors -v -s tests/entrypoints/llm --ignore=tests/entrypoints/llm/test_generate.py --ignore=tests/entrypoints/llm/test_collective_rpc.py --ignore=tests/entrypoints/llm/offline_mode || true &&
+    pytest --continue-on-collection-errors -v -s tests/entrypoints/llm/test_generate.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/entrypoints/llm/offline_mode || true'
 - label: ':nvidia: (H200 MIG 35GB) Entrypoints Integration (API Server)'
   key: entrypoints-integration-api-server
   device: intel_gpu
@@ -116,9 +114,9 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s entrypoints/serve --ignore=entrypoints/serve/dev/rpc --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
-  - if [ "$$BUILDKITE_PARALLEL_JOB" = "1" ]; then PYTHONPATH=/vllm-workspace pytest -v -s entrypoints/serve/dev/rpc; fi
-  - pytest -v -s entrypoints/scale_out --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
+  - pytest -v -s tests/entrypoints/serve --ignore=tests/entrypoints/serve/dev/rpc
+  - PYTHONPATH=/vllm-workspace pytest -v -s tests/entrypoints/serve/dev/rpc
+  - pytest -v -s tests/entrypoints/scale_out
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
@@ -150,8 +148,8 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s entrypoints/openai/completion --ignore=entrypoints/openai/completion/test_tensorizer_entrypoint.py
-  - pytest -v -s entrypoints/openai --ignore=entrypoints/openai/completion --ignore=entrypoints/openai/chat_completion --ignore=entrypoints/openai/responses --ignore=entrypoints/openai/correctness
+  - pytest -v -s tests/entrypoints/openai/completion --ignore=tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py
+  - pytest -v -s tests/entrypoints/openai --ignore=tests/entrypoints/openai/completion --ignore=tests/entrypoints/openai/chat_completion --ignore=tests/entrypoints/openai/responses --ignore=tests/entrypoints/openai/correctness
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
@@ -160,9 +158,8 @@ steps:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
-    cd tests &&
-    pytest --continue-on-collection-errors -v -s entrypoints/openai/completion --ignore=entrypoints/openai/completion/test_tensorizer_entrypoint.py || true &&
-    pytest --continue-on-collection-errors -v -s entrypoints/openai --ignore=entrypoints/openai/completion --ignore=entrypoints/openai/chat_completion --ignore=entrypoints/openai/responses --ignore=entrypoints/openai/correctness || true'
+    pytest --continue-on-collection-errors -v -s tests/entrypoints/openai/completion --ignore=tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/entrypoints/openai --ignore=tests/entrypoints/openai/completion --ignore=tests/entrypoints/openai/chat_completion --ignore=tests/entrypoints/openai/responses --ignore=tests/entrypoints/openai/correctness || true'
 - label: ':nvidia: (H200 MIG 35GB) Entrypoints Integration (OpenAI API chat_completion)'
   key: entrypoints-integration-api-server-openai-chat_completion
   device: intel_gpu
@@ -181,7 +178,7 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s entrypoints/openai/chat_completion
+  - pytest -v -s tests/entrypoints/openai/chat_completion
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
@@ -190,8 +187,7 @@ steps:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
-    cd tests &&
-    pytest --continue-on-collection-errors -v -s entrypoints/openai/chat_completion || true'
+    pytest --continue-on-collection-errors -v -s tests/entrypoints/openai/chat_completion || true'
 - label: ':nvidia: (H200 MIG 35GB) Entrypoints Integration (API Server Generate)'
   key: entrypoints-integration-api-server-generate
   device: intel_gpu
@@ -209,11 +205,11 @@ steps:
     mem: 24+
   automatic_shard: true
   _raw_old_commands:
-  - pytest -v -s tool_use
-  - pytest -v -s entrypoints/tool_parsers
-  - pytest -v -s entrypoints/generate
-  - pytest -v -s entrypoints/anthropic
-  - pytest -v -s entrypoints/cohere
+  - pytest -v -s tests/tool_use
+  - pytest -v -s tests/entrypoints/tool_parsers
+  - pytest -v -s tests/entrypoints/generate
+  - pytest -v -s tests/entrypoints/anthropic
+  - pytest -v -s tests/entrypoints/cohere
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
@@ -225,12 +221,11 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s tool_use || true &&
-    pytest --continue-on-collection-errors -v -s entrypoints/tool_parsers || true &&
-    pytest --continue-on-collection-errors -v -s entrypoints/generate || true &&
-    pytest --continue-on-collection-errors -v -s entrypoints/anthropic || true &&
-    pytest --continue-on-collection-errors -v -s entrypoints/cohere || true'
+    'pytest --continue-on-collection-errors -v -s tests/tool_use || true &&
+    pytest --continue-on-collection-errors -v -s tests/entrypoints/tool_parsers || true &&
+    pytest --continue-on-collection-errors -v -s tests/entrypoints/generate || true &&
+    pytest --continue-on-collection-errors -v -s tests/entrypoints/anthropic || true &&
+    pytest --continue-on-collection-errors -v -s tests/entrypoints/cohere || true'
 - label: ':nvidia: (H200 MIG 35GB) Entrypoints Integration (Responses API)'
   key: entrypoints-integration-responses-api
   device: intel_gpu
@@ -248,7 +243,7 @@ steps:
     mem: 24+
   automatic_shard: true
   _raw_old_commands:
-  - pytest -v -s entrypoints/openai/responses
+  - pytest -v -s tests/entrypoints/openai/responses
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
@@ -256,8 +251,7 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s entrypoints/openai/responses || true'
+    'pytest --continue-on-collection-errors -v -s tests/entrypoints/openai/responses || true'
 - label: ':nvidia: (H200 MIG 35GB) Entrypoints Integration (Speech to Text)'
   key: entrypoints-integration-speech_to_text
   device: intel_gpu
@@ -276,7 +270,7 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s entrypoints/speech_to_text
+  - pytest -v -s tests/entrypoints/speech_to_text
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
@@ -285,8 +279,7 @@ steps:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
-    cd tests &&
-    pytest --continue-on-collection-errors -v -s entrypoints/speech_to_text || true'
+    pytest --continue-on-collection-errors -v -s tests/entrypoints/speech_to_text || true'
 - label: ':nvidia: (H200 MIG 35GB) Entrypoints Integration (Multimodal)'
   key: entrypoints-integration-multimodal
   device: intel_gpu
@@ -305,7 +298,7 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s entrypoints/multimodal
+  - pytest -v -s tests/entrypoints/multimodal
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
@@ -314,8 +307,7 @@ steps:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
-    cd tests &&
-    pytest --continue-on-collection-errors -v -s entrypoints/multimodal || true'
+    pytest --continue-on-collection-errors -v -s tests/entrypoints/multimodal || true'
 - label: ':nvidia: (H200 MIG 35GB) Entrypoints Integration (Pooling)'
   key: entrypoints-integration-pooling
   device: intel_gpu
@@ -334,7 +326,7 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s entrypoints/pooling
+  - pytest -v -s tests/entrypoints/pooling
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
@@ -343,8 +335,7 @@ steps:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
-    cd tests &&
-    pytest --continue-on-collection-errors -v -s entrypoints/pooling || true'
+    pytest --continue-on-collection-errors -v -s tests/entrypoints/pooling || true'
 - label: ':nvidia: (H200 MIG 18GB) OpenAI API Correctness'
   key: openai-api-correctness
   device: intel_gpu
@@ -362,12 +353,11 @@ steps:
     mem: 16+
   automatic_shard: true
   _raw_old_commands:
-  - pytest -s entrypoints/openai/correctness/
+  - pytest -s tests/entrypoints/openai/correctness/
   source_file_dependencies:
   - csrc/
   - vllm/entrypoints/openai/
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -s entrypoints/openai/correctness/ || true'
+    'pytest --continue-on-collection-errors -s tests/entrypoints/openai/correctness/ || true'
