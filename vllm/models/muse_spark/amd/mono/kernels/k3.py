@@ -85,7 +85,6 @@ from .dev import (
     hw_rsq,
     hw_sqrt,
     inv_kv_scale,
-    lanes_below,
     ld_f32,
     ld_i32,
     ld_i32_if,
@@ -228,99 +227,12 @@ def row_scale(acc, ops, f8):
     )
 
 
-def okey(v):
-    b = v.bitcast(fx.Int32)
-    neg = b < fx.Int32(0)
-    return fx.Uint32(neg.select(~b, b ^ fx.Int32(-2147483648)))
-
-
-@traced
-def route_token(tkns, bias_v, lgss, tid, lane, rt):
-    """Tokens `tkns` (this wave's, all valid), interleaved for ILP: sigmoid +
-    bias, radix top-8, rank, renorm -> rid / rw."""
-    T_ = len(tkns)
-    keys, sigs = [], []
-    for x_ in range_constexpr(T_):
-        kx, sx = [], []
-        for i in range_constexpr(4):
-            lg = lgss[x_][i].bitcast(fx.Float32)
-            sg = fx.Float32(1.0) / (fx.Float32(1.0) + hw_exp2(lg * fx.Float32(-LOG2E)))
-            sc = sg + bias_v[i]
-            live = sc == sc  # NaN ranks last
-            kx.append(okey(live.select(sc, fx.Float32(-3.0e38))))
-            sx.append((sg == sg).select(sg, fx.Float32(0.0)))
-        keys.append(kx)
-        sigs.append(sx)
-    th = [fx.Uint32(0) for _ in range(T_)]
-    for bit in range_constexpr(31, -1, -1):
-        for x_ in range_constexpr(T_):
-            cand = th[x_] | fx.Uint32(1 << bit)
-            n = fx.Int32(0)
-            for i in range_constexpr(4):
-                n = n + popcount(ballot(keys[x_][i] >= cand))
-            th[x_] = (n >= TOPK).select(cand, th[x_])
-    for x_ in range_constexpr(T_):
-        tkn = tkns[x_]
-        n_gt = fx.Int32(0)
-        for i in range_constexpr(4):
-            n_gt = n_gt + popcount(ballot(keys[x_][i] > th[x_]))
-        need = fx.Int32(TOPK) - n_gt
-        eq_before = fx.Int32(0)
-        sel_before = fx.Int32(0)
-        sel_base = rt["sel"] + tkn * (TOPK * 3)
-        for i in range_constexpr(4):
-            eqb = ballot(keys[x_][i] == th[x_])
-            eq_rank = eq_before + lanes_below(eqb, lane)
-            sel = (keys[x_][i] > th[x_]) | ((keys[x_][i] == th[x_]) & (eq_rank < need))
-            selb = ballot(sel)
-            pos = sel_before + lanes_below(selb, lane)
-            if sel:
-                fx.ptr_store(keys[x_][i].bitcast(fx.Int32), sel_base + pos * 3)
-                fx.ptr_store(fx.Int32(lane + 64 * i), sel_base + (pos * 3 + 1))
-                fx.ptr_store(sigs[x_][i].bitcast(fx.Int32), sel_base + (pos * 3 + 2))
-            eq_before = eq_before + popcount(eqb)
-            sel_before = sel_before + popcount(selb)
-    q = fx.min(lane, TOPK - 1)
-    mks, mes, mss, ranks = [], [], [], []
-    for x_ in range_constexpr(T_):
-        sel_base = rt["sel"] + tkns[x_] * (TOPK * 3)
-        mk = fx.Uint32(fx.ptr_load(sel_base + q * 3))
-        me = fx.ptr_load(sel_base + (q * 3 + 1))
-        ms = fx.ptr_load(sel_base + (q * 3 + 2)).bitcast(fx.Float32)
-        rank_ = fx.Int32(0)
-        for j in range_constexpr(TOPK):
-            ok = fx.Uint32(fx.ptr_load(sel_base + j * 3))
-            oe = fx.ptr_load(sel_base + (j * 3 + 1))
-            before = (ok > mk) | ((ok == mk) & (oe < me))
-            rank_ = rank_ + before.select(fx.Int32(1), fx.Int32(0))
-        mks.append(mk)
-        mes.append(me)
-        mss.append(ms)
-        ranks.append(rank_)
-    # serial sum of the 8 sigmoids in rank order (+ eps), IEEE division
-    for x_ in range_constexpr(T_):
-        if lane < TOPK:
-            fx.ptr_store(mss[x_], rt["rw"] + (tkns[x_] * TOPK + ranks[x_]))
-    for x_ in range_constexpr(T_):
-        tkn = tkns[x_]
-        total = fx.Float32(0.0)
-        for j in range_constexpr(TOPK):
-            total = total + fx.ptr_load(rt["rw"] + (tkn * TOPK + j))
-        total = total + fx.Float32(ROUTE_EPS)
-        if lane < TOPK:
-            fx.ptr_store(
-                fx.min(fx.max(mes[x_], 0), fx.Int32(E - 1)),
-                rt["rid"] + (tkn * TOPK + ranks[x_]),
-            )
-            fx.ptr_store(mss[x_] / total, rt["rw"] + (tkn * TOPK + ranks[x_]))
-
-
 @traced
 def route_token_reg(tkns, bias_v, lgss, tid, lane, rt):
-    """route_token's result (rid / rw: same selection, order and arithmetic)
-    with the top-8 in registers: 8 rounds of a wave max over the order keys,
-    the lowest expert id among equal keys wins (route_token's tie rule and
-    rank order), the winner's key is cleared. Lane 0 renormalizes in rank
+    """Tokens `tkns` (this wave's), interleaved for ILP: sigmoid + bias, top-8 in
+    registers, renorm -> rid / rw. 8 rounds of a wave max over the order keys,
+    the lowest expert id among equal keys wins (picks in rank order: score
+    descending, then id), the winner's key is cleared. Lane 0 renormalizes in rank
     order."""
     T_ = len(tkns)
     IMIN = fx.Int32(-2147483648)
@@ -1060,10 +972,10 @@ def build(key: Build):
                 fx.ptr_store(fx.Int32(0), rt["emap"] + tid)
         if const_expr(S <= WAVES):
             if wave < S:
-                route_token([wave], bias_v, [lgs_r[0]], tid, lane, rt)
+                route_token_reg([wave], bias_v, [lgs_r[0]], tid, lane, rt)
         else:
             # S a multiple of 8: wave w routes tokens w, w + 8, .. interleaved
-            route_token(
+            route_token_reg(
                 [wave + WAVES * rr for rr in range(RROUNDS)],
                 bias_v,
                 lgs_r,
