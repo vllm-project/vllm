@@ -273,6 +273,7 @@ def can_initialize(
             "Glm5NextForCausalLM",
             "Glm5NextForConditionalGeneration",
             "Glm5NextMTPModel",
+            "DFlyGlm53DraftModel",
         ):
             kwargs["limit_mm_per_prompt"] = {"image": 0, "video": 0}
 

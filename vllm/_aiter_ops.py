@@ -5810,6 +5810,32 @@ class rocm_aiter_ops:
         )
 
     @staticmethod
+    def _sanitize_mhc_delayed_rmsnorm_config(
+        raw_config: dict[str, Any] | None,
+        hidden_size: int,
+    ) -> dict[str, Any] | None:
+        """Adjust AITER's shipped `NUM_KSPLIT` (some tables are tuned for
+        H=5120) so `hidden_size` is divisible by `NUM_KSPLIT * TILE_K`
+        (e.g., GLM-5.3 H=4096). Returns `None` when already valid."""
+        if not isinstance(raw_config, dict):
+            return None
+        tile_k = raw_config.get("TILE_K")
+        ksplit = raw_config.get("NUM_KSPLIT")
+        if (
+            not isinstance(tile_k, int)
+            or not isinstance(ksplit, int)
+            or tile_k <= 0
+            or ksplit <= 1
+            or hidden_size % (ksplit * tile_k) == 0
+        ):
+            return None
+        cfg = dict(raw_config)
+        while ksplit > 1 and hidden_size % (ksplit * tile_k) != 0:
+            ksplit -= 1
+        cfg["NUM_KSPLIT"] = ksplit
+        return cfg
+
+    @staticmethod
     def mhc_fused_post_pre_delayed_rms_norm(
         residual: torch.Tensor,
         fn: torch.Tensor,
@@ -5838,6 +5864,22 @@ class rocm_aiter_ops:
             mhc_fused_post_pre_delayed_rmsnorm,
         )
 
+        extra_kwargs: dict[str, Any] = {}
+        try:
+            from aiter.ops.triton.fusions.mhc_fused_post_pre_delayed_rmsnorm import (
+                get_mhc_fused_post_pre_delayed_rmsnorm_config,
+            )
+        except ImportError:
+            get_mhc_fused_post_pre_delayed_rmsnorm_config = None
+        if get_mhc_fused_post_pre_delayed_rmsnorm_config is not None:
+            hidden_size = residual.shape[-1]
+            num_tokens = residual.numel() // (hidden_size * residual.shape[-2])
+            cfg = rocm_aiter_ops._sanitize_mhc_delayed_rmsnorm_config(
+                get_mhc_fused_post_pre_delayed_rmsnorm_config(num_tokens), hidden_size
+            )
+            if cfg is not None:
+                extra_kwargs["config"] = cfg
+
         _, post_mix, comb_mix, layer_input, next_pre_mix = (
             mhc_fused_post_pre_delayed_rmsnorm(
                 residual,
@@ -5856,6 +5898,7 @@ class rocm_aiter_ops:
                 norm_weight,
                 norm_eps,
                 residual_out=residual_out,
+                **extra_kwargs,
             )
         )
         return post_mix, comb_mix, layer_input, next_pre_mix

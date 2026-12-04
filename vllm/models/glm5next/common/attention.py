@@ -431,6 +431,7 @@ class Glm5NextMLAAttention(nn.Module):
         input_size: int | None = None,
         skip_rope: bool | None = False,
         shardq_eligible: bool = False,
+        external_topk: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -550,8 +551,9 @@ class Glm5NextMLAAttention(nn.Module):
             self.rotary_emb = None
 
         self.is_v32 = config.index_topk is not None
+        self.external_topk = self.is_v32 and external_topk
 
-        if self.is_v32:
+        if self.is_v32 and not self.external_topk:
             self.indexer_rope_emb: RotaryEmbedding | None = get_rope(
                 qk_rope_head_dim,
                 max_position=max_position_embeddings,
@@ -609,9 +611,9 @@ class Glm5NextMLAAttention(nn.Module):
             cache_config,
             quant_config,
             prefix,
-            skip_topk=False,
+            skip_topk=self.external_topk,
             fuse_qkv_rmsnorm=True,
-            shardq_eligible=shardq_eligible,
+            shardq_eligible=shardq_eligible and not self.external_topk,
         )
 
     def forward(

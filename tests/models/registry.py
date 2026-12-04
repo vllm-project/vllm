@@ -1808,6 +1808,12 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
         "zai-org/GLM-5.3-Flash",
         speculative_model="zai-org/GLM-5.3-Flash",
     ),
+    "DFlyGlm53DraftModel": _HfExamplesInfo(
+        "zai-org/GLM-5.3-Flash",
+        speculative_model="AngelSlim/GLM-5.3-Flash-DFly2-B6",
+        speculative_method="dfly",
+        max_model_len=4096,
+    ),
     "HYV3MTPModel": _HfExamplesInfo(
         "tencent/Hy3-preview",
         speculative_model="tencent/Hy3-preview",

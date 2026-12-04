@@ -501,6 +501,123 @@ def triton_convert_req_index_to_global_index(
 
 
 @triton.jit
+def _compact_req_index_to_global_index_kernel(
+    req_id_ptr,  # int32 [num_tokens]
+    block_table_ptr,  # int32 [num_requests, max_num_blocks_per_req]
+    token_indices_ptr,  # int32 [num_tokens, WIDTH]
+    cu_seqlens_ptr,  # int32 [num_tokens + 1]
+    out_ptr,  # int32 [>= total_valid]
+    max_num_blocks_per_req: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    BLOCK_STRIDE_ROWS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    bt_stride0,
+    bt_stride1,
+    ti_stride0,
+    ti_stride1,
+):
+    token_id = tl.program_id(0)
+    req = tl.load(req_id_ptr + token_id)
+    row_start = tl.load(cu_seqlens_ptr + token_id)
+    row_end = tl.load(cu_seqlens_ptr + token_id + 1)
+    if row_start >= row_end:
+        return
+
+    ti_row = token_indices_ptr + token_id.to(tl.int64) * ti_stride0
+    bt_row = block_table_ptr + req.to(tl.int64) * bt_stride0
+    write_off = tl.zeros((), dtype=tl.int32)
+
+    for col_start in range(0, WIDTH, BLOCK_N):
+        cols = col_start + tl.arange(0, BLOCK_N)
+        in_bounds = cols < WIDTH
+        tok = tl.load(ti_row + cols * ti_stride1, mask=in_bounds, other=-1)
+        block_id = tok // BLOCK_SIZE
+        inblock_off = tok % BLOCK_SIZE
+        valid = (
+            in_bounds
+            & (tok >= 0)
+            & (block_id >= 0)
+            & (block_id < max_num_blocks_per_req)
+        )
+        base = tl.load(bt_row + block_id * bt_stride1, mask=valid, other=0)
+        global_slot = base * BLOCK_STRIDE_ROWS + inblock_off
+        valid_i = valid.to(tl.int32)
+        dst_off = write_off + tl.cumsum(valid_i, axis=0) - 1
+        out_pos = row_start + dst_off
+        tl.store(out_ptr + out_pos, global_slot, mask=valid & (out_pos < row_end))
+        write_off += tl.sum(valid_i, axis=0)
+
+
+def triton_compact_req_index_to_global_index(
+    req_id: torch.Tensor,  # int32 [num_tokens]
+    block_table: torch.Tensor,  # int32 [num_requests, max_num_blocks_per_req]
+    token_indices: torch.Tensor,  # int32 [num_tokens, width]
+    cu_seqlens: torch.Tensor,  # int32 [>= num_tokens + 1], updated in place
+    paged_kv_indices: torch.Tensor,  # int32 [>= num_tokens * width], updated in place
+    BLOCK_STRIDE_ROWS: int,
+    BLOCK_SIZE: int = 64,
+    BLOCK_N: int = 1024,
+) -> None:
+    """Compact valid (`>= 0`) logical indices to global KV slots and update
+    `cu_seqlens` in place.
+
+    Used by external sparse-index producers (such as DFly draft attention) whose
+    `token_indices` rows can contain `-1` holes before valid trailing entries or
+    fewer valid entries than `min(seq_len, topk_tokens)`.
+    """
+    assert req_id.dtype == torch.int32
+    assert block_table.dtype == torch.int32
+    assert token_indices.dtype == torch.int32
+    num_tokens, width = token_indices.shape
+    assert req_id.shape[0] == num_tokens, (
+        f"req_id ({req_id.shape[0]}) and token_indices ({num_tokens}) "
+        "must cover the same tokens"
+    )
+    assert cu_seqlens.numel() >= num_tokens + 1
+    assert paged_kv_indices.numel() >= num_tokens * width
+
+    cu_seqlens[:1].zero_()
+    if num_tokens == 0:
+        if cu_seqlens.numel() > 1:
+            cu_seqlens[1:].zero_()
+        return
+
+    _, max_num_blocks_per_req = block_table.shape
+    max_logical_pos = max_num_blocks_per_req * BLOCK_SIZE
+    valid_counts = ((token_indices >= 0) & (token_indices < max_logical_pos)).sum(
+        dim=1, dtype=torch.int32
+    )
+    torch.cumsum(valid_counts, dim=0, out=cu_seqlens[1 : num_tokens + 1])
+    if cu_seqlens.numel() > num_tokens + 1:
+        tail = cu_seqlens[num_tokens + 1 :]
+        tail.copy_(cu_seqlens[num_tokens].expand_as(tail))
+
+    req_id_c = req_id.contiguous()
+    block_table_c = block_table.contiguous()
+    token_indices_c = token_indices.contiguous()
+    bt_stride0, bt_stride1 = block_table_c.stride()
+    ti_stride0, ti_stride1 = token_indices_c.stride()
+
+    _compact_req_index_to_global_index_kernel[(num_tokens,)](
+        req_id_c,
+        block_table_c,
+        token_indices_c,
+        cu_seqlens,
+        paged_kv_indices,
+        max_num_blocks_per_req,
+        BLOCK_SIZE,
+        BLOCK_STRIDE_ROWS,
+        width,
+        BLOCK_N,
+        bt_stride0,
+        bt_stride1,
+        ti_stride0,
+        ti_stride1,
+    )
+
+
+@triton.jit
 def generate_sparse_seqlen_kernel(
     seq_len_ptr,  # [num_seq]
     cu_query_lens_ptr,  # [num_seq]
@@ -683,6 +800,7 @@ class ROCMAiterMLASparseMetadataBuilder(
         self._use_persistent_metadata = all(
             getattr(attention_context[name].impl, "sinks", None) is None
             and not getattr(attention_context[name].impl, "use_aiter_sparse_mla", False)
+            and not getattr(attention_context[name].impl, "compact_invalid_topk", False)
             and getattr(attention_context[name].impl, "kv_cache_dtype", None)
             != "fp8_ds_mla"
             for name in layer_names
@@ -1036,6 +1154,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
     supports_dcp = True
     can_return_lse_for_decode = True
     use_aiter_sparse_mla = False
+    compact_invalid_topk: bool = False
 
     def __init__(
         self,
@@ -1112,6 +1231,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
 
         vllm_config = get_current_vllm_config()
         self.owns_indexer: bool = indexer is not None
+        self.compact_invalid_topk = False
         self.dcp_scores = getattr(indexer, "dcp_scores", None)
         self.index_epoch: int = _index_epoch(
             self.topk_indices_buffer, self.owns_indexer
@@ -1613,21 +1733,35 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             # Get topk indices
             assert self.topk_indices_buffer is not None
             topk_start = attn_metadata.topk_start
-            topk_indices = fit_kpool_indices_to_aiter(
-                self.topk_indices_buffer[topk_start : topk_start + num_actual_toks],
-                attn_metadata.topk_tokens,
-            )
+            topk_slice = self.topk_indices_buffer[
+                topk_start : topk_start + num_actual_toks
+            ]
+            if self.compact_invalid_topk:
+                triton_compact_req_index_to_global_index(
+                    attn_metadata.req_id_per_token[:num_actual_toks],
+                    attn_metadata.block_table,
+                    topk_slice,
+                    attn_metadata.paged_kv_indptr,
+                    attn_metadata.paged_kv_indices,
+                    BLOCK_SIZE=attn_metadata.block_size,
+                    BLOCK_STRIDE_ROWS=block_stride_rows,
+                )
+            else:
+                topk_indices = fit_kpool_indices_to_aiter(
+                    topk_slice,
+                    attn_metadata.topk_tokens,
+                )
 
-            triton_convert_req_index_to_global_index(
-                attn_metadata.req_id_per_token[:num_actual_toks],
-                attn_metadata.block_table,
-                topk_indices,
-                attn_metadata.paged_kv_indptr,
-                attn_metadata.paged_kv_indices,
-                BLOCK_SIZE=attn_metadata.block_size,
-                BLOCK_STRIDE_ROWS=block_stride_rows,
-                NUM_TOPK_TOKENS=attn_metadata.topk_tokens,
-            )
+                triton_convert_req_index_to_global_index(
+                    attn_metadata.req_id_per_token[:num_actual_toks],
+                    attn_metadata.block_table,
+                    topk_indices,
+                    attn_metadata.paged_kv_indptr,
+                    attn_metadata.paged_kv_indices,
+                    BLOCK_SIZE=attn_metadata.block_size,
+                    BLOCK_STRIDE_ROWS=block_stride_rows,
+                    NUM_TOPK_TOKENS=attn_metadata.topk_tokens,
+                )
             attn_metadata.remapped_buf = self.topk_indices_buffer
             attn_metadata.remapped_epoch = self.index_epoch
 

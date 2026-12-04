@@ -695,6 +695,34 @@ def dummy_hf_overrides(
         hf_config.dfly_target_index_layer = target_layers
         hf_config.dfly_target_kv_layers = target_layers
 
+    if (
+        model_arch == "DFlyGlm53DraftModel"
+        and text_config.model_type == "glm5_next_text"
+        and not use_original_num_layers
+    ):
+        # GLM-5.3 DFly draft layers bind to sparse target layers; keep the
+        # smallest prefix containing one sparse layer on the target and remap
+        # the single-layer dummy draft to that layer.
+        dflash_cfg = getattr(text_config, "dflash_config", None)
+        if isinstance(dflash_cfg, dict):
+            dflash_cfg = dict(dflash_cfg)
+            dflash_cfg["target_kv_layers"] = [3]
+            if "target_index_layer" in dflash_cfg:
+                dflash_cfg["target_index_layer"] = [3]
+            text_config.dflash_config = dflash_cfg
+        else:
+            sparse_layers = [
+                i
+                for i, kind in enumerate(getattr(text_config, "layer_types", ()))
+                if kind in ("deepseek_sparse_attention", "indexed_attention")
+            ]
+            if not sparse_layers:
+                raise ValueError(
+                    "No sparse target layer found for the dummy GLM-5.3 DFly model"
+                )
+            num_hidden_layers = max(num_hidden_layers, sparse_layers[0] + 1)
+            num_layers = num_hidden_layers
+
     update_dict = {
         "num_layers": num_layers,
         # For Gemma-3n
