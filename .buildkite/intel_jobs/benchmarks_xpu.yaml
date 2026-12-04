@@ -19,7 +19,7 @@ steps:
     mem: 16+
   automatic_shard: true
   _raw_old_commands:
-  - pytest -v -s benchmarks/
+  - pytest -v -s tests/benchmarks/
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
@@ -28,5 +28,4 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s benchmarks/ || true'
+    'pytest --continue-on-collection-errors -v -s tests/benchmarks/ || true'

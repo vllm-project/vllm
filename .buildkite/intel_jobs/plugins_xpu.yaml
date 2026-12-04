@@ -20,35 +20,34 @@ steps:
     mem: 16+
   automatic_shard: true
   _raw_old_commands:
-  - pip install -e ./plugins/prithvi_io_processor_plugin -e ./plugins/bge_m3_sparse_plugin -e ./plugins/colbert_query_plugin -e ./plugins/vllm_add_dummy_endpoint_plugin -e ./plugins/vllm_add_dummy_model
-  - pytest -v -s plugins_tests/test_io_processor_plugins.py
-  - pytest -v -s plugins_tests/test_terratorch_io_processor_plugins.py
-  - pytest -v -s plugins_tests/test_bge_m3_sparse_io_processor_plugins.py
-  - pytest -v -s plugins_tests/test_colbert_query_io_processor_plugins.py
-  - pytest -v -s plugins_tests/test_endpoint_plugins.py
-  - pytest -v -s plugins_tests/test_scheduler_plugins.py
-  - pytest -v -s distributed/test_distributed_oot.py
-  - pytest -v -s plugins_tests/test_oot_registration_online.py
-  - pytest -v -s plugins_tests/test_oot_registration_offline.py
-  - pytest -v -s plugins_tests/lora_resolvers
+  - pip install -e tests/plugins/prithvi_io_processor_plugin -e tests/plugins/bge_m3_sparse_plugin -e tests/plugins/colbert_query_plugin -e tests/plugins/vllm_add_dummy_endpoint_plugin -e tests/plugins/vllm_add_dummy_model
+  - pytest -v -s tests/plugins_tests/test_io_processor_plugins.py
+  - pytest -v -s tests/plugins_tests/test_terratorch_io_processor_plugins.py
+  - pytest -v -s tests/plugins_tests/test_bge_m3_sparse_io_processor_plugins.py
+  - pytest -v -s tests/plugins_tests/test_colbert_query_io_processor_plugins.py
+  - pytest -v -s tests/plugins_tests/test_endpoint_plugins.py
+  - pytest -v -s tests/plugins_tests/test_scheduler_plugins.py
+  - pytest -v -s tests/distributed/test_distributed_oot.py
+  - pytest -v -s tests/plugins_tests/test_oot_registration_online.py
+  - pytest -v -s tests/plugins_tests/test_oot_registration_offline.py
+  - pytest -v -s tests/plugins_tests/lora_resolvers
   source_file_dependencies:
   - vllm/plugins/
   - tests/plugins/
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pip install -e ./plugins/prithvi_io_processor_plugin -e ./plugins/bge_m3_sparse_plugin -e ./plugins/colbert_query_plugin -e ./plugins/vllm_add_dummy_endpoint_plugin -e ./plugins/vllm_add_dummy_model || true &&
-    pytest --continue-on-collection-errors -v -s plugins_tests/test_io_processor_plugins.py || true &&
-    pytest --continue-on-collection-errors -v -s plugins_tests/test_terratorch_io_processor_plugins.py || true &&
-    pytest --continue-on-collection-errors -v -s plugins_tests/test_bge_m3_sparse_io_processor_plugins.py || true &&
-    pytest --continue-on-collection-errors -v -s plugins_tests/test_colbert_query_io_processor_plugins.py || true &&
-    pytest --continue-on-collection-errors -v -s plugins_tests/test_endpoint_plugins.py || true &&
-    pytest --continue-on-collection-errors -v -s plugins_tests/test_scheduler_plugins.py || true &&
-    pytest --continue-on-collection-errors -v -s distributed/test_distributed_oot.py || true &&
-    pytest --continue-on-collection-errors -v -s plugins_tests/test_oot_registration_online.py || true &&
-    pytest --continue-on-collection-errors -v -s plugins_tests/test_oot_registration_offline.py || true &&
-    pytest --continue-on-collection-errors -v -s plugins_tests/lora_resolvers || true'
+    'pip install -e tests/plugins/prithvi_io_processor_plugin -e tests/plugins/bge_m3_sparse_plugin -e tests/plugins/colbert_query_plugin -e tests/plugins/vllm_add_dummy_endpoint_plugin -e tests/plugins/vllm_add_dummy_model || true &&
+    pytest --continue-on-collection-errors -v -s tests/plugins_tests/test_io_processor_plugins.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/plugins_tests/test_terratorch_io_processor_plugins.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/plugins_tests/test_bge_m3_sparse_io_processor_plugins.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/plugins_tests/test_colbert_query_io_processor_plugins.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/plugins_tests/test_endpoint_plugins.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/plugins_tests/test_scheduler_plugins.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/distributed/test_distributed_oot.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/plugins_tests/test_oot_registration_online.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/plugins_tests/test_oot_registration_offline.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/plugins_tests/lora_resolvers || true'
 - label: ':nvidia: (L4) Platform and Stat Logger Plugins'
   key: plugin-platform-stat-logger-tests-2-gpus
   device: intel_gpu
@@ -66,11 +65,11 @@ steps:
     gpu: 2+
     mem: 16+
   _raw_old_commands:
-  - pip install -e ./plugins/vllm_add_dummy_platform
-  - pytest -v -s plugins_tests/test_platform_plugins.py
+  - pip install -e tests/plugins/vllm_add_dummy_platform
+  - pytest -v -s tests/plugins_tests/test_platform_plugins.py
   - pip uninstall vllm_add_dummy_platform -y
-  - pip install -e ./plugins/vllm_add_dummy_stat_logger
-  - pytest -v -s plugins_tests/test_stats_logger_plugins.py
+  - pip install -e tests/plugins/vllm_add_dummy_stat_logger
+  - pytest -v -s tests/plugins_tests/test_stats_logger_plugins.py
   source_file_dependencies:
   - vllm/plugins/
   - tests/plugins/
@@ -83,9 +82,8 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pip install -e ./plugins/vllm_add_dummy_platform || true &&
-    pytest --continue-on-collection-errors -v -s plugins_tests/test_platform_plugins.py || true &&
+    'pip install -e tests/plugins/vllm_add_dummy_platform || true &&
+    pytest --continue-on-collection-errors -v -s tests/plugins_tests/test_platform_plugins.py || true &&
     pip uninstall vllm_add_dummy_platform -y || true &&
-    pip install -e ./plugins/vllm_add_dummy_stat_logger || true &&
-    pytest --continue-on-collection-errors -v -s plugins_tests/test_stats_logger_plugins.py || true'
+    pip install -e tests/plugins/vllm_add_dummy_stat_logger || true &&
+    pytest --continue-on-collection-errors -v -s tests/plugins_tests/test_stats_logger_plugins.py || true'

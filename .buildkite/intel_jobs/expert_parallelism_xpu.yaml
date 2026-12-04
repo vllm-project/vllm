@@ -19,10 +19,10 @@ steps:
     mem: 16+
   automatic_shard: true
   _raw_old_commands:
-  - pytest -v -s distributed/test_eplb_algo.py
-  - pytest -v -s distributed/test_eplb_migration_scheduler.py
-  - pytest -v -s distributed/test_eplb_utils.py
-  - pytest -v -s distributed/test_eplb_extension_hooks.py
+  - pytest -v -s tests/distributed/test_eplb_algo.py
+  - pytest -v -s tests/distributed/test_eplb_migration_scheduler.py
+  - pytest -v -s tests/distributed/test_eplb_utils.py
+  - pytest -v -s tests/distributed/test_eplb_extension_hooks.py
   source_file_dependencies:
   - vllm/distributed/eplb
   - tests/distributed/test_eplb_algo.py
@@ -34,11 +34,10 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s distributed/test_eplb_algo.py || true &&
-    pytest --continue-on-collection-errors -v -s distributed/test_eplb_migration_scheduler.py || true &&
-    pytest --continue-on-collection-errors -v -s distributed/test_eplb_utils.py || true &&
-    pytest --continue-on-collection-errors -v -s distributed/test_eplb_extension_hooks.py || true'
+    'pytest --continue-on-collection-errors -v -s tests/distributed/test_eplb_algo.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/distributed/test_eplb_migration_scheduler.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/distributed/test_eplb_utils.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/distributed/test_eplb_extension_hooks.py || true'
 - label: ':nvidia: (L4) [Nightly] EPLB Execution'
   key: eplb-execution
   device: intel_gpu
@@ -57,8 +56,8 @@ steps:
     mem: 16+
   automatic_shard: true
   _raw_old_commands:
-  - pytest -v -s distributed/test_eplb_execute.py
-  - pytest -v -s distributed/test_eplb_spec_decode.py
+  - pytest -v -s tests/distributed/test_eplb_execute.py
+  - pytest -v -s tests/distributed/test_eplb_spec_decode.py
   source_file_dependencies:
   - vllm/distributed/eplb
   - vllm/v1/worker/gpu_worker.py
@@ -66,9 +65,8 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s distributed/test_eplb_execute.py || true &&
-    pytest --continue-on-collection-errors -v -s distributed/test_eplb_spec_decode.py || true'
+    'pytest --continue-on-collection-errors -v -s tests/distributed/test_eplb_execute.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/distributed/test_eplb_spec_decode.py || true'
 - label: ':nvidia: (B200) [Nightly] EP Weight Filter with EPLB'
   key: ep-weight-filter-eplb-2xb200
   device: intel_gpu
@@ -87,7 +85,7 @@ steps:
     mem: 16+
   automatic_shard: true
   _raw_old_commands:
-  - pytest -v -s model_executor/model_loader/test_ep_weight_filter_eplb.py
+  - pytest -v -s tests/model_executor/model_loader/test_ep_weight_filter_eplb.py
   source_file_dependencies:
   - vllm/model_executor/model_loader/default_loader.py
   - vllm/model_executor/model_loader/ep_weight_filter.py
@@ -96,8 +94,7 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s model_executor/model_loader/test_ep_weight_filter_eplb.py || true'
+    'pytest --continue-on-collection-errors -v -s tests/model_executor/model_loader/test_ep_weight_filter_eplb.py || true'
 - label: ':nvidia: (H100) [Nightly] Elastic EP Scaling'
   key: elastic-ep-scaling-test
   device: intel_gpu
@@ -116,7 +113,7 @@ steps:
     mem: 16+
   _raw_old_commands:
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-  - pytest -v -s distributed/test_elastic_ep.py
+  - pytest -v -s tests/distributed/test_elastic_ep.py
   source_file_dependencies:
   - vllm/distributed/
   - '!vllm/distributed/kv_transfer/'
@@ -127,5 +124,4 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s distributed/test_elastic_ep.py || true'
+    'pytest --continue-on-collection-errors -v -s tests/distributed/test_elastic_ep.py || true'

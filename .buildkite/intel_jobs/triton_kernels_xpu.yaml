@@ -174,10 +174,12 @@ steps:
   - chunk_gla_fwd_kernel_o
   source_file_dependencies:
   - tests/models/kimi_k3/test_kda.py
+  - tests/kernels/fla/test_chunk_gated_delta_rule.py
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest tests/models/kimi_k3/test_kda.py::test_chunk_kda -v || true'
+    'pytest tests/models/kimi_k3/test_kda.py::test_chunk_kda -v || true &&
+    pytest tests/kernels/fla/test_chunk_gated_delta_rule.py -v || true'
 - label: fused_recurrent_gated_delta_rule
   key: fused-recurrent-gated-delta-rule
   device: intel_gpu
@@ -1231,3 +1233,28 @@ steps:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'pytest tests/kernels/attention/test_xpu_mla_sparse.py -v || true'
+- label: R20
+  key: r20
+  device: intel_gpu
+  timeout_in_minutes: 85
+  optional: true
+  working_dir: "."
+  no_plugin: true
+  env:
+    REGISTRY: public.ecr.aws/q9t5s3a7
+    REPO: vllm-ci-test-repo
+    VLLM_TEST_DEVICE: xpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  _raw_old_commands:
+  - _replayssm_spec_kernel
+  - _replayssm_materialize_kernel
+  - _replay_ring
+  source_file_dependencies:
+  - tests/kernels/mamba/test_replayssm_spec_decode_mamba2.py
+  commands:
+  - >-
+    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+    'pytest tests/kernels/mamba/test_replayssm_spec_decode_mamba2.py -v || true'
