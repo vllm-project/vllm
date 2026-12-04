@@ -1823,9 +1823,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # attention/shared-expert projections, DeepSeek-V4.1 ``wo_b``). All TP
     # ranks must belong to one NVLink domain.
     "VLLM_ENABLE_GEMM_RS": lambda: bool(int(os.getenv("VLLM_ENABLE_GEMM_RS", "0"))),
-    # Inkling2 on ROCm: None = per-format default; True = quantize all; False = bf16 all.
+    # Inkling2 on ROCm: None = per-format default; True = quantize all;
+    # False = bf16 activations for all.
     "VLLM_INKLING2_ROCM_ACT_QUANT": lambda: (
-        bool(int(v)) if (v := os.getenv("VLLM_INKLING2_ROCM_ACT_QUANT")) is not None
+        bool(int(v))
+        if (v := os.getenv("VLLM_INKLING2_ROCM_ACT_QUANT")) is not None
         else None
     ),
     # Allow use of FlashInfer FP8 block-scale GEMM for linear layers.
