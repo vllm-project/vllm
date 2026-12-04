@@ -38,7 +38,9 @@ exceeds the K/V head count still consume physical memory in each rank's pool.
 Padding also contributes to physical allocation, not logical capacity. Physical
 host memory consumption is therefore topology- and implementation-dependent. The
 realized capacity may be slightly smaller because the budget is rounded down
-to complete host blocks.
+to complete host blocks. With pipeline parallelism, the block count is sized
+from every stage's layers and shared by all stages; each stage's pool holds
+only its own layers, so the stages' pools together hold the replica budget.
 
 Startup logs report two concurrency bounds at `max_model_len`. The generic
 `Maximum concurrency` line charges each request its full admission footprint,
