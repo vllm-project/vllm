@@ -14,6 +14,7 @@ from vllm.distributed.device_communicators import custom_all_reduce as car
 from vllm.distributed.device_communicators.all_reduce_utils import (
     ROCM_RDNA4_PCIE_CUSTOM_ALL_REDUCE_MAX_SIZES,
 )
+from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
 from vllm.distributed.parallel_state import get_tp_group, graph_capture
 from vllm.platforms import current_platform
 
@@ -1075,7 +1076,9 @@ def _producer_in_graph_allreduce(
         group = get_tp_group().device_group
         if release_start is None:
             # The communicator vLLM itself builds for this platform.
-            fa = get_tp_group().device_communicator.ca_comm
+            communicator = get_tp_group().device_communicator
+            assert isinstance(communicator, CudaCommunicator)
+            fa = communicator.ca_comm
         else:
             fa = car.CustomAllreduce(
                 group=get_tp_group().cpu_group,
@@ -1091,6 +1094,7 @@ def _producer_in_graph_allreduce(
             if on_rdna4():
                 # Peers read registered inputs over non-coherent PCIe.
                 assert fa._release_start
+                assert fa._dispatch_max_size is not None
                 assert (
                     fa._dispatch_max_size
                     <= ROCM_RDNA4_PCIE_CUSTOM_ALL_REDUCE_MAX_SIZES[tp_size]
