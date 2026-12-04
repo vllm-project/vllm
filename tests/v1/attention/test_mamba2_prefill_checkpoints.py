@@ -10,6 +10,13 @@ from tests.v1.attention.utils import (
     create_vllm_config,
     register_mamba_layers,
 )
+from vllm.model_executor.layers.linear_attention.mamba2.prefill.flashinfer import (
+    FlashInferSSDKernel,
+)
+from vllm.model_executor.layers.linear_attention.mamba2.prefill.triton import (
+    TritonSSDKernel,
+    TritonSSDPrefillMetadata,
+)
 from vllm.v1.attention.backends.mamba2_attn import (
     Mamba2AttentionMetadataBuilder,
 )
@@ -70,6 +77,7 @@ def test_checkpoint_on_a_resumed_request_is_relative_to_the_query():
 
 MAMBA_BLOCK_SIZE = 256
 CHUNK_SIZE = 256
+SSM_STATE_SHAPE = (2, 64, 128)
 DEVICE = torch.device("cpu")
 
 
@@ -86,8 +94,8 @@ def _create_mamba2_builder(
     vllm_config.model_config.hf_text_config.mamba_chunk_size = CHUNK_SIZE
     spec = MambaSpec(
         block_size=MAMBA_BLOCK_SIZE,
-        shapes=((16, 64),),
-        dtypes=(torch.float16,),
+        shapes=((16, 64), SSM_STATE_SHAPE),
+        dtypes=(torch.float16, torch.float32),
     )
     register_mamba_layers(
         vllm_config,
@@ -105,7 +113,7 @@ def _create_mamba2_builder(
     return builder
 
 
-def _build(builder, seq_lens, query_lens):
+def _common(seq_lens, query_lens):
     common = create_common_attn_metadata(
         BatchSpec(seq_lens=seq_lens, query_lens=query_lens),
         MAMBA_BLOCK_SIZE,
@@ -113,30 +121,60 @@ def _build(builder, seq_lens, query_lens):
         arange_block_indices=True,
     )
     # create_common_attn_metadata leaves is_prefilling unset; the builder
-    # asserts on it. Every row here is a full prefill.
-    common = common.replace(is_prefilling=torch.ones(len(seq_lens), dtype=torch.bool))
-    return builder.build(common_prefix_len=0, common_attn_metadata=common)
+    # asserts on it. Every row here is a prefill.
+    return common.replace(is_prefilling=torch.ones(len(seq_lens), dtype=torch.bool))
+
+
+def _build(builder, seq_lens, query_lens):
+    return builder.build(
+        common_prefix_len=0, common_attn_metadata=_common(seq_lens, query_lens)
+    )
 
 
 def test_builder_emits_one_checkpoint_entry_per_prefill_row():
     """Declined rows stay in place, masked, and a chunk ends on the checkpoint."""
     builder = _create_mamba2_builder()
+    builder.ssd_kernel = TritonSSDKernel
     # Row 0 (seq_len 900) checkpoints at 768; row 1 (seq_len 100) is too short
     # for a checkpoint at all.
     meta = _build(builder, seq_lens=[900, 100], query_lens=[900, 100])
 
-    assert meta.checkpoint_chunk_idx is not None
+    ssd = meta.ssd_prefill
+    assert isinstance(ssd, TritonSSDPrefillMetadata)
+    assert ssd.checkpoint_rows is not None
     assert meta.checkpoint_meta is not None
-    assert meta.checkpoint_chunk_idx.numel() == 2
+    assert ssd.checkpoint_rows.numel() == 2
     # The exporter masks row 1 off by its zero offset and null block, but
     # still loads its chunk index first, so the placeholder must be in range.
     assert meta.checkpoint_meta.checkpoint_offsets.tolist() == [768, 0]
     assert meta.checkpoint_meta.state_indices[1].item() == NULL_BLOCK_ID
-    assert meta.checkpoint_chunk_idx[1].item() == 0
+    assert ssd.checkpoint_rows[1].item() == 0
     # The checkpoint's token offset is the end of its chunk. Asserting it here
     # also proves the chunk split actually landed on the checkpoint.
-    ckpt_chunk = meta.checkpoint_chunk_idx[0]
-    assert meta.cu_chunk_seqlen_p[ckpt_chunk + 1].item() == 768
+    ckpt_chunk = ssd.checkpoint_rows[0]
+    assert ssd.cu_chunk_seqlens[ckpt_chunk + 1].item() == 768
+
+
+def test_flashinfer_layout_captures_each_checkpoint_token():
+    """FlashInfer counterpart of the chunk split landing on the checkpoint.
+
+    Row 1 checkpoints 768 tokens in, at packed token 868: off FlashInfer's
+    128-token grid and not a sequence start. FlashInfer starts a segment at
+    each checkpoint token, so unless the row names that token, prefix caching
+    stores a wrong state.
+    """
+    builder = _create_mamba2_builder()
+    # FlashInfer can't be selected on this test's device; its layout can be.
+    builder.ssd_kernel = FlashInferSSDKernel
+    meta = _build(builder, seq_lens=[100, 900], query_lens=[100, 900])
+
+    ssd = meta.ssd_prefill
+    assert ssd.checkpoint_token_indices.tolist() == [-1, 868]
+    # FlashInfer writes each row's checkpoint to that row of its buffer.
+    assert ssd.checkpoint_rows.tolist() == [0, 1]
+    assert ssd.checkpoint_states.shape == (2, *SSM_STATE_SHAPE)
+    assert ssd.checkpoint_states.dtype == torch.float32
+    assert ssd.has_initial_state is None
 
 
 def test_update_block_table_regathers_checkpoint_blocks():
@@ -147,6 +185,7 @@ def test_update_block_table_regathers_checkpoint_blocks():
     first group's indices writes every group's checkpoint into its blocks.
     """
     builder = _create_mamba2_builder()
+    builder.ssd_kernel = TritonSSDKernel
     meta = _build(builder, seq_lens=[900, 100], query_lens=[900, 100])
     assert meta.checkpoint_meta is not None
 
@@ -168,4 +207,42 @@ def test_builder_emits_nothing_without_prefix_caching():
     builder = _create_mamba2_builder(enable_prefix_caching=False)
     meta = _build(builder, seq_lens=[900], query_lens=[900])
 
-    assert meta.checkpoint_chunk_idx is None
+    assert meta.ssd_prefill is not None
+    assert meta.ssd_prefill.checkpoint_rows is None
+
+
+def test_ssd_prefill_reads_cached_states_only_when_a_prefill_resumes():
+    """The SSD kernels skip the cached-state gather when no prefill resumes,
+    which the builder tells from host data. Once one does, they get every
+    row's flag, so the resumed row reads its cached state."""
+    builder = _create_mamba2_builder(enable_prefix_caching=False)
+
+    fresh = _build(builder, seq_lens=[300, 40], query_lens=[300, 40])
+    resumed = _build(builder, seq_lens=[300, 40], query_lens=[300, 30])
+
+    assert fresh.ssd_prefill.has_initial_state is None
+    assert resumed.ssd_prefill.has_initial_state.tolist() == [False, True]
+
+
+def test_update_block_table_retargets_the_ssd_prefill_slots():
+    """A KV cache group reusing another group's metadata scans into its own
+    state slots, and shares the step's chunk map instead of computing it."""
+    builder = _create_mamba2_builder(enable_prefix_caching=False)
+    builder.ssd_kernel = TritonSSDKernel
+    common = _common(seq_lens=[300, 40], query_lens=[300, 40])
+    source = builder.build(common_prefix_len=0, common_attn_metadata=common)
+    source_ssd = source.ssd_prefill
+    assert isinstance(source_ssd, TritonSSDPrefillMetadata)
+    source_slots = source_ssd.state_indices.clone()
+
+    meta = builder.update_block_table(
+        source, common.block_table_tensor + 100, common.slot_mapping
+    )
+
+    ssd = meta.ssd_prefill
+    assert isinstance(ssd, TritonSSDPrefillMetadata)
+    assert meta.state_indices_tensor_p is not None
+    assert torch.equal(ssd.state_indices, meta.state_indices_tensor_p)
+    assert torch.equal(ssd.state_indices, source_slots + 100)
+    assert torch.equal(source_ssd.state_indices, source_slots)
+    assert ssd.cu_chunk_seqlens is source_ssd.cu_chunk_seqlens
