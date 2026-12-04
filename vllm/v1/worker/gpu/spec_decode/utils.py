@@ -7,6 +7,7 @@ import numpy as np
 import torch
 
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.platform_utils import is_uva_available
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import DraftTokenIds
@@ -39,6 +40,37 @@ def get_drafter_hidden_states(
     if target_hidden_states is None:
         return hidden_states
     return target_hidden_states[: hidden_states.shape[0]]
+
+
+@triton.jit(do_not_specialize=["num_spec_tokens"])
+def _commit_drafts_kernel(
+    drafts_ptr,
+    idx_mapping_ptr,
+    draft_state_ptr,
+    host_ptr,
+    num_spec_tokens,
+    DRAFT_ROW_STRIDE: tl.constexpr,
+    DRAFT_COL_STRIDE: tl.constexpr,
+    STATE_ROW_STRIDE: tl.constexpr,
+    HOST_ROW_STRIDE: tl.constexpr,
+    NUM_COLS: tl.constexpr,
+    BLOCK_COLS: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK_COLS)
+    active = cols < num_spec_tokens
+    drafts = tl.load(
+        drafts_ptr + row * DRAFT_ROW_STRIDE + cols * DRAFT_COL_STRIDE,
+        mask=active,
+        other=-1,
+    )
+    state_row = tl.load(idx_mapping_ptr + row)
+    tl.store(
+        draft_state_ptr + state_row * STATE_ROW_STRIDE + cols,
+        drafts,
+        mask=cols < NUM_COLS,
+    )
+    tl.store(host_ptr + row * HOST_ROW_STRIDE + cols, drafts, mask=active)
 
 
 @dataclass(slots=True)
@@ -123,6 +155,59 @@ class DraftTokensHandler:
             )
         return slot
 
+    def _publish_uva_drafts(
+        self,
+        slot: _UvaDraftSlot,
+        req_ids: list[str],
+        num_reqs: int,
+        num_cols: int,
+    ) -> None:
+        slot.event.record(torch.accelerator.current_stream(self.device))
+        slot.copy = _PendingCopy(slot.event)
+        rows = _HostRows(slot.buf.np[:num_reqs, :num_cols])
+        slot.rows = rows
+        for idx, req_id in enumerate(req_ids):
+            self._draft_tokens_by_req[req_id] = (rows, idx, slot.copy)
+
+    def try_commit_drafts(
+        self,
+        input_batch: InputBatch,
+        draft_tokens: torch.Tensor,
+        draft_state: torch.Tensor,
+        num_spec_tokens: int,
+    ) -> bool:
+        """Commit a structured batch's full-width proposal to request state and UVA."""
+        num_reqs = input_batch.num_reqs
+        num_cols = draft_state.shape[1]
+        if (
+            not self._use_uva
+            or not HAS_TRITON
+            or draft_tokens.device.type == "cpu"
+            or num_reqs == 0
+            or not 0 < num_spec_tokens <= num_cols
+            or draft_tokens.shape != (num_reqs, num_cols)
+        ):
+            return False
+
+        slot = self._next_uva_slot(num_reqs, num_spec_tokens)
+        host = slot.buf.uva()
+        _commit_drafts_kernel[(num_reqs,)](
+            draft_tokens,
+            input_batch.idx_mapping,
+            draft_state,
+            host,
+            num_spec_tokens,
+            DRAFT_ROW_STRIDE=draft_tokens.stride(0),
+            DRAFT_COL_STRIDE=draft_tokens.stride(1),
+            STATE_ROW_STRIDE=draft_state.stride(0),
+            HOST_ROW_STRIDE=host.stride(0),
+            NUM_COLS=num_cols,
+            BLOCK_COLS=triton.next_power_of_2(num_cols),
+            num_warps=1,
+        )
+        self._publish_uva_drafts(slot, input_batch.req_ids, num_reqs, num_spec_tokens)
+        return True
+
     def begin_step(self, scheduler_output: SchedulerOutput) -> None:
         # get_draft_tokens is only called for the most recently executed
         # scheduler output.
@@ -154,12 +239,7 @@ class DraftTokensHandler:
             # Copy directly into the UVA-mapped pinned host buffer on the
             # current stream, avoiding copy_stream and cross-stream waits.
             slot.buf.uva()[:num_reqs, :num_cols].copy_(draft_tokens)
-            slot.event.record(torch.accelerator.current_stream(self.device))
-            slot.copy = _PendingCopy(slot.event)
-            rows = _HostRows(slot.buf.np[:num_reqs, :num_cols])
-            slot.rows = rows
-            for idx, req_id in enumerate(input_batch.req_ids):
-                self._draft_tokens_by_req[req_id] = (rows, idx, slot.copy)
+            self._publish_uva_drafts(slot, input_batch.req_ids, num_reqs, num_cols)
             return
 
         # For spec decoding + structured outputs, we must transfer the

@@ -4,6 +4,7 @@
 
 from dataclasses import replace
 
+import numpy as np
 import pytest
 import torch
 
@@ -25,6 +26,39 @@ def _make_batch(req_ids: list[str], structured: bool) -> InputBatch:
     buffers = InputBuffers(num_reqs, num_reqs, torch.device("cuda"))
     batch = InputBatch.make_dummy(num_reqs, num_reqs, buffers, is_padding=False)
     return replace(batch, req_ids=req_ids, has_structured_output_reqs=structured)
+
+
+def test_commit_drafts_updates_gpu_state_and_scheduler_tokens():
+    device = torch.device("cuda")
+    handler = DraftTokensHandler(device, num_uva_slots=2)
+    idx_mapping_np = np.array([3, 1], dtype=np.intp)
+    idx_mapping = torch.from_numpy(idx_mapping_np).to(device)
+    batch = replace(
+        _make_batch(["r0", "r1"], structured=True),
+        idx_mapping=idx_mapping,
+        idx_mapping_np=idx_mapping_np,
+        expanded_idx_mapping=idx_mapping,
+    )
+    draft_state = torch.full((4, 3), 99, dtype=torch.int64, device=device)
+
+    # Wrap onto a slot with a wider host row stride when the draft length shrinks.
+    for step, num_spec_tokens in enumerate((3, 3, 1)):
+        tokens = [[10 + step, 11 + step, 12 + step], [20 + step, 21 + step, 22 + step]]
+        drafts = torch.tensor(
+            [row + [99] for row in tokens], dtype=torch.int64, device=device
+        )[:, :3]
+        assert handler.try_commit_drafts(batch, drafts, draft_state, num_spec_tokens)
+
+        out = handler.get_draft_tokens()
+        assert out is not None
+        assert out.req_ids == batch.req_ids
+        assert out.draft_token_ids == [row[:num_spec_tokens] for row in tokens]
+
+        expected_drafts = drafts.clone()
+        expected_drafts[:, num_spec_tokens:] = -1
+        expected_state = torch.full_like(draft_state, 99)
+        expected_state[batch.idx_mapping] = expected_drafts
+        torch.testing.assert_close(draft_state, expected_state, rtol=0, atol=0)
 
 
 def test_draft_tokens_handler_uva_skips_copy_stream_and_preserves_paused_reqs():
@@ -84,6 +118,7 @@ def test_draft_tokens_handler_non_uva_fallback(monkeypatch):
 
     batch = _make_batch(["r0", "r1"], structured=True)
     tokens = torch.tensor([[7, 8, 9], [11, 12, 13]], dtype=torch.int64, device=device)
+    assert not handler.try_commit_drafts(batch, tokens, torch.empty_like(tokens), 3)
     handler.set_draft_tokens(batch, tokens)
     assert len(handler._uva_slots) == 0
 
