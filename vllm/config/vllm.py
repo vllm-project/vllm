@@ -39,6 +39,7 @@ from .compilation import (
 )
 from .device import DeviceConfig
 from .diffusion import DiffusionConfig
+from .ec_events import ECEventsConfig
 from .ec_manager_config import EncoderCacheManagerConfig
 from .ec_transfer import ECTransferConfig
 from .engram import EngramConfig, model_has_engram_layers
@@ -107,20 +108,25 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "DeepseekV41ForCausalLM",
         "Dots3NoteForCausalLM",
         "Dots3NoteMTPModel",
+        "ErgoForCausalLM",
         "Glm5NextForCausalLM",
         "Glm5NextForConditionalGeneration",
         "Glm5NextMTPModel",
         "GlmMoeDsaForCausalLM",
         "HYV4ForCausalLM",
+        "HYV4FlashForCausalLM",
+        "HYV4FlashVLForConditionalGeneration",
         "HYV4MTPModel",
         "HYV4DFlyModel",
         "InklingForCausalLM",
         "InklingForConditionalGeneration",
         "Inkling2ForConditionalGeneration",
+        "Inkling2LoopForConditionalGeneration",
         "KimiK3ForConditionalGeneration",
         "KimiK3MTPModel",
         "KimiK31ForConditionalGeneration",
         "KimiLinearForCausalLM",
+        "MiniCPM5MoEForCausalLM",
         "MiniMaxM3SparseForCausalLM",
         "MiniMaxM3SparseForConditionalGeneration",
         "MistralLarge4ForCausalLM",
@@ -509,6 +515,8 @@ class VllmConfig:
     """The configurations for distributed KV cache transfer."""
     kv_events_config: KVEventsConfig | None = None
     """The configurations for event publishing."""
+    ec_events_config: ECEventsConfig | None = None
+    """The configurations for encoder cache event publishing."""
     ec_transfer_config: ECTransferConfig | None = None
     """The configurations for distributed EC cache transfer."""
     ec_manager_config: EncoderCacheManagerConfig = Field(
@@ -806,25 +814,20 @@ class VllmConfig:
         }
 
     def get_draft_decode_cudagraph_request_sizes(self) -> list[int]:
-        """Request counts of the FULL graphs of one-token draft decodes, the
-        draft steps after the first of EAGLE, EAGLE3, single-module MTP and
-        draft models: the request-count grid up to `max_num_seqs`. The target's
-        decode cap can be far lower: off SM100 its default is 512 / (1 + K)
-        requests, 64 at K=7. Above it the K - 1 draft steps would run eagerly
-        and pay their host launch time on every step, while their graphs are
-        small. Empty without such steps or decode graphs."""
+        """Request counts of the FULL graphs of one-token draft decodes (see
+        `SpeculatorConfig.one_token_draft_decodes`): the request-count grid up
+        to `max_num_seqs`. The target's decode cap can be far lower: off SM100
+        its default is 512 / (1 + K) requests, 64 at K=7. Above it the K - 1
+        draft steps would run eagerly and pay their host launch time on every
+        step, while their graphs are small. Empty without such steps or decode
+        graphs."""
         speculative_config = self.speculative_config
         sizes = self.compilation_config.decode_cudagraph_capture_request_sizes
         if (
             not sizes
             or speculative_config is None
             or self.num_speculative_tokens < 2
-            or speculative_config.method
-            not in ("eagle", "eagle3", "mtp", "draft_model")
-            or (
-                speculative_config.use_multi_module_mtp()
-                and not speculative_config.use_gemma4_mtp()
-            )
+            or not speculative_config.speculator_config.one_token_draft_decodes
         ):
             return []
         max_requests = self.scheduler_config.max_num_seqs
@@ -882,7 +885,11 @@ class VllmConfig:
     def _uses_breakable_cudagraph_for_batch_invariance(self) -> bool:
         """Avoid freezing runtime-M tile lookup in compiled forward (#54243).
         Breakable graphs look up tuned bf16, unquantized qkv/o/gate_up/down tiles
-        at capture; lm_head runs outside compiled forward and does not benefit."""
+        at capture; lm_head runs outside compiled forward and does not benefit.
+        gpt-oss MXFP4 quantizes only MoE experts; its dense Linear layers stay
+        bf16. Plain "mxfp4" is excluded: as an online shorthand it also
+        quantizes Linear layers. An online quantization_config that quantizes
+        Linear layers (linear or targets) is excluded; a moe-only one is not."""
         from vllm.model_executor.determinism import batch_invariant_configs as bi
 
         model = self.model_config
@@ -891,9 +898,17 @@ class VllmConfig:
             or model is None
             or model.enforce_eager
             or model.dtype != torch.bfloat16
-            or model.quantization is not None
+            or model.quantization not in (None, "gpt_oss_mxfp4")
             or not current_platform.is_cuda()
         ):
+            return False
+        quant_cfg = getattr(model, "quantization_config", None)
+        if isinstance(quant_cfg, dict):
+            linear, targets = quant_cfg.get("linear"), quant_cfg.get("targets")
+        else:
+            linear = getattr(quant_cfg, "linear", None)
+            targets = getattr(quant_cfg, "targets", None)
+        if linear is not None or targets:
             return False
         family = bi._get_tuned_matmul_arch_family(
             current_platform.get_device_capability()
@@ -1321,14 +1336,30 @@ class VllmConfig:
 
     def _verify_direct_reload_compat(self) -> None:
         """Reject configurations that direct weight reload cannot support."""
-        # imported only in direct mode: it loads the model loaders
-        if envs.VLLM_RELOAD_MODE != "direct":
+        transfer = self.weight_transfer_config
+        needs_direct = transfer is not None and transfer.backend == "sharded_rdt"
+        mode = envs.VLLM_RELOAD_MODE
+        if needs_direct and mode == "layerwise":
+            raise ValueError(
+                "The sharded_rdt weight-transfer backend requires direct reload "
+                "(VLLM_RELOAD_MODE=auto or direct)."
+            )
+        # imported only when needed: it loads the model loaders
+        if mode != "direct" and not needs_direct:
             return
         from vllm.model_executor.model_loader.reload.direct import (
             direct_reload_refusal,
         )
 
-        if reason := direct_reload_refusal(self):
+        reason = direct_reload_refusal(self)
+        if reason is None and mode == "auto" and self.lora_config is not None:
+            reason = "LoRA"  # `auto` reloads LoRA models layerwise
+        if reason and needs_direct:
+            raise ValueError(
+                "The sharded_rdt weight-transfer backend requires direct "
+                f"reload, which does not support {reason}."
+            )
+        if reason:
             raise ValueError(
                 f"Direct reload does not support {reason}. Use "
                 "VLLM_RELOAD_MODE=auto or layerwise."
@@ -1544,12 +1575,18 @@ class VllmConfig:
             model_config = speculative_config.target_model_config
         if (
             model_config is not None
-            and model_config.architecture == "DeepseekV41ForCausalLM"
+            and model_config.architecture
+            in (
+                "DeepseekV41ForCausalLM",
+                "HYV4FlashForCausalLM",
+                "HYV4FlashVLForConditionalGeneration",
+            )
             and getattr(model_config.hf_text_config, "engram_layer_ids", None)
             and self.parallel_config.use_ubatching
         ):
             raise ValueError(
-                "DeepSeek V4.1 Engram does not support DBO or microbatching. "
+                f"{model_config.architecture} Engram does not support DBO or "
+                "microbatching. "
                 "Disable --enable-dbo and set --ubatch-size to 0."
             )
         if self.engram_config is None:
@@ -1559,6 +1596,28 @@ class VllmConfig:
         self.engram_config.verify_model_config(model_config)
         self.engram_config.resolve_dp_shared_memory(self.parallel_config, model_config)
         self.engram_config.verify_parallel_config(self.parallel_config)
+        if (
+            self.engram_config.peer_group_size
+            and model_config is not None
+            and model_config.architecture
+            in (
+                "Qwen4ExpForCausalLM",
+                "Qwen4ExpForConditionalGeneration",
+            )
+        ):
+            if self.parallel_config.use_ubatching:
+                raise ValueError(
+                    "Qwen4Exp Engram pool does not support DBO or microbatching"
+                )
+            if self.load_config.load_format in ("ipc_cache", "sharded_state"):
+                raise ValueError(
+                    "Qwen4Exp Engram pool does not support "
+                    f"{self.load_config.load_format} loading. Use a full checkpoint."
+                )
+            if self.weight_transfer_config:
+                raise ValueError(
+                    "Qwen4Exp Engram pool does not support weight transfer"
+                )
         logger.info_once("Resolved Engram configuration: %s", str(self.engram_config))
 
     def _reject_mismatched_float_kv_cache(self) -> None:
@@ -1568,6 +1627,19 @@ class VllmConfig:
             return
         model_dtype = str(self.model_config.dtype).removeprefix("torch.")
         if model_dtype == cache_dtype:
+            return
+        if (
+            cache_dtype == "float16"
+            and model_dtype == "bfloat16"
+            and current_platform.is_device_capability_family(120)
+            and getattr(self.model_config, "architecture", None)
+            in (
+                "Inkling2ForConditionalGeneration",
+                "Inkling2LoopForConditionalGeneration",
+            )
+            and self.speculative_config is None
+        ):
+            # Inkling2's SM12 kernel converts stored KV to the query dtype.
             return
         allowed = (
             f"`auto` or `{model_dtype}`"
@@ -1706,16 +1778,31 @@ class VllmConfig:
             and hasattr(self.quant_config, "use_deep_gemm")
             and self.quant_config.use_deep_gemm is None
         ):
-            from vllm.utils.deep_gemm import should_auto_disable_deep_gemm
+            from vllm.utils.deep_gemm import (
+                is_deep_gemm_fp8_linear_requested,
+                should_auto_disable_deep_gemm,
+            )
 
             model_type = getattr(self.model_config.hf_text_config, "model_type", None)
             if should_auto_disable_deep_gemm(model_type):
-                self.quant_config.use_deep_gemm = False
-                logger.warning_once(
-                    "Auto-disabled DeepGemm for model_type=%s on Blackwell. "
-                    "To disable DeepGemm globally, set VLLM_USE_DEEP_GEMM=0.",
-                    model_type,
-                )
+                if is_deep_gemm_fp8_linear_requested(self.kernel_config):
+                    logger.warning_once(
+                        "DeepGemm is auto-disabled for model_type=%s on this "
+                        "GPU, but --linear-backend deep_gemm requests it. "
+                        "Using DeepGemm for the FP8 linear layers. The "
+                        "weights are requantized to E8M0 scales, which is "
+                        "lossy.",
+                        model_type,
+                    )
+                else:
+                    self.quant_config.use_deep_gemm = False
+                    logger.warning_once(
+                        "Auto-disabled DeepGemm for model_type=%s on Blackwell. "
+                        "To use it anyway, pass --linear-backend deep_gemm for "
+                        "the FP8 linear layers. To disable DeepGemm globally, "
+                        "set VLLM_USE_DEEP_GEMM=0.",
+                        model_type,
+                    )
 
         from vllm.v1.executor.abstract import Executor
 
@@ -1992,19 +2079,8 @@ class VllmConfig:
             breakable_cudagraph_enabled=breakable_cudagraph_enabled
         )
 
-        from vllm.utils.torch_utils import HAS_OPAQUE_TYPE
-
-        if HAS_OPAQUE_TYPE:
-            # On torch >= 2.11 the hoisted OpaqueObject approach supersedes
-            # fast_moe_cold_start, so force it off.
-            self.compilation_config.fast_moe_cold_start = False
-        elif self.compilation_config.fast_moe_cold_start is None:
-            # resolve default behavior: try to be as safe as possible
-            # this config is unsafe if any spec decoding draft model has a MOE.
-            # We'll conservatively turn it off if we see spec decoding.
-            self.compilation_config.fast_moe_cold_start = (
-                self.speculative_config is None
-            )
+        # The hoisted OpaqueObject approach supersedes fast_moe_cold_start.
+        self.compilation_config.fast_moe_cold_start = False
 
         self._set_max_num_scheduled_tokens()
 
@@ -2123,6 +2199,17 @@ class VllmConfig:
                 "KV cache events are disabled, "
                 "but the scheduler is configured to publish them. "
                 "Modify KVEventsConfig.enable_kv_cache_events "
+                "to True to enable."
+            )
+        if (
+            self.ec_events_config is not None
+            and self.ec_events_config.publisher != "null"
+            and not self.ec_events_config.enable_ec_cache_events
+        ):
+            logger.warning_once(
+                "Encoder cache events are disabled, "
+                "but the scheduler is configured to publish them. "
+                "Modify ECEventsConfig.enable_ec_cache_events "
                 "to True to enable."
             )
         current_platform.check_and_update_config(self)
@@ -2256,6 +2343,7 @@ class VllmConfig:
                     "deepep_low_latency",
                     "deepep_high_throughput",
                     "nixl_ep",
+                    "mooncake_ep",
                 ]
             assert a2a_backend in supported_backends, (
                 "Microbatching currently only supports the "
@@ -2340,7 +2428,7 @@ class VllmConfig:
                         "Turning off hybrid kv cache manager because "
                         "`--kv-transfer-config` selects a KV connector that "
                         "does not support it. Impact: hybrid SSM models "
-                        "(e.g. Jamba, Bamba) require HMA and will fail at "
+                        "(e.g. Zamba2, NemotronH) require HMA and will fail at "
                         "startup without it; models with sliding window "
                         "attention will run with reduced performance. "
                         "To add HMA support to a KV connector, subclass "
@@ -3655,7 +3743,8 @@ class VllmConfig:
     def adjust_dcp_kv_cache_interleave_size(
         self, kv_cache_groups: list["KVCacheGroup"]
     ) -> None:
-        """Resolve the NIXL P/D DCP interleave from the global KV cache groups.
+        """Resolve the NIXL and MoRIIO P/D DCP interleave from the global KV
+        cache groups.
 
         Called once by the engine core before profiling; workers only assign the
         result via `set_kv_cache_layout`.
@@ -3682,7 +3771,20 @@ class VllmConfig:
                 "deprecated when PCP is fully supported."
             )
 
-        if not self.kv_transfer_config.has_connector("NixlPullConnector"):
+        if self.kv_transfer_config.has_connector("MoRIIOConnector"):
+            # MoRIIO copies each group of interleaved tokens separately. ROCm's
+            # MLA backend needs interleave 1 for speculative decoding with DCP.
+            if (
+                self.speculative_config is not None
+                or self.parallel_config.dcp_kv_cache_interleave_size > 1
+            ):
+                return
+            # Recurrent-state groups are not split by DCP and can have block
+            # sizes that do not divide the attention block size.
+            kv_cache_groups = [g for g in kv_cache_groups if g.dcp_sharded]
+            if not kv_cache_groups:
+                return
+        elif not self.kv_transfer_config.has_connector("NixlPullConnector"):
             return
         if not self.parallel_config._allow_auto_resolve_cp_interleave_size:
             return
@@ -3736,16 +3838,6 @@ class VllmConfig:
 
     @model_validator(mode="after")
     def validate_nvfp4_kv_cache_with_mla(self) -> "VllmConfig":
-        if (
-            self.cache_config.cache_dtype == "nvfp4_ds_mla"
-            and self.parallel_config.decode_context_parallel_size > 1
-        ):
-            raise ValueError(
-                "nvfp4_ds_mla KV cache is not supported with decode context "
-                "parallelism: the chunked-context prefill gather is not "
-                "validated under DCP. Use decode_context_parallel_size=1 or a "
-                "different --kv-cache-dtype."
-            )
         if self.model_config is None:
             return self
         # The ds_mla layouts are MLA-only by construction; the plain nvfp4
