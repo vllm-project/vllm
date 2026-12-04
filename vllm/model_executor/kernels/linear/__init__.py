@@ -18,6 +18,7 @@ from typing import Any, TypeVar
 import torch
 
 import vllm.envs as envs
+from vllm.config.quantization import PhaseSpec, QuantizationConfigArgs
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.base import (
     LinearKernel,
@@ -707,9 +708,11 @@ def _first_usable_kernel(
     config: Any,
     activation_quant_key: QuantKey | None,
     extra_check: Callable[[type[_LinearKernelT]], str | None] | None = None,
+    phase: PhaseSpec | None = None,
 ) -> tuple[type[_LinearKernelT] | None, list[str]]:
-    """The first kernel in priority order that is enabled, supported, implements
-    `config` and may run `activation_quant_key`, plus why earlier ones were skipped."""
+    """The first kernel in priority order that is enabled, supported, serves
+    `phase`, implements `config` and may run `activation_quant_key`, plus why
+    earlier ones were skipped."""
     failure_reasons = []
     for kernel_cls in kernels:
         if kernel_cls.__name__ in envs.VLLM_DISABLED_KERNELS:
@@ -725,6 +728,16 @@ def _first_usable_kernel(
 
         if extra_check is not None and (reason := extra_check(kernel_cls)):
             failure_reasons.append(f"{kernel_cls.__name__}: {reason}")
+            continue
+
+        if (
+            phase is not None
+            and phase.prefill not in kernel_cls.phase_activation_keys()
+        ):
+            failure_reasons.append(
+                f"{kernel_cls.__name__}: cannot serve "
+                f"quantization_config.linear.phase ({phase})"
+            )
             continue
 
         can_implement, reason = kernel_cls.can_implement(config)
@@ -1166,6 +1179,43 @@ def _user_linear_activation_override_is_set() -> bool:
     return user_activation_override("linear", get_current_vllm_config_or_none())[1]
 
 
+def _user_linear_phase(use_a16: bool) -> PhaseSpec | None:
+    """`quantization_config.linear.phase` if it is set and the NVFP4 linear is
+    W4A16."""
+    from vllm.config import get_current_vllm_config_or_none
+
+    config = get_current_vllm_config_or_none()
+    model_config = config.model_config if config else None
+    args = model_config.quantization_config if model_config else None
+    if not isinstance(args, QuantizationConfigArgs) or args.linear is None:
+        return None
+    phase = args.linear.phase
+    if phase is None:
+        return None
+    assert model_config is not None
+    if not use_a16:
+        logger.warning_once(
+            "quantization_config.linear.phase (%s) applies only to NVFP4 W4A16 "
+            "linears; NVFP4 W4A4 linears keep their activations.",
+            str(phase),
+        )
+        return None
+    if model_config.dtype != torch.bfloat16:
+        raise ValueError(
+            "quantization_config.linear.phase needs BF16 activations (--dtype bfloat16)"
+        )
+    if envs.VLLM_BATCH_INVARIANT:
+        raise ValueError(
+            "quantization_config.linear.phase makes outputs depend on the rows "
+            "in a step and is not supported with VLLM_BATCH_INVARIANT"
+        )
+    logger.info_once(
+        "Applying quantization_config.linear.phase (%s) to NVFP4 W4A16 linears.",
+        str(phase),
+    )
+    return phase
+
+
 def _resolve_linear_activation_key(
     model_activation_key: QuantKey | None,
 ) -> QuantKey | None:
@@ -1340,7 +1390,8 @@ def init_nvfp4_linear_kernel(
     if LinearKernelOracle.maybe_skip_for_requantization_source():
         return FakeNvFp4LinearKernel()
 
-    config = NvFp4LinearLayerConfig(act_dtype=act_dtype)
+    phase = _user_linear_phase(use_a16)
+    config = NvFp4LinearLayerConfig(act_dtype=act_dtype, phase=phase)
     a16_kernels = (
         B12xNvFp4W4A16LinearKernel,
         FlashInferCuteDslNvFp4W4A16LinearKernel,
@@ -1376,7 +1427,7 @@ def init_nvfp4_linear_kernel(
                 linear_backend,
                 bi_backend,
             )
-    elif linear_backend == "auto" and use_a16:
+    elif linear_backend == "auto" and use_a16 and phase is None:
         _cc = current_platform.get_device_capability()
         compute_capability = _cc.to_int() if _cc is not None else None
         # Weight-only: prefer FlashInfer CuTe-DSL W4A16 on SM100/103,
@@ -1421,7 +1472,7 @@ def init_nvfp4_linear_kernel(
     )
 
     kernel_cls, failure_reasons = _first_usable_kernel(
-        possible, config, None if use_a16 else kNvfp4Dynamic
+        possible, config, None if use_a16 else kNvfp4Dynamic, phase=phase
     )
     if kernel_cls is not None:
         if kernel_cls is EmulationNvFp4LinearKernel and failure_reasons:

@@ -92,6 +92,7 @@ quantization_config:
     weight: <name>      # see QUANT_KEY_NAMES in vllm/config/quantization.py
     activation: <name>
     hadamard_size: 32   # optional power of two, so far mxfp4 only: see `mxfp4_hadamard32`
+    phase: {prefill: <name>, max_decode_tokens: <rows>}  # see below
   moe:
     weight: <name>
     activation: <name>
@@ -158,6 +159,44 @@ larger batches run the Triton WNA16 kernels with 16-bit activations:
 ```bash
 vllm serve <int4-moe-model> --quantization-config.moe.activation int8_per_group_32
 ```
+
+### Unquantized decode, quantized prefill
+
+`linear.phase` keeps the model dtype for linear calls with at most
+`max_decode_tokens` input rows and quantizes the activations of larger calls
+to `prefill`, from one weight copy. Rows count every token in the call, and
+under CUDA graphs the padded capture size. It is served by
+[b12x](b12x.md#quantized-prefill-activations) linears on SM120 and SM121 GPUs,
+for these linears only:
+
+| `prefill` | Linears |
+| --------- | ------- |
+| `nvfp4_per_tensor_dynamic` | NVFP4 W4A16 (checkpoints or `--quantization nvfp4_weight_only`) |
+
+```bash
+vllm serve <nvfp4-w4a16-model> --linear-backend b12x \
+    --quantization-config '{"linear": {"phase": {"prefill": "nvfp4_per_tensor_dynamic",
+        "max_decode_tokens": 1024}}}'
+```
+
+Other linears keep their own activations, and loading fails if no kernel can
+serve the phase, e.g. on other GPUs. The phase targets prefill-bound serving:
+without it, the auto backend runs these linears on Marlin, which can decode
+faster, so compare decode and prefill latency against that default. `phase`
+needs BF16 activations (`--dtype bfloat16`) and cannot be combined with
+`activation` or `targets`; `moe.phase` and `VLLM_BATCH_INVARIANT` are not
+supported. Of the online quantization methods, only
+`--quantization nvfp4_weight_only` supports `phase`. On multimodal models,
+encoder linears must stay unquantized (with `nvfp4_weight_only`, list them in
+`ignore`), since b12x serves at most the scheduler's token budget per call.
+
+`nvfp4_per_tensor_dynamic` quantizes each call above the cutoff with one
+global scale from the absolute maximum of the call, which padding rows and
+client-supplied embeddings must not set. So `max_decode_tokens` must be at
+least the largest CUDA graph capture size, and data parallelism, elastic EP,
+prefill context parallelism, encoder CUDA graphs, and prompt or multimodal
+embedding inputs are not supported. `max_decode_tokens` must also be below the
+scheduler's token budget (`--max-num-batched-tokens`), since no call is larger.
 
 ### Re-quantizing layers to a different precision
 

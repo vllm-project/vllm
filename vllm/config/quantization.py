@@ -36,6 +36,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Static,
     kMxfp8Dynamic,
     kMxfp8Static,
+    kNvfp4DynamicTensor,
     kNvfp4DynamicToken,
     kNvfp4Static,
 )
@@ -51,6 +52,8 @@ QUANT_KEY_NAMES: dict[str, QuantKey] = {
     "mxfp8": kMxfp8Dynamic,
     "mxfp4": kMxfp4Dynamic,
     "nvfp4_per_token": kNvfp4DynamicToken,
+    # Only `linear.phase.prefill` accepts it.
+    "nvfp4_per_tensor_dynamic": kNvfp4DynamicTensor,
     "int8_per_channel_static": kInt8StaticChannelSym,
     "lut_b": kLutBStatic,
     # Dynamic per-32-element int8 activations (RDNA3 MXFP4 W4A8 GEMV and
@@ -108,6 +111,38 @@ def quant_key_name(quant_key: QuantKey | None) -> str | None:
 
 
 @config
+class PhaseSpec:
+    """Unquantized decode and quantized prefill activations from one weight
+    copy. A linear call with at most `max_decode_tokens` input rows keeps the
+    model dtype; larger calls quantize their activations to `prefill`."""
+
+    prefill: QuantKeyField = None
+    """Activations of calls above `max_decode_tokens` (required):
+    "nvfp4_per_tensor_dynamic" for NVFP4 W4A16 linears."""
+
+    max_decode_tokens: int = Field(default=0, ge=1)
+    """Largest call, in input rows, that keeps unquantized activations
+    (required)."""
+
+    @model_validator(mode="after")
+    def _check_required(self) -> "PhaseSpec":
+        if self.prefill != kNvfp4DynamicTensor:
+            raise ValueError(
+                "phase.prefill must be nvfp4_per_tensor_dynamic, "
+                f"got {quant_key_name(self.prefill)}"
+            )
+        if self.max_decode_tokens == 0:
+            raise ValueError("phase.max_decode_tokens is required")
+        return self
+
+    def __str__(self) -> str:
+        return (
+            f"prefill={quant_key_name(self.prefill)}, "
+            f"max_decode_tokens={self.max_decode_tokens}"
+        )
+
+
+@config
 class QuantSpec:
     """Quantization spec for one layer kind (linear or MoE).
 
@@ -130,6 +165,10 @@ class QuantSpec:
     unchanged up to quantization error, which the rotation shrinks by spreading
     outliers across each block. Linear layers only; validated with MXFP4."""
 
+    phase: PhaseSpec | None = None
+    """Unquantized decode and quantized prefill activations for one weight
+    copy. Linear only; mutually exclusive with `activation`."""
+
     fields_set: frozenset[str] = field(init=False, repr=False, compare=False)
     """Names explicitly provided when constructing this spec."""
 
@@ -139,6 +178,16 @@ class QuantSpec:
         if isinstance(v, str) and v in _WEIGHT_QUANT_KEY_NAMES:
             return _WEIGHT_QUANT_KEY_NAMES[v]
         return v
+
+    @field_validator("weight", "activation")
+    @classmethod
+    def _reject_phase_only_key(cls, key: QuantKey | None) -> QuantKey | None:
+        if key == kNvfp4DynamicTensor:
+            raise ValueError(
+                f"{quant_key_name(key)} is only supported as "
+                "quantization_config.linear.phase.prefill"
+            )
+        return key
 
     @field_validator("hadamard_size")
     @classmethod
@@ -158,18 +207,26 @@ class QuantSpec:
         # `None` means "no rotation", so a set size is always explicit.
         if self.hadamard_size is not None:
             fields_set.add("hadamard_size")
+        if self.phase is not None:
+            if "activation" in fields_set:
+                raise ValueError("phase and activation are mutually exclusive")
+            fields_set.add("phase")
         self.fields_set = frozenset(fields_set)
 
     def __str__(self) -> str:
         """The spec as configured, e.g. `mxfp4` or
         `{"weight":"mxfp4","activation":null}`."""
-        if "activation" not in self.fields_set:
+        if not self.fields_set & {"activation", "phase"}:
             name = str(quant_key_name(self.weight))
         else:
-            spec = {
-                "weight": quant_key_name(self.weight),
-                "activation": quant_key_name(self.activation),
-            }
+            spec: dict[str, Any] = {"weight": quant_key_name(self.weight)}
+            if self.phase is None:
+                spec["activation"] = quant_key_name(self.activation)
+            else:
+                spec["phase"] = {
+                    "prefill": quant_key_name(self.phase.prefill),
+                    "max_decode_tokens": self.phase.max_decode_tokens,
+                }
             name = json.dumps(spec, separators=(",", ":"))
         if self.hadamard_size is not None:
             name = f"{name}_hadamard{self.hadamard_size}"
@@ -247,6 +304,12 @@ class QuantizationConfigArgs:
                     f"targets[{pattern}] must be an online shorthand name or "
                     f"a quantization spec, got {type(target).__name__}"
                 )
+            if isinstance(target, QuantSpec) and target.phase is not None:
+                raise ValueError(
+                    f"targets[{pattern}].phase is not supported, and "
+                    "quantization_config.linear.phase cannot be combined with "
+                    "targets"
+                )
             if pattern.startswith("re:"):
                 try:
                     re.compile(pattern[3:])
@@ -256,6 +319,12 @@ class QuantizationConfigArgs:
                     ) from e
             targets[pattern] = target
         return targets
+
+    @model_validator(mode="after")
+    def _validate_moe_phase(self) -> "QuantizationConfigArgs":
+        if self.moe is not None and self.moe.phase is not None:
+            raise ValueError("quantization_config.moe.phase is not supported")
+        return self
 
     @model_validator(mode="after")
     def _validate_targets_exclusivity(self) -> "QuantizationConfigArgs":

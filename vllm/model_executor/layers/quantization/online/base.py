@@ -335,6 +335,14 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 "supported: "
                 f"{sorted(c.__name__ for c in _ONLINE_HADAMARD_LINEAR_METHODS)}"
             )
+        # Online NVFP4 W4A16 linears select their kernel through
+        # init_nvfp4_linear_kernel, which applies the phase; others ignore it.
+        if spec.phase is not None and cls is not Nvfp4WeightOnlyOnlineLinearMethod:
+            raise NotImplementedError(
+                "quantization_config.linear.phase is not supported with online "
+                f"quantization ({cls.__name__}); of the online methods, only "
+                "nvfp4_weight_only supports it"
+            )
         return cls
 
     def resolve_quant_method_cls(

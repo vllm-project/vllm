@@ -156,6 +156,13 @@ class LinearKernel(ABC, Generic[_LinearConfigT]):
         the fallback."""
         return activation_quant_key
 
+    @classmethod
+    def phase_activation_keys(cls) -> frozenset[QuantKey]:
+        """Prefill activations the kernel serves under
+        `quantization_config.linear.phase`, from the weight copy it already
+        runs unquantized decode calls with."""
+        return frozenset()
+
     def input_quant_key(self) -> QuantKey | None:
         """The activation quant key the kernel accepts pre-quantized (via
         `as_quantized_activation`), or None if it quantizes its own input."""

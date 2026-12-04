@@ -11,6 +11,7 @@ steps:
   timeout_in_minutes: 120
   source_file_dependencies:
   - csrc/
+  - vllm/config/quantization.py
   - vllm/model_executor/layers/quantization
   - vllm/model_executor/models/qwen3_dflash.py
   - vllm/model_executor/models/utils.py
@@ -41,6 +42,7 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - csrc/
+      - vllm/config/quantization.py
       - vllm/model_executor/layers/quantization
       - vllm/model_executor/models/qwen3_dflash.py
       - vllm/model_executor/models/utils.py
