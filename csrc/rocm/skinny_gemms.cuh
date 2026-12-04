@@ -146,6 +146,15 @@ inline bool on_gfx1150_class() {
   }();
   return result;
 }
+
+inline bool on_gfx950() {
+  static const bool result = [] {
+    const auto* dprops = at::cuda::getCurrentDeviceProperties();
+    const std::string device_arch = dprops->gcnArchName;
+    return device_arch.find("gfx950") != std::string::npos;
+  }();
+  return result;
+}
 template <typename T>
 struct scalar {};
 
@@ -327,7 +336,15 @@ __global__ void LLGemm1_kernel(const scalar_t* in_a, const scalar_t* in_b,
   }
 }
 
-#if defined(__HIP__GFX9__) && !defined(__HIP__GFX1X__)
+#if defined(__HIP__GFX1X__) || defined(__gfx950__)
+  // VOP3-P dots; gfx942/gfx90a have no packed bf16 form and widen it below.
+  #define DOT2C(V0, V2, V3)                                                \
+    if constexpr (std::is_same_v<scalar_t, half>) {                        \
+      asm("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(V0) : "v"(V2), "v"(V3));  \
+    } else if constexpr (std::is_same_v<scalar_t, __hip_bfloat16>) {       \
+      asm("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(V0) : "v"(V2), "v"(V3)); \
+    }
+#elif defined(__HIP__GFX9__)
   #define DOT2C(V0, V2, V3)                                          \
     if constexpr (std::is_same_v<scalar_t, half>) {                  \
       asm("v_dot2c_f32_f16 %0, %2, %3"                               \
@@ -337,15 +354,6 @@ __global__ void LLGemm1_kernel(const scalar_t* in_a, const scalar_t* in_b,
       float2 s = __bfloat1622float2(*((__hip_bfloat162*)(&(V2)))) *  \
                  __bfloat1622float2(*((__hip_bfloat162*)(&(V3))));   \
       V0 += (s.x + s.y);                                             \
-    }
-#elif defined(__HIP__GFX1X__)
-  // gfx1x: v_dot2_f32_f16 and v_dot2_f32_bf16 (VOP3-P, gfx11 and gfx12). The
-  // bf16 dot keeps the weights packed instead of widening them to f32.
-  #define DOT2C(V0, V2, V3)                                                \
-    if constexpr (std::is_same_v<scalar_t, half>) {                        \
-      asm("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(V0) : "v"(V2), "v"(V3));  \
-    } else if constexpr (std::is_same_v<scalar_t, __hip_bfloat16>) {       \
-      asm("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(V0) : "v"(V2), "v"(V3)); \
     }
 #endif
 
@@ -1008,7 +1016,9 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
                      const scalar_t* __restrict__ BIAS, scalar_t* C,
                      const int _WvPrGrp, const int CuCount) {
   constexpr int max_lds_len = LDS_SIZE / 2;
-  #if defined(__HIP__MI3XX__)
+  // MI350 uses the packed bf16 dot instead; the MFMA path's floatx4
+  // accumulators spill at YTILE 3/4.
+  #if defined(__gfx942__)
   constexpr bool use_mfma = (std::is_same_v<scalar_t, __hip_bfloat16>);
   #else
   constexpr bool use_mfma = false;
@@ -1244,7 +1254,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
                  const scalar_t* __restrict__ BIAS, scalar_t* C,
                  const int _WvPrGrp, const int CuCount) {
   constexpr int max_lds_len = LDS_SIZE / 2;
-  #if defined(__HIP__MI3XX__)
+  #if defined(__gfx942__)
   constexpr bool use_mfma = (std::is_same_v<scalar_t, __hip_bfloat16>);
   #else
   constexpr bool use_mfma = false;
@@ -1478,7 +1488,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
                      const scalar_t* __restrict__ BIAS, scalar_t* C,
                      const int _WvPrGrp, const int CuCount) {
   constexpr int max_lds_len = LDS_SIZE / 2;
-  #if defined(__HIP__MI3XX__)
+  #if defined(__gfx942__)
   constexpr bool use_mfma = (std::is_same_v<scalar_t, __hip_bfloat16>);
   #else
   constexpr bool use_mfma = false;
