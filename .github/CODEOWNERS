@@ -110,6 +110,12 @@
 /vllm/v1/attention/backends/flashinfer.py @mgoin @pavanimajety @vadiklyutiy @wzhao18
 /vllm/v1/attention/backends/triton_attn.py @tdoublep
 /vllm/v1/attention/backends/gdn_attn.py @ZJY0516 @vadiklyutiy
+/vllm/v1/attention/ops/cp_common.py @LucasWilkinson @MatthewBonanni @pisceskkk
+/vllm/v1/attention/ops/dcp.py @LucasWilkinson @MatthewBonanni @pisceskkk
+/vllm/v1/attention/ops/dcp_direct_a2a_cutedsl.py @LucasWilkinson @MatthewBonanni @pisceskkk
+/vllm/v1/attention/ops/dcp_shardq @LucasWilkinson @MatthewBonanni @pisceskkk
+/vllm/v1/attention/ops/pcp.py @LucasWilkinson @MatthewBonanni @pisceskkk
+/vllm/v1/attention/ops/shardq.py @LucasWilkinson @MatthewBonanni @pisceskkk
 /vllm/v1/core @WoosukKwon @robertgshaw2-redhat @njhill @ywang96 @alexm-redhat @heheda12345 @ApostaC @orozery @ivanium @ZJY0516
 /vllm/v1/sample @houseroad @njhill
 /vllm/v1/spec_decode @benchislett @MatthewBonanni
@@ -121,13 +127,16 @@
 /vllm/v1/engine @njhill
 /vllm/v1/executor @njhill
 /vllm/v1/worker @njhill
+/vllm/v1/worker/cp_utils.py @njhill @pisceskkk
 /vllm/v1/worker/mamba_utils.py @njhill @ZJY0516
 /vllm/v1/worker/encoder_cudagraph.py @shen-shanshan
 /vllm/v1/worker/encoder_cudagraph_defs.py @shen-shanshan
 
 # Model runner V2
 /vllm/v1/worker/gpu @WoosukKwon @njhill @yewentao256
+/vllm/v1/worker/gpu/cp_utils.py @WoosukKwon @njhill @yewentao256 @pisceskkk
 /vllm/v1/worker/gpu/kv_connector.py @orozery
+/vllm/v1/worker/gpu/pcp_manager.py @WoosukKwon @njhill @yewentao256 @pisceskkk
 /vllm/v1/worker/gpu/pool @WoosukKwon @njhill @yewentao256 @taneem-ibrahim
 /vllm/v1/worker/gpu/model_states/mamba_hybrid.py @WoosukKwon @njhill @yewentao256 @ZJY0516
 /vllm/v1/worker/gpu/spec_decode @WoosukKwon @njhill @yewentao256 @TheEpicDolphin
@@ -233,26 +242,26 @@ mkdocs.yaml @hmellor
 /vllm/cute_utils @gau-nernst
 
 # ROCm related: specify owner with write access to notify AMD folks for careful code review
-/vllm/**/*rocm* @tjtanaa @dllehr-amd @shen-shanshan
-/docker/Dockerfile.rocm* @tjtanaa @dllehr-amd @AndreasKaratzas
-/tools/vllm-rocm @tjtanaa @dllehr-amd @AndreasKaratzas
-/vllm/v1/attention/backends/rocm*.py @tjtanaa @dllehr-amd
-/vllm/v1/attention/backends/mla/rocm*.py @tjtanaa @dllehr-amd
-/vllm/v1/attention/ops/rocm*.py @tjtanaa @dllehr-amd
-/vllm/model_executor/layers/fused_moe/rocm*.py @tjtanaa @dllehr-amd
-/csrc/rocm @tjtanaa @dllehr-amd @hongxiayang
-/requirements/*rocm* @tjtanaa @AndreasKaratzas
-/tests/**/*rocm* @tjtanaa @AndreasKaratzas
-/docs/**/*rocm* @tjtanaa @hongxiayang
-/vllm/**/*quark* @tjtanaa
-/tests/**/*quark* @tjtanaa @AndreasKaratzas
-/docs/**/*quark* @tjtanaa @hongxiayang
-/vllm/**/*aiter* @tjtanaa @AndreasKaratzas
-/tests/**/*aiter* @tjtanaa @AndreasKaratzas
+/vllm/**/*rocm* @tjtanaa @dllehr-amd @shen-shanshan @Fangzhou-Ai
+/docker/Dockerfile.rocm* @tjtanaa @dllehr-amd @AndreasKaratzas @Fangzhou-Ai
+/tools/vllm-rocm @tjtanaa @dllehr-amd @AndreasKaratzas @Fangzhou-Ai
+/vllm/v1/attention/backends/rocm*.py @tjtanaa @dllehr-amd @Fangzhou-Ai
+/vllm/v1/attention/backends/mla/rocm*.py @tjtanaa @dllehr-amd @Fangzhou-Ai
+/vllm/v1/attention/ops/rocm*.py @tjtanaa @dllehr-amd @Fangzhou-Ai
+/vllm/model_executor/layers/fused_moe/rocm*.py @tjtanaa @dllehr-amd @Fangzhou-Ai
+/csrc/rocm @tjtanaa @dllehr-amd @hongxiayang @Fangzhou-Ai
+/requirements/*rocm* @tjtanaa @AndreasKaratzas @Fangzhou-Ai
+/tests/**/*rocm* @tjtanaa @AndreasKaratzas @Fangzhou-Ai
+/docs/**/*rocm* @tjtanaa @hongxiayang @Fangzhou-Ai
+/vllm/**/*quark* @tjtanaa @Fangzhou-Ai
+/tests/**/*quark* @tjtanaa @AndreasKaratzas @Fangzhou-Ai
+/docs/**/*quark* @tjtanaa @hongxiayang @Fangzhou-Ai
+/vllm/**/*aiter* @tjtanaa @AndreasKaratzas @Fangzhou-Ai
+/tests/**/*aiter* @tjtanaa @AndreasKaratzas @Fangzhou-Ai
 
 # AMD per-model amd/ subtrees
-/vllm/models/*/amd @tjtanaa @dllehr-amd @hongxiayang
-/vllm/models/deepseek_v4/amd @tjtanaa @dllehr-amd @hongxiayang @zyongye
+/vllm/models/*/amd @tjtanaa @dllehr-amd @hongxiayang @Fangzhou-Ai
+/vllm/models/deepseek_v4/amd @tjtanaa @dllehr-amd @hongxiayang @zyongye @Fangzhou-Ai
 
 # TPU
 /vllm/v1/worker/tpu* @NickLucche
@@ -281,6 +290,13 @@ mkdocs.yaml @hmellor
 /docs/training/rlhf.md @aoshen02
 /docs/training/async_rl.md @aoshen02
 /docs/training/weight_transfer @aoshen02
+
+# Context parallel
+/csrc/attention/dcp_utils @pisceskkk
+/vllm/model_executor/kernels/attention/dsa/dcp_indexer_cutedsl.py @pisceskkk
+/vllm/model_executor/kernels/attention/dsa/dcp_topk_direct.py @pisceskkk
+/vllm/model_executor/kernels/attention/dsa/dcp_topk_pingpong_cutedsl.py @pisceskkk
+/docs/serving/context_parallel_deployment.md @pisceskkk
 
 # Security guide and policies
 /docs/usage/security.md @jperezdealgaba

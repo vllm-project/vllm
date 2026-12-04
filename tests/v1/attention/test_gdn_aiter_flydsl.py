@@ -152,13 +152,17 @@ def _flydsl_prefill_unavailable() -> bool:
 @pytest.mark.parametrize(
     "state_dtype", [torch.float32, torch.bfloat16], ids=["fp32_state", "bf16_state"]
 )
-def test_aiter_flydsl_prefill_matches_triton_reference(state_dtype: torch.dtype):
+@pytest.mark.parametrize("in_place", [False, True], ids=["alloc", "in_place"])
+def test_aiter_flydsl_prefill_matches_triton_reference(
+    state_dtype: torch.dtype, in_place: bool
+):
     """Run both prefill paths on device and compare.
 
     The reference is the same AITER entry point with the FlyDSL prepare and K5
     kernels switched off, so the only thing that differs between the two calls
     is the kernels this backend exists to select. The state dtype follows
-    --mamba-ssm-cache-dtype, which may be float32 or bfloat16.
+    --mamba-ssm-cache-dtype, which may be float32 or bfloat16. With
+    `in_place`, the output is written into the caller's `core_attn_out`.
     """
     from aiter.ops.triton.gated_delta_net import chunk_gated_delta_rule_opt_vk
 
@@ -211,15 +215,30 @@ def test_aiter_flydsl_prefill_matches_triton_reference(state_dtype: torch.dtype)
         use_prepare_flydsl=False,
         **shared,
     )
+    core_attn_out = torch.empty_like(v) if in_place else None
     flydsl_out, flydsl_state = ChunkGatedDeltaRule.forward_aiter_flydsl(
         None,
         initial_state=initial_state.clone(),
         aiter_prefill_metadata=rocm_aiter_ops.build_gdn_flydsl_prefill_metadata(
             seq_lens, cu_seqlens=cu_seqlens
         ),
+        core_attn_out=core_attn_out,
         **shared,
     )
 
+    if core_attn_out is not None:
+        assert flydsl_out.data_ptr() == core_attn_out.data_ptr()
+        alloc_out, alloc_state = ChunkGatedDeltaRule.forward_aiter_flydsl(
+            None,
+            initial_state=initial_state.clone(),
+            aiter_prefill_metadata=rocm_aiter_ops.build_gdn_flydsl_prefill_metadata(
+                seq_lens, cu_seqlens=cu_seqlens
+            ),
+            **shared,
+        )
+        # Writing in place changes where the output goes, not a single bit.
+        torch.testing.assert_close(flydsl_out, alloc_out, rtol=0, atol=0)
+        torch.testing.assert_close(flydsl_state, alloc_state, rtol=0, atol=0)
     assert flydsl_state.dtype == state_dtype
     torch.testing.assert_close(
         flydsl_out.float(), reference_out.float(), rtol=2e-2, atol=2e-2
