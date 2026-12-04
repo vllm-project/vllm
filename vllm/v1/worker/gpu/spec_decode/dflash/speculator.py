@@ -71,8 +71,6 @@ class DFlashSpeculator(DraftModelSpeculator):
         self.sample_from_anchor = speculator_config.sample_from_anchor
         self.num_query_per_req = speculator_config.num_query_tokens
         self.decode_query_lens = {self.num_query_per_req: self.max_num_reqs}
-        self.num_draft_steps = self.num_speculative_steps
-        self.narrow_draft_block = False
 
         self.parallel_drafting_token_id = get_parallel_drafting_token_id(
             self.draft_model_config.hf_config
@@ -169,9 +167,6 @@ class DFlashSpeculator(DraftModelSpeculator):
             decode_query_lens=self.decode_query_lens,
         )
 
-    def _set_num_draft_steps(self, num_steps: int) -> None:
-        self.num_draft_steps = num_steps
-
     def capture(self) -> None:
         logger.info("Capturing model for %s speculator...", self._speculator_name)
         # Padded sample rows must not scatter into a live request during capture.
@@ -181,31 +176,31 @@ class DFlashSpeculator(DraftModelSpeculator):
         # Capture must not write context K/V.
         self._context_slot_mappings.fill_(PAD_SLOT_ID)
         assert self.query_cudagraph_manager is not None
-        previous_steps = self.num_draft_steps
-        progress_bar_desc = f"Capturing {self._speculator_name.lower()} CUDA graphs"
-        try:
-            self.query_cudagraph_manager.capture(
-                self._generate_draft,
-                self.input_buffers,
-                self.block_tables,
-                self.attn_groups,
-                self.kv_cache_config,
-                self.max_model_len,
-                causal=self._group_causal,
-                prepare_forward=self._prepare_graph_forward,
-                progress_bar_desc=progress_bar_desc,
-            )
-        finally:
-            self._set_num_draft_steps(previous_steps)
+        self.query_cudagraph_manager.capture(
+            self._generate_draft,
+            self.input_buffers,
+            self.block_tables,
+            self.attn_groups,
+            self.kv_cache_config,
+            self.max_model_len,
+            causal=self._group_causal,
+            prepare_forward=self._prepare_graph_forward,
+            progress_bar_desc=f"Capturing {self._speculator_name.lower()} CUDA graphs",
+        )
+
+    def _draft_steps_for_query_len(self, query_len: int | None) -> int:
+        if query_len is None or query_len == self.num_query_per_req:
+            return self.num_speculative_steps
+        return query_len - int(not self.sample_from_anchor)
 
     def _prepare_graph_forward(
         self, num_reqs: int, query_len: int, attn_metadata: dict[str, Any] | None
     ) -> None:
         """The FULL graph's context step: combine the staged target hidden
         states, publish the context anchor and store the context K/V."""
-        if self.narrow_draft_block:
-            self._set_num_draft_steps(query_len - int(not self.sample_from_anchor))
-        num_context = self._num_graph_context_tokens(num_reqs)
+        num_context = self._num_graph_context_tokens(
+            num_reqs, self._draft_steps_for_query_len(query_len)
+        )
         if self._aux_staging is not None:
             self.hidden_states[:num_context].copy_(
                 self.model.combine_hidden_states(self._aux_staging[:num_context])
@@ -226,12 +221,13 @@ class DFlashSpeculator(DraftModelSpeculator):
         aux_hidden_states: list[torch.Tensor] | None,
         num_rejected: torch.Tensor,
         dummy_run: bool,
+        num_draft_steps: int | None = None,
     ) -> None:
         """Eager work before a FULL replay: stage the inputs _prepare_graph_forward
         reads and store the context rows past the graph's num_context rows."""
         num_reqs = input_batch.num_reqs
         num_target_tokens = input_batch.num_tokens
-        num_context = self._num_graph_context_tokens(num_graph_reqs)
+        num_context = self._num_graph_context_tokens(num_graph_reqs, num_draft_steps)
         self._store_hidden_states(
             num_target_tokens, last_hidden_states, aux_hidden_states, num_context
         )
@@ -402,6 +398,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+        query_len: int | None = None,
     ) -> None:
         last_hidden_states = self._run_model(
             num_tokens_padded,
@@ -428,10 +425,15 @@ class DFlashSpeculator(DraftModelSpeculator):
             num_reqs, self.num_speculative_steps
         )
 
-    def _num_graph_context_tokens(self, num_reqs: int) -> int:
+    def _num_graph_context_tokens(
+        self, num_reqs: int, num_draft_steps: int | None = None
+    ) -> int:
         # Size the graph for one verify per request at this step's draft width.
         # _prepare_graph_replay stores extra rows from a wider previous step or prefill.
-        return min(num_reqs * (self.num_draft_steps + 1), self.max_num_tokens)
+        steps = (
+            self.num_speculative_steps if num_draft_steps is None else num_draft_steps
+        )
+        return min(num_reqs * (steps + 1), self.max_num_tokens)
 
     def _precompute_context_kv(
         self, start: int, end: int, dummy_run: bool = False
@@ -526,27 +528,28 @@ class DFlashSpeculator(DraftModelSpeculator):
         num_reqs = input_batch.num_reqs
         if dummy_run and dp_sync_state is not None:
             num_reqs = min(num_reqs, dp_sync_state.num_reqs)
+        num_draft_steps = self.num_speculative_steps
         query_len = self.num_query_per_req
-        num_draft_steps = self.num_draft_steps
-        if self.narrow_draft_block:
-            # Dummy calls can omit K. At K=0 we only store context.
-            num_draft_steps = (
-                self.num_speculative_steps
-                if num_speculative_tokens is None
-                else num_speculative_tokens
+        if num_speculative_tokens == 0:
+            num_draft_steps = 0
+            query_len = 0
+        elif (
+            num_speculative_tokens is not None
+            and num_speculative_tokens != self.num_speculative_steps
+        ):
+            candidate_query_len = num_speculative_tokens + int(
+                not self.sample_from_anchor
             )
-            query_len = num_draft_steps + int(not self.sample_from_anchor)
-            if num_draft_steps:
-                self._set_num_draft_steps(num_draft_steps)
-            if (
-                self.enable_adaptive_verification
-                and num_draft_steps < self.num_speculative_steps
-            ):
-                # AV keeps lagged probabilities across batches. Unobserved
-                # columns get the same prior as a freshly assigned request.
-                self.draft_token_confidence_probs[:num_reqs, num_draft_steps:].fill_(
-                    1.0
-                )
+            if candidate_query_len in self.decode_query_lens:
+                num_draft_steps = num_speculative_tokens
+                query_len = candidate_query_len
+        if (
+            num_draft_steps < self.num_speculative_steps
+            and self.enable_adaptive_verification
+        ):
+            # AV keeps lagged probabilities across batches. Unobserved
+            # columns get the same prior as a freshly assigned request.
+            self.draft_token_confidence_probs[:num_reqs, num_draft_steps:].fill_(1.0)
         num_target_tokens = input_batch.num_tokens
         num_query_tokens = num_reqs * query_len
         max_seq_len = input_batch.seq_lens_cpu_upper_bound[:num_reqs].max().item()
@@ -582,6 +585,7 @@ class DFlashSpeculator(DraftModelSpeculator):
                 slot_mappings=None,
                 num_tokens_across_dp=None,
                 cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                query_len=query_len,
             )
             return self.draft_tokens[:num_reqs]
 
@@ -651,7 +655,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             if dp_sync_state is not None
             else (None, num_query_tokens)
         )
-        # Every DFlash step has exactly num_query_per_req tokens, so we can use FULL CGs
+        # Every DFlash step has uniform query_len tokens per request, so FULL CGs apply.
         batch_desc, batch_sync = dispatch_cg_and_sync_dp(
             self.query_cudagraph_manager,
             num_reqs,
@@ -677,6 +681,7 @@ class DFlashSpeculator(DraftModelSpeculator):
                 aux_hidden_states,
                 num_rejected,
                 dummy_run,
+                num_draft_steps=num_draft_steps,
             )
         else:
             self._store_hidden_states(
@@ -722,6 +727,7 @@ class DFlashSpeculator(DraftModelSpeculator):
                 draft_slot_mappings_by_layer,
                 num_tokens_across_dp=num_tokens_across_dp,
                 cudagraph_runtime_mode=batch_desc.cg_mode,
+                query_len=query_len,
             )
 
         return self.draft_tokens[:num_reqs]

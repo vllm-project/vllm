@@ -114,7 +114,8 @@ class DFlashCudaGraphManager(CudaGraphManager):
             attn_metadata, slot_mappings = attn_state
 
             def forward(cg_mode: CUDAGraphMode) -> None:
-                prepare_forward(num_reqs, num_tokens // num_reqs, attn_metadata)
+                query_len = desc.uniform_token_count or (num_tokens // num_reqs)
+                prepare_forward(num_reqs, query_len, attn_metadata)
                 forward_fn(
                     num_reqs,
                     num_tokens,
@@ -122,6 +123,7 @@ class DFlashCudaGraphManager(CudaGraphManager):
                     slot_mappings,
                     num_tokens_across_dp,
                     cg_mode,
+                    query_len=query_len,
                 )
 
             return forward

@@ -13,6 +13,7 @@ from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
 
 class Inkling2DSparkSpeculator(DSparkSpeculator):
     _speculator_name = "Inkling2 DSpark"
+    supports_scheduled_width = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
@@ -57,7 +58,13 @@ class Inkling2DSparkSpeculator(DSparkSpeculator):
         rows = self.hidden_states[(ends - 1).clamp_min(0).long()]
         self.f_rnn[:num_reqs] = self.model.compute_f_rnn(rows)
 
-    def _sample_sequential(self, num_reqs: int, head_hidden: torch.Tensor) -> None:
+    def _sample_sequential(
+        self,
+        num_reqs: int,
+        head_hidden: torch.Tensor,
+        num_draft_steps: int | None = None,
+    ) -> None:
+        # Inkling2 uses a fixed draft block.
         n_spec = self.num_speculative_steps
         num_sample = num_reqs * n_spec
         hidden = head_hidden[self.sample_indices[:num_sample]]

@@ -71,5 +71,5 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
 
 ## Limitations
 
-* Tested with Eagle, Eagle-3, DFlash, and DSpark. With `num_speculative_tokens_per_batch_size`, standard DSpark runs its draft model at the scheduled K. Fixed-width DSpark variants keep their full draft block. Changing the block width can change which drafts the target accepts.
+* Tested with Eagle, Eagle-3, DFlash, and DSpark (other SD methods may or may not work out of the box). For DSpark, narrowing the draft block to the scheduled K can change which drafts the target accepts.
 * Not compatible with data parallelism (`--data-parallel-size > 1`) for MoE models. Their DP ranks step together, but each schedules independently, so ranks can pick different K values, causing DP collective divergence and deadlocks. For MoE models with DP, vLLM automatically disables `num_speculative_tokens_per_batch_size` and falls back to the static `num_speculative_tokens` value. Dense models run each DP rank as an independent engine, so each rank uses its own schedule.
