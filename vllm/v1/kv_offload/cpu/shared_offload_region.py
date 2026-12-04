@@ -226,6 +226,10 @@ class SharedOffloadRegion:
                 # for the file to reach expected size.
                 self.fd = os.open(self.mmap_path, os.O_RDWR)
                 _wait_for_file_size(self.fd, self._segments[0][2])
+                if not mmap_path or unlink_owner:
+                    for path, _, _ in self._segments:
+                        stat = os.stat(path)
+                        self._mmap_identities[path] = (stat.st_dev, stat.st_ino)
                 logger.info("Opened existing mmap file %s", self.mmap_path)
             else:
                 # Creator path. We won O_EXCL, so we own the file: any
@@ -264,10 +268,6 @@ class SharedOffloadRegion:
                     self.mmap_path,
                     self.total_size_bytes / 1e9,
                 )
-
-            for path, _, _ in self._segments:
-                stat = os.stat(path)
-                self._mmap_identities[path] = (stat.st_dev, stat.st_ino)
 
             single = len(self._segments) == 1
             if single:

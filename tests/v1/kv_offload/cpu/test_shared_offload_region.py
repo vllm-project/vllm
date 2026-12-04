@@ -1172,7 +1172,7 @@ def test_joiner_owner_unlinks_without_barrier(iid):
 
 
 def test_no_barrier_unlink_owner_failure_removes_joined_path(iid, monkeypatch):
-    """A terminal joiner must remove the path when mapping fails."""
+    """A failed non-owner preserves the caller's file for the terminal owner."""
     initializer = _make_region(iid, unlink_owner=False)
     path = initializer.mmap_path
     monkeypatch.setattr(
@@ -1181,6 +1181,10 @@ def test_no_barrier_unlink_owner_failure_removes_joined_path(iid, monkeypatch):
         MagicMock(side_effect=OSError("scheduler mmap failed")),
     )
     try:
+        with pytest.raises(OSError, match="scheduler mmap failed"):
+            _make_region(iid, rank=None, mmap_path=path, unlink_owner=False)
+        assert os.path.exists(path)
+
         with pytest.raises(OSError, match="scheduler mmap failed"):
             _make_region(iid, rank=None, unlink_owner=True)
 
