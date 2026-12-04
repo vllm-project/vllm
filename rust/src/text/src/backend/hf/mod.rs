@@ -226,6 +226,10 @@ mod tests {
     struct FakeTokenizer;
 
     impl Tokenizer for FakeTokenizer {
+        fn library_tag(&self) -> String {
+            "test/fake".to_string()
+        }
+
         fn encode_with(
             &self,
             _text: &str,

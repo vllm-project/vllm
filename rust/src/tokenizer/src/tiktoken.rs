@@ -458,6 +458,15 @@ impl LoadedTiktokenConfig {
 }
 
 impl Tokenizer for TiktokenTokenizer {
+    fn library_tag(&self) -> String {
+        match &self.backend {
+            Backend::Riptoken(_) => format!("riptoken/{}", env!("VLLM_RIPTOKEN_VERSION")),
+            Backend::TiktokenRs(_) => {
+                format!("tiktoken-rs/{}", env!("VLLM_TIKTOKEN_RS_VERSION"))
+            }
+        }
+    }
+
     fn encode_with(
         &self,
         text: &str,

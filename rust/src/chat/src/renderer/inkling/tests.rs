@@ -24,6 +24,10 @@ use crate::{ChatRenderer, Error};
 pub(super) struct FixtureTokenizer;
 
 impl Tokenizer for FixtureTokenizer {
+    fn library_tag(&self) -> String {
+        "test/fixture".to_string()
+    }
+
     fn encode_with(
         &self,
         text: &str,
