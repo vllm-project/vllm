@@ -15,6 +15,7 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.triton_utils import triton
+from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 logger = init_logger(__name__)
@@ -164,48 +165,67 @@ def _qperm_index(
     return t
 
 
-def _detect_max_capture_B() -> int:
-    """Largest decode row count the partial-output pool must hold.
+def ultraquant_segm_pool_rows(vllm_config) -> int:
+    """Rows the partial-output pool must hold, taken from the config.
 
-    Capture sizes are capped (512 on ROCm). A verify step has one row per
-    token, so the first allocation has to cover max_num_seqs times the
-    verify width. A later grow frees buffers CUDA graphs already captured.
+    The attention impl calls this in ``__init__``, where the config is set,
+    and passes the result to every decode launch. The first forward runs in
+    CUDA-graph warmup, where the config is not set, and a later grow frees
+    buffers that captured graphs already point at.
+
+    A verify step has one row per token, and no decode request is wider than
+    ``max_decode_query_len``. So the rows are ``max_num_seqs`` times that
+    width, capped by ``max_num_batched_tokens``. The largest capture size and
+    ``max_num_seqs`` keep the result at least one row per request.
     """
-    try:
-        from vllm.config import get_current_vllm_config
+    sched = vllm_config.scheduler_config
+    max_seqs = int(sched.max_num_seqs)
+    rows = max_seqs * max_decode_query_len(vllm_config)
+    max_tokens = getattr(sched, "max_num_batched_tokens", None)
+    if max_tokens:
+        rows = min(rows, int(max_tokens))
+    candidates = [max_seqs, rows]
+    sizes = vllm_config.compilation_config.cudagraph_capture_sizes
+    if sizes:
+        candidates.append(int(max(sizes)))
+    return max(candidates)
 
-        cfg = get_current_vllm_config()
-        candidates: list[int] = []
-        sizes = cfg.compilation_config.cudagraph_capture_sizes
-        if sizes:
-            candidates.append(int(max(sizes)))
-        sched = getattr(cfg, "scheduler_config", None)
-        max_seqs = 0
-        max_tokens = 0
-        if sched is not None:
-            if getattr(sched, "max_num_seqs", None):
-                max_seqs = int(sched.max_num_seqs)
-                candidates.append(max_seqs)
-            if getattr(sched, "max_num_batched_tokens", None):
-                max_tokens = int(sched.max_num_batched_tokens)
-        rows_per_req = max(1, int(getattr(cfg, "uniform_decode_query_len", 1) or 1))
-        spec = getattr(cfg, "speculative_config", None)
-        nspec = 0
-        if spec is not None:
-            nspec = int(getattr(spec, "num_speculative_tokens", 0) or 0)
-        # The verify kernel accepts widths 2..8, which can exceed 1+k.
-        if nspec > 0 and nspec + 1 <= 8:
-            rows_per_req = max(rows_per_req, 8)
-        if max_seqs:
-            rows = max_seqs * rows_per_req
-            if max_tokens:
-                rows = min(rows, max_tokens)
-            candidates.append(rows)
-        if candidates:
-            return max(candidates)
-    except Exception:  # noqa: BLE001
-        pass
-    return 512
+
+# Split-KV partition caps. The launcher picks the partition count from these
+# (see ``_max_partitions``), and the pool sizes the partial-output buffers from
+# the same numbers, so the two cannot drift apart.
+_MAX_PARTITIONS = 256
+_MAX_PARTITIONS_LOW_BATCH = 512
+_LOW_BATCH_ROWS = 8
+
+
+def _max_partitions(B: int, Hk: int, num_reqs: int, num_verify_tokens: int) -> int:
+    """Upper bound on the partition count for one launch."""
+    max_partitions = (
+        _MAX_PARTITIONS_LOW_BATCH if B <= _LOW_BATCH_ROWS else _MAX_PARTITIONS
+    )
+    if num_verify_tokens > 1:
+        # A verify launch has one workgroup column per request, not per row.
+        # The best partition count tracks a grid of about 1024 workgroups, so
+        # it falls as requests rise: 256 at one request, 64 from four.
+        _target = max(1, 1024 // (num_reqs * Hk))
+        max_partitions = min(_MAX_PARTITIONS, max(64, 1 << (_target.bit_length() - 1)))
+    return max_partitions
+
+
+def _segm_row_partitions(rows: int) -> int:
+    """Most (row, partition) pairs any launch of up to ``rows`` rows can use.
+
+    The 512-partition cap only applies to ``_LOW_BATCH_ROWS`` rows or fewer.
+    A larger batch is capped at ``_MAX_PARTITIONS``. The pool holds this many
+    pairs once and every launch takes a view of it, whatever its partition
+    count, instead of keeping a full-size buffer per partition count.
+    """
+    rows = int(rows)
+    return max(
+        rows * _MAX_PARTITIONS,
+        min(rows, _LOW_BATCH_ROWS) * _MAX_PARTITIONS_LOW_BATCH,
+    )
 
 
 class _SegmBufPool:
@@ -214,6 +234,10 @@ class _SegmBufPool:
     ultraquant needs an extra `q_fp8` (float8_e4m3fn) slot for the Q precision
     haircut (`q_rot_fp32 -> fp8_e4m3 -> bf16`) so that no fresh allocation
     lands in the HIP graph memory pool post-capture.
+
+    The partial-output buffers (segm_*) do not depend on the partition count
+    for their allocation: one flat buffer holds ``_segm_row_partitions(rows)``
+    (row, partition) pairs and each launch views the front of it.
     """
 
     __slots__ = ("_bufs", "_max_B")
@@ -232,47 +256,52 @@ class _SegmBufPool:
         D: int,
         device: torch.device,
         q_dtype: torch.dtype,
+        min_rows: int | None = None,
     ) -> dict[str, torch.Tensor]:
-        if self._max_B is None:
-            self._max_B = _detect_max_capture_B()
+        if min_rows is not None:
+            self._max_B = max(self._max_B or 0, int(min_rows))
+        elif self._max_B is None:
+            logger.warning_once(
+                "FlyDSL UltraQuant buffer pool got no row count and is sized "
+                "from the first launch (B=%d). The attention impl passes "
+                "pool_rows so the pool cannot grow after CUDA-graph capture.",
+                B,
+            )
+            self._max_B = 0
         B_bucket = max(self._max_B, int(B))
-        key = (
-            int(Hk),
-            int(Hq),
-            int(num_partitions),
-            int(QG),
-            int(D),
-            str(device),
-            q_dtype,
-        )
+        pairs = int(B) * int(num_partitions)
+        pairs_bucket = max(_segm_row_partitions(B_bucket), pairs)
+        key = (int(Hk), int(Hq), int(QG), int(D), str(device), q_dtype)
         bufs = self._bufs.get(key)
-        if bufs is None or bufs["segm_out"].shape[0] < B_bucket:
-            if bufs is not None and bufs["segm_out"].shape[0] < B_bucket:
+        if bufs is None or bufs["rows"] < B_bucket or bufs["pairs"] < pairs_bucket:
+            if bufs is not None:
                 # First-time grow: warn so user knows cudagraphs may be
                 # invalidated. This should only happen during warmup or in
                 # always-eager configs (a batch larger than any captured
                 # cudagraph size).
                 logger.warning_once(
-                    "FlyDSL UltraQuant buffer pool growing from %d "
-                    "to %d (B=%d). If this happens AFTER cudagraph warmup the "
+                    "FlyDSL UltraQuant buffer pool growing from %d to %d rows "
+                    "(B=%d). If this happens AFTER cudagraph warmup the "
                     "captured graphs hold stale pointers and will GPU-fault.",
-                    bufs["segm_out"].shape[0],
+                    bufs["rows"],
                     B_bucket,
                     B,
                 )
             bufs = {
+                "rows": B_bucket,
+                "pairs": pairs_bucket,
                 "segm_out": torch.empty(
-                    (B_bucket, Hk, num_partitions, QG, D),
+                    pairs_bucket * Hk * QG * D,
                     dtype=torch.bfloat16,
                     device=device,
                 ),
                 "segm_max": torch.empty(
-                    (B_bucket, Hk, num_partitions, QG),
+                    pairs_bucket * Hk * QG,
                     dtype=torch.float32,
                     device=device,
                 ),
                 "segm_sum": torch.empty(
-                    (B_bucket, Hk, num_partitions, QG),
+                    pairs_bucket * Hk * QG,
                     dtype=torch.float32,
                     device=device,
                 ),
@@ -308,21 +337,32 @@ class _SegmBufPool:
             self._max_B = B_bucket
             logger.info_once(
                 "FlyDSL UltraQuant buffer pool allocated "
-                "shape=(Hk=%d, Hq=%d, P=%d, QG=%d, D=%d, dtype=%s) "
-                "B_bucket=%d. VRAM = %.1f MiB / shape.",
+                "shape=(Hk=%d, Hq=%d, QG=%d, D=%d, dtype=%s) "
+                "B_bucket=%d, %d (row, partition) pairs. VRAM = %.1f MiB.",
                 Hk,
                 Hq,
-                num_partitions,
                 QG,
                 D,
                 q_dtype,
                 B_bucket,
-                sum(t.numel() * t.element_size() for t in bufs.values()) / (1 << 20),
+                pairs_bucket,
+                sum(
+                    t.numel() * t.element_size()
+                    for t in bufs.values()
+                    if isinstance(t, torch.Tensor)
+                )
+                / (1 << 20),
             )
         return {
-            "segm_out": bufs["segm_out"][:B],
-            "segm_max": bufs["segm_max"][:B],
-            "segm_sum": bufs["segm_sum"][:B],
+            "segm_out": bufs["segm_out"][: pairs * Hk * QG * D].view(
+                B, Hk, num_partitions, QG, D
+            ),
+            "segm_max": bufs["segm_max"][: pairs * Hk * QG].view(
+                B, Hk, num_partitions, QG
+            ),
+            "segm_sum": bufs["segm_sum"][: pairs * Hk * QG].view(
+                B, Hk, num_partitions, QG
+            ),
             "output": bufs["output"][:B],
             "q_rot": bufs["q_rot"][:B],
             "q_float": bufs["q_float"][:B],
@@ -632,12 +672,17 @@ def flydsl_ultraquant_decode_attention(
     sinks: torch.Tensor | None = None,
     query_start_loc: torch.Tensor | None = None,
     num_verify_tokens: int = 1,
+    pool_rows: int | None = None,
 ) -> torch.Tensor:
     """Launch the optimized FlyDSL UltraQuant D=256 decode.
 
     ``num_verify_tokens`` 1 is single-token decode. 2..8 scores that many
     verify tokens from one read of each KV tile. The block table then has
     one row per request, and ``query_start_loc`` gives each request's rows.
+
+    ``pool_rows`` is the partial-output pool size from
+    ``ultraquant_segm_pool_rows``. Without it the pool is sized from the first
+    launch and can grow later.
     """
     if not is_ultraquant_flydsl_available():
         raise RuntimeError(
@@ -729,18 +774,16 @@ def flydsl_ultraquant_decode_attention(
     # partition overhead. Measured end-to-end (graphs on, TP=8, uniform 75k,
     # median ITL vs kv8): cap512 vs cap256 -> C4 +9.0%->+4.9%, C8 +6.6%->+2.5%
     # (better), C16 +2.8%->+4.3% (worse). So use 512 at low batch, 256 at high.
-    MAX_PARTITIONS = 512 if B <= 8 else 256
-    if num_verify_tokens > 1:
-        # A verify launch has one workgroup column per request, not per row, so
-        # the width-1 grid sizing above leaves it with 1/width of the workgroups
-        # per partition. Swept at the serving shape (Hk=4, QG=6, block 64,
-        # 32k-196k context, 2-24 requests): the best partition count tracks a
-        # grid of about 1024 workgroups, so it falls as requests rise. 256 at
-        # one request, 64 from four. That is 1.1-1.4x faster than 256 across
-        # the sweep. 512 was slower everywhere at this shape.
-        _num_reqs = int(block_table.shape[0])
-        _target = max(1, 1024 // (_num_reqs * Hk))
-        MAX_PARTITIONS = min(256, max(64, 1 << (_target.bit_length() - 1)))
+    # A verify launch has one workgroup column per request, not per row, so
+    # the width-1 grid sizing above leaves it with 1/width of the workgroups
+    # per partition. Swept at the serving shape (Hk=4, QG=6, block 64,
+    # 32k-196k context, 2-24 requests): the best partition count tracks a
+    # grid of about 1024 workgroups, so it falls as requests rise. 256 at
+    # one request, 64 from four. That is 1.1-1.4x faster than 256 across
+    # the sweep. 512 was slower everywhere at this shape.
+    MAX_PARTITIONS = _max_partitions(
+        B, Hk, int(block_table.shape[0]), num_verify_tokens
+    )
     required_num_partitions = (
         sizing_max_seq_len + kv_compute_block - 1
     ) // kv_compute_block
@@ -782,6 +825,7 @@ def flydsl_ultraquant_decode_attention(
         D,
         device,
         query.dtype,
+        min_rows=pool_rows,
     )
     segm_out = pool_bufs["segm_out"]
     segm_max = pool_bufs["segm_max"]

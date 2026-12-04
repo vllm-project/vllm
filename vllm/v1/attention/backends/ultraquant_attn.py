@@ -46,6 +46,7 @@ from vllm.v1.attention.ops.flydsl_ultraquant_decode import (
     flydsl_ultraquant_decode_attention,
     is_ultraquant_flydsl_available,
     ultraquant_flydsl_decode_eligible,
+    ultraquant_segm_pool_rows,
 )
 from vllm.v1.attention.ops.ultraquant.format import slot_size
 from vllm.v1.attention.ops.ultraquant.triton_unified_attention import (
@@ -217,6 +218,8 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
         self._max_decode_query_len = (
             max_decode_query_len(vllm_config) if self._spec_decode else 1
         )
+        # Pool size for the partial-output buffers, also read here.
+        self._pool_rows = ultraquant_segm_pool_rows(vllm_config)
 
         self._use_ultraquant_flydsl = is_ultraquant_flydsl_available()
         # FlyDSL decode eligibility is static per layer config; compute once.
@@ -273,9 +276,7 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
                 is_workspace_manager_initialized()
                 and not current_workspace_manager().is_locked()
             ):
-                B_max = self._max_capture_batch_size()
-                if self._spec_decode:
-                    B_max *= self._max_decode_query_len
+                B_max = self._pool_rows
                 D = self.head_size
                 Hq = self.num_heads
                 S = self.max_num_kv_splits
@@ -383,6 +384,7 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
                 sinks=self.sinks,
                 query_start_loc=attn_metadata.query_start_loc if verify else None,
                 num_verify_tokens=max_q if verify else 1,
+                pool_rows=self._pool_rows,
             )
 
         logger.info_once(
