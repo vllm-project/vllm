@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.spec_decode.resources import (
         BudgetView,
-        RoundTiming,
         SpecCapabilities,
         SpecResources,
         StartupFacts,
@@ -193,16 +192,12 @@ class SpeculatorConfig:
             return replace(declared, max_branching=1)
         return declared
 
-    round_timing: "RoundTiming | None" = None
-    """The decode rounds the workers time after graph capture for
-    `StartupFacts.timed_rounds`; None (the default) times none."""
-
     def on_startup_facts(self, facts: "StartupFacts") -> int | None:
         """Called once at startup in the engine core process, after warmup and
         before the scheduler is built, with what startup settled: the resources
-        the workers run with, `max_num_seqs` and the rounds asked for by
-        `round_timing`. The same record stays readable afterwards as
-        `self.spec_config.startup_facts`, also from the scheduler's config.
+        the workers run with and `max_num_seqs`. The same record stays readable
+        afterwards as `self.spec_config.startup_facts`, also from the
+        scheduler's config.
 
         Returns the rows per request, root included, that `candidate_budget`
         gives a step of `max_num_seqs` requests, in

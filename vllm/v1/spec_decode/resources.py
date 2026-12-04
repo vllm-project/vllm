@@ -134,10 +134,9 @@ def adapt_spec_resources(
 
 @dataclass(frozen=True)
 class TimedRound:
-    """One decode round the workers timed at startup, after graph capture: each
-    of `num_reqs` requests verifies `num_drafts + 1` rows and the drafter
-    proposes `num_drafts` drafts, replaying the graphs a served step of that
-    shape replays."""
+    """One decode round timed at startup, after graph capture: each of
+    `num_reqs` requests verifies `num_drafts + 1` rows and the drafter
+    proposes `num_drafts` drafts."""
 
     num_drafts: int
     """Drafts per request."""
@@ -154,35 +153,6 @@ class TimedRound:
 
 
 @dataclass(frozen=True)
-class RoundTiming:
-    """The rounds a speculator config asks the workers to time at startup
-    (`SpeculatorConfig.round_timing`)."""
-
-    repeats: int = 3
-    """Timed replays per round, after one untimed replay."""
-    context_lens: tuple[int, ...] = (0,)
-    """Tokens of KV each request reads; every round is timed at each."""
-
-    def __post_init__(self) -> None:
-        if self.repeats < 1:
-            raise ValueError(f"RoundTiming needs repeats >= 1, got {self.repeats}.")
-
-    def points(
-        self, max_num_drafts: int, max_num_reqs: int, max_num_tokens: int
-    ) -> list[tuple[int, int, int]]:
-        """(num_drafts, num_reqs, context_len) of each round: every draft count
-        from 0 to `max_num_drafts`, at the powers of two below `max_num_reqs`
-        and `max_num_reqs` itself, each capped to the token budget."""
-        points = []
-        for num_drafts in range(max_num_drafts + 1):
-            cap = min(max_num_reqs, max_num_tokens // (num_drafts + 1))
-            sizes = {1 << i for i in range(max_num_reqs.bit_length())}
-            sizes = sorted({min(n, cap) for n in (*sizes, max_num_reqs)} - {0})
-            points += [(num_drafts, n, c) for n in sizes for c in self.context_lens]
-        return points
-
-
-@dataclass(frozen=True)
 class StartupFacts:
     """What the engine learns at startup and the speculator config's
     scheduler side reads: delivered once to `SpeculatorConfig.on_startup_facts`
@@ -194,7 +164,7 @@ class StartupFacts:
     max_num_seqs: int
     """The scheduler's request limit."""
     timed_rounds: tuple[TimedRound, ...] = ()
-    """Rank 0's timed rounds; empty unless `round_timing` asks for them."""
+    """Rank 0's timed rounds; the engine times none yet, so this is empty."""
 
 
 def deliver_startup_facts(
@@ -205,7 +175,8 @@ def deliver_startup_facts(
     """After warmup and before the KV cache capacity is priced, keep the
     startup facts on the speculative config and tell the speculator config
     once (`on_startup_facts`). `effective` is what `adapt_spec_resources`
-    returned. Returns the config's rows per request of a step at
+    returned; `collective_rpc` reaches the workers, which report no startup
+    facts yet. Returns the config's rows per request of a step at
     `max_num_seqs`, or None."""
     speculative_config = vllm_config.speculative_config
     if speculative_config is None:
@@ -214,9 +185,7 @@ def deliver_startup_facts(
     max_num_seqs = vllm_config.scheduler_config.max_num_seqs
     if effective is None:
         effective = speculator_config.resources(max_num_seqs)
-    # Ranks time the same rounds; rank 0's stand for them.
-    timed_rounds = next(iter(collective_rpc("get_timed_rounds")), ())
-    facts = StartupFacts(effective, max_num_seqs, tuple(timed_rounds))
+    facts = StartupFacts(effective, max_num_seqs)
     speculative_config.startup_facts = facts
     step_rows = speculator_config.on_startup_facts(facts)
     max_rows = speculator_config.num_speculative_tokens + 1

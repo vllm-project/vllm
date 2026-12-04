@@ -401,8 +401,8 @@ class EngineCore:
         compilation_times = []
         if not envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
             compilation_times = self.model_executor.compile_or_warm_up_model()
-        # After warmup, which times the rounds, and before the capacity, which
-        # prices the speculator's rows per request of a full batch.
+        # After warmup and before the capacity, which prices the speculator's
+        # rows per request of a full batch.
         num_step_rows = deliver_startup_facts(
             vllm_config, self.spec_resources, self.model_executor.collective_rpc
         )
