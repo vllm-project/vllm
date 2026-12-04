@@ -62,6 +62,24 @@ with KV connectors that share or register the KV cache in ways it doesn't suppor
 (LMCache's multi-process connector; NIXL, Mooncake or MoRIIO on ROCm), and with NIXL
 within a host that has no IMEX channel.
 
+## Idle GPU Power
+
+While a CUDA context exists, the NVIDIA driver keeps the GPU's SM clock at its boost
+frequency even with no requests in flight, so an idle server with a model loaded draws
+noticeably more power than an empty GPU. NVIDIA driver 580 and later accept
+`CUDA_DISABLE_PERF_BOOST=1`, which lets idle clocks drop. Set it in the environment that
+launches vLLM; worker processes, including Ray actors, receive it:
+
+```bash
+CUDA_DISABLE_PERF_BOOST=1 vllm serve <model>
+```
+
+On an H100 SXM (driver 580.178.04, Qwen3.8-27B), idle power fell from 119 W to 72 W, the
+same as an empty GPU, with no measurable change in time to first token after 5–120 s of
+idle. The driver reads the variable when CUDA initializes in each process, so setting it
+from Python after vLLM has started has no effect. Measurements on other GPUs are in
+[The Model Parking Tax](https://arxiv.org/abs/2605.23918).
+
 ## Preemption
 
 Due to the autoregressive nature of transformer architecture, there are times when KV cache space is insufficient to handle all batched requests.
