@@ -400,13 +400,7 @@ class IpcModelLoader(BaseModelLoader):
     def _fallback_load(
         self, vllm_config: VllmConfig, model_config: ModelConfig, prefix: str
     ) -> nn.Module:
-        from vllm.model_executor.layers.quantization.online.loading import (
-            keep_online_methods,
-        )
-
         loader = DefaultModelLoader(self._fallback_load_config())
-        # online methods, as on a cache hit (same compile cache key)
-        with keep_online_methods():
-            return loader.load_model(
-                vllm_config=vllm_config, model_config=model_config, prefix=prefix
-            )
+        return loader.load_model(
+            vllm_config=vllm_config, model_config=model_config, prefix=prefix
+        )

@@ -457,13 +457,16 @@ def test_auto_reload_quantizes_on_load(default_vllm_config, monkeypatch, case):
     checkpoint methods (direct reload) only if the config lets every layer of
     the model do so; a layer the config check misses stays online."""
     monkeypatch.setenv("VLLM_RELOAD_MODE", "auto")
-    # whole 128 blocks per shard, also per entry of a per-layer list
-    intermediate = [1024, 1000] if case == "width-misfit" else 1024
+    # whole 128 blocks per shard for every *intermediate_size, also per entry
+    # of a per-layer list
+    shared = [1024, 1000] if case == "width-misfit" else 1024
     default_vllm_config.model_config = SimpleNamespace(
         dtype=torch.bfloat16,
         quantization="online",
         quantization_config=None,
-        hf_text_config=SimpleNamespace(intermediate_size=intermediate),
+        hf_text_config=SimpleNamespace(
+            intermediate_size=1024, shared_expert_intermediate_size=shared
+        ),
         is_multimodal_model=False,
     )
     if case != "no-updates":

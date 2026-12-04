@@ -157,6 +157,7 @@ def block_dims_fit(hf_config: Any, tp_size: int) -> bool:
         heads, kv_heads = get("num_attention_heads", 0), get("num_key_value_heads", 0)
         head_dim = get("head_dim", None) or (heads and get("hidden_size") // heads)
         mlp = [v for k, v in vars(hf_config).items() if k.endswith("intermediate_size")]
+        mlp.append(get("intermediate_size", 0))  # may be an attribute_map alias
         widths = [*mlp, heads * head_dim, kv_heads * head_dim]
         flat = [x for w in widths for x in (w if isinstance(w, list) else [w])]
         return all(w // tp_size % 128 == 0 for w in flat if w)
