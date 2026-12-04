@@ -378,10 +378,10 @@ def _hc_combine_norm(
 
 
 # Fused decode path (csrc/rocm/qwen4_hc_rdna3.cu, gfx1100 only), built for
-# (hc_count, hidden_size, lora_rank). Measured at 96 calls per step with cold
-# weights: M=1 2.42 -> 2.18 ms, M=2 2.47 -> 2.40 ms against the M <= 32 path,
-# which is faster from M=3.
-_HC_FUSED_SHAPE = (4, 2560, 320)
+# these (hc_count, hidden_size, lora_rank). Measured at 96 calls per step with
+# cold weights: M=1 2.42 -> 2.18 ms, M=2 2.47 -> 2.40 ms against the M <= 32
+# path, which is faster from M=3.
+_HC_FUSED_SHAPES = ((4, 2560, 320), (4, 2048, 256))
 
 
 def _hc_fused_available() -> bool:
@@ -423,7 +423,7 @@ def _hc_combine_and_mix(
     if (
         _HC_FUSED
         and 1 <= num_tokens <= 2
-        and (hc_count, block_output.shape[1], lora_rank) == _HC_FUSED_SHAPE
+        and (hc_count, block_output.shape[1], lora_rank) in _HC_FUSED_SHAPES
         and residual.dtype == torch.float16
         and norm_weight.is_contiguous()
         and down_weight.stride(1) == 1
@@ -449,7 +449,7 @@ def _hc_combine_and_mix(
         _HC_FUSED
         and num_tokens <= 32
         and hasattr(torch.ops._rocm_C, "qwen4_hc_up_mix")
-        and (hc_count, block_output.shape[1], lora_rank) == _HC_FUSED_SHAPE
+        and (hc_count, block_output.shape[1], lora_rank) in _HC_FUSED_SHAPES
         and xn.dtype == torch.float16
         and up_weight.is_contiguous()
     ):

@@ -1,5 +1,5 @@
 // Fused HyperConnection combine+mix for qwen4_exp decode on gfx1100 (HC=4,
-// H=2560, lora R=320).
+// (H, lora R) = (2560, 320) or (2048, 256)).
 //
 // Reference (vllm/models/qwen4_exp/amd/hyperconnection.py, combine_and_mix with
 // use_combine):
@@ -30,17 +30,24 @@
 namespace {
 
 constexpr int HC = 4;
-constexpr int H = 2560;
-constexpr int D = HC * H;  // 10240
-constexpr int R = 320;
-constexpr int RO =
-    R + HC;  // rows of Wd actually used (the rest is alignment padding)
-constexpr int RPB = 4;                    // Wd rows per block
-constexpr int NB = (RO + RPB - 1) / RPB;  // 81 blocks
-constexpr int T1 = 256;  // 8 waves: wave w covers K [w*1280, (w+1)*1280)
-constexpr int KW = D / (T1 / 32);   // 1280 = half a stream
-constexpr int CPL = KW / (32 * 8);  // 5 chunks of 8 halves per lane
+constexpr int RPB = 4;   // Wd rows per block
+constexpr int T1 = 256;  // 8 waves: wave w covers half a stream of K
 constexpr int MMAX = 8;
+
+// Per-shape constants; the values in the comments are for H=2560, R=320.
+template <int H_, int R_>
+struct Shape {
+  static constexpr int H = H_;
+  static constexpr int R = R_;
+  static constexpr int D = HC * H;  // 10240
+  // Rows of Wd actually used (the rest is alignment padding).
+  static constexpr int RO = R + HC;
+  static constexpr int NB = (RO + RPB - 1) / RPB;  // 81 blocks
+  static constexpr int KW = D / (T1 / 32);         // 1280 = half a stream
+  static constexpr int CPL = KW / (32 * 8);  // 5 chunks of 8 halves per lane
+  static constexpr int CPR = R / 64;  // up kernel: 5 chunks of 8 per lane
+  static_assert(KW % (32 * 8) == 0 && R % 64 == 0);
+};
 
 using half8 = __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16;
 using half2v = __attribute__((__vector_size__(2 * sizeof(_Float16)))) _Float16;
@@ -89,7 +96,7 @@ __device__ __forceinline__ float dot8(const half8& a, const half8& b,
 // arrival. Without xn_in, pass 1 only sums squares and pass 2 rebuilds h' token
 // by token, which keeps register use flat in M. Each block writes h' and xn for
 // the 8-column chunks g with g % NB == i.
-template <int M>
+template <class S, int M>
 __global__ void __launch_bounds__(T1)
     hc_down_kernel(const _Float16* __restrict__ h,
                    const _Float16* __restrict__ bo,
@@ -100,6 +107,8 @@ __global__ void __launch_bounds__(T1)
                    _Float16* __restrict__ s_out, _Float16* __restrict__ inj_out,
                    const float eps, const int Mr,
                    const _Float16* __restrict__ xn_in) {
+  constexpr int H = S::H, D = S::D, R = S::R, RO = S::RO, NB = S::NB,
+                KW = S::KW, CPL = S::CPL;
   __shared__ float lds[(T1 / 32) * M * (1 + RPB)];
   float (*sq)[M] = reinterpret_cast<float (*)[M]>(lds);
   float (*red)[RPB][M] =
@@ -224,29 +233,30 @@ __global__ void __launch_bounds__(T1)
 constexpr int T2 = 256;               // threads per block, kernel 2 (8 waves)
 constexpr int DPW = 4;                // outputs d per wave
 constexpr int DPB = DPW * (T2 / 32);  // 32 outputs per block -> 80 blocks
-static_assert(H % DPB == 0);
 
 // Up half: gate = s @ Wu^T and the gate mix, DPB outputs per block.
-template <int M>
+template <class S, int M>
 __global__ void __launch_bounds__(T2)
     hc_up_kernel(const _Float16* __restrict__ s,
                  const _Float16* __restrict__ wu,
                  const _Float16* __restrict__ xn, _Float16* __restrict__ out,
                  const int Mr) {
+  constexpr int H = S::H, D = S::D, R = S::R, CPR = S::CPR;
+  static_assert(H % DPB == 0);
   __shared__ __attribute__((aligned(16))) _Float16 ss[M][R];
   const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
   const int bstream = lane >> 3,
             q = lane & 7;  // 8 lanes per Wu row, one row per stream
   const int d0 = blockIdx.x * DPB + wv * DPW;
-  // Weights first (40 chunks of 8 halves per row: lane q takes chunks q, q+8,
-  // ..., q+32), then the xn values of the gate mix, then s into LDS: the three
+  // Weights first (R/8 chunks of 8 halves per row: lane q takes chunks q,
+  // q+8, ...), then the xn values of the gate mix, then s into LDS: the three
   // latencies overlap.
-  half8 wr[DPW][5];
+  half8 wr[DPW][CPR];
 #pragma unroll
   for (int p = 0; p < DPW; ++p) {
     const _Float16* row = wu + (size_t)(bstream * H + d0 + p) * R;
 #pragma unroll
-    for (int u = 0; u < 5; ++u)
+    for (int u = 0; u < CPR; ++u)
       wr[p][u] = *reinterpret_cast<const half8*>(&row[(q + 8 * u) * 8]);
   }
   float xnv[DPW][M];
@@ -262,15 +272,15 @@ __global__ void __launch_bounds__(T2)
 #pragma unroll
   for (int m = 0; m < M; ++m) {
     if (m >= Mr) break;
-    half8 sv[5];
+    half8 sv[CPR];
 #pragma unroll
-    for (int u = 0; u < 5; ++u)
+    for (int u = 0; u < CPR; ++u)
       sv[u] = *reinterpret_cast<const half8*>(&ss[m][(q + 8 * u) * 8]);
 #pragma unroll
     for (int p = 0; p < DPW; ++p) {
       float a = 0.f;
 #pragma unroll
-      for (int u = 0; u < 5; ++u) a = dot8(wr[p][u], sv[u], a);
+      for (int u = 0; u < CPR; ++u) a = dot8(wr[p][u], sv[u], a);
       a += xor_lane<4>(a);
       a += xor_lane<2>(a);
       a += xor_lane<1>(a);
@@ -283,7 +293,7 @@ __global__ void __launch_bounds__(T2)
   }
 }
 
-template <int M>
+template <class S, int M>
 void launch(const at::Tensor& h, const at::Tensor& bo, const at::Tensor& inj,
             const at::Tensor& nw, const at::Tensor& wd, const at::Tensor& wu,
             at::Tensor& out_h, at::Tensor& xn, at::Tensor& s,
@@ -295,29 +305,45 @@ void launch(const at::Tensor& h, const at::Tensor& bo, const at::Tensor& inj,
   auto W = [](at::Tensor& x) {
     return reinterpret_cast<_Float16*>(x.data_ptr());
   };
-  hc_down_kernel<M><<<NB, T1, 0, st>>>(
-      P(h), P(bo), P(inj), P(nw), nw.numel() == H, P(wd), wd.stride(0),
+  hc_down_kernel<S, M><<<S::NB, T1, 0, st>>>(
+      P(h), P(bo), P(inj), P(nw), nw.numel() == S::H, P(wd), wd.stride(0),
       W(out_h), W(xn), W(s), W(inj_out), eps, (int)h.size(0), xn_in);
-  hc_up_kernel<M><<<H / DPB, T2, 0, st>>>(P(s), P(wu), xn_in ? xn_in : P(xn),
-                                          W(out), (int)h.size(0));
+  hc_up_kernel<S, M><<<S::H / DPB, T2, 0, st>>>(
+      P(s), P(wu), xn_in ? xn_in : P(xn), W(out), (int)h.size(0));
 }
 
-template <typename... Args>
-void dispatch(int M, Args&&... args) {
+template <class S, typename... Args>
+void dispatch_m(int M, Args&&... args) {
   if (M == 1)
-    launch<1>(args...);
+    launch<S, 1>(args...);
   else if (M == 2)
-    launch<2>(args...);
+    launch<S, 2>(args...);
   else if (M <= 4)
-    launch<4>(args...);
+    launch<S, 4>(args...);
   else
-    launch<8>(args...);
+    launch<S, 8>(args...);
 }
 
+using Shape2560 = Shape<2560, 320>;
+using Shape2048 = Shape<2048, 256>;
+
+// Calls f(S{}) with the Shape matching (H, R); fails on any other shape.
+template <typename F>
+void with_shape(int H, int R, F&& f) {
+  if (H == Shape2560::H && R == Shape2560::R)
+    f(Shape2560{});
+  else if (H == Shape2048::H && R == Shape2048::R)
+    f(Shape2048{});
+  else
+    TORCH_CHECK(false, "qwen4_hc: unsupported (hidden, lora rank) (", H, ", ",
+                R, ")");
+}
+
+template <class S>
 void check_weights(const torch::Tensor& wd, const torch::Tensor& wu) {
-  TORCH_CHECK(wd.dim() == 2 && wd.size(1) == D && wd.size(0) >= RO,
+  TORCH_CHECK(wd.dim() == 2 && wd.size(1) == S::D && wd.size(0) >= S::RO,
               "qwen4_hc: bad down weight");
-  TORCH_CHECK(wu.dim() == 2 && wu.size(0) == D && wu.size(1) == R,
+  TORCH_CHECK(wu.dim() == 2 && wu.size(0) == S::D && wu.size(1) == S::R,
               "qwen4_hc: bad up weight");
   TORCH_CHECK(wd.stride(1) == 1 && wd.stride(0) % 8 == 0 &&
                   wd.scalar_type() == at::kHalf,
@@ -345,15 +371,13 @@ void check_weights(const torch::Tensor& wd, const torch::Tensor& wu) {
 
 constexpr int UM_CH = 16;          // output channels per block
 constexpr int UM_T = 2 * HC * 32;  // two waves per stream, one per K half
-constexpr int UM_KC = R / 16 / 2;  // 10 K chunks of 16 per wave
 constexpr int UM_MMAX = 32;
-constexpr int UM_SLD = R + 8;  // padded LDS row of s
 
 typedef _Float16 um_h16 __attribute__((ext_vector_type(16)));
 typedef _Float16 um_h8 __attribute__((ext_vector_type(8)));
 typedef float um_f8 __attribute__((ext_vector_type(8)));
 
-template <int NT>
+template <class S, int NT>
 __global__ void __launch_bounds__(UM_T)
     hc_up_mix_kernel(const _Float16* __restrict__ dl, const int ld_dl,
                      const _Float16* __restrict__ wu,
@@ -361,6 +385,10 @@ __global__ void __launch_bounds__(UM_T)
                      _Float16* __restrict__ out, _Float16* __restrict__ inj_out,
                      const int M) {
 #ifdef QWEN4_HC_WMMA
+  constexpr int H = S::H, D = S::D, R = S::R;
+  constexpr int UM_KC = R / 16 / 2;  // 10 K chunks of 16 per wave
+  constexpr int UM_SLD = R + 8;      // padded LDS row of s
+  static_assert(UM_KC % 2 == 0);
   __shared__ _Float16 s_lds[NT * 16][UM_SLD];
   __shared__ float g_lds[2][HC][UM_CH][NT * 16 + 1];
   const int tid = threadIdx.x, lane = tid & 31;
@@ -458,63 +486,11 @@ __global__ void __launch_bounds__(UM_T)
 #endif
 }
 
-}  // namespace
-
-// HyperConnection combine_and_mix (use_combine) for 1 <= M <= 8 decode tokens.
-// Returns (residual h', block input, injection logits).
-std::vector<torch::Tensor> qwen4_hc_combine_mix(
-    const torch::Tensor& h, const torch::Tensor& block_out,
-    const torch::Tensor& inj, const torch::Tensor& norm_w,
-    const torch::Tensor& wd, const torch::Tensor& wu, double eps) {
-  const int M = h.size(0);
-  TORCH_CHECK(M >= 1 && M <= MMAX, "qwen4_hc_combine_mix: 1 <= M <= 8");
-  TORCH_CHECK(h.size(1) == D && block_out.size(1) == H && inj.size(1) == HC);
-  TORCH_CHECK(norm_w.numel() == H || norm_w.numel() == D);
-  for (auto* x : {&h, &block_out, &inj, &norm_w})
-    TORCH_CHECK(x->is_contiguous() && x->scalar_type() == at::kHalf,
-                "qwen4_hc: fp16 contiguous");
-  check_weights(wd, wu);
-  const at::cuda::OptionalCUDAGuard guard(device_of(h));
-  auto out_h = torch::empty_like(h);
-  auto xn = torch::empty_like(h);
-  auto s = torch::empty({M, R}, h.options());
-  auto inj_out = torch::empty({M, HC}, h.options());
-  auto out = torch::empty({M, H}, h.options());
-  dispatch(M, h, block_out, inj, norm_w, wd, wu, out_h, xn, s, inj_out, out,
-           (float)eps, at::cuda::getCurrentCUDAStream(), nullptr);
-  return {out_h, out, inj_out};
-}
-
-// The same mix from a precomputed normalized input xn (the combine + RMSNorm
-// already ran). Returns (block input, injection logits).
-std::vector<torch::Tensor> qwen4_hc_mix_xn(const torch::Tensor& xn,
-                                           const torch::Tensor& wd,
-                                           const torch::Tensor& wu) {
-  const int M = xn.size(0);
-  TORCH_CHECK(M >= 1 && M <= MMAX, "qwen4_hc_mix_xn: 1 <= M <= 8");
-  TORCH_CHECK(xn.size(1) == D && xn.is_contiguous() &&
-              xn.scalar_type() == at::kHalf);
-  check_weights(wd, wu);
-  const at::cuda::OptionalCUDAGuard guard(device_of(xn));
-  auto s = torch::empty({M, R}, xn.options());
-  auto inj_out = torch::empty({M, HC}, xn.options());
-  auto out = torch::empty({M, H}, xn.options());
-  const auto* x = reinterpret_cast<const _Float16*>(xn.data_ptr());
-  // h/block_out/inj/norm_w/out_h/xn are not touched on this path.
-  torch::Tensor unused = xn;
-  dispatch(M, xn, xn, xn, xn, wd, wu, unused, unused, s, inj_out, out, 0.f,
-           at::cuda::getCurrentCUDAStream(), x);
-  return {out, inj_out};
-}
-
-// up + gate mix from the down projection dl [M, >= R + HC] (row stride
-// allowed) and xn [M, HC*H], for 1 <= M <= 32. Returns (block input [M, H],
-// injection logits dl[:, R:R+HC] made contiguous).
-std::vector<torch::Tensor> qwen4_hc_up_mix(const torch::Tensor& dl,
-                                           const torch::Tensor& xn,
-                                           const torch::Tensor& wu) {
-  const int M = xn.size(0);
-  TORCH_CHECK(M >= 1 && M <= UM_MMAX, "qwen4_hc_up_mix: 1 <= M <= 32");
+template <class S>
+std::vector<torch::Tensor> up_mix(const torch::Tensor& dl,
+                                  const torch::Tensor& xn,
+                                  const torch::Tensor& wu, const int M) {
+  constexpr int H = S::H, D = S::D, R = S::R;
   TORCH_CHECK(
       dl.dim() == 2 && dl.size(0) == M && dl.size(1) >= R + HC &&
           dl.stride(1) == 1 && dl.scalar_type() == at::kHalf,
@@ -525,7 +501,6 @@ std::vector<torch::Tensor> qwen4_hc_up_mix(const torch::Tensor& dl,
   TORCH_CHECK(wu.dim() == 2 && wu.size(0) == D && wu.size(1) == R &&
                   wu.is_contiguous() && wu.scalar_type() == at::kHalf,
               "qwen4_hc_up_mix: bad up weight");
-  const at::cuda::OptionalCUDAGuard guard(device_of(xn));
   auto out = torch::empty({M, H}, xn.options());
   auto inj = torch::empty({M, HC}, xn.options());
   auto* ip = reinterpret_cast<_Float16*>(inj.data_ptr());
@@ -539,8 +514,88 @@ std::vector<torch::Tensor> qwen4_hc_up_mix(const torch::Tensor& dl,
                   reinterpret_cast<uintptr_t>(dl.data_ptr()) % 16 == 0,
               "qwen4_hc_up_mix: dl rows must be 16-byte aligned");
   if (M <= 16)
-    hc_up_mix_kernel<1><<<H / UM_CH, UM_T, 0, st>>>(dp, ld, wp, xp, op, ip, M);
+    hc_up_mix_kernel<S, 1>
+        <<<H / UM_CH, UM_T, 0, st>>>(dp, ld, wp, xp, op, ip, M);
   else
-    hc_up_mix_kernel<2><<<H / UM_CH, UM_T, 0, st>>>(dp, ld, wp, xp, op, ip, M);
+    hc_up_mix_kernel<S, 2>
+        <<<H / UM_CH, UM_T, 0, st>>>(dp, ld, wp, xp, op, ip, M);
   return {out, inj};
 }
+
+
+}  // namespace
+
+// HyperConnection combine_and_mix (use_combine) for 1 <= M <= 8 decode tokens.
+// Returns (residual h', block input, injection logits).
+std::vector<torch::Tensor> qwen4_hc_combine_mix(
+    const torch::Tensor& h, const torch::Tensor& block_out,
+    const torch::Tensor& inj, const torch::Tensor& norm_w,
+    const torch::Tensor& wd, const torch::Tensor& wu, double eps) {
+  const int M = h.size(0);
+  TORCH_CHECK(M >= 1 && M <= MMAX, "qwen4_hc_combine_mix: 1 <= M <= 8");
+  for (auto* x : {&h, &block_out, &inj, &norm_w})
+    TORCH_CHECK(x->is_contiguous() && x->scalar_type() == at::kHalf,
+                "qwen4_hc: fp16 contiguous");
+  const at::cuda::OptionalCUDAGuard guard(device_of(h));
+  std::vector<torch::Tensor> res;
+  with_shape(block_out.size(1), wu.size(1), [&](auto shape) {
+    using S = decltype(shape);
+    TORCH_CHECK(h.size(1) == S::D && inj.size(1) == HC);
+    TORCH_CHECK(norm_w.numel() == S::H || norm_w.numel() == S::D);
+    check_weights<S>(wd, wu);
+    auto out_h = torch::empty_like(h);
+    auto xn = torch::empty_like(h);
+    auto s = torch::empty({M, S::R}, h.options());
+    auto inj_out = torch::empty({M, HC}, h.options());
+    auto out = torch::empty({M, S::H}, h.options());
+    dispatch_m<S>(M, h, block_out, inj, norm_w, wd, wu, out_h, xn, s, inj_out,
+                  out, (float)eps, at::cuda::getCurrentCUDAStream(), nullptr);
+    res = {out_h, out, inj_out};
+  });
+  return res;
+}
+
+// The same mix from a precomputed normalized input xn (the combine + RMSNorm
+// already ran). Returns (block input, injection logits).
+std::vector<torch::Tensor> qwen4_hc_mix_xn(const torch::Tensor& xn,
+                                           const torch::Tensor& wd,
+                                           const torch::Tensor& wu) {
+  const int M = xn.size(0);
+  TORCH_CHECK(M >= 1 && M <= MMAX, "qwen4_hc_mix_xn: 1 <= M <= 8");
+  TORCH_CHECK(xn.is_contiguous() && xn.scalar_type() == at::kHalf);
+  const at::cuda::OptionalCUDAGuard guard(device_of(xn));
+  std::vector<torch::Tensor> res;
+  with_shape(xn.size(1) / HC, wu.size(1), [&](auto shape) {
+    using S = decltype(shape);
+    TORCH_CHECK(xn.size(1) == S::D);
+    check_weights<S>(wd, wu);
+    auto s = torch::empty({M, S::R}, xn.options());
+    auto inj_out = torch::empty({M, HC}, xn.options());
+    auto out = torch::empty({M, S::H}, xn.options());
+    const auto* x = reinterpret_cast<const _Float16*>(xn.data_ptr());
+    // h/block_out/inj/norm_w/out_h/xn are not touched on this path.
+    torch::Tensor unused = xn;
+    dispatch_m<S>(M, xn, xn, xn, xn, wd, wu, unused, unused, s, inj_out, out,
+                  0.f, at::cuda::getCurrentCUDAStream(), x);
+    res = {out, inj_out};
+  });
+  return res;
+}
+
+// up + gate mix from the down projection dl [M, >= R + HC] (row stride
+// allowed) and xn [M, HC*H], for 1 <= M <= 32. Returns (block input [M, H],
+// injection logits dl[:, R:R+HC] made contiguous).
+std::vector<torch::Tensor> qwen4_hc_up_mix(const torch::Tensor& dl,
+                                           const torch::Tensor& xn,
+                                           const torch::Tensor& wu) {
+  const int M = xn.size(0);
+  TORCH_CHECK(M >= 1 && M <= UM_MMAX, "qwen4_hc_up_mix: 1 <= M <= 32");
+  const at::cuda::OptionalCUDAGuard guard(device_of(xn));
+  std::vector<torch::Tensor> res;
+  with_shape(xn.size(1) / HC, wu.size(1), [&](auto shape) {
+    using S = decltype(shape);
+    res = up_mix<S>(dl, xn, wu, M);
+  });
+  return res;
+}
+
