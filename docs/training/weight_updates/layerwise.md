@@ -104,7 +104,7 @@ llm.collective_rpc("reload_weights", kwargs={"weights_iterator": weights_iterato
 ```
 
 !!! note
-    `reload_weights` is meant for loading a checkpoint from disk. A trainer that updates an `LLM` in its own process should use the [local](engines/local.md) weight transfer backend, which reloads directly by default and goes through the same lifecycle as every other backend.
+    `reload_weights` is meant for loading a checkpoint from disk. A trainer that updates an `LLM` in its own process should use the [inproc](engines/inproc.md) weight transfer backend, which reloads directly by default and goes through the same lifecycle as every other backend.
 
 ### Low Level `layerwise` API
 

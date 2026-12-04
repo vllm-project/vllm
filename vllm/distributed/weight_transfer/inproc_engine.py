@@ -26,15 +26,15 @@ if TYPE_CHECKING:
 
 
 @dataclass
-class LocalWeightTransferInitInfo(WeightTransferInitInfo):
+class InprocWeightTransferInitInfo(WeightTransferInitInfo):
     pass
 
 
 @dataclass
-class LocalTrainerInitInfo(TrainerInitInfo):
+class InprocTrainerInitInfo(TrainerInitInfo):
     """Each trainer rank updates its own in-process `LLM`, so every rank sends."""
 
-    backend: ClassVar[str] = "local"
+    backend: ClassVar[str] = "inproc"
 
     @property
     def is_sender(self) -> bool:
@@ -42,20 +42,20 @@ class LocalTrainerInitInfo(TrainerInitInfo):
 
 
 @dataclass
-class LocalWeightTransferUpdateInfo(WeightTransferUpdateInfo):
+class InprocWeightTransferUpdateInfo(WeightTransferUpdateInfo):
     weights: Iterable[tuple[str, torch.Tensor]]
     """Checkpoint-format `(name, tensor)` pairs, consumed once in order. A layerwise
     reload may hold a tensor until its layer is complete, so keep yielded tensors
     unchanged until `finish_weight_update`."""
 
 
-class LocalWeightTransferEngine(  # unref: ignore[unused-class]
-    WeightTransferEngine[LocalWeightTransferInitInfo, LocalWeightTransferUpdateInfo]
+class InprocWeightTransferEngine(  # unref: ignore[unused-class]
+    WeightTransferEngine[InprocWeightTransferInitInfo, InprocWeightTransferUpdateInfo]
 ):
     """Loads tensors handed over by reference from a trainer in this process."""
 
-    init_info_cls = LocalWeightTransferInitInfo
-    update_info_cls = LocalWeightTransferUpdateInfo
+    init_info_cls = InprocWeightTransferInitInfo
+    update_info_cls = InprocWeightTransferUpdateInfo
 
     def __init__(
         self,
@@ -70,7 +70,7 @@ class LocalWeightTransferEngine(  # unref: ignore[unused-class]
             "external_launcher",
         ):
             raise ValueError(
-                "The 'local' weight transfer backend needs the worker in the "
+                "The 'inproc' weight transfer backend needs the worker in the "
                 "trainer's process: use distributed_executor_backend "
                 "'external_launcher' or 'uni' with "
                 f"VLLM_ENABLE_V1_MULTIPROCESSING=0 (got {backend!r}, "
@@ -80,7 +80,7 @@ class LocalWeightTransferEngine(  # unref: ignore[unused-class]
             )
         super().__init__(config, vllm_config, device, model)
 
-    def init_transfer_engine(self, init_info: LocalWeightTransferInitInfo) -> None:
+    def init_transfer_engine(self, init_info: InprocWeightTransferInitInfo) -> None:
         pass
 
     def start_weight_update(self) -> None:
@@ -94,26 +94,26 @@ class LocalWeightTransferEngine(  # unref: ignore[unused-class]
         finish_reload(self.model, self.model_config, self.device)
 
     @torch.no_grad()
-    def receive_weights(self, update_info: LocalWeightTransferUpdateInfo) -> None:
+    def receive_weights(self, update_info: InprocWeightTransferUpdateInfo) -> None:
         self.model.load_weights(update_info.weights)
 
     def shutdown(self) -> None:
         pass
 
 
-class LocalTrainerWeightTransferEngine(  # unref: ignore[unused-class]
-    TrainerWeightTransferEngine[LocalTrainerInitInfo]
+class InprocTrainerWeightTransferEngine(  # unref: ignore[unused-class]
+    TrainerWeightTransferEngine[InprocTrainerInitInfo]
 ):
-    """Trainer side of `local`: every rank streams its source's full tensors
+    """Trainer side of `inproc`: every rank streams its source's full tensors
     into its own `LLM` through a client in this process, such as
     `LLMWeightSyncClient`."""
 
-    init_info_cls = LocalTrainerInitInfo
+    init_info_cls = InprocTrainerInitInfo
 
     @classmethod
     def trainer_init(
         cls,
-        init_info: LocalTrainerInitInfo,
+        init_info: InprocTrainerInitInfo,
         *,
         client: VLLMWeightSyncClient,
         source: WeightSource | None = None,
@@ -125,19 +125,19 @@ class LocalTrainerWeightTransferEngine(  # unref: ignore[unused-class]
 
         if isinstance(client, (HTTPVLLMWeightSyncClient, RayVLLMWeightSyncClient)):
             raise TypeError(
-                "The 'local' backend passes tensors by reference, which cannot "
+                "The 'inproc' backend passes tensors by reference, which cannot "
                 f"cross {type(client).__name__}; use LLMWeightSyncClient."
             )
         if source is None:
-            raise ValueError("Local trainer weight transfer requires a WeightSource.")
+            raise ValueError("Inproc trainer weight transfer requires a WeightSource.")
         if not source.implements_iter_full():
             raise TypeError(
-                f"'local' loads full tensors, but {type(source).__name__} does not "
+                f"'inproc' loads full tensors, but {type(source).__name__} does not "
                 "implement iter_full()."
             )
         if len(source.owned_names(init_info.rank)) != len(source.metadata):
             raise ValueError(
-                f"rank {init_info.rank} does not own every parameter, but 'local' "
+                f"rank {init_info.rank} does not own every parameter, but 'inproc' "
                 "needs every trainer rank to send every parameter to its own LLM."
             )
         client.init_weight_transfer_engine({})

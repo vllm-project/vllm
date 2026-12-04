@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """A colocated trainer (TRL-style, `external_launcher`) updates the `LLM` in its
-own process through the `local` backend: updates reload directly, survive a
+own process through the `inproc` backend: updates reload directly, survive a
 level-2 sleep, and restoring the original weights matches the cold start.
 
 Run with `TP_SIZE=2 torchrun --nproc-per-node=2 <this file>` (or TP_SIZE=1)."""
@@ -18,7 +18,7 @@ from vllm.distributed.weight_transfer import (
     ModuleSource,
     WeightTransferTrainerFactory,
 )
-from vllm.distributed.weight_transfer.local_engine import LocalTrainerInitInfo
+from vllm.distributed.weight_transfer.inproc_engine import InprocTrainerInitInfo
 from vllm.model_executor.model_loader.reload.direct import reloads_directly
 
 MODEL = "Qwen/Qwen3-0.6B"
@@ -30,7 +30,7 @@ llm = LLM(
     model=MODEL,
     tensor_parallel_size=int(os.getenv("TP_SIZE", "1")),
     distributed_executor_backend="external_launcher",
-    weight_transfer_config={"backend": "local"},
+    weight_transfer_config={"backend": "inproc"},
     enable_sleep_mode=True,
     gpu_memory_utilization=0.3,
     enforce_eager=True,
@@ -49,9 +49,11 @@ def generate() -> list[tuple[list[int], float | None]]:
     ]
 
 
-policy = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.bfloat16).cuda()
+policy = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.bfloat16).to(
+    torch.accelerator.current_accelerator()
+)
 engine = WeightTransferTrainerFactory.trainer_init(
-    LocalTrainerInitInfo(rank=dist.get_rank()),
+    InprocTrainerInitInfo(rank=dist.get_rank()),
     client=LLMWeightSyncClient(llm),
     source=ModuleSource(policy),
 )
@@ -64,6 +66,7 @@ def sync() -> None:
     engine.send_weights()
     llm.wake_up(tags=["kv_cache"])
     llm.reset_prefix_cache()
+    llm.reset_encoder_cache()
 
 
 cold_start = generate()
@@ -82,4 +85,5 @@ with torch.no_grad():
 sync()
 assert generate() == cold_start, "restored weights do not match the cold start"
 
-print("Local weight transfer test passed")
+dist.destroy_process_group()
+print("Inproc weight transfer test passed")

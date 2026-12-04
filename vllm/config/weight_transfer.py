@@ -17,7 +17,7 @@ class WeightTransferConfig:
             "sparse_disk",
             "sharded_rdt",
             "nccl_m2n",
-            "local",
+            "inproc",
         ]
         | str
     ) = "nccl"

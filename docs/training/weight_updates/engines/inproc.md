@@ -1,8 +1,8 @@
-# Local Engine
+# Inproc Engine
 
-The `local` engine is for a trainer that runs the vLLM worker in its own process, such as one `LLM` per trainer rank with `distributed_executor_backend="external_launcher"`. The trainer hands its tensors to the worker by reference: nothing is copied, exported or sent over a network.
+The `inproc` engine is for a trainer that runs the vLLM worker in its own process, such as one `LLM` per trainer rank with `distributed_executor_backend="external_launcher"`. The trainer hands its tensors to the worker by reference: nothing is copied, exported or sent over a network.
 
-## When to Use Local
+## When to Use Inproc
 
 - The trainer and the vLLM worker are the **same process** (`external_launcher`, or `uni` with `VLLM_ENABLE_V1_MULTIPROCESSING=0`). The engine raises at startup otherwise.
 - With the worker in another process on the same GPU, use [IPC](ipc.md); on other GPUs, use [NCCL](nccl.md).
@@ -20,17 +20,17 @@ from vllm.distributed.weight_transfer import (
     ModuleSource,
     WeightTransferTrainerFactory,
 )
-from vllm.distributed.weight_transfer.local_engine import LocalTrainerInitInfo
+from vllm.distributed.weight_transfer.inproc_engine import InprocTrainerInitInfo
 
 llm = LLM(
     model=model_name,
     tensor_parallel_size=tp_size,
     distributed_executor_backend="external_launcher",
-    weight_transfer_config={"backend": "local"},
+    weight_transfer_config={"backend": "inproc"},
     enable_sleep_mode=True,
 )
 engine = WeightTransferTrainerFactory.trainer_init(
-    LocalTrainerInitInfo(rank=rank),
+    InprocTrainerInitInfo(rank=rank),
     client=LLMWeightSyncClient(llm),
     source=ModuleSource(policy),
 )
@@ -42,9 +42,10 @@ for step in range(num_steps):
     engine.send_weights()
     llm.wake_up(tags=["kv_cache"])
     llm.reset_prefix_cache()
+    llm.reset_encoder_cache()  # multimodal models
     outputs = llm.generate(prompts, sampling_params)
 ```
 
-As with every backend, caches computed with the old weights are reset by the caller (e.g. `reset_prefix_cache`).
+As with every backend, caches computed with the old weights are reset by the caller: `reset_prefix_cache`, plus `reset_encoder_cache` for a multimodal model.
 
 A layerwise reload (when direct reload does not apply, e.g. online quantization) may hold a yielded tensor until its layer is complete. A custom `WeightSource` must not reuse a tensor's buffer before `finish_weight_update`; `ModuleSource` never does.

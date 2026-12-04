@@ -151,7 +151,7 @@ class RayVLLMWeightSyncClient:
 
 
 class LLMWeightSyncClient:
-    """Drives an `LLM` in this process, as the `local` backend needs."""
+    """Drives an `LLM` in this process, as the `inproc` backend needs."""
 
     def __init__(self, llm: "LLM") -> None:
         self.llm = llm

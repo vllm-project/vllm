@@ -244,9 +244,9 @@ WeightTransferEngineFactory.register_engine(
 )
 
 WeightTransferEngineFactory.register_engine(
-    "local",
-    "vllm.distributed.weight_transfer.local_engine",
-    "LocalWeightTransferEngine",
+    "inproc",
+    "vllm.distributed.weight_transfer.inproc_engine",
+    "InprocWeightTransferEngine",
 )
 
 
@@ -294,7 +294,7 @@ WeightTransferTrainerFactory.register_engine(
 )
 
 WeightTransferTrainerFactory.register_engine(
-    "local",
-    "vllm.distributed.weight_transfer.local_engine",
-    "LocalTrainerWeightTransferEngine",
+    "inproc",
+    "vllm.distributed.weight_transfer.inproc_engine",
+    "InprocTrainerWeightTransferEngine",
 )
