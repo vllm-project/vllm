@@ -598,6 +598,7 @@ def test_humming_nvfp4_preserves_quantized_experts(dist_init, monkeypatch, token
     """Repacked W4A4 experts release checkpoint storage and preserve graph output."""
     from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
     from vllm.models.inkling2.configs import Inkling2ModelConfig
+    from vllm.models.inkling2.nvidia.ops import moe_humming
     from vllm.utils import humming as humming_utils
 
     config = Inkling2ModelConfig(**vars(MOE_CONFIG))
@@ -626,6 +627,15 @@ def test_humming_nvfp4_preserves_quantized_experts(dist_init, monkeypatch, token
 
     monkeypatch.setattr(humming_utils, "humming_forward", recording_forward)
 
+    seen_block_sizes: list[int] = []
+    orig_align = moe_humming.moe_align_block_size
+
+    def recording_align(topk_ids, block_size, *args, **kwargs):
+        seen_block_sizes.append(block_size)
+        return orig_align(topk_ids, block_size, *args, **kwargs)
+
+    monkeypatch.setattr(moe_humming, "moe_align_block_size", recording_align)
+
     def run(model):
         plan = model.experts.plan(x.shape[0])
         routing, quantized = _route(model, x, plan, padding)
@@ -649,6 +659,18 @@ def test_humming_nvfp4_preserves_quantized_experts(dist_init, monkeypatch, token
     assert expected_valid_m < candidate.experts.plan(x.shape[0]).rows
     assert seen_valid_m, "humming_forward was never called"
     assert all(m == expected_valid_m for m in seen_valid_m), seen_valid_m
+    # The block sizes passed to moe_align_block_size must stay coupled to
+    # the humming tuning lookup, so a future change to one cannot silently
+    # decouple the padded row count from the GEMM's block shape. Each run
+    # aligns w13 then w2, in that order.
+    expected_block_sizes = [
+        candidate.experts.humming._block_m(name, expected_valid_m)
+        for name in ("w13", "w2")
+    ]
+    assert seen_block_sizes, "moe_align_block_size was never called"
+    assert all(
+        size == expected_block_sizes[i % 2] for i, size in enumerate(seen_block_sizes)
+    ), seen_block_sizes
 
 
 @requires_packed_experts
