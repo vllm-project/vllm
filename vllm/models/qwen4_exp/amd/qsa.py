@@ -758,40 +758,53 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             token_to_req=indexer_metadata.token_to_req,
         )
 
+    def attend_gated(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The fused-prepare path up to the output gate: (attention output, gate
+        logits), both [tokens, heads * head_dim]; forward applies
+        o_proj(output * sigmoid(gate))."""
+        assert self.use_fused_qsa_prepare
+        qkv, _ = self.qkv_proj(hidden_states)
+        num_tokens = hidden_states.shape[0]
+        encoded_layer_name = _encode_layer_name(self.layer_name)
+        # Norm/RoPE/gate and the K/V cache write happen inside the op.
+        attn_output = qkv.new_empty(num_tokens, self.num_heads, self.head_dim)
+        gate = torch.empty_like(attn_output)
+        if current_platform.opaque_attention_op():
+            torch.ops.vllm.qwen4_exp_qsa_prepare_with_output(
+                hidden_states,
+                positions,
+                qkv,
+                attn_output,
+                gate,
+                encoded_layer_name,
+            )
+        else:
+            qwen4_exp_qsa_prepare_with_output(
+                hidden_states,
+                positions,
+                qkv,
+                attn_output,
+                gate,
+                encoded_layer_name,
+            )
+        return attn_output.view(num_tokens, -1), gate.view(num_tokens, -1)
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
+        if self.use_fused_qsa_prepare:
+            flat_output, gate = self.attend_gated(positions, hidden_states)
+            output, _ = self.o_proj(flat_output * torch.sigmoid(gate))
+            return output
         qkv, _ = self.qkv_proj(hidden_states)
         num_tokens = hidden_states.shape[0]
         encoded_layer_name = _encode_layer_name(self.layer_name)
-        if self.use_fused_qsa_prepare:
-            # Norm/RoPE/gate and the K/V cache write happen inside the op.
-            attn_output = qkv.new_empty(num_tokens, self.num_heads, self.head_dim)
-            gate = torch.empty_like(attn_output)
-            if current_platform.opaque_attention_op():
-                torch.ops.vllm.qwen4_exp_qsa_prepare_with_output(
-                    hidden_states,
-                    positions,
-                    qkv,
-                    attn_output,
-                    gate,
-                    encoded_layer_name,
-                )
-            else:
-                qwen4_exp_qsa_prepare_with_output(
-                    hidden_states,
-                    positions,
-                    qkv,
-                    attn_output,
-                    gate,
-                    encoded_layer_name,
-                )
-            flat_output = attn_output.view(num_tokens, -1)
-            flat_output = flat_output * torch.sigmoid(gate.view(num_tokens, -1))
-            output, _ = self.o_proj(flat_output)
-            return output
 
         q, k, v, gate = self._project_qkv_gate(qkv, positions)
         query = q.view(num_tokens, self.num_heads, self.head_dim)
