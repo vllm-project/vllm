@@ -15,11 +15,14 @@ async def test_null_enable_thinking_with_custom_template(tmp_path):
     template = tmp_path / "chat_template.jinja"
     template.write_text(
         "{%- for message in messages %}"
-        "{{ '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' }}"
+        "{{ '<|im_start|>' + message.role + '\\n' + message.content"
+        " + '<|im_end|>\\n' }}"
         "{%- endfor %}"
         "{%- if add_generation_prompt %}"
         "{{ '<|im_start|>assistant\\n' }}"
-        "{%- if enable_thinking | default(true) %}{{ '<think>\\n' }}{%- endif %}"
+        "{%- if enable_thinking | default(true) %}"
+        "{{ '<think>\\n' }}"
+        "{%- endif %}"
         "{%- endif %}",
         encoding="utf-8",
     )
