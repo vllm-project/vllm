@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -149,16 +150,76 @@ def _flydsl_prefill_unavailable() -> bool:
     _flydsl_prefill_unavailable(),
     reason="needs gfx942/gfx950 with the AITER FlyDSL GDN prefill kernels installed",
 )
+@pytest.mark.parametrize("capturing", [False, True], ids=["eager", "captured"])
+def test_gdn_prefill_metadata_checks_run_once_but_only_outside_capture(
+    capturing: bool,
+):
+    """AITER's checks must run once, at the only point where they can.
+
+    Eagerly, the metadata type this backend builds still runs AITER's own
+    checks: a metadata object handed a different sequence-offset tensor than
+    the one it was built from is rejected, exactly as AITER rejects it.
+
+    Inside a capture the same call returns instead of aborting the capture.
+    That is only sound because vLLM builds the metadata, and therefore runs
+    the checks, before entering the captured region.
+    """
+    device = torch.device("cuda")
+    seq_lens = [70, 130]
+    cu_seqlens = torch.tensor([0, 70, 200], dtype=torch.int32, device=device)
+    other_cu_seqlens = torch.tensor([0, 70, 200], dtype=torch.int32, device=device)
+    # vLLM hands the metadata around as `object`; it is AITER's
+    # GatedDeltaRulePrefillMetadata, only re-typed by this PR's wrapper.
+    metadata: Any = rocm_aiter_ops.build_gdn_flydsl_prefill_metadata(
+        seq_lens, cu_seqlens=cu_seqlens
+    )
+
+    def validate(offsets: torch.Tensor) -> None:
+        metadata.validate(
+            cu_seqlens=offsets,
+            chunk_size=rocm_aiter_ops.GDN_FLYDSL_CHUNK_SIZE,
+            num_decodes=0,
+            num_decode_tokens=0,
+        )
+
+    if not capturing:
+        validate(cu_seqlens)
+        with pytest.raises(ValueError, match="bound to the exact sequence-offset"):
+            validate(other_cu_seqlens)
+        return
+
+    # A real capture needs at least one enqueued operation; the checks this PR
+    # drops are host-only, so the captured region itself is a stray fill.
+    scratch = torch.zeros(1, device=device)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        scratch.add_(1.0)
+        validate(other_cu_seqlens)
+
+
+@pytest.mark.skipif(
+    _flydsl_prefill_unavailable(),
+    reason="needs gfx942/gfx950 with the AITER FlyDSL GDN prefill kernels installed",
+)
 @pytest.mark.parametrize(
     "state_dtype", [torch.float32, torch.bfloat16], ids=["fp32_state", "bf16_state"]
 )
-def test_aiter_flydsl_prefill_matches_triton_reference(state_dtype: torch.dtype):
+@pytest.mark.parametrize("capture", [False, True], ids=["eager", "captured"])
+def test_aiter_flydsl_prefill_matches_triton_reference(
+    state_dtype: torch.dtype, capture: bool
+):
     """Run both prefill paths on device and compare.
 
     The reference is the same AITER entry point with the FlyDSL prepare and K5
     kernels switched off, so the only thing that differs between the two calls
     is the kernels this backend exists to select. The state dtype follows
     --mamba-ssm-cache-dtype, which may be float32 or bfloat16.
+
+    With `capture` the identical call is additionally replayed out of a graph,
+    against the same metadata object built before it - which is how vLLM's
+    attention metadata builder hands it to the forward. On the parent commit
+    that capture raises "Typed prefill metadata cannot be used during HIP/CUDA
+    graph capture" before a single kernel is enqueued.
     """
     from aiter.ops.triton.gated_delta_net import chunk_gated_delta_rule_opt_vk
 
@@ -211,12 +272,13 @@ def test_aiter_flydsl_prefill_matches_triton_reference(state_dtype: torch.dtype)
         use_prepare_flydsl=False,
         **shared,
     )
+    aiter_prefill_metadata = rocm_aiter_ops.build_gdn_flydsl_prefill_metadata(
+        seq_lens, cu_seqlens=cu_seqlens
+    )
     flydsl_out, flydsl_state = ChunkGatedDeltaRule.forward_aiter_flydsl(
         None,
         initial_state=initial_state.clone(),
-        aiter_prefill_metadata=rocm_aiter_ops.build_gdn_flydsl_prefill_metadata(
-            seq_lens, cu_seqlens=cu_seqlens
-        ),
+        aiter_prefill_metadata=aiter_prefill_metadata,
         **shared,
     )
 
@@ -227,3 +289,20 @@ def test_aiter_flydsl_prefill_matches_triton_reference(state_dtype: torch.dtype)
     torch.testing.assert_close(
         flydsl_state.float(), reference_state.float(), rtol=2e-2, atol=2e-2
     )
+
+    if not capture:
+        return
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured_out, captured_state = ChunkGatedDeltaRule.forward_aiter_flydsl(
+            None,
+            initial_state=initial_state.clone(),
+            aiter_prefill_metadata=aiter_prefill_metadata,
+            **shared,
+        )
+    graph.replay()
+    # A replay is the eager computation, so it must match it bit for bit rather
+    # than within the tolerance the FlyDSL/Triton comparison needs.
+    assert torch.equal(captured_out, flydsl_out)
+    assert torch.equal(captured_state, flydsl_state)
