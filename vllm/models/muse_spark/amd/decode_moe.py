@@ -9,7 +9,8 @@ runs the whole layer on the layer's own weights:
 * router logits and pooler, then one prep kernel: router split-K reduce, sigmoid
   top-k routing and the pre-expert RMSNorm, one row per token;
 * the experts on the `[T, top_k]` routes: up to `compact_moe.MAX_TOKENS` tokens,
-  the compact MXFP4 expert kernels; above, moe_sorting, the stage-1 MXFP4 quant
+  the compact MXFP4 expert kernels (with the layer's expert replicas, if any:
+  `expert_replicas`); above, moe_sorting, the stage-1 MXFP4 quant
   of the T rows into sorted layout (both in one Triton launch up to
   `SORT_QUANT_MAX_TOKENS` tokens), AITER's FlyDSL stages with a per-slot stage 2;
 * the fused post-expert finalize, masking the routes of other ranks' experts;
@@ -37,6 +38,9 @@ from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.post_expert_norm import (
     fused_post_expert_finalize,
 )
+from vllm.model_executor.layers.fused_moe.router.base_router import (
+    get_moe_padding_mask,
+)
 from vllm.models.muse_spark.common.layers import MuseSparkRMSNorm
 
 from .muse_moe_runner import MuseSparkAiterMxfp4Experts, MuseSparkQuarkOCPMXFusedMoE
@@ -49,6 +53,7 @@ from .ops.decode_moe import (
 )
 
 if TYPE_CHECKING:
+    from .expert_replicas import LayerExpertReplicas
     from .model import MuseSparkMoE, TokenShard
 
 logger = init_logger(__name__)
@@ -198,6 +203,7 @@ class MuseSparkDecodeMoE:
             local_index,
             kernels,
             post_norm,
+            moe.expert_replicas,
         )
         if shard is not None:
             out = shard.reduce_scatter(out)
@@ -321,20 +327,21 @@ def native_routes_moe(
     local_index: torch.Tensor,
     kernels: StageKernels,
     post_expert_norm: MuseSparkRMSNorm,
+    replicas: "LayerExpertReplicas | None" = None,
 ) -> torch.Tensor:
-    """This rank's experts' finalized MoE output `[T, H]` for the T normed bf16
-    rows (unreduced across ranks; `local_index`: the `[E]` global-to-local
-    expert map, -1 for other ranks' experts)."""
-    routes = _native_routes_experts(
+    """This rank's finalized MoE output `[T, H]` for the T normed bf16 rows
+    (unreduced across ranks; `local_index`: the `[E]` global-to-local expert
+    map, -1 for other ranks' experts)."""
+    routes, local_index = local_routes(
         hidden_states,
         topk_ids,
         w1,
         w2,
-        quant_config.w1_scale,
-        quant_config.w2_scale,
+        quant_config,
         expert_mask,
         local_index,
         kernels,
+        replicas,
     )
     norm = post_expert_norm
     out = torch.empty(
@@ -352,6 +359,50 @@ def native_routes_moe(
         expert_map=local_index,
     )
     return out
+
+
+def local_routes(
+    hidden_states: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    quant_config: FusedMoEQuantConfig,
+    expert_mask: torch.Tensor,
+    local_index: torch.Tensor,
+    kernels: StageKernels,
+    replicas: "LayerExpertReplicas | None" = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The per-(token, slot) expert outputs `[T, top_k, H]` this rank computes
+    for the T normed bf16 rows, and the `[E]` local index of the experts it
+    computed them for (-1: another rank's), which the finalize masks with. With
+    `replicas`, compact-expert calls move replicated experts' routes between
+    their owners and copies; the returned index is then the step's."""
+    w1_scale, w2_scale = quant_config.w1_scale, quant_config.w2_scale
+    if replicas is not None and supports_compact_moe(
+        hidden_states, topk_ids, w1, w2, w1_scale, w2_scale
+    ):
+        logger.info_once("Muse Spark decode MoE: compact MXFP4 experts with replicas.")
+        routes = compact_moe_experts(
+            hidden_states,
+            topk_ids,
+            replicas.step_index,
+            *replicas.storages,
+            replicas=replicas.table,
+            padding=get_moe_padding_mask(hidden_states.shape[0]),
+        )
+        return routes, replicas.step_index
+    routes = _native_routes_experts(
+        hidden_states,
+        topk_ids,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        expert_mask,
+        local_index,
+        kernels,
+    )
+    return routes, local_index
 
 
 def prequant_routes_experts(

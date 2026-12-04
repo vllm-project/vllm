@@ -39,7 +39,12 @@ from vllm.model_executor.layers.quantization.online.base import (
 from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
-from vllm.model_executor.models.interfaces import MixtureOfExperts, SupportsLoRA
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
+from vllm.model_executor.models.interfaces import (
+    MixtureOfExperts,
+    SupportsExpertReplicas,
+    SupportsLoRA,
+)
 from vllm.model_executor.models.llama import LlamaForCausalLM, LlamaMLP, LlamaModel
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
@@ -82,6 +87,11 @@ from vllm.transformers_utils.configs.muse_spark import (
 from . import fp8_dense
 from . import ulysses_sp as usp
 from .decode_moe import MuseSparkDecodeMoE
+from .expert_replicas import (
+    ExpertReplicaPlan,
+    LayerExpertReplicas,
+    attach_expert_replicas,
+)
 from .mono import MuseSparkMono, maybe_attach_mono
 from .muse_moe_runner import (
     MuseMoERunner,
@@ -284,7 +294,7 @@ class MuseSparkTorchLinearMethod(UnquantizedLinearMethod):
         return F.linear(x, layer.weight, bias)
 
 
-class MuseSparkMoE(nn.Module):
+class MuseSparkMoE(nn.Module, WeightReloadValidator):
     post_norm_routed_experts_cls = MuseSparkRoutedExperts
     post_norm_runner_cls = MuseMoERunner
 
@@ -420,6 +430,15 @@ class MuseSparkMoE(nn.Module):
             reduce_results=not self.defer_reduce,
         )
         self.decode_moe = MuseSparkDecodeMoE.create(self)
+        # Set after weight loading when expert replicas are configured.
+        self.expert_replicas: LayerExpertReplicas | None = None
+
+    def validate_weight_reload(self) -> None:
+        if self.expert_replicas is not None:
+            raise RuntimeError(
+                "Muse Spark expert replicas are copied once at load and cannot "
+                "follow a weight reload; restart without expert_replica_config."
+            )
 
     def _load_router_weight(
         self, param: nn.Parameter, loaded_weight: torch.Tensor
@@ -1550,7 +1569,9 @@ class MuseSparkModel(LlamaModel):
         return output
 
 
-class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
+class MuseSparkForCausalLM(
+    LlamaForCausalLM, SupportsLoRA, MixtureOfExperts, SupportsExpertReplicas
+):
     model_cls = MuseSparkModel
     decoder_layer_cls = MuseSparkDecoderLayer
     supported_quantization_configs: tuple[type[QuantizationConfig], ...] = (
@@ -1594,8 +1615,11 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
             )
         if layer_type is None:
             layer_type = self.decoder_layer_cls
+        # Validated before the layers allocate anything.
+        expert_replica_plan = ExpertReplicaPlan.from_vllm_config(vllm_config)
 
         super().__init__(vllm_config=vllm_config, prefix=prefix, layer_type=layer_type)
+        self.expert_replica_plan = expert_replica_plan
         if isinstance(vllm_config.quant_config, OnlineQuantizationConfig):
             _reject_online_quantized_linears(self)
         self.vllm_config = vllm_config
@@ -1760,6 +1784,7 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
         # quant finalize, which runs between load_weights and this hook. The
         # monokernel also needs the cached coefficients and the folded router
         # weights from above.
+        attach_expert_replicas(self)
         maybe_attach_mono(self)
         if self.model.ulysses_prefill:
             # Built here rather than on the first Ulysses step, so that the KV
