@@ -82,7 +82,6 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
 )
-from vllm.v1.kv_offload.base import StoreTrigger, make_offload_key
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
@@ -623,45 +622,6 @@ def test_hisparse_indexer_offload_is_capped_by_missing_host_prefix():
     connector.bind_kv_cache_manager(manager)
     assert num_local == 0
     assert connector._max_loadable_tokens(resumed, num_local) == 0
-
-
-@pytest.mark.parametrize(
-    "r3_limit,expected_external",
-    [(None, 48), (64, 48), (48, 32), (16, 0), (0, 0)],
-)
-def test_native_offload_lookup_stops_where_routed_experts_end(
-    r3_limit, expected_external
-):
-    """A CPU hit is trimmed to the retained routed experts, not dropped."""
-    from tests.v1.kv_connector.unit.utils import create_vllm_config
-
-    request = make_request("request", list(range(65)), 16, sha256)
-    request.aux_output_external_hit_limit = r3_limit
-    config = create_vllm_config(
-        kv_connector="OffloadingConnector",
-        kv_role="kv_both",
-        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 20},
-    )
-    connector = OffloadingConnector(
-        config, KVConnectorRole.SCHEDULER, make_kv_cache_config(16, 16)
-    )
-    connector.on_new_request(request)
-    scheduler = connector.connector_scheduler
-    assert scheduler is not None
-    context = scheduler._req_status[request.request_id].req_context
-    keys = [make_offload_key(block_hash, 0) for block_hash in request.block_hashes]
-    store = scheduler.manager.prepare_store(
-        keys, context, trigger=StoreTrigger.ON_COMPUTE
-    )
-    assert store is not None
-    scheduler.manager.complete_store(
-        store.keys_to_store, context, trigger=StoreTrigger.ON_COMPUTE
-    )
-
-    assert connector.get_num_new_matched_tokens(request, 16) == (
-        expected_external,
-        expected_external > 0,
-    )
 
 
 @pytest.mark.parametrize("nested", [False, True])

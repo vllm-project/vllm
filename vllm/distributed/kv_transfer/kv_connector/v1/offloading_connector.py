@@ -181,21 +181,18 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         """How far past `num_computed_tokens` a load may reach, if bounded.
 
         Bounded by the deepest prefix the groups this connector does not
-        offload already hold, since nothing refills them beyond it, and by
-        where retained routed experts end.
+        offload already hold, since nothing refills them beyond it.
         """
-        bounds: list[int] = []
-        if request.aux_output_external_hit_limit is not None:
-            bounds.append(request.aux_output_external_hit_limit)
-        if self._bounding_group_ids:
-            assert self._kv_cache_manager is not None
-            coordinator = self._kv_cache_manager.coordinator
-            assert isinstance(coordinator, HybridKVCacheCoordinator)
-            _, per_group_hits = coordinator.find_longest_cache_hit_per_group(
-                request.block_hashes, request.num_tokens - 1
-            )
-            bounds.extend(per_group_hits[i] for i in self._bounding_group_ids)
-        return max(0, min(bounds) - num_computed_tokens) if bounds else None
+        if not self._bounding_group_ids:
+            return None
+        assert self._kv_cache_manager is not None
+        coordinator = self._kv_cache_manager.coordinator
+        assert isinstance(coordinator, HybridKVCacheCoordinator)
+        _, per_group_hits = coordinator.find_longest_cache_hit_per_group(
+            request.block_hashes, request.num_tokens - 1
+        )
+        bound = min(per_group_hits[group_id] for group_id in self._bounding_group_ids)
+        return max(0, bound - num_computed_tokens)
 
     def get_external_cache_hit_sources(
         self,

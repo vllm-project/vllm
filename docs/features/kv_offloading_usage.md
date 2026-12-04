@@ -82,25 +82,6 @@ vllm serve <model> \
   }'
 ```
 
-### Routed experts
-
-With `--enable-return-routed-experts`, a request that returns routed experts
-for a prefix restored from the CPU tier (for example with
-`routed_experts_prompt_start=0`) gets them from host memory instead of
-recomputing the prefix:
-
-```bash
-vllm serve <model> \
-  --enable-prefix-caching --enable-return-routed-experts \
-  --kv-offloading-backend native --kv-offloading-size 64
-```
-
-- Routed experts stay in host memory while the GPU or the CPU tier holds their
-  KV, sized for twice the GPU KV cache plus the CPU tier; an explicit
-  `aux_output_config.max_bytes` can only raise that.
-- When KV cache events are published with chunks of several KV blocks, set
-  `"self_describing_kv_events": true`.
-
 ## Multi-Tier Setup
 
 Set `spec_name` to `"TieringOffloadingSpec"` and supply a `secondary_tiers` list. Each entry is a dict with a required `type` key plus tier-specific fields (and an optional `module_path` for out-of-tree tiers). The list is ordered: tier 0 is consulted before tier 1, and so on. See [Secondary Tiers](#secondary-tiers) for tier-specific keys.

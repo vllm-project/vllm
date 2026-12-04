@@ -29,7 +29,6 @@ from vllm.distributed.aux_output_connector.store import (
     BlockObjectStore,
 )
 from vllm.distributed.parallel_state import get_tp_group
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsCapturer,
     bind_routed_experts_capturer,
@@ -39,8 +38,6 @@ from vllm.utils.math_utils import round_up
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.input_batch import InputBatch
-
-logger = init_logger(__name__)
 
 
 @dataclass(slots=True)
@@ -123,17 +120,9 @@ class AuxOutputWorkerConnector:
         vllm_config = self._vllm_config
         shape_per_token = self._capturer.shape_per_token
         dtype: np.dtype[Any] = np.dtype(self._capturer.output_dtype_name)
-        num_objects, hash_block_size = retained_objects(
-            vllm_config, kv_cache_config, include_active=True
-        )
+        num_objects, hash_block_size = retained_objects(vllm_config, kv_cache_config)
         block_nbytes = hash_block_size * int(np.prod(shape_per_token)) * dtype.itemsize
         max_bytes = num_objects * block_nbytes
-        logger.info(
-            "Routed experts: row store holds up to %d tokens (%.2f GiB of host "
-            "memory, committed as rows are written).",
-            num_objects * hash_block_size,
-            max_bytes / (1 << 30),
-        )
         self._store = BackgroundBlockObjectStore(
             BlockObjectStore(max_bytes=max_bytes, object_nbytes=block_nbytes),
             max_pending_batches=2 * vllm_config.scheduler_config.max_num_seqs,

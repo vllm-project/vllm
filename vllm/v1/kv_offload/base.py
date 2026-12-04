@@ -817,8 +817,7 @@ class OffloadingSpec(ABC):
             enable_kv_cache_events=config.enable_kv_cache_events,
             self_describing_kv_events=bool(
                 self.extra_config.get("self_describing_kv_events", False)
-            )
-            or config.internal_self_describing_kv_events,
+            ),
         )
 
         # When True, only prompt (prefill) blocks are offloaded; decode-phase

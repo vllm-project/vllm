@@ -108,8 +108,6 @@ from .utils import (
     EOS_TOKEN_ID,
     create_requests,
     create_scheduler,
-    full_layer,
-    mamba_layer,
     mock_kv,
     new_kv_cache_group,
     new_sliding_window_layer,
@@ -520,62 +518,6 @@ def _aux_output_connector(scheduler: Scheduler) -> AuxOutputSchedulerConnector:
     return AuxOutputSchedulerConnector(
         manager, retained_objects(scheduler.vllm_config, manager.kv_cache_config)[0]
     )
-
-
-@pytest.mark.parametrize(
-    "prompt_start,expected_num_computed",
-    [
-        # Routed experts needed from 0 cover only the local hit: the remote hit
-        # is capped away and the local tail with its state stays.
-        (0, 6),
-        # None needed before 8: the remote hit supersedes the local tail.
-        (8, 8),
-    ],
-)
-def test_routed_experts_cap_keeps_local_sub_block_tail(
-    prompt_start, expected_num_computed
-):
-    """A remote hit longer than a local sub-block tail may replace it only if
-    routed experts allow the remote hit; otherwise the request resumes where
-    the local hit ends, with its recurrent state."""
-    scheduler = create_scheduler(
-        enable_prefix_caching=True,
-        use_kv_connector=mock_kv(matched_tokens=4, is_async=False),
-        num_blocks=64,
-        block_size=4,
-        hash_block_size=2,
-        kv_cache_layer_config=full_layer(
-            AttentionSpec(
-                block_size=2, num_kv_heads=1, head_size=1, dtype=torch.float32
-            )
-        ),
-        mamba_layer_config=mamba_layer(
-            MambaSpec(block_size=4, shapes=((1, 1),), dtypes=(torch.float32,)),
-            enable_prefix_caching=True,
-            num_speculative_blocks=0,
-        ),
-    )
-    manager = scheduler.kv_cache_manager
-    # Cache KV and recurrent state up to 6, a hash boundary inside block [4, 8).
-    (producer,) = create_requests(1, num_tokens=7, block_size=2, req_ids=["p"])
-    assert manager.allocate_slots(producer, 6) is not None
-    manager.free(producer)
-    manager.new_step_starts()
-    (request,) = create_requests(1, num_tokens=10, block_size=2, req_ids=["r"])
-    assert request.sampling_params is not None
-    request.sampling_params.routed_experts_prompt_start = prompt_start
-    # Retained routed experts cover the local hit, not the remote one up to 8.
-    scheduler.aux_output_connector = _aux_output_connector(scheduler)
-    assert scheduler.aux_output_connector.max_cache_hit(request) == max(6, prompt_start)
-
-    scheduler.add_request(request)
-    (new_request,) = scheduler.schedule().scheduled_new_reqs
-
-    assert new_request.num_computed_tokens == expected_num_computed
-    # The recurrent state the request resumes from is not the null block.
-    resume_block = (expected_num_computed - 1) // 4
-    null_block_id = manager.block_pool.null_block.block_id
-    assert new_request.block_ids[1][resume_block] != null_block_id
 
 
 @pytest.mark.parametrize("max_tokens", [1, 2])

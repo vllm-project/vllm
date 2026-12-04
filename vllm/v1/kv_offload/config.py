@@ -142,7 +142,3 @@ class OffloadingConfig:
     kv_cache_layout: str | None = None
     # Identical GQA head copies per shard in a certified canonical TP layout.
     canonical_kv_replicas: int = 1
-    # Emit self-describing events although extra_config does not ask for them.
-    # Set only for events generated for internal consumers and never
-    # published, so the user's event payload is unchanged.
-    internal_self_describing_kv_events: bool = False

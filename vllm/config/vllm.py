@@ -749,20 +749,6 @@ class VllmConfig:
         is sampled, so the rest are rewritten later."""
         return max(0, self.num_prefill_lookahead_tokens - 1)
 
-    @property
-    def aux_output_tracks_offload_residency(self) -> bool:
-        """Whether routed-expert retention follows the native CPU offload tier,
-        through KV cache events generated for it whether or not the user
-        publishes KV cache events."""
-        transfer = self.kv_transfer_config
-        return (
-            self.aux_output_config.enabled
-            and transfer is not None
-            and transfer.kv_connector == "OffloadingConnector"
-            and transfer.kv_connector_extra_config.get("spec_name", "CPUOffloadingSpec")
-            == "CPUOffloadingSpec"
-        )
-
     def _resolve_num_hash_lookahead_tokens(self) -> int:
         """Resolve the hash lookahead after the relevant configs are finalized."""
         if self.speculative_config is None:

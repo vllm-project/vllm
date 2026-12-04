@@ -39,7 +39,7 @@ from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.outputs import RequestError
-from vllm.utils.math_utils import cdiv, round_down
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
@@ -167,9 +167,6 @@ class Scheduler(SchedulerInterface):
             self.kv_events_config is not None
             and self.kv_events_config.enable_kv_cache_events
         )
-        # Routed-expert retention follows the CPU offload tier through KV cache
-        # events, generated for it even when the user publishes none.
-        self.aux_output_offloading = vllm_config.aux_output_tracks_offload_residency
         # Pooling and diffusion models do not append a sampled token after
         # prefill, so they should not reserve one context slot while scheduling.
         self.num_sampled_tokens_per_step = (
@@ -392,9 +389,7 @@ class Scheduler(SchedulerInterface):
             enable_caching=self.cache_config.enable_prefix_caching,
             num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
             collect_stats=self.collect_stats,
-            enable_kv_cache_events=(
-                self.enable_kv_cache_events or self.aux_output_offloading
-            ),
+            enable_kv_cache_events=self.enable_kv_cache_events,
             dcp_world_size=self.dcp_world_size,
             scheduler_block_size=self.block_size,
             hash_block_size=hash_block_size,
@@ -509,7 +504,6 @@ class Scheduler(SchedulerInterface):
             AuxOutputSchedulerConnector(
                 self.kv_cache_manager,
                 retained_objects(vllm_config, self.kv_cache_manager.kv_cache_config)[0],
-                cpu_offload=self.aux_output_offloading,
             )
             if vllm_config.aux_output_config.enabled
             else None
@@ -1188,13 +1182,6 @@ class Scheduler(SchedulerInterface):
 
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:
-                        if self.aux_output_offloading:
-                            assert max_cache_hit_length is not None
-                            # Routed experts are kept per hash block, so a
-                            # hit may end on any hash boundary they cover.
-                            request.aux_output_external_hit_limit = round_down(
-                                max_cache_hit_length, self.hash_block_size
-                            )
                         # Present a block-aligned local hit to the connector so
                         # a strictly longer remote hit can supersede a local
                         # sub-block tail without racing its copy-on-write.
@@ -1229,14 +1216,6 @@ class Scheduler(SchedulerInterface):
                             # retire the block the replay starts in. A load
                             # that carries the window replays nothing.
                             ext_tokens -= ext_tokens % self.block_size
-                            load_kv_async = load_kv_async and ext_tokens > 0
-
-                        if self.aux_output_connector is not None and ext_tokens:
-                            # A remote hit capped by routed experts must not
-                            # displace the local sub-block tail below.
-                            ext_tokens = self.aux_output_connector.cap_external_hit(
-                                request, block_aligned_local, ext_tokens, admit=False
-                            )
                             load_kv_async = load_kv_async and ext_tokens > 0
 
                         if partial_tail and ext_tokens > partial_tail:
@@ -2834,9 +2813,6 @@ class Scheduler(SchedulerInterface):
                 else:
                     events.extend(connector_events)
 
-        if self.aux_output_connector is not None and events:
-            self.aux_output_connector.update_kv_cache_events(events)
-
         # publish collected KV cache events
         if events:
             batch = KVEventBatch(ts=time.time(), events=events)
@@ -3568,9 +3544,6 @@ class Scheduler(SchedulerInterface):
 
         if self.connector.reset_cache() is False:
             return False
-
-        if self.aux_output_connector is not None:
-            self.aux_output_connector.reset_connector_cache()
 
         if self.collect_stats:
             assert self.connector_prefix_cache_stats is not None

@@ -272,33 +272,11 @@ def build_offloading_config(
         else vllm_config.cache_config.cache_dtype
     )
 
-    published_events = (
-        kv_events_config is not None and kv_events_config.enable_kv_cache_events
-    )
-    # Routed-expert retention follows CPU residency through these events, even
-    # when they are not published. Placeholder events name one KV block per
-    # chunk, so multi-block chunks need self-describing events.
-    r3_residency = vllm_config.aux_output_tracks_offload_residency
-    if (
-        r3_residency
-        and published_events
-        and blocks_per_chunk > 1
-        and not extra_config.get("self_describing_kv_events", False)
-    ):
-        raise ValueError(
-            "Routed experts track the CPU offload tier through its KV cache "
-            "events, which name one block per chunk when published with "
-            f"blocks_per_chunk={blocks_per_chunk}. Set self_describing_kv_events="
-            "true in kv_connector_extra_config, disable KV cache event "
-            "publishing, or offload one KV cache block per chunk."
-        )
-
     return OffloadingConfig(
         groups=groups,
         worker_kv_bytes_per_block=worker_kv_bytes_per_block,
-        enable_kv_cache_events=published_events or r3_residency,
-        internal_self_describing_kv_events=(
-            r3_residency and not published_events and blocks_per_chunk > 1
+        enable_kv_cache_events=(
+            kv_events_config is not None and kv_events_config.enable_kv_cache_events
         ),
         extra_config=extra_config,
         engine_id=engine_id,

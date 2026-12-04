@@ -13,7 +13,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     make_kv_cache_group_from_specs,
 )
-from vllm.config import KVEventsConfig, KVTransferConfig, ParallelConfig, VllmConfig
+from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
 )
@@ -80,7 +80,6 @@ def _make_vllm_config(
             decode_context_parallel_size=decode_context_parallel_size,
         )
     config.kv_events_config = None
-    config.aux_output_tracks_offload_residency = False
     config.kv_transfer_config = KVTransferConfig(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
@@ -1372,45 +1371,3 @@ def test_blocks_per_chunk_must_be_positive():
 
     with pytest.raises(ValueError, match="greater than 0"):
         build_offloading_config(config, _make_kv_cache_config())
-
-
-@pytest.mark.parametrize(
-    "published,extra_config,self_describing",
-    [
-        (False, {"blocks_per_chunk": 2}, True),
-        (True, {"blocks_per_chunk": 1}, False),
-        (True, {"blocks_per_chunk": 2, "self_describing_kv_events": True}, False),
-    ],
-    ids=["internal", "published", "published-self-describing"],
-)
-def test_routed_expert_residency_generates_offload_events(
-    published, extra_config, self_describing
-):
-    """With routed experts, CPU-tier events are generated for residency
-    tracking even when nothing publishes them, without changing a published
-    payload: placeholder events name every KV block only with one-block chunks."""
-    vllm_config = _make_vllm_config(extra_config=extra_config)
-    vllm_config.aux_output_tracks_offload_residency = True  # type: ignore[misc]
-    if published:
-        vllm_config.kv_events_config = KVEventsConfig(
-            enable_kv_cache_events=True, publisher="null"
-        )
-
-    config = build_offloading_config(vllm_config, _make_kv_cache_config())
-
-    assert config.enable_kv_cache_events
-    assert config.internal_self_describing_kv_events is self_describing
-    assert dict(config.extra_config) == extra_config
-
-
-def test_routed_expert_residency_rejects_published_placeholders_of_large_chunks():
-    """Published placeholder events of multi-block chunks name one block per
-    chunk, so routed experts of the others would be released."""
-    vllm_config = _make_vllm_config(extra_config={"blocks_per_chunk": 2})
-    vllm_config.aux_output_tracks_offload_residency = True  # type: ignore[misc]
-    vllm_config.kv_events_config = KVEventsConfig(
-        enable_kv_cache_events=True, publisher="null"
-    )
-
-    with pytest.raises(ValueError, match="self_describing_kv_events=true"):
-        build_offloading_config(vllm_config, _make_kv_cache_config())

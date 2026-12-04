@@ -830,7 +830,6 @@ def test_aux_output_worker_connector_default_capacity(monkeypatch):
     config = SimpleNamespace(
         aux_output_config=SimpleNamespace(max_bytes=None),
         kv_transfer_config=None,
-        aux_output_tracks_offload_residency=False,
         cache_config=SimpleNamespace(enable_prefix_caching=True),
         scheduler_config=SimpleNamespace(max_num_seqs=8, max_num_batched_tokens=32),
         max_concurrent_batches=2,
@@ -847,8 +846,7 @@ def test_aux_output_worker_connector_default_capacity(monkeypatch):
             kv_cache_groups=[_full_attention_kv_group(MLAAttentionSpec)],
         )
     )
-    # Retained rows of the GPU cache plus rows of requests in flight.
-    assert store_constructor.call_args.kwargs["max_bytes"] == 5120
+    assert store_constructor.call_args.kwargs["max_bytes"] == 2560
     assert store_constructor.call_args.kwargs["object_nbytes"] == 128
     assert background_store_constructor.call_args.kwargs["max_pending_batches"] == 16
 

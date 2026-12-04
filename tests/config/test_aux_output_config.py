@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from vllm.config import AuxOutputConfig, KVTransferConfig, VllmConfig
+from vllm.config import AuxOutputConfig, VllmConfig
 from vllm.config.utils import hash_config
 from vllm.engine.arg_utils import EngineArgs
 
@@ -105,30 +105,3 @@ def test_aux_output_guards_are_inactive_when_capture_is_disabled():
     config.aux_output_config = AuxOutputConfig()
 
     config._verify_aux_output_compatibility()
-
-
-@pytest.mark.parametrize(
-    ("connector", "extra_config", "enabled", "expected"),
-    [
-        ("OffloadingConnector", {}, True, True),
-        ("OffloadingConnector", {}, False, False),
-        ("OffloadingConnector", {"spec_name": "TieringOffloadingSpec"}, True, False),
-        ("ExampleConnector", {}, True, False),
-    ],
-)
-def test_routed_experts_track_native_cpu_offload_residency(
-    connector, extra_config, enabled, expected
-):
-    """Routed-expert retention follows residency only for the native CPU tier,
-    whose events it consumes; other KV connectors keep bounded retention."""
-    config = SimpleNamespace(
-        aux_output_config=AuxOutputConfig(enable_return_routed_experts=enabled),
-        kv_transfer_config=KVTransferConfig(
-            kv_connector=connector,
-            kv_role="kv_both",
-            kv_connector_extra_config=extra_config,
-        ),
-    )
-
-    residency = VllmConfig.aux_output_tracks_offload_residency
-    assert residency.fget(config) is expected  # type: ignore[attr-defined]
