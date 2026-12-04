@@ -187,6 +187,17 @@ def test_get_top_tokens_honors_padded_vocab(default_vllm_config, make_predictor,
     assert (top < vocab_size).all()
 
 
+@pytest.mark.parametrize("wrapper_cls", [DeepSeekV4MTP, DeepseekV32MTP])
+def test_wrapper_forwards_spec_step_idx(wrapper_cls):
+    """The wrapper is what the speculator probes, so it must forward the step."""
+    hidden_states = torch.empty(0)
+    wrapper = object.__new__(wrapper_cls)
+    wrapper.model = SimpleNamespace(get_top_tokens=lambda *args: args)
+
+    assert wrapper_cls.get_top_tokens(wrapper, hidden_states, 2) == (hidden_states, 2)
+    assert wrapper_cls.get_top_tokens(wrapper, hidden_states) == (hidden_states, 0)
+
+
 @parametrize_models
 def test_get_top_tokens_routes_to_the_step_s_head(
     default_vllm_config, make_predictor, width
@@ -204,14 +215,3 @@ def test_get_top_tokens_routes_to_the_step_s_head(
     assert not torch.equal(tops[0], tops[1])
     assert torch.equal(tops[2], tops[0])
     assert torch.equal(tops[3], tops[1])
-
-
-@pytest.mark.parametrize("wrapper_cls", [DeepSeekV4MTP, DeepseekV32MTP])
-def test_wrapper_forwards_spec_step_idx(wrapper_cls):
-    """The wrapper is what the speculator probes, so it must forward the step."""
-    hidden_states = torch.empty(0)
-    wrapper = object.__new__(wrapper_cls)
-    wrapper.model = SimpleNamespace(get_top_tokens=lambda *args: args)
-
-    assert wrapper_cls.get_top_tokens(wrapper, hidden_states, 2) == (hidden_states, 2)
-    assert wrapper_cls.get_top_tokens(wrapper, hidden_states) == (hidden_states, 0)
