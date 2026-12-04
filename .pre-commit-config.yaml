@@ -45,7 +45,7 @@ repos:
   rev: 4f95673fcf4d78d223a13c134eb6b1a4415ff877  # frozen: v1.1.0
   hooks:
   - id: ty
-    args: [--no-project, --python, "3.11"] # Don't build vLLM, check the oldest supported Python
+    args: [--no-project] # Don't build vLLM
     additional_dependencies: [types-cachetools, types-setuptools, types-PyYAML, types-requests, "pydantic==2.13.5"]
 - repo: https://github.com/astral-sh/uv-pre-commit
   rev: 46787482b9fb2003c56e0f7592e312ef381829d9  # frozen: 0.13.6

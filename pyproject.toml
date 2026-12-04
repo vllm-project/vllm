@@ -113,10 +113,6 @@ baseline = "tools/pre_commit/ty-baseline.json"
 include = ["vllm", "tests"]
 exclude = ["**/third_party/**"]
 
-[tool.ty.environment]
-# Check against the oldest supported Python version
-python-version = "3.11"
-
 [tool.ty.rules]
 # Minimize noise from optional/extra dependencies not installed in pre-commit environment
 import-not-found = "ignore"
@@ -134,7 +130,6 @@ missing-union-attribute = "ignore"
 
 # Not run in CI, mirrors the ty config above for mypy users
 [tool.mypy]
-python_version = "3.11"
 files = ["vllm", "tests"]
 exclude = ["/third_party/"]
 plugins = ['pydantic.mypy']
