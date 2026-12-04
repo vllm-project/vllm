@@ -17,6 +17,7 @@ use crate::lora::LoraModelResolution;
 use crate::routes::openai::utils::structured_outputs::convert_from_response_format;
 use crate::routes::openai::utils::types::{
     ChatMessage, ContentPart, MessageContent, Tool, ToolChoice, ToolChoiceObject, ToolChoiceValue,
+    VllmXargs,
 };
 use crate::routes::openai::utils::{resolve_generation_prompt_truncation, resolve_n};
 use crate::utils::{
@@ -149,7 +150,7 @@ pub(super) fn prepare_chat_request(
     let session_id = resolve_session_id(
         &ctx,
         request.session_id.as_deref(),
-        request.vllm_xargs.as_ref(),
+        request.vllm_xargs.as_ref().map(VllmXargs::as_map),
     );
 
     let tool_context = ResolvedToolContext::new(
@@ -195,7 +196,10 @@ pub(super) fn prepare_chat_request(
             skip_reading_prefix_cache: None,
             routed_experts_prompt_start: request.routed_experts_prompt_start,
             vllm_xargs: merge_kv_transfer_params(
-                merge_ec_transfer_params(request.vllm_xargs, request.ec_transfer_params.as_ref()),
+                merge_ec_transfer_params(
+                    request.vllm_xargs.map(VllmXargs::into_inner),
+                    request.ec_transfer_params.as_ref(),
+                ),
                 request.kv_transfer_params.as_ref(),
             ),
             stream_interval: request.stream_interval,

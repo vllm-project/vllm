@@ -80,6 +80,7 @@ use crate::model_names::ServedModelNames;
 use crate::render::RenderState;
 use crate::state::AppState;
 
+mod anthropic;
 mod decisions;
 mod responses;
 
@@ -782,13 +783,31 @@ async fn test_models_with_engine_outputs_and_backend_inner(
     check_request: impl FnOnce(&EngineCoreRequest) + Send + 'static,
     backend: Arc<dyn ChatTextBackend>,
 ) -> (ChatLlm, MockEngineTask) {
+    test_models_with_ready_engine_outputs_and_backend(
+        engine_id,
+        default_ready_response(),
+        outputs,
+        check_request,
+        backend,
+    )
+    .await
+}
+
+async fn test_models_with_ready_engine_outputs_and_backend(
+    engine_id: impl Into<EngineId>,
+    ready_response: EngineCoreReadyResponse,
+    outputs: impl FnOnce(&str) -> EngineCoreOutputs + Send + 'static,
+    check_request: impl FnOnce(&EngineCoreRequest) + Send + 'static,
+    backend: Arc<dyn ChatTextBackend>,
+) -> (ChatLlm, MockEngineTask) {
     let ipc = IpcNamespace::new().expect("create ipc namespace");
     let handshake_address = ipc.handshake_endpoint();
     let engine_id = engine_id.into();
 
-    let engine_task = MockEngineTask::new(spawn_mock_engine_task(
+    let engine_task = MockEngineTask::new(spawn_mock_engine_task_with_ready(
         handshake_address.clone(),
         engine_id.clone(),
+        ready_response,
         move |dealer, push| {
             boxed_test_future(async move {
                 let add = recv_engine_message(dealer).await;
@@ -1149,8 +1168,6 @@ async fn unimplemented_python_routes_return_not_implemented() {
     let (app, _engine_task) = test_app().await;
 
     for (method, uri) in [
-        ("POST", "/v1/messages"),
-        ("POST", "/v1/messages/count_tokens"),
         ("POST", "/v1/chat/completions/batch"),
         ("POST", "/scale_elastic_ep"),
         ("POST", "/is_scaling_elastic_ep"),
@@ -2155,33 +2172,32 @@ async fn static_lora_module_loads_and_lists_with_parent() {
     assert_eq!(json["data"][1]["parent"], "base-model");
 }
 
-/// Like Python, a chat request that names no adapter takes the
-/// `--default-mm-loras` adapter of the modality it carries and reports it as
-/// the response `model`; a text-only request stays on the base model.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn chat_with_media_uses_default_mm_lora() {
+async fn test_app_with_default_image_lora<const N: usize>(
+    expected_loras: [Option<&'static str>; N],
+    check_request: impl Fn(&EngineCoreRequest) + Send + 'static,
+) -> (axum::Router, MockEngineTask) {
     let mut ready = default_ready_response();
     ready.supports_lora = true;
     ready.max_loras = 4;
-    let (state, _engine_task) = test_admin_state_with_backend_and_engine_script(
+    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
         ready,
         Arc::new(FakeChatBackend::with_multimodal_model_info(
             qwen_multimodal_model_info(),
         )),
         |state| state.with_default_mm_lora_modalities(vec![MmModality::Image]),
-        |dealer, push| {
+        move |dealer, push| {
             boxed_test_future(async move {
                 add_lora_script(true, |lora| assert_eq!(lora[0], Value::from("image")))(
                     dealer, push,
                 )
                 .await;
-                for expected_lora in [Some("image"), None] {
+                for expected_lora in expected_loras {
                     let add = recv_engine_message(dealer).await;
                     assert_eq!(add[0].as_ref(), &[0x00]);
                     let request = decode_add_request(&add);
                     let lora = request.lora_request.as_ref().map(|lora| lora.lora_name.as_str());
                     assert_eq!(lora, expected_lora);
+                    check_request(&request);
                     send_outputs(
                         push,
                         engine_outputs_for_request(
@@ -2202,7 +2218,20 @@ async fn chat_with_media_uses_default_mm_lora() {
         is_3d_lora_weight: false,
     };
     state.load_static_lora(&module).await.expect("load default mm lora");
-    let mut app = build_router_with_gates(state, RouteGates::default());
+    (
+        build_router_with_gates(state, RouteGates::default()),
+        engine_task,
+    )
+}
+
+/// Like Python, a chat request that names no adapter takes the
+/// `--default-mm-loras` adapter of the modality it carries and reports it as
+/// the response `model`; a text-only request stays on the base model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_with_media_uses_default_mm_lora() {
+    let (mut app, engine_task) =
+        test_app_with_default_image_lora([Some("image"), None], |_| {}).await;
 
     let image_content = json!([
         {"type": "text", "text": "describe "},
@@ -2235,6 +2264,7 @@ async fn chat_with_media_uses_default_mm_lora() {
         let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
         assert_eq!(json["model"], expected_model);
     }
+    engine_task.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3944,6 +3974,7 @@ async fn kv_event_sources_reports_each_ready_engine() {
                 hwm: 100_000,
                 max_queue_size: 100_000,
                 topic: "kv".to_string(),
+                frontend_endpoint: Some("ipc:///tmp/vllm-rs-i-kv0".to_string()),
             },
         ),
         ..default_ready_response()
@@ -3974,6 +4005,7 @@ async fn kv_event_sources_reports_each_ready_engine() {
                 "hwm": 100000,
                 "max_queue_size": 100000,
                 "topic": "kv",
+                "_frontend_endpoint": null,
             }
         })
     );
@@ -5349,6 +5381,64 @@ async fn chat_structured_outputs_use_configured_backend() {
     }
 }
 
+/// A JSON schema xgrammar would enforce only in part is rejected with the same
+/// error whether it stays on its own field (no tools) or a parser composes it
+/// into the output grammar (with tools).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_rejects_unsupported_json_schema_composed_into_output_grammar() {
+    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-composed-schema-check",
+        default_stream_output_specs(),
+        Arc::new(FakeChatBackend::new().with_parser_selections(
+            ParserSelection::Explicit("qwen3_coder".to_string()),
+            ParserSelection::Auto,
+        )),
+    )
+    .await;
+    let mut app = build_router(Arc::new(AppState::new(
+        vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+        chat,
+    )));
+
+    let mut errors = Vec::new();
+    for with_tools in [false, true] {
+        let mut body = json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 2,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "answer",
+                    "schema": {"type": "array", "uniqueItems": true},
+                },
+            },
+        });
+        if with_tools {
+            body["tools"] = json!([{
+                "type": "function",
+                "function": {"name": "lookup", "parameters": {"type": "object"}, "strict": true},
+            }]);
+        }
+        let (status, json) = post_json(&mut app, "/v1/chat/completions", body).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "with_tools={with_tools}: {json}"
+        );
+        errors.push(json["error"].clone());
+    }
+    assert_eq!(errors[0], errors[1]);
+    expect_test::expect![[r#"
+        {
+          "message": "invalid structured outputs params: The provided JSON schema contains features not supported by xgrammar.",
+          "type": "BadRequestError",
+          "param": "structured_outputs",
+          "code": 400
+        }"#]].assert_eq(&serde_json::to_string_pretty(&errors[0]).unwrap());
+}
+
 /// `allowed_tools` restricts the calls the grammar admits to the allowed
 /// subset, in both modes, while plain `required` admits every tool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6612,13 +6702,128 @@ async fn render_chat_mm_payload_metadata_returns_metadata_without_tensors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn generate_rejects_metadata_only_features_without_ec_transfer_params() {
+async fn generate_rejects_metadata_only_features_without_transfer_params() {
     let rendered: serde_json::Value =
         serde_json::from_slice(&render_image_chat(Some("metadata"), Some("image-1")).await)
             .expect("decode render response");
-    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
-        b"engine-generate-metadata-only-without-ec",
-        default_stream_output_specs(),
+    let mut ready = default_ready_response();
+    ready.allow_missing_mm_embeddings = true;
+    let (chat, _engine_task) = test_models_with_ready_engine_outputs_and_backend(
+        b"engine-generate-metadata-only-without-transfer",
+        ready,
+        |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+        |_| {},
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info(),
+        )),
+    )
+    .await;
+    let mut app = multimodal_generate_app(chat);
+
+    // Like Python, only a JSON `true` requests remote prefill.
+    for kv_transfer_params in [
+        None,
+        Some(json!({"do_remote_prefill": false})),
+        Some(json!({"do_remote_prefill": "true"})),
+    ] {
+        let mut request = rendered.clone();
+        if let Some(kv_transfer_params) = kv_transfer_params {
+            request["kv_transfer_params"] = kv_transfer_params;
+        }
+        let (status, json) = post_json(&mut app, "/inference/v1/generate", request).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["error"]["param"], "ec_transfer_params");
+        assert_eq!(
+            json["error"]["message"],
+            "metadata-only multimodal items require ec_transfer_params or kv_transfer_params with do_remote_prefill=true"
+        );
+    }
+}
+
+/// Remote prefill KV covers metadata-only items only on an engine that both
+/// receives KV and accepts missing embeddings. An EC-only consumer accepts
+/// missing embeddings but receives no KV; a language-model-only KV consumer
+/// receives KV but does not accept missing embeddings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_rejects_remote_prefill_metadata_only_features_without_a_multimodal_kv_consumer() {
+    let mut rendered: serde_json::Value =
+        serde_json::from_slice(&render_image_chat(Some("metadata"), Some("image-1")).await)
+            .expect("decode render response");
+    rendered["kv_transfer_params"] = json!({"do_remote_prefill": true});
+
+    for (engine_id, allow_missing_mm_embeddings, is_kv_consumer) in [
+        ("engine-generate-metadata-only-ec-consumer", true, false),
+        (
+            "engine-generate-metadata-only-text-kv-consumer",
+            false,
+            true,
+        ),
+        ("engine-generate-metadata-only-no-consumer", false, false),
+    ] {
+        let mut ready = default_ready_response();
+        ready.allow_missing_mm_embeddings = allow_missing_mm_embeddings;
+        ready.is_kv_consumer = is_kv_consumer;
+        let (chat, _engine_task) = test_models_with_ready_engine_outputs_and_backend(
+            engine_id.as_bytes().to_vec(),
+            ready,
+            |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+            |_| {},
+            Arc::new(FakeChatBackend::with_multimodal_model_info(
+                qwen_multimodal_model_info(),
+            )),
+        )
+        .await;
+
+        let (status, json) = post_json(
+            &mut multimodal_generate_app(chat),
+            "/inference/v1/generate",
+            rendered.clone(),
+        )
+        .await;
+
+        let case = format!("{allow_missing_mm_embeddings} {is_kv_consumer}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {json}");
+        assert_eq!(json["error"]["param"], "kv_transfer_params", "{case}");
+        assert_eq!(
+            json["error"]["message"],
+            "Metadata-only remote prefill requires a multimodal KV consumer.",
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_accepts_metadata_only_features_with_remote_prefill_on_a_kv_consumer() {
+    let mut rendered: serde_json::Value =
+        serde_json::from_slice(&render_image_chat(Some("metadata"), Some("image-1")).await)
+            .expect("decode render response");
+    let kv_transfer_params = json!({"do_remote_prefill": true, "remote_block_ids": [1, 2]});
+    rendered["kv_transfer_params"] = kv_transfer_params.clone();
+    let mut ready = default_ready_response();
+    ready.allow_missing_mm_embeddings = true;
+    ready.is_kv_consumer = true;
+
+    let (chat, engine_task) = test_models_with_ready_engine_outputs_and_backend(
+        b"engine-generate-metadata-only-remote-prefill",
+        ready,
+        |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+        move |request| {
+            let features = request.mm_features.as_ref().expect("multimodal features");
+            assert_eq!(features.len(), 1);
+            assert!(features[0].is_metadata_only);
+            let data = features[0].data.as_ref().expect("feature data");
+            assert_eq!(data.keys().collect::<Vec<_>>(), ["image_grid_thw"]);
+            let extra_args = request
+                .sampling_params
+                .as_ref()
+                .and_then(|params| params.extra_args.as_ref())
+                .expect("extra args");
+            assert_eq!(extra_args["kv_transfer_params"], kv_transfer_params);
+            assert!(!extra_args.contains_key("ec_transfer_params"));
+        },
         Arc::new(FakeChatBackend::with_multimodal_model_info(
             qwen_multimodal_model_info(),
         )),
@@ -6632,12 +6837,8 @@ async fn generate_rejects_metadata_only_features_without_ec_transfer_params() {
     )
     .await;
 
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
-    assert_eq!(json["error"]["param"], "ec_transfer_params");
-    assert_eq!(
-        json["error"]["message"],
-        "metadata-only multimodal items require ec_transfer_params"
-    );
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6661,6 +6862,7 @@ async fn generate_accepts_metadata_only_features_with_ec_transfer_params() {
                 features[0].mm_position.offset as u64,
                 placeholder["offset"].as_u64().unwrap()
             );
+            assert!(features[0].is_metadata_only);
             let data = features[0].data.as_ref().expect("feature data");
             assert_eq!(data.keys().collect::<Vec<_>>(), ["image_grid_thw"]);
             let extra_args = request
@@ -6685,6 +6887,70 @@ async fn generate_accepts_metadata_only_features_with_ec_transfer_params() {
 
     assert_eq!(status, StatusCode::OK, "{json}");
     engine_task.finish().await;
+}
+
+/// A language-model-only decode server has no multimodal processor; on a
+/// KV consumer it still takes items whose embeddings arrive by transfer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_accepts_remote_prefill_metadata_only_features_without_a_processor() {
+    let mut rendered: serde_json::Value =
+        serde_json::from_slice(&render_image_chat(Some("metadata"), Some("image-1")).await)
+            .expect("decode render response");
+    rendered["kv_transfer_params"] = json!({"do_remote_prefill": true});
+    let mut ready = default_ready_response();
+    ready.allow_missing_mm_embeddings = true;
+    ready.is_kv_consumer = true;
+
+    let (chat, engine_task) = test_models_with_ready_engine_outputs_and_backend(
+        b"engine-generate-metadata-only-language-model-only",
+        ready,
+        |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+        |request| {
+            let features = request.mm_features.as_ref().expect("multimodal features");
+            assert_eq!(features.len(), 1);
+            assert!(features[0].is_metadata_only);
+        },
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+
+    let (status, json) = post_json(
+        &mut multimodal_generate_app(chat),
+        "/inference/v1/generate",
+        rendered,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.finish().await;
+}
+
+/// Without a processor, an engine that does not accept missing embeddings
+/// still rejects metadata-only features, even with EC transfer params.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_rejects_metadata_only_features_without_a_processor_or_consumer_role() {
+    let mut rendered: serde_json::Value =
+        serde_json::from_slice(&render_image_chat(Some("metadata"), Some("image-1")).await)
+            .expect("decode render response");
+    rendered["ec_transfer_params"] = json!({"do_remote_encode": false});
+    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-generate-metadata-only-no-processor",
+        default_stream_output_specs(),
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+
+    let (status, json) = post_json(
+        &mut multimodal_generate_app(chat),
+        "/inference/v1/generate",
+        rendered,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(json["error"]["param"], "features");
 }
 
 /// A client `uuid` spelled like another item's content hash gets a different
@@ -8252,15 +8518,26 @@ async fn engine_request_errors_map_to_http_status() {
         message: "Invalid structured outputs: Grammar error: bad".to_string(),
         retryable: false,
     };
-    for (error, status, error_type) in [
+    for (error, status, openai_error_type, anthropic_error_type) in [
         (
             paused,
             StatusCode::SERVICE_UNAVAILABLE,
             "ServiceUnavailableError",
+            "overloaded_error",
         ),
-        (invalid, StatusCode::BAD_REQUEST, "BadRequestError"),
+        (
+            invalid,
+            StatusCode::BAD_REQUEST,
+            "BadRequestError",
+            "invalid_request_error",
+        ),
     ] {
         let cases = [
+            (
+                "/v1/messages",
+                json!({"model": model, "messages": messages, "max_tokens": 10}),
+                status,
+            ),
             (
                 "/v1/completions",
                 json!({"model": model, "prompt": "hello"}),
@@ -8360,12 +8637,20 @@ async fn engine_request_errors_map_to_http_status() {
             let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
             engine_task.await.expect("mock engine task");
             let text = String::from_utf8(body.to_vec()).expect("utf8 body");
-            assert!(
-                text.contains(&format!("\"type\":\"{error_type}\""))
-                    && text.contains(&format!("\"code\":{}", status.as_u16()))
-                    && text.contains(&error.message),
-                "{uri} {request}: {text}"
-            );
+            if uri == "/v1/messages" {
+                let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(
+                    body,
+                    json!({"type": "error", "error": {"type": anthropic_error_type, "message": error.message}})
+                );
+            } else {
+                assert!(
+                    text.contains(&format!("\"type\":\"{openai_error_type}\""))
+                        && text.contains(&format!("\"code\":{}", status.as_u16()))
+                        && text.contains(&error.message),
+                    "{uri} {request}: {text}"
+                );
+            }
             // Like Python, an echoed prompt does not precede the error of the
             // update it belongs to.
             if uri == "/v1/completions" && request["stream"] == true {
@@ -13192,6 +13477,7 @@ fn test_llm_info() -> LlmInfo {
         model_dtype: None,
         supports_lora: true,
         allow_missing_mm_embeddings: false,
+        is_kv_consumer: false,
         vllm_version: "test".to_string(),
         fingerprint: Some(LlmFingerprint {
             vllm_version: "test".to_string(),
@@ -15387,7 +15673,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorLogCapture {
     }
 }
 
-/// Send one good and two bad requests, and return what got logged.
+/// Send successful and failed requests and return what got logged.
 async fn error_log_lines(log_error_stack: bool) -> Vec<String> {
     use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -15420,6 +15706,10 @@ async fn error_log_lines(log_error_stack: bool) -> Vec<String> {
             .expect("build request"),
         chat(r#"{"model":"missing","messages":[{"role":"user","content":"hi"}]}"#),
         chat("{not json"),
+        Request::post("/v1/messages")
+            .header("content-type", "application/json")
+            .body(Body::from("{not json"))
+            .expect("build request"),
     ];
     for request in requests {
         let response = app.clone().oneshot(request).await.expect("call app");
@@ -15438,6 +15728,7 @@ async fn log_error_stack_logs_error_responses() {
         [
             "ERROR message=Error response method=POST path=\"/v1/chat/completions\" status=404 error_type=\"NotFoundError\" error=\"The model `missing` does not exist. Valid aliases: test-model.\"",
             "ERROR message=Error response method=POST path=\"/v1/chat/completions\" status=400 error_type=\"Bad Request\" error=\"Failed to parse the request body as JSON: key must be a string at line 1 column 2\"",
+            "ERROR message=Error response method=POST path=\"/v1/messages\" status=400 error_type=\"Bad Request\" error=\"Failed to parse the request body as JSON: key must be a string at line 1 column 2\"",
         ]
     "#]].assert_debug_eq(&error_log_lines(true).await);
 }

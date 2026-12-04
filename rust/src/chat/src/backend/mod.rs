@@ -56,8 +56,8 @@ pub trait ChatBackend: Send + Sync {
         None
     }
 
-    /// Whether this backend configures any output parser (tool, reasoning, or
-    /// model-native parser such as Harmony).
+    /// Whether this backend configures any output parser (tool call or
+    /// reasoning).
     fn has_output_parser(&self) -> bool {
         self.tool_call_parser_name().is_some() || self.reasoning_parser_name().is_some()
     }

@@ -10,7 +10,7 @@ use uuid::Uuid;
 use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
-use vllm_llm::{RequestTimestamps, WeightVersionSpan};
+use vllm_llm::{PromptCacheUsage, RequestTimestamps, WeightVersionSpan};
 use vllm_parser::output_grammar::BuiltOutputGrammar;
 use vllm_text::output::{DecodedLogprobs, DecodedPromptLogprobs, DecodedTextEvent};
 
@@ -19,13 +19,10 @@ use crate::error::Result;
 use crate::event::{AssistantBlockKind, ChatEvent, ChatTokenUsage};
 
 mod default;
-mod harmony;
 mod structural_tag;
 mod structured;
 
 pub use default::{DefaultChatOutputProcessor, ResolvedParsers};
-pub use harmony::HarmonyChatOutputProcessor;
-pub(crate) use harmony::validate_harmony_parser_overrides;
 pub(crate) use structural_tag::apply_output_grammar;
 
 /// Internal assistant event before final assembly.
@@ -36,6 +33,7 @@ pub(crate) use structural_tag::apply_output_grammar;
 pub(crate) enum AssistantEvent {
     Start {
         prompt_token_ids: Arc<[u32]>,
+        prompt_cache_usage: PromptCacheUsage,
         prompt_logprobs: Option<DecodedPromptLogprobs>,
     },
     PromptTokenIdLogprobs(Box<WireNdArray>),

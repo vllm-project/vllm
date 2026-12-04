@@ -43,10 +43,7 @@ use self::types::{
 pub(crate) use self::types::{GenerateRequest, GenerateSamplingParams};
 pub(crate) use self::validate::validate_request;
 use crate::config::ApiServerOptions;
-use crate::error::{
-    ApiError, bail_invalid_request, chat_request_error, engine_error, server_error,
-    text_request_error,
-};
+use crate::error::{ApiError, chat_request_error, engine_error, server_error, text_request_error};
 use crate::routes::openai::chat_completions::chat_finish_reason_to_openai;
 use crate::routes::openai::chat_completions::types::{
     AssistantRole, ChatCompletionMessage, ChatMessageDelta,
@@ -80,15 +77,11 @@ pub async fn generate(
 
     let mut media = MultimodalInput::default();
     if let Some(features) = body.features.take() {
-        if features.has_metadata_only_items()
-            && body.ec_transfer_params.as_ref().is_none_or(HashMap::is_empty)
-        {
-            bail_invalid_request!(
-                param = "ec_transfer_params",
-                "metadata-only multimodal items require ec_transfer_params"
-            );
+        let features = features.into_prepared()?;
+        if features.iter().any(|feature| feature.is_metadata_only) {
+            validate::require_transfer_for_metadata_only(&body, state.llm().info())?;
         }
-        media.preprocessed = features.into_prepared()?;
+        media.preprocessed = features;
     }
     media.raw = body.content_parts.take().unwrap_or_default();
     let has_content_parts = !media.raw.is_empty();
@@ -1851,6 +1844,7 @@ mod tests {
                 is_embed: None,
             },
             mm_hash: None,
+            is_metadata_only: false,
         };
         let features = vec![
             feature(MmModality::Image, 8, 2),
@@ -1901,6 +1895,7 @@ mod tests {
                 is_embed: Some(WireTensor::from_bool(vec![4], mask.clone()).unwrap()),
             },
             mm_hash: None,
+            is_metadata_only: false,
         }];
 
         let info = extract_mm_response_info(Some(&features)).expect("metadata");
@@ -2195,6 +2190,7 @@ mod tests {
         let chat_stream = Box::pin(stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![11, 22].into(),
+                prompt_cache_usage: PromptCacheUsage::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::Done {
