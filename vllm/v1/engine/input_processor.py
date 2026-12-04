@@ -66,6 +66,10 @@ class InputProcessor:
         self.lora_config = vllm_config.lora_config
         self.scheduler_config = vllm_config.scheduler_config
         self.speculative_config = vllm_config.speculative_config
+        self.spec_drafts_trees = (
+            self.speculative_config is not None
+            and self.speculative_config.speculator_config.drafts_trees
+        )
         self.structured_outputs_config = vllm_config.structured_outputs_config
         self.observability_config = vllm_config.observability_config
         self.diffusion_config = vllm_config.diffusion_config
@@ -189,6 +193,14 @@ class InputProcessor:
                     "prompt_logprob_token_ids is incorrect with "
                     "--kv-sharing-fast-prefill; disable it for scoring.",
                     parameter="prompt_logprob_token_ids",
+                )
+
+            if self.spec_drafts_trees and (
+                params.logprobs is not None or params.logprob_token_ids is not None
+            ):
+                raise VLLMValidationError(
+                    "logprobs are not supported with tree speculative decoding",
+                    parameter="logprobs",
                 )
 
             self.validate_logits_processors_params(params)
