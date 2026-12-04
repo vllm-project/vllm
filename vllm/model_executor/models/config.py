@@ -1250,6 +1250,27 @@ class Lfm3VlForConditionalGenerationConfig(VerifyAndUpdateConfig):
             video_kwargs.setdefault("video_backend", "qwen3_vl")
 
 
+class Lfm3VlForD1DecisionConfig(Lfm3VlForConditionalGenerationConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        Lfm3VlForConditionalGenerationConfig.verify_and_update_model_config(
+            model_config
+        )
+        attention = getattr(model_config.hf_config, "d1_attention", None)
+        if attention not in ("prompt", "set"):
+            raise ValueError(
+                f"unsupported d1_attention {attention!r}; vLLM serves 'prompt' "
+                "and 'set'"
+            )
+        if attention == "set" and 0 <= model_config.max_logprobs < 52:
+            model_config.max_logprobs = 52
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        vllm_config.cache_config.enable_prefix_caching = False
+        verify_prefix_lm_serving(vllm_config, media=True)
+
+
 class LlamaBidirectionalConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -1765,14 +1786,9 @@ class Qwen3_5ForSlotDecisionConfig(Qwen3_5ForConditionalGenerationConfig):
 
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
-        from vllm.v1.attention.backends.registry import AttentionBackendEnum
-
         Qwen3_5ForConditionalGenerationConfig.verify_and_update_config(vllm_config)
         model_config = vllm_config.model_config
         cache_config = vllm_config.cache_config
-        scheduler_config = vllm_config.scheduler_config
-        prefix_lm = "vllm.v1.core.sched.prefix_lm_scheduler.PrefixLM"
-        prefix_lm_schedulers = (f"{prefix_lm}Scheduler", f"{prefix_lm}AsyncScheduler")
         if cache_config.enable_prefix_caching:
             from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn
 
@@ -1786,64 +1802,79 @@ class Qwen3_5ForSlotDecisionConfig(Qwen3_5ForConditionalGenerationConfig):
                     gdn,
                 )
                 cache_config.enable_prefix_caching = False
-        unsupported = {
-            "KV transfer connectors": vllm_config.kv_transfer_config,
-            "--kv-offloading-size": cache_config.kv_offloading_size is not None,
-            "speculative decoding": vllm_config.speculative_config,
-            "context parallelism": (
-                vllm_config.parallel_config.prefill_context_parallel_size > 1
-                or vllm_config.parallel_config.decode_context_parallel_size > 1
-            ),
-            "micro-batching": vllm_config.parallel_config.use_ubatching,
-            "--prefix-match-unit": (
-                cache_config.enable_prefix_caching and cache_config.prefix_match_unit
-            ),
-            "--scheduler-cls": (
-                scheduler_config.scheduler_cls not in (None, *prefix_lm_schedulers)
-            ),
-        }
-        if features := [name for name, enabled in unsupported.items() if enabled]:
-            raise ValueError(
-                f"{model_config.architecture} does not support {', '.join(features)}"
-            )
+        verify_prefix_lm_serving(vllm_config)
 
-        # Triton attention applies the PrefixLM ranges to every request. A
-        # per-kind backend wins over the global one, as in the selector.
-        attention_config = vllm_config.attention_config
-        if attention_config.backend is None:
-            attention_config.backend = AttentionBackendEnum.TRITON_ATTN
-        backend = attention_config.backend_per_kind.get(
-            "full_attention", attention_config.backend
+
+def verify_prefix_lm_serving(vllm_config: "VllmConfig", media: bool = False) -> None:
+    """Configure a PrefixLM model to prefill each prompt in one step. With
+    `media`, prompts with multimodal inputs keep their prefix length too."""
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    model_config = vllm_config.model_config
+    cache_config = vllm_config.cache_config
+    scheduler_config = vllm_config.scheduler_config
+    prefix_lm = "vllm.v1.core.sched.prefix_lm_scheduler.PrefixLM"
+    if media:
+        prefix_lm += "Media"
+    prefix_lm_schedulers = (f"{prefix_lm}Scheduler", f"{prefix_lm}AsyncScheduler")
+    unsupported = {
+        "KV transfer connectors": vllm_config.kv_transfer_config,
+        "--kv-offloading-size": cache_config.kv_offloading_size is not None,
+        "speculative decoding": vllm_config.speculative_config,
+        "context parallelism": (
+            vllm_config.parallel_config.prefill_context_parallel_size > 1
+            or vllm_config.parallel_config.decode_context_parallel_size > 1
+        ),
+        "micro-batching": vllm_config.parallel_config.use_ubatching,
+        "--prefix-match-unit": (
+            cache_config.enable_prefix_caching and cache_config.prefix_match_unit
+        ),
+        "--scheduler-cls": (
+            scheduler_config.scheduler_cls not in (None, *prefix_lm_schedulers)
+        ),
+    }
+    if features := [name for name, enabled in unsupported.items() if enabled]:
+        raise ValueError(
+            f"{model_config.architecture} does not support {', '.join(features)}"
         )
-        if backend != AttentionBackendEnum.TRITON_ATTN:
-            raise ValueError(
-                f"{model_config.architecture} needs the TRITON_ATTN attention "
-                f"backend for full attention, not {backend.name}"
-            )
 
-        # Each prompt is prefilled from its cache hit in one step, or waits.
-        # PrefixLMScheduler also reads streamed requests causally.
-        scheduler_config.enable_chunked_prefill = False
-        scheduler_config.scheduler_cls = prefix_lm_schedulers[0]
-        scheduler_config.long_prefill_token_threshold = 0
-        # As EngineArgs does with chunked prefill off, raise the step budget to
-        # --max-model-len so a full prompt fits in one step.
-        if scheduler_config.max_num_batched_tokens < model_config.max_model_len:
-            logger.info(
-                "Raising max_num_batched_tokens from %d to %d: %s prefills each "
-                "prompt in one step",
-                scheduler_config.max_num_batched_tokens,
-                model_config.max_model_len,
-                model_config.architecture,
-            )
-            scheduler_config.max_num_batched_tokens = model_config.max_model_len
-        scheduled = scheduler_config.max_num_scheduled_tokens
-        if scheduled is not None and scheduled < model_config.max_model_len:
-            raise ValueError(
-                f"{model_config.architecture} prefills each prompt in one step, "
-                f"so --max-num-scheduled-tokens ({scheduled}) must be at least "
-                f"--max-model-len ({model_config.max_model_len})"
-            )
+    # Triton attention applies the PrefixLM ranges to every request. A
+    # per-kind backend wins over the global one, as in the selector.
+    attention_config = vllm_config.attention_config
+    if attention_config.backend is None:
+        attention_config.backend = AttentionBackendEnum.TRITON_ATTN
+    backend = attention_config.backend_per_kind.get(
+        "full_attention", attention_config.backend
+    )
+    if backend != AttentionBackendEnum.TRITON_ATTN:
+        raise ValueError(
+            f"{model_config.architecture} needs the TRITON_ATTN attention "
+            f"backend for full attention, not {backend.name}"
+        )
+
+    # Each prompt is prefilled from its cache hit in one step, or waits.
+    # PrefixLMScheduler also reads streamed requests causally.
+    scheduler_config.enable_chunked_prefill = False
+    scheduler_config.scheduler_cls = prefix_lm_schedulers[0]
+    scheduler_config.long_prefill_token_threshold = 0
+    # As EngineArgs does with chunked prefill off, raise the step budget to
+    # --max-model-len so a full prompt fits in one step.
+    if scheduler_config.max_num_batched_tokens < model_config.max_model_len:
+        logger.info(
+            "Raising max_num_batched_tokens from %d to %d: %s prefills each "
+            "prompt in one step",
+            scheduler_config.max_num_batched_tokens,
+            model_config.max_model_len,
+            model_config.architecture,
+        )
+        scheduler_config.max_num_batched_tokens = model_config.max_model_len
+    scheduled = scheduler_config.max_num_scheduled_tokens
+    if scheduled is not None and scheduled < model_config.max_model_len:
+        raise ValueError(
+            f"{model_config.architecture} prefills each prompt in one step, "
+            f"so --max-num-scheduled-tokens ({scheduled}) must be at least "
+            f"--max-model-len ({model_config.max_model_len})"
+        )
 
 
 class SnowflakeGteNewModelConfig(VerifyAndUpdateConfig):
@@ -1922,6 +1953,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "KimiK3MTPModel": KimiK3ForConditionalGenerationConfig,
     "KimiK31ForConditionalGeneration": KimiK3ForConditionalGenerationConfig,
     "Lfm3VlForConditionalGeneration": Lfm3VlForConditionalGenerationConfig,
+    "Lfm3VlForD1Decision": Lfm3VlForD1DecisionConfig,
     "LlamaBidirectionalForSequenceClassification": LlamaBidirectionalConfig,
     "LlamaBidirectionalModel": LlamaBidirectionalConfig,
     "LlamaNemotronVLForSequenceClassification": LlamaNemotronVLConfig,

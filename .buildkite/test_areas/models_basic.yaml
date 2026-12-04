@@ -703,6 +703,7 @@ steps:
   - tests/models/test_alice_ai_config.py
   - tests/models/test_indexer_logits_dtype_config.py
   - tests/models/test_qwen3_5_slot.py
+  - tests/models/test_lfm3_vl_d1.py
   - tests/models/test_beam_weight_mapping.py
   - tests/models/test_beam_numerics.py
   - tests/models/transformers/fusers/
@@ -741,6 +742,7 @@ steps:
       tests/models/test_alice_ai_config.py
       tests/models/test_indexer_logits_dtype_config.py
       tests/models/test_qwen3_5_slot.py
+      tests/models/test_lfm3_vl_d1.py
       tests/models/test_beam_weight_mapping.py
       tests/models/test_beam_numerics.py
       tests/models/test_cohere2_moe_parallel_block.py

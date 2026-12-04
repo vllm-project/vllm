@@ -175,6 +175,7 @@ def make_model_state(monkeypatch):
     monkeypatch.setattr(MambaHybridModelState, "remove_request", lambda *args: None)
     state = object.__new__(Qwen3_5SlotDecisionModelState)
     state.blocks = {}
+    state.set_states = {}
 
     def add(req_id, prefix_len, mm_features=()):
         extra_args = None if prefix_len is None else {PREFIX_LM_LEN: prefix_len}
