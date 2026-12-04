@@ -7,6 +7,8 @@ from typing import ClassVar
 import torch
 
 import vllm.envs as envs
+from vllm import _custom_ops as ops
+from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
 )
@@ -18,8 +20,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import (
     flashinfer_fp8_blockscale_gemm,
+    flashinfer_gemm_fp8_nt_groupwise,
     flashinfer_scaled_fp8_mm,
     has_flashinfer,
+    has_flashinfer_trtllm_fp8_groupwise_gemm,
     is_flashinfer_fp8_blockscale_gemm_supported,
     should_use_flashinfer_for_blockscale_fp8_gemm,
 )
@@ -29,6 +33,7 @@ from .BlockScaledMMLinearKernel import (
     Fp8BlockScaledDynamicMMLinearKernel,
     Fp8BlockScaledMMLinearKernel,
 )
+from .cutlass import CutlassFp8BlockScaledMMKernel
 from .deep_gemm import DeepGemmFp8BlockScaledMMKernel, fp8_gemm_nt
 from .ScaledMMLinearKernel import (
     FP8ScaledMMLinearKernel,
@@ -342,4 +347,158 @@ direct_register_custom_op(
 _dynamic_flashinfer_deepgemm_blockscale_gemm_op = eager_bypass_custom_op(
     "dynamic_flashinfer_deepgemm_blockscale_gemm",
     _dynamic_flashinfer_deepgemm_blockscale_gemm_impl,
+)
+
+
+class FlashInferTrtllmFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
+    """FlashInfer's TRT-LLM groupwise FP8 GEMM
+    (`gemm_fp8_nt_groupwise(backend="trtllm")`) on SM100 and SM103.
+
+    It takes the operands and scale layouts of `CutlassFp8BlockScaledMMKernel`
+    and gives the same output bit for bit. It is the small-M branch of
+    `FlashInferTrtllmFp8BlockScaledDynamicKernel`."""
+
+    def __init__(self, config: FP8ScaledMMLinearLayerConfig) -> None:
+        super().__init__(config)
+        act_scale_descriptor = config.activation_quant_key.scale
+        self.quant_fp8 = QuantFP8(
+            static=act_scale_descriptor.static,
+            group_shape=act_scale_descriptor.group_shape,
+            num_token_padding=self.get_output_padding(),
+            use_ue8m0=False,
+            column_major_scales=True,
+        )
+
+    @classmethod
+    def is_supported(cls, compute_capability=None):
+        if not current_platform.is_cuda():
+            return False, "only cuda devices are supported."
+        if not has_flashinfer_trtllm_fp8_groupwise_gemm():
+            return (
+                False,
+                (
+                    "FlashInfer's TRT-LLM groupwise FP8 GEMM is not available "
+                    "(needs SM100 or SM103 and FlashInfer's TRT-LLM cubins)."
+                ),
+            )
+        return True, None
+
+    @classmethod
+    def can_implement(cls, config: FP8ScaledMMLinearLayerConfig):
+        can_implement_base, reason = super().can_implement(config)
+        if not can_implement_base:
+            return can_implement_base, reason
+        if config.out_dtype != torch.bfloat16:
+            return False, "Supports only BF16 output."
+        if config.activation_quant_key.scale.group_shape != GroupShape(1, 128):
+            return (
+                False,
+                (
+                    "Supports only dynamic per token group activation "
+                    "quantization with group_shape=(1,128)."
+                ),
+            )
+        if config.weight_quant_key.scale.group_shape != GroupShape(128, 128):
+            return False, "Supports only 128x128 weight blocks."
+        k = config.weight_shape[1]
+        if not _trtllm_fp8_block_gemm_supports_k(k):
+            return False, f"Needs K to be a multiple of 256, got K={k}."
+        return True, None
+
+    def apply_block_scaled_mm(
+        self,
+        A: torch.Tensor,
+        B: torch.Tensor,
+        As: torch.Tensor,
+        Bs: torch.Tensor,
+    ) -> torch.Tensor:
+        # As is (m, k // 128) with stride (1, m) and Bs.T is (k // 128,
+        # n // 128) with stride (1, k // 128): the layouts the kernel expects.
+        return flashinfer_gemm_fp8_nt_groupwise(
+            A, B, As, Bs.T, out_dtype=torch.bfloat16, backend="trtllm"
+        )
+
+
+class FlashInferTrtllmFp8BlockScaledDynamicKernel(Fp8BlockScaledDynamicMMLinearKernel):
+    """Block-FP8 GEMM on SM100 and SM103 that runs FlashInfer's TRT-LLM kernel
+    for small M and the CUTLASS block kernel otherwise.
+
+    Both branches take the same quantized input and give the same output bit
+    for bit, so only speed depends on the branch. The TRT-LLM kernel is
+    1.03-1.54x faster at decode sizes and slower for large M; see
+    `_use_trtllm_fp8_block_gemm`. The branch is chosen per call inside a
+    custom op, so each CUDA graph size gets the faster kernel.
+    """
+
+    base_type: ClassVar[type[FlashInferTrtllmFp8BlockScaledMMKernel]] = (
+        FlashInferTrtllmFp8BlockScaledMMKernel
+    )
+    fallback_type: ClassVar[type[CutlassFp8BlockScaledMMKernel]] = (
+        CutlassFp8BlockScaledMMKernel
+    )
+
+    def __init__(self, config: FP8ScaledMMLinearLayerConfig) -> None:
+        super().__init__(config)
+        self.base: FlashInferTrtllmFp8BlockScaledMMKernel
+        self.fallback: CutlassFp8BlockScaledMMKernel
+        # Both branches take column-major group-128 activation scales.
+        self.quant_fp8 = self.fallback.quant_fp8
+
+    def apply_block_scaled_mm(
+        self,
+        A: torch.Tensor,
+        B: torch.Tensor,
+        As: torch.Tensor,
+        Bs: torch.Tensor,
+    ) -> torch.Tensor:
+        return _trtllm_cutlass_fp8_block_gemm_op(A, B, As, Bs)
+
+
+def _trtllm_fp8_block_gemm_supports_k(k: int) -> bool:
+    # The TRT-LLM kernel has no valid config for K % 256 != 0.
+    return k >= 256 and k % 256 == 0
+
+
+def _use_trtllm_fp8_block_gemm(m: int, n: int, k: int) -> bool:
+    """Whether FlashInfer's TRT-LLM groupwise FP8 GEMM beats the CUTLASS block
+    kernel for an (m, n, k) problem on SM100 and SM103. On SM100 it is
+    1.03-1.54x faster when m * n <= 2^18 (decode batch sizes) and slower for
+    larger m. It is 1-4% slower at k = 7168 with 6144 <= n <= 8192. The same
+    rule was checked on SM103, where it is never slower."""
+    if not _trtllm_fp8_block_gemm_supports_k(k) or m * n > 1 << 18:
+        return False
+    return not (k >= 7168 and 6144 <= n <= 8192)
+
+
+def _trtllm_cutlass_fp8_block_gemm_impl(
+    A: torch.Tensor, B: torch.Tensor, As: torch.Tensor, Bs: torch.Tensor
+) -> torch.Tensor:
+    m, k = A.shape
+    if (
+        m > 0
+        and (m == 1 or As.stride(0) == 1)
+        and Bs.is_contiguous()
+        and _use_trtllm_fp8_block_gemm(m, B.shape[0], k)
+    ):
+        return flashinfer_gemm_fp8_nt_groupwise(
+            A, B, As, Bs.T, out_dtype=torch.bfloat16, backend="trtllm"
+        )
+    return ops.cutlass_scaled_mm(
+        A, B.T, out_dtype=torch.bfloat16, scale_a=As, scale_b=Bs.T
+    )
+
+
+def _trtllm_cutlass_fp8_block_gemm_fake(
+    A: torch.Tensor, B: torch.Tensor, As: torch.Tensor, Bs: torch.Tensor
+) -> torch.Tensor:
+    return A.new_empty((A.shape[0], B.shape[0]), dtype=torch.bfloat16)
+
+
+direct_register_custom_op(
+    "trtllm_cutlass_fp8_block_gemm",
+    _trtllm_cutlass_fp8_block_gemm_impl,
+    fake_impl=_trtllm_cutlass_fp8_block_gemm_fake,
+)
+_trtllm_cutlass_fp8_block_gemm_op = eager_bypass_custom_op(
+    "trtllm_cutlass_fp8_block_gemm", _trtllm_cutlass_fp8_block_gemm_impl
 )

@@ -22,11 +22,20 @@ from vllm.model_executor.kernels.linear.scaled_mm.b12x import (
 )
 from vllm.model_executor.kernels.linear.scaled_mm.cutlass import cutlass_scaled_mm
 from vllm.model_executor.kernels.linear.scaled_mm.flashinfer import (
+    FlashInferTrtllmFp8BlockScaledDynamicKernel,
     _flashinfer_fp8_blockscale_gemm_impl,
+    _trtllm_cutlass_fp8_block_gemm_impl,
+)
+from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
+    FP8ScaledMMLinearLayerConfig,
 )
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
     w8a8_triton_block_scaled_mm,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8Dynamic128Sym,
+    kFp8Static128BlockSym,
 )
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import (
@@ -575,8 +584,8 @@ def test_w8a8_block_fp8_b12x_matmul(M, N, K):
     ],
 )
 @torch.inference_mode()
-def test_w8a8_block_fp8_small_m_matches_cutlass(M, N, K):
-    """The small-M dispatch of the CUTLASS block kernel (FlashInfer TRT-LLM for
+def test_w8a8_block_fp8_trtllm_dynamic_matches_cutlass(M, N, K):
+    """FlashInferTrtllmFp8BlockScaledDynamicKernel (FlashInfer TRT-LLM for
     small M, CUTLASS otherwise) must equal `cutlass_scaled_mm` bit for bit."""
     torch.manual_seed(0)
     fp8 = torch.float8_e4m3fn
@@ -587,5 +596,31 @@ def test_w8a8_block_fp8_small_m_matches_cutlass(M, N, K):
     ref = ops.cutlass_scaled_mm(
         A, B.t(), out_dtype=torch.bfloat16, scale_a=As, scale_b=Bs.t()
     )
-    out = torch.ops.vllm.fp8_block_scaled_mm_small_m(A, B, As, Bs)
+    out = _trtllm_cutlass_fp8_block_gemm_impl(A, B, As, Bs)
     assert torch.equal(out, ref)
+    out = torch.ops.vllm.trtllm_cutlass_fp8_block_gemm(A, B, As, Bs)
+    assert torch.equal(out, ref)
+
+
+@pytest.mark.parametrize(
+    "N,K,out_dtype,ok",
+    [
+        (2048, 2048, torch.bfloat16, True),
+        (2048, 256, torch.bfloat16, True),
+        # The TRT-LLM kernel has no valid config for K % 256 != 0.
+        (2048, 384, torch.bfloat16, False),
+        (2048, 4736, torch.bfloat16, False),
+        (2048, 128, torch.bfloat16, False),
+        (2048, 2048, torch.float16, False),
+    ],
+)
+def test_trtllm_fp8_block_dynamic_can_implement(N, K, out_dtype, ok):
+    config = FP8ScaledMMLinearLayerConfig(
+        weight_quant_key=kFp8Static128BlockSym,
+        activation_quant_key=kFp8Dynamic128Sym,
+        input_dtype=torch.bfloat16,
+        out_dtype=out_dtype,
+        weight_shape=(N, K),
+    )
+    can, reason = FlashInferTrtllmFp8BlockScaledDynamicKernel.can_implement(config)
+    assert can == ok, reason
