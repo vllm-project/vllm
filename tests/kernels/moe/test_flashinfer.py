@@ -11,6 +11,7 @@ import torch
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from tests.kernels.moe.utils import (
     check_deferred_moe_finalize,
+    fp8_block_quant_keys,
     make_dummy_moe_config,
     make_test_weights,
 )
@@ -261,7 +262,6 @@ def test_flashinfer_per_tensor_moe_fp8_no_graph(
             w2_scale=td.w2_weight_scale,
             a1_scale=td.a1_scale,
             a2_scale=td.a2_scale,
-            per_act_token_quant=False,
         )
 
         output = fused_experts(
@@ -349,7 +349,6 @@ def test_flashinfer_cutlass_moe_fp8_no_graph(
             a1_gscale=td.a1_scale,
             a2_scale=td.a2_scale,
             a2_gscale=1.0 / td.a2_scale,
-            per_act_token_quant=False,
         )
 
         output = fused_experts(
@@ -869,7 +868,7 @@ def test_trtllm_fp8_block_moe_deferred_finalize(
             w2_scale,
             a1_scale=None,
             a2_scale=None,
-            block_shape=block_shape,
+            **fp8_block_quant_keys(block_shape),
         )
         is_block = block_shape == [128, 128]
         if is_block and not transposed:
@@ -932,7 +931,7 @@ def test_trtllm_fp8_block_moe_deferred_finalize(
                 w2_scale,
                 a1_scale=None,
                 a2_scale=None,
-                block_shape=block_shape,
+                **fp8_block_quant_keys(block_shape),
             ).is_scale_transposed
             # no_dp_ep emits column-major [M, G] scales (physical [G, M]), so
             # the experts' a1q_scale.t().contiguous() is a no-op.
@@ -1005,7 +1004,7 @@ def test_trtllm_fp8_moe_padding_robust(block_shape: list[int], workspace_init):
             w2_scale,
             a1_scale=None,
             a2_scale=None,
-            block_shape=block_shape,
+            **fp8_block_quant_keys(block_shape),
         )
         moe_config = FusedMoEConfig(
             num_experts=e,
@@ -1127,7 +1126,7 @@ def test_trtllm_mxfp8_minimax2_routing_applies_routed_scale(m: int, workspace_in
             w2_scale,
             a1_scale=None,
             a2_scale=None,
-            block_shape=block_shape,
+            **fp8_block_quant_keys(block_shape),
         )
         moe_config = FusedMoEConfig(
             num_experts=e,
@@ -1242,7 +1241,7 @@ def test_trtllm_fp8_monolithic_routed_skips_padding(
             w2_scale,
             a1_scale=None,
             a2_scale=None,
-            block_shape=block_shape,
+            **fp8_block_quant_keys(block_shape),
         )
         moe_config = FusedMoEConfig(
             num_experts=e,
@@ -1416,7 +1415,7 @@ def test_trtllm_mxfp8_moe_pads_intermediate(
             w2_scale,
             a1_scale=None,
             a2_scale=None,
-            block_shape=block_shape,
+            **fp8_block_quant_keys(block_shape),
         )
         moe_config = FusedMoEConfig(
             num_experts=e,

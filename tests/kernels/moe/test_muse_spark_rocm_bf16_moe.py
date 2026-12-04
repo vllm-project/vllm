@@ -659,8 +659,8 @@ def _fp8_weights(
     base_quant_config = fp8_w8a8_moe_quant_config(
         w1_scale=w13_scale,
         w2_scale=w2_scale,
-        per_act_token_quant=True,
-        per_out_ch_quant=True,
+        activation_quant_key=kFp8DynamicTokenSym,
+        weight_quant_key=kFp8StaticChannelSym,
     )
     quant_config = MuseSparkQuarkFp8MoEQuantConfig(
         **vars(base_quant_config), post_expert_norm_fn=_rms_norm

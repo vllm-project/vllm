@@ -15,6 +15,7 @@ from tests.kernels.moe.utils import (
     _interleave_gate_up_rows,
     make_test_weights,
     per_token_cast_to_fp8,
+    quant_keys,
 )
 from tests.kernels.quantization.nvfp4_utils import (
     FLOAT4_E2M1_MAX,
@@ -1049,9 +1050,12 @@ def run_modular_kernel(
             else None,
             a1_gscale=gscale,
             a2_gscale=gscale,
-            block_shape=config.quant_block_shape,
-            per_act_token_quant=config.is_per_act_token_quant,
-            per_out_ch_quant=config.is_per_out_ch_quant,
+            **quant_keys(
+                config.quant_dtype,
+                config.is_per_act_token_quant,
+                config.is_per_out_ch_quant,
+                config.quant_block_shape,
+            ),
         )
 
     mk = make_modular_kernel(config, vllm_config, quant_config)

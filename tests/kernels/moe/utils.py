@@ -40,6 +40,10 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import 
     ref_nvfp4_quant,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    FP8_DTYPE,
+    GroupShape,
+    QuantKey,
+    ScaleDesc,
     kFp8Dynamic128Sym,
     kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
@@ -54,28 +58,67 @@ from vllm.utils.math_utils import round_up
 DEVICE = current_platform.device_type
 
 
+def fp8_block_quant_keys(block_shape: list[int] | None) -> dict:
+    """FP8 quant keys describing a block-wise `block_shape` of `[row, col]`.
+
+    The quant config builders derive the descriptor block sizes from the keys,
+    so a test that simulates a block grid passes the schemes instead of the
+    block size. Returns no keys for an unquantized (per-tensor) activation.
+    """
+    if block_shape is None:
+        return {}
+    if block_shape == [128, 128]:
+        return {
+            "activation_quant_key": kFp8Dynamic128Sym,
+            "weight_quant_key": kFp8Static128BlockSym,
+        }
+    # Non-canonical block grids (e.g. 32x32 scales refined from a 128 block)
+    # have no named key, so spell the schemes out.
+    return {
+        "activation_quant_key": QuantKey(
+            FP8_DTYPE,
+            ScaleDesc(torch.float32, False, GroupShape(1, block_shape[1])),
+            symmetric=True,
+        ),
+        "weight_quant_key": QuantKey(
+            FP8_DTYPE,
+            ScaleDesc(torch.float32, True, GroupShape(*block_shape)),
+            symmetric=True,
+        ),
+    }
+
+
+def quant_keys(
+    quant_dtype: torch.dtype | None,
+    per_act_token_quant: bool = False,
+    per_out_ch_quant: bool = False,
+    block_shape: list[int] | None = None,
+) -> dict:
+    """Quant keys matching the flag-based knobs the config used to take."""
+    if block_shape is not None:
+        return fp8_block_quant_keys(block_shape)
+    int8 = quant_dtype == torch.int8
+    keys = {}
+    if per_act_token_quant:
+        keys["activation_quant_key"] = (
+            kInt8DynamicTokenSym if int8 else kFp8DynamicTokenSym
+        )
+    if per_out_ch_quant:
+        keys["weight_quant_key"] = (
+            kInt8StaticChannelSym if int8 else kFp8StaticChannelSym
+        )
+    return keys
+
+
 def _quant_keys(
     quant_dtype: torch.dtype | None,
     per_act_token_quant: bool,
     block_shape: list[int] | None,
 ) -> dict:
     """Quant keys matching this file's flag-based knobs."""
-    if block_shape is not None:
-        return {
-            "activation_quant_key": kFp8Dynamic128Sym,
-            "weight_quant_key": kFp8Static128BlockSym,
-        }
-    if per_act_token_quant:
-        if quant_dtype == torch.int8:
-            return {
-                "activation_quant_key": kInt8DynamicTokenSym,
-                "weight_quant_key": kInt8StaticChannelSym,
-            }
-        return {
-            "activation_quant_key": kFp8DynamicTokenSym,
-            "weight_quant_key": kFp8StaticChannelSym,
-        }
-    return {}
+    return quant_keys(
+        quant_dtype, per_act_token_quant, per_act_token_quant, block_shape
+    )
 
 
 def shuffle_weight(w: torch.Tensor) -> torch.Tensor:

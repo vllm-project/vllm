@@ -16,6 +16,7 @@ import torch
 from ray.experimental.tqdm_ray import tqdm
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from tests.kernels.moe.utils import quant_keys
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import fused_topk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -270,9 +271,9 @@ def benchmark_config(
             w2_scale=w2_scale,
             a1_scale=a1_scale,
             a2_scale=a2_scale,
-            per_act_token_quant=per_act_token_quant,
-            per_out_ch_quant=per_act_token_quant,
-            block_shape=block_quant_shape,
+            **quant_keys(
+                quant_dtype, per_act_token_quant, per_act_token_quant, block_quant_shape
+            ),
             weight_dtype="int4" if use_int4_w4a16 else None,
         )
 

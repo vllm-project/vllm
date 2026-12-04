@@ -6,7 +6,7 @@ import pytest
 import torch
 
 import vllm.distributed as distributed
-from tests.kernels.moe.utils import make_dummy_moe_config
+from tests.kernels.moe.utils import fp8_block_quant_keys, make_dummy_moe_config
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
 from vllm.model_executor.layers.fused_moe import (
@@ -267,7 +267,7 @@ def test_fp8_block_aligned_tp_flashinfer_matches_unsharded(
             quant_config=fp8_w8a8_moe_quant_config(
                 w1_scale=torch.cat([scales["w1"], scales["w3"]], dim=1),
                 w2_scale=scales["w2"],
-                block_shape=[128, 128],
+                **fp8_block_quant_keys([128, 128]),
             ),
         )
         total = torch.zeros_like(ref, dtype=torch.float32)

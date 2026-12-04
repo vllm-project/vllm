@@ -14,7 +14,7 @@ import pytest
 import torch.distributed
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from tests.kernels.moe.utils import make_dummy_moe_config
+from tests.kernels.moe.utils import fp8_block_quant_keys, make_dummy_moe_config
 from tests.kernels.utils import torch_experts
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.forward_context import set_forward_context
@@ -247,7 +247,7 @@ def _make_experts(
         moe_config=moe_config,
         quant_config=FusedMoEQuantConfig.make(
             torch.float8_e4m3fn,
-            block_shape=block_shape,
+            **fp8_block_quant_keys(block_shape),
             w1_scale=w1_scale_ep,
             w2_scale=w2_scale_ep,
         ),
