@@ -7,13 +7,22 @@ from typing import Any, ClassVar, TypeVar
 
 import torch
 
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_layers_from_vllm_config
+from vllm.model_executor.layers.linear_attention.conv1d.decode.base import (
+    Conv1dDecodeMetadata,
+)
+from vllm.model_executor.layers.linear_attention.conv1d.prefill.base import (
+    Conv1dPrefillMetadata,
+)
+from vllm.model_executor.layers.linear_attention.kernel import group_kernel
+from vllm.model_executor.layers.linear_attention.mamba2.decode.base import (
+    SSUBuffers,
+    SSUDecodeMetadata,
+)
 from vllm.model_executor.layers.mamba.abstract import (
+    MambaBase,
     get_kv_cache_checkpoint_alignment,
     get_mamba_num_speculative_blocks,
-)
-from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
-    get_replayssm_align_block_size,
 )
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -22,7 +31,6 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
 )
-from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import (
     NULL_BLOCK_ID,
     compute_causal_conv1d_metadata,
@@ -61,34 +69,16 @@ class BaseMambaAttentionMetadata:
     # The following tensor is only used for prefix caching
     seq_lens: torch.Tensor
 
-    # cu_chunk_seqlen_p is a tensor of shape (nchunks+1,) that contains, for
-    # each chunk, its offsets into the varlen sequence dimension. It is defined
-    # such that the i-th chunk contains tokens from cu_chunk_seqlen_p[i] to
-    # cu_chunk_seqlen_p[i+1].
-    cu_chunk_seqlen_p: torch.Tensor | None = None
-    # last_chunk_indices_p is a tensor of shape (batch,) that contains the
-    # index of the last chunk for every sequence in the (prefill) batch.
-    last_chunk_indices_p: torch.Tensor | None = None
-
     # The following attributes are for triton implementation of causal_conv1d
     nums_dict: dict | None = None
     batch_ptr: torch.Tensor | None = None
     token_chunk_offset_ptr: torch.Tensor | None = None
-    # ReplaySSM standard decode — Triton: per-row ring cursor and flush flag,
-    # plus (decode_rows, ngroups, replayssm_buffer_len) fp32 scratch for
-    # precomputed B·C products. The first layer of each cache group fills the
-    # cursor and flag on the GPU from per-slot ring counters (see
-    # plan_replayssm_decode); prefix caching also reads the rows' sequence lengths.
-    # All None when use_replayssm is disabled or ReplaySSM trackers are used.
-    write_pos_d: torch.Tensor | None = None
-    is_flush_d: torch.Tensor | None = None
-    bc_pre_scratch: torch.Tensor | None = None
-    replayssm_seq_lens_d: torch.Tensor | None = None
-    replayssm_align_block_size: int = 0
-    # ReplaySSM — FlashInfer checkpointing_ssu two-kernel scratch.
-    replayssm_scratch: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-    # Contiguous cache-slot indices shared by all ReplaySSM tracker layers.
-    replayssm_state_indices_d: torch.Tensor | None = None
+    # The prefills as the layers' conv1d prefill kernel reads them.
+    conv1d_prefill: Conv1dPrefillMetadata | None = None
+    # The decode rows as the layers' SSU kernel reads them.
+    ssu_decode: SSUDecodeMetadata | None = None
+    # The decode rows as the layers' conv1d decode kernel reads them.
+    conv1d_decode: Conv1dDecodeMetadata | None = None
 
 
 class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
@@ -117,19 +107,6 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
         self.compilation_config = vllm_config.compilation_config
         self.num_spec_tokens: int = vllm_config.num_speculative_tokens
         self.use_spec_decode = self.num_spec_tokens > 0
-        # Of the layers built on this builder only Mamba2 decodes through
-        # ReplaySSM; e.g. Qwen4Exp's PLE short conv sits next to its GDN layers.
-        self.use_replayssm = (
-            vllm_config.cache_config.use_replayssm
-            and kv_cache_spec.mamba_type == MambaAttentionBackendEnum.MAMBA2
-        )
-        self.replayssm_buffer_len = vllm_config.cache_config.replayssm_buffer_len
-        self.use_flashinfer_replayssm = (
-            self.use_replayssm and vllm_config.use_flashinfer_replayssm
-        )
-        self.use_replayssm_trackers = (
-            self.use_replayssm and vllm_config.use_replayssm_trackers
-        )
 
         scheduler_config = vllm_config.scheduler_config
         self.decode_cudagraph_max_bs: int = scheduler_config.max_num_seqs
@@ -153,56 +130,29 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
                 dtype=torch.int32,
                 device=device,
             )
-        self.decode_bc_pre_scratch: torch.Tensor | None = None
-        self.decode_replayssm_scratch: (
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
-        ) = None
-        self.decode_replayssm_state_indices_d: torch.Tensor | None = None
-        # ReplaySSM CUDA-graph buffers for the selected backend.
-        if self.use_replayssm and not self.use_replayssm_trackers:
-            # Filled on the GPU each step by plan_replayssm_decode; persistent
-            # so full CUDA graphs keep reading the same addresses.
-            bc_scratch_bs = max(
-                self.decode_cudagraph_max_bs, scheduler_config.max_num_seqs
+        # The kernels the layers selected; a cache group's layers share them.
+        layers = get_layers_from_vllm_config(
+            vllm_config,
+            MambaBase,  # type: ignore[type-abstract]
+            layer_names,
+        ).values()
+        self.ssu_kernel = group_kernel([layer.ssu_kernel for layer in layers])
+        self.conv_prefill_kernel = group_kernel(
+            [layer.conv_prefill_kernel for layer in layers]
+        )
+        self.conv_decode_kernel = group_kernel(
+            [layer.conv_decode_kernel for layer in layers]
+        )
+        # The decode kernels' persistent buffers, which they slice each step.
+        self.ssu_buffers: SSUBuffers | None = None
+        if self.ssu_kernel is not None:
+            self.ssu_buffers = self.ssu_kernel.allocate_buffers(
+                vllm_config, kv_cache_spec, self.decode_cudagraph_max_bs, device
             )
-            self.decode_write_pos_d: torch.Tensor = torch.zeros(
-                (bc_scratch_bs,), dtype=torch.int32, device=device
-            )
-            self.decode_is_flush_d: torch.Tensor = torch.zeros(
-                (bc_scratch_bs,), dtype=torch.int8, device=device
-            )
-            # B_cache shape = (ngroups, replayssm_buffer_len, dstate); the page
-            # layout is (conv_state, ssm_state, x_cache, B_cache, dt_cache).
-            bc_ngroups = kv_cache_spec.shapes[3][0]
-            self.decode_bc_pre_scratch = torch.empty(
-                (
-                    bc_scratch_bs,
-                    bc_ngroups,
-                    self.replayssm_buffer_len,
-                ),
-                dtype=torch.float32,
-                device=device,
-            )
-        elif self.use_replayssm_trackers:
-            if self.use_flashinfer_replayssm:
-                from flashinfer.mamba.checkpointing_ssu import (
-                    allocate_checkpointing_ssu_scratch,
-                )
-
-                nheads = kv_cache_spec.shapes[2][0]
-                self.decode_replayssm_scratch = allocate_checkpointing_ssu_scratch(
-                    batch_size=scheduler_config.max_num_seqs,
-                    num_heads=nheads,
-                    num_predicted_tokens=1 + self.num_spec_tokens,
-                    max_window=self.replayssm_buffer_len,
-                    dtype=vllm_config.model_config.dtype,
-                    device=device,
-                )
-            # Full CUDA graphs retain capture-time tensor addresses. Keep the
-            # contiguous first-column view used by ReplaySSM in a persistent
-            # buffer and refresh its contents before each replay.
-            self.decode_replayssm_state_indices_d = torch.empty(
-                (self.decode_cudagraph_max_bs,), dtype=torch.int32, device=device
+        self.conv_decode_buffers: torch.Tensor | None = None
+        if self.conv_decode_kernel is not None:
+            self.conv_decode_buffers = self.conv_decode_kernel.allocate_buffers(
+                vllm_config, kv_cache_spec, self.decode_cudagraph_max_bs, device
             )
 
         self._init_reorder_batch_threshold(1, self.use_spec_decode)
@@ -382,11 +332,12 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
         )
         return num_computed_tokens_p_cpu, query_start_loc_p_cpu
 
+    @staticmethod
     def _build_chunk_metadata_tensors(
-        self,
         chunk_size: int,
-        common: M,
-        common_attn_metadata: CommonAttentionMetadata,
+        num_computed_tokens_p_cpu: torch.Tensor,
+        query_start_loc_p_cpu: torch.Tensor,
+        device: torch.device,
         checkpoint_offsets_p: list[int] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Compute chunk metadata and return as device tensors.
@@ -395,26 +346,16 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
         it has one entry per prefill row, holding the logical chunk that ends
         on the checkpoint, and 0 for rows that decline.
         """
-        num_prefills = common.num_prefills
-
-        num_computed_tokens_p_cpu, query_start_loc_p_cpu = self._prefill_cpu_metadata(
-            common_attn_metadata,
-            common.num_reqs,
-            num_prefills,
-            common.num_decode_tokens,
-        )
-
         cu_chunk_seqlen, seq_idx, last_chunk_indices, ckpt_idxs = (
-            self._compute_chunk_metadata(
+            BaseMambaAttentionMetadataBuilder._compute_chunk_metadata(
                 chunk_size,
-                num_prefills,
+                query_start_loc_p_cpu.numel() - 1,
                 num_computed_tokens_p_cpu,
                 query_start_loc_p_cpu,
                 checkpoint_offsets_p,
             )
         )
 
-        device = common_attn_metadata.query_start_loc.device
         # Build on pinned CPU and upload non-blocking to avoid the synchronous
         # H2D copy that `torch.as_tensor(list, device=cuda)` would force.
         cu_chunk_seqlen_p = async_tensor_h2d(
@@ -506,12 +447,6 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
         query_start_loc_p = None
         query_start_loc_d = None
 
-        # for causal_conv1d
-        nums_dict, batch_ptr, token_chunk_offset_ptr = None, None, None
-        write_pos_d = None
-        is_flush_d = None
-        replayssm_scratch = None
-
         state_indices_tensor = getattr(self, "mamba_aligned_state_indices", None)
         if state_indices_tensor is None:
             state_indices_tensor = mamba_get_block_table_tensor(
@@ -555,48 +490,6 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
                 num_computed_tokens[num_reqs - num_prefills : num_reqs] > 0
             )
 
-            if self.needs_causal_conv1d_metadata:
-                query_start_loc_p_cpu = (
-                    common_attn_metadata.query_start_loc_cpu[-num_prefills - 1 :]
-                    - num_decode_tokens
-                )
-                nums_dict, batch_ptr, token_chunk_offset_ptr = (
-                    compute_causal_conv1d_metadata(
-                        query_start_loc_p_cpu,
-                        device=common_attn_metadata.query_start_loc.device,
-                    )
-                )
-
-        replayssm_seq_lens_d = None
-        replayssm_align_block_size = 0
-        if self.use_replayssm and not self.use_replayssm_trackers and num_decodes > 0:
-            write_pos_d = self.decode_write_pos_d[:num_decodes]
-            is_flush_d = self.decode_is_flush_d[:num_decodes]
-            cache_config = self.vllm_config.cache_config
-            if cache_config.enable_prefix_caching:
-                # All rows, so a padded full-CUDA-graph batch can reuse it.
-                replayssm_seq_lens_d = common_attn_metadata.seq_lens[:num_reqs]
-                replayssm_align_block_size = get_replayssm_align_block_size(
-                    cache_config, self.kv_cache_spec.block_size
-                )
-
-        if self.use_flashinfer_replayssm and num_decodes > 0:
-            assert self.decode_replayssm_scratch is not None
-            cb_scaled, cumAdt_vec, cb_old = self.decode_replayssm_scratch
-            replayssm_scratch = (
-                cb_scaled[:num_decodes],
-                cumAdt_vec[:num_decodes],
-                cb_old[:num_decodes],
-            )
-
-        bc_pre_scratch = None
-        if (
-            self.use_replayssm
-            and self.decode_bc_pre_scratch is not None
-            and num_decodes > 0
-        ):
-            bc_pre_scratch = self.decode_bc_pre_scratch[:num_decodes]
-
         metadata = self.metadata_cls(
             num_prefills=num_prefills,
             num_prefill_tokens=num_prefill_tokens,
@@ -606,20 +499,39 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
             has_initial_states_p=has_initial_states_p,
             state_indices_tensor_p=state_indices_tensor_p,
             state_indices_tensor_d=state_indices_tensor_d,
-            write_pos_d=write_pos_d,
-            is_flush_d=is_flush_d,
-            bc_pre_scratch=bc_pre_scratch,
-            replayssm_seq_lens_d=replayssm_seq_lens_d,
-            replayssm_align_block_size=replayssm_align_block_size,
-            replayssm_scratch=replayssm_scratch,
             num_accepted_tokens=num_accepted_tokens,
             query_start_loc_d=query_start_loc_d,
             num_reqs=num_reqs,
             seq_lens=common_attn_metadata.seq_lens,
-            nums_dict=nums_dict,
-            batch_ptr=batch_ptr,
-            token_chunk_offset_ptr=token_chunk_offset_ptr,
         )
+        if num_prefills > 0:
+            query_start_loc_p_cpu = (
+                common_attn_metadata.query_start_loc_cpu[-num_prefills - 1 :]
+                - num_decode_tokens
+            )
+            if self.conv_prefill_kernel is not None:
+                assert query_start_loc_p is not None
+                assert has_initial_states_p is not None
+                metadata.conv1d_prefill = self.conv_prefill_kernel.prepare_metadata(
+                    query_start_loc_p,
+                    query_start_loc_p_cpu,
+                    state_indices_tensor_p,
+                    has_initial_states_p,
+                )
+            elif self.needs_causal_conv1d_metadata:
+                # ShortConv calls the conv op directly.
+                nums_dict, batch_ptr, token_chunk_offset_ptr = (
+                    compute_causal_conv1d_metadata(
+                        query_start_loc_p_cpu,
+                        device=common_attn_metadata.query_start_loc.device,
+                    )
+                )
+                metadata = replace(
+                    metadata,
+                    nums_dict=nums_dict,
+                    batch_ptr=batch_ptr,
+                    token_chunk_offset_ptr=token_chunk_offset_ptr,
+                )
 
         return self._update_metadata_for_cudagraph_capture(metadata)
 
@@ -633,17 +545,14 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
         state_indices_tensor_d = metadata.state_indices_tensor_d
         query_start_loc_d = metadata.query_start_loc_d
         num_accepted_tokens = metadata.num_accepted_tokens
-        write_pos_d = metadata.write_pos_d
-        is_flush_d = metadata.is_flush_d
-        bc_pre_scratch = metadata.bc_pre_scratch
-        replayssm_scratch = metadata.replayssm_scratch
-        replayssm_state_indices_d = None
-        if (
+        num_decode_rows = metadata.num_decodes
+        padded = (
             metadata.num_prefills == 0
             and metadata.num_decodes <= self.decode_cudagraph_max_bs
             and self.compilation_config.cudagraph_mode.has_full_cudagraphs()
-        ):
-            padded_bs = metadata.num_reqs
+        )
+        if padded:
+            padded_bs = num_decode_rows = metadata.num_reqs
             assert state_indices_tensor_d is not None
             if (
                 self.state_indices_tensor_d.data_ptr()
@@ -670,48 +579,55 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
                     1  # pad with 1st slot index
                 )
 
-            if self.use_replayssm and not self.use_replayssm_trackers:
-                # Planned on the GPU inside the graph; padded rows have
-                # NULL_BLOCK_ID slots and are planned as no-ops.
-                write_pos_d = self.decode_write_pos_d[:padded_bs]
-                is_flush_d = self.decode_is_flush_d[:padded_bs]
-
-                if self.decode_bc_pre_scratch is not None:
-                    bc_pre_scratch = self.decode_bc_pre_scratch[:padded_bs]
-            elif self.use_replayssm_trackers:
-                if self.decode_replayssm_scratch is not None:
-                    cb_scaled, cumAdt_vec, cb_old = self.decode_replayssm_scratch
-                    replayssm_scratch = (
-                        cb_scaled[:padded_bs],
-                        cumAdt_vec[:padded_bs],
-                        cb_old[:padded_bs],
-                    )
-                assert self.decode_replayssm_state_indices_d is not None
-                self.decode_replayssm_state_indices_d[:padded_bs].copy_(
-                    state_indices_tensor_d[:, 0], non_blocking=True
+        ssu_decode = metadata.ssu_decode
+        if self.ssu_kernel is not None and num_decode_rows > 0:
+            assert state_indices_tensor_d is not None
+            seq_lens = metadata.seq_lens[:num_decode_rows]
+            # From update_block_table: the source group's rows, this group's slots.
+            ssu_decode = (
+                self.ssu_kernel.prepare_metadata(
+                    self.ssu_buffers,
+                    state_indices_tensor_d,
+                    query_start_loc_d,
+                    num_accepted_tokens,
+                    seq_lens,
+                    padded,
                 )
-                replayssm_state_indices_d = self.decode_replayssm_state_indices_d[
-                    :padded_bs
-                ]
-
-        if (
-            self.use_replayssm_trackers
-            and state_indices_tensor_d is not None
-            and replayssm_state_indices_d is None
-        ):
-            replayssm_state_indices_d = state_indices_tensor_d[:, 0].contiguous()
-
-        return replace(
+                if ssu_decode is None
+                else self.ssu_kernel.with_state_indices(
+                    ssu_decode,
+                    self.ssu_buffers,
+                    state_indices_tensor_d,
+                    seq_lens,
+                    padded,
+                )
+            )
+        metadata = replace(
             metadata,
             state_indices_tensor_d=state_indices_tensor_d,
             query_start_loc_d=query_start_loc_d,
             num_accepted_tokens=num_accepted_tokens,
-            write_pos_d=write_pos_d,
-            is_flush_d=is_flush_d,
-            bc_pre_scratch=bc_pre_scratch,
-            replayssm_scratch=replayssm_scratch,
-            replayssm_state_indices_d=replayssm_state_indices_d,
+            ssu_decode=ssu_decode,
         )
+        if self.conv_decode_kernel is not None and num_decode_rows > 0:
+            assert state_indices_tensor_d is not None
+            slots = state_indices_tensor_d[:, 0]
+            source = metadata.conv1d_decode
+            # From update_block_table: the source group's rows, this group's slots.
+            metadata.conv1d_decode = (
+                self.conv_decode_kernel.prepare_metadata(
+                    self.conv_decode_buffers,
+                    slots,
+                    query_start_loc_d,
+                    num_accepted_tokens,
+                    padded,
+                )
+                if source is None
+                else self.conv_decode_kernel.with_state_indices(
+                    source, self.conv_decode_buffers, slots, padded
+                )
+            )
+        return metadata
 
     def update_block_table(
         self,
@@ -748,10 +664,17 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
         state_indices_tensor_d = state_indices_tensor_d[:, : 1 + self.num_spec_tokens]
         state_indices_tensor_p = state_indices_tensor_p[:, 0]
 
+        conv1d_prefill = metadata.conv1d_prefill
+        if conv1d_prefill is not None:
+            assert self.conv_prefill_kernel is not None
+            conv1d_prefill = self.conv_prefill_kernel.with_state_indices(
+                conv1d_prefill, state_indices_tensor_p
+            )
         new_metadata = replace(
             metadata,
             state_indices_tensor_d=state_indices_tensor_d,
             state_indices_tensor_p=state_indices_tensor_p,
+            conv1d_prefill=conv1d_prefill,
         )
 
         return self._update_metadata_for_cudagraph_capture(new_metadata)
