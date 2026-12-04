@@ -626,7 +626,7 @@ class XPUPlatformBase(Platform):
         return torch.float8_e4m3fn
 
     @classmethod
-    def is_data_center_gpu(cls) -> bool:
+    def is_data_center_gpu(cls) -> bool:  # unref: ignore[unused-method]
         device_name = cls.get_device_name().lower()
         return device_name.count("data center gpu") > 0
 
