@@ -556,7 +556,8 @@ def scratch_layout(S, world=W):
             ("smid", S * HID * 4),  # stream after the attention residual (fp32 plain)
             ("ssa1", (S * BLOCKS + S) * 8),
             ("ssa2", (S * BLOCKS + S) * 8),
-            ("xn", S * HID * 2),  # next layer's attention input (bf16 plain)
+            # QKV's folded inputs (bf16 plain): P = w_in a and Q = w_in b z (stage G)
+            ("xn", S * HID * 2),
             ("xnf", BLOCKS * 8),
             # AB: 4 partials [t][CTA][4], then (r1, r2)[t]
             ("ssa4", (4 * S * BLOCKS + 2 * S) * 8),
@@ -565,6 +566,7 @@ def scratch_layout(S, world=W):
             ("qx", 32 * 8 * NQT * 16 * S * 8),
             # q / k / v rows (tagged bf16 pairs)
             ("qkv", S * (QKV_ROWS // 2) * 8),
+            ("xn2", S * HID * 2),
         ]
     )
 
@@ -1733,54 +1735,62 @@ def build(key: Build):
         red,
         pbase=None,
         pcm=CM_DEV,
+        part=0,
     ):
         """One round for two norms of a token. Every CTA put 4 partials of token t at
         ((t * BLOCKS + CTA) * 4 + j): P1 = sum o^2, P2 = sum (a s)^2, P3 = sum (a s)(b o),
         P4 = sum (b o)^2 for s' = a s + b (o r1). Reducer CTA 255 - t sums the 256 CTAs in a
         fixed order: r1 = rsqrt(P1 / HID + eps1), r2 = rsqrt((P2 + 2 r1 P3 + r1^2 P4) / HID + eps2)
-        (r2 from the unrounded o r1). rs_out[t] = r1, rs_out[S + t] = r2 on every CTA."""
+        (r2 from the unrounded o r1). rs_out[t] = r1, rs_out[S + t] = r2 on every CTA.
+        part 1 / 2: only the reduction / only the read of (r1, r2) (the G -> QKV fold
+        runs QKV's MFMAs in between)."""
         rbase = scratch + fx.Int64(lay[region][0])
         # stage AB: the partials come from the own peer buffer (the block owners)
         prb = rbase if pbase is None else pbase
-        tred = bid >= BLOCKS - S
-        if tred:
-            t = BLOCKS - 1 - bid
-            va = fx.Float32(0.0)
-            vb = fx.Float32(0.0)
-            if tid < 2 * BLOCKS:
-                got = mb_poll(
+        if const_expr(part != 2):  # the reducer CTAs' round
+            tred = bid >= BLOCKS - S
+            if tred:
+                t = BLOCKS - 1 - bid
+                va = fx.Float32(0.0)
+                vb = fx.Float32(0.0)
+                if tid < 2 * BLOCKS:
+                    got = mb_poll(
+                        tag,
+                        health,
+                        [(prb, (t * BLOCKS + tid // 2) * 4 + 2 * (tid % 2), 2)],
+                        REGION_IDS[region],
+                        cm=pcm,
+                    )
+                    va = got[0][0].bitcast(fx.Float32)
+                    vb = got[0][1].bitcast(fx.Float32)
+                va = butterfly(va, (32, 16, 8, 4, 2))  # lanes of one parity: 32 CTAs
+                vb = butterfly(vb, (32, 16, 8, 4, 2))
+                if lane < 2:
+                    fx.ptr_store(va, red + (tid // 64) * 4 + 2 * lane)
+                    fx.ptr_store(vb, red + (tid // 64) * 4 + 2 * lane + 1)
+                gpu.barrier()
+                if tid == 0:
+                    p = [fx.Float32(0.0) for _ in range(4)]
+                    for w in range_constexpr(WAVES):
+                        for j in range_constexpr(4):
+                            p[j] = p[j] + fx.ptr_load(red + w * 4 + j)
+                    # red slot order: lane 0 -> (P1, P2), lane 1 -> (P3, P4)
+                    r1 = hw_rsq(p[0] * fx.Float32(1.0 / HID) + fx.Float32(eps1))
+                    q = p[1] + fx.Float32(2.0) * r1 * p[2] + r1 * r1 * p[3]
+                    r2 = hw_rsq(q * fx.Float32(1.0 / HID) + fx.Float32(eps2))
+                    mb_put(tag, rbase, 4 * S * BLOCKS + 2 * t, r1)
+                    mb_put(tag, rbase, 4 * S * BLOCKS + 2 * t + 1, r2)
+        if const_expr(part != 1):  # every CTA reads (r1, r2)
+            if tid < S:
+                got2 = mb_poll(
                     tag,
                     health,
-                    [(prb, (t * BLOCKS + tid // 2) * 4 + 2 * (tid % 2), 2)],
+                    [(rbase, 4 * S * BLOCKS + 2 * tid, 2)],
                     REGION_IDS[region],
-                    cm=pcm,
                 )
-                va = got[0][0].bitcast(fx.Float32)
-                vb = got[0][1].bitcast(fx.Float32)
-            va = butterfly(va, (32, 16, 8, 4, 2))  # lanes of one parity: 32 CTAs
-            vb = butterfly(vb, (32, 16, 8, 4, 2))
-            if lane < 2:
-                fx.ptr_store(va, red + (tid // 64) * 4 + 2 * lane)
-                fx.ptr_store(vb, red + (tid // 64) * 4 + 2 * lane + 1)
+                fx.ptr_store(got2[0][0].bitcast(fx.Float32), rs_out + tid)
+                fx.ptr_store(got2[0][1].bitcast(fx.Float32), rs_out + (S + tid))
             gpu.barrier()
-            if tid == 0:
-                p = [fx.Float32(0.0) for _ in range(4)]
-                for w in range_constexpr(WAVES):
-                    for j in range_constexpr(4):
-                        p[j] = p[j] + fx.ptr_load(red + w * 4 + j)
-                # red slot order: lane 0 -> (P1, P2), lane 1 -> (P3, P4)
-                r1 = hw_rsq(p[0] * fx.Float32(1.0 / HID) + fx.Float32(eps1))
-                q = p[1] + fx.Float32(2.0) * r1 * p[2] + r1 * r1 * p[3]
-                r2 = hw_rsq(q * fx.Float32(1.0 / HID) + fx.Float32(eps2))
-                mb_put(tag, rbase, 4 * S * BLOCKS + 2 * t, r1)
-                mb_put(tag, rbase, 4 * S * BLOCKS + 2 * t + 1, r2)
-        if tid < S:
-            got2 = mb_poll(
-                tag, health, [(rbase, 4 * S * BLOCKS + 2 * tid, 2)], REGION_IDS[region]
-            )
-            fx.ptr_store(got2[0][0].bitcast(fx.Float32), rs_out + tid)
-            fx.ptr_store(got2[0][1].bitcast(fx.Float32), rs_out + (S + tid))
-        gpu.barrier()
 
     def put4(tag, scratch, region, tt, bid, q1, q2, q3, q4):
         base = scratch + fx.Int64(lay[region][0])
@@ -1802,23 +1812,14 @@ def build(key: Build):
             cache_modifier=CM_DEV,
         )
 
+    # G -> QKV norm fold. xn = bf16(bf16(s r2) w_in) with s = a + b bf16(z r1) is linear in
+    # the token scalars r1, r2 (roundings aside), so G publishes P = bf16(w_in a) and
+    # Q = bf16(w_in b z) before the norm round, QKV runs its MFMAs on both and combines
+    # r2 (accP + r1 accQ) when the round lands. The residual stream and xn_out keep the
+    # unfolded arithmetic.
     @traced
-    def stage_g(
-        peer,
-        scratch,
-        stream_in,
-        w_pff,
-        alpha,
-        beta,
-        w_in,
-        stream_out,
-        xn_out,
-        tag,
-        health,
-        tid,
-        bid,
-        lane,
-        rsl,
+    def stage_g_f1(
+        peer, scratch, w_pff, alpha, beta, w_in, tag, health, tid, bid, lane
     ):
         tid = fresh(tid)  # no cross-stage CSE of tid-derived offsets (S=16 spills)
         par = tag_par(tag)
@@ -1861,19 +1862,32 @@ def build(key: Build):
         q4 = butterfly(b0 * b0 + b1 * b1, (1, 2, 4, 8))
         if live & (pp == 0):
             put4(tag, scratch, "ssg4", tt, bid, q1, q2, q3, q4)
-        tok_rstd2(
-            scratch,
-            "ssg4",
-            tag,
-            health,
-            tid,
-            lane,
-            rsl,
-            POST_EPS,
-            PRE_EPS,
-            bid,
-            rsl + 2 * S,
-        )
+        if live:
+            pw = bf16_pair(a0 * bf_lo(wi), a1 * bf_hi(wi))
+            qw = bf16_pair(b0 * bf_lo(wi), b1 * bf_hi(wi))
+            for region, w in (("xn", pw), ("xn2", qw)):
+                bo.buffer_store(
+                    w,
+                    rsrc(scratch + fx.Int64(lay[region][0])),
+                    (tt * HID + c) // 2,
+                    cache_modifier=CM_DEV,
+                )
+        rocdl.s_waitcnt(vmcnt=0, expcnt=0, lgkmcnt=0)
+        gpu.barrier()
+        if tid == 0:
+            mb_put(tag, scratch + fx.Int64(lay["xnf"][0]), bid, fx.Int32(1))
+        return z0, z1, a0, a1
+
+    @traced
+    def stage_g_f2(beta, w_in, stream_out, xn_out, tid, bid, rsl, z0, z1, a0, a1):
+        """Stage G after the norm round: the residual stream and xn_out."""
+        tid = fresh(tid)
+        pp = tid % 16
+        tt = fx.min(tid // 16, S - 1)
+        live = tid < 16 * S
+        c = bid * 32 + 2 * pp
+        be = ld_vec(beta, c, 2)
+        wi = ld_i32(w_in, c // 2)
         r1 = fx.ptr_load(rsl + tt)
         m0 = bf16_round(z0 * r1)
         m1 = bf16_round(z1 * r1)
@@ -1891,16 +1905,6 @@ def build(key: Build):
         if live:
             xw = bf16_pair((s0 * r2) * bf_lo(wi), (s1 * r2) * bf_hi(wi))
             bo.buffer_store(xw, rsrc(xn_out), (tt * HID + c) // 2)
-            bo.buffer_store(
-                xw,
-                rsrc(scratch + fx.Int64(lay["xn"][0])),
-                (tt * HID + c) // 2,
-                cache_modifier=CM_DEV,
-            )
-        rocdl.s_waitcnt(vmcnt=0, expcnt=0, lgkmcnt=0)
-        gpu.barrier()
-        if tid == 0:
-            mb_put(tag, scratch + fx.Int64(lay["xnf"][0]), bid, fx.Int32(1))
 
     # ------------------------------------------------------------ stage O: o-norm x gate, o_proj, push
     def o_loads(w_o, bid, lane, wave):
@@ -2242,8 +2246,53 @@ def build(key: Build):
                     )
 
     @traced
-    def stage_qkv8(
-        q_ops,
+    def stage_qkv8_f1(q_ops, scratch, tag, health, tid, bid, lane, wave):
+        """QKV half of the G -> QKV fold: poll xnf, load the P and Q K-eighths and run
+        both MFMA passes (the accumulators stay in registers across the norm round)."""
+        tid = fresh(tid)  # no cross-stage CSE of tid-derived offsets (S=16 spills)
+        lane = fresh(lane)
+        g = lane // 16
+        k8 = bid % 8
+        if tid < 32:
+            mb_poll(
+                tag,
+                health,
+                [(scratch + fx.Int64(lay["xnf"][0]), k8 * 32 + tid, 1)],
+                REGION_IDS["xnf"],
+            )
+        gpu.barrier()
+        t = fx.min(lane % 16, S - 1)
+        xp_, xq_ = [], []
+        for qq in range_constexpr(4):
+            if const_expr(F8):
+                kk = wave * KCH + kofs(g, qq)
+            else:
+                kk = wave * KCH + 8 * g + 32 * qq
+            o_ = (t * HID + k8 * XQ8 + kk) // 2
+            xp_.append(ld_vec(scratch + fx.Int64(lay["xn"][0]), o_, 4, CM_DEV))
+            xq_.append(ld_vec(scratch + fx.Int64(lay["xn2"][0]), o_, 4, CM_DEV))
+        rocdl.sched_barrier(0)  # keep the x loads issued here, before the MFMA loop
+        accp, accq = [], []
+        for n in range_constexpr(NQT):
+            ap_ = fx.Vector.filled(4, 0.0, fx.Float32)
+            aq_ = fx.Vector.filled(4, 0.0, fx.Float32)
+            for qq in range_constexpr(4):
+                if const_expr(F8):
+                    aop = f8_mma_operand(q_ops[n], qq, lane)
+                else:
+                    aop = q_ops[n][qq]
+                aop = aop.bitcast(fx.BFloat16)
+                ap_ = mfma_bf16(aop, xp_[qq].bitcast(fx.BFloat16), ap_)
+                aq_ = mfma_bf16(aop, xq_[qq].bitcast(fx.BFloat16), aq_)
+            accp.append(row_scale(ap_, q_ops[n], F8))
+            accq.append(row_scale(aq_, q_ops[n], F8))
+        return accp, accq
+
+    @traced
+    def stage_qkv8_f2(
+        accp,
+        accq,
+        rsl,
         scratch,
         q_out,
         g_out,
@@ -2260,49 +2309,22 @@ def build(key: Build):
         bid,
         lane,
         wave,
-        xl,
         red,
         own,
     ):
-        tid = fresh(tid)  # no cross-stage CSE of tid-derived offsets (S=16 spills)
+        """Combine r2 (accP + r1 accQ) per token (MFMA lane % 16 = token), then the
+        K-eighth reduction and the owners' finish."""
+        tid = fresh(tid)
         lane = fresh(lane)
-        g = lane // 16
         k8 = bid % 8
         gq = bid // 8
-        if tid < 32:
-            mb_poll(
-                tag,
-                health,
-                [(scratch + fx.Int64(lay["xnf"][0]), k8 * 32 + tid, 1)],
-                REGION_IDS["xnf"],
-            )
-        gpu.barrier()
-        t = fx.min(lane % 16, S - 1)
-        xb = []
-        for qq in range_constexpr(4):
-            if const_expr(F8):
-                kk = wave * KCH + kofs(g, qq)
-            else:
-                kk = wave * KCH + 8 * g + 32 * qq
-            xb.append(
-                ld_vec(
-                    scratch + fx.Int64(lay["xn"][0]),
-                    (t * HID + k8 * XQ8 + kk) // 2,
-                    4,
-                    CM_DEV,
-                )
-            )
-        rocdl.sched_barrier(0)  # keep the x loads issued here, before the MFMA loop
+        tq = fx.min(lane % 16, S - 1)
+        r1 = fx.ptr_load(rsl + tq)
+        r2 = fx.ptr_load(rsl + (S + tq))
         for n in range_constexpr(NQT):
-            acc = fx.Vector.filled(4, 0.0, fx.Float32)
-            for qq in range_constexpr(4):
-                b = xb[qq].bitcast(fx.BFloat16)
-                if const_expr(F8):
-                    aop = f8_mma_operand(q_ops[n], qq, lane)
-                else:
-                    aop = q_ops[n][qq]
-                acc = mfma_bf16(aop.bitcast(fx.BFloat16), b, acc)
-            acc = row_scale(acc, q_ops[n], F8)
+            acc = fx.Vector.from_elements(
+                [r2 * (accp[n][i] + r1 * accq[n][i]) for i in range(4)], fx.Float32
+            )
             fx.ptr_store(acc, red + ((wave * NQT + n) * 64 + lane) * 4)
         gpu.barrier()
         SO = S // 8  # tokens an owner (t = k8 + 8 j)
@@ -2676,26 +2698,45 @@ def build(key: Build):
             sf.red.ptr,
         )
         qo = q8_loads(w_qkvg, bid, lane, wave, 0, QPF)
-        stage_g(
-            own_peer,
+        rsl = rl.rs.ptr
+        gz = stage_g_f1(
+            own_peer, scratch, w_pff, alpha, beta, w_in, tag, health, tid, bid, lane
+        )
+        tok_rstd2(
             scratch,
-            0,
-            w_pff,
-            alpha,
-            beta,
-            w_in,
-            stream_out,
-            xn_out,
+            "ssg4",
             tag,
             health,
             tid,
-            bid,
             lane,
-            rl.rs.ptr,
+            rsl,
+            POST_EPS,
+            PRE_EPS,
+            bid,
+            rsl + 2 * S,
+            part=1,
         )
         qo = qo + q8_loads(w_qkvg, bid, lane, wave, QPF, NQT)
-        stage_qkv8(
-            qo,
+        accp, accq = stage_qkv8_f1(qo, scratch, tag, health, tid, bid, lane, wave)
+        tok_rstd2(
+            scratch,
+            "ssg4",
+            tag,
+            health,
+            tid,
+            lane,
+            rsl,
+            POST_EPS,
+            PRE_EPS,
+            bid,
+            rsl + 2 * S,
+            part=2,
+        )
+        stage_g_f2(beta, w_in, stream_out, xn_out, tid, bid, rsl, *gz)
+        stage_qkv8_f2(
+            accp,
+            accq,
+            rsl,
             scratch,
             q_out,
             g_out,
@@ -2712,7 +2753,6 @@ def build(key: Build):
             bid,
             lane,
             wave,
-            sq.xq.ptr,
             sq.red.ptr,
             sq.own.ptr,
         )
