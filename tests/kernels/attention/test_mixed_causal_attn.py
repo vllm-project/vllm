@@ -242,7 +242,6 @@ def test_flash_attn4_mixed_causal(
     _run_flash_attn_mixed_causal(
         flash_attn_varlen_func,
         4,
-        "cuda",
         seq_lens,
         per_seq_causal,
         num_heads,
@@ -255,7 +254,6 @@ def test_flash_attn4_mixed_causal(
 def _run_flash_attn_mixed_causal(
     flash_attn_varlen_func,
     fa_version: int,
-    device: str,
     seq_lens: list[tuple[int, int]],
     per_seq_causal: list[bool],
     num_heads: tuple[int, int],
@@ -264,6 +262,7 @@ def _run_flash_attn_mixed_causal(
     block_size: int,
 ):
     set_random_seed(42)
+    device = current_platform.device_type
 
     num_query_heads, num_kv_heads = num_heads
     assert len(seq_lens) == len(per_seq_causal)
@@ -369,7 +368,6 @@ def test_xpu_flash_attn2_mixed_causal(
     _run_flash_attn_mixed_causal(
         flash_attn_varlen_func,
         2,
-        "xpu",
         seq_lens,
         per_seq_causal,
         num_heads,
