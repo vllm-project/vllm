@@ -2,8 +2,8 @@ name: Trivy Container CVE Scan
 
 on:
   schedule:
-    # Daily at 08:00 UTC (after nightly release images are published ~06:00-07:00 UTC)
-    - cron: '0 8 * * *'
+    # Daily at 09:30 UTC (>2h buffer after nightly CUDA image push ~07:21 UTC)
+    - cron: '30 9 * * *'
   workflow_dispatch:
     inputs:
       image_ref:
@@ -37,6 +37,7 @@ jobs:
           IMAGE_REF: ${{ inputs.image_ref }}
         run: |
           python3 - <<'PY'
+          import hashlib
           import json
           import os
           import re
@@ -46,11 +47,18 @@ jobs:
               if any(ch.isspace() for ch in image_ref):
                   raise SystemExit(f"Invalid image_ref containing whitespace: {image_ref!r}")
               slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", image_ref).strip("-")[:48] or "custom"
+              raw_cat = re.sub(r"[^a-z0-9._-]+", "-", image_ref.lower()).strip("-._")
+              if not raw_cat:
+                  raw_cat = "image"
+              if len(raw_cat) > 64:
+                  digest = hashlib.sha256(image_ref.encode("utf-8")).hexdigest()[:8]
+                  raw_cat = f"{raw_cat[:55].rstrip('-._')}-{digest}"
+              category = f"trivy-custom-{raw_cat}"
               targets = [
                   {
                       "name": f"custom ({slug})",
                       "image": image_ref,
-                      "category": "trivy-custom",
+                      "category": category,
                   }
               ]
           else:
@@ -109,10 +117,11 @@ jobs:
           format: 'sarif'
           output: 'trivy-results.sarif'
           severity: 'CRITICAL,HIGH'
+          limit-severities-for-sarif: true
           ignore-unfixed: true
           exit-code: '0'
           timeout: '20m0s'
-          cache: 'false'
+          cache: 'true'
 
       - name: Upload Trivy SARIF results to GitHub Security
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
