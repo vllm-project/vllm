@@ -601,5 +601,71 @@ def test_distributed_packed_a2a_with_workspace_matches_reference():
     )
 
 
+def _distributed_chunked_a2a_worker(env: dict[str, str]) -> None:
+    update_environment_variables(env)
+    local_rank = int(env["LOCAL_RANK"])
+    torch.accelerator.set_device_index(local_rank)
+    dist.init_process_group(
+        backend="nccl",
+        init_method=env["DISTRIBUTED_INIT_METHOD"],
+        rank=local_rank,
+        world_size=int(env["WORLD_SIZE"]),
+    )
+    try:
+        from vllm.v1.attention.ops import dcp
+
+        rank, world_size = dist.get_rank(), dist.get_world_size()
+        B, h_per_rank, D = 101, 2, 32
+        device = f"cuda:{local_rank}"
+        generator = torch.Generator(device=device)
+        generator.manual_seed(1234 + rank)
+        cp_attn_out = torch.randn(
+            B,
+            world_size * h_per_rank,
+            D,
+            device=device,
+            dtype=torch.bfloat16,
+            generator=generator,
+        )
+        cp_attn_lse = torch.randn(
+            world_size * h_per_rank, B, device=device, generator=generator
+        ).t()
+        # Empty shards change within a chunk; rows from 98 on are padding.
+        query_start_loc = torch.tensor(
+            [0, 7, 40, 41, 90, 98], dtype=torch.int32, device=device
+        )
+        seq_lens = torch.tensor(
+            [3, 0, 9, 5 * (rank % 2), 2], dtype=torch.int32, device=device
+        )
+        group = _FakeCPGroup(world_size, dist.group.WORLD)
+
+        def reduce(return_lse: bool):
+            return dcp.dcp_a2a_lse_reduce(
+                cp_attn_out,
+                cp_attn_lse,
+                group,
+                return_lse=return_lse,
+                seq_lens=seq_lens,
+                query_start_loc=query_start_loc,
+            )
+
+        expected = (*reduce(True), reduce(False))
+        row_bytes = world_size * h_per_rank * (D + 2) * cp_attn_out.element_size()
+        dcp.DCP_A2A_CHUNK_BYTES = 16 * row_bytes
+        assert 2 * dcp._dcp_a2a_chunk_rows(world_size, h_per_rank, D + 2, 2) < B
+        actual = (*reduce(True), reduce(False))
+        for a, e in zip(actual, expected):
+            torch.testing.assert_close(a, e, rtol=0, atol=0, equal_nan=True)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    torch.accelerator.device_count() < 4, reason="Need at least 4 GPUs."
+)
+def test_distributed_chunked_a2a_matches_unchunked():
+    _distributed_run(_distributed_chunked_a2a_worker, world_size=4, extra_env={})
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
