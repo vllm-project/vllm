@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""VLLM_DSA_REPLICATE_ATTN_MIN_TOKENS routes small steps head-sharded only where the
+"""VLLM_KNAPSACK_DSA_ATTN_MIN_TOKENS routes small steps head-sharded only where the
 sliced F.linear projections and the backend's head count are both valid."""
 
 from types import SimpleNamespace

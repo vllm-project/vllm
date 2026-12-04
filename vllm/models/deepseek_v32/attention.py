@@ -180,7 +180,7 @@ class DeepseekV32Attention(MLAAttention):
         tp_size = 1 if replicate else get_tensor_model_parallel_world_size()
         # Small steps can still run head-sharded on slices of the full weights.
         self.replicate = replicate
-        self.tp_min_tokens = envs.VLLM_DSA_REPLICATE_ATTN_MIN_TOKENS if replicate else 0
+        self.tp_min_tokens = envs.VLLM_KNAPSACK_DSA_ATTN_MIN_TOKENS if replicate else 0
         self.tp_heads = num_heads // get_tensor_model_parallel_world_size()
         self.tp_rank = get_tensor_model_parallel_rank()
         assert num_heads % tp_size == 0
@@ -268,7 +268,7 @@ class DeepseekV32Attention(MLAAttention):
         if self.tp_min_tokens and getattr(self.impl, "masked_mha_available", False):
             # The masked-MHA path projects KV for all heads; keep it replicated.
             logger.warning_once(
-                "VLLM_DSA_REPLICATE_ATTN_MIN_TOKENS is ignored with masked MHA."
+                "VLLM_KNAPSACK_DSA_ATTN_MIN_TOKENS is ignored with masked MHA."
             )
             self.tp_min_tokens = 0
 
@@ -348,7 +348,7 @@ class DeepseekV32Attention(MLAAttention):
             blockers = tp_routing_blockers(self.impl, (self.q_b_proj, self.o_proj))
             if blockers:
                 logger.warning_once(
-                    "VLLM_DSA_REPLICATE_ATTN_MIN_TOKENS is ignored with %s.",
+                    "VLLM_KNAPSACK_DSA_ATTN_MIN_TOKENS is ignored with %s.",
                     "; ".join(blockers),
                 )
                 self.tp_min_tokens = 0

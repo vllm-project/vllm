@@ -231,8 +231,8 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: bool = False
     VLLM_KIMI_K3_GEMM_AR: bool = True
     VLLM_ENABLE_GEMM_RS: bool = False
-    VLLM_DSA_REPLICATE_ATTN: bool = False
-    VLLM_DSA_REPLICATE_ATTN_MIN_TOKENS: int = 0
+    VLLM_KNAPSACK_DSA_ATTN: bool = False
+    VLLM_KNAPSACK_DSA_ATTN_MIN_TOKENS: int = 0
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = True
     VLLM_USE_FLASHINFER_MOE_INT4: bool = False
     VLLM_USE_LOCALITY_DOMAINS: bool = False
@@ -1793,13 +1793,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Experimental: DSA models (DeepSeek-V3.2, GLM-5.x) keep every sparse-MLA
     # layer whole on each TP rank (no attention all-reduce); MoE/MLP stay
     # tensor-parallel. For TP over slow links.
-    "VLLM_DSA_REPLICATE_ATTN": lambda: bool(
-        int(os.getenv("VLLM_DSA_REPLICATE_ATTN", "0"))
+    "VLLM_KNAPSACK_DSA_ATTN": lambda: bool(
+        int(os.getenv("VLLM_KNAPSACK_DSA_ATTN", "0"))
     ),
-    # With VLLM_DSA_REPLICATE_ATTN, steps with fewer tokens than this run the
+    # With VLLM_KNAPSACK_DSA_ATTN, steps with fewer tokens than this run the
     # attention head-sharded on slices of the replicated weights, then all-reduce.
-    "VLLM_DSA_REPLICATE_ATTN_MIN_TOKENS": lambda: int(
-        os.getenv("VLLM_DSA_REPLICATE_ATTN_MIN_TOKENS", "0")
+    "VLLM_KNAPSACK_DSA_ATTN_MIN_TOKENS": lambda: int(
+        os.getenv("VLLM_KNAPSACK_DSA_ATTN_MIN_TOKENS", "0")
     ),
     # Allow use of FlashInfer FP8 block-scale GEMM for linear layers.
     # This uses TensorRT-LLM kernels and requires SM90+ (Hopper).

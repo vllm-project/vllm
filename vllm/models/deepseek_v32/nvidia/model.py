@@ -78,7 +78,7 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
         self.layer_idx = layer_idx
         self.use_mha = False
         self.use_sequence_parallel = parallel_config.use_sequence_parallel_moe
-        self.replicate_attn = envs.VLLM_DSA_REPLICATE_ATTN
+        self.replicate_attn = envs.VLLM_KNAPSACK_DSA_ATTN
         if self.replicate_attn:
             # Nothing re-syncs ranks after a replicated block: autotune must agree.
             from vllm.triton_utils.tp_synced_autotune import install
@@ -91,7 +91,7 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
                 require_deterministic_sparse_topk,
             )
 
-            require_deterministic_sparse_topk("VLLM_DSA_REPLICATE_ATTN")
+            require_deterministic_sparse_topk("VLLM_KNAPSACK_DSA_ATTN")
         if self.replicate_attn and (
             parallel_config.use_sequence_parallel_moe
             or parallel_config.enable_expert_parallel
@@ -99,7 +99,7 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
             or parallel_config.prefill_context_parallel_size > 1
         ):
             raise NotImplementedError(
-                "VLLM_DSA_REPLICATE_ATTN is not supported with expert parallelism, "
+                "VLLM_KNAPSACK_DSA_ATTN is not supported with expert parallelism, "
                 "sequence-parallel MoE or decode/prefill context parallelism."
             )
 
