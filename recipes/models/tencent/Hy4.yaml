@@ -5,11 +5,12 @@ meta:
   provider: "Hunyuan (Tencent)"
   description: "Tencent HY4 flagship multimodal MoE — 774B total / 49B active, 1M context, hy_v4 tool and reasoning parsers, DFly2 speculative decoding"
   date_added: 2026-11-20
-  date_updated: 2026-11-25
+  date_updated: 2026-12-04
   tasks:
     - text
     - multimodal
   related_recipes:
+    - "Inferact/Hy4-MXFP4"
     - "tencent/Hy4-flash"
     - "tencent/Hy4-preview"
   # The hardware the recipe was evaluated on (8x B300, TP8).
@@ -119,6 +120,9 @@ guide: |
   - [HY4 FP8](https://huggingface.co/tencent/Hy4-FP8) — the default variant,
     and the checkpoint the model card serves
   - [HY4 BF16](https://huggingface.co/tencent/Hy4) — the BF16 variant
+
+  Inferact's [HY4 MXFP4 recipe](/Inferact/Hy4-MXFP4) covers the
+  mixed-precision checkpoint and its expert-parallel configurations.
 
   The language backbone has 770B parameters, 49B of them active per token,
   across 78 layers. The first layer has a dense FFN; the other 77 use 256
