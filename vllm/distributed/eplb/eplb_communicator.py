@@ -107,8 +107,8 @@ class EplbCommunicator(ABC):
 
     @property
     def needs_profile_buffer_reservation(self) -> bool:
-        """Whether the profile path must run a dummy collective operation to reserve
-        communication buffers."""
+        """Whether the profile path must warm up per-peer P2P transfers to
+        reserve communication buffers."""
         return True
 
     def set_stream(self, stream: torch.Stream | None) -> None:
