@@ -33,6 +33,7 @@ fn client_config(handshake_address: String, engine_count: usize) -> EngineCoreCl
         client_index: 0,
         engine_stats_enabled: true,
         enable_fault_tolerance: false,
+        assign_kv_event_addresses: false,
     }
 }
 
