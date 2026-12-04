@@ -1088,9 +1088,10 @@ def test_compiled_once_traces_the_launcher_once() -> None:
 
 @requires_gfx950
 @pytest.mark.parametrize("case", ["random", "ties", "nan"])
-def test_register_top8_matches_radix_top8(case) -> None:
-    """HA's register top-8 (`route_token_reg`) gives the ids, rank order and
-    weights of the radix top-8 it replaced (`route_token`, still K3's)."""
+def test_register_top8_matches_the_reference_top8(case) -> None:
+    """The kernels' register top-8 (`route_token_reg`) picks the experts of
+    the eight highest sigmoid + bias scores in rank order (ties to the lower
+    expert id, NaN scores last) and renormalizes their sigmoid weights."""
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from aiter.ops.flydsl.kernels import buffer_ops as bo
@@ -1154,8 +1155,13 @@ def test_register_top8_matches_radix_top8(case) -> None:
         logits[torch.rand(N, E, device="cuda", generator=g) < 0.3] = float("nan")
         logits[: N // 4, 3:] = float("nan")
     ids, weights = build(k3.route_token_reg)(logits, bias)
-    want_ids, want_weights = build(k3.route_token)(logits, bias)
-    assert torch.equal(ids, want_ids)
+    sig = torch.sigmoid(logits)
+    key = (sig + bias).nan_to_num(nan=-3.0e38)
+    # a stable descending sort keeps equal scores in expert id order
+    want_ids = key.sort(dim=1, descending=True, stable=True).indices[:, :TOPK]
+    picked = sig.nan_to_num(nan=0.0).gather(1, want_ids)
+    want_weights = picked / (picked.sum(dim=1, keepdim=True) + k3.ROUTE_EPS)
+    assert torch.equal(ids, want_ids.to(torch.int32))
     torch.testing.assert_close(weights, want_weights)
 
 
