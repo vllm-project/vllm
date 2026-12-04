@@ -130,10 +130,11 @@ def _make_v32_predictor(
     return _bare_predictor(DeepseekV32MultiTokenPredictor, layers, vocab_size)
 
 
-MODELS = [
-    pytest.param((_make_v4_predictor, HC_MULT * HIDDEN_SIZE), id="dsv4"),
-    pytest.param((_make_v32_predictor, HIDDEN_SIZE), id="dsv32"),
-]
+parametrize_models = pytest.mark.parametrize(
+    ("make_predictor", "width"),
+    [(_make_v4_predictor, HC_MULT * HIDDEN_SIZE), (_make_v32_predictor, HIDDEN_SIZE)],
+    ids=["dsv4", "dsv32"],
+)
 
 
 def _hidden_states(num_tokens: int, seed: int, width: int) -> torch.Tensor:
@@ -155,10 +156,9 @@ def _assert_selects_max_logit(top: torch.Tensor, logits: torch.Tensor) -> None:
     assert torch.equal(selected, logits.max(dim=-1).values)
 
 
-@pytest.mark.parametrize("model", MODELS)
-def test_get_top_tokens_matches_full_argmax(default_vllm_config, model):
+@parametrize_models
+def test_get_top_tokens_matches_full_argmax(default_vllm_config, make_predictor, width):
     """Same draft token as the path taken when the reduction is off."""
-    make_predictor, width = model
     predictor = make_predictor(vocab_size=512)
 
     for num_tokens in (1, 16, 128):
@@ -171,10 +171,9 @@ def test_get_top_tokens_matches_full_argmax(default_vllm_config, model):
         _assert_selects_max_logit(top, logits)
 
 
-@pytest.mark.parametrize("model", MODELS)
-def test_get_top_tokens_honors_padded_vocab(default_vllm_config, model):
+@parametrize_models
+def test_get_top_tokens_honors_padded_vocab(default_vllm_config, make_predictor, width):
     """Padding entries above `org_vocab_size` must never win the argmax."""
-    make_predictor, width = model
     vocab_size = 500
     predictor = make_predictor(vocab_size)
     head = predictor.layers[str(START_LAYER_IDX)].shared_head.head
@@ -188,10 +187,11 @@ def test_get_top_tokens_honors_padded_vocab(default_vllm_config, model):
     assert (top < vocab_size).all()
 
 
-@pytest.mark.parametrize("model", MODELS)
-def test_get_top_tokens_routes_to_the_step_s_head(default_vllm_config, model):
+@parametrize_models
+def test_get_top_tokens_routes_to_the_step_s_head(
+    default_vllm_config, make_predictor, width
+):
     """`spec_step_idx` selects the same head as `compute_logits`."""
-    make_predictor, width = model
     predictor = make_predictor(vocab_size=512, num_mtp_layers=2)
     hidden_states = _hidden_states(16, seed=17, width=width)
 
