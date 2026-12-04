@@ -216,14 +216,16 @@ class EncoderCacheManager:
         input_id: int,
         encoder_compute_budget: int,
         num_embeds_to_schedule: int,
+        *,
+        pending_evictions: list[tuple[str, int]] | None = None,
     ) -> bool:
         """Check if there's sufficient cache space for a multimodal input.
         If there is, return True and update EncoderCacheManager state.
 
         If there is not enough free space in `num_free_slots` but there is
         enough reclaimable space in `num_freeable_slots`, entries will be
-        evicted from `freeable` (their mm_hash appended to `freed`) until
-        enough space is available, and then this method returns True.
+        evicted from `freeable` until enough space is available, and then
+        this method returns True.
         Older entries are evicted first.
 
         Returns False only if the requested number of tokens exceeds both
@@ -236,6 +238,8 @@ class EncoderCacheManager:
                 computed when this method is invoked.
             num_embeds_to_schedule: Number of encoder embeddings already scheduled to be
                 allocated with cache space when this method is invoked.
+            pending_evictions: If provided, record evictions here so the caller
+                can commit or roll them back after trying to allocate KV blocks.
 
         Returns:
             True if there's enough capacity to hold the encoder output for this
@@ -262,17 +266,34 @@ class EncoderCacheManager:
         if num_embeds > self.num_freeable_slots:
             return False
 
-        # Not enough free slots but enough reclaimable slots
-        # NOTE: Eviction takes place here, but physical memory is not freed
-        # until model runner is notified by the scheduler output.
         while num_embeds > self.num_free_slots:
             mm_hash, num_free_embeds = self.freeable.popitem(last=False)
             del self.cached[mm_hash]
             del self.num_embeds_by_hash[mm_hash]
-            self.freed.append(mm_hash)
-            self._record_event(ECRemoved([mm_hash], MEDIUM_GPU))
             self.num_free_slots += num_free_embeds
+            if pending_evictions is None:
+                self._record_eviction(mm_hash)
+            else:
+                pending_evictions.append((mm_hash, num_free_embeds))
         return True
+
+    def _record_eviction(self, mm_hash: str) -> None:
+        self.freed.append(mm_hash)
+        self._record_event(ECRemoved([mm_hash], MEDIUM_GPU))
+
+    def commit_evictions(self, evictions: list[tuple[str, int]]) -> None:
+        """Report speculative evictions to the runner."""
+        for mm_hash, _ in evictions:
+            self._record_eviction(mm_hash)
+
+    def rollback_evictions(self, evictions: list[tuple[str, int]]) -> None:
+        """Restore freeable entries and their original FIFO order."""
+        for mm_hash, num_embeds in reversed(evictions):
+            self.freeable[mm_hash] = num_embeds
+            self.freeable.move_to_end(mm_hash, last=False)
+            self.cached[mm_hash] = set()
+            self.num_embeds_by_hash[mm_hash] = num_embeds
+            self.num_free_slots -= num_embeds
 
     def allocate(self, request: Request, input_id: int) -> None:
         """Allocate cache space for a multimodal input's encoder output.
@@ -491,6 +512,8 @@ class EncoderDecoderCacheManager(EncoderCacheManager):
         input_id: int,
         encoder_compute_budget: int,
         num_embeds_to_schedule: int,
+        *,
+        pending_evictions: list[tuple[str, int]] | None = None,
     ) -> bool:
         num_encoder_embeds = request.get_num_encoder_embeds(input_id)
         # Not enough compute budget

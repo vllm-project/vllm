@@ -7048,6 +7048,64 @@ def test_ec_connector_allocate_encoder_tokens_with_external_load(use_kv_connecto
     )
 
 
+@pytest.mark.parametrize("running", [False, True], ids=["waiting", "running"])
+def test_kv_rejected_external_hit_preserves_encoder_cache(tmp_path, running):
+    ec_config = ECTransferConfig(
+        ec_connector="ECExampleConnector",
+        ec_role="ec_consumer",
+        ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
+    )
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_seqs=2,
+        max_model_len=64,
+        max_num_batched_tokens=32,
+        long_prefill_token_threshold=16,
+        num_blocks=4 if running else 2,
+        block_size=16,
+        use_ec_connector=ec_config,
+    )
+    try:
+        scheduler.max_num_encoder_input_tokens = 1
+        manager = EncoderCacheManager(cache_size=2, enable_events=True)
+        scheduler.encoder_cache_manager = manager
+        image_offset = 16 if running else 0
+        warm, cold, external = create_requests(
+            num_requests=3,
+            num_tokens=image_offset + 4,
+            req_ids=["warm", "cold", "external"],
+            mm_hashes_list=[["warm"], ["cold"], ["external"]],
+            mm_positions=[
+                [PlaceholderRange(offset=image_offset, length=1)] for _ in range(3)
+            ],
+        )
+        manager.allocate(warm, 0)
+        manager.free(warm)
+        manager.take_events()
+
+        # A file is enough for the real connector's scheduler-side hit check.
+        external_dir = tmp_path / "external"
+        external_dir.mkdir()
+        (external_dir / "encoder_cache.safetensors").touch()
+        scheduler.add_request(cold)
+        scheduler.add_request(external)
+        if running:
+            assert scheduler.schedule().num_scheduled_tokens == {
+                "cold": 16,
+                "external": 16,
+            }
+
+        output = scheduler.schedule()
+
+        assert output.num_scheduled_tokens == {"cold": 4}
+        assert output.scheduled_encoder_inputs == {"cold": [0]}
+        assert output.free_encoder_mm_hashes == []
+        assert output.encoder_cache_events == [ECStored(["cold"], "GPU")]
+        assert manager.get_cached_num_encoder_embeds(warm, 0) == 1
+    finally:
+        scheduler.shutdown()
+
+
 # ==============================================================================
 # EPD (Encoder-Prefill-Decode) Encoder-cache-specific tests end
 # ==============================================================================

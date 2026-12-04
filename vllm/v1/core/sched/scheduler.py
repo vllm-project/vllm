@@ -868,6 +868,7 @@ class Scheduler(SchedulerInterface):
             encoder_inputs_to_schedule = None
             external_load_encoder_input: list[int] = []
             duplicate_encoder_inputs: list[int] = []
+            pending_encoder_evictions: list[tuple[str, int]] = []
             new_encoder_compute_budget = encoder_compute_budget
             if request.has_encoder_inputs:
                 (
@@ -882,6 +883,7 @@ class Scheduler(SchedulerInterface):
                     num_new_tokens,
                     encoder_compute_budget,
                     shift_computed_tokens=self.num_prefill_lookahead,
+                    pending_evictions=pending_encoder_evictions,
                 )
 
             # Multi-module MTP: avoid ending a prefill chunk within
@@ -891,6 +893,7 @@ class Scheduler(SchedulerInterface):
             )
 
             if num_new_tokens == 0:
+                self.encoder_cache_manager.commit_evictions(pending_encoder_evictions)
                 # The request cannot be scheduled because one of the following
                 # reasons:
                 # 1. No new tokens to schedule. This may happen when
@@ -997,6 +1000,7 @@ class Scheduler(SchedulerInterface):
                         break
 
             if new_blocks is None:
+                self.encoder_cache_manager.rollback_evictions(pending_encoder_evictions)
                 if (
                     self.policy == SchedulingPolicy.PRIORITY
                     and request.status == RequestStatus.PREEMPTED
@@ -1010,6 +1014,7 @@ class Scheduler(SchedulerInterface):
                 # Cannot schedule this request.
                 break
 
+            self.encoder_cache_manager.commit_evictions(pending_encoder_evictions)
             # Schedule the request.
             scheduled_running_reqs.append(request)
             prefill_scheduled |= request.is_prefill_chunk
@@ -1329,6 +1334,7 @@ class Scheduler(SchedulerInterface):
                 encoder_inputs_to_schedule = None
                 external_load_encoder_input = []
                 duplicate_encoder_inputs = []
+                pending_encoder_evictions = []
                 new_encoder_compute_budget = encoder_compute_budget
                 pad_spec_decode = False
 
@@ -1454,6 +1460,7 @@ class Scheduler(SchedulerInterface):
                             num_new_tokens,
                             encoder_compute_budget,
                             shift_computed_tokens=self.num_prefill_lookahead,
+                            pending_evictions=pending_encoder_evictions,
                         )
 
                     # Multi-module MTP: avoid ending a prefill chunk within
@@ -1475,6 +1482,9 @@ class Scheduler(SchedulerInterface):
                         num_new_tokens = 0
 
                     if num_new_tokens == 0:
+                        self.encoder_cache_manager.commit_evictions(
+                            pending_encoder_evictions
+                        )
                         # The request cannot be scheduled. Requeue it so it does
                         # not stall the requests behind it.
                         skip_request(request_queue)
@@ -1536,6 +1546,9 @@ class Scheduler(SchedulerInterface):
 
                 if new_blocks is None:
                     # The request cannot be scheduled.
+                    self.encoder_cache_manager.rollback_evictions(
+                        pending_encoder_evictions
+                    )
 
                     # NOTE: we need to untouch the request from the encode cache
                     # manager
@@ -1543,6 +1556,7 @@ class Scheduler(SchedulerInterface):
                         self.encoder_cache_manager.free(request)
                     break
 
+                self.encoder_cache_manager.commit_evictions(pending_encoder_evictions)
                 # KVTransfer: the connector uses this info to determine
                 # if a load is needed. Note that
                 # This information is used to determine if a load is
@@ -2161,6 +2175,8 @@ class Scheduler(SchedulerInterface):
         num_new_tokens: int,
         encoder_compute_budget: int,
         shift_computed_tokens: int = 0,
+        *,
+        pending_evictions: list[tuple[str, int]] | None = None,
     ) -> tuple[list[int], int, int, list[int], list[int]]:
         """Determine which encoder inputs need to be scheduled in the current step,
         and update `num_new_tokens` and encoder token budget accordingly.
@@ -2334,6 +2350,7 @@ class Scheduler(SchedulerInterface):
                 i,
                 num_encoder_embeds if load_from_connector else encoder_compute_budget,
                 num_embeds_to_schedule,
+                pending_evictions=pending_evictions,
             ):
                 # The encoder cache is full or the encoder budget is exhausted.
                 # NOTE(woosuk): We assume that the encoder input tokens should
