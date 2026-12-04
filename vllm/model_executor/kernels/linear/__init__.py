@@ -1211,21 +1211,20 @@ def init_mxfp4_linear_kernel(
     """Select and instantiate the best MXFP4 linear kernel for the
     current platform.
 
-    Static FP8 requires a scheme that loads the checkpoint input scale.
+    FlyDSL static FP8 requires a scheme that loads the checkpoint input scale.
     Returns a placeholder for requantization sources, which have no kernel."""
     # TODO: migrate to oracle base method.
     if LinearKernelOracle.maybe_skip_for_requantization_source():
         return FakeMxFp4LinearKernel()
 
     activation_quant_key = _resolve_linear_activation_key(activation_quant_key)
-    if activation_quant_key == kFp8StaticTensorSym and not has_static_input_scale:
-        raise ValueError(
-            "The fp8_per_tensor_static activation for an MXFP4 linear layer "
-            "requires a checkpoint input_scale."
-        )
-
     platform = current_platform._enum
     possible = list(_POSSIBLE_MXFP4_KERNELS.get(platform, []))
+    if platform is PlatformEnum.ROCM:
+        from vllm.platforms.rocm import on_rdna4
+
+        rdna4_kernels = (Rdna4Mxfp4LinearKernel, Rdna4Mxfp4EmulationLinearKernel)
+        possible = [k for k in possible if k not in rdna4_kernels or on_rdna4()]
 
     if envs.VLLM_BATCH_INVARIANT and platform is PlatformEnum.CUDA:
         possible = [k for k in possible if k.supports_batch_invariance()]
@@ -1256,6 +1255,16 @@ def init_mxfp4_linear_kernel(
         )
         failure_reasons.extend(reasons)
         if kernel_cls is None:
+            continue
+        if (
+            kernel_cls is Rdna4Mxfp4LinearKernel
+            and candidate_activation == kFp8StaticTensorSym
+            and not has_static_input_scale
+        ):
+            failure_reasons.append(
+                "FlyDSL fp8_per_tensor_static activation for an MXFP4 linear layer "
+                "requires a checkpoint input_scale."
+            )
             continue
 
         if candidate_activation != activation_quant_key:

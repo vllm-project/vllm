@@ -32,6 +32,7 @@ from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8DynamicTokenSym,
+    kFp8StaticTensorSym,
     kMxfp4Dynamic,
     kMxfp4Static,
     kMxfp6E2M3Dynamic,
@@ -336,6 +337,13 @@ class OOTMxFp4LinearKernel(MxFp4LinearKernel):
         return True, None
 
     @classmethod
+    def _supports_quant_scheme(cls, weight_key, activation_key):
+        return weight_key == kMxfp4Static and activation_key in (
+            kMxfp4Dynamic,
+            kFp8StaticTensorSym,
+        )
+
+    @classmethod
     def can_implement(cls, config: MxFp4LinearLayerConfig) -> tuple[bool, str | None]:
         return True, None
 
@@ -358,10 +366,10 @@ def test_init_mxfp4_linear_kernel_dispatches_to_registered_kernel(platform_mock)
     platform_mock._enum = PlatformEnum.OOT
     register_linear_kernel(OOTMxFp4LinearKernel, PlatformEnum.OOT, "mxfp4")
 
-    kernel = init_mxfp4_linear_kernel(activation_quant_key=kMxfp4Dynamic)
-
-    assert isinstance(kernel, OOTMxFp4LinearKernel)
-    assert kernel.config == MxFp4LinearLayerConfig(activation_quant_key=kMxfp4Dynamic)
+    for activation_key in (kMxfp4Dynamic, kFp8StaticTensorSym):
+        kernel = init_mxfp4_linear_kernel(activation_key)
+        assert isinstance(kernel, OOTMxFp4LinearKernel)
+        assert kernel.config.activation_quant_key == activation_key
 
 
 class UnsupportedMxFp4LinearKernel(MxFp4LinearKernel):

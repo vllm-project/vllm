@@ -59,34 +59,34 @@ class QuarkW4A8_MXFP4_FP8(QuarkScheme):
         self.fp8_min, self.fp8_max = get_fp8_min_max()
         self.fp8_dtype = current_platform.fp8_dtype()
 
-        from vllm.model_executor.kernels.linear import (
-            Rdna4Mxfp4LinearKernel,
-            _get_linear_backend,
-            init_mxfp4_linear_kernel,
-        )
-
-        backend = _get_linear_backend(quantization="mxfp4")
         self.kernel = None
         self.use_aiter_kernel = False
-        if backend == "flydsl" or (
-            backend == "auto"
-            and Rdna4Mxfp4LinearKernel.__name__ not in envs.VLLM_DISABLED_KERNELS
-            and Rdna4Mxfp4LinearKernel.is_supported()[0]
-        ):
-            self.kernel = init_mxfp4_linear_kernel(
-                activation_quant_key, has_static_input_scale=True
-            )
-            return
-
         kernel_supported_gpu = False
         if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_rdna4
+
+            if on_rdna4():
+                from vllm.model_executor.kernels.linear import (
+                    Rdna4Mxfp4LinearKernel,
+                    _get_linear_backend,
+                    init_mxfp4_linear_kernel,
+                )
+
+                backend = _get_linear_backend(quantization="mxfp4")
+                kernel_name = Rdna4Mxfp4LinearKernel.__name__
+                if backend == "flydsl" or (
+                    backend == "auto"
+                    and kernel_name not in envs.VLLM_DISABLED_KERNELS
+                    and Rdna4Mxfp4LinearKernel.is_supported()[0]
+                ):
+                    self.kernel = init_mxfp4_linear_kernel(
+                        activation_quant_key, has_static_input_scale=True
+                    )
+                    return
+
             kernel_supported_gpu = current_platform.supports_mx()
 
-        self.use_aiter_kernel = (
-            backend != "emulation"
-            and is_aiter_found_and_supported()
-            and kernel_supported_gpu
-        )
+        self.use_aiter_kernel = is_aiter_found_and_supported() and kernel_supported_gpu
 
         if not self.use_aiter_kernel:
             logger.warning_once(
