@@ -57,6 +57,22 @@ def _load_kernels() -> tuple[MonoKernels | None, str | None]:
     return MonoKernels(**modules), None
 
 
+RING1_OPTION = "monokernel_ep_ring1"
+
+
+def ring1_option(vllm_config) -> bool:
+    """`additional_config["monokernel_ep_ring1"]`: every rank also holds rank r + 1's
+    routed experts, and each 8 / 16-row launch runs some of rank r + 1's used experts
+    on rank r to even out the step's per-rank expert load (default off)."""
+    extra = vllm_config.additional_config
+    value = extra.get(RING1_OPTION, False) if isinstance(extra, dict) else False
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"additional_config {RING1_OPTION!r} must be true or false, got {value!r}."
+        )
+    return value
+
+
 def static_refusals(lm: nn.Module, tp_rank: int, tp_size: int) -> list[str]:
     """Every reason this deployment cannot run the monokernel; empty = supported."""
     if not current_platform.is_rocm():
@@ -114,6 +130,7 @@ def maybe_attach_mono(lm: nn.Module) -> None:
     assert kernels is not None
     fp8 = dense_fp8(model)
     buckets = built_buckets(lm.vllm_config.scheduler_config.max_num_seqs, fp8)
+    ring1 = ring1_option(lm.vllm_config)
     max_model_len = lm.vllm_config.model_config.max_model_len
     fused = fused_attention_layers(
         model.layers, max_model_len, kernels.attn_frag.VLLM_MAX_KEYS
@@ -135,6 +152,7 @@ def maybe_attach_mono(lm: nn.Module) -> None:
         buckets=buckets,
         fused_attention=fused,
         kv_fp8=lm.vllm_config.cache_config.cache_dtype in FP8_KV_DTYPES,
+        ring1_group=group if ring1 else None,
     )
     logger.info(
         "Muse Spark monokernel attached: layers %d-%d of verify steps with "

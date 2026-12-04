@@ -61,10 +61,13 @@ class Rank:
     """One rank's launch arguments, with the dense weights as e4m3 + scales
     and as their exact bf16 dequantization."""
 
-    def __init__(self, kind: str, S: int, rank: int, next_rope: bool) -> None:
+    def __init__(
+        self, kind: str, S: int, rank: int, next_rope: bool, ring1: int = 0
+    ) -> None:
         from vllm.models.muse_spark.amd.mono.kernels import k3, k5
 
         self.kind, self.S, self.rank, self.next_rope = kind, S, rank, next_rope
+        self.ring1 = ring1
         self.mod = k3 if kind == "k3" else k5
         dev = torch.device("cuda")
         g = torch.Generator(device=dev).manual_seed(1234)
@@ -103,9 +106,19 @@ class Rank:
         self.w_pren, self.w_post = norm(DM), norm(DM)
         self.w_r = rn(EL, HID, scale=0.02, dtype=torch.float32)
         self.bias = rn(E, scale=0.01, dtype=torch.float32)
-        # Route every token to this rank's experts, which read the pooler output.
-        self.bias[rank * EL : (rank + 1) * EL] += 4.0
+        if ring1:
+            # EP ring1: every token takes the same 8 experts, two of rank r + 1
+            # and one of each other rank but r, so rank r + 1 is the busiest and
+            # rank r runs one of its experts from the copies (`replicas`).
+            nxt = (rank + 1) % W
+            hot = [nxt * EL, nxt * EL + 5]
+            hot += [q * EL + 3 for q in range(W) if q not in (rank, nxt)]
+            self.bias[hot] += 4.0
+        else:
+            # Route every token to this rank's experts (they read the pooler output).
+            self.bias[rank * EL : (rank + 1) * EL] += 4.0
         self.experts = (*mxfp4(2 * INTER, DM), *mxfp4(DM, INTER))
+        self.replicas = (*mxfp4(2 * INTER, DM), *mxfp4(DM, INTER))
         self.attn_o, self.attn_g = rn(S, QROWS), rn(S, QROWS)
         self.stream_in = rn(S, HID, dtype=torch.float32)
         self.part_in = rn(S, DM, scale=0.5)  # HM's output, HB's input
@@ -146,8 +159,9 @@ class Rank:
         }
 
     def _build(self, fp8: bool, kv_fp8: bool):
+        extra = {"ring1": self.ring1} if self.ring1 else {}
         key = self.mod.build_vllm(
-            S=self.S, W=W, next_rope=self.next_rope, fp8=fp8, kv_fp8=kv_fp8
+            S=self.S, W=W, next_rope=self.next_rope, fp8=fp8, kv_fp8=kv_fp8, **extra
         )
         return self.mod.build(key)
 
@@ -237,7 +251,7 @@ class Rank:
                 LAYER,
                 self.rank,
                 QROWS,
-                *ptr(self.experts),
+                *ptr(self.replicas),
                 self.experts[0].data_ptr(),
                 *scales,
                 stream=stream,
@@ -375,3 +389,27 @@ def test_fp8_kv_insert_matches_the_stock_insert(
         assert (scaled.abs() > 448).any()
     assert got["kv"].dtype == torch.uint8
     assert torch.equal(got["kv"], expected)
+
+
+@pytest.mark.parametrize("S", K3_ROWS)
+def test_fp8_dense_k3_ep_ring1_runs_the_copies(S) -> None:
+    """EP ring1: with rank r + 1 the busiest rank, rank r runs one of its
+    experts from its copies. The FP8 build matches the bf16 one, and the copies
+    are what it reads (other copy data moves its outputs)."""
+    r = Rank("k3", S, 3, True, ring1=1)
+    own = r.own_slots(r.launch(False)) | r.own_slots(r.launch(True))
+    ref, fp8 = r.launch(False, own), r.launch(True, own)
+    assert ref["timed_out"] == 0 and fp8["timed_out"] == 0
+    for name in OUTPUTS["k3"]:
+        assert _rel(fp8[name], ref[name]) < 1e-3, name
+    assert _rel(r.pushes(fp8, own), r.pushes(ref, own)) < 1e-3
+
+    w2 = r.replicas[2]
+    saved = w2.clone()
+    w2.copy_(torch.randint_like(w2, 0, 256))
+    moved = r.launch(True, own)
+    w2.copy_(saved)
+    assert moved["timed_out"] == 0
+    change = [_rel(moved[n], fp8[n]) for n in ("stream", "q", "g")]
+    change.append(_rel(r.pushes(moved, own), r.pushes(fp8, own)))
+    assert max(change) > 1e-2, change

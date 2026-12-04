@@ -453,14 +453,20 @@ def mx_chunk(ok, w, ws, rbase, k, c, lane, g, r, nbytes, sbytes):
     return ops + [ld_i32_if(ok, ws, sdw, sbytes)]
 
 
-def dn_loads(w2, w2s, w_post, etab, task, lane, wave, ok, nv=None):
-    """Task (u, j)'s w2 operands for this wave (expert etab[u], u clamped below nv)."""
+def dn_loads(w2, w2s, w_post, etab, task, lane, wave, ok, nv=None, rep: tuple = ()):
+    """Task (u, j)'s w2 operands for this wave (expert etab[u], u clamped below nv;
+    rep: (w2r, w2sr), rank r + 1's experts for exec slots >= EL (ring1))."""
     r = lane % 16
     g = lane // 16
     task = ok.select(task, fx.Int32(0))
     u = task >> 8
     j = task & 255
     e = uniform(fx.ptr_load(etab + (u if nv is None else fx.min(u, nv - 1))))
+    if const_expr(rep):
+        isr = e >= EL
+        w2 = isr.select(rep[0], w2)
+        w2s = isr.select(rep[1], w2s)
+        e = isr.select(e - EL, e)
     rbase = e * DM + j * 16
     ops = []
     for i in range_constexpr(2):
@@ -512,6 +518,9 @@ class Build:
     # e4m3 qkvg / pooler / unpooler rows with fp32 row scales (fp8_per_channel), read W8A16
     fp8: bool = False
     kv_fp8: bool = False  # e4m3 KV cache (insert and fused attention); else bf16
+    # per-step placement of some of rank r + 1's used experts onto rank r, from
+    # copies of rank r + 1's experts (EP ring1)
+    ring1: int = 0
 
 
 def _lay(items):
@@ -626,6 +635,8 @@ def build(key: Build):
     CPW = KR // KCH // WAVES  # chunks a wave a tile
     MROW = KR + XPAD
     tag_par = lambda tag: tag & 1
+    RING1 = key.ring1
+    XEL = 2 * EL if RING1 else EL  # exec slots: own experts, then rank r + 1's copies
 
     @fx.struct
     class RouteLds:
@@ -646,6 +657,31 @@ def build(key: Build):
         upn: fx.Array[fx.Int32, 4, 16]
         tok: fx.Array[fx.Float32, WAVES * S + 8, 16]
         rs: fx.Array[fx.Float32, 2 * S + 32, 16]
+
+    if RING1:
+        # emap (global expert -> exec slot) and the 2 EL uslot carved out of the
+        # unused words (the tuned LDS offsets stay)
+        @fx.struct
+        class RouteLds:
+            rid: fx.Array[fx.Int32, S * TOPK, 16]
+            rw: fx.Array[fx.Float32, S * TOPK, 16]
+            uexp: fx.Array[fx.Int32, EL, 16]
+            kof: fx.Array[fx.Int32, EL * S, 16]
+            nu: fx.Array[fx.Int32, 4, 16]
+            sel: fx.Array[fx.Int32, max(S * TOPK * 3, EL), 16]
+            plist: fx.Array[fx.Int32, P, 16]
+            pidx: fx.Array[fx.Int32, P, 16]
+            np_: fx.Array[fx.Int32, 4, 16]
+            rstd: fx.Array[fx.Float32, P, 16]
+            uslot: fx.Array[fx.Int32, EL, 16]
+            uslot2: fx.Array[fx.Int32, 2 * EL, 16]
+            emap: fx.Array[fx.Int32, E, 16]
+            unused: fx.Array[fx.Int32, 3 * E - 2 * EL - E, 16]
+            ssacc: fx.Array[fx.Float32, 2 * S, 16]
+            upk: fx.Array[fx.Int32, 2 * S, 16]
+            upn: fx.Array[fx.Int32, 4, 16]
+            tok: fx.Array[fx.Float32, WAVES * S + 8, 16]
+            rs: fx.Array[fx.Float32, 2 * S + 32, 16]
 
     @fx.struct
     class StageA:
@@ -719,6 +755,7 @@ def build(key: Build):
         f"muse_k3_s{S}_r{int(key.next_rope)}"
         + (f"_fa{key.attn}" if key.attn else "")
         + ("_f8" if key.fp8 else "")
+        + (f"_ring{RING1}" if RING1 else "")
     )
     # e4m3 qkvg / pooler / unpooler (W8A16): f8_tile_load tiles, the B operand in the same
     # K permutation, row scales on each tile's partial before the cross-wave reduction.
@@ -1000,6 +1037,9 @@ def build(key: Build):
     @traced
     def stage_route(scratch, bias_v, lgs_r, tag, health, rank, tid, lane, wave, rt):
         """Every token's routing (wave w: tokens w, w + 8, ...), then the local union."""
+        if const_expr(RING1):  # noqa: SIM102 (trace-time branch)
+            if tid < E:
+                fx.ptr_store(fx.Int32(0), rt["emap"] + tid)
         if const_expr(S <= WAVES):
             if wave < S:
                 route_token([wave], bias_v, [lgs_r[0]], tid, lane, rt)
@@ -1021,27 +1061,33 @@ def build(key: Build):
             ix = tid + THREADS * ii
             if ix < EL * S:
                 fx.ptr_store(fx.Int32(-1), rt["kof"] + ix)
-        if tid < EL:
+        if tid < XEL:
             fx.ptr_store(fx.Int32(0), rt["sel"] + tid)
+        if const_expr(RING1):  # noqa: SIM102 (trace-time branch)
+            if tid < P:
+                fx.ptr_store(fx.Int32(1), rt["emap"] + fx.ptr_load(rt["rid"] + tid))
         gpu.barrier()
+        if const_expr(RING1):
+            ring1_plan(rt, rank, lane, wave)
+            gpu.barrier()
         for ii in range_constexpr((P + THREADS - 1) // THREADS):
             pq = tid + THREADS * ii
             if pq < P:
-                eid = slot_of(fx.ptr_load(rt["rid"] + pq), e0)
+                eid = xslot(rt, fx.ptr_load(rt["rid"] + pq), e0)
                 if eid >= 0:
                     fx.ptr_store(fx.Int32(1), rt["sel"] + eid)
         gpu.barrier()
         if wave == 0:
             ucarry = fx.Int32(0)
-            for hh in range_constexpr((EL + 63) // 64):
+            for hh in range_constexpr((XEL + 63) // 64):
                 el_ = lane + 64 * hh
-                f = fx.ptr_load(rt["sel"] + fx.min(el_, EL - 1))
-                f = (el_ < EL).select(f, fx.Int32(0))
+                f = fx.ptr_load(rt["sel"] + fx.min(el_, XEL - 1))
+                f = (el_ < XEL).select(f, fx.Int32(0))
                 incl = wave_incl_scan(f, lane) + ucarry
                 slot = incl - f
                 if f != 0:
                     fx.ptr_store(el_, rt["uexp"] + slot)
-                if el_ < EL:
+                if el_ < XEL:
                     fx.ptr_store(slot, rt["uslot"] + el_)
                 ucarry = readlane(incl, 63)
             if lane == 63:
@@ -1052,7 +1098,7 @@ def build(key: Build):
             for hh in range_constexpr((P + 63) // 64):
                 pl_ = lane + 64 * hh
                 pp = fx.min(pl_, P - 1)
-                eid = slot_of(fx.ptr_load(rt["rid"] + pp), e0)
+                eid = xslot(rt, fx.ptr_load(rt["rid"] + pp), e0)
                 loc = ((eid >= 0) & (pl_ < P)).select(fx.Int32(1), fx.Int32(0))
                 incl = wave_incl_scan(loc, lane) + carry
                 if loc != 0:
@@ -1066,7 +1112,7 @@ def build(key: Build):
         for ii in range_constexpr((P + THREADS - 1) // THREADS):
             pq = tid + THREADS * ii
             if pq < P:
-                eid = slot_of(fx.ptr_load(rt["rid"] + pq), e0)
+                eid = xslot(rt, fx.ptr_load(rt["rid"] + pq), e0)
                 if eid >= 0:
                     slot = fx.ptr_load(rt["uslot"] + eid)
                     fx.ptr_store(
@@ -1079,16 +1125,81 @@ def build(key: Build):
         el_ = e - e0
         return ((el_ >= 0) & (el_ < EL)).select(el_, fx.Int32(-1))
 
-    def gu_loads(w13, w13s, rt, task, lane, wave, ok):
+    def xslot(rt, e, e0):
+        """Exec slot of global expert e on this rank (ring1: the plan's map)."""
+        if const_expr(RING1):
+            return fx.ptr_load(rt["emap"] + e)
+        return slot_of(e, e0)
+
+    @traced
+    def ring1_plan(rt, rank, lane, wave):
+        """Emap holds the routed experts' 0 / 1 flags (lane l: experts 4 l .. 4 l + 3,
+        so lanes 8 r .. 8 r + 7 are rank r's). From them: every rank's count n_r, the
+        plan (rank r runs y_r of rank r + 1's used experts, the highest-indexed ones:
+        the smallest max load, then the smallest y_7; none: y = 0) and this rank's
+        exec map emap[e] = e - EL r (own, kept), EL + e - EL (r + 1) (a copy it
+        runs) or -1. A function of rid only: identical on every CTA and rank."""
+        if wave == 0:
+            f = [fx.ptr_load(rt["emap"] + (4 * lane + k)) for k in range(4)]
+            incl = wave_incl_scan(f[0] + f[1] + f[2] + f[3], lane)
+            after = bpermute(incl, lane | 7) - incl
+            n = [readlane(incl, 7)]
+            for r in range_constexpr(1, W):
+                n.append(readlane(incl, 8 * r + 7) - readlane(incl, 8 * r - 1))
+            tot, mx = n[0], n[0]
+            for r in range_constexpr(1, W):
+                tot = tot + n[r]
+                mx = fx.max(mx, n[r])
+            lo = (tot + (W - 1)) >> 3
+            m_ = lo + (lane >> 4)
+            t_ = lane & 15
+            ok = (t_ <= n[0]) & (m_ < mx)
+            yv = t_
+            for r in range_constexpr(W - 2, -1, -1):
+                yv = fx.max(n[r + 1] + yv - m_, 0)
+                ok = ok & (yv <= n[r + 1])
+            ok = ok & ((n[0] - t_ + yv) <= m_)
+            won = ballot(ok)
+            has = won != fx.Int64(0)
+            win = popcount(won ^ (won - fx.Int64(1))) - 1
+            ms = has.select(lo + (win >> 4), mx)
+            ys = [has.select(win & 15, fx.Int32(0))]
+            for r in range_constexpr(W - 2, -1, -1):
+                ys.insert(0, fx.max(n[r + 1] + ys[0] - ms, 0))
+            o = lane >> 3
+            mv = fx.Int32(0)
+            for r in range_constexpr(W):
+                mv = (o == r).select(ys[(r - 1) % W], mv)
+            own = o == rank
+            rgt = o == ((rank + 1) & (W - 1))
+            hi_ = after
+            for k in range_constexpr(3, -1, -1):
+                used = f[k] != 0
+                e = 4 * lane + k
+                kept = own & used & (hi_ >= mv)
+                taken = rgt & used & (hi_ < mv)
+                v = kept.select(
+                    e - EL * rank, taken.select(EL + e - EL * o, fx.Int32(-1))
+                )
+                fx.ptr_store(v, rt["emap"] + e)
+                hi_ = hi_ + f[k]
+
+    def gu_loads(w13, w13s, rt, task, lane, wave, ok, rep: tuple = ()):
         """Task (u, j)'s w13 operands for this wave: gate / up row groups x the
         wave's 2 chunks of 256 K: 2 dwordx4 + 1 scale dword each. `ok` false:
-        zeros, no memory access (a lookahead past the CTA's last task)."""
+        zeros, no memory access (a lookahead past the CTA's last task).
+        rep: (w13r, w13sr), rank r + 1's experts for exec slots >= EL (ring1)."""
         r = lane % 16
         g = lane // 16
         task = ok.select(task, fx.Int32(0))
         u = task >> 8
         j = task & 255
         e = uniform(fx.ptr_load(rt["uexp"] + u))
+        if const_expr(rep):
+            isr = e >= EL
+            w13 = isr.select(rep[0], w13)
+            w13s = isr.select(rep[1], w13s)
+            e = isr.select(e - EL, e)
         ops = []
         if const_expr(GUSPLIT):
             # waves 0-3 the gate rows, 4-7 the up rows; wave w the chunks 4 (w % 4) + i
@@ -1341,8 +1452,8 @@ def build(key: Build):
         zspec = (scratch + fx.Int64(lay["z"][0]), pick * (DM // 2) + bid * 8 + part, 1)
         # the CTA-aggregated partials of the pick's expert: CTAs cf .. cl
         nu_ = uniform(fx.ptr_load(rt["nu"] + 0))
-        el_ = slot_of(fx.ptr_load(rt["rid"] + pick), rt["rank"] * EL)
-        u = fx.ptr_load(rt["uslot"] + fx.min(fx.max(el_, 0), EL - 1))
+        el_ = xslot(rt, fx.ptr_load(rt["rid"] + pick), rt["rank"] * EL)
+        u = fx.ptr_load(rt["uslot"] + fx.min(fx.max(el_, 0), XEL - 1))
         cf = (u * 256) // nu_
         nc = (u * 256 + 255) // nu_ - cf + 1
         specs = [
@@ -1393,7 +1504,7 @@ def build(key: Build):
                     p = tt * TOPK + k
                     ix = fx.ptr_load(rt["pidx"] + p)
                     eid = fx.ptr_load(rt["rid"] + p)
-                    isl = slot_of(eid, rank * EL) >= 0
+                    isl = xslot(rt, eid, rank * EL) >= 0
                     ixc = fx.min(fx.max(ix, 0), P - 1)
                     zz = fx.ptr_load(zl + (ixc * 16 + rr))
                     rs = fx.ptr_load(rt["rstd"] + ixc)
@@ -2285,6 +2396,7 @@ def build(key: Build):
         wave,
         rt,
         bid,
+        rep: tuple = (),
     ):
         lgs_r = route_poll(own_peer, tag, health, lane, wave)
         stage_route(scratch, bias_v, lgs_r, tag, health, rank, tid, lane, wave, rt)
@@ -2292,10 +2404,10 @@ def build(key: Build):
         t0 = bid * nu
         t1 = t0 + nu
         last = t1 - 1
-        q = [gu_loads(w13, w13s, rt, t0, lane, wave, t0 < t1)]
+        q = [gu_loads(w13, w13s, rt, t0, lane, wave, t0 < t1, rep)]
         hv, wv = h_wait_issue(own_peer, w_pren, tag, health, tid, rank)
         q = q + [
-            gu_loads(w13, w13s, rt, t0 + d, lane, wave, (t0 + d) < t1)
+            gu_loads(w13, w13s, rt, t0 + d, lane, wave, (t0 + d) < t1, rep)
             for d in range(1, PF_GU)
         ]
         return q, hv, wv, t0, t1, last
@@ -2397,6 +2509,12 @@ def build(key: Build):
         }
         if const_expr(F8):
             WS.update(pre=wsc[0], pp=wsc[1], qkvg=wsc[2])
+        rep13 = rep2 = ()
+        if const_expr(RING1):
+            rt["uslot"] = rl.uslot2.ptr
+            rt["emap"] = rl.emap.ptr
+            rep13 = (w13r, w13sr)
+            rep2 = (w2r, w2sr)
         tok = rl.tok.ptr
         pl = [peer0, peer1, peer2, peer3, peer4, peer5, peer6, peer7]
         own_peer = sel_peer(pl, rank)
@@ -2477,15 +2595,18 @@ def build(key: Build):
             wave,
             rt,
             bid,
+            rep13,
         )
         load_h_norm(hv, wv, tid, lane, wave, sc_.h.ptr, tok)
-        gu_ld = lambda t: gu_loads(w13, w13s, rt, t, lane, wave, t < t1)
+        gu_ld = lambda t: gu_loads(w13, w13s, rt, t, lane, wave, t < t1, rep13)
         gu_c = lambda ops, t, i: gu_compute(
             ops, t, i, scratch, tag, rt, tid, lane, wave, sc_.h.ptr, sc_.red.ptr
         )
         task_ring(gu_ld, gu_c, q, t0, fx.Int32(0), t1, UNR)
-        dn_ld = lambda t: dn_loads(w2, w2s, w_post, rt["uexp"], t, lane, wave, t < t1)
-        dq = [dn_loads(w2, w2s, w_post, rt["uexp"], t0, lane, wave, t0 < t1)]
+        dn_ld = lambda t: dn_loads(
+            w2, w2s, w_post, rt["uexp"], t, lane, wave, t < t1, rep=rep2
+        )
+        dq = [dn_ld(t0)]
         gpu.barrier()
         u0 = t0 >> 8
         u1 = last >> 8
@@ -2715,11 +2836,18 @@ def build(key: Build):
     return _BUILDS[key]
 
 
-def build_vllm(S=8, W=8, next_rope=True, attn="", fp8=False, kv_fp8=False):
+def build_vllm(S=8, W=8, next_rope=True, attn="", fp8=False, kv_fp8=False, ring1=0):
     """The K3 build vLLM launches for S rows (8 / 16) of a TP = EP = 8 group; next_rope: the next
     layer has RoPE; attn = "swa" / "full": this layer's verify attention fused at the head; fp8:
-    e4m3 qkvg / pooler / unpooler weights with fp32 row scales (W8A16); kv_fp8: e4m3 KV cache."""
+    e4m3 qkvg / pooler / unpooler weights with fp32 row scales (W8A16); kv_fp8: e4m3 KV cache;
+    ring1: per-step placement onto copies of rank r + 1's experts."""
     assert W == 8 and S in (8, 16), (S, W)
+    assert ring1 in (0, 1), ring1
     return Build(
-        S=S, next_rope=bool(next_rope), attn=attn, fp8=bool(fp8), kv_fp8=bool(kv_fp8)
+        S=S,
+        next_rope=bool(next_rope),
+        attn=attn,
+        fp8=bool(fp8),
+        kv_fp8=bool(kv_fp8),
+        ring1=int(ring1),
     )
