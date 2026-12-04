@@ -14,6 +14,7 @@ import json
 import os
 from collections import deque
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -682,8 +683,10 @@ def check_complete_plan_agreement(
     dst_mesh: M2NMesh,
     dst_placements: Sequence[Placements | None],
     local_error: str | None = None,
-) -> str:
-    """Require every rank to accept the same complete transfer plan."""
+    ordered: Sequence[int] = (),
+) -> frozenset[int]:
+    """Require every rank to accept the same complete transfer plan; return the
+    union of the parameters any rank consumes in order."""
     prepared_error = local_error
     digest: str | None = None
     if prepared_error is None:
@@ -695,11 +698,16 @@ def check_complete_plan_agreement(
         prepared_error = "TypeError: local plan error must be a non-empty string"
 
     gathered = group.all_gather_obj(
-        {"phase": "complete_plan", "digest": digest, "error": prepared_error}
+        {
+            "phase": "complete_plan",
+            "digest": digest,
+            "error": prepared_error,
+            "ordered": list(ordered),
+        }
     )
     errors: list[str] = []
     valid: list[tuple[int, str]] = []
-    expected_fields = {"phase", "digest", "error"}
+    expected_fields = {"phase", "digest", "error", "ordered"}
     if len(gathered) != group.world_size:
         errors.append(
             "control-plane all-gather returned "
@@ -737,7 +745,7 @@ def check_complete_plan_agreement(
             "nccl_m2n complete-plan preflight rejected before first reshard: "
             + "; ".join(errors)
         )
-    return valid[0][1]
+    return frozenset(index for item in gathered for index in item["ordered"])
 
 
 def check_runtime_ready_agreement(
@@ -1175,14 +1183,6 @@ class M2NTransferRoute:
         return self.members[: self.dst_mesh.start_rank]
 
 
-@dataclass(frozen=True)
-class M2NTransferWave:
-    """One deterministic bounded issue wave shared by senders and receivers."""
-
-    issue_indices: tuple[int, ...]
-    consume_index: int | None
-
-
 def build_m2n_param_routes(
     routes: Sequence[M2NTransferRoute], num_params: int
 ) -> tuple[int, ...]:
@@ -1213,101 +1213,33 @@ def build_m2n_param_routes(
     raise ValueError(f"parameter {missing} has no transfer route")
 
 
-def build_m2n_transfer_waves(
+def m2n_issue_order(
     routes: Sequence[M2NTransferRoute],
-    load_groups: Sequence[int | None],
-    *,
-    active_indices: Sequence[int] | None = None,
-) -> tuple[M2NTransferWave, ...]:
-    """Plan bounded launches while preserving model-loader dependencies.
+    ordered: AbstractSet[int],
+    active: Sequence[int],
+) -> list[int]:
+    """Round-robin issue order across routes, shared by every worker.
 
-    `None` identifies an in-place destination. Equal integer values identify
-    callbacks that must run in manifest order. A wave launches at most one new
-    parameter on every unblocked route before consuming one ready result. Ready
-    results are drained before the next launch wave, so independent PP groups
-    advance together without reordering fused or fallback loader inputs.
+    `ordered` parameters are consumed in manifest order; a route holding an
+    unconsumed one may issue past it but not issue its next one.
     """
-    groups = tuple(load_groups)
-    if any(
-        group is not None and (not isinstance(group, int) or isinstance(group, bool))
-        for group in groups
-    ):
-        raise TypeError("load_groups must contain integers or None")
-    if active_indices is None:
-        active = tuple(range(len(groups)))
-    else:
-        active = tuple(active_indices)
-    if any(
-        not isinstance(index, int)
-        or isinstance(index, bool)
-        or not 0 <= index < len(groups)
-        for index in active
-    ):
-        raise ValueError("active parameter index is outside load_groups")
-    if len(set(active)) != len(active):
-        raise ValueError("active parameter indices must be unique")
-    if tuple(sorted(active)) != active:
-        raise ValueError("active parameter indices must be increasing")
-
-    param_routes = build_m2n_param_routes(routes, len(groups))
-
     active_set = set(active)
-    queues = {
-        route_index: deque(
-            index for index in route.param_indices if index in active_set
-        )
-        for route_index, route in enumerate(routes)
-    }
-    predecessors: dict[int, int | None] = {}
-    last_by_group: dict[int, int] = {}
-    for index in active:
-        group = groups[index]
-        if group is None:
-            continue
-        predecessors[index] = last_by_group.get(group)
-        last_by_group[group] = index
-
-    pending: dict[int, int] = {}
-    consumed: set[int] = set()
-    waves: list[M2NTransferWave] = []
-
-    while any(queues.values()) or pending:
-        issued: list[int] = []
-        ready = sorted(
-            index
-            for index in pending.values()
-            if predecessors[index] is None or predecessors[index] in consumed
-        )
-        if not ready:
-            for route_index in range(len(routes)):
-                queue = queues[route_index]
-                if not queue or route_index in pending:
-                    continue
+    queues = [
+        deque(i for i in route.param_indices if i in active_set) for route in routes
+    ]
+    pending = deque(sorted(ordered & active_set))
+    held: dict[int, int] = {}
+    issued: list[int] = []
+    while any(queues):
+        for route_index, queue in enumerate(queues):
+            if queue and not (queue[0] in ordered and route_index in held.values()):
                 index = queue.popleft()
                 issued.append(index)
-                if groups[index] is not None:
-                    pending[route_index] = index
-            ready = sorted(
-                index
-                for index in pending.values()
-                if predecessors[index] is None or predecessors[index] in consumed
-            )
-
-        consume_index = ready[0] if ready else None
-        if consume_index is not None:
-            del pending[param_routes[consume_index]]
-            consumed.add(consume_index)
-        if not issued and consume_index is None:
-            blocked = sorted(pending.values())
-            raise ValueError(
-                "cannot build bounded M2N transfer schedule; blocked callbacks "
-                f"are {blocked!r}"
-            )
-        waves.append(M2NTransferWave(tuple(issued), consume_index))
-
-    if consumed != set(predecessors):
-        raise ValueError("M2N transfer schedule left callbacks unconsumed")
-    return tuple(waves)
+                if index in ordered:
+                    held[index] = route_index
+        while pending and pending[0] in held:
+            del held[pending.popleft()]
+    return issued
 
 
 def build_m2n_transfer_routes(
@@ -1367,30 +1299,3 @@ def build_m2n_transfer_routes(
         )
         for index, (owners, indices) in enumerate(groups.items())
     )
-
-
-def agree_m2n_transfer_waves(
-    group: "StatelessProcessGroup",
-    routes: Sequence[M2NTransferRoute],
-    mesh: M2NMesh,
-    buffered: Sequence[bool] | None = None,
-) -> tuple[M2NTransferWave, ...]:
-    """Use one bounded schedule even when workers need different receive modes."""
-    records = group.all_gather_obj(buffered)
-    count = sum(len(route.param_indices) for route in routes)
-    if len(records) != group.world_size:
-        raise M2NAgreementRejected("transfer schedule has the wrong participant count")
-    ordered = [False] * count
-    for rank, record in enumerate(records):
-        if rank < mesh.start_rank:
-            if record is not None:
-                raise M2NAgreementRejected("trainer supplied receiver modes")
-        else:
-            if (
-                not isinstance(record, (tuple, list))
-                or len(record) != count
-                or any(not isinstance(flag, bool) for flag in record)
-            ):
-                raise M2NAgreementRejected(f"rank {rank}: invalid receiver modes")
-            ordered = [a or b for a, b in zip(ordered, record)]
-    return build_m2n_transfer_waves(routes, [0 if flag else None for flag in ordered])

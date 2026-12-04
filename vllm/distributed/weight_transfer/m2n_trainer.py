@@ -35,7 +35,6 @@ from vllm.distributed.weight_transfer.m2n_common import (
     M2NWireParam,
     Placements,
     agree_destination_placements,
-    agree_m2n_transfer_waves,
     build_m2n_transfer_routes,
     candidate_placements,
     check_communicator_init_agreement,
@@ -851,8 +850,6 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         check_complete_plan_agreement(
             self._metadata_group, self._source_digest, self._dst_mesh, placements
         )
-        # Trainers join the workers' schedule gather; each sends in route order.
-        agree_m2n_transfer_waves(self._metadata_group, self._routes, self._dst_mesh)
         return placements
 
     def _send(self) -> None:

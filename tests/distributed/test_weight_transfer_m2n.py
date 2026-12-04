@@ -45,10 +45,8 @@ from vllm.distributed.weight_transfer.m2n_common import (
     M2NParamMeta,
     M2NWireParam,
     agree_destination_placements,
-    agree_m2n_transfer_waves,
     build_m2n_param_routes,
     build_m2n_transfer_routes,
-    build_m2n_transfer_waves,
     candidate_placements,
     check_complete_plan_agreement,
     check_data_plane_agreement,
@@ -57,6 +55,7 @@ from vllm.distributed.weight_transfer.m2n_common import (
     check_source_plan_agreement,
     create_m2n_communicator,
     expected_local_shape,
+    m2n_issue_order,
     m2n_param_meta,
     resolve_layout,
     source_plan_digest,
@@ -357,7 +356,6 @@ class TestSourceRoutes:
         assert len(routes) == 1
         assert routes[0].members == (0, 1, 2)
         assert routes[0].param_indices == ()
-        assert build_m2n_transfer_waves(routes, ()) == ()
 
     @pytest.mark.parametrize("owners", [((0, 1), (1, 2)), ((0, 1), (1, 0)), ((4,),)])
     def test_overlapping_or_out_of_range_owners_are_rejected(self, owners):
@@ -384,48 +382,19 @@ class TestSourceRoutes:
                 dst_mesh_dims=(1, 2),
             )
 
-    def test_workers_agree_one_schedule_for_different_receive_modes(self):
+    def test_issue_order_holds_one_ordered_parameter_per_route(self):
+        # Stage 0 = 0..3 with a late fallback 3; stage 1 = 4..7 with 4 and 6.
         routes = build_m2n_transfer_routes(
-            self._params(), num_trainer_ranks=4, world_size=6, dst_mesh_dims=(1, 2)
-        )
-        store = torch.distributed.HashStore()
-        groups = [StatelessProcessGroup(rank, 6, store) for rank in range(6)]
-        modes = [None] * 4 + [[False, True, False], [True, False, False]]
-        with ThreadPoolExecutor(max_workers=6) as executor:
-            futures = [
-                executor.submit(
-                    agree_m2n_transfer_waves, group, routes, M2NMesh((1, 2), 4), mode
-                )
-                for group, mode in zip(groups, modes)
-            ]
-            schedules = [future.result(timeout=10) for future in futures]
-        assert all(schedule == schedules[0] for schedule in schedules)
-        schedule = schedules[0]
-        assert schedule[0].issue_indices == (0, 1)
-        assert [
-            wave.consume_index for wave in schedule if wave.consume_index is not None
-        ] == [0, 1]
-        assert [index for wave in schedule for index in wave.issue_indices] == [0, 1, 2]
-
-    def test_fallback_order_and_one_pending_buffer_per_route(self):
-        routes = build_m2n_transfer_routes(
-            self._params(((0,), (0,), (1,), (1,))),
+            self._params(((0,),) * 4 + ((1,),) * 4),
             num_trainer_ranks=2,
             world_size=3,
             dst_mesh_dims=(1, 1),
         )
-        waves = build_m2n_transfer_waves(routes, (0, 0, 0, 0))
-        assert waves[0].issue_indices == (0, 2)
-        assert [wave.consume_index for wave in waves] == [0, 1, 2, 3]
-        owners = build_m2n_param_routes(routes, 4)
-        pending = set()
-        for wave in waves:
-            for index in wave.issue_indices:
-                assert owners[index] not in pending
-                pending.add(owners[index])
-            assert wave.consume_index is not None
-            pending.remove(owners[wave.consume_index])
-        assert not pending
+        order = m2n_issue_order(routes, {3, 4, 6}, range(8))
+        # Stage 1 passes its held fallback 4 but waits at 6 until 3 and 4 are
+        # consumed in manifest order.
+        assert order == [0, 4, 1, 5, 2, 3, 6, 7]
+        assert m2n_issue_order(routes, set(), range(2, 6)) == [2, 4, 3, 5]
 
 
 class TestPreflightAgreement:
@@ -505,11 +474,12 @@ class TestPreflightAgreement:
     def test_complete_plan_error_is_shared_before_first_reshard(self):
         group = Mock(world_size=2)
         group.all_gather_obj.return_value = [
-            {"phase": "complete_plan", "digest": "same", "error": None},
+            {"phase": "complete_plan", "digest": "same", "error": None, "ordered": []},
             {
                 "phase": "complete_plan",
                 "digest": None,
                 "error": "ValueError: bad destination",
+                "ordered": [],
             },
         ]
 
@@ -765,8 +735,6 @@ class TestWireTypes:
         phases = []
 
         def gather(envelope):
-            if isinstance(envelope, list):
-                return [None, envelope, envelope]
             phases.append(envelope["phase"])
             if envelope["phase"] == "destination":
                 return [dict(envelope, masks=None), envelope, envelope]
@@ -899,7 +867,7 @@ class TestWireTypes:
             params, num_trainer_ranks=1, world_size=2, dst_mesh_dims=(1, 1)
         )
         engine._param_routes = (0, 0, 0)
-        engine._transfer_waves = build_m2n_transfer_waves(engine._routes, (0, None, 0))
+        engine._ordered = frozenset({0, 2})
         for destination in engine._parameter_destinations:
             destination.shape = (1,)
         reshard_order = []
@@ -913,6 +881,8 @@ class TestWireTypes:
         monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
         monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
         monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
+        event = Mock()
+        monkeypatch.setattr(torch.cuda, "Event", lambda: event)
         engine._route_streams = {0: stream}
         engine._model_update_groups = {0: engine.model_update_group}
 
@@ -925,7 +895,7 @@ class TestWireTypes:
         assert [tensor.item() for _, tensor in model.loaded] == [1, 3]
         assert direct.item() == 2
         assert reshard_order == ["pair.weight", "direct", "pair.scale"]
-        assert stream.synchronize.call_count == 3
+        assert event.synchronize.call_count == 2
 
     def test_trainer_rank_must_be_a_trainer_rank(self):
         """A trainer rank must fall within the trainer portion of the group."""

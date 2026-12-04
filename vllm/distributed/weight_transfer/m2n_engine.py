@@ -38,11 +38,9 @@ from vllm.distributed.weight_transfer.m2n_common import (
     M2NMesh,
     M2NParamMeta,
     M2NTransferRoute,
-    M2NTransferWave,
     M2NWireParam,
     Placements,
     agree_destination_placements,
-    agree_m2n_transfer_waves,
     build_m2n_param_routes,
     build_m2n_transfer_routes,
     candidate_placements,
@@ -56,6 +54,7 @@ from vllm.distributed.weight_transfer.m2n_common import (
     create_m2n_communicator,
     expected_local_shape,
     import_m2n,
+    m2n_issue_order,
     prepare_m2n_local_runtime,
     resolve_layout,
     source_plan_digest,
@@ -302,7 +301,7 @@ class M2NWeightTransferEngine(
         self._model_update_groups: dict[int, Any] = {}
         self._route_streams: dict[int, torch.cuda.Stream] = {}
         self._routes: tuple[M2NTransferRoute, ...] = ()
-        self._transfer_waves: tuple[M2NTransferWave, ...] = ()
+        self._ordered: frozenset[int] = frozenset()
         self._param_routes: tuple[int, ...] = ()
         self._next_parameter_index = 0
         self.model_update_group: Any = None
@@ -565,11 +564,13 @@ class M2NWeightTransferEngine(
                 destinations.append(dst)
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
-        check_complete_plan_agreement(
-            group, self._source_digest, mesh, placements, error
-        )
-        self._transfer_waves = agree_m2n_transfer_waves(
-            group, self._routes, mesh, [dst.kind != "direct" for dst in destinations]
+        self._ordered = check_complete_plan_agreement(
+            group,
+            self._source_digest,
+            mesh,
+            placements,
+            error,
+            [i for i, dst in enumerate(destinations) if dst.kind != "direct"],
         )
         self._plan = plan
         self._parameter_destinations = destinations
@@ -637,65 +638,66 @@ class M2NWeightTransferEngine(
                 raise
         assert self._plan is not None
         indices = [index for _, index in requested]
-        active = set(indices)
         processed = 0
         transfer_started = False
-        pending_buffers: dict[int, torch.Tensor] = {}
-        # Reuse the session-wide schedule, including workers' differing modes.
-        waves = self._transfer_waves
+        pending: dict[int, tuple[torch.Tensor, torch.cuda.Event]] = {}
+        # Every worker issues in the same order across route communicators.
+        order = m2n_issue_order(self._routes, self._ordered, indices)
+        consume = iter(sorted(self._ordered.intersection(indices)))
+        next_consume = next(consume, None)
         caller_stream = torch.cuda.current_stream()
         for stream in self._route_streams.values():
             stream.wait_stream(caller_stream)
 
         def reshard_requested_weights() -> Iterator[tuple[str, torch.Tensor]]:
-            nonlocal processed, transfer_started
-            for wave in waves:
-                for index in wave.issue_indices:
-                    if index not in active:
-                        continue
-                    route_index = self._param_routes[index]
-                    route = self._routes[route_index]
-                    stream = self._route_streams[route_index]
-                    meta = self._metas[index]
-                    destination = self._parameter_destinations[index]
-                    buffer = destination.tensor
-                    with torch.cuda.stream(stream):
-                        if destination.kind != "direct":
-                            buffer = torch.empty(
-                                destination.shape, dtype=meta.dtype, device=self.device
-                            )
-                            pending_buffers[index] = buffer
-                        assert buffer is not None
-                        transfer_started = True
-                        self._reshard(
-                            self._model_update_groups[route_index],
-                            stream,
-                            route.dst_mesh,
-                            meta,
-                            destination.placements,
-                            buffer,
+            nonlocal processed, transfer_started, next_consume
+            issued: set[int] = set()
+            for index in order:
+                route_index = self._param_routes[index]
+                stream = self._route_streams[route_index]
+                meta = self._metas[index]
+                destination = self._parameter_destinations[index]
+                buffer = destination.tensor
+                with torch.cuda.stream(stream):
+                    if destination.kind != "direct":
+                        buffer = torch.empty(
+                            destination.shape, dtype=meta.dtype, device=self.device
                         )
-                        for slices, tensor in destination.copies:
-                            tensor.copy_(buffer[slices].reshape(tensor.shape))
-                        if destination.kind != "fallback":
-                            for target in destination.loaded:
-                                mark_loaded(self.model, target)
-                    if destination.kind == "direct":
-                        processed += 1
-
-                consume_index = wave.consume_index
-                if consume_index is None or consume_index not in active:
-                    continue
-                destination = self._parameter_destinations[consume_index]
-                route_index = self._param_routes[consume_index]
-                self._route_streams[route_index].synchronize()
-                buffer = pending_buffers.pop(consume_index, None)
-                if destination.kind == "fallback":
                     assert buffer is not None
-                    buffer.record_stream(caller_stream)
-                    yield self._metas[consume_index].name, buffer
-                if destination.kind != "direct":
+                    transfer_started = True
+                    self._reshard(
+                        self._model_update_groups[route_index],
+                        stream,
+                        self._routes[route_index].dst_mesh,
+                        meta,
+                        destination.placements,
+                        buffer,
+                    )
+                    for slices, tensor in destination.copies:
+                        tensor.copy_(buffer[slices].reshape(tensor.shape))
+                    if destination.kind != "fallback":
+                        for target in destination.loaded:
+                            mark_loaded(self.model, target)
+                    if destination.kind != "direct":
+                        event = torch.cuda.Event()
+                        event.record(stream)
+                        pending[index] = (buffer, event)
+                if destination.kind == "direct":
                     processed += 1
+                issued.add(index)
+                while next_consume is not None and next_consume in issued:
+                    entry = pending.pop(next_consume, None)
+                    if entry is not None:
+                        buffer, event = entry
+                        event.synchronize()
+                        if (
+                            self._parameter_destinations[next_consume].kind
+                            == "fallback"
+                        ):
+                            buffer.record_stream(caller_stream)
+                            yield self._metas[next_consume].name, buffer
+                        processed += 1
+                    next_consume = next(consume, None)
             for stream in self._route_streams.values():
                 stream.synchronize()
 
@@ -762,6 +764,7 @@ class M2NWeightTransferEngine(
         streams, self._route_streams = self._route_streams, {}
         self._routes = ()
         self._param_routes = ()
+        self._ordered = frozenset()
         self._m2n = None
         self._metas = []
         self._dst_mesh = None
