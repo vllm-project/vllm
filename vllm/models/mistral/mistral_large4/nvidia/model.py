@@ -162,7 +162,6 @@ class MistralLarge4Model(nn.Module, EagleModelMixin):
         self.layer_specs = get_layer_specs(config)
         self.defer_allreduce = defers_allreduce(vllm_config)
 
-        # Under PP the last stage also embeds the drafter's inputs.
         if get_pp_group().is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size, config.hidden_size, prefix=f"{prefix}.embed_tokens"
