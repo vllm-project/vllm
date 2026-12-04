@@ -411,12 +411,13 @@ def _target_replay_layers(monkeypatch, run, events):
 def _draft_forward(monkeypatch, run, events):
     from vllm.models.deepseek_v41.amd import dspark
 
-    monkeypatch.setattr(dspark, "mhc_post_torch", _logged(events, "mhc_post"))
     monkeypatch.setattr(
         dspark.DeepseekV4DecoderLayer, "_hc_collapse", lambda x, pre_mix: x
     )
+    layers = _layers(events, 1)
+    layers[-1].mhc_post = _logged(events, "mhc_post")
     model = SimpleNamespace(
-        layers=_layers(events, 1),
+        layers=layers,
         use_sequence_parallel=False,
         hc_mult=4,
         _mono_linked=True,
@@ -1097,18 +1098,27 @@ def test_cdna4_monokernel_refuses_requantized_linears(monkeypatch):
         md.MonoDecodeLayer.create(layer, _config())
 
 
-@pytest.mark.parametrize("monokernel", [True, False])
-@pytest.mark.parametrize("cdna", [3, 4])
-def test_swa_decode_meta_runs_on_cdna3_and_cdna4_with_the_flag(
-    monkeypatch, cdna, monokernel
+@pytest.mark.parametrize(
+    "cdna, monokernel, taken",
+    [
+        (4, False, True),
+        (4, True, True),
+        (3, True, True),
+        (3, False, False),
+        (2, True, False),
+    ],
+)
+def test_swa_decode_meta_runs_on_gfx950_and_gfx942_with_the_flag(
+    monkeypatch, cdna, monokernel, taken
 ):
-    """swa_decode_meta's kernel is plain Triton, so with --monokernel a decode
-    batch gets its SWA metadata from the one launch on CDNA4 (gfx950) as on
-    CDNA3 (gfx942). Without the flag, the builder keeps vLLM's build."""
+    """swa_decode_meta builds a decode batch's SWA metadata on CDNA4 (gfx950),
+    and on CDNA3 (gfx942) with --monokernel. Otherwise the builder keeps
+    vLLM's build."""
     import vllm.platforms.rocm as rocm_platform
     from vllm.models.deepseek_v41.amd import ops, rocm
     from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
 
+    monkeypatch.setattr(swa_decode_meta, "_ON_GFX950", cdna == 4)
     monkeypatch.setattr(ops, "current_platform", SimpleNamespace(is_rocm=lambda: True))
     monkeypatch.setattr(rocm_platform, "get_cdna_version", lambda: cdna)
     monkeypatch.setattr(ops, "_monokernel", ops._monokernel)
@@ -1129,6 +1139,7 @@ def test_swa_decode_meta_runs_on_cdna3_and_cdna4_with_the_flag(
         no_replay_start=ints(2),
         decode_swa_ragged_indices_buffer=ints(64 * md.SWA_WIDTH),
         decode_swa_ragged_indptr_buffer=ints(65),
+        decode_swa_ragged_counts_buffer=ints(64),
         build_tile_scheduler=lambda rows: defaultdict(lambda: None),
         _build_deepseek_v4_metadata=lambda *args: {},
     )
@@ -1151,8 +1162,8 @@ def test_swa_decode_meta_runs_on_cdna3_and_cdna4_with_the_flag(
     )
     # No later test may see this test's cached gate.
     ops.record_monokernel(_config(monokernel=False))
-    assert launches == ([False] if monokernel else [])
-    assert (out is not None) is monokernel
+    assert launches == ([False] if taken else [])
+    assert (out is not None) is taken
 
 
 def test_dspark_speculator_asks_the_draft_model_first():
