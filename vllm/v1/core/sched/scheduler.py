@@ -435,7 +435,9 @@ class Scheduler(SchedulerInterface):
         self.prefill_kv_stopped = False
         # Shared by the scheduling policies that size decisions from the
         # prefill backlog.
-        self.prefill_estimator = WaitingPrefillEstimator(self.kv_cache_manager)
+        self.prefill_estimator = WaitingPrefillEstimator(
+            self.kv_cache_manager, self.prefix_replay_tokens
+        )
         # Cross-DP prefill hold; replaces `throttle_prefills` when set.
         self.prefill_hold = (
             PrefillHold(self) if self.scheduler_config.enable_prefill_hold else None
