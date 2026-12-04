@@ -11,6 +11,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.sparse_attn_indexer import MXFP4_BLOCK_SIZE
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
+from vllm.models.kimi_k3.common.config import get_dsa_config
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
@@ -43,10 +44,9 @@ def kimi_k3_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
     if not dsa_indexer_uses_fp4(vllm_config):
         return False
     text_config = getattr(vllm_config.model_config, "hf_text_config", None)
-    dsa_config = getattr(text_config, "dsa_config", None)
+    dsa_config = get_dsa_config(text_config)
     if dsa_config is not None and not (
-        getattr(dsa_config, "index_k_norm_type", "rmsnorm") == "layernorm"
-        and getattr(dsa_config, "index_rope_dim", 0) == 0
+        dsa_config.index_k_norm_type == "layernorm" and dsa_config.index_rope_dim == 0
     ):
         raise ValueError(
             "indexer_kv_dtype='mxfp4' needs the fused Kimi K3 DSA key insert "
@@ -217,7 +217,7 @@ def packed_dsa_block_size(
     decoding grows the conv state past one.
     """
     text_config = vllm_config.model_config.hf_text_config
-    dsa_config = getattr(text_config, "dsa_config", None)
+    dsa_config = get_dsa_config(text_config)
     linear_attn_config = getattr(text_config, "linear_attn_config", None)
     if dsa_config is None or linear_attn_config is None:
         return None
