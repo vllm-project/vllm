@@ -57,3 +57,16 @@ async def test_null_enable_thinking_with_custom_template(tmp_path):
                 for event in events
                 if event.type == "response.output_text.delta"
             ] == ["Hello"]
+
+            completion = await client.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": "Say hello."}],
+                max_completion_tokens=1,
+                temperature=0.0,
+                logit_bias={str(token_id): 100},
+                extra_body={
+                    "chat_template_kwargs": {"enable_thinking": None},
+                    "include_reasoning": False,
+                },
+            )
+            assert completion.choices[0].message.content == "Hello"
