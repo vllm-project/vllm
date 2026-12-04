@@ -35,10 +35,8 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.distributed.eplb.eplb_state import EplbState
-from vllm.forward_context import get_forward_context
 from vllm.model_executor.kernels.linear.cute_dsl import ll_bf16
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
-from vllm.model_executor.layers.fused_moe.router.base_router import get_moe_padding_mask
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
@@ -84,7 +82,6 @@ def _inkling_gate_select_kernel(
     logits_ptr,  # [T, G] fp32 gate logits (stride_logits_0 may include pad)
     bias_ptr,  # [R] fp32 selection bias (or 0 ptr if HAS_BIAS=False)
     global_scale_ptr,  # [1] fp32 (or unused if HAS_GSCALE=False)
-    is_padding_ptr,  # [T] bool padding rows (or unused if HAS_PADDING=False)
     ids_ptr,  # [T, K + S] int32 out: selected expert ids
     weights_ptr,  # [T, K + S] fp32 out: renormalized weights
     route_scale,
@@ -96,7 +93,6 @@ def _inkling_gate_select_kernel(
     S: tl.constexpr,  # shared (sink) experts
     HAS_BIAS: tl.constexpr,
     HAS_GSCALE: tl.constexpr,
-    HAS_PADDING: tl.constexpr,
     BLOCK_G: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
@@ -115,12 +111,6 @@ def _inkling_gate_select_kernel(
     if HAS_BIAS:
         bias = tl.load(bias_ptr + offs, mask=mask_r, other=0.0).to(tl.float32)
         sel = tl.where(mask_r, sel + bias, float("-inf"))
-    # Every argmax comparison with a NaN is false, so NaN scores (from
-    # non-finite activations) can make argmax return a non-routed lane: an
-    # id >= R, past the end of the expert map. Rank NaN below every finite
-    # score but above the -inf non-routed lanes; the ids then stay distinct
-    # and in [0, R).
-    sel = tl.where(sel == sel, sel, -1e30)
 
     scale = route_scale
     if HAS_GSCALE:
@@ -155,14 +145,6 @@ def _inkling_gate_select_kernel(
     sum_exp = tl.sum(exp_shifted, axis=0)
     weights = exp_shifted / sum_exp * scale
 
-    if HAS_PADDING:
-        # Padding rows (CUDA graph / DP padding) route to no expert: routed
-        # ids -1 and weights 0, which the dispatch and the experts skip. The
-        # sink gammas are kept; the sink experts run densely on every row.
-        is_routed_padding = tl.load(is_padding_ptr + pid) & (offs_a < K)
-        top_ids = tl.where(is_routed_padding, -1, top_ids)
-        weights = tl.where(is_routed_padding, 0.0, weights)
-
     tl.store(ids_ptr + pid * A + offs_a, top_ids)
     tl.store(weights_ptr + pid * A + offs_a, weights)
 
@@ -176,17 +158,10 @@ def inkling_gate_select(
     bias: torch.Tensor | None,
     route_scale: float,
     global_scale: torch.Tensor | None,
-    is_padding: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Sigmoid + bias + top-k + log-sigmoid renorm; returns (weights, ids).
-
-    Rows set in ``is_padding`` [T] get routed ids -1 and routed weights 0.
-    """
+    """Sigmoid + bias + top-k + log-sigmoid renorm; returns (weights, ids)."""
     assert logits.dtype == torch.float32
     tokens = logits.shape[0]
-    if is_padding is not None:
-        assert is_padding.dtype == torch.bool and is_padding.shape == (tokens,)
-        assert is_padding.is_contiguous()
     active = topk + n_shared_experts
     topk_ids = torch.empty((tokens, active), dtype=torch.int32, device=logits.device)
     topk_weights = torch.empty(
@@ -198,7 +173,6 @@ def inkling_gate_select(
         logits,
         bias if bias is not None else logits,
         global_scale if global_scale is not None else logits,
-        is_padding if is_padding is not None else logits,
         topk_ids,
         topk_weights,
         route_scale,
@@ -210,7 +184,6 @@ def inkling_gate_select(
         n_shared_experts,
         HAS_BIAS=bias is not None,
         HAS_GSCALE=global_scale is not None,
-        HAS_PADDING=is_padding is not None,
         BLOCK_G=triton.next_power_of_2(n_gate_experts),
     )
     return topk_weights, topk_ids
@@ -267,11 +240,10 @@ class InklingGate(nn.Module):
         return _linear_with_fp32_out(x, self.weight)
 
     def select_experts(
-        self, gating_output: torch.Tensor, is_padding: torch.Tensor | None = None
+        self, gating_output: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Full selection: (weights, ids) of [T, K + S]. The first K entries
-        are the routed top-k (-1 / 0 on ``is_padding`` rows); the S trailing
-        entries are the sink gammas."""
+        are the routed top-k; the S trailing entries are the sink gammas."""
         return inkling_gate_select(
             gating_output,
             self.n_total_experts,
@@ -281,7 +253,6 @@ class InklingGate(nn.Module):
             self.bias,
             self.route_scale,
             self.global_scale,
-            is_padding,
         )
 
 
@@ -327,24 +298,6 @@ def _experts_ignored_by_quant(
     )
 
     return should_ignore_layer(f"{prefix}.experts.0.down_proj", ignore=ignore)
-
-
-def _padding_mask_for_rows(num_rows: int) -> torch.Tensor | None:
-    """The MoE padding mask (``get_moe_padding_mask``) if it describes exactly
-    ``num_rows`` rows, else None.
-
-    The gate can see rows the mask does not describe: the runner may hand the
-    routing function re-gathered logits (see ``InklingMoE._select_routed``)
-    and PCP may gather the mask. Such rows stay unmasked rather than take
-    another row's padding flag.
-    """
-    is_padding = get_moe_padding_mask(num_rows)
-    if is_padding is None:
-        return None
-    described = get_forward_context().is_padding
-    if described is None or described.shape[0] != num_rows:
-        return None
-    return is_padding
 
 
 class InklingSinkExperts(nn.Module):
@@ -577,8 +530,7 @@ class InklingMoE(nn.Module):
 
         forward() stashes its selection (keyed by logits identity) so the
         gate select runs once per layer; the fallback covers paths where the
-        runner re-derives the logits (e.g. naive DP dispatch). Padding rows
-        route to no expert (ids -1) in both.
+        runner re-derives the logits (e.g. naive DP dispatch).
         """
         del hidden_states, renormalize
         assert topk == self.gate.topk
@@ -586,9 +538,7 @@ class InklingMoE(nn.Module):
         self._routed_sel = None
         if cached is not None and cached[0] is gating_output:
             return cached[1], cached[2]
-        weights, ids = self.gate.select_experts(
-            gating_output, _padding_mask_for_rows(gating_output.shape[0])
-        )
+        weights, ids = self.gate.select_experts(gating_output)
         return weights[:, :topk].contiguous(), ids[:, :topk].contiguous()
 
     def forward_partials(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -598,9 +548,7 @@ class InklingMoE(nn.Module):
         # routing function inside the FusedMoE op; the sink gammas are the
         # trailing columns.
         k = self.gate.topk
-        weights, ids = self.gate.select_experts(
-            router_logits, _padding_mask_for_rows(num_tokens)
-        )
+        weights, ids = self.gate.select_experts(router_logits)
         self._routed_sel = (
             router_logits,
             weights[:, :k].contiguous(),
