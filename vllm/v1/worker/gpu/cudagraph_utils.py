@@ -737,11 +737,9 @@ class ModelCudaGraphManager(CudaGraphManager):
                             for k, v in intermediate_tensors.tensors.items()
                         }
                     )
-                for k, v in intermediate_tensors.tensors.items():
-                    self.intermediate_tensors[k][: v.shape[0]] = v
                 self.intermediate_outputs[num_tokens] = IntermediateTensors(
                     {
-                        k: self.intermediate_tensors[k][: v.shape[0]]
+                        k: self.intermediate_tensors[k][: v.shape[0]].copy_(v)
                         for k, v in intermediate_tensors.tensors.items()
                     }
                 )
@@ -783,7 +781,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                 model_inputs["inputs_embeds"] = None
                 assert intermediate_tensors is not None
                 model_inputs["intermediate_tensors"] = intermediate_tensor_inputs(
-                    intermediate_tensors, num_tokens, self.tp_size
+                    intermediate_tensors, num_tokens
                 )
 
             if desc.num_ubatches > 1:

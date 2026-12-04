@@ -37,9 +37,7 @@ class IntermediateTensors:
         if isinstance(key, str):
             return self.tensors[key]
         elif isinstance(key, slice):
-            return self.__class__(
-                {k: v[key] for k, v in self.tensors.items()}, self.sequence_parallel
-            )
+            return self.__class__({k: v[key] for k, v in self.tensors.items()})
 
     def __setitem__(self, key: str, value: torch.Tensor):
         self.tensors[key] = value

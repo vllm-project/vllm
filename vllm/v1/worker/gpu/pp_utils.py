@@ -21,17 +21,16 @@ PP_POSITIONS_KEY = "pp_positions"
 
 
 def intermediate_tensor_inputs(
-    tensors: IntermediateTensors, num_tokens: int, tp_size: int
+    tensors: IntermediateTensors, num_tokens: int
 ) -> IntermediateTensors:
     """Views of a stage's receive buffers for a batch padded to `num_tokens`:
     `cdiv(num_tokens, tp_size)` rows of the sequence-parallel tensors."""
-    sp_rows = cdiv(num_tokens, tp_size)
+    sp_rows = cdiv(num_tokens, get_tp_group().world_size)
     return IntermediateTensors(
         {
             k: v[: sp_rows if k in tensors.sequence_parallel else num_tokens]
             for k, v in tensors.items()
-        },
-        tensors.sequence_parallel,
+        }
     )
 
 
@@ -122,7 +121,6 @@ class PPHandler:
         # Whether positions depend on encoder outputs, which only the first
         # stage has, so later stages use the first stage's positions.
         self.relay_positions = False
-        self.tp_size = get_tp_group().world_size
 
     def on_req_idx_freed(self, req_idx: int) -> None:
         self.req_idx_gen_np[req_idx] += 1
@@ -229,20 +227,40 @@ class PPHandler:
         num_tokens_padded: int,
     ) -> None:
         """Copy the received tokens into the persistent intermediate tensors."""
-        sp_rows = cdiv(num_tokens_padded, self.tp_size)
+        tp = get_tp_group()
+        sp_rows = cdiv(num_tokens_padded, tp.world_size)
         for k, dst in persistent.items():
             src = received[k]
-            sp = k in persistent.sequence_parallel
-            if sp and src.shape[0] != min(sp_rows, num_tokens):
-                # The previous stage padded the batch to another size.
-                src = get_tp_group().all_gather(src, 0)[:num_tokens]
-                src = src[get_tp_group().rank_in_group * sp_rows :][:sp_rows]
-            elif src.data_ptr() == dst.data_ptr():
-                # Some PP transports receive into the persistent tensors.
-                continue
-            elif not sp:
+            if k not in persistent.sequence_parallel:
                 src = src[:num_tokens]
-            dst[: src.shape[0]].copy_(src)
+            elif src.shape[0] != min(sp_rows, num_tokens):
+                # The previous stage padded the batch to another size.
+                src = tp.all_gather(src, 0)[:num_tokens]
+                src = src[tp.rank_in_group * sp_rows :][:sp_rows]
+            # Some PP transports receive into the persistent tensors.
+            if src.data_ptr() != dst.data_ptr():
+                dst[: src.shape[0]].copy_(src)
+
+    def prepare_intermediate_tensors(
+        self,
+        persistent: IntermediateTensors,
+        received: IntermediateTensors | None,
+        positions: torch.Tensor,
+        input_batch: InputBatch,
+    ) -> IntermediateTensors:
+        """The model's intermediate tensors for this step: what the previous
+        stage sent (nothing in dummy runs) copied into the persistent tensors,
+        as views for the padded batch. CUDA graph padding can differ between
+        stages, so only the unpadded tokens are copied."""
+        if received is not None:
+            num_tokens = input_batch.num_tokens
+            self.copy_received(
+                persistent, received, num_tokens, input_batch.num_tokens_after_padding
+            )
+            self.receive_positions(received, positions, num_tokens)
+        return intermediate_tensor_inputs(
+            persistent, input_batch.num_tokens_after_padding
+        )
 
     def add_upstream_aux_hidden_states(
         self,

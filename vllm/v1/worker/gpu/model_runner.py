@@ -156,7 +156,7 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
 from vllm.v1.worker.gpu.model_states import init_model_state
 from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
-from vllm.v1.worker.gpu.pp_utils import PPHandler, intermediate_tensor_inputs
+from vllm.v1.worker.gpu.pp_utils import PPHandler
 from vllm.v1.worker.gpu.sample.batch_shard import (
     BatchSharder,
     all_to_all_vocab_shards,
@@ -971,11 +971,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         intermediate_tensors = None
         if not self.is_first_pp_rank:
             assert self.intermediate_tensors is not None
-            intermediate_tensors = intermediate_tensor_inputs(
-                self.intermediate_tensors,
-                num_tokens,
-                self.parallel_config.tensor_parallel_size,
-            )
+            intermediate_tensors = self.intermediate_tensors[:num_tokens]
 
         if num_active_loras is None:
             num_active_loras = (
@@ -2134,26 +2130,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 model_inputs["input_ids"] = None
             model_inputs["inputs_embeds"] = None
 
-            # Prepare the intermediate tensors. CUDA graph padding can differ
-            # between pipeline stages, so copy only the unpadded tokens.
             assert intermediate_tensors is not None
             assert self.intermediate_tensors is not None
-            if not dummy_run:
-                num_tokens = input_batch.num_tokens
-                assert self.pp_handler is not None
-                self.pp_handler.copy_received(
+            assert self.pp_handler is not None
+            model_inputs["intermediate_tensors"] = (
+                self.pp_handler.prepare_intermediate_tensors(
                     self.intermediate_tensors,
-                    intermediate_tensors,
-                    num_tokens,
-                    input_batch.num_tokens_after_padding,
+                    None if dummy_run else intermediate_tensors,
+                    model_inputs["positions"],
+                    input_batch,
                 )
-                self.pp_handler.receive_positions(
-                    intermediate_tensors, model_inputs["positions"], num_tokens
-                )
-            model_inputs["intermediate_tensors"] = intermediate_tensor_inputs(
-                self.intermediate_tensors,
-                input_batch.num_tokens_after_padding,
-                self.parallel_config.tensor_parallel_size,
             )
             del intermediate_tensors
 

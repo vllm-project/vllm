@@ -292,7 +292,6 @@ def _pp_handler(target):
     """The runner's aux relay for the stage that was built last."""
     handler = PPHandler.__new__(PPHandler)
     handler.device = torch.device("cpu")
-    handler.tp_size = 1
     handler.relay_positions = False
     handler.configure_aux_hidden_state_relay(target)
     return handler

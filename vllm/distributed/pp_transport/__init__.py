@@ -32,17 +32,6 @@ class IntermediateTensorSpec:
     sequence_parallel: bool = False
 
 
-def intermediate_tensor_specs(
-    tensors: "IntermediateTensors",
-) -> dict[str, IntermediateTensorSpec]:
-    return {
-        k: IntermediateTensorSpec(
-            t.dtype, tuple(t.shape[1:]), k in tensors.sequence_parallel
-        )
-        for k, t in tensors.items()
-    }
-
-
 def check_intermediate_tensors(
     tensors: Mapping[str, torch.Tensor], expected: Mapping[str, IntermediateTensorSpec]
 ) -> None:
@@ -88,7 +77,14 @@ class NcclTransport(PPTransport):
         )
         torch.distributed.all_gather_object(
             specs,
-            None if persistent is None else intermediate_tensor_specs(persistent),
+            None
+            if persistent is None
+            else {
+                k: IntermediateTensorSpec(
+                    t.dtype, tuple(t.shape[1:]), k in persistent.sequence_parallel
+                )
+                for k, t in persistent.items()
+            },
             group=pp_group.cpu_group,
         )
         rank = pp_group.rank_in_group
@@ -97,9 +93,9 @@ class NcclTransport(PPTransport):
         self.send_all_gather = {
             k: False for k, s in self.send_specs.items() if s.sequence_parallel
         }
-        self.recv_all_gather = {
-            k: False for k, s in (specs[rank] or {}).items() if s.sequence_parallel
-        }
+        self.recv_all_gather = dict.fromkeys(
+            persistent.sequence_parallel if persistent is not None else (), False
+        )
         # Device handles of the last send; the GroupCoordinator reaps its
         # metadata handle.
         self.send_work: list[Handle] = []
