@@ -14,6 +14,7 @@ from functools import cached_property
 from io import BytesIO
 from typing import Annotated, Literal, TypeAlias, TypedDict, cast
 
+import regex as re
 import torch
 import torch.nn as nn
 from transformers import BatchFeature, PreTrainedConfig
@@ -21,6 +22,7 @@ from transformers import BatchFeature, PreTrainedConfig
 from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.multimodal import (
+    MultiModalConfig,
     MultiModalDummyOptions,
     VideoDummyOptions,
 )
@@ -30,6 +32,15 @@ from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.layers.activation import ReLUSquaredActivation
 from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
 from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.linear import (
+    LinearBase,
+    ReplicatedLinear,
+    UnquantizedLinearMethod,
+)
+from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptMixedPrecisionConfig,
+)
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import (
     HasInnerState,
@@ -931,6 +942,102 @@ class NanoNemotronVLDummyInputsBuilder(
         return {**dummy_image, **dummy_video, **dummy_audio}
 
 
+# Recipe (`quantized_layers`) keys of the legacy RADIO checkpoint layout onto
+# the names of the `RadioModel` layers, which are built without a prefix; see
+# `RadioModel.hf_to_vllm_mapper` for the weights.
+_VISION_RECIPE_MAPPER = WeightsMapper(
+    orig_to_new_regex={
+        re.compile(r"^vision_model\.radio_model\.model\.blocks\.(\d+)\.attn\."): (
+            r".encoder.layer.\1.attention."
+        ),
+        re.compile(r"^vision_model\.radio_model\.model\.blocks\."): (".encoder.layer."),
+    }
+)
+
+
+def _vision_quant_config(
+    quant_config: QuantizationConfig | None, multimodal_config: MultiModalConfig
+) -> QuantizationConfig | None:
+    """The quantization config for the vision tower and the projector.
+
+    Only a per-layer (mixed precision) recipe can name vision layers; a
+    model-wide algorithm describes the language model. A text-only run loads
+    no vision weights, so it selects no kernels for them.
+    """
+    if not isinstance(quant_config, ModelOptMixedPrecisionConfig) or all(
+        multimodal_config.get_limit_per_prompt(modality) == 0
+        for modality in ("image", "video", "audio")
+    ):
+        return None
+    quant_config.apply_vllm_mapper(_VISION_RECIPE_MAPPER)
+    return quant_config
+
+
+def _to_dtype_keep_quantized(model: nn.Module, dtype: torch.dtype) -> nn.Module:
+    """`model.to(dtype)` that keeps quantized weights and scales in their dtype.
+
+    The model must be built in the default dtype and not loaded yet.
+    """
+    quantized: set[int] = set()
+    for layer in model.modules():
+        if not isinstance(layer, LinearBase):
+            continue
+        # Kernels (for example Humming) read the runtime dtype from the layer.
+        layer.params_dtype = dtype
+        if isinstance(layer.quant_method, UnquantizedLinearMethod):
+            continue
+        quantized.update(
+            id(param)
+            for name, param in layer.named_parameters(recurse=False)
+            if name != "bias"
+        )
+        if hasattr(layer, "orig_dtype"):
+            layer.orig_dtype = dtype
+    for param in model.parameters():
+        if id(param) not in quantized and param.is_floating_point():
+            param.data = param.data.to(dtype)
+    for module in model.modules():
+        for name, buffer in module.named_buffers(recurse=False):
+            if buffer.is_floating_point():
+                setattr(module, name, buffer.to(dtype))
+    return model
+
+
+def _build_vision_projector(
+    input_size: int,
+    hidden_size: int,
+    output_size: int,
+    *,
+    dtype: torch.dtype,
+    quant_config: QuantizationConfig | None,
+    prefix: str,
+) -> nn.Sequential:
+    """RMSNorm -> linear -> ReLU^2 -> linear (state-dict keys `0`, `1`, `3`).
+
+    The linears are ReplicatedLinear, not nn.Linear, so a quantized projector
+    (for example ModelOpt FP8) loads. The dtype is set per layer: a cast of
+    the whole module would also cast quantized weights.
+    """
+
+    def linear(index: int, in_features: int, out_features: int) -> ReplicatedLinear:
+        return ReplicatedLinear(
+            in_features,
+            out_features,
+            bias=False,
+            params_dtype=dtype,
+            quant_config=quant_config,
+            prefix=f"{prefix}.{index}",
+            return_bias=False,
+        )
+
+    return nn.Sequential(
+        RMSNorm(hidden_size=input_size, eps=1e-5).to(dtype),
+        linear(1, input_size, hidden_size),
+        ReLUSquaredActivation(),
+        linear(3, hidden_size, output_size),
+    )
+
+
 @MULTIMODAL_REGISTRY.register_processor(
     NanoNemotronVLMultiModalProcessor,
     info=NanoNemotronVLProcessingInfo,
@@ -1014,8 +1121,12 @@ class NemotronH_Nano_VL_V2(
                 if multimodal_config.mm_device_do_normalize
                 else None
             )
-            self.vision_model = self.get_vit_model_from_radio_config(config).to(
-                llm_dtype
+            vision_quant_config = _vision_quant_config(
+                vllm_config.quant_config, multimodal_config
+            )
+            self.vision_model = _to_dtype_keep_quantized(
+                self.get_vit_model_from_radio_config(config, vision_quant_config),
+                llm_dtype,
             )
 
             # Construct the vision projection.
@@ -1035,21 +1146,14 @@ class NemotronH_Nano_VL_V2(
                 else None
             )
 
-            mlp1 = nn.Sequential(
-                RMSNorm(
-                    hidden_size=vit_hidden_size
-                    * int(round(1 / self.downsample_ratio)) ** 2,
-                    eps=1e-5,
-                ),
-                nn.Linear(
-                    vit_hidden_size * int(round(1 / self.downsample_ratio)) ** 2,
-                    vision_projection_hidden_size,
-                    bias=False,
-                ),
-                ReLUSquaredActivation(),
-                nn.Linear(vision_projection_hidden_size, llm_hidden_size, bias=False),
+            self.mlp1 = _build_vision_projector(
+                vit_hidden_size * int(round(1 / self.downsample_ratio)) ** 2,
+                vision_projection_hidden_size,
+                llm_hidden_size,
+                dtype=llm_dtype,
+                quant_config=vision_quant_config,
+                prefix=maybe_prefix(prefix, "mlp1"),
             )
-            self.mlp1 = mlp1.to(llm_dtype)
             self.sound_encoder: ProjectedParakeet | None = None
             if getattr(config, "sound_config", None) is not None:
                 logger.info_once(
@@ -1770,13 +1874,16 @@ class NemotronH_Nano_VL_V2(
             for trimmed_name, w in adapter_weights:
                 # Load vision-language adapter weights directly
                 param = adapter_dict[trimmed_name]
+                weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 with torch.no_grad():
-                    default_weight_loader(param, w)
+                    weight_loader(param, w)
             self.vision_model.load_weights(vision_weights)
             if self.sound_encoder is not None and len(sound_weights) > 0:
                 self.sound_encoder.load_weights(sound_weights)
 
-    def get_vit_model_from_radio_config(self, hf_config):
+    def get_vit_model_from_radio_config(
+        self, hf_config, quant_config: QuantizationConfig | None = None
+    ):
         hf_config_vision = hf_config.vision_config
         preferred_resolution = getattr(hf_config_vision, "preferred_resolution", None)
         image_size = preferred_resolution[0] if preferred_resolution else 224
@@ -1804,7 +1911,7 @@ class NemotronH_Nano_VL_V2(
             video_temporal_patch_size=video_temporal_patch_size,
         )
 
-        return RadioModel(config=radio_config)
+        return RadioModel(config=radio_config, quant_config=quant_config)
 
     def copy_inputs_before_cuda_graphs(self, input_buffers, **kwargs):
         return self.language_model.mamba_cache.copy_inputs_before_cuda_graphs(
