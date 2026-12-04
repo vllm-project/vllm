@@ -390,8 +390,12 @@ def is_flashinfer_bf16_gemm_outside_cuda_graphs(m: int) -> bool:
     return _bf16_max_cuda_graph_m is not None and m > _bf16_max_cuda_graph_m
 
 
+@functools.cache
 def _flashinfer_has_custom_bucket_mapper() -> bool:
-    """Whether FlashInfer's autotune() can key lookups by the tuning buckets."""
+    """Whether FlashInfer's autotune() can key lookups by the tuning buckets.
+
+    Cached: every bf16 GEMM call asks (see _bf16_autotune_context()).
+    """
     from flashinfer import autotune as flashinfer_autotune
 
     return (
@@ -407,12 +411,21 @@ def _bf16_autotune_context():
     tools/tune_flashinfer_bf16_gemm.py; round_up=True maps an M that is not a
     bucket to the next one. tune_mode=False does not end an enclosing
     autotune(True): tuning mode is reference-counted.
+
+    A FlashInfer without the argument keeps its own bucket mapping, as before it
+    existed: the flashinfer_cutedsl and flashinfer_cudnn backends work as they
+    did, and no tuning file is loaded then (load_flashinfer_bf16_tuning()).
     """
+    custom = (
+        {"use_custom_bucket_mapper": True}
+        if _flashinfer_has_custom_bucket_mapper()
+        else {}
+    )
     return autotune(
         tune_mode=False,
         tuning_buckets=_bf16_gemm_tuning_buckets,
         round_up=True,
-        use_custom_bucket_mapper=True,
+        **custom,
     )
 
 

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import contextlib
 import importlib.util
 import json
 import sys
@@ -475,6 +476,79 @@ def test_tuning_file_needs_custom_bucket_mapper(
 
 # Default CUDA graph capture sizes up to 512 and max_num_batched_tokens 2048.
 _CAPTURE_SIZES = (1, 2, 4, *range(8, 257, 8), *range(272, 513, 16), 2048)
+
+
+def _fake_flashinfer(monkeypatch: pytest.MonkeyPatch, custom: bool) -> list[dict]:
+    """A flashinfer whose autotune() has use_custom_bucket_mapper or not, like
+    the versions with and without flashinfer-ai/flashinfer#10390."""
+    contexts: list[dict] = []
+
+    @contextlib.contextmanager
+    def with_custom_mapper(
+        tune_mode=True,
+        tuning_buckets=None,
+        round_up=None,
+        use_custom_bucket_mapper=None,
+    ):
+        contexts.append({"buckets": tuning_buckets, "custom": use_custom_bucket_mapper})
+        yield
+
+    @contextlib.contextmanager
+    def without_custom_mapper(tune_mode=True, tuning_buckets=None, round_up=None):
+        contexts.append({"buckets": tuning_buckets})
+        yield
+
+    autotune = with_custom_mapper if custom else without_custom_mapper
+    module = types.ModuleType("flashinfer")
+    module.autotune = autotune  # type: ignore[attr-defined]
+    module.mm_bf16 = lambda a, b, **kwargs: a @ b  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "flashinfer", module)
+    monkeypatch.setattr(fi, "autotune", autotune)
+    # The real (uncached) check, against this module.
+    monkeypatch.setattr(
+        fi,
+        "_flashinfer_has_custom_bucket_mapper",
+        _flashinfer_has_custom_bucket_mapper.__wrapped__,
+    )
+    return contexts
+
+
+@pytest.mark.parametrize("custom", [True, False])
+def test_bf16_gemm_with_and_without_custom_bucket_mapper(
+    monkeypatch: pytest.MonkeyPatch, custom: bool
+):
+    """A bf16 GEMM (flashinfer_cutedsl, flashinfer_cudnn or a tuning file) asks
+    for the custom bucket mapper only if FlashInfer has it; an older FlashInfer
+    runs it with its own mapping instead of raising TypeError."""
+    contexts = _fake_flashinfer(monkeypatch, custom)
+    monkeypatch.setattr(fi, "_bf16_gemm_tuning_buckets", (16, 32))
+    a, b = torch.ones(3, 4), torch.ones(4, 5)
+    out = fi._flashinfer_bf16_mm(a, b, None, False, "cudnn")
+    assert torch.equal(out, a @ b)
+    expected = (
+        {"buckets": (16, 32), "custom": True} if custom else {"buckets": (16, 32)}
+    )
+    assert contexts == [expected]
+
+
+def test_custom_bucket_mapper_check_is_cached(monkeypatch: pytest.MonkeyPatch):
+    """The check runs once, not in every bf16 GEMM call."""
+    _fake_flashinfer(monkeypatch, custom=True)
+    check = _flashinfer_has_custom_bucket_mapper
+    check.cache_clear()
+    try:
+        signature = fi.inspect.signature
+        calls = []
+
+        def counting_signature(*args, **kwargs):
+            calls.append(1)
+            return signature(*args, **kwargs)
+
+        monkeypatch.setattr(fi.inspect, "signature", counting_signature)
+        assert check() and check()
+        assert len(calls) == 1
+    finally:
+        check.cache_clear()
 
 
 def test_lookup_bucket_agrees_with_flashinfer(monkeypatch: pytest.MonkeyPatch):
