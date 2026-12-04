@@ -209,9 +209,6 @@ def _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, a4w4=False, moe=Non
             )
         ),
     )
-    monkeypatch.setattr(
-        rocm_aiter_ops, "fused_moe_supports_quant_dtype_a", lambda: True
-    )
 
     quant_config = dsv41_quant_config.DeepseekV4FP8Config.from_config(
         dict(DSV41_FLASH_QUANT_CONFIG)

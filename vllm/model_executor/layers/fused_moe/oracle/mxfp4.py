@@ -594,19 +594,12 @@ def resolve_default_moe_activation_key(
 def _aiter_deferred_activation_key(
     backend: Mxfp4MoeBackend, config: FusedMoEConfig, activation_key: QuantKey | None
 ) -> QuantKey | None:
-    """The activation quantization MoRI can run before dispatch for
-    AITER_MXFP4_MXFP8 experts, from `activation_key`.
+    """Resolve the MXFP8 activation quantization MoRI EPv1 runs before dispatch.
 
-    Only MXFP8 on the interleaved (non-SiTU, non-a4w4) path can be deferred.
-    SiTU takes its activation dtype from VLLM_ROCM_USE_AITER_MOE_SITUV2, and the
-    DeepSeek-V4.1 a4w4 opt-in from VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4. And only
-    behind MoRI EPv1, the one all-to-all that quantizes to MXFP8 before its
-    dispatch, so the experts receive MXFP8 rather than quantize it themselves.
-    Elsewhere they get BF16 and still compute with MXFP8 at every batch size,
-    using the explicit activation dtype.
-
-    A user request raises if the experts cannot guarantee the requested
-    activation dtype, an explicit `null` (BF16) included.
+    Only the interleaved (non-SiTU, non-a4w4) path can defer to MoRI.
+    The token-count backend requires an explicit MXFP8 override; the fixed
+    MXFP8 backend can also use the model's default activation key.
+    Raise if the experts cannot guarantee an explicit user request.
     """
     user_requested = _user_moe_activation_override_is_set()
     if activation_key is None and not user_requested:
@@ -620,16 +613,16 @@ def _aiter_deferred_activation_key(
         )
     elif config.use_mxfp4_w4a4_dsv4:
         computed_key = kMxfp4Dynamic
+    elif (
+        activation_key == kMxfp8Dynamic
+        and (backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP8 or user_requested)
+        and config.use_mori_epv1_kernels
+    ):
+        return kMxfp8Dynamic
     elif backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP8:
         computed_key = kMxfp8Dynamic
-        if (
-            activation_key == kMxfp8Dynamic
-            and config.use_mori_epv1_kernels
-            and rocm_aiter_ops.fused_moe_supports_quant_dtype_a()
-        ):
-            return kMxfp8Dynamic
     else:
-        # AITER chooses BF16 or MXFP8 by token count; don't pre-quantize.
+        # Without explicit MXFP8 dispatch, AITER chooses by token count.
         if user_requested:
             requested = "null (BF16)" if activation_key is None else activation_key
             raise ValueError(
