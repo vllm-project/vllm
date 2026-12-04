@@ -20,6 +20,7 @@ from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.entrypoints.openai.responses.utils import build_response_output_items
 from vllm.exceptions import GenerationError
 from vllm.parser.glm47_moe import Glm47MoeParser, glm47_moe_config
+from vllm.parser.utils import JsonContainerStreamer
 from vllm.tokenizers import get_tokenizer
 from vllm.tool_parsers.glm47_moe_tool_parser import Glm47MoeModelToolParser
 
@@ -468,3 +469,20 @@ class TestGlm47StreamingJsonArguments:
             return calls
 
         assert streaming_conversions(rows=10) == streaming_conversions(rows=100)
+
+    def test_many_strings_in_one_chunk_copy_linear_text(self):
+        sliced_chars = 0
+
+        class CountingText(str):
+            def __getitem__(self, index):
+                nonlocal sliced_chars
+                result = super().__getitem__(index)
+                if isinstance(index, slice):
+                    sliced_chars += len(result)
+                return result
+
+        text = json.dumps([{"a": "b"}] * 128)
+        streamer = JsonContainerStreamer()
+        assert streamer.feed(CountingText(text)) == text
+        streamer.close()
+        assert sliced_chars <= 2 * len(text)

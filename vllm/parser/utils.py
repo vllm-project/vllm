@@ -232,6 +232,9 @@ class JsonContainerStreamer:
             raise GenerationError("Invalid JSON in streamed tool argument")
 
     def _feed(self, text: str, out: list[str]) -> None:
+        if self._buf and self._state in (_STRING, _KEY_STRING):
+            text = self._buf + text
+            self._buf = ""
         i, n = 0, len(text)
         while i < n:
             state = self._state
@@ -319,31 +322,26 @@ class JsonContainerStreamer:
         self._state = _AFTER_VALUE
 
     def _feed_string(self, text: str, i: int, out: list[str]) -> int:
-        held = len(self._buf)
-        buf = self._buf + text[i:]
-        pos = 0
-        close = -1
-        while (m := _JSON_STRING_STOP_RE.search(buf, pos)) is not None:
-            if buf[m.start()] == '"':
-                close = m.start()
+        pos = i
+        while (m := _JSON_STRING_STOP_RE.search(text, pos)) is not None:
+            pos = m.start()
+            if text[pos] == '"':
                 break
-            end = _json_escape_end(buf, m.start())
+            end = _json_escape_end(text, pos)
             if end is None:
-                pos = m.start()
+                self._buf = text[pos:]
                 break
             pos = end
         else:
-            pos = len(buf)
-        if close >= 0:
-            pos = close
+            pos = len(text)
 
-        if self._state == _STRING:
-            if pos:
-                out.append(_reencode_json_string(buf[:pos]))
-        else:
-            self._key_parts.append(buf[:pos])
-        self._buf = buf[pos:] if close < 0 else ""
-        if close < 0:
+        if pos > i:
+            raw = text[i:pos]
+            if self._state == _STRING:
+                out.append(_reencode_json_string(raw))
+            else:
+                self._key_parts.append(raw)
+        if pos == len(text) or self._buf:
             return len(text)
 
         if self._state == _STRING:
@@ -354,4 +352,4 @@ class JsonContainerStreamer:
             self._key_parts.clear()
             self._pending += json.dumps(key, ensure_ascii=False) + ": "
             self._state = _COLON
-        return i + close + 1 - held
+        return pos + 1
