@@ -418,7 +418,7 @@ def task_ring(load, compute, q, task, it, end, unr, *args):
     return q, task, it
 
 
-REGION_IDS.update({"orr": 24, "mrr": 25, "ssa4p": 26})
+REGION_IDS.update({"orr": 24, "mrr": 25, "ssa4p": 26, "rtab": 27})
 REGION_IDS.update({"op": 13, "xf": 16, "xnf": 17, "qx": 18, "ssg4": 21})
 
 
@@ -473,6 +473,8 @@ def scratch_layout(S, world=W):
             # qkvg K-eighth partials [group][src][tile row][t]
             ("qx", 32 * 8 * NQT * 16 * S * 8),
             ("xn2", S * HID * 2),
+            # 16 rows: the router CTAs' rid / rw, [rid P][rw P]
+            ("rtab", 2 * P * 8),
         ]
     )
 
@@ -520,6 +522,13 @@ def build(key: Build):
     lay, _ = scratch_layout(S)
     play, _ = peer_layout(S)
     PF_GU = 2 if S == 8 else 1  # gate_up tasks in flight
+    # 16 rows: CTAs ER_CTA .. ER_CTA + ER_NR - 1 route (one token a wave) and publish the
+    # table; every CTA issues its h_raw loads before it waits for the table
+    ER = S == 16
+    # Any ER_NR CTAs can route; these sit past the SWA fragment's split CTAs.
+    ER_CTA, ER_NR = 200, S // WAVES
+    assert ER_CTA + ER_NR <= BLOCKS
+    ER_SLEEP = 4  # s_sleep between h_raw flag re-polls while the routers work
     PF_DN = 2  # down tasks in flight
     # gate_up: the two 16-row halves of a task in separate MFMA passes
     GUSPLIT = S == 16
@@ -916,9 +925,9 @@ def build(key: Build):
         return bias_v
 
     @traced
-    def route_poll(peer, tag, health, lane, wave):
+    def route_poll(peer, tag, health, lane, wave, ok=None):
         """This wave's tokens' 256 logits from the local peer buffer (summed over the K
-        parts by each group's K part 0)."""
+        parts by each group's K part 0). `ok` false: nothing is loaded (zeros)."""
         par = tag_par(tag)
         specs = [
             (
@@ -929,11 +938,12 @@ def build(key: Build):
             for rr in range(RROUNDS)
             for i in range(4)
         ]
-        got = mb_poll(tag, health, specs, REGION_IDS["logit"], cm=CM_SYS)
+        oks = None if ok is None else [ok] * len(specs)
+        got = mb_poll(tag, health, specs, REGION_IDS["logit"], oks=oks, cm=CM_SYS)
         return [[got[rr * 4 + i][0] for i in range(4)] for rr in range(RROUNDS)]
 
     @traced
-    def h_wait_issue(peer, w_pren, tag, health, tid, rank):
+    def h_wait_issue(peer, w_pren, tag, health, tid, rank, sleep=1):
         """Every producing rank's HRAW flags, then this thread's h_raw (cols kk .. kk+8
         of every token) from the local peer buffer and its w_pre values."""
         par = tag_par(tag)
@@ -953,7 +963,7 @@ def build(key: Build):
                 )
             )
             oks.append((tid + THREADS * i) < nf)
-        mb_poll(tag, health, specs, REGION_IDS["hf"], oks=oks, cm=CM_SYS)
+        mb_poll(tag, health, specs, REGION_IDS["hf"], oks=oks, cm=CM_SYS, sleep=sleep)
         gpu.barrier()
         kk = (tid % (DM // 8)) * 8
         wv = ld_vec(w_pren, kk // 2, 4)
@@ -970,12 +980,32 @@ def build(key: Build):
         return hv, wv
 
     @traced
-    def stage_route(scratch, bias_v, lgs_r, tag, health, rank, tid, lane, wave, rt):
-        """Every token's routing (wave w: tokens w, w + 8, ...), then the local union."""
+    def stage_route(
+        scratch, bias_v, lgs_r, tag, health, rank, tid, lane, wave, rt, bid
+    ):
+        """Every token's routing (wave w: tokens w, w + 8, ...), then the local union.
+        ER: the routers' table instead (a router keeps its own tokens' entries)."""
         if const_expr(RING1):  # noqa: SIM102 (trace-time branch)
             if tid < E:
                 fx.ptr_store(fx.Int32(0), rt["emap"] + tid)
-        if const_expr(S <= WAVES):
+        if const_expr(ER):
+            if tid < 2 * P:
+                pq = tid % P
+                other = (bid < ER_CTA) | (bid >= ER_CTA + ER_NR)
+                other = other | (pq // (WAVES * TOPK) != bid - ER_CTA)
+                got = mb_poll(
+                    tag,
+                    health,
+                    [(scratch + fx.Int64(lay["rtab"][0]), tid, 1)],
+                    REGION_IDS["rtab"],
+                    oks=[other],
+                )
+                if other:
+                    if tid < P:
+                        fx.ptr_store(got[0][0], rt["rid"] + tid)
+                    else:
+                        fx.ptr_store(got[0][0].bitcast(fx.Float32), rt["rw"] + pq)
+        elif const_expr(S <= WAVES):
             if wave < S:
                 route_token_reg([wave], bias_v, [lgs_r[0]], tid, lane, rt)
         else:
@@ -2370,7 +2400,7 @@ def build(key: Build):
         rep: tuple = (),
     ):
         lgs_r = route_poll(own_peer, tag, health, lane, wave)
-        stage_route(scratch, bias_v, lgs_r, tag, health, rank, tid, lane, wave, rt)
+        stage_route(scratch, bias_v, lgs_r, tag, health, rank, tid, lane, wave, rt, bid)
         nu = uniform(fx.ptr_load(rt["nu"] + 0))
         t0 = bid * nu
         t1 = t0 + nu
@@ -2380,6 +2410,54 @@ def build(key: Build):
         q = q + [
             gu_loads(w13, w13s, rt, t0 + d, lane, wave, (t0 + d) < t1, rep)
             for d in range(1, PF_GU)
+        ]
+        return q, hv, wv, t0, t1, last
+
+    @traced
+    def front_er(
+        own_peer,
+        bias_v,
+        w13,
+        w13s,
+        w_pren,
+        scratch,
+        tag,
+        health,
+        rank,
+        tid,
+        lane,
+        wave,
+        rt,
+        bid,
+        rep=None,
+    ):
+        """front2 at 16 rows with the routing on ER_NR CTAs: router ri routes tokens
+        8 ri .. 8 ri + 7 (one a wave) and publishes their rid / rw; every CTA then waits for
+        the h_raw flags and issues its h_raw loads before it polls the table."""
+        isr = (bid >= ER_CTA) & (bid < ER_CTA + ER_NR)
+        lgs_r = route_poll(own_peer, tag, health, lane, wave, ok=isr)
+        if isr:
+            ri = bid - ER_CTA
+            lg = [(ri == 0).select(lgs_r[0][i], lgs_r[1][i]) for i in range(4)]
+            route_token_reg([wave + WAVES * ri], bias_v, [lg], tid, lane, rt)
+            gpu.barrier()
+            NPUB = WAVES * TOPK
+            if tid < 2 * NPUB:
+                pq = ri * NPUB + tid % NPUB
+                v = fx.ptr_load(rt["rw"] + pq).bitcast(fx.Int32)
+                v = (tid < NPUB).select(fx.ptr_load(rt["rid"] + pq), v)
+                mb_put(
+                    tag, scratch + fx.Int64(lay["rtab"][0]), (tid // NPUB) * P + pq, v
+                )
+        hv, wv = h_wait_issue(own_peer, w_pren, tag, health, tid, rank, sleep=ER_SLEEP)
+        stage_route(scratch, bias_v, None, tag, health, rank, tid, lane, wave, rt, bid)
+        nu = uniform(fx.ptr_load(rt["nu"] + 0))
+        t0 = bid * nu
+        t1 = t0 + nu
+        last = t1 - 1
+        q = [
+            gu_loads(w13, w13s, rt, t0 + d, lane, wave, (t0 + d) < t1, rep)
+            for d in range(PF_GU)
         ]
         return q, hv, wv, t0, t1, last
 
@@ -2549,7 +2627,7 @@ def build(key: Build):
             sa.red.ptr,
             tok,
         )
-        q, hv, wv, t0, t1, last = front2(
+        q, hv, wv, t0, t1, last = (front_er if ER else front2)(
             own_peer,
             bias_v,
             w13,
