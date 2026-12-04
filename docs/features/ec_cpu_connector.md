@@ -101,9 +101,10 @@ vllm serve <model> --ec-transfer-config '{
 A dedicated encoder-only `ECCPUConnector` P2P producer can reuse a ready CPU entry
 when the same encoding has been evicted from its GPU cache. It publishes the
 existing entry without running the encoder or copying the embedding back to the
-GPU. The producer pins the entry through descriptor construction unless a cold
-save needs the space. If the entry is evicted, the producer leaves the original
-media available for the consumer. A remote READ is protected by its own grant.
+GPU. The producer pins the entry through descriptor construction unless saving
+another embedding needs the space. This includes saves from the GPU encoder
+cache. If the entry is evicted, the producer leaves the original media available
+for the consumer. A remote READ is protected by its own grant.
 
 An encoder-cache reset invalidates existing CPU entries. A fresh encoding can
 be reused after its CPU save completes.

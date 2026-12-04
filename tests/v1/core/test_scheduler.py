@@ -9298,7 +9298,9 @@ def _seed_ec_publication_entry(connector, request):
     _complete_ec_saves(connector, mm_hash)
 
 
-@pytest.mark.parametrize("outcome", ["publish", "abort", "reset", "reset-with-pin"])
+@pytest.mark.parametrize(
+    "outcome", ["publish", "abort", "reset", "reset-with-pin", "reset-with-pin-publish"]
+)
 def test_ec_encoder_producer_reuses_ready_cpu_entry(monkeypatch, outcome):
     """A ready producer CPU hit needs no runner-cache entry or transfer to HBM."""
     scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=1)
@@ -9345,8 +9347,10 @@ def test_ec_encoder_producer_reuses_ready_cpu_entry(monkeypatch, outcome):
         # The ordinary cache allocator cannot evict a live publication pin.
         cache = connector.connector_scheduler._cache
         assert cache.alloc("cold", 1) is None
-        if outcome == "reset-with-pin":
+        if outcome.startswith("reset-with-pin"):
             scheduler.reset_encoder_cache()
+            entry = cache.get("cached")
+            assert entry is not None and entry.stale
             assert not connector.reserve_cache_for_publication(cached, 0)
             assert cache.alloc("cold", 1) is None
         if outcome in ("abort", "reset-with-pin"):
@@ -9359,8 +9363,13 @@ def test_ec_encoder_producer_reuses_ready_cpu_entry(monkeypatch, outcome):
             [result] = outputs[repeat.client_index].outputs
             assert result.ec_transfer_params is not None
             descriptor = result.ec_transfer_params["cached"]
-            assert descriptor["size_bytes"] == 8192
-            assert descriptor["peer_port"] > 0
+            if outcome == "reset-with-pin-publish":
+                assert not {"peer_host", "peer_port", "size_bytes"} & descriptor.keys()
+                assert descriptor["metadata"] == {}
+                assert cache.get("cached") is None
+            else:
+                assert descriptor["size_bytes"] == 8192
+                assert descriptor["peer_port"] > 0
 
         connector.update_state_after_alloc(cold, 0)
         assert (
@@ -9469,25 +9478,42 @@ def test_ec_encoder_producer_mixed_cpu_hits_under_pressure(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("same_request", "read_held"),
-    [(True, False), (False, False), (False, True)],
-    ids=["same-request", "separate-requests", "read-held"],
+    ("same_request", "num_hits", "read_held"),
+    [
+        (True, 1, False),
+        (False, 1, False),
+        (False, 1, True),
+        (False, 2, False),
+        (False, 2, True),
+    ],
+    ids=[
+        "same-request",
+        "separate-requests",
+        "read-held",
+        "shared",
+        "shared-read-held",
+    ],
 )
 def test_ec_encoder_producer_cold_save_can_displace_publication_pin(
-    monkeypatch, same_request, read_held
+    monkeypatch, same_request, num_hits, read_held
 ):
     scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=2)
     hit = PlaceholderRange(offset=0, length=1)
     cold = PlaceholderRange(offset=1 if same_request else 0, length=2)
     requests = create_requests(
-        num_requests=1 if same_request else 2,
+        num_requests=1 if same_request else num_hits + 1,
         num_tokens=8,
-        mm_hashes_list=[["cached", "cold"]] if same_request else [["cached"], ["cold"]],
-        mm_positions=[[hit, cold]] if same_request else [[hit], [cold]],
+        mm_hashes_list=(
+            [["cached", "cold"]]
+            if same_request
+            else [["cached"]] * num_hits + [["cold"]]
+        ),
+        mm_positions=[[hit, cold]] if same_request else [[hit]] * num_hits + [[cold]],
     )
     try:
         _seed_ec_publication_entry(connector, requests[0])
-        cache = connector.connector_scheduler._cache
+        connector_scheduler = connector.connector_scheduler
+        cache = connector_scheduler._cache
         if read_held:
             cache.pin("cached")  # Model the independent NIXL READ grant.
         for request in requests:
@@ -9501,6 +9527,12 @@ def test_ec_encoder_producer_cold_save_can_displace_publication_pin(
         assert isinstance(metadata, ECCPUConnectorMetadata)
         assert not metadata.loads
         assert metadata.saves.keys() == (set() if read_held else {"cold"})
+        expected_pins = (
+            {request.request_id: {"cached"} for request in requests[:-1]}
+            if read_held
+            else {}
+        )
+        assert connector_scheduler._publication_pins == expected_pins
         if not read_held:
             _complete_ec_saves(connector, "cold")
         outputs = scheduler.update_from_output(
@@ -9510,19 +9542,59 @@ def test_ec_encoder_producer_cold_save_can_displace_publication_pin(
             result.request_id: result.ec_transfer_params
             for result in outputs[requests[0].client_index].outputs
         }
-        hit_params = results[requests[0].request_id]
         cold_params = results[requests[-1].request_id]
-        assert hit_params is not None and cold_params is not None
+        assert cold_params is not None
+        for request in requests[:num_hits]:
+            hit_params = results[request.request_id]
+            assert hit_params is not None
+            assert ("peer_port" in hit_params["cached"]) == read_held
+        assert not connector_scheduler._publication_pins
         if read_held:
-            assert hit_params["cached"]["peer_port"] > 0
             assert "peer_port" not in cold_params["cold"]
             assert cache.alloc("probe", 2) is None
             cache.unpin("cached")
             assert cache.alloc("probe", 2) is not None
         else:
-            assert "peer_port" not in hit_params["cached"]
             assert cold_params["cold"]["size_bytes"] == 2 * 8192
             assert cold_params["cold"]["peer_port"] > 0
+    finally:
+        connector.shutdown()
+
+
+def test_ec_encoder_producer_republish_can_displace_publication_pin(monkeypatch):
+    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=2)
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=8,
+        mm_hashes_list=[["cpu-only", "hbm-only"]],
+        mm_positions=[
+            [PlaceholderRange(offset=0, length=1), PlaceholderRange(offset=1, length=2)]
+        ],
+    )
+    try:
+        _seed_ec_publication_entry(connector, request)
+        manager = scheduler.encoder_cache_manager
+        manager.allocate(request, 1)
+        manager.free(request)
+        scheduler.add_request(request)
+
+        output = scheduler.schedule()
+        metadata = output.ec_connector_metadata
+        assert isinstance(metadata, ECCPUConnectorMetadata)
+        assert not metadata.loads
+        assert metadata.saves.keys() == {"hbm-only"}
+        assert len(metadata.saves["hbm-only"]) == 2
+
+        _complete_ec_saves(connector, "hbm-only")
+        outputs = scheduler.update_from_output(
+            output, make_empty_encoder_model_runner_output(output)
+        )
+        [result] = outputs[request.client_index].outputs
+        assert result.ec_transfer_params is not None
+        assert "peer_port" not in result.ec_transfer_params["cpu-only"]
+        assert result.ec_transfer_params["cpu-only"]["metadata"] == {}
+        assert result.ec_transfer_params["hbm-only"]["peer_port"] > 0
+        assert output.scheduled_encoder_inputs == {}
     finally:
         connector.shutdown()
 

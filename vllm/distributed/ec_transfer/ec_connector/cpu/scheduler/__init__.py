@@ -629,12 +629,7 @@ class ECCPUScheduler:
         block_size = self._region.block_size_bytes
         return (size_bytes + block_size - 1) // block_size
 
-    def _prepare_save(
-        self,
-        feature: "MultiModalFeatureSpec",
-        *,
-        reclaim_publication_pins: bool = False,
-    ) -> None:
+    def _prepare_save(self, feature: "MultiModalFeatureSpec") -> None:
         mm_hash = feature.identifier
         if self._is_producer and self._cache.get(mm_hash) is None:
             shape = (
@@ -643,13 +638,13 @@ class ECCPUScheduler:
             )
             n_blocks = self._num_blocks(shape)
             entry = self._cache.alloc(mm_hash, n_blocks, shape)
-            if entry is None and reclaim_publication_pins and self._publication_pins:
+            if entry is None and self._publication_pins:
                 counts = Counter(
                     key for pins in self._publication_pins.values() for key in pins
                 )
                 keys = self._cache.pins_to_release_for_allocation(n_blocks, counts)
                 if keys:
-                    # Cold saves take priority over unpublished descriptors.
+                    # Saves take priority over unpublished descriptors.
                     for req_id, pins in list(self._publication_pins.items()):
                         for key in pins & keys:
                             self._cache.unpin(key)
@@ -662,7 +657,7 @@ class ECCPUScheduler:
 
     def update_state_after_alloc(self, request: "Request", index: int) -> None:
         feature = request.mm_features[index]
-        self._prepare_save(feature, reclaim_publication_pins=True)
+        self._prepare_save(feature)
         mm_hash = feature.identifier
         if self._is_consumer and mm_hash not in self._pending_loads:
             entry = self._cache.get(mm_hash)
