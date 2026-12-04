@@ -1913,6 +1913,87 @@ class Worker(WorkerBase):
             speculator.draft_row_skip = enabled
         return self.get_draft_row_skip()
 
+    def _h512_2cta_prefill_impls(self) -> list[Any]:
+        from vllm.v1.attention.ops import gemma4_h512_prefill
+
+        if not gemma4_h512_prefill.is_platform_supported():
+            return []
+        pass_config = getattr(self.vllm_config.compilation_config, "pass_config", None)
+        if getattr(pass_config, "fuse_attn_quant", False):
+            return []
+        static_ctx = self.vllm_config.compilation_config.static_forward_context
+        runner = getattr(self, "model_runner", None)
+        attn_groups = getattr(runner, "attn_groups", None)
+        kernel_block_sizes = getattr(runner, "kernel_block_sizes", None)
+        page_size_by_layer: dict[str, int] = {}
+        if attn_groups is not None and kernel_block_sizes is not None:
+            for group_id, groups in enumerate(attn_groups):
+                if group_id < len(kernel_block_sizes):
+                    block_size = kernel_block_sizes[group_id]
+                    for group in groups:
+                        for layer_name in group.layer_names:
+                            page_size_by_layer[layer_name] = block_size
+        impls = []
+        for layer_name, layer in static_ctx.items():
+            impl = getattr(layer, "impl", None)
+            if not getattr(impl, "h512_2cta_prefill", False):
+                continue
+            if not getattr(impl, "supports_quant_query_input", False):
+                continue
+            page_size = page_size_by_layer.get(layer_name)
+            if page_size is None:
+                kv = getattr(layer, "kv_cache", None)
+                if isinstance(kv, list) and kv:
+                    kv = kv[0]
+                if isinstance(kv, torch.Tensor) and kv.ndim >= 3:
+                    page_size = kv.shape[2]
+            if page_size != gemma4_h512_prefill.PAGE_SIZE:
+                continue
+            impls.append(impl)
+        return impls
+
+    def get_h512_2cta_prefill(self) -> dict[str, Any]:
+        """Whether Gemma 4's full-attention prefill runs on the 2-CTA FP8
+        kernel (`VLLM_GEMMA4_H512_2CTA_PREFILL`), in dev mode only.
+
+        `supported` says whether any attention layer can run it with the
+        allocated KV cache page size and attention settings.
+        `applies_from_recorder_step` is the flight recorder's `step` from which
+        a switch made now applies.
+        """
+        if not envs.VLLM_SERVER_DEV_MODE:
+            raise RuntimeError("get_h512_2cta_prefill requires VLLM_SERVER_DEV_MODE=1")
+        from vllm.v1.attention.ops import gemma4_h512_prefill
+
+        supported = bool(self._h512_2cta_prefill_impls())
+        recorder = flight_recorder.get()
+        return {
+            "enabled": supported and gemma4_h512_prefill.is_enabled(),
+            "supported": supported,
+            "applies_from_recorder_step": (
+                recorder.next_step if recorder is not None else None
+            ),
+        }
+
+    def set_h512_2cta_prefill(self, enabled: bool) -> dict[str, Any]:
+        """Switch Gemma 4's full-attention prefill to the 2-CTA FP8 kernel
+        (`VLLM_GEMMA4_H512_2CTA_PREFILL`), in dev mode only. The kernel is
+        compiled or loaded before the switch, outside any forward."""
+        if not envs.VLLM_SERVER_DEV_MODE:
+            raise RuntimeError("set_h512_2cta_prefill requires VLLM_SERVER_DEV_MODE=1")
+        if not isinstance(enabled, bool):
+            raise ValueError(f"enabled must be a bool, got {type(enabled).__name__}")
+        from vllm.v1.attention.ops import gemma4_h512_prefill
+
+        impls = self._h512_2cta_prefill_impls()
+        if enabled:
+            if not impls:
+                return self.get_h512_2cta_prefill()
+            for heads in {(i.num_heads, i.num_kv_heads) for i in impls}:
+                gemma4_h512_prefill.warmup(self.device, *heads)
+        gemma4_h512_prefill.set_enabled(enabled)
+        return self.get_h512_2cta_prefill()
+
     def flight_profile_python(
         self, seconds: float, rate: int = 50
     ) -> dict[str, Any] | None:

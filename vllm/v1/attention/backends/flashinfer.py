@@ -86,6 +86,7 @@ from vllm.v1.attention.backends.utils import (
     log2_lse_to_ln,
     split_decodes_and_prefills,
 )
+from vllm.v1.attention.ops import gemma4_h512_prefill
 from vllm.v1.attention.ops.dcp import (
     cp_lse_ag_out_rs,
     dcp_a2a_lse_reduce,
@@ -2137,6 +2138,28 @@ class FlashInferImpl(AttentionImpl):
             and vllm_config is not None
             and not vllm_config.attention_config.disable_flashinfer_q_quantization
         )
+        # Gemma 4 full-attention layers may run prefill on the 2-CTA FP8
+        # kernel instead of trtllm-gen (VLLM_GEMMA4_H512_2CTA_PREFILL).
+        self.h512_2cta_prefill = (
+            self.supports_quant_query_input
+            and not getattr(
+                vllm_config.compilation_config.pass_config, "fuse_attn_quant", False
+            )
+            and (
+                vllm_config.model_config is None
+                or vllm_config.model_config.dtype == torch.bfloat16
+            )
+            and gemma4_h512_prefill.supports_layer(
+                num_heads=num_heads,
+                num_kv_heads=num_kv_heads,
+                head_size=head_size,
+                kv_cache_dtype=self.kv_cache_dtype,
+                window_left=self.window_left,
+                has_sinks=sinks is not None,
+                has_alibi=alibi_slopes is not None,
+                logits_soft_cap=logits_soft_cap,
+            )
+        )
         self.bmm1_scale: float | None = None
         self.bmm2_scale: float | None = None
         self.o_sf_scale: float | None = None
@@ -2206,6 +2229,16 @@ class FlashInferImpl(AttentionImpl):
 
     # FlashInfer requires attention sinks to be float32
     def process_weights_after_loading(self, act_dtype: torch.dtype):
+        if (
+            self.h512_2cta_prefill
+            and gemma4_h512_prefill.is_enabled()
+            and gemma4_h512_prefill.is_platform_supported()
+        ):
+            gemma4_h512_prefill.warmup(
+                torch.device("cuda", torch.cuda.current_device()),
+                self.num_heads,
+                self.num_kv_heads,
+            )
         source_sinks = self._sinks_source
         if source_sinks is None:
             return
@@ -2669,26 +2702,46 @@ class FlashInferImpl(AttentionImpl):
                     mock_kv_cache = kv_cache_tuple
                     mock_block_table = block_tables_prefill
 
-                trtllm_batch_context_with_kv_cache(
-                    query=prefill_query,
-                    kv_cache=mock_kv_cache,
-                    workspace_buffer=workspace_buffer,
-                    block_tables=mock_block_table,
-                    seq_lens=seq_lens_prefill,
-                    max_q_len=attn_metadata.prefill.max_q_len,
-                    max_kv_len=attn_metadata.prefill.max_seq_len,
-                    bmm1_scale=self.bmm1_scale,
-                    bmm2_scale=self.bmm2_scale,
-                    batch_size=attn_metadata.num_prefills,
-                    cum_seq_lens_q=attn_metadata.prefill.cum_seq_lens_q,
-                    cum_seq_lens_kv=attn_metadata.prefill.cum_seq_lens_kv,
-                    window_left=self.window_left,
-                    sinks=self.sinks,
-                    o_sf_scale=self.o_sf_scale,
-                    out=out,
-                    kv_cache_sf=prefill_kv_block_scales,
-                    multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
-                )
+                if (
+                    self.h512_2cta_prefill
+                    and gemma4_h512_prefill.is_enabled()
+                    and attn_metadata.causal
+                    and mock_kv_cache is kv_cache_tuple
+                    and gemma4_h512_prefill.is_platform_supported()
+                    and gemma4_h512_prefill.can_run(prefill_query, *kv_cache_tuple, out)
+                ):
+                    gemma4_h512_prefill.prefill(
+                        prefill_query,
+                        *kv_cache_tuple,
+                        block_tables=block_tables_prefill,
+                        seq_lens=seq_lens_prefill,
+                        cu_seqlens_q=attn_metadata.prefill.cum_seq_lens_q,
+                        softmax_scale=self.bmm1_scale,
+                        o_scale=self.bmm2_scale,
+                        out=out,
+                        zero_tail=self.kv_sharing_target_layer_name is None,
+                    )
+                else:
+                    trtllm_batch_context_with_kv_cache(
+                        query=prefill_query,
+                        kv_cache=mock_kv_cache,
+                        workspace_buffer=workspace_buffer,
+                        block_tables=mock_block_table,
+                        seq_lens=seq_lens_prefill,
+                        max_q_len=attn_metadata.prefill.max_q_len,
+                        max_kv_len=attn_metadata.prefill.max_seq_len,
+                        bmm1_scale=self.bmm1_scale,
+                        bmm2_scale=self.bmm2_scale,
+                        batch_size=attn_metadata.num_prefills,
+                        cum_seq_lens_q=attn_metadata.prefill.cum_seq_lens_q,
+                        cum_seq_lens_kv=attn_metadata.prefill.cum_seq_lens_kv,
+                        window_left=self.window_left,
+                        sinks=self.sinks,
+                        o_sf_scale=self.o_sf_scale,
+                        out=out,
+                        kv_cache_sf=prefill_kv_block_scales,
+                        multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
+                    )
 
                 if needs_fp8_out:
                     output[
