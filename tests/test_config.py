@@ -5170,6 +5170,331 @@ def test_eplb_num_redundant_experts_explicit_value_preserved():
     assert parallel_config.eplb_config.num_redundant_experts == 10
 
 
+def test_eplb_config_parses_nested_pclb_settings():
+    from vllm.config.parallel import EPLBConfig, PCLBConfig
+
+    default = EPLBConfig()
+    assert default.mode == "periodic"
+    assert default.pclb == PCLBConfig()
+
+    # The DeepSeek-V4.1 recipe, as passed to --eplb-config.
+    eplb_config = EPLBConfig(
+        **json.loads(
+            '{"mode": "pclb", "pclb": {"min_move_tokens": 32, "swap_cost": 48, '
+            '"swap_cost_floor": 24, "max_balanced_layers": 20}}'
+        )
+    )
+    assert eplb_config.mode == "pclb"
+    assert eplb_config.pclb == PCLBConfig(
+        min_move_tokens=32, swap_cost=48, swap_cost_floor=24, max_balanced_layers=20
+    )
+    assert eplb_config.pclb.forecast_decay is None
+
+
+@pytest.mark.parametrize(
+    "pclb",
+    [
+        {"min_move_tokens": 0},
+        {"swap_cost": -1},
+        {"swap_cost_floor": 2**31},
+        {"forecast_decay": 1.0},
+        {"max_balanced_layers": 0},
+    ],
+)
+def test_pclb_config_rejects_out_of_range_values(pclb):
+    from vllm.config.parallel import EPLBConfig
+
+    with pytest.raises(ValidationError):
+        EPLBConfig(mode="pclb", pclb=pclb)
+
+
+@pytest.fixture
+def pclb_cuda_platform():
+    """A CUDA platform with 16 GPUs."""
+    with (
+        patch(
+            "vllm.config.parallel.current_platform.is_cuda_alike",
+            return_value=True,
+        ),
+        patch("vllm.config.parallel.current_platform.is_cuda", return_value=True),
+        patch("vllm.config.parallel.current_platform.device_count", return_value=16),
+    ):
+        yield
+
+
+def _pclb_parallel_config(**kwargs) -> ParallelConfig:
+    from vllm.config.parallel import EPLBConfig
+
+    eplb_config = EPLBConfig(mode="pclb", **kwargs.pop("eplb_config", {}))
+    return ParallelConfig(
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=eplb_config,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(("tp_size", "dp_size"), [(8, 1), (1, 8)])
+def test_pclb_defaults_to_two_redundant_experts_per_ep_rank(
+    pclb_cuda_platform, tp_size, dp_size
+):
+    parallel_config = _pclb_parallel_config(
+        tensor_parallel_size=tp_size, data_parallel_size=dp_size
+    )
+    # PCLB moves expert weights itself, without an EPLB communicator.
+    assert parallel_config.eplb_config.communicator is None
+    assert parallel_config.eplb_config.num_redundant_experts is None
+
+    parallel_config.compute_eplb_num_redundant_experts(num_logical_experts=256)
+
+    assert parallel_config.eplb_config.num_redundant_experts == 2 * tp_size * dp_size
+
+
+@pytest.mark.parametrize(("tp_size", "dp_size"), [(8, 1), (1, 8)])
+@pytest.mark.parametrize("k_slots", [1, 2])
+def test_pclb_accepts_one_or_two_explicit_redundant_experts_per_ep_rank(
+    pclb_cuda_platform, tp_size, dp_size, k_slots
+):
+    num_redundant_experts = k_slots * tp_size * dp_size
+    parallel_config = _pclb_parallel_config(
+        tensor_parallel_size=tp_size,
+        data_parallel_size=dp_size,
+        eplb_config={"num_redundant_experts": num_redundant_experts},
+    )
+    parallel_config.compute_eplb_num_redundant_experts(num_logical_experts=256)
+    assert parallel_config.eplb_config.num_redundant_experts == num_redundant_experts
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        (
+            {"tensor_parallel_size": 4, "pipeline_parallel_size": 2},
+            "pipeline parallelism",
+        ),
+        (
+            {"tensor_parallel_size": 4, "prefill_context_parallel_size": 2},
+            "prefill context parallelism",
+        ),
+        ({"tensor_parallel_size": 2, "data_parallel_size": 4}, "exactly one of"),
+        ({"tensor_parallel_size": 2}, "needs 8 expert-parallel ranks"),
+        ({"tensor_parallel_size": 16}, "needs 8 expert-parallel ranks"),
+        ({"tensor_parallel_size": 8, "enable_dbo": True}, "dual batch overlap"),
+        (
+            {
+                "data_parallel_size": 8,
+                "enable_elastic_ep": True,
+                "eplb_config": {"use_async": False},
+            },
+            "elastic EP",
+        ),
+        (
+            {"data_parallel_size": 8, "enable_fault_tolerance": True},
+            "enable_fault_tolerance",
+        ),
+        (
+            {"tensor_parallel_size": 8, "eplb_config": {"num_redundant_experts": 4}},
+            "1 or 2 redundant experts per EP rank",
+        ),
+        (
+            {"data_parallel_size": 8, "eplb_config": {"num_redundant_experts": 24}},
+            "1 or 2 redundant experts per EP rank",
+        ),
+        (
+            {
+                "data_parallel_size": 8,
+                "eplb_config": {"pclb": {"decode_rebalance_interval": 2}},
+            },
+            "decode_rebalance_interval needs tensor-parallel EP",
+        ),
+    ],
+)
+def test_pclb_rejects_unsupported_deployments(pclb_cuda_platform, kwargs, match):
+    with pytest.raises(ValidationError, match=match):
+        _pclb_parallel_config(**kwargs)
+
+
+def test_pclb_accepts_tensor_parallel_decode_rebalance(pclb_cuda_platform):
+    parallel_config = _pclb_parallel_config(
+        tensor_parallel_size=8,
+        eplb_config={"pclb": {"decode_rebalance_interval": 2}},
+    )
+    assert parallel_config.eplb_config.pclb.decode_rebalance_interval == 2
+
+
+def test_pclb_requires_cuda():
+    with (
+        patch(
+            "vllm.config.parallel.current_platform.is_cuda_alike",
+            return_value=True,
+        ),
+        patch("vllm.config.parallel.current_platform.is_cuda", return_value=False),
+        patch("vllm.config.parallel.current_platform.device_count", return_value=8),
+        pytest.raises(ValidationError, match="requires a CUDA platform"),
+    ):
+        _pclb_parallel_config(tensor_parallel_size=8)
+
+
+def test_pclb_requires_enable_eplb(pclb_cuda_platform):
+    """Without EPLB the mode would have no effect, so it is rejected."""
+    from vllm.config.parallel import EPLBConfig
+
+    with pytest.raises(ValidationError, match="requires enable_eplb"):
+        ParallelConfig(
+            tensor_parallel_size=8,
+            enable_expert_parallel=True,
+            eplb_config=EPLBConfig(mode="pclb"),
+        )
+
+
+@pytest.mark.parametrize(
+    ("enable_eplb", "mode", "uses_eplb_group"),
+    [(True, "periodic", True), (True, "pclb", False), (False, "periodic", False)],
+)
+def test_pclb_uses_no_eplb_group(
+    pclb_cuda_platform, enable_eplb, mode, uses_eplb_group
+):
+    """PCLB moves expert weights through symmetric memory and the EP group, so
+    only periodic EPLB gets a process group of its own."""
+    from vllm.config.parallel import EPLBConfig
+
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=8,
+        enable_expert_parallel=True,
+        enable_eplb=enable_eplb,
+        eplb_config=EPLBConfig(mode=mode),
+    )
+    assert parallel_config.uses_eplb_group == uses_eplb_group
+
+
+def _pclb_vllm_config(**overrides) -> SimpleNamespace:
+    """The configs VllmConfig._validate_pclb reads, for a TP=8 PCLB setup."""
+    config = SimpleNamespace(
+        parallel_config=_pclb_parallel_config(tensor_parallel_size=8),
+        scheduler_config=SchedulerConfig.default_factory(),
+        speculative_config=None,
+        model_config=None,
+        lora_config=None,
+        additional_config={},
+        compilation_config=CompilationConfig(),
+    )
+    for name, value in overrides.items():
+        setattr(config, name, value)
+    return config
+
+
+@pytest.mark.parametrize(
+    ("cudagraph_mode", "expected"),
+    [
+        (CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.FULL_DECODE_ONLY),
+        (CUDAGraphMode.FULL, CUDAGraphMode.FULL_DECODE_ONLY),
+        (CUDAGraphMode.PIECEWISE, CUDAGraphMode.NONE),
+        (CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_DECODE_ONLY),
+        (CUDAGraphMode.NONE, CUDAGraphMode.NONE),
+    ],
+)
+def test_pclb_keeps_only_decode_cuda_graphs(
+    pclb_cuda_platform, cudagraph_mode, expected
+):
+    """PCLB balances batches with prefill tokens through ops that cannot be
+    captured, so only decode-only full CUDA graphs are kept."""
+    compilation_config = CompilationConfig(
+        cudagraph_mode=cudagraph_mode, cudagraph_capture_sizes=[1, 2, 4]
+    )
+    config = _pclb_vllm_config(compilation_config=compilation_config)
+
+    with patch(
+        "vllm.config.vllm.current_platform.is_device_capability_family",
+        return_value=True,
+    ):
+        VllmConfig._validate_pclb(config)
+
+    assert compilation_config.cudagraph_mode == expected
+    if cudagraph_mode == CUDAGraphMode.PIECEWISE:
+        assert compilation_config.cudagraph_capture_sizes == []
+        assert compilation_config.max_cudagraph_capture_size == 0
+
+
+@pytest.mark.parametrize(
+    ("make_overrides", "match"),
+    [
+        (
+            lambda: {"speculative_config": fake_speculative_config(method="mtp")},
+            "speculative decoding",
+        ),
+        (lambda: {"lora_config": LoRAConfig()}, "LoRA"),
+        (lambda: {"additional_config": {"decode_backend": "mono"}}, "decode_backend"),
+        (
+            lambda: {"model_config": SimpleNamespace(enable_sleep_mode=True)},
+            "sleep mode",
+        ),
+    ],
+)
+def test_pclb_rejects_unsupported_features(pclb_cuda_platform, make_overrides, match):
+    config = _pclb_vllm_config(**make_overrides())
+    with (
+        patch(
+            "vllm.config.vllm.current_platform.is_device_capability_family",
+            return_value=True,
+        ),
+        pytest.raises(ValueError, match=match),
+    ):
+        VllmConfig._validate_pclb(config)
+
+
+def test_pclb_warns_when_no_step_can_be_balanced(
+    pclb_cuda_platform, caplog_vllm, disable_log_dedup
+):
+    """Tensor-parallel PCLB balances only steps of at least 2048 tokens, so a
+    smaller token budget leaves it idle."""
+    config = _pclb_vllm_config(
+        scheduler_config=SchedulerConfig.default_factory(max_num_batched_tokens=1024),
+        compilation_config=CompilationConfig(
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY
+        ),
+    )
+    with (
+        patch(
+            "vllm.config.vllm.current_platform.is_device_capability_family",
+            return_value=True,
+        ),
+        caplog_vllm.at_level(logging.WARNING),
+    ):
+        VllmConfig._validate_pclb(config)
+
+    assert "never balances with max_num_batched_tokens=1024" in caplog_vllm.text
+
+
+def test_pclb_requires_an_sm100_gpu(pclb_cuda_platform):
+    config = _pclb_vllm_config()
+    with (
+        patch(
+            "vllm.config.vllm.current_platform.is_device_capability_family",
+            return_value=False,
+        ),
+        pytest.raises(ValueError, match="SM100"),
+    ):
+        VllmConfig._validate_pclb(config)
+
+
+def test_v1_model_runner_rejects_pclb(pclb_cuda_platform):
+    config = SimpleNamespace(
+        parallel_config=_pclb_parallel_config(tensor_parallel_size=8),
+        scheduler_config=SchedulerConfig.default_factory(async_scheduling=False),
+        attention_config=AttentionConfig(),
+        watermark_config=None,
+        speculative_config=None,
+        model_config=None,
+    )
+    config._dflash_needs_multi_kv_group = lambda: False
+    config._is_dflash_candidate_draft = lambda: False
+
+    features = VllmConfig._get_v1_model_runner_unsupported_features(config)
+
+    assert len(features) == 1
+    assert "eplb_config.mode=pclb" in features[0]
+
+
 def test_scheduler_config_rejects_zero_max_num_scheduled_tokens():
     """A zero token budget never schedules anything, so generation would hang."""
     with pytest.raises(ValidationError, match="max_num_scheduled_tokens"):
