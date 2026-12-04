@@ -6,13 +6,10 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
 from huggingface_hub.dataclasses import strict
+from transformers import HYV4Config
 from transformers.configuration_utils import PreTrainedConfig
 
-from vllm.transformers_utils.configs.hy_v4 import (
-    HYV4Config,
-    HYV4VLConfig,
-    HYV4VLVisionConfig,
-)
+from vllm.transformers_utils.configs.hy_v4 import HYV4VLConfig, HYV4VLVisionConfig
 
 if TYPE_CHECKING:
     from vllm.config import ParallelConfig
@@ -31,6 +28,10 @@ _SPARSE_ALIASES = {
 class HYV4FlashConfig(HYV4Config):
     model_type = "hy_v4_flash"
     base_config_key = "text_config"
+    ignore_keys_at_rope_validation = {  # unref: ignore[unused-attribute]
+        "mrope_section",
+        "mrope_interleaved",
+    }
 
     routed_expert_hidden_size: int | None = None
     sandwich_norm: bool = True
@@ -58,6 +59,11 @@ class HYV4FlashConfig(HYV4Config):
     engram_seed: int = 0
     engram_fp8_embedding: bool = False
     engram_layer_head_vocab_sizes: dict[str | int, list[list[int]]] | None = None
+    enable_ihc: bool = True
+    gated_mla: bool = True
+    gating_type: str = "elementwise"
+    learnable_sink: bool = True
+    num_nextn_predict_layers: int = 1
 
     @classmethod
     def from_dict(
@@ -69,13 +75,13 @@ class HYV4FlashConfig(HYV4Config):
 
     def __post_init__(self, **kwargs: Any) -> None:
         kwargs.pop("engram_enable", None)
-        if self.layer_types is None:
+        if self.layer_types is None:  # type: ignore[has-type]
             self.layer_types = [SPARSE_ATTENTION] * self.num_hidden_layers
         self.layer_types = [
             SPARSE_ATTENTION if kind in _SPARSE_ALIASES else kind
             for kind in self.layer_types
         ]
-        if self.indexer_types is None:
+        if self.indexer_types is None:  # type: ignore[has-type]
             self.indexer_types = ["full"] * self.num_hidden_layers
         for name in (
             "num_attention_heads",
@@ -95,7 +101,7 @@ class HYV4FlashConfig(HYV4Config):
         self.validate_flash_config()
 
     def _normalize_rope(self) -> None:
-        rope = deepcopy(self.rope_parameters)
+        rope = deepcopy(self.rope_parameters)  # type: ignore[has-type]
         if not rope:
             return
         for alias in _SPARSE_ALIASES - {SPARSE_ATTENTION}:

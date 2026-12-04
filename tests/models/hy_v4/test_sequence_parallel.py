@@ -4,12 +4,12 @@
 from functools import partial
 
 import pytest
+from transformers import HYV4Config
 
 from tests.models.utils import check_logprobs_close
 from vllm import SamplingParams
 from vllm.outputs import CompletionOutput
 from vllm.platforms import current_platform
-from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 
 
 def _keep_ihc_rows_replicated(worker):

@@ -8,10 +8,10 @@ import json
 
 import pytest
 from torch import nn
+from transformers import HYV4Config
 
 from vllm.engine.arg_utils import EngineArgs
 from vllm.platforms import current_platform
-from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="HY4 DFly requires CUDA or ROCm"
