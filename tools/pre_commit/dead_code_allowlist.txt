@@ -608,8 +608,6 @@ vllm/v1/attention/backends/mla/cpu_mla.py:unused-attribute:CPUMLAImpl._pad_v
 vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py:unused-attribute:ROCMAiterMLASparseMetadataBuilder.max_model_len_tensor
 vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py:unused-function:reference_mla_sparse_prefill
 vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py:unused-method:ROCMAiterMLASparseBackend.get_metadata_cls
-vllm/v1/attention/backends/mla/xpu_mla_sparse.py:unused-attribute:XPUMLASparseMetadataBuilder.max_model_len_tensor
-vllm/v1/attention/backends/mla/xpu_mla_sparse.py:unused-attribute:XPUMLASparseMetadataBuilder.topk_tokens_tensor
 vllm/v1/attention/backends/mla/xpu_mla_sparse.py:unused-method:XPUMLASparseBackend.get_metadata_cls
 vllm/v1/attention/backends/rocm_aiter_fa.py:unused-attribute:AiterFlashAttentionImpl.num_queries_per_kv
 vllm/v1/attention/backends/rocm_aiter_fa.py:unused-function:block_size
