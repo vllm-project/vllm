@@ -13,7 +13,7 @@ import random
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property, partial
 from typing import Any, ClassVar, TypeVar
 
@@ -168,9 +168,7 @@ class ReadStrategy(ABC):
     def limits(self) -> DecisionLimits: ...
 
     def render_state(self, state: Any) -> Any:
-        """The request's state as the model reads it: text for most
-        strategies, or the request's turns unchanged for a strategy that
-        renders them through the chat template."""
+        """Render the state in the format this strategy consumes."""
         return state_text(state)
 
     def num_requests(self, questions: list[Question], joint: bool = False) -> int:
@@ -224,8 +222,7 @@ class ReadStrategy(ABC):
             return
         generator = engine_client.generate(
             tokens_input(list(prompts[0][:shared]), cache_salt=cache_salt),
-            # The warm's one-token output is discarded; detokenizing it
-            # would decode the shared prefix on the event loop.
+            # The warm-up output is discarded.
             SamplingParams(
                 max_tokens=1, temperature=0.0, extra_args=extra_args, detokenize=False
             ),
@@ -1644,38 +1641,20 @@ class KnowLineStrategy(ReadStrategy):
     """KnowLine checkpoints: each question is one read scored at the
     reply's first token through `logprob_token_ids`."""
 
-    #: The read-twice layout's bound, in tokens, when the checkpoint's
-    #: marker does not carry its own.
     TWICE_MAX_TOKENS = 3000
 
-    #: Always its own types, so the base's stock-registry fallback (None)
-    #: never applies.
     question_types: Mapping[str, QuestionType]
 
     def __init__(self, context: ReadContext):
         super().__init__(context)
         renderer = context.online_renderer.renderer
         self.tokenizer = renderer.get_tokenizer()
-        # Rendering encodes the full prompt once per question, seconds on a
-        # long state: run it on the renderer's pool, off the event loop.
+        # Encode long requests on the renderer pool to keep the event loop responsive.
         self._render_prompts = make_async(
             knowline.render_prompts, executor=renderer._executor
         )
-        try:
-            self.labels, label_ids = knowline.discover_labels(
-                self.tokenizer, self._template_kwargs(None)
-            )
-        except Exception as e:
-            # A discovery failure must disable the decisions endpoints, like
-            # an unsupported model, not crash startup.
-            raise ValueError(f"KnowLine label discovery failed: {e}") from e
-        self.label_token = dict(zip(self.labels, label_ids))
-        self.question_types = knowline.knowline_question_types(self.labels)
         model_config = context.engine_client.model_config
-        hf_config = getattr(model_config, "hf_config", None)
-        config = getattr(hf_config, "knowline_config", None)
-        if config is None:
-            config = {}
+        config = model_config.hf_config.knowline_config
         if not isinstance(config, dict):
             raise ValueError(f"knowline_config must be a dict, got {config!r}")
         cut = config.get("twice_max_tokens", self.TWICE_MAX_TOKENS)
@@ -1684,8 +1663,15 @@ class KnowLineStrategy(ReadStrategy):
                 "knowline_config.twice_max_tokens must be a non-negative "
                 f"int, got {cut!r}"
             )
-        # The marker can arrive via --hf-overrides, so the effective cut is
-        # only visible here: log it so serving shows the active layout.
+        try:
+            self.labels, label_ids = knowline.discover_labels(
+                self.tokenizer, self._template_kwargs(None)
+            )
+        except Exception as e:
+            # Startup disables the endpoints on ValueError.
+            raise ValueError(f"KnowLine label discovery failed: {e}") from e
+        self.label_token = dict(zip(self.labels, label_ids))
+        self.question_types = knowline.knowline_question_types(self.labels)
         self.twice_max_tokens = cut
         logger.info("KnowLine strategy: twice_max_tokens=%d", cut)
         self.max_model_len = model_config.max_model_len
@@ -1696,22 +1682,18 @@ class KnowLineStrategy(ReadStrategy):
         )
 
     def render_state(self, state: Any) -> Any:
-        # The trained format reads the state as chat turns, so chat-shaped
-        # states reach read() as the request sent them.
         return state
 
     def _template_kwargs(
         self, chat_template_kwargs: dict[str, Any] | None
     ) -> dict[str, Any]:
-        """The template renders with thinking off, as the format trains."""
         if (chat_template_kwargs or {}).get("enable_thinking"):
             raise StructuredDecisionError(
                 "a read is the reply's first token, so thinking must be off"
             )
         return {
             **self.context.default_chat_template_kwargs,
-            # A trusted request template overrides the server's own; serving
-            # rejects an untrusted one before the read.
+            # Trusted request templates take precedence over the server template.
             "chat_template": self.context.chat_template,
             **(chat_template_kwargs or {}),
             "add_generation_prompt": True,
@@ -1720,8 +1702,7 @@ class KnowLineStrategy(ReadStrategy):
         }
 
     def _as_trained(self, question: Question) -> Question:
-        """Rebuild a stock question in the trained types, so the prompt
-        shows the discovered labels the read scores."""
+        """Use the trained labels and options for OpenAI decisions questions."""
         if isinstance(
             question.type,
             (knowline.KnowLineChoice, knowline.KnowLineNoul, knowline.KnowLineScore),
@@ -1738,13 +1719,11 @@ class KnowLineStrategy(ReadStrategy):
         else:
             qtype = question.type
             options = question.options
-        return Question(
-            id=question.id,
+        return replace(
+            question,
             type=qtype,
-            instructions=question.instructions,
             options=options,
-            labels=tuple(self.labels[: len(question.options)]),
-            raw=question.raw,
+            labels=tuple(self.labels[: len(options)]),
         )
 
     async def read(
@@ -1777,8 +1756,7 @@ class KnowLineStrategy(ReadStrategy):
         engine_inputs: list[EngineInput] = []
         params: list[SamplingParams] = []
         label_groups: list[list[int]] = []
-        for q in questions:
-            _, prompt_ids, _ = rendered[q.id]
+        for q, prompt_ids in zip(questions, rendered):
             ids = [self.label_token[label] for label in q.labels]
             if len(prompt_ids) + 1 > self.max_model_len:
                 raise StructuredDecisionError(
@@ -1786,7 +1764,6 @@ class KnowLineStrategy(ReadStrategy):
                     f"{self.max_model_len - 1} tokens, got {len(prompt_ids)}"
                 )
             engine_inputs.append(tokens_input(prompt_ids, cache_salt=cache_salt))
-            # Reads score logprobs only, so skip detokenizing the prompt.
             params.append(
                 SamplingParams(
                     max_tokens=1,
@@ -1797,7 +1774,7 @@ class KnowLineStrategy(ReadStrategy):
             )
             label_groups.append(ids)
         await self._warm_shared_prefix(
-            [entry[1] for entry in rendered.values()],
+            rendered,
             request_id,
             lora_request=lora_request,
             priority=priority,
@@ -1812,7 +1789,6 @@ class KnowLineStrategy(ReadStrategy):
             lora_request=lora_request,
             trace_headers=trace_headers,
             priority=priority,
-            slots=[[(0, ids)] for ids in label_groups],
         )
         return [
             self._question_read(r.result, ids, r.logprobs)
@@ -1823,10 +1799,7 @@ class KnowLineStrategy(ReadStrategy):
     def _question_read(
         result: RequestOutput, ids: list[int], logprobs: list[float]
     ) -> QuestionRead:
-        """The read's answer from the labels' logprobs over the whole
-        vocabulary."""
         if not any(math.isfinite(lp) for lp in logprobs):
-            # The label softmax would be NaN.
             raise GenerationError("no finite label logprob")
         token_ids = result.outputs[0].token_ids
         read = QuestionRead(
@@ -1861,14 +1834,12 @@ READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
 # label_mass sums the labels' full-vocabulary probabilities. The logprobs modes
 # return those probabilities. The logits modes return raw logits instead.
 LOGPROBS_MODES = frozenset({"raw_logprobs", "processed_logprobs"})
-#: The architectures the KnowLine checkpoints are built on.
 KNOWLINE_ARCHITECTURES = frozenset(
     {"Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"}
 )
 
 
 def has_knowline_marker(model_config: ModelConfig) -> bool:
-    """Whether the checkpoint opted in to the KnowLine format by its marker."""
     hf_config = getattr(model_config, "hf_config", None)
     return getattr(hf_config, "knowline_config", None) is not None
 
@@ -1879,8 +1850,7 @@ def select_read_strategy(
     """Raise ValueError when the model cannot serve structured decisions."""
     strategy: type[ReadStrategy] | None
     if has_knowline_marker(model_config):
-        # A KnowLine checkpoint opts in by its marker: the architecture is
-        # the stock model's, so the stock mapping stays for base models.
+        # The checkpoint shares its architecture with the stock model.
         if model_config.architecture not in KNOWLINE_ARCHITECTURES:
             raise ValueError(
                 "knowline_config is set, but the KnowLine format serves only "

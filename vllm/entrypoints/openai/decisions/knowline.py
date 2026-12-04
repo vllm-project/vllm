@@ -35,8 +35,7 @@ READ_AGAIN = "Read the same input again before answering:\n"
 
 
 def render_value(value: Any, indent: int = 0) -> str:
-    """Strings verbatim; objects and arrays flattened to indented text, the
-    format the checkpoint saves tokens with."""
+    """Flatten JSON to indented text and preserve string contents."""
     pad = "  " * indent
     if isinstance(value, str):
         return (
@@ -61,9 +60,7 @@ def render_value(value: Any, indent: int = 0) -> str:
 
 
 def state_messages(state: Any) -> list[Any]:
-    """A list of {role, content} (or {"messages": [...]}) stays a chat;
-    anything else becomes one user message. The model is text-only, so media
-    content parts are rejected."""
+    """Preserve chat turns and flatten other states into a single user message."""
     msgs = (
         state["messages"]
         if isinstance(state, dict) and set(state) == {"messages"}
@@ -103,20 +100,13 @@ def state_messages(state: Any) -> list[Any]:
 
 
 def _confidence(p: list[float]) -> float:
-    """One minus the normalized entropy of the label distribution: the
-    trained shapes' certainty proxy, 0 when the labels are uniform and 1
-    when one is sure."""
+    """One minus the normalized entropy of the labels."""
     h = -math.fsum(x * math.log(x) for x in p if x > 0)
     return min(1.0, max(0.0, 1 - h / math.log(len(p))))
 
 
 def question_block(question: Question) -> str:
-    """The question as the model reads it: the head the instructions pick,
-    then one lettered line per option. Only absent or null instructions get
-    the default head; an empty value renders empty. Foreign question types
-    (the OpenAI decisions API builds its own) letter their options the same
-    way."""
-    # build_question always sets raw; absent instructions are a None element.
+    """Only absent or null instructions receive the checkpoint's default question."""
     raw_instructions = question.raw[0] if question.raw is not None else None
     if raw_instructions is not None:
         head = render_value(raw_instructions)
@@ -148,8 +138,7 @@ def question_block(question: Question) -> str:
 
 
 class KnowLineChoice(QuestionType):
-    """Pick one option, with the checkpoint's answer shape: probabilities by
-    option name and the entropy as confidence."""
+    """Report option probabilities and confidence from normalized entropy."""
 
     name = "choice"
 
@@ -215,17 +204,12 @@ class KnowLineScore(QuestionType):
     def answer(
         self, question: Question, probs: list[float], label_mass: float
     ) -> dict[str, Any]:
+        assert question.raw is not None
         return {
             "type": self.name,
             "score": math.fsum(i * p for i, p in enumerate(probs)),
             "probabilities": {str(i): p for i, p in enumerate(probs)},
-            # The legend echoes the criteria as they came in, not flattened.
-            "legend": {
-                str(i): v
-                for i, v in enumerate(
-                    question.raw[1] if question.raw is not None else []
-                )
-            },
+            "legend": {str(i): v for i, v in enumerate(question.raw[1])},
             "confidence": _confidence(probs),
         }
 
@@ -233,8 +217,6 @@ class KnowLineScore(QuestionType):
 def knowline_question_types(
     labels: Sequence[str],
 ) -> dict[str, QuestionType]:
-    """The three question types, labeled with the strategy's discovered
-    `labels`."""
     types: dict[str, QuestionType] = {}
     for qtype in (KnowLineChoice(), KnowLineNoul(), KnowLineScore()):
         qtype.label_set = tuple(labels)
@@ -243,7 +225,6 @@ def knowline_question_types(
 
 
 def _join(a: Any, b: Any) -> Any:
-    """Content of two adjacent turns of one role, folded with a blank line."""
     if isinstance(a, list):
         return a + (
             [{"type": "text", "text": "\n\n" + b}]
@@ -286,14 +267,10 @@ def _prepend(msgs: list[Any], text: str) -> list[Any]:
 
 
 def _conv(msgs: list[Any], m1: str, m2: str | None) -> list[Any]:
-    """[state turns] + ask(m1); with m2 also READ_AGAIN + the same non-system
-    turns + ask(m2)."""
     conv = msgs + [{"role": "user", "content": INSTRUCTION + "\n\n" + m1}]
     if m2 is None:
         return conv
-    again = [
-        m for m in conv if m.get("role") != "system"
-    ]  # system turns appear once, at the start
+    again = [m for m in conv if m.get("role") != "system"]
     again[-1] = {"role": "user", "content": INSTRUCTION + "\n\n" + m2}
     return conv + _prepend(again, READ_AGAIN)
 
@@ -304,13 +281,7 @@ def _scaffold(
     twice: bool,
     template_kwargs: Mapping[str, Any],
 ) -> tuple[str, str | None, str]:
-    """Render the request with the question block(s) replaced by markers, and
-    split the rendered text at them: -> (prefix, middle or None, ending).
-
-    A template that rejects the conversation's shape falls back the way the
-    reference does: fold the ask into the last user turn, then, if the
-    template still refuses, the whole chat as one user message.
-    """
+    """Fold adjacent turns or flatten the chat when the template rejects its roles."""
     m1 = f"KNOWLINE_{uuid.uuid4().hex}"
     m2 = f"KNOWLINE_{uuid.uuid4().hex}" if twice else None
     msgs = state_messages(state)
@@ -318,9 +289,9 @@ def _scaffold(
         text = tokenizer.apply_chat_template(_conv(msgs, m1, m2), **template_kwargs)
     except Exception:
         try:
-            if not twice:  # fold the ask into the last user turn
+            if not twice:
                 conv = _conv(msgs, m1, None)
-                if len(conv) < 2 or conv[-2].get("role") != "user":
+                if conv[-2].get("role") != "user":
                     raise ValueError("last turn is not a user turn")
                 conv = conv[:-2] + [
                     {
@@ -331,10 +302,9 @@ def _scaffold(
             else:
                 conv = _merge_adjacent(_conv(msgs, m1, m2))
             text = tokenizer.apply_chat_template(conv, **template_kwargs)
-        except Exception:  # roles the template rejects: one user message
+        except Exception:
             msgs = [{"role": "user", "content": render_value(state)}]
             text = tokenizer.apply_chat_template(_conv(msgs, m1, m2), **template_kwargs)
-    # A server-side template may return token ids despite tokenize=False.
     if not isinstance(text, str):
         raise StructuredDecisionError("the chat template must render text")
     if text.count(m1) != 1 or (m2 is not None and text.count(m2) != 1):
@@ -354,66 +324,42 @@ def render_prompts(
     template_kwargs: Mapping[str, Any],
     twice_max_tokens: int,
     max_model_len: int | None = None,
-) -> dict[str, tuple[str, list[int], int]]:
-    """Each question's prompt, ending in `Answer:`: -> {qid: (prompt, prompt
-    token ids, n options)}. The label tokens sit right after the prompt's ids.
-
-    A Gen1.5 request reads the state and the question twice, when the
-    single-pass request fits `twice_max_tokens` tokens. A state that alone
-    leaves no room in `max_model_len` is rejected before the questions are
-    encoded.
-    """
+) -> list[list[int]]:
+    """Encode the questions in request order, counting the shared state once."""
     prefix, _, ending = _scaffold(tokenizer, state, False, template_kwargs)
-    # The state is shared, so it counts once toward the bound.
     state_tokens = len(tokenizer.encode(prefix, add_special_tokens=False))
     if max_model_len is not None and state_tokens + 1 > max_model_len:
         raise StructuredDecisionError(
             f"the prompt must fit {max_model_len - 1} tokens, and the state "
             f"alone takes {state_tokens}"
         )
-    blocks = {q.id: question_block(q) for q in questions}
-    once: dict[str, tuple[str, list[int], int]] = {}
-    for q in questions:
-        text = prefix + blocks[q.id] + ending + ANSWER
-        once[q.id] = (
-            text,
-            tokenizer.encode(text, add_special_tokens=False),
-            len(q.options),
-        )
-
-    once_tokens = state_tokens + sum(
-        len(ids) - state_tokens for _, ids, _ in once.values()
-    )
+    blocks = [question_block(q) for q in questions]
+    once = [
+        tokenizer.encode(prefix + block + ending + ANSWER, add_special_tokens=False)
+        for block in blocks
+    ]
+    once_tokens = state_tokens + sum(len(ids) - state_tokens for ids in once)
     if once_tokens > twice_max_tokens:
         return once
-    prefix2, middle, ending2 = _scaffold(tokenizer, state, True, template_kwargs)
-    assert middle is not None  # the twice scaffold carries the second ask
-    twice: dict[str, tuple[str, list[int], int]] = {}
-    for q in questions:
-        text = prefix2 + blocks[q.id] + middle + blocks[q.id] + ending2 + ANSWER
-        twice[q.id] = (
-            text,
-            tokenizer.encode(text, add_special_tokens=False),
-            len(q.options),
+    prefix, middle, ending = _scaffold(tokenizer, state, True, template_kwargs)
+    assert middle is not None
+    return [
+        tokenizer.encode(
+            prefix + block + middle + block + ending + ANSWER, add_special_tokens=False
         )
-    return twice
+        for block in blocks
+    ]
 
 
-def probe_prompt(tokenizer: TokenizerLike, template_kwargs: Mapping[str, Any]) -> str:
-    """A minimal request's prompt, the ending every real prompt shares: the
-    labels are validated right after it."""
+def discover_labels(
+    tokenizer: TokenizerLike, template_kwargs: Mapping[str, Any], n: int = MAX_LABELS
+) -> tuple[list[str], list[int]]:
+    """Discover labels that add exactly one token at the trained answer boundary."""
     prefix, _, ending = _scaffold(tokenizer, "x", False, template_kwargs)
     block = (
         "Question: Answer using the options below.\nOptions:\nA. Yes: yes\nB. No: no"
     )
-    return prefix + block + ending + ANSWER
-
-
-def find_labels(
-    tokenizer: TokenizerLike, context: str, n: int = MAX_LABELS
-) -> tuple[list[str], list[int]]:
-    """Labels A..Z, AA.. that are one token right after `context` (a real
-    prompt ending): -> (labels, token ids)."""
+    context = prefix + block + ending + ANSWER
     base = tokenizer.encode(context, add_special_tokens=False)
     labels, ids = [], []
     for c in itertools.chain(
@@ -437,9 +383,3 @@ def find_labels(
             f"{ANSWER!r}, and the format needs {n}"
         )
     return labels, ids
-
-
-def discover_labels(
-    tokenizer: TokenizerLike, template_kwargs: Mapping[str, Any]
-) -> tuple[list[str], list[int]]:
-    return find_labels(tokenizer, probe_prompt(tokenizer, template_kwargs))

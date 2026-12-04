@@ -29,9 +29,7 @@ def init_decisions_state(
     try:
         strategy_cls = select_read_strategy(model_config, supported_tasks)
     except ValueError as e:
-        # Only a checkpoint that opted in expects the endpoints, so its
-        # misconfiguration warns; a stock model logs at debug, as one log
-        # line per server start is noise.
+        # An explicit opt-in warrants a startup warning.
         log = logger.warning if has_knowline_marker(model_config) else logger.debug
         log("Decisions endpoints disabled: %s", e)
         return None
@@ -43,7 +41,6 @@ def init_decisions_state(
             )
         )
     except ValueError as e:
-        # The model has a strategy that cannot start: a misconfiguration.
         logger.warning("Decisions endpoints disabled: %s", e)
         return None
 
