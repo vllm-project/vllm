@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import cache
 
@@ -113,7 +113,13 @@ def _fold_table(device):
     return _tables[device]
 
 
-def prepare_weights(packed, scales, *, mode="auto", nibble_layout="split"):
+def prepare_weights(
+    packed: torch.Tensor,
+    scales: torch.Tensor,
+    *,
+    mode: str = "auto",
+    nibble_layout: str = "split",
+) -> PreparedMXFP4:
     """Prepare OCP MXFP4 weights once, preserving their represented values.
 
     Args:
@@ -290,8 +296,18 @@ def _arguments(
     return args
 
 
-def gemm(x, weights, x_scale, *, out=None, dtype=None, config=None):
+def gemm(
+    x: torch.Tensor,
+    weights: PreparedMXFP4,
+    x_scale: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+    dtype: torch.dtype | None = None,
+    config: Mapping[str, str | int | bool] | None = None,
+) -> torch.Tensor:
     """Multiply FP8 activations by prepared MXFP4 weights on the current stream.
+
+    The kernel uses compressed weights directly.
 
     Args:
         x: Contiguous E4M3 tensor [M, K].
@@ -303,9 +319,8 @@ def gemm(x, weights, x_scale, *, out=None, dtype=None, config=None):
             analytical host rules with cached device capacities.
 
     Returns:
-        Tensor [M, N] containing the represented matrix product with per-row
-        activation scales, FP32 accumulation and output-dtype rounding. No
-        dense weight buffer is materialized.
+        The `[M, N]` matrix product with per-row activation scales, FP32
+            accumulation, and output-dtype rounding.
 
     Raises:
         ValueError: For incompatible shapes, devices, formats, or strategies.
