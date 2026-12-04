@@ -58,6 +58,7 @@ from vllm.exceptions import (
 from vllm.inputs import EngineInput, MultiModalInput, TokensPrompt, mm_input
 from vllm.logger import init_logger
 from vllm.logprobs import FlatLogprobs, Logprob
+from vllm.multimodal.azure_transport import AzureBlobMMReader
 from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     MultiModalKwargsItems,
@@ -65,8 +66,10 @@ from vllm.multimodal.inputs import (
 from vllm.multimodal.s3_transport import S3MMReader
 from vllm.multimodal.tensor_transport import (
     MMTensorMemoryBudget,
+    MMTensorReader,
     MMTensorReservation,
     MMTensorTransportError,
+    MultiStoreMMReader,
     ReleasingStream,
     run_in_read_slot,
     validate_mm_tensor_request_size,
@@ -128,7 +131,12 @@ class _MMTensorRefs:
 
     def __init__(self, config: MMTensorRefsConfig) -> None:
         self.config = config
-        self.reader = S3MMReader(config)
+        readers: dict[str, MMTensorReader] = {}
+        if config.s3_allowed_uri_prefix:
+            readers["s3"] = S3MMReader(config)
+        if config.azure_allowed_uri_prefix:
+            readers["az"] = AzureBlobMMReader(config)
+        self.reader: MMTensorReader = MultiStoreMMReader(readers)
         self.read_slots = asyncio.Semaphore(config.max_concurrent_reads)
         # Own threads, so slow reads don't hold the loop's default executor.
         self.read_executor = ThreadPoolExecutor(
@@ -547,6 +555,24 @@ class ServingTokens(GenerateBaseServing):
         features = request.features
         reservations = mm_reservations if mm_reservations is not None else []
 
+        kv_only_items = (
+            features.metadata_only_indices()
+            if features and not request.ec_transfer_params
+            else {}
+        )
+        if kv_only_items:
+            kv_config = self.engine_client.vllm_config.kv_transfer_config
+            mm_config = self.model_config.multimodal_config
+            if (
+                kv_config is None
+                or not kv_config.is_kv_consumer
+                or mm_config is None
+                or not mm_config.allow_missing_mm_embeddings
+            ):
+                raise VLLMValidationError(
+                    "Metadata-only remote prefill requires a multimodal KV consumer."
+                )
+
         if request.content_parts:
             # Items in features are already expanded; render every token
             # after the last of them, so new placeholders must lie there.
@@ -589,7 +615,6 @@ class ServingTokens(GenerateBaseServing):
             mm_placeholders = rebuild_mm_placeholders(features.mm_placeholders)
 
             # Deserialize full tensor data and optional metadata-only data.
-            # Metadata-only items are valid when ec_transfer_params is set.
             # `null` entries fall back to `kwargs_data` or the cache.
             references = [
                 ref
@@ -668,6 +693,8 @@ class ServingTokens(GenerateBaseServing):
                 mm_placeholders=mm_placeholders,
                 cache_salt=request.cache_salt,
             )
+            if kv_only_items:
+                engine_input["mm_metadata_only"] = kv_only_items
         elif not request.content_parts:
             (engine_input,) = await self.online_renderer.preprocess_completion(
                 request,
@@ -760,6 +787,7 @@ class ServingTokens(GenerateBaseServing):
                 routed_experts=routed_experts_b64,
                 sampling_mask=sampling_mask,
                 weight_versions=output.weight_versions,
+                aux_objects=output.aux_objects,
             )
             if derender_mode:
                 derender_choice_fields.append(choice_fields)
@@ -1053,6 +1081,7 @@ class ServingTokens(GenerateBaseServing):
                         routed_experts=routed_experts_b64,
                         sampling_mask=sampling_mask,
                         weight_versions=output.weight_versions,
+                        aux_objects=output.aux_objects,
                     )
                     choice: GenerateStreamChoiceBase
                     if derender_mode:

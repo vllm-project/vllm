@@ -139,11 +139,14 @@ if GDN_AITER_FUSED_DECODE_AVAILABLE:
 
 logger = init_logger(__name__)
 
-MAX_FUSED_GDN_MTP_TOKENS = 9  # kMaxMtpTokens in fused_gdn_decode_kernel.cu
+MAX_FUSED_GDN_MTP_TOKENS = 16  # kMaxMtpTokens in csrc/gdn/fused_gdn_decode.h
 # Below this conservative threshold, overlap in_proj_ba with in_proj_qkvz on the aux
 # stream. On GB300, across Qwen3.5/3.8 shapes, quant formats and TP 1-8, the first
 # regression was at 272 tokens (27B BF16 TP8).
 _BA_PROJ_OVERLAP_MAX_TOKENS = 256
+# FlashInfer's chunk-parallel (CP) route has a fixed ~175 us cost per call.
+# Up to ~4k tokens the regular route is 1.4-5.7x faster per call.
+_FI_GDN_PREFILL_CP_MIN_TOKENS = 8192
 FUSED_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 # AITER's fused_gdn_decode_qkvz rejects FP16 state.
 AITER_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16)
@@ -890,9 +893,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 persistent=False,
             )
         self.vllm_config = vllm_config
-        # The FlashInfer and Triton/FLA prefills emit mid-prefill states, so a
-        # prefix-cache checkpoint needs no split prefill. AITER FlyDSL cannot, so
-        # its steps that carry a checkpoint run the Triton/FLA prefill instead.
+        # The FlashInfer, Triton/FLA and SYCL prefills emit mid-prefill states,
+        # so a prefix-cache checkpoint needs no split prefill. SYCL writes them
+        # straight into the cache, without the exporter. AITER FlyDSL instead
+        # runs the Triton/FLA prefill for steps that carry a checkpoint.
         self._checkpoint_alignment: int | None = None
         if vllm_config.cache_config.enable_prefix_caching:
             if self.gdn_prefill_backend == "flashinfer":
@@ -906,7 +910,14 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 and current_platform.is_cuda_alike()
             ):
                 self._checkpoint_alignment = FLA_CHUNK_SIZE
-        if self._checkpoint_alignment is not None:
+            elif self.gdn_prefill_backend == "sycl":
+                from vllm._xpu_ops import SYCL_GDN_CHECKPOINT_ALIGNMENT
+
+                self._checkpoint_alignment = SYCL_GDN_CHECKPOINT_ALIGNMENT
+        if (
+            self._checkpoint_alignment is not None
+            and self.gdn_prefill_backend != "sycl"
+        ):
             self._max_num_batched_tokens = (
                 vllm_config.scheduler_config.max_num_batched_tokens
             )
@@ -945,8 +956,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if self.speculative_config is not None:
             logger.info_once("GDN spec decode kernel: %s", self.gdn_decode_kernel)
         # Cached-decode kernel (reuses the engine-level mamba_* flags). When
-        # enabled, the paged GDN page grows to 5 tensors and the non-spec decode
-        # branch decodes through fused_recurrent_gated_delta_rule_replayssm.
+        # enabled, the GDN page adds the d/k/g rings and the int32 ring trackers
+        # (ring_start, num_committed), and the non-spec decode branch decodes
+        # through fused_recurrent_gated_delta_rule_replayssm.
         self.use_replayssm = self.cache_config.use_replayssm
         if self.use_replayssm and (
             reason := self._replayssm_unsupported_reason(vllm_config, self.beta_scale)
@@ -955,9 +967,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self.replayssm_buffer_len = (
             self.cache_config.replayssm_buffer_len if self.use_replayssm else None
         )
-        # Per-slot ring counters, bound by initialize_replayssm_ring_trackers().
-        self._replayssm_ring_start = torch.empty(0, dtype=torch.int32)
-        self._replayssm_prev_num_accepted = torch.empty(0, dtype=torch.int32)
         # Triton plans each decode step in one layer per cache group.
         self._plans_replayssm_decode = True
 
@@ -2412,6 +2421,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         initial_state = gather_initial_states(
             ssm_state, state_indices, has_initial_state
         )
+        # The total bounds every sequence's length, and it is known on the host.
+        use_cp: Literal["auto"] | bool = (
+            "auto"
+            if attn_metadata.num_prefill_tokens >= _FI_GDN_PREFILL_CP_MIN_TOKENS
+            else False
+        )
         plan = attn_metadata.flashinfer_checkpoint_plan
         if plan is None:
             return fi_chunk_gated_delta_rule(
@@ -2424,6 +2439,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 output_final_state=True,
                 cu_seqlens=attn_metadata.prefill_query_start_loc,
                 use_qk_l2norm_in_kernel=False,
+                use_cp=use_cp,
                 output=output,
             )
 
@@ -2441,6 +2457,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             output_final_state=True,
             cu_seqlens=attn_metadata.prefill_query_start_loc,
             use_qk_l2norm_in_kernel=False,
+            use_cp=use_cp,
             output=output,
             state_checkpoints=state_checkpoints,
             checkpoint_cu_starts=plan.cu_starts,
@@ -2723,7 +2740,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 seq_lens=attn_metadata.replayssm_seq_lens_d,
                 align_block_size=attn_metadata.replayssm_align_block_size,
             )
-        _, ssm_state, d_cache, k_cache, g_cache = self.kv_cache
+        _, ssm_state, d_cache, k_cache, g_cache, _ = self.kv_cache
         fused_recurrent_gated_delta_rule_replayssm(
             mixed_qkv=mixed_qkv,
             a=a,

@@ -2925,24 +2925,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
-name = "oss-harmony"
-version = "0.0.11"
-source = "git+https://github.com/oss-harmony/harmony?tag=v0.0.11#76e849426cc092f84509e31a17027755f67d662a"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "bstr",
- "fancy-regex 0.13.0",
- "rustc-hash 1.1.0",
- "serde",
- "serde_json",
- "serde_with",
- "sha2",
- "thiserror 2.0.18",
- "zstd",
-]
-
-[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5679,12 +5661,13 @@ dependencies = [
  "futures",
  "half",
  "image",
+ "indexmap 2.13.0",
  "itertools 0.14.0",
  "llm-multimodal",
+ "memchr",
  "minijinja",
  "minijinja-contrib",
  "ndarray",
- "oss-harmony",
  "paste",
  "reqwest 0.13.4",
  "rmp-serde",
@@ -5704,9 +5687,11 @@ dependencies = [
  "tracing-subscriber",
  "trait-set",
  "uuid",
+ "vllm-build-info",
  "vllm-engine-core-client",
  "vllm-llm",
  "vllm-metrics",
+ "vllm-mm-cache",
  "vllm-parser",
  "vllm-text",
  "vllm-tokenizer",
@@ -5726,6 +5711,7 @@ dependencies = [
  "itertools 0.14.0",
  "mimalloc",
  "native-tls",
+ "reqwest 0.12.28",
  "rlimit",
  "serde",
  "serde_json",
@@ -5742,9 +5728,12 @@ dependencies = [
  "vllm-chat",
  "vllm-engine-core-client",
  "vllm-managed-engine",
+ "vllm-mm-cache",
+ "vllm-remote-llm",
  "vllm-server",
  "vllm-text",
  "vllm-tracing",
+ "zeromq",
 ]
 
 [[package]]
@@ -5844,6 +5833,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "vllm-mm-cache"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "parking_lot",
+ "rmp-serde",
+ "rmpv",
+ "thiserror 2.0.18",
+ "tracing",
+ "uuid",
+ "vllm-engine-core-client",
+ "vllm-shm-object-storage",
+]
+
+[[package]]
 name = "vllm-mock-engine"
 version = "0.1.0"
 dependencies = [
@@ -5901,6 +5905,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "vllm-remote-llm"
+version = "0.1.0"
+dependencies = [
+ "asynk-strim-attr",
+ "futures",
+ "prost-types",
+ "serde_json",
+ "thiserror-ext",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "tonic-health",
+ "uuid",
+ "vllm-engine-core-client",
+ "vllm-llm",
+ "vllm-proto",
+]
+
+[[package]]
 name = "vllm-server"
 version = "0.1.0"
 dependencies = [
@@ -5930,6 +5953,7 @@ dependencies = [
  "rmp-serde",
  "rmpv",
  "serde",
+ "serde-json-fmt",
  "serde_json",
  "serde_path_to_error",
  "serde_with",
@@ -5958,9 +5982,11 @@ dependencies = [
  "vllm-engine-core-client",
  "vllm-llm",
  "vllm-metrics",
+ "vllm-mm-cache",
  "vllm-proto",
  "vllm-text",
  "vllm-tokenizer",
+ "vllm-tracing",
  "zeromq",
 ]
 
