@@ -769,6 +769,77 @@ def test_free_kv_cache_block_queue_get_all_free_blocks():
     assert queue.get_all_free_blocks() == blocks[1:2] + blocks[3:] + [block_to_remove]
 
 
+def test_free_kv_cache_block_queue_evict_first_fifo_and_tiers():
+    """Tier-1 unhashed precedes tier-2 FIFO evict_first, which precedes tier-3."""
+    blocks = [KVCacheBlock(block_id=i) for i in range(9)]
+    queue = FreeKVCacheBlockQueue(blocks)
+    assert queue.num_unhashed == 9
+    assert queue.num_evict_first == 0
+    assert list(queue.iter_unprotected_cached_blocks()) == []
+
+    # Drain everything so we can populate all three tiers explicitly.
+    popped = queue.popleft_n(9)
+    assert queue.num_unhashed == 0
+    assert queue.num_evict_first == 0
+
+    # Tier 3 (GPU-only cached): b6, b7, b8
+    queue.append_n(popped[6:9])
+    # Tier 1 (unhashed): b0, b1
+    queue.prepend_n(popped[0:2])
+    # Tier 2 (evict_first cached), two batches appended in FIFO order:
+    # batch 1 = [b2, b3], batch 2 = [b4, b5].
+    queue.append_evict_first_n(popped[2:4])
+    queue.append_evict_first_n(popped[4:6])
+
+    assert queue.num_unhashed == 2
+    assert queue.num_evict_first == 4
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+    ]
+    assert [b.block_id for b in queue.iter_unprotected_cached_blocks()] == [6, 7, 8]
+
+    # Removing tails of tier 1 (b1) and tier 2 (b5) updates boundaries cleanly.
+    queue.remove(popped[1])
+    queue.remove(popped[5])
+    assert queue.num_unhashed == 1
+    assert queue.num_evict_first == 3
+    assert [b.block_id for b in queue.iter_unprotected_cached_blocks()] == [6, 7, 8]
+
+    # Appending another evict-first batch still lands after b4 and before b6.
+    queue.append_evict_first_n([popped[5]])
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [
+        0,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+    ]
+
+    # Popping across tier 1 -> tier 2 -> tier 3 drains counts cleanly.
+    taken = queue.popleft_n(6)
+    assert [b.block_id for b in taken] == [0, 2, 3, 4, 5, 6]
+    assert queue.num_unhashed == 0
+    assert queue.num_evict_first == 0
+    assert [b.block_id for b in queue.iter_unprotected_cached_blocks()] == [7, 8]
+
+    # mark_all_unhashed resets remaining cached blocks into tier 1.
+    queue.mark_all_unhashed()
+    assert queue.num_unhashed == 2
+    assert queue.num_evict_first == 0
+    assert list(queue.iter_unprotected_cached_blocks()) == []
+
+
 def test_generate_block_hash_extra_keys():
     request = make_request(
         request_id="0",

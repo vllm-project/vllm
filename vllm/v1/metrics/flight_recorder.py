@@ -286,7 +286,7 @@ class FlightRecorder:
         self._rows: deque[list[Any]] = deque()
         self._requests: list[list[Any]] = []
         self._req_state: dict[str, list[Any]] = {}
-        self._copies: deque[tuple[float, bool, int, list[int]]] = deque()
+        self._copies: deque[tuple[float, bool, int, list[int] | float]] = deque()
         self._dropped = 0
         self._self_ns = 0
         self._cost_ns = [0] * len(COST_CATEGORIES)
@@ -979,6 +979,12 @@ class FlightRecorder:
         self._cuda.record(pair[1], stream)
         self._copies.append((time.monotonic(), is_store, num_blocks, pair))
 
+    def record_copy(self, is_store: bool, num_blocks: int, wall_us: float) -> None:
+        """Record an already-timed copy (e.g. Rust DiskBackend wall time)."""
+        if not self.active:
+            return
+        self._copies.append((time.monotonic(), is_store, num_blocks, wall_us))
+
     # ------------------------------------------------------------------ output
 
     @property
@@ -1006,13 +1012,16 @@ class FlightRecorder:
         pending_copies: deque[tuple] = deque()
         while self._copies:
             item = self._copies.popleft()
-            t, is_store, num_blocks, pair = item
-            if self._cuda.done(pair[1]):
-                gpu_us = self._cuda.elapsed_us(pair[0], pair[1])
-                copies.append([t, int(is_store), num_blocks, gpu_us])
-                self._copy_free.append(pair)
-            elif now - t < _PENDING_GPU_TIMEOUT_S:
-                pending_copies.append(item)
+            t, is_store, num_blocks, timing = item
+            if isinstance(timing, list):
+                if self._cuda.done(timing[1]):
+                    gpu_us = self._cuda.elapsed_us(timing[0], timing[1])
+                    copies.append([t, int(is_store), num_blocks, gpu_us])
+                    self._copy_free.append(timing)
+                elif now - t < _PENDING_GPU_TIMEOUT_S:
+                    pending_copies.append(item)
+            else:
+                copies.append([t, int(is_store), num_blocks, timing])
         self._copies.extendleft(reversed(pending_copies))
         self._count("drain")
         self._cost_ns[_COST_DRAIN] += perf_counter_ns() - start

@@ -260,8 +260,6 @@ class SimpleCPUOffloadScheduler:
 
         # Store metadata
         self._lazy_mode = lazy_offload
-        # Lazy mode: use a cursor to track the last scanned block in the GPU free queue.
-        self._cursor: KVCacheBlock | None = None
         if self._lazy_mode:
             self._target_free = self._estimate_lazy_target_blocks(
                 kv_cache_config,
@@ -364,9 +362,9 @@ class SimpleCPUOffloadScheduler:
                     target += cdiv(max_num_batched_tokens, block_size)
             elif isinstance(spec, MambaSpec):
                 target += 2
-            elif isinstance(spec, SlidingWindowSpec):
-                target += cdiv(spec.sliding_window, block_size) + 1
             else:
+                # A step allocates a block in every attention group, sliding-window
+                # ones included, for each block of tokens it schedules.
                 target += cdiv(max_num_batched_tokens, block_size)
         return int(target * (1 + WATERMARK_RATIO))
 
@@ -713,42 +711,55 @@ class SimpleCPUOffloadScheduler:
         list[str],
         list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None,
     ]:
-        """Single-pass cursor walk: offload cached GPU blocks near eviction.
+        """Offload cached GPU blocks at the eviction end of tier 3.
 
-        Walks the GPU free queue from the cursor, counting blocks that are
-        free-or-offloaded (safe for the allocator to evict). Stops when
-        target_free blocks are covered or CPU capacity is reached.
+        Maintains a target_free cushion of blocks safe to evict (tier-1 unhashed,
+        tier-2 already-on-CPU, plus in-flight lazy stores). Walks only the delta
+        at the head of tier 3: blocks already cached on CPU move directly to
+        tier 2 in FIFO order without DMA; blocks only on GPU are scheduled for
+        offload and appended to tier 2 on completion.
         """
         gpu_pool = self._gpu_block_pool
         if gpu_pool is None or self._target_free <= 0:
             return [], [], [], None
 
         free_queue = gpu_pool.free_block_queue
+        in_flight = sum(
+            len(transfer.gpu_block_ids)
+            for transfer in self._store_event_to_blocks.values()
+        )
+        need = self._target_free - (
+            free_queue.num_unhashed + free_queue.num_evict_first + in_flight
+        )
+        if need <= 0:
+            return [], [], [], None
+
         cpu_pool = self.cpu_block_pool
+        cpu_map = cpu_pool.cached_block_hash_to_block
         num_cpu_free = cpu_pool.get_num_free_blocks()
 
-        # Validate cursor: stale if block was removed from free queue.
-        if self._cursor is not None and self._cursor.ref_cnt > 0:
-            self._cursor = None
-
         gpu_ids: list[int] = []
-        last_visited = self._cursor
+        already_on_cpu: list[KVCacheBlock] = []
 
-        for covered, node in enumerate(free_queue.iter_blocks_after(self._cursor)):
-            if covered >= self._target_free or len(gpu_ids) >= num_cpu_free:
+        for covered, node in enumerate(free_queue.iter_unprotected_cached_blocks()):
+            if covered >= need:
                 break
 
-            last_visited = node
             bhash = node.block_hash
+            if bhash is None or node.is_null:
+                continue
 
-            if (
-                bhash is not None
-                and not node.is_null
-                and cpu_pool.cached_block_hash_to_block.get_one_block(bhash) is None
-            ):
+            if cpu_map.get_one_block(bhash) is None:
+                if len(gpu_ids) >= num_cpu_free:
+                    break
                 gpu_ids.append(node.block_id)
+            else:
+                already_on_cpu.append(node)
 
-        self._cursor = last_visited
+        if already_on_cpu:
+            for blk in already_on_cpu:
+                free_queue.remove(blk)
+            free_queue.append_evict_first_n(already_on_cpu)
 
         # Batch-allocate CPU blocks.
         if gpu_ids:
@@ -1589,7 +1600,6 @@ class SimpleCPUOffloadScheduler:
             for event_idx, count in self._store_event_pending_counts.items()
             if event_idx in self._abandoned_store_event_to_blocks
         }
-        self._cursor = None
         # Seed the fresh counters with outcomes since the last drain so a
         # mid-interval reset() does not drop them from the next report.
         undrained = BoundaryStoreStats(

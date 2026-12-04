@@ -1,45 +1,186 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Disk I/O backend for GPU<->NVMe block transfers via pinned staging buffers.
+"""Disk I/O backend for GPU<->NVMe block transfers via zero-GIL Rust engine.
 
-Uses separate IO threads for store and load so that loads (latency-critical)
-never block behind stores (background work). Each thread owns its own pinned
-staging buffers to avoid contention.
+Delegates chunked GPU DMA (`cuMemcpyBatchAsync`), per-store CUDA compute-done
+events, and parallel `O_DIRECT` pread/pwrite workers to `libvllm_disk_offload`
+so background disk I/O never acquires the Python GIL.
 """
 
 from __future__ import annotations
 
+import array
 import contextlib
+import ctypes
 import os
-import queue
-import threading
+import sys
+from pathlib import Path
 
 import torch
 
 from vllm.logger import init_logger
-from vllm.platforms import current_platform
-from vllm.utils.host_memory import pin_tensor
-from vllm.v1.simple_kv_offload.cuda_mem_ops import (
-    CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
-    CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
-    BatchMemcpyParams,
-    build_params,
-    copy_blocks,
-)
+from vllm.utils.host_memory import pin_tensor, unpin_tensor
 
 logger = init_logger(__name__)
 
-O_DIRECT = getattr(os, "O_DIRECT", 0)
 _ALIGNMENT = 4096
+# Cap each ping-pong staging slot to 64 MiB (128 MiB/dir, 256 MiB total max)
+# and 64 blocks per DMA batch (64 x 819 KiB = 50 MiB/slot for Gemma-4).
+_MAX_CHUNK_BLOCKS = 64
+_MAX_SLOT_BYTES = 64 * 1024 * 1024
+_ERR_BUF_LEN = 512
+_STATS_DRAIN_CAP = 256
+
+assert array.array("Q").itemsize == 8, "array('Q') must be 64-bit unsigned"
+
+
+class _FfiCopyStat(ctypes.Structure):
+    _fields_ = [
+        ("is_store", ctypes.c_uint8),
+        ("_pad", ctypes.c_uint8 * 3),
+        ("blocks", ctypes.c_uint32),
+        ("wall_us", ctypes.c_uint64),
+    ]
+
+
+class _NativeLib:
+    """Loaded `libvllm_disk_offload` handles.
+
+    Uses `PyDLL` (keeps GIL) for non-blocking sub-microsecond calls so the
+    engine thread avoids GIL drop/re-acquire penalties under gVisor, and `CDLL`
+    (releases GIL) for blocking calls (`create`, `flush`, `destroy`).
+    """
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.cdll = ctypes.CDLL(path)
+        self.pydll = ctypes.PyDLL(path)
+
+        u64_p = ctypes.POINTER(ctypes.c_uint64)
+        sz_p = ctypes.POINTER(ctypes.c_size_t)
+        i64_p = ctypes.POINTER(ctypes.c_int64)
+        u8_p = ctypes.c_char_p
+        vp = ctypes.c_void_p
+
+        self.create = self.cdll.vllm_disk_offload_create
+        self.create.argtypes = [
+            u64_p,  # gpu_bases
+            sz_p,  # per_tensor_bpb
+            ctypes.c_size_t,  # num_tensors
+            ctypes.c_size_t,  # num_gpu_blocks
+            ctypes.c_uint64,  # load_stream
+            ctypes.c_uint64,  # store_stream
+            ctypes.c_size_t,  # store_staging_base
+            ctypes.c_size_t,  # load_staging_base
+            ctypes.c_size_t,  # pipeline_slots
+            ctypes.c_size_t,  # chunk_blocks
+            ctypes.c_char_p,  # disk_path
+            ctypes.c_size_t,  # num_disk_slots
+            ctypes.c_uint8,  # use_page_cache
+            ctypes.c_size_t,  # io_workers_load
+            ctypes.c_size_t,  # io_workers_store
+            ctypes.c_uint8,  # use_mock_dma
+            u8_p,  # err_buf
+            ctypes.c_size_t,  # err_buf_len
+        ]
+        self.create.restype = vp
+
+        self.launch_store = self.pydll.vllm_disk_offload_launch_store
+        self.launch_store.argtypes = [
+            vp,
+            ctypes.c_void_p,  # gpu_blocks (uint64*)
+            ctypes.c_void_p,  # disk_slots (uint64*)
+            ctypes.c_size_t,  # num_blocks
+            ctypes.c_int64,  # event_idx
+            ctypes.c_uint64,  # compute_stream
+            u8_p,
+            ctypes.c_size_t,
+        ]
+        self.launch_store.restype = ctypes.c_int32
+
+        self.launch_load = self.pydll.vllm_disk_offload_launch_load
+        self.launch_load.argtypes = [
+            vp,
+            ctypes.c_void_p,  # disk_slots (uint64*)
+            ctypes.c_void_p,  # gpu_blocks (uint64*)
+            ctypes.c_size_t,  # num_blocks
+            ctypes.c_int64,  # event_idx
+            u8_p,
+            ctypes.c_size_t,
+        ]
+        self.launch_load.restype = ctypes.c_int32
+
+        self.poll_hwm = self.pydll.vllm_disk_offload_poll_hwm
+        self.poll_hwm.argtypes = [
+            vp,
+            ctypes.c_uint8,
+            i64_p,
+            u8_p,
+            ctypes.c_size_t,
+        ]
+        self.poll_hwm.restype = ctypes.c_int32
+
+        self.flush = self.cdll.vllm_disk_offload_flush
+        self.flush.argtypes = [vp, u8_p, ctypes.c_size_t]
+        self.flush.restype = ctypes.c_int32
+
+        self.drain_stats = self.pydll.vllm_disk_offload_drain_stats
+        self.drain_stats.argtypes = [
+            vp,
+            ctypes.POINTER(_FfiCopyStat),
+            ctypes.c_size_t,
+        ]
+        self.drain_stats.restype = ctypes.c_size_t
+
+        self.destroy = self.cdll.vllm_disk_offload_destroy
+        self.destroy.argtypes = [vp]
+        self.destroy.restype = None
+
+
+_NATIVE_LIB: _NativeLib | None = None
+
+
+def _resolve_native_lib_path() -> str:
+    env_path = os.environ.get("VLLM_DISK_OFFLOAD_LIB")
+    if env_path:
+        if os.path.isfile(env_path):
+            return env_path
+        raise RuntimeError(f"VLLM_DISK_OFFLOAD_LIB={env_path!r} does not exist.")
+
+    lib_name = (
+        "libvllm_disk_offload.dylib"
+        if sys.platform == "darwin"
+        else "libvllm_disk_offload.so"
+    )
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parents[2] / lib_name,  # vllm/libvllm_disk_offload.so
+        here.parent / lib_name,  # vllm/v1/simple_kv_offload/libvllm_disk_offload.so
+        here.parents[3] / "rust" / "target" / "release" / lib_name,
+        here.parents[3] / "rust" / "target" / "debug" / lib_name,
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+
+    searched = ", ".join(str(c) for c in candidates)
+    raise RuntimeError(
+        f"Native Rust disk offload library ({lib_name}) not found. "
+        f"Searched: [{searched}]. Build it with "
+        "`cargo build --release --manifest-path rust/Cargo.toml -p vllm-disk-offload` "
+        "or set VLLM_DISK_OFFLOAD_LIB."
+    )
+
+
+def _get_native_lib() -> _NativeLib:
+    global _NATIVE_LIB
+    if _NATIVE_LIB is None:
+        _NATIVE_LIB = _NativeLib(_resolve_native_lib_path())
+    return _NATIVE_LIB
 
 
 def _alloc_aligned(num_slots: int, bpb: int) -> torch.Tensor:
-    """Allocate a staging buffer whose base address is O_DIRECT aligned.
-
-    The CPU allocator only guarantees 64-byte alignment, so over-allocate by
-    one alignment unit and return an aligned view. The view keeps the backing
-    storage alive.
-    """
+    """Allocate a contiguous staging buffer whose base address is 4096-aligned."""
     nbytes = num_slots * bpb
     raw = torch.zeros(nbytes + _ALIGNMENT, dtype=torch.int8, device="cpu")
     offset = -raw.data_ptr() % _ALIGNMENT
@@ -47,58 +188,45 @@ def _alloc_aligned(num_slots: int, bpb: int) -> torch.Tensor:
 
 
 class DiskBackend:
-    """Async disk offload backend with pipelined GPU DMA and interleaved IO.
+    """Zero-GIL Rust disk offload backend with chunked GPU DMA and parallel IO.
 
     Architecture:
-    - Separate coordinator threads for store and load (never block each other)
-    - Interleaved pipeline: DMA slot N while preadv/pwritev slot N-1
-    - O_DIRECT by default; page cache is opt-in via use_page_cache
-
-    Same launch_copy interface as DmaCopyBackend so the worker can swap
-    backends without changing calling code.
+    - Separate Rust OS coordinator threads for store and load (zero GIL)
+    - Double-buffered chunked staging (up to 64 blocks / 64 MiB per slot)
+    - Separate write and read file descriptors with QD=4 parallel O_DIRECT I/O
+    - Pooled per-store CUDA compute-done events and atomic HWM completion poll
     """
 
     def __init__(self) -> None:
-        self._store_params: BatchMemcpyParams | None = None
-        self._load_params: BatchMemcpyParams | None = None
-        self._load_stream: torch.cuda.Stream | None = None
-        self._store_stream: torch.cuda.Stream | None = None
-        self._store_queue: queue.SimpleQueue = queue.SimpleQueue()
-        self._load_queue: queue.SimpleQueue = queue.SimpleQueue()
-        self._store_thread: threading.Thread | None = None
-        self._load_thread: threading.Thread | None = None
+        self._lib: _NativeLib | None = None
+        self._handle: int | None = None
         self._shutdown: bool = False
-        self._fd: int = -1
         self._disk_path: str = ""
         self._total_block_bytes: int = 0
-        self._store_buffer_caches: dict[str, torch.Tensor] = {}
-        self._load_buffer_caches: dict[str, torch.Tensor] = {}
-        self._store_slot_views: list[list[memoryview]] = []
-        self._load_slot_views: list[list[memoryview]] = []
-        self._per_tensor_bpb: list[int] = []
-        self._tensor_names: list[str] = []
+        self._pipeline_slots: int = 0
+        self._chunk_blocks: int = 0
+        self._store_staging: torch.Tensor | None = None
+        self._load_staging: torch.Tensor | None = None
+        self._pinned: bool = False
+        self._err_buf = ctypes.create_string_buffer(_ERR_BUF_LEN)
+        self._hwm_out = ctypes.c_int64(-1)
+        self._stats_buf = (_FfiCopyStat * _STATS_DRAIN_CAP)()
 
     def init(
         self,
         gpu_caches: dict[str, torch.Tensor],
         device: torch.device,
-        load_stream: torch.cuda.Stream,
-        store_stream: torch.cuda.Stream,
+        load_stream: torch.cuda.Stream | None,
+        store_stream: torch.cuda.Stream | None,
         disk_path: str,
         num_disk_slots: int,
         total_block_bytes: int,
         num_buffer_slots: int = 2,
         use_page_cache: bool = False,
+        io_workers_load: int = 4,
+        io_workers_store: int = 1,
+        use_mock_dma: bool = False,
     ) -> None:
-        self._load_stream = load_stream
-        self._store_stream = store_stream
-        self._total_block_bytes = total_block_bytes
-        self._num_buffer_slots = num_buffer_slots
-        self._tensor_names = list(gpu_caches.keys())
-        self._per_tensor_bpb = [
-            t.stride(0) * t.element_size() for t in gpu_caches.values()
-        ]
-
         # The stride alignment is an O_DIRECT kernel-DMA requirement; buffered
         # I/O through the page cache has no alignment constraint.
         if not use_page_cache:
@@ -106,85 +234,168 @@ class DiskBackend:
                 f"total_block_bytes={total_block_bytes} not aligned to {_ALIGNMENT}"
             )
 
-        # Separate buffer pools for store and load threads
-        self._store_buffer_caches = {}
-        self._load_buffer_caches = {}
-        for name, gpu_t in gpu_caches.items():
-            bpb = gpu_t.stride(0) * gpu_t.element_size()
-            store_buf = _alloc_aligned(num_buffer_slots, bpb)
-            pin_tensor(store_buf)
-            self._store_buffer_caches[name] = store_buf
-            load_buf = _alloc_aligned(num_buffer_slots, bpb)
-            pin_tensor(load_buf)
-            self._load_buffer_caches[name] = load_buf
+        tensors = list(gpu_caches.values())
+        assert tensors, "gpu_caches must be non-empty"
+        per_tensor_bpb = [t.stride(0) * t.element_size() for t in tensors]
+        assert sum(per_tensor_bpb) == total_block_bytes
+        num_gpu_blocks = min(t.shape[0] for t in tensors)
 
-        # Pre-built iovec views per slot (avoid per-transfer .numpy() calls)
-        self._store_slot_views = [
-            [
-                memoryview(self._store_buffer_caches[name][slot].numpy())
-                for name in self._tensor_names
-            ]
-            for slot in range(num_buffer_slots)
-        ]
-        self._load_slot_views = [
-            [
-                memoryview(self._load_buffer_caches[name][slot].numpy())
-                for name in self._tensor_names
-            ]
-            for slot in range(num_buffer_slots)
-        ]
+        pipeline_slots = 1 if num_buffer_slots == 1 else 2
+        max_by_bytes = max(1, _MAX_SLOT_BYTES // total_block_bytes)
+        chunk_blocks = max(1, min(_MAX_CHUNK_BLOCKS, num_disk_slots, max_by_bytes))
+        total_staging_blocks = pipeline_slots * chunk_blocks
 
-        self._store_params = build_params(
-            gpu_caches,
-            self._store_buffer_caches,
-            store_stream,
-            src_access_order=CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
-        )
-        self._load_params = build_params(
-            self._load_buffer_caches,
-            gpu_caches,
-            load_stream,
-            src_access_order=CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
-        )
+        self._store_staging = _alloc_aligned(total_staging_blocks, total_block_bytes)
+        self._load_staging = _alloc_aligned(total_staging_blocks, total_block_bytes)
+        try:
+            pin_tensor(self._store_staging)
+            try:
+                pin_tensor(self._load_staging)
+            except Exception:
+                unpin_tensor(self._store_staging)
+                raise
+            self._pinned = True
 
-        os.makedirs(os.path.dirname(disk_path) or ".", exist_ok=True)
-        # Slot contents never outlive the process, so unlink then O_EXCL rather
-        # than reopening: a pre-existing file would otherwise keep its own
-        # (possibly world-readable) mode, and blocks may encode user prompts.
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(disk_path)
-        # O_DIRECT by default: page cache would consume the very host DRAM this
-        # backend exists to conserve, and doubles the copy on the store path.
-        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-        if not use_page_cache:
-            flags |= O_DIRECT
-        self._fd = os.open(disk_path, flags, 0o600)
+            lib = _get_native_lib()
+            n_tensors = len(tensors)
+            gpu_bases_arr = (ctypes.c_uint64 * n_tensors)(
+                *(t.data_ptr() for t in tensors)
+            )
+            bpbs_arr = (ctypes.c_size_t * n_tensors)(*per_tensor_bpb)
+
+            load_stream_ptr = 0 if load_stream is None else load_stream.cuda_stream
+            store_stream_ptr = 0 if store_stream is None else store_stream.cuda_stream
+
+            handle = lib.create(
+                gpu_bases_arr,
+                bpbs_arr,
+                n_tensors,
+                num_gpu_blocks,
+                load_stream_ptr,
+                store_stream_ptr,
+                self._store_staging.data_ptr(),
+                self._load_staging.data_ptr(),
+                pipeline_slots,
+                chunk_blocks,
+                os.fsencode(disk_path),
+                num_disk_slots,
+                1 if use_page_cache else 0,
+                max(1, io_workers_load),
+                max(1, io_workers_store),
+                1 if use_mock_dma else 0,
+                self._err_buf,
+                _ERR_BUF_LEN,
+            )
+            if not handle:
+                msg = self._err_buf.value.decode("utf-8", errors="replace")
+                raise RuntimeError(f"Rust DiskBackend init failed: {msg}")
+        except Exception:
+            if self._pinned:
+                if self._load_staging is not None:
+                    unpin_tensor(self._load_staging)
+                if self._store_staging is not None:
+                    unpin_tensor(self._store_staging)
+                self._pinned = False
+            self._store_staging = None
+            self._load_staging = None
+            raise
+
+        self._lib = lib
+        self._handle = handle
         self._disk_path = disk_path
-        os.ftruncate(self._fd, num_disk_slots * total_block_bytes)
+        self._total_block_bytes = total_block_bytes
+        self._pipeline_slots = pipeline_slots
+        self._chunk_blocks = chunk_blocks
 
+        staging_mib = (2 * total_staging_blocks * total_block_bytes) / (1024**2)
         logger.info(
-            "DiskBackend: path=%s, slots=%d, total=%.2f GB, buf=%dx%d bytes"
-            " (page_cache=%s)",
+            "DiskBackend [RUST]: path=%s, slots=%d, total=%.2f GB, "
+            "staging=%dx%d blocks (%.1f MiB total), io_workers=%dr/%dw "
+            "(page_cache=%s, lib=%s)",
             disk_path,
             num_disk_slots,
             (num_disk_slots * total_block_bytes) / (1024**3),
-            num_buffer_slots,
-            total_block_bytes,
+            pipeline_slots,
+            chunk_blocks,
+            staging_mib,
+            max(1, io_workers_load),
+            max(1, io_workers_store),
             use_page_cache,
+            lib.path,
         )
 
-        self._store_thread = threading.Thread(
-            target=self._store_loop,
-            args=(device, store_stream),
-            daemon=True,
-        )
-        self._load_thread = threading.Thread(
-            target=self._load_loop,
-            args=(device, load_stream),
-            daemon=True,
-        )
-        self._store_thread.start()
-        self._load_thread.start()
+    def _raise_native_error(self, op: str) -> None:
+        msg = self._err_buf.value.decode("utf-8", errors="replace")
+        raise RuntimeError(f"Rust DiskBackend {op} failed: {msg}")
+
+    def launch_store(
+        self,
+        gpu_blocks: list[int],
+        disk_slots: list[int],
+        event_idx: int,
+        compute_stream: int = 0,
+    ) -> None:
+        assert self._lib is not None and self._handle is not None
+        n = len(gpu_blocks)
+        if n == 0:
+            rc = self._lib.launch_store(
+                self._handle,
+                None,
+                None,
+                0,
+                event_idx,
+                compute_stream,
+                self._err_buf,
+                _ERR_BUF_LEN,
+            )
+        else:
+            src_arr = array.array("Q", gpu_blocks)
+            dst_arr = array.array("Q", disk_slots)
+            rc = self._lib.launch_store(
+                self._handle,
+                src_arr.buffer_info()[0],
+                dst_arr.buffer_info()[0],
+                n,
+                event_idx,
+                compute_stream,
+                self._err_buf,
+                _ERR_BUF_LEN,
+            )
+        if rc != 0:
+            self._raise_native_error("launch_store")
+
+    def launch_load(
+        self,
+        disk_slots: list[int],
+        gpu_blocks: list[int],
+        event_idx: int,
+    ) -> None:
+        assert self._lib is not None and self._handle is not None
+        n = len(disk_slots)
+        if n == 0:
+            rc = self._lib.launch_load(
+                self._handle,
+                None,
+                None,
+                0,
+                event_idx,
+                self._err_buf,
+                _ERR_BUF_LEN,
+            )
+        else:
+            src_arr = array.array("Q", disk_slots)
+            dst_arr = array.array("Q", gpu_blocks)
+            rc = self._lib.launch_load(
+                self._handle,
+                src_arr.buffer_info()[0],
+                dst_arr.buffer_info()[0],
+                n,
+                event_idx,
+                self._err_buf,
+                _ERR_BUF_LEN,
+            )
+        if rc != 0:
+            self._raise_native_error("launch_load")
 
     def launch_copy(
         self,
@@ -192,152 +403,72 @@ class DiskBackend:
         dst_blocks: list[int],
         is_store: bool,
         event_idx: int,
-        events_list: list[tuple[int, torch.Event]],
+        events_list: list[tuple[int, torch.Event]] | None = None,
         wait_event: torch.Event | None = None,
     ) -> None:
-        q = self._store_queue if is_store else self._load_queue
-        q.put((src_blocks, dst_blocks, event_idx, events_list, wait_event))
+        """Compatibility adapter; SimpleCPUOffloadWorker calls launch_store/load."""
+        if is_store:
+            stream_ptr = (
+                torch.cuda.current_stream().cuda_stream
+                if torch.cuda.is_available()
+                else 0
+            )
+            self.launch_store(src_blocks, dst_blocks, event_idx, stream_ptr)
+        else:
+            self.launch_load(src_blocks, dst_blocks, event_idx)
+
+    def poll_hwm(self, is_store: bool) -> int:
+        assert self._lib is not None and self._handle is not None
+        rc = self._lib.poll_hwm(
+            self._handle,
+            1 if is_store else 0,
+            ctypes.byref(self._hwm_out),
+            self._err_buf,
+            _ERR_BUF_LEN,
+        )
+        if rc != 0:
+            self._raise_native_error("poll_hwm")
+        return int(self._hwm_out.value)
+
+    def flush_and_sync_all(self) -> None:
+        assert self._lib is not None and self._handle is not None
+        rc = self._lib.flush(self._handle, self._err_buf, _ERR_BUF_LEN)
+        if rc != 0:
+            self._raise_native_error("flush")
+
+    def drain_stats(self) -> list[tuple[bool, int, int]]:
+        if self._lib is None or self._handle is None:
+            return []
+        n = self._lib.drain_stats(self._handle, self._stats_buf, _STATS_DRAIN_CAP)
+        if n == 0:
+            return []
+        return [
+            (
+                bool(self._stats_buf[i].is_store),
+                int(self._stats_buf[i].blocks),
+                int(self._stats_buf[i].wall_us),
+            )
+            for i in range(n)
+        ]
 
     def shutdown(self) -> None:
         if self._shutdown:
             return
         self._shutdown = True
-        self._store_queue.put(None)
-        self._load_queue.put(None)
-        if self._store_thread is not None:
-            self._store_thread.join(timeout=10.0)
-        if self._load_thread is not None:
-            self._load_thread.join(timeout=10.0)
-        if self._fd < 0:
-            return
-        # Slot contents can encode user prompts, so drop the name now rather
-        # than leaving them readable until the next run overwrites the file.
-        # Unlinking only removes the directory entry: any thread still holding
-        # the fd keeps writing to the (now anonymous) inode, which the kernel
-        # frees once the last fd goes away.
-        with contextlib.suppress(OSError):
-            os.unlink(self._disk_path)
-        # Closing under a still-running IO thread would let the fd number be
-        # reused by an unrelated open(), turning its next pwritev into a write
-        # into that file. Leaking one fd for the remaining process lifetime is
-        # the cheaper failure.
-        if any(
-            t is not None and t.is_alive()
-            for t in (self._store_thread, self._load_thread)
-        ):
-            logger.warning(
-                "IO thread still running after shutdown timeout; leaking fd %d",
-                self._fd,
-            )
-            return
-        os.close(self._fd)
-        self._fd = -1
+        if self._lib is not None and self._handle is not None:
+            # Joins all Rust background threads, unlinks and closes FDs before
+            # unpinning/freeing staging buffers.
+            self._lib.destroy(self._handle)
+            self._handle = None
+        if self._pinned:
+            if self._load_staging is not None:
+                unpin_tensor(self._load_staging)
+            if self._store_staging is not None:
+                unpin_tensor(self._store_staging)
+            self._pinned = False
+        self._store_staging = None
+        self._load_staging = None
 
-    def _store_loop(
-        self,
-        device: torch.device,
-        stream: torch.cuda.Stream,
-    ) -> None:
-        current_platform.set_device(device)
-        while True:
-            item = self._store_queue.get()
-            if item is None:
-                return
-            (src_blocks, dst_blocks, event_idx, events_list, wait_event) = item
-            if wait_event is not None:
-                stream.wait_event(wait_event)
-            self._do_store(src_blocks, dst_blocks, stream)
-            event = torch.Event()
-            event.record(stream)
-            events_list.append((event_idx, event))
-
-    def _writev_slot(self, buf_slot: int, file_offset: int) -> None:
-        written = os.pwritev(self._fd, self._store_slot_views[buf_slot], file_offset)
-        if written < self._total_block_bytes:
-            raise OSError(
-                f"Short write: expected {self._total_block_bytes} bytes, "
-                f"wrote {written}"
-            )
-
-    def _readv_slot(self, buf_slot: int, file_offset: int) -> None:
-        bytes_read = os.preadv(self._fd, self._load_slot_views[buf_slot], file_offset)
-        if bytes_read < self._total_block_bytes:
-            raise OSError(
-                f"Short read: expected {self._total_block_bytes} bytes, "
-                f"read {bytes_read}"
-            )
-
-    def _load_loop(
-        self,
-        device: torch.device,
-        stream: torch.cuda.Stream,
-    ) -> None:
-        current_platform.set_device(device)
-        while True:
-            item = self._load_queue.get()
-            if item is None:
-                return
-            (src_blocks, dst_blocks, event_idx, events_list, wait_event) = item
-            if wait_event is not None:
-                stream.wait_event(wait_event)
-            self._do_load(src_blocks, dst_blocks, stream)
-            event = torch.Event()
-            event.record(stream)
-            events_list.append((event_idx, event))
-
-    def _do_store(
-        self,
-        gpu_blocks: list[int],
-        disk_slots: list[int],
-        stream: torch.cuda.Stream,
-    ) -> None:
-        """GPU -> buffer (DMA) -> disk (pwritev), interleaved double-buffer."""
-        assert self._store_params is not None
-        n = self._num_buffer_slots
-        # (DMA event, file offset) of the block already staged in each slot.
-        pending: list[tuple[torch.Event, int] | None] = [None] * n
-
-        for i, (gpu_blk, disk_slot) in enumerate(zip(gpu_blocks, disk_slots)):
-            buf_slot = i % n
-            prev = pending[buf_slot]
-            if prev is not None:
-                prev[0].synchronize()
-                self._writev_slot(buf_slot, prev[1])
-
-            copy_blocks([gpu_blk], [buf_slot], self._store_params)
-            ev = torch.Event()
-            ev.record(stream)
-            pending[buf_slot] = (ev, disk_slot * self._total_block_bytes)
-
-        for slot, last in enumerate(pending):
-            if last is not None:
-                last[0].synchronize()
-                self._writev_slot(slot, last[1])
-
-    def _do_load(
-        self,
-        disk_slots: list[int],
-        gpu_blocks: list[int],
-        stream: torch.cuda.Stream,
-    ) -> None:
-        """Disk (preadv) -> buffer -> GPU (DMA), interleaved double-buffer."""
-        assert self._load_params is not None
-        n = self._num_buffer_slots
-        prev_dma_events: list[torch.Event | None] = [None] * n
-
-        for i, (disk_slot, gpu_blk) in enumerate(zip(disk_slots, gpu_blocks)):
-            buf_slot = i % n
-            prev = prev_dma_events[buf_slot]
-            if prev is not None:
-                prev.synchronize()
-
-            self._readv_slot(buf_slot, disk_slot * self._total_block_bytes)
-
-            copy_blocks([buf_slot], [gpu_blk], self._load_params)
-            ev = torch.Event()
-            ev.record(stream)
-            prev_dma_events[buf_slot] = ev
-
-        for ev in prev_dma_events:
-            if ev is not None:
-                ev.synchronize()
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self.shutdown()

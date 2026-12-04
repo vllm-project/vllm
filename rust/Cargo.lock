@@ -5700,6 +5700,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "vllm-disk-offload"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "vllm-engine-core-client"
 version = "0.1.0"
 dependencies = [

@@ -15,6 +15,7 @@ from vllm.utils.host_memory import (
     unpin_tensor,
 )
 from vllm.utils.torch_utils import PIN_MEMORY
+from vllm.v1.metrics import flight_recorder
 from vllm.v1.simple_kv_offload.copy_backend import DmaCopyBackend
 from vllm.v1.simple_kv_offload.disk_backend import DiskBackend
 from vllm.v1.simple_kv_offload.host_buffer import alloc_host_buffer
@@ -78,10 +79,6 @@ class SimpleCPUOffloadWorker:
 
         # Metadata for the current step
         self._connector_metadata: SimpleCPUOffloadMetadata | None = None
-
-        # Compute-done event recorded before each store; reused across steps
-        # (get_finished runs once per step, copy queue is FIFO).
-        self._store_compute_done: torch.Event | None = None
 
         # Pending event index sets, populated in bind_connector_metadata
         self._pending_load_event_indices: set[int] = set()
@@ -310,37 +307,52 @@ class SimpleCPUOffloadWorker:
         if metadata is not None and metadata.load_cpu_blocks:
             backend = self._backend
             assert backend is not None
-            backend.launch_copy(
-                metadata.load_cpu_blocks,
-                metadata.load_gpu_blocks,
-                is_store=False,
-                event_idx=metadata.load_event,
-                events_list=self._load_events,
-            )
+            if isinstance(backend, DiskBackend):
+                backend.launch_load(
+                    metadata.load_cpu_blocks,
+                    metadata.load_gpu_blocks,
+                    metadata.load_event,
+                )
+            else:
+                backend.launch_copy(
+                    metadata.load_cpu_blocks,
+                    metadata.load_gpu_blocks,
+                    is_store=False,
+                    event_idx=metadata.load_event,
+                    events_list=self._load_events,
+                )
 
     def wait_for_save(self) -> None:
         """Submit async stores.
 
-        Stores (GPU->CPU) read the live KV cache, which the compute stream may
-        still be writing under v1 overlapped execution, so they are ordered
-        after a compute-done event recorded on the current stream. See
-        #45704 for the bug and #39306 for the srcAccessOrder rationale.
+        Stores (GPU->CPU/disk) read the live KV cache, which the compute stream
+        may still be writing under v1 overlapped execution, so each store is
+        ordered after a dedicated compute-done event recorded on the current
+        stream. See #45704 for the bug and #39306 for the srcAccessOrder
+        rationale.
         """
         metadata = self._connector_metadata
         if metadata is not None and metadata.store_gpu_blocks:
             backend = self._backend
             assert backend is not None
-            if self._store_compute_done is None:
-                self._store_compute_done = torch.Event()
-            self._store_compute_done.record(torch.cuda.current_stream())
-            backend.launch_copy(
-                metadata.store_gpu_blocks,
-                metadata.store_cpu_blocks,
-                is_store=True,
-                event_idx=metadata.store_event,
-                events_list=self._store_events,
-                wait_event=self._store_compute_done,
-            )
+            if isinstance(backend, DiskBackend):
+                backend.launch_store(
+                    metadata.store_gpu_blocks,
+                    metadata.store_cpu_blocks,
+                    metadata.store_event,
+                    torch.cuda.current_stream().cuda_stream,
+                )
+            else:
+                compute_done = torch.Event()
+                compute_done.record(torch.cuda.current_stream())
+                backend.launch_copy(
+                    metadata.store_gpu_blocks,
+                    metadata.store_cpu_blocks,
+                    is_store=True,
+                    event_idx=metadata.store_event,
+                    events_list=self._store_events,
+                    wait_event=compute_done,
+                )
 
     def get_finished(
         self, finished_req_ids: set[str]
@@ -374,6 +386,12 @@ class SimpleCPUOffloadWorker:
                 self._pending_store_event_indices.discard(j)
                 self._completed_store_events[j] = 1
 
+        if isinstance(self._backend, DiskBackend):
+            flight = flight_recorder.get()
+            if flight is not None and flight.active:
+                for is_store, blocks, wall_us in self._backend.drain_stats():
+                    flight.record_copy(is_store, blocks, float(wall_us))
+
         return None, finished_recving or None
 
     def build_connector_worker_meta(self) -> SimpleCPUOffloadWorkerMetadata | None:
@@ -396,6 +414,14 @@ class SimpleCPUOffloadWorker:
 
     def _flush_and_sync_all(self) -> None:
         """Synchronize all in-flight transfer events."""
+        if isinstance(self._backend, DiskBackend):
+            self._backend.flush_and_sync_all()
+            self._load_hwm = max(self._load_hwm, self._backend.poll_hwm(is_store=False))
+            self._store_hwm = max(
+                self._store_hwm, self._backend.poll_hwm(is_store=True)
+            )
+            return
+
         for event_idx, event in self._load_events:
             event.synchronize()
             self._load_hwm = event_idx
@@ -408,6 +434,14 @@ class SimpleCPUOffloadWorker:
 
     def _poll_stream_events(self, is_store: bool) -> int:
         """Non-blocking poll for completed events and return the high-water mark."""
+        if isinstance(self._backend, DiskBackend):
+            hwm = self._backend.poll_hwm(is_store=is_store)
+            if is_store:
+                self._store_hwm = max(self._store_hwm, hwm)
+                return self._store_hwm
+            self._load_hwm = max(self._load_hwm, hwm)
+            return self._load_hwm
+
         events = self._store_events if is_store else self._load_events
         hwm = self._store_hwm if is_store else self._load_hwm
         while events:

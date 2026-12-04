@@ -1381,6 +1381,190 @@ def test_lazy_store_returns_blocks_to_eviction_end() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Test 2f: Lazy walk stays idle while unhashed blocks cover target_free
+# ---------------------------------------------------------------------------
+def test_lazy_walk_skips_offload_when_unhashed_blocks_cover_target() -> None:
+    """Lazy: cached blocks are not offloaded while >= target_free unhashed
+    blocks sit at the head of the free queue."""
+    fix = make_scheduler(num_cpu_blocks=32, num_gpu_blocks=32, lazy=True)
+    sched = fix.scheduler
+    gpu_pool = fix.gpu_block_pool
+    target = sched._target_free
+
+    req = make_request(num_blocks=target)
+    gpu_pool.free_blocks(_allocate_gpu_blocks(gpu_pool, req, target))
+    assert gpu_pool.free_block_queue.num_unhashed >= target
+
+    for _ in range(4):
+        meta = sched.build_connector_meta(make_scheduler_output({}))
+        assert not meta.store_gpu_blocks
+
+
+# ---------------------------------------------------------------------------
+# Test 2g: Lazy evict_first preserves FIFO order across store batches
+# ---------------------------------------------------------------------------
+def test_lazy_evict_first_preserves_fifo_across_store_batches() -> None:
+    """Lazy: an older offloaded batch must be evicted before a newer one."""
+    fix = make_scheduler(num_cpu_blocks=32, num_gpu_blocks=32, lazy=True)
+    sched = fix.scheduler
+    gpu_pool = fix.gpu_block_pool
+    target = sched._target_free
+    half = target // 2
+
+    reqs = [make_request(num_blocks=target) for _ in range(2)]
+    for req in reqs:
+        gpu_pool.free_blocks(_allocate_gpu_blocks(gpu_pool, req, target))
+    fillers = _flush_old_blocks_to_lru_head(
+        gpu_pool, num_filler_blocks=gpu_pool.get_num_free_blocks() - 2 * target
+    )
+
+    # First store offloads req 0's blocks -> completes into tier 2.
+    meta1 = sched.build_connector_meta(make_scheduler_output({}))
+    assert len(meta1.store_gpu_blocks) == target
+    simulate_store_completion(sched, meta1.store_event)
+
+    # Consume half of batch 1; next scan tops up tier 2 from req 1.
+    evicted1 = gpu_pool.get_new_blocks(half)
+    assert [b.block_id for b in evicted1] == meta1.store_gpu_blocks[:half]
+
+    meta2 = sched.build_connector_meta(make_scheduler_output({}))
+    assert len(meta2.store_gpu_blocks) == half
+    simulate_store_completion(sched, meta2.store_event)
+
+    # Remaining blocks of batch 1 must still evict BEFORE batch 2 (FIFO, not LIFO).
+    evicted2 = gpu_pool.get_new_blocks(target)
+    assert [b.block_id for b in evicted2] == (
+        meta1.store_gpu_blocks[half:] + list(meta2.store_gpu_blocks)
+    )
+    gpu_pool.free_blocks(fillers + evicted1 + evicted2)
+
+
+# ---------------------------------------------------------------------------
+# Test 2h: Already-on-CPU GPU blocks (duplicates & CPU reloads) evict in LRU
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("scenario", ["duplicate_hash", "cpu_reload"])
+def test_lazy_already_on_cpu_blocks_do_not_starve_on_gpu(scenario: str) -> None:
+    """Lazy: GPU blocks whose hash already exists on CPU (duplicate physical
+    blocks or blocks reloaded from CPU) must still evict in LRU order instead
+    of being jumped over by newer evict_first stores."""
+    fix = make_scheduler(num_cpu_blocks=400, num_gpu_blocks=200, lazy=True)
+    sched = fix.scheduler
+    gpu_pool = fix.gpu_block_pool
+
+    in_flight: list[int] = []
+
+    def run_fillers(n_fillers: int) -> None:
+        for _ in range(n_fillers):
+            freq = make_request(num_blocks=18)
+            f_blocks = []
+            for _ in range(9):
+                while in_flight:
+                    simulate_store_completion(sched, in_flight.pop(0))
+                f_blocks.extend(gpu_pool.get_new_blocks(2))
+                meta = sched.build_connector_meta(make_scheduler_output({}))
+                if meta.store_event >= 0:
+                    in_flight.append(meta.store_event)
+            gpu_pool.cache_full_blocks(freq, f_blocks, 0, 18, BLOCK_SIZE, 0)
+            gpu_pool.free_blocks(reversed(f_blocks))
+            meta = sched.build_connector_meta(make_scheduler_output({}))
+            if meta.store_event >= 0:
+                in_flight.append(meta.store_event)
+        while in_flight:
+            simulate_store_completion(sched, in_flight.pop(0))
+
+    doc = make_request(num_blocks=20)
+    gpu_pool.free_blocks(reversed(_allocate_gpu_blocks(gpu_pool, doc, 20, group_id=0)))
+
+    if scenario == "duplicate_hash":
+        # Second physical GPU copy with identical hashes (e.g. cold SWA junction).
+        doc2 = Request(
+            "doc-dup",
+            doc.prompt_token_ids,
+            doc.sampling_params,
+            None,
+            block_hasher=doc._block_hasher,
+        )
+        gpu_pool.free_blocks(
+            reversed(_allocate_gpu_blocks(gpu_pool, doc2, 20, group_id=0))
+        )
+    else:
+        # Evict doc to CPU, then reload it back to GPU while CPU keeps its copy.
+        run_fillers(14)
+        doc2 = Request(
+            "doc-reload",
+            doc.prompt_token_ids,
+            doc.sampling_params,
+            None,
+            block_hasher=doc._block_hasher,
+        )
+        gpu_pool.free_blocks(
+            reversed(_allocate_gpu_blocks(gpu_pool, doc2, 20, group_id=0))
+        )
+
+    # 14 fillers * 18 blocks = 252 blocks (1.26x GPU pool) must evict all 20
+    # blocks of doc from GPU while keeping all 20 in the 400-block CPU tier.
+    run_fillers(14)
+    on_gpu = sum(
+        1
+        for h in doc.block_hashes[:20]
+        if gpu_pool.cached_block_hash_to_block.get_one_block(
+            make_block_hash_with_group_id(h, 0)
+        )
+        is not None
+    )
+    on_cpu = sum(
+        1
+        for h in doc.block_hashes[:20]
+        if sched.cpu_block_pool.cached_block_hash_to_block.get_one_block(
+            make_block_hash_with_group_id(h, 0)
+        )
+        is not None
+    )
+    assert on_gpu == 0, f"Expected all blocks evicted from GPU, {on_gpu}/20 remained"
+    assert on_cpu == 20, f"Expected all blocks retained on CPU, {on_cpu}/20 found"
+
+
+# ---------------------------------------------------------------------------
+# Test 2i: Prefix-cacheable SWA groups scale target_free by step budget
+# ---------------------------------------------------------------------------
+def test_lazy_target_blocks_covers_prefix_cacheable_swa_groups() -> None:
+    """Prefix-cacheable SWA groups allocate cdiv(max_num_batched_tokens, bs)
+    blocks per step just like full-attention groups."""
+    config = _make_kv_cache_config(num_blocks=64, num_groups=3)
+    # 1 FullAttention + 2 SlidingWindowSpec(sliding_window=64, block_size=16).
+    # With max_num_batched_tokens=256 (16 blocks/group > sliding_window 4 blocks),
+    # all 3 groups contribute 16 blocks each -> 2 * 3 * 16 = 96.
+    target = SimpleCPUOffloadScheduler._estimate_lazy_target_blocks(
+        config, max_num_batched_tokens=256
+    )
+    assert target == 2 * 3 * (256 // BLOCK_SIZE)
+
+
+# ---------------------------------------------------------------------------
+# Test 2j: reset_prefix_cache restores unhashed tier accounting
+# ---------------------------------------------------------------------------
+def test_lazy_reset_prefix_cache_restores_unhashed_tier() -> None:
+    """After GPU prefix-cache reset, all free blocks return to tier 1."""
+    fix = make_scheduler(num_cpu_blocks=32, num_gpu_blocks=32, lazy=True)
+    sched = fix.scheduler
+    gpu_pool = fix.gpu_block_pool
+    target = sched._target_free
+
+    req = make_request(num_blocks=target)
+    gpu_pool.free_blocks(_allocate_gpu_blocks(gpu_pool, req, target))
+    assert gpu_pool.free_block_queue.num_unhashed < gpu_pool.get_num_free_blocks()
+
+    assert gpu_pool.reset_prefix_cache() is True
+    assert gpu_pool.free_block_queue.num_unhashed == gpu_pool.get_num_free_blocks()
+    assert gpu_pool.free_block_queue.num_evict_first == 0
+    assert list(gpu_pool.free_block_queue.iter_unprotected_cached_blocks()) == []
+
+    # Subsequent lazy scan sees all unhashed blocks and schedules no store.
+    meta = sched.build_connector_meta(make_scheduler_output({}))
+    assert not meta.store_gpu_blocks
+
+
+# ---------------------------------------------------------------------------
 # Test 3: LRU eviction order
 # ---------------------------------------------------------------------------
 def test_lru_eviction_order() -> None:
@@ -2355,7 +2539,6 @@ def test_reset_pending_lazy_stores() -> None:
     assert sched.reset() is False
     assert len(sched._store_event_to_blocks) == 0
     assert len(sched._abandoned_store_event_to_blocks) == 1
-    assert sched._cursor is None
 
     simulate_store_completion(sched, meta.store_event)
     assert len(sched._abandoned_store_event_to_blocks) == 0

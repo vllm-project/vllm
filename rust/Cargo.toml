@@ -5,6 +5,7 @@ members = [
     "src/build-info",
     "src/chat",
     "src/cmd",
+    "src/disk-offload",
     "src/engine-core-client",
     "src/llm",
     "src/managed-engine",

@@ -1,0 +1,16 @@
+[package]
+name = "vllm-disk-offload"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-GIL async GPU<->NVMe KV cache offload backend for vLLM."
+
+[lib]
+name = "vllm_disk_offload"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true
