@@ -184,8 +184,9 @@ reveal the next.
 - The FlashInfer attention backend with an fp8 KV cache on every attention
   layer (`--kv-cache-dtype fp8`, or `auto` where it resolves to fp8, as it does
   for Nemotron 3.5 Super NVFP4) and quantized queries, which select the
-  trtllm-gen decode kernel (the default on compute capability 10.x); no
-  sliding-window attention and no fused attention output quantization.
+  trtllm-gen decode kernel (the default on compute capability 10.x), not the
+  CAKE kernels (`--attention-backend CAKE`); no sliding-window attention and
+  no fused attention output quantization.
 - `--mamba-backend flashinfer` with `--mamba-ssu-algorithm auto` (the default),
   bfloat16 Mamba conv and SSM states (the default for a bfloat16 model), no
   Mamba cache stochastic rounding and no ReplaySSM.
