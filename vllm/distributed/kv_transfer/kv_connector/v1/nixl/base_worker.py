@@ -1850,11 +1850,7 @@ class NixlBaseConnectorWorker:
             else:
                 logical_num_blocks = self.kv_cache_config.num_blocks
             group_id = group_index
-            num_blocks = (
-                logical_num_blocks
-                if isinstance(layer_spec, MambaSpec)
-                else logical_num_blocks * self._physical_blocks_per_logical_kv_block
-            )
+            num_blocks = logical_num_blocks * self._physical_blocks_per_logical_kv_block
             is_mla_region = isinstance(layer_spec, MLAAttentionSpec)
             logger.debug(
                 "Registering layer %s with cache shape: %s", layer_name, cache.shape
@@ -2092,8 +2088,6 @@ class NixlBaseConnectorWorker:
         self.num_regions = len(seen_base_addresses)
         self.region_mem_types = region_mem_types
         self._mixed_mem_types = len(set(region_mem_types)) > 1
-        if self._has_mamba and not self._mixed_mem_types:
-            self.region_num_blocks = [self.num_blocks] * self.num_regions
 
         self._set_region_layers(region_layers)
         self._packed_member_layouts = packed_member_layouts
@@ -2106,6 +2100,10 @@ class NixlBaseConnectorWorker:
             assert self.use_mla, (
                 "Mixed-device KV registration is only supported for MLA models."
             )
+            state_regions = [*self._ssm_region_indices, self._ple_region_index]
+            assert all(
+                region_mem_types[r] != "DRAM" for r in state_regions if r is not None
+            ), "Mixed-device KV registration requires Mamba state in device memory."
         self._registration_ranges = {
             mem_type: [
                 (start, end - start, device_id, "")
@@ -2566,7 +2564,6 @@ class NixlBaseConnectorWorker:
             if self._has_mamba:
                 desc_is_dram_parts.append(np.zeros(int(mamba[:, 4].sum()), dtype=bool))
             desc_is_dram = np.concatenate(desc_is_dram_parts)
-
             assert len(desc_is_dram) == blocks_data[:, 4].sum()
             desc_pos = np.empty(len(desc_is_dram), dtype=np.int64)
             dram_idx = np.where(desc_is_dram)[0]
