@@ -345,20 +345,20 @@ PYTHONHASHSEED=<shared-value> vllm serve ...
 
 ### Object Store (OBJ)
 
-The object-store tier (`type: "obj"`) offloads blocks to an object store through a NIXL object-store backend, selected via `nixl_backend`.
+The object-store tier (`type: "obj"`) offloads blocks to an object store through a NIXL object-store backend, selected via `client`.
 
 | Key | Required | Default | Notes |
 | --- | --- | --- | --- |
 | `type` | yes | — | Must be `obj`. |
-| `nixl_backend` | no | `OBJ` | Which NIXL object-store plugin to use: `OBJ` (generic S3-compatible) or `INFINIA` ([DDN Infinia](https://github.com/ai-dynamo/nixl/blob/main/src/plugins/infinia/README.md)). |
-| `store_config` | yes | — | Object store connection parameters, validated against `ObjStoreConfig` (for `OBJ`) or `InfiniaStoreConfig` (for `INFINIA`) — see below. |
+| `client` | no | `nixl-obj` | Which NIXL object-store plugin to use: `nixl-obj` (generic S3-compatible, backed by the NIXL `OBJ` plugin) or `nixl-infinia` ([DDN Infinia](https://github.com/ai-dynamo/nixl/blob/main/src/plugins/infinia/README.md), backed by the NIXL `INFINIA` plugin). |
+| `store_config` | yes | — | Object store connection parameters, validated against `ObjStoreConfig` (for `client: "nixl-obj"`) or `InfiniaStoreConfig` (for `client: "nixl-infinia"`) — see below. |
 | `prefix` | no | `""` | Key prefix prepended to all object keys. |
 | `io_threads` | no | `4` | Number of NIXL OBJ backend I/O threads. `OBJ`-only; `INFINIA` does not accept this parameter. |
 | `enable_kv_events` | no | `false` | Publish `BlockStored` KV events (medium `STORAGE`) for successfully stored blocks. Requires KV cache events to be enabled globally. |
 | `locality` | no | unspecified | `LOCAL` or `REMOTE` relative to the publishing vLLM instance. Included in the tier's KV events only when explicitly configured. |
 | `access_mode` | no | `readwrite` | `read`, `write`, or `readwrite` (see [Secondary Tiers](#secondary-tiers)). |
 
-#### `store_config` for `nixl_backend: "OBJ"` (default)
+#### `store_config` for `client: "nixl-obj"` (default)
 
 | Key | Required | Default | Notes |
 | --- | --- | --- | --- |
@@ -382,7 +382,7 @@ For example, to enable the accelerated (S3-over-RDMA) object-store engine of a s
 
 `type` selects the vendor-specific accelerated engine registered in the NIXL OBJ plugin; which values are available depends on the installed NIXL release (`dell` is the engine shipped in NIXL 1.5.2). `accelerated` without a `type` initializes an accelerated client that still transfers over plain S3 on that release.
 
-#### `store_config` for `nixl_backend: "INFINIA"`
+#### `store_config` for `client: "nixl-infinia"`
 
 | Key | Required | Example | Notes |
 | --- | --- | --- | --- |

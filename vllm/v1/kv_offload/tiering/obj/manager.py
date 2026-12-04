@@ -60,6 +60,13 @@ _PROBE_LEN: int = 1
 _PROBE_DEV_ID: int = 0
 _CUOBJ_MAX_MEMORY_REG_SIZE_BYTES = 4 * 1024 * 1024 * 1024 - 64 * 1024
 
+# Maps the user-facing `client` tier config value to the NIXL plugin name
+# expected by nixl_agent.create_backend()/query_memory()/register_memory().
+_CLIENT_TO_NIXL_BACKEND = {
+    "nixl-obj": "OBJ",
+    "nixl-infinia": "INFINIA",
+}
+
 
 class TransferEntry(NamedTuple):
     xfer_handle: "nixl_xfer_handle"
@@ -141,7 +148,7 @@ class ObjectStoreSecondaryTierManager(SecondaryTierManager):
         primary_kv_view: memoryview,
         tier_type: str,
         store_config: dict,
-        nixl_backend: str = "OBJ",
+        client: str = "nixl-obj",
         prefix: str = "",
         io_threads: int = 4,
         enable_kv_events: bool = False,
@@ -155,9 +162,9 @@ class ObjectStoreSecondaryTierManager(SecondaryTierManager):
         tier_type: Tier type identifier, set by SecondaryTierFactory.
         store_config: Object store connection parameters. Validated
             against `ObjStoreConfig` or `InfiniaStoreConfig`, depending on
-            `nixl_backend`.
-        nixl_backend: Which NIXL object-store plugin to use: `OBJ` (default,
-            generic S3-compatible) or `INFINIA` (DDN Infinia).
+            `client`.
+        client: Which NIXL object-store plugin to use: `nixl-obj` (default,
+            generic S3-compatible) or `nixl-infinia` (DDN Infinia).
         prefix: Key prefix prepended to all object keys.
         io_threads: Number of NIXL I/O threads. Only used by the OBJ
             backend; the INFINIA backend does not accept this parameter.
@@ -201,31 +208,37 @@ class ObjectStoreSecondaryTierManager(SecondaryTierManager):
         agent_config = nixl_agent_config(backends=[], capture_telemetry=True)
         self._agent = nixl_agent("ObjAgent", agent_config)
 
-        # Choose the NIXL backend and parameter mapping based on nixl_backend.
-        #
-        # - "OBJ"     -> generic S3-compatible object store
-        # - "INFINIA" -> DDN Infinia object-store backend
-        if nixl_backend == "OBJ":
+        # Translate the user-facing client name to the NIXL plugin name
+        # ("OBJ" / "INFINIA") and choose the matching config class.
+        try:
+            backend_name = _CLIENT_TO_NIXL_BACKEND[client]
+        except KeyError:
+            raise ValueError(
+                f"Unsupported client {client!r} for "
+                "ObjectStoreSecondaryTierManager"
+            ) from None
+
+        if backend_name == "OBJ":
             cfg = ObjStoreConfig(**store_config)
             params = cfg.to_nixl_params()
             # The OBJ plugin sizes its internal I/O thread pool from this.
             params["num_threads"] = str(io_threads)
-        elif nixl_backend == "INFINIA":
+        elif backend_name == "INFINIA":
             cfg = InfiniaStoreConfig(**store_config)
             params = cfg.to_nixl_params()
             # The INFINIA plugin does not accept a num_threads parameter;
             # its concurrency is tuned via the other parameters.
         else:
             raise ValueError(
-                f"Unsupported nixl_backend {nixl_backend!r} for "
-                "ObjectStoreSecondaryTierManager"
+                f"No config class registered for NIXL backend {backend_name!r} "
+                f"(client {client!r})"
             )
 
         # Remember which backend plugin this tier instance is bound to and
         # the NIXL memory type used for object storage. For all object-store
         # plugins (including INFINIA), the mem_type is always "OBJ"; the
         # backend_name distinguishes which plugin implementation is active.
-        self._backend_name: str = nixl_backend
+        self._backend_name: str = backend_name
         self._mem_type: str = "OBJ"
 
         self._agent.create_backend(self._backend_name, params)
