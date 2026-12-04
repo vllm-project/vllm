@@ -424,9 +424,11 @@ class Scheduler(SchedulerInterface):
         # Scheduler iteration counter. Drives the PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
-        # DP prefill balancing: Flag to track whether the last cadence-aligned
-        # prefill batch fully drained the waiting queue. Prefill throttling
-        # is disabled in this case.
+        # DP prefill balancing: tracks whether the last non-deferred step that
+        # scanned the waiting queues left un-deferred waiting requests behind
+        # for a reason other than hitting the active-request slot limit while
+        # token/input budgets still had room. Prefill throttling is disabled
+        # while this flag is set.
         self.prefill_capacity_bound = False
         self.scheduler_reserve_full_isl = (
             self.scheduler_config.scheduler_reserve_full_isl
@@ -1095,6 +1097,11 @@ class Scheduler(SchedulerInterface):
             )
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
+            # Sticky for the step: once any async KV load hits a per-step or
+            # in-flight limit, treat the step as capacity-bound even if later
+            # local admissions fill the active-request slots.
+            hit_async_kv_load_limit = False
+            stopped_at_active_request_limit = False
             while True:
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
@@ -1108,19 +1115,26 @@ class Scheduler(SchedulerInterface):
                     request_queue = self.kv_holding_waiting
                     if not request_queue and self._pause_state == PauseState.UNPAUSED:
                         request_queue = self._next_waiting_queue(take_async_kv)
+                    if not request_queue or input_budget <= draft_slots:
+                        break
                 elif (
                     take_async_kv
                     and self.scheduler_config.max_num_inflight_kv_loads
                     and self._pause_state == PauseState.UNPAUSED
+                    and self.async_kv_waiting
                 ):
                     # No running slot or token budget left: start async KV loads
                     # only, which take neither until their KV has arrived.
                     request_queue = self.async_kv_waiting
                 else:
-                    break
-                if not request_queue or (
-                    not loads_only and input_budget <= draft_slots
-                ):
+                    # `loads_only` is True here, so `token_budget > 0` implies
+                    # `num_running >= self.max_num_active_reqs`.
+                    stopped_at_active_request_limit = (
+                        self._pause_state == PauseState.UNPAUSED
+                        and token_budget > 0
+                        and input_budget > draft_slots
+                        and not hit_async_kv_load_limit
+                    )
                     break
 
                 request = request_queue.peek_request()
@@ -1336,15 +1350,15 @@ class Scheduler(SchedulerInterface):
                 # has arrived (_update_waiting_for_remote_kv).
                 num_replay_tokens = 0
 
-                if (
-                    load_kv_async
-                    and (
-                        num_async_kv_loads >= max_async_kv_loads
-                        or not self._admits_inflight_kv_load()
-                    )
-                ) or (loads_only and not load_kv_async):
+                async_kv_load_limited = load_kv_async and (
+                    num_async_kv_loads >= max_async_kv_loads
+                    or not self._admits_inflight_kv_load()
+                )
+                if async_kv_load_limited or (loads_only and not load_kv_async):
                     # Past an async KV load limit, or needs a running slot while none
                     # is free. It waits at the head of its queue; others may admit.
+                    if async_kv_load_limited:
+                        hit_async_kv_load_limit = True
                     if request_queue is not self.async_kv_waiting:
                         break
                     take_async_kv = False
@@ -1696,7 +1710,10 @@ class Scheduler(SchedulerInterface):
             # record whether it was capacity-bound.
             if not defer_prefills:
                 _, num_waiting = self.get_request_counts()
-                self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
+                has_waiting_backlog = num_waiting > len(self.deferred_waiting)
+                self.prefill_capacity_bound = (
+                    has_waiting_backlog and not stopped_at_active_request_limit
+                )
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
