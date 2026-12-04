@@ -10,7 +10,6 @@ from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.config.kv_events import KVEventsConfig
-    from vllm.config.parallel import SyncedDPState
     from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorBase
     from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorBase_V1
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
@@ -280,8 +279,11 @@ class SchedulerInterface(ABC):
         on every rank and step, or always None (the default)."""
         return None
 
-    def update_dp_state(self, dp_state: "SyncedDPState") -> None:  # noqa: B027
-        """Apply the aggregated DP state returned by a DP state sync."""
+    def update_dp_state(  # noqa: B027
+        self, scheduler_states: list[list[float]], all_idle: bool
+    ) -> None:
+        """Apply every rank's `collect_dp_state` result, in rank order, from a
+        DP state sync. `all_idle` is True when no rank has unfinished work."""
 
     def get_kv_connector(self) -> "KVConnectorBase_V1 | None":
         return None

@@ -25,7 +25,6 @@ from vllm.config import (
     SchedulerConfig,
     VllmConfig,
 )
-from vllm.config.parallel import LocalDPState, SyncedDPState
 from vllm.engine.arg_utils import EngineArgs
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_num_threads
@@ -755,9 +754,9 @@ def _cadenced_dp_engine_core(
     core.scheduler = MagicMock(**{"collect_dp_state.return_value": None})
     synced: list[int] = []
 
-    def scripted_sync(dp_group, local_state):
+    def scripted_sync(dp_group, has_unfinished, pending_pause, scheduler_state=None):
         synced.append(core.step_counter)
-        return SyncedDPState(*results.pop(0))
+        return *results.pop(0), None
 
     monkeypatch.setattr(ParallelConfig, "sync_dp_state", staticmethod(scripted_sync))
     return core, synced
@@ -802,17 +801,18 @@ def test_scheduler_dp_state_syncs_every_step(monkeypatch):
     states = [[4.0] * 3, [1.0, 2.0, 3.0]]
     results = [True, True, False]
 
-    def scripted_sync(dp_group, local_state):
-        assert local_state == LocalDPState(True, False, [1.0, 2.0, 3.0])
-        return SyncedDPState(results.pop(0), False, states)
+    def scripted_sync(dp_group, has_unfinished, pending_pause, scheduler_state=None):
+        assert (has_unfinished, pending_pause) == (True, False)
+        assert scheduler_state == [1.0, 2.0, 3.0]
+        return results.pop(0), False, states
 
     monkeypatch.setattr(ParallelConfig, "sync_dp_state", staticmethod(scripted_sync))
     for expected in (True, True, False):
         assert DPEngineCoreProc._has_global_unfinished_reqs(core, True) is expected
     assert core.scheduler.update_dp_state.call_args_list == [
-        call(SyncedDPState(True, False, states)),
-        call(SyncedDPState(True, False, states)),
-        call(SyncedDPState(False, False, states)),
+        call(states, all_idle=False),
+        call(states, all_idle=False),
+        call(states, all_idle=True),
     ]
 
 

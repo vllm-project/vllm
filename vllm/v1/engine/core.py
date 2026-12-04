@@ -23,7 +23,6 @@ import zmq
 
 import vllm.envs as envs
 from vllm.config import ParallelConfig, VllmConfig
-from vllm.config.parallel import LocalDPState
 from vllm.config.pooler import POOLER_CONFIG_LOG_FIELDS
 from vllm.config.utils import hash_config
 from vllm.config.watermarking import warn_watermarking_override
@@ -2976,20 +2975,25 @@ class DPEngineCoreProc(EngineCoreProc):
         # Sync step 1 too: an idle pause needs one dummy batch, not a full interval.
         self.step_counter += 1
         scheduler_state = self.scheduler.collect_dp_state()
-        if (
-            scheduler_state is None
-            and self.step_counter != 1
-            and self.step_counter % self.dp_sync_interval != 0
+        if scheduler_state is None and (
+            self.step_counter != 1 and self.step_counter % self.dp_sync_interval != 0
         ):
             return True
 
-        dp_state = self.vllm_config.parallel_config.sync_dp_state(
-            self.dp_group,
-            LocalDPState(local_unfinished, self.pending_pause, scheduler_state),
+        has_unfinished, pause_consensus, scheduler_states = (
+            self.vllm_config.parallel_config.sync_dp_state(
+                self.dp_group,
+                has_unfinished=local_unfinished,
+                pending_pause=self.pending_pause,
+                scheduler_state=scheduler_state,
+            )
         )
-        self.scheduler.update_dp_state(dp_state)
+        if scheduler_states is not None:
+            self.scheduler.update_dp_state(
+                scheduler_states, all_idle=not has_unfinished
+            )
 
-        if dp_state.pause_consensus:
+        if pause_consensus:
             self.ignore_start_dp_wave = True
             self.pending_pause = False
             logger.debug("DP pause consensus reached, ignoring START_DP_WAVE.")
@@ -2997,7 +3001,7 @@ class DPEngineCoreProc(EngineCoreProc):
             # Coordinator disabled: never idle-pause; engines keep stepping.
             return True
 
-        return dp_state.has_unfinished
+        return has_unfinished
 
     def reinitialize_distributed(
         self, reconfig_request: ReconfigureDistributedRequest

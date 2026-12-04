@@ -10,7 +10,6 @@ from typing import Any
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
-from vllm.config.parallel import SyncedDPState
 from vllm.distributed.aux_output_connector.connector import (
     create_aux_output_scheduler_connector,
 )
@@ -3281,28 +3280,25 @@ class Scheduler(SchedulerInterface):
                 self.ec_connector.on_new_request(request)
 
     def _effective_long_prefill_threshold(self, num_eligible_reqs: int) -> int:
-        threshold = (
-            self.scheduler_config.long_prefill_token_threshold
-            if self.scheduler_config.enable_chunked_prefill and num_eligible_reqs > 1
-            else 0
-        )
-        if threshold > 0 and self.adaptive_long_prefill_threshold:
-            # Floor the cap at a fair share of the input budget so it never
-            # cuts a request below max_num_batched_tokens / num requests.
-            threshold = max(
-                threshold,
-                self.scheduler_config.max_num_batched_tokens // num_eligible_reqs,
-            )
-        return threshold
+        scheduler_config = self.scheduler_config
+        if not scheduler_config.enable_chunked_prefill or num_eligible_reqs <= 1:
+            return 0
+        threshold = scheduler_config.long_prefill_token_threshold
+        if threshold <= 0 or not self.adaptive_long_prefill_threshold:
+            return threshold
+        # Floor the cap at a fair share of the input budget so it never
+        # cuts a request below max_num_batched_tokens / num requests.
+        max_num_batched_tokens = scheduler_config.max_num_batched_tokens
+        return max(threshold, max_num_batched_tokens // num_eligible_reqs)
 
     def collect_dp_state(self) -> Sequence[float] | None:
         return None if self.prefill_hold is None else self.prefill_hold.local_row()
 
-    def update_dp_state(self, dp_state: SyncedDPState) -> None:
-        if self.prefill_hold is not None and dp_state.scheduler_states is not None:
-            self.prefill_hold.on_dp_sync(
-                dp_state.scheduler_states, idle=not dp_state.has_unfinished
-            )
+    def update_dp_state(
+        self, scheduler_states: list[list[float]], all_idle: bool
+    ) -> None:
+        if self.prefill_hold is not None:
+            self.prefill_hold.on_dp_sync(scheduler_states, idle=all_idle)
 
     def finish_requests(
         self, request_ids: str | Iterable[str] | None, finished_status: RequestStatus

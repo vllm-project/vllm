@@ -8,7 +8,6 @@ import pytest
 from tests.v1.core.utils import create_requests, create_scheduler
 from tests.v1.kv_connector.unit.utils import MockKVConfig
 from vllm.config import ModelConfig
-from vllm.config.parallel import SyncedDPState
 from vllm.v1.core.sched import dp_prefill_hold as dph
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHoldPolicy, _RankRow
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
@@ -566,19 +565,7 @@ def test_sync_that_finds_every_rank_idle_releases():
     assert create_scheduler().collect_dp_state() is None
     scheduler, hold = _hold_scheduler()
     _warm(hold.policy, random.Random(0))
-    scheduler.update_dp_state(
-        SyncedDPState(
-            has_unfinished=True,
-            pause_consensus=False,
-            scheduler_states=_one_rank_queued(),
-        )
-    )
+    scheduler.update_dp_state(_one_rank_queued(), all_idle=False)
     assert hold.hold
-    scheduler.update_dp_state(
-        SyncedDPState(
-            has_unfinished=False,
-            pause_consensus=False,
-            scheduler_states=_one_rank_queued(),
-        )
-    )
+    scheduler.update_dp_state(_one_rank_queued(), all_idle=True)
     assert not hold.hold
