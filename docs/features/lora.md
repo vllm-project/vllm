@@ -385,7 +385,8 @@ are not supported with these adapters.
 
 This layout is distinct from adapters trained against the Transformers
 stacked-expert Ergo implementation (`model.layers.*.mlp.experts`). Those
-names and three-dimensional factors are not converted by this integration.
+adapters use two-dimensional factors that encode all experts together;
+their names and stacked layout are not converted by this integration.
 
 ## LoRA model lineage in model card
 

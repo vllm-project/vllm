@@ -10,6 +10,7 @@ steps:
   source_file_dependencies:
   - vllm/lora
   - vllm/models/ergo/
+  - vllm/model_executor/layers/fused_moe/
   - tests/lora
   working_dir: "/vllm-workspace/"
   commands:
@@ -38,6 +39,7 @@ steps:
       source_file_dependencies:
       - vllm/lora
       - vllm/models/ergo/
+      - vllm/model_executor/layers/fused_moe/
       - tests/lora
       - vllm/platforms/rocm.py
       depends_on:
