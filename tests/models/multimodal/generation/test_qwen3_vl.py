@@ -38,6 +38,55 @@ TEXT_AFTER_VIDEO = (
 MAX_LOGPROB_GAP = 2.0
 
 
+@pytest.mark.core_model
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA allocation regression")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@torch.inference_mode()
+def test_vision_mlp_gelu_peak_memory(dtype, default_vllm_config, dist_init):
+    """GELU must reuse private FC1 storage without changing MLP outputs or input."""
+    from vllm.model_executor.models.qwen3_vl import Qwen3_VisionMLP
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    torch.manual_seed(0)
+    with set_default_torch_dtype(dtype), torch.device("cuda"):
+        mlp = Qwen3_VisionMLP(1152, 4304, act_fn=torch.nn.GELU(approximate="tanh"))
+    for parameter in mlp.parameters():
+        parameter.uniform_(-0.01, 0.01)
+    for linear in (mlp.linear_fc1, mlp.linear_fc2):
+        linear.quant_method.process_weights_after_loading(linear)
+    x = torch.randn(1024, 1152, device="cuda", dtype=dtype)
+    original = x.clone()
+
+    def reference():
+        return mlp.linear_fc2(mlp.act_fn(mlp.linear_fc1(x)))
+
+    def measure(fn):
+        torch.accelerator.synchronize()
+        baseline = torch.accelerator.memory_allocated()
+        torch.accelerator.reset_peak_memory_stats()
+        output = fn()
+        torch.accelerator.synchronize()
+        return output, torch.accelerator.max_memory_allocated() - baseline
+
+    # Warm both GEMMs before comparing live tensor allocations.
+    reference()
+    mlp(x)
+    expected, reference_peak = measure(reference)
+    actual, actual_peak = measure(lambda: mlp(x))
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(x, original, atol=0, rtol=0)
+    hidden_bytes = x.shape[0] * 4304 * x.element_size()
+    output_bytes = x.numel() * x.element_size()
+    assert reference_peak - actual_peak >= hidden_bytes - output_bytes - 1024
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = mlp(x)
+    x.neg_()
+    graph.replay()
+    torch.testing.assert_close(captured, reference(), atol=0, rtol=0)
+
+
 def qwen3_vl_chat_template(*query: str) -> str:
     return f"<|im_start|>user\n{''.join(query)}<|im_end|>\n<|im_start|>assistant\n"
 
