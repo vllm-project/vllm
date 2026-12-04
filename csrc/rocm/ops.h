@@ -134,3 +134,19 @@ void muse_fused_allreduce_boundary(
     torch::Tensor& state, int64_t rank, int64_t max_rows, int64_t mode);
 void muse_fused_allreduce_fill(int64_t ptr, int64_t nbytes, int64_t pattern,
                                int64_t device);
+
+// The XCD id of each workgroup of an `out.numel()`-workgroup launch.
+void muse_xcc_ids(torch::Tensor& out);
+
+// Muse Spark FP8 qkv(+o-gate) GEMM with the QK-norm / RoPE / FP8 KV insert
+// epilogue (csrc/muse_spark/qkvg_gemm_rocm.cu). `config` is (MB, SX, SW, WM,
+// WN).
+void muse_qkvg_gemm(torch::Tensor& out, const torch::Tensor& x,
+                    const torch::Tensor& x_scale, const torch::Tensor& w,
+                    const torch::Tensor& w_scale, torch::Tensor& workspace,
+                    const torch::Tensor& positions,
+                    const std::optional<torch::Tensor>& cos_sin_cache,
+                    const torch::Tensor& slot_mapping, torch::Tensor& kv_cache,
+                    const torch::Tensor& k_scale, const torch::Tensor& v_scale,
+                    int64_t num_heads, int64_t num_kv_heads, double eps,
+                    const std::vector<int64_t>& config);
