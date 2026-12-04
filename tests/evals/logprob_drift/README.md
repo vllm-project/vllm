@@ -19,30 +19,40 @@ For each config, this records a reference on 3 freshly started servers, each wit
 
 ### Compare two builds
 
-Record on the reference build (for a PR, the merge-base), then compare on the candidate (the PR head), with the same model, server arguments and GPU type. Run the script from the repository root:
+Record on the reference build (for a PR, the merge-base), then compare on the candidate (the PR head), with the same model, server arguments and GPU type. Run both steps from the repository root. On the reference build:
 
 ```bash
-# Reference build, on 3 freshly started servers, each with new empty caches
+# 3 freshly started servers, each with new empty caches
+(
+set +e  # run the cleanup after a failed step
 for i in 1 2 3; do
     C=$(mktemp -d)
     VLLM_CACHE_ROOT=$C TRITON_CACHE_DIR=$C/triton VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=$C/flashinfer \
-        vllm serve Qwen/Qwen2.5-1.5B-Instruct --port 8000 &
+        vllm serve Qwen/Qwen2.5-1.5B-Instruct --port 8000 --enforce-eager &
     SERVER=$!
     timeout 1200 sh -c 'until curl -sf localhost:8000/health > /dev/null; do sleep 5; done'
     # If record warns that the passes differ, start again in a new file with the --num-runs it names for every server
     python -m tests.evals.logprob_drift.logprob_drift_eval record \
         --port 8000 --output reference.json $([ $i -gt 1 ] && echo --append)
-    kill $SERVER; wait $SERVER
+    RC=$?; kill $SERVER; wait $SERVER; [ $RC -eq 0 ] || exit $RC  # 2: an error; 3: these servers disagree (see "Server restarts")
 done
-# Candidate build, on a freshly started server with new empty caches
+)
+```
+
+Then switch to the candidate build and compare on a freshly started server with new empty caches:
+
+```bash
+(
+set +e
 C=$(mktemp -d)
 VLLM_CACHE_ROOT=$C TRITON_CACHE_DIR=$C/triton VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=$C/flashinfer \
-    vllm serve Qwen/Qwen2.5-1.5B-Instruct --port 8000 &
+    vllm serve Qwen/Qwen2.5-1.5B-Instruct --port 8000 --enforce-eager &
 SERVER=$!
 timeout 1200 sh -c 'until curl -sf localhost:8000/health > /dev/null; do sleep 5; done'
 python -m tests.evals.logprob_drift.logprob_drift_eval compare \
     --port 8000 --reference reference.json --save-results result.json
-kill $SERVER; wait $SERVER
+RC=$?; kill $SERVER; wait $SERVER; exit $RC
+)
 ```
 
 `record` and `compare` must be given the same `--server-args`, or neither, or `compare` stops with an error. The script stores the string you type; it does not read the server's configuration, so the check catches a forgotten or mistyped argument, not a server started differently. The string is saved in the reference file, so leave secrets such as `--api-key` out of it. `record` scores the passages `--num-runs` times (default 2) and stores the first pass, its metadata (model, vLLM version, `--server-args` if given, a SHA-256 of the passages, top-k) and the drift between the passes as the reference's rerun noise. `compare` scores the same passages once on the candidate and gates the drift. Nothing else may send requests to the server while either runs.
@@ -95,7 +105,7 @@ In the 4-state row most servers differed from the first one by a few positions (
 - **The KL estimate is neither an upper nor a lower bound.** The candidate's probability of a reference top-k token that is outside the candidate's own top-k is unknown; the script gives it an equal share of the candidate's remaining mass, capped at the candidate's k-th probability. When the candidate's top-k holds all its mass, that share is floored at probability 1e-12, so the token adds up to 27.6 nats times its reference probability. The estimate can even be negative. Use it for trends; the NLL change and top-1 agreement are exact. `/v1/completions` cannot return the logprob of a chosen token outside the top-k, so the eval cannot score the reference's tokens on the candidate exactly.
 - **Prefill only.** Prompt logprobs are computed in prefill, so they do not pass through the decode path; requests that ask for them also skip prefix-cache reads by default. Each request still decodes one token, which the eval ignores. A bug on the decode path (block reuse, CUDA-graph padding, a stale cache slot) does not show here. Two past bugs of that kind, #30915 (FlexAttention block reuse) and #36580 (CUDA-graph padding), left prompt logprobs at the rerun noise and showed only in batched greedy generation (see the discussion in #61698).
 - **Quantized KV caches that prefill on raw keys and values.** In vLLM 0.34.0, for the TurboQuant (`turboquant_*`) and UltraQuant (`ultraquant_4bit`) KV-cache dtypes, a prefill whose keys and values all arrive in the current step runs on the unquantized `key` and `value`; only continuation chunks and prefix-cache hits read the compressed cache. With the default `--max-num-batched-tokens` (on CUDA GPUs 2048 to 16384 depending on GPU memory, above the longest passage here, 310 tokens), each passage is prefilled in one step, so for these dtypes the scores do not depend on how the cache is quantized, and the eval does not check it (the other quantized dtypes that run on CUDA, such as `fp8`, read the cache in every prefill and are covered, for models without MLA attention and at the default `--decode-context-parallel-size` of 1; MLA backends, and a `--decode-context-parallel-size` above 1, prefill a step without earlier context from the current keys and values, as these dtypes do). With `--max-num-batched-tokens` below the shortest passage (77 tokens here; vLLM then requires `--max-num-seqs` no larger than it), the positions past each passage's first chunk are prefilled in continuation chunks, which read the cache; but on an RTX 5090 (Qwen3-0.6B, vLLM 0.34.0) servers started with empty compile caches disagreed, for `auto` as well as for `turboquant_k8v4`, so `compare` stopped with exit 3 (see "Server restarts"). The disagreement between servers comes from torch.compile's start-up tuning, not from the cache: with that tuning made deterministic (`--compilation-config '{"inductor_compile_config": {"deterministic": true}}'`, which leaves compilation and CUDA graphs on), `turboquant_k8v4` servers agreed; with `--enforce-eager` instead (no compilation config) they agreed too, and against a `turboquant_k8v4` recording made that way a `turboquant_4bit_nc` candidate failed `compare` (exit 1), so `--max-num-batched-tokens 64 --max-num-seqs 16` with `--enforce-eager` on every server does check the TurboQuant cache (on the eager path, not the compiled one). `ultraquant_4bit` does not start on CUDA in vLLM 0.34.0, with or without `--attention-backend ULTRAQUANT`, so for it this comes from the code alone.
-- **Compiled mode across builds.** The exact comparison fits eager mode. In vLLM's default compiled mode (torch.compile and CUDA graphs on), two builds whose engine code is the same can still fail `compare`: of the identical-code pairs from #69278's replay set, run on an RTX 5090, one (the commits around #42379, Qwen3-0.6B) passed in eager mode and failed in compiled mode: the reference build's 3 freshly started servers agreed with each other, but a server of the other build had only 215 of 11,744 positions identical (top-1 agreement 99.966%). That is one pair, so it shows that this happens, not how often. In compiled mode, freshly started servers of one build can also disagree (see "Server restarts"). To compare two builds exactly, start every server with `--enforce-eager`. The CI config instead sets `--compilation-config '{"inductor_compile_config": {"deterministic": true}}'`, which makes torch.compile's start-up tuning deterministic and keeps compilation and CUDA graphs on: on an RTX 5090 it made the 3 freshly started servers of one build agree, but whether it makes two builds with the same engine code agree was not measured.
+- **Compiled mode across builds.** The exact comparison fits eager mode. In vLLM's default compiled mode (torch.compile and CUDA graphs on), two builds whose engine code is the same can still fail `compare`: of the identical-code pairs from #69278's replay set, run on an RTX 5090, one (the commits around #42379, Qwen3-0.6B) passed in eager mode and failed in compiled mode: the reference build's 3 freshly started servers agreed with each other, but a server of the other build had only 215 of 11,744 positions identical (top-1 agreement 99.966%). That is one pair, so it shows that this happens, not how often. In compiled mode, freshly started servers of one build can also disagree (see "Server restarts"). So the "Compare two builds" procedure starts every server with `--enforce-eager`. The CI config instead sets `--compilation-config '{"inductor_compile_config": {"deterministic": true}}'`, which makes torch.compile's start-up tuning deterministic and keeps compilation and CUDA graphs on: on an RTX 5090 it made the 3 freshly started servers of one build agree, but whether it makes two builds with the same engine code agree was not measured.
 - **Same GPU type and server arguments.** Kernels differ between GPU generations, so a reference recorded on one GPU type does not transfer to another.
 - **One request at a time.** Concurrent scoring would add batch-composition noise that this eval does not measure.
 
