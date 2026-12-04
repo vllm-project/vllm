@@ -27,6 +27,7 @@ from tests.v1.core.utils import (
     new_mla_spec,
     sliding_window_layer,
 )
+from tests.v1.kv_connector.unit.utils import create_scheduler
 from vllm.config import (
     CacheConfig,
     KVTransferConfig,
@@ -78,6 +79,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     HiSparseHotManager,
     HiSparseResidentManager,
@@ -413,6 +415,70 @@ def make_request(
         ),
         prompt_embeds=prompt_embeds,
     )
+
+
+@pytest.mark.parametrize(
+    ("chunked", "sparse_indexer"), [(False, False), (True, False), (False, True)]
+)
+def test_dflash_replay_keeps_resident_main_pages(chunked, sparse_indexer):
+    block_size = 16
+    prompt = list(range(257))
+    spec = new_kv_cache_spec(block_size=block_size)
+    main_layers = {"main": FullAttentionManager.layer_config(spec)}
+    if sparse_indexer:
+        index_spec = MLAAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=spec.head_size,
+            dtype=spec.dtype,
+            cache_role=SparseCacheRole.INDEXER,
+        )
+        main_layers["indexer"] = FullAttentionManager.layer_config(index_spec)
+    config = KVCacheConfig(
+        num_blocks=128,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers(main_layers),
+            new_kv_cache_group(
+                ["draft"],
+                DFlashSlidingWindowManager.layer_config(spec, sliding_window=128),
+            ),
+        ],
+    )
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(model="facebook/opt-125m", max_model_len=512),
+        cache_config=CacheConfig(block_size=block_size, enable_prefix_caching=True),
+        scheduler_config=SchedulerConfig(
+            max_model_len=512,
+            max_num_batched_tokens=64 if chunked else 512,
+            max_num_seqs=4,
+            is_encoder_decoder=False,
+            async_scheduling=False,
+        ),
+    )
+    scheduler = create_scheduler(vllm_config, num_blocks=128, kv_cache_config=config)
+    cache = scheduler.kv_cache_manager
+    warm = make_request("warm", prompt, block_size=block_size, hash_fn=sha256)
+    assert cache.allocate_slots(warm, len(prompt)) is not None
+    main, draft = cache.get_block_ids(warm.request_id)
+    cache.free(warm)
+    request = make_request("replay", prompt, block_size=block_size, hash_fn=sha256)
+    cache.evict_blocks({draft[8]})
+    scheduler.add_request(request)
+    step = scheduler.schedule()
+    assert step.scheduled_new_reqs[0].num_computed_tokens == 128
+    if chunked:
+        assert step.num_scheduled_tokens[request.request_id] == 64
+        assert step.main_kv_replay_hits is None
+        return
+    assert step.num_scheduled_tokens[request.request_id] == 129
+    if sparse_indexer:
+        assert step.main_kv_replay_hits is None
+        return
+    assert step.main_kv_replay_hits == {request.request_id: 256}
+    replay_main, replay_draft = cache.get_block_ids(request.request_id)
+    assert replay_main[:16] == main[:16]
+    assert replay_draft[8] != draft[8]
 
 
 @pytest.mark.parametrize("dcp", [1, 4])

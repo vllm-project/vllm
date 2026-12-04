@@ -251,6 +251,8 @@ class BlockTables:
         positions: torch.Tensor,
         num_tokens_padded: int,
         out: torch.Tensor | None = None,
+        *,
+        main_hit_ends: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self.num_kv_cache_groups == 0:
             return (self.slot_mappings if out is None else out)[:, :num_tokens_padded]
@@ -270,6 +272,7 @@ class BlockTables:
             slot_mappings,
             slot_mappings.stride(0),
             self.cp_rank,
+            main_hit_ends,
             CP_SIZE=self.cp_size,
             CP_INTERLEAVE=self.cp_interleave,
             PAD_ID=PAD_SLOT_ID,
@@ -362,6 +365,7 @@ def _compute_slot_mappings_kernel(
     slot_mappings_ptr,  # [num_kv_cache_groups, max_num_tokens]
     slot_mappings_stride,
     cp_rank,
+    main_hit_ends,  # [num_reqs], optional, group 0 only
     CP_SIZE: tl.constexpr,
     CP_INTERLEAVE: tl.constexpr,
     PAD_ID: tl.constexpr,
@@ -396,6 +400,8 @@ def _compute_slot_mappings_kernel(
     is_real_req = req_state_idx >= 0
     start_idx = tl.load(query_start_loc + batch_idx)
     end_idx = tl.load(query_start_loc + batch_idx + 1)
+    if main_hit_ends is not None:
+        main_hit_end = tl.load(main_hit_ends + batch_idx)
     for i in range(start_idx, end_idx, TRITON_BLOCK_SIZE):
         offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
         positions = tl.load(pos + offset, mask=offset < end_idx, other=0)
@@ -429,4 +435,8 @@ def _compute_slot_mappings_kernel(
             slot_ids = tl.where(is_local, slot_ids, PAD_ID)
 
         slot_ids = tl.where(mapping_enabled & is_real_req, slot_ids, PAD_ID)
+        if main_hit_ends is not None:
+            slot_ids = tl.where(
+                (group_id == 0) & (positions < main_hit_end), PAD_ID, slot_ids
+            )
         tl.store(slot_mapping_ptr + offset, slot_ids, mask=offset < end_idx)

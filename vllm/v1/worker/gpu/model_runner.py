@@ -1696,7 +1696,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return input_batch
 
     def prepare_attn(
-        self, input_batch: InputBatch
+        self, input_batch: InputBatch, main_kv_replay_hits: dict[str, int] | None = None
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
         if self.pcp_manager is not None:
             return self.pcp_manager.prepare_attn(input_batch)
@@ -1709,11 +1709,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         # Slot mappings: [num_kv_cache_groups, num_tokens_padded].
         # Kernel pads beyond num_tokens with PAD_SLOT_ID.
+        main_hit_ends = None
+        if main_kv_replay_hits:
+            main_hit_ends = async_tensor_h2d(
+                [main_kv_replay_hits.get(req_id, 0) for req_id in input_batch.req_ids],
+                device=self.device,
+                dtype=torch.int32,
+            )
         slot_mappings = self.block_tables.compute_slot_mappings(
             input_batch.idx_mapping,
             input_batch.query_start_loc,
             input_batch.positions,
             num_tokens_padded=input_batch.num_tokens_after_padding,
+            main_hit_ends=main_hit_ends,
         )
         return block_tables, slot_mappings
 
@@ -1962,7 +1970,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch = self.prepare_inputs(
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
             )
-            block_tables, slot_mappings = self.prepare_attn(input_batch)
+            block_tables, slot_mappings = self.prepare_attn(
+                input_batch, scheduler_output.main_kv_replay_hits
+            )
             # Mamba prefix-cache pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and
             # before model_state.prepare_attn gathers num_accepted_tokens so the

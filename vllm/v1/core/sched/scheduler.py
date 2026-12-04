@@ -754,6 +754,7 @@ class Scheduler(SchedulerInterface):
 
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
         num_scheduled_tokens: dict[str, int] = {}
+        main_kv_replay_hits: dict[str, int] = {}
         token_budget = self.max_num_scheduled_tokens
         spec = self.vllm_config.speculative_config
         draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
@@ -1479,6 +1480,32 @@ class Scheduler(SchedulerInterface):
                         skip_request(request_queue)
                         continue
 
+                main_hit_end = request.shared_prefix_boundary
+                if (
+                    did_prefix_cache_lookup
+                    and self.connector is None
+                    and self.aux_output_connector is None
+                    and not self.enable_kv_cache_events
+                    and not self.prefix_replay_tokens
+                    and self.parallel_config.pipeline_parallel_size == 1
+                    and self.parallel_config.prefill_context_parallel_size == 1
+                    and self.dcp_world_size == 1
+                    and request.status == RequestStatus.WAITING
+                    and not request.resumable
+                    and not request.has_encoder_inputs
+                    and num_new_local_computed_tokens < main_hit_end
+                    and num_computed_tokens + num_new_tokens == request.num_tokens
+                ):
+                    original_hits = new_computed_blocks
+                    new_computed_blocks = self.kv_cache_manager.extend_main_replay_hit(
+                        request,
+                        original_hits,
+                        num_new_local_computed_tokens,
+                        main_hit_end,
+                    )
+                    if new_computed_blocks is not original_hits:
+                        main_kv_replay_hits[request_id] = main_hit_end
+
                 # During async KV load, no forward pass is run yet.
                 # Allocate speculative lookahead slots later to avoid
                 # mismatching local and remote block counts.
@@ -1535,6 +1562,7 @@ class Scheduler(SchedulerInterface):
 
                 if new_blocks is None:
                     # The request cannot be scheduled.
+                    main_kv_replay_hits.pop(request_id, None)
 
                     # NOTE: we need to untouch the request from the encode cache
                     # manager
@@ -1812,6 +1840,7 @@ class Scheduler(SchedulerInterface):
             has_sync_kv_loads=has_sync_kv_loads,
             has_pending_kv_transfers=bool(self._kv_transfer_req_ids),
             kv_cache_block_copies=pending_kv_cache_block_copies,
+            main_kv_replay_hits=main_kv_replay_hits or None,
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,
