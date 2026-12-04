@@ -5,6 +5,7 @@ import argparse
 import contextlib
 import contextvars
 import dataclasses
+import fnmatch
 import json
 import os
 import tempfile
@@ -590,31 +591,44 @@ def is_vllm_tensorized(tensorizer_config: "TensorizerConfig") -> bool:
 
 def serialize_extra_artifacts(
     tensorizer_args: TensorizerArgs,
-    served_model_name: str | list[str] | None,
+    model: str | list[str] | None,
     revision: str | None = None,
 ) -> None:
-    if not isinstance(served_model_name, str):
+    if not isinstance(model, str):
         raise ValueError(
-            f"served_model_name must be a str for serialize_extra_artifacts, "
-            f"not {type(served_model_name)}."
+            f"model must be a str for serialize_extra_artifacts, "
+            f"not {type(model)}."
         )
 
+    ignore_patterns = [
+        "*.pt",
+        "*.safetensors",
+        "*.bin",
+        "*.cache",
+        "*.gitattributes",
+        "*.md",
+    ]
+
     with tempfile.TemporaryDirectory() as tmpdir:
-        hf_api().snapshot_download(
-            served_model_name,
-            revision=revision,
-            local_dir=tmpdir,
-            ignore_patterns=[
-                "*.pt",
-                "*.safetensors",
-                "*.bin",
-                "*.cache",
-                "*.gitattributes",
-                "*.md",
-            ],
-        )
-        for artifact in os.scandir(tmpdir):
+        if os.path.isdir(model):
+            # Local model directory: copy the extra artifacts directly
+            # instead of looking them up on the Hub.
+            source_dir = model
+        else:
+            hf_api().snapshot_download(
+                model,
+                revision=revision,
+                local_dir=tmpdir,
+                ignore_patterns=ignore_patterns,
+            )
+            source_dir = tmpdir
+        for artifact in os.scandir(source_dir):
             if not artifact.is_file():
+                continue
+            if any(
+                fnmatch.fnmatch(artifact.name, pattern)
+                for pattern in ignore_patterns
+            ):
                 continue
             with (
                 open(artifact.path, "rb") as f,
@@ -664,9 +678,12 @@ def serialize_vllm_model(
         serializer.write_module(model)
         serializer.close()
 
+    # Use model_config.model (the Hub repo id or a local path), not
+    # served_model_name, which may be an arbitrary serving alias that
+    # cannot be resolved on the Hub.
     serialize_extra_artifacts(
         tensorizer_args,
-        model_config.served_model_name,
+        model_config.model,
         revision=model_config.revision,
     )
 
