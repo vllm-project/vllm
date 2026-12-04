@@ -572,17 +572,6 @@ class EngineCore:
                 f"request_id must be a string, got {type(request.request_id)}"
             )
 
-        if pooling_params := request.pooling_params:
-            supported_pooling_tasks = [
-                task for task in self.get_supported_tasks() if task in POOLING_TASKS
-            ]
-
-            if pooling_params.task not in supported_pooling_tasks:
-                raise ValueError(
-                    f"Unsupported task: {pooling_params.task!r} "
-                    f"Supported tasks: {supported_pooling_tasks}"
-                )
-
         if request.kv_transfer_params is not None and (
             not self.scheduler.get_kv_connector()
         ):
@@ -1313,6 +1302,20 @@ class EngineCore:
             )
 
         # The sender cache has already been updated, even for rejected requests.
+        if (pooling_params := request.pooling_params) is not None:
+            supported_pooling_tasks = [
+                task for task in self.get_supported_tasks() if task in POOLING_TASKS
+            ]
+            if pooling_params.task not in supported_pooling_tasks:
+                raise VLLMValidationError(
+                    f"Unsupported task: {pooling_params.task!r} "
+                    f"Supported tasks: {supported_pooling_tasks}",
+                    parameter="task",
+                )
+            # Frontends without input processing (the Rust frontend) send the
+            # request's own values; resolving them again is a no-op.
+            pooling_params.verify(self.vllm_config.model_config)
+
         lora_config = self.vllm_config.lora_config
         params = request.sampling_params
         if lora_config is not None and params is not None:
@@ -2189,6 +2192,7 @@ class EngineCoreProc(EngineCore):
         parallel_config = self.vllm_config.parallel_config
         scheduler_config = self.vllm_config.scheduler_config
         mm_config = self.vllm_config.model_config.multimodal_config
+        supported_tasks = self.get_supported_tasks()
         return EngineCoreReadyResponse(
             max_model_len=self.vllm_config.model_config.max_model_len,
             num_gpu_blocks=self.vllm_config.cache_config.num_gpu_blocks or 0,
@@ -2214,6 +2218,10 @@ class EngineCoreProc(EngineCore):
             max_num_batched_tokens=scheduler_config.max_num_batched_tokens,
             instance_id=self.vllm_config.instance_id,
             supports_lora=self.vllm_config.lora_config is not None,
+            supported_tasks=supported_tasks,
+            pooling_task=self.vllm_config.model_config.get_pooling_task(
+                supported_tasks
+            ),
             max_loras=(
                 self.vllm_config.lora_config.max_loras
                 if self.vllm_config.lora_config is not None

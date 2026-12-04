@@ -23,7 +23,8 @@ use uuid::Uuid;
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::{
     BoxGenerateOutputStream, Error, FinishReason, GenerateOutput, GeneratePromptInfo,
-    GenerateRequest, Llm, LlmInfo, NotReady, PromptCacheUsage, Result, WeightVersions,
+    GenerateRequest, GenerationTask, Llm, LlmInfo, NotReady, PromptCacheUsage, Result,
+    WeightVersions,
 };
 
 use vllm_proto as pb;
@@ -61,6 +62,8 @@ impl GrpcLlm {
             is_kv_consumer: false,
             vllm_version: "unknown".to_owned(),
             fingerprint: None,
+            supported_tasks: vec![GenerationTask::Generate.into()],
+            pooling_task: None,
         };
         let (ready, readiness) = watch::channel(false);
         let mut health = HealthClient::new(channel.clone());

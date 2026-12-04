@@ -164,10 +164,20 @@ impl Error {
                 | LlmError::InvalidMultimodalInput { .. }
                 | LlmError::RemoteInvalidRequest { .. } => ErrorKind::invalid_request(),
                 LlmError::EngineCoreClient(error) => engine_core_error_kind(error),
+                // Like the server's per-request engine errors: the engine
+                // validated the request, or rejected it for now.
+                LlmError::EngineRequestFailed {
+                    error: Some(error), ..
+                } if error.is_validation_error() => ErrorKind::invalid_request(),
+                LlmError::EngineRequestFailed {
+                    error: Some(error), ..
+                } if error.retryable => ErrorKind::Unavailable,
                 LlmError::Unavailable { .. }
                 | LlmError::QueueFull
                 | LlmError::PrefillBacklogFull => ErrorKind::Unavailable,
                 LlmError::SamplingMaskTokenCountMismatch { .. }
+                | LlmError::EngineRequestFailed { .. }
+                | LlmError::InvalidPoolingOutput { .. }
                 | LlmError::AuxOutputRows(_)
                 | LlmError::Remote { .. } => ErrorKind::Internal,
             },

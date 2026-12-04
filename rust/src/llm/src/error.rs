@@ -2,14 +2,24 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use thiserror::Error;
+use vllm_engine_core_client::protocol::output::RequestError;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Public error type for the Rust `llm` facade.
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("generate request `{request_id}` has an empty prompt_token_ids")]
+    #[error("request `{request_id}` has an empty prompt_token_ids")]
     EmptyPromptTokenIds { request_id: String },
+    /// Engine-core finished the request with an error.
+    #[error("request `{request_id}` failed in engine-core")]
+    EngineRequestFailed {
+        request_id: String,
+        error: Option<Box<RequestError>>,
+    },
+    /// Engine-core finished a pooling request without one valid pooling output.
+    #[error("invalid pooling output for request `{request_id}`: {message}")]
+    InvalidPoolingOutput { request_id: String, message: String },
     #[error("engine-core error")]
     EngineCoreClient(#[from] vllm_engine_core_client::Error),
     #[error(

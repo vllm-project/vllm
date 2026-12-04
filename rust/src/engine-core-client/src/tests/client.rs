@@ -42,6 +42,7 @@ use crate::protocol::output::{
 use crate::protocol::request::{BlockHash, EngineCoreRequest, EngineCoreRequestType};
 use crate::protocol::sampling::EngineCoreSamplingParams;
 use crate::protocol::stats::{KvConnectorStats, SchedulerStats};
+use crate::protocol::task::{EngineTask, GenerationTask, PoolingTask};
 use crate::protocol::tensor::{WireArrayData, WireTensor};
 use crate::protocol::utility::{PauseMode, SleepLevel, UtilityOutput, UtilityResultEnvelope};
 use crate::test_utils::{
@@ -3962,6 +3963,8 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     let umbp_stats_hex = lines.next().expect("missing UMBP stats fixture line");
     let multi_connector_stats_hex =
         lines.next().expect("missing MultiConnector stats fixture line");
+    let multipart_pooling_frames =
+        lines.next().expect("missing multipart pooling output fixture line");
     let ready_response_hex = lines.next().expect("missing ready response fixture line");
     let extended_outputs_hex = lines.next().expect("missing extended outputs fixture line");
     let lora_request_hex = lines.next().expect("missing LoRA request fixture line");
@@ -4377,6 +4380,14 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         }
     "#]]
     .assert_debug_eq(&kv_offload_stats);
+    let multipart_pooling =
+        EngineCoreOutputs::from_frames(&decode_frames(multipart_pooling_frames)).unwrap();
+    let pooling_tensor = multipart_pooling.as_request_batch().unwrap().outputs[0]
+        .pooling_output
+        .as_ref()
+        .expect("multipart pooling output decoded");
+    assert_eq!(pooling_tensor.shape, vec![2]);
+    assert_eq!(pooling_tensor.to_f32_vec().unwrap(), vec![0.25, -0.5]);
 
     let map_keys = |bytes: &[u8]| -> BTreeSet<String> {
         match decode_value(bytes) {
@@ -4404,6 +4415,8 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     legacy_ready.as_object_mut().unwrap().remove("is_kv_consumer");
     legacy_ready.as_object_mut().unwrap().remove("max_mm_embeds_per_request");
     legacy_ready.as_object_mut().unwrap().remove("device_type");
+    legacy_ready.as_object_mut().unwrap().remove("supported_tasks");
+    legacy_ready.as_object_mut().unwrap().remove("pooling_task");
     let legacy_ready: EngineCoreReadyResponse =
         rmp_serde::from_slice(&rmp_serde::to_vec_named(&legacy_ready).unwrap()).unwrap();
     assert!(legacy_ready.effective_attention_block_size.is_none());
@@ -4413,6 +4426,8 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(legacy_ready.max_mm_embeds_per_request.is_none());
     assert!(legacy_ready.device_type.is_none());
     assert_eq!(legacy_ready.kv_cache_device(), "GPU");
+    assert!(legacy_ready.supported_tasks.is_empty());
+    assert!(legacy_ready.pooling_task.is_none());
     assert!(ready_response.supports_lora);
     assert_eq!(ready_response.max_loras, 8);
     assert_eq!(
@@ -4435,6 +4450,14 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         ..ready_response.clone()
     };
     assert_eq!(cuda_ready.kv_cache_device(), "GPU");
+    assert_eq!(
+        ready_response.supported_tasks,
+        [
+            EngineTask::Generation(GenerationTask::Generate),
+            EngineTask::Pooling(PoolingTask::Embed),
+        ]
+    );
+    assert_eq!(ready_response.pooling_task, Some(PoolingTask::Embed));
     assert_eq!(
         ready_response.cache_config_info,
         Some(BTreeMap::from([

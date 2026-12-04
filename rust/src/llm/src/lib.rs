@@ -11,15 +11,16 @@ use futures::StreamExt as _;
 use futures::stream::BoxStream;
 use tokio::sync::watch;
 use tracing::Span;
-use vllm_engine_core_client::EngineCoreClient;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::multimodal::MmFeatures;
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
+use vllm_engine_core_client::{EngineCoreClient, EngineCoreOutputStream};
 use vllm_metrics::METRICS;
 
 mod admission;
 mod aux_output;
+mod encode;
 mod error;
 mod fingerprint;
 mod inflight;
@@ -31,6 +32,7 @@ mod weight_versions;
 
 pub use admission::AdmissionLimits;
 pub use aux_output::AuxOutputRows;
+pub use encode::{EncodeOutput, EncodeRequest, PoolingOutput, PoolingParams};
 pub use error::{Error, Result};
 pub use fingerprint::LlmFingerprint;
 pub use output::{
@@ -41,10 +43,12 @@ pub use request::GenerateRequest;
 pub use request_metrics::{RequestTimestamps, current_unix_timestamp_secs};
 pub use vllm_engine_core_client::NotReady;
 pub use vllm_engine_core_client::protocol::logprobs::{Logprobs, PositionLogprobs, TokenLogprob};
+pub use vllm_engine_core_client::protocol::task::{EngineTask, GenerationTask, PoolingTask};
 pub use weight_versions::{WeightVersionSpan, WeightVersions};
 
 use crate::admission::{Admission, AdmissionGuard};
-use crate::inflight::InflightRequests;
+use crate::encode::EncodeCollector;
+use crate::inflight::{InflightRequests, RequestGuard};
 use crate::log_stats::StatsLogger;
 use crate::request_metrics::{
     ParallelSamplingStats, RequestMetricHandles, RequestMetricsTracker,
@@ -72,6 +76,11 @@ pub struct LlmInfo {
     pub vllm_version: String,
     /// Engine configuration used for `system_fingerprint`, when available.
     pub fingerprint: Option<LlmFingerprint>,
+    /// Tasks the model supports.
+    pub supported_tasks: Vec<EngineTask>,
+    /// Pooling task served by default, which selects the `/v1/embeddings`
+    /// handler; `None` for generation models.
+    pub pooling_task: Option<PoolingTask>,
 }
 
 /// Token-level generation: a [`GenerateRequest`] in, a [`GenerateOutput`]
@@ -127,6 +136,14 @@ pub trait Llm: Any + Send + Sync {
         request: GenerateRequest,
         n: NonZeroU32,
     ) -> Result<Vec<BoxGenerateOutputStream>>;
+
+    /// Submit one tokenized pooling request and collect its final output.
+    /// Dropping the future before it completes aborts the request.
+    /// Implementations without pooling keep the default, which rejects it.
+    async fn encode(&self, request: EncodeRequest) -> Result<EncodeOutput> {
+        let _ = request;
+        Err(Error::Unsupported { field: "pooling" })
+    }
 
     /// Abort in-flight requests by their external (user-supplied) request ids.
     /// An empty slice aborts every in-flight request.
@@ -186,6 +203,8 @@ impl EngineCoreLlm {
                 &client.ready_responses(),
                 client.data_parallel_size(),
             )),
+            supported_tasks: client.ready_response().supported_tasks.clone(),
+            pooling_task: client.ready_response().pooling_task,
         };
         let admission = Admission::new(client.model_name(), AdmissionLimits::default());
         Self {
@@ -377,6 +396,68 @@ impl EngineCoreLlm {
         parallel_sampling: Option<Arc<ParallelSamplingStats>>,
         admission: AdmissionGuard,
     ) -> Result<GenerateOutputStream> {
+        let arrival_time = engine_request.arrival_time;
+        let max_tokens_param = (engine_request.sampling_params.as_ref()).map(|p| p.max_tokens);
+        let prompt_len = prompt_token_ids.len() as u32;
+        let watermark_requested =
+            (engine_request.sampling_params.as_ref()).is_some_and(|p| p.watermarking);
+
+        let (stream, guard) = self.call_tracked(engine_request, admission).await?;
+
+        let request_metrics = RequestMetricsTracker::new(
+            self.request_metric_handles(stream.engine_index()),
+            arrival_time,
+            prompt_len,
+            max_tokens_param,
+            parallel_sampling,
+            watermark_requested,
+        );
+
+        Ok(GenerateOutputStream::new(
+            prompt_token_ids.clone(),
+            remote_prefill_cached_tokens,
+            stream,
+            request_metrics,
+            guard,
+        ))
+    }
+
+    /// Submit one tokenized pooling request and collect its final output.
+    pub async fn encode(&self, req: EncodeRequest) -> Result<EncodeOutput> {
+        let prepared = req.prepare(self.randomize_request_id)?;
+        let engine_request = prepared.engine_request;
+        let external_request_id = engine_request
+            .external_req_id
+            .clone()
+            .expect("prepare always sets external_req_id");
+        let arrival_time = engine_request.arrival_time;
+        let prompt_len = prepared.prompt_token_ids.len() as u32;
+        let admission = (self.admission).admit(1, prompt_len.into())?.pop();
+        let admission = admission.expect("one admission per request");
+
+        let (stream, _guard) = self.call_tracked(engine_request, admission).await?;
+
+        let request_metrics = RequestMetricsTracker::new(
+            self.request_metric_handles(stream.engine_index()),
+            arrival_time,
+            prompt_len,
+            None,
+            None,
+            false,
+        );
+        EncodeCollector::new(stream, request_metrics)
+            .collect(external_request_id, prepared.prompt_token_ids)
+            .await
+    }
+
+    /// Send one prepared engine request, tracking it for aborts by external ID
+    /// until the returned guard drops. The admission slot is held until the
+    /// engine request finishes.
+    async fn call_tracked(
+        &self,
+        engine_request: EngineCoreRequest,
+        admission: AdmissionGuard,
+    ) -> Result<(EngineCoreOutputStream, RequestGuard)> {
         let external_request_id = engine_request
             .external_req_id
             .clone()
@@ -386,34 +467,15 @@ impl EngineCoreLlm {
         // Record internal engine-core request ID in the current tracing span.
         Span::current().record("engine_request_id", &internal_request_id);
 
-        let arrival_time = engine_request.arrival_time;
-        let max_tokens_param = (engine_request.sampling_params.as_ref()).map(|p| p.max_tokens);
-        let prompt_len = prompt_token_ids.len() as u32;
-        let watermark_requested =
-            (engine_request.sampling_params.as_ref()).is_some_and(|p| p.watermarking);
-
         let stream = self.client.call_observed(engine_request, Box::new(admission)).await?;
-
-        let handles = (self.request_metric_handles.get(&stream.engine_index()))
-            .expect("requests are routed only to connected engines")
-            .clone();
-        let request_metrics = RequestMetricsTracker::new(
-            handles,
-            arrival_time,
-            prompt_len,
-            max_tokens_param,
-            parallel_sampling,
-            watermark_requested,
-        );
         let guard = self.inflight.track(external_request_id, internal_request_id);
+        Ok((stream, guard))
+    }
 
-        Ok(GenerateOutputStream::new(
-            prompt_token_ids.clone(),
-            remote_prefill_cached_tokens,
-            stream,
-            request_metrics,
-            guard,
-        ))
+    fn request_metric_handles(&self, engine_index: u32) -> Arc<RequestMetricHandles> {
+        (self.request_metric_handles.get(&engine_index))
+            .expect("requests are routed only to connected engines")
+            .clone()
     }
 
     /// Abort in-flight requests by their external (user-supplied) request ids.
@@ -469,6 +531,10 @@ impl Llm for EngineCoreLlm {
     ) -> Result<Vec<BoxGenerateOutputStream>> {
         let streams = EngineCoreLlm::generate_n(self, request, n).await?;
         Ok(streams.into_iter().map(|stream| stream.boxed()).collect())
+    }
+
+    async fn encode(&self, request: EncodeRequest) -> Result<EncodeOutput> {
+        EngineCoreLlm::encode(self, request).await
     }
 
     async fn abort(&self, external_ids: &[String]) -> Result<()> {
