@@ -122,3 +122,48 @@ def test_reasoning(
 
     assert reasoning == param_dict["reasoning"]
     assert content == param_dict["content"]
+
+
+@pytest.mark.parametrize(
+    "previous_text, delta_text, reasoning",
+    [
+        pytest.param(
+            "",
+            "abc\n</think>\n\n<response>\ndef\n</response>\n",
+            "abc\n",
+            id="think_through_response_end_in_one_delta",
+        ),
+        pytest.param(
+            "abc\n",
+            "</think>\n\n<response>\ndef\n</response>\n",
+            "",
+            id="response_end_in_delta_after_reasoning",
+        ),
+    ],
+)
+def test_streaming_delta_with_response_end_matches_non_streaming(
+    previous_text: str, delta_text: str, reasoning: str, ernie45_tokenizer
+):
+    """A multi-token delta (spec decode, stream_interval > 1) can carry
+    </think> through </response>; </response> must be cut like in
+    non-streaming extraction. Calls the parser directly because such a delta
+    returns reasoning and content together, which run_reasoning_extraction
+    rejects."""
+    parser = ReasoningParserManager.get_reasoning_parser(parser_name)(ernie45_tokenizer)
+    previous_ids = parser.model_tokenizer.encode(
+        previous_text, add_special_tokens=False
+    )
+    delta_ids = parser.model_tokenizer.encode(delta_text, add_special_tokens=False)
+    delta = parser.extract_reasoning_streaming(
+        previous_text,
+        previous_text + delta_text,
+        delta_text,
+        previous_ids,
+        previous_ids + delta_ids,
+        delta_ids,
+    )
+
+    _, content = parser.extract_reasoning(previous_text + delta_text, request=None)
+    assert content == "\ndef\n"
+    assert delta.content == content
+    assert delta.reasoning == reasoning
