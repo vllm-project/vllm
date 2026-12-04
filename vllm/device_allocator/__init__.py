@@ -30,14 +30,7 @@ def discardable_allocations(
     allocator_and_pools: Mapping[str, Iterable[tuple[Any, Any]]],
     tensors: Collection[int],
 ) -> set[int]:
-    """Allocations sleep releases without a backup.
-
-    In the weights pool: allocations whose live tensors all start at these
-    addresses (rewritten after waking). In the CUDA graph pool: allocations
-    with no live tensor, since between replays the pool holds only scratch
-    that every replay writes before it reads. Other pools are always backed
-    up: a freed block there may still be read through a non-owning reference.
-    """
+    """Weights rewritten on wake, and graph pool allocations holding no live tensor."""
 
     def discardable(tag: str, block: Mapping[str, Any]) -> bool:
         if tag == "cudagraph":

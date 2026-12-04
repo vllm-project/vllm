@@ -690,9 +690,7 @@ def test_cumem_with_cudagraph():
     not current_platform.is_cuda_alike(), reason="cuMem CUDA graph pool"
 )
 def test_cudagraph_pool_sleep(level):
-    """Routing; sleep backs up only graph pool allocations holding a live tensor
-    and releases the rest, while freed runtime allocations stay backed up; any
-    wake maps the pool back in place for replay."""
+    """Sleep releases graph scratch, backs up live and freed runtime allocations."""
     from contextlib import nullcontext
     from types import SimpleNamespace
 
