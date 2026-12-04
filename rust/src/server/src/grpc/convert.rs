@@ -13,6 +13,7 @@ use uuid::Uuid;
 use vllm_engine_core_client::protocol::kv_hints::{KvHintAction, KvHintsEnvelope};
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
+use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::structured_outputs::{
     StructuredOutputConstraint, StructuredOutputsParams,
@@ -196,6 +197,11 @@ fn build_sampling_params(
         if d.repetition_penalty != 0.0 {
             params.repetition_penalty = Some(d.repetition_penalty);
         }
+        params.repetition_detection = d.repetition_detection.map(|r| RepetitionDetectionParams {
+            max_pattern_size: r.max_pattern_size,
+            min_pattern_size: r.min_pattern_size,
+            min_count: r.min_count,
+        });
         if !d.logit_bias.is_empty() {
             params.logit_bias = Some(d.logit_bias.clone());
         }
@@ -425,26 +431,12 @@ pub fn to_sequence_output(
 }
 
 fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishInfo, Status> {
-    use pb::finish_info::FinishReason as PbFinishReason;
+    use pb::finish_info::{FinishReason as PbFinishReason, StopReason as PbStopReason};
 
-    let (finish_reason, stop_reason) = match &finished.finish_reason {
-        FinishReason::Stop(reason) => {
-            let sr = match reason {
-                Some(StopReason::TokenId(id)) => {
-                    Some(pb::finish_info::StopReason::StopTokenId(*id))
-                }
-                Some(StopReason::Text(s)) => {
-                    Some(pb::finish_info::StopReason::StopString(s.clone()))
-                }
-                // EOS-driven stop: engine-core matched the primary EOS token id but did not
-                // echo it back as a `stop_reason`. The matched token is, by construction, the
-                // last token of the terminal output batch (see vllm's `check_stop` in
-                // vllm/v1/core/sched/utils.py), so we recover it from there.
-                None => token_ids.last().copied().map(pb::finish_info::StopReason::EosTokenId),
-            };
-            (PbFinishReason::Stop as i32, sr)
-        }
-        FinishReason::Length => (PbFinishReason::Length as i32, None),
+    let finish_reason = match &finished.finish_reason {
+        FinishReason::Stop(_) => PbFinishReason::Stop,
+        FinishReason::Repetition(_) => PbFinishReason::Repetition,
+        FinishReason::Length => PbFinishReason::Length,
         FinishReason::Error(Some(error)) if error.is_validation_error() => {
             return Err(Status::invalid_argument(error.message.clone()));
         }
@@ -452,12 +444,24 @@ fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishIn
             return Err(Status::unavailable(error.message.clone()));
         }
         FinishReason::Error(_) => return Err(Status::internal("engine failed during generation")),
-        FinishReason::Abort | FinishReason::Repetition(_) => (PbFinishReason::Aborted as i32, None),
+        FinishReason::Abort => PbFinishReason::Aborted,
+    };
+    let stop_reason = match finished.finish_reason.as_stop_reason() {
+        Some(StopReason::TokenId(id)) => Some(PbStopReason::StopTokenId(*id)),
+        Some(StopReason::Text(s)) => Some(PbStopReason::StopString(s.clone())),
+        // EOS-driven stop: engine-core matched the primary EOS token id but did not
+        // echo it back as a `stop_reason`. The matched token is, by construction, the
+        // last token of the terminal output batch (see vllm's `check_stop` in
+        // vllm/v1/core/sched/utils.py), so we recover it from there.
+        None if finish_reason == PbFinishReason::Stop => {
+            token_ids.last().copied().map(PbStopReason::EosTokenId)
+        }
+        None => None,
     };
 
     Ok(pb::FinishInfo {
         num_output_tokens: finished.usage.output_token_count as u32,
-        finish_reason,
+        finish_reason: finish_reason as i32,
         stop_reason,
         kv_transfer_params: finished.kv_transfer_params.as_deref().and_then(json_to_proto_struct),
         ec_transfer_params: finished.ec_transfer_params.as_deref().and_then(json_to_proto_struct),

@@ -20,75 +20,113 @@
               "end": "</think>"
             },
             {
-              "type": "triggered_tags",
-              "triggers": [
-                "<tool_call>\n<function="
+              "type": "token_triggered_tags",
+              "trigger_tokens": [
+                "<tool_call>"
               ],
               "tags": [
                 {
                   "type": "tag",
-                  "begin": "<tool_call>\n<function=get_weather>\n",
-                  "content": {
-                    "type": "json_schema",
-                    "json_schema": {
-                      "type": "object",
-                      "properties": {
-                        "location": {
-                          "type": "string"
-                        }
-                      },
-                      "required": [
-                        "location"
-                      ]
-                    },
-                    "style": "qwen_xml",
-                    "any_order": false,
-                    "max_whitespace_cnt": null,
-                    "excludes": []
+                  "begin": {
+                    "type": "token",
+                    "token": "<tool_call>"
                   },
-                  "end": "\n</function>\n</tool_call>"
+                  "content": {
+                    "type": "sequence",
+                    "elements": [
+                      {
+                        "type": "const_string",
+                        "value": "\n<function=get_weather>\n"
+                      },
+                      {
+                        "type": "json_schema",
+                        "json_schema": {
+                          "type": "object",
+                          "properties": {
+                            "location": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "location"
+                          ]
+                        },
+                        "style": "qwen_xml",
+                        "any_order": false,
+                        "max_whitespace_cnt": null,
+                        "excludes": []
+                      },
+                      {
+                        "type": "const_string",
+                        "value": "\n</function>\n"
+                      }
+                    ]
+                  },
+                  "end": {
+                    "type": "token",
+                    "token": "</tool_call>"
+                  }
                 },
                 {
                   "type": "tag",
-                  "begin": "<tool_call>\n<function=add>\n",
-                  "content": {
-                    "type": "json_schema",
-                    "json_schema": {
-                      "type": "object",
-                      "properties": {
-                        "y": {
-                          "type": "number"
-                        },
-                        "x": {
-                          "type": "number"
-                        },
-                        "items": {
-                          "type": "array",
-                          "items": {
-                            "type": "string"
-                          }
-                        }
-                      },
-                      "required": [
-                        "y",
-                        "x",
-                        "items"
-                      ]
-                    },
-                    "style": "qwen_xml",
-                    "any_order": false,
-                    "max_whitespace_cnt": null,
-                    "excludes": []
+                  "begin": {
+                    "type": "token",
+                    "token": "<tool_call>"
                   },
-                  "end": "\n</function>\n</tool_call>"
+                  "content": {
+                    "type": "sequence",
+                    "elements": [
+                      {
+                        "type": "const_string",
+                        "value": "\n<function=add>\n"
+                      },
+                      {
+                        "type": "json_schema",
+                        "json_schema": {
+                          "type": "object",
+                          "properties": {
+                            "y": {
+                              "type": "number"
+                            },
+                            "x": {
+                              "type": "number"
+                            },
+                            "items": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            }
+                          },
+                          "required": [
+                            "y",
+                            "x",
+                            "items"
+                          ]
+                        },
+                        "style": "qwen_xml",
+                        "any_order": false,
+                        "max_whitespace_cnt": null,
+                        "excludes": []
+                      },
+                      {
+                        "type": "const_string",
+                        "value": "\n</function>\n"
+                      }
+                    ]
+                  },
+                  "end": {
+                    "type": "token",
+                    "token": "</tool_call>"
+                  }
                 }
               ],
-              "at_least_one": false,
-              "stop_after_first": false,
-              "excludes": [
+              "exclude_tokens": [
                 "<think>",
                 "</think>"
-              ]
+              ],
+              "at_least_one": false,
+              "stop_after_first": false
             }
           ]
         },
@@ -118,75 +156,113 @@
               "end": "</think>"
             },
             {
-              "type": "triggered_tags",
-              "triggers": [
-                "<tool_call>\n<function="
+              "type": "token_triggered_tags",
+              "trigger_tokens": [
+                "<tool_call>"
               ],
               "tags": [
                 {
                   "type": "tag",
-                  "begin": "<tool_call>\n<function=get_weather>\n",
-                  "content": {
-                    "type": "json_schema",
-                    "json_schema": {
-                      "type": "object",
-                      "properties": {
-                        "location": {
-                          "type": "string"
-                        }
-                      },
-                      "required": [
-                        "location"
-                      ]
-                    },
-                    "style": "qwen_xml",
-                    "any_order": false,
-                    "max_whitespace_cnt": null,
-                    "excludes": []
+                  "begin": {
+                    "type": "token",
+                    "token": "<tool_call>"
                   },
-                  "end": "\n</function>\n</tool_call>"
+                  "content": {
+                    "type": "sequence",
+                    "elements": [
+                      {
+                        "type": "const_string",
+                        "value": "\n<function=get_weather>\n"
+                      },
+                      {
+                        "type": "json_schema",
+                        "json_schema": {
+                          "type": "object",
+                          "properties": {
+                            "location": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "location"
+                          ]
+                        },
+                        "style": "qwen_xml",
+                        "any_order": false,
+                        "max_whitespace_cnt": null,
+                        "excludes": []
+                      },
+                      {
+                        "type": "const_string",
+                        "value": "\n</function>\n"
+                      }
+                    ]
+                  },
+                  "end": {
+                    "type": "token",
+                    "token": "</tool_call>"
+                  }
                 },
                 {
                   "type": "tag",
-                  "begin": "<tool_call>\n<function=add>\n",
-                  "content": {
-                    "type": "json_schema",
-                    "json_schema": {
-                      "type": "object",
-                      "properties": {
-                        "y": {
-                          "type": "number"
-                        },
-                        "x": {
-                          "type": "number"
-                        },
-                        "items": {
-                          "type": "array",
-                          "items": {
-                            "type": "string"
-                          }
-                        }
-                      },
-                      "required": [
-                        "y",
-                        "x",
-                        "items"
-                      ]
-                    },
-                    "style": "qwen_xml",
-                    "any_order": false,
-                    "max_whitespace_cnt": null,
-                    "excludes": []
+                  "begin": {
+                    "type": "token",
+                    "token": "<tool_call>"
                   },
-                  "end": "\n</function>\n</tool_call>"
+                  "content": {
+                    "type": "sequence",
+                    "elements": [
+                      {
+                        "type": "const_string",
+                        "value": "\n<function=add>\n"
+                      },
+                      {
+                        "type": "json_schema",
+                        "json_schema": {
+                          "type": "object",
+                          "properties": {
+                            "y": {
+                              "type": "number"
+                            },
+                            "x": {
+                              "type": "number"
+                            },
+                            "items": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            }
+                          },
+                          "required": [
+                            "y",
+                            "x",
+                            "items"
+                          ]
+                        },
+                        "style": "qwen_xml",
+                        "any_order": false,
+                        "max_whitespace_cnt": null,
+                        "excludes": []
+                      },
+                      {
+                        "type": "const_string",
+                        "value": "\n</function>\n"
+                      }
+                    ]
+                  },
+                  "end": {
+                    "type": "token",
+                    "token": "</tool_call>"
+                  }
                 }
               ],
-              "at_least_one": true,
-              "stop_after_first": false,
-              "excludes": [
+              "exclude_tokens": [
                 "<think>",
                 "</think>"
-              ]
+              ],
+              "at_least_one": true,
+              "stop_after_first": false
             }
           ]
         },
@@ -217,26 +293,45 @@
             },
             {
               "type": "tag",
-              "begin": "<tool_call>\n<function=get_weather>\n",
-              "content": {
-                "type": "json_schema",
-                "json_schema": {
-                  "type": "object",
-                  "properties": {
-                    "location": {
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "location"
-                  ]
-                },
-                "style": "qwen_xml",
-                "any_order": false,
-                "max_whitespace_cnt": null,
-                "excludes": []
+              "begin": {
+                "type": "token",
+                "token": "<tool_call>"
               },
-              "end": "\n</function>\n</tool_call>"
+              "content": {
+                "type": "sequence",
+                "elements": [
+                  {
+                    "type": "const_string",
+                    "value": "\n<function=get_weather>\n"
+                  },
+                  {
+                    "type": "json_schema",
+                    "json_schema": {
+                      "type": "object",
+                      "properties": {
+                        "location": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "location"
+                      ]
+                    },
+                    "style": "qwen_xml",
+                    "any_order": false,
+                    "max_whitespace_cnt": null,
+                    "excludes": []
+                  },
+                  {
+                    "type": "const_string",
+                    "value": "\n</function>\n"
+                  }
+                ]
+              },
+              "end": {
+                "type": "token",
+                "token": "</tool_call>"
+              }
             }
           ]
         },
@@ -314,75 +409,113 @@
               "type": "or",
               "elements": [
                 {
-                  "type": "triggered_tags",
-                  "triggers": [
-                    "<tool_call>\n<function="
+                  "type": "token_triggered_tags",
+                  "trigger_tokens": [
+                    "<tool_call>"
                   ],
                   "tags": [
                     {
                       "type": "tag",
-                      "begin": "<tool_call>\n<function=get_weather>\n",
-                      "content": {
-                        "type": "json_schema",
-                        "json_schema": {
-                          "type": "object",
-                          "properties": {
-                            "location": {
-                              "type": "string"
-                            }
-                          },
-                          "required": [
-                            "location"
-                          ]
-                        },
-                        "style": "qwen_xml",
-                        "any_order": false,
-                        "max_whitespace_cnt": null,
-                        "excludes": []
+                      "begin": {
+                        "type": "token",
+                        "token": "<tool_call>"
                       },
-                      "end": "\n</function>\n</tool_call>"
+                      "content": {
+                        "type": "sequence",
+                        "elements": [
+                          {
+                            "type": "const_string",
+                            "value": "\n<function=get_weather>\n"
+                          },
+                          {
+                            "type": "json_schema",
+                            "json_schema": {
+                              "type": "object",
+                              "properties": {
+                                "location": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "location"
+                              ]
+                            },
+                            "style": "qwen_xml",
+                            "any_order": false,
+                            "max_whitespace_cnt": null,
+                            "excludes": []
+                          },
+                          {
+                            "type": "const_string",
+                            "value": "\n</function>\n"
+                          }
+                        ]
+                      },
+                      "end": {
+                        "type": "token",
+                        "token": "</tool_call>"
+                      }
                     },
                     {
                       "type": "tag",
-                      "begin": "<tool_call>\n<function=add>\n",
-                      "content": {
-                        "type": "json_schema",
-                        "json_schema": {
-                          "type": "object",
-                          "properties": {
-                            "y": {
-                              "type": "number"
-                            },
-                            "x": {
-                              "type": "number"
-                            },
-                            "items": {
-                              "type": "array",
-                              "items": {
-                                "type": "string"
-                              }
-                            }
-                          },
-                          "required": [
-                            "y",
-                            "x",
-                            "items"
-                          ]
-                        },
-                        "style": "qwen_xml",
-                        "any_order": false,
-                        "max_whitespace_cnt": null,
-                        "excludes": []
+                      "begin": {
+                        "type": "token",
+                        "token": "<tool_call>"
                       },
-                      "end": "\n</function>\n</tool_call>"
+                      "content": {
+                        "type": "sequence",
+                        "elements": [
+                          {
+                            "type": "const_string",
+                            "value": "\n<function=add>\n"
+                          },
+                          {
+                            "type": "json_schema",
+                            "json_schema": {
+                              "type": "object",
+                              "properties": {
+                                "y": {
+                                  "type": "number"
+                                },
+                                "x": {
+                                  "type": "number"
+                                },
+                                "items": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string"
+                                  }
+                                }
+                              },
+                              "required": [
+                                "y",
+                                "x",
+                                "items"
+                              ]
+                            },
+                            "style": "qwen_xml",
+                            "any_order": false,
+                            "max_whitespace_cnt": null,
+                            "excludes": []
+                          },
+                          {
+                            "type": "const_string",
+                            "value": "\n</function>\n"
+                          }
+                        ]
+                      },
+                      "end": {
+                        "type": "token",
+                        "token": "</tool_call>"
+                      }
                     }
                   ],
-                  "at_least_one": true,
-                  "stop_after_first": false,
-                  "excludes": [
+                  "exclude_tokens": [
                     "<think>",
                     "</think>"
-                  ]
+                  ],
+                  "at_least_one": true,
+                  "stop_after_first": false
                 },
                 {
                   "type": "json_schema",
