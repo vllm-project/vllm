@@ -156,7 +156,7 @@ class ROCmHiSparseBackend(CUDAHiSparseBackend):  # unref: ignore[unused-class]
     supports_shared_host_pool = False
 
 
-class XPUHiSparseBackend(HiSparseBackend):
+class XPUHiSparseBackend(HiSparseBackend):  # unref: ignore[unused-class]
     supports_shared_host_pool = False
 
     def check_available(self) -> None:
