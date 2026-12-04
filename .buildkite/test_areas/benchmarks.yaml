@@ -12,8 +12,9 @@ steps:
   - "!vllm/distributed/kv_transfer/"
   - rust/src/bench/tests/python_serve_flags.txt
   - tests/benchmarks/
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -v -s benchmarks/
+  - pytest -v -s tests/benchmarks/
   mirror:
     amd:
       automatic_shard: true
