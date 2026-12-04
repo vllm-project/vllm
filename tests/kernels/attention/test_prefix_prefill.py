@@ -488,21 +488,23 @@ def test_rocm_backend_sliding_window_includes_boundary_token(
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm Triton decode")
 # 544 is not a power of two, so the kernel reads it in 32-token tiles.
-@pytest.mark.parametrize("block_size", [16, 544])
+@pytest.mark.parametrize("block_size", [16, 32, 544])
 @torch.inference_mode()
 def test_paged_decode_sliding_window_skips_out_of_window_blocks(
     block_size: int,
 ) -> None:
-    """Sliding-window decode must not read KV blocks wholly before the window.
+    """Sliding-window decode matches a torch reference and skips out-of-window KV blocks.
 
-    Those blocks hold NaN. A kernel that reads them returns NaN; a kernel that
-    skips them returns the same bits as with finite data there.
+    The reference attends to the last `window` keys. Sequence lengths sit on and next to the
+    tile boundary `window + m * block_size`, so a wrongly skipped in-window tile changes the output.
+    Blocks wholly before the window hold NaN; the output must still have the same bits.
     """
     set_random_seed(0)
     torch.set_default_device("cuda:0")
     dtype = torch.bfloat16
     num_heads, num_kv_heads, head_size, window = 8, 2, 128, 128
-    seq_lens = [5, window, window + 1, 2048, 8192 + 17]
+    boundary = [window + m * block_size + d for m in (0, 1, 2) for d in (-1, 0, 1)]
+    seq_lens = [5, window, window + 1, *boundary, 8192 + 17]
     num_seqs = len(seq_lens)
     max_blocks = max(math.ceil(s / block_size) for s in seq_lens)
     num_blocks = num_seqs * max_blocks
@@ -519,10 +521,11 @@ def test_paged_decode_sliding_window_skips_out_of_window_blocks(
     for i, seq_len in enumerate(seq_lens):
         first_block = max(seq_len - window, 0) // block_size
         before_window[block_table[i, :first_block].long()] = True
+    scale = 1.0 / head_size**0.5
 
     def run() -> torch.Tensor:
         output = torch.empty_like(query)
-        scale = torch.tensor(1.0, dtype=torch.float32)
+        one = torch.tensor(1.0, dtype=torch.float32)
         chunked_prefill_paged_decode(
             query=query,
             key=None,
@@ -536,16 +539,31 @@ def test_paged_decode_sliding_window_skips_out_of_window_blocks(
             seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
             max_seq_len=max(seq_lens),
             max_query_len=1,
-            k_scale=scale,
-            v_scale=scale,
+            k_scale=one,
+            v_scale=one,
             sliding_window=window,
         )
         return output
 
-    expected = run()
+    # Torch reference: attention over the last `window` keys of each sequence, in float32.
+    group = num_heads // num_kv_heads
+    ref = torch.empty(query.shape, dtype=torch.float32)
+    for i, seq_len in enumerate(seq_lens):
+        pos = torch.arange(max(seq_len - window, 0), seq_len, device=query.device)
+        blk = block_table[i, pos // block_size].long()
+        off = pos % block_size
+        k = key_cache[blk, :, :, off, :].float().reshape(len(pos), num_kv_heads, head_size)
+        v = value_cache[blk, :, :, off].float()
+        q = query[i].float().view(num_kv_heads, group, head_size)
+        p = torch.einsum("kgd,nkd->kgn", q, k).mul(scale).softmax(dim=-1)
+        ref[i] = torch.einsum("kgn,nkd->kgd", p, v).reshape(num_heads, head_size).cpu()
+
+    clean = run()
+    torch.testing.assert_close(clean.float(), ref.to(clean.device), atol=2e-2, rtol=2e-2)
+
     key_cache[before_window] = float("nan")
     value_cache[before_window] = float("nan")
-    torch.testing.assert_close(run(), expected, atol=0, rtol=0)
+    torch.testing.assert_close(run(), clean, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("num_heads", NUM_HEADS)
