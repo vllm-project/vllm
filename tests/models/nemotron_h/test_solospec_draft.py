@@ -256,6 +256,10 @@ def test_adapted_layer_equals_merged_weights(target, tmp_path, layer_name):
     torch.testing.assert_close(adapted, layer(x)[0], rtol=1.6e-2, atol=3e-2)
 
 
+@pytest.mark.skipif(
+    not current_platform.has_device_capability(89),
+    reason="FP8 linear layers need compute capability 8.9.",
+)
 @torch.inference_mode()
 def test_adapted_fp8_layer_keeps_its_own_product(vllm_config):
     """An adapted FP8 layer keeps its FP8 weight and kernel: the update adds

@@ -43,11 +43,16 @@ PAGES_PER_REQ = cdiv(MAX_MODEL_LEN, PAGE_SIZE)
 DEVICE = torch.device("cuda")
 
 
-def server_config(num_speculative_tokens: int, non_causal: bool) -> VllmConfig:
+def server_config(
+    num_speculative_tokens: int, non_causal: bool, max_num_batched_tokens: int = 8192
+) -> VllmConfig:
     """A server configuration with draft blocks of `1 + num_speculative_tokens`
     rows. SoloSpec's draft pass builds its metadata with `non_causal`."""
     config = create_vllm_config(
-        max_model_len=MAX_MODEL_LEN, block_size=PAGE_SIZE, max_num_seqs=MAX_NUM_REQS
+        max_model_len=MAX_MODEL_LEN,
+        block_size=PAGE_SIZE,
+        max_num_seqs=MAX_NUM_REQS,
+        max_num_batched_tokens=max_num_batched_tokens,
     )
     # trtllm-gen reads pages with the heads outside the tokens.
     config.cache_config.kv_cache_layout = "LBHNC"
@@ -223,6 +228,23 @@ def test_full_cuda_graph_replays_changed_lengths_and_pages(refresh):
         replayed = layer.output[: 2 * rows].clone()
         eager = layer.forward(builder.build(0, common))
     torch.testing.assert_close(replayed, eager, atol=0, rtol=0)
+
+
+def test_rows_above_the_token_budget_take_the_stock_path():
+    """The rows' buffers hold at most max_num_batched_tokens rows, the most a
+    batch of draft blocks has. A larger batch takes the stock non-causal path,
+    and both see the committed context and their whole block."""
+    config = server_config(7, non_causal=True, max_num_batched_tokens=16)
+    rows = 1 + config.num_speculative_tokens
+    with set_current_vllm_config(config):
+        layer = PagedLayer(SoloSpecFlashInferBackend, config, "model.layers.0.attn")
+        for context_lens, rows_as_requests in (([5, 300], True), ([5, 37, 300], False)):
+            common = layer.prepare(context_lens, rows, causal=False, seed=0)
+            metadata = layer.builder.build(0, common)
+            assert isinstance(metadata.decode, RowsAsRequestsDecode) == rows_as_requests
+            output = layer.forward(metadata)
+            expected = layer.non_causal_reference(context_lens, rows)
+            torch.testing.assert_close(output.float(), expected, atol=1e-2, rtol=1e-2)
 
 
 def test_causal_batch_takes_the_stock_path():

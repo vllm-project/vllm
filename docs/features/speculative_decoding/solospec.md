@@ -110,9 +110,10 @@ must capture the draft block in a FULL graph.
   `--enforce-eager`.
 - Memory: on SM100, the draft pass's attention makes a page table for the
   rows of the draft blocks at its first draft step, after the KV cache is
-  sized. It takes `max_num_seqs × (1 + K) × ceil(max_model_len / page_size)
-  × 4` bytes. For example, 256 sequences, `K` = 11, a 131072-token context and
-  16-token pages take 256 × 12 × 8192 × 4 bytes, about 0.10 GB.
+  sized. It takes `min(max_num_seqs × (1 + K), max_num_batched_tokens) ×
+  ceil(max_model_len / page_size) × 4` bytes. For example, 1024 sequences,
+  `K` = 11, 2048 batched tokens, a 131072-token context and 16-token pages
+  take 2048 × 8192 × 4 bytes, about 67 MB.
 - Draft weight updates (`start_draft_weight_update`) are refused: SoloSpec
   has no draft weights apart from the adapter.
 - MoE layers route each draft row as the target routes a token. Settings for

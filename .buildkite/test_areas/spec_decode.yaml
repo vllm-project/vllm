@@ -18,6 +18,7 @@ steps:
     - vllm/models/hy_v4/nvidia/dfly_speculator.py
     - vllm/models/hy_v4/common/
     - vllm/models/qwen4_exp/
+    - vllm/models/nemotron_h/
     - vllm/platforms/
     - vllm/sampling_params.py
     - vllm/transformers_utils/
@@ -614,6 +615,8 @@ steps:
   source_file_dependencies:
     - vllm/models/nemotron_h/
     - vllm/v1/worker/gpu/spec_decode/solospec/
+    - vllm/v1/worker/gpu/spec_decode/speculator.py
+    - vllm/model_executor/models/nano_nemotron_vl.py
     - vllm/v1/attention/backends/flashinfer.py
     - vllm/model_executor/layers/mamba/
     - tests/models/nemotron_h/

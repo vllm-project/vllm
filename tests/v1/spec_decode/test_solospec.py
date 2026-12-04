@@ -6,10 +6,16 @@ import pytest
 import torch
 from transformers import NemotronHConfig, Qwen3Config
 
+from tests.v1.attention.utils import create_vllm_config
+from vllm.config import SpeculativeConfig
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.kv_cache_interface import KVCacheSpecKind
 from vllm.v1.worker.gpu.spec_decode.solospec.carry import SoloSpecCarry, blend_carry
 from vllm.v1.worker.gpu.spec_decode.solospec.config import (
     SETTINGS_FILE,
+    SoloSpecSettings,
     load_settings,
+    unmet_requirements,
 )
 
 MASK = 3
@@ -131,3 +137,20 @@ def test_adapter_settings_keep_keys_of_other_draft_paths(tmp_path):
     }
     with pytest.raises(ValueError, match=SETTINGS_FILE):
         load_settings(str(tmp_path / "missing"))
+
+
+@pytest.mark.parametrize(
+    ("backend", "refused"),
+    [(AttentionBackendEnum.FLASH_ATTN, True), (AttentionBackendEnum.FLASHINFER, False)],
+)
+def test_full_attention_backend_of_its_kind_must_be_flashinfer(backend, refused):
+    """A backend selected for the full-attention kind is the backend of the
+    layers that the draft pass runs: SoloSpec refuses one that is not
+    FlashInfer, which the model would otherwise replace without a word."""
+    config = create_vllm_config()
+    config.speculative_config = SpeculativeConfig(
+        method="ngram", num_speculative_tokens=3
+    )
+    config.attention_config.backend_per_kind = {KVCacheSpecKind.FULL_ATTENTION: backend}
+    unmet = unmet_requirements(config, SoloSpecSettings(mask_token_id=MASK))
+    assert ("the FlashInfer attention backend" in unmet) == refused

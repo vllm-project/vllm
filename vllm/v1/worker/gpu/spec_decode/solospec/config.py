@@ -84,7 +84,14 @@ def unmet_requirements(
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
     offload_config = vllm_config.offload_config
-    backend = vllm_config.attention_config.backend
+    # Imported here, as in adapter_dir: every process imports this module.
+    from vllm.v1.kv_cache_interface import KVCacheSpecKind
+
+    attention_config = vllm_config.attention_config
+    # The backend of the full-attention layers, which the draft pass runs.
+    backend = attention_config.backend_per_kind.get(
+        KVCacheSpecKind.FULL_ATTENTION, attention_config.backend
+    )
     vocab_size = model_config.get_vocab_size()
     requirements = {
         # The adapter is applied to whole layers on one device.

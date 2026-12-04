@@ -33,7 +33,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.platforms import current_platform
-from vllm.utils.flashinfer import supports_trtllm_attention
+from vllm.utils.flashinfer import force_use_trtllm_attention, supports_trtllm_attention
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadata
 from vllm.v1.attention.backends.flashinfer import (
@@ -100,6 +100,10 @@ class SoloSpecFlashInferMetadataBuilder(FlashInferMetadataBuilder):
                 f"attention (layers {layer_names})."
             )
         self.rows_per_block = 1 + self._num_speculative_tokens
+        # A batch of draft blocks holds at most max_num_batched_tokens rows.
+        self.max_num_rows = min(
+            self.max_num_reqs * self.rows_per_block, self.max_num_batched_tokens
+        )
         # The block tables, sequence lengths and query offsets (GPU and CPU) of
         # the rows, made at the first batch of draft blocks.
         self._rows: tuple[torch.Tensor, ...] | None = None
@@ -114,7 +118,7 @@ class SoloSpecFlashInferMetadataBuilder(FlashInferMetadataBuilder):
         if (
             support == AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
             and vllm_config.attention_config.use_non_causal
-            and vllm_config.attention_config.use_trtllm_attention is not False
+            and force_use_trtllm_attention() is not False
             and vllm_config.parallel_config.decode_context_parallel_size == 1
             and current_platform.is_device_capability_family(100)
             and supports_trtllm_attention(is_prefill=False)
@@ -138,14 +142,14 @@ class SoloSpecFlashInferMetadataBuilder(FlashInferMetadataBuilder):
             self.runs_rows_as_requests
             and not isinstance(causal, torch.Tensor)
             and not causal
-            and 0 < num_reqs <= self.max_num_reqs
             and 0 < rows <= self.rows_per_block
+            and 0 < num_reqs * rows <= self.max_num_rows
             and common_attn_metadata.num_actual_tokens == num_reqs * rows
         ):
             return super().build(common_prefix_len, common_attn_metadata, fast_build)
 
         if self._rows is None:
-            capacity = self.max_num_reqs * self.rows_per_block
+            capacity = self.max_num_rows
             width = cdiv(self.model_config.max_model_len, self.page_size)
             int32 = {"dtype": torch.int32, "device": self.device}
             self._rows = (

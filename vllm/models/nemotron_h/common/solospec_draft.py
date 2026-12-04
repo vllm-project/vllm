@@ -62,8 +62,24 @@ class SoloSpecLoRA:
         modules: dict[str, dict[bool, torch.Tensor]] = {}
         ranks_and_scales: dict[str, tuple[int, float]] = {}
         path = os.path.join(adapter_path, "adapter_model.safetensors")
+        if not os.path.isfile(path):
+            raise ValueError(
+                f"SoloSpec reads the adapter's LoRA factors from {path}, which does "
+                "not exist."
+            )
         with safetensors.safe_open(path, framework="pt") as f:
-            for key in f.keys():  # noqa: SIM118
+            keys = list(f.keys())
+            if other := sorted(
+                key
+                for key in keys
+                if not key.endswith((".lora_A.weight", ".lora_B.weight"))
+            ):
+                raise ValueError(
+                    "SoloSpec takes LoRA factors (lora_A and lora_B weights) only. "
+                    f"The adapter in {adapter_path} also holds {len(other)} other "
+                    f"tensors, for example {other[:3]}."
+                )
+            for key in keys:
                 name, is_a = parse_fine_tuned_lora_name(key, mapper)
                 modules.setdefault(name, {})[is_a] = f.get_tensor(key)
                 # Rank and alpha patterns match the names before the mapping.
