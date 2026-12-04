@@ -12,7 +12,6 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_reduce_scatter,
 )
-from vllm.platforms import current_platform
 
 
 def _custom_collective(name: str, x: torch.Tensor) -> torch.Tensor | None:
@@ -69,7 +68,7 @@ def can_sp_all_gather_matmul(
         x.shape[0] >= min_tokens
         and x.dtype == weight.dtype == torch.bfloat16
         and weight.ndim == 2
-        and not current_platform.is_current_stream_capturing()
+        and not torch.cuda.is_current_stream_capturing()
         and _has_fused_all_gather_matmul()
     )
 
