@@ -15,6 +15,7 @@ import torch
 from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
+    OffloadingGaugeMetadata,
     OffloadingHistogramMetadata,
     OffloadingManager,
     OffloadingSpec,
@@ -88,6 +89,33 @@ def test_create_cpu_offloading_spec():
     spec = _create_spec()
     assert isinstance(spec, CPUOffloadingSpec)
     assert spec.num_chunks > 0
+
+
+@pytest.mark.parametrize(
+    "spec_name, extra_config",
+    [
+        ("CPUOffloadingSpec", {}),
+        (
+            "SingleArgExternalOffloadingSpec",
+            {"spec_module_path": "tests.v1.kv_offload.test_factory"},
+        ),
+    ],
+)
+def test_spec_rejects_canonical_layout_by_default(spec_name, extra_config):
+    """Specs that don't apply the canonical mapping, including custom ones,
+    would store local pages under canonical names; fail at startup."""
+    with pytest.raises(
+        ValueError, match=f"canonical_layout is not supported by {spec_name}"
+    ):
+        _create_spec(
+            spec_name=spec_name, canonical_layout=True, extra_config=extra_config
+        )
+
+
+def test_tiering_spec_accepts_canonical_layout():
+    spec = _create_spec(spec_name="TieringOffloadingSpec", canonical_layout=True)
+    assert isinstance(spec, TieringOffloadingSpec)
+    assert spec.config.canonical_layout
 
 
 @pytest.mark.parametrize("shared_region", [False, True])
@@ -920,6 +948,21 @@ def test_build_metric_definitions_returns_counter_at_threshold():
     metrics = spec_cls.build_metric_definitions(extra_config)
 
     assert CPUOffloadingMetrics.STORES_SKIPPED in metrics
+
+
+def test_build_metric_definitions_retention_gauges():
+    from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
+
+    spec_cls = OffloadingSpecFactory.get_spec_cls({"spec_name": "CPUOffloadingSpec"})
+    metrics = spec_cls.build_metric_definitions({})
+
+    for name in (
+        CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC,
+        CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC,
+    ):
+        metadata = metrics[name]
+        assert isinstance(metadata, OffloadingGaugeMetadata)
+        assert metadata.documentation
 
 
 @pytest.mark.parametrize(
