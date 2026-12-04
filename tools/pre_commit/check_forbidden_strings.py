@@ -92,6 +92,8 @@ CHECK_STRINGS = {
             "or 'import pybase64 as base64'."
         ),
         allowed_pattern=re.compile(r"^\s*import\s+pybase64(\s*|\s+as\s+base64\s*)$"),
+        # Runs in the bare toolchain stage before third-party packages exist.
+        allowed_files={"tools/ci/unpack_vllm_wheel.py"},
     ),
     "re": ForbiddenString(
         # regex has no equivalent of the private sre modules
@@ -101,7 +103,12 @@ CHECK_STRINGS = {
         ),
         tip="Replace 'import re' with 'import regex as re' or 'import regex'.",
         allowed_pattern=re.compile(r"^\s*import\s+regex(\s*|\s+as\s+re\s*)$"),
-        allowed_files={"setup.py"},
+        allowed_files={
+            "setup.py",
+            # Standalone stdlib-only CI build helpers.
+            "tools/ci/image_cache_keys.py",
+            "tools/ci/unpack_vllm_wheel.py",
+        },
     ),
     "triton": ForbiddenString(
         pattern=r"^(from|import)\s+triton(\s|\.|$)",

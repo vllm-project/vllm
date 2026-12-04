@@ -30,15 +30,20 @@ steps:
     - tools/ci/rocm_kernel_symbol_map.py
     - .buildkite/image_build/image_build.sh
     - .buildkite/image_build/arm64.hcl
+    - .buildkite/image_build/zstd.hcl
     - tests/tools/test_image_build.py
     - tests/tools/test_split_vllm_install.py
+    - tests/tools/test_unpack_vllm_wheel.py
+    - tests/tools/test_image_cache_keys.py
     - tools/ci/split_vllm_install.py
+    - tools/ci/unpack_vllm_wheel.py
+    - tools/ci/image_cache_keys.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/tools/test_docker_build_metadata_args.py tests/tools/test_rocm_build.py tests/tools/test_amd_ci_fast_exit.py
     - pytest -v -s tests/tools/test_kernel_symbol_map.py
     - pytest -v -s tests/tools/test_image_build.py
-    - pytest -v -s tests/tools/test_split_vllm_install.py
+    - pytest -v -s tests/tools/test_split_vllm_install.py tests/tools/test_unpack_vllm_wheel.py tests/tools/test_image_cache_keys.py
   mirror:
     amd:
       label: ":amd: (MI250) Docker Build Metadata"

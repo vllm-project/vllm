@@ -200,6 +200,66 @@ prepare_cache_tags() {
     export CACHE_TO CACHE_FROM CACHE_FROM_BASE_BRANCH CACHE_FROM_MAIN
 }
 
+prepare_content_cache_overlay() {
+    # Add content-addressed stage cache tags (csrc/deps/rust) so builds hit
+    # matching layers across PR skew, reverts, and skipped ancestor builds.
+    # PR builds read from MAIN_CACHE_ECR only; only postmerge main writes them.
+    if [[ -z "${CACHE_FROM:-}" || ! -f "tools/ci/image_cache_keys.py" ]] ||
+        ! command -v python3 >/dev/null 2>&1; then
+        return 0
+    fi
+
+    local key_exports
+    if ! key_exports="$(python3 tools/ci/image_cache_keys.py --format shell)"; then
+        echo "Warning: failed to compute content cache keys; continuing without them" >&2
+        return 0
+    fi
+    # shellcheck disable=SC2086
+    eval "${key_exports}"
+
+    local csrc_ref="${MAIN_CACHE_ECR}:csrc-${VLLM_CACHE_KEY_CSRC}${TAG_SUFFIX}"
+    local deps_ref="${MAIN_CACHE_ECR}:deps-${VLLM_CACHE_KEY_DEPS}${TAG_SUFFIX}"
+    local rust_ref="${MAIN_CACHE_ECR}:rust-${VLLM_CACHE_KEY_RUST}${TAG_SUFFIX}"
+    echo "--- :key: Content-addressed stage cache keys"
+    echo "CSRC: ${csrc_ref}"
+    echo "DEPS: ${deps_ref}"
+    echo "RUST: ${rust_ref}"
+
+    local overlay="${BUILD_TMP_DIR}/cache-keys.hcl"
+    {
+        echo "target \"${TARGET}\" {"
+        echo "  cache-from = ["
+        echo "    \"type=registry,ref=${csrc_ref},mode=max\","
+        echo "    \"type=registry,ref=${deps_ref},mode=max\","
+        echo "    \"type=registry,ref=${rust_ref},mode=max\","
+        echo "  ]"
+        if [[ "${BUILDKITE_PULL_REQUEST:-false}" == "false" && "${BUILDKITE_BRANCH:-}" == "main" ]]; then
+            local missing_refs=()
+            local ref
+            for ref in "${csrc_ref}" "${deps_ref}" "${rust_ref}"; do
+                if ! docker manifest inspect "${ref}" >/dev/null 2>&1; then
+                    missing_refs+=("${ref}")
+                fi
+            done
+            if ((${#missing_refs[@]} > 0)); then
+                echo "  cache-to = compact(["
+                if [[ "${TARGET}" == "test-ci-arm64" ]]; then
+                    echo "    CACHE_TO != \"\" ? \"type=registry,ref=\${CACHE_TO},mode=max,compression=zstd,compression-level=1,ignore-error=true\" : \"\","
+                else
+                    echo "    CACHE_TO != \"\" ? \"type=registry,ref=\${CACHE_TO},mode=max,compression=zstd,compression-level=1\" : \"\","
+                    echo "    BUILDKITE_COMMIT != \"\" ? \"type=registry,ref=\${REGISTRY}/vllm-ci-test-cache:\${BUILDKITE_COMMIT},mode=max,compression=zstd,compression-level=1\" : \"\","
+                fi
+                for ref in "${missing_refs[@]}"; do
+                    echo "    \"type=registry,ref=${ref},mode=max,compression=zstd,compression-level=1,ignore-error=true\","
+                done
+                echo "  ])"
+            fi
+        fi
+        echo "}"
+    } > "${overlay}"
+    BAKE_FILES+=(-f "${overlay}")
+}
+
 resolve_parent_commit() {
     if [[ -z "${PARENT_COMMIT:-}" ]]; then
         PARENT_COMMIT=$(git rev-parse HEAD~1 2>/dev/null || echo "")
@@ -445,11 +505,13 @@ resolve_parent_commit
 export PARENT_COMMIT
 resolve_merge_base_cache_commit
 
+BUILD_TMP_DIR="$(mktemp -d)"
+trap 'rm -rf -- "${BUILD_TMP_DIR}"' EXIT
+prepare_content_cache_overlay
+
 print_bake_config
 
 echo "--- :docker: Building ${TARGET}"
-BUILD_TMP_DIR="$(mktemp -d)"
-trap 'rm -rf -- "${BUILD_TMP_DIR}"' EXIT
 BUILD_METADATA_FILE="${BUILD_TMP_DIR}/build-metadata.json"
 BUILD_STATUS=0
 TARGET_ARGS=("${TARGET}")

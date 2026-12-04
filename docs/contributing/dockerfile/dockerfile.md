@@ -124,3 +124,7 @@ docker build -f docker/Dockerfile.efa \
   > ```
   >
   > (To run it for a different file, you can pass in a different argument to the flag `--filename`.)
+
+## Dropped CUDA static archives
+
+`vllm-runtime-base` removes six large CUDA static archives (`libcublas_static.a`, `libcublasLt_static.a`, `libcurand_static.a`, `libnvrtc_static.a`, `libnvrtc-builtins_static.a`, and `libnvptxcompiler_static.a` when present) after installing the CUDA JIT dev packages. Runtime JIT compilation links the shared CUDA libraries (`libcudart_static.a` and `libcudadevrt.a` are kept for `nvcc` default and `-rdc` linking). Downstream images that statically link one of those six archives can reinstall the corresponding `libcublas-dev-*`, `libcurand-dev-*`, or `cuda-nvrtc-dev-*` package.
