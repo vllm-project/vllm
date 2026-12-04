@@ -89,6 +89,7 @@ __global__ void compute_expert_blockscale_offsets(
 namespace {
 constexpr int BLOCKSCALE_SCAN_THREADS = 256;
 constexpr int BLOCKSCALE_SCAN_ITEMS = 2;
+constexpr int BLOCKSCALE_SCAN_MIN_EXPERTS = 16;
 constexpr int BLOCKSCALE_SCAN_CAPACITY =
     BLOCKSCALE_SCAN_THREADS * BLOCKSCALE_SCAN_ITEMS;
 
@@ -318,7 +319,8 @@ void get_cutlass_moe_mm_data_caller(
 
   if (blockscale_offsets.has_value()) {
     // fp4 path
-    if (num_experts > 0 && num_experts <= BLOCKSCALE_SCAN_CAPACITY) {
+    if (num_experts >= BLOCKSCALE_SCAN_MIN_EXPERTS &&
+        num_experts <= BLOCKSCALE_SCAN_CAPACITY) {
       compute_expert_blockscale_offsets_parallel<<<1, BLOCKSCALE_SCAN_THREADS,
                                                    0, stream>>>(
           static_cast<const int32_t*>(problem_sizes1.data_ptr()),

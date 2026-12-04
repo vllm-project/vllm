@@ -378,6 +378,8 @@ def test_cutlass_fp4_moe_EP(
     "case,m,topk,num_experts",
     [
         ("single", 1, 1, 1),
+        ("small", 4, 10, 15),
+        ("small", 4, 10, 16),
         ("decode", 1, 10, 512),
         ("decode", 4, 10, 512),
         ("masked", 4, 10, 511),
