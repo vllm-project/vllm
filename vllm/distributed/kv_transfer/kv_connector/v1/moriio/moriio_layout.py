@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable, Mapping
+from functools import cache
 from typing import NamedTuple, cast
 
+import numpy as np
 import torch
 
 from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import (
@@ -14,6 +16,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
+    group_kernel_blocks,
 )
 
 
@@ -272,21 +275,79 @@ def get_layer_transfer_geometry(
     if (
         isinstance(spec, AttentionSpec)
         and len(shape) == 4
+        and shape[0] > 0
         and shape[1] == spec.num_heads
-        and shape[2] == spec.num_states
+        and 0 < shape[2] <= spec.num_states
+        and spec.num_states % shape[2] == 0
         and shape[3] * element_size == spec.state_content_size_bytes
     ):
         # Standardized per-layer [B, H, N, C] view (MLA is just H == 1).
-        num_blocks, num_heads, num_states, content_dim = shape
-        slot_size_bytes = num_heads * content_dim * element_size
-        block_len = 1 + sum((s - 1) * st for s, st in zip(shape[1:], stride[1:]))
+        kernel_blocks_per_block = spec.num_states // shape[2]
+        if shape[0] % kernel_blocks_per_block:
+            raise ValueError(
+                f"Unsupported MoRIIO cache shape for layer {layer_name}: "
+                f"{tuple(shape)} does not form complete groups of "
+                f"{kernel_blocks_per_block} kernel blocks"
+            )
+        num_blocks = shape[0] // kernel_blocks_per_block
+        if spec.num_head_slots == 2 and stride[1] >= stride[0]:
+            # LHBNC stores all K blocks before all V blocks. Each plane's
+            # base depends on its own pool size, so transfer them separately.
+            plane_block_size = shape[2] * shape[3]
+            expected_stride = (
+                plane_block_size,
+                num_blocks * plane_block_size,
+                shape[3],
+                1,
+            )
+            block_len = plane_block_size * element_size
+            if kernel_blocks_per_block != 1 or stride != expected_stride:
+                raise ValueError(
+                    f"MoRIIO K/V planes for layer {layer_name} must be dense "
+                    "with unsplit blocks"
+                )
+            return LayerTransferGeometry(
+                num_blocks=num_blocks,
+                block_size=spec.block_size,
+                block_len=block_len,
+                slot_size_bytes=shape[3] * element_size,
+                block_stride=stride[0],
+                local_kv_stride=stride[1],
+                remote_kv_stride=stride[0] * (remote_num_blocks or num_blocks),
+                transfers_per_block=2,
+                regions_per_block=2,
+                split_kv_regions=False,
+            )
+        grouped = group_kernel_blocks(kv_cache, num_blocks)
+        block_stride = grouped.stride(0)
+        slot_size_bytes = shape[1] * shape[3] * element_size
+        # Include padding between kernel pages, but not after the last page.
+        block_len = 1 + sum(
+            (s - 1) * st for s, st in zip(grouped.shape[1:], grouped.stride()[1:])
+        )
         block_len *= element_size
+        if kernel_blocks_per_block > 1:
+            stride_bytes = block_stride * element_size
+            last_block_end = (num_blocks - 1) * stride_bytes + block_len
+            available_bytes = (
+                kv_cache.untyped_storage().nbytes()
+                - kv_cache.storage_offset() * element_size
+            )
+            if (
+                stride_bytes != spec.page_size_bytes
+                or block_len > stride_bytes
+                or last_block_end > available_bytes
+            ):
+                raise ValueError(
+                    f"MoRIIO kernel blocks for layer {layer_name} must form "
+                    "non-overlapping manager pages within the registered storage"
+                )
         return LayerTransferGeometry(
             num_blocks=num_blocks,
             block_size=spec.block_size,
             block_len=block_len,
             slot_size_bytes=slot_size_bytes,
-            block_stride=stride[0],
+            block_stride=block_stride,
             local_kv_stride=None,
             remote_kv_stride=None,
             transfers_per_block=1,
@@ -468,6 +529,107 @@ def compute_block_transfer_offsets(
             w += 1
 
     return merge_fn(offset_local, offset_remote, sizes)
+
+
+@cache
+def _token_run_table(
+    block_size: int, entry_bytes: int, run_tokens: int
+) -> tuple[np.ndarray, np.ndarray] | None:
+    # MLA latents are stored token by token.
+    runs = [
+        [(slot * entry_bytes, run_tokens * entry_bytes)]
+        for slot in range(0, block_size, run_tokens)
+    ]
+    sizes = [size for _, size in runs[0]]
+    if any([size for _, size in run] != sizes for run in runs):
+        return None
+    offsets = [[offset for offset, _ in run] for run in runs]
+    return np.array(offsets, dtype=np.int64), np.array(sizes, dtype=np.int64)
+
+
+def get_token_run_table(
+    layer_name: str,
+    kv_cache: torch.Tensor,
+    layer_to_spec: Mapping[str, KVCacheSpec],
+    run_tokens: int,
+    latent_size: int | None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Byte ranges of a run of `run_tokens` tokens in a block of this layer.
+
+    Returns `(offsets, sizes)`: `offsets[i]` are the ranges, relative to
+    the block, of the run that starts at slot `i * run_tokens`, and every run
+    has ranges of the same `sizes`. Only an MLA latent of `latent_size`
+    elements per token qualifies; any other layer returns None and can only be
+    copied in whole blocks.
+    """
+    spec = layer_to_spec[layer_name]
+    if (
+        type(spec) is not MLAAttentionSpec
+        or spec.tokens_per_state != 1
+        or spec.num_heads != 1
+        or spec.state_content_bytes is not None
+    ):
+        return None
+    geometry = cast(
+        LayerTransferGeometry,
+        get_layer_transfer_geometry(layer_name, kv_cache, layer_to_spec),
+    )
+    if geometry.block_len != geometry.block_size * geometry.slot_size_bytes:
+        return None
+    if spec.head_size != latent_size:
+        return None
+    return _token_run_table(geometry.block_size, geometry.slot_size_bytes, run_tokens)
+
+
+def compute_token_run_offsets(
+    layer_name: str,
+    kv_cache: torch.Tensor,
+    layer_to_spec: Mapping[str, KVCacheSpec],
+    runs: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    run_tokens: int,
+    remote_num_blocks: int,
+    latent_size: int | None,
+    merge_fn: Callable[
+        [list[int], list[int], list[int]], tuple[list[int], list[int], list[int]]
+    ] = merge_contiguous_offsets,
+) -> tuple[list[int], list[int], list[int]]:
+    """Offsets copying runs of `run_tokens` tokens between blocks of the
+    same layout.
+
+    `runs` holds the local block id and slot and the remote block id and
+    slot of each run's first token.
+    """
+    table = get_token_run_table(
+        layer_name, kv_cache, layer_to_spec, run_tokens, latent_size
+    )
+    if table is None:
+        raise ValueError(
+            f"MoRIIO cannot copy layer {layer_name} in runs of {run_tokens} tokens"
+        )
+    offsets, sizes = table
+    geometry = cast(
+        LayerTransferGeometry,
+        get_layer_transfer_geometry(
+            layer_name, kv_cache, layer_to_spec, remote_num_blocks
+        ),
+    )
+    local_blocks, local_slots, remote_blocks, remote_slots = runs
+    for side, blocks, num_blocks in (
+        ("local", local_blocks, geometry.num_blocks),
+        ("remote", remote_blocks, remote_num_blocks),
+    ):
+        if len(blocks) and not 0 <= blocks.min() <= blocks.max() < num_blocks:
+            raise ValueError(f"{side} block ids are outside [0, {num_blocks})")
+    block_stride = geometry.block_stride * kv_cache.element_size()
+    local = (local_blocks * block_stride)[:, None] + offsets[local_slots // run_tokens]
+    remote = (remote_blocks * block_stride)[:, None] + offsets[
+        remote_slots // run_tokens
+    ]
+    return merge_fn(
+        local.ravel().tolist(),
+        remote.ravel().tolist(),
+        np.tile(sizes, len(local_blocks)).tolist(),
+    )
 
 
 class MambaOffsetTemplate(NamedTuple):
@@ -679,6 +841,11 @@ def get_layer_head_layout(
         and shape[2] == spec.num_states
         and shape[3] * element_size == spec.state_content_size_bytes
     ):
+        if spec.num_head_slots == 2 and shape[3] == spec.num_kv_heads * spec.head_size:
+            raise ValueError(
+                f"MoRIIO cannot slice KV heads of layer {layer_name}: "
+                "packed K/V planes do not expose per-head strides"
+            )
         return HeadLayout(
             num_heads=shape[1],
             num_tokens=shape[2],

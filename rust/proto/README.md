@@ -10,6 +10,15 @@ should use `vllm-proto` from crates.io; consumers in other languages can generat
 bindings from the `.proto` files in this directory. Buf still builds and lints
 the schemas on pull requests, including on forks.
 
+## Schema conventions
+
+Carry a free-form JSON object in a `string` field named `*_json`, not in a
+`google.protobuf.Struct`: `Struct` numbers are doubles, so integers beyond
+2^53, such as 64-bit block hashes, lose precision. The existing `Struct` fields
+are to be deprecated: on requests each one shares a oneof with its `*_json`
+form, and responses set both. Options with a fixed set of keys get a typed
+message instead.
+
 ## Rust crate
 
 `vllm-proto` exposes the Prost message types and Tonic client and server modules for all APIs:
@@ -65,8 +74,9 @@ publishing credentials.
 `KvEvents.SubscribeKvEvents` streams the KV cache events of an engine started
 with `--kv-events-config '{"enable_kv_cache_events": true}'`, one stream per
 data-parallel rank, with the same batches and sequence numbers as the engine's
-ZMQ publisher. Nothing else needs configuring: at startup the frontend gives
-each engine a private events address, which the publisher binds in addition to
+ZMQ publisher. Start the frontend with `--grpc-port`; no separate KV event
+port needs configuring: at startup the frontend gives each engine a private
+events address, which the publisher binds in addition to
 its configured endpoint: IPC when every engine it connects to runs on its node,
 and TCP on each engine's own node otherwise (under
 `VLLM_USE_RUST_FRONTEND=1 vllm serve`, only for the engines on other nodes).
@@ -87,12 +97,14 @@ a gap in the sequence numbers, subscribes, then loads a snapshot, then applies
 the batches from that number on: the snapshot holds every batch a subscriber
 was sent before the call. The frontend builds snapshots from the events
 themselves, which it follows from the engine's first batch, so the engine does
-no work for one. A snapshot leaves out the blocks of other tiers, any block
-whose parent is no longer held, and the blocks of a store whose tokens do not
-divide evenly among its blocks (cache groups with null or masked blocks). A
-client that loaded one can therefore drop such a block while the cache still
-holds a copy. If the frontend itself misses batches, its snapshots say
-`complete: false` until the engine clears its cache.
+no work for one. A snapshot covers full-attention GPU cache groups
+(`full_attention`, `mla_attention`, `sink_full_attention`, or unannotated) and
+leaves out non-full-attention groups (such as `mamba` and `sliding_window`),
+the blocks of other tiers, any block whose parent is no longer held, and the
+blocks of a store whose tokens do not divide evenly among its blocks. A client
+that loaded one can therefore drop such a block while the cache still holds a
+copy. If the frontend itself misses batches, its snapshots say `complete: false`
+until the engine clears its GPU cache.
 
 Snapshots are off by default; the call then fails with `FAILED_PRECONDITION`,
 and the event stream is unaffected. They cost frontend memory for every block

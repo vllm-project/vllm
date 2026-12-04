@@ -6,7 +6,11 @@
 //! Original Python definitions:
 //! <https://github.com/vllm-project/vllm/blob/main/vllm/distributed/kv_events.py>
 
-use serde::{Deserialize, Serialize};
+use std::fmt;
+
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_tuple::{Deserialize_tuple, Serialize_tuple};
 use serde_with::{DeserializeAs as _, serde_as};
 use thiserror_ext::AsReport as _;
@@ -37,12 +41,68 @@ impl KvEventBatch {
 }
 
 /// A KV cache event, tagged with its Python class name.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type")]
 pub enum KvCacheEvent {
     BlockStored(BlockStored),
     BlockRemoved(BlockRemoved),
-    AllBlocksCleared,
+    AllBlocksCleared(AllBlocksCleared),
+}
+
+// msgspec writes "type" first; reading it before the variant avoids serde's Content buffer.
+impl<'de> Deserialize<'de> for KvCacheEvent {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        enum TypeKey {
+            Type,
+        }
+
+        #[derive(Deserialize)]
+        enum EventTag {
+            BlockStored,
+            BlockRemoved,
+            AllBlocksCleared,
+        }
+
+        struct EventVisitor;
+
+        impl<'de> Visitor<'de> for EventVisitor {
+            type Value = KvCacheEvent;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a KV cache event map starting with \"type\"")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                if map.next_key::<TypeKey>()?.is_none() {
+                    return Err(de::Error::missing_field("type"));
+                }
+                match map.next_value::<EventTag>()? {
+                    EventTag::BlockStored => {
+                        BlockStored::deserialize(MapAccessDeserializer::new(map))
+                            .map(KvCacheEvent::BlockStored)
+                    }
+                    EventTag::BlockRemoved => {
+                        BlockRemoved::deserialize(MapAccessDeserializer::new(map))
+                            .map(KvCacheEvent::BlockRemoved)
+                    }
+                    EventTag::AllBlocksCleared => {
+                        AllBlocksCleared::deserialize(MapAccessDeserializer::new(map))
+                            .map(KvCacheEvent::AllBlocksCleared)
+                    }
+                }
+            }
+        }
+
+        deserializer.deserialize_map(EventVisitor)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -103,6 +163,12 @@ pub struct BlockRemoved {
     pub ownership: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AllBlocksCleared {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub medium: Option<String>,
+}
+
 /// A published block hash (`ExternalBlockHash`), in the form it was published:
 /// the low 64 bits of the digest under `VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES`
 /// (the default), the digest otherwise. A connector that forwards its own
@@ -157,17 +223,18 @@ mod tests {
     use super::ExtraKeyValue::{Data, Integer, Text, Tuple};
     use super::*;
 
+    /// Encoded `KVEventBatch` from the Python engine, kept current by
+    /// `tests/v1/core/test_kv_cache_utils.py`.
+    const ENGINE_BATCH_VECTOR: &str = include_str!("../tests/kv_event_batch_vector.json");
+
+    #[derive(Deserialize)]
+    struct BatchVector {
+        msgpack_hex: String,
+    }
+
     #[test]
     fn decodes_a_batch_as_the_engine_encodes_it() {
-        // msgspec.msgpack.encode(KVEventBatch(1.5, [BlockStored([2**64 - 1, -7, b"\xab\xcd"], None,
-        // [1, 70000], 1, None, "GPU", None, [("salt", b"digest", ("img", 3)), None, None]),
-        // BlockRemoved([7], "GPU"), AllBlocksCleared()], 0)).hex()
-        let payload = "93cb3ff800000000000093de0009a474797065ab426c6f636b53746f726564ac626c6f636b5f\
-            68617368657393cffffffffffffffffff9c402abcdb1706172656e745f626c6f636b5f68617368c0a9746f6\
-            b656e5f6964739201ce00011170aa626c6f636b5f73697a6501a76c6f72615f6964c0a66d656469756da347\
-            5055a96c6f72615f6e616d65c0aa65787472615f6b6579739393a473616c74c40664696765737492a3696d6\
-            703c0c083a474797065ac426c6f636b52656d6f766564ac626c6f636b5f6861736865739107a66d65646975\
-            6da347505581a474797065b0416c6c426c6f636b73436c656172656400";
+        let vector: BatchVector = serde_json::from_str(ENGINE_BATCH_VECTOR).unwrap();
         let image = Tuple(vec![Text("img".to_string()), Integer(3)]);
         let keys = vec![Text("salt".to_string()), Data(b"digest".to_vec()), image];
         let stored = BlockStored {
@@ -186,12 +253,36 @@ mod tests {
         let events = vec![
             KvCacheEvent::BlockStored(stored),
             KvCacheEvent::BlockRemoved(removed),
-            KvCacheEvent::AllBlocksCleared,
+            KvCacheEvent::AllBlocksCleared(AllBlocksCleared::default()),
         ];
-        let batch = KvEventBatch::decode(&hex::decode(payload).unwrap()).unwrap();
+        let batch = KvEventBatch::decode(&hex::decode(&vector.msgpack_hex).unwrap()).unwrap();
         assert_eq!(
             (batch.ts, batch.events, batch.data_parallel_rank),
             (1.5, events, Some(0))
         );
+    }
+
+    #[test]
+    fn event_decoder_skips_extra_clear_fields_and_rejects_bad_tags() {
+        let cleared = rmp_serde::to_vec_named(&serde_json::json!({
+            "type": "AllBlocksCleared",
+            "medium": "CPU",
+            "future": 1,
+        }))
+        .unwrap();
+        assert_eq!(
+            rmp_serde::from_slice::<KvCacheEvent>(&cleared).unwrap(),
+            KvCacheEvent::AllBlocksCleared(AllBlocksCleared {
+                medium: Some("CPU".to_string()),
+            })
+        );
+
+        for invalid in [
+            serde_json::json!({}),
+            serde_json::json!({"type": "UnknownEvent"}),
+        ] {
+            let payload = rmp_serde::to_vec_named(&invalid).unwrap();
+            assert!(rmp_serde::from_slice::<KvCacheEvent>(&payload).is_err());
+        }
     }
 }

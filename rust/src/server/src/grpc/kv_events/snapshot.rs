@@ -91,11 +91,14 @@ impl Blocks {
             match &event.event {
                 Some(Event::BlockStored(stored)) => self.store(stored),
                 Some(Event::BlockRemoved(removed)) => self.remove(removed),
-                Some(Event::AllBlocksCleared(_)) => {
+                Some(Event::AllBlocksCleared(cleared))
+                    if cleared.medium.is_none()
+                        || cleared.medium.as_deref() == Some(DEVICE_MEDIUM) =>
+                {
                     self.places.clear();
                     self.incomplete = false;
                 }
-                None => {}
+                Some(Event::AllBlocksCleared(_)) | None => {}
             }
         }
         self.next = batch.sequence_number + 1;
@@ -132,7 +135,10 @@ impl Blocks {
     }
 
     fn store(&mut self, stored: &pb::BlockStored) {
-        if stored.reuse_report || stored.medium.as_deref() != Some(DEVICE_MEDIUM) {
+        if stored.reuse_report
+            || stored.medium.as_deref() != Some(DEVICE_MEDIUM)
+            || !is_tracked_kind(stored.kv_cache_spec_kind.as_deref())
+        {
             return;
         }
         let size = stored.block_size as usize;
@@ -144,8 +150,8 @@ impl Blocks {
 
         let place = place(stored.group_idx, &stored.locality, &stored.ownership);
         let ledger = self.places.entry(place).or_default();
-        // The same for every block of the store, unless they have entries of their own.
-        let per_block = !stored.extra_keys.is_empty();
+        // The same for every block of the store, unless any block has keys of its own.
+        let per_block = stored.extra_keys.iter().any(|entry| !entry.keys.is_empty());
         let mut of_store: Option<Arc<pb::BlockStored>> = None;
         let mut parent = stored.parent_block_hash.as_ref().map(hash_key);
         for (at, hash) in stored.block_hashes.iter().enumerate() {
@@ -194,6 +200,16 @@ impl Blocks {
             }
         }
     }
+}
+
+/// Full-attention GPU cache groups form contiguous prefix chains; non-full-attention
+/// groups (such as `mamba` and `sliding_window`) mask or recycle blocks so their
+/// blocks cannot be chained back to a root.
+fn is_tracked_kind(kind: Option<&str>) -> bool {
+    matches!(
+        kind,
+        None | Some("full_attention" | "mla_attention" | "sink_full_attention")
+    )
 }
 
 /// A hash as a ledger key. A digest is keyed by its low 64 bits, the integer the engine
@@ -346,7 +362,12 @@ mod tests {
     }
 
     /// A store of one to three new blocks after `parent`, with or without each optional part.
-    fn new_store(rng: &mut Seeded, last_hash: &mut u64, parent: Option<u64>) -> pb::BlockStored {
+    fn new_store(
+        rng: &mut Seeded,
+        last_hash: &mut u64,
+        group_idx: Option<u32>,
+        parent: Option<u64>,
+    ) -> pb::BlockStored {
         let blocks = 1 + rng.below(3) as usize;
         let size = 1 + rng.below(2) as usize;
         // Some take one byte as a varint, some five.
@@ -356,6 +377,12 @@ mod tests {
             *last_hash += 1;
             hash(*last_hash)
         });
+        // Match the engine's shape: one empty entry per block when there are no extra keys.
+        let extra_keys = if keys {
+            (0..blocks).map(|_| extra_key(rng.below(2))).collect()
+        } else {
+            vec![pb::BlockExtraKeys::default(); blocks]
+        };
         pb::BlockStored {
             block_hashes: block_hashes.collect(),
             parent_block_hash: parent.map(hash),
@@ -363,7 +390,9 @@ mod tests {
             block_size: size as u32,
             medium: Some(DEVICE_MEDIUM.to_string()),
             lora_name: (rng.below(3) == 0).then(|| "adapter".to_string()),
-            extra_keys: (0..blocks).filter(|_| keys).map(|_| extra_key(rng.below(2))).collect(),
+            extra_keys,
+            group_idx,
+            kv_cache_spec_kind: (rng.below(2) == 0).then(|| "full_attention".to_string()),
             lookahead_token_ids: (0..blocks)
                 .filter(|_| lookahead)
                 .map(|_| pb::TokenIds {
@@ -424,17 +453,19 @@ mod tests {
         stores
     }
 
-    /// What a snapshot of `blocks` says, as one store per block and copy, by hash. Checks
-    /// that each block follows its parent.
+    /// What a snapshot of `blocks` says, as one store per block and copy, by `(group_idx, hash)`.
+    /// Checks that each block follows its parent in the same group.
     fn snapshot(blocks: &Blocks) -> Vec<pb::BlockStored> {
         let mut said: Vec<_> = snapshot_stores(blocks).iter().flat_map(per_block).collect();
         for (at, block) in said.iter().enumerate() {
             let parent = block.parent_block_hash.as_ref();
-            assert!(
-                parent.is_none_or(|parent| said[..at].iter().any(|b| &b.block_hashes[0] == parent))
-            );
+            assert!(parent.is_none_or(|parent| {
+                said[..at]
+                    .iter()
+                    .any(|b| b.group_idx == block.group_idx && &b.block_hashes[0] == parent)
+            }));
         }
-        said.sort_by_key(|block| hash_key(&block.block_hashes[0]));
+        said.sort_by_key(|block| (block.group_idx, hash_key(&block.block_hashes[0])));
         said
     }
 
@@ -455,44 +486,58 @@ mod tests {
     #[test]
     fn a_snapshot_then_the_later_batches_equals_every_batch() {
         let mut rng = Seeded(0x9E37_79B9_7F4A_7C15);
-        // Each held block as one store, with how many copies are held.
-        let mut held: BTreeMap<u64, (pb::BlockStored, u32)> = BTreeMap::new();
+        // Each held block as one store, keyed by `(group_idx, hash)`, with its copy count.
+        let mut held: BTreeMap<(Option<u32>, u64), (pb::BlockStored, u32)> = BTreeMap::new();
         let mut blocks = Blocks::default();
         let mut from_snapshot: Option<Blocks> = None;
         let mut last_hash = 0;
 
         for sequence_number in 0..2000 {
-            let hashes: Vec<u64> = held.keys().copied().collect();
-            let parents: BTreeSet<u64> = (held.values())
-                .filter_map(|(block, _)| block.parent_block_hash.as_ref().map(hash_key))
+            let group = Some(rng.below(2) as u32);
+            let group_hashes: Vec<u64> =
+                held.keys().filter_map(|&(g, h)| (g == group).then_some(h)).collect();
+            let group_parents: BTreeSet<u64> = held
+                .iter()
+                .filter(|&(&(g, _), _)| g == group)
+                .filter_map(|(_, (block, _))| block.parent_block_hash.as_ref().map(hash_key))
                 .collect();
-            let leaves: Vec<u64> =
-                hashes.iter().copied().filter(|hash| !parents.contains(hash)).collect();
-            let roll = rng.below(20);
+            let leaves: Vec<u64> = group_hashes
+                .iter()
+                .copied()
+                .filter(|hash| !group_parents.contains(hash))
+                .collect();
+            let roll = rng.below(24);
             let leaf = rng.one_of(&leaves).filter(|_| roll < 7);
-            // Rarely: a clear makes every state equal.
+            // Rarely: a clear makes every state equal; a non-GPU clear leaves GPU blocks alone.
             let event = if rng.below(400) == 0 {
                 held.clear();
-                Event::AllBlocksCleared(pb::AllBlocksCleared {})
+                Event::AllBlocksCleared(pb::AllBlocksCleared {
+                    medium: Some(DEVICE_MEDIUM.to_string()),
+                })
+            } else if roll == 13 {
+                Event::AllBlocksCleared(pb::AllBlocksCleared {
+                    medium: Some("CPU".to_string()),
+                })
             } else if let Some(leaf) = leaf {
-                let copies = &mut held.get_mut(&leaf).expect("a held block").1;
+                let copies = &mut held.get_mut(&(group, leaf)).expect("a held block").1;
                 *copies -= 1;
                 if *copies == 0 {
-                    held.remove(&leaf);
+                    held.remove(&(group, leaf));
                 }
                 Event::BlockRemoved(pb::BlockRemoved {
                     block_hashes: vec![hash(leaf)],
                     medium: Some(DEVICE_MEDIUM.to_string()),
+                    group_idx: group,
                     ..Default::default()
                 })
             } else {
                 // A held block again, or new blocks after a held block or none.
-                let again = rng.one_of(&hashes).filter(|_| roll == 7);
+                let again = rng.one_of(&group_hashes).filter(|_| roll == 7);
                 let mut store = match again {
-                    Some(again) => held[&again].0.clone(),
+                    Some(again) => held[&(group, again)].0.clone(),
                     None => {
-                        let parent = rng.one_of(&hashes).filter(|_| rng.below(4) != 0);
-                        new_store(&mut rng, &mut last_hash, parent)
+                        let parent = rng.one_of(&group_hashes).filter(|_| rng.below(4) != 0);
+                        new_store(&mut rng, &mut last_hash, group, parent)
                     }
                 };
                 store.session_id = Some("session".to_string());
@@ -501,10 +546,13 @@ mod tests {
                     9 => store.reuse_report = true,
                     // Its tokens no longer divide among its blocks.
                     10 => store.block_size += 1,
+                    11 => store.kv_cache_spec_kind = Some("mamba".to_string()),
+                    12 => store.kv_cache_spec_kind = Some("sliding_window".to_string()),
                     _ if again.is_none() || COUNTS_COPIES => {
                         for block in per_block(&store) {
-                            held.entry(hash_key(&block.block_hashes[0])).or_insert((block, 0)).1 +=
-                                1;
+                            held.entry((block.group_idx, hash_key(&block.block_hashes[0])))
+                                .or_insert((block, 0))
+                                .1 += 1;
                         }
                     }
                     _ => {}

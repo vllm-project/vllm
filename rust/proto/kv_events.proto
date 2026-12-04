@@ -22,17 +22,20 @@ service KvEvents {
   // FAILED_PRECONDITION: the engine does not publish KV cache events.
   // UNAVAILABLE: the engine's publisher did not answer, or the server is
   //   shutting down.
-  rpc SubscribeKvEvents (SubscribeKvEventsRequest) returns (stream SubscribeKvEventsResponse) {}
+  rpc SubscribeKvEvents (SubscribeKvEventsRequest) returns (stream KvEventBatch) {}
 
-  // Streams the blocks that one data-parallel rank's device cache (medium
-  // `GPU`) holds, as the stores that recreate them: applied in order to an
-  // empty state, they give the state after every batch numbered below
-  // `end.next_sequence_number`. A block follows its parent, and a block held
-  // more than once is stored once per copy. Left out: a block whose parent is
-  // not held, with its copies, and the blocks of a store whose tokens do not
-  // divide evenly among its blocks. A client that loaded the snapshot can
-  // therefore drop such a block while the cache still holds a copy. The last
-  // response is `end`; a stream that ends without it is not a snapshot.
+  // Streams the blocks that one data-parallel rank's full-attention device
+  // cache (medium `GPU`, `kv_cache_spec_kind` unset or `full_attention`,
+  // `mla_attention`, or `sink_full_attention`) holds, as the stores that
+  // recreate them: applied in order to an empty state, they give the state
+  // after every batch numbered below `end.next_sequence_number`. A block
+  // follows its parent, and a block held more than once is stored once per
+  // copy. Left out: non-full-attention groups (such as `mamba` and
+  // `sliding_window`), other media, a block whose parent is not held (with its
+  // copies), and the blocks of a store whose tokens do not divide evenly among
+  // its blocks. A client that loaded the snapshot can therefore drop such a
+  // block while the cache still holds a copy. The last response is `end`; a
+  // stream that ends without it is not a snapshot.
   //
   // To follow the cache from a snapshot: subscribe, wait for the response
   // headers, take the snapshot, then apply the batches numbered
@@ -44,6 +47,8 @@ service KvEvents {
   //   `grpc_snapshot` is off (the default) in its KV events config.
   // UNAVAILABLE: the server has not connected to the engine's publisher yet,
   //   or is shutting down.
+  // DEADLINE_EXCEEDED: the client stopped reading responses for too long.
+  // INTERNAL: the snapshot producer ended before sending `end`.
   rpc GetKvSnapshot (GetKvSnapshotRequest) returns (stream GetKvSnapshotResponse) {}
 }
 
@@ -76,12 +81,6 @@ message KvSnapshotEnd {
 
 message SubscribeKvEventsRequest {
   uint32 data_parallel_rank = 1;
-}
-
-message SubscribeKvEventsResponse {
-  oneof item {
-    KvEventBatch batch = 1;
-  }
 }
 
 // `KVEventBatch` (`[ts, events, data_parallel_rank]`) and its sequence number.
@@ -146,7 +145,9 @@ message BlockRemoved {
   optional string ownership = 5;
 }
 
-message AllBlocksCleared {}
+message AllBlocksCleared {
+  optional string medium = 1;
+}
 
 // The untagged keys of one block, as published: the LoRA name,
 // `(mm_identifier, offset)` pairs, the cache salt and prompt embedding digests.
