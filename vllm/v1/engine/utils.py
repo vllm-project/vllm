@@ -1400,7 +1400,12 @@ def launch_core_engines(
         else:
             local_engine_manager = None
 
-        wait_for_coordinator()
+        try:
+            wait_for_coordinator()
+        except BaseException:
+            if local_engine_manager is not None:
+                local_engine_manager.shutdown()
+            raise
 
         if (
             coord_store is not None
