@@ -120,6 +120,10 @@ def select_int8_moe_backend(
     activation_key: QuantKey | None = kInt8DynamicTokenSym,
 ) -> tuple[Int8MoeBackend, type[mk.FusedMoEExperts]]:
     """Select the primary Int8 MoE backend.
+
+    `activation_key` is the activation quantization the layer asks for; the
+    oracle applies `quantization_config.moe.activation` on top of it.
+
     Note: Shape-specific fallbacks may still occur at runtime.
     Returns `NONE` and a placeholder experts class for requantization sources.
     """
@@ -128,6 +132,7 @@ def select_int8_moe_backend(
     if source is not None:
         return source
 
+    activation_key = Int8MoEKernelOracle.resolve_activation_key(activation_key)
     AVAILABLE_BACKENDS = _get_priority_backends(config)
 
     oracle = Int8MoEKernelOracle(config, weight_key, activation_key)

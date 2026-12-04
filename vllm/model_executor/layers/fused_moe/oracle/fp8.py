@@ -453,6 +453,10 @@ def select_fp8_moe_backend(
     allow_vllm_cutlass: bool = False,
 ) -> tuple[Fp8MoeBackend, type[mk.FusedMoEExperts] | None]:
     """Select the primary FP8 MoE backend
+
+    `activation_key` is the activation quantization the layer asks for; the
+    oracle applies `quantization_config.moe.activation` on top of it.
+
     Note: Shape-specific fallbacks may still occur at runtime.
     Returns `NONE` and a placeholder experts class for requantization sources.
     """
@@ -460,6 +464,8 @@ def select_fp8_moe_backend(
     source = Fp8MoEKernelOracle.maybe_skip_for_requantization_source()
     if source is not None:
         return source
+
+    activation_key = Fp8MoEKernelOracle.resolve_activation_key(activation_key)
 
     # NOTE: the kernels are selected in the following order.
     AVAILABLE_BACKENDS = _get_priority_backends(config, weight_key, activation_key)

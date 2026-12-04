@@ -11,8 +11,8 @@ from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
     UnquantizedFusedMoEMethod,
 )
-from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
-    resolve_default_moe_activation_key,
+from vllm.model_executor.layers.fused_moe.oracle.base import (
+    resolve_moe_activation_key,
 )
 from vllm.model_executor.layers.quantization import QuantizationMethods
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
@@ -231,7 +231,9 @@ class DeepseekV4FP8Config(Fp8Config):
                 # its experts; MXFP8 is only a default the user may override.
                 return Mxfp4MoEMethod(
                     layer.moe_config,
-                    activation_key=resolve_default_moe_activation_key(kMxfp8Dynamic),
+                    activation_key=resolve_moe_activation_key(
+                        kMxfp8Dynamic, is_default=True
+                    ),
                 )
             # expert_dtype == "fp8": fall through to Fp8Config which
             # returns Fp8MoEMethod with block-wise float32 scales.

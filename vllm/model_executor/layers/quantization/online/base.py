@@ -399,14 +399,21 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 "with `activation: null`) or `int4_per_group_32_asym`."
             )
         explicit = "activation" in quant_spec.fields_set
+        activation = (
+            quant_spec.activation
+            if explicit
+            else getattr(quant_method_cls, "activation_quant_key", None)
+        )
+        if not issubclass(quant_method_cls, OnlineMoEMethodBase):
+            # Linear methods opt in to activation overrides; an MoE method
+            # leaves the request to its oracle, which applies and validates
+            # `quantization_config.moe.activation` itself.
+            activation = quant_method_cls.resolve_activation_quant_key(
+                activation, explicit=explicit
+            )
         quant_spec = QuantSpec(
             weight=quant_spec.weight,
-            activation=quant_method_cls.resolve_activation_quant_key(
-                quant_spec.activation
-                if explicit
-                else getattr(quant_method_cls, "activation_quant_key", None),
-                explicit=explicit,
-            ),
+            activation=activation,
             # Carried so `get_quant_method` can wrap the method in
             # `InputHadamardLinearMethod`.
             hadamard_size=quant_spec.hadamard_size,
@@ -521,14 +528,19 @@ class OnlineQuantizationConfig(QuantizationConfig):
                         "VLLM_RELOAD_MODE=direct"
                     )
                 return method
+            if isinstance(layer, RoutedExperts):
+                assert issubclass(quant_method_cls, OnlineMoEMethodBase)
+                # `quant_spec.activation` is the key resolved for this layer
+                # (its method default, or `quantization_config.moe.activation`),
+                # which the MoE oracle uses to select a backend.
+                return quant_method_cls(
+                    moe=layer.moe_config, activation_quant_key=quant_spec.activation
+                )
+
+            assert issubclass(quant_method_cls, OnlineLinearBase)
             kwargs = {}
             if quant_method_cls.accepts_activation_override:
                 kwargs["activation_quant_key"] = quant_spec.activation
-            if isinstance(layer, RoutedExperts):
-                assert issubclass(quant_method_cls, OnlineMoEMethodBase)
-                return quant_method_cls(moe=layer.moe_config, **kwargs)
-
-            assert issubclass(quant_method_cls, OnlineLinearBase)
             if quant_spec.hadamard_size is not None:
                 return InputHadamardLinearMethod(
                     quant_method_cls(**kwargs),
