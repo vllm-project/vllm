@@ -570,10 +570,19 @@ def resolve_default_moe_activation_key(
 def _aiter_deferred_activation_key(
     backend: Mxfp4MoeBackend, config: FusedMoEConfig, activation_key: QuantKey | None
 ) -> QuantKey | None:
-    """Allow MoRI EPv1 to quantize inputs for the fixed MXFP8 backend.
+    """The activation quantization MoRI can run before dispatch for
+    AITER_MXFP4_MXFP8 experts, from `activation_key`.
 
-    Other dispatch paths send BF16 and leave quantization to the experts.
-    Reject user overrides that disagree with a fixed activation dtype.
+    Only MXFP8 on the interleaved (non-SiTU, non-a4w4) path can be deferred.
+    SiTU takes its activation dtype from VLLM_ROCM_USE_AITER_MOE_SITUV2, and the
+    DeepSeek-V4.1 a4w4 opt-in from VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4. And only
+    behind MoRI EPv1, the one all-to-all that quantizes to MXFP8 before its
+    dispatch, so the experts receive MXFP8 rather than quantize it themselves.
+    Elsewhere they get BF16 and still compute with MXFP8 at every batch size,
+    using the explicit activation dtype.
+
+    A user request that disagrees with a fixed activation dtype raises,
+    an explicit `null` (BF16) included.
     """
     user_requested = _user_moe_activation_override_is_set()
     if activation_key is None and not user_requested:
@@ -711,8 +720,6 @@ def _filter_by_activation(
     list as-is so explicit non-BF16 picks (e.g. the `_afp8` aliases) still
     land."""
     bf16 = [b for b in backends if _backend_activation_key(b) is None]
-
-    # TODO: Mxfp4MoeBackend.AITER_MXFP4_MXFP8 is lying about its activation key.
     if requested_activation_key is not None:
         matching = [
             b
