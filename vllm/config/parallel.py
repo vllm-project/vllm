@@ -174,7 +174,7 @@ class PCLBConfig:
     """Predict-and-correct expert load balancing (EPLBConfig.mode == "pclb")."""
 
     min_move_tokens: int = Field(default=128, ge=1, le=2**31 - 1)
-    """Smallest per-layer token count moved to a replica."""
+    """Smallest per-layer token count moved to a replica (planner in TP, both in DP)."""
     swap_cost: int | None = Field(default=None, ge=0, le=2**31 - 1)
     """Pull cost in forecast tokens (None: 320 TP, 256 DP)."""
     swap_cost_floor: int = Field(default=128, ge=0, le=2**31 - 1)
