@@ -837,7 +837,7 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
         # XPU has no native NVFP4 MoE kernel. The emulation backend runs there
         # but is not validated, so a `modelopt_fp4` checkpoint's experts do not
         # select it automatically. A model with its own XPU experts sets its own
-        # `FusedMoEMethodCls` (e.g. `vllm/models/beam/xpu/nvfp4.py`).
+        # `FusedMoEMethodCls`.
         if (
             current_platform.is_xpu()
             and isinstance(layer, RoutedExperts)
@@ -3134,8 +3134,7 @@ def select_linear_kernel(
             )
 
             # No NVFP4 linear kernel on XPU (`_POSSIBLE_NVFP4_KERNELS`): say so
-            # instead of an empty selection error, or the unvalidated emulation
-            # kernel under VLLM_BATCH_INVARIANT.
+            # instead of an empty selection error.
             if not is_requantization_source():
                 raise NotImplementedError(
                     "ModelOpt NVFP4 linear layers have no kernel on XPU; only "

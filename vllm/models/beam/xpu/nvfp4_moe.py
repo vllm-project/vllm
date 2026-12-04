@@ -4,20 +4,17 @@
 
 XPU-only module (no counterpart in `nvidia/` or `amd/`): a copy of
 `fused_moe_nvfp4_emulation_kernel` and its launcher from
-`vllm/model_executor/layers/fused_moe/experts/nvfp4_emulation_moe.py` at
-8d6dfa4a69, adapted for Intel GPU: W4A16 only (bf16 activations, no activation
-QDQ), a split-dots path for small batches, an opt-in tensor-descriptor load of
-the packed weight tile (`USE_TD`, RFC vllm-project/vllm#42545; off by default,
-unlike the other Triton kernels on XPU: `VLLM_TRITON_USE_TD` unset means off
-here, `=1` turns it on, see `use_nvfp4_moe_td`) and tiles autotuned per path
-with the fixed config first (`triton.autotune`). The shared kernel is unchanged.
+`vllm/model_executor/layers/fused_moe/experts/nvfp4_emulation_moe.py`, adapted
+for Intel GPU: W4A16 only (bf16 activations, no activation QDQ), a split-dots
+path for small batches, an opt-in tensor-descriptor load of the packed weight
+tile (`use_nvfp4_moe_td`) and tiles autotuned per path with the fixed config
+first (`triton.autotune`). The shared kernel is unchanged.
 
 The weights are the ModelOpt NVFP4 checkpoint layout: e2m1 pairs packed along K
 `[E, N, K // 2]`, e4m3 block scales `[E, N, K // 16]` and the fp32 per-expert
 `weight_scale_2`. A batch takes the split-dots path below `split_dots_bound`
 rows per expert (`use_split_dots`) and the default path above; the two paths
-round differently. `VLLM_BATCH_INVARIANT` pins the default path, one config and
-the pointer loads.
+round differently.
 """
 
 import functools
@@ -39,58 +36,16 @@ from vllm.triton_utils import (
 )
 from vllm.triton_utils.allocation import set_triton_allocator
 
-
-@functools.cache
-def use_kernel_autotune() -> bool:
-    """Whether the launches autotune their tiles: always, unless
-    `VLLM_BATCH_INVARIANT` is set (a timing-based pick can differ from run to
-    run, so that mode runs the fixed launch config, the first of each list)."""
-    return not envs.VLLM_BATCH_INVARIANT
-
-
-def use_kernel_td(use_td: bool | None = None) -> bool:
-    """Whether the autotuned launches may take the tensor-descriptor path:
-    `use_tensor_descriptor(use_td)`, never under `VLLM_BATCH_INVARIANT`.
-    `use_nvfp4_moe_td` passes an explicit `use_td` (off unless asked for)."""
-    return use_kernel_autotune() and use_tensor_descriptor(use_td)
-
-
 # NVFP4 block size along K: one e4m3 scale per 16 weights.
 GROUP_SIZE = 16
 
-# Batches with fewer rows (token x slot) per expert than `split_dots_bound`
-# take the split-dots path (`use_split_dots`). The bound depends on the
-# shape and on the weight loads (kernel timings of this kernel on one Intel
-# Arc Pro B70, uniform top-8 routing, rows per expert 8 / 16 / 32 / 64 / 128;
-# default / split time, w13 and w2):
-# - hidden 2304, 128 experts, pointer loads: 2.1x at 8 rows, 0.82-0.83 at
-#   16, 0.53-0.70 at 32: split below 16 rows;
-# - hidden 2304, tensor-descriptor loads: 8.4-9.8x at 8, 1.9-2.3x at 16,
-#   0.85-0.93 at 32: split below 32 rows;
-# - hidden 4608, 384 experts, either load path: 1.2x / 3.2-3.4x at 8,
-#   2.0-2.3x / 11x at 16, 1.6-1.85x / 4.2-4.3x at 32, 0.75-0.86 / 0.35-0.36
-#   at 64: split below 64 rows.
-# Beam's experts (hidden 5120) take the large-hidden bound. One bound serves
+# Rows (token x slot) per expert below which a batch takes the split-dots
+# path, by hidden size and weight loads (`split_dots_bound`). One bound serves
 # both GEMMs, and it uses the mean rows per expert, so a hot expert can get
 # more rows than the bound.
 SPLIT_DOTS_SMALL_HIDDEN_BOUNDS = {False: 16, True: 32}
 SPLIT_DOTS_LARGE_HIDDEN_BOUND = 64
 SPLIT_DOTS_LARGE_HIDDEN = 4608
-
-# Under VLLM_BATCH_INVARIANT every batch takes the default path with this
-# config, so that a row's result does not depend on its batch (the path and
-# BLOCK_SIZE_K set the rounding): `get_batch_invariant_moe_config`'s default,
-# which `try_get_optimal_moe_config` returns there on XPU. No launch options:
-# Triton's default warps and stages.
-BATCH_INVARIANT_CONFIG: Mapping[str, int] = {
-    "BLOCK_SIZE_M": 64,
-    "BLOCK_SIZE_N": 64,
-    "BLOCK_SIZE_K": 32,
-    "GROUP_SIZE_M": 8,
-}
-
-# The config entries passed to the fixed launch as launch options.
-_LAUNCH_OPTION_KEYS = ("num_warps", "num_stages", "grf_mode")
 
 
 def _rows_per_expert(num_tokens: int, top_k: int, num_experts: int) -> int:
@@ -111,10 +66,7 @@ def use_split_dots(
     """Whether a batch of `num_tokens` tokens routed to `top_k` of
     `num_experts` experts at hidden size `hidden` takes the split-dots
     path: fewer rows per expert than `split_dots_bound(hidden, td)` (decode,
-    and short prefills of models with many experts), and never under
-    `VLLM_BATCH_INVARIANT`."""
-    if envs.VLLM_BATCH_INVARIANT:
-        return False
+    and short prefills of models with many experts)."""
     return _rows_per_expert(num_tokens, top_k, num_experts) < split_dots_bound(
         hidden, td
     )
@@ -122,9 +74,8 @@ def use_split_dots(
 
 def split_dots_config(num_tokens: int, top_k: int, num_experts: int) -> dict:
     """Launch config of the split-dots path: a row block of about one
-    expert's rows (16 to 64) and 128 x 128 weight tiles over 8 warps, the
-    best single tile of a sweep at hidden 2304 / 4608 on an Intel Arc Pro
-    B70 for 1-64 tokens; the autotuned launches start from it."""
+    expert's rows (16 to 64) and 128 x 128 weight tiles over 8 warps; the
+    autotuned launches start from it."""
     rows_per_expert = _rows_per_expert(num_tokens, top_k, num_experts)
     return {
         "BLOCK_SIZE_M": min(64, max(16, triton.next_power_of_2(rows_per_expert))),
@@ -140,11 +91,8 @@ def default_config(num_tokens: int, num_local_experts: int) -> dict:
     """Launch config of the default path for a batch of `num_tokens` tokens
     over `num_local_experts` experts: the bf16 tiles of `get_default_config`
     (no tuned file under `fused_moe/configs/` matches the Beam expert
-    shapes), with its warps and stages as launch options (its 8 warps above
-    128 tokens are several times faster than Triton's default 4 on a
-    B70). `BATCH_INVARIANT_CONFIG` under `VLLM_BATCH_INVARIANT`."""
-    if envs.VLLM_BATCH_INVARIANT:
-        return dict(BATCH_INVARIANT_CONFIG)
+    shapes), with its warps and stages; the autotuned launches start from
+    it."""
     m = num_tokens
     if m <= 32:
         block_m = 16
@@ -167,18 +115,14 @@ def default_config(num_tokens: int, num_local_experts: int) -> dict:
 def use_nvfp4_moe_td(weight: torch.Tensor, use_td: bool | None = None) -> bool:
     """Whether `nvfp4_moe_w4a16` loads the packed tiles of `weight` through
     a tensor descriptor: only when asked for (`use_td=True`, or
-    `VLLM_TRITON_USE_TD=1` when `use_td` is None), on the autotuned launches
-    (`use_kernel_td`), for a per-expert `[N, K // 2]` descriptor of 16-byte
-    aligned rows. Unlike the other Triton kernels on XPU, unset means off."""
-    # FIXME(triton-xpu): the tensor-descriptor path is off by default here.
-    # The descriptor load of the uint8 weight tile lowers to one-row 2D block
-    # reads (1 byte per lane), 2.0-3.2x slower than the pointer loads at
-    # 1024-4096 tokens on an Arc Pro B60. Default it back to
-    # `use_kernel_td(use_td)` once this is fixed:
-    # https://github.com/intel/intel-xpu-backend-for-triton/issues/9082
+    `VLLM_TRITON_USE_TD=1` when `use_td` is None), for a per-expert
+    `[N, K // 2]` descriptor of 16-byte aligned rows. Unlike the other Triton
+    kernels on XPU, unset means off."""
+    # FIXME(triton-xpu): default to `use_tensor_descriptor(use_td)` once
+    # https://github.com/intel/intel-xpu-backend-for-triton/issues/9082 is fixed.
     if use_td is None:
         use_td = envs.VLLM_TRITON_USE_TD is True
-    return use_kernel_td(use_td) and tensor_descriptor_compatible(weight)
+    return use_tensor_descriptor(use_td) and tensor_descriptor_compatible(weight)
 
 
 def nvfp4_moe_config(
@@ -621,14 +565,13 @@ def nvfp4_moe_w4a16(
     `config` holds `BLOCK_SIZE_M`, `BLOCK_SIZE_N`, `BLOCK_SIZE_K` (with
     `split_dots` a multiple of 16 and at least 32), `GROUP_SIZE_M` and
     optionally the launch options `num_warps`, `num_stages`, `grf_mode`
-    (see `nvfp4_moe_config`). With `use_kernel_autotune()` the weight tile,
-    warps and stages are autotuned per shape and path, starting from the
-    config's (the row block is the config's), and the packed weight tiles
-    load through a tensor descriptor where `use_nvfp4_moe_td(weight,
-    use_td)`. Otherwise the config launches as given, with pointer loads.
-    `split_dots` selects the split-dots path; its rounding differs from the
-    default path (exact dequantized weights, global scale on the fp32
-    accumulator). Returns the launched kernel.
+    (see `nvfp4_moe_config`). The weight tile, warps and stages are
+    autotuned per shape and path, starting from the config's (the row block
+    is the config's), and the packed weight tiles load through a tensor
+    descriptor where `use_nvfp4_moe_td(weight, use_td)`. `split_dots`
+    selects the split-dots path; its rounding differs from the default path
+    (exact dequantized weights, global scale on the fp32 accumulator).
+    Returns the launched kernel.
     """
     assert a.dim() == 2 and a.dtype in (torch.bfloat16, torch.float16)
     assert out.dtype == a.dtype and out.is_contiguous()
@@ -695,18 +638,6 @@ def nvfp4_moe_w4a16(
         group_size=GROUP_SIZE,
         SPLIT_DOTS=split_dots,
     )
-    if not use_kernel_autotune():
-        launch_options = {
-            key: config[key] for key in _LAUNCH_OPTION_KEYS if key in config
-        }
-        return _nvfp4_moe_kernel[grid](
-            *args,
-            **meta,
-            BLOCK_SIZE_N=config["BLOCK_SIZE_N"],
-            BLOCK_SIZE_K=config["BLOCK_SIZE_K"],
-            USE_TD=False,
-            **launch_options,
-        )
     td = use_nvfp4_moe_td(weight, use_td)
     if td:
         # On every launch: Triton's allocator is a per-thread ContextVar.

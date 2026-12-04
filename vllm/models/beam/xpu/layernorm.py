@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Beam kernels preserving FP32 normalization and affine arithmetic.
 
-Intel XPU copy of `vllm/models/beam/amd/layernorm.py` at 8d6dfa4a69.
+Intel XPU copy of `vllm/models/beam/amd/layernorm.py`.
 """
 
 import torch

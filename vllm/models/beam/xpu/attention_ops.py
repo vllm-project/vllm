@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Fused Q/K normalization, position transforms, and attention output gating.
 
-Intel XPU copy of `vllm/models/beam/amd/attention_ops.py` at 8d6dfa4a69.
+Intel XPU copy of `vllm/models/beam/amd/attention_ops.py`.
 """
 
 import torch

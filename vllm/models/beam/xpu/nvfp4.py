@@ -15,10 +15,10 @@ there). Beam's MoE block runs its experts on the NVFP4 W4A16 Triton kernel of
   block scales and the fp32 per-expert `weight_scale_2`, unchanged) and swaps
   its experts for `BeamXpuNvfp4Experts`.
 
-An NVFP4 (W4A4) checkpoint quantizes the expert activations to NVFP4 (static
+The NVFP4 (W4A4) checkpoint quantizes the expert activations to NVFP4 (static
 `input_scale`); here they stay bf16 (W4A16), a higher precision than the
-checkpoint's recipe, and the input scales are unused. A W4A16_NVFP4
-checkpoint (no input scales) runs the same kernel.
+checkpoint's recipe, and the input scales are unused. That is an activation
+quantization fallback: it warns, and `VLLM_STRICT_QUANT_SCHEME=1` forbids it.
 """
 
 import copy
@@ -26,7 +26,6 @@ import dataclasses
 
 import torch
 
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -47,10 +46,13 @@ from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptNvFp4Config,
     ModelOptNvFp4FusedMoE,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    kNvfp4Dynamic,
+    kNvfp4Static,
+)
 
 from .nvfp4_moe import nvfp4_moe_config, nvfp4_moe_w4a16, use_nvfp4_moe_td
-
-logger = init_logger(__name__)
 
 
 class BeamXpuNvfp4Experts(Nvfp4QuantizationEmulationTritonExperts):
@@ -73,6 +75,20 @@ class BeamXpuNvfp4Experts(Nvfp4QuantizationEmulationTritonExperts):
         self.quant_config._w1.scale = None
         self.quant_config._w2.scale = None
         self.quantization_emulation = True
+
+    @staticmethod
+    def executed_activation_key(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> QuantKey | None:
+        return None
+
+    @staticmethod
+    def _supports_quant_scheme(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> bool:
+        return (weight_key, activation_key) == (kNvfp4Static, None)
 
     def apply(
         self,
@@ -174,13 +190,11 @@ class BeamXpuModelOptNvFp4FusedMoE(ModelOptNvFp4FusedMoE):
                 f"kernel; --moe-backend={moe_config.moe_backend} is not "
                 "supported (leave it unset)."
             )
-        # The emulation backend's weight handling takes W4A4 checkpoints only;
-        # a W4A16_NVFP4 checkpoint has the same weight layout and no input
-        # scales, which the kernel does not read.
-        self.checkpoint_a16 = quant_config.quant_method == "W4A16_NVFP4"
-        if self.checkpoint_a16:
-            quant_config = copy.copy(quant_config)
-            quant_config.quant_method = "NVFP4"
+        if quant_config.quant_method != "NVFP4":
+            raise NotImplementedError(
+                "Beam on XPU runs ModelOpt NVFP4 (W4A4) experts only; "
+                f"{quant_config.quant_method} is not supported."
+            )
         # `get_quant_method` refuses the automatic NVFP4 MoE choice on XPU, so
         # the emulation backend is asked for, keeping the layer's config.
         super().__init__(
@@ -190,18 +204,16 @@ class BeamXpuModelOptNvFp4FusedMoE(ModelOptNvFp4FusedMoE):
         )
         self.moe = moe_config
         assert self.nvfp4_backend == NvFp4MoeBackend.EMULATION
-        self.experts_cls = BeamXpuNvfp4Experts
-        logger.info_once(
-            "Beam NVFP4 experts on XPU: W4A16 Triton kernel (bf16 activations; "
-            "NVFP4 activation scales of the checkpoint, if any, are unused)."
+        supported, reason = BeamXpuNvfp4Experts.is_supported_config(
+            BeamXpuNvfp4Experts,
+            moe_config,
+            kNvfp4Static,
+            kNvfp4Dynamic,
+            moe_config.activation_format,
         )
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        if self.checkpoint_a16:
-            # Never loaded: unit scales for the emulation weight handling.
-            layer.w13_input_scale.data.fill_(1.0)
-            layer.w2_input_scale.data.fill_(1.0)
-        super().process_weights_after_loading(layer)
+        if not supported:
+            raise NotImplementedError(f"Beam NVFP4 experts on XPU: {reason}.")
+        self.experts_cls = BeamXpuNvfp4Experts
 
 
 class BeamXpuModelOptNvFp4Config(ModelOptNvFp4Config):

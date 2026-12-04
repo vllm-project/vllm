@@ -5,6 +5,9 @@ the routed experts built on it (`beam/xpu/nvfp4.py`), at Beam's expert shapes
 (hidden 5120, moe_intermediate 2560 per TP1 rank / 1280 per TP2 rank, 256
 experts, top-8), against torch on the dequantized weights."""
 
+import gc
+import sys
+
 import pytest
 import torch
 
@@ -23,6 +26,20 @@ pytestmark = pytest.mark.skipif(not current_platform.is_xpu(), reason="Beam XPU"
 DEVICE = "xpu"
 HIDDEN = 5120
 TOPK = 8
+
+
+@pytest.fixture(autouse=True)
+def release_failed_case():
+    """A failed case's traceback keeps its tensors alive; drop it, or the next
+    cases run out of device memory."""
+    yield
+    sys.last_type = sys.last_value = sys.last_traceback = None
+    if sys.version_info >= (3, 12):
+        sys.last_exc = None
+    gc.collect()
+    torch.accelerator.empty_cache()
+
+
 # e2m1 values of the 16 FP4 codes.
 E2M1 = [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6]
 
@@ -80,15 +97,23 @@ def _gemm_problem(n, k, tokens, a_div, experts=32):
     return a, (values, scales, global_scale), ids
 
 
-def _run_gemm(nvfp4_moe, a, weights, ids, a_div, tokens, use_td=None):
+def _run_gemm(nvfp4_moe, a, weights, ids, a_div, tokens, use_td=None, expert_map=None):
     values = weights[0]
     n, experts = values.shape[1], values.shape[0]
+    global_experts = experts if expert_map is None else expert_map.numel()
     # The model's hidden size picks the path for both GEMMs, as in
     # `BeamXpuNvfp4Experts.apply`.
     config, split = nvfp4_moe.nvfp4_moe_config(
-        tokens, TOPK, experts, experts, HIDDEN, nvfp4_moe.use_nvfp4_moe_td(values)
+        tokens,
+        TOPK,
+        global_experts,
+        experts,
+        HIDDEN,
+        nvfp4_moe.use_nvfp4_moe_td(values),
     )
-    alignment = moe_align_block_size(ids, config["BLOCK_SIZE_M"], experts)[:3]
+    alignment = moe_align_block_size(
+        ids, config["BLOCK_SIZE_M"], global_experts, expert_map
+    )[:3]
     out = torch.full(
         (a.shape[0], a_div, n), float("nan"), dtype=torch.bfloat16, device=DEVICE
     )
@@ -115,6 +140,25 @@ def test_expert_gemm_matches_dequantized_matmul(n, k, a_div, tokens):
         (rows,) = (flat == expert).nonzero(as_tuple=True)
         w = dequant_nvfp4(weights[0][expert], weights[1][expert]) * weights[2][expert]
         _check_rows(out[rows], a[rows // a_div].float() @ w.T, split)
+
+
+@pytest.mark.parametrize("tokens", [4, 512])
+def test_expert_gemm_zeroes_rows_of_remote_experts(tokens):
+    """With expert parallelism (`expert_map`), the rows routed to experts of
+    other ranks are zeroed and the local experts' rows are unchanged."""
+    from vllm.models.beam.xpu import nvfp4_moe
+
+    n, k, a_div = BEAM_GEMMS[1]
+    a, weights, ids = _gemm_problem(n, k, tokens, a_div)
+    local = tuple(w[::2].contiguous() for w in weights)
+    expert_map = torch.full((32,), -1, dtype=torch.int32, device=DEVICE)
+    expert_map[::2] = torch.arange(16, dtype=torch.int32, device=DEVICE)
+    out, _ = _run_gemm(nvfp4_moe, a, local, ids, a_div, tokens, expert_map=expert_map)
+    full, _ = _run_gemm(nvfp4_moe, a, weights, ids, a_div, tokens)
+    remote = ids.flatten() % 2 == 1
+    assert remote.any() and (~remote).any()
+    assert (out[remote] == 0).all()
+    torch.testing.assert_close(out[~remote], full[~remote], rtol=0, atol=0)
 
 
 @pytest.mark.skipif(
@@ -161,11 +205,11 @@ def _moe_layer(quant_config, experts: int, inter: int, vllm_config=None):
         ).to(DEVICE)
 
 
-def _expert_checkpoint(w13, w13_scale, w13_gs, w2, w2_scale, w2_gs, a16: bool):
+def _expert_checkpoint(w13, w13_scale, w13_gs, w2, w2_scale, w2_gs):
     """The ModelOpt NVFP4 checkpoint tensors of the experts, named as in
     Beam's checkpoint (`<expert>.{gate,up,down}_proj.*`, per-tensor scales as
-    0-d tensors) relative to the experts layer. W4A4 checkpoints carry static
-    activation scales (not 1, to show they are unused); W4A16 ones none."""
+    0-d tensors) relative to the experts layer, with static activation scales
+    (not 1, to show they are unused)."""
     inter = w13.shape[1] // 2
     ckpt = {}
     for e in range(w13.shape[0]):
@@ -181,18 +225,17 @@ def _expert_checkpoint(w13, w13_scale, w13_gs, w2, w2_scale, w2_gs, a16: bool):
         ckpt[f"{e}.down_proj.weight"] = w2[e]
         ckpt[f"{e}.down_proj.weight_scale"] = w2_scale[e]
         ckpt[f"{e}.down_proj.weight_scale_2"] = w2_gs[e]
-        if not a16:
-            for proj in ("gate_proj", "up_proj", "down_proj"):
-                ckpt[f"{e}.{proj}.input_scale"] = torch.tensor(0.37, device=DEVICE)
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            ckpt[f"{e}.{proj}.input_scale"] = torch.tensor(0.37, device=DEVICE)
     return ckpt
 
 
-@pytest.mark.parametrize("checkpoint", ["NVFP4", "W4A16_NVFP4"])
-@pytest.mark.parametrize("tokens", [1, 3, 200])
+# 2048 tokens: 64 rows per expert, the default path; fewer: split dots.
+@pytest.mark.parametrize("tokens", [1, 3, 200, 2048])
 @pytest.mark.parametrize("inter", [2560, 1280])
 @pytest.mark.usefixtures("dist_init", "workspace_init")
 @torch.inference_mode()
-def test_beam_nvfp4_experts_match_reference(inter, tokens, checkpoint):
+def test_beam_nvfp4_experts_match_reference(inter, tokens):
     """A ModelOpt NVFP4 experts layer through Beam's XPU quantization config:
     `BeamXpuModelOptNvFp4FusedMoE` loads the checkpoint tensors through the
     layer's weight loader, builds `BeamXpuNvfp4Experts`, and every token gets
@@ -207,22 +250,19 @@ def test_beam_nvfp4_experts_match_reference(inter, tokens, checkpoint):
     torch.manual_seed(0)
     experts = 256
     layer = _moe_layer(
-        beam_nvfp4_quant_config(_modelopt_nvfp4_config(checkpoint)), experts, inter
+        beam_nvfp4_quant_config(_modelopt_nvfp4_config()), experts, inter
     )
     method, routed = layer._quant_method, layer.routed_experts
     assert isinstance(method, BeamXpuModelOptNvFp4FusedMoE)
     w13, w13_scale, w13_gs = random_nvfp4(experts, 2 * inter, HIDDEN)
     w2, w2_scale, w2_gs = random_nvfp4(experts, HIDDEN, inter)
-    ckpt = _expert_checkpoint(
-        w13, w13_scale, w13_gs, w2, w2_scale, w2_gs, checkpoint == "W4A16_NVFP4"
-    )
+    ckpt = _expert_checkpoint(w13, w13_scale, w13_gs, w2, w2_scale, w2_gs)
     # One parameter name per checkpoint tensor the loader took.
     loaded = list(routed.load_weights(ckpt.items()))
     assert len(loaded) == len(ckpt)
-    if checkpoint == "NVFP4":
-        # The w1 / w3 halves of the w13 input scale (ModelOpt shard handling).
-        assert (routed.w13_input_scale == 0.37).all()
-        assert (routed.w2_input_scale == 0.37).all()
+    # The w1 / w3 halves of the w13 input scale (ModelOpt shard handling).
+    assert (routed.w13_input_scale == 0.37).all()
+    assert (routed.w2_input_scale == 0.37).all()
     method.process_weights_after_loading(routed)
     assert method.moe_kernel is not None
     assert isinstance(method.moe_kernel.fused_experts, BeamXpuNvfp4Experts)
@@ -254,8 +294,8 @@ def test_beam_nvfp4_experts_match_reference(inter, tokens, checkpoint):
         w = dequant_nvfp4(w2[e], w2_scale[e]) * w2_gs[e]
         down = (h @ w.T) * topk_weights.flatten()[slots, None]
         ref.index_add_(0, rows, down)
-    # Measured 3.5-3.7e-3 on an Arc Pro B60: about one bf16 ulp in the rounded
-    # intermediates, where the SiLU-mul op and torch round differently.
+    # About one bf16 ulp in the rounded intermediates, where the SiLU-mul op
+    # and torch round differently.
     rel = (out.float() - ref).norm() / ref.norm()
     assert rel < 5e-3, rel
 
@@ -266,6 +306,32 @@ def test_non_beam_modelopt_nvfp4_experts_fail_loud():
     backend: building it raises, naming the opt-in."""
     with pytest.raises(NotImplementedError, match="--moe-backend emulation"):
         _moe_layer(_modelopt_nvfp4_config(), 16, 2560)
+
+
+@pytest.mark.usefixtures("dist_init")
+def test_beam_nvfp4_experts_reject_w4a16_checkpoint():
+    """The XPU experts take the W4A4 ModelOpt NVFP4 checkpoint; a W4A16_NVFP4
+    one raises instead of loading without its expected scales."""
+    from vllm.models.beam.xpu.nvfp4 import beam_nvfp4_quant_config
+
+    config = beam_nvfp4_quant_config(_modelopt_nvfp4_config("W4A16_NVFP4"))
+    with pytest.raises(NotImplementedError, match="W4A16_NVFP4 is not supported"):
+        _moe_layer(config, 16, 2560)
+
+
+@pytest.mark.usefixtures("dist_init")
+def test_beam_nvfp4_experts_strict_quant_scheme_forbids_bf16_activations(
+    monkeypatch,
+):
+    """The experts run the checkpoint's NVFP4 activations in bf16, an
+    activation-quantization fallback that `VLLM_STRICT_QUANT_SCHEME=1`
+    forbids."""
+    from vllm.models.beam.xpu.nvfp4 import beam_nvfp4_quant_config
+
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
+    config = beam_nvfp4_quant_config(_modelopt_nvfp4_config())
+    with pytest.raises(NotImplementedError, match="VLLM_STRICT_QUANT_SCHEME=1"):
+        _moe_layer(config, 16, 2560)
 
 
 @pytest.mark.usefixtures("dist_init")

@@ -13,9 +13,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from safetensors.torch import save_file
 from torch import nn
 
 from vllm import LLM, SamplingParams
+from vllm.lora.request import LoRARequest
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     UnquantizedLinearMethod,
@@ -119,6 +121,65 @@ def test_beam_builds_and_generates(
     assert llm.apply_model(attrgetter("num_local_physical_experts")) == (
         [local_experts] * tp_size
     )
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="Beam targets CUDA, ROCm and XPU",
+)
+@pytest.mark.usefixtures("enable_pickle")
+def test_beam_lora_adapter_on_experts_changes_output(tmp_path):
+    """An adapter on the routed experts' projections is applied: the greedy
+    tokens with it differ from the base model's."""
+    rank, hidden, inter, experts = 8, TINY_CONFIG["hidden_size"], 256, 8
+    model_dir, adapter_dir = tmp_path / "model", tmp_path / "adapter"
+    model_dir.mkdir()
+    adapter_dir.mkdir()
+    config = {
+        **TINY_CONFIG,
+        "num_experts": experts,
+        "moe_intermediate_size": inter,
+        "n_group": 2,
+    }
+    (model_dir / "config.json").write_text(json.dumps(config))
+    projections = {"gate_proj": (hidden, inter), "up_proj": (hidden, inter)}
+    projections["down_proj"] = (inter, hidden)
+    torch.manual_seed(0)
+    weights = {}
+    for e in range(experts):
+        for name, (fan_in, fan_out) in projections.items():
+            prefix = f"base_model.model.model.layers.1.mlp.experts.{e}.{name}"
+            weights[f"{prefix}.lora_A.weight"] = torch.randn(rank, fan_in)
+            weights[f"{prefix}.lora_B.weight"] = torch.randn(fan_out, rank)
+    save_file(weights, str(adapter_dir / "adapter_model.safetensors"))
+    adapter_config = {"peft_type": "LORA", "r": rank, "lora_alpha": 2 * rank}
+    adapter_config["target_modules"] = list(projections)
+    (adapter_dir / "adapter_config.json").write_text(json.dumps(adapter_config))
+
+    llm = LLM(
+        model=str(model_dir),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        max_model_len=256,
+        max_num_seqs=1,
+        max_num_batched_tokens=256,
+        kv_cache_memory_bytes=16 * 1024**2,
+        gpu_memory_utilization=0.25,
+        enable_lora=True,
+        max_lora_rank=rank,
+    )
+    prompt = {"prompt_token_ids": [5, 6, 7, 8]}
+    params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True)
+    base = llm.generate(prompt, params)[0].outputs[0].token_ids
+    adapted = (
+        llm.generate(
+            prompt, params, lora_request=LoRARequest("experts", 1, str(adapter_dir))
+        )[0]
+        .outputs[0]
+        .token_ids
+    )
+    assert len(adapted) == 8
+    assert adapted != base
 
 
 def test_eplb_is_rejected_until_validated(monkeypatch):

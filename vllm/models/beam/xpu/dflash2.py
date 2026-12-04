@@ -11,7 +11,7 @@ Nothing here is torch-compiled. The DFlash speculator captures the whole draft
 step (decoder layers, candidate head and selector) in its own device graphs, and
 the context K/V precompute runs eagerly as a few fused kernels.
 
-Intel XPU copy of `vllm/models/beam/amd/dflash2.py` at 8d6dfa4a69.
+Intel XPU copy of `vllm/models/beam/amd/dflash2.py`.
 """
 
 from collections.abc import Iterable
@@ -40,7 +40,10 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from vllm.model_executor.models.qwen3_dflash2 import DFlashGroupedConv, _score_edges
+from vllm.model_executor.models.qwen3_dflash2 import (
+    DFlashGroupedConv,
+    dflash2_grouped_conv,
+)
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
@@ -50,6 +53,23 @@ from vllm.model_executor.utils import refill_derived
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 
 logger = init_logger(__name__)
+
+
+class XpuDFlashGroupedConv(DFlashGroupedConv):
+    """`DFlashGroupedConv` on the Triton kernel, which the shared module takes
+    on CUDA only (its torch path rounds every intermediate to the activation
+    dtype)."""
+
+    def _convolve(
+        self, hidden_states: torch.Tensor, delta: torch.Tensor, side: int
+    ) -> torch.Tensor:
+        return dflash2_grouped_conv(
+            hidden_states,
+            delta,
+            self.base_kernel[side],
+            self.block_size,
+            self.group_size,
+        )
 
 
 class DFlash2BeamAttention(nn.Module):
@@ -221,10 +241,10 @@ class DFlash2BeamDecoderLayer(nn.Module):
             block_size=1 + vllm_config.speculative_config.num_speculative_tokens,
             params_dtype=vllm_config.model_config.dtype,
         )
-        self.attention_conv = DFlashGroupedConv(
+        self.attention_conv = XpuDFlashGroupedConv(
             **conv_args, prefix=maybe_prefix(prefix, "attention_conv")
         )
-        self.mlp_conv = DFlashGroupedConv(
+        self.mlp_conv = XpuDFlashGroupedConv(
             **conv_args, prefix=maybe_prefix(prefix, "mlp_conv")
         )
 
@@ -310,14 +330,13 @@ class DFlash2BeamCandidateSelector(nn.Module):
     ) -> torch.Tensor:
         """Edge scores `[requests, steps, top_k (predecessor), top_k]`."""
         assert hidden_states.dtype == torch.bfloat16
-        return _score_edges(
+        return torch.ops.vllm.dflash2_score_edges(
             self.predecessor_codebook,
             self.successor_codebook,
             candidate_ids,
             unary_logits,
             self.hidden_projection(hidden_states),
             anchor_token_ids,
-            self.top_k,
         )
 
 

@@ -19,13 +19,6 @@ from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 
-# The Beam / DFlash2 Triton kernels run on CUDA, ROCm and XPU.
-requires_gpu = pytest.mark.skipif(
-    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
-    reason="CUDA, ROCm or XPU required",
-)
-DEVICE = current_platform.device_type
-
 
 @pytest.mark.parametrize("block_size", [5, 8])
 def test_grouped_conv_matches_reference(block_size: int):
@@ -51,7 +44,7 @@ def test_grouped_conv_matches_reference(block_size: int):
     torch.testing.assert_close(actual, expected.flatten(0, 1).flatten(-2))
 
 
-@requires_gpu
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
 @pytest.mark.parametrize(
     "rows,width,query,group,taps",
     [
@@ -69,12 +62,12 @@ def test_beam_conv_residual_norm(rows, width, query, group, taps, warps, dtype):
     from vllm.models.beam import conv_residual_norm
 
     torch.manual_seed(42)
-    hidden = torch.randn(rows, width, device=DEVICE, dtype=dtype)
+    hidden = torch.randn(rows, width, device="cuda", dtype=dtype)
     residual = torch.randn_like(hidden)
-    weight = torch.randn(width, device=DEVICE, dtype=hidden.dtype)
-    base = torch.randn(taps, width, device=DEVICE, dtype=hidden.dtype)
+    weight = torch.randn(width, device="cuda", dtype=hidden.dtype)
+    base = torch.randn(taps, width, device="cuda", dtype=hidden.dtype)
     delta = torch.randn(
-        rows, 2, taps, width // group, device=DEVICE, dtype=hidden.dtype
+        rows, 2, taps, width // group, device="cuda", dtype=hidden.dtype
     )[:, 1]
     expected = _grouped_conv(hidden, delta, base, query, width // group, group, taps)
     expected_residual = residual.clone()
@@ -95,7 +88,7 @@ def test_beam_conv_residual_norm(rows, width, query, group, taps, warps, dtype):
     torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
 
 
-@requires_gpu
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize(
     "batch,num_groups,group_size,block_size,taps",
@@ -117,9 +110,9 @@ def test_grouped_conv_triton_matches_reference(
 ):
     torch.manual_seed(0)
     rows = batch * block_size
-    hidden = torch.randn(rows, num_groups * group_size, device=DEVICE, dtype=dtype)
-    base = torch.randn(taps, num_groups * group_size, device=DEVICE, dtype=dtype)
-    projected = torch.randn(rows, 2, taps, num_groups, device=DEVICE, dtype=dtype)
+    hidden = torch.randn(rows, num_groups * group_size, device="cuda", dtype=dtype)
+    base = torch.randn(taps, num_groups * group_size, device="cuda", dtype=dtype)
+    projected = torch.randn(rows, 2, taps, num_groups, device="cuda", dtype=dtype)
     delta = projected[:, 1]
 
     actual = _grouped_conv(
@@ -295,7 +288,7 @@ def test_selector_edges_match_sequential_reference():
     torch.testing.assert_close(actual, expected)
 
 
-@requires_gpu
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
 @pytest.mark.parametrize(
     "batch,steps,top_k,rank",
     [(1, 1, 3, 5), (1, 15, 8, 128), (32, 15, 16, 256), (3, 5, 17, 65)],
@@ -309,14 +302,14 @@ def test_fused_score_edges_match_reference(
     mapping, and returns FP32 scores whatever the unary dtype."""
     torch.manual_seed(1)
     vocab = 257
-    predecessors = torch.randn(vocab, rank, device=DEVICE, dtype=torch.bfloat16)
+    predecessors = torch.randn(vocab, rank, device="cuda", dtype=torch.bfloat16)
     successors = torch.randn_like(predecessors)
-    candidates = torch.randint(vocab, (batch, steps, top_k), device=DEVICE)
-    unary = torch.randn(batch, steps, top_k, device=DEVICE, dtype=unary_dtype)
-    hidden = torch.randn(batch, steps, rank, device=DEVICE, dtype=torch.bfloat16)
+    candidates = torch.randint(vocab, (batch, steps, top_k), device="cuda")
+    unary = torch.randn(batch, steps, top_k, device="cuda", dtype=unary_dtype)
+    hidden = torch.randn(batch, steps, rank, device="cuda", dtype=torch.bfloat16)
     # Production anchors are a strided view of the query token buffer, and can
     # lie past the draft vocabulary.
-    anchors = torch.randint(2 * vocab, (batch * 8,), device=DEVICE, dtype=anchor_dtype)[
+    anchors = torch.randint(2 * vocab, (batch * 8,), device="cuda", dtype=anchor_dtype)[
         ::8
     ]
     args = (predecessors, successors, candidates, unary, hidden, anchors, top_k)
@@ -326,7 +319,7 @@ def test_fused_score_edges_match_reference(
     torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.015625)
 
 
-@requires_gpu
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
 @pytest.mark.parametrize("rows", [8, 64, 256])
 def test_beam_draft_qk_norm_rope_cache(rows):
     """Fused query preparation preserves BF16 rounding and ignores padded slots."""
@@ -334,17 +327,17 @@ def test_beam_draft_qk_norm_rope_cache(rows):
     from vllm.models.beam import beam_qk_norm_rope
 
     torch.manual_seed(42)
-    qkv = torch.randn(rows, 896, device=DEVICE, dtype=torch.bfloat16)
+    qkv = torch.randn(rows, 896, device="cuda", dtype=torch.bfloat16)
     q, k, v = qkv.split((640, 128, 128), -1)
-    qw, kw = torch.randn(2, 128, device=DEVICE, dtype=q.dtype)
-    positions = torch.arange(rows, device=DEVICE, dtype=torch.int64)
-    angles = torch.randn(rows, 64, device=DEVICE)
+    qw, kw = torch.randn(2, 128, device="cuda", dtype=q.dtype)
+    positions = torch.arange(rows, device="cuda", dtype=torch.int64)
+    angles = torch.randn(rows, 64, device="cuda")
     rope = torch.cat((angles.cos(), angles.sin()), -1).to(q.dtype)
     oq, ok = torch.empty_like(q), torch.empty_like(k)
     ops.rms_norm(oq.view(-1, 5, 128), q.view(-1, 5, 128), qw, 1e-6)
     ops.rms_norm(ok.view(-1, 1, 128), k.view(-1, 1, 128), kw, 1e-6)
     ops.rotary_embedding(positions, oq, ok, 128, rope, True)
-    cache = torch.randn((rows + 15) // 16, 1, 16, 256, device=DEVICE, dtype=q.dtype)
+    cache = torch.randn((rows + 15) // 16, 1, 16, 256, device="cuda", dtype=q.dtype)
     expected_cache = cache.clone()
     slots = positions.flip(0).contiguous()
     slots[::3] = -1

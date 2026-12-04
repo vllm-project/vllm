@@ -59,7 +59,7 @@ def _assert_boundary_close(actual, expected, *, relative_tolerance=1e-4):
             )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@requires_gpu
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("rows", [0, 1, 8, 128])
 @pytest.mark.parametrize("cap", [7.3, 30.0])
@@ -77,18 +77,26 @@ def test_softcap_rounds_into_original_logits_without_touching_padding(dtype, row
             dtype=dtype,
         )
     original = storage.clone()
-    expected = (torch.tanh(logits.float() / cap) * cap).to(dtype)
+    # An fp64 reference: the fp32 `torch.tanh` of each platform has its own
+    # last-place error. FP32 output within 4 ulp, BF16 within 1 (its rounding).
+    expected = torch.tanh(logits.double() / cap) * cap
+    rounded = expected.to(dtype)
+    magnitude = rounded.abs()
+    ulp = torch.nextafter(magnitude, magnitude.new_tensor(float("inf"))) - magnitude
     actual = beam_softcap_logits(logits, cap)
 
     assert actual is logits
     assert actual.dtype == dtype
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    assert torch.equal(actual.isnan(), expected.isnan())
+    error = (actual.double() - expected).abs()
+    bound = (4 if dtype == torch.float32 else 1) * ulp.double()
+    assert ((error <= bound) | expected.isnan()).all()
     torch.testing.assert_close(
         storage[:, 257:], original[:, 257:], rtol=0, atol=0, equal_nan=True
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@requires_gpu
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize(
     "rows,width", [(0, 2560), (1, 5120), (8, 2560), (33, 513), (2048, 2560)]
@@ -96,14 +104,12 @@ def test_softcap_rounds_into_original_logits_without_touching_padding(dtype, row
 @torch.inference_mode()
 def test_dense_activation_rounds_after_product(default_vllm_config, dtype, rows, width):
     """BF16 I/O must not round the SiLU result before multiplication."""
-    import vllm._custom_ops  # noqa: F401
     from vllm.models.beam import beam_silu_mul
 
     torch.manual_seed(42)
     x = torch.randn(rows, 2 * width, device=DEVICE, dtype=dtype) * 4
-    expected = torch.empty(rows, width, device=DEVICE, dtype=torch.float32)
-    if rows:
-        torch.ops._C.silu_and_mul(expected, x.float())
+    gate, up = x.float().chunk(2, -1)
+    expected = gate / (1 + torch.exp(-gate)) * up
     actual = beam_silu_mul(x)
     torch.testing.assert_close(
         actual,
@@ -264,11 +270,15 @@ def test_qk_norm_rope_keeps_norm_rounding_and_fp32_rotation(
 
 @requires_gpu
 @pytest.mark.parametrize("rows", [1, 8, 513, 2049])
+# 64: the XPU FLASH_ATTN page size.
+@pytest.mark.parametrize("block_size", [64, 128])
 @pytest.mark.parametrize("kv_heads", [1, 2])
 @pytest.mark.parametrize("nhd", [False, True])
 @pytest.mark.parametrize("rotary_dim,neox", [(128, True), (64, False), (0, True)])
 @torch.inference_mode()
-def test_qk_norm_rope_inserts_only_mapped_kv(rows, kv_heads, nhd, rotary_dim, neox):
+def test_qk_norm_rope_inserts_only_mapped_kv(
+    rows, block_size, kv_heads, nhd, rotary_dim, neox
+):
     """Cache insertion preserves Q/K and follows live slot mappings on replay."""
     from vllm.models.beam import beam_qk_norm_rope
 
@@ -280,13 +290,17 @@ def test_qk_norm_rope_inserts_only_mapped_kv(rows, kv_heads, nhd, rotary_dim, ne
     positions = torch.arange(rows, device=DEVICE)
     rope = torch.randn(rows, rotary_dim, device=DEVICE) if rotary_dim else None
     args = (q, k, weight, weight, 1e-6, positions, rope, 128, rotary_dim, neox)
-    pages = (rows + 127) // 128 + 1
-    shape = (pages, 128, kv_heads, 256) if nhd else (pages, kv_heads, 128, 256)
+    pages = (rows + block_size - 1) // block_size + 1
+    shape = (
+        (pages, block_size, kv_heads, 256)
+        if nhd
+        else (pages, kv_heads, block_size, 256)
+    )
     cache = torch.zeros(shape, device=DEVICE, dtype=q.dtype)
     if nhd:
         cache = cache.transpose(1, 2)
     live = max(1, rows - 1)
-    slots = torch.randperm(pages * 128, device=DEVICE)[:live].clone()
+    slots = torch.randperm(pages * block_size, device=DEVICE)[:live].clone()
     if live > 1:
         slots[-1] = -1
 
@@ -302,7 +316,7 @@ def test_qk_norm_rope_inserts_only_mapped_kv(rows, kv_heads, nhd, rotary_dim, ne
         actual = fused()
     # Mutate both data and metadata after capture, including a previously skipped slot.
     qkv.add_(0.125)
-    slots.copy_(torch.randperm(pages * 128, device=DEVICE)[:live])
+    slots.copy_(torch.randperm(pages * block_size, device=DEVICE)[:live])
     if live > 1:
         slots[0] = -1
     cache.zero_()
@@ -313,10 +327,11 @@ def test_qk_norm_rope_inserts_only_mapped_kv(rows, kv_heads, nhd, rotary_dim, ne
     valid = slots >= 0
     mapped = slots[valid]
     reference_cache = torch.zeros_like(cache)
-    reference_cache[mapped // 128, :, mapped % 128, :128] = expected[1][:live][
-        valid
-    ].reshape(-1, kv_heads, 128)
-    reference_cache[mapped // 128, :, mapped % 128, 128:] = v[:live][valid].reshape(
+    pages_of, offsets = mapped // block_size, mapped % block_size
+    reference_cache[pages_of, :, offsets, :128] = expected[1][:live][valid].reshape(
+        -1, kv_heads, 128
+    )
+    reference_cache[pages_of, :, offsets, 128:] = v[:live][valid].reshape(
         -1, kv_heads, 128
     )
     torch.testing.assert_close(cache, reference_cache, rtol=0, atol=0)

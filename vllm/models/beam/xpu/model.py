@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inference-only Beam model for Intel XPU.
 
-Intel XPU copy of `vllm/models/beam/amd/model.py` at 8d6dfa4a69.
+Intel XPU copy of `vllm/models/beam/amd/model.py`.
 """
 
 import math
