@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import sys
+from collections.abc import Callable
 from typing import Any
 
+import torch
 from torch import nn
 
 import vllm.envs as envs
-from vllm.config import CompilationMode, VllmConfig
+from vllm.config import CompilationMode, CUDAGraphMode, VllmConfig
+from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.models.common.ops.sequence_parallel import (
     is_sequence_parallel_active,
     sp_all_gather,
@@ -15,15 +17,14 @@ from vllm.models.common.ops.sequence_parallel import (
 from vllm.models.common.ops.sequence_parallel_linear import (
     BF16SPLinearKernel,
     SPLinearKernel,
-    init_sp_linear_kernel,
+    sp_linear_forward,
 )
 
 
 class XPUBF16SPLinearKernel(BF16SPLinearKernel):
-    # B60 TP4, Qwen3.5-27B: the fused all-gather wins from 512 tokens per
-    # rank, while the fused GEMM + reduce-scatter is slower at every size.
+    # Measured on B60 TP4, Qwen3.5-27B (CI runs on B70): the fused all-gather
+    # wins from 512 tokens per rank.
     all_gather_min_tokens = 512
-    reduce_scatter_min_tokens = sys.maxsize
 
 
 # Priority order: new quant formats add their kernels ahead of the generic one.
@@ -55,6 +56,42 @@ def _use_residual_sequence_parallel(vllm_config: VllmConfig) -> bool:
     )
 
 
+SPForward = Callable[..., Any]
+
+
+def _sp_gather_input_forward(
+    layer: nn.Module, sp_num_tokens: Callable[[], int | None]
+) -> SPForward:
+    """Gather the GDN input once for both input projections."""
+    layer_forward = layer.forward
+
+    def forward(hidden_states: torch.Tensor) -> torch.Tensor:
+        num_tokens = sp_num_tokens()
+        if num_tokens is not None:
+            hidden_states = sp_all_gather(hidden_states)[:num_tokens]
+        return layer_forward(hidden_states)
+
+    return forward
+
+
+def _sp_forward(layer: nn.Module, sp_num_tokens: Callable[[], int | None]) -> None:
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        QwenGatedDeltaNetAttention,
+    )
+
+    if "forward" in vars(layer):
+        raise ValueError(f"SP forward already installed for {type(layer).__name__}")
+
+    forward: SPForward
+    if isinstance(layer, (ColumnParallelLinear, RowParallelLinear)):
+        forward = sp_linear_forward(layer, sp_num_tokens, _SP_LINEAR_KERNELS)
+    elif isinstance(layer, QwenGatedDeltaNetAttention):
+        forward = _sp_gather_input_forward(layer, sp_num_tokens)
+    else:
+        raise TypeError(f"Unsupported SP layer: {type(layer).__name__}")
+    layer.forward = forward  # type: ignore[method-assign]
+
+
 class ResidualSPModelMixin:
     """Residual SP state for a dense Qwen3.5 decoder stack. Call
     `_init_residual_sp` after `make_layers`, and `_update_residual_sp` at the
@@ -68,40 +105,32 @@ class ResidualSPModelMixin:
         self.use_residual_sequence_parallel = _use_residual_sequence_parallel(
             vllm_config
         )
-        self.residual_sp_min_tokens = envs.VLLM_RESIDUAL_SP_MIN_TOKENS
+        compilation_config = vllm_config.compilation_config
+        # Graph capture and replay run at sizes up to the largest capture size;
+        # SP stays off there so captured graphs never see a sharded stream.
+        max_graph_tokens = (
+            compilation_config.max_cudagraph_capture_size or 0
+            if compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+            else 0
+        )
+        self.residual_sp_min_tokens = max(
+            envs.VLLM_RESIDUAL_SP_MIN_TOKENS, max_graph_tokens + 1
+        )
         # Token count of the in-flight forward while it runs residual SP.
         self.residual_sp_num_tokens: int | None = None
         if self.use_residual_sequence_parallel:
-            self._wrap_sp_linears()
+            self._install_residual_sp()
 
-    def _wrap_sp_linears(self) -> None:
-        """Wrap each layer's TP linears so the norms and residual adds between
-        them run on a token shard. A GDN layer's input feeds both
-        `in_proj_qkvz` and `in_proj_ba`, so a pre-hook on `linear_attn`
-        gathers it once instead of a wrapped linear."""
+    def _install_residual_sp(self) -> None:
+        """Install adapters at the boundaries of the sharded residual stream."""
         sp_num_tokens = lambda: self.residual_sp_num_tokens  # noqa: E731
         for layer in self.layers[self.start_layer : self.end_layer]:
             if layer.layer_type == "linear_attention":
-                layer.linear_attn.register_forward_pre_hook(
-                    self._gather_gdn_input, with_kwargs=True
-                )
-                attn_linears = [layer.linear_attn.out_proj]
+                attn_modules = [layer.linear_attn, layer.linear_attn.out_proj]
             else:
-                attn_linears = [layer.self_attn.qkv_proj, layer.self_attn.o_proj]
-            for linear in (*attn_linears, layer.mlp.gate_up_proj, layer.mlp.down_proj):
-                linear.forward = init_sp_linear_kernel(  # type: ignore[method-assign,assignment]
-                    linear, sp_num_tokens, _SP_LINEAR_KERNELS
-                )
-
-    def _gather_gdn_input(
-        self, module: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]
-    ) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
-        num_tokens = self.residual_sp_num_tokens
-        if num_tokens is None:
-            return None
-        assert not args, "GDN input must be passed as `hidden_states=`"
-        kwargs["hidden_states"] = sp_all_gather(kwargs["hidden_states"])[:num_tokens]
-        return args, kwargs
+                attn_modules = [layer.self_attn.qkv_proj, layer.self_attn.o_proj]
+            for module in (*attn_modules, layer.mlp.gate_up_proj, layer.mlp.down_proj):
+                _sp_forward(module, sp_num_tokens)
 
     def _update_residual_sp(self, num_tokens: int) -> None:
         """Decide whether this forward runs residual SP."""

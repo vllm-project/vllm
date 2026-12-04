@@ -12,6 +12,26 @@ from vllm.platforms import current_platform
 MODEL_ID = "vllm-project/Qwen3.5-0.8B-text-only"
 
 
+def _count_fused_all_gathers(model):
+    from vllm.models.common.ops import sequence_parallel_linear as sp_linear
+
+    fused = sp_linear.sp_all_gather_matmul
+    calls: list[int] = []
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return fused(*args, **kwargs)
+
+    counted.calls = calls  # type: ignore[attr-defined]
+    sp_linear.sp_all_gather_matmul = counted
+
+
+def _fused_all_gather_calls(model):
+    from vllm.models.common.ops import sequence_parallel_linear as sp_linear
+
+    return len(sp_linear.sp_all_gather_matmul.calls)  # type: ignore[attr-defined]
+
+
 @pytest.mark.skipif(
     not current_platform.is_xpu(), reason="Dense Qwen3.5 SP is XPU-only."
 )
@@ -30,6 +50,7 @@ def test_tp_sp_generation(vllm_runner, monkeypatch, num_gpus_available):
         "Summarize: " + "The quick brown fox jumps over the lazy dog. " * 260,
     ]
     outputs = []
+    fused_calls: list[int] = []
     for min_tokens in ("0", "1"):
         monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", min_tokens)
         with vllm_runner(
@@ -42,9 +63,14 @@ def test_tp_sp_generation(vllm_runner, monkeypatch, num_gpus_available):
             tensor_parallel_size=2,
             distributed_executor_backend="mp",
         ) as llm:
+            if min_tokens == "1":
+                llm.apply_model(_count_fused_all_gathers)
             outputs.append(
                 llm.generate_greedy_logprobs(prompts, max_tokens=8, num_logprobs=5)
             )
+            if min_tokens == "1":
+                fused_calls = llm.apply_model(_fused_all_gather_calls)
+    assert all(calls > 0 for calls in fused_calls), fused_calls
     check_logprobs_close(
         outputs_0_lst=outputs[0],
         outputs_1_lst=outputs[1],

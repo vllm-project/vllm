@@ -14,10 +14,8 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.models.common.ops.sequence_parallel import (
     can_sp_all_gather_matmul,
-    can_sp_matmul_reduce_scatter,
     sp_all_gather,
     sp_all_gather_matmul,
-    sp_matmul_reduce_scatter,
     sp_reduce_scatter,
 )
 
@@ -75,18 +73,11 @@ class BF16SPLinearKernel(SPLinearKernel):
     """Symmetric-memory fused comm+GEMM for unquantized linears."""
 
     all_gather_min_tokens: int | None = None
-    reduce_scatter_min_tokens: int | None = None
 
     @classmethod
     def can_implement(cls, layer: LinearBase) -> tuple[bool, str | None]:
         ok = type(layer.quant_method) is UnquantizedLinearMethod
         return ok, None if ok else "requires an unquantized linear"
-
-    def matmul_reduce_scatter(self, x: torch.Tensor) -> Any:
-        weight = self.layer.weight
-        if not can_sp_matmul_reduce_scatter(x, weight, self.reduce_scatter_min_tokens):
-            return super().matmul_reduce_scatter(x)
-        return self._finish(sp_matmul_reduce_scatter(x, weight), add_bias=True)
 
     def all_gather_matmul(self, x: torch.Tensor, num_tokens: int) -> Any:
         weight = self.layer.weight
@@ -103,7 +94,7 @@ DEFAULT_SP_LINEAR_KERNELS: tuple[type[SPLinearKernel], ...] = (
 )
 
 
-def init_sp_linear_kernel(
+def sp_linear_forward(
     linear: LinearBase,
     sp_num_tokens: Callable[[], int | None],
     kernels: tuple[type[SPLinearKernel], ...] = DEFAULT_SP_LINEAR_KERNELS,
