@@ -218,6 +218,8 @@ class LayerWeights:
     w_pre_s: torch.Tensor | None = None
     w_pp_s: torch.Tensor | None = None
     w_qkvg_s: torch.Tensor | None = None
+    # EP ring1: copies of rank r + 1's w13, w13s, w2, w2s (read by K3 only)
+    ring1: tuple[torch.Tensor, ...] | None = None
 
     @property
     def fp8(self) -> bool:
@@ -229,14 +231,48 @@ class LayerWeights:
 
         # HA (and K3): attention boundary, router and pre-expert projection;
         # HM: the local experts; HB: post-expert projection, FFN boundary and
-        # the next QKV. Without EPLB replicas, the replica arguments are the
-        # own experts.
+        # the next QKV. Without ring1 copies, the replica arguments are the own
+        # experts.
         self.ha = ptrs("w_o alpha_a beta_a w_pffn w_r bias w_pre w_pren")
         self.hm = ptrs("w13 w13s w2 w2s w_post")
         self.hb = ptrs("w_pp w_pff alpha beta w_in w_qkvg")
         self.replicas = ptrs("w13 w13s w2 w2s w13")
+        if self.ring1 is not None:
+            rep = tuple(t.data_ptr() for t in self.ring1)
+            self.replicas = (*rep, rep[0])
         # The row scales (read by fp8 builds only).
         self.scales = ptrs("w_pre_s w_pp_s w_qkvg_s") if self.fp8 else (0, 0, 0)
+
+
+def ring1_exchange(
+    weights: dict[int, LayerWeights],
+    group: Any,
+    prev: dict[int, LayerWeights] | None = None,
+) -> dict[int, LayerWeights]:
+    """Give every layer's weights a copy of rank r + 1's experts (w13, w13s, w2,
+    w2s in the kernel layout). A refresh receives into `prev`'s copies. Collective
+    over the TP `GroupCoordinator` (send to r - 1, receive from r + 1)."""
+    import torch.distributed as dist
+
+    w, me = group.world_size, group.rank_in_group
+    src, dst = group.ranks[(me + 1) % w], group.ranks[(me - 1) % w]
+    out = {}
+    for i, lw in weights.items():
+        own = [lw.w13, lw.w13s, lw.w2, lw.w2s]
+        old = prev[i].ring1 if prev is not None and i in prev else None
+        if old is not None and [t.shape for t in old] == [t.shape for t in own]:
+            rep = list(old)
+        else:
+            rep = [torch.empty_like(t) for t in own]
+        ops = [
+            dist.P2POp(dist.isend, t.contiguous(), dst, group.device_group) for t in own
+        ]
+        ops += [dist.P2POp(dist.irecv, t, src, group.device_group) for t in rep]
+        for req in dist.batch_isend_irecv(ops):
+            req.wait()
+        out[i] = dataclasses.replace(lw, ring1=tuple(rep))
+    torch.accelerator.synchronize()
+    return out
 
 
 def effective_norm_weight(norm: nn.Module) -> torch.Tensor:
@@ -755,6 +791,7 @@ class _K3Bucket(_Bucket):
         fused_kinds: Sequence[tuple[bool, str]] = (),
         fp8: bool = False,
         kv_fp8: bool = False,
+        ring1: int = 0,
     ) -> None:
         w = dims.world_size
         super().__init__(k3, k3.peer_layout(rows, w)[1], dims, device, group, health)
@@ -762,7 +799,13 @@ class _K3Bucket(_Bucket):
         def build(next_rope: bool, attn: str = ""):
             return k3.build(
                 k3.build_vllm(
-                    S=rows, W=w, next_rope=next_rope, attn=attn, fp8=fp8, kv_fp8=kv_fp8
+                    S=rows,
+                    W=w,
+                    next_rope=next_rope,
+                    attn=attn,
+                    fp8=fp8,
+                    kv_fp8=kv_fp8,
+                    ring1=ring1,
                 )
             )
 
@@ -976,11 +1019,14 @@ class MuseSparkMono:
         buckets: Sequence[int],
         fused_attention: dict[int, str],
         kv_fp8: bool = False,
+        ring1_group: Any = None,
     ) -> None:
         self.rank = rank
         self.dims = dims
         self.fp8 = dense_fp8(model)
         self.kv_fp8 = kv_fp8
+        # the TP GroupCoordinator when K3 runs EP ring1 (rank r + 1's experts)
+        self.ring1_group = ring1_group
         self.refresh_weights(model)
         self.health = HealthWords(
             "Muse Spark monokernel",
@@ -1016,6 +1062,7 @@ class MuseSparkMono:
                     k3_kinds,
                     self.fp8,
                     kv_fp8,
+                    int(ring1_group is not None),
                 )
             else:
                 self.buckets[b] = _K5Bucket(
@@ -1038,7 +1085,8 @@ class MuseSparkMono:
         self._sync_next_poll = True
 
     def refresh_weights(self, model: nn.Module) -> None:
-        """Re-take the views, e.g. after a weight reload replaced parameters."""
+        """Re-take the views, e.g. after a weight reload replaced parameters (and
+        with EP ring1, re-receive rank r + 1's experts)."""
         weights = {
             i: collect_layer_weights(model.layers, i, self.rank, self.dims)
             for i in range(FIRST_LAYER, LAST_LAYER + 1)
@@ -1047,6 +1095,18 @@ class MuseSparkMono:
             raise RuntimeError(
                 "Muse Spark monokernel: a reload changed the qkv / pooler / "
                 "unpooler weight dtype (the builds read one dtype on every layer)"
+            )
+        if self.ring1_group is not None:
+            before = torch.accelerator.memory_allocated()
+            weights = ring1_exchange(
+                weights, self.ring1_group, getattr(self, "weights", None)
+            )
+            logger.info(
+                "Muse Spark monokernel EP ring1: rank %d holds rank %d's experts "
+                "(+%.2f GiB)",
+                self.rank,
+                (self.rank + 1) % self.dims.world_size,
+                (torch.accelerator.memory_allocated() - before) / 2**30,
             )
         self.weights = weights
 
