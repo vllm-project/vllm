@@ -520,6 +520,24 @@ class GptOssModel(nn.Module, EagleModelMixin):
                 "gpt-oss does not support online expert quantization with "
                 "VLLM_RELOAD_MODE=direct"
             )
+        from vllm.model_executor.layers.quantization.online.mxfp4 import (
+            Mxfp4OnlineMoEMethod,
+        )
+        from vllm.model_executor.layers.quantization.online.nvfp4 import (
+            Nvfp4OnlineMoEMethod,
+        )
+
+        # measured: perplexity 29 (MXFP4) and 145 (NVFP4) vs 2.6 in BF16
+        fp4 = (Mxfp4OnlineMoEMethod, Nvfp4OnlineMoEMethod)
+        if any(
+            isinstance(m, GptOssRoutedExperts) and isinstance(m.quant_method, fp4)
+            for m in self.modules()
+        ):
+            raise NotImplementedError(
+                "gpt-oss serves wrong outputs with online mxfp4 or nvfp4 expert "
+                "quantization; use the MXFP4 checkpoint (openai/gpt-oss-20b) or "
+                "online fp8_per_tensor"
+            )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"], self.config.hidden_size
         )
