@@ -116,10 +116,6 @@ class PclbTopology:
     def num_physical(self) -> int:
         return self.ep_size * self.physical_slots_per_rank
 
-    @property
-    def num_replica_slots(self) -> int:
-        return self.ep_size * self.replica_slots_per_rank
-
     def home_slot(self, expert: int) -> int:
         if not 0 <= expert < self.num_experts:
             raise ValueError(f"Expert {expert} is outside [0, {self.num_experts}).")
@@ -146,8 +142,6 @@ class BoardLayout:
     dir_offset: int
     dp_hist_offset: int
     dp_epoch_offset: int
-    reserved_offset: int
-    reserved_words: int
 
 
 def board_layout(
@@ -157,8 +151,7 @@ def board_layout(
 ) -> BoardLayout:
     """Compute board word offsets matching `csrc/moe/pclb`."""
     layer_expert_words = num_layers * num_experts
-    reserved_words = 4 * layer_expert_words
-    done_offset = BOARD_HEADER_WORDS + reserved_words
+    done_offset = BOARD_HEADER_WORDS + 4 * layer_expert_words
     dir_offset = (done_offset + num_layers + 1) & ~1
     dir_words = 2 * num_layers * replica_slots_per_rank * 2
     dp_hist_offset = (dir_offset + dir_words + 3) & ~3
@@ -168,8 +161,6 @@ def board_layout(
         dir_offset=dir_offset,
         dp_hist_offset=dp_hist_offset,
         dp_epoch_offset=dp_epoch_offset,
-        reserved_offset=BOARD_HEADER_WORDS,
-        reserved_words=reserved_words,
     )
 
 

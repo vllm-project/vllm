@@ -136,8 +136,11 @@ class SymmetricBoard:
         local.zero_()
         self._handle = symm_mem.rendezvous(local, group.device_group)
         self.local = local
-        self.ptrs = _peer_ptrs(self._handle, local, group.rank_in_group)
-        self.ptrs_tensor = torch.tensor(self.ptrs, dtype=torch.int64, device=device)
+        self.ptrs_tensor = torch.tensor(
+            _peer_ptrs(self._handle, local, group.rank_in_group),
+            dtype=torch.int64,
+            device=device,
+        )
 
 
 @dataclass
@@ -147,22 +150,7 @@ class PeerExpertWeights:
     mirror_ptrs: torch.Tensor
     dst_ptrs: torch.Tensor
     slot_nbytes: torch.Tensor
-    num_tensors: int
     _handles: list[Any] = field(default_factory=list, repr=False)
-
-
-def pad_peer_expert_weights(
-    peer_weights: PeerExpertWeights, num_layers: int
-) -> PeerExpertWeights:
-    """Zero-pad pointer tables of leading balanced layers up to `num_layers`."""
-    padding = (0, 0, 0, 0, 0, num_layers - peer_weights.mirror_ptrs.shape[0])
-    return PeerExpertWeights(
-        mirror_ptrs=torch.nn.functional.pad(peer_weights.mirror_ptrs, padding),
-        dst_ptrs=torch.nn.functional.pad(peer_weights.dst_ptrs, padding),
-        slot_nbytes=peer_weights.slot_nbytes,
-        num_tensors=peer_weights.num_tensors,
-        _handles=peer_weights._handles,
-    )
 
 
 class _SlabLayout(NamedTuple):
@@ -243,6 +231,7 @@ def migrate_expert_weights(
     experts_per_rank: int,
     group: GroupCoordinator,
     device: torch.device,
+    num_table_rows: int | None = None,
 ) -> PeerExpertWeights:
     """Move expert weights in place into per-layer symmetric-memory slabs."""
     import torch.distributed._symmetric_memory as symm_mem
@@ -351,10 +340,15 @@ def migrate_expert_weights(
             freed_bytes / 2**30,
             total_bytes / 2**30,
         )
+    mirror_t = torch.tensor(mirror_ptrs, dtype=torch.int64, device=device)
+    dst_t = torch.tensor(dst_ptrs, dtype=torch.int64, device=device)
+    if num_table_rows is not None and num_table_rows > num_layers:
+        pad = (0, 0, 0, 0, 0, num_table_rows - num_layers)
+        mirror_t = torch.nn.functional.pad(mirror_t, pad)
+        dst_t = torch.nn.functional.pad(dst_t, pad)
     return PeerExpertWeights(
-        mirror_ptrs=torch.tensor(mirror_ptrs, dtype=torch.int64, device=device),
-        dst_ptrs=torch.tensor(dst_ptrs, dtype=torch.int64, device=device),
+        mirror_ptrs=mirror_t,
+        dst_ptrs=dst_t,
         slot_nbytes=torch.tensor(slot_nbytes, dtype=torch.int64, device=device),
-        num_tensors=num_tensors,
         _handles=handles,
     )

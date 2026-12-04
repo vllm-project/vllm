@@ -5,12 +5,9 @@
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal
 
-from vllm.distributed.eplb.pclb.layout import PCLB_REPLICA_SLOTS_PER_RANK
-
 if TYPE_CHECKING:
     from vllm.config.parallel import PCLBConfig
 
-_EP_SIZE: Final = 8
 _MAX_PULL_TASKS: Final = 256
 
 
@@ -19,9 +16,7 @@ class PclbSettings:
     """Resolved per-rank PCLB settings."""
 
     mode: Literal["tp", "dp"]
-    ep_size: int
     ep_rank: int
-    num_layers: int
     active_layers: int
     prefill_min_tokens: int
     planner_block_m: int
@@ -48,14 +43,9 @@ def resolve_pclb_settings(
     ep_rank: int,
     data_parallel_size: int,
     num_layers: int,
-    replica_slots_per_rank: int = PCLB_REPLICA_SLOTS_PER_RANK,
+    replica_slots_per_rank: int,
 ) -> PclbSettings:
     """Resolve `EPLBConfig.pclb` into per-rank runtime settings."""
-    if ep_size != _EP_SIZE:
-        raise ValueError(
-            f"The PCLB kernels are built for {_EP_SIZE} EP ranks, got "
-            f"ep_size={ep_size}."
-        )
     if not 0 <= ep_rank < ep_size:
         raise ValueError(f"EP rank {ep_rank} is outside [0, {ep_size}).")
     if num_layers < 1:
@@ -68,17 +58,15 @@ def resolve_pclb_settings(
             f"got {active_layers}; set eplb_config.pclb.max_balanced_layers."
         )
     tp = data_parallel_size == 1
-    swap_cost = pclb.swap_cost
-    if swap_cost is None:
-        swap_cost = 320 if tp else 256
-    forecast_decay = pclb.forecast_decay
-    if forecast_decay is None:
-        forecast_decay = 0.88 if tp else 0.80
+    swap_cost = pclb.swap_cost if pclb.swap_cost is not None else (320 if tp else 256)
+    forecast_decay = (
+        pclb.forecast_decay
+        if pclb.forecast_decay is not None
+        else (0.88 if tp else 0.80)
+    )
     return PclbSettings(
         mode="tp" if tp else "dp",
-        ep_size=ep_size,
         ep_rank=ep_rank,
-        num_layers=num_layers,
         active_layers=active_layers,
         prefill_min_tokens=pclb_prefill_min_tokens(data_parallel_size),
         planner_block_m=128 if tp else 16,

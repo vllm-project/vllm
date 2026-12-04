@@ -11,7 +11,6 @@ from vllm.config import CUDAGraphMode
 from vllm.distributed.eplb.pclb import ops
 from vllm.distributed.eplb.pclb.layout import (
     EPOCH_MASK,
-    PCLB_SUPPORTED_SLOTS_PER_RANK,
     PclbTopology,
     board_layout,
     router_workspace_numel,
@@ -20,7 +19,6 @@ from vllm.distributed.eplb.pclb.peer_memory import (
     SymmetricBoard,
     collect_storage_aliases,
     migrate_expert_weights,
-    pad_peer_expert_weights,
     slot_bytes_view,
 )
 from vllm.distributed.eplb.pclb.settings import resolve_pclb_settings
@@ -78,8 +76,6 @@ def _check_layers(layers: list[Any]) -> int:
 
 def _check_topology(topology: PclbTopology, top_k: int, tp: bool) -> None:
     num_experts = topology.num_experts
-    if num_experts % 32:
-        raise ValueError(f"PCLB requires num_experts % 32 == 0, got {num_experts}.")
     if top_k % 2:
         raise ValueError(f"PCLB requires even top-k, got {top_k}.")
     if not ops.pclb_ops_available():
@@ -132,11 +128,12 @@ class PclbRuntime:
         ep_size = ep_group.world_size
         experts_per_rank = model.num_logical_experts // ep_size
         replica_slots_per_rank = model.num_local_physical_experts - experts_per_rank
-        if replica_slots_per_rank not in PCLB_SUPPORTED_SLOTS_PER_RANK:
-            raise ValueError(
-                "PCLB requires 1 or 2 redundant experts per EP rank, "
-                f"got {replica_slots_per_rank}."
-            )
+        topology = PclbTopology(
+            ep_size=ep_size,
+            num_experts=model.num_logical_experts,
+            num_layers=len(layers),
+            replica_slots_per_rank=replica_slots_per_rank,
+        )
         settings = resolve_pclb_settings(
             parallel_config.eplb_config.pclb,
             ep_size=ep_size,
@@ -146,12 +143,6 @@ class PclbRuntime:
             replica_slots_per_rank=replica_slots_per_rank,
         )
         top_k = _check_layers(layers)
-        topology = PclbTopology(
-            ep_size=settings.ep_size,
-            num_experts=model.num_logical_experts,
-            num_layers=len(layers),
-            replica_slots_per_rank=replica_slots_per_rank,
-        )
         _check_topology(topology, top_k, tp=settings.mode == "tp")
 
         self.settings = settings
@@ -166,16 +157,14 @@ class PclbRuntime:
         weights = [list(layer.get_expert_weights()) for layer in layers]
         _check_slot_sizes(layers, weights, topology.physical_slots_per_rank)
         balanced_weights = weights[: settings.active_layers]
-        self.peer_weights = pad_peer_expert_weights(
-            migrate_expert_weights(
-                balanced_weights,
-                collect_storage_aliases(balanced_weights, [model]),
-                routed_slots=topology.physical_slots_per_rank,
-                experts_per_rank=topology.experts_per_rank,
-                group=ep_group,
-                device=device,
-            ),
-            topology.num_layers,
+        self.peer_weights = migrate_expert_weights(
+            balanced_weights,
+            collect_storage_aliases(balanced_weights, [model]),
+            routed_slots=topology.physical_slots_per_rank,
+            experts_per_rank=topology.experts_per_rank,
+            group=ep_group,
+            device=device,
+            num_table_rows=topology.num_layers,
         )
         del weights, balanced_weights
         self.board = SymmetricBoard(self.board_layout.num_words, device, ep_group)
@@ -251,7 +240,6 @@ class PclbRuntime:
         )
         self.plan = torch.zeros((num_layers, 8), dtype=_INT32, device=device)
         self.stats = torch.zeros(8, dtype=_INT32, device=device)
-        self.scratch = torch.zeros(num_layers, dtype=_INT32, device=device)
         self.workspace = torch.zeros(
             router_workspace_numel(num_experts, topology.ep_size),
             dtype=_INT32,
@@ -369,9 +357,9 @@ class PclbRuntime:
             )
         return topk_ids
 
-    def after_experts(self, layer: int) -> None:
+    def after_experts(self) -> None:
         """Launch async end-of-step planner and NVLink pull after the last layer."""
-        if layer != self._last_layer or not self._step_active:
+        if not self._step_active:
             return
         copy = self.copy_stream
         self._post_event.record(self.main_stream)
@@ -386,7 +374,6 @@ class PclbRuntime:
                 self.cur_all,
                 self.plan,
                 self.stats,
-                self.scratch,
                 self._dir,
                 peer_weights.mirror_ptrs,
                 peer_weights.dst_ptrs,
@@ -426,4 +413,4 @@ class PclbLayer:
 
     def after_experts(self) -> None:
         if self._layer == self._runtime._last_layer:
-            self._runtime.after_experts(self._layer)
+            self._runtime.after_experts()
