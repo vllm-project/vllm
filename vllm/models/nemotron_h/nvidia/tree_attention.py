@@ -69,6 +69,10 @@ class TreeVerifyFlashInferImpl(FlashInferImpl):
             "no sliding window": self.window_left == -1,
             "no attention sinks": self.sinks is None,
             "no decode context parallelism": self.dcp_world_size == 1,
+            # A tree step extends the trtllm-gen decode call; CAKE replaces it.
+            "the trtllm-gen FlashInfer kernels (not --attention-backend CAKE)": (
+                self._paged_backend == "trtllm-gen"
+            ),
         }
         if unmet := [name for name, met in requirements.items() if not met]:
             raise ValueError(f"tree verification requires {'; '.join(unmet)}")
