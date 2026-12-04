@@ -758,12 +758,15 @@ async fn partial_hub_cache_handles_files_the_hub_fails_to_serve() {
 }
 
 #[tokio::test]
-async fn partial_hub_cache_loads_when_the_hub_is_unreachable() {
+async fn partial_hub_cache_with_an_unreachable_hub() {
     if hub_child().await {
         return;
     }
-    let dir = tempdir().unwrap();
-    let repo_cache = hub_cache(dir.path(), &["tokenizer.json", "config.json"]);
+    // The cache holds the tokenizer in one case and only the config in the other.
+    let full = tempdir().unwrap();
+    let repo_cache = hub_cache(full.path(), &["tokenizer.json", "config.json"]);
+    let config_only = tempdir().unwrap();
+    hub_cache(config_only.path(), &["config.json"]);
     // A Hub that refuses connections, and one that accepts them (the kernel completes
     // the handshake) but never responds.
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -771,16 +774,68 @@ async fn partial_hub_cache_loads_when_the_hub_is_unreachable() {
         "http://127.0.0.1:1".to_string(),
         format!("http://{}", silent.local_addr().unwrap()),
     ] {
-        let resolved = run_child(
-            "partial_hub_cache_loads_when_the_hub_is_unreachable",
-            dir.path(),
-            &endpoint,
-            &[("HF_HUB_ETAG_TIMEOUT", "1")],
+        let resolve = |dir: &Path| {
+            run_child(
+                "partial_hub_cache_with_an_unreachable_hub",
+                dir,
+                &endpoint,
+                &[("HF_HUB_ETAG_TIMEOUT", "1")],
+            )
+        };
+        // The cached snapshot stands in for the Hub.
+        assert_eq!(
+            resolve(full.path()),
+            "tokenizer: tokenizer.json\nconfig: config.json\n"
         );
-        assert_eq!(resolved, "tokenizer: tokenizer.json\nconfig: config.json\n");
+        // A missing tokenizer is blamed on the Hub, not on the repo.
+        let resolved = resolve(config_only.path());
+        assert!(
+            resolved.starts_with(
+                "error: tokenizer error: model 'test/model' does not expose a supported \
+                 tokenizer file (tokenizer.json, tiktoken.model, or *.tiktoken) in its cached \
+                 snapshot, and listing it on the Hub failed: "
+            ),
+            "{resolved}"
+        );
     }
     // Nothing proved the files absent, so no `.no_exist` marker was written.
     assert!(!repo_cache.join(".no_exist").exists());
+}
+
+#[tokio::test]
+async fn partial_hub_cache_waits_while_another_process_downloads_a_file() {
+    if hub_child().await {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let repo_cache = hub_cache(dir.path(), &["tokenizer.json", "config.json"]);
+    let hub = MockHub::serve(
+        &["config.json", "generation_config.json", "tokenizer.json"],
+        &[],
+    );
+    // Hold the lock hf-hub takes on the blob of `generation_config.json` (the mock Hub
+    // uses the file name as its etag) for longer than hf-hub's 5 s of lock attempts, as
+    // another process downloading it would.
+    fs::create_dir_all(repo_cache.join("blobs")).unwrap();
+    let lock = fs::File::create(repo_cache.join("blobs/generation_config.lock")).unwrap();
+    lock.lock().unwrap();
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(6));
+        drop(lock);
+    });
+
+    expect![[r#"
+        tokenizer: tokenizer.json
+        config: config.json
+        generation_config: generation_config.json
+    "#]]
+    .assert_eq(&run_child(
+        "partial_hub_cache_waits_while_another_process_downloads_a_file",
+        dir.path(),
+        &hub.endpoint,
+        &[],
+    ));
+    holder.join().unwrap();
 }
 
 #[tokio::test]

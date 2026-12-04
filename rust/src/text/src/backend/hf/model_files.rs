@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use hf_hub::api::tokio::{Api, ApiBuilder, ApiRepo, Progress};
+use hf_hub::api::tokio::{Api, ApiBuilder, ApiError, ApiRepo, Progress};
 use hf_hub::{Cache, Repo, RepoType};
 use serde::Serialize;
 use thiserror_ext::AsReport as _;
@@ -181,9 +181,12 @@ impl ResolvedModelFiles {
             && let Some(source) = hf_config
         {
             return Err(Error::Tokenizer(format!(
-                "config source '{}' at revision '{}' does not contain config.json",
+                "config source '{}' at revision '{}' does not contain config.json{}",
                 source.id,
                 source.revision.as_deref().unwrap_or("main"),
+                config_files.listing_failure().map_or_else(String::new, |error| format!(
+                    " in its cached snapshot, and listing it on the Hub failed: {error}"
+                )),
             )));
         }
 
@@ -274,9 +277,9 @@ struct HubFiles {
     /// `HF_HUB_OFFLINE`: files missing from the snapshot are absent.
     offline: bool,
     hf_token: Option<HfToken>,
-    /// Fetched at most once, on the first file the cache cannot answer. `None`
-    /// when listing failed and the cached snapshot stands in for it.
-    listing: OnceCell<Option<RepoListing>>,
+    /// Fetched at most once, on the first file the cache cannot answer. The failure,
+    /// as a report, when listing failed and the cached snapshot stands in for it.
+    listing: OnceCell<std::result::Result<RepoListing, String>>,
 }
 
 /// The files of a Hub repo at one commit.
@@ -362,6 +365,15 @@ impl SourceFiles {
         }
     }
 
+    /// Why listing the Hub failed when the cached snapshot stood in for it, so files
+    /// the snapshot lacks were treated as absent.
+    fn listing_failure(&self) -> Option<&str> {
+        match self {
+            Self::Dir(_) => None,
+            Self::Hub(hub) => hub.listing_error(),
+        }
+    }
+
     /// Return whether this source provides `required`.
     async fn contains(&self, required: RequiredFile) -> Result<bool> {
         Ok(match required {
@@ -414,8 +426,14 @@ impl SourceFiles {
                 ),
                 Self::Hub(hub) => format!(
                     "model '{}' does not expose a supported tokenizer file \
-                     (tokenizer.json, tiktoken.model, or *.tiktoken) on Hugging Face",
-                    hub.model_id
+                     (tokenizer.json, tiktoken.model, or *.tiktoken) {}",
+                    hub.model_id,
+                    hub.listing_error().map_or_else(
+                        || "on Hugging Face".to_string(),
+                        |error| format!(
+                            "in its cached snapshot, and listing it on the Hub failed: {error}"
+                        ),
+                    ),
                 ),
             }));
         };
@@ -501,7 +519,7 @@ impl HubFiles {
         // needed it anyway; otherwise trust the scan rather than query the Hub on every
         // load for a file most repos lack.
         let listing = match &self.snapshot {
-            Some(_) => self.listing.get().and_then(Option::as_ref),
+            Some(_) => self.listing.get().and_then(|listing| listing.as_ref().ok()),
             None => self.listing().await?,
         };
         let filename = match listing {
@@ -549,7 +567,7 @@ impl HubFiles {
                             self.model_id,
                             error.as_report()
                         );
-                        return Ok(None);
+                        return Ok(Err(error.to_report_string()));
                     }
                     Err(error) => {
                         return Err(Error::Tokenizer(format!(
@@ -559,18 +577,49 @@ impl HubFiles {
                         )));
                     }
                 };
-                Ok(Some(RepoListing {
+                Ok(Ok(RepoListing {
                     repo,
                     commit: info.sha,
                     siblings: info.siblings.into_iter().map(|sibling| sibling.rfilename).collect(),
                 }))
             })
             .await
-            .map(Option::as_ref)
+            .map(|listing| listing.as_ref().ok())
+    }
+
+    /// Why the repo listing failed, when the cached snapshot stood in for it.
+    fn listing_error(&self) -> Option<&str> {
+        self.listing.get()?.as_ref().err().map(String::as_str)
     }
 
     /// Download `filename`, which `listing` holds, at the listed commit.
+    ///
+    /// While another process downloads the same file, hf-hub gives up on its lock after
+    /// 5 s. Like `huggingface_hub`, keep waiting instead: the lock is released once that
+    /// process finishes or dies.
     async fn download(&self, listing: &RepoListing, filename: &str) -> anyhow::Result<PathBuf> {
+        loop {
+            match self.download_once(listing, filename).await {
+                Err(error)
+                    if matches!(error.downcast_ref(), Some(ApiError::LockAcquisition(_))) =>
+                {
+                    warn!(
+                        "another process is downloading '{filename}' for model '{}', waiting \
+                         for it: {}",
+                        self.model_id,
+                        error.as_report()
+                    );
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn download_once(
+        &self,
+        listing: &RepoListing,
+        filename: &str,
+    ) -> anyhow::Result<PathBuf> {
         if self.snapshot.is_none() {
             return Ok(listing.repo.get(filename).await?);
         }
