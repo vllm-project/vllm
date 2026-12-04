@@ -7,9 +7,15 @@ import pytest
 
 from tests.evals.gsm8k.gsm8k_eval import evaluate_gsm8k_offline
 from tests.utils import single_gpu_only
+from vllm import SamplingParams
 from vllm.config import CompilationConfig
+from vllm.platforms import current_platform
 
-from ...utils import compute_acceptance_len
+from ...utils import (
+    assert_request_outputs_match,
+    compute_acceptance_len,
+    get_test_prompts,
+)
 from ..utils import run_acceptance_length_eval
 
 
@@ -187,4 +193,56 @@ def test_dflash_correctness(
         assert acceptance_len >= config.expected_acceptance_len, (
             f"{context}: acceptance_len {acceptance_len:.3f} is below "
             f"{config.expected_acceptance_len:.3f}; accuracy={accuracy:.3f}"
+        )
+
+
+@single_gpu_only
+def test_dflash2_draft_lm_head_quantization(
+    sampling_config: SamplingParams,
+    vllm_runner,
+):
+    """A quantized draft copy of the shared lm_head only changes drafting:
+    greedy outputs match stock DFlash2 and acceptance stays within 10%."""
+    config = QWEN3_5_4B_DFLASH2
+    prompts = get_test_prompts(mm_enabled=False)
+    results = {}
+    # NVFP4 needs a CUDA W4A16 kernel.
+    quants = (None, "fp8", "nvfp4") if current_platform.is_cuda() else (None, "fp8")
+    for quant in quants:
+        with vllm_runner(
+            config.model,
+            block_size=None,
+            enable_chunked_prefill=None,
+            max_model_len=2048,
+            gpu_memory_utilization=0.8,
+            language_model_only=config.language_model_only,
+            speculative_config={
+                "method": "dflash",
+                "model": config.draft_model,
+                "num_speculative_tokens": config.num_speculative_tokens,
+                "draft_lm_head_quantization": quant,
+                "attention_backend": "FLASHINFER",
+            },
+            attention_config={"backend": "FLASHINFER"},
+            disable_log_stats=False,
+        ) as runner:
+            outputs = runner.llm.chat(
+                prompts,
+                sampling_config,
+                chat_template_kwargs=config.chat_template_kwargs,
+            )
+            results[quant] = (outputs, compute_acceptance_len(runner.llm.get_metrics()))
+
+    ref_outputs, ref_al = results.pop(None)
+    for quant, (outputs, al) in results.items():
+        assert_request_outputs_match(
+            ref_outputs,
+            outputs,
+            # Not bit-exact: a different acceptance length changes the target's
+            # verify batch shapes, which can flip a near-tied greedy token.
+            required_matches=int(0.8 * len(ref_outputs)) + 1,
+            context=f"draft_lm_head_quantization={quant}",
+        )
+        assert al >= 0.9 * ref_al, (
+            f"{quant}: acceptance length {al:.3f} vs {ref_al:.3f}"
         )
