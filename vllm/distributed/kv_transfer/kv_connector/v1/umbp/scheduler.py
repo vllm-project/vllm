@@ -1312,7 +1312,9 @@ class UMBPStoreConnectorScheduler:
             block_ids: tuple[list[int], ...] | None = None
             for group_id in self.kv_cache_config.prefix_cacheable_group_ids:
                 group = self.kv_cache_config.kv_cache_groups[group_id]
-                if not issubclass(group.manager_cls, FullAttentionManager):
+                if not issubclass(
+                    group.manager_cls, (FullAttentionManager, SlidingWindowManager)
+                ):
                     continue
                 block_size = self.group_block_sizes[group_id]
                 for boundary in boundaries:
@@ -1616,16 +1618,44 @@ class UMBPStoreConnectorScheduler:
                 num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
             )
         )
-        mask = group.manager_cls.reachable_block_mask(
-            start_block=indices.start,
-            end_block=indices.stop,
-            alignment_tokens=self.block_size,
-            block_size=group.block_size,
-            manager_config=group.manager_config,
-            retention_interval=self._retention_interval,
-            reachable_boundaries=reachable_boundaries,
-            dcp_world_size=self._dcp_size,
-        )
+        shared_boundary = getattr(request, "shared_prefix_boundary", 0)
+        if shared_boundary:
+            reachable_boundaries = (*reachable_boundaries, shared_boundary)
+        # Fine-grained restore needs the full SWA pages before its partial tail.
+        alignment_tokens = self.block_size
+        if (
+            self._lookup_coordinator is not None
+            and self._lookup_coordinator.enable_partial_hash_hits
+        ):
+            alignment_tokens = self.hash_block_size
+        if (
+            alignment_tokens == self.hash_block_size
+            and self._lookup_coordinator is not None
+            and issubclass(group.manager_cls, SlidingWindowManager)
+        ):
+            # Use the lookup manager's fine-grained retention policy. The
+            # class-level mask falls back to dense at sub-block alignment.
+            group_index = self.kv_cache_config.prefix_cacheable_group_ids.index(
+                group_id
+            )
+            manager = self._lookup_coordinator.single_type_managers[group_index]
+            mask = manager._retained_block_mask(
+                indices.start,
+                indices.stop,
+                self._retention_interval,
+                reachable_boundaries,
+            )
+        else:
+            mask = group.manager_cls.reachable_block_mask(
+                start_block=indices.start,
+                end_block=indices.stop,
+                alignment_tokens=alignment_tokens,
+                block_size=group.block_size,
+                manager_config=group.manager_config,
+                retention_interval=self._retention_interval,
+                reachable_boundaries=reachable_boundaries,
+                dcp_world_size=self._dcp_size if group.dcp_sharded else 1,
+            )
         if mask is not None and len(mask) != len(indices):
             raise RuntimeError(
                 f"UMBP store mask for group {group_id} returned {len(mask)} "
@@ -1778,13 +1808,13 @@ class UMBPStoreConnectorScheduler:
         }
         if not sources.keys() <= prefix_groups:
             return False
-        # Core hands off Mamba state pages. Include the matching FA tail page
-        # so every group can resolve the same fine-grained prefix boundary.
+        # Core hands off Mamba state pages. Include matching target and draft
+        # attention tail pages so every group resolves the same boundary.
         for group_id in prefix_groups:
             if (
                 issubclass(
                     self.kv_cache_config.kv_cache_groups[group_id].manager_cls,
-                    FullAttentionManager,
+                    (FullAttentionManager, SlidingWindowManager),
                 )
                 and boundary % self.group_block_sizes[group_id]
             ):

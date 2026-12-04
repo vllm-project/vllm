@@ -21,6 +21,13 @@ from tests.v1.kv_connector.umbp_test_utils import (
     make_scheduler_output,
     mori_has_umbp,
 )
+from vllm.config import (
+    CacheConfig,
+    DeviceConfig,
+    KVTransferConfig,
+    ParallelConfig,
+    VllmConfig,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp import (
     scheduler as umbp_scheduler,
 )
@@ -49,15 +56,29 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.worker import (
     UMBPStoreConnectorWorker,
 )
 from vllm.platforms import current_platform
+from vllm.sampling_params import SamplingParams
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
 from vllm.v1.core.sched.output import KVConnectorBlockState
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
+    DFlashSlidingWindowManager,
+    FullAttentionManager,
+    MambaManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import KVCacheTensor, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheGroup,
+    KVCacheLayerConfig,
+    KVCacheTensor,
+    MambaSpec,
+    MLAAttentionSpec,
+    SparseCacheRole,
+)
+from vllm.v1.request import Request
 
 mori_available = importlib.util.find_spec("mori") is not None
 
@@ -65,6 +86,62 @@ pytestmark = pytest.mark.skipif(
     not (current_platform.is_rocm() and mori_available),
     reason="UMBP is only available on ROCm with the mori package installed",
 )
+
+
+@pytest.mark.parametrize(
+    ("spec_changes", "manager_changes", "compatible"),
+    [
+        ({}, {"num_speculative_blocks": 0}, True),
+        ({"shapes": ((2, 8), (4, 4, 8))}, {}, False),
+        ({"dtypes": (torch.float32, torch.float32)}, {}, False),
+        ({"block_size": 32}, {}, False),
+        ({}, {"enable_prefix_caching": False}, False),
+        ({}, {"prefill_checkpoint_alignment": 16}, False),
+    ],
+    ids=[
+        "reservations",
+        "same-byte-size-shape",
+        "dtype",
+        "boundary",
+        "cache-policy",
+        "checkpoint-alignment",
+    ],
+)
+def test_mamba_checkpoint_identity_ignores_only_reservations(
+    spec_changes, manager_changes, compatible
+):
+    config = VllmConfig(
+        device_config=DeviceConfig("cpu"),
+        cache_config=CacheConfig(block_size=16),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="UMBPStoreConnector", kv_role="kv_both"
+        ),
+    )
+    spec = MambaSpec(
+        block_size=16,
+        shapes=((2, 8), (2, 8, 8)),
+        dtypes=(torch.bfloat16, torch.float32),
+    )
+    manager = MambaManager.config(enable_prefix_caching=True, num_speculative_blocks=3)
+
+    def key(state_spec, state_manager):
+        cache = KVCacheConfig(
+            num_blocks=8,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                KVCacheGroup.from_layers(
+                    {"state": KVCacheLayerConfig(state_manager, state_spec)}
+                )
+            ],
+            kv_cache_layout="BLHNC",
+        )
+        namespace = UMBPNamespace.from_vllm_config(config, cache)
+        return BlockIdentityCodec(namespace).key(b"same-prefix", group_id=0)
+
+    assert (
+        key(spec, manager)
+        == key(replace(spec, **spec_changes), manager.replace_params(**manager_changes))
+    ) is compatible
 
 
 def test_mamba_align_states_store_only_from_boundary_handoffs():
@@ -218,6 +295,91 @@ def test_store_plans_apply_core_reachable_block_mask(monkeypatch):
 
     assert [plan.block_id for plan in plans if plan.group_id == 0] == [1, 2, 3, 4]
     assert [plan.block_id for plan in plans if plan.group_id == 1] == [6, 8]
+
+
+@pytest.mark.parametrize("dcp_size", [1, 2, 8])
+@pytest.mark.parametrize("partial_hits", [False, True])
+@pytest.mark.parametrize("length", [2047, 9215, 10191, 16383, 32511])
+@pytest.mark.parametrize(
+    "draft_manager", [SlidingWindowManager, DFlashSlidingWindowManager]
+)
+def test_unsharded_draft_keeps_replay_window(
+    dcp_size, partial_hits, length, draft_manager
+):
+    """Target DCP must not change the draft pages retained before a checkpoint."""
+    config = VllmConfig(
+        cache_config=CacheConfig(
+            block_size=64, enable_prefix_caching=True, prefix_match_unit=128
+        ),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=8,
+            decode_context_parallel_size=dcp_size,
+            distributed_executor_backend="mp",
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="UMBPStoreConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"enable_partial_hash_hits": partial_hits},
+        ),
+    )
+    target = AttentionSpec(
+        block_size=9216 // dcp_size,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.float16,
+    )
+    draft = AttentionSpec(
+        block_size=1152,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.float16,
+        dcp_sharded=False,
+    )
+    state = MambaSpec(block_size=1152, shapes=((4,),), dtypes=(torch.float32,))
+    cache = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup(
+                {"target": target},
+                FullAttentionManager.config(),
+                target.block_size,
+                dcp_sharded=True,
+            ),
+            KVCacheGroup(
+                {"state": state},
+                MambaManager.config(enable_prefix_caching=True),
+                state.block_size,
+                dcp_sharded=False,
+            ),
+            KVCacheGroup(
+                {"draft": draft},
+                draft_manager.config(sliding_window=2048),
+                draft.block_size,
+                dcp_sharded=False,
+            ),
+        ],
+        prefix_cache_retention_interval=0,
+    )
+    scheduler = UMBPStoreConnectorScheduler(config, cache, None, None)
+    request = Request("replay", [42] * length, SamplingParams(max_tokens=8), None)
+    try:
+        assert scheduler.block_size == 9216
+        assert scheduler._lookup_coordinator is not None
+        assert scheduler._lookup_coordinator.enable_partial_hash_hits == partial_hits
+        unit = 128 if partial_hits else 9216
+        boundary = (length - 1) // unit * unit
+        # DFlash/DSpark reads only the window before the request end.
+        window_end = length if draft_manager is DFlashSlidingWindowManager else boundary
+        first = max(0, window_end - 2047) // 1152
+        end = boundary // 1152
+        # Positional stores must retain full pages before the handed-off tail.
+        mask = scheduler._store_mask(request, 2, range(length // 1152))
+        assert mask is None or all(mask[index] for index in range(first, end)), mask
+        if partial_hits and length >= 16383:
+            assert mask is not None and not mask[0]
+    finally:
+        scheduler.close()
 
 
 def test_single_sliding_window_stores_a_replayable_tail():
@@ -873,11 +1035,20 @@ def test_finished_hybrid_tail_pins_full_pages_until_all_workers_finish():
 def test_boundary_page_comes_from_the_current_block_table(lazy_offload):
     """Lazy stores never grow the request tracker, so a boundary's attention
     page must come from core's table, which chunked prefill may have grown."""
+    cache = _hybrid_kv_cache_config()
+    cache.kv_cache_groups.append(
+        new_kv_cache_group(
+            ["draft"],
+            SlidingWindowManager.layer_config(
+                uniform_spec(cache.kv_cache_groups[0]), sliding_window=32
+            ),
+        )
+    )
     scheduler = UMBPStoreConnectorScheduler(
         _vllm_config(
             {"mode": "embedded", "lazy_offload": lazy_offload}, prefix_match_unit=4
         ),
-        _hybrid_kv_cache_config(),
+        cache,
         _SchedulerHandle([]),
         BlockIdentityCodec(UMBPNamespace("boundary-table")),
     )
@@ -885,26 +1056,28 @@ def test_boundary_page_comes_from_the_current_block_table(lazy_offload):
         "grow",
         num_tokens=33,
         block_hashes=[bytes([index]) for index in range(8)],
-        block_ids=([1], [5]),
+        block_ids=([1], [5], [9]),
     )
     scheduler.update_state_after_alloc(
-        request, SimpleNamespace(get_block_ids=lambda group_ids: ([1], [5])), 0
+        request, SimpleNamespace(get_block_ids=lambda group_ids: ([1], [5], [9])), 0
     )
     scheduler.build_connector_meta(
         make_scheduler_output(
             new_reqs=[
                 SimpleNamespace(
-                    req_id="grow", num_computed_tokens=0, block_ids=([1], [5])
+                    req_id="grow", num_computed_tokens=0, block_ids=([1], [5], [9])
                 )
             ],
             scheduled_tokens={"grow": 16},
         )
     )
-    table = ([1, 2], [5, 6])
+    table = ([1, 2], [5, 6], [9, 10])
     metadata = scheduler.build_connector_meta(
         make_scheduler_output(
             cached_reqs=SimpleNamespace(
-                req_ids=["grow"], num_computed_tokens=[16], new_block_ids=[([2], [6])]
+                req_ids=["grow"],
+                num_computed_tokens=[16],
+                new_block_ids=[([2], [6], [10])],
             ),
             scheduled_tokens={"grow": 4},
             block_state=KVConnectorBlockState(
@@ -916,7 +1089,7 @@ def test_boundary_page_comes_from_the_current_block_table(lazy_offload):
     )
 
     stored = {(plan.group_id, plan.block_id) for plan in metadata.store_plans}
-    assert {(1, 6), (0, 2)} <= stored
+    assert {(1, 6), (0, 2), (2, 10)} <= stored
 
 
 @pytest.mark.parametrize(
@@ -933,10 +1106,7 @@ def test_boundary_page_comes_from_the_current_block_table(lazy_offload):
 )
 @pytest.mark.parametrize("request_state", ["running", "finished"])
 def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
-    """A boundary inside an attention block restores byte for byte.
-
-    Core hands it off while the request runs, or keeps it as the finished tail.
-    """
+    """A boundary restores target, state, and draft SWA bytes exactly."""
     if device == "cpu":
         runtime = MemoryRuntime()
     else:
@@ -946,6 +1116,14 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
             )
         )
     config = _hybrid_kv_cache_config()
+    config.kv_cache_groups.append(
+        new_kv_cache_group(
+            ["draft"],
+            SlidingWindowManager.layer_config(
+                uniform_spec(config.kv_cache_groups[0]), sliding_window=32
+            ),
+        )
+    )
     groups = config.kv_cache_groups
     config = replace(
         config,
@@ -1001,11 +1179,11 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
         num_computed_tokens=12,
         block_hashes=[b"a", b"b", b"c"],
     )
-    source_ids = ([1], [2])
+    source_ids = tuple([block_id] for block_id in range(1, len(groups) + 1))
     scheduler.update_state_after_alloc(
         request, SimpleNamespace(get_block_ids=lambda group_ids: source_ids), 0
     )
-    sources = [pool.blocks[1], pool.blocks[2]]
+    sources = [pool.blocks[block_ids[0]] for block_ids in source_ids]
     if request_state == "finished":
         pool.touch(sources)
         assert not scheduler.register_finished_partial_tail(
@@ -1031,7 +1209,7 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
     try:
         metadata = scheduler.build_connector_meta(output)
         assert isinstance(metadata, UMBPConnectorMetadata)
-        assert len(metadata.store_plans) == 2
+        assert len(metadata.store_plans) == len(groups)
         worker.enqueue_stores(metadata)
         worker.wait_for_save()
         deadline = time.monotonic() + 10
@@ -1044,17 +1222,23 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
                 )
             )
             time.sleep(0.001)
-        assert [block.ref_cnt for block in sources] == [0, 0]
+        assert [block.ref_cnt for block in sources] == [0] * len(groups)
         for cache in caches.values():
             cache.zero_()
         # Core leaves no write to an asynchronous load's blocks queued on the
         # caller stream, which the transfer is not ordered behind.
-        torch.accelerator.synchronize()
+        if device != "cpu":
+            torch.accelerator.synchronize()
 
         request.request_id = "replay"
         assert scheduler.get_num_new_matched_tokens(request, 0) == (12, True)
+        destination_ids = tuple(
+            [block_id] for block_id in range(len(groups) + 1, 2 * len(groups) + 1)
+        )
         scheduler.update_state_after_alloc(
-            request, SimpleNamespace(get_block_ids=lambda group_ids: ([3], [4])), 12
+            request,
+            SimpleNamespace(get_block_ids=lambda group_ids: destination_ids),
+            12,
         )
         worker.start_load_kv(
             None, scheduler.build_connector_meta(make_scheduler_output())
@@ -1065,9 +1249,11 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
             time.sleep(0.001)
         assert finished == (None, {"replay"})
         assert worker.get_failed_recving() == set()
-        for block_id, (name, cache) in enumerate(caches.items(), 3):
+        for block_ids, (name, cache) in zip(
+            destination_ids, caches.items(), strict=True
+        ):
             expected = torch.zeros_like(cache)
-            expected[block_id] = pages[name]
+            expected[block_ids[0]] = pages[name]
             assert torch.equal(cache, expected), name
         connector_stats = worker.get_kv_connector_stats()
         assert connector_stats is not None
