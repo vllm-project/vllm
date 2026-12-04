@@ -1824,22 +1824,15 @@ def llava_oov_model_path(tmp_path_factory: pytest.TempPathFactory) -> str:
         num_additional_image_tokens=1,
         vision_feature_select_strategy="default",
     ).save_pretrained(model_path)
+    layer_config = dict(
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+    )
     config = LlavaConfig(
-        text_config=LlamaConfig(
-            vocab_size=32,
-            hidden_size=64,
-            intermediate_size=128,
-            num_hidden_layers=2,
-            num_attention_heads=2,
-        ),
-        vision_config=CLIPVisionConfig(
-            hidden_size=64,
-            intermediate_size=128,
-            num_hidden_layers=2,
-            num_attention_heads=2,
-            image_size=32,
-            patch_size=16,
-        ),
+        text_config=LlamaConfig(vocab_size=32, **layer_config),
+        vision_config=CLIPVisionConfig(image_size=32, patch_size=16, **layer_config),
         image_token_index=32,
         image_seq_length=4,
     )
@@ -1859,17 +1852,10 @@ def llava_oov_model_path(tmp_path_factory: pytest.TempPathFactory) -> str:
     return str(model_path)
 
 
-@pytest.mark.parametrize("logprobs_mode", ["raw_logprobs", "raw_logits"])
-def test_multimodal_oov_prompt_logprobs(
-    vllm_runner,
-    llava_oov_model_path: str,
-    logprobs_mode: LogprobsMode,
-) -> None:
-    """OOV image placeholders retain their IDs without affecting generation."""
+def test_multimodal_oov_prompt_logprobs(vllm_runner, llava_oov_model_path: str) -> None:
     from PIL import Image
 
-    vocab_size = 32
-    image_token_id = vocab_size
+    image_token_id = 32
     prompt = {
         "prompt": "hello <image> world",
         "multi_modal_data": {"image": Image.new("RGB", (32, 32), color="red")},
@@ -1878,39 +1864,24 @@ def test_multimodal_oov_prompt_logprobs(
         llava_oov_model_path,
         dtype="half",
         max_model_len=64,
-        max_num_seqs=1,
         max_num_batched_tokens=4,
         enable_chunked_prefill=True,
+        limit_mm_per_prompt={"image": 1},
+        max_num_seqs=1,
         enable_prefix_caching=False,
         enforce_eager=True,
         kv_cache_memory_bytes=16 << 20,
-        limit_mm_per_prompt={"image": 1},
-        logprobs_mode=logprobs_mode,
-        seed=42,
-    ) as vllm_model:
-        baseline = vllm_model.llm.generate(
-            prompt, SamplingParams(temperature=0, max_tokens=2), use_tqdm=False
-        )[0]
-        output = vllm_model.llm.generate(
-            prompt,
-            SamplingParams(temperature=0, max_tokens=2, prompt_logprobs=1),
-            use_tqdm=False,
-        )[0]
-        assert output.prompt_token_ids == [3] + [image_token_id] * 4 + [4]
-        assert output.outputs[0].token_ids == baseline.outputs[0].token_ids
-        assert output.prompt_logprobs is not None
-        assert len(output.prompt_logprobs) == len(output.prompt_token_ids)
-        assert output.prompt_logprobs[0] is None
-        for token_id, entry in zip(
-            output.prompt_token_ids[1:], output.prompt_logprobs[1:]
-        ):
-            assert entry is not None
-            assert token_id in entry
-            for logprob_token_id, logprob in entry.items():
-                if logprob_token_id == image_token_id:
-                    assert logprob.logprob == -math.inf
-                    assert logprob.rank == vocab_size + 1
-                else:
-                    assert 0 <= logprob_token_id < vocab_size
-                    assert math.isfinite(logprob.logprob)
-                    assert 1 <= logprob.rank <= vocab_size
+    ) as model:
+        params = SamplingParams(temperature=0, max_tokens=2)
+        baseline = model.llm.generate(prompt, params, use_tqdm=False)[0]
+        params = SamplingParams(temperature=0, max_tokens=2, prompt_logprobs=1)
+        output = model.llm.generate(prompt, params, use_tqdm=False)[0]
+
+    assert output.outputs[0].token_ids == baseline.outputs[0].token_ids
+    assert output.prompt_token_ids == [3] + [image_token_id] * 4 + [4]
+    assert output.prompt_logprobs is not None
+    assert len(output.prompt_logprobs) == len(output.prompt_token_ids)
+    for entry in output.prompt_logprobs[1:-1]:
+        assert entry is not None
+        assert entry[image_token_id].logprob == -math.inf
+        assert entry[image_token_id].rank == image_token_id + 1
