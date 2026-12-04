@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Muse Spark attention replicated across TP ranks (VLLM_MUSE_SPARK_REPLICATE_ATTN).
+"""Muse Spark attention replicated across TP ranks (VLLM_KNAPSACK_MUSE_SPARK_ATTN).
 
 Under a fake TP=2 rank 1, a replicated layer must hold every head, load whole
 checkpoint tensors and never all-reduce; `replicates_attention` must refuse the
@@ -166,13 +166,13 @@ def installs(monkeypatch) -> list[bool]:
 
 
 def test_replicates_attention_follows_the_flag(monkeypatch, installs):
-    monkeypatch.setattr(envs, "VLLM_MUSE_SPARK_REPLICATE_ATTN", False)
+    monkeypatch.setattr(envs, "VLLM_KNAPSACK_MUSE_SPARK_ATTN", False)
     # Off: refusable layouts don't matter and nothing is installed.
     off = _vllm_config(parallel=dict(enable_expert_parallel=True))
     assert nvidia_model.replicates_attention(off) is False
     assert installs == []
 
-    monkeypatch.setattr(envs, "VLLM_MUSE_SPARK_REPLICATE_ATTN", True)
+    monkeypatch.setattr(envs, "VLLM_KNAPSACK_MUSE_SPARK_ATTN", True)
     assert nvidia_model.replicates_attention(_vllm_config()) is True
     assert installs == [True]
 
@@ -203,7 +203,7 @@ def test_replicates_attention_follows_the_flag(monkeypatch, installs):
     ],
 )
 def test_replicates_attention_refuses(monkeypatch, installs, overrides, what):
-    monkeypatch.setattr(envs, "VLLM_MUSE_SPARK_REPLICATE_ATTN", True)
+    monkeypatch.setattr(envs, "VLLM_KNAPSACK_MUSE_SPARK_ATTN", True)
     with pytest.raises(NotImplementedError, match=what):
         nvidia_model.replicates_attention(_vllm_config(**overrides))
     assert installs == []

@@ -406,7 +406,7 @@ def is_sequence_parallel_enabled(vllm_config: VllmConfig) -> bool:
 
 def replicates_attention(vllm_config: VllmConfig) -> bool:
     """Whether every TP rank keeps whole attention layers (no o_proj all-reduce)."""
-    if not envs.VLLM_MUSE_SPARK_REPLICATE_ATTN:
+    if not envs.VLLM_KNAPSACK_MUSE_SPARK_ATTN:
         return False
     pc = vllm_config.parallel_config
     # These shard heads, tokens or KV by TP rank on their own.
@@ -431,7 +431,7 @@ def replicates_attention(vllm_config: VllmConfig) -> bool:
     ):
         if unsupported:
             raise NotImplementedError(
-                f"VLLM_MUSE_SPARK_REPLICATE_ATTN is not supported with {what}."
+                f"VLLM_KNAPSACK_MUSE_SPARK_ATTN is not supported with {what}."
             )
     # Nothing re-syncs ranks after a replicated block: autotune must agree.
     from vllm.triton_utils.tp_synced_autotune import install
