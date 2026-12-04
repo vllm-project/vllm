@@ -178,11 +178,31 @@ mod tests {
     use serde_json::json;
     use uuid::Uuid;
     use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
-    use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
     use vllm_llm::StopStrings;
     use vllm_proto::candidate_tokens::Select;
 
     use super::*;
+
+    /// A one-token request with no options set, for tests to fill in.
+    fn base_request() -> GenerateRequest {
+        GenerateRequest {
+            request_id: String::new(),
+            prompt_token_ids: vec![1],
+            sampling_params: Default::default(),
+            mm_features: None,
+            arrival_time: None,
+            cache_salt: None,
+            trace_headers: None,
+            priority: 0,
+            data_parallel_rank: None,
+            session_id: None,
+            kv_hints: None,
+            reasoning_parser_kwargs: None,
+            reasoning_ended: None,
+            lora_request: None,
+            stop_strings: None,
+        }
+    }
 
     #[test]
     fn logprob_counts_and_token_ids_select_candidates() {
@@ -224,21 +244,8 @@ mod tests {
     fn stop_strings_reach_the_worker_with_text_output() {
         let encode = |stop_strings| {
             let request = GenerateRequest {
-                request_id: "req".to_string(),
-                prompt_token_ids: vec![1],
-                sampling_params: EngineCoreSamplingParams::for_test(),
-                mm_features: None,
-                arrival_time: None,
-                cache_salt: None,
-                trace_headers: None,
-                priority: 0,
-                data_parallel_rank: None,
-                session_id: None,
-                kv_hints: None,
-                reasoning_parser_kwargs: None,
-                reasoning_ended: None,
-                lora_request: None,
                 stop_strings,
+                ..base_request()
             };
             let request = to_grpc_request(Uuid::nil(), request).expect("encode request");
             let (stopping, response) = (request.stopping.unwrap(), request.response.unwrap());
@@ -264,23 +271,10 @@ mod tests {
     fn template_kwargs_keep_exact_numbers() {
         let kwargs = json!({"nested": [u64::MAX, -9_007_199_254_740_993i64, 1.0]});
         let request = GenerateRequest {
-            request_id: String::new(),
-            prompt_token_ids: vec![1],
-            sampling_params: Default::default(),
-            mm_features: None,
-            arrival_time: None,
-            cache_salt: None,
-            trace_headers: None,
-            priority: 0,
-            data_parallel_rank: None,
-            session_id: None,
-            kv_hints: None,
             reasoning_parser_kwargs: Some(ReasoningParserKwargs {
                 chat_template_kwargs: HashMap::from([("kwargs".to_string(), kwargs.clone())]),
             }),
-            reasoning_ended: None,
-            lora_request: None,
-            stop_strings: None,
+            ..base_request()
         };
 
         let grpc = to_grpc_request(Uuid::nil(), request).unwrap();

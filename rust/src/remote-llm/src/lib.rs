@@ -98,14 +98,18 @@ impl GrpcLlm {
                             )
                             .await
                             .unwrap_or_else(|_| Err(Status::deadline_exceeded("no ModelInfo")));
-                            // Ask again after the delay below rather than turn
-                            // ready on a guess.
-                            let Some(tokenizer) =
-                                tokenizer_from_model_info(info.map(tonic::Response::into_inner))
-                            else {
-                                break;
-                            };
-                            has_tokenizer.store(tokenizer, Ordering::Relaxed);
+                            match tokenizer_from_model_info(info.map(tonic::Response::into_inner)) {
+                                Ok(tokenizer) => has_tokenizer.store(tokenizer, Ordering::Relaxed),
+                                // Ask again after the delay below rather than
+                                // turn ready on a guess.
+                                Err(status) => {
+                                    tracing::warn!(
+                                        error = %status.as_report(),
+                                        "cannot read the remote worker's ModelInfo, retrying"
+                                    );
+                                    break;
+                                }
+                            }
                         }
                         set_ready(serving);
                     }
@@ -356,18 +360,20 @@ fn remote_error(message: impl Into<String>) -> Error {
 }
 
 /// Whether the worker has the tokenizer that matching stop strings needs, from
-/// its answer to `GetModelInfo`, or `None` if it should be asked again.
-fn tokenizer_from_model_info(info: std::result::Result<pb::ModelInfo, Status>) -> Option<bool> {
+/// its answer to `GetModelInfo`, or the error to ask again on.
+fn tokenizer_from_model_info(
+    info: std::result::Result<pb::ModelInfo, Status>,
+) -> std::result::Result<bool, Status> {
     match info {
-        Ok(info) => Some(info.supports_text_input),
+        Ok(info) => Ok(info.supports_text_input),
         // Workers serve `vllm.Control`. A gateway may not route it or may deny
         // it, and a server that itself generates over gRPC does not serve it.
         // Assume a tokenizer then, so that the worker still ends requests on
         // stop strings; one without a tokenizer would reject them.
         Err(status) if matches!(status.code(), Code::Unimplemented | Code::PermissionDenied) => {
-            Some(true)
+            Ok(true)
         }
-        Err(_) => None,
+        Err(status) => Err(status),
     }
 }
 
@@ -478,16 +484,14 @@ mod tests {
                 ..Default::default()
             })
         };
-        assert_eq!(tokenizer_from_model_info(info(true)), Some(true));
-        assert_eq!(tokenizer_from_model_info(info(false)), Some(false));
+        let tokenizer = |info| tokenizer_from_model_info(info).ok();
+        assert_eq!(tokenizer(info(true)), Some(true));
+        assert_eq!(tokenizer(info(false)), Some(false));
         for code in [Code::Unimplemented, Code::PermissionDenied] {
-            assert_eq!(
-                tokenizer_from_model_info(Err(Status::new(code, ""))),
-                Some(true)
-            );
+            assert_eq!(tokenizer(Err(Status::new(code, ""))), Some(true));
         }
         for code in [Code::Unavailable, Code::DeadlineExceeded, Code::Internal] {
-            assert_eq!(tokenizer_from_model_info(Err(Status::new(code, ""))), None);
+            assert_eq!(tokenizer(Err(Status::new(code, ""))), None);
         }
     }
 

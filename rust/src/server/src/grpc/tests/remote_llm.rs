@@ -23,7 +23,7 @@ use crate::routes::build_router;
 /// The worker's gRPC server, with `worker` as its text backend and `script`
 /// as its engine, serving `vllm.Control` only with `serve_control`, and a
 /// `GrpcLlm` that generates on it.
-async fn remote_llm_on<F>(
+async fn remote_llm<F>(
     worker: FakeTextBackend,
     serve_control: bool,
     script: F,
@@ -58,24 +58,16 @@ where
     (llm, server_task, engine_task)
 }
 
-/// The worker's gRPC server running `script` as its engine, and an HTTP
-/// frontend that generates on it through `GrpcLlm`.
-async fn remote_llm_app<F>(script: F) -> (axum::Router, tokio::task::JoinHandle<()>, MockEngineTask)
-where
-    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
-{
-    remote_llm_app_on(FakeTextBackend::default(), script).await
-}
-
-/// [`remote_llm_app`] with `worker` as the worker's text backend.
-async fn remote_llm_app_on<F>(
+/// The worker's gRPC server, with `worker` as its text backend and `script`
+/// as its engine, and an HTTP frontend that generates on it through `GrpcLlm`.
+async fn remote_llm_app<F>(
     worker: FakeTextBackend,
     script: F,
 ) -> (axum::Router, tokio::task::JoinHandle<()>, MockEngineTask)
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
-    let (llm, server_task, engine_task) = remote_llm_on(worker, true, script).await;
+    let (llm, server_task, engine_task) = remote_llm(worker, true, script).await;
     let chat = ChatLlm::from_shared_backend(llm, Arc::new(FakeTextBackend::default()));
     let state = AppState::new(vec!["test-model".to_string()], chat).with_api_server_options(
         ApiServerOptions {
@@ -158,10 +150,11 @@ async fn post_completion(mut app: axum::Router, body: serde_json::Value) -> Stri
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn remote_llm_completion_stops_on_a_stop_string_that_spans_tokens() {
-    let (app, server_task, engine_task) = remote_llm_app(|dealer, push| {
-        boxed_test_future(generate_hello_until_aborted(dealer, push))
-    })
-    .await;
+    let (app, server_task, engine_task) =
+        remote_llm_app(FakeTextBackend::default(), |dealer, push| {
+            boxed_test_future(generate_hello_until_aborted(dealer, push))
+        })
+        .await;
 
     let completion = post_completion(
         app,
@@ -213,7 +206,7 @@ async fn remote_llm_request_ends_with_the_worker_stop_string_finish_without_cont
 
 async fn request_ends_with_the_worker_stop_string_finish(serve_control: bool) {
     let (llm, server_task, engine_task) =
-        remote_llm_on(FakeTextBackend::default(), serve_control, |dealer, push| {
+        remote_llm(FakeTextBackend::default(), serve_control, |dealer, push| {
             boxed_test_future(generate_hello_until_aborted(dealer, push))
         })
         .await;
@@ -258,10 +251,11 @@ async fn request_ends_with_the_worker_stop_string_finish(serve_control: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn remote_llm_completion_keeps_the_stop_string_on_request() {
-    let (app, server_task, engine_task) = remote_llm_app(|dealer, push| {
-        boxed_test_future(generate_hello_until_aborted(dealer, push))
-    })
-    .await;
+    let (app, server_task, engine_task) =
+        remote_llm_app(FakeTextBackend::default(), |dealer, push| {
+            boxed_test_future(generate_hello_until_aborted(dealer, push))
+        })
+        .await;
 
     let completion = post_completion(
         app,
@@ -309,7 +303,7 @@ async fn remote_llm_completion_stops_on_a_stop_string_without_a_worker_tokenizer
         skip_tokenizer_init: true,
         ..Default::default()
     };
-    let (app, server_task, engine_task) = remote_llm_app_on(worker, |dealer, push| {
+    let (app, server_task, engine_task) = remote_llm_app(worker, |dealer, push| {
         boxed_test_future(generate_hello_until_aborted(dealer, push))
     })
     .await;
