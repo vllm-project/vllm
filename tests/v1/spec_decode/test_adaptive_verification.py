@@ -13,6 +13,8 @@ import torch.multiprocessing as mp
 
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import parallel_state
+from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
 from vllm.v1.worker.gpu.async_utils import StepTimingSample
 from vllm.v1.worker.gpu.spec_decode import adaptive_verification as adaptive_module
@@ -140,6 +142,7 @@ def test_tp_ranks_agree_on_batch_layout(world_size, tmp_path):
         ("FULL", False, "FULL_DECODE_ONLY"),
         ("FULL_AND_PIECEWISE", True, "FULL_AND_PIECEWISE"),
         ("FULL_AND_PIECEWISE", False, "FULL_DECODE_ONLY"),
+        ("NONE", False, "NONE"),
     ],
 )
 def test_resolve_adaptive_cudagraph_mode(mode, piecewise_capture_available, expected):
@@ -482,21 +485,132 @@ def global_topk_budget(
     return admitted.view_as(survival).sum(dim=1, dtype=torch.int32)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+_CAN_RUN_TRITON_BUDGET = torch.cuda.is_available() or (
+    current_platform.is_cpu() and HAS_TRITON
+)
+
+
+def test_no_cudagraph_profile_grid_and_smooth_cost_curves():
+    """Without CUDA graphs, profiling samples a geometric grid, keeps
+    non-graph draft timings, and builds continuous cost tables."""
+    manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
+    manager.req_states = SimpleNamespace(max_num_batched_tokens=1024, max_num_reqs=64)
+    manager.num_speculative_steps = 7
+    manager.num_bonus_tokens = 1
+
+    batches = list(manager.batches_to_profile([]))
+    profiled_sizes = sorted({b["num_tokens"] for b in batches})
+    assert profiled_sizes == [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+    assert manager._cudagraph_limit == 0
+
+    timings = [
+        StepTimingSample(
+            forward_ms=float(b["num_tokens"]) * 2.0,
+            drafter_ms=float(min(b["num_tokens"], 64)),
+            num_target_tokens=b["num_tokens"],
+            num_reqs=min(b["num_tokens"], 64),
+            full_cudagraph=False,
+        )
+        for b in batches
+    ]
+    manager.set_initial_cost_curves(timings)
+    assert manager.cost_tables is not None
+    draft_table, verify_table = manager.cost_tables
+    # Smooth piecewise-linear interpolation between profiled powers of two.
+    assert verify_table[3] == pytest.approx(6.0)
+    assert verify_table[12] == pytest.approx(24.0)
+    assert verify_table[768] == pytest.approx(1536.0)
+    assert draft_table[3] == pytest.approx(3.0)
+
+
+def test_manager_without_cudagraphs_skips_cg_check_but_enforces_mismatch(monkeypatch):
+    class Builder(AttentionMetadataBuilder):
+        _cudagraph_support = AttentionCGSupport.NEVER
+
+        def __init__(self):
+            pass
+
+        def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+            raise NotImplementedError
+
+    def make_groups(backend_cls):
+        builder = Builder()
+        return [
+            [
+                SimpleNamespace(
+                    layer_names=["target"],
+                    backend=backend_cls,
+                    kv_cache_spec=None,
+                    metadata_builders=[builder],
+                    get_metadata_builder=lambda _index: builder,
+                )
+            ]
+        ]
+
+    vllm_config = SimpleNamespace(
+        max_concurrent_batches=2,
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+    )
+    created = object()
+    monkeypatch.setattr(
+        adaptive_module,
+        "AdaptiveVerificationManager",
+        lambda *_args, **_kwargs: created,
+    )
+
+    from vllm.v1.attention.backends.cpu_attn import CPUAttentionBackend
+    from vllm.v1.attention.backends.mla.amx_mla import AMXMLABackend
+    from vllm.v1.attention.backends.mla.cpu_mla import CPUMLABackend
+
+    manager = maybe_create_adaptive_verification_manager(
+        enable_adaptive_verification=True,
+        attn_groups=make_groups(CPUAttentionBackend),
+        req_states=SimpleNamespace(num_speculative_steps=3),
+        query_start_loc=object(),
+        num_bonus_tokens=1,
+        max_total_logits=16,
+        vllm_config=vllm_config,
+        target_layer_names={"target"},
+    )
+    assert manager is created
+
+    for mla_cls in (AMXMLABackend, CPUMLABackend):
+        with pytest.raises(ValueError, match="trims verification requests"):
+            maybe_create_adaptive_verification_manager(
+                enable_adaptive_verification=True,
+                attn_groups=make_groups(mla_cls),
+                req_states=SimpleNamespace(num_speculative_steps=3),
+                query_start_loc=object(),
+                num_bonus_tokens=1,
+                max_total_logits=16,
+                vllm_config=vllm_config,
+                target_layer_names={"target"},
+            )
+
+
+@pytest.mark.skipif(
+    not _CAN_RUN_TRITON_BUDGET, reason="requires CUDA or CPU with Triton"
+)
 @pytest.mark.parametrize("num_steps", [3, 8])
 @pytest.mark.parametrize("num_reqs", [1, 2, 300])
 def test_draft_budget_kernel_matches_global_topk(num_steps, num_reqs):
     """With distinct survivals the per-request admits equal a global top-k."""
+    device = current_platform.device_type
     max_num_reqs = 512
-    gen = torch.Generator(device="cuda").manual_seed(num_reqs * num_steps)
-    confidence_probs = torch.rand(max_num_reqs, num_steps, device="cuda", generator=gen)
-    idx_mapping = torch.randperm(max_num_reqs, device="cuda", generator=gen)
+    gen = torch.Generator(device=device).manual_seed(num_reqs * num_steps)
+    confidence_probs = torch.rand(max_num_reqs, num_steps, device=device, generator=gen)
+    idx_mapping = torch.randperm(max_num_reqs, device=device, generator=gen)
     idx_mapping = idx_mapping[:num_reqs]
     scheduled = torch.randint(
-        1, num_steps + 1, (num_reqs,), dtype=torch.int32, device="cuda", generator=gen
+        1,
+        num_steps + 1,
+        (num_reqs,),
+        dtype=torch.int32,
+        device=device,
+        generator=gen,
     )
     scheduled[0] = num_steps
-    survival = torch.empty(max_num_reqs * num_steps, dtype=torch.int32, device="cuda")
+    survival = torch.empty(max_num_reqs * num_steps, dtype=torch.int32, device=device)
     num_scheduled = int(scheduled.sum())
     # The caller only invokes the kernel when the budget binds.
     budgets = {1, num_scheduled // 2, num_scheduled - 1}
@@ -511,13 +625,16 @@ def test_draft_budget_kernel_matches_global_topk(num_steps, num_reqs):
         assert torch.equal(capacities, expected)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(
+    not _CAN_RUN_TRITON_BUDGET, reason="requires CUDA or CPU with Triton"
+)
 def test_draft_budget_kernel_admits_exact_budget_on_ties():
     """Tied survivals are handed out in request order, across request blocks."""
+    device = current_platform.device_type
     num_reqs, num_steps = 300, 3
-    confidence_probs = torch.ones(num_reqs, num_steps, device="cuda")
-    idx_mapping = torch.arange(num_reqs, device="cuda")
-    capacities = torch.full((num_reqs,), num_steps, dtype=torch.int32, device="cuda")
-    survival = torch.empty(num_reqs * num_steps, dtype=torch.int32, device="cuda")
+    confidence_probs = torch.ones(num_reqs, num_steps, device=device)
+    idx_mapping = torch.arange(num_reqs, device=device)
+    capacities = torch.full((num_reqs,), num_steps, dtype=torch.int32, device=device)
+    survival = torch.empty(num_reqs * num_steps, dtype=torch.int32, device=device)
     assign_draft_token_budget(confidence_probs, idx_mapping, capacities, 800, survival)
     assert capacities.tolist() == [3] * 266 + [2] + [0] * 33
