@@ -22,31 +22,13 @@ from vllm import _custom_ops as ops
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.models.muse_spark.amd import fp8_dense
+from vllm.models.muse_spark.amd.ops import skinny_gemm
 from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
 HEAD_DIM = 64
-XCDS = 8
 _FP8_KV_CACHE_DTYPES = ("fp8", "fp8_e4m3")
-
-
-@functools.cache
-def xcd_local_splits(device: int) -> bool:
-    """Whether workgroups g and g + 8 of a launch run on the same XCD of
-    `device`, which the split-K hand-offs of this kernel need (their partials
-    meet in one XCD's L2). Probed once (a launch and a sync)."""
-    ids = torch.empty(32 * XCDS, dtype=torch.int32, device=f"cuda:{device}")
-    ops.muse_xcc_ids(ids)
-    ids = ids.view(-1, XCDS).cpu()
-    ok = bool((ids >= 0).all() and (ids == ids[0]).all())
-    if not ok:
-        logger.warning(
-            "Muse Spark fused qkv GEMM off: workgroups are not placed on XCDs "
-            "round robin on device %d.",
-            device,
-        )
-    return ok
 
 
 def available(micro_batched: bool) -> bool:
@@ -61,7 +43,7 @@ def available(micro_batched: bool) -> bool:
     return (
         current_platform.is_rocm()
         and hasattr(torch.ops._rocm_C, "muse_qkvg_gemm")
-        and xcd_local_splits(torch.accelerator.current_device_index())
+        and skinny_gemm.xcd_local_splits(torch.accelerator.current_device_index())
     )
 
 

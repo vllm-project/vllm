@@ -535,7 +535,9 @@ class MuseSparkMoE(nn.Module, WeightReloadValidator):
         rows and scales `fp8_act` when given."""
         assert self.pooler is not None
         if fp8_act is not None:
-            return self.pooler(fp8_dense.fp8_input(*fp8_act, hidden_states.dtype))[0]
+            return fp8_dense.linear_fp8_input(
+                self.pooler, *fp8_act, hidden_states.dtype
+            )
         return self.pooler(hidden_states)[0]
 
     def _pool(
