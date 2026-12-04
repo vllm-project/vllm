@@ -293,7 +293,6 @@ from vllm.v1.attention.backends.utils import (
     get_num_attention_heads_from_layers,
     split_decodes_and_prefills,
 )
-from vllm.v1.attention.ops import rocm_sp_shardq as sp_shardq
 from vllm.v1.attention.ops.dcp import MLADCPManager
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.attention.ops.pcp import (
@@ -1006,7 +1005,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             return output.fill_(0)
 
         fp8_attention = is_quantized_kv_cache(self.kv_cache_dtype)
-        q = sp_shardq.enter(self, q, attn_metadata, q_dcp_replicated, quant_key)
+        # ROCm SP ShardQ hooks: None unless the attention impl enables them.
+        sp_shardq = getattr(self.impl, "sp_shardq", None)
+        if sp_shardq is not None:
+            q = sp_shardq.enter(self, q, attn_metadata, q_dcp_replicated, quant_key)
 
         num_actual_toks = attn_metadata.num_actual_tokens
         if self.use_pcp and self.impl.dcp_world_size > 1 and quant_key is not None:
@@ -1120,7 +1122,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 mqa_q_pe = mqa_pe_padded
 
             # SP ShardQ builds its prefill rows' queries: only decode rows here.
-            sp_shardq_take = sp_shardq.taking()
+            sp_shardq_take = sp_shardq is not None and sp_shardq.taking()
             sp_shardq_empty = False
             if sp_shardq_take:
                 sp_nd = sp_shardq.num_decode()
@@ -1399,7 +1401,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
 
         if self.use_pcp and output_padded.shape[0] > num_actual_toks:
             output_padded[num_actual_toks:].zero_()
-        sp_shardq.leave(self, output)
+        if sp_shardq is not None:
+            sp_shardq.leave(self, output)
         return output_padded
 
     def _dcp_decode_rows(

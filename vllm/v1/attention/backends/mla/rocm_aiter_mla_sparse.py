@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, ClassVar, cast
 import numpy as np
 import torch
 
+import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig, get_current_vllm_config
@@ -1107,6 +1108,9 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             **mla_args,
         )
         self.softmax_scale = scale
+        # SP ShardQ hooks for the shared MLA layers. Only this impl has the
+        # attribute, so no other backend enters them.
+        self.sp_shardq = sp_shardq if envs.VLLM_K3_SP_SHARDQ else None
         if self.dcp_world_size > 1 and (
             self.kv_cache_dtype not in ("fp8_ds_mla", "fp8", "fp8_e4m3")
             or sinks is not None

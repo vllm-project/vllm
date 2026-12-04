@@ -73,6 +73,7 @@ def _full_weights(layer, sp) -> dict | None:
     uk, uv = getattr(ml, "W_UK_T", None), getattr(ml, "W_UV", None)
     if (
         not plain
+        or getattr(ml.impl, "sp_shardq", None) is None
         or qb is None
         or gp is None
         or uk is None
