@@ -1367,7 +1367,7 @@ class Worker(WorkerBase):
         return (
             engine is not None
             and engine.supports_draft_weight_update
-            and self.model_runner.get_draft_model() is not None
+            and self.model_runner.get_draft_model() not in (None, self.get_model())
             and speculative_config is not None
             and speculative_config.draft_model_config is not None
             and not speculative_config.prefill_context_kv_only
@@ -1377,7 +1377,8 @@ class Worker(WorkerBase):
         assert self.weight_transfer_engine is not None
 
         draft_model = self.get_draft_model()
-        if draft_model is None:
+        # A speculator that drafts with the target itself has no draft weights.
+        if draft_model is None or draft_model is self.get_model():
             raise RuntimeError(
                 "Draft model weight update requested, but no draft model is configured."
             )
