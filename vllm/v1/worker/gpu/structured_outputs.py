@@ -10,13 +10,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
 class StructuredOutputsWorker:
-    def __init__(
-        self,
-        max_num_logits: int,
-        vocab_size: int,
-        device: torch.device,
-        mask_stride: int,
-    ):
+    def __init__(self, vocab_size: int, mask_stride: int):
         # The kernel reads each bitmask word once, so it reads them over UVA.
         # Start at one row: the pools grow to the largest batch actually seen.
         self.logits_indices = UvaBufferPool(1, torch.int32)
