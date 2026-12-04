@@ -166,11 +166,14 @@ torch::Tensor wvSplitK(const at::Tensor& in_a, const at::Tensor& in_b,
       // wvSplitKrc window. The tile kernels are parameterized on N
       // (sum[N][YTILE], c[N]), so these rows cost the same single weight pass
       // as n<=5, and hipBLASLt is 11-33% behind them on the served shapes.
-      // n=7/8 are NOT instantiated: 7 rows of K=5120 (71.7 kB of bf16) no
-      // longer fit the 64 kB LDS staging that WVSPLITK_CFG_AC requires, so
-      // they fall back to wvSplitK_hf_big_, which measured 34-79% SLOWER than
-      // hipBLASLt at M >= 14336. Covering them needs a staged/chunked
-      // activation tile, not another switch case.
+      // n=7/8 are deliberately NOT instantiated -- not for lack of LDS (gfx95x
+      // has 160 kB, so 7-9 rows of K=5120 fit and run wvSplitK_hf_sml_), but
+      // because past n=6 the N x YTILE accumulator tile moves them into the
+      // wvSplitK_hf_ regime: packed SIMD bf16 dots, 8-30% faster cold than
+      // hipBLASLt's MFMA yet losing to it once the shape is compute-bound
+      // (5120x17408 at n=8: -12.4% cold, +12.9% warm), so end to end they
+      // regress (+1.55% at n=8, +6.18% at n=9). Closing 7-9 needs matrix cores
+      // in the skinny path, not another switch case.
       case 6:
         WVSPLIT_TILE(sYT, 6)
         break;
