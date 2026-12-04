@@ -8,7 +8,12 @@ majority of storage I/O for MoE models (experts typically account for
 ~85-90 % of total weight bytes).
 """
 
+from typing import TYPE_CHECKING
+
 import regex as re
+
+if TYPE_CHECKING:
+    from vllm.config.parallel import EPLBMode
 
 # Matches per-expert weight names like ".experts.42.gate_proj.weight".
 # Does NOT match 3D fused-expert names like ".experts.gate_proj.weight"
@@ -94,7 +99,7 @@ def compute_eplb_local_expert_ids(
     if local_physical is None:
         return None
     initial_map = EplbState.build_initial_global_physical_to_logical_map(
-        num_experts, num_redundant_experts
+        num_experts, num_redundant_experts, mode, ep_size=ep_size
     )
     return {initial_map[p] for p in local_physical}
 
