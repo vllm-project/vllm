@@ -308,36 +308,11 @@ class QuantizationConfig(ABC):
         pass
 
 
-def _keep_layer_target_spec(method: Any, spec: Any) -> None:
-    """Re-enter `layer_target_spec_scope(spec)` around `method`'s weight work.
-
-    Weight processing is where kernels are picked and the quant config is built,
-    so a spec that only wraps the method's construction would be lost by then.
-    The forward path is left alone: it reads the config built here.
-    """
-    from vllm.config.quantization import layer_target_spec_scope
-
-    def scoped(fn):
-        def wrapper(*args, **kwargs):
-            with layer_target_spec_scope(spec):
-                return fn(*args, **kwargs)
-
-        return wrapper
-
-    for name in (
-        "process_weights_after_loading",
-        "get_fused_moe_quant_config",
-    ):
-        fn = getattr(method, name, None)
-        if fn is not None:
-            setattr(method, name, scoped(fn))
-
-
 def resolve_quant_method(
     quant_config: QuantizationConfig, layer: torch.nn.Module, prefix: str
 ) -> QuantizeMethodBase | None:
     """Return the checkpoint method with configured online quantization."""
-    from vllm.config.quantization import layer_target_spec_scope
+    from vllm.config.quantization import layer_target_spec_scope, set_layer_target_spec
     from vllm.model_executor.layers.fused_moe import RoutedExperts
     from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
         UnquantizedFusedMoEMethod,
@@ -397,13 +372,11 @@ def resolve_quant_method(
         # A `targets` spec without a weight key overrides the activation of the
         # checkpoint method.
         base_quant_method = quant_config.get_quant_method(layer, prefix)
-    if base_quant_method is not None and target_spec is not None:
-        # The spec is only scoped to the method's construction above, but a
-        # checkpoint method picks its kernels again while it processes weights,
-        # long after this returns. Keep the spec visible there so the activation
-        # quantization it asks for reaches the quant config without the method
-        # having to remember it.
-        _keep_layer_target_spec(base_quant_method, target_spec)
+    if target_spec is not None:
+        # A checkpoint method picks its kernels again while it processes
+        # weights, long after this returns; the weight-loading paths re-enter
+        # the spec from the layer to keep the activation it asks for.
+        set_layer_target_spec(layer, target_spec)
     if online_config is None:
         # No online configuration: retain the checkpoint method.
         return base_quant_method
