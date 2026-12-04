@@ -86,7 +86,9 @@ every unmet one in one error:
   load balancing: the adapter is applied to whole layers on one device.
 - No prefix caching (`--no-enable-prefix-caching`): it places recurrent state
   by sequence length, which the draft block changes.
-- No ReplaySSM (`--use-replayssm`).
+- ReplaySSM (`--use-replayssm`) only with the FlashInfer Mamba backend
+  (`--mamba-backend flashinfer`), which can write a request's committed SSM
+  state from its checkpoint and ring, and only with a BF16 model.
 - No request LoRA adapters (`--enable-lora`): the draft adapter is trained for
   the unchanged target.
 - No KV transfer connector: the draft block writes temporary KV into the
@@ -123,6 +125,11 @@ must capture the draft block in a FULL graph.
   take 2048 × 8192 × 4 bytes, about 67 MB.
 - Draft weight updates (`start_draft_weight_update`) are refused: SoloSpec
   has no draft weights apart from the adapter.
+- ReplaySSM: a Mamba2 layer keeps a request's committed SSM state as a
+  checkpoint and a ring of the inputs accepted since. Each request then has
+  one more SSM state block, and before each draft pass one FlashInfer launch
+  writes the committed state of every Mamba2 layer to it. The read-only pass
+  reads it from there; the checkpoint and the ring stay unchanged.
 - Fused draft kernels (CuTe DSL, SM100 GPUs with `nvidia-cutlass-dsl`): a
   Mamba2 layer with the shape of Nemotron-3.5-Lightning or -Super runs the
   convolution, the scan and the gated norm of its read-only pass in one

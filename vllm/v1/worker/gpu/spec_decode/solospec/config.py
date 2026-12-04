@@ -97,15 +97,17 @@ def unmet_requirements(
     vllm_config: "VllmConfig", settings: SoloSpecSettings
 ) -> list[str]:
     """The requirements of SoloSpec that this setup does not meet, by name."""
+    # Imported here: every process imports this module, the workers call this.
+    import torch
+
+    from vllm.v1.kv_cache_interface import KVCacheSpecKind
+
     model_config = vllm_config.model_config
     parallel_config = vllm_config.parallel_config
     cache_config = vllm_config.cache_config
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
     offload_config = vllm_config.offload_config
-    # Imported here, as in adapter_dir: every process imports this module.
-    from vllm.v1.kv_cache_interface import KVCacheSpecKind
-
     attention_config = vllm_config.attention_config
     # The backend of the full-attention layers, which the draft pass runs.
     backend = attention_config.backend_per_kind.get(
@@ -125,8 +127,17 @@ def unmet_requirements(
         "no expert load balancing": not parallel_config.enable_eplb,
         # Request adapters change the target that the draft adapter is for.
         "no request LoRA adapters": vllm_config.lora_config is None,
-        # The draft pass reads the committed Mamba state from its slot.
-        "no ReplaySSM": not cache_config.use_replayssm,
+        # With ReplaySSM, FlashInfer writes the committed SSM state, a
+        # checkpoint and a ring, to a slot that the draft pass reads. It
+        # replays BF16 rings only.
+        "ReplaySSM only on the FlashInfer Mamba backend (--mamba-backend "
+        "flashinfer) and with a BF16 model": (
+            not cache_config.use_replayssm
+            or (
+                vllm_config.use_flashinfer_replayssm
+                and model_config.dtype == torch.bfloat16
+            )
+        ),
         # Prefix caching places recurrent state by sequence length, which the
         # draft block changes.
         "no prefix caching (--no-enable-prefix-caching)": (
@@ -219,6 +230,12 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
     def settings(self) -> SoloSpecSettings:
         """The settings file of the adapter folder."""
         return load_settings(self.adapter_dir)
+
+    @property
+    def replayssm_draft_state_blocks(self) -> int:
+        """1: with ReplaySSM, the draft pass reads the committed SSM state from
+        one more state block of each request."""
+        return 1
 
     @property
     def num_lookahead_tokens(self) -> int:

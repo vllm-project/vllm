@@ -14,7 +14,11 @@ With SoloSpec, Nemotron-H builds `SoloSpecMambaMixer2` in place of
 `MambaMixer2` and its metadata would add a SoloSpec-only branch to the decode
 path of every Mamba2 model; the subclass leaves them as they are. Its cost is a
 copy of the non-ReplaySSM decode branch of `MambaMixer2.conv_ssm_forward`,
-which the tests compare with the stock path.
+which the tests compare with the stock path. With ReplaySSM, the state block of
+a request holds a checkpoint, not the committed SSM state: the draft pass then
+writes the committed state to a second block of each request first
+(`nvidia/solospec_replay.py`), and the SSM step reads it from there
+(`ssm_state_indices_d`).
 
 Both stock kernels read the committed state and store nothing:
 - SSM: `selective_state_update` stores the state of each row at its
@@ -42,6 +46,9 @@ class SoloSpecDraftMamba2Metadata(Mamba2AttentionMetadata):
 
     # [num_reqs, 1 + K] SSM state destinations, all the null block.
     null_state_indices_d: torch.Tensor
+    # [num_reqs, 1 + K] blocks of the committed SSM state, read at the column
+    # of `state_indices_tensor_d` that a verification would read.
+    ssm_state_indices_d: torch.Tensor
 
 
 class SoloSpecMambaDraftBuffers:
@@ -60,9 +67,13 @@ class SoloSpecMambaDraftBuffers:
         )
 
     def read_only(
-        self, metadata: Mamba2AttentionMetadata
+        self,
+        metadata: Mamba2AttentionMetadata,
+        ssm_state_indices: torch.Tensor | None = None,
     ) -> SoloSpecDraftMamba2Metadata:
-        """The metadata of a read-only pass over the decode rows of `metadata`."""
+        """The metadata of a read-only pass over the decode rows of `metadata`.
+        The SSM step reads the committed state from `ssm_state_indices`, or
+        from the blocks of `metadata`."""
         assert metadata.num_prefills == 0, "a read-only pass has decode rows only"
         # The kernels skip null destinations only on speculative decode rows.
         assert metadata.num_accepted_tokens is not None
@@ -73,6 +84,11 @@ class SoloSpecMambaDraftBuffers:
         return SoloSpecDraftMamba2Metadata(
             **{f.name: getattr(metadata, f.name) for f in fields(metadata)},
             null_state_indices_d=self.null_state_indices[:num_reqs],
+            ssm_state_indices_d=(
+                state_indices
+                if ssm_state_indices is None
+                else ssm_state_indices[:num_reqs]
+            ),
         )
 
 
@@ -95,7 +111,6 @@ class SoloSpecMambaMixer2(MambaMixer2):
 
         # The decode branch of `MambaMixer2.conv_ssm_forward` without
         # ReplaySSM, without its stores.
-        assert not self.use_replayssm
         num_tokens = metadata.num_decode_tokens
         state_indices = metadata.state_indices_tensor_d
         assert state_indices is not None
@@ -116,7 +131,8 @@ class SoloSpecMambaMixer2(MambaMixer2):
             conv_state_indices=state_indices,
             num_accepted_tokens=metadata.num_accepted_tokens,
             query_start_loc=metadata.query_start_loc_d,
-            max_query_len=state_indices.size(-1),
+            # With ReplaySSM, `state_indices` has two columns, not 1 + K.
+            max_query_len=1 + self.num_spec,
             update_state=False,
         )
         hidden_states, B, C = self.split_hidden_states_B_C_fn(hidden_states_B_C)
@@ -134,7 +150,7 @@ class SoloSpecMambaMixer2(MambaMixer2):
             self.D[:, None].expand(-1, self.head_dim),
             self.dt_bias[:, None].expand(-1, self.head_dim),
             dt_softplus=True,
-            state_batch_indices=state_indices,
+            state_batch_indices=metadata.ssm_state_indices_d,
             dst_state_batch_indices=metadata.null_state_indices_d,
             out=output[:num_tokens].view(num_tokens, -1, self.head_dim),
             num_accepted_tokens=metadata.num_accepted_tokens,

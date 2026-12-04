@@ -295,6 +295,8 @@ class _MoEDraftLayer(nn.Module):
         self.fc2_latent_proj = mixer.fc2_latent_proj
         self.routed_scaling_factor = mixer.experts.routed_scaling_factor
         self.moe_name = moe.name
+        self.top_k = moe.top_k
+        self.fused = moe.fused is not None
 
     def forward(
         self,
@@ -379,6 +381,21 @@ class NemotronHDraftModel(nn.Module):
             layers.append(layer)
         self.layers = nn.ModuleList(layers)
         self.norm_f = model.norm_f
+
+    def describe(self) -> str:
+        """What the draft pass runs, for the log."""
+        mamba = [layer for layer in self.layers if isinstance(layer, _MambaDraftLayer)]
+        moe = [layer for layer in self.layers if isinstance(layer, _MoEDraftLayer)]
+        routing = "per-token MoE routing"
+        if moe:
+            top_k = ", ".join(str(k) for k in sorted({layer.top_k for layer in moe}))
+            routing = f"shared MoE routing (top-k {top_k}) in {len(moe)} MoE layers"
+        fused_mamba = sum(layer.fused_core is not None for layer in mamba)
+        fused_moe = sum(layer.fused for layer in moe)
+        return (
+            f"{len(self.layers)} decoder layers; {routing}; fused Mamba kernel "
+            f"in {fused_mamba} layers, fused MoE kernel in {fused_moe} layers"
+        )
 
     def forward(
         self,

@@ -73,6 +73,7 @@ def unsupported_reason(mixer: MambaMixer2, block_len: int) -> str | None:
         or mixer.conv1d.bias.dtype != torch.bfloat16
     ):
         return "the convolution has no BF16 weight and bias"
+    # With ReplaySSM, the dtypes of the replay rings follow.
     conv_dtype, ssm_dtype = mixer.get_state_dtype()[:2]
     if conv_dtype != torch.bfloat16 or ssm_dtype != torch.float32:
         return f"the state is {conv_dtype} and {ssm_dtype}, not BF16 and FP32"
@@ -149,6 +150,7 @@ class FusedMambaCore:
             dt_bias=mixer.dt_bias,
             ssm_state=mixer.kv_cache[1],
             state_indices=metadata.state_indices_tensor_d,
+            ssm_state_indices=metadata.ssm_state_indices_d,
             num_accepted_tokens=metadata.num_accepted_tokens,
             norm_weight=mixer.norm.weight,
             norm_eps=mixer.norm.variance_epsilon,

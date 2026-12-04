@@ -645,14 +645,19 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
         ):
             padded_bs = metadata.num_reqs
             assert state_indices_tensor_d is not None
+            # One column fills all columns; ReplaySSM with a drafter's slot
+            # (num_speculative_blocks = 1) keeps its two.
+            num_cols = state_indices_tensor_d.shape[1]
+            if num_cols == 1:
+                num_cols = self.state_indices_tensor_d.shape[1]
             if (
                 self.state_indices_tensor_d.data_ptr()
                 != state_indices_tensor_d.data_ptr()
             ):
-                self.state_indices_tensor_d[: metadata.num_decodes].copy_(
+                self.state_indices_tensor_d[: metadata.num_decodes, :num_cols].copy_(
                     state_indices_tensor_d, non_blocking=True
                 )
-            state_indices_tensor_d = self.state_indices_tensor_d[:padded_bs]
+            state_indices_tensor_d = self.state_indices_tensor_d[:padded_bs, :num_cols]
             state_indices_tensor_d[metadata.num_decodes :] = NULL_BLOCK_ID
 
             if self.use_spec_decode and num_accepted_tokens is not None:
