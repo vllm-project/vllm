@@ -18,6 +18,7 @@ import numpy as np
 import torch
 import zmq
 
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed.kv_transfer.kv_connector.utils import (
@@ -313,10 +314,16 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
         queue depth ("SQ full"). Same choice as NixlConnector, including its
         MLA rule: an MLA cache has one latent head replicated on every rank, so
         the layout does not matter there.
+
+        The AITER shuffle KV layout is left to the attention backend: its decode
+        kernel needs K and V as separate dense planes (LHBNC), which LBHNC
+        breaks. LHBNC keeps heads outside tokens, so transfers stay contiguous.
         """
         if vllm_config.model_config is None:
             return None
         if vllm_config.model_config.use_mla:
+            return None
+        if rocm_aiter_ops.is_shuffle_kv_cache_enabled():
             return None
         logger.info_once(
             "MoRIIOConnector setting KV cache layout to LBHNC (head-major blocks: "
