@@ -855,6 +855,14 @@ class TransferJobStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
+class TransferFailureReason(StrEnum):
+    BACKEND_FAILURE = "backend_failure"
+    INVALID_RESPONSE = "invalid_response"
+    NOT_ATTEMPTED = "not_attempted"
+    BACKEND_TIMEOUT = "backend_timeout"
+    OTHER = "other"
+
+
 @dataclass(slots=True)
 class TransferJobState:
     """Per-key completion state; one failed key does not fail its siblings."""
@@ -865,6 +873,8 @@ class TransferJobState:
     failed_keys: set[str] = field(default_factory=set)
     error: str | None = None
     plan_bytes: tuple[int, ...] | None = None
+    failure_reason: TransferFailureReason | None = None
+    deadline_observed: bool = False
 
     @property
     def keys(self) -> Sequence[str]:
@@ -896,9 +906,15 @@ class TransferJobState:
         self.completed_keys.update(keys or self.keys)
         self._finish_if_done()
 
-    def fail(self, keys: Sequence[str], error: str | None = None) -> None:
+    def fail(
+        self,
+        keys: Sequence[str],
+        error: str | None = None,
+        reason: TransferFailureReason = TransferFailureReason.OTHER,
+    ) -> None:
         self.failed_keys.update(keys)
         self.error = error
+        self.failure_reason = reason
         self._finish_if_done()
 
     def cancel(self, error: str = "cancelled") -> None:

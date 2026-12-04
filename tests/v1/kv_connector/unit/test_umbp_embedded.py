@@ -37,6 +37,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
     KVRange,
     KVRegion,
     RankTopology,
+    TransferFailureReason,
     TransferJobStatus,
     UMBPConnectorMetadata,
     UMBPNamespace,
@@ -295,6 +296,7 @@ def test_bulk_load_preserves_group_order_failures_and_new_buffers(
         assert calls[-1] == expected
         assert result.plans is supplied if batched else result.plans == tuple(plans)
         assert result.failed_block_ids == {4}
+        assert result.failure_reason is TransferFailureReason.BACKEND_FAILURE
         assert result.completed_keys == {"group0", "group1"}
         assert result.completed_bytes == 112
     assert len(calls) == 2
@@ -774,6 +776,8 @@ def test_transfer_timeout_keeps_buffers_owned(blocked_transfer, operation):
     with pytest.raises(TimeoutError, match="buffers still in use"):
         getattr(handle, operation)(job)
     assert job.status is TransferJobStatus.RUNNING
+    assert job.deadline_observed
+    assert job.failure_reason is None
 
     release.set()
     handle.close()
@@ -787,6 +791,7 @@ def test_timeout_does_not_count_time_waiting_for_a_worker(blocked_transfer):
     handle._futures[id(queued)].add_done_callback(lambda _: finished.set())
     clock.now += 1
     assert handle.poll(queued) is None
+    assert not queued.deadline_observed
 
     release.set()
     assert finished.wait(5)
