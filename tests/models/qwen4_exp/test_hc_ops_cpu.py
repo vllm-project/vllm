@@ -135,3 +135,87 @@ def test_hc_ops_handle_zero_tokens() -> None:
     )
     assert combined.shape == (0, HYPER_HIDDEN_SIZE)
     assert normed.shape == (0, HYPER_HIDDEN_SIZE)
+
+
+@pytest.fixture
+def _single_rank_tp():
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.distributed.parallel_state import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm.utils.network_utils import get_open_port
+
+    with set_current_vllm_config(VllmConfig()):
+        init_distributed_environment(
+            world_size=1,
+            rank=0,
+            distributed_init_method=f"tcp://127.0.0.1:{get_open_port()}",
+            local_rank=0,
+            backend="gloo",
+        )
+        initialize_model_parallel(tensor_model_parallel_size=1)
+        try:
+            yield
+        finally:
+            destroy_model_parallel()
+            destroy_distributed_environment()
+
+
+@pytest.mark.parametrize("num_tokens", [1, 16, 64])
+@pytest.mark.parametrize("unit_injection", [False, True])
+@pytest.mark.parametrize("per_branch_norm", [True, False])
+def test_gated_residual_inline_and_compiled_parity(
+    _single_rank_tp: None,
+    num_tokens: int,
+    unit_injection: bool,
+    per_branch_norm: bool,
+) -> None:
+    del _single_rank_tp
+    from vllm.models.qwen4_exp.common.hyperconnection import HyperConnectionConfig
+    from vllm.models.qwen4_exp.cpu.hyperconnection import GatedResidual
+
+    torch.manual_seed(3)
+    hc, hs, lowrank = 4, 256, 32
+    cfg = HyperConnectionConfig(
+        hidden_size=hs,
+        hc_count=hc,
+        hc_lowrank=lowrank,
+        hc_per_branch_norm=per_branch_norm,
+        rms_norm_eps=EPS,
+        params_dtype=torch.bfloat16,
+    )
+    gr = GatedResidual(cfg, use_combine=True)
+    with torch.no_grad():
+        gr.hc_norm.weight.copy_(torch.randn_like(gr.hc_norm.weight))
+        for p in gr.parameters():
+            if p is not gr.hc_norm.weight:
+                p.normal_(0.0, 0.02)
+    for mod in gr.modules():
+        qm = getattr(mod, "quant_method", None)
+        if qm is not None:
+            qm.process_weights_after_loading(mod)
+
+    residual = torch.randn(num_tokens, hc * hs, dtype=torch.bfloat16)
+    block_out = torch.randn(num_tokens, hs, dtype=torch.bfloat16)
+    inj = None if unit_injection else torch.randn(num_tokens, hc, dtype=torch.bfloat16)
+
+    ref_comb, ref_xn = hc_combine_norm(
+        residual, block_out, inj, gr.hc_norm.weight, EPS, hc
+    )
+    act_comb = gr.combine(residual, block_out, inj)
+    act_xn = gr._grouped_norm(act_comb)
+    torch.testing.assert_close(act_comb, ref_comb, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(act_xn, ref_xn, rtol=1e-2, atol=1e-2)
+
+    # Verify compiled combine_and_mix matches eager.
+    eager_out = gr.combine_and_mix(residual, block_out, inj)
+    compiled_fn = torch.compile(gr.combine_and_mix)
+    compiled_out = compiled_fn(residual, block_out, inj)
+    for a, b in zip(compiled_out, eager_out):
+        if b is None:
+            assert a is None
+        else:
+            torch.testing.assert_close(a, b, rtol=1e-2, atol=1e-2)

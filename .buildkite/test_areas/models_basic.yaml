@@ -583,6 +583,10 @@ steps:
   timeout_in_minutes: 20
   device: cpu-small
   source_file_dependencies:
+  - csrc/cpu/sgl-kernels/paged_mqa_logits.cpp
+  - csrc/cpu/sgl-kernels/qsa_sparse_attn.cpp
+  - csrc/cpu/sgl-kernels/topk.cpp
+  - vllm/_cpu_ops.py
   - vllm/models/qwen4_exp/
   - vllm/model_executor/models/config.py
   - vllm/config/compilation.py

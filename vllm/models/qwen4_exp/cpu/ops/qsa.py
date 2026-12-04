@@ -8,6 +8,7 @@ import math
 
 import torch
 
+from vllm import _cpu_ops as cpu_ops
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
@@ -16,9 +17,15 @@ from ..runtime import has_active_triton_cpu_backend
 
 _LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024
 _QSA_SPLIT_OCCUPANCY_MULTIPLIER = 4
-# Four-way splitting preserves top-k tile locality after occupancy saturates.
-_QSA_MIN_SPLITS = 4
 _QSA_MAX_SPLITS = 16
+
+
+def _triton_cpu_threads(num_programs: int, total_elems: int) -> int:
+    if num_programs <= 1 or total_elems <= 32768:
+        return 1
+    threads = min(num_programs, max(1, total_elems // 16384))
+    max_threads = current_platform.num_compute_units()
+    return 0 if threads >= max_threads else threads
 
 
 @triton.jit
@@ -93,19 +100,19 @@ def _qsa_mqa_paged_kernel(
     valid &= (physical_page >= 0) & (physical_page < num_pages)
     safe_physical_page = tl.maximum(physical_page, 0).to(tl.int64)
     score = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    keys = tl.load(
+        k_cache_ptr
+        + safe_physical_page[:, None] * stride_cache_block
+        + page_offset[:, None] * stride_cache_token
+        + dims[None, :] * stride_cache_dim,
+        mask=valid[:, None] & (dims[None, :] < HEAD_DIM),
+        other=0.0,
+    ).to(tl.float32)
 
     for head in tl.static_range(0, NUM_HEADS):
         query = tl.load(
             q_ptr + row * stride_q_row + head * stride_q_head + dims * stride_q_dim,
             mask=dims < HEAD_DIM,
-            other=0.0,
-        ).to(tl.float32)
-        keys = tl.load(
-            k_cache_ptr
-            + safe_physical_page[:, None] * stride_cache_block
-            + page_offset[:, None] * stride_cache_token
-            + dims[None, :] * stride_cache_dim,
-            mask=valid[:, None] & (dims[None, :] < HEAD_DIM),
             other=0.0,
         ).to(tl.float32)
         score += tl.maximum(tl.sum(keys * query[None, :], axis=1), 0.0)
@@ -261,56 +268,57 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             mask=columns < TOPK,
             other=-1,
         )
-        safe_token = tl.maximum(logical_token, 0)
-        logical_page = safe_token // PAGE_SIZE
-        page_offset = safe_token % PAGE_SIZE
-        valid = (
-            (request >= 0)
-            & (request < num_requests)
-            & (logical_token >= 0)
-            & (logical_page < PAGE_TABLE_WIDTH)
-        )
-        physical_page = tl.load(
-            block_table_ptr
-            + safe_request * stride_table_req
-            + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
-            mask=valid,
-            other=-1,
-        )
-        valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
-        safe_page = tl.maximum(physical_page, 0).to(tl.int64)
-        keys = tl.load(
-            k_cache_ptr
-            + safe_page[None, :] * stride_k_block
-            + page_offset[None, :] * stride_k_token
-            + kv_head * stride_k_head
-            + dim_offsets[:, None],
-            mask=valid[None, :],
-            other=0.0,
-        )
-        values = tl.load(
-            v_cache_ptr
-            + safe_page[:, None] * stride_v_block
-            + page_offset[:, None] * stride_v_token
-            + kv_head * stride_v_head
-            + dim_offsets[None, :],
-            mask=valid[:, None],
-            other=0.0,
-        )
-        scores = tl.dot(query, keys) * softmax_scale_log2
-        scores = tl.where(valid[None, :], scores, -1.0e20)
-        next_max = tl.maximum(max_value, tl.max(scores, axis=1))
-        alpha = tl.math.exp2(max_value - next_max)
-        probabilities = tl.where(
-            valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
-        )
-        accumulator = tl.dot(
-            probabilities.to(values.dtype),
-            values,
-            acc=accumulator * alpha[:, None],
-        )
-        normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
-        max_value = next_max
+        if tl.max(logical_token, axis=0) >= 0:
+            safe_token = tl.maximum(logical_token, 0)
+            logical_page = safe_token // PAGE_SIZE
+            page_offset = safe_token % PAGE_SIZE
+            valid = (
+                (request >= 0)
+                & (request < num_requests)
+                & (logical_token >= 0)
+                & (logical_page < PAGE_TABLE_WIDTH)
+            )
+            physical_page = tl.load(
+                block_table_ptr
+                + safe_request * stride_table_req
+                + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
+                mask=valid,
+                other=-1,
+            )
+            valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
+            safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+            keys = tl.load(
+                k_cache_ptr
+                + safe_page[:, None] * stride_k_block
+                + page_offset[:, None] * stride_k_token
+                + kv_head * stride_k_head
+                + dim_offsets[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            )
+            values = tl.load(
+                v_cache_ptr
+                + safe_page[:, None] * stride_v_block
+                + page_offset[:, None] * stride_v_token
+                + kv_head * stride_v_head
+                + dim_offsets[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            )
+            scores = tl.dot(query, tl.trans(keys)) * softmax_scale_log2
+            scores = tl.where(valid[None, :], scores, -1.0e20)
+            next_max = tl.maximum(max_value, tl.max(scores, axis=1))
+            alpha = tl.math.exp2(max_value - next_max)
+            probabilities = tl.where(
+                valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
+            )
+            accumulator = tl.dot(
+                probabilities.to(values.dtype),
+                values,
+                acc=accumulator * alpha[:, None],
+            )
+            normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
+            max_value = next_max
 
     has_values = normalizer > 0
     normalized_output = tl.where(
@@ -775,6 +783,139 @@ def expand_qsa_block_indices(
     return out
 
 
+def _compute_visible_blocks(
+    token_to_req: torch.Tensor,
+    query_positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    compress_ratio: int,
+    max_blocks: int,
+) -> torch.Tensor:
+    num_reqs = sequence_lengths.shape[0]
+    valid_req = (token_to_req >= 0) & (token_to_req < num_reqs)
+    safe_req = token_to_req.clamp(0, max(num_reqs - 1, 0)).to(torch.long)
+    req_seq = torch.where(valid_req, sequence_lengths[safe_req], 0)
+    vis = torch.minimum(
+        (query_positions + 1) // compress_ratio,
+        req_seq // compress_ratio,
+    ).clamp(min=0, max=max_blocks)
+    return torch.where(valid_req, vis, 0).to(torch.int32)
+
+
+def qsa_select_paged_blocks(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    query_positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    token_topk: int,
+    compress_ratio: int,
+    out: torch.Tensor | None = None,
+    visible_blocks: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Score and select top-k compressed block indices `[rows, block_topk]`."""
+    if compress_ratio <= 0 or token_topk <= 0 or token_topk % compress_ratio:
+        raise ValueError("QSA token top-k must be positive and divisible by ratio")
+    rows = q.shape[0]
+    block_topk = token_topk // compress_ratio
+    if out is None:
+        out = torch.empty((rows, block_topk), dtype=torch.int32, device=q.device)
+    if (
+        out.shape != (rows, block_topk)
+        or out.dtype != torch.int32
+        or out.device != q.device
+    ):
+        raise ValueError("QSA block-selection output has an invalid shape")
+    if not rows:
+        return out
+
+    capacity = page_table.shape[1] * k_cache.shape[1]
+    max_seq = int(sequence_lengths.max().item()) if sequence_lengths.numel() else 0
+    columns = min(capacity, max(0, max_seq // compress_ratio))
+    if columns == 0:
+        out.fill_(-1)
+        return out
+
+    use_cpp = (
+        q.device.type == "cpu"
+        and q.dtype in (torch.bfloat16, torch.float8_e4m3fn)
+        and k_cache.dtype == q.dtype
+        and q.shape[2] == 128
+        and k_cache.ndim == 4
+        and k_cache.shape[2] == 1
+        and k_cache.stride(3) == 1
+        and k_cache.stride(1) == k_cache.shape[3]
+        and k_cache.stride(0) >= k_cache.shape[1] * k_cache.shape[3]
+        and hasattr(torch.ops._C, "paged_mqa_logits_cpu")
+        and hasattr(torch.ops._C, "topk_transform_512_cpu")
+    )
+    if use_cpp:
+        kvcache_2d = k_cache.as_strided(
+            (k_cache.shape[0], k_cache.shape[1] * k_cache.shape[3]),
+            (k_cache.stride(0), 1),
+        )
+        all_visible = (
+            visible_blocks
+            if visible_blocks is not None
+            else _compute_visible_blocks(
+                token_to_req,
+                query_positions,
+                sequence_lengths,
+                compress_ratio,
+                columns,
+            )
+        )
+        score_scale = 1.0 / math.sqrt(q.shape[2])
+    rows_per_chunk = max(1, _LOGITS_WORKSPACE_BYTES // max(columns * 4, 1))
+    for row_start in range(0, rows, rows_per_chunk):
+        row_end = min(row_start + rows_per_chunk, rows)
+        row_slice = slice(row_start, row_end)
+        chunk_out = out[row_slice]
+        if use_cpp:
+            vis_chunk = all_visible[row_slice]
+            logits = cpu_ops.paged_mqa_logits_cpu(
+                q[row_slice],
+                kvcache_2d,
+                None,
+                vis_chunk,
+                page_table,
+                k_cache.shape[1],
+                columns,
+                has_k_scale=False,
+                score_scale=score_scale,
+                token_to_req=token_to_req[row_slice],
+            )
+            cpu_ops.topk_transform_512_cpu(logits, vis_chunk, None, None, 0, chunk_out)
+        else:
+            chunk_out.fill_(-1)
+            logits, vis_chunk = qsa_mqa_paged(
+                q[row_slice],
+                k_cache,
+                page_table,
+                token_to_req[row_slice],
+                query_positions[row_slice],
+                sequence_lengths,
+                compress_ratio,
+                num_columns=columns,
+            )
+            selected_count = min(columns, block_topk)
+            if selected_count:
+                topk = torch.topk(
+                    logits,
+                    selected_count,
+                    dim=1,
+                    sorted=True,
+                )
+                ranks = torch.arange(selected_count, device=q.device)
+                valid = (ranks[None, :] < vis_chunk[:, None]) & torch.isfinite(
+                    topk.values
+                )
+                chunk_out[:, :selected_count].copy_(
+                    torch.where(valid, topk.indices, -1).to(torch.int32)
+                )
+    return out
+
+
 def qsa_select_paged_tokens(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -802,53 +943,25 @@ def qsa_select_paged_tokens(
     if not rows:
         return out
 
-    columns = page_table.shape[1] * k_cache.shape[1]
-    block_topk = token_topk // compress_ratio
-    rows_per_chunk = max(1, _LOGITS_WORKSPACE_BYTES // max(columns * 4, 1))
-    selected = torch.empty(
-        (min(rows, rows_per_chunk), block_topk),
-        dtype=torch.int32,
-        device=q.device,
+    selected = qsa_select_paged_blocks(
+        q,
+        k_cache,
+        page_table,
+        token_to_req,
+        query_positions,
+        sequence_lengths,
+        token_topk,
+        compress_ratio,
     )
-    for row_start in range(0, rows, rows_per_chunk):
-        row_end = min(row_start + rows_per_chunk, rows)
-        row_slice = slice(row_start, row_end)
-        chunk_selected = selected[: row_end - row_start]
-        chunk_selected.fill_(-1)
-        logits, visible_blocks = qsa_mqa_paged(
-            q[row_slice],
-            k_cache,
-            page_table,
-            token_to_req[row_slice],
-            query_positions[row_slice],
-            sequence_lengths,
-            compress_ratio,
-        )
-        selected_count = min(columns, block_topk)
-        if selected_count:
-            topk = torch.topk(
-                logits,
-                selected_count,
-                dim=1,
-                sorted=True,
-            )
-            ranks = torch.arange(selected_count, device=q.device)
-            valid = (ranks[None, :] < visible_blocks[:, None]) & torch.isfinite(
-                topk.values
-            )
-            chunk_selected[:, :selected_count].copy_(
-                torch.where(valid, topk.indices, -1).to(torch.int32)
-            )
-        expand_qsa_block_indices(
-            chunk_selected,
-            query_positions[row_slice],
-            sequence_lengths,
-            token_to_req[row_slice],
-            compress_ratio,
-            token_topk,
-            out[row_slice],
-        )
-    return out
+    return expand_qsa_block_indices(
+        selected,
+        query_positions,
+        sequence_lengths,
+        token_to_req,
+        compress_ratio,
+        token_topk,
+        out,
+    )
 
 
 def _qsa_sparse_num_splits(
@@ -866,13 +979,12 @@ def _qsa_sparse_num_splits(
         if num_compute_units is None
         else num_compute_units
     )
-    if compute_units <= 1:
+    if compute_units <= 1 or base_programs >= compute_units:
         return 1
     target_programs = _QSA_SPLIT_OCCUPANCY_MULTIPLIER * compute_units
     occupancy_splits = triton.next_power_of_2(cdiv(target_programs, base_programs))
-    target_splits = max(_QSA_MIN_SPLITS, occupancy_splits)
     max_useful = 1 << (num_tiles.bit_length() - 1)
-    return min(_QSA_MAX_SPLITS, max_useful, target_splits)
+    return min(_QSA_MAX_SPLITS, max_useful, occupancy_splits)
 
 
 def qsa_sparse_paged_attention(
@@ -1039,6 +1151,9 @@ def qsa_store_cache_rows(
         raise ValueError("QSA cache-store row dimensions must be contiguous")
     if not rows.shape[0]:
         return
+    if cache.dtype == torch.float8_e4m3fn:
+        cache = cache.view(torch.uint8)
+        rows = rows.view(torch.uint8)
     _store_qsa_rows_kernel[(rows.shape[0],)](
         cache,
         slot_mapping,
@@ -1053,7 +1168,9 @@ def qsa_store_cache_rows(
         PAGE_SIZE=cache.shape[1],
         WIDTH=cache.shape[3],
         BLOCK_D=triton.next_power_of_2(cache.shape[3]),
-        num_cpu_threads=0,
+        num_cpu_threads=_triton_cpu_threads(
+            rows.shape[0], rows.shape[0] * cache.shape[3]
+        ),
     )
 
 
@@ -1186,7 +1303,7 @@ def qsa_compress_groups_with_ratio(
         HEAD_DIM=raw_keys.shape[2],
         BLOCK_D=triton.next_power_of_2(raw_keys.shape[2]),
         LOAD_ROPE_POSITIONS=load_rope_positions,
-        num_cpu_threads=0,
+        num_cpu_threads=_triton_cpu_threads(rows, rows * raw_keys.shape[2]),
     )
     return pooled, first_positions
 
@@ -1195,6 +1312,7 @@ __all__ = [
     "expand_qsa_block_indices",
     "qsa_compress_groups_with_ratio",
     "qsa_mqa_paged",
+    "qsa_select_paged_blocks",
     "qsa_select_paged_tokens",
     "qsa_sparse_paged_attention",
     "qsa_store_cache_rows",

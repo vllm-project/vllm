@@ -118,14 +118,21 @@ class QSAIndexer(nn.Module):
 
         cache_config = vllm_config.cache_config
         cache_prefix = f"{prefix}." if prefix else ""
+        # Plain e4m3 without scales: Q and compressed K are RMSNormed before
+        # quantization, matching the GPU QSA indexer contract.
         self.indexer_kv_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype(
             default="bf16"
         )
-        if self.indexer_kv_dtype != "bf16":
+        if self.indexer_kv_dtype == "fp8":
+            indexer_dtype = torch.float8_e4m3fn
+        elif self.indexer_kv_dtype == "bf16":
+            indexer_dtype = torch.bfloat16
+        else:
             raise NotImplementedError(
                 f"indexer_kv_dtype={self.indexer_kv_dtype!r} is not supported "
-                "by the CPU Qwen4Exp QSA indexer (only 'bf16')."
+                "by the CPU Qwen4Exp QSA indexer (only 'bf16' or 'fp8')."
             )
+        self.indexer_dtype = indexer_dtype
         self.raw_key_cache = QSARawKeyCache(
             head_size=self.index_head_dim,
             dtype=torch.bfloat16,
@@ -137,7 +144,7 @@ class QSAIndexer(nn.Module):
         )
         self.compressed_key_cache = QSACompressedKeyCache(
             head_size=self.index_head_dim,
-            dtype=torch.bfloat16,
+            dtype=indexer_dtype,
             compress_ratio=self.compress_ratio,
             prefix=f"{cache_prefix}compressed_key_cache",
             cache_config=cache_config,
@@ -148,24 +155,10 @@ class QSAIndexer(nn.Module):
     def output_width(self) -> int:
         return self.token_topk + self.compress_ratio - 1
 
-    def project_qk(
-        self,
-        hidden_states: torch.Tensor,
-        positions: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Project replicated Q/K, normalize and rotate Q, and preserve raw K."""
-        qk, _ = self.index_qk_proj(hidden_states)
-        q_raw, token_k = qk.split(
-            (
-                self.index_n_heads * self.index_head_dim,
-                self.index_kv_heads * self.index_head_dim,
-            ),
-            dim=-1,
-        )
+    def _prepare_q(self, q_raw: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         q = q_raw.reshape(-1, self.index_n_heads, self.index_head_dim)
         q = self.q_layernorm(q.reshape(-1, self.index_head_dim)).reshape_as(q)
-        q = apply_qsa_rope(self.rotary_emb, positions, q)
-        return q, token_k.reshape(-1, 1, self.index_head_dim)
+        return apply_qsa_rope(self.rotary_emb, positions, q).to(self.indexer_dtype)
 
     def normalize_compressed_keys(
         self,
@@ -217,24 +210,27 @@ class QSAIndexer(nn.Module):
                 .to(device=raw_key_cache.device)
                 .contiguous()
             )
-        pooled, first_positions = qsa_compress_groups_with_ratio(
-            token_k,
-            position_rows,
-            raw_key_cache,
-            raw_metadata.block_table,
-            raw_metadata.token_to_req,
-            raw_metadata.query_start_loc,
-            logical_positions,
-            compressed_metadata.slot_mapping,
-            self.compress_ratio,
-            rope_position_cache,
-        )
-        normalized = self.normalize_compressed_keys(pooled, first_positions)
-        qsa_store_cache_rows(
-            self.compressed_key_cache.kv_cache,
-            compressed_metadata.slot_mapping,
-            normalized,
-        )
+        if torch.any(compressed_metadata.slot_mapping >= 0):
+            pooled, first_positions = qsa_compress_groups_with_ratio(
+                token_k,
+                position_rows,
+                raw_key_cache,
+                raw_metadata.block_table,
+                raw_metadata.token_to_req,
+                raw_metadata.query_start_loc,
+                logical_positions,
+                compressed_metadata.slot_mapping,
+                self.compress_ratio,
+                rope_position_cache,
+            )
+            normalized = self.normalize_compressed_keys(pooled, first_positions).to(
+                self.indexer_dtype
+            )
+            qsa_store_cache_rows(
+                self.compressed_key_cache.kv_cache,
+                compressed_metadata.slot_mapping,
+                normalized,
+            )
         qsa_store_cache_rows(
             raw_key_cache,
             raw_metadata.slot_mapping,
@@ -246,6 +242,64 @@ class QSAIndexer(nn.Module):
                 raw_metadata.slot_mapping,
                 position_rows,
             )
+
+    def update_caches(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> tuple[torch.Tensor, QSAIndexerMetadata] | None:
+        """Project Q/K and update raw + compressed key caches.
+
+        Defers Q RMSNorm + RoPE so callers on the dense fast path
+        (`max_seq_len <= token_topk`) skip them completely.
+        """
+        metadata = self._metadata()
+        if metadata is None:
+            return None
+        raw_metadata, compressed_metadata = metadata
+        num_tokens = raw_metadata.num_actual_tokens
+        positions = positions[..., :num_tokens]
+        qk, _ = self.index_qk_proj(hidden_states[:num_tokens])
+        q_raw, token_k = qk.split(
+            (
+                self.index_n_heads * self.index_head_dim,
+                self.index_kv_heads * self.index_head_dim,
+            ),
+            dim=-1,
+        )
+        self._update_and_compress(
+            token_k.reshape(-1, 1, self.index_head_dim),
+            positions,
+            raw_metadata,
+            compressed_metadata,
+        )
+        return q_raw, compressed_metadata
+
+    def select_blocks(
+        self,
+        q_raw: torch.Tensor,
+        positions: torch.Tensor,
+        compressed_metadata: QSAIndexerMetadata,
+        out_blocks: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Norm/rotate Q and select top-k compressed block indices."""
+        num_tokens = compressed_metadata.num_actual_tokens
+        q = self._prepare_q(q_raw, positions[..., :num_tokens])
+
+        from .ops.qsa import qsa_select_paged_blocks
+
+        return qsa_select_paged_blocks(
+            q,
+            self.compressed_key_cache.kv_cache,
+            compressed_metadata.block_table,
+            compressed_metadata.token_to_req,
+            compressed_metadata.logical_positions,
+            compressed_metadata.seq_lens,
+            self.token_topk,
+            self.compress_ratio,
+            out_blocks,
+            visible_blocks=compressed_metadata.visible_blocks,
+        )
 
     def _select(
         self,
@@ -274,8 +328,8 @@ class QSAIndexer(nn.Module):
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Return fixed-width request-relative token indices padded with `-1`."""
-        metadata = self._metadata()
-        if metadata is None:
+        updated = self.update_caches(hidden_states, positions)
+        if updated is None:
             result = torch.full(
                 (hidden_states.shape[0], self.output_width),
                 -1,
@@ -286,16 +340,9 @@ class QSAIndexer(nn.Module):
                 out.copy_(result)
                 return out
             return result
-        raw_metadata, compressed_metadata = metadata
-        num_tokens = raw_metadata.num_actual_tokens
-        positions = positions[..., :num_tokens]
-        q, token_k = self.project_qk(hidden_states[:num_tokens], positions)
-        self._update_and_compress(
-            token_k,
-            positions,
-            raw_metadata,
-            compressed_metadata,
-        )
+        q_raw, compressed_metadata = updated
+        num_tokens = compressed_metadata.num_actual_tokens
+        q = self._prepare_q(q_raw, positions[..., :num_tokens])
         return self._select(q, compressed_metadata, out)
 
 

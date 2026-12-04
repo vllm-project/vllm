@@ -1346,46 +1346,89 @@ def compress_norm_rope_store_indexer_cpu(
     )
 
 
-if hasattr(torch.ops._C, "fp8_paged_mqa_logits_cpu"):
+if hasattr(torch.ops._C, "paged_mqa_logits_cpu"):
 
-    @register_fake("_C::fp8_paged_mqa_logits_cpu")
-    def fp8_paged_mqa_logits_cpu_fake(
-        q_fp8: torch.Tensor,
-        kvcache_fp8: torch.Tensor,
-        weight: torch.Tensor,
+    @register_fake("_C::paged_mqa_logits_cpu")
+    def paged_mqa_logits_cpu_fake(
+        q: torch.Tensor,
+        kvcache: torch.Tensor,
+        weight: torch.Tensor | None,
         seq_lens: torch.Tensor,
         page_table: torch.Tensor,
         block_size: int,
         max_seq_len: int,
+        has_k_scale: bool = True,
+        score_scale: float = 1.0,
+        token_to_req: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        batch_size = q_fp8.size(0)
-        return q_fp8.new_empty((batch_size, max_seq_len), dtype=torch.float32)
+        batch_size = q.size(0)
+        return q.new_empty((batch_size, max_seq_len), dtype=torch.float32)
 
 
-def fp8_paged_mqa_logits_cpu(
-    q_fp8: torch.Tensor,
-    kvcache_fp8: torch.Tensor,
-    weight: torch.Tensor,
+def paged_mqa_logits_cpu(
+    q: torch.Tensor,
+    kvcache: torch.Tensor,
+    weight: torch.Tensor | None,
     seq_lens: torch.Tensor,
     page_table: torch.Tensor,
     block_size: int,
     max_seq_len: int,
+    has_k_scale: bool = True,
+    score_scale: float = 1.0,
+    token_to_req: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    return torch.ops._C.fp8_paged_mqa_logits_cpu(
-        q_fp8, kvcache_fp8, weight, seq_lens, page_table, block_size, max_seq_len
+    return torch.ops._C.paged_mqa_logits_cpu(
+        q,
+        kvcache,
+        weight,
+        seq_lens,
+        page_table,
+        block_size,
+        max_seq_len,
+        has_k_scale,
+        score_scale,
+        token_to_req,
     )
 
 
 def topk_transform_512_cpu(
     scores: torch.Tensor,
     seq_lens: torch.Tensor,
-    page_tables: torch.Tensor,
-    out_page_indices: torch.Tensor,
+    page_tables: torch.Tensor | None,
+    out_page_indices: torch.Tensor | None,
     page_size: int,
     out_raw_indices: torch.Tensor | None = None,
 ) -> None:
     torch.ops._C.topk_transform_512_cpu(
         scores, seq_lens, page_tables, out_page_indices, page_size, out_raw_indices
+    )
+
+
+def qsa_sparse_attention_cpu(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    block_indices: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    query_positions: torch.Tensor,
+    seq_lens: torch.Tensor,
+    compress_ratio: int,
+    scale: float,
+    output: torch.Tensor,
+) -> None:
+    torch.ops._C.qsa_sparse_attention_cpu(
+        query,
+        key_cache,
+        value_cache,
+        block_indices,
+        block_table,
+        token_to_req,
+        query_positions,
+        seq_lens,
+        compress_ratio,
+        scale,
+        output,
     )
 
 

@@ -1257,6 +1257,7 @@ def test_dsa_models_default_to_breakable_cudagraph(
         ("Qwen4ExpMTP", "cuda", True),
         ("Qwen4ExpMTP", "rocm", False),
         ("Qwen4ExpMTP", "cpu", False),
+        ("Qwen4MoeForConditionalGeneration", "cpu", False),
         ("Qwen3_5ForConditionalGeneration", "rocm", True),
     ],
 )

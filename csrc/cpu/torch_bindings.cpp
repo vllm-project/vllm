@@ -189,18 +189,27 @@ void compress_norm_rope_store_indexer_cpu(
     double rms_norm_eps, at::Tensor& cos_sin_cache, at::Tensor& kv_cache_2d,
     int64_t kv_cache_block_size, int64_t compress_ratio);
 
-// Adapted from sglang: DeepSeek-V4 sparse indexer paged MQA-logits +
-// top-512 transform kernels (DECODE path -- reads the paged K-cache
-// directly via `page_table`, whole batch in one call).
-at::Tensor fp8_paged_mqa_logits_cpu(at::Tensor& q_fp8, at::Tensor& kvcache_fp8,
-                                    at::Tensor& weight, at::Tensor& seq_lens,
-                                    at::Tensor& page_table, int64_t block_size,
-                                    int64_t max_seq_len);
+// Adapted from sglang: sparse indexer paged MQA-logits + top-512 transform
+// kernels (DeepSeek-V4 scaled FP8 with weights, and Qwen4Exp scale-free /
+// weight-free FP8 or BF16).
+at::Tensor paged_mqa_logits_cpu(
+    at::Tensor& q, at::Tensor& kvcache, const std::optional<at::Tensor>& weight,
+    at::Tensor& seq_lens, at::Tensor& page_table, int64_t block_size,
+    int64_t max_seq_len, bool has_k_scale = true, double score_scale = 1.0,
+    const std::optional<at::Tensor>& token_to_req = std::nullopt);
 
 void topk_transform_512_cpu(at::Tensor& scores, at::Tensor& seq_lens,
-                            at::Tensor& page_tables,
-                            at::Tensor& out_page_indices, int64_t page_size,
+                            const std::optional<at::Tensor>& page_tables,
+                            const std::optional<at::Tensor>& out_page_indices,
+                            int64_t page_size,
                             const std::optional<at::Tensor>& out_raw_indices);
+
+void qsa_sparse_attention_cpu(
+    const at::Tensor& query, const at::Tensor& key_cache,
+    const at::Tensor& value_cache, const at::Tensor& block_indices,
+    const at::Tensor& block_table, const at::Tensor& token_to_req,
+    const at::Tensor& query_positions, const at::Tensor& seq_lens,
+    int64_t compress_ratio, double scale, at::Tensor& output);
 
 // Adapted from sglang: DeepSeek-V4 MoE routing kernels (flat biased top-k and
 // hash-routed-layer top-k).
@@ -866,19 +875,26 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.impl("compress_norm_rope_store_indexer_cpu", torch::kCPU,
            &compress_norm_rope_store_indexer_cpu);
 
-  // Adapted from sglang: DeepSeek-V4 sparse indexer paged MQA-logits kernel
-  // (DECODE path)
+  // Adapted from sglang: sparse indexer paged MQA-logits + top-k kernels
   ops.def(
-      "fp8_paged_mqa_logits_cpu(Tensor q_fp8, Tensor kvcache_fp8, Tensor "
-      "weight, Tensor seq_lens, Tensor page_table, int block_size, int "
-      "max_seq_len) -> Tensor");
-  ops.impl("fp8_paged_mqa_logits_cpu", torch::kCPU, &fp8_paged_mqa_logits_cpu);
+      "paged_mqa_logits_cpu(Tensor q, Tensor kvcache, Tensor? weight, "
+      "Tensor seq_lens, Tensor page_table, int block_size, int max_seq_len, "
+      "bool has_k_scale=True, float score_scale=1.0, Tensor? "
+      "token_to_req=None) -> Tensor");
+  ops.impl("paged_mqa_logits_cpu", torch::kCPU, &paged_mqa_logits_cpu);
 
   ops.def(
-      "topk_transform_512_cpu(Tensor scores, Tensor seq_lens, Tensor "
-      "page_tables, Tensor(a!) out_page_indices, int page_size, Tensor(b!)? "
+      "topk_transform_512_cpu(Tensor scores, Tensor seq_lens, Tensor? "
+      "page_tables, Tensor(a!)? out_page_indices, int page_size, Tensor(b!)? "
       "out_raw_indices) -> ()");
   ops.impl("topk_transform_512_cpu", torch::kCPU, &topk_transform_512_cpu);
+
+  ops.def(
+      "qsa_sparse_attention_cpu(Tensor query, Tensor key_cache, Tensor "
+      "value_cache, Tensor block_indices, Tensor block_table, Tensor "
+      "token_to_req, Tensor query_positions, Tensor seq_lens, int "
+      "compress_ratio, float scale, Tensor(a!) output) -> ()");
+  ops.impl("qsa_sparse_attention_cpu", torch::kCPU, &qsa_sparse_attention_cpu);
 
   ops.def(
       "fused_indexer_q_rope_quant_cpu(Tensor positions, Tensor index_q, "

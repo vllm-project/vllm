@@ -7,8 +7,17 @@
 
 import torch
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
+
+
+def _triton_cpu_threads(num_programs: int, total_elems: int) -> int:
+    if num_programs <= 1 or total_elems <= 32768:
+        return 1
+    threads = min(num_programs, max(1, total_elems // 16384))
+    max_threads = current_platform.num_compute_units()
+    return 0 if threads >= max_threads else threads
 
 
 @triton.jit
@@ -64,7 +73,7 @@ def _grouped_gemma_rmsnorm(
         num_groups,
         W_SHARED=weight.numel() == group_dim,
         EPS=eps,
-        num_cpu_threads=0,
+        num_cpu_threads=_triton_cpu_threads(N * num_groups, N * DIM),
     )
     return y
 
@@ -100,7 +109,7 @@ def _hc_silu(x: torch.Tensor, hc_count: int) -> torch.Tensor:
         output.stride(0),
         DIM=DIM,
         HC=hc_count,
-        num_cpu_threads=0,
+        num_cpu_threads=_triton_cpu_threads(num_tokens, num_tokens * DIM),
     )
     return output
 
@@ -153,7 +162,9 @@ def _hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Te
         DIM,
         hc_count,
         BLOCK_SIZE,
-        num_cpu_threads=0,
+        num_cpu_threads=_triton_cpu_threads(
+            N * triton.cdiv(HC_DIM, BLOCK_SIZE), N * DIM
+        ),
     )
     return out
 
@@ -227,7 +238,9 @@ def _hc_combine(
         hc_dim,
         hc_count,
         BLOCK_SIZE,
-        num_cpu_threads=0,
+        num_cpu_threads=_triton_cpu_threads(
+            N * triton.cdiv(hc_dim, BLOCK_SIZE), N * DIM
+        ),
     )
     return out
 
@@ -330,7 +343,7 @@ def _hc_combine_norm(
         W_SHARED=norm_weight.numel() == hc_dim,
         EPS=eps,
         BLOCK_SIZE=BLOCK_SIZE,
-        num_cpu_threads=0,
+        num_cpu_threads=_triton_cpu_threads(N * hc_count, N * DIM),
     )
     return out, y
 

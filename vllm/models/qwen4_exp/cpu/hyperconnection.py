@@ -38,13 +38,6 @@ from ..common.hyperconnection import (
     GroupedGemmaRMSNorm,
     HyperConnectionConfig,
 )
-from .ops.hc import (
-    grouped_gemma_rmsnorm,
-    hc_combine,
-    hc_combine_norm,
-    hc_gate_mix,
-    hc_silu,
-)
 
 
 # ---------------------------------------------------------------------------
@@ -128,6 +121,17 @@ class GatedResidual(nn.Module):
             return_bias=False,
         )
 
+    def _grouped_norm(self, x: torch.Tensor) -> torch.Tensor:
+        grouped = x.unflatten(-1, (self.hc_count, self.hidden_size)).to(torch.float32)
+        rrms = torch.rsqrt(
+            (grouped * grouped).mean(dim=-1, keepdim=True) + self.config.rms_norm_eps
+        )
+        y = grouped * rrms
+        w = self.hc_norm.weight.to(torch.float32)
+        if w.numel() != self.hidden_size:
+            w = w.view(self.hc_count, self.hidden_size)
+        return (y + y * w).flatten(-2).to(x.dtype)
+
     def _mix_from_norm(
         self, xn: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -139,20 +143,20 @@ class GatedResidual(nn.Module):
             lowrank = self.input_mix_weight_down(xn)
             injection = None
 
-        lowrank = hc_silu(lowrank, self.hc_count)
+        scaled = lowrank.to(torch.float32) * (1.0 / self.hc_count)
+        lowrank = (scaled * torch.sigmoid(scaled)).to(lowrank.dtype)
         gate = self.input_mix_weight_up(lowrank)  # [M, D]
-        block_input = hc_gate_mix(xn, gate, self.hc_count)
+        xf = xn.unflatten(-1, (self.hc_count, self.hidden_size)).to(torch.float32)
+        gf = torch.sigmoid(
+            gate.unflatten(-1, (self.hc_count, self.hidden_size)).to(torch.float32)
+        )
+        block_input = ((xf * gf).sum(dim=-2) * (1.0 / self.hc_count)).to(xn.dtype)
         return block_input, injection
 
     def mix(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        xn = grouped_gemma_rmsnorm(
-            hidden_states,
-            self.hc_norm.weight,
-            self.config.rms_norm_eps,
-            self.hc_count,
-        )
+        xn = self._grouped_norm(hidden_states)
         block_input, injection = self._mix_from_norm(xn)
         return hidden_states, block_input, injection
 
@@ -166,17 +170,11 @@ class GatedResidual(nn.Module):
 
         `hidden_states` is the multi-stream state from before the pending
         block's mix. Its combine with `block_output` is fused with this
-        module's input RMSNorm. A missing injection applies the block output
-        to every stream with unit weight.
+        module's input RMSNorm by Inductor. A missing injection applies the
+        block output to every stream with unit weight.
         """
-        hidden_states, xn = hc_combine_norm(
-            hidden_states,
-            prev_block_output,
-            prev_injection,
-            self.hc_norm.weight,
-            self.config.rms_norm_eps,
-            self.hc_count,
-        )
+        hidden_states = self.combine(hidden_states, prev_block_output, prev_injection)
+        xn = self._grouped_norm(hidden_states)
         block_input, injection = self._mix_from_norm(xn)
         return hidden_states, block_input, injection
 
@@ -186,7 +184,16 @@ class GatedResidual(nn.Module):
         block_output: torch.Tensor,
         injection: torch.Tensor | None,
     ) -> torch.Tensor:
-        return hc_combine(hidden_states, block_output, injection, self.hc_count)
+        r = hidden_states.unflatten(-1, (self.hc_count, self.hidden_size)).to(
+            torch.float32
+        )
+        b = block_output.unsqueeze(-2).to(torch.float32)
+        if injection is None:
+            out = r + b
+        else:
+            w = 2.0 * torch.sigmoid(injection.to(torch.float32) * (1.0 / self.hc_count))
+            out = r + b * w.unsqueeze(-1)
+        return out.flatten(-2).to(hidden_states.dtype)
 
     @property
     def hyper_hidden_size(self) -> int:
