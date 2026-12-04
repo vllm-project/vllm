@@ -72,8 +72,9 @@ vllm serve nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4 \
 ## Requirements
 
 The target model must have a SoloSpec draft pass (`SupportsSoloSpec`):
-Nemotron-H. SoloSpec checks the other requirements at startup and names every
-unmet one in one error:
+Nemotron-H, or Nemotron-H Omni, whose language model drafts (tested with text
+prompts only). SoloSpec checks the other requirements at startup and names
+every unmet one in one error:
 
 - Tensor, pipeline, data and decode-context parallel size 1, and no expert
   load balancing: the adapter is applied to whole layers on one device.

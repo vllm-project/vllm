@@ -12,7 +12,7 @@ import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from functools import cached_property
 from io import BytesIO
-from typing import Annotated, Literal, TypeAlias, TypedDict, cast
+from typing import TYPE_CHECKING, Annotated, Literal, TypeAlias, TypedDict, cast
 
 import torch
 import torch.nn as nn
@@ -107,6 +107,9 @@ from vllm.transformers_utils.processors.nano_nemotron_vl import (
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .utils import _merge_multimodal_embeddings
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.spec_decode.solospec.interface import SoloSpecDraft
 
 logger = init_logger(__name__)
 
@@ -1001,6 +1004,9 @@ class NemotronH_Nano_VL_V2(
                 hf_config=config.text_config,
                 prefix=maybe_prefix(prefix, "language_model"),
             )
+        # The language model's own model state, which hosts speculator add-ons
+        if hasattr(self.language_model, "get_model_state_cls"):
+            self.get_model_state_cls = self.language_model.get_model_state_cls
         llm_dtype = self.language_model.config.dtype
         assert isinstance(llm_dtype, torch.dtype)
         self.llm_dtype = llm_dtype
@@ -1680,6 +1686,13 @@ class NemotronH_Nano_VL_V2(
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
         return self.language_model.compute_logits(hidden_states)
+
+    def build_solospec_draft(
+        self, adapter_dir: str, skip_layers: Sequence[str]
+    ) -> "SoloSpecDraft":
+        """The SoloSpec draft pass of the language model (`SupportsSoloSpec`).
+        Its draft blocks are text tokens only."""
+        return self.language_model.build_solospec_draft(adapter_dir, skip_layers)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         mm_config = self.model_config.multimodal_config
