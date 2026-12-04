@@ -5,6 +5,7 @@
 This file owns the ROCm backend contract and the ROCm-specific execution paths
 wired through `vllm.v1.attention.backends.rocm_aiter_fa`:
 - backend contract and env gating
+- extend-kernel warmup registration
 - representative prefill, multi-batch, decode, and FP8-KV execution
 - direct kernel stress for large block tables and sliding-window masking
 """
@@ -385,6 +386,95 @@ def test_aiter_mha_platform_gate_matches_install_and_arch():
     assert is_aiter_found_and_supported() is (
         current_platform.is_rocm() and on_mi3xx() and IS_AITER_FOUND
     )
+
+
+# Extend warmup -----------------------------------------------------------
+def test_extend_warmup_skips_sliding_window_layers():
+    """A windowed extend uses the same call as a fresh prompt, so nothing is warmed."""
+    from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionExtendKernel
+
+    keys = AiterFlashAttentionExtendKernel().get_warmup_keys(
+        dtype=torch.bfloat16,
+        head_dim=64,
+        num_qo_heads=8,
+        num_kv_heads=2,
+        sliding_window=(1023, 0),
+        has_alibi=False,
+        has_sinks=False,
+    )
+    assert keys == []
+
+
+def test_extend_warmup_compiles_the_varlen_function(monkeypatch):
+    """Each non-window key reaches AITER's varlen entry. The arguments are AITER's."""
+    from unittest.mock import MagicMock
+
+    from vllm.v1.attention.backends import rocm_aiter_fa
+    from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionExtendKernel
+
+    ops = MagicMock()
+    monkeypatch.setattr(rocm_aiter_fa, "rocm_aiter_ops", ops)
+    monkeypatch.setattr(current_platform, "device_type", "cpu")
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    kernel = AiterFlashAttentionExtendKernel()
+    keys = kernel.get_warmup_keys(
+        dtype=torch.bfloat16,
+        head_dim=64,
+        num_qo_heads=8,
+        num_kv_heads=2,
+        sliding_window=(-1, -1),
+        has_alibi=True,
+        has_sinks=True,
+    )
+    kernel.compile_many(keys)
+
+    assert keys
+    assert ops.flash_attn_varlen_func.call_count == len(keys)
+
+
+@pytest.mark.parametrize("enable_jit_warmup", [True, False])
+def test_extend_warmup_registers_when_enabled(monkeypatch, enable_jit_warmup):
+    """Selecting the backend registers a compile when JIT warmup is on."""
+    from unittest.mock import MagicMock
+
+    from tests.v1.attention.utils import (
+        create_standard_kv_cache_spec,
+        create_vllm_config,
+    )
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+    from vllm.v1.attention.backends import rocm_aiter_fa
+
+    config = create_vllm_config(dtype="bfloat16")
+    config.kernel_config.enable_jit_warmup = enable_jit_warmup
+    model_config = config.model_config
+    head_size = model_config.get_head_size()
+    registry = JitWarmupRegistry(config)
+    with set_current_vllm_config(config):
+        Attention(
+            model_config.get_num_attention_heads(config.parallel_config),
+            head_size,
+            head_size**-0.5,
+            model_config.get_num_kv_heads(config.parallel_config),
+            cache_config=config.cache_config,
+            prefix="layer",
+            attn_backend=rocm_aiter_fa.AiterFlashAttentionBackend,
+        )
+        with registry.activate():
+            rocm_aiter_fa.AiterFlashAttentionMetadataBuilder(
+                create_standard_kv_cache_spec(config),
+                ["layer"],
+                config,
+                torch.device(current_platform.device_type),
+            )
+
+    ops = MagicMock()
+    monkeypatch.setattr(rocm_aiter_fa, "rocm_aiter_ops", ops)
+    registry.warmup()
+
+    assert ops.flash_attn_varlen_func.called is enable_jit_warmup
 
 
 # Kernel path tests -------------------------------------------------------
@@ -948,6 +1038,125 @@ def test_aiter_fa_chunked_extend_with_sinks_matches_reference(monkeypatch, use_s
     torch.testing.assert_close(output, expected, atol=2e-2, rtol=2e-2)
 
 
+@pytest.mark.skipif(not on_mi3xx(), reason="MI300/MI350 ROCm only")
+@pytest.mark.parametrize(
+    "layer_windows,skips_chunks",
+    [((16,), True), ((16, 16), True), ((None,), False), ((16, None), False)],
+    ids=["window", "window-window", "full", "window-full"],
+)
+def test_aiter_fa_sliding_window_builder_skips_chunked_context(
+    monkeypatch, layer_windows, skips_chunks
+):
+    """Only builders whose layers all have a sliding window skip the chunked
+    context metadata, and every layer still matches the reference."""
+    from tests.v1.attention.utils import (
+        BatchSpec,
+        create_common_attn_metadata,
+        create_standard_kv_cache_spec,
+        create_vllm_config,
+    )
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.v1.attention.backends import rocm_aiter_fa
+    from vllm.v1.attention.backends.rocm_aiter_fa import (
+        AiterFlashAttentionBackend,
+        AiterFlashAttentionImpl,
+        AiterFlashAttentionMetadataBuilder,
+    )
+
+    _assert_aiter_supported()
+    monkeypatch.setattr(rocm_aiter_ops, "_SHUFFLE_KV_CACHE_ENABLED", False)
+    # 32 context tokens per request per chunk: 4 chunks unless skipped.
+    monkeypatch.setattr(rocm_aiter_fa, "_CP_TOKENS_PER_ITER_ROCM", 96)
+    set_random_seed(42)
+    batch_spec = BatchSpec(seq_lens=[160, 48, 77], query_lens=[32, 16, 8])
+    num_blocks = 64
+    config = create_vllm_config(
+        model_name="Qwen/Qwen2.5-0.5B-Instruct",
+        dtype="bfloat16",
+        max_num_batched_tokens=1024,
+    )
+    num_heads = config.model_config.get_num_attention_heads(config.parallel_config)
+    num_kv_heads = config.model_config.get_num_kv_heads(config.parallel_config)
+    head_size = config.model_config.get_head_size()
+    scale = head_size**-0.5
+    with set_current_vllm_config(config):
+        layers = [
+            Attention(
+                num_heads,
+                head_size,
+                scale,
+                num_kv_heads,
+                cache_config=config.cache_config,
+                per_layer_sliding_window=window,
+                prefix=f"layer{i}",
+                attn_backend=AiterFlashAttentionBackend,
+            )
+            for i, window in enumerate(layer_windows)
+        ]
+        builder = AiterFlashAttentionMetadataBuilder(
+            create_standard_kv_cache_spec(config),
+            [f"layer{i}" for i in range(len(layer_windows))],
+            config,
+            torch.device("cuda"),
+        )
+        common = create_common_attn_metadata(
+            batch_spec, BLOCK_SIZE, torch.device("cuda"), max_block_idx=num_blocks
+        )
+        with torch.device("cpu"):
+            metadata = builder.build(0, common)
+    assert metadata.num_extends == 3
+    assert metadata.extend_metadata is not None
+    chunk_metadata = metadata.extend_metadata.chunk_context_metadata
+    assert chunk_metadata.num_chunks == (0 if skips_chunks else 4)
+    if skips_chunks:
+        assert chunk_metadata.max_seq_lens == []
+        assert chunk_metadata.total_token_per_batch == []
+        assert chunk_metadata.token_to_batch.numel() == 0
+    has_window = any(window is not None for window in layer_windows)
+    assert (chunk_metadata.swa_metadata is not None) == has_window
+
+    kv_cache = torch.empty(
+        num_blocks, num_kv_heads, BLOCK_SIZE, 2 * head_size, dtype=torch.bfloat16
+    )
+    impl = layers[0].impl
+    assert isinstance(impl, AiterFlashAttentionImpl)
+    key_cache, value_cache = impl._split_kv_cache(kv_cache)
+    key_cache.copy_(torch.randn_like(key_cache))
+    value_cache.copy_(torch.randn_like(value_cache))
+    key_cache, value_cache = key_cache.contiguous(), value_cache.contiguous()
+
+    # The new tokens' K/V must match what the cache holds at their positions.
+    keys, values = [], []
+    for i, (seq_len, query_len) in enumerate(
+        zip(batch_spec.seq_lens, batch_spec.query_lens)
+    ):
+        pos = torch.arange(seq_len - query_len, seq_len)
+        blocks = common.block_table_tensor[i, pos // BLOCK_SIZE]
+        keys.append(key_cache[blocks, pos % BLOCK_SIZE])
+        values.append(value_cache[blocks, pos % BLOCK_SIZE])
+    query = torch.randn(
+        batch_spec.compute_num_tokens(), num_heads, head_size, dtype=torch.bfloat16
+    )
+    for layer, window in zip(layers, layer_windows):
+        output = torch.empty_like(query)
+        layer.impl.forward(
+            layer, query, torch.cat(keys), torch.cat(values), kv_cache, metadata, output
+        )
+        expected = ref_paged_attn(
+            query,
+            key_cache,
+            value_cache,
+            batch_spec.query_lens,
+            batch_spec.seq_lens,
+            common.block_table_tensor,
+            scale,
+            sliding_window=window,
+        )
+        torch.testing.assert_close(output, expected, atol=2e-2, rtol=2e-2)
+
+
 # Decode path test --------------------------------------------------------
 @pytest.mark.skipif(not on_mi3xx(), reason="MI300/MI350 ROCm only")
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -1286,3 +1495,104 @@ def test_asm_kv_scale_tables_shared_across_builders():
     assert isinstance(
         AiterFlashAttentionMetadataBuilder.asm_kv_scale_tables, AsmKvScaleTables
     )
+
+
+@pytest.mark.parametrize("sliding_window", [None, 16])
+@pytest.mark.parametrize("num_speculative_tokens", [0, 3])
+def test_aiter_fa_metadata_build_does_not_sync(sliding_window, num_speculative_tokens):
+    """Building the metadata for prefill and extend rows must not wait for
+    queued GPU work: the builder runs while the previous step executes.
+
+    With speculative decoding, the decode row is a verification row of
+    1 + num_speculative_tokens tokens. It must stay a decode, and its
+    overstated CPU bound must not reach the extend or prefill rows."""
+    from tests.v1.attention.utils import (
+        BatchSpec,
+        create_common_attn_metadata,
+        create_standard_kv_cache_spec,
+        create_vllm_config,
+    )
+    from vllm.config import SpeculativeConfig, set_current_vllm_config
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.v1.attention.backends.rocm_aiter_fa import (
+        AiterFlashAttentionBackend,
+        AiterFlashAttentionMetadataBuilder,
+    )
+
+    _assert_aiter_supported()
+    config = create_vllm_config(
+        model_name="Qwen/Qwen3-0.6B",
+        dtype="bfloat16",
+        max_num_batched_tokens=1024,
+    )
+    if num_speculative_tokens > 0:
+        # ngram needs no draft model; the reorder threshold becomes
+        # 1 + num_speculative_tokens.
+        config.speculative_config = SpeculativeConfig(
+            method="ngram",
+            num_speculative_tokens=num_speculative_tokens,
+        )
+    decode_len = 1 + num_speculative_tokens
+    num_heads = config.model_config.get_num_attention_heads(config.parallel_config)
+    num_kv_heads = config.model_config.get_num_kv_heads(config.parallel_config)
+    head_size = config.model_config.get_head_size()
+    with set_current_vllm_config(config):
+        Attention(
+            num_heads,
+            head_size,
+            head_size**-0.5,
+            num_kv_heads,
+            cache_config=config.cache_config,
+            per_layer_sliding_window=sliding_window,
+            prefix="layer",
+            attn_backend=AiterFlashAttentionBackend,
+        )
+        builder = AiterFlashAttentionMetadataBuilder(
+            create_standard_kv_cache_spec(config),
+            ["layer"],
+            config,
+            torch.device("cuda"),
+        )
+    assert builder.reorder_batch_threshold == decode_len
+    # One decode (a verification row when speculative decoding is on), one
+    # extend over cached context and one prefill.
+    batch_spec = BatchSpec(seq_lens=[48, 80, 24], query_lens=[decode_len, 32, 24])
+    common = create_common_attn_metadata(
+        batch_spec, BLOCK_SIZE, torch.device("cuda"), max_block_idx=32
+    )
+    # Async speculative decoding overstates the CPU bound on decode rows.
+    assert common.seq_lens_cpu_upper_bound is not None
+    common.seq_lens_cpu_upper_bound[0] += 100
+
+    # Fails the test if build() blocks the CPU waiting on queued GPU work.
+    previous_sync_debug_mode = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        metadata = builder.build(0, common)
+    finally:
+        torch.cuda.set_sync_debug_mode(previous_sync_debug_mode)
+
+    assert (metadata.num_decodes, metadata.num_extends, metadata.num_prefills) == (
+        1,
+        1,
+        1,
+    )
+    assert metadata.decode_metadata is not None
+    assert metadata.decode_metadata.max_query_len == decode_len
+    # The overstated decode row did not leak into the other rows' lengths.
+    assert metadata.extend_metadata is not None
+    assert metadata.prefill_metadata is not None
+    assert metadata.extend_metadata.max_seq_len == 80
+    assert metadata.prefill_metadata.max_seq_len == 24
+    # The extend row gathers its 80 - 32 cached tokens; through the sliding
+    # window it fetches its 32 new tokens and the 16 - 1 before them, plus one.
+    chunks = metadata.extend_metadata.chunk_context_metadata
+    if sliding_window is None:
+        assert chunks.total_token_per_batch == [48]
+    else:
+        # Every layer of this builder has a window, so build() skips the
+        # chunked-context metadata and reads only swa_metadata.
+        assert chunks.num_chunks == 0
+        assert chunks.total_token_per_batch == []
+        assert chunks.swa_metadata is not None
+        assert chunks.swa_metadata.swa_total_tokens == 32 + (16 - 1) + 1
