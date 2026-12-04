@@ -148,6 +148,18 @@ def has_checkpoint_counterpart(weight: Any, is_moe: bool) -> bool:
     return weight in both or (is_moe and weight in (qu.kMxfp4Static, qu.kNvfp4Static))
 
 
+# configs with layers one head count wide (mamba heads, per-head attention gates)
+_PER_HEAD_KEYS = (
+    "mamba_num_heads",
+    "mamba_n_heads",
+    "n_mamba_heads",
+    "mamba_d_state",
+    "ssm_state_size",
+    "use_head_wise_attn_gate",
+    "gating",
+)
+
+
 def block_dims_fit(hf_config: Any, tp_size: int) -> bool:
     """Whether every `*intermediate_size`, the attention and GDN widths split into
     whole 128 blocks per TP shard, which the block FP8 checkpoint methods need.
@@ -161,8 +173,12 @@ def block_dims_fit(hf_config: Any, tp_size: int) -> bool:
         # GDN merges per-head b/a projections (linear_num_value_heads wide)
         gdn = get("linear_num_value_heads", 0)
         widths = [*mlp, heads * head_dim, kv_heads * head_dim, gdn]
+        if tp_size > 1 and any(hasattr(hf_config, k) for k in _PER_HEAD_KEYS):
+            return False  # mamba in_proj and per-head gates shard to heads / tp
+        if (get("q_lora_rank", None) or 0) % 128:  # MLA's fused q/kv-a, not split
+            return False
         flat = [x for w in widths for x in (w if isinstance(w, list) else [w])]
-        return all(w // tp_size % 128 == 0 for w in flat if w)
+        return all(w % (128 * tp_size) == 0 for w in flat if w)
     except (AttributeError, TypeError, ValueError):
         return False
 
