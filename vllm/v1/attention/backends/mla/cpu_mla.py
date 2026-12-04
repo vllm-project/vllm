@@ -68,6 +68,10 @@ class CPUMLABackend(MLACommonBackend):
     def supports_block_size(cls, block_size: int | None) -> bool:
         return block_size is None or block_size == 16
 
+    @classmethod
+    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
+        return False
+
     @staticmethod
     def get_name() -> str:
         return "CPU_MLA"
