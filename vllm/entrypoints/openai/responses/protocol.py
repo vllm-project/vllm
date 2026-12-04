@@ -64,6 +64,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from typing_extensions import TypeAliasType
 
 from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import (
@@ -180,6 +181,20 @@ def _default_input_image_details(value: Any) -> Any:
 
     return {**value, "content": new_content} if changed else value
 
+
+# A named alias avoids hashing FailFast metadata in unions on Python 3.11.
+ResponseInputList = TypeAliasType(
+    "ResponseInputList",
+    Annotated[
+        list[
+            Annotated[
+                ResponseInputOutputItem,
+                BeforeValidator(_default_input_image_details),
+            ]
+        ],
+        FailFast(),
+    ],
+)
 
 RESPONSES_TOOL_ADAPTER: TypeAdapter[Tool] = TypeAdapter(Tool)
 
@@ -505,18 +520,7 @@ class ResponsesRequest(OpenAIBaseModel):
         ]
         | None
     ) = None
-    input: (
-        str
-        | Annotated[
-            list[
-                Annotated[
-                    ResponseInputOutputItem,
-                    BeforeValidator(_default_input_image_details),
-                ]
-            ],
-            FailFast(),
-        ]
-    )
+    input: str | ResponseInputList
     instructions: str | None = None
     max_output_tokens: int | None = None
     max_tool_calls: int | None = None
