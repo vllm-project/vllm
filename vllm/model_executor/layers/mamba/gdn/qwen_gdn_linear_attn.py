@@ -2323,9 +2323,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     )
                 )
             else:
-                initial_state = gather_initial_states(
-                    ssm_state, prefill_state_indices, prefill_has_initial_state
-                )
+                # gather_initial_states / scatter_states are CUDA/XPU-only
+                # Triton kernels; the CPU fp16 Triton/FLA path indexes directly.
+                if ssm_state.is_cpu:
+                    initial_state = ssm_state[prefill_state_indices]
+                    initial_state[~prefill_has_initial_state, ...] = 0
+                else:
+                    initial_state = gather_initial_states(
+                        ssm_state, prefill_state_indices, prefill_has_initial_state
+                    )
                 (
                     core_attn_out_non_spec,
                     last_recurrent_state,
@@ -2344,7 +2350,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     aiter_prefill_metadata=attn_metadata.aiter_prefill_metadata,
                 )
             # Init cache
-            scatter_states(ssm_state, last_recurrent_state, prefill_state_indices)
+            if ssm_state.is_cpu:
+                ssm_state[prefill_state_indices] = last_recurrent_state.to(
+                    ssm_state.dtype
+                )
+            else:
+                scatter_states(ssm_state, last_recurrent_state, prefill_state_indices)
             if self.use_replayssm and self._plans_replayssm_decode:
                 # Cached decode appends to the ring that prefill leaves empty.
                 self._replayssm_ring_start.index_fill_(
