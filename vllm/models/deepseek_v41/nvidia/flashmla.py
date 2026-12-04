@@ -23,13 +23,13 @@ from vllm.models.deepseek_v41.sparse_mla import (
     DeepseekV4FlashMLAMetadata,
     DeepseekV41SparseSWAMetadataBuilder,
 )
-from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backend import AttentionCGSupport, max_decode_query_len
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWABackend
 from vllm.v1.attention.ops.flashmla import (
     flash_mla_sparse_fwd,
     flash_mla_with_kvcache,
+    get_sparse_decode_padded_heads,
 )
 from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -76,28 +76,13 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             self._o_proj_block_size
         )
         register_dsv41_o_proj_warmup(self)
-        self._prefill_num_heads = self._get_prefill_num_heads()
-
-    def _get_prefill_num_heads(self) -> int:
-        return (
-            self.n_local_heads
-            if current_platform.is_device_capability_family(90)
-            and self.n_local_heads in (8, 16, 32)
-            else self.padded_heads
-        )
 
     def _o_proj(self, attn_out: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         return dsv41_o_proj(self, attn_out, positions)
 
     @classmethod
     def get_padded_num_q_heads(cls, num_heads: int) -> int:
-        # FP8 decode kernel only supports h_q = 64 or 128.
-        if num_heads > 128:
-            raise ValueError(
-                f"DeepseekV4 FlashMLA does not support {num_heads} heads "
-                "(FP8 decode kernel requires h_q in {64, 128})."
-            )
-        return 64 if num_heads <= 64 else 128
+        return get_sparse_decode_padded_heads(num_heads)
 
     def forward_mqa(
         self,
@@ -382,11 +367,11 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 out=(combined_indices_out, combined_lens_out),
             )
             flash_mla_sparse_fwd(
-                q=q[query_start:query_end, : self._prefill_num_heads],
+                q=q[query_start:query_end],
                 kv=kv.view(-1, 1, q.shape[-1]),
                 indices=combined_indices.unsqueeze(1),
                 sm_scale=self.scale,
-                attn_sink=self.attn_sink[: self._prefill_num_heads],
+                attn_sink=self.attn_sink,
                 topk_length=combined_lens,
-                out=output[query_start:query_end, : self._prefill_num_heads],
+                out=output[query_start:query_end],
             )
