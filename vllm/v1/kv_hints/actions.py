@@ -19,21 +19,22 @@ _SECONDS_PER_TTL_UNIT = {"sec": 1.0, "ms": 1e-3, "us": 1e-6}
 class SetPriority(  # type: ignore[call-arg]
     msgspec.Struct, frozen=True, forbid_unknown_fields=True
 ):
-    """`vllm.set_priority`: set or release an eviction priority on cached copies.
+    """`vllm.set_priority`: set an eviction priority on cached copies.
 
     Copies without a priority are evicted first, in the policy's own order.
     Copies with a priority are evicted after them, lowest priority first, and
-    the policy's own order breaks ties. The executor decides which earlier
-    priorities a hint can change or release, for example by session ID.
+    the policy's own order breaks ties. A priority ends only when its TTL
+    ends. The executor decides which earlier priorities a hint can change, for
+    example by session ID.
     """
 
     apply_at: ApplyAt
     blocks: Blocks
     location: Location
-    # 1..100 sets a priority; 0 releases it.
-    priority: Annotated[int, msgspec.Meta(ge=0, le=100)]
     ttl_unit: Literal["sec", "ms", "us"]
     ttl_value: Annotated[int, msgspec.Meta(ge=1)]
+    # 1..100; a higher priority is evicted later.
+    priority: Annotated[int, msgspec.Meta(ge=1, le=100)] = 1
 
     def __post_init__(self) -> None:
         if self.apply_at == "admission" and not names_existing_blocks(self.blocks):

@@ -24,7 +24,7 @@ A payload type with an `apply_at` field picks its hook for each hint. Any other 
 
 ## SET_PRIORITY
 
-`vllm.set_priority` sets or releases an eviction priority on cached copies. This envelope protects a block of another session at admission. It also gives the system prompt of this request a higher priority than the rest of the session, at completion:
+`vllm.set_priority` sets an eviction priority on cached copies. This envelope protects a block of another session at admission. It also gives the system prompt of this request a higher priority than the rest of the session, at completion:
 
 ```json
 {
@@ -76,7 +76,7 @@ A priority never pins memory, reduces capacity, or changes request order.
 Payload fields:
 
 - `apply_at`: `token_range` and `output_tokens` need `completion`, because the carrying request creates those blocks.
-- `priority` from 1 to 100 sets a priority. `priority: 0` releases it. The executor decides which earlier priorities a hint can change or release. For example, it can keep one priority for each session on a copy and count the highest unexpired one.
-- `ttl_unit` (`sec`, `ms`, or `us`) and `ttl_value` set how long the priority lasts. The TTL starts at the moment that the executor applies the hint. When it ends, the copy keeps its original position in the eviction queue.
+- `priority` is from 1 to 100. It is optional, and the default is 1, the lowest priority. Multiple hints can share the same priority.
+- `ttl_unit` (`sec`, `ms`, or `us`) and `ttl_value` (1 or more) set how long the priority lasts. A priority ends only when its TTL ends. The TTL starts at the moment that the executor applies the hint. When it ends, the copy keeps its original position in the eviction queue.
 
 A G1 executor implements `KvHintExecutor[SetPriority]` in `dispatch.py` for the `GPU` location. Until one is registered, the scheduler registers an `UnsupportedExecutor`, which reports each valid hint as `unsupported` at its hook.

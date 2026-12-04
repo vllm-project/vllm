@@ -78,6 +78,15 @@ def test_every_medium_is_a_valid_location(location):
     assert action.location == location
 
 
+@pytest.mark.parametrize(("priority", "expected"), [(None, 1), (1, 1), (100, 100)])
+def test_priority_is_optional_and_defaults_to_the_lowest(priority, expected):
+    payload = _payload({"type": "output_tokens"}, priority=priority)
+    if priority is None:
+        del payload["priority"]
+
+    assert _decode(payload).priority == expected
+
+
 @pytest.mark.parametrize(
     ("unit", "value", "seconds"),
     [("sec", 600, 600.0), ("ms", 1500, 1.5), ("us", 250, 250e-6)],
@@ -106,6 +115,8 @@ def test_ttl_seconds_converts_each_unit(unit, value, seconds):
         ),
         pytest.param(_payload({"type": "output_tokens"}, location="G1"), id="location"),
         pytest.param(_payload({"type": "output_tokens"}, priority=101), id="priority"),
+        # 0 once meant release; a sender that still sends it must not get a hold.
+        pytest.param(_payload({"type": "output_tokens"}, priority=0), id="priority-0"),
         pytest.param(_payload({"type": "output_tokens"}, ttl_value=0), id="ttl-value"),
         pytest.param(
             _payload({"type": "token_range", "start": 8, "end": 8}), id="empty-range"
