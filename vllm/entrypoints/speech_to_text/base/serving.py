@@ -55,7 +55,7 @@ from ..translation.protocol import (
     TranslationSegment,
     TranslationStreamResponse,
 )
-from .fallback import generate_with_temperature_fallback
+from .temperature_fallback import generate_with_temperature_fallback
 
 SpeechToTextResponse: TypeAlias = (
     TranscriptionResponse | TranslationResponse | TranscriptionResponseDiarized

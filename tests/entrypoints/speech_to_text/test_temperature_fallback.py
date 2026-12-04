@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm.entrypoints.speech_to_text.base.fallback import (
+from vllm.entrypoints.speech_to_text.base.temperature_fallback import (
     TEMPERATURES,
     generate_with_temperature_fallback,
     needs_fallback,
