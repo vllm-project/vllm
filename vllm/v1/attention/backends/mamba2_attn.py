@@ -7,6 +7,12 @@ from typing import Any
 import torch
 
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
+from vllm.model_executor.layers.linear_attention.mamba2.prefill.base import (
+    SSDPrefillMetadata,
+)
+from vllm.model_executor.layers.linear_attention.mamba2.prefill.selector import (
+    select_mamba2_ssd_kernel,
+)
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointBuilder,
     MambaPrefillCheckpointMetadata,
@@ -116,16 +122,9 @@ class Mamba2AttentionBackend(AttentionBackend):
 
 @dataclass
 class Mamba2AttentionMetadata(BaseMambaAttentionMetadata):
-    prep_initial_states: bool = False
-    chunk_size: int = 0
-
-    # Chunk-related metadata (only for prefill)
-    seq_idx_p: torch.Tensor | None = None
-
-    # Internal prefill checkpoints, one entry per prefill row. The chunk
-    # index selects the varlen_states row holding the checkpoint state.
-    checkpoint_chunk_idx: torch.Tensor | None = None
     checkpoint_meta: MambaPrefillCheckpointMetadata | None = None
+    # The prefills as the layers' SSD kernel reads them.
+    ssd_prefill: SSDPrefillMetadata | None = None
 
 
 class Mamba2AttentionMetadataBuilder(
@@ -159,6 +158,8 @@ class Mamba2AttentionMetadataBuilder(
         self.checkpoint_builder = MambaPrefillCheckpointBuilder(
             vllm_config, kv_cache_spec, self.checkpoint_alignment
         )
+        # The layers select from the same config and spec.
+        self.ssd_kernel = select_mamba2_ssd_kernel(vllm_config, kv_cache_spec)
 
     def build(
         self,
@@ -173,60 +174,40 @@ class Mamba2AttentionMetadataBuilder(
             num_decode_draft_tokens_cpu=kwargs.get("num_decode_draft_tokens_cpu"),
         )
 
-        seq_idx_p = None
-        cu_chunk_seqlen_p = None
-        last_chunk_indices_p = None
-        checkpoint_chunk_idx = None
-        checkpoint_meta = None
-        prep_initial_states = False
+        if common.num_prefills == 0:
+            return common
 
-        # Compute seq_idx for prefill only
-        if common.num_prefills > 0:
-            prep_initial_states = False
-            if common.has_initial_states_p is not None:
-                # Same condition as `has_initial_states_p`, but derived from CPU
-                # data so it needs no D2H. `seq_lens_cpu_upper_bound` is precise
-                # for prefill rows, which is all this slice covers.
-                num_computed_tokens_p_cpu, _ = self._prefill_cpu_metadata(
-                    common_attn_metadata,
-                    common.num_reqs,
-                    common.num_prefills,
-                    common.num_decode_tokens,
-                )
-                prep_initial_states = bool((num_computed_tokens_p_cpu > 0).any())
-
-            checkpoint_offsets_p = None
-            first = common.num_reqs - common.num_prefills
-            checkpoint = self.checkpoint_builder.build(
-                common_attn_metadata,
-                list(range(first, common.num_reqs)),
-            )
-            if checkpoint is not None:
-                # The host offsets place a chunk boundary on the checkpoint.
-                checkpoint_offsets_p = checkpoint.offsets
-                checkpoint_meta = checkpoint
-
-            (
-                cu_chunk_seqlen_p,
-                seq_idx_p,
-                last_chunk_indices_p,
-                checkpoint_chunk_idx,
-            ) = self._build_chunk_metadata_tensors(
-                self.chunk_size,
-                common,
-                common_attn_metadata,
-                checkpoint_offsets_p,
-            )
-
+        num_computed_tokens_p_cpu, query_start_loc_p_cpu = self._prefill_cpu_metadata(
+            common_attn_metadata,
+            common.num_reqs,
+            common.num_prefills,
+            common.num_decode_tokens,
+        )
+        assert common.query_start_loc_p is not None
+        assert common.state_indices_tensor_p is not None
+        # Whether any prefill resumes, as `has_initial_states_p` says, but from
+        # CPU data so it needs no D2H. `seq_lens_cpu_upper_bound` is precise
+        # for prefill rows, which is all this slice covers.
+        resumes = bool((num_computed_tokens_p_cpu > 0).any())
+        first = common.num_reqs - common.num_prefills
+        checkpoint = self.checkpoint_builder.build(
+            common_attn_metadata,
+            list(range(first, common.num_reqs)),
+        )
         return replace(
             common,
-            prep_initial_states=prep_initial_states,
-            chunk_size=self.chunk_size,
-            seq_idx_p=seq_idx_p,
-            cu_chunk_seqlen_p=cu_chunk_seqlen_p,
-            last_chunk_indices_p=last_chunk_indices_p,
-            checkpoint_chunk_idx=checkpoint_chunk_idx,
-            checkpoint_meta=checkpoint_meta,
+            checkpoint_meta=checkpoint,
+            ssd_prefill=self.ssd_kernel.prepare_metadata(
+                self.kv_cache_spec,
+                self.chunk_size,
+                common.query_start_loc_p,
+                query_start_loc_p_cpu,
+                num_computed_tokens_p_cpu,
+                common.state_indices_tensor_p,
+                common.has_initial_states_p if resumes else None,
+                None if checkpoint is None else checkpoint.checkpoint_offsets,
+                None if checkpoint is None else checkpoint.offsets,
+            ),
         )
 
     def update_block_table(
@@ -236,11 +217,17 @@ class Mamba2AttentionMetadataBuilder(
         slot_mapping: torch.Tensor,
     ) -> Mamba2AttentionMetadata:
         new_metadata = super().update_block_table(metadata, blk_table, slot_mapping)
-        if metadata.checkpoint_meta is None:
-            return new_metadata
-        # Checkpoint destinations are block-table entries, so each group
-        # re-gathers its own rather than writing into the source group's.
+        ssd_prefill = metadata.ssd_prefill
+        if ssd_prefill is not None:
+            assert new_metadata.state_indices_tensor_p is not None
+            ssd_prefill = self.ssd_kernel.with_state_indices(
+                ssd_prefill, new_metadata.state_indices_tensor_p
+            )
+        checkpoint_meta = metadata.checkpoint_meta
+        if checkpoint_meta is not None:
+            # Checkpoint destinations are block-table entries, so each group
+            # re-gathers its own rather than writing into the source group's.
+            checkpoint_meta = checkpoint_meta.regather_state_indices(blk_table)
         return replace(
-            new_metadata,
-            checkpoint_meta=metadata.checkpoint_meta.regather_state_indices(blk_table),
+            new_metadata, ssd_prefill=ssd_prefill, checkpoint_meta=checkpoint_meta
         )

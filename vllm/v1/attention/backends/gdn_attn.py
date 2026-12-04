@@ -10,6 +10,10 @@ import torch
 
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.linear_attention.replayssm.plan import (
+    ReplaySSMDecodePlan,
+    get_replayssm_align_block_size,
+)
 from vllm.model_executor.layers.mamba.abstract import (
     get_kv_cache_checkpoint_alignment,
     get_mamba_num_speculative_blocks,
@@ -20,9 +24,6 @@ from vllm.model_executor.layers.mamba.checkpoint import (
 )
 from vllm.model_executor.layers.mamba.kda_checkpoint import (
     FLASHINFER_KDA_CHECKPOINT_ALIGNMENT,
-)
-from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
-    get_replayssm_align_block_size,
 )
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
@@ -177,9 +178,9 @@ class GDNAttentionMetadata:
     num_accepted_tokens: torch.Tensor | None = None  # shape: [batch,]
     uniform_spec_sequence_length: int | None = None  # None for ragged batches
 
-    # ReplaySSM standard decode: per-row ring cursor and flush flag. The first
-    # layer of each cache group fills them on the GPU from per-slot ring
-    # counters (see plan_replayssm_decode); prefix caching also reads the rows'
+    # ReplaySSM standard decode: per-row ring cursor and flush flag. The model
+    # runner fills them on the GPU from per-slot ring counters before the
+    # forward (see plan_replayssm_decode); prefix caching also reads the rows'
     # sequence lengths. None unless use_replayssm is enabled.
     write_pos_d: torch.Tensor | None = None
     is_flush_d: torch.Tensor | None = None
@@ -199,6 +200,27 @@ class GDNAttentionMetadata:
     nums_dict: dict | None = None
     batch_ptr: torch.Tensor | None = None
     token_chunk_offset_ptr: torch.Tensor | None = None
+
+    def replayssm_step(
+        self,
+    ) -> tuple[torch.Tensor | None, ReplaySSMDecodePlan | None]:
+        """The slots whose rings the step's prefills empty, and the decode
+        rows' ring plan: every row of a decode-only batch, full-CUDA-graph
+        padding included, else the leading decode rows."""
+        prefill_slots = self.prefill_state_indices if self.num_prefills else None
+        plan = None
+        if self.write_pos_d is not None:
+            assert self.non_spec_state_indices_tensor is not None
+            assert self.is_flush_d is not None
+            rows = self.num_decodes if self.num_prefills else self.num_actual_tokens
+            plan = ReplaySSMDecodePlan(
+                self.non_spec_state_indices_tensor[:rows],
+                self.write_pos_d,
+                self.is_flush_d,
+                self.replayssm_seq_lens_d,
+                self.replayssm_align_block_size,
+            )
+        return prefill_slots, plan
 
 
 class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]):
