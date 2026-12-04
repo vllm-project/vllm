@@ -6,8 +6,7 @@ own V4 writer (`quantize_and_insert_k_cache`):
 * the reference decoder reads those records back within E4M3 rounding, the
   BF16 dims exactly;
 * the CuTe DSL kernel matches the reference over them;
-* on SM90, it matches FlashMLA's decode on the same caches, with the queries
-  padded to 64 heads as the stock layer pads them.
+* on SM90, it matches the 64-head FlashMLA decode reference on the same caches.
 
 The writer converts to FP8 in Triton, so SM89 or newer runs the first two.
 """

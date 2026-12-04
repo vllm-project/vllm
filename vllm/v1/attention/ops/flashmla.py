@@ -75,6 +75,17 @@ def is_flashmla_sparse_supported() -> tuple[bool, str | None]:
     return True, None
 
 
+def get_sparse_decode_padded_heads(num_heads: int) -> int:
+    """Select a supported query width for FlashMLA FP8 sparse decode."""
+    if num_heads in (8, 16, 32) and current_platform.is_device_capability(90):
+        return num_heads
+    if num_heads > 128:
+        raise ValueError(
+            f"FlashMLA sparse decode supports at most 128 heads, got {num_heads}"
+        )
+    return 64 if num_heads <= 64 else 128
+
+
 def _raise_flashmla_unavailable(*_args, **_kwargs):
     _, reason = _is_flashmla_available()
     raise RuntimeError(reason or "FlashMLA is not available")

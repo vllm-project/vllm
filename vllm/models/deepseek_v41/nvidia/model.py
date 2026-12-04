@@ -258,8 +258,7 @@ def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
             )
         return DeepseekV4FlashMLAAttention
     if backend is None and is_hopper():
-        # Decode without FlashMLA's 64-head padding; an explicit FlashMLA
-        # backend keeps the stock decode.
+        # Use CuTe DSL decode only when no backend is requested.
         from .specialized_decode.hopper.attention import DeepseekV41HopperAttention
 
         return DeepseekV41HopperAttention
