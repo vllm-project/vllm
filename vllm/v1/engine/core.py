@@ -30,6 +30,8 @@ from vllm.distributed import (
     cleanup_dist_env_and_memory,
     stateless_destroy_torch_distributed_process_group,
 )
+from vllm.distributed.aux_output_connector.connector import send_listed_abort_outputs
+from vllm.distributed.aux_output_connector.params import prepare_object_request
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
@@ -1041,6 +1043,10 @@ class EngineCore:
                     reset_connector=reset_connector, reset_mm_cache=reset_mm_cache
                 )
                 self._set_kv_cache_reclaimable(True)
+            if self.vllm_config.aux_output_config.enabled:
+                aux_connector = self.scheduler.aux_output_connector  # type: ignore
+                if (metadata := aux_connector.flush_metadata()) is not None:
+                    self.collective_rpc("flush_aux_output", args=(metadata,))
             if preparing:
                 self.release_kv_cache_memory()
                 self.collective_rpc("checkpoint_prepare")
@@ -1326,6 +1332,8 @@ class EngineCore:
                 warn_watermarking_override()
             params.watermarking = True
 
+        if self.vllm_config.aux_output_config.object_key_prefix is not None:
+            prepare_object_request(self.vllm_config, request)
         frontend_hashes = frontend_block_hashes(request, self.prefix_hash_config)
         req = Request.from_engine_core_request(
             request, self.request_block_hasher, frontend_hashes
@@ -1438,6 +1446,8 @@ class EngineCoreProc(EngineCore):
 
             self.addresses = addresses
             self.process_input_queue_block = True
+            if (kv_events_config := vllm_config.kv_events_config) is not None:
+                kv_events_config._frontend_endpoint = addresses.kv_events
             self._init_data_parallel(vllm_config)
 
             super().__init__(
@@ -1567,6 +1577,7 @@ class EngineCoreProc(EngineCore):
                 #    (client_addresses).
                 addresses.inputs = client_addresses.inputs
                 addresses.outputs = client_addresses.outputs
+                addresses.kv_events = client_addresses.kv_events
                 yield addresses
 
         # Update config which may have changed from the handshake
@@ -2641,6 +2652,8 @@ class EngineCoreProc(EngineCore):
         self._send_finish_outputs_to_client(req_ids, client_index, FinishReason.ERROR)
 
     def _send_abort_outputs(self, aborted_reqs: list[Request]) -> None:
+        if self.vllm_config.aux_output_config.enabled:
+            aborted_reqs = send_listed_abort_outputs(aborted_reqs, self.output_queue)
         # TODO(nick) this will be moved inside the scheduler
         if aborted_reqs:
             # Map client_index to list of request_ids that belong to that client.
