@@ -5,13 +5,17 @@ requests with rows whose drafts nobody reads (a zero-output warm-up, a
 one-token request, non-final prefill chunks), on a tiny random-weight target
 and drafter, with `VLLM_GEMMA4_DRAFT_ROW_SKIP` switched on.
 
-Each proposal with marked rows runs twice from the same state: first with the
-switch off, drafting every row, then as served. Decoding rows must get the same
-drafts, lookup flags and verified-draft statistics from both, the served run
-must launch no more kernels or copies than the first, and marked rows must keep
-finite hidden states and leave their lookup flags alone.
+Each proposal with marked rows runs three times from the same state: with the
+switch off, drafting every row; as served; and as served again with the marked
+rows' target hidden states set to NaN. Decoding rows must get the same drafts,
+lookup flags and verified-draft statistics from the first two, the served run
+must launch no more kernels or copies than the first, the NaN run must match
+the served run exactly, and marked rows must keep finite hidden states and
+leave their lookup flags alone. The engine continues from the NaN run.
 """
 
+import contextlib
+import gc
 import json
 import time
 
@@ -163,7 +167,9 @@ def _launches(fn):
 
 
 def record_marked_steps(worker, records: list) -> None:
-    """Run each proposal with marked rows twice, as the module docstring says."""
+    """Run each proposal with marked rows three times, as the module docstring
+    says. Only the first two are profiled, and neither runs any test code
+    inside `propose`, so their launch counts compare like for like."""
     speculator = worker.model_runner.speculator
     assert speculator.q_only_draft and speculator.lookup_enabled
     propose = speculator.propose
@@ -178,7 +184,7 @@ def record_marked_steps(worker, records: list) -> None:
             return propose(input_batch, *args, **kwargs)
         marked = []
 
-        def recording_prepare(*prepare_args, **prepare_kwargs):
+        def poisoning_prepare(*prepare_args, **prepare_kwargs):
             mapping = speculator.q_only_row_idx_mapping
             if mapping is not None:
                 marked_row_ids = mapping.tolist()
@@ -204,41 +210,62 @@ def record_marked_steps(worker, records: list) -> None:
         stats = speculator.lookup_stats.clone()
         steps = speculator.steps
 
+        def restore() -> None:
+            speculator.lookup_extended.copy_(extended)
+            speculator.lookup_stats.copy_(stats)
+            speculator.steps = steps
+
+        def lookup_state() -> tuple[torch.Tensor, torch.Tensor]:
+            return (
+                speculator.lookup_extended[rows].cpu(),
+                (speculator.lookup_stats - stats).cpu(),
+            )
+
+        # `propose` returns a view of a speculator buffer the next run
+        # rewrites, so each run's drafts are copied after profiling stops.
         speculator.draft_row_skip = False
         try:
             every_row, every_row_launches, every_row_graphs = _launches(
-                lambda: propose(input_batch, *args, **kwargs).clone()
-            )
-        finally:
-            speculator.draft_row_skip = True
-        every_row_extended = speculator.lookup_extended[rows].clone()
-        every_row_stats = speculator.lookup_stats - stats
-
-        speculator.lookup_extended.copy_(extended)
-        speculator.lookup_stats.copy_(stats)
-        speculator.steps = steps
-        _poison(speculator, num_reqs)
-        speculator._prepare_decode_inputs = recording_prepare
-        try:
-            served, served_launches, served_graphs = _launches(
                 lambda: propose(input_batch, *args, **kwargs)
             )
         finally:
+            speculator.draft_row_skip = True
+        every_row = every_row.cpu()
+        every_row_extended, every_row_stats = lookup_state()
+
+        restore()
+        _poison(speculator, num_reqs)
+        served, served_launches, served_graphs = _launches(
+            lambda: propose(input_batch, *args, **kwargs)
+        )
+        served = served.cpu()
+        served_extended, served_stats = lookup_state()
+
+        restore()
+        _poison(speculator, num_reqs)
+        speculator._prepare_decode_inputs = poisoning_prepare
+        try:
+            poisoned = propose(input_batch, *args, **kwargs)
+        finally:
             speculator._prepare_decode_inputs = prepare
         if not marked:
-            return served
+            return poisoned
+        poisoned_extended, poisoned_stats = lookup_state()
         records.append(
             {
                 "req_ids": list(input_batch.req_ids[:num_reqs]),
                 "mapping": marked[0][:num_reqs],
                 "num_sampled": num_sampled,
-                "every_row": every_row.cpu(),
-                "served": served.clone().cpu(),
-                "every_row_extended": every_row_extended.cpu(),
-                "served_extended": speculator.lookup_extended[rows].cpu(),
+                "every_row": every_row,
+                "served": served,
+                "poisoned": poisoned.cpu(),
+                "every_row_extended": every_row_extended,
+                "served_extended": served_extended,
+                "poisoned_extended": poisoned_extended,
                 "extended_before": extended[rows].cpu(),
-                "every_row_stats": every_row_stats.cpu(),
-                "served_stats": (speculator.lookup_stats - stats).cpu(),
+                "every_row_stats": every_row_stats,
+                "served_stats": served_stats,
+                "poisoned_stats": poisoned_stats,
                 "hidden_finite": bool(
                     torch.isfinite(speculator.hidden_states[:num_reqs]).all()
                 ),
@@ -246,7 +273,7 @@ def record_marked_steps(worker, records: list) -> None:
                 "graphs": (every_row_graphs, served_graphs),
             }
         )
-        return served
+        return poisoned
 
     speculator.propose = recording_propose
 
@@ -290,9 +317,14 @@ def serve(engine, suffix: str) -> dict[str, list[int]]:
     return outputs
 
 
-@pytest.fixture(scope="module")
-def engine(tmp_path_factory):
-    target, draft = write_models(tmp_path_factory.mktemp("gemma4_tiny"))
+@contextlib.contextmanager
+def tiny_engine(root, **engine_args):
+    """An in-process engine over the tiny models, shut down on exit."""
+    target, draft = write_models(root)
+    # Free an earlier test's engine now: memory it returns while this engine
+    # profiles fails vLLM's memory-profiling check.
+    gc.collect()
+    torch.cuda.empty_cache()
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
         mp.setenv("VLLM_SERVER_DEV_MODE", "1")
@@ -315,11 +347,21 @@ def engine(tmp_path_factory):
                     "draft_sample_method": "greedy",
                     "enable_adaptive_verification": False,
                 },
+                **engine_args,
             )
         )
+        try:
+            yield engine
+        finally:
+            # Releases the worker's GPU memory and the distributed state, which
+            # an in-process engine otherwise keeps until interpreter exit.
+            engine.engine_core.shutdown()
+
+
+@pytest.fixture
+def engine(tmp_path):
+    with tiny_engine(tmp_path) as engine:
         yield engine
-        del engine
-    torch.cuda.empty_cache()
 
 
 def test_switch_needs_dev_mode(monkeypatch):
@@ -345,6 +387,10 @@ def test_marked_rows_change_no_decoding_draft(engine):
         assert record["hidden_finite"], record["req_ids"]
         assert record["launches"][1] <= record["launches"][0], record["launches"]
         assert record["graphs"][0] == record["graphs"][1], record["graphs"]
+        # NaN in the marked rows' target hidden states changes nothing.
+        assert torch.equal(record["poisoned"], record["served"]), record["req_ids"]
+        assert torch.equal(record["poisoned_extended"], record["served_extended"])
+        assert torch.equal(record["poisoned_stats"], record["served_stats"])
         assert torch.equal(
             record["served_stats"][VERIFIED_STATS],
             record["every_row_stats"][VERIFIED_STATS],
@@ -379,46 +425,17 @@ def test_marked_rows_match_under_async_scheduling(tmp_path):
     """Under async_scheduling=True without per-step host syncs, back-to-back
     multi-chunk mixed steps keep the UVA row-mapping ring isolated and match
     every-row outputs."""
-    target, draft = write_models(tmp_path / "gemma4_tiny_async")
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-        mp.setenv("VLLM_SERVER_DEV_MODE", "1")
-        mp.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
-        async_engine = LLMEngine.from_engine_args(
-            EngineArgs(
-                model=target,
-                load_format="dummy",
-                skip_tokenizer_init=True,
-                dtype="bfloat16",
-                max_model_len=1024,
-                max_num_seqs=8,
-                max_num_batched_tokens=128,
-                gpu_memory_utilization=0.5,
-                enable_prefix_caching=True,
-                async_scheduling=True,
-                speculative_config={
-                    "method": "mtp",
-                    "model": draft,
-                    "num_speculative_tokens": 15,
-                    "draft_sample_method": "greedy",
-                    "enable_adaptive_verification": False,
-                },
-            )
-        )
-        try:
-            async_engine.collective_rpc(randomize)
-            pool_depth = async_engine.collective_rpc(
-                lambda w: w.model_runner.speculator.row_idx_mapping_pool.max_concurrency
-            )[0]
-            assert pool_depth >= 3
-            async_engine.collective_rpc("set_draft_row_skip", args=(True,))
-            async_engine.reset_prefix_cache()
-            marked_outputs = serve(async_engine, "async_on")
-            async_engine.collective_rpc("set_draft_row_skip", args=(False,))
-            async_engine.reset_prefix_cache()
-            every_row_outputs = serve(async_engine, "async_off")
-            assert marked_outputs == every_row_outputs
-            assert len(marked_outputs) == 6
-        finally:
-            del async_engine
-    torch.cuda.empty_cache()
+    with tiny_engine(tmp_path, async_scheduling=True) as async_engine:
+        async_engine.collective_rpc(randomize)
+        pool_depth = async_engine.collective_rpc(
+            lambda w: w.model_runner.speculator.row_idx_mapping_pool.max_concurrency
+        )[0]
+        assert pool_depth >= 3
+        async_engine.collective_rpc("set_draft_row_skip", args=(True,))
+        async_engine.reset_prefix_cache()
+        marked_outputs = serve(async_engine, "async_on")
+        async_engine.collective_rpc("set_draft_row_skip", args=(False,))
+        async_engine.reset_prefix_cache()
+        every_row_outputs = serve(async_engine, "async_off")
+        assert marked_outputs == every_row_outputs
+        assert len(marked_outputs) == 6

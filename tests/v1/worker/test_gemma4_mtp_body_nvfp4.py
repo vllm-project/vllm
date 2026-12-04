@@ -23,6 +23,7 @@ from vllm.model_executor.layers.quantization.online.nvfp4 import (
     Nvfp4LoadedLinearMethod,
     quantize_loaded_linear_nvfp4,
 )
+from vllm.model_executor.layers.quantization.utils import nvfp4_emulation_utils
 from vllm.model_executor.models.gemma4_mtp import Gemma4MTP
 from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.spec_decode.gemma4.config import Gemma4MTPSpeculatorConfig
@@ -111,6 +112,11 @@ def test_quantize_replaces_layer_in_place(
         online_nvfp4,
         "init_nvfp4_linear_kernel",
         lambda: EmulationNvFp4LinearKernel(NvFp4LinearLayerConfig()),
+    )
+    # The emulation picks its Triton path from the platform, not the tensors'
+    # device; these tensors are on the CPU.
+    monkeypatch.setattr(
+        nvfp4_emulation_utils.current_platform, "is_cuda_alike", lambda: False
     )
     layer = _linear(cls, 256, 512, "cpu")
     x = torch.randn(8, 256, dtype=torch.bfloat16)
