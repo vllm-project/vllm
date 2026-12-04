@@ -58,6 +58,7 @@ from vllm.exceptions import (
 from vllm.inputs import EngineInput, MultiModalInput, TokensPrompt, mm_input
 from vllm.logger import init_logger
 from vllm.logprobs import FlatLogprobs, Logprob
+from vllm.multimodal.azure_transport import AzureBlobMMReader
 from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     MultiModalKwargsItems,
@@ -65,8 +66,10 @@ from vllm.multimodal.inputs import (
 from vllm.multimodal.s3_transport import S3MMReader
 from vllm.multimodal.tensor_transport import (
     MMTensorMemoryBudget,
+    MMTensorReader,
     MMTensorReservation,
     MMTensorTransportError,
+    MultiStoreMMReader,
     ReleasingStream,
     run_in_read_slot,
     validate_mm_tensor_request_size,
@@ -128,7 +131,12 @@ class _MMTensorRefs:
 
     def __init__(self, config: MMTensorRefsConfig) -> None:
         self.config = config
-        self.reader = S3MMReader(config)
+        readers: dict[str, MMTensorReader] = {}
+        if config.s3_allowed_uri_prefix:
+            readers["s3"] = S3MMReader(config)
+        if config.azure_allowed_uri_prefix:
+            readers["az"] = AzureBlobMMReader(config)
+        self.reader: MMTensorReader = MultiStoreMMReader(readers)
         self.read_slots = asyncio.Semaphore(config.max_concurrent_reads)
         # Own threads, so slow reads don't hold the loop's default executor.
         self.read_executor = ThreadPoolExecutor(
