@@ -622,6 +622,7 @@ steps:
     - vllm/model_executor/models/nano_nemotron_vl.py
     - vllm/v1/attention/backends/flashinfer.py
     - vllm/model_executor/layers/mamba/
+    - vllm/model_executor/layers/fused_moe/
     - tests/models/nemotron_h/
   working_dir: "/vllm-workspace/"
   commands:
@@ -630,6 +631,7 @@ steps:
       tests/models/nemotron_h/test_solospec_attention.py
       tests/models/nemotron_h/test_solospec_draft.py
       tests/models/nemotron_h/test_solospec_mamba.py
+      tests/models/nemotron_h/test_solospec_moe.py
 
 - label: ":nvidia: (H100) [Nightly] Spec Decode AL XPress"
   key: spec-decode-xpress-nightly

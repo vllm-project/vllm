@@ -18,7 +18,7 @@
 # limitations under the License.
 """Inference-only NemotronH model."""
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from itertools import islice
 from typing import TYPE_CHECKING
 
@@ -94,6 +94,7 @@ from vllm.model_executor.models.utils import (
 from vllm.sequence import IntermediateTensors
 
 if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.spec_decode.solospec.config import SoloSpecSettings
     from vllm.v1.worker.gpu.spec_decode.solospec.interface import SoloSpecDraft
 
 
@@ -102,6 +103,21 @@ def _uses_solospec(vllm_config: VllmConfig) -> bool:
     mixers and attention layers are then built for the draft pass too."""
     speculative_config = vllm_config.speculative_config
     return speculative_config is not None and speculative_config.method == "solospec"
+
+
+def _uses_shared_draft_routing(vllm_config: VllmConfig) -> bool:
+    """Whether the SoloSpec draft pass gives each draft block of a MoE layer
+    one set of experts. Its MoE layers then use a kernel that takes the
+    selected experts."""
+    if not _uses_solospec(vllm_config):
+        return False
+    from vllm.v1.worker.gpu.spec_decode.solospec.config import (
+        SoloSpecSpeculatorConfig,
+    )
+
+    config = vllm_config.speculative_config.speculator_config  # type: ignore[union-attr]
+    assert isinstance(config, SoloSpecSpeculatorConfig)
+    return config.settings.moe_routing == "shared"
 
 
 class NemotronHMLP(nn.Module):
@@ -241,6 +257,21 @@ class NemotronHMoE(nn.Module):
             self.fc1_latent_proj = None
             self.fc2_latent_proj = None
 
+        router = None
+        if _uses_shared_draft_routing(get_current_vllm_config()):
+            from .solospec_moe import SoloSpecGroupedTopKRouter
+
+            # The router that FusedMoEFactory builds here, for an expert
+            # kernel that takes the selected experts.
+            router = SoloSpecGroupedTopKRouter(
+                top_k=config.num_experts_per_tok,
+                global_num_experts=config.n_routed_experts,
+                num_expert_group=config.n_group,
+                topk_group=config.topk_group,
+                renormalize=config.norm_topk_prob,
+                scoring_func="sigmoid",
+                e_score_correction_bias=self.gate.e_score_correction_bias,
+            )
         self.experts = FusedMoEFactory(
             shared_experts=self.shared_experts,
             num_experts=config.n_routed_experts,
@@ -265,6 +296,7 @@ class NemotronHMoE(nn.Module):
             routed_scaling_factor=self.routed_scaling_factor,
             routed_scale_mode=RoutedScaleMode.OUTPUT,
             router_logits_dtype=self.gate.out_dtype,
+            router=router,
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -861,12 +893,12 @@ class NemotronHForCausalLM(
         return NemotronHModelState
 
     def build_solospec_draft(
-        self, adapter_dir: str, skip_layers: Sequence[str]
+        self, adapter_dir: str, settings: "SoloSpecSettings"
     ) -> "SoloSpecDraft":
         """The SoloSpec draft pass of this model (`SupportsSoloSpec`)."""
         from .solospec import NemotronHSoloSpecDraft
 
-        return NemotronHSoloSpecDraft(self, adapter_dir, skip_layers)
+        return NemotronHSoloSpecDraft(self, adapter_dir, settings)
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         config = vllm_config.model_config.hf_config

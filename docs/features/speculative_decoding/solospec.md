@@ -38,6 +38,12 @@ token that the sampler produced; it has no KV yet. Each decode step:
   verification. That verification runs the same positions and overwrites all
   of these slots. Mamba2 layers run a *read-only pass*: they start from the
   committed state and store none.
+- **Shared routing** (`"moe_routing": "shared"`): all rows of a draft block
+  use one set of experts in each MoE layer, so the draft pass reads fewer
+  expert weights. The set has the best experts by the rows' mean router
+  score, plus places that the adapter's settings reserve for the best
+  experts of the first rows. Each row weights the set by its own scores.
+  Verification routes each token as the target does.
 
 The module docstring of `vllm/v1/worker/gpu/spec_decode/solospec/speculator.py`
 maps these steps to the code. The Nemotron-H draft pass is in
@@ -92,7 +98,8 @@ every unmet one in one error:
 - The FlashInfer attention backend (the default).
 - No adaptive verification and no local argmax reduction: both read the draft
   logits in ways that cannot leave out the mask token.
-- In `solospec_config.json`: `mask_token_id` below the vocabulary size.
+- In `solospec_config.json`: `mask_token_id` below the vocabulary size, and
+  `moe_top_k` only with `"moe_routing": "shared"`.
 
 With CUDA graphs, the decode mode must be `FULL`, and the attention backend
 must capture the draft block in a FULL graph.
@@ -116,9 +123,12 @@ must capture the draft block in a FULL graph.
   take 2048 × 8192 × 4 bytes, about 67 MB.
 - Draft weight updates (`start_draft_weight_update`) are refused: SoloSpec
   has no draft weights apart from the adapter.
-- MoE layers route each draft row as the target routes a token. Settings for
-  other draft routing (for example `"moe_routing": "shared"`, one set of
-  experts per draft block) are ignored with a warning.
+- Shared routing needs an expert kernel that takes the selected experts, so
+  with it the MoE layers of the target use such a kernel in all passes. A
+  layer whose kernel pads the hidden size, takes a fixed number of experts
+  for each token other than the set's size (unless it skips slots of expert
+  -1), or whose router does not use sigmoid scores with a score bias, routes
+  each draft row as the target does, with a warning.
 - LoRA on MoE experts, shared experts, latent projections or MLP layers is
   refused: the adapter can adapt the attention projections (`q_proj`,
   `k_proj`, `v_proj`, `o_proj`) and the Mamba projections (`in_proj`,
@@ -142,12 +152,21 @@ other than its path live there:
 | `carry_top_k` | `8` | Width of the verifier distribution that seeds each carry row. `0` drafts from mask tokens only. |
 | `carry_last_verify_row` | `true` | Whether the carry also seeds the draft row that the last verify row predicts. Some training recipes leave that row a mask token; their adapters set `false`. |
 | `skip_layers` | `[]` | Decoder blocks that the draft pass leaves out, for an adapter trained without them (`model.layers.<index>`). |
+| `moe_routing` | `per_token` | `per_token`: MoE layers route each draft row as the target routes a token. `shared`: shared routing. |
+| `moe_top_k` | the target's | `shared`: the experts of a block's set, at most the target's experts per token. |
+| `moe_shared_row_weights` | first draft rows weigh most | `shared`: the weight of each block row in the block's expert score, the pending token's row first. |
+| `moe_shared_reserved` | `[]` | `shared`: `[row, count]` pairs. The block's set holds the `count` best experts of each `row`; an earlier pair has priority. |
+| `moe_shared_weight_power` | `1.0` | `shared`: each row weights the experts of the set by its router probability to this power. |
 
-Other keys are ignored with a warning.
+Other keys are ignored with a warning. The settings of the
+Nemotron-3.5-Lightning adapter:
 
 ```json
 {
   "mask_token_id": 18,
-  "carry_top_k": 8
+  "carry_top_k": 8,
+  "moe_routing": "shared",
+  "moe_shared_reserved": [[1, 2], [0, 2], [2, 1], [3, 1]],
+  "moe_shared_weight_power": 0.8
 }
 ```

@@ -6,10 +6,11 @@ settings file gives the rest."""
 import json
 from functools import cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+import vllm.envs as envs
 from vllm.v1.worker.gpu.spec_decode.speculator_config import SpeculatorConfig
 
 if TYPE_CHECKING:
@@ -33,9 +34,8 @@ class SoloSpecSettings(BaseModel):
     """The settings of an adapter, from the settings file of its folder. They
     describe how the adapter was trained, so they belong with it."""
 
-    # Keys of draft paths that SoloSpec does not have (for example shared MoE
-    # routing) are kept, so that the speculator can name them when it ignores
-    # them.
+    # Unknown keys are kept, so that the speculator can name them when it
+    # ignores them.
     model_config = ConfigDict(extra="allow", frozen=True)
 
     mask_token_id: int = Field(ge=0)
@@ -51,6 +51,25 @@ class SoloSpecSettings(BaseModel):
     """Decoder blocks that the draft pass leaves out, by module name in the
     language model (`model.layers.<index>`), for an adapter trained without
     them."""
+    moe_routing: Literal["per_token", "shared"] = "per_token"
+    """How the draft pass routes MoE layers: each row as the target routes a
+    token (`per_token`), or one set of experts for each draft block
+    (`shared`, see `routing.py`), which reads fewer expert weights."""
+    moe_top_k: int | None = Field(default=None, ge=1)
+    """`shared`: the experts of a block's set. Default: as many as the
+    target routes a token to."""
+    moe_shared_row_weights: (
+        tuple[Annotated[float, Field(ge=0, allow_inf_nan=False)], ...] | None
+    ) = None
+    """`shared`: the weight of each block row in the block's expert score,
+    the pending token's row first. Default: the pending token has none, and
+    the first draft rows weigh most."""
+    moe_shared_reserved: tuple[tuple[int, int], ...] = ()
+    """`shared`: (row, count) pairs. The block's set holds the `count` best
+    experts of each `row`; an earlier pair has priority."""
+    moe_shared_weight_power: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    """`shared`: each row weights the experts of the set by its router
+    probability to this power."""
 
 
 @cache
@@ -93,6 +112,8 @@ def unmet_requirements(
         KVCacheSpecKind.FULL_ATTENTION, attention_config.backend
     )
     vocab_size = model_config.get_vocab_size()
+    block_len = 1 + vllm_config.num_speculative_tokens
+    row_weights = settings.moe_shared_row_weights
     requirements = {
         # The adapter is applied to whole layers on one device.
         "tensor, pipeline, data and decode context parallel size 1": (
@@ -127,6 +148,22 @@ def unmet_requirements(
         "no local argmax reduction": not speculative_config.use_local_argmax_reduction,
         f"mask_token_id below the vocabulary size {vocab_size}": (
             settings.mask_token_id < vocab_size
+        ),
+        "moe_top_k only with moe_routing 'shared'": (
+            settings.moe_top_k is None or settings.moe_routing == "shared"
+        ),
+        f"moe_shared_row_weights with a weight for each of the {block_len} rows "
+        "of a draft block, one of them positive": (
+            settings.moe_routing != "shared"
+            or row_weights is None
+            or (len(row_weights) >= block_len and sum(row_weights[:block_len]) > 0)
+        ),
+        # Shared routing builds the MoE layers with its own router, in place
+        # of the simulator's.
+        "no MoE routing simulation (VLLM_MOE_ROUTING_SIMULATION_STRATEGY) with "
+        "shared routing": (
+            settings.moe_routing != "shared"
+            or not envs.VLLM_MOE_ROUTING_SIMULATION_STRATEGY
         ),
     }
     return [name for name, met in requirements.items() if not met]
@@ -164,9 +201,9 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
         spec.speculator_options = options.model_dump()
 
     def hash_factors(self) -> list[Any]:
-        """The adapter's skipped layers, which set the draft model's layers
-        (the adapter path is in the speculator options)."""
-        return [self.settings.skip_layers]
+        """The adapter's skipped layers and MoE routing, which set the draft
+        model's layers (the adapter path is in the speculator options)."""
+        return [self.settings.skip_layers, self.settings.moe_routing]
 
     @property
     def options(self) -> SoloSpecOptions:

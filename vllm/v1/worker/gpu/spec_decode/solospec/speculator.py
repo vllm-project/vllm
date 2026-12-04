@@ -37,8 +37,10 @@ The target builds the draft pass (`interface.py`). When the speculative method
 is SoloSpec, the model builds layers that can run it: Mamba mixers with a
 read-only pass, and an attention backend for draft blocks. Its
 `build_solospec_draft` returns the draft model, which adds the adapter's
-low-rank products in its own forward and can leave out decoder blocks
-(`skip_layers`). Nothing in the target changes at run time. The Nemotron-H
+low-rank products in its own forward, can leave out decoder blocks
+(`skip_layers`) and can give all rows of a draft block one set of experts
+in a MoE layer (shared routing, `routing.py`). Nothing in the target changes
+at run time. The Nemotron-H
 draft pass is in `vllm/models/nemotron_h/`.
 
 The draft model is compiled apart from the target's graph (`DraftForward`).
@@ -126,12 +128,7 @@ class SoloSpecSpeculator(DraftModelSpeculator):
                 f"SoloSpec requires {'; '.join(unmet)}. Adapter: {self.adapter_dir}."
             )
         if ignored := sorted(self.settings.model_extra or {}):
-            logger.warning(
-                "SoloSpec ignores %s in the adapter's settings: they configure "
-                "draft paths that SoloSpec does not have. MoE layers route each "
-                "draft row as the target routes a token.",
-                ignored,
-            )
+            logger.warning("SoloSpec ignores %s in the adapter's settings.", ignored)
         super().__init__(vllm_config, device)
         self.mask_token_id = self.settings.mask_token_id
         self.draft: SoloSpecDraft | None = None
@@ -189,9 +186,7 @@ class SoloSpecSpeculator(DraftModelSpeculator):
             )
         self.target_layer_names = set(target_attn_layer_names)
         allocated = torch.accelerator.memory_allocated(self.device)
-        self.draft = target_model.build_solospec_draft(
-            self.adapter_dir, self.settings.skip_layers
-        )
+        self.draft = target_model.build_solospec_draft(self.adapter_dir, self.settings)
         self.draft_forward: Callable[..., torch.Tensor]
         if has_compiled_submodule(target_model):
             with set_model_tag("solospec_draft"):

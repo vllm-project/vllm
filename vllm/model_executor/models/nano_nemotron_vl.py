@@ -109,6 +109,7 @@ from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from .utils import _merge_multimodal_embeddings
 
 if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.spec_decode.solospec.config import SoloSpecSettings
     from vllm.v1.worker.gpu.spec_decode.solospec.interface import SoloSpecDraft
 
 logger = init_logger(__name__)
@@ -1688,7 +1689,7 @@ class NemotronH_Nano_VL_V2(
         return self.language_model.compute_logits(hidden_states)
 
     def build_solospec_draft(
-        self, adapter_dir: str, skip_layers: Sequence[str]
+        self, adapter_dir: str, settings: "SoloSpecSettings"
     ) -> "SoloSpecDraft":
         """The SoloSpec draft pass of the language model (`SupportsSoloSpec`).
         Its draft blocks are text tokens only."""
@@ -1700,7 +1701,7 @@ class NemotronH_Nano_VL_V2(
                 f"model {type(self.language_model).__name__} has no SoloSpec draft "
                 "pass (build_solospec_draft)."
             )
-        return self.language_model.build_solospec_draft(adapter_dir, skip_layers)
+        return self.language_model.build_solospec_draft(adapter_dir, settings)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         mm_config = self.model_config.multimodal_config

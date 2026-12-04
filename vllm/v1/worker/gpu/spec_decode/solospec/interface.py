@@ -2,10 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """What a target model provides for the SoloSpec draft pass."""
 
-from collections.abc import Sequence
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import torch.nn as nn
+
+if TYPE_CHECKING:
+    from .config import SoloSpecSettings
 
 
 @runtime_checkable
@@ -32,8 +34,8 @@ class SupportsSoloSpec(Protocol):
     layers for the draft pass when the speculative method is SoloSpec."""
 
     def build_solospec_draft(
-        self, adapter_dir: str, skip_layers: Sequence[str]
+        self, adapter_dir: str, settings: "SoloSpecSettings"
     ) -> SoloSpecDraft:
-        """The draft pass with the PEFT adapter in `adapter_dir`, leaving out
-        the decoder blocks named in `skip_layers`."""
+        """The draft pass with the PEFT adapter in `adapter_dir` and the
+        settings of its folder."""
         ...

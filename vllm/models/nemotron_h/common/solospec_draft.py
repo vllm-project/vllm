@@ -10,7 +10,7 @@ itself, so the target's modules, forward and graphs stay unchanged.
 
 import os
 from itertools import accumulate
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import regex as re
 import safetensors
@@ -21,6 +21,11 @@ import torch.nn.functional as F
 from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.utils import parse_fine_tuned_lora_name
 from vllm.utils.torch_utils import _encode_layer_name
+
+from .solospec_moe import SharedRoutingMoE, shared_routing_moe
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.spec_decode.solospec.routing import SharedRouting
 
 # The linear layers that an adapter can update, by decoder layer type
 # (the letters of `hybrid_override_pattern`): Mamba and attention.
@@ -259,18 +264,61 @@ class _AttentionDraftLayer(nn.Module):
         return self.o_proj(self.attn(q, k, v)), residual
 
 
+class _MoEDraftLayer(nn.Module):
+    """The draft forward of a MoE decoder layer with shared routing:
+    `NemotronHMoE.forward` with the experts of each draft block from
+    `SharedRoutingMoE`."""
+
+    def __init__(self, layer: nn.Module, moe: SharedRoutingMoE) -> None:
+        super().__init__()
+        mixer = layer.mixer
+        self.norm = layer.norm
+        self.gate = mixer.gate
+        self.fc1_latent_proj = mixer.fc1_latent_proj
+        self.fc2_latent_proj = mixer.fc2_latent_proj
+        self.routed_scaling_factor = mixer.experts.routed_scaling_factor
+        self.moe_name = moe.name
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The layer's output and residual over the draft blocks. The routed
+        scale, the latent projections and the sum are those of
+        `MoERunner.forward`, outside the custom op."""
+        hidden_states, residual = _pre_norm(self.norm, hidden_states, residual)
+        router_logits, _ = self.gate(hidden_states)
+        routed_input = hidden_states
+        if self.fc1_latent_proj is not None:
+            routed_input, _ = self.fc1_latent_proj(hidden_states)
+        shared, routed = torch.ops.vllm.solospec_nemotron_h_draft_moe(
+            hidden_states, routed_input, router_logits, self.moe_name
+        )
+        routed = routed * self.routed_scaling_factor
+        if self.fc2_latent_proj is not None:
+            routed, _ = self.fc2_latent_proj(routed)
+        return shared + routed, residual
+
+
 _DRAFT_LAYERS = {"M": _MambaDraftLayer, "*": _AttentionDraftLayer}
 
 
 class NemotronHDraftModel(nn.Module):
     """The target's decoder over a draft block, without the skipped layers,
     with the adapter's update on the linear layers that it targets. Mamba and
-    attention layers run their draft forward; MoE and MLP layers run as they
-    are. The adapter's factors are non-persistent buffers of this module; the
-    target's modules are submodules of it, unchanged."""
+    attention layers run their draft forward. With shared routing (`routing`),
+    MoE layers run theirs; otherwise MoE and MLP layers run as they are. The
+    adapter's factors are non-persistent buffers of this module; the target's
+    modules are submodules of it, unchanged."""
 
     def __init__(
-        self, language_model: nn.Module, lora: SoloSpecLoRA, kept_layers: list[int]
+        self,
+        language_model: nn.Module,
+        lora: SoloSpecLoRA,
+        kept_layers: list[int],
+        routing: "SharedRouting | None" = None,
     ) -> None:
         super().__init__()
         model = language_model.model
@@ -281,6 +329,11 @@ class NemotronHDraftModel(nn.Module):
             layer = model.layers[i]
             if draft_layer is not None:
                 layer = draft_layer(layer, lora.factors, f"model.layers.{i}.mixer")
+            elif pattern[i] == "E" and routing is not None:
+                vllm_config = language_model.vllm_config
+                moe = shared_routing_moe(layer.mixer, routing, vllm_config)
+                if moe is not None:
+                    layer = _MoEDraftLayer(layer, moe)
             layers.append(layer)
         self.layers = nn.ModuleList(layers)
         self.norm_f = model.norm_f
