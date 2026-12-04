@@ -45,10 +45,6 @@ ENV NIXL_HOME=/usr/local/nixl
 
 # NIXL build system dependencies and RDMA support
 RUN apt-get -y update && apt-get -y install autoconf libtool pkg-config \
-    libgrpc-dev \
-    libgrpc++-dev \
-    libprotobuf-dev \
-    protobuf-compiler-grpc \
     libcpprest-dev \
     libaio-dev \
     librdmacm1 \
@@ -112,8 +108,8 @@ RUN --mount=type=cache,id=vllm-rocm-ccache,target=/root/.cache/ccache \
 # so configure the ROCm wheel variant directly through Meson.
 # Exclude libcore and libpull from auditwheel: transitive dependencies
 # that are not shipped in the wheel and vary across base images.
-# Tag manylinux_2_35 to match the Ubuntu 22.04 base: NIXL >= 1.5 links
-# GLIBCXX_3.4.30 symbols, which manylinux_2_34 does not allow.
+# Tag manylinux_2_39 to match the Ubuntu 24.04 base (glibc 2.39): the wheel
+# links versioned symbols that older manylinux tags do not allow.
 RUN cd /opt/nixl && \
     ./contrib/tomlutil.py --wheel-name nixl-rocm pyproject.toml && \
     CC="ccache gcc" CXX="ccache g++" \
@@ -129,7 +125,7 @@ RUN cd /opt/nixl && \
         --exclude 'libcore*' \
         --exclude 'libpull*' \
         /tmp/nixl_wheels/nixl_rocm*.whl \
-        --plat manylinux_2_35_$(uname -m) \
+        --plat manylinux_2_39_$(uname -m) \
         --wheel-dir /tmp/nixl_wheels/repaired && \
     ./contrib/wheel_add_ucx_plugins.py \
         --ucx-plugins-dir ${UCX_HOME}/lib/ucx \
@@ -185,7 +181,7 @@ RUN --mount=type=cache,id=vllm-rocm-ccache,target=/root/.cache/ccache \
     mkdir -p /app/install; \
     SETUPTOOLS_SCM_PRETEND_VERSION="${LMCACHE_VERSION}" \
     PYTORCH_ROCM_ARCH="${LMCACHE_ROCM_ARCH}" \
-    HIPCC_COMPILE_FLAGS_APPEND="${offload_flags}" \
+    HIPCC_COMPILE_FLAGS_APPEND="${HIPCC_COMPILE_FLAGS_APPEND:-} ${offload_flags}" \
     BUILD_WITH_HIP=1 CXX=hipcc \
         python3 setup.py bdist_wheel --dist-dir=/app/install; \
     test "$(find /app/install -maxdepth 1 -name '*.whl' | wc -l)" -eq 1

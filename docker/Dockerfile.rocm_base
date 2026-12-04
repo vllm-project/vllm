@@ -1,4 +1,4 @@
-ARG BASE_IMAGE=ubuntu:22.04@sha256:5ec03bb3441e8b0bf3b4f9cd4629a1ae763010dc3035bb8da3ae6cf026486401
+ARG BASE_IMAGE=ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 # Bump to rebuild the stack (changes its key and busts every layer); upstream drift alone never does.
 ARG REFRESH=2026-10-12
 ARG PYTHON_VERSION=3.14
@@ -319,6 +319,9 @@ LABEL ai.vllm.rocm.variant=rocm101
 # teardown, so disable it. TODO: drop once ROCm's stock rocprofiler carries the fix.
 ENV ROCPROFILER_QUEUE_INTERPOSITION=0
 ENV DEBUG_CLR_DEVICE_ORDERING_EDGE=2
+# Python's CFLAGS on Ubuntu 24.04 include -fcf-protection,
+# which hipcc rejects for GPU targets.
+ENV HIPCC_COMPILE_FLAGS_APPEND="-fcf-protection=none"
 
 COPY --from=build_rocm_runtime /staging/lib/ ${SDK_DEV}/lib/
 # Hard link the patched library onto every stock file name, in both SDK trees, so that the
@@ -341,7 +344,7 @@ RUN ldconfig
 
 # Runtime libraries of mori's UMBP extension.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libgrpc++1 libprotobuf23 \
+    && apt-get install -y --no-install-recommends libgrpc++1.51t64 libprotobuf32t64 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN --mount=type=bind,from=build_fa,src=/app/install,target=/i/fa \
