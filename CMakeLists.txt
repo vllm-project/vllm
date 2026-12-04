@@ -1414,6 +1414,12 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     include(cmake/external_projects/triton_kernels.cmake)
 endif()
 
+option(VLLM_CPU_MOE_HYBRID "Build hybrid CPU MoE extension alongside GPU build" ON)
+if(VLLM_CPU_MOE_HYBRID AND NOT VLLM_TARGET_DEVICE STREQUAL "cpu"
+   AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  include(${CMAKE_CURRENT_LIST_DIR}/cmake/cpu_moe_hybrid.cmake)
+endif()
+
 # DeepGEMM and DeepSelect host code uses C++20 <format>, which libstdc++
 # provides only from GCC 13 onward.
 if (VLLM_GPU_LANG STREQUAL "CUDA"

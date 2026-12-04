@@ -1544,12 +1544,28 @@ def cpu_gemm_wna16(
     return out
 
 
+def _get_cpu_moe_ns():
+    if hasattr(torch.ops._C, "cpu_fused_moe"):
+        return torch.ops._C
+    from vllm.model_executor.layers.fused_moe.cpu_moe_worker import (
+        ensure_cpu_moe_loaded,
+    )
+
+    if ensure_cpu_moe_loaded():
+        return torch.ops._C_cpu_moe
+    return torch.ops._C
+
+
 def cpu_prepack_moe_weight(
     weight: torch.Tensor,
     isa: str,
 ) -> torch.Tensor:
     output = torch.empty_like(weight)
-    torch.ops._C.prepack_moe_weight(weight, output, isa)
+    ns = _get_cpu_moe_ns()
+    if hasattr(ns, "prepack_moe_weight"):
+        ns.prepack_moe_weight(weight, output, isa)
+    else:
+        ns.cpu_prepack_moe_weight(weight, output, isa)
     return output
 
 
@@ -1575,7 +1591,7 @@ def cpu_fused_moe(
     isa: str,
     skip_weighted: bool = False,
 ) -> None:
-    torch.ops._C.cpu_fused_moe(
+    _get_cpu_moe_ns().cpu_fused_moe(
         out,
         input,
         w13,
