@@ -13,7 +13,7 @@ MODEL_ID = "vllm-project/Qwen3.5-0.8B-text-only"
 
 
 def _count_fused_all_gathers(model):
-    from vllm.models.qwen3_5.xpu import ag_gemm
+    from vllm.models.qwen3_5.xpu.ops import ag_gemm
 
     fused = ag_gemm.sp_all_gather_matmul
     calls: list[int] = []
@@ -27,7 +27,7 @@ def _count_fused_all_gathers(model):
 
 
 def _fused_all_gather_calls(model):
-    from vllm.models.qwen3_5.xpu import ag_gemm
+    from vllm.models.qwen3_5.xpu.ops import ag_gemm
 
     return len(ag_gemm.sp_all_gather_matmul.calls)  # type: ignore[attr-defined]
 
