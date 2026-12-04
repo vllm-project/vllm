@@ -328,7 +328,7 @@ class _RDTProducerServer:
         gc.collect()
         gc.freeze()
 
-    def warmup_nixl(self) -> None:
+    def warmup_nixl(self) -> None:  # unref: ignore[unused-method]
         """Create the NIXL agent and register the arena now, while the rank's
         GPU is idle and before any rank enters a collective: creating the
         agent lazily deadlocks on EFA-class fabrics."""
