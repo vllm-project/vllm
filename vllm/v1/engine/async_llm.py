@@ -964,6 +964,7 @@ class AsyncLLM(EngineClient):
                             scheduler_stats=outputs.scheduler_stats,
                             iteration_stats=iteration_stats,
                             mm_cache_stats=renderer.stat_mm_cache(),
+                            lora_load_event=outputs.lora_load_event,
                         )
             except Exception as e:
                 if not isinstance(e, EngineDeadError):
