@@ -247,19 +247,12 @@ The following endpoints **do not require authentication** even when `--api-key` 
 
 **Operational control endpoints (only when `"generate"` task is supported):**
 
-- `/pause` - Pause generation (causes denial of service)
-- `/resume` - Resume generation
-- `/is_paused` - Check if generation is paused
-- `/abort_requests` - Abort in-flight requests (causes loss of in-flight work)
 - `/scale_elastic_ep` - Trigger scaling operations
 - `/is_scaling_elastic_ep` - Check if scaling is in progress
 - `/checkpoint/prepare` - Prepare for a process checkpoint (stops serving, needs `--enable-sleep-mode`)
 - `/checkpoint/restore` - Restore after a process checkpoint (needs `--enable-sleep-mode`)
 - `/checkpoint/status` - Check if the server is prepared for a checkpoint (needs `--enable-sleep-mode`)
-- `/init_weight_transfer_engine` - Initialize weight transfer engine for RLHF
-- `/update_weights` - Update model weights (can alter model behavior)
-- `/get_world_size` - Get distributed world size
-- `/abort_requests` - Abort in-flight requests (available with `--tokens-only`. Use the authenticated `/inference/v1/abort_requests` otherwise)
+- `/abort_requests` - Abort in-flight requests (causes loss of in-flight work; available with `--tokens-only`. Use the authenticated `/inference/v1/abort_requests` otherwise)
 - `/fault_tolerance/apply` - Trigger fault-recovery operations across ranks (available when fault tolerance is enabled)
 - `/fault_tolerance/status` - Query fault-recovery status (available when fault tolerance is enabled)
 
@@ -283,7 +276,7 @@ This endpoint is **only available when the `--enable-tokenizer-info-endpoint` fl
 
 **Development endpoints (only when `VLLM_SERVER_DEV_MODE=1`):**
 
-These endpoints are **only available when the environment variable `VLLM_SERVER_DEV_MODE` is set to `1`**. They are intended for development and debugging purposes and should never be enabled in production:
+These endpoints are **only available when the environment variable `VLLM_SERVER_DEV_MODE` is set to `1`**. They are intended for development and debugging purposes and should never be enabled in general production serving. The RL endpoints in this list (from `/pause` to `/get_world_size`) are registered only in this mode, so [RL training](../training/README.md) deployments must set it. See [Minimize Exposed Endpoints](#1-minimize-exposed-endpoints) for how to run those deployments:
 
 - `/server_info` - Get detailed server configuration
 - `/reset_prefix_cache` - Reset prefix cache (can disrupt service)
@@ -293,6 +286,20 @@ These endpoints are **only available when the environment variable `VLLM_SERVER_
 - `/wake_up` - Wake engine from sleep
 - `/is_sleeping` - Check if engine is sleeping
 - `/collective_rpc` - Execute arbitrary RPC methods on the engine (extremely dangerous)
+- `/pause` - Pause generation (causes denial of service)
+- `/resume` - Resume generation
+- `/is_paused` - Check if generation is paused
+- `/abort_requests` - Abort in-flight requests; an empty `request_ids` aborts all of them (takes the place of the `--tokens-only` variant)
+- `/init_weight_transfer_engine` - Initialize the weight transfer engine
+- `/shutdown_weight_transfer_engine` - Shut down the weight transfer engine
+- `/start_weight_update` - Start a weight update
+- `/start_draft_weight_update` - Start a draft model weight update
+- `/update_weights` - Update model weights (can alter model behavior)
+- `/finish_weight_update` - Finish a weight update
+- `/update_weight_version` - Set the reported weight version
+- `/weight_info` - Get the current weight version
+- `/weight_checker` - Checksum or compare model weights, or reset them to zero (can alter model behavior)
+- `/get_world_size` - Get distributed world size
 
 **Profiler endpoints (only when profiling is enabled via `--profiler-config`):**
 
@@ -308,20 +315,22 @@ These endpoints are only available when profiling is enabled and should only be 
 An attacker who can reach the vLLM HTTP server can:
 
 1. **Bypass authentication** by using endpoints outside the protected path prefixes, such as `/invocations`, `/generative_scoring`, `/pooling`, `/classify`, `/score`, or `/rerank`, to run arbitrary inference without credentials
-2. **Cause denial of service** by calling `/pause`, `/scale_elastic_ep`, or `/abort_requests` without a token
-3. **Access operational controls** to manipulate server state (e.g., pausing generation, updating model weights via `/update_weights`)
+2. **Cause denial of service** by calling `/scale_elastic_ep`, or `/abort_requests` with `--tokens-only`, without a token
+3. **Access operational controls** to manipulate server state (e.g., triggering scaling via `/scale_elastic_ep`)
 4. **If `--enable-tokenizer-info-endpoint` is set:** Access sensitive tokenizer configuration including chat templates, which may reveal prompt engineering strategies or other implementation details
-5. **If `VLLM_SERVER_DEV_MODE=1` is set:** Execute arbitrary RPC commands via `/collective_rpc`, reset caches, put the engine to sleep, and access detailed server configuration
+5. **If `VLLM_SERVER_DEV_MODE=1` is set:** Execute arbitrary RPC commands via `/collective_rpc`, reset caches, put the engine to sleep, pause generation, abort all in-flight requests, change model weights via the RL endpoints, and access detailed server configuration
 
 ### Recommended Security Practices
 
 #### 1. Minimize Exposed Endpoints
 
-**CRITICAL:** Never set `VLLM_SERVER_DEV_MODE=1` in production environments. Development endpoints expose extremely dangerous functionality including:
+**CRITICAL:** Never set `VLLM_SERVER_DEV_MODE=1` in production environments that serve general traffic. Development endpoints expose extremely dangerous functionality including:
 
 - Arbitrary RPC execution via `/collective_rpc`
 - Cache manipulation that can disrupt service
 - Detailed server configuration disclosure
+
+[RL training](../training/README.md) with a vLLM HTTP server is the exception: it requires `VLLM_SERVER_DEV_MODE=1`. In that case, do not expose the server port beyond the trainer and its trusted private network. Do not reuse the same server to serve untrusted clients.
 
 Similarly, never enable profiler endpoints in production.
 

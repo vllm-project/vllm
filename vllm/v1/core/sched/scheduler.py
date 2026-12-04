@@ -2432,6 +2432,9 @@ class Scheduler(SchedulerInterface):
             perf_stats = self.perf_metrics.get_step_perf_stats_per_gpu(scheduler_output)
 
         outputs: dict[int, list[EngineCoreOutput]] = defaultdict(list)
+        # Per client: (output index, request index, num positions) of the
+        # outputs with sample logprobs, gathered into one batch per client.
+        logprob_rows: dict[int, list[tuple[int, int, int]]] = defaultdict(list)
         # Updates dropped on arrival precede outputs of any later update.
         self._emit_dropped_streaming_updates(outputs)
         spec_decoding_stats: SpecDecodingStats | None = None
@@ -2550,7 +2553,7 @@ class Scheduler(SchedulerInterface):
                 self._free_encoder_inputs(request)
 
             stopped = False
-            new_logprobs = None
+            num_logprob_positions = None
             new_sampling_mask = None
             new_token_ids = generated_token_ids
             pooler_output = pooler_outputs[req_index] if pooler_outputs else None
@@ -2645,7 +2648,7 @@ class Scheduler(SchedulerInterface):
                 and request.sampling_params.num_logprobs is not None
                 and logprobs
             ):
-                new_logprobs = logprobs.slice_request(req_index, len(new_token_ids))
+                num_logprob_positions = len(new_token_ids)
 
             finish_reason = None
             if stopped:
@@ -2689,13 +2692,17 @@ class Scheduler(SchedulerInterface):
             prompt_logprobs_tensors = prompt_logprobs_dict.get(req_id)
             prompt_token_id_logprobs = prompt_token_id_logprobs_dict.get(req_id)
             if should_emit_output:
+                client_outputs = outputs[request.client_index]
+                if num_logprob_positions is not None:
+                    logprob_rows[request.client_index].append(
+                        (len(client_outputs), req_index, num_logprob_positions)
+                    )
                 # Add EngineCoreOutput for this Request.
-                outputs[request.client_index].append(
+                client_outputs.append(
                     EngineCoreOutput(
                         request_id=req_id,
                         new_token_ids=new_token_ids,
                         finish_reason=finish_reason,
-                        new_logprobs=new_logprobs,
                         new_sampling_mask=new_sampling_mask,
                         new_prompt_logprobs_tensors=prompt_logprobs_tensors,
                         prompt_token_id_logprobs=prompt_token_id_logprobs,
@@ -2840,6 +2847,12 @@ class Scheduler(SchedulerInterface):
             client_index: EngineCoreOutputs(outputs=outs)
             for client_index, outs in outputs.items()
         }
+        for client_index, rows in logprob_rows.items():
+            assert logprobs is not None
+            client_eco = engine_core_outputs[client_index]
+            client_eco.packed_logprobs = logprobs.gather_requests(
+                rows, len(client_eco.outputs)
+            )
 
         finished_req_ids = self.finished_req_ids_dict
         if finished_req_ids:

@@ -5910,7 +5910,6 @@ version = "0.1.0"
 dependencies = [
  "asynk-strim-attr",
  "futures",
- "prost-types",
  "serde_json",
  "thiserror-ext",
  "tokio",
@@ -5948,6 +5947,7 @@ dependencies = [
  "libc",
  "llm-multimodal",
  "openssl",
+ "paste",
  "prost",
  "prost-types",
  "rmp-serde",
@@ -5984,6 +5984,7 @@ dependencies = [
  "vllm-metrics",
  "vllm-mm-cache",
  "vllm-proto",
+ "vllm-remote-llm",
  "vllm-text",
  "vllm-tokenizer",
  "vllm-tracing",
