@@ -426,6 +426,13 @@ class MuseSparkDSparkForCausalLM(Qwen3DSparkForCausalLM):
             self.lm_head, hidden_states.to(self.lm_head.params_dtype)
         )
 
+    def compute_draft_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """This TP rank's vocabulary shard of compute_draft_logits, not
+        gathered."""
+        return self.logits_processor(
+            self.lm_head, hidden_states.to(self.lm_head.params_dtype), skip_gather=True
+        )
+
     def combine_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # Target residuals are FP32; the training collator casts features before FC.
         return super().combine_hidden_states(

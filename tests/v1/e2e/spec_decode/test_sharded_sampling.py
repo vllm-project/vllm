@@ -205,6 +205,30 @@ def _record_vocab_sharded_compiles(worker) -> None:
     knobs.runtime.jit_post_compile_hook = hook
 
 
+def _spy_on_vocab_sharded_verifier(worker) -> None:
+    """Count the steps the verifier took and the steps it left to the gathered
+    path, to show that the test exercises both."""
+    from vllm.v1.worker.gpu.spec_decode.vocab_sharded_verify import (
+        VocabShardedVerifier,
+    )
+
+    original = VocabShardedVerifier.__call__
+    worker.verifier_steps = steps = {"taken": 0, "skipped": 0}
+
+    def spy(self, *args, **kwargs):
+        output = original(self, *args, **kwargs)
+        steps["taken" if output is not None else "skipped"] += 1
+        return output
+
+    VocabShardedVerifier.__call__ = spy  # type: ignore[method-assign]
+
+
+def _take_verifier_steps(worker) -> dict[str, int]:
+    steps = dict(worker.verifier_steps)
+    worker.verifier_steps.update(taken=0, skipped=0)
+    return steps
+
+
 def _vocab_sharded_late_compiles(worker) -> list[str]:
     return worker.vocab_sharded_compiles
 
@@ -238,6 +262,8 @@ def test_vocab_sharded_verification_equivalence(
         m.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
         m.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 
+        verifier_steps: dict[str, dict[str, int]] = {}
+
         def run(enabled: bool):
             llm = LLM(
                 model=model_name,
@@ -259,10 +285,16 @@ def test_vocab_sharded_verification_equivalence(
                 )
                 assert all(mode == enabled for mode in modes)
                 llm.llm_engine.collective_rpc(_record_vocab_sharded_compiles)
-                outputs = {
-                    name: llm.chat(test_prompts, params)
-                    for name, params in sampling.items()
-                }
+                if enabled:
+                    llm.llm_engine.collective_rpc(_spy_on_vocab_sharded_verifier)
+                outputs = {}
+                for name, params in sampling.items():
+                    outputs[name] = llm.chat(test_prompts, params)
+                    if enabled:
+                        (steps, *_) = llm.llm_engine.collective_rpc(
+                            _take_verifier_steps
+                        )
+                        verifier_steps[name] = steps
                 # The verifier warms up its kernels at startup, so serving
                 # does not compile them.
                 late = llm.llm_engine.collective_rpc(_vocab_sharded_late_compiles)
@@ -277,6 +309,12 @@ def test_vocab_sharded_verification_equivalence(
         ref = run(enabled=False)
         out = run(enabled=True)
 
+    # The comparison is not vacuous: covered batches ran on the verifier, and
+    # batches with an uncovered request fell back to the gathered path.
+    for name in ("greedy", "top_k"):
+        assert verifier_steps[name]["taken"] > 0, (name, verifier_steps)
+    for name in ("penalty", "mixed", "logprobs"):
+        assert verifier_steps[name]["skipped"] > 0, (name, verifier_steps)
     for name in ("greedy", "top_k", "penalty", "mixed"):
         divergent = [
             i
