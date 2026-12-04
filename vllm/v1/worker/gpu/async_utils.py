@@ -224,8 +224,6 @@ class AsyncOutput(AsyncModelRunnerOutput):
         num_verified_tokens_per_req: torch.Tensor | None = None,
         take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
         uva_slot: UvaOutputSlot | None = None,
-        num_reqs: int | None = None,
-        sampled_width: int | None = None,
         has_draft_stats: bool = False,
     ):
         self.take_kv_transfer_results = take_kv_transfer_results
@@ -238,8 +236,15 @@ class AsyncOutput(AsyncModelRunnerOutput):
             # Computed on the main stream: the copy stream only carries copies.
             self._has_fault_gpu = get_ep_all2all_manager().query_fault()
 
+        self.logprobs_tensors: LogprobsTensors | None = None
+        self.num_nans: np.ndarray | None = None
+        self.sampling_mask_tensors: SamplingMaskTensors | None = None
+        self.prompt_logprobs_dict: dict[str, LogprobsTensors | None] = {}
+        self.prompt_token_id_logprobs_dict: dict[str, torch.Tensor] = {}
+
         if uva_slot is not None:
-            assert num_reqs is not None and sampled_width is not None
+            num_reqs = len(model_runner_output.req_ids)
+            sampled_width = sampler_output.sampled_token_ids.shape[1]
             self.sampled_token_ids = uva_slot.sampled_token_ids.np[
                 :num_reqs, :sampled_width
             ]
@@ -259,12 +264,6 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 self.num_drafted_tokens_per_req_np = None
                 self.num_verified_tokens_per_req_np = None
 
-            self.logprobs_tensors: LogprobsTensors | None = None
-            self.num_nans: np.ndarray | None = None
-            self.sampling_mask_tensors: SamplingMaskTensors | None = None
-            self.prompt_logprobs_dict: dict[str, LogprobsTensors | None] = {}
-            self.prompt_token_id_logprobs_dict: dict[str, torch.Tensor] = {}
-
             needs_copy_stream = (
                 sampler_output.logprobs_tensors is not None
                 or sampler_output.num_nans is not None
@@ -275,21 +274,18 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 or self._has_fault_gpu is not None
             )
             self.copy_event = uva_slot.event
+            self.num_sampled_tokens: torch.Tensor | None = None
+            self.num_drafted_tokens_per_req: torch.Tensor | None = None
+            self.num_verified_tokens_per_req: torch.Tensor | None = None
             if not needs_copy_stream:
                 # Common fast path: all outputs were written directly to UVA
                 # mapped pinned host memory on main_stream.
-                self.sampler_output = None
-                self.num_sampled_tokens = None
-                self.num_drafted_tokens_per_req = None
-                self.num_verified_tokens_per_req = None
+                self.sampler_output: SamplerOutput | None = None
                 self.copy_event.record(main_stream)
                 return
 
             # Retain GPU tensors read on copy_stream until the copy completes.
             self.sampler_output = sampler_output
-            self.num_sampled_tokens = None
-            self.num_drafted_tokens_per_req = None
-            self.num_verified_tokens_per_req = None
             with stream(copy_stream, main_stream):
                 copy_stream.wait_stream(main_stream)
                 self._copy_optional_outputs(sampler_output)

@@ -95,8 +95,6 @@ def test_uva_output_buffers_ring_rotation_and_growth():
         check_ep_fault=False,
         pending_aux_output=None,
         uva_slot=slot,
-        num_reqs=1,
-        sampled_width=1,
         has_draft_stats=False,
     )
     assert slot.in_use
@@ -344,8 +342,6 @@ def test_post_update_uva_matches_legacy(
         check_ep_fault=False,
         pending_aux_output=None,
         uva_slot=slot,
-        num_reqs=num_reqs,
-        sampled_width=max_sampled,
         has_draft_stats=has_draft_stats,
     )
     uva_out = uva_async.get_output()
@@ -389,8 +385,6 @@ def test_uva_fast_path_skips_copy_stream():
         check_ep_fault=False,
         pending_aux_output=None,
         uva_slot=slot,
-        num_reqs=2,
-        sampled_width=2,
         has_draft_stats=False,
     )
     res = out.get_output()
@@ -451,8 +445,6 @@ def test_uva_mixed_path_optional_outputs_and_exception_release(monkeypatch):
         check_ep_fault=True,
         pending_aux_output=None,
         uva_slot=slot,
-        num_reqs=2,
-        sampled_width=2,
         has_draft_stats=False,
     )
     res = out.get_output()
@@ -474,8 +466,6 @@ def test_uva_mixed_path_optional_outputs_and_exception_release(monkeypatch):
         check_ep_fault=True,
         pending_aux_output=None,
         uva_slot=slot2,
-        num_reqs=2,
-        sampled_width=2,
         has_draft_stats=False,
     )
     with pytest.raises(RuntimeError, match="Fault detected"):
@@ -607,8 +597,6 @@ def test_uva_async_ring_stress_no_torn_reads():
             check_ep_fault=False,
             pending_aux_output=None,
             uva_slot=slot,
-            num_reqs=num_reqs,
-            sampled_width=max_sampled,
             has_draft_stats=True,
         )
         pending.append(

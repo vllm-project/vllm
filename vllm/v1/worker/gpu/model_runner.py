@@ -2497,8 +2497,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     pending_aux_output=pending_aux_output,
                     take_kv_transfer_results=take_kv_transfer_results,
                     uva_slot=uva_slot,
-                    num_reqs=input_batch.num_reqs,
-                    sampled_width=sampled_width,
                     has_draft_stats=has_draft_stats,
                 )
             except Exception:
