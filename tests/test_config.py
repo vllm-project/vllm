@@ -6048,6 +6048,40 @@ def test_hc_sp_model_support(enabled, supported, cuda_alike, tp_size, pp_size, e
 
 
 @pytest.mark.parametrize(
+    ("num_replicas", "sleep_mode", "transfer", "error"),
+    [
+        (4, True, None, "sleep mode"),
+        (4, False, object(), "weight transfer"),
+        (0, True, object(), None),
+    ],
+)
+def test_expert_replicas_reject_weight_replacement(
+    num_replicas, sleep_mode, transfer, error
+):
+    """Replicas are copied at load: sleep mode and weight transfer are refused."""
+    from vllm.config import ExpertReplicaConfig
+
+    config = cast(
+        VllmConfig,
+        SimpleNamespace(
+            model_config=SimpleNamespace(enable_sleep_mode=sleep_mode),
+            parallel_config=SimpleNamespace(
+                expert_replica_config=ExpertReplicaConfig(
+                    num_replicas=num_replicas,
+                    load_profile="p.npy" if num_replicas else None,
+                )
+            ),
+            weight_transfer_config=transfer,
+        ),
+    )
+    if error:
+        with pytest.raises(ValueError, match=error):
+            VllmConfig._verify_expert_replicas(config)
+    else:
+        VllmConfig._verify_expert_replicas(config)
+
+
+@pytest.mark.parametrize(
     ("layer_types", "expected_attention"),
     [
         # Qwen3-Next / Qwen3.5 spell their attention layers "full_attention".
