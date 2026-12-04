@@ -79,33 +79,41 @@ def _get_config_dtype_str(
     return None
 
 
-def _quant_flags_to_group_shape(
-    quant_dtype: torch.dtype | str | None,
-    per_act_token_quant: bool,
-    per_out_ch_quant: bool,
-    block_shape: list[int] | None,
-) -> tuple[GroupShape | None, GroupShape | None]:
-    """Convert MoE quantization flags into more generic GroupShapes."""
-    a_shape: GroupShape | None
-    w_shape: GroupShape | None
-    if block_shape is not None:
-        assert not per_act_token_quant
-        assert not per_out_ch_quant
-        # TODO(bnell): this is not quite right for activations since first
-        # dim should be 1.
-        a_shape = GroupShape(row=block_shape[0], col=block_shape[1])
-        w_shape = GroupShape(row=block_shape[0], col=block_shape[1])
-    else:
-        w_shape = None
-        a_shape = None if quant_dtype is None else GroupShape.PER_TENSOR
+def _weight_group_shape(key: QuantKey | None) -> GroupShape | None:
+    """Group shape a weight `QuantKey` describes, in the descriptor convention.
 
-        if per_act_token_quant:
-            a_shape = GroupShape.PER_TOKEN
+    Quant keys name the scale of a weight in its own layout, where one scale per
+    output channel is `PER_CHANNEL`; the MoE descriptors spell the same thing
+    `PER_TOKEN`, since they only look at the input axis of the group.
+    """
+    if key is None:
+        return None
+    shape = key.scale.group_shape
+    return GroupShape.PER_TOKEN if shape == GroupShape.PER_CHANNEL else shape
 
-        if per_out_ch_quant:
-            w_shape = GroupShape.PER_TOKEN
 
-    return a_shape, w_shape
+def block_shape_of(
+    activation_quant_key: QuantKey | None, weight_quant_key: QuantKey | None
+) -> list[int] | None:
+    """Block size of block-wise quantization, from the layer's schemes.
+
+    Both the weight and the activation key of a block-quantized layer carry the
+    same block width, which the prepare/finalize paths that quantize activations
+    use as the group size.
+    """
+    for shape in (
+        _weight_group_shape(weight_quant_key),
+        None
+        if activation_quant_key is None
+        else activation_quant_key.scale.group_shape,
+    ):
+        if shape is not None and shape not in (
+            GroupShape.PER_TENSOR,
+            GroupShape.PER_TOKEN,
+            GroupShape.PER_CHANNEL,
+        ):
+            return [shape.row, shape.col]
+    return None
 
 
 class RoutedScaleMode(Enum):
@@ -292,7 +300,16 @@ class FusedMoEQuantConfig:
     # Quantization the experts apply to their own unquantized (``_a1``) input,
     # e.g. MXFP8 for AITER's MXFP4 w4a16 kernels. An all-to-all may apply it
     # before dispatch instead, which the experts then consume as is.
-    deferred_activation_key: QuantKey | None = None
+    # The quantization schemes the layer asked for. `_a1`/`_a2` run
+    # `activation_quant_key` (None: unquantized), `_w1`/`_w2` run
+    # `weight_quant_key`; the granularity properties below are derived from
+    # them, so producers never pass `per_act_token_quant`-style booleans.
+    #
+    # `activation_quant_key` always names the activations the layer runs, even
+    # when `_a1` stores unquantized values and the experts apply it themselves
+    # (see `is_deferred_activation_quant`).
+    activation_quant_key: QuantKey | None = None
+    weight_quant_key: QuantKey | None = None
 
     def __post_init__(self):
         assert not self.per_act_token_quant or self.block_shape is None, (
@@ -324,8 +341,18 @@ class FusedMoEQuantConfig:
         return self._a1.shape == GroupShape.PER_TOKEN
 
     @property
+    def is_deferred_activation_quant(self) -> bool:
+        """Whether the experts quantize their own unquantized input.
+
+        `_a1` then describes stored unquantized values while
+        `activation_quant_key` names the quantization the experts apply, which
+        an all-to-all may apply before dispatch instead.
+        """
+        return self.activation_quant_key is not None and self._a1.dtype is None
+
+    @property
     def per_out_ch_quant(self) -> bool:
-        return self._w1.shape == GroupShape.PER_TOKEN
+        return self._w1.shape in (GroupShape.PER_TOKEN, GroupShape.PER_CHANNEL)
 
     @property
     def is_per_tensor(self) -> bool:
@@ -333,14 +360,25 @@ class FusedMoEQuantConfig:
 
     @property
     def block_shape(self) -> list[int] | None:
-        if (
-            self._a1.shape is not None
-            and self._a1.shape != GroupShape.PER_TENSOR
-            and self._a1.shape != GroupShape.PER_TOKEN
-        ):
-            return [self._a1.shape.row, self._a1.shape.col]
-        else:
-            return None
+        """Block size of block-wise quantization, from the layer's schemes."""
+        # A deferred key describes what the experts apply to an unquantized
+        # input, not how the dispatched activations are stored.
+        activation_key = (
+            None if self.is_deferred_activation_quant else self.activation_quant_key
+        )
+        block_shape = block_shape_of(activation_key, self.weight_quant_key)
+        if block_shape is not None:
+            return block_shape
+        # Configs built from descriptor shapes rather than quant keys (e.g. the
+        # W4A16 group layouts) still report the block they describe.
+        for shape in (self._w1.shape, self._a1.shape):
+            if shape is not None and shape not in (
+                GroupShape.PER_TENSOR,
+                GroupShape.PER_TOKEN,
+                GroupShape.PER_CHANNEL,
+            ):
+                return [shape.row, shape.col]
+        return None
 
     @property
     def is_block_quantized(self) -> bool:
@@ -543,9 +581,8 @@ class FusedMoEQuantConfig:
     @staticmethod
     def make(
         quant_dtype: torch.dtype | str | None = None,
-        per_act_token_quant: bool = False,
-        per_out_ch_quant: bool = False,
-        block_shape: list[int] | None = None,
+        activation_quant_key: QuantKey | None = None,
+        weight_quant_key: QuantKey | None = None,
         w1_scale: Union[torch.Tensor, "PrecisionConfig", None] = None,
         w2_scale: Union[torch.Tensor, "PrecisionConfig", None] = None,
         a1_scale: torch.Tensor | None = None,
@@ -570,12 +607,14 @@ class FusedMoEQuantConfig:
           unquantized or quantized prior to calling.  Note: "nvfp4", "mxfp4",
           "mxfp6_e3m2", "mxfp6_e2m3" are the only valid string values
           for quant_dtype.
-        - per_act_token_quant: Activations have per token quantization.
-        - per_out_ch_quant: Weights have per output channel scales. It controls
-          how the MoE kernels (Triton, CUTLASS, AITER) index the weight scales,
-          independently of the activation scale layout.
-        - block_shape: Optional block size for block-wise quantization.
-          Incompatible with per_act_token and per_out_ch quant.
+        - activation_quant_key: Quantization scheme the activations run, which
+          gives their `GroupShape` (None: unquantized, or per-tensor when
+          `quant_dtype` is set, so already-quantized inputs keep working). When
+          `quant_dtype` is None the stored activations are unquantized and the
+          key describes what the experts (or a pre-dispatch quantization)
+          apply, see `is_deferred_activation_quant`.
+        - weight_quant_key: Quantization scheme the weights run, which gives
+          their `GroupShape` (e.g. one scale per output channel).
         - w1_scale: Optional scale to be used for w1.
         - w2_scale: Optional scale to be used for w2.
         - a1_scale: Optional scale to be used for a1.
@@ -622,9 +661,12 @@ class FusedMoEQuantConfig:
         if weight_dtype is None:
             weight_dtype = quant_dtype
 
-        a_shape, w_shape = _quant_flags_to_group_shape(
-            quant_dtype, per_act_token_quant, per_out_ch_quant, block_shape
+        a_shape = (
+            activation_quant_key.scale.group_shape
+            if activation_quant_key is not None and quant_dtype is not None
+            else (None if quant_dtype is None else GroupShape.PER_TENSOR)
         )
+        w_shape = _weight_group_shape(weight_quant_key)
         quant_config = FusedMoEQuantConfig(
             _a1=FusedMoEQuantDesc(quant_dtype, a_shape, a1_scale, a1_gscale),
             _a2=FusedMoEQuantDesc(quant_dtype, a_shape, a2_scale, a2_gscale),
@@ -639,10 +681,9 @@ class FusedMoEQuantConfig:
             gemm1_alpha=gemm1_alpha,
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=gemm1_clamp_limit,
+            activation_quant_key=activation_quant_key,
+            weight_quant_key=weight_quant_key,
         )
-        assert quant_config.per_act_token_quant == per_act_token_quant
-        assert quant_config.per_out_ch_quant == per_out_ch_quant
-        assert quant_config.block_shape == block_shape
         return quant_config
 
 
@@ -653,9 +694,8 @@ def fp8_w8a8_moe_quant_config(
     a2_scale: torch.Tensor | None = None,
     w1_bias: torch.Tensor | None = None,
     w2_bias: torch.Tensor | None = None,
-    per_act_token_quant: bool = False,
-    per_out_ch_quant: bool = False,
-    block_shape: list[int] | None = None,
+    activation_quant_key: QuantKey | None = None,
+    weight_quant_key: QuantKey | None = None,
     a1_gscale: torch.Tensor | None = None,
     a2_gscale: torch.Tensor | None = None,
     g1_alphas: torch.Tensor | None = None,
@@ -678,9 +718,8 @@ def fp8_w8a8_moe_quant_config(
         a1_gscale=a1_gscale,
         a2_scale=a2_scale,
         a2_gscale=a2_gscale,
-        per_act_token_quant=per_act_token_quant,
-        per_out_ch_quant=per_out_ch_quant,
-        block_shape=block_shape,
+        activation_quant_key=activation_quant_key,
+        weight_quant_key=weight_quant_key,
         is_scale_transposed=is_scale_transposed,
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
@@ -695,8 +734,8 @@ def int8_w8a8_moe_quant_config(
     a2_scale: torch.Tensor | None,
     w1_bias: torch.Tensor | None = None,
     w2_bias: torch.Tensor | None = None,
-    per_act_token_quant: bool = False,
-    per_out_ch_quant: bool = False,
+    activation_quant_key: QuantKey | None = None,
+    weight_quant_key: QuantKey | None = None,
 ) -> FusedMoEQuantConfig:
     """Construct a quant config for int8 activations and int8 weights."""
     return FusedMoEQuantConfig.make(
@@ -707,9 +746,8 @@ def int8_w8a8_moe_quant_config(
         a2_scale=a2_scale,
         w1_bias=w1_bias,
         w2_bias=w2_bias,
-        per_act_token_quant=per_act_token_quant,
-        per_out_ch_quant=per_out_ch_quant,
-        block_shape=None,
+        activation_quant_key=activation_quant_key,
+        weight_quant_key=weight_quant_key,
     )
 
 
@@ -825,12 +863,13 @@ def ocp_mx_moe_quant_config(
     a2_scale: torch.Tensor | None = None,
     w1_bias: torch.Tensor | None = None,
     w2_bias: torch.Tensor | None = None,
-    block_shape: list[int] | None = None,
+    activation_quant_key: QuantKey | None = None,
+    weight_quant_key: QuantKey | None = None,
     gemm1_alpha: float | None = None,
     gemm1_beta: float | None = None,
     gemm1_clamp_limit: float | None = None,
 ) -> FusedMoEQuantConfig:
-    """Construct a quant config for mxfp4 activations and mxfp4 weights."""
+    """Construct a quant config for OCP MX activations and weights."""
     assert quant_dtype in OCP_MX_DTYPES
     return FusedMoEQuantConfig.make(
         quant_dtype=quant_dtype,
@@ -841,9 +880,8 @@ def ocp_mx_moe_quant_config(
         a2_scale=a2_scale,
         w1_bias=w1_bias,
         w2_bias=w2_bias,
-        per_act_token_quant=False,
-        per_out_ch_quant=False,
-        block_shape=block_shape,
+        activation_quant_key=activation_quant_key,
+        weight_quant_key=weight_quant_key,
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
         gemm1_clamp_limit=gemm1_clamp_limit,
@@ -864,7 +902,12 @@ def nvfp4_moe_quant_config(
     gemm1_beta: float | None = None,
     gemm1_clamp_limit: float | None = None,
 ) -> FusedMoEQuantConfig:
-    """Construct a quant config for mxfp4 activations and nvp4 weights."""
+    """Construct a quant config for nvfp4 activations and nvfp4 weights.
+
+    Activations carry one global scale (`a1_gscale`/`a2_gscale`) next to their
+    per-token ones, so the descriptor stays per-tensor; `per_token_activation`
+    consumers read the key from the layer's method.
+    """
     return FusedMoEQuantConfig.make(
         "nvfp4",
         w1_scale=w1_scale,
@@ -875,9 +918,6 @@ def nvfp4_moe_quant_config(
         a2_gscale=a2_gscale,
         g1_alphas=g1_alphas,
         g2_alphas=g2_alphas,
-        per_act_token_quant=False,
-        per_out_ch_quant=False,
-        block_shape=None,
         is_scale_swizzled=is_scale_swizzled,
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
@@ -897,9 +937,6 @@ def mxfp4_moe_quant_config(
         "mxfp4",
         w1_scale=w1_scale,
         w2_scale=w2_scale,
-        per_act_token_quant=False,
-        per_out_ch_quant=False,
-        block_shape=None,
     )
 
 
@@ -1023,9 +1060,8 @@ def int4_w4afp8_moe_quant_config(
     w2_scale: torch.Tensor,
     g1_alphas: torch.Tensor,
     g2_alphas: torch.Tensor,
-    per_act_token_quant: bool = False,
-    per_out_ch_quant: bool = False,
-    block_shape: list[int] | None = None,
+    activation_quant_key: QuantKey | None = None,
+    weight_quant_key: QuantKey | None = None,
 ) -> FusedMoEQuantConfig:
     """Construct a quant config for fp8 activations and int4 weights."""
     return FusedMoEQuantConfig.make(
@@ -1034,9 +1070,8 @@ def int4_w4afp8_moe_quant_config(
         w2_scale=w2_scale,
         g1_alphas=g1_alphas,
         g2_alphas=g2_alphas,
-        per_act_token_quant=per_act_token_quant,
-        per_out_ch_quant=per_out_ch_quant,
-        block_shape=block_shape,
+        activation_quant_key=activation_quant_key,
+        weight_quant_key=weight_quant_key,
         weight_dtype="int4",  # weight dtype for weights
     )
 

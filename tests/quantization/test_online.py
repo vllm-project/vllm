@@ -2122,7 +2122,17 @@ def test_one_sided_dispatch_format_preserves_payload_capacity(
     )
     from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 
-    quant_config = FusedMoEQuantConfig.make(quant_dtype, block_shape=block_shape)
+    quant_config = FusedMoEQuantConfig.make(
+        quant_dtype,
+        **(
+            {}
+            if block_shape is None
+            else {
+                "activation_quant_key": quant_utils.kFp8Dynamic128Sym,
+                "weight_quant_key": quant_utils.kFp8Static128BlockSym,
+            }
+        ),
+    )
     quant_config.mx_alignment = alignment
     layout = flashinfer_one_sided_dispatch_layout(hidden, quant_config)
     assert layout.dispatch_format.name == expected_format

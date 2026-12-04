@@ -239,8 +239,8 @@ class CompressedTensorsW8A8Int8MoEMethod(CompressedTensorsMoEMethod):
             a2_scale=layer.w2_input_scale,
             w1_bias=getattr(layer, "w13_bias", None),
             w2_bias=getattr(layer, "w2_bias", None),
-            per_act_token_quant=True,
-            per_out_ch_quant=True,
+            activation_quant_key=kInt8DynamicTokenSym,
+            weight_quant_key=kInt8StaticChannelSym,
             layer=layer,
         )
 
