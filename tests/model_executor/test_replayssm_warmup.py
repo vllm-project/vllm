@@ -164,6 +164,8 @@ def test_replayssm_autotune_slots_restore_state_and_trackers(layout):
         page.fill_(3)
         mixer = MambaMixer2.__new__(MambaMixer2)
         torch.nn.Module.__init__(mixer)
+        # No model: binding a cache registers no kernel warmups.
+        mixer.model_config = None
         mixer.use_replayssm = True
         mixer.use_flashinfer_replayssm = True
         mixer.replayssm_buffer_len = 16

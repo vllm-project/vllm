@@ -1543,6 +1543,8 @@ class _TestReplaySSMMixer(MambaMixer2):
         self.use_replayssm_trackers = self.use_flashinfer_replayssm
         self.mamba_config = MambaConfig(backend=backend)
         self.cache_config = SimpleNamespace(enable_prefix_caching=True)
+        # No model: binding a cache registers no kernel warmups.
+        self.model_config = None
 
     def get_state_shape(self) -> tuple[tuple[int, ...], ...]:
         # conv, ssm, x, B, dt and the (ring_start, num_committed) trackers.

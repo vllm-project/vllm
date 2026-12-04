@@ -3,6 +3,7 @@
 from abc import abstractmethod
 from collections.abc import Iterable
 from math import lcm, prod
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -14,6 +15,11 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.selector import get_mamba_attn_backend
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MambaSpec
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.linear_attention.mamba2.decode.base import (
+        MambaSSUKernel,
+    )
 
 
 class MambaBase(AttentionLayerBase):
@@ -29,12 +35,16 @@ class MambaBase(AttentionLayerBase):
     use_flashinfer_replayssm: bool = False
     use_replayssm_trackers: bool = False
     requires_grid_checkpoint_alignment: bool = False
+    # The kernels the layer selected, which its metadata builder prepares
+    # inputs for; None for those it doesn't run.
+    ssu_kernel: "type[MambaSSUKernel] | None" = None
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         """Unpack a raw `[B, 1, 1, C]` int8 page view into per-state views.
 
         Each block's `C` bytes hold the layer's states (e.g. conv, ssm)
-        packed back to back by dtype/shape.
+        packed back to back by dtype/shape. Then registers the layer's kernel
+        warmups (`register_warmups`).
         """
         pages = kv_cache.squeeze(dim=(1, 2))
         states: list[torch.Tensor] = []
@@ -45,6 +55,12 @@ class MambaBase(AttentionLayerBase):
             states.append(state.view(-1, *shape))
             offset += nbytes
         self.kv_cache = tuple(states)
+        if pages.numel() > 0:
+            self.register_warmups()
+
+    def register_warmups(self) -> None:
+        """Register the JIT warmups of the kernels this layer selected. Runs once
+        its KV cache is bound, so they compile for the cache's strides."""
 
     # ReplaySSM keeps each slot's ring trackers (ring_start, num_committed) in
     # the last page state, after the conv and SSM states and the three rings. These
