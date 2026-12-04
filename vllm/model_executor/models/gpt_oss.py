@@ -529,14 +529,20 @@ class GptOssModel(nn.Module, EagleModelMixin):
         # measured: other schemes serve wrong outputs (perplexity 23 for
         # fp8_per_channel, 29 for mxfp4, 145 for nvfp4, vs 2.6 in BF16)
         validated = (Fp8PerTensorOnlineMoEMethod, Fp8PerBlockOnlineMoEMethod)
-        if any(
-            isinstance(m, GptOssRoutedExperts)
-            and isinstance(m.quant_method, OnlineMoEMethodBase)
-            and type(m.quant_method) not in validated
+        refused = {
+            type(m.quant_method).__name__
             for m in self.modules()
-        ):
+            if isinstance(m, GptOssRoutedExperts)
+            and isinstance(m.quant_method, OnlineMoEMethodBase)
+            and (
+                type(m.quant_method) not in validated
+                or getattr(m.quant_method, "requantization_source", None) is not None
+            )
+        }
+        if refused:
             raise NotImplementedError(
-                "gpt-oss supports online expert quantization only with "
+                f"gpt-oss does not support {sorted(refused)}: online expert "
+                "quantization of a BF16 checkpoint works only with "
                 "fp8_per_tensor or fp8_per_block; for MXFP4 use the MXFP4 "
                 "checkpoint (openai/gpt-oss-20b)"
             )
