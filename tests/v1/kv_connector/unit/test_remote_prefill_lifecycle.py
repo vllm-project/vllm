@@ -1238,3 +1238,51 @@ def test_deferred_lookup_does_not_block_parked_load():
         scheduler_output = scheduler.schedule()
         assert req_a.status == RequestStatus.RUNNING
         assert scheduler_output.num_scheduled_tokens[req_a.request_id] > 0
+
+
+def test_loaded_request_is_preempted_when_nothing_runs():
+    """A loaded request waiting with its blocks is preempted when the head of
+    kv_holding_waiting cannot be allocated and nothing else will free blocks.
+
+    Both loads fit their reservations, but blocks held outside them (a
+    connector pin, an estimate miss) leave the head short once they land.
+    """
+    vllm_config = create_vllm_config()
+    BLOCK_SIZE = vllm_config.cache_config.block_size
+    scheduler = create_scheduler(vllm_config, num_blocks=16)  # usable = 15
+    req_a, req_b = (
+        create_request(
+            request_id=i,
+            block_size=BLOCK_SIZE,
+            num_tokens=BLOCK_SIZE * 4,
+            do_remote_prefill=True,
+            num_remote_blocks=1,
+        )
+        for i in (1, 2)
+    )
+    scheduler.add_request(req_a)
+    scheduler.add_request(req_b)
+
+    with patch.object(
+        scheduler.connector,
+        "get_num_new_matched_tokens",
+        return_value=(BLOCK_SIZE, True),
+    ):
+        scheduler.schedule()
+        assert req_a.status == req_b.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        # Leave 2 free blocks: req_a needs 3 more, and req_b holds 1.
+        scheduler.kv_cache_manager.block_pool.get_new_blocks(11)
+        scheduler.update_from_output(
+            scheduler.schedule(),
+            create_model_runner_output(
+                [], finished_recving={req_a.request_id, req_b.request_id}
+            ),
+        )
+        scheduler_output = scheduler.schedule()
+
+    assert scheduler_output.preempted_req_ids == {req_b.request_id}
+    assert [req.req_id for req in scheduler_output.scheduled_new_reqs] == [
+        req_a.request_id
+    ]
+    assert req_b.status == RequestStatus.PREEMPTED
+    assert not any(scheduler.kv_cache_manager.get_block_ids(req_b.request_id))
