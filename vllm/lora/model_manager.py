@@ -498,15 +498,16 @@ class LoRAModelManager:
                     getattr(module, "embedding_modules", None) or ()
                 )
 
-        # Linears in the classify pooler's classifier, such as RoBERTa's
-        # classifier.dense, see one row per request.
-        request_level_ids: set[int] = set()
-        if self._pooling_task == "classify":
-            pooler = self.model.pooler
-            pooler = getattr(pooler, "poolers_by_task", {}).get("classify", pooler)
-            classifier = getattr(getattr(pooler, "head", None), "classifier", None)
-            if isinstance(classifier, nn.Module):
-                request_level_ids = {id(m) for m in classifier.modules()}
+        # Linears in the classifier, such as RoBERTa's classifier.dense, see
+        # one row per request.
+        classifier = (
+            self.model.pooler.get_classifier()
+            if self._pooling_task == "classify"
+            else None
+        )
+        request_level_ids = (
+            {id(m) for m in classifier.modules()} if classifier is not None else set()
+        )
         named_modules = list(self.model.named_modules(remove_duplicate=False))
         runners = [f"{n}." for n, m in named_modules if isinstance(m, MoERunner)]
         # MoERunner aliases block modules. Visit them last so that the block path,
