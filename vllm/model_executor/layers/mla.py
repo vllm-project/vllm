@@ -14,6 +14,7 @@ from vllm.models.common.ops import fused_q_kv_rmsnorm
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.v1.attention.ops import rocm_sp_shardq as sp_shardq
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.index_group import (
@@ -323,11 +324,17 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         # Add head dim of 1 to k_pe
         k_pe = k_pe.unsqueeze(1)
 
-        q = q_proj_layer(q_proj_input)[0]
-        heads = self.num_heads
-        if self.dcp_q_replicate:
-            heads *= q_proj_layer.group_size
-        q = q.view(-1, heads, self.qk_head_dim)
+        # SP ShardQ: the attention op then builds the query and the o_proj rows.
+        q = None
+        if q_c is not None and not skip_o_proj and llama_4_scaling is None:
+            q = sp_shardq.capture(self, hidden_states, q_c)
+        shardq = q is not None
+        if q is None:
+            q = q_proj_layer(q_proj_input)[0]
+            heads = self.num_heads
+            if self.dcp_q_replicate:
+                heads *= q_proj_layer.group_size
+            q = q.view(-1, heads, self.qk_head_dim)
 
         if self.rotary_emb is not None:
             q[..., self.qk_nope_head_dim :], k_pe = self.rotary_emb(
@@ -353,6 +360,8 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
             output_shape=(hidden_states.shape[0], self.num_heads * self.v_head_dim),
             q_dcp_replicated=q_dcp_replicated,
         )
+        if shardq:
+            return self.o_proj(attn_out)[0]
 
         if self.g_proj is not None:
             attn_out = mla_output_gate(
