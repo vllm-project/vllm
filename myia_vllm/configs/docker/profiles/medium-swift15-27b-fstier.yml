@@ -154,15 +154,19 @@ services:
       - |
         set -e
         # 2026-11-01 (#314): purge /dev/shm orphans BEFORE anything else. With
-        # ipc:host + the 32 GiB RAM tier, the dead instance's vllm_offload_*.mmap
+        # ipc:host + the 32 GiB RAM tier, the dead instance's vllm_offload_* region
         # SURVIVES its process; every later boot then dies with "Insufficient
         # space in /dev/shm ... 32766 MiB required, 3162x MiB free" and the
         # container crash-loops (observed twice on 01/11: 17 min and 91 min
         # outages, both repaired by a manual purge). This engine container is the
         # ONLY ipc:host user on the host, so at entrypoint time every file
         # matching these patterns is an orphan of a previous generation.
+        # The glob must stay suffix-agnostic (2026-12-04): the nightly shards the
+        # same 32 GiB region into `…mmap.1 … .N` slices, and the old
+        # `vllm_offload_*.mmap` form purged only the base file, leaving 31 GiB
+        # behind — the next v0.34.0 boot missed by 50 MiB and crash-looped.
         # No-op on a clean boot.
-        for f in /dev/shm/vllm_offload_*.mmap /dev/shm/psm_* /dev/shm/sem.mp-*; do
+        for f in /dev/shm/vllm_offload_* /dev/shm/psm_* /dev/shm/sem.mp-*; do
           if [ -e "$$f" ]; then echo "[shm-orphan purge] rm $$f ($$(stat -c%s "$$f" 2>/dev/null) bytes)"; rm -f "$$f"; fi
         done
         echo "[shm-orphan purge] done: $$(df -h /dev/shm | tail -1)"
@@ -393,7 +397,7 @@ services:
                   # orphans from inside the container BEFORE restarting.
                   # Best-effort: if the exec fails, the restart still happens and
                   # the engine entrypoint purge is the backstop.
-                  docker exec $$CONTAINER sh -c 'for f in /dev/shm/vllm_offload_*.mmap /dev/shm/psm_* /dev/shm/sem.mp-*; do [ -e "$$f" ] && rm -f "$$f"; done' >/dev/null 2>&1 || true
+                  docker exec $$CONTAINER sh -c 'for f in /dev/shm/vllm_offload_* /dev/shm/psm_* /dev/shm/sem.mp-*; do [ -e "$$f" ] && rm -f "$$f"; done' >/dev/null 2>&1 || true
                   docker restart $$CONTAINER
                   WEDGE_FAIL=0
                   BUSY_COUNT=0
