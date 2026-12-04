@@ -20,6 +20,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheGroupRole,
     KVCacheSpec,
+    MambaSpec,
     MLAAttentionSpec,
 )
 from vllm.v1.kv_offload.config import (
@@ -70,6 +71,23 @@ def get_sliding_window_size_in_chunks(
 
     assert issubclass(kv_cache_group.manager_cls, FullAttentionManager)
     return None
+
+
+def _mixed_page_layout(group: "KVCacheGroup") -> tuple[tuple[int, int, int], ...]:
+    layout = []
+    for spec in group.kv_cache_specs.values():
+        size = (
+            spec.real_page_size_bytes
+            if isinstance(spec, (AttentionSpec, MambaSpec))
+            else spec.page_size_bytes
+        )
+        heads = spec.num_heads if isinstance(spec, AttentionSpec) else 1
+        layout.append((size, heads, spec.page_size_bytes))
+    # Legacy filenames were shared across layouts. A layer-outer or head-outer
+    # writer could have overlapped pages even when the current reader is packed.
+    return (
+        tuple(layout) if len({(size, heads) for size, heads, _ in layout}) > 1 else ()
+    )
 
 
 def build_offloading_config(
@@ -148,6 +166,7 @@ def build_offloading_config(
             group_id=group_id,
             tokens_per_block=tokens_per_block,
             layer_names=tuple(group.layer_names),
+            mixed_page_layout=_mixed_page_layout(group),
             sliding_window_size_in_chunks=get_sliding_window_size_in_chunks(
                 group, tokens_per_block * blocks_per_chunk
             ),

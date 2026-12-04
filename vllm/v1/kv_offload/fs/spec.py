@@ -31,13 +31,13 @@ class FSOffloadingSpec(OffloadingSpec):
         self.index_size = int(
             self.extra_config.get("fs_index_size", DEFAULT_INDEX_SIZE)
         )
-        # Same naming as the FS secondary tier, so either can read the other's
-        # files.
+        # Keep sharing filenames with the FS tier for unchanged group layouts.
         self.file_mapper = FileMapper.from_offloading_spec(
             root_dir=root_dir,
             offloading_spec=self,
             blocks_per_file=self.blocks_per_chunk,
             parallel_agnostic=True,
+            fs_layout="direct",
         )
 
         self._manager: OffloadingManager | None = None

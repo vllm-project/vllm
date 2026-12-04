@@ -24,7 +24,10 @@ import torch
 from tests.v1.kv_connector.unit.offloading_connector.test_config import (
     _make_vllm_config,
 )
-from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
+from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    make_kv_cache_group,
+    make_kv_cache_group_from_specs,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading import canonical_mapping
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
@@ -32,6 +35,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheTensor,
 )
 from vllm.v1.kv_offload.base import (
     Locality,
@@ -51,6 +55,9 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.fs.lookup import FsAsyncLookupManager
+from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
 from vllm.v1.kv_offload.tiering.base import TransferJob
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.fs.manager import (
@@ -1354,6 +1361,99 @@ def test_fs_tier_cross_tp_round_trip(tmp_path, canonical, writer_tp, reader_tp):
         ]
     finally:
         reader.shutdown()
+
+
+@pytest.fixture
+def mixed_legacy_file(tmp_path):
+    config = _make_vllm_config(
+        extra_config={"cpu_bytes_to_use": 1 << 22, "root_dir": str(tmp_path)}
+    )
+    large = AttentionSpec(
+        block_size=16, num_kv_heads=8, head_size=128, dtype=torch.float32
+    )
+    small = replace(
+        large, head_size=64, head_size_v=64, page_size_padded=large.page_size_bytes
+    )
+    group = make_kv_cache_group_from_specs({"a": large, "b": small, "c": large})
+    block_key = key(7)
+    direct = {}
+    for layout in ("LBHNC", "LBNHC", "BLHNC"):
+        config.cache_config.kv_cache_layout = layout
+        page = large.page_size_bytes
+        packed = layout == "BLHNC"
+        tensors = [
+            KVCacheTensor(
+                size=4 * 3 * page,
+                layers=[name],
+                layer_stride=page if packed else 4 * page,
+                block_stride=3 * page if packed else page,
+                offset=i * page if packed else i * 4 * page,
+            )
+            for i, name in enumerate(group.layer_names)
+        ]
+        caches = KVCacheConfig(
+            num_blocks=4, kv_cache_tensors=tensors, kv_cache_groups=[group]
+        )
+        spec = FSOffloadingSpec(build_offloading_config(config, caches))
+        direct[layout] = spec.file_mapper
+        if layout == "LBHNC":
+            unpacked = caches
+    old_mapper = FileMapper.from_offloading_spec(
+        str(tmp_path), spec, parallel_agnostic=True
+    )
+    legacy = Path(old_mapper.get_file_name(block_key))
+    legacy.parent.mkdir(parents=True)
+    # The old direct writer placed region i at i * its own width. The
+    # result spans a full padded CPU row despite overwriting half of layer a.
+    widths = [
+        large.unpadded_page_size_bytes,
+        small.unpadded_page_size_bytes,
+        large.unpadded_page_size_bytes,
+    ]
+    with legacy.open("wb") as f:
+        for i, size in enumerate(widths):
+            f.seek(i * size)
+            f.write(bytes([i + 1]) * size)
+    row = 3 * large.page_size_bytes
+    assert legacy.stat().st_size == row
+    return config, unpacked, block_key, direct, legacy, row
+
+
+def test_mixed_direct_layouts_miss_legacy_file(mixed_legacy_file):
+    _, _, block_key, direct, _, _ = mixed_legacy_file
+    for mapper in direct.values():
+        probe = FsAsyncLookupManager(mapper, "fs")
+        try:
+            assert list(probe.batch_lookup([block_key], _CTX)) == [False]
+        finally:
+            probe.shutdown()
+    assert len({m.get_file_name(block_key) for m in direct.values()}) == len(direct)
+
+
+def test_mixed_cpu_tier_misses_legacy_file(tmp_path, mixed_legacy_file):
+    config, caches, block_key, direct, legacy, row = mixed_legacy_file
+    direct_paths = {m.get_file_name(block_key) for m in direct.values()}
+    tensor = _page_aligned_zero_tensor(2, row, torch.uint8)
+    config.cache_config.kv_cache_layout = "LBHNC"
+    cpu = FileSystemTierManager(
+        offloading_spec=TieringOffloadingSpec(build_offloading_config(config, caches)),
+        primary_kv_view=memoryview(tensor.numpy()),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+    )
+    try:
+        assert lookup_and_wait(cpu, [block_key]) == [LookupResult.MISS]
+        assert cpu.file_mapper.get_file_name(block_key) not in direct_paths
+        tensor[0].fill_(17)
+        cpu.submit_store(make_job(1, [block_key], [0]))
+        assert [r.success for r in drain(cpu)] == [True]
+        cpu.submit_load(make_job(2, [block_key], [1], is_promotion=True))
+        assert [r.success for r in drain(cpu)] == [True]
+        assert torch.equal(tensor[0], tensor[1])
+        assert legacy.read_bytes()[:1] == bytes([1])
+        assert all(not os.path.exists(path) for path in direct_paths)
+    finally:
+        cpu.shutdown()
 
 
 @pytest.mark.parametrize("layout,family", [("LBNHC", "nhd"), ("LBHNC", "hnd")])

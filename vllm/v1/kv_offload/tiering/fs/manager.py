@@ -158,6 +158,7 @@ class FileSystemTierManager(SecondaryTierManager):
             offloading_spec=offloading_spec,
             blocks_per_file=offloading_spec.blocks_per_chunk,
             parallel_agnostic=True,
+            fs_layout="cpu",
         )
 
         config_path = self.file_mapper.get_config_file_path()
