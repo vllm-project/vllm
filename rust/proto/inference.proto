@@ -269,7 +269,9 @@ message SequenceOutput {
 message PromptInfo {
   uint32 num_prompt_tokens = 1;
   repeated uint32 token_ids = 2;  // If requested
-  repeated float logprobs = 3;  // If requested
+  // If requested, aligned with token_ids. The first prompt token is unscored,
+  // so index 0 is a placeholder (logprob 0, rank 0, no candidates).
+  repeated float logprobs = 3;
   repeated uint32 ranks = 4;  // If logprobs were requested
   repeated CandidateTokenInfo candidate_tokens = 5;
   // The prefix-cache counts are sent here so a client that ends the stream

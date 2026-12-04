@@ -30,6 +30,9 @@ use vllm_proto as pb;
 
 use self::pb::inference_client::InferenceClient;
 
+/// Prompt logprobs arrive in one message, which can exceed tonic's 4 MiB default.
+const MAX_RESPONSE_MESSAGE_BYTES: usize = 1 << 30;
+
 /// Token-only client for a vllm.Inference endpoint.
 pub struct GrpcLlm {
     readiness: watch::Receiver<bool>,
@@ -127,9 +130,8 @@ impl Llm for GrpcLlm {
         let external_request_id = std::mem::take(&mut request.request_id);
         let rpc_request_id = Uuid::new_v4();
         let grpc_request = convert::to_grpc_request(rpc_request_id, request)?;
-        // Prompt logprobs arrive in one message, which can exceed tonic's 4 MiB default.
-        let mut client =
-            InferenceClient::new(self.channel.clone()).max_decoding_message_size(usize::MAX);
+        let mut client = InferenceClient::new(self.channel.clone())
+            .max_decoding_message_size(MAX_RESPONSE_MESSAGE_BYTES);
         let response = client.generate_stream(grpc_request).await.map_err(status_to_llm_error)?;
         let frames = response.into_inner().map_err(status_to_llm_error);
         Ok(vec![
