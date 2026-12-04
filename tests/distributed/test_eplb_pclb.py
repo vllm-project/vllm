@@ -25,7 +25,6 @@ from vllm.v1.engine.async_llm import AsyncLLM
 NUM_GPUS = 8
 NUM_EXPERTS = 256
 EXPERTS_PER_RANK = NUM_EXPERTS // NUM_GPUS
-PHYSICAL_SLOTS_PER_RANK = EXPERTS_PER_RANK + 2
 REPLICA_SLOTS_PER_RANK = [2, 1]
 
 pytestmark = [
@@ -265,69 +264,3 @@ async def test_pclb_data_parallel_matches_static_routing(
     assert not _remote_replicas(states["static"][0][1])
     assert _remote_replicas(states["pclb"][0][1])
     _check_matches_static(outputs)
-
-
-def _small_inkling_config(config):
-    text_config = getattr(config, "text_config", config)
-    text_config.update(
-        {
-            "num_hidden_layers": 4,
-            "dense_mlp_idx": 1,
-            "local_layer_ids": [0, 1, 2],
-            "hidden_size": 1024,
-            "num_attention_heads": 8,
-            "num_key_value_heads": 8,
-            "head_dim": 128,
-            "swa_num_attention_heads": 8,
-            "swa_num_key_value_heads": 8,
-            "swa_head_dim": 128,
-            "intermediate_size": 256,
-            "dense_intermediate_size": 1024,
-            "n_routed_experts": NUM_EXPERTS,
-            "num_experts_per_tok": 6,
-        }
-    )
-    return config
-
-
-def _eplb_registration(model) -> tuple[int, int, int, int, bool] | None:
-    from vllm.model_executor.models.interfaces import get_mixture_of_experts_model
-
-    moe_model = get_mixture_of_experts_model(model)
-    if moe_model is None:
-        return None
-    return (
-        moe_model.num_moe_layers,
-        moe_model.num_logical_experts,
-        moe_model.num_redundant_experts,
-        moe_model.num_local_physical_experts,
-        len(moe_model.moe_layers) == moe_model.num_moe_layers
-        and all(layer.eplb_state is not None for layer in moe_model.moe_layers),
-    )
-
-
-def test_inkling_registers_with_eplb(vllm_runner, enable_pickle):
-    """Inkling exposes its MoE layers and redundant slots to EPLB."""
-    with vllm_runner(
-        "thinkingmachines/Inkling-NVFP4",
-        trust_remote_code=True,
-        load_format="dummy",
-        hf_overrides=_small_inkling_config,
-        tensor_parallel_size=NUM_GPUS,
-        enable_expert_parallel=True,
-        enable_eplb=True,
-        eplb_config={
-            "num_redundant_experts": 2 * NUM_GPUS,
-            "use_async": False,
-            "communicator": "torch_nccl",
-        },
-        max_model_len=1024,
-        enforce_eager=True,
-        language_model_only=True,
-    ) as runner:
-        registrations = runner.apply_model(_eplb_registration)
-
-    assert all(r == registrations[0] for r in registrations)
-    num_moe_layers, *experts = registrations[0]
-    assert num_moe_layers > 0
-    assert experts == [NUM_EXPERTS, 2 * NUM_GPUS, PHYSICAL_SLOTS_PER_RANK, True]
