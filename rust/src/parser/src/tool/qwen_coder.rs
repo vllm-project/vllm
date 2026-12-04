@@ -6,6 +6,8 @@ use winnow::ascii::multispace0 as ws0;
 use winnow::combinator::{alt, delimited, eof, repeat, seq, terminated};
 use winnow::prelude::*;
 use winnow::token::{literal, take_until};
+use xgrammar_structural_tag::Model;
+use xgrammar_structural_tag::format::Format;
 
 use super::parameters::ToolSchemas;
 use super::utils::{
@@ -13,6 +15,7 @@ use super::utils::{
     parse_buffered_event_attributed, safe_text_len_mul, take_until_marker,
 };
 use super::{JsonStyle, Result, ToolCallDelta, ToolParser, ToolParserError, ToolParserOutput};
+use crate::output_grammar::{self, OutputGrammarContext};
 use crate::tool::{StructuralTagBuilder, Tool};
 
 const TOOL_CALL_START: &str = "<tool_call>";
@@ -28,7 +31,7 @@ const PARAMETER_END: &str = "</parameter>";
 /// the inner `<function=...>` / `<parameter=...>` tags are byte-identical.
 /// Seed-OSS, for example, wraps the same body in
 /// `<seed:tool_call>` / `</seed:tool_call>`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub(crate) struct QwenCoderConfig {
     /// Human-readable parser name used in error messages.
     pub(crate) parser_name: &'static str,
@@ -42,6 +45,10 @@ pub(crate) struct QwenCoderConfig {
     pub(crate) tool_call_end: &'static str,
     /// Consume one template-inserted newline at each parameter value boundary.
     pub(crate) trim_parameter_newlines: bool,
+    /// Builder of the model's tool-call grammar. Its declared marker tokens
+    /// include both tool-call wrappers, so the grammar can force the wrapper
+    /// tokens the parser matches.
+    pub(crate) structural_tag_builder: Option<&'static (dyn StructuralTagBuilder + Sync)>,
 }
 
 const QWEN_CODER_CONFIG: QwenCoderConfig = QwenCoderConfig {
@@ -51,6 +58,7 @@ const QWEN_CODER_CONFIG: QwenCoderConfig = QwenCoderConfig {
     next_tool_call_framing: "\n",
     tool_call_end: TOOL_CALL_END,
     trim_parameter_newlines: true,
+    structural_tag_builder: Some(&Model::Qwen3Coder),
 };
 
 type QwenCoderInput<'i> = Attributed<'i, QwenCoderMarkers>;
@@ -137,6 +145,9 @@ pub struct Qwen3CoderToolParser {
     /// The tokenizer marks a tool-call wrapper special, so decoding must keep
     /// special tokens or the wrapper never reaches the parser.
     preserve_special_tokens: bool,
+    /// The tokenizer has every marker the grammar builder declares as a token,
+    /// so the grammar forces those tokens rather than any spelling of them.
+    token_marker_grammar: bool,
 }
 
 impl Qwen3CoderToolParser {
@@ -152,6 +163,12 @@ impl Qwen3CoderToolParser {
         config: QwenCoderConfig,
         tokenizer: &dyn Tokenizer,
     ) -> Self {
+        let token_marker_grammar = config
+            .structural_tag_builder
+            .and_then(|builder| builder.marker_tokens())
+            .is_some_and(|markers| {
+                markers.iter().all(|marker| tokenizer.token_to_id(marker).is_some())
+            });
         Self {
             buffer: DecodedText::default(),
             mode: QwenCoderMode::Text,
@@ -163,6 +180,7 @@ impl Qwen3CoderToolParser {
                 .filter_map(|marker| tokenizer.token_to_id(marker))
                 .any(|id| tokenizer.is_special_id(id)),
             config,
+            token_marker_grammar,
         }
     }
 
@@ -216,7 +234,20 @@ impl ToolParser for Qwen3CoderToolParser {
     }
 
     fn structural_tag_builder(&self) -> Option<&dyn StructuralTagBuilder> {
-        Some(xgrammar_structural_tag::Model::Qwen3Coder.builder())
+        self.config
+            .structural_tag_builder
+            .map(|builder| builder as &dyn StructuralTagBuilder)
+    }
+
+    fn build_call_format(
+        &self,
+        ctx: &OutputGrammarContext<'_>,
+    ) -> output_grammar::Result<Option<Format>> {
+        output_grammar::visible_format_from_builder(
+            self.structural_tag_builder(),
+            ctx,
+            self.token_marker_grammar,
+        )
     }
 
     fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
@@ -470,6 +501,55 @@ mod tests {
         let parser = parser();
 
         assert!(parser.structural_tag_builder().is_some());
+    }
+
+    #[test]
+    fn family_grammars_force_the_tool_call_tokens_the_tokenizer_has() {
+        use std::sync::Arc;
+
+        use xgrammar_structural_tag::ToolChoice;
+
+        use crate::output_grammar::{OutputGrammarContext, ToolStrictLevel};
+        use crate::tool::{MiMoToolParser, Step5ToolParser};
+
+        type Create = fn(&[Tool], vllm_tokenizer::DynTokenizer) -> Result<Box<dyn ToolParser>>;
+        let tools = test_tools();
+        let ctx = OutputGrammarContext {
+            tools: &tools[..1],
+            tool_choice: &ToolChoice::required(),
+            tool_strict_level: ToolStrictLevel::Auto,
+            parallel_tool_calls: false,
+            answer: None,
+        };
+        let with_think = tokenizer()
+            .with_regular_token("<think>", 258)
+            .with_regular_token("</think>", 259);
+
+        for (name, create) in [
+            ("qwen3_coder", Qwen3CoderToolParser::create as Create),
+            ("mimo", MiMoToolParser::create),
+            ("step5", Step5ToolParser::create),
+        ] {
+            let grammar = |tokenizer: TestTokenizer| {
+                let parser = create(&tools, Arc::new(tokenizer)).unwrap();
+                serde_json::to_value(parser.build_call_format(&ctx).unwrap().unwrap()).unwrap()
+            };
+            let tag = &grammar(with_think.clone())["tags"][0];
+            assert_eq!(
+                tag["begin"],
+                json!({"type": "token", "token": "<tool_call>"}),
+                "{name}"
+            );
+            assert_eq!(
+                tag["end"],
+                json!({"type": "token", "token": "</tool_call>"}),
+                "{name}"
+            );
+            // A token format naming a missing token does not compile, so a
+            // tokenizer without `<think>` / `</think>` keeps the string grammar.
+            let strings = grammar(tokenizer()).to_string();
+            assert!(!strings.contains(r#""type":"token""#), "{name}");
+        }
     }
 
     #[test]
