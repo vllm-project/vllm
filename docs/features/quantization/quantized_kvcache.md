@@ -1,36 +1,5 @@
 # Quantized KV Cache
 
-## NVFP4 KV Cache for Qwen4 MoE QSA
-
-QAT NVFP4 KV cache is supported only for checkpoints with architecture
-`Qwen4MoeForConditionalGeneration`, including their MTP drafts.
-The original `Qwen4ExpForCausalLM` and
-`Qwen4ExpForConditionalGeneration` architectures support BF16 or FP8 QSA KV cache,
-not NVFP4.
-
-Use `--kv-cache-dtype nvfp4` to store the Qwen4 MoE QSA full-attention K/V cache
-in NVFP4 with 256-dimensional heads. After QK normalization and RoPE, the
-cache packs two E2M1 values per byte and stores one E4M3 scale per 16 values,
-with no additional per-tensor scale. Selected K/V rows are decoded to BF16 for
-the attention computation. Use FlashInfer 0.7.6 or newer with CUDA 13.2 or newer.
-
-Supported hardware:
-
-- SM89 and SM90 use FlashInfer's default sparse paged attention.
-- SM100-family GPUs (SM100, SM103) use FlashInfer PrimTS.
-- Other GPUs, including SM12x, are rejected at startup.
-
-The indexer cache retains its own `--attention-config.indexer_kv_dtype`
-setting. The following command pairs NVFP4 K/V with an FP8 indexer.
-
-```bash
-vllm serve /path/to/qwen4-moe-checkpoint \
-  --kv-cache-dtype nvfp4 \
-  --attention-config.indexer_kv_dtype fp8
-```
-
-NVFP4 QSA does not currently support HiSparse KV offloading.
-
 ## FP8 KV Cache Overview
 
 Efficient memory usage is crucial for working with large language models. Quantizing the KV (Key-Value) cache to FP8 format can significantly reduce its memory footprint. This optimization enables you to store more tokens in memory, leading to improved throughput and support for longer context windows.

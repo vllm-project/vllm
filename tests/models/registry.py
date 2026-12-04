@@ -1388,7 +1388,11 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         extras={"mammoth": "baselabs/mammoth-1"},
         max_model_len=4096,
     ),
-    "Qwen4MoeForConditionalGeneration": _HfExamplesInfo("", is_available_online=False),
+    "Qwen4MoeForConditionalGeneration": _HfExamplesInfo(
+        "Qwen/Qwen4-35B-A3B",
+        trust_remote_code=True,
+        extras={"fp8": "Qwen/Qwen4-35B-A3B-FP8"},
+    ),
     "Qwen4ExpForConditionalGeneration": _HfExamplesInfo(
         "",
         is_available_online=False,

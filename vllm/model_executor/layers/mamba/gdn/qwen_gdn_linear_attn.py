@@ -153,12 +153,6 @@ def _aiter_gdn_fused_prefill_fn() -> ModuleType | None:
     return gdn_fused_prefill
 
 
-@functools.cache
-def _bf16_state_probe(shape: tuple[int, ...], device: torch.device) -> torch.Tensor:
-    """A one-slot bf16 state pool of `shape` for the support check."""
-    return torch.empty((1, *shape), dtype=torch.bfloat16, device=device)
-
-
 # AITER finds its fused prefill slower than the staged kernels unless
 # H * T >= 24 * max_seqlen (or max_seqlen <= 1024); 24 value heads per rank
 # meet that for every batch.
@@ -171,22 +165,15 @@ def _aiter_gdn_fused_prefill(
     v: torch.Tensor,
     g: torch.Tensor,
     beta: torch.Tensor,
-    ssm_state: torch.Tensor,
+    pool: torch.Tensor,
 ) -> Callable | None:
     """AITER's single-kernel FlyDSL GDN chunked prefill (gfx950, bf16 q/k/v,
-    fp32 g/beta, [*, H, 128, 128] states, at least 24 value heads) when it
-    serves these operands, else None. Its state pool is bf16, so the caller
-    hands it a bf16 copy."""
+    fp32 g/beta, a bf16 [*, H, 128, 128] state `pool`, at least 24 value
+    heads) when it serves these operands, else None."""
     module = _aiter_gdn_fused_prefill_fn()
     if module is None or v.shape[2] < _FUSED_PREFILL_MIN_V_HEADS:
         return None
-    if ssm_state.dim() != 4:
-        logger.info_once(
-            "AITER fused GDN prefill does not take a %s state", tuple(ssm_state.shape)
-        )
-        return None
-    probe = _bf16_state_probe(tuple(ssm_state.shape[1:]), ssm_state.device)
-    if not module.gdn_fused_prefill_supported(q, k, v, g, beta, probe):
+    if not module.gdn_fused_prefill_supported(q, k, v, g, beta, pool):
         logger.info_once(
             "AITER fused GDN prefill does not take q %s %s, g %s, beta %s; "
             "using the multi-kernel path.",
@@ -2396,6 +2383,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # AITER's fused prefill when it takes the batch (q/k/v are then raw
         # conv output views).
         fused_prefill = None
+        fused_prefill_pool = None
 
         if attn_metadata.num_prefills > 0:
             if prefill_post_conv is None:
@@ -2422,6 +2410,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     self.gdn_prefill_backend == "aiter_flydsl"
                     and attn_metadata.checkpoint is None
                     and conv_output_prefill.stride(-1) == 1
+                    and ssm_state.dim() == 4
+                    and self.num_v_heads // self.tp_size >= _FUSED_PREFILL_MIN_V_HEADS
                     and _aiter_gdn_fused_prefill_fn() is not None
                 ):
                     # The fused kernel reads q/k/v from the conv output and
@@ -2437,16 +2427,26 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                         beta_scale=self.beta_scale,
                     )
                     prefill_post_conv = (q_view, k_view, v_view, g_gate, beta_gate)
+                    # The fused kernel runs on a bf16 copy of the prefill
+                    # sequences' states, which go back to the fp32 pool below
+                    # (decode stays fp32).
+                    fused_prefill_pool = gather_initial_states(
+                        ssm_state,
+                        attn_metadata.prefill_state_indices,
+                        attn_metadata.prefill_has_initial_state,
+                        dtype=torch.bfloat16,
+                    )
                     fused_prefill = _aiter_gdn_fused_prefill(
                         q_view.unsqueeze(0),
                         k_view.unsqueeze(0),
                         v_view.unsqueeze(0),
                         g_gate.unsqueeze(0),
                         beta_gate.unsqueeze(0),
-                        ssm_state,
+                        fused_prefill_pool,
                     )
                     if fused_prefill is None:
                         prefill_post_conv = None
+                        fused_prefill_pool = None
                 if prefill_post_conv is None:
                     prefill_post_conv = fused_post_conv_prep(
                         conv_output=conv_output_prefill,
@@ -2600,15 +2600,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     )
                 )
             elif fused_prefill is not None:
-                # One FlyDSL kernel for l2norm, prepare, state scan and output;
-                # it runs on a bf16 copy of the prefill sequences' states,
-                # which go back to the fp32 pool below (decode stays fp32).
-                pool = gather_initial_states(
-                    ssm_state,
-                    prefill_state_indices,
-                    prefill_has_initial_state,
-                    dtype=torch.bfloat16,
-                )
+                # One FlyDSL kernel for l2norm, prepare, state scan and output.
+                assert fused_prefill_pool is not None
+                pool = fused_prefill_pool
                 core_attn_out_non_spec = _run_gdn_fused_prefill(
                     fused_prefill,
                     query_non_spec,
