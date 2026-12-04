@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inference-side weight transfer engine built on NCCL M2N (`nccl_m2n`).
 
-The trainer and the inference workers share one NCCL communicator: trainer ranks
-occupy `[0, T)`, workers `[T, T + N)`. Each parameter is moved with a single
-`nccl.m2n.reshard`, which redistributes it from the trainer's layout (FSDP / EP
+Each ordered trainer source group shares one NCCL communicator with the inference
+workers: its sources occupy `[0, T)`, workers `[T, T + N)`. Each parameter moves
+with one `nccl.m2n.reshard`, from the trainer's layout (FSDP / EP
 / arbitrary DTensor sharding) to the inference layout. The transport uses local
 shards without requiring a trainer-side gather; a WeightSource may still gather
 internally.
@@ -20,7 +20,6 @@ trainer is the trainer engine's job.
 
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
-from math import prod
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -38,12 +37,19 @@ from vllm.distributed.weight_transfer.m2n_common import (
     M2NLayout,
     M2NMesh,
     M2NParamMeta,
+    M2NTransferRoute,
+    M2NTransferWave,
     M2NWireParam,
     Placements,
     agree_destination_placements,
+    agree_m2n_transfer_waves,
+    build_m2n_param_routes,
+    build_m2n_transfer_routes,
     candidate_placements,
+    check_communicator_init_agreement,
     check_complete_plan_agreement,
     check_data_plane_agreement,
+    check_multi_communicator_launch_order,
     check_runtime_ready_agreement,
     check_source_plan_agreement,
     check_transferable,
@@ -109,7 +115,18 @@ class M2NWeightTransferInitInfo(WeightTransferInitInfo):
     """SHA-256 of the ordered, versioned source parameter plan."""
     params: list[dict[str, Any]]
     """Ordered per-parameter source metadata and layouts."""
+    worker_rank_offset: int | None = None
+    """Deployment-local worker-rank offset.
+
+    `rank_offset` remains the common start rank of the complete destination
+    mesh. Multi-deployment inference sets this field to the start rank of one
+    deployment so vLLM's deployment-local DP ranks remain globally unique. A
+    single deployment may leave it unset.
+    """
     nccl_unique_id_b64: str | None = field(default=None, repr=False)
+    """Optional single-communicator UID retained for compatibility."""
+    nccl_unique_ids_b64: list[str] | None = field(default=None, repr=False)
+    """Optional UIDs in canonical transfer-route order."""
     max_cta: int | None = None
 
     def __post_init__(self) -> None:
@@ -133,17 +150,79 @@ class M2NWeightTransferInitInfo(WeightTransferInitInfo):
                 f"`rank_offset` ({self.rank_offset}) must leave at least one "
                 f"trainer rank and one worker in world_size {self.world_size}"
             )
-        num_workers = self.world_size - self.rank_offset
+        if self.worker_rank_offset is not None and (
+            not isinstance(self.worker_rank_offset, int)
+            or isinstance(self.worker_rank_offset, bool)
+            or not self.rank_offset <= self.worker_rank_offset < self.world_size
+        ):
+            raise ValueError(
+                "`worker_rank_offset` must lie inside the common destination "
+                f"rank interval [{self.rank_offset}, {self.world_size}); got "
+                f"{self.worker_rank_offset}"
+            )
         dst = tuple(self.dst_mesh_dims)
         try:
             dst_mesh = M2NMesh(cast(tuple[int, int], dst), self.rank_offset)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"invalid `dst_mesh_dims` {dst}: {exc}") from exc
+        num_workers = self.world_size - self.rank_offset
         if dst_mesh.size != num_workers:
             raise ValueError(
                 f"`dst_mesh_dims` {dst} must be {MESH_NDIMS} dims covering the "
                 f"{num_workers} inference workers"
             )
+
+    @property
+    def nccl_unique_id_bytes(self) -> bytes | None:
+        if self.nccl_unique_id_b64 is None:
+            return None
+        return decode_nccl_unique_id(
+            master_address=None,
+            master_port=None,
+            nccl_unique_id_b64=self.nccl_unique_id_b64,
+            ctx="M2NWeightTransferInitInfo data plane",
+        )
+
+    def nccl_unique_id_bytes_by_route(
+        self, num_routes: int
+    ) -> tuple[bytes | None, ...]:
+        """Decode the optional pre-shared UID table for canonical routes."""
+        if (
+            not isinstance(num_routes, int)
+            or isinstance(num_routes, bool)
+            or num_routes <= 0
+        ):
+            raise ValueError("num_routes must be a positive integer")
+        if self.nccl_unique_id_b64 is not None and self.nccl_unique_ids_b64 is not None:
+            raise ValueError(
+                "set only one of `nccl_unique_id_b64` and `nccl_unique_ids_b64`"
+            )
+        if self.nccl_unique_ids_b64 is not None:
+            if (
+                not isinstance(self.nccl_unique_ids_b64, list)
+                or len(self.nccl_unique_ids_b64) != num_routes
+            ):
+                raise ValueError(
+                    "`nccl_unique_ids_b64` must contain exactly one UID per "
+                    f"transfer route ({num_routes})"
+                )
+            return tuple(
+                decode_nccl_unique_id(
+                    master_address=None,
+                    master_port=None,
+                    nccl_unique_id_b64=value,
+                    ctx=f"M2NWeightTransferInitInfo route {route_index} data plane",
+                )
+                for route_index, value in enumerate(self.nccl_unique_ids_b64)
+            )
+        if self.nccl_unique_id_b64 is not None:
+            if num_routes != 1:
+                raise ValueError(
+                    "`nccl_unique_id_b64` is valid only for a single transfer route; "
+                    "use `nccl_unique_ids_b64` for pipeline groups"
+                )
+            return (self.nccl_unique_id_bytes,)
+        return (None,) * num_routes
 
     def parse_wire_params(self) -> tuple[M2NWireParam, ...]:
         """Parse and authenticate the ordered source plan."""
@@ -178,17 +257,6 @@ class M2NWeightTransferInitInfo(WeightTransferInitInfo):
                 f"computed {computed_digest}, declared {self.source_digest}"
             )
         return parsed
-
-    @property
-    def nccl_unique_id_bytes(self) -> bytes | None:
-        if self.nccl_unique_id_b64 is None:
-            return None
-        return decode_nccl_unique_id(
-            master_address=None,
-            master_port=None,
-            nccl_unique_id_b64=self.nccl_unique_id_b64,
-            ctx="M2NWeightTransferInitInfo data plane",
-        )
 
 
 @dataclass
@@ -231,6 +299,12 @@ class M2NWeightTransferEngine(
         model: torch.nn.Module,
     ) -> None:
         super().__init__(config, vllm_config, device, model)
+        self._model_update_groups: dict[int, Any] = {}
+        self._route_streams: dict[int, torch.cuda.Stream] = {}
+        self._routes: tuple[M2NTransferRoute, ...] = ()
+        self._transfer_waves: tuple[M2NTransferWave, ...] = ()
+        self._param_routes: tuple[int, ...] = ()
+        self._next_parameter_index = 0
         self.model_update_group: Any = None
         self._m2n: Any = None
         self._handle: Any = None
@@ -242,8 +316,6 @@ class M2NWeightTransferEngine(
         self._metadata_group: StatelessProcessGroup | None = None
         self._source_digest = ""
         self._plan: LoadPlan | None = None
-        self._staging: torch.Tensor | None = None
-        self._staging_bytes = 0
 
     def init_transfer_engine(self, init_info: M2NWeightTransferInitInfo) -> None:
         """Agree on source and local readiness before constructing NCCL.
@@ -260,7 +332,9 @@ class M2NWeightTransferEngine(
         rendezvous_info = NCCLWeightTransferInitInfo(
             master_address=init_info.master_address,
             master_port=init_info.master_port,
-            rank_offset=init_info.rank_offset,
+            rank_offset=init_info.worker_rank_offset
+            if init_info.worker_rank_offset is not None
+            else init_info.rank_offset,
             world_size=init_info.world_size,
         )
         metadata_group = worker_init_metadata_group(
@@ -269,13 +343,23 @@ class M2NWeightTransferEngine(
 
         wire_params: tuple[M2NWireParam, ...] = ()
         handle = None
-        group = None
+        groups: dict[int, Any] = {}
+        route_streams: dict[int, torch.cuda.Stream] = {}
         try:
             source_error: str | None = None
             try:
                 self._m2n = import_m2n()
                 wire_params = init_info.parse_wire_params()
                 self._prepare_source_plan(wire_params, init_info.rank_offset)
+                self._routes = build_m2n_transfer_routes(
+                    wire_params,
+                    num_trainer_ranks=init_info.rank_offset,
+                    world_size=init_info.world_size,
+                    dst_mesh_dims=cast(tuple[int, int], tuple(init_info.dst_mesh_dims)),
+                )
+                self._param_routes = build_m2n_param_routes(
+                    self._routes, len(wire_params)
+                )
                 # Refuse configuration errors before any update starts a reload.
                 if self.parallel_config.pipeline_parallel_size != 1:
                     raise ValueError(
@@ -305,16 +389,20 @@ class M2NWeightTransferEngine(
                 local_error=source_error,
             )
 
-            unique_id_bytes: bytes | None = None
+            unique_id_bytes: tuple[bytes | None, ...] = ()
             data_plane_error: str | None = None
             try:
-                unique_id_bytes = init_info.nccl_unique_id_bytes
+                unique_id_bytes = init_info.nccl_unique_id_bytes_by_route(
+                    len(self._routes)
+                )
+                check_multi_communicator_launch_order(len(self._routes))
             except Exception as exc:
                 data_plane_error = f"{type(exc).__name__}: {exc}"
             check_data_plane_agreement(
                 metadata_group,
                 unique_id_bytes,
                 data_plane_error,
+                routes=self._routes,
             )
 
             runtime_error: str | None = None
@@ -328,14 +416,40 @@ class M2NWeightTransferEngine(
                 runtime_error = f"{type(exc).__name__}: {exc}"
             check_runtime_ready_agreement(metadata_group, runtime_error)
             assert nccl is not None and device is not None and handle is not None
-            group = create_m2n_communicator(nccl, metadata_group, unique_id_bytes)
-
+            communicator_errors: list[str | None] = []
+            for route_index, (route, route_uid) in enumerate(
+                zip(self._routes, unique_id_bytes, strict=True)
+            ):
+                route_error: str | None = None
+                try:
+                    group = create_m2n_communicator(
+                        nccl,
+                        metadata_group,
+                        route_uid,
+                        members=route.members,
+                    )
+                    if group is None:
+                        raise RuntimeError(
+                            "inference worker is missing from transfer route "
+                            f"{route_index}"
+                        )
+                    groups[route_index] = group
+                    route_streams[route_index] = torch.cuda.Stream(device=device)
+                except Exception as exc:
+                    route_error = f"{type(exc).__name__}: {exc}"
+                communicator_errors.append(route_error)
+            check_communicator_init_agreement(
+                metadata_group,
+                communicator_errors,
+            )
         except BaseException:
             self._metas = []
             self._index = {}
             self._dst_mesh = None
             self._candidates = []
-            if group is not None:
+            self._routes = ()
+            self._param_routes = ()
+            for group in groups.values():
                 try:
                     # Transport cleanup only; reload validity belongs to the
                     # model-update lifecycle, not this backend.
@@ -356,7 +470,9 @@ class M2NWeightTransferEngine(
         self._source_digest = init_info.source_digest
         self._metadata_group = metadata_group
         self._handle = handle
-        self.model_update_group = group
+        self._model_update_groups = groups
+        self._route_streams = route_streams
+        self.model_update_group = groups.get(0)
 
     def _prepare_source_plan(
         self,
@@ -374,11 +490,16 @@ class M2NWeightTransferEngine(
                 )
             check_transferable(param.name, dtype, param.shape)
             layout = M2NLayout(M2NMesh(param.src_mesh_dims, 0), param.src_placements)
-            if layout.mesh.size != num_trainer_ranks:
+            owners = (
+                param.owners
+                if param.owners is not None
+                else tuple(range(num_trainer_ranks))
+            )
+            if layout.mesh.size != len(owners):
                 raise ValueError(
                     f"parameter '{param.name}' source mesh covers "
                     f"{layout.mesh.size} ranks, but there are "
-                    f"{num_trainer_ranks} trainer ranks"
+                    f"{len(owners)} owning trainer ranks"
                 )
             meta = M2NParamMeta(param.name, dtype, param.shape, layout)
             expected_local_shape(meta)
@@ -430,7 +551,6 @@ class M2NWeightTransferEngine(
             group, self._metas, mesh, self._candidates, masks, error
         )
         destinations: list[M2NDestination] = []
-        staging_bytes = 0
         error = None
         try:
             assert plan is not None
@@ -443,22 +563,16 @@ class M2NWeightTransferEngine(
                     for write in plan.entries[meta.name].writes or ()
                 )
                 destinations.append(dst)
-            staging_bytes = max(
-                (
-                    prod(dst.shape) * meta.dtype.itemsize
-                    for meta, dst in zip(self._metas, destinations)
-                    if dst.kind == "staged"
-                ),
-                default=0,
-            )
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
         check_complete_plan_agreement(
             group, self._source_digest, mesh, placements, error
         )
+        self._transfer_waves = agree_m2n_transfer_waves(
+            group, self._routes, mesh, [dst.kind != "direct" for dst in destinations]
+        )
         self._plan = plan
         self._parameter_destinations = destinations
-        self._staging_bytes = staging_bytes
         self._metadata_group = None
 
     def start_weight_update(self) -> None:
@@ -466,15 +580,15 @@ class M2NWeightTransferEngine(
         from vllm.model_executor.model_loader.reload import start_reload
 
         start_reload(self.model)
+        self._next_parameter_index = 0
 
     def finish_weight_update(self) -> None:
-        """Finish the reload and release the staging buffer."""
+        """Finalize only after every parameter and route has completed."""
         from vllm.model_executor.model_loader.reload import finish_reload
 
-        try:
-            finish_reload(self.model, self.model_config, self.device)
-        finally:
-            self._staging = None
+        if self._next_parameter_index != len(self._metas):
+            raise RuntimeError("did not load the complete nccl_m2n update")
+        finish_reload(self.model, self.model_config, self.device)
 
     def receive_weights(self, update_info: M2NWeightTransferUpdateInfo) -> None:
         """Stream the agreed destinations, yielding only fallbacks to the loader."""
@@ -487,6 +601,10 @@ class M2NWeightTransferEngine(
         preflight_error: str | None = None
         try:
             requested = self._requested_indices(update_info)
+            start = self._next_parameter_index
+            indices = [index for _, index in requested]
+            if indices != list(range(start, start + len(indices))):
+                raise ValueError("nccl_m2n requires contiguous manifest order")
         except Exception as exc:
             if self._plan is not None:
                 raise
@@ -518,63 +636,95 @@ class M2NWeightTransferEngine(
                 self._metadata_group = None
                 raise
         assert self._plan is not None
-        stream = torch.cuda.current_stream()
-        if self._staging_bytes and self._staging is None:
-            self._staging = torch.empty(
-                self._staging_bytes, dtype=torch.uint8, device=self.device
-            )
+        indices = [index for _, index in requested]
+        active = set(indices)
+        processed = 0
+        transfer_started = False
+        pending_buffers: dict[int, torch.Tensor] = {}
+        # Reuse the session-wide schedule, including workers' differing modes.
+        waves = self._transfer_waves
+        caller_stream = torch.cuda.current_stream()
+        for stream in self._route_streams.values():
+            stream.wait_stream(caller_stream)
 
         def reshard_requested_weights() -> Iterator[tuple[str, torch.Tensor]]:
-            for name, index in requested:
-                meta = self._metas[index]
-                destination = self._parameter_destinations[index]
-                buffer = destination.tensor
-                if destination.kind == "staged":
-                    assert self._staging is not None
-                    nbytes = prod(destination.shape) * meta.dtype.itemsize
-                    buffer = (
-                        self._staging[:nbytes].view(meta.dtype).view(destination.shape)
-                    )
-                elif destination.kind == "fallback":
-                    buffer = torch.empty(
-                        meta.shape, dtype=meta.dtype, device=self.device
-                    )
-                assert buffer is not None
-                self._reshard(
-                    self.model_update_group,
-                    stream,
-                    meta,
-                    destination.placements,
-                    buffer,
-                )
-                for slices, tensor in destination.copies:
-                    tensor.copy_(buffer[slices].reshape(tensor.shape))
-                if destination.kind == "fallback":
-                    stream.synchronize()
-                    yield name, buffer
-                else:
-                    for target in destination.loaded:
-                        mark_loaded(self.model, target)
+            nonlocal processed, transfer_started
+            for wave in waves:
+                for index in wave.issue_indices:
+                    if index not in active:
+                        continue
+                    route_index = self._param_routes[index]
+                    route = self._routes[route_index]
+                    stream = self._route_streams[route_index]
+                    meta = self._metas[index]
+                    destination = self._parameter_destinations[index]
+                    buffer = destination.tensor
+                    with torch.cuda.stream(stream):
+                        if destination.kind != "direct":
+                            buffer = torch.empty(
+                                destination.shape, dtype=meta.dtype, device=self.device
+                            )
+                            pending_buffers[index] = buffer
+                        assert buffer is not None
+                        transfer_started = True
+                        self._reshard(
+                            self._model_update_groups[route_index],
+                            stream,
+                            route.dst_mesh,
+                            meta,
+                            destination.placements,
+                            buffer,
+                        )
+                        for slices, tensor in destination.copies:
+                            tensor.copy_(buffer[slices].reshape(tensor.shape))
+                        if destination.kind != "fallback":
+                            for target in destination.loaded:
+                                mark_loaded(self.model, target)
+                    if destination.kind == "direct":
+                        processed += 1
 
-        has_fallback = any(
-            self._parameter_destinations[index].kind == "fallback"
-            for _, index in requested
-        )
+                consume_index = wave.consume_index
+                if consume_index is None or consume_index not in active:
+                    continue
+                destination = self._parameter_destinations[consume_index]
+                route_index = self._param_routes[consume_index]
+                self._route_streams[route_index].synchronize()
+                buffer = pending_buffers.pop(consume_index, None)
+                if destination.kind == "fallback":
+                    assert buffer is not None
+                    buffer.record_stream(caller_stream)
+                    yield self._metas[consume_index].name, buffer
+                if destination.kind != "direct":
+                    processed += 1
+            for stream in self._route_streams.values():
+                stream.synchronize()
+
         received_weights = reshard_requested_weights()
-        if has_fallback:
-            # Some model loaders keep invocation-local state to combine
-            # related checkpoint tensors, so preserve one iterable scope.
-            self.model.load_weights(received_weights)
-        else:
-            # The iterator performs the reshards. With nothing to yield to
-            # `load_weights`, exhaust it here to execute direct transfers.
-            for _ in received_weights:
-                pass
+        try:
+            if any(
+                self._parameter_destinations[index].kind == "fallback"
+                for index in indices
+            ):
+                self.model.load_weights(received_weights)
+            else:
+                for _ in received_weights:
+                    pass
+            if processed != len(indices):
+                raise RuntimeError(
+                    "model.load_weights did not consume the complete M2N update"
+                )
+            self._next_parameter_index += processed
+        except BaseException:
+            if transfer_started:
+                # Buffers and the suspended iterator outlive communicator abort.
+                self._abort_data_plane()
+            raise
 
     def _reshard(
         self,
         comm: Any,
         stream: torch.cuda.Stream,
+        destination_mesh: M2NMesh,
         src_meta: M2NParamMeta,
         dst_placements: Placements | None,
         dst_buffer: torch.Tensor,
@@ -590,7 +740,7 @@ class M2NWeightTransferEngine(
             src_meta.source_layout.mesh, src_meta.source_layout.placements
         )
         dst_mesh, resolved_dst_placements = resolve_layout(
-            self._dst_mesh, dst_placements
+            destination_mesh, dst_placements
         )
         m2n.reshard(
             None,
@@ -607,7 +757,11 @@ class M2NWeightTransferEngine(
     def shutdown(self) -> None:
         """Finish pending GPU work and release M2N communication state."""
         handle, self._handle = self._handle, None
-        group, self.model_update_group = self.model_update_group, None
+        groups, self._model_update_groups = self._model_update_groups, {}
+        self.model_update_group = None
+        streams, self._route_streams = self._route_streams, {}
+        self._routes = ()
+        self._param_routes = ()
         self._m2n = None
         self._metas = []
         self._dst_mesh = None
@@ -616,8 +770,6 @@ class M2NWeightTransferEngine(
         self._parameter_destinations = []
         self._index = {}
         self._plan = None
-        staging, self._staging = self._staging, None
-        self._staging_bytes = 0
 
         first_error: BaseException | None = None
 
@@ -630,14 +782,46 @@ class M2NWeightTransferEngine(
                     first_error = exc
                 logger.exception(message)
 
-        if handle is not None or group is not None:
+        if handle is not None or groups:
             # M2N does not synchronize caller streams on finalize.
             attempt(torch.accelerator.synchronize, "failed to synchronize nccl_m2n")
         if handle is not None:
             attempt(handle.destroy, "failed to destroy nccl_m2n handle")
-        if group is not None:
-            attempt(group.abort, "failed to abort nccl_m2n communicator")
-        # Retain receive storage through synchronization and transport cleanup.
-        del staging
+        for group_index, group in groups.items():
+            attempt(
+                group.abort,
+                f"failed to abort nccl_m2n route {group_index} communicator",
+            )
+        # Keep stream wrappers alive through communicator cleanup.
+        del streams
         if first_error is not None:
             raise first_error
+
+    def _abort_data_plane(self) -> None:
+        """Abort every communicator without waiting on CUDA streams."""
+        groups, self._model_update_groups = self._model_update_groups, {}
+        handle, self._handle = self._handle, None
+        streams, self._route_streams = self._route_streams, {}
+        self.model_update_group = None
+
+        for group_index, group in groups.items():
+            try:
+                group.abort()
+            except BaseException:
+                logger.exception(
+                    "failed to abort nccl_m2n transfer communicator %d",
+                    group_index,
+                )
+        if handle is not None:
+            try:
+                handle.destroy()
+            except BaseException:
+                logger.exception("failed to destroy nccl_m2n handle")
+        self._routes = ()
+        self._param_routes = ()
+        self._m2n = None
+        self._plan = None
+        self._parameter_destinations = []
+        # Keep the stream wrappers alive until communicator abort and handle
+        # destruction have completed.
+        del streams

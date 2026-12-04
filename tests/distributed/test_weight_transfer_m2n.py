@@ -7,7 +7,10 @@ validation, and the vLLM-owned source contract. The transfer itself needs the
 M2N runtime and multiple GPUs, so it is exercised separately.
 """
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
+from datetime import timedelta
 from functools import cached_property, partial
 from math import prod
 from types import SimpleNamespace
@@ -22,6 +25,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.config.parallel import ParallelConfig
 from vllm.config.weight_transfer import WeightTransferConfig
+from vllm.distributed.utils import StatelessProcessGroup
 from vllm.distributed.weight_transfer import (
     ModuleSource,
     ParamMeta,
@@ -41,6 +45,10 @@ from vllm.distributed.weight_transfer.m2n_common import (
     M2NParamMeta,
     M2NWireParam,
     agree_destination_placements,
+    agree_m2n_transfer_waves,
+    build_m2n_param_routes,
+    build_m2n_transfer_routes,
+    build_m2n_transfer_waves,
     candidate_placements,
     check_complete_plan_agreement,
     check_data_plane_agreement,
@@ -96,13 +104,15 @@ def test_shutdown_releases_resources_once(monkeypatch, engine_type, group_attrib
     engine._handle = handle
     group = Mock()
     setattr(engine, group_attribute, group)
+    engine._route_streams = {}
+    engine._model_update_groups = {0: group}
+    engine._route_communicators = {0: group}
     synchronize = Mock()
     monkeypatch.setattr(torch.accelerator, "synchronize", synchronize)
 
     engine._metadata_group = Mock()
     if engine_type is M2NWeightTransferEngine:
         engine._parameter_destinations = [Mock()]
-        engine._staging = None
     else:
         engine._dst_placements = [REPLICATED]
 
@@ -137,8 +147,10 @@ def test_shutdown_attempts_all_cleanup_after_failure(
     handle = Mock()
     group = Mock()
     engine._handle = handle
-    engine._staging = None
     setattr(engine, group_attribute, group)
+    engine._route_streams = {}
+    engine._model_update_groups = {0: group}
+    engine._route_communicators = {0: group}
     engine._metadata_group = Mock()
 
     synchronize = Mock()
@@ -263,12 +275,11 @@ class TestSourceLayout:
             M2NMesh((2, 1), 0), REPLICATED
         )
 
-    def test_partitioned_owners_are_rejected(self):
-        """One communicator spans every trainer rank, so a parameter owned by
-        only some of them (a pipeline stage) has no source group yet."""
+    def test_partitioned_owners_use_their_own_mesh(self):
         meta = ParamMeta("w", torch.float32, (4,), owners=(1,))
-        with pytest.raises(ValueError, match=r"owned by trainer ranks \(1,\)"):
-            m2n_param_meta(meta, 2)
+        assert m2n_param_meta(meta, 2).source_layout == M2NLayout(
+            M2NMesh((1, 1), 0), REPLICATED
+        )
 
     def test_trainer_boundary_rejects_duplicate_names(self):
         meta = ParamMeta("w", torch.float32, (4,))
@@ -306,6 +317,117 @@ class TestSourceLayout:
             engine._prepare_source_plan(source, num_trainer_ranks=2)
 
 
+class TestSourceRoutes:
+    @staticmethod
+    def _params(owners=((2, 0), (3,), (2, 0))):
+        return [
+            M2NWireParam(
+                f"w{index}",
+                "float32",
+                (4, 4),
+                (1, len(ranks)),
+                (REPLICATE, index % 2),
+                owners=ranks,
+            )
+            for index, ranks in enumerate(owners)
+        ]
+
+    def test_routes_preserve_owner_order_and_parameter_meshes(self):
+        params = self._params()
+        params[2] = replace(
+            params[2], src_mesh_dims=(2, 1), src_placements=(1, REPLICATE)
+        )
+        routes = build_m2n_transfer_routes(
+            params, num_trainer_ranks=4, world_size=6, dst_mesh_dims=(1, 2)
+        )
+        assert [route.members for route in routes] == [(2, 0, 4, 5), (3, 4, 5)]
+        assert [route.param_indices for route in routes] == [(0, 2), (1,)]
+        assert [route.dst_mesh.start_rank for route in routes] == [2, 1]
+        assert build_m2n_param_routes(routes, 3) == (0, 1, 0)
+        assert M2NWireParam.from_dict(params[0].to_dict()) == params[0]
+        assert M2NWireParam.from_dict(params[2].to_dict()) == params[2]
+        assert source_plan_digest(params) != source_plan_digest(
+            [replace(params[0], owners=(0, 2)), *params[1:]]
+        )
+
+    def test_empty_manifest_keeps_one_legacy_communicator(self):
+        routes = build_m2n_transfer_routes(
+            [], num_trainer_ranks=2, world_size=3, dst_mesh_dims=(1, 1)
+        )
+        assert len(routes) == 1
+        assert routes[0].members == (0, 1, 2)
+        assert routes[0].param_indices == ()
+        assert build_m2n_transfer_waves(routes, ()) == ()
+
+    @pytest.mark.parametrize("owners", [((0, 1), (1, 2)), ((0, 1), (1, 0)), ((4,),)])
+    def test_overlapping_or_out_of_range_owners_are_rejected(self, owners):
+        with pytest.raises(ValueError, match="overlap|outside"):
+            build_m2n_transfer_routes(
+                self._params(owners),
+                num_trainer_ranks=4,
+                world_size=6,
+                dst_mesh_dims=(1, 2),
+            )
+
+    @pytest.mark.parametrize("owners", [(), (0, 0), (-1,), (True,)])
+    def test_malformed_wire_owners_are_rejected(self, owners):
+        with pytest.raises(ValueError, match="owners"):
+            M2NWireParam("w", "float32", (4,), (1, 1), None, owners=owners)
+
+    def test_group_mesh_must_cover_its_owners(self):
+        params = self._params()
+        with pytest.raises(ValueError, match="cover its owners"):
+            build_m2n_transfer_routes(
+                [replace(params[0], src_mesh_dims=(1, 1))],
+                num_trainer_ranks=4,
+                world_size=6,
+                dst_mesh_dims=(1, 2),
+            )
+
+    def test_workers_agree_one_schedule_for_different_receive_modes(self):
+        routes = build_m2n_transfer_routes(
+            self._params(), num_trainer_ranks=4, world_size=6, dst_mesh_dims=(1, 2)
+        )
+        store = torch.distributed.HashStore()
+        groups = [StatelessProcessGroup(rank, 6, store) for rank in range(6)]
+        modes = [None] * 4 + [[False, True, False], [True, False, False]]
+        with ThreadPoolExecutor(max_workers=6) as executor:
+            futures = [
+                executor.submit(
+                    agree_m2n_transfer_waves, group, routes, M2NMesh((1, 2), 4), mode
+                )
+                for group, mode in zip(groups, modes)
+            ]
+            schedules = [future.result(timeout=10) for future in futures]
+        assert all(schedule == schedules[0] for schedule in schedules)
+        schedule = schedules[0]
+        assert schedule[0].issue_indices == (0, 1)
+        assert [
+            wave.consume_index for wave in schedule if wave.consume_index is not None
+        ] == [0, 1]
+        assert [index for wave in schedule for index in wave.issue_indices] == [0, 1, 2]
+
+    def test_fallback_order_and_one_pending_buffer_per_route(self):
+        routes = build_m2n_transfer_routes(
+            self._params(((0,), (0,), (1,), (1,))),
+            num_trainer_ranks=2,
+            world_size=3,
+            dst_mesh_dims=(1, 1),
+        )
+        waves = build_m2n_transfer_waves(routes, (0, 0, 0, 0))
+        assert waves[0].issue_indices == (0, 2)
+        assert [wave.consume_index for wave in waves] == [0, 1, 2, 3]
+        owners = build_m2n_param_routes(routes, 4)
+        pending = set()
+        for wave in waves:
+            for index in wave.issue_indices:
+                assert owners[index] not in pending
+                pending.add(owners[index])
+            assert wave.consume_index is not None
+            pending.remove(owners[wave.consume_index])
+        assert not pending
+
+
 class TestPreflightAgreement:
     def test_source_error_is_reported_before_data_plane(self):
         group = Mock(world_size=2)
@@ -331,16 +453,44 @@ class TestPreflightAgreement:
 
     def test_data_plane_identity_must_match(self):
         group = Mock(world_size=2)
+        routes = build_m2n_transfer_routes(
+            [], num_trainer_ranks=1, world_size=2, dst_mesh_dims=(1, 1)
+        )
 
         def gather(envelope):
             peer = dict(envelope)
-            peer["mode"] = "uid"
-            peer["uid_digest"] = "different"
+            peer["routes"] = [{"mode": "uid", "uid_digest": "different"}]
             return [envelope, peer]
 
         group.all_gather_obj.side_effect = gather
         with pytest.raises(RuntimeError, match="data-plane identity disagrees"):
-            check_data_plane_agreement(group, None)
+            check_data_plane_agreement(group, None, routes=routes)
+
+    def test_mismatched_route_membership_is_rejected_on_all_ranks(self):
+        store = torch.distributed.HashStore()
+        store.set_timeout(timedelta(seconds=5))
+        params = [
+            M2NWireParam(name, "float32", (4,), (1, 1), None, owners=(rank,))
+            for rank, name in enumerate(("a", "b"))
+        ]
+
+        def preflight(rank):
+            group = StatelessProcessGroup(rank, 5, store)
+            trainers = 3 if rank == 1 else 2
+            routes = build_m2n_transfer_routes(
+                params,
+                num_trainer_ranks=trainers,
+                world_size=5,
+                dst_mesh_dims=(5 - trainers, 1),
+            )
+            check_source_plan_agreement(group, params)
+            check_data_plane_agreement(group, (None, None), routes=routes)
+
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            futures = [executor.submit(preflight, rank) for rank in range(5)]
+            for future in futures:
+                with pytest.raises(RuntimeError, match="route membership disagrees"):
+                    future.result(timeout=10)
 
     def test_runtime_error_is_shared_before_nccl4py(self):
         group = Mock(world_size=2)
@@ -427,6 +577,30 @@ class TestWireTypes:
     def test_accepts_a_consistent_plan(self):
         assert [param.name for param in self._init_info().parse_wire_params()] == ["w"]
 
+    def test_route_unique_ids_match_and_require_one_id_per_route(self):
+        ids = (bytes(128), bytes([1]) * 128)
+        encoded = [base64.b64encode(value).decode() for value in ids]
+        trainer = M2NTrainerInitInfo(
+            rank=0,
+            master_address="127.0.0.1",
+            master_port=1234,
+            num_trainer_ranks=2,
+            world_size=3,
+            nccl_unique_ids_b64=encoded,
+        )
+        worker = self._init_info(nccl_unique_ids_b64=encoded)
+        assert trainer.data_plane_unique_ids(2) == ids
+        assert worker.nccl_unique_id_bytes_by_route(2) == ids
+        with pytest.raises(ValueError, match="expected 1"):
+            trainer.data_plane_unique_ids(1)
+        with pytest.raises(ValueError, match="exactly one UID"):
+            worker.nccl_unique_id_bytes_by_route(1)
+        trainer = replace(
+            trainer, nccl_unique_ids_b64=None, nccl_unique_id_b64=encoded[0]
+        )
+        with pytest.raises(ValueError, match="only for one transfer"):
+            trainer.data_plane_unique_ids(2)
+
     def test_m2n_communicator_uses_nccl4py_uid_under_unpinned_env(self, monkeypatch):
         nccl = Mock()
         group = Mock(rank=1, world_size=3)
@@ -511,6 +685,8 @@ class TestWireTypes:
             "vllm.distributed.weight_transfer.m2n_engine.create_m2n_communicator",
             make_communicator,
         )
+        monkeypatch.setattr(torch.cuda, "Stream", Mock())
+        monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
         vllm_config = VllmConfig(parallel_config=ParallelConfig(tensor_parallel_size=2))
         model = _ReceiveModel()
         _record_model(model, [("w", torch.zeros(4))])
@@ -559,7 +735,7 @@ class TestWireTypes:
         monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
         engine.shutdown()
 
-        engine.init_transfer_engine(self._init_info(params=[]))
+        engine.init_transfer_engine(self._init_info())
 
         assert engine._handle is worker_init_env.handle
         assert engine.model_update_group is worker_init_env.communicator
@@ -574,7 +750,7 @@ class TestWireTypes:
 
         worker_init_env.metadata_group.all_gather_obj.side_effect = gather
         with pytest.raises(RuntimeError, match="late init failure"):
-            worker_init_env.engine.init_transfer_engine(self._init_info(params=[]))
+            worker_init_env.engine.init_transfer_engine(self._init_info())
 
         worker_init_env.make_communicator.assert_not_called()
         worker_init_env.handle.destroy.assert_called_once_with()
@@ -589,6 +765,8 @@ class TestWireTypes:
         phases = []
 
         def gather(envelope):
+            if isinstance(envelope, list):
+                return [None, envelope, envelope]
             phases.append(envelope["phase"])
             if envelope["phase"] == "destination":
                 return [dict(envelope, masks=None), envelope, envelope]
@@ -620,6 +798,7 @@ class TestWireTypes:
             assert direct_reload_active(engine.model)
             return
         engine.receive_weights(update)
+        engine.start_weight_update()
         engine.receive_weights(update)
         assert phases.count("complete_plan") == 1
         assert reshard.call_count == 2
@@ -652,7 +831,7 @@ class TestWireTypes:
 
     def test_update_preflights_all_names_before_reshard(self, monkeypatch):
         engine = object.__new__(M2NWeightTransferEngine)
-        engine._handle = object()
+        engine._handle = Mock()
         engine.model_update_group = object()
         engine._index = {"valid": 0}
         engine._plan = object()  # later updates reject locally
@@ -712,17 +891,30 @@ class TestWireTypes:
             entries={"direct": Entry("direct", (1,), torch.float32, (), ())},
             dests={},
         )
-        engine._staging = None
-        engine._staging_bytes = 0
+        engine._next_parameter_index = 0
+        params = [
+            M2NWireParam(name, "float32", (1,), (1, 1), None) for name in engine._index
+        ]
+        engine._routes = build_m2n_transfer_routes(
+            params, num_trainer_ranks=1, world_size=2, dst_mesh_dims=(1, 1)
+        )
+        engine._param_routes = (0, 0, 0)
+        engine._transfer_waves = build_m2n_transfer_waves(engine._routes, (0, None, 0))
+        for destination in engine._parameter_destinations:
+            destination.shape = (1,)
         reshard_order = []
 
-        def reshard(comm, stream, meta, placements, buffer):
+        def reshard(comm, stream, mesh, meta, placements, buffer):
             reshard_order.append(meta.name)
             buffer.fill_(len(reshard_order))
 
         monkeypatch.setattr(engine, "_reshard", reshard)
         stream = Mock()
         monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+        monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
+        monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
+        engine._route_streams = {0: stream}
+        engine._model_update_groups = {0: engine.model_update_group}
 
         engine.receive_weights(
             M2NWeightTransferUpdateInfo(names=["pair.weight", "direct", "pair.scale"])
@@ -733,7 +925,7 @@ class TestWireTypes:
         assert [tensor.item() for _, tensor in model.loaded] == [1, 3]
         assert direct.item() == 2
         assert reshard_order == ["pair.weight", "direct", "pair.scale"]
-        assert stream.synchronize.call_count == 2
+        assert stream.synchronize.call_count == 3
 
     def test_trainer_rank_must_be_a_trainer_rank(self):
         """A trainer rank must fall within the trainer portion of the group."""
@@ -806,16 +998,38 @@ class TestTrainerSourceContract:
         return ParamMeta(name, torch.float32, (4,))
 
     @staticmethod
-    def _engine(source):
+    def _engine(source, rank=0, trainers=1):
         engine = M2NTrainerWeightTransferEngine(
-            client=Mock(), source=source, is_sender=False
+            client=Mock(), source=source, is_sender=False, rank=rank
         )
         engine._m2n = _fake_m2n()
-        engine._handle = object()
-        engine._prepare_source_plan(source, num_trainer_ranks=1)
-        engine._dst_mesh = M2NMesh((1, 1), 1)
+        engine._handle = Mock()
+        engine._prepare_source_plan(source, num_trainer_ranks=trainers)
+        engine._dst_mesh = M2NMesh((1, 1), trainers)
         engine._dst_placements = [REPLICATED] * len(engine._metas)
         engine.group = Mock(comm=1)
+        engine._routes = build_m2n_transfer_routes(
+            engine._wire_params,
+            num_trainer_ranks=trainers,
+            world_size=trainers + 1,
+            dst_mesh_dims=(1, 1),
+        )
+        engine._param_routes = build_m2n_param_routes(
+            engine._routes, len(engine._metas)
+        )
+        engine._transfer_waves = build_m2n_transfer_waves(
+            engine._routes, [None] * len(engine._metas)
+        )
+        joined = [
+            index
+            for index, route in enumerate(engine._routes)
+            if rank in route.source_ranks
+        ]
+        engine._route_communicators = {index: engine.group for index in joined}
+        engine._route_streams = {index: Mock() for index in joined}
+        if not joined:
+            engine._handle = None
+            engine.group = None
         return engine
 
     def test_partial_trainer_initialization_releases_transport_resources(
@@ -842,7 +1056,8 @@ class TestTrainerSourceContract:
             "vllm.distributed.weight_transfer.m2n_trainer.create_m2n_communicator",
             Mock(return_value=communicator),
         )
-        source = _StaticSource([], [])
+        monkeypatch.setattr(torch.cuda, "Stream", Mock())
+        source = _StaticSource([self._meta()], [])
         client = Mock()
         client.init_weight_transfer_engine.side_effect = RuntimeError(
             "worker init failed"
@@ -866,90 +1081,169 @@ class TestTrainerSourceContract:
         assert engine.group is None
         assert engine._handle is None
 
-    def test_non_sender_observes_rank_zero_finish_failure(self):
-        outcomes: dict[int, dict[str, object]] = {}
-        sender_group = Mock()
-        sender_group.send_obj.side_effect = lambda outcome, rank: outcomes.__setitem__(
-            rank, outcome
+    @pytest.mark.parametrize(
+        "failure", ["init", "start", "transfer", "peer", "finish", "finish_once"]
+    )
+    def test_trainers_agree_retry_and_transport_reuse(self, failure):
+        source = _StaticSource([replace(self._meta(), owners=(1,))], [])
+        store = torch.distributed.HashStore()
+        store.set_timeout(timedelta(seconds=5))
+        trainers = 3 if failure == "peer" else 2
+        engines = [
+            self._engine(source, rank=rank, trainers=trainers)
+            for rank in range(trainers)
+        ]
+        for rank, engine in enumerate(engines):
+            engine.is_sender = rank == 0
+            engine._metadata_group = StatelessProcessGroup(rank, trainers, store)
+            engine._num_trainer_ranks = trainers
+            engine._send = Mock()
+        sender = engines[0]
+        if failure == "init":
+            init_result: Future[None] = Future()
+            init_result.set_exception(RuntimeError("init failed"))
+        elif failure == "start":
+            sender.client.start_weight_update.side_effect = RuntimeError("start failed")
+        elif failure == "transfer":
+            sender._send.side_effect = RuntimeError("transfer failed")
+        elif failure == "peer":
+            engines[1]._send.side_effect = RuntimeError("peer failed after sending")
+        else:
+            sender.client.finish_weight_update.side_effect = (
+                [RuntimeError("finish failed"), None]
+                if failure == "finish_once"
+                else RuntimeError("finish failed")
+            )
+        with ThreadPoolExecutor(max_workers=trainers) as executor:
+            futures = [
+                executor.submit(
+                    engine._sync_trainer_init_outcome,
+                    engine._metadata_group,
+                    init_result,
+                )
+                if failure == "init"
+                else executor.submit(engine.send_weights)
+                for engine in engines
+            ]
+            for future in futures:
+                if failure == "finish_once":
+                    assert future.result(timeout=10) is None
+                else:
+                    with pytest.raises(RuntimeError, match=f"{failure} failed"):
+                        future.result(timeout=10)
+        expected_rounds = (
+            0 if failure == "init" else (2 if failure.startswith("finish") else 1)
         )
-        sender_group.recv_obj.return_value = {"phase": "round_outcome_consumed"}
-
-        source = _StaticSource([], [])
-        sender = self._engine(source)
-        sender.is_sender = True
-        sender._metadata_group = sender_group
-        sender._num_trainer_ranks = 2
-        sender._send = Mock()
-        sender.client = Mock()
-        sender.client.finish_weight_update.side_effect = RuntimeError("finish failed")
-
-        with pytest.raises(RuntimeError, match="finish failed"):
-            sender.send_weights()
-
-        sender._send.assert_called_once_with()
-        sender_group.recv_obj.assert_called_once_with(1)
-        receiver_group = Mock()
-        receiver_group.recv_obj.side_effect = lambda _source_rank: outcomes.pop(1)
-        receiver = self._engine(source)
-        receiver._metadata_group = receiver_group
-        receiver._num_trainer_ranks = 2
-        receiver._send = Mock()
-
-        with pytest.raises(
-            RuntimeError,
-            match=(
-                "worker update failed on trainer rank zero: RuntimeError: finish failed"
-            ),
-        ):
-            receiver.send_weights()
-
-        receiver._send.assert_called_once_with()
-        receiver_group.recv_obj.assert_called_once_with(0)
-        receiver_group.send_obj.assert_called_once_with(
-            {"phase": "round_outcome_consumed"}, 0
+        assert [engine._round_id for engine in engines] == [expected_rounds] * trainers
+        assert all(
+            bool(engine._routes) == (failure not in ("peer", "transfer"))
+            for engine in engines
         )
-        assert not outcomes
+        if failure == "peer":
+            sender.client.finish_weight_update.assert_called_once_with()
+        expected_sends = (
+            2 if failure.startswith("finish") else int(failure not in ("init", "start"))
+        )
+        assert all(engine._send.call_count == expected_sends for engine in engines)
 
-    def test_sender_rejects_invalid_round_outcome_acknowledgement(self):
-        source = _StaticSource([], [])
-        sender = self._engine(source)
+    @pytest.mark.parametrize("finish_fails", [False, True])
+    def test_sender_rejects_invalid_round_outcome_acknowledgement(self, finish_fails):
+        source = _StaticSource([self._meta()], [])
+        sender = self._engine(source, trainers=2)
         sender.is_sender = True
         sender._metadata_group = Mock()
-        sender._metadata_group.recv_obj.return_value = {"phase": "wrong"}
+        sender._metadata_group.recv_obj.side_effect = [
+            {
+                "phase": "round_dispatch_consumed",
+                "round_id": 0,
+                "rank": 1,
+                "error": None,
+            },
+            {"phase": "round_send", "round_id": 0, "rank": 1, "error": None},
+            {"phase": "wrong"},
+        ]
         sender._num_trainer_ranks = 2
         sender._send = Mock()
         sender.client = Mock()
+        if finish_fails:
+            sender.client.finish_weight_update.side_effect = RuntimeError(
+                "finish failed"
+            )
 
-        with pytest.raises(RuntimeError, match="invalid round-outcome acknowledgement"):
+        match = "finish failed" if finish_fails else "invalid round_outcome_consumed"
+        with pytest.raises(RuntimeError, match=match):
             sender.send_weights()
+        sender.client.start_weight_update.assert_called_once_with()
+        assert sender._routes == ()
 
-    def test_non_sender_consumes_outcome_after_local_failure(self):
-        source = _StaticSource([], [])
-        receiver = self._engine(source)
-        receiver._send = Mock(side_effect=[ValueError("local send failed"), None])
+    def test_non_sender_consumes_outcome_then_aborts_after_local_failure(self):
+        source = _StaticSource([self._meta()], [])
+        receiver = self._engine(source, rank=1, trainers=2)
+        receiver._send = Mock(side_effect=ValueError("local send failed"))
         receiver._metadata_group = Mock()
         receiver._metadata_group.recv_obj.side_effect = [
-            {"ok": False, "error": "RuntimeError: first round failed"},
-            {"ok": True, "error": None},
+            {
+                "phase": "round_dispatch",
+                "round_id": 0,
+                "ok": True,
+                "error": None,
+                "requires_reinit": False,
+                "retry_update": False,
+            },
+            {
+                "phase": "round_outcome",
+                "round_id": 0,
+                "ok": False,
+                "error": "RuntimeError: first round failed",
+                "requires_reinit": True,
+                "retry_update": False,
+            },
         ]
 
         with pytest.raises(ValueError, match="local send failed"):
             receiver.send_weights()
-        receiver.send_weights()
+        with pytest.raises(RuntimeError, match="not initialized"):
+            receiver.send_weights()
 
-        assert receiver._send.call_count == 2
+        assert receiver._send.call_count == 1
         assert receiver._metadata_group.recv_obj.call_count == 2
         assert receiver._metadata_group.send_obj.call_args_list == [
-            call({"phase": "round_outcome_consumed"}, 0),
-            call({"phase": "round_outcome_consumed"}, 0),
+            call(
+                {
+                    "phase": "round_dispatch_consumed",
+                    "round_id": 0,
+                    "rank": 1,
+                    "error": None,
+                },
+                0,
+            ),
+            call(
+                {
+                    "phase": "round_send",
+                    "round_id": 0,
+                    "rank": 1,
+                    "error": "ValueError: local send failed",
+                },
+                0,
+            ),
+            call(
+                {
+                    "phase": "round_outcome_consumed",
+                    "round_id": 0,
+                    "rank": 1,
+                    "error": None,
+                },
+                0,
+            ),
         ]
+        assert receiver._routes == () and receiver._handle is None
 
     @pytest.mark.parametrize(
         ("case", "match"),
         [
-            ("missing", "first missing: 'weight'"),
-            ("extra", "first extra"),
-            ("reordered", "yielded 'other'.*declared 'weight'"),
+            ("missing", "too few parameters.*parameter 'weight'"),
+            ("extra", "more parameters"),
+            ("reordered", "yielded 'other'.*expected 'weight'"),
         ],
     )
     def test_source_cardinality_and_order(self, monkeypatch, case, match):
@@ -962,6 +1256,7 @@ class TestTrainerSourceContract:
         source = _StaticSource([self._meta()], values)
         engine = self._engine(source)
         monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+        monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
         monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
         monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
 
@@ -974,14 +1269,16 @@ class TestTrainerSourceContract:
     def test_shard_must_match_declared_metadata(self, monkeypatch, shard):
         source = _StaticSource([self._meta()], [("weight", shard)])
         engine = self._engine(source)
+        m2n = engine._m2n
         monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+        monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
         monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
         monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
 
-        with pytest.raises(ValueError, match="layout implies"):
+        with pytest.raises(ValueError, match="expected"):
             engine._send()
 
-        engine._m2n.reshard.assert_not_called()
+        m2n.reshard.assert_not_called()
 
     def test_shard_is_resharded_and_recorded_on_the_send_stream(self, monkeypatch):
         shard = _shard()
@@ -989,6 +1286,8 @@ class TestTrainerSourceContract:
         engine = self._engine(source)
         stream = Mock()
         monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+        monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
+        engine._route_streams[0] = stream
         monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
         monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
 
@@ -1034,6 +1333,7 @@ def _init_ray() -> None:
                 "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
                 "RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES": "1",
                 "RAY_EXPERIMENTAL_NOSET_ROCR_VISIBLE_DEVICES": "1",
+                "NCCL_LAUNCH_ORDER_IMPLICIT": "1",
             }
         },
     )
@@ -1588,9 +1888,10 @@ class _PlanModel(torch.nn.Module):
 
 
 class _PlanSource(WeightSource):
-    def __init__(self, trainers, rank, device, all_direct):
+    def __init__(self, trainers, rank, device, all_direct, partitioned=False):
         self.trainers, self.rank, self.device = trainers, rank, device
         self.all_direct = all_direct
+        self.partitioned = partitioned
         self.version = 0
 
     @cached_property
@@ -1600,8 +1901,12 @@ class _PlanSource(WeightSource):
                 name,
                 value.dtype,
                 tuple(value.shape),
-                owners=tuple(range(self.trainers)),
-                mesh_shape=(1, self.trainers) if index % 2 else (self.trainers, 1),
+                owners=(index % self.trainers,)
+                if self.partitioned
+                else tuple(range(self.trainers)),
+                mesh_shape=(1, 1)
+                if self.partitioned
+                else ((1, self.trainers) if index % 2 else (self.trainers, 1)),
                 placements=(Replicate(), Shard(1))
                 if index % 2 and value.ndim == 2
                 else (Shard(0), Replicate()),
@@ -1616,28 +1921,37 @@ class _PlanSource(WeightSource):
 
         weights = _plan_weights(self.version, self.device, self.all_direct)
         for meta in self.metadata:
+            if self.rank not in meta.owners:
+                continue
             value = weights[meta.name]
-            if self.trainers > 1:
+            if self.trainers > 1 and not self.partitioned:
                 # Unused names still participate in the source's collectives.
                 dist.all_reduce(value)
                 value.div_(self.trainers)
             dim = next(p.dim for p in meta.placements if isinstance(p, Shard))
-            yield meta.name, value.chunk(self.trainers, dim)[self.rank].contiguous()
+            yield (
+                meta.name,
+                value.chunk(len(meta.owners), dim)[
+                    meta.owners.index(self.rank)
+                ].contiguous(),
+            )
 
 
 @ray.remote(num_gpus=1)
-def _plan_trainer(master_port, source_port, trainers, workers, rank, all_direct):
+def _plan_trainer(
+    master_port, source_port, trainers, workers, rank, all_direct, partitioned
+):
     import torch.distributed as dist
 
     device = _assigned_device()
-    if trainers > 1:
+    if trainers > 1 and not partitioned:
         dist.init_process_group(
             "nccl",
             init_method=f"tcp://127.0.0.1:{source_port}",
             rank=rank,
             world_size=trainers,
         )
-    source = _PlanSource(trainers, rank, device, all_direct)
+    source = _PlanSource(trainers, rank, device, all_direct, partitioned)
     engine = M2NTrainerWeightTransferEngine.trainer_init(
         M2NTrainerInitInfo(
             master_address="127.0.0.1",
@@ -1654,13 +1968,13 @@ def _plan_trainer(master_port, source_port, trainers, workers, rank, all_direct)
         source.version = version
         engine.send_weights()
     engine.shutdown()
-    if trainers > 1:
+    if trainers > 1 and not partitioned:
         dist.destroy_process_group()
     return True
 
 
 @ray.remote(num_gpus=1)
-def _plan_worker(master_port, trainers, workers, rank, all_direct):
+def _plan_worker(master_port, trainers, workers, rank, all_direct, partitioned):
     from vllm.config import ModelConfig, set_current_vllm_config
 
     device = _assigned_device()
@@ -1681,7 +1995,7 @@ def _plan_worker(master_port, trainers, workers, rank, all_direct):
     with torch.cuda.graph(graph):
         output = model(value)
     addresses = [param.data_ptr() for param in model.parameters()]
-    source = _PlanSource(trainers, 0, device, all_direct)
+    source = _PlanSource(trainers, 0, device, all_direct, partitioned)
     params = [
         M2NWireParam(
             meta.name,
@@ -1689,6 +2003,7 @@ def _plan_worker(master_port, trainers, workers, rank, all_direct):
             meta.shape,
             m2n_param_meta(meta, trainers).source_layout.mesh.dims,
             m2n_param_meta(meta, trainers).source_layout.placements,
+            owners=meta.owners if partitioned else None,
         )
         for meta in source.metadata
     ]
@@ -1742,14 +2057,25 @@ def _plan_worker(master_port, trainers, workers, rank, all_direct):
 
 
 @pytest.mark.parametrize(
-    "trainers,workers,all_direct",
+    "trainers,workers,all_direct,partitioned",
     [
-        (1, 1, True),
-        (1, 1, False),
+        (1, 1, True, False),
+        (1, 1, False, False),
         pytest.param(
             2,
             2,
             False,
+            False,
+            marks=pytest.mark.skipif(
+                torch.accelerator.device_count() < 4,
+                reason="Needs four transfer GPUs",
+            ),
+        ),
+        pytest.param(
+            2,
+            2,
+            False,
+            True,
             marks=pytest.mark.skipif(
                 torch.accelerator.device_count() < 4,
                 reason="Needs four transfer GPUs",
@@ -1757,19 +2083,24 @@ def _plan_worker(master_port, trainers, workers, rank, all_direct):
         ),
     ],
 )
-def test_m2n_repeated_updates_replay_the_same_cuda_graph(trainers, workers, all_direct):
+def test_m2n_repeated_updates_replay_the_same_cuda_graph(
+    trainers, workers, all_direct, partitioned, monkeypatch
+):
     """Changed weights reach one pre-existing graph, including after a failed finish."""
     pytest.importorskip("nccl.m2n")
+    monkeypatch.setenv("NCCL_LAUNCH_ORDER_IMPLICIT", "1")
     _init_ray()
     master_port, source_port = get_open_port(), get_open_port()
     senders = [
         _plan_trainer.remote(
-            master_port, source_port, trainers, workers, rank, all_direct
+            master_port, source_port, trainers, workers, rank, all_direct, partitioned
         )
         for rank in range(trainers)
     ]
     receivers = [
-        _plan_worker.remote(master_port, trainers, workers, rank, all_direct)
+        _plan_worker.remote(
+            master_port, trainers, workers, rank, all_direct, partitioned
+        )
         for rank in range(workers)
     ]
     results = ray.get(senders + receivers, timeout=300)
@@ -1785,7 +2116,10 @@ def _llm_graphs(worker):
 
 @ray.remote(num_gpus=1)
 class _LLMTrainer:
-    def __init__(self, receiver, port, failure=None):
+    def __init__(self, receiver, port, failure=None, rank=0, trainers=1):
+        from dataclasses import replace
+        from functools import cached_property
+
         from transformers import AutoModelForCausalLM
 
         from vllm.distributed.weight_transfer import (
@@ -1798,6 +2132,23 @@ class _LLMTrainer:
             "facebook/opt-125m", torch_dtype=torch.float16
         ).to(device)
         self._set_weights(10)
+        module_source = ModuleSource(self.model)
+
+        class PartitionedSource(WeightSource):
+            @cached_property
+            def metadata(self):
+                return [
+                    replace(meta, owners=(index % trainers,))
+                    for index, meta in enumerate(module_source.metadata)
+                ]
+
+            def iter_local(self):
+                owned = set(self.owned_names(rank))
+                yield from (
+                    (name, tensor)
+                    for name, tensor in module_source.iter_local()
+                    if name in owned
+                )
 
         class Client(RayVLLMWeightSyncClient):
             def init_weight_transfer_engine(self, init_info):
@@ -1824,11 +2175,12 @@ class _LLMTrainer:
                 M2NTrainerInitInfo(
                     master_address="127.0.0.1",
                     master_port=port,
-                    world_size=2,
-                    rank=0,
+                    world_size=trainers + 1,
+                    num_trainer_ranks=trainers,
+                    rank=rank,
                 ),
                 client=Client(receiver),
-                source=ModuleSource(self.model),
+                source=PartitionedSource() if trainers > 1 else module_source,
             )
 
     def ready(self):
@@ -1850,7 +2202,19 @@ class _LLMTrainer:
         self.engine.shutdown()
 
 
-def test_m2n_llm_repeated_updates_keep_captured_graphs():
+@pytest.mark.parametrize(
+    "trainers",
+    [
+        1,
+        pytest.param(
+            2,
+            marks=pytest.mark.skipif(
+                torch.accelerator.device_count() < 3, reason="Needs three transfer GPUs"
+            ),
+        ),
+    ],
+)
+def test_m2n_llm_repeated_updates_keep_captured_graphs(trainers):
     """The public LLM path generates from changed weights without graph recapture."""
     from vllm import LLM, SamplingParams
 
@@ -1899,32 +2263,41 @@ def test_m2n_llm_repeated_updates_keep_captured_graphs():
             return any(self.collective_rpc("has_incomplete_weight_update"))
 
     receiver = cast(Any, ray.remote(num_gpus=1)(Receiver)).remote()
-    trainer = None
+    senders = []
+
+    def start_trainers(failure=None):
+        port = get_open_port()
+        return [
+            cast(Any, _LLMTrainer).remote(receiver, port, failure, rank, trainers)
+            for rank in range(trainers)
+        ]
+
     try:
         original = ray.get(receiver.check.remote(), timeout=300)
         _, graphs = original
         for failure in ("init", "sync"):
-            trainer = cast(Any, _LLMTrainer).remote(receiver, get_open_port(), failure)
+            senders = start_trainers(failure)
             match = "data-plane" if failure == "init" else "initial sync rejected"
             with pytest.raises(ray.exceptions.RayActorError, match=match):
-                ray.get(trainer.ready.remote(), timeout=300)
+                ray.get([sender.ready.remote() for sender in senders], timeout=300)
             # A failed init leaves the model untouched; a failed sync does not.
             incomplete = ray.get(receiver.incomplete.remote(), timeout=60)
             assert incomplete == (failure == "sync")
             if failure == "init":
                 assert ray.get(receiver.check.remote(), timeout=300) == original
-            ray.kill(trainer)
-            trainer = None
+            for sender in senders:
+                ray.kill(sender)
+            senders = []
             ray.get(receiver.shutdown_weight_transfer_engine.remote(), timeout=60)
-        trainer = cast(Any, _LLMTrainer).remote(receiver, get_open_port())
-        ray.get(trainer.ready.remote(), timeout=300)
+        senders = start_trainers()
+        ray.get([sender.ready.remote() for sender in senders], timeout=300)
         assert not ray.get(receiver.incomplete.remote(), timeout=60)
         assert ray.get(receiver.check.remote(10), timeout=300)[1] == graphs
         for token in (11, 12):
-            ray.get(trainer.send.remote(token), timeout=300)
+            ray.get([sender.send.remote(token) for sender in senders], timeout=300)
             assert ray.get(receiver.check.remote(token), timeout=300)[1] == graphs
-        ray.get(trainer.close.remote(), timeout=60)
+        ray.get([sender.close.remote() for sender in senders], timeout=60)
     finally:
-        if trainer is not None:
-            ray.kill(trainer)
+        for sender in senders:
+            ray.kill(sender)
         ray.kill(receiver)
