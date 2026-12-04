@@ -1833,6 +1833,7 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
                 w2_bias=w2_bias,
                 w13_input_scale=layer.w13_input_scale,
                 w2_input_scale=layer.w2_input_scale,
+                activation=self.moe.activation,
                 activation_quant_key=self.moe_activation_override,
             )
         else:
@@ -1913,6 +1914,8 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
                 gemm1_beta=getattr(layer, "swiglu_beta", None),
                 swiglu_limit=getattr(layer, "swiglu_limit", None),
                 layer=layer,
+                moe_config=self.moe,
+                activation_key=self.activation_quant_key,
             )
 
         # Emulation and other schemes
