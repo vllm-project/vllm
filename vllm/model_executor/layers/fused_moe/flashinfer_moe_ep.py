@@ -6,7 +6,8 @@ from __future__ import annotations
 import contextlib
 import os
 import sys
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
@@ -30,6 +31,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import _import_deep_gemm
+from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.config import (
@@ -42,21 +44,20 @@ logger = init_logger(__name__)
 
 FlashInferMoeEpKernel = Literal["cutedsl", "deep_gemm"]
 FlashInferMoeEpWeightFormat = Literal["nvfp4", "mxfp4", "fp8_block"]
-Sm90WeightFormat = Literal["fp8_block", "mxfp4"]
 _WEIGHT_FORMATS: dict[QuantKey | None, FlashInferMoeEpWeightFormat] = {
     kNvfp4Static: "nvfp4",
     kMxfp4Static: "mxfp4",
     kFp8Static128BlockSym: "fp8_block",
 }
 
-# FP4 weights run on the Blackwell megakernels (SM107 included). Block FP8 and
-# MXFP4 weights run on the Hopper pull-style CuTeDSL megakernels with FP8
-# activations.
+# FP4 weights run on the Blackwell megakernels (SM107 included). Block FP8,
+# MXFP4 and NVFP4 weights run on the Hopper pull-style CuTeDSL megakernels with
+# FP8 activations.
 _SM90_CAPABILITY = (9, 0)
 _BLACKWELL_CAPABILITIES = frozenset({(10, 0), (10, 3)})
 _SM107_CAPABILITY = (10, 7)
 _FORMAT_CAPABILITIES: dict[FlashInferMoeEpWeightFormat, frozenset[tuple[int, int]]] = {
-    "nvfp4": _BLACKWELL_CAPABILITIES | {_SM107_CAPABILITY},
+    "nvfp4": _BLACKWELL_CAPABILITIES | {_SM107_CAPABILITY, _SM90_CAPABILITY},
     "mxfp4": _BLACKWELL_CAPABILITIES | {_SM107_CAPABILITY, _SM90_CAPABILITY},
     "fp8_block": frozenset({_SM90_CAPABILITY}),
 }
@@ -79,14 +80,16 @@ def is_sm107_device() -> bool:
     return _current_capability() == _SM107_CAPABILITY
 
 
-def sm90_weight_format(quant_config: FusedMoEQuantConfig) -> Sm90WeightFormat | None:
+def sm90_weight_format(
+    quant_config: FusedMoEQuantConfig,
+) -> FlashInferMoeEpWeightFormat | None:
     """Weight format for the current Hopper device, if supported."""
     if _current_capability() != _SM90_CAPABILITY:
         return None
     if quant_config.use_fp8_w8a8 and quant_config.is_block_quantized:
         return "fp8_block"
-    if quant_config.weight_quant_dtype == "mxfp4":
-        return "mxfp4"
+    if quant_config.weight_quant_dtype in ("mxfp4", "nvfp4"):
+        return cast(FlashInferMoeEpWeightFormat, quant_config.weight_quant_dtype)
     return None
 
 
@@ -209,11 +212,11 @@ def flashinfer_moe_ep_unsupported_reasons(
         unsupported.append("runtime weight transfer")
     if vllm_config.parallel_config.enable_dbo:
         unsupported.append("dual batch overlap")
-    # FlashInfer keeps a per-expert scale of the Hopper MXFP4 weights outside
+    # FlashInfer keeps a per-expert scale of the Hopper FP4 weights outside
     # the layer parameters, where EPLB cannot move it.
     if vllm_config.parallel_config.enable_eplb and (
         spec.kernel == "deep_gemm"
-        or (weight_format == "mxfp4" and capability == _SM90_CAPABILITY)
+        or (weight_format in ("mxfp4", "nvfp4") and capability == _SM90_CAPABILITY)
     ):
         unsupported.append("EPLB")
     elif is_sm107_device() and vllm_config.parallel_config.enable_eplb:
@@ -306,8 +309,9 @@ def mxfp4_moe_ep_weights(
 # [pair, {gate, up}, _SM90_GATE_UP_INTERLEAVE].
 _SM90_GATE_UP_INTERLEAVE = 8
 _FP8_BLOCK = 128
-# The SM90 FP8 megakernel runs its whole token buffer, with a launch geometry
-# picked for that size, so small batches get small buffers of their own.
+# The SM90 megakernels run their whole token buffer, with a launch geometry
+# picked for that size, so small batches get small buffers of their own: the
+# capacities FlashInfer has tuned for the layer, else these.
 _SM90_WORKSPACE_CAPACITIES = (64, 256, 1024)
 
 
@@ -366,8 +370,10 @@ class _FlashInferMoeEpApi:
                 MoEEpTensors,
                 MoEWeightPack,
                 Nvfp4CutedslMegaMoeConfig,
+                Nvfp4WeightPack,
                 PrequantizedMoEWeights,
                 Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig,
+                Sm90_Fp8_Nvfp4_Bf16_PullCutedsl_MegaMoeConfig,
                 Sm90PullFp8MegaMoeConfig,
                 Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
                 Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
@@ -386,9 +392,11 @@ class _FlashInferMoeEpApi:
         self.MoEEpTensors = MoEEpTensors
         self.MoEWeightPack = MoEWeightPack
         self.Nvfp4CutedslMegaMoeConfig = Nvfp4CutedslMegaMoeConfig
+        self.Nvfp4WeightPack = Nvfp4WeightPack
         self.PrequantizedMoEWeights = PrequantizedMoEWeights
         self.Sm90PullFp8MegaMoeConfig = Sm90PullFp8MegaMoeConfig
         self.Sm90Mxfp4MegaMoeConfig = Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig
+        self.Sm90Nvfp4MegaMoeConfig = Sm90_Fp8_Nvfp4_Bf16_PullCutedsl_MegaMoeConfig
         self.Sm107Nvfp4MegaMoeConfig = Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
         self.Sm107Mxfp4MegaMoeConfig = Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig
 
@@ -436,21 +444,30 @@ class FlashInferMoeEp:
             process_group=process_group,
             device=torch.accelerator.current_device_index(),
         )
-        fleet_params = api.FleetParams(
-            num_experts=moe.num_experts,
-            max_tokens_per_rank=moe.max_num_tokens,
-            token_hidden_size=moe.hidden_dim,
-        )
         capability = _current_capability()
         sm107 = capability == _SM107_CAPABILITY
-        sm90_format: Sm90WeightFormat | None = (
-            "fp8_block"
-            if weight_format == "fp8_block"
-            else (
-                "mxfp4"
-                if capability == _SM90_CAPABILITY and weight_format == "mxfp4"
-                else None
-            )
+        sm90_format: FlashInferMoeEpWeightFormat | None = (
+            weight_format
+            if weight_format == "fp8_block" or capability == _SM90_CAPABILITY
+            else None
+        )
+        # A sequence-parallel model hands every rank of its TP group an equal
+        # shard of the batch, so with EP over that group the buffers hold one
+        # shard and each rank's own row count picks the same workspace.
+        self._picks_workspace_by_rows = (
+            sm90_format is not None
+            and moe.is_sequence_parallel
+            and moe.sp_size == ep_group.world_size
+        )
+        max_num_tokens = (
+            cdiv(moe.max_num_tokens, moe.sp_size)
+            if self._picks_workspace_by_rows
+            else moe.max_num_tokens
+        )
+        fleet_params = api.FleetParams(
+            num_experts=moe.num_experts,
+            max_tokens_per_rank=max_num_tokens,
+            token_hidden_size=moe.hidden_dim,
         )
         sm107_mxfp4 = sm107 and weight_format == "mxfp4"
         if sm107 and moe.routing_method is RoutingMethodType.DeepseekV4:
@@ -464,11 +481,25 @@ class FlashInferMoeEp:
                 fp8_scale_mode="blockwise",
                 gate_up_clamp=moe.swiglu_limit,
             )
-        elif sm90_format == "mxfp4":
-            megakernel = api.Sm90Mxfp4MegaMoeConfig(
+        elif sm90_format in ("mxfp4", "nvfp4"):
+            mxfp4 = sm90_format == "mxfp4"
+            config_cls = (
+                api.Sm90Mxfp4MegaMoeConfig if mxfp4 else api.Sm90Nvfp4MegaMoeConfig
+            )
+            # The MXFP4 reducer can add the shared-expert output to the routed
+            # one, which measured faster beside the DeepSeek-V4 router only.
+            addend = (
+                {"enable_output_addend": True}
+                if mxfp4
+                and moe.routing_method is RoutingMethodType.DeepseekV4
+                and any(f.name == "enable_output_addend" for f in fields(config_cls))
+                else {}
+            )
+            megakernel = config_cls(
                 intermediate_size=moe.intermediate_size,
                 top_k=moe.experts_per_token,
                 gate_up_clamp=moe.swiglu_limit,
+                **addend,
             )
         elif spec.kernel == "cutedsl":
             scale_kwargs: dict[str, Any] = {}
@@ -540,6 +571,19 @@ class FlashInferMoeEp:
                 w13_scale=w13_scale,
                 w2_scale=w2_scale,
             )
+            if sm90_format == "nvfp4":
+                # The Hopper kernel takes the per-expert global scales with
+                # the weights and reads no launch-time alphas.
+                assert epilogue.fc1_alpha is not None and epilogue.fc2_alpha is not None
+                weight_pack = api.Nvfp4WeightPack(
+                    w13=weights.w13,
+                    w2=weights.w2,
+                    w13_scale=w13_scale,
+                    w2_scale=w2_scale,
+                    w13_global_scale=epilogue.fc1_alpha,
+                    w2_global_scale=epilogue.fc2_alpha,
+                )
+                epilogue = FlashInferMoeEpEpilogue()
             backend = api.MegaConfig(
                 megakernel=megakernel,
                 quantize_input=True,
@@ -556,14 +600,27 @@ class FlashInferMoeEp:
         # Created collectively, in the same order on every EP rank.
         self._workspaces: list[tuple[int, Any]] = []
         if sm90_format is not None:
+            capacities = (
+                getattr(self._mega_layer, "default_workspace_capacities", None)
+                or _SM90_WORKSPACE_CAPACITIES
+            )
             self._workspaces = [
                 (capacity, self._mega_layer.create_workspace(capacity))
-                for capacity in _SM90_WORKSPACE_CAPACITIES
-                if capacity < moe.max_num_tokens
+                for capacity in capacities
+                if capacity < max_num_tokens
             ]
+        # FlashInfer's reduction can store into the caller's output tensor,
+        # and add the shared-expert output on the way.
+        self.direct_output: bool = getattr(
+            self._mega_layer, "supports_direct_output", False
+        )
+        self.folds_shared_output: bool = getattr(
+            self._mega_layer, "supports_output_addend", False
+        )
+        self._addend: tuple[torch.Tensor, Callable[[], None] | None] | None = None
         self._device = weights.w13.device
         self._hidden_size = moe.hidden_dim
-        self._max_num_tokens = moe.max_num_tokens
+        self._max_num_tokens = max_num_tokens
         self._num_experts = moe.num_experts
         self._top_k = moe.experts_per_token
         self._epilogue: FlashInferMoeEpEpilogue | None = epilogue
@@ -572,7 +629,16 @@ class FlashInferMoeEp:
             moe.routing_method is RoutingMethodType.DeepseekV4 and not sm107
         )
         self._sm90_format = sm90_format
-        logger.info_once("FlashInfer MoE-EP megakernel: %s", type(megakernel).__name__)
+        # The Hopper FP4 megakernels, which the shared experts are placed around.
+        self.sm90_fp4 = sm90_format in ("mxfp4", "nvfp4")
+        logger.info_once(
+            "FlashInfer MoE-EP megakernel: %s, workspaces %s, direct output %s, "
+            "output addend %s",
+            type(megakernel).__name__,
+            tuple(capacity for capacity, _ in self._workspaces),
+            self.direct_output,
+            self.folds_shared_output,
+        )
 
     @property
     def can_overlap_shared_experts(self) -> bool:
@@ -584,12 +650,24 @@ class FlashInferMoeEp:
 
     @property
     def topk_indices_dtype(self) -> torch.dtype:
-        # The SM90 MXFP4 kernel takes int64 expert ids.
-        return torch.int64 if self._sm90_format == "mxfp4" else torch.int32
+        # The SM90 FP4 kernels take int64 expert ids.
+        return torch.int64 if self.sm90_fp4 else torch.int32
 
     @property
     def is_monolithic(self) -> bool:
         return False
+
+    @contextlib.contextmanager
+    def folding(
+        self, addend: torch.Tensor, before_reduce: Callable[[], None] | None
+    ) -> Iterator[None]:
+        """While open, the reducer of a call stores `output + addend`, after
+        calling `before_reduce`."""
+        self._addend = (addend, before_reduce)
+        try:
+            yield
+        finally:
+            self._addend = None
 
     def _tensors(
         self,
@@ -612,7 +690,13 @@ class FlashInferMoeEp:
         hidden_states: torch.Tensor,
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
+        output: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Run the megakernel on this rank's rows.
+
+        The result is in the returned tensor, which is `output` when the
+        kernel stored into it.
+        """
         if self._mega_layer is None:
             raise RuntimeError("FlashInfer MoE-EP layer was destroyed")
         if hidden_states.shape[0] > self._max_num_tokens:
@@ -623,25 +707,37 @@ class FlashInferMoeEp:
         tensors = self._tensors(
             hidden_states, topk_ids.to(self.topk_indices_dtype), topk_weights
         )
+        workspace = self._workspace(hidden_states.shape[0])
+        if self.direct_output and output is not None:
+            tensors.output = output
+            addend = dict(zip(("output_addend", "before_reduce"), self._addend or ()))
+            return self._mega_layer.forward(
+                tensors, workspace=workspace, direct_output=True, **addend
+            )
         return self._mega_layer.forward(
             tensors,
-            workspace=self._workspace(),
+            workspace=workspace,
             return_workspace_view=self._return_workspace_view
             and getattr(self._mega_layer, "supports_output_view", False),
         )
 
-    def _workspace(self) -> Any | None:
+    def _workspace(self, num_rows: int) -> Any | None:
         """The smallest workspace that fits the batch on every EP rank.
 
         All ranks must use the same buffer, so without the DP-wide token
-        counts this falls back to the default workspace.
+        counts or equal shards this falls back to the default workspace.
         """
-        if not self._workspaces or not is_forward_context_available():
+        if not self._workspaces:
             return None
-        dp_metadata = get_forward_context().dp_metadata
-        if dp_metadata is None:
+        if self._picks_workspace_by_rows:
+            num_tokens = num_rows
+        elif (
+            not is_forward_context_available()
+            or (dp_metadata := get_forward_context().dp_metadata) is None
+        ):
             return None
-        num_tokens = int(dp_metadata.num_tokens_across_dp_cpu.max())
+        else:
+            num_tokens = dp_metadata.max_num_tokens
         for capacity, workspace in self._workspaces:
             if num_tokens <= capacity:
                 return workspace
@@ -686,7 +782,7 @@ class FlashInferMoeEp:
         if self._mega_layer is None:
             raise RuntimeError("FlashInfer MoE-EP layer was destroyed")
         # The SM90 legs end in two scale slots: unused by blockwise FP8, while
-        # MXFP4 keeps a per-expert scale there (hence no EPLB).
+        # MXFP4 and NVFP4 keep a per-expert scale there (hence no EPLB).
         (fc1_weight, fc1_sf, *_), (fc2_weight, fc2_sf, *_) = (
             self._mega_layer._transformed
         )

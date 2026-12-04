@@ -132,8 +132,18 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
         return moe_parallel_config.use_ep
 
     @property
+    def adapter(self) -> FlashInferMoeEp | None:
+        return self._adapter
+
+    @property
     def expects_unquantized_inputs(self) -> bool:
         return True
+
+    @property
+    def topk_indices_dtype(self) -> torch.dtype | None:
+        """Expert-id dtype the router emits, so the adapter has nothing to cast."""
+        sm90_format = sm90_weight_format(self.quant_config)
+        return torch.int64 if sm90_format in ("mxfp4", "nvfp4") else None
 
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
@@ -237,7 +247,9 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
     ) -> None:
         if self._adapter is None:
             raise RuntimeError("FlashInfer MoE-EP weights have not been processed")
-        output.copy_(self._adapter(hidden_states, topk_ids, topk_weights))
+        result = self._adapter(hidden_states, topk_ids, topk_weights, output)
+        if result is not output:
+            output.copy_(result)
 
 
 def epilogue_from_quant_config(

@@ -349,7 +349,7 @@ def test_sm107_epilogue_rejects_invalid_activation_scales(
     assert "activation input scales" in str(error.value)
 
 
-def test_block_fp8_weights_run_on_hopper_and_fp4_on_blackwell(
+def test_block_fp8_weights_run_on_hopper_only(
     megakernel_host, monkeypatch: pytest.MonkeyPatch
 ):
     cutedsl = _megakernel_moe(
@@ -364,8 +364,6 @@ def test_block_fp8_weights_run_on_hopper_and_fp4_on_blackwell(
         True,
         "",
     )
-    _, reason = _is_supported(cutedsl, kNvfp4Static, kNvfp4Dynamic)
-    assert "NVFP4 weights on this GPU" in reason
 
     monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 0))
     assert fi_ep.sm90_weight_format(quant_config) is None
@@ -382,10 +380,10 @@ def test_block_fp8_weights_run_on_hopper_and_fp4_on_blackwell(
     assert "with block FP8" in reason
 
 
-def test_mxfp4_weights_run_packed_on_hopper_without_eplb(
+def test_fp4_weights_run_packed_on_hopper_without_eplb(
     megakernel_host, monkeypatch: pytest.MonkeyPatch
 ):
-    """Hopper runs MXFP4 checkpoints on the CuTeDSL megakernel as loaded.
+    """Hopper runs MXFP4 and NVFP4 checkpoints on the CuTeDSL megakernel as loaded.
 
     FlashInfer keeps a per-expert scale of those weights that EPLB cannot move,
     so EPLB is rejected. FlashInfer's DeepGEMM kernel targets Blackwell.
@@ -411,9 +409,17 @@ def test_mxfp4_weights_run_packed_on_hopper_without_eplb(
     )
     assert fi_ep.sm90_weight_format(quant_config) == "mxfp4"
 
+    nvfp4_config = FusedMoEQuantConfig.make("nvfp4", weight_dtype="nvfp4")
+    assert fi_ep.sm90_weight_format(nvfp4_config) == "nvfp4"
+    assert _is_supported(cutedsl, kNvfp4Static, kNvfp4Dynamic) == (True, "")
+
     megakernel_host.parallel_config.enable_eplb = True
-    _, reason = _is_supported(cutedsl, kMxfp4Static, None)
-    assert reason.endswith("EPLB")
+    for weight_key, activation_key in (
+        (kMxfp4Static, None),
+        (kNvfp4Static, kNvfp4Dynamic),
+    ):
+        _, reason = _is_supported(cutedsl, weight_key, activation_key)
+        assert reason.endswith("EPLB")
     monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 0))
     assert _is_supported(cutedsl, kMxfp4Static, None) == (True, "")
     assert fi_ep.sm90_weight_format(quant_config) is None
@@ -455,15 +461,17 @@ def test_megakernel_is_a_modular_kernel_with_pass_through_stages():
         num_experts=8, experts_per_token=2, hidden_dim=256, intermediate_size=128
     )
     quant_config = FusedMoEQuantConfig.make("nvfp4", weight_dtype="nvfp4")
+    experts = FlashInferMoeEpExperts(moe, quant_config)
     kernel = mk.FusedMoEKernel(
         PassThroughPrepareAndFinalize(),
-        FlashInferMoeEpExperts(moe, quant_config),
+        experts,
     )
 
     assert not kernel.is_monolithic
     assert kernel.prepare_finalize.output_is_reduced()
-    # Generic stages: the int32 top-k ids the megakernel wants are its concern.
-    assert kernel.prepare_finalize.topk_indices_dtype() is None
+    # Generic stages: the top-k id dtype the megakernel wants is its concern
+    # (None where the adapter casts, the kernel's own dtype for Hopper FP4).
+    assert kernel.prepare_finalize.topk_indices_dtype() is experts.topk_indices_dtype
     assert kernel.fused_experts.expects_unquantized_inputs
     reduce_impl = kernel.fused_experts.finalize_weight_and_reduce_impl()  # type: ignore[attr-defined]
     assert isinstance(reduce_impl, TopKWeightAndReduceNoOP)

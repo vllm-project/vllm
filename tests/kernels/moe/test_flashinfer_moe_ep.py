@@ -26,7 +26,8 @@ FlashInfer installed.
 
 import os
 from collections.abc import Callable
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import pytest
@@ -44,6 +45,7 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
+    FusedMoEQuantConfig,
     RoutingMethodType,
     fp8_w8a8_moe_quant_config,
 )
@@ -59,6 +61,9 @@ from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep import (
     mxfp4_moe_ep_weights,
     sm90_fp8_block_moe_ep_weights,
 )
+from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
+    FusedMoEMethodBase,
+)
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
     make_mxfp4_moe_quant_config,
@@ -66,6 +71,16 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
 from vllm.model_executor.layers.fused_moe.prepare_finalize.passthrough import (
     PassThroughPrepareAndFinalize,
 )
+from vllm.model_executor.layers.fused_moe.runner import (
+    moe_runner,
+    moe_runner_eager,
+)
+from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+    SharedExpertsOrder,
+)
+from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4FusedMoE
+from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8Static128BlockSym,
@@ -73,6 +88,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Dynamic,
     kNvfp4Static,
 )
+from vllm.models.deepseek_v41.nvidia.quantization import MarlinMxfp4MoEMethod
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_deep_gemm
 from vllm.v1.worker.workspace import init_workspace_manager
@@ -304,6 +320,24 @@ def _local_mxfp4_expert_weights(
     w13, w13_scale = _mxfp4(weights.w13)
     w2, w2_scale = _mxfp4(weights.w2)
     return FlashInferMoeEpWeights(w13, w2, w13_scale, w2_scale)
+
+
+def _local_nvfp4_expert_weights(
+    geometry: Geometry, rank: int, num_local_experts: int, device: torch.device
+) -> FlashInferMoeEpWeights:
+    """The MXFP4 grid weights with unit NVFP4 block scales, one per 16 columns."""
+    weights = _local_mxfp4_expert_weights(geometry, rank, num_local_experts, device)
+
+    def unit(scale: torch.Tensor | None) -> torch.Tensor:
+        assert scale is not None
+        experts, rows, blocks = scale.shape
+        return torch.ones(experts, rows, 2 * blocks, device=device).to(
+            torch.float8_e4m3fn
+        )
+
+    return FlashInferMoeEpWeights(
+        weights.w13, weights.w2, unit(weights.w13_scale), unit(weights.w2_scale)
+    )
 
 
 def _expected_output(
@@ -540,7 +574,7 @@ def _check_sm90_modular_kernel(
     Rank 1 has no tokens, but the other ranks route to its experts and it owns
     part of the collective, so it must still enter the megakernel. A full batch
     on every rank is then replayed from a CUDA graph. The DP-wide token counts
-    come from the forward context, as in serving, so both use the 64-token
+    come from the forward context, as in serving, so both use the smallest
     workspace.
     """
     init_workspace_manager(device)
@@ -554,6 +588,20 @@ def _check_sm90_modular_kernel(
             block_shape=[128, 128],
         )
         kernel_dtype = torch.float8_e4m3fn
+    elif sm90_format == "nvfp4":
+        weights = _local_nvfp4_expert_weights(
+            geometry, rank, moe.num_local_experts, device
+        )
+        scales = _unit_global_scales(moe.num_local_experts, device)
+        quant_config = FusedMoEQuantConfig.make(
+            "nvfp4",
+            weight_dtype="nvfp4",
+            w1_scale=weights.w13_scale,
+            w2_scale=weights.w2_scale,
+            g1_alphas=scales.fc1_alpha,
+            g2_alphas=scales.fc2_alpha,
+        )
+        kernel_dtype = torch.uint8
     else:
         assert sm90_format == "mxfp4"
         weights = _local_mxfp4_expert_weights(
@@ -631,6 +679,13 @@ def _check_sm90_modular_kernel(
         experts._adapter.destroy()
 
 
+def _unit_global_scales(
+    num_local_experts: int, device: torch.device | str = "cpu"
+) -> FlashInferMoeEpEpilogue:
+    ones = torch.ones(num_local_experts, device=device)
+    return FlashInferMoeEpEpilogue(fc1_alpha=ones, fc2_alpha=ones.clone())
+
+
 def _init_warmup_forward(
     env: dict[str, str],
     world_size: int,
@@ -666,6 +721,10 @@ def _init_warmup_forward(
             # The kernel scales FP8 activations per token: 448 pins it to 1.
             make_weights = _local_mxfp4_expert_weights
             sentinel = X_SENTINEL_FP8
+        elif sm90_format == "nvfp4":
+            weight_key, activation_key = kNvfp4Static, kNvfp4Dynamic
+            make_weights = _local_nvfp4_expert_weights
+            sentinel = X_SENTINEL_FP8
         else:
             make_weights = _local_expert_weights
             sentinel = X_SENTINEL
@@ -681,8 +740,11 @@ def _init_warmup_forward(
         adapter = FlashInferMoeEp(
             moe,
             make_weights(geometry, rank, moe.num_local_experts, device),
+            _unit_global_scales(moe.num_local_experts, device)
+            if sm90_format == "nvfp4"
+            else None,
             apply_topk_in_fc1=apply_topk_in_fc1(moe),
-            weight_format="fp8_block" if sm90_format == "fp8_block" else "mxfp4",
+            weight_format=sm90_format or "mxfp4",
         )
         try:
             adapter.warmup()
@@ -705,8 +767,11 @@ def _init_warmup_forward(
                 f"{[torch.nonzero(row).flatten().tolist() for row in output]}"
             )
 
-            # Hopper MXFP4 rejects EPLB.
-            if backend == FLASHINFER_MOE_EP_CUTEDSL and sm90_format != "mxfp4":
+            # Hopper FP4 rejects EPLB.
+            if backend == FLASHINFER_MOE_EP_CUTEDSL and sm90_format not in (
+                "mxfp4",
+                "nvfp4",
+            ):
                 _check_expert_views_alias_kernel_memory(
                     adapter, geometry, rank, moe.num_local_experts, device, sentinel
                 )
@@ -894,7 +959,7 @@ def test_sm107_nvfp4_init_warmup_forward_is_exact_on_grid_inputs(
 @pytest.mark.parametrize(
     "geometry", SM90_GEOMETRIES, ids=[g.name for g in SM90_GEOMETRIES]
 )
-@pytest.mark.parametrize("sm90_format", ["fp8_block", "mxfp4"])
+@pytest.mark.parametrize("sm90_format", ["fp8_block", "mxfp4", "nvfp4"])
 @pytest.mark.parametrize("world_size", [2, 4])
 def test_sm90_init_warmup_forward_is_exact_on_grid_inputs(
     world_size: int, sm90_format: str, geometry: Geometry
@@ -1219,16 +1284,413 @@ def test_sm90_mxfp4_adapter_hands_packed_weights_to_flashinfer(
     assert workspace_capacities == [64]
 
 
+def test_sm90_nvfp4_adapter_hands_global_scales_with_the_weights(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Hopper takes NVFP4 weights as loaded. Their per-expert global scales
+    go into the weight pack, and no launch-time alpha is left."""
+    moe_ep = pytest.importorskip("flashinfer.moe_ep")
+    layer_args = _fake_mega_layer(monkeypatch, moe_ep, [])
+    monkeypatch.setattr(fi_ep, "_current_capability", lambda: (9, 0))
+    scales = _unit_global_scales(2)
+    adapter = _sm90_fp4_adapter(
+        _adapter_moe(FLASHINFER_MOE_EP_CUTEDSL, TINY_SM90), "nvfp4", scales
+    )
+
+    ((_, _, weight_pack, mega_config),) = layer_args
+    assert isinstance(weight_pack, moe_ep.Nvfp4WeightPack)
+    assert weight_pack.w13_global_scale is scales.fc1_alpha
+    assert weight_pack.w2_global_scale is scales.fc2_alpha
+    assert isinstance(
+        mega_config.megakernel, moe_ep.Sm90_Fp8_Nvfp4_Bf16_PullCutedsl_MegaMoeConfig
+    )
+    assert adapter.topk_indices_dtype == torch.int64
+    assert adapter._epilogue == FlashInferMoeEpEpilogue()
+
+
+def _sm90_fp4_adapter(
+    moe, weight_format: str = "mxfp4", epilogue: FlashInferMoeEpEpilogue | None = None
+) -> FlashInferMoeEp:
+    packed = torch.zeros(1, dtype=torch.uint8)
+    return FlashInferMoeEp(
+        moe,
+        FlashInferMoeEpWeights(packed, packed, packed, packed),
+        epilogue,
+        apply_topk_in_fc1=apply_topk_in_fc1(moe),
+        weight_format=weight_format,
+    )
+
+
+@pytest.mark.parametrize(
+    "tuned, sequence_parallel, expected",
+    [
+        (None, False, [64]),
+        ((8, 32, 128, 8192), False, [8, 32]),
+        ((1, 16, 512), True, [1, 16]),
+    ],
+    ids=["untuned", "tuned", "sequence-parallel"],
+)
+def test_sm90_workspaces_follow_flashinfer_and_the_rows_per_rank(
+    monkeypatch: pytest.MonkeyPatch,
+    tuned: tuple[int, ...] | None,
+    sequence_parallel: bool,
+    expected: list[int],
+):
+    """The extra workspaces are the capacities FlashInfer tuned for the layer,
+    below the most rows one rank gets. Under sequence-parallel MoE over the EP
+    group that is one shard of the batch, and each rank's own row count picks
+    the workspace."""
+    moe_ep = pytest.importorskip("flashinfer.moe_ep")
+    capacities: list[int] = []
+    used: list[object] = []
+    layer_args = _fake_mega_layer(
+        monkeypatch, moe_ep, capacities, used, default_workspace_capacities=tuned
+    )
+    monkeypatch.setattr(fi_ep, "_current_capability", lambda: (9, 0))
+    sp_size = 2 if sequence_parallel else 1
+    moe = _adapter_moe(
+        FLASHINFER_MOE_EP_CUTEDSL,
+        TINY_SM90,
+        is_sequence_parallel=sequence_parallel,
+        sp_size=sp_size,
+    )
+    adapter = _sm90_fp4_adapter(moe)
+    adapter(
+        torch.zeros(3, TINY_SM90.hidden_size, dtype=torch.bfloat16),
+        torch.zeros(3, TINY_SM90.top_k, dtype=torch.int64),
+        torch.ones(3, TINY_SM90.top_k),
+    )
+
+    ((_, fleet_params, *_),) = layer_args
+    assert fleet_params.max_tokens_per_rank == MAX_TOKENS_PER_RANK // sp_size
+    assert capacities == expected
+    assert used == [("workspace", 16) if sequence_parallel else None]
+
+
+@pytest.mark.parametrize("folding", [True, False])
+def test_sm90_reducer_stores_into_the_output_and_adds_the_shared_output(
+    monkeypatch: pytest.MonkeyPatch, folding: bool
+):
+    """FlashInfer stores into the caller's tensor and, while a fold is open,
+    adds the shared-expert output behind the join. No fold outlives a call
+    that raised."""
+    moe_ep = pytest.importorskip("flashinfer.moe_ep")
+    _fake_mega_layer(
+        monkeypatch,
+        moe_ep,
+        [],
+        supports_direct_output=True,
+        supports_output_addend=True,
+    )
+    monkeypatch.setattr(fi_ep, "_current_capability", lambda: (9, 0))
+    adapter = _sm90_fp4_adapter(_adapter_moe(FLASHINFER_MOE_EP_CUTEDSL, TINY_SM90))
+    hidden_states = torch.ones(3, TINY_SM90.hidden_size, dtype=torch.bfloat16)
+    call = (
+        hidden_states,
+        torch.zeros(3, TINY_SM90.top_k, dtype=torch.int64),
+        torch.ones(3, TINY_SM90.top_k),
+        torch.empty_like(hidden_states),
+    )
+    joins: list[None] = []
+    if folding:
+        too_many = torch.ones(MAX_TOKENS_PER_RANK + 1, TINY_SM90.hidden_size)
+        with (
+            pytest.raises(ValueError),
+            adapter.folding(hidden_states, lambda: joins.append(None)),
+        ):
+            adapter(too_many, *call[1:])
+        with adapter.folding(hidden_states * 4, lambda: joins.append(None)):
+            result = adapter(*call)
+    else:
+        result = adapter(*call)
+
+    assert result is call[3]
+    assert torch.equal(result, hidden_states * (5 if folding else 1) + 1)
+    assert len(joins) == folding
+    assert torch.equal(adapter(*call), hidden_states + 1)
+
+
+@pytest.mark.parametrize("has_field", [True, False])
+@pytest.mark.parametrize(
+    "routing_method", [RoutingMethodType.DeepseekV4, RoutingMethodType.TopK]
+)
+def test_sm90_mxfp4_reducer_takes_the_deepseek_v4_shared_output(
+    monkeypatch: pytest.MonkeyPatch,
+    routing_method: RoutingMethodType,
+    has_field: bool,
+):
+    """The kernel is built with an output addend for DeepSeek-V4 layers, on a
+    FlashInfer whose config has the field."""
+    moe_ep = pytest.importorskip("flashinfer.moe_ep")
+
+    @dataclass
+    class Config:
+        intermediate_size: int
+        top_k: int
+        gate_up_clamp: float | None
+        if has_field:
+            enable_output_addend: bool = False
+
+    layer_args = _fake_mega_layer(monkeypatch, moe_ep, [])
+    monkeypatch.setattr(moe_ep, "Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig", Config)
+    monkeypatch.setattr(fi_ep, "_current_capability", lambda: (9, 0))
+    _sm90_fp4_adapter(
+        _adapter_moe(
+            FLASHINFER_MOE_EP_CUTEDSL, TINY_SM90, routing_method=routing_method
+        )
+    )
+
+    ((*_, mega_config),) = layer_args
+    assert getattr(mega_config.megakernel, "enable_output_addend", False) == (
+        has_field and routing_method is RoutingMethodType.DeepseekV4
+    )
+
+
+@pytest.mark.parametrize("weight_dtype", ["mxfp4", "nvfp4"])
+def test_sm90_fp4_router_emits_the_kernel_id_dtype(
+    monkeypatch: pytest.MonkeyPatch, weight_dtype: str
+):
+    """The pass-through stage asks the router for the id dtype the Hopper
+    FP4 kernels take, so the adapter casts nothing."""
+    quant_config = (
+        make_mxfp4_moe_quant_config(
+            Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL, w1_scale=None, w2_scale=None
+        )
+        if weight_dtype == "mxfp4"
+        else FusedMoEQuantConfig.make("nvfp4", weight_dtype="nvfp4")
+    )
+    moe = make_dummy_moe_config()
+    for capability, dtype in (((9, 0), torch.int64), ((10, 0), None)):
+        monkeypatch.setattr(fi_ep, "_current_capability", lambda c=capability: c)
+        kernel = mk.FusedMoEKernel(
+            PassThroughPrepareAndFinalize(), FlashInferMoeEpExperts(moe, quant_config)
+        )
+        assert kernel.prepare_finalize.topk_indices_dtype() is dtype
+
+
+def _megakernel_runner(
+    monkeypatch: pytest.MonkeyPatch,
+    launches: list[str],
+    *,
+    weight_format: str = "mxfp4",
+    routing_method: RoutingMethodType = RoutingMethodType.DeepseekV4,
+    fold: bool = False,
+    method_cls: type[FusedMoEMethodBase] = Mxfp4MoEMethod,
+) -> MoERunner:
+    """A `MoERunner` on the stand-in megakernel whose modules log their
+    launches, with the custom op logged as "op"."""
+    moe_ep = pytest.importorskip("flashinfer.moe_ep")
+    _fake_mega_layer(
+        monkeypatch,
+        moe_ep,
+        [],
+        supports_direct_output=True,
+        supports_output_addend=fold,
+    )
+    monkeypatch.setattr(fi_ep, "_current_capability", lambda: (9, 0))
+    monkeypatch.setattr(
+        moe_runner, "get_tp_group", lambda: SimpleNamespace(world_size=1)
+    )
+    monkeypatch.setattr(moe_runner, "tensor_model_parallel_all_reduce", lambda x: x)
+    monkeypatch.setattr(moe_runner, "get_current_vllm_config", lambda: None)
+    monkeypatch.setattr(
+        moe_runner, "register_layer_for_moe_forward_op", lambda *_: None
+    )
+    monkeypatch.setattr(MoERunner, "_sequence_parallel_context", nullcontext)
+    monkeypatch.setattr(moe_runner_eager, "_USE_LAYERNAME", True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    # The modular kernel then allocates without the workspace manager.
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: True)
+    moe = replace(
+        make_dummy_moe_config(
+            num_experts=TINY_SM90.num_experts,
+            experts_per_token=TINY_SM90.top_k,
+            hidden_dim=TINY_SM90.hidden_size,
+            intermediate_size=TINY_SM90.intermediate_size,
+        ),
+        moe_backend=FLASHINFER_MOE_EP_CUTEDSL,
+        routing_method=routing_method,
+    )
+    quant_config = make_mxfp4_moe_quant_config(
+        Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL, w1_scale=None, w2_scale=None
+    )
+    experts = FlashInferMoeEpExperts(moe, quant_config)
+    experts._adapter = (
+        FlashInferMoeEp(
+            moe,
+            _tiny_block_fp8_weights(),
+            apply_topk_in_fc1=apply_topk_in_fc1(moe),
+            weight_format="fp8_block",
+        )
+        if weight_format == "fp8_block"
+        else _sm90_fp4_adapter(moe)
+    )
+    method = object.__new__(method_cls)
+    method.mxfp4_backend = Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL  # type: ignore[attr-defined]
+    method.moe_kernel = mk.FusedMoEKernel(PassThroughPrepareAndFinalize(), experts)
+
+    def logged(name: str, result: Callable) -> Callable:
+        def launch(*args, **kwargs):
+            launches.append(name)
+            return result(*args, **kwargs)
+
+        return launch
+
+    def select_experts(hidden_states: torch.Tensor, **kwargs):
+        shape = (len(hidden_states), moe.experts_per_token)
+        return torch.ones(shape), torch.zeros(shape, dtype=torch.int64)
+
+    weight = torch.zeros(1, 1, 1)
+    routed = SimpleNamespace(
+        quant_method=method,
+        w13_weight=weight,
+        w2_weight=weight,
+        activation=MoEActivation.SILU,
+        global_num_experts=moe.num_experts,
+        apply_router_weight_on_input=False,
+        expert_map=None,
+        _ensure_moe_quant_config_init=lambda: None,
+    )
+    routed.forward_modular = lambda **kwargs: method.apply(layer=routed, **kwargs)
+    runner = MoERunner(
+        "moe",
+        moe,
+        SimpleNamespace(select_experts=logged("topk", select_experts)),
+        routed,
+        gate=_Logged(logged("gate", lambda x: (x, None))),
+        shared_experts=_Logged(logged("shared", lambda x: x * 4)),
+    )
+    runner._forward_entry = logged(
+        "op",
+        lambda x, logits, shared_input, input_ids, *_: runner._forward_impl(
+            x, logits, shared_input, input_ids
+        ),
+    )
+    return runner
+
+
+class _Logged(torch.nn.Module):
+    def __init__(self, forward: Callable) -> None:
+        super().__init__()
+        self.forward = forward
+
+
+@pytest.mark.parametrize("fold", [True, False])
+def test_eager_forward_issues_the_launches_of_the_generic_forward(
+    monkeypatch: pytest.MonkeyPatch, fold: bool
+):
+    """Outside a CUDA graph a layer on the Hopper FP4 megakernel skips the
+    custom op and the modular-kernel stages: the same launches in the same
+    order and the same output as the generic forward, with or without the
+    reducer adding the shared-expert output."""
+    launches: list[str] = []
+    runner = _megakernel_runner(monkeypatch, launches, fold=fold)
+    hidden_states = torch.ones(3, TINY_SM90.hidden_size, dtype=torch.bfloat16)
+
+    eager = runner.forward(hidden_states, torch.empty(0))
+    eager_launches, launches[:] = launches[:], []
+    monkeypatch.setattr(moe_runner, "eager_forward", lambda *_: None)
+    generic = runner.forward(hidden_states, torch.empty(0))
+
+    assert ["op", *eager_launches] == launches == ["op", "gate", "shared", "topk"]
+    assert torch.equal(eager, generic)
+    assert torch.equal(eager, hidden_states * 5 + 1)
+
+
+class _OwnApply(Mxfp4MoEMethod):
+    def apply(self, *args, **kwargs):
+        return super().apply(*args, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "method_cls, covered",
+    [
+        (MarlinMxfp4MoEMethod, True),
+        (ModelOptNvFp4FusedMoE, True),
+        (_OwnApply, False),
+    ],
+    ids=["keeps-apply", "modelopt-nvfp4", "own-apply"],
+)
+def test_eager_forward_covers_a_method_by_its_apply(
+    monkeypatch: pytest.MonkeyPatch,
+    method_cls: type[FusedMoEMethodBase],
+    covered: bool,
+):
+    """A subclass takes the eager forward when it keeps an `apply` that only
+    hands the call to the kernel (DeepSeek-V4's MXFP4 method on Hopper), and
+    the generic forward when it brings its own."""
+    launches: list[str] = []
+    runner = _megakernel_runner(monkeypatch, launches, method_cls=method_cls)
+    hidden_states = torch.ones(3, TINY_SM90.hidden_size, dtype=torch.bfloat16)
+
+    runner.forward(hidden_states, torch.empty(0))
+
+    assert ("op" not in launches) is covered
+
+
+@pytest.mark.parametrize(
+    "weight_format, routing_method, capturing, expected",
+    [
+        ("mxfp4", RoutingMethodType.DeepseekV4, True, ["gate", "fork"]),
+        ("mxfp4", RoutingMethodType.TopK, True, ["fork", "gate"]),
+        ("fp8_block", RoutingMethodType.DeepseekV4, True, ["fork", "gate"]),
+        ("mxfp4", RoutingMethodType.DeepseekV4, False, ["gate", "shared"]),
+        ("fp8_block", RoutingMethodType.DeepseekV4, False, ["fork", "gate"]),
+    ],
+    ids=["dsv4", "topk", "fp8-block", "dsv4-uncaptured", "fp8-block-uncaptured"],
+)
+def test_shared_experts_placement_around_the_megakernel(
+    monkeypatch: pytest.MonkeyPatch,
+    weight_format: str,
+    routing_method: RoutingMethodType,
+    capturing: bool,
+    expected: list[str],
+):
+    """Beside a Hopper FP4 megakernel the shared experts take the second
+    stream only inside a CUDA graph, where the DeepSeek-V4 router forks them
+    behind its gate GEMM. Other layers fork before the gate, captured or not."""
+    launches: list[str] = []
+    runner = _megakernel_runner(
+        monkeypatch,
+        launches,
+        weight_format=weight_format,
+        routing_method=routing_method,
+    )
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    shared = runner.shared_experts
+    assert shared is not None
+    shared._stream = object()
+
+    def fork(x: torch.Tensor) -> bool:
+        if (
+            shared._determine_shared_experts_order(x)
+            is SharedExpertsOrder.MULTI_STREAM_OVERLAPPED
+        ):
+            launches.append("fork")
+            shared._output[0] = x
+            return True
+        return False
+
+    monkeypatch.setattr(shared, "maybe_forward_async", fork)
+    monkeypatch.setattr(shared, "wait", lambda: None)
+    hidden_states = torch.ones(3, TINY_SM90.hidden_size, dtype=torch.bfloat16)
+    runner._forward_impl(hidden_states, torch.empty(0), hidden_states)
+
+    assert launches[:2] == expected
+
+
 @pytest.mark.parametrize(
     "backend, capability, weight_format, expected",
     [
         (FLASHINFER_MOE_EP_CUTEDSL, (9, 0), "fp8_block", "cpu"),
         (FLASHINFER_MOE_EP_CUTEDSL, (9, 0), "mxfp4", "cpu"),
+        (FLASHINFER_MOE_EP_CUTEDSL, (9, 0), "nvfp4", "cpu"),
         (FLASHINFER_MOE_EP_CUTEDSL, (10, 0), "nvfp4", "cpu"),
         (FLASHINFER_MOE_EP_CUTEDSL, (10, 7), "mxfp4", "cpu"),
         (FLASHINFER_MOE_EP_DEEP_GEMM, (10, 0), "mxfp4", "device"),
     ],
-    ids=["sm90-fp8-block", "sm90-mxfp4", "sm100", "sm107", "deep_gemm"],
+    ids=["sm90-fp8-block", "sm90-mxfp4", "sm90-nvfp4", "sm100", "sm107", "deep_gemm"],
 )
 def test_bootstrap_process_group(
     monkeypatch: pytest.MonkeyPatch,
@@ -1251,6 +1713,7 @@ def test_bootstrap_process_group(
     FlashInferMoeEp(
         moe,
         weights,
+        _unit_global_scales(2) if weight_format == "nvfp4" else None,
         apply_topk_in_fc1=apply_topk_in_fc1(moe),
         weight_format=weight_format,
     )
@@ -1305,7 +1768,7 @@ def test_sm90_fp8_block_weights_keep_checkpoint_values(power_of_two: bool):
         assert (error.norm() / expected.norm()).item() < 0.03
 
 
-@pytest.mark.parametrize("sm90_format", ["fp8_block", "mxfp4"])
+@pytest.mark.parametrize("sm90_format", ["fp8_block", "mxfp4", "nvfp4"])
 def test_sm90_megakernels_reject_input_side_router_weights(
     monkeypatch: pytest.MonkeyPatch, sm90_format: str
 ):
@@ -1321,6 +1784,8 @@ def test_sm90_megakernels_reject_input_side_router_weights(
             w2_scale=torch.ones(8, 2, 1),
             block_shape=[128, 128],
         )
+    elif sm90_format == "nvfp4":
+        quant_config = FusedMoEQuantConfig.make("nvfp4", weight_dtype="nvfp4")
     else:
         quant_config = make_mxfp4_moe_quant_config(
             Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL, w1_scale=None, w2_scale=None
@@ -1356,23 +1821,43 @@ def _fake_mega_layer(
     moe_ep,
     workspace_capacities: list[int] | None = None,
     used_workspaces: list[object] | None = None,
+    **layer_attrs: object,
 ) -> list[tuple]:
+    """Stand-in for FlashInfer's layer: `forward` returns its input plus one,
+    in `tensors.output` (plus the addend, behind the join) for a direct-output
+    call."""
     layer_args: list[tuple] = []
 
     class FakeMegaLayer:
         def __init__(self, *args) -> None:
             layer_args.append(args)
             self._transformed = args[3].transformed_weights
+            vars(self).update(layer_attrs)
 
         def create_workspace(self, max_tokens_per_rank: int) -> object:
             assert workspace_capacities is not None
             workspace_capacities.append(max_tokens_per_rank)
             return ("workspace", max_tokens_per_rank)
 
-        def forward(self, tensors, workspace=None, return_workspace_view=False):
-            assert used_workspaces is not None
-            used_workspaces.append(workspace)
-            return torch.zeros_like(tensors.hidden_states)
+        def forward(
+            self,
+            tensors,
+            workspace=None,
+            return_workspace_view=False,
+            direct_output=False,
+            output_addend=None,
+            before_reduce=None,
+        ):
+            if used_workspaces is not None:
+                used_workspaces.append(workspace)
+            result = tensors.hidden_states + 1
+            if not direct_output:
+                return result
+            if before_reduce is not None:
+                before_reduce()
+            if output_addend is not None:
+                result += output_addend
+            return tensors.output.copy_(result)
 
         def destroy(self) -> None:
             pass
@@ -1390,9 +1875,10 @@ def _fake_mega_layer(
     return layer_args
 
 
-def _adapter_moe(backend: str, geometry: Geometry) -> SimpleNamespace:
-    return SimpleNamespace(
+def _adapter_moe(backend: str, geometry: Geometry, **overrides) -> SimpleNamespace:
+    moe = SimpleNamespace(
         moe_backend=backend,
+        is_sequence_parallel=False,
         num_experts=geometry.num_experts,
         experts_per_token=geometry.top_k,
         hidden_dim=geometry.hidden_size,
@@ -1401,3 +1887,5 @@ def _adapter_moe(backend: str, geometry: Geometry) -> SimpleNamespace:
         swiglu_limit=10.0,
         routing_method=_routing_method(backend),
     )
+    vars(moe).update(overrides)
+    return moe
