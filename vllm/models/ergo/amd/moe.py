@@ -8,7 +8,7 @@ from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
 )
 from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEExperts
 
-from ..nvidia.moe import ErgoMoE as _ErgoMoE
+from ..common.moe import ErgoMoE as _ErgoMoE
 
 
 class ErgoMoE(_ErgoMoE):

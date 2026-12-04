@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from ..nvidia.model import ErgoDecoderLayer as _ErgoDecoderLayer
-from ..nvidia.model import ErgoForCausalLM as _ErgoForCausalLM
-from ..nvidia.model import ErgoModel as _ErgoModel
+from ..common.model import ErgoDecoderLayer as _ErgoDecoderLayer
+from ..common.model import ErgoForCausalLM as _ErgoForCausalLM
+from ..common.model import ErgoModel as _ErgoModel
 from .moe import ErgoMoE
 
 
