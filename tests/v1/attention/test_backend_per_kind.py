@@ -144,6 +144,7 @@ def test_kv_cache_dtype_recipe_pads_sliding_window_to_full_page(
 ):
     """Under nvfp4_swa_fp8, FP8 sliding-window pages pad up to the NVFP4
     full-attention page, so both groups share one page size."""
+    pytest.importorskip("flashinfer")
     from vllm.config import CacheConfig
     from vllm.platforms.interface import Platform
     from vllm.v1.attention.backends.flashinfer import FlashInferBackend
@@ -205,6 +206,7 @@ def test_flashinfer_resolves_kv_cache_dtype_recipe_per_group(
 ):
     """Under nvfp4_swa_fp8, the FP8 sliding-window group takes its layers' dtype
     instead of the global NVFP4 `cache_dtype`, and the NVFP4 group keeps it."""
+    pytest.importorskip("flashinfer")
     from vllm.config import CacheConfig
     from vllm.v1.attention.backends import flashinfer
 
