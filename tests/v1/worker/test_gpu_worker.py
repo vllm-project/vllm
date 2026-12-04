@@ -339,7 +339,7 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
     warnings = []
 
     def profile_cudagraph_memory():
-        calls.append(1)
+        calls.append("profile_cudagraph_memory")
         return estimate
 
     worker = SimpleNamespace(
@@ -358,7 +358,7 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
         model_config=SimpleNamespace(multimodal_config=None),
         parallel_config=SimpleNamespace(),
         model_runner=SimpleNamespace(
-            profile_run=lambda **kwargs: None,
+            profile_run=lambda **kwargs: calls.append("profile_run"),
             model_memory_usage=0,
             profile_cudagraph_memory=profile_cudagraph_memory,
         ),
@@ -367,6 +367,7 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
         ),
         requested_memory=72 * GiB_bytes,
         _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
+        _reserve_dbo_workspaces=lambda: calls.append("reserve_dbo_workspaces"),
     )
     profile_result = SimpleNamespace(
         after_profile=SimpleNamespace(free_memory=60 * GiB_bytes),
@@ -390,7 +391,10 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
 
     available = gpu_worker.Worker.determine_available_memory(worker)
 
-    assert calls == ([1] if estimate_enabled else [])
+    expected_calls = ["profile_run", "reserve_dbo_workspaces"]
+    if estimate_enabled:
+        expected_calls.append("profile_cudagraph_memory")
+    assert calls == expected_calls
     expected = 52 * GiB_bytes - (estimate if estimate_enabled else 0)
     assert available == expected
     disabled_warnings = [

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.config import SpeculativeConfig, VllmConfig
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.models.qwen4_exp.common import qsa_indexer as qsa_common
 from vllm.models.qwen4_exp.common.qsa_indexer import (
@@ -113,6 +114,41 @@ def test_qsa_hisparse_starts_with_automatic_cache_layout(
             ),
         )
         assert len(result.outputs[0].token_ids) == 2
+
+
+@requires_qsa_kernels
+def test_qsa_speculative_ring_divides_hybrid_block(tmp_path, vllm_runner):
+    """Hybrid block sizing must preserve the 32-row ring for 16 draft tokens."""
+    from transformers import Qwen4ExpTextConfig
+
+    Qwen4ExpTextConfig(
+        **_TINY_QSA_TEXT_CONFIG,
+        architectures=["Qwen4ExpForCausalLM"],
+        vocab_size=128,
+        num_hidden_layers=2,
+        full_attention_interval=2,
+        moe_intermediate_size=64,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        output_gate_type="sigmoid",
+        hc_lowrank=28,
+    ).save_pretrained(tmp_path)
+    with vllm_runner(
+        str(tmp_path),
+        skip_tokenizer_init=True,
+        load_format="dummy",
+        block_size=48,
+        speculative_config={"method": "ngram", "num_speculative_tokens": 16},
+        enable_prefix_caching=False,
+        additional_config={"gdn_prefill_backend": "triton"},
+        enforce_eager=True,
+        max_model_len=128,
+        max_num_seqs=2,
+        kv_cache_memory_bytes=128 * 1024**2,
+    ) as runner:
+        cache_config = runner.llm.llm_engine.vllm_config.cache_config
+        effective_size = cache_config.effective_attention_block_size
+        assert effective_size is not None and effective_size % 32 == 0
 
 
 @requires_qsa_kernels
@@ -590,16 +626,18 @@ def test_clearing_qsa_key_cache_releases_its_storage() -> None:
 
 @pytest.mark.parametrize(
     ("compress_ratio", "num_spec", "expected"),
-    [(4, 0, 4), (4, 1, 8), (4, 3, 8), (4, 4, 8), (4, 5, 12), (2, 3, 6)],
+    [(4, 0, 4), (4, 1, 8), (4, 3, 8), (4, 4, 8), (4, 5, 16), (2, 3, 8), (3, 2, 8)],
 )
 def test_qsa_ring_capacity_covers_one_speculative_step(
-    compress_ratio: int, num_spec: int, expected: int
+    compress_ratio: int, num_spec: int, expected: int, default_vllm_config: VllmConfig
 ) -> None:
-    """Capacity spans the open group plus one speculative step, in whole groups."""
-    layer_config = _qsa_key_cache(
-        block_size=48, compress_ratio=compress_ratio
-    ).get_kv_cache_config(SimpleNamespace(num_speculative_tokens=num_spec))
-    assert layer_config.spec.block_size == expected
+    """The power-of-two ring covers the open group and every speculative row."""
+    if num_spec:
+        default_vllm_config.speculative_config = SpeculativeConfig(
+            method="ngram", num_speculative_tokens=num_spec
+        )
+    raw = _qsa_key_cache(block_size=48, compress_ratio=compress_ratio)
+    assert raw.get_kv_cache_config(default_vllm_config).spec.block_size == expected
 
 
 def test_qsa_kv_cache_dtype_honors_skip_layers() -> None:
