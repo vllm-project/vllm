@@ -236,11 +236,13 @@ def gdn_decode_mtp_update_triton(
         BV, num_warps = DEFER_SPEC_STATE_BV, 4 if num_requests == 1 else 1
     else:
         # Tile V only while the GPU needs more programs: 32 rows per program while there
-        # are fewer (request, value head) pairs than CUs, 64 up to 4x the CUs, else one
-        # tile per value head (tuned on MI300X and MI350X).
+        # are fewer (request, value head) pairs than CUs, else 64 (tuned on MI300X and
+        # MI350X). Past 4x the CUs, 64 rows on 2 warps (MI355X, 64 requests x 32 value
+        # heads x 4 tokens: 65.7 us vs 69.4 us with one 128-row tile per value head on
+        # 4 warps).
         heads, num_cus = num_requests * HV, num_compute_units(out.device.index)
-        BV = 32 if heads < num_cus else 64 if heads <= 4 * num_cus else V
-        num_warps = 4
+        BV = 32 if heads < num_cus else 64
+        num_warps = 2 if heads > 4 * num_cus else 4
     sum_sq = torch.empty(
         (out.shape[0], HV, V // BV), dtype=torch.float32, device=out.device
     )

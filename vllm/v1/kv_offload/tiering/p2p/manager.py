@@ -431,6 +431,8 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         # at the top of the next ``serve_external_requests`` where the
         # handle is valid.
         self._failed_serve_ctxs: list[ReqContext] = []
+        # Reaped sessions whose queued demands are not reported yet.
+        self._reaped_sessions: list[P2PSession] = []
         # transfer_id → (peer_id, store job_ids, retained_at) for transfers
         # of reaped sessions that may still be writing; see _poll_retained.
         self._retained: dict[int, tuple[str, frozenset[int], float]] = {}
@@ -512,6 +514,8 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         producer's address is what addresses the client-role load to
         cancel; also drops any pending symmetric-P2P lookup state via
         `session.finish_request`.
+        A PD consumer that never fetched sends a terminal empty fetch to
+        release the prefiller's unused stores.
         Prefiller side (`remote_decoder` set): looks up via kv_request_id
         because peer_id is no longer carried on store-time
         kv_transfer_params; if a session has bound the id, finish it. If
@@ -541,7 +545,12 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         if source is not None:
             source_session = self._sessions.get(source.peer_id)
             if source_session is not None:
-                source_session.finish_request(source.kv_request_id)
+                # A submitted PD fetch closes its own round; symmetric
+                # consumers send their terminal via ClientRole.finish.
+                source_session.finish_request(
+                    source.kv_request_id,
+                    notify_peer=not source.do_probe and not source.pd_fetch_submitted,
+                )
 
         if dest_id is not None:
             # Prefiller-side finish: identify the session via kv_request_id.
@@ -787,6 +796,12 @@ class P2PSecondaryTierManager(SecondaryTierManager):
             session.serve_external_requests(parent)
 
     @override
+    def report_demand(self, parent: ParentManager) -> None:
+        for session in (*self._reaped_sessions, *self._sessions.values()):
+            session.report_demand(parent)
+        self._reaped_sessions.clear()
+
+    @override
     def on_schedule_end(self, context: ScheduleEndContext) -> None:
         # Flush any p2p lookups aggregated during this step.
         # One LookupMsg per (peer, kv_request_id) with unsent entries;
@@ -940,6 +955,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
             return
         for pid in dead:
             session = self._sessions.pop(pid)
+            self._reaped_sessions.append(session)
             # Purge any kv_request_id → session entries pointing at this
             # session so subsequent submit_stores fall back to the unbound
             # path (which will time out into failure if no peer rebinds).
@@ -1145,6 +1161,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
             return
         for pid in idle:
             session = self._sessions.pop(pid)
+            self._reaped_sessions.append(session)
             stale_kv_ids = [
                 kid for kid, s in self._kv_to_session.items() if s is session
             ]
@@ -1216,6 +1233,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
             # match that demand and submit transfers immediately.
             for kv_request_id in result.new_fetch_ids:
                 if kv_request_id in result.terminal_fetch_ids:
+                    self._reaped_stores[kv_request_id] = time.monotonic()
                     self._kv_to_session.pop(kv_request_id, None)
                     for batch in self._unbound_stores.pop(kv_request_id, ()):
                         self._finished_jobs.append(
