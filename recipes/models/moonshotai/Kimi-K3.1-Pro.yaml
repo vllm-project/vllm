@@ -720,34 +720,20 @@ presets:
       | c64 | 1 × 2 | 4 | 48 / 16 | 18432 / 80 | .95 / .95 | 8 | Yes |
       | c264 | 2 × 3 | 4 | 48 / 96 | 18432 / 480 | .95 / .95 | 8 | Yes |
 
-      ### 1. Prepare each worker node
+      ### Prerequisites
 
-      Choose the same `POINT` as the builder and a unique deployment name. Fill in the local addresses, NICs and fabric traffic class. This creates the runtime container; no edits to the generated P/D command are needed. Use identical target/draft checkpoints in each node's Hugging Face cache.
+      Use the preset's pinned image/runtime on every P/D and UMBP node, identical target/draft checkpoints, and `vllm-router==0.1.17` for the router. Prepare the environments before running the commands below; container creation and lifecycle are deployment-specific.
 
-      ```bash
-      export POINT=c8 DEPLOYMENT_ID=k31-run1
-      export IMAGE=vllm/vllm-openai-rocm:kimi-k31-278c367@sha256:b600bb42f82e3ce0102eb10a8deb80d83b7f4f300da19e65271b828e1925b6d2
-      export ROUTER_HOST='<router-ip>' PD_WORKER_HOST='<this-worker-ip>'
-      export NCCL_SOCKET_IFNAME='<network-interface>'
-      export GLOO_SOCKET_IFNAME="$NCCL_SOCKET_IFNAME"
-      export NCCL_IB_HCA='<rdma-device-list>' IBDEVICES='<mori-rdma-device-list>'
-      export MORI_RDMA_TC='<fabric-traffic-class>'
-      mkdir -p "/dev/shm/$DEPLOYMENT_ID"
-      docker run -d --name "$DEPLOYMENT_ID" --network host --ipc=host \
-        --device=/dev/kfd --device=/dev/dri --device=/dev/infiniband \
-        --group-add video --security-opt seccomp=unconfined --ulimit memlock=-1 \
-        -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
-        -v "/dev/shm/$DEPLOYMENT_ID:/logs/umbp" \
-        -e POINT -e ROUTER_HOST -e PD_WORKER_HOST \
-        -e NCCL_SOCKET_IFNAME -e GLOO_SOCKET_IFNAME -e NCCL_IB_HCA \
-        -e IBDEVICES -e MORI_RDMA_TC --entrypoint sleep "$IMAGE" infinity
-      ```
+      - Workers and pools need access to all eight GPUs, `/dev/kfd`, `/dev/dri`, `/dev/infiniband`, host networking/IPC, unlimited memlock and a verbs provider compatible with the NIC.
+      - Set `ROUTER_HOST` and each node's `PD_WORKER_HOST`. Export `NCCL_SOCKET_IFNAME`, `GLOO_SOCKET_IFNAME`, `NCCL_IB_HCA`, `IBDEVICES` and `MORI_RDMA_TC` for the local fabric **inside the worker/pool environments**; host exports are not inherited by containers automatically.
+      - For UMBP, make `/logs/umbp` a shared, deployment-isolated directory between the pool and worker on each node, with the same UID. If they use separate containers, bind-mount the same host directory into both.
+      - Allow router ports 8000/36367, worker ports 8001/8002, MoRIIO ports 26000–26007/27000–27007, and, for UMBP, master ports 25190/25191 and pool ports 25200/25300. Use one deployment per port set.
 
-      Use a verbs provider compatible with the host NIC. Allow router ports 8000/36367, worker ports 8001/8002 and MoRIIO ports 26000–26007/27000–27007 between nodes. Use one deployment per port set. The socket directory is used only by UMBP points; their pool and worker run in the same container in separate processes.
+      Start the router, then UMBP if selected, then P/D. Keep the supporting services running while serving.
 
-      ### 2. Start the router
+      ### Router
 
-      On the router host, set `POINT`, `DEPLOYMENT_ID`, `IMAGE` and `ROUTER_HOST` to the same values as above. Start this router instead of the builder's generic Router command. The point selects the policy automatically:
+      In the router environment with `vllm-router==0.1.17` installed, set `POINT` to the selected point (for example, `export POINT=c8`) and `ROUTER_HOST` to the router address. Use this command instead of the builder's generic Router command:
 
       ```bash
       case "$POINT" in
@@ -756,25 +742,21 @@ presets:
         c48|c64|c264) policy=(--policy kv_aware --prefill-policy kv_aware --decode-policy kv_aware --kv-aware-session-affinity-ttl-secs 1) ;;
         *) echo 'Choose c8, c16, c48, c64 or c264'; exit 1 ;;
       esac
-      docker run --rm --name "$DEPLOYMENT_ID-router" --network host \
-        --entrypoint bash "$IMAGE" -c \
-        'pip install vllm-router==0.1.17 && exec vllm-router "$@"' -- \
+      vllm-router \
         --vllm-pd-disaggregation --kv-connector moriio \
         --vllm-discovery-address 0.0.0.0:36367 --host "$ROUTER_HOST" --port 8000 \
         --worker-startup-timeout-secs 7200 "${policy[@]}"
       ```
 
-      Leave this running in its terminal. Workers register through MoRI discovery; no static worker list is needed.
+      Workers register through MoRI discovery; no static worker list is needed.
 
-      ### 3. Start UMBP (c48/c64/c264 only)
+      ### UMBP (c48/c64/c264 only)
 
-      Skip this section for c8/c16. Start one master on the router host, and one pool in each worker container. Allow ports 25190/25191 to the master and 25200/25300 between pools. In another router-host terminal with the same `IMAGE` and `DEPLOYMENT_ID`:
+      Skip this section for c8/c16. Start one master in the prepared runtime on the router host, and one pool on every P/D node:
 
       ```bash
-      docker run --rm --name "$DEPLOYMENT_ID-master" --network host \
-        -e MORI_UMBP_LOG_LEVEL=info -e UMBP_ROUTE_PUT_SELECT_ALGO=random \
-        -e UMBP_ROUTE_PUT_NODE_AFFINITY=none --entrypoint umbp_master \
-        "$IMAGE" 0.0.0.0:25190 25191
+      MORI_UMBP_LOG_LEVEL=info UMBP_ROUTE_PUT_SELECT_ALGO=random \
+        UMBP_ROUTE_PUT_NODE_AFFINITY=none umbp_master 0.0.0.0:25190 25191
       ```
 
       Before allocating pools, prepare THP on each allocated worker host:
@@ -786,13 +768,7 @@ presets:
       echo 1 | sudo tee /proc/sys/vm/compact_memory
       ```
 
-      On each worker host, enter its container:
-
-      ```bash
-      docker exec -it "$DEPLOYMENT_ID" bash
-      ```
-
-      Run the following inside it. Set `UMBP_DRAM_CAPACITY` to bytes that fit available host RAM, allowing for model loading and 2 GiB scratch. The example is 128 GiB; SA used 1,799,000,000,000 bytes per node. `PD_WORKER_HOST` uniquely identifies this node.
+      In each node's pool environment, set `ROUTER_HOST` and `PD_WORKER_HOST` as for its worker. Set `UMBP_DRAM_CAPACITY` to bytes that fit available host RAM, allowing for model loading and 2 GiB scratch. The example is 128 GiB; SA used 1,799,000,000,000 bytes per node. `PD_WORKER_HOST` uniquely identifies this node.
 
       ```bash
       export UMBP_DRAM_CAPACITY=137438953472
@@ -815,17 +791,11 @@ presets:
       umbp_standalone_server
       ```
 
-      Leave this running. Wait for `[StandaloneServer] running on ... backend=configured`, the socket, and the THP coverage log. No hugetlb reservation is needed. NUMA placement follows the host default. Do not enable the builder's single-node UMBP option.
+      Wait for `[StandaloneServer] running on ... backend=configured`, the socket, and the THP coverage log. No hugetlb reservation is needed. NUMA placement follows the host default.
 
-      ### 4. Start P/D
+      ### P/D workers
 
-      In a separate terminal on each worker host, enter the same container:
-
-      ```bash
-      docker exec -it "$DEPLOYMENT_ID" bash
-      ```
-
-      In the builder, select **pip / uv (ROCm)** to display the native commands. **Skip its installation command**: the container already has the pinned runtime. Copy the complete **Prefill** or **Decode** block, including its generated environment exports, into this shell. Do not copy the Docker variant or generic Router block. Repeat on the replica counts in the table.
+      Once the router and any UMBP pools are ready, run the generated **Prefill** or **Decode** block on each node listed in the table. Use **pip / uv (ROCm)** display mode to copy the native command with its environment exports; skip installation when using the prepared runtime. Do not enable the builder's single-node UMBP option.
 
       Check worker `/health`, router `/v1/models`, then send a request through port 8000. For UMBP, reuse `X-Session-ID` across a conversation and check lookup/store activity; health alone does not test KV transfer. Keep the router, master and pools running while serving.
 
