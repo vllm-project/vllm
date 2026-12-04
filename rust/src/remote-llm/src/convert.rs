@@ -5,7 +5,7 @@
 
 use serde_json::Value;
 use uuid::Uuid;
-use vllm_llm::{Error as LlmError, GenerateRequest};
+use vllm_llm::{Error as LlmError, GenerateRequest, Logprobs, PositionLogprobs, TokenLogprob};
 use vllm_proto as pb;
 
 /// Encode an already lowered token request for a remote generation RPC.
@@ -29,6 +29,7 @@ pub(crate) fn to_grpc_request(
                 Value::Object(kwargs.chat_template_kwargs.into_iter().collect()).to_string(),
             )
         });
+    let logprob_token_ids = sampling_params.logprob_token_ids.filter(|ids| !ids.is_empty());
     Ok(pb::GenerateRequest {
         request_id: rpc_request_id.to_string(),
         prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
@@ -43,9 +44,16 @@ pub(crate) fn to_grpc_request(
             seed: sampling_params.seed,
         }),
         decoding: Some(pb::DecodingParameters {
-            presence_penalty: sampling_params.presence_penalty,
-            frequency_penalty: sampling_params.frequency_penalty,
+            presence_penalty: Some(sampling_params.presence_penalty),
+            frequency_penalty: Some(sampling_params.frequency_penalty),
             repetition_penalty: sampling_params.repetition_penalty,
+            repetition_detection: sampling_params.repetition_detection.map(|r| {
+                pb::RepetitionDetectionParams {
+                    max_pattern_size: r.max_pattern_size,
+                    min_pattern_size: r.min_pattern_size,
+                    min_count: r.min_count,
+                }
+            }),
             allowed_token_ids: sampling_params.allowed_token_ids.unwrap_or_default(),
             logit_bias: sampling_params.logit_bias.unwrap_or_default(),
             bad_words_token_ids: sampling_params
@@ -79,7 +87,10 @@ pub(crate) fn to_grpc_request(
             skip_special_tokens,
             output_token_ids: true,
             prompt_token_ids: true,
-            ..Default::default()
+            output_logprobs: sampling_params.logprobs.is_some() || logprob_token_ids.is_some(),
+            output_candidates: candidates_to_proto(sampling_params.logprobs, logprob_token_ids),
+            prompt_logprobs: sampling_params.prompt_logprobs.is_some(),
+            prompt_candidates: candidates_to_proto(sampling_params.prompt_logprobs, None),
         }),
         priority: request.priority,
         session_id: request.session_id,
@@ -99,6 +110,67 @@ pub(crate) fn to_grpc_request(
     })
 }
 
+/// Select the candidates to return besides the sampled or prompt token. Token
+/// IDs take precedence, as the worker derives their count.
+fn candidates_to_proto(
+    count: Option<i32>,
+    token_ids: Option<Vec<u32>>,
+) -> Option<pb::CandidateTokens> {
+    use pb::candidate_tokens::Select;
+
+    let select = match (token_ids, count) {
+        (Some(ids), _) => Select::TokenIds(pb::TokenIds { ids }),
+        (None, None | Some(0)) => return None,
+        (None, Some(-1)) => Select::All(true),
+        (None, Some(count)) => Select::TopN(count as u32),
+    };
+    Some(pb::CandidateTokens {
+        select: Some(select),
+    })
+}
+
+/// Rebuild logprobs from the parallel per-token arrays of a `PromptInfo` or
+/// `SequenceOutput`. `None` when the message carries no logprobs.
+pub(crate) fn logprobs_from_proto(
+    token_ids: &[u32],
+    logprobs: &[f32],
+    ranks: &[u32],
+    candidates: &[pb::CandidateTokenInfo],
+) -> Result<Option<Logprobs>, LlmError> {
+    if logprobs.is_empty() && ranks.is_empty() && candidates.is_empty() {
+        return Ok(None);
+    }
+    let len = token_ids.len();
+    if logprobs.len() != len
+        || ranks.len() != len
+        || !(candidates.is_empty() || candidates.len() == len)
+    {
+        return Err(LlmError::Remote {
+            message: "logprobs, ranks and candidate_tokens must align with token_ids".to_owned(),
+        });
+    }
+    let positions = (0..len)
+        .map(|index| {
+            let token = TokenLogprob {
+                token_id: token_ids[index],
+                logprob: logprobs[index],
+                rank: ranks[index],
+            };
+            let candidates = candidates.get(index).into_iter().flat_map(|info| &info.tokens);
+            PositionLogprobs {
+                entries: std::iter::once(token)
+                    .chain(candidates.map(|candidate| TokenLogprob {
+                        token_id: candidate.id,
+                        logprob: candidate.logprob,
+                        rank: candidate.rank,
+                    }))
+                    .collect(),
+            }
+        })
+        .collect();
+    Ok(Some(Logprobs { positions }))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -107,9 +179,43 @@ mod tests {
     use uuid::Uuid;
     use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
     use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
-    use vllm_llm::{GenerateRequest, StopStrings};
+    use vllm_llm::StopStrings;
+    use vllm_proto::candidate_tokens::Select;
 
-    use super::{pb, to_grpc_request};
+    use super::*;
+
+    #[test]
+    fn logprob_counts_and_token_ids_select_candidates() {
+        for (count, token_ids, expected) in [
+            (None, None, None),
+            (Some(0), None, None),
+            (Some(5), None, Some(Select::TopN(5))),
+            (Some(-1), None, Some(Select::All(true))),
+            (
+                Some(2),
+                Some(vec![7, 9]),
+                Some(Select::TokenIds(pb::TokenIds { ids: vec![7, 9] })),
+            ),
+        ] {
+            let candidates = candidates_to_proto(count, token_ids);
+            assert_eq!(candidates.and_then(|c| c.select), expected);
+        }
+    }
+
+    #[test]
+    fn logprobs_must_align_with_token_ids() {
+        let candidates = [pb::CandidateTokenInfo::default()];
+        assert!(logprobs_from_proto(&[1], &[], &[], &[]).unwrap().is_none());
+        assert!(logprobs_from_proto(&[1], &[-0.5], &[1], &[]).unwrap().is_some());
+        for (logprobs, ranks, candidates) in [
+            (&[-0.5][..], &[1][..], &candidates[..]),
+            (&[-0.5, -0.5], &[1], &[]),
+            (&[-0.5, -0.5], &[1, 1], &candidates),
+            (&[], &[], &candidates),
+        ] {
+            assert!(logprobs_from_proto(&[1, 2], logprobs, ranks, candidates).is_err());
+        }
+    }
 
     /// Stop strings reach the worker with the decode option their matching
     /// depends on, and with text output on, without which the worker does not
