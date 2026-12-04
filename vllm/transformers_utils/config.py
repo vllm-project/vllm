@@ -121,8 +121,8 @@ CONFIG_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
         "num_attention_groups",  # Step3p5
     ),
     "num_experts": (
-        "num_experts",  # Jamba
-        "moe_num_experts",  # Dbrx
+        "num_experts",  # Qwen3-MoE
+        "moe_num_experts",  # ERNIE-4.5
         "n_routed_experts",  # DeepSeek
         "num_local_experts",  # Mixtral
     ),
@@ -179,6 +179,7 @@ class LazyConfigDict(dict):
 
 
 _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
+    alpamayo2_edge="Alpamayo2EdgeConfig",
     alpamayo2_super="Alpamayo2SuperConfig",
     bagel="BagelConfig",
     bailing_moe_v3_vl="BailingMoeV3VLConfig",
@@ -191,6 +192,7 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
     deepseek_vl_v2="DeepseekVLV2Config",
     dory="DoryConfig",
     dots3_note="Dots3NoteConfig",
+    ergo="ErgoConfig",
     k3_dspark="K3DSparkConfig",
     funaudiochat="FunAudioChatConfig",
     hy_v4="HYV4Config",
@@ -216,6 +218,7 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
     lfm3_vl="Lfm3VlConfig",
     nemotron_labs_diffusion="NemotronLabsDiffusionConfig",
     midashenglm="MiDashengLMConfig",
+    minicpm5_moe="MiniCPM5MoEConfig",
     minimax_m3_vl="MiniMaxM3VLConfig",  # Upstream class, hub code uses old schema
     minimax_m3_mtp="MiniMaxM3MTPConfig",
     ming_v3_asr="MingV3ASRConfig",
