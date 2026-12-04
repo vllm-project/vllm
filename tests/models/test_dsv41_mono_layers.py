@@ -547,7 +547,7 @@ def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
     return ((a - b).norm() / b.norm()).item()
 
 
-def _merged_matches_two_launches(vllm_runner, monkeypatch) -> None:
+def _merged_matches_two_launches(vllm_runner, monkeypatch, tp: int = 8) -> None:
     from vllm import SamplingParams
     from vllm.inputs import TokensPrompt
 
@@ -562,10 +562,15 @@ def _merged_matches_two_launches(vllm_runner, monkeypatch) -> None:
     # the pytest process's import, made without it, and skip the patches.
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     g = torch.Generator().manual_seed(0)
-    prompt = torch.randint(1000, 60000, (1000,), generator=g).tolist()
+    # one request, then (TP4 only, which also merges the two-request widths)
+    # two at once: 7 then 14 target rows, 6 then 12 draft rows
+    prompts = [
+        torch.randint(1000, 60000, (n,), generator=g).tolist()
+        for n in (1000, 1300, 1700)
+    ]
     with vllm_runner(
         MODEL,
-        tensor_parallel_size=8,
+        tensor_parallel_size=tp,
         load_format=LOAD_FORMAT,
         hf_overrides={
             "engram_num_embeddings": [32768, 32768],
@@ -591,11 +596,23 @@ def _merged_matches_two_launches(vllm_runner, monkeypatch) -> None:
     ) as runner:
         runner.llm.collective_rpc("compare_merged_replays")
         params = SamplingParams(temperature=0.0, max_tokens=14, ignore_eos=True)
-        runner.llm.generate([TokensPrompt(prompt_token_ids=prompt)], params)
-        ranks = runner.llm.collective_rpc("merged_replays")
-    for r in ranks:
-        assert r["merged"] == [34, 2], r["merged"]
-        assert min(len(r["target"]), len(r["draft"])) >= STEPS, r
+        runner.llm.generate([TokensPrompt(prompt_token_ids=prompts[0])], params)
+        one = runner.llm.collective_rpc("merged_replays")
+        ranks = one
+        if tp == 4:
+            runner.llm.generate(
+                [TokensPrompt(prompt_token_ids=p) for p in prompts[1:]], params
+            )
+            ranks = runner.llm.collective_rpc("merged_replays")
+    # 34 target boundaries and 2 draft ones a merge width: one width at TP8,
+    # two at TP4
+    widths = 2 if tp == 4 else 1
+    for a, r in zip(one, ranks):
+        assert r["merged"] == [34 * widths, 2 * widths], r["merged"]
+        assert min(len(a["target"]), len(a["draft"])) >= STEPS, a
+        if tp == 4:
+            # the two-request steps replayed too
+            assert len(r["target"]) - len(a["target"]) >= STEPS, (a, r)
         assert not any(r["target"] + r["draft"]), r
 
 
@@ -739,9 +756,10 @@ def test_mono_decode_matches_the_model(vllm_runner, monkeypatch, tmp_path, tp, r
             f"rank {rank}: {pooled_flips}/{pooled_keys} flipped, {per_pair}"
         )
 
-    # The K2 + K1 merge is CDNA4 only (`DSV41MonoLayer.merges`).
-    if (tp, rows) == (8, 8) and arch == "cdna4":
-        _merged_matches_two_launches(vllm_runner, monkeypatch)
+    # The K2 + K1 merge is CDNA4 only (`DSV41MonoLayer.merges`), at TP4 and TP8
+    # (`mono_decode.MERGE_WIDTHS`).
+    if (tp, rows) in ((4, 8), (8, 8)) and arch == "cdna4":
+        _merged_matches_two_launches(vllm_runner, monkeypatch, tp)
 
 
 # The largest difference of the chosen token's log-probability between the
