@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use enum_as_inner::EnumAsInner;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_default::DefaultFromSerde;
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use serde_tuple::{Deserialize_tuple, Serialize_tuple};
@@ -15,7 +15,7 @@ use serde_with::serde_as;
 use super::serde_utils::AllowTrailingFields;
 use super::utility::UtilityOutput;
 use crate::error::{Error, Result, ext_value_decode};
-use crate::protocol::logprobs::MaybeWireLogprobs;
+use crate::protocol::logprobs::{MaybeWireLogprobs, WireLogprobs};
 use crate::protocol::sampling_mask::MaybeWireSamplingMask;
 use crate::protocol::stats::{PrefillStats, SchedulerStats};
 use crate::protocol::tensor::WireNdArray;
@@ -92,8 +92,10 @@ pub struct EngineCoreOutput {
     pub request_id: String,
     pub new_token_ids: Vec<u32>,
     /// Decoded sample logprobs for the newly generated positions in this
-    /// output.
-    #[serde(default)]
+    /// output. Not a wire field: the engine sends the outputs' sample logprobs
+    /// batched in `EngineCoreOutputs.packed_logprobs`, which decoding splits
+    /// back into this field and encoding gathers it into.
+    #[serde(skip)]
     pub new_logprobs: Option<MaybeWireLogprobs>,
     /// Decoded prompt logprobs for the scored prompt positions emitted in this
     /// output.
@@ -229,9 +231,6 @@ impl EngineCoreOutput {
     /// Move the large arrays of wire-format fields into the ordered
     /// auxiliary-frame list, the inverse of [`Self::resolve_in_place`].
     fn extract_aux_frames(&mut self, aux_frames: &mut Vec<Bytes>, threshold: usize) {
-        if let Some(value) = &mut self.new_logprobs {
-            value.extract_aux_frames(aux_frames, threshold);
-        }
         if let Some(value) = &mut self.new_prompt_logprobs_tensors {
             value.extract_aux_frames(aux_frames, threshold);
         }
@@ -249,9 +248,6 @@ impl EngineCoreOutput {
     /// Resolve all wire-format fields in-place by looking up aux frames and
     /// decoding raw-view payloads as needed.
     fn resolve_in_place(&mut self, frames: &[Bytes]) -> Result<()> {
-        self.new_logprobs = (self.new_logprobs.take())
-            .map(|value| value.resolve(frames, "new_logprobs"))
-            .transpose()?;
         self.new_prompt_logprobs_tensors = (self.new_prompt_logprobs_tensors.take())
             .map(|value| value.resolve(frames, "new_prompt_logprobs_tensors"))
             .transpose()?;
@@ -306,6 +302,52 @@ struct WireEngineCoreOutputs {
     /// `set_weight_version` utility; `"default"` until set.
     #[serde(default)]
     weight_version: Option<String>,
+    /// The outputs' sample logprobs batched for transport: every output's rows
+    /// concatenated in output order, with each output's first row in
+    /// `cu_num_generated_tokens`. [`Self::resolve`] gives each output its rows
+    /// back as `new_logprobs`, and [`Self::extract`] gathers them.
+    #[serde(default)]
+    packed_logprobs: Option<WireLogprobs>,
+}
+
+impl WireEngineCoreOutputs {
+    /// Resolve the message against its frames into the semantic outputs: each
+    /// output's wire-format fields, and the batched sample logprobs, which go
+    /// back to their outputs as `new_logprobs`. The inverse of
+    /// [`Self::extract`].
+    fn resolve(mut self, frames: &[Bytes]) -> Result<EngineCoreOutputs> {
+        for output in &mut self.outputs {
+            output.resolve_in_place(frames)?;
+        }
+        if let Some(packed) = self.packed_logprobs.take() {
+            let logprobs = packed.scatter(frames, self.outputs.len(), "packed_logprobs")?;
+            for (output, logprobs) in self.outputs.iter_mut().zip(logprobs) {
+                output.new_logprobs = logprobs.map(MaybeWireLogprobs::Direct);
+            }
+        }
+        self.try_into()
+    }
+
+    /// Lower semantic outputs into the wire message and its auxiliary frames:
+    /// the outputs' sample logprobs are gathered into one batch, and arrays of
+    /// at least `threshold` bytes move into the frames. The inverse of
+    /// [`Self::resolve`].
+    fn extract(outputs: EngineCoreOutputs, threshold: usize) -> Result<(Self, Vec<Bytes>)> {
+        let mut wire = Self::from(outputs);
+        let logprobs = wire.outputs.iter_mut().map(|output| output.new_logprobs.take());
+        wire.packed_logprobs = WireLogprobs::gather(logprobs).map_err(|message| Error::Encode {
+            target_type: "EngineCoreOutputs",
+            message: format!("packed_logprobs: {message}"),
+        })?;
+        let mut aux_frames = Vec::new();
+        for output in &mut wire.outputs {
+            output.extract_aux_frames(&mut aux_frames, threshold);
+        }
+        if let Some(packed) = &mut wire.packed_logprobs {
+            packed.extract_aux_frames(&mut aux_frames, threshold);
+        }
+        Ok((wire, aux_frames))
+    }
 }
 
 /// Data-parallel control notifications multiplexed through `EngineCoreOutputs`.
@@ -368,31 +410,6 @@ impl From<UtilityCallOutput> for EngineCoreOutputs {
 impl From<DpControlOutput> for EngineCoreOutputs {
     fn from(output: DpControlOutput) -> Self {
         Self::DpControl(output)
-    }
-}
-
-impl EngineCoreOutputs {
-    /// Move the large arrays of wire-format fields into the ordered
-    /// auxiliary-frame list, the inverse of [`Self::resolve_in_place`].
-    fn extract_aux_frames(&mut self, threshold: usize) -> Vec<Bytes> {
-        let mut aux_frames = Vec::new();
-        if let Self::RequestBatch(batch) = self {
-            for output in &mut batch.outputs {
-                output.extract_aux_frames(&mut aux_frames, threshold);
-            }
-        }
-        aux_frames
-    }
-
-    /// Resolve all wire-format fields in-place by looking up aux frames and
-    /// decoding raw-view payloads as needed.
-    fn resolve_in_place(&mut self, frames: &[Bytes]) -> Result<()> {
-        if let Self::RequestBatch(batch) = self {
-            for output in &mut batch.outputs {
-                output.resolve_in_place(frames)?;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -482,25 +499,19 @@ impl From<EngineCoreOutputs> for WireEngineCoreOutputs {
     }
 }
 
+/// Test-only convenience for scripted engines in tests across crates, which
+/// send one frame with every array inline; not `cfg(test)` because those
+/// crates use it. Clones the batch. An engine encodes by value with
+/// [`EngineCoreOutputs::into_frames`]; there is no `Deserialize`, as decoding
+/// needs the frames ([`EngineCoreOutputs::from_frames`]).
 impl Serialize for EngineCoreOutputs {
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        // Clones the batch; an engine encodes by value with `into_frames`
-        // instead.
-        WireEngineCoreOutputs::from(self.clone()).serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for EngineCoreOutputs {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        WireEngineCoreOutputs::deserialize(deserializer)?
-            .try_into()
-            .map_err(serde::de::Error::custom)
+        let (wire, _) = WireEngineCoreOutputs::extract(self.clone(), usize::MAX)
+            .map_err(serde::ser::Error::custom)?;
+        wire.serialize(serializer)
     }
 }
 
@@ -511,21 +522,17 @@ impl EngineCoreOutputs {
         let first_frame =
             frames.first().ok_or_else(|| ext_value_decode!("missing output frame"))?;
 
-        let mut outputs: Self = decode_msgpack(first_frame.as_ref())?;
-        outputs.resolve_in_place(frames)?;
-        Ok(outputs)
+        decode_msgpack::<WireEngineCoreOutputs>(first_frame.as_ref())?.resolve(frames)
     }
 
     /// Encode into one ordinary or multipart message: the msgpack frame, then
     /// an auxiliary frame for each array of at least `aux_frame_threshold`
     /// bytes, as Python's `MsgpackEncoder` does. The inverse of
     /// [`Self::from_frames`].
-    pub fn into_frames(mut self, aux_frame_threshold: usize) -> Result<Vec<Bytes>> {
-        let aux_frames = self.extract_aux_frames(aux_frame_threshold);
+    pub fn into_frames(self, aux_frame_threshold: usize) -> Result<Vec<Bytes>> {
+        let (wire, aux_frames) = WireEngineCoreOutputs::extract(self, aux_frame_threshold)?;
         let mut frames = Vec::with_capacity(1 + aux_frames.len());
-        frames.push(Bytes::from(encode_msgpack(&WireEngineCoreOutputs::from(
-            self,
-        ))?));
+        frames.push(Bytes::from(encode_msgpack(&wire)?));
         frames.extend(aux_frames);
         Ok(frames)
     }
@@ -782,6 +789,169 @@ mod tests {
                 positions: vec![PositionLogprobs { entries }]
             }
         );
+    }
+
+    #[test]
+    fn engine_core_outputs_unpack_batched_sample_logprobs() {
+        use crate::protocol::logprobs::{Logprobs, PositionLogprobs, TokenLogprob};
+
+        let position = |token_id: u32| PositionLogprobs {
+            entries: vec![
+                TokenLogprob {
+                    token_id,
+                    logprob: -0.5,
+                    rank: 1,
+                },
+                TokenLogprob {
+                    token_id: token_id + 1,
+                    logprob: -1.5,
+                    rank: 1,
+                },
+            ],
+        };
+        let positions: Vec<_> = (0..3).map(|i| position(10 * i)).collect();
+        let packed = |starts: Vec<usize>| WireEngineCoreOutputs {
+            outputs: ["a", "b", "c"]
+                .map(|request_id| EngineCoreOutput {
+                    request_id: request_id.into(),
+                    new_token_ids: vec![1],
+                    ..Default::default()
+                })
+                .into(),
+            packed_logprobs: Some(WireLogprobs {
+                cu_num_generated_tokens: Some(starts),
+                ..WireLogprobs::from_direct(&Logprobs {
+                    positions: positions.clone(),
+                })
+                .unwrap()
+            }),
+            ..Default::default()
+        };
+        let decode = |wire: &WireEngineCoreOutputs| {
+            EngineCoreOutputs::from_frames(&[Bytes::from(encode_msgpack(wire).unwrap())])
+        };
+
+        let decoded = decode(&packed(vec![0, 2, 2])).unwrap();
+        let unpacked: Vec<_> = decoded
+            .as_request_batch()
+            .unwrap()
+            .outputs
+            .iter()
+            .map(|output| output.new_logprobs.as_ref().map(|lp| lp.positions.clone()))
+            .collect();
+        assert_eq!(
+            unpacked,
+            vec![
+                Some(positions[..2].to_vec()),
+                None,
+                Some(positions[2..].to_vec())
+            ]
+        );
+
+        // Start rows that do not split the batched rows across the outputs fail.
+        for starts in [vec![1, 2, 2], vec![0, 2, 1], vec![0, 2, 4], vec![0, 2]] {
+            assert!(decode(&packed(starts)).is_err());
+        }
+    }
+
+    #[test]
+    fn engine_core_outputs_pack_sample_logprobs_on_encode() {
+        use crate::protocol::logprobs::{Logprobs, PositionLogprobs, TokenLogprob};
+
+        let logprobs = |token_ids: &[u32], width: u32| Logprobs {
+            positions: token_ids
+                .iter()
+                .map(|&token_id| PositionLogprobs {
+                    entries: (0..width)
+                        .map(|i| TokenLogprob {
+                            token_id: token_id + i,
+                            logprob: -(i as f32),
+                            rank: if i == 0 { 2 } else { i },
+                        })
+                        .collect(),
+                })
+                .collect(),
+        };
+        let batch = |widths: [u32; 2]| {
+            EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                outputs: [
+                    ("a", Some(logprobs(&[10, 20], widths[0]))),
+                    ("b", None),
+                    ("c", Some(logprobs(&[30], widths[1]))),
+                ]
+                .map(|(request_id, new_logprobs)| EngineCoreOutput {
+                    request_id: request_id.into(),
+                    new_token_ids: vec![1],
+                    new_logprobs: new_logprobs.map(MaybeWireLogprobs::Direct),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+        };
+
+        let sent = batch([3, 3]);
+        for threshold in [1, usize::MAX] {
+            let frames = sent.clone().into_frames(threshold).unwrap();
+            assert_eq!(EngineCoreOutputs::from_frames(&frames).unwrap(), sent);
+        }
+        // Every output's rows go in one batch, so they must have the same width.
+        assert!(batch([3, 2]).into_frames(usize::MAX).is_err());
+
+        // An engine hands over row slices of its step's arrays, in their own
+        // dtypes (int32 here, as NumPy has them): they are packed as bytes, and
+        // decode to the same logprobs.
+        let step = logprobs(&[10, 20, 30], 3);
+        let entries = || step.positions.iter().flat_map(|position| &position.entries);
+        let step_token_ids = WireNdArray::from_i32(
+            vec![3, 3],
+            entries().map(|entry| entry.token_id as i32).collect(),
+        )
+        .unwrap();
+        let step_logprobs =
+            WireNdArray::from_f32(vec![3, 3], entries().map(|entry| entry.logprob).collect())
+                .unwrap();
+        let step_ranks = WireNdArray::from_i32(
+            vec![3],
+            step.positions.iter().map(|position| position.entries[0].rank as i32).collect(),
+        )
+        .unwrap();
+        let rows = |array: &WireNdArray, start: usize, end: usize| {
+            let data = array.data.as_raw_view().unwrap();
+            let row_bytes = data.len() / array.shape[0];
+            let mut shape = array.shape.clone();
+            shape[0] = end - start;
+            WireNdArray::from_raw_bytes(
+                array.dtype,
+                shape,
+                data.slice(start * row_bytes..end * row_bytes),
+            )
+        };
+        let engine_batch = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            outputs: [("a", Some((0, 2))), ("b", None), ("c", Some((2, 3)))]
+                .map(|(request_id, step_rows)| EngineCoreOutput {
+                    request_id: request_id.into(),
+                    new_token_ids: vec![1],
+                    new_logprobs: step_rows.map(|(start, end)| {
+                        MaybeWireLogprobs::Wire(Box::new(WireLogprobs {
+                            logprob_token_ids: rows(&step_token_ids, start, end),
+                            logprobs: rows(&step_logprobs, start, end),
+                            token_ranks: rows(&step_ranks, start, end),
+                            cu_num_generated_tokens: None,
+                            cu_num_generated_tokens_tensor: None,
+                        }))
+                    }),
+                    ..Default::default()
+                })
+                .into(),
+            ..Default::default()
+        });
+        let frames = engine_batch.into_frames(usize::MAX).unwrap();
+        let wire: WireEngineCoreOutputs = decode_msgpack(&frames[0]).unwrap();
+        let packed = wire.packed_logprobs.unwrap();
+        assert_eq!(packed.logprob_token_ids.dtype, step_token_ids.dtype);
+        assert_eq!(packed.token_ranks.dtype, step_ranks.dtype);
+        assert_eq!(EngineCoreOutputs::from_frames(&frames).unwrap(), sent);
     }
 
     #[test]
