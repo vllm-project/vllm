@@ -558,8 +558,8 @@ class Qwen4ExpQSAImpl(
         metadata = cast(Qwen4ExpQSAHiSparseMetadata, attn_metadata)
         cache = group.cache(0)
         num_decode_tokens = metadata.num_decode_tokens
-        if cache.all_context_pages_resident and num_decode_tokens < num_tokens:
-            # The kernel resolves logical indices against the resident view.
+        if cache.all_context_pages_on_device and num_decode_tokens < num_tokens:
+            # The kernel resolves logical indices against the device view.
             state_indices = cache.runtime.request_state_indices
             assert cache.view is not None and cache.block_table is not None
             assert state_indices is not None
@@ -1010,10 +1010,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         if self.index_group is not None:
             self.index_group.prepare_for_batch(0, main_metadata)
-            resident, slot_mapping, _ = self.index_group.cache(0).write_target(
+            device_view, slot_mapping, _ = self.index_group.cache(0).write_target(
                 num_tokens, slot_mapping.shape[0]
             )
-            main_kv_cache = self.impl.kv_view(resident)
+            main_kv_cache = self.impl.kv_view(device_view)
         selected, main_outputs = self.indexer(
             projected_qk,
             positions,
