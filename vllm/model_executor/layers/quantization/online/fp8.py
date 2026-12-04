@@ -27,6 +27,9 @@ from vllm.model_executor.kernels.linear.scaled_mm import (
 from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
     CutlassFp8BlockScaledMMKernel,
 )
+from vllm.model_executor.kernels.linear.scaled_mm.flashinfer import (
+    FlashInferTrtllmFp8BlockScaledDynamicKernel,
+)
 from vllm.model_executor.kernels.linear.scaled_mm.humming import (
     HummingFP8ScaledMMLinearKernel,
 )
@@ -335,7 +338,11 @@ class Fp8PerBlockOnlineLinearMethod(OnlineLinearBase):
     @property
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
         return self.requantization_source is None and isinstance(
-            getattr(self, "fp8_linear", None), CutlassFp8BlockScaledMMKernel
+            getattr(self, "fp8_linear", None),
+            (
+                CutlassFp8BlockScaledMMKernel,
+                FlashInferTrtllmFp8BlockScaledDynamicKernel,
+            ),
         )
 
     def create_weights(
