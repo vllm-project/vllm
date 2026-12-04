@@ -57,6 +57,7 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -466,6 +467,79 @@ def test_local_descriptors_follow_each_region_pool_capacity():
     # a range listed twice shares its descs.
     assert descs.tolist() == [[100, 16, 0, 16, 2], [1000, 16, 0, 16, 3]]
     assert starts == {(0, 0, 16, 1): 0, (1, 0, 16, 1): 2}
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("layout", [KVCacheLayout.BLHNC, KVCacheLayout.LBHNC])
+def test_private_pool_regions_hold_their_pools_blocks(layout):
+    """A drafter group in its own pool (--draft-kv-pool) registers regions over
+    the pool's part of the backing, each with the pool's block count, so its
+    block IDs address its own blocks."""
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    block_size, num_blocks, num_pool_blocks = 16, 6, 3
+    spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.uint8
+    )
+    page = spec.page_size_bytes
+    shared_bytes = 2 * page * num_blocks
+    size = shared_bytes + 2 * page * num_pool_blocks
+    block_outer = layout.is_block_outermost
+    kv_cache_config = KVCacheConfig(
+        num_blocks,
+        [
+            KVCacheTensor(
+                size=size,
+                layers=["target.0", "target.1"],
+                layer_stride=page if block_outer else page * num_blocks,
+                block_stride=2 * page if block_outer else page,
+            ),
+            KVCacheTensor(
+                size=size,
+                layers=["draft.0", "draft.1"],
+                layer_stride=page if block_outer else page * num_pool_blocks,
+                block_stride=2 * page if block_outer else page,
+                offset=shared_bytes,
+                pool_id=1,
+            ),
+        ],
+        [
+            make_kv_cache_group(["target.0", "target.1"], spec),
+            make_kv_cache_group(
+                ["draft.0", "draft.1"],
+                spec,
+                manager_config=DFlashSlidingWindowManager.config(sliding_window=32),
+                pool_id=1,
+            ),
+        ],
+        pool_num_blocks={1: num_pool_blocks},
+    )
+    caches = allocate_kv_cache(kv_cache_config, torch.device("cpu"), layout)
+    config = create_vllm_config(block_size=block_size)
+    config.cache_config.kv_cache_layout = layout.name
+    worker = _real_model_worker("consumer", config, kv_cache_config, caches)
+
+    base = caches["target.0"].data_ptr()
+    regions = {
+        names[0]: (addr - base, count)
+        for names, addr, count in zip(
+            worker.region_members,
+            worker.kv_caches_base_addr[worker.engine_id][0],
+            worker.region_num_blocks,
+        )
+    }
+    assert regions == {
+        "target.0": (0, num_blocks),
+        "target.1": (page if block_outer else page * num_blocks, num_blocks),
+        "draft.0": (shared_bytes, num_pool_blocks),
+        "draft.1": (
+            shared_bytes + (page if block_outer else page * num_pool_blocks),
+            num_pool_blocks,
+        ),
+    }
+    # Every descriptor stays inside the backing.
+    descs = _region_blocks(worker)
+    assert (descs[:, 0] + descs[:, 1] <= base + size).all()
 
 
 def _register_overlaid_mla_worker(

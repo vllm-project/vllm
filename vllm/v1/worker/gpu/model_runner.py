@@ -876,6 +876,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.kv_caches = [
             cache for cache in kv_caches_dict.values() if cache.device == self.device
         ]
+        self.set_kv_caches_by_pool(kv_caches_dict)
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
 
         if is_profiling:
@@ -892,11 +893,35 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     )
                 self.aux_output_connector.initialize_output_storage(kv_cache_config)
 
+    def set_kv_caches_by_pool(self, kv_caches_by_layer: dict[str, Any]) -> None:
+        """Group the device KV caches by private pool for block copies; called
+        again when an extensible KV cache remaps the shared pool's views.
+        Without private pools, block copies use the current `kv_caches`."""
+        self.kv_caches_by_pool: dict[int, list[torch.Tensor]] = {}
+        if not self.kv_cache_config.pool_num_blocks:
+            return
+        pool_of_layer = {
+            layer_name: group.pool_id
+            for group in self.kv_cache_config.kv_cache_groups
+            for layer_name in group.layer_names
+        }
+        for layer_name, cache in kv_caches_by_layer.items():
+            if cache.device == self.device:
+                pool_id = pool_of_layer.get(layer_name, 0)
+                self.kv_caches_by_pool.setdefault(pool_id, []).append(cache)
+
     def _init_kv_zero_meta(self) -> None:
         """Build KV-block zeroing metadata; invoked from gpu_worker."""
+        kv_cache_groups = self.kv_cache_config.kv_cache_groups
         self.kv_block_zeroer = KVBlockZeroer(
             self.device,
-            attn_groups_iter=(g for groups in self.attn_groups for g in groups),
+            # Private pools hold one precision and no Mamba state.
+            attn_groups_iter=(
+                g
+                for groups in self.attn_groups
+                for g in groups
+                if not kv_cache_groups[g.kv_cache_group_id].pool_id
+            ),
             kernel_block_sizes=self.kernel_block_sizes,
             static_forward_context=self.compilation_config.static_forward_context,
             num_blocks=self.kv_cache_config.num_blocks,
@@ -1400,11 +1425,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Apply copy-on-write block copies for partial prefix-cache hits, after
         # zeroing new blocks and before the forward pass reads them.
         if scheduler_output.kv_cache_block_copies:
-            copy_kv_cache_blocks_inplace(
-                self.kv_caches,
-                self.kv_cache_config.num_blocks,
-                scheduler_output.kv_cache_block_copies,
-            )
+            kv_caches_by_pool = self.kv_caches_by_pool or {0: self.kv_caches}
+            for pool_id, kv_caches in kv_caches_by_pool.items():
+                if not pool_id:
+                    kv_caches = [*kv_caches, *self.replayssm_block_copy_tensors]
+                copy_kv_cache_blocks_inplace(
+                    kv_caches,
+                    self.kv_cache_config.num_blocks_of_pool(pool_id),
+                    scheduler_output.kv_cache_block_copies,
+                    pool_id,
+                )
 
     def gather_batch_req_state(
         self, scheduler_output: SchedulerOutput, dummy_run: bool
@@ -2031,10 +2061,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     input_batch, valid_dummy_state_slots
                 )
                 if context_len:
-                    if self.extensible_kv_cache is not None:
-                        num_blocks = self.extensible_kv_cache.num_committed_blocks
-                    else:
-                        num_blocks = self.kv_cache_config.num_blocks
+                    # An extensible cache addresses its committed shared
+                    # blocks; private pools are allocated in full.
+                    num_blocks = [
+                        self.extensible_kv_cache.num_committed_blocks
+                        if self.extensible_kv_cache is not None and not group.pool_id
+                        else self.kv_cache_config.num_blocks_of_group(group_id)
+                        for group_id, group in enumerate(
+                            self.kv_cache_config.kv_cache_groups
+                        )
+                    ]
                     set_dummy_context(
                         input_batch,
                         self.block_tables,
@@ -2582,6 +2618,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_caches.clear()
         if hasattr(self, "kv_caches_by_layer"):
             self.kv_caches_by_layer.clear()
+        if hasattr(self, "kv_caches_by_pool"):
+            self.kv_caches_by_pool.clear()
         if hasattr(self, "attn_groups"):
             self.attn_groups.clear()
         if hasattr(self, "kv_cache_config"):

@@ -1021,6 +1021,10 @@ class NixlBaseConnectorWorker:
         self.enforce_compat_hash = self.kv_transfer_config.get_from_extra_config(
             "enforce_handshake_compat", True
         )
+        if kv_cache_config.pool_num_blocks and self.use_host_buffer:
+            raise NotImplementedError(
+                "NIXL with --draft-kv-pool does not support a host transfer buffer."
+            )
 
     def _sync_block_size_with_kernel(self) -> None:
         backends, specs, layer_names = get_current_attn_backends_and_specs(
@@ -1466,7 +1470,7 @@ class NixlBaseConnectorWorker:
         config = self.kv_cache_config
         group_num_blocks = [
             (config.hisparse_host_num_blocks if group.host_resident else 0)
-            or config.num_blocks
+            or config.num_blocks_of_pool(group.pool_id)
             for group in config.transfer_groups
         ]
         physical_blocks_per_group = [1] * len(group_num_blocks)
