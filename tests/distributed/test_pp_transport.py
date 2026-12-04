@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The copy-engine PP transport (CUDA copy engines, or SDMA engines on ROCm
 gfx950) carries every step's tensors intact through a PP chain (one per TP
-rank), with varying sizes and stages that take turns lagging behind, and every
-rank makes the same transport choice when one rank cannot set it up.
+rank), with varying sizes and stages that take turns lagging behind, the last
+stage's broadcast reaches every other stage intact (CUDA), and every rank makes
+the same transport choice when one rank cannot set it up.
 
 Every scenario runs on one shared set of Ray workers (one per GPU): a worker
 keeps its vLLM import and CUDA context across scenarios and only
@@ -46,6 +47,7 @@ from ..utils import (
 
 MAX_ROWS, WIDTH, STEPS = 4096, 1024, 40
 KEYS = ("hidden_states", "residual")
+BROADCASTS = {"tokens": {"tokens": (torch.int64, MAX_ROWS)}}
 
 
 def _rows(step: int) -> int:
@@ -85,9 +87,10 @@ class PPTransportWorker:
     ) -> None:
         """Every step's tensors flow through the chain with varying row
         counts and stages that take turns lagging; the last stage checks
-        every step's values. With TP > 1, each TP rank's chain carries its
-        own values, so crossed chains would show. `fabric` makes the chain
-        look multi-node, so it shares buffers through FABRIC handles."""
+        every step's values, and the others the last stage's broadcast. With
+        TP > 1, each TP rank's chain carries its own values, so crossed chains
+        would show. `fabric` makes the chain look multi-node, so it shares
+        buffers through FABRIC handles."""
         if self.rank >= pp_size * tp_size:
             return
         pp_group = self._init(pp_size, port, tp_size)
@@ -110,7 +113,11 @@ class PPTransportWorker:
                     k: torch.zeros(MAX_ROWS, WIDTH, dtype=torch.bfloat16, device="cuda")
                     for k in KEYS
                 }
-            transport = CopyEngineTransport(_config(tp_size), pp_group, persistent)
+            transport = CopyEngineTransport(
+                _config(tp_size), pp_group, persistent, BROADCASTS
+            )
+            # ROCm's SDMA transport carries no broadcasts.
+            broadcast = transport.broadcasts.get("tokens")
 
             lag = torch.randn(4096, 4096, device="cuda")
             for step in range(STEPS):
@@ -120,6 +127,15 @@ class PPTransportWorker:
                 if (step % 2 == 0) if not last else (step % 7 == 3):
                     for _ in range(20):
                         lag @ lag
+                if broadcast is not None:
+                    tokens = torch.full(
+                        (_rows(step),), base + step, dtype=torch.int64, device="cuda"
+                    )
+                    if last:
+                        broadcast.send({"tokens": tokens})
+                    else:
+                        got = broadcast.recv({"tokens": (_rows(step),)})["tokens"]
+                        assert torch.equal(got, tokens), step
                 if first:
                     h = torch.full(
                         (_rows(step), WIDTH),
