@@ -52,6 +52,22 @@ pub(super) fn validate_request(request: &CompletionRequest) -> Result<(), ApiErr
         }
     }
 
+    reject_unsupported_fields(request)?;
+
+    Ok(())
+}
+
+/// Reject request fields that are accepted for deserialization but not yet
+/// implemented in the Rust frontend.
+fn reject_unsupported_fields(request: &CompletionRequest) -> Result<(), ApiError> {
+    // Python's prompt-presence validator treats an empty `prompt_embeds` list
+    // like an absent one; lowering ignores it.
+    if (request.prompt_embeds.as_ref())
+        .is_some_and(|embeds| !matches!(embeds, Value::Array(embeds) if embeds.is_empty()))
+    {
+        bail_invalid_request!(param = "prompt_embeds", "prompt_embeds is not supported.");
+    }
+
     validate_beam_search(
         request.use_beam_search,
         request.length_penalty,
@@ -85,22 +101,6 @@ pub(super) fn validate_request(request: &CompletionRequest) -> Result<(), ApiErr
                 "max_tokens=0 is not supported with beam search."
             );
         }
-    }
-
-    reject_unsupported_fields(request)?;
-
-    Ok(())
-}
-
-/// Reject request fields that are accepted for deserialization but not yet
-/// implemented in the Rust frontend.
-fn reject_unsupported_fields(request: &CompletionRequest) -> Result<(), ApiError> {
-    // Python's prompt-presence validator treats an empty `prompt_embeds` list
-    // like an absent one; lowering ignores it.
-    if (request.prompt_embeds.as_ref())
-        .is_some_and(|embeds| !matches!(embeds, Value::Array(embeds) if embeds.is_empty()))
-    {
-        bail_invalid_request!(param = "prompt_embeds", "prompt_embeds is not supported.");
     }
 
     Ok(())

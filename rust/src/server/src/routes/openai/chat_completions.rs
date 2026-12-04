@@ -14,7 +14,7 @@ use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use futures::{StreamExt as _, future};
+use futures::{StreamExt as _, TryStreamExt as _, future};
 use serde_json::Value;
 use thiserror_ext::AsReport as _;
 use tracing::{debug, error, info};
@@ -25,9 +25,9 @@ use vllm_chat::{
 };
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::WeightVersionSpan;
-use vllm_text::{BeamSearchParams, DecodedLogprobs};
+use vllm_text::DecodedLogprobs;
 
-use self::convert::{PreparedRequest, ResponseOptions, prepare_chat_request};
+use self::convert::{ResponseOptions, prepare_chat_request};
 pub(crate) use self::types::ChatCompletionRequest;
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, bail_server_error, chat_request_error, engine_error};
@@ -102,21 +102,27 @@ pub async fn chat_completions(
     // Like Python, report reasoning-token details only when a reasoning parser
     // is configured to count them.
     let count_reasoning_tokens = state.chat.reasoning_parser_name().is_some();
-    if let Some(params) = prepared.beam_search {
-        let response =
-            beam_search_chat_completion(&state, prepared, params, created, count_reasoning_tokens)
-                .instrument(request_span)
-                .await?;
-        return Ok(Json(response).into_response());
-    }
-
-    let n = prepared.n;
-    let chat_streams = state
-        .chat
-        .chat_n(prepared.chat_request, n)
-        .instrument(request_span.clone())
-        .await
-        .map_err(|error| chat_request_error("failed to submit chat request", error))?;
+    let beam_search = prepared.beam_search;
+    let chat_streams = match beam_search {
+        // The search finishes before the response starts, so a stream sends
+        // each beam whole, as Python's does.
+        Some(params) => {
+            let beams = (state.chat.beam_search(prepared.chat_request, params))
+                .instrument(request_span.clone())
+                .await
+                .map_err(|error| chat_request_error("failed to run beam search", error))?;
+            if beams.is_empty() {
+                bail_server_error!("beam search returned no beams");
+            }
+            beams
+        }
+        None => state
+            .chat
+            .chat_n(prepared.chat_request, prepared.n)
+            .instrument(request_span.clone())
+            .await
+            .map_err(|error| chat_request_error("failed to submit chat request", error))?,
+    };
 
     if stream {
         let chunk_streams = chat_streams
@@ -136,8 +142,14 @@ pub async fn chat_completions(
                 )
             })
             .collect();
-        let sse_stream =
-            openai_sse_stream(merge_choice_chunk_streams(chunk_streams)).instrument(request_span);
+        // A search spans many engine requests; Python reports no metrics either.
+        let chunks = merge_choice_chunk_streams(chunk_streams).map_ok(move |mut chunk| {
+            if beam_search.is_some() {
+                chunk.clear_metrics();
+            }
+            chunk
+        });
+        let sse_stream = openai_sse_stream(chunks).instrument(request_span);
 
         Ok(sse_response(
             sse_stream,
@@ -158,7 +170,11 @@ pub async fn chat_completions(
         }))
         .instrument(request_span.clone())
         .await?;
-        Ok(Json(merge_choice_responses(responses)).into_response())
+        let mut merged = merge_choice_responses(responses);
+        if beam_search.is_some() {
+            merged.metrics = None;
+        }
+        Ok(Json(merged).into_response())
     }
 }
 
@@ -197,38 +213,6 @@ impl ChoiceChunk for ChatCompletionStreamResponse {
     fn clear_metrics(&mut self) {
         self.metrics = None;
     }
-}
-
-async fn beam_search_chat_completion(
-    state: &AppState,
-    prepared: PreparedRequest,
-    params: BeamSearchParams,
-    created: u64,
-    count_reasoning_tokens: bool,
-) -> Result<ChatCompletionResponse, ApiError> {
-    let beams = (state.chat.beam_search(prepared.chat_request, params))
-        .await
-        .map_err(|error| chat_request_error("failed to run beam search", error))?;
-    if beams.is_empty() {
-        bail_server_error!("beam search returned no beams");
-    }
-    let responses = future::try_join_all(beams.into_iter().map(|beam| {
-        collect_chat_completion(
-            beam,
-            prepared.request_id.clone(),
-            prepared.response_model.clone(),
-            created,
-            state.system_fingerprint.clone(),
-            state.api_server_options,
-            count_reasoning_tokens,
-            prepared.options.clone(),
-        )
-    }))
-    .await?;
-    let mut merged = merge_choice_responses(responses);
-    // A search spans many engine requests; Python reports no metrics either.
-    merged.metrics = None;
-    Ok(merged)
 }
 
 async fn collect_chat_completion(

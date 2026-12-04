@@ -46,6 +46,7 @@ pub use weight_versions::{WeightVersionSpan, WeightVersions};
 use crate::admission::{Admission, AdmissionGuard};
 use crate::inflight::InflightRequests;
 use crate::log_stats::StatsLogger;
+use crate::request::PreparedGenerateRequest;
 use crate::request_metrics::{
     ParallelSamplingStats, RequestMetricHandles, RequestMetricsTracker,
     resolve_request_metric_handles,
@@ -127,6 +128,28 @@ pub trait Llm: Any + Send + Sync {
         request: GenerateRequest,
         n: NonZeroU32,
     ) -> Result<Vec<BoxGenerateOutputStream>>;
+
+    /// Submit one tokenized request once per prompt in `prompts`, with its
+    /// other fields, returning one output stream per prompt in order. As with
+    /// [`Self::generate_n`], an abort by the request's external ID reaches
+    /// every one.
+    ///
+    /// The default submits each prompt as a request with that external ID.
+    async fn generate_prompts(
+        &self,
+        request: GenerateRequest,
+        prompts: Vec<Vec<u32>>,
+    ) -> Result<Vec<BoxGenerateOutputStream>> {
+        let mut streams = Vec::with_capacity(prompts.len());
+        for prompt_token_ids in prompts {
+            let request = GenerateRequest {
+                prompt_token_ids,
+                ..request.clone()
+            };
+            streams.push(self.generate(request).await?);
+        }
+        Ok(streams)
+    }
 
     /// Abort in-flight requests by their external (user-supplied) request ids.
     /// An empty slice aborts every in-flight request.
@@ -305,22 +328,10 @@ impl EngineCoreLlm {
     /// <https://github.com/vllm-project/vllm/blob/913fccd11847f5b4d4769e3a69c8925f955bc29e/vllm/v1/engine/parallel_sampling.py#L56-L96>
     pub async fn generate_n(
         &self,
-        mut req: GenerateRequest,
+        req: GenerateRequest,
         n: NonZeroU32,
     ) -> Result<Vec<GenerateOutputStream>> {
-        self.check_prompt_logprobs_supported(&req.sampling_params)?;
-        self.check_mm_embeds_fit(req.mm_features.as_ref())?;
-
-        // Clamp the request's stream interval to the frontend-level one, like
-        // Python. Engine-core ignores it; the client batches deliveries by it.
-        let stream_interval = (req.sampling_params.stream_interval)
-            .map_or(self.stream_interval, |interval| {
-                interval.max(self.stream_interval)
-            });
-        req.sampling_params.stream_interval =
-            (stream_interval > NonZeroU32::MIN).then_some(stream_interval);
-
-        let prepared = req.prepare(self.randomize_request_id)?;
+        let prepared = self.prepare(req, self.randomize_request_id)?;
         let remote_prefill_cached_tokens = prepared.remote_prefill_cached_tokens();
         let prompt_token_ids = prepared.prompt_token_ids;
         let engine_request = prepared.engine_request;
@@ -366,6 +377,68 @@ impl EngineCoreLlm {
             );
         }
         Ok(streams)
+    }
+
+    /// Submit one request once per prompt in `prompts`, with its other fields,
+    /// returning one output stream per prompt in order.
+    ///
+    /// As with [`Self::generate_n`], child `i` gets the internal ID
+    /// `{i}_{request_id}` and keeps the caller's external ID, so an abort by
+    /// that ID reaches every child. Beam search extends its beams this way, a
+    /// call per step, so the internal IDs are randomized even when request IDs
+    /// are not: a step's children must not reuse the previous step's IDs.
+    pub async fn generate_prompts(
+        &self,
+        req: GenerateRequest,
+        prompts: Vec<Vec<u32>>,
+    ) -> Result<Vec<GenerateOutputStream>> {
+        let prepared = self.prepare(req, true)?;
+        let remote_prefill_cached_tokens = prepared.remote_prefill_cached_tokens();
+        let engine_request = prepared.engine_request;
+        let longest = prompts.iter().map(Vec::len).max().unwrap_or(0);
+        // An unsubmitted child's guard drops with the error, freeing its slot.
+        let mut admissions =
+            (self.admission).admit(prompts.len() as u32, longest as u64)?.into_iter();
+        let mut streams = Vec::with_capacity(prompts.len());
+        for (index, prompt) in prompts.into_iter().enumerate() {
+            let prompt_token_ids: Arc<[u32]> = prompt.as_slice().into();
+            let mut child = engine_request.clone();
+            child.request_id = format!("{index}_{}", engine_request.request_id);
+            child.prompt_token_ids = Some(prompt.into());
+            // A failed submission drops the earlier streams, which aborts them.
+            streams.push(
+                self.submit(
+                    child,
+                    &prompt_token_ids,
+                    remote_prefill_cached_tokens,
+                    None,
+                    admissions.next().expect("one admission per prompt"),
+                )
+                .await?,
+            );
+        }
+        Ok(streams)
+    }
+
+    /// Check one request and lower it to an engine request.
+    fn prepare(
+        &self,
+        mut req: GenerateRequest,
+        randomize_request_id: bool,
+    ) -> Result<PreparedGenerateRequest> {
+        self.check_prompt_logprobs_supported(&req.sampling_params)?;
+        self.check_mm_embeds_fit(req.mm_features.as_ref())?;
+
+        // Clamp the request's stream interval to the frontend-level one, like
+        // Python. Engine-core ignores it; the client batches deliveries by it.
+        let stream_interval = (req.sampling_params.stream_interval)
+            .map_or(self.stream_interval, |interval| {
+                interval.max(self.stream_interval)
+            });
+        req.sampling_params.stream_interval =
+            (stream_interval > NonZeroU32::MIN).then_some(stream_interval);
+
+        req.prepare(randomize_request_id)
     }
 
     /// Submit one prepared engine request and track it until its stream drops.
@@ -468,6 +541,15 @@ impl Llm for EngineCoreLlm {
         n: NonZeroU32,
     ) -> Result<Vec<BoxGenerateOutputStream>> {
         let streams = EngineCoreLlm::generate_n(self, request, n).await?;
+        Ok(streams.into_iter().map(|stream| stream.boxed()).collect())
+    }
+
+    async fn generate_prompts(
+        &self,
+        request: GenerateRequest,
+        prompts: Vec<Vec<u32>>,
+    ) -> Result<Vec<BoxGenerateOutputStream>> {
+        let streams = EngineCoreLlm::generate_prompts(self, request, prompts).await?;
         Ok(streams.into_iter().map(|stream| stream.boxed()).collect())
     }
 

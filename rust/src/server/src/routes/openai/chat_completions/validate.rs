@@ -42,6 +42,14 @@ pub(super) fn validate_request(request: &ChatCompletionRequest) -> Result<(), Ap
         );
     }
 
+    reject_unsupported_fields(request)?;
+
+    Ok(())
+}
+
+/// Reject request fields that are accepted for deserialization but not yet
+/// implemented in the Rust frontend.
+fn reject_unsupported_fields(request: &ChatCompletionRequest) -> Result<(), ApiError> {
     validate_beam_search(
         request.use_beam_search,
         request.length_penalty,
@@ -55,22 +63,6 @@ pub(super) fn validate_request(request: &ChatCompletionRequest) -> Result<(), Ap
             ),
         ],
     )?;
-    // TODO: Python streams the final beams once the search finishes.
-    if request.use_beam_search && request.stream {
-        bail_invalid_request!(
-            param = "stream",
-            "Streaming is not supported with beam search."
-        );
-    }
-
-    reject_unsupported_fields(request)?;
-
-    Ok(())
-}
-
-/// Reject request fields that are accepted for deserialization but not yet
-/// implemented in the Rust frontend.
-fn reject_unsupported_fields(request: &ChatCompletionRequest) -> Result<(), ApiError> {
     if request.media_io_kwargs.is_some() {
         bail_invalid_request!(
             param = "media_io_kwargs",

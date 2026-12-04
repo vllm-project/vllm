@@ -245,7 +245,6 @@ async fn beam_search_completion(
             let request_id = prepared.request_id.clone();
             let response_model = prepared.response_model.clone();
             let options = prepared.options.clone();
-            let tokenizer = state.chat.text().tokenizer();
             async move {
                 let (_, beams) = (state.chat.text().beam_search(text_request, params))
                     .await
@@ -253,6 +252,7 @@ async fn beam_search_completion(
                 if beams.is_empty() {
                     bail_server_error!("beam search returned no beams");
                 }
+                let tokenizer = state.chat.text().tokenizer();
                 future::try_join_all(beams.into_iter().map(|beam| {
                     collect_completion(
                         beam,
