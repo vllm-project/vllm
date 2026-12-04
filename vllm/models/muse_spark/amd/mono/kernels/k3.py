@@ -98,6 +98,7 @@ from .dev import (
     permlane_swap,
     popcount,
     readlane,
+    reduce_scatter_all,
     rsrc,
     st_if,
     traced,
@@ -751,6 +752,21 @@ def build(key: Build):
         pad: fx.Array[fx.Int64, TL_POINTS, 16]
 
     UNR = S == 8  # gate_up / down task loops as a ring (unroll 3, fixed slots)
+
+    @traced
+    def tok_sums(vals, tok, lane, wave):
+        """The wave sums of S per-lane token partials -> tok[wave][t] (bitwise). At 8 rows
+        one reduce-scatter; at 16 the 16 live values a lane cost more than the butterflies."""
+        if const_expr(S == 8):
+            rsv, rtok, rlow = reduce_scatter_all(vals, S, lane)
+            if rlow:
+                fx.ptr_store(rsv, tok + (wave * S + rtok))
+        else:
+            for t in range_constexpr(S):
+                v = wave_sum(vals[t])
+                if lane == 0:
+                    fx.ptr_store(v, tok + (wave * S + t))
+
     name = (
         f"muse_k3_s{S}_r{int(key.next_rope)}"
         + (f"_fa{key.attn}" if key.attn else "")
@@ -847,14 +863,14 @@ def build(key: Build):
                 fx.ptr_store(xv[i], xl + (t * XQROW + kk) // 2)
         gpu.barrier()
         wf = [wr[0].bitcast(fx.Float32), wr[1].bitcast(fx.Float32)]
+        prs = []
         for t in range_constexpr(S):
             pr = fx.Float32(0.0)
             xw1 = fx.ptr_load(xl + (t * XQROW + kr) // 2)
             pr = pr + bf_lo(xw1) * wf[0]
             pr = pr + bf_hi(xw1) * wf[1]
-            pr = wave_sum(pr)
-            if lane == 0:
-                fx.ptr_store(pr, tok + (wave * S + t))
+            prs.append(pr)
+        tok_sums(prs, tok, lane, wave)
         gpu.barrier()
         if tid < EG * S:
             e2 = tid // S
@@ -1220,15 +1236,15 @@ def build(key: Build):
     def load_h_norm(hv, wv, tid, lane, wave, hl, tok):
         """Rstd per token from the full h_raw, h = bf16(h_raw rstd w) -> LDS."""
         kk = (tid % (DM // 8)) * 8
+        sss = []
         for t in range_constexpr(S):
             ss = fx.Float32(0.0)
             for d in range_constexpr(4):
                 lo = bf_lo(hv[t][d])
                 hi = bf_hi(hv[t][d])
                 ss = ss + lo * lo + hi * hi
-            ss = wave_sum(ss)
-            if lane == 0:
-                fx.ptr_store(ss, tok + (wave * S + t))
+            sss.append(ss)
+        tok_sums(sss, tok, lane, wave)
         gpu.barrier()
         for t in range_constexpr(S):
             tot = fx.Float32(0.0)
