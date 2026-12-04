@@ -3,19 +3,30 @@
 import time
 from collections.abc import AsyncGenerator, Callable, Generator, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Generic, NotRequired, TypeAlias, TypedDict, TypeVar
+from typing import (
+    Any,
+    Generic,
+    NotRequired,
+    TypeAlias,
+    TypedDict,
+    TypeGuard,
+    TypeVar,
+    cast,
+)
 
 from fastapi import Request
 from pydantic import ConfigDict
 
 from vllm import PoolingParams, PoolingRequestOutput, PromptType
+from vllm.exceptions import VLLMValidationError
 from vllm.inputs import DataPrompt, EngineInput
 from vllm.lora.request import LoRARequest
 from vllm.outputs import LateChunkingMetadata
 from vllm.renderers import ChatParams, TokenizeParams
-from vllm.renderers.chat_utils import (
+from vllm.renderers.chat_utils.types import (
     ChatCompletionMessageParam,
     ChatTemplateContentFormatOption,
+    OpenAIHarmonyMessage,
 )
 from vllm.renderers.inputs import DictPrompt
 from vllm.tasks import PoolingTask
@@ -82,6 +93,10 @@ AnyPoolingResponse: TypeAlias = (
 PoolingRequestT = TypeVar("PoolingRequestT", bound=AnyPoolingRequest)
 
 
+ChatType: TypeAlias = list[ChatCompletionMessageParam]
+PoolingInput: TypeAlias = PromptType | ChatType
+
+
 @dataclass(kw_only=True, slots=True)
 class ChunkedEmbeddingMetadata:
     prompt_index: int
@@ -146,6 +161,15 @@ class OfflineInputsContext:
     add_special_tokens: bool | None = None
     tokenization_kwargs: dict[str, Any] | None = None
 
+    # chat_template_kwargs:
+    # Tri-state: `None` means "not specified" and falls back to the per-path default
+    add_generation_prompt: bool | None = None
+    continue_final_message: bool | None = None
+
+    chat_template: str | None = None
+    chat_template_kwargs: dict[str, Any] | None = None
+    chat_template_content_format: ChatTemplateContentFormatOption = "auto"
+
     # mm_params->prompt_extras:
     cache_salt: str | None = None
     media_io_kwargs: dict[str, dict[str, Any]] | None = None
@@ -199,6 +223,30 @@ class OfflineInputsContext:
 
         return merged
 
+    def to_encode_context(
+        self,
+        *,
+        prompts: Sequence[PromptType],
+        pooling_params: PoolingParams | Sequence[PoolingParams] | None,
+    ) -> "OfflineEncodeInputsContext":
+        return OfflineEncodeInputsContext(
+            prompts=prompts,
+            pooling_params=pooling_params,
+            pooling_task=self.pooling_task,
+            lora_request=self.lora_request,
+            priorities=self.priorities,
+            add_special_tokens=self.add_special_tokens,
+            tokenization_kwargs=self.tokenization_kwargs,
+            add_generation_prompt=self.add_generation_prompt,
+            continue_final_message=self.continue_final_message,
+            chat_template=self.chat_template,
+            chat_template_kwargs=self.chat_template_kwargs,
+            chat_template_content_format=self.chat_template_content_format,
+            cache_salt=self.cache_salt,
+            media_io_kwargs=self.media_io_kwargs,
+            mm_processor_kwargs=self.mm_processor_kwargs,
+        )
+
 
 @dataclass(slots=True)
 class OfflineEncodeInputsContext(OfflineInputsContext):
@@ -209,9 +257,21 @@ class OfflineEncodeInputsContext(OfflineInputsContext):
 @dataclass(slots=True)
 class OfflineScoringInputsContext(OfflineInputsContext):
     scoring_data: ScoringData
-    chat_template: str | None
     pooling_params: PoolingParams
-    chat_template_content_format: ChatTemplateContentFormatOption = "auto"
+
+    def to_encode_context(
+        self,
+        *,
+        prompts: Sequence[PromptType],
+        pooling_params: PoolingParams | Sequence[PoolingParams] | None = None,
+    ) -> "OfflineEncodeInputsContext":
+        return OfflineInputsContext.to_encode_context(
+            self,
+            prompts=prompts,
+            pooling_params=(
+                self.pooling_params if pooling_params is None else pooling_params
+            ),
+        )
 
 
 @dataclass(slots=True)
@@ -275,3 +335,56 @@ class PoolingEngineInput(TypedDict):
     params: PoolingParams
     lora_requests: LoRARequest | None
     priorities: int
+
+
+def _is_chat_message(item: Any) -> bool:
+    # harmony messages are pydantic models, not dicts
+    if OpenAIHarmonyMessage is not None and isinstance(item, OpenAIHarmonyMessage):
+        return True
+    # OpenAI / Custom chat messages are TypedDicts (plain dicts at runtime)
+    return isinstance(item, dict) and "role" in item
+
+
+def is_conversations(prompt_or_conversations: PoolingInput) -> TypeGuard[ChatType]:
+    """Return True if a single PoolingInput is a chat conversation."""
+    if not isinstance(prompt_or_conversations, list):
+        return False
+    if len(prompt_or_conversations) == 0:
+        return False
+    return all(_is_chat_message(x) for x in prompt_or_conversations)
+
+
+def input_to_seq(
+    input_or_inputs: PoolingInput | Sequence[PoolingInput],
+) -> Sequence[PoolingInput]:
+    # Treat non-Sequence, str, bytes, and dict as a single prompt.
+    if not isinstance(input_or_inputs, Sequence) or isinstance(
+        input_or_inputs, (str, bytes, dict)
+    ):
+        return [cast(PoolingInput, input_or_inputs)]
+
+    # Empty sequence: nothing to normalize.
+    if len(input_or_inputs) == 0:
+        return input_or_inputs  # type: ignore[return-value]
+
+    # list[int] is a single tokenized prompt. A sequence that mixes ints with
+    # other element types is neither a single tokenized prompt nor a valid
+    # batch of prompts, so reject it instead of leaking it downstream.
+    has_int = any(isinstance(x, int) for x in input_or_inputs)
+    all_int = all(isinstance(x, int) for x in input_or_inputs)
+    if has_int and not all_int:
+        raise VLLMValidationError(
+            "Cannot mix token ids with other element types in one input; "
+            "expected list[int] (a single tokenized prompt) or a sequence of "
+            "prompts. If you meant a batch, wrap each prompt explicitly: "
+            "e.g. [[1, 2], [3, 4]]."
+        )
+    if all_int:
+        return [input_or_inputs]  # type: ignore[list-item]
+
+    # A sequence of chat messages is a single conversation, not a batch of inputs.
+    if all(_is_chat_message(x) for x in input_or_inputs):
+        return [input_or_inputs]  # type: ignore[list-item]
+
+    # Any other Sequence is already a batch of prompts / conversations.
+    return input_or_inputs  # type: ignore[return-value]
