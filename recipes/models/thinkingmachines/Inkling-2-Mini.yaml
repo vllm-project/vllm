@@ -5,7 +5,7 @@ meta:
   provider: "Thinking Machines Lab"
   description: "Looped multimodal (text and image in, text out) MoE from Thinking Machines Lab with 26B total and 3.5B active parameters and up to 1M context: its 12 middle layers run three passes per token, each with its own KV cache and gated messages from the previous pass. Bundles a DSpark speculator."
   date_added: 2026-11-20
-  date_updated: 2026-11-30
+  date_updated: 2026-12-04
   difficulty: intermediate
   tasks:
     - multimodal
@@ -20,13 +20,16 @@ meta:
     h100: verified
     h200: verified
     dgx_spark_gb10: verified
+    arc_pro_b70: verified
 
 model:
   model_id: "thinkingmachines/Inkling-2-Mini"
   # Inkling2LoopForConditionalGeneration is not in v0.34.0; the next release at the earliest.
   min_vllm_version: "0.35.0"
   nightly_required: true
-  docker_image: "vllm/vllm-openai:nightly"
+  docker_image:
+    nvidia: "vllm/vllm-openai:nightly"
+    intel: "vllm/vllm-openai-xpu:nightly"
   architecture: moe
   parameter_count: "26B"
   active_parameters: "3.5B"
@@ -51,6 +54,12 @@ features:
     args:
       - "--speculative-config"
       - '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}'
+    hardware_overrides:
+      # Validated on XPU with the default draft sampling only.
+      xpu:
+        args:
+          - "--speculative-config"
+          - '{"method":"dspark","num_speculative_tokens":7}'
 
 opt_in_features:
   - tool_calling
@@ -69,7 +78,8 @@ hardware_overrides: {}
 strategy_overrides:
   # One GPU serves the model's full 1M context (a GB200 holds ~1.8 concurrent
   # 1M-token requests; ~69 KB of cache per token). H100 (80 GB) and DGX Spark
-  # (128 GB shared with the host) keep a 262,144-token cap.
+  # (128 GB shared with the host) keep a 262,144-token cap. Arc Pro B70
+  # (32 GB) runs the validated 4,096-token context with an 8 GB KV cache.
   single_node_tp:
     tp: 1
     hardware_overrides:
@@ -81,6 +91,12 @@ strategy_overrides:
         extra_args:
           - "--max-model-len"
           - "262144"
+      arc_pro_b70:
+        extra_args:
+          - "--max-model-len"
+          - "4096"
+          - "--kv-cache-memory-bytes"
+          - "8000000000"
 
 guide: |
   ## Overview
@@ -109,7 +125,8 @@ guide: |
   ## Runtime
 
   Inkling 2 Mini is supported in vLLM main. Use the `vllm/vllm-openai:nightly` image or a
-  nightly wheel until it is in a vLLM release.
+  nightly wheel until it is in a vLLM release. On Intel XPU, use the
+  `vllm/vllm-openai-xpu:nightly` image.
 
   ## Configurations
 
@@ -126,7 +143,25 @@ guide: |
   128K-token sessions, about 45, 32 and 20 sessions run at 100 tokens/s per user.
 
   Ampere and Ada GPUs (SM80, SM86, SM89) are supported, with BF16 expert activations. FP8 KV
-  cache (`--kv-cache-dtype fp8`) is also supported.
+  cache (`--kv-cache-dtype fp8`) is also supported on NVIDIA GPUs.
+
+  ### Intel XPU
+
+  Inkling 2 Mini runs on one Intel Arc Pro B70 (32 GB, TP1) with the checkpoint's NVFP4 and
+  MXFP8 experts, and is verified there with a 4,096-token context and an 8 GB KV cache. At this
+  context length each request reserves about 1 MB of cache per token (most of it the per-pass
+  conv state), so a longer context does not fit next to the weights on one card.
+
+  - **Image inputs** work. The vision encoder runs eagerly on XPU: the encoder CUDA graphs are
+    CUDA-only.
+  - **DSpark** runs with 7 draft tokens and the default draft sampling (the recipe drops
+    `draft_sample_method` on XPU). It is validated with text prompts; DSpark together with
+    image inputs has not been run on XPU yet. The draft uses a BF16 KV cache.
+  - **Not supported on XPU:** FP8 KV cache (serve with the default `--kv-cache-dtype auto`),
+    LoRA, pipeline parallelism and FP16 weights (`--dtype float16`).
+  - **First requests are slower.** The Triton kernels autotune each new shape class on first
+    use, which delays the engine step that meets it by up to tens of seconds. The picks are
+    stored in the Triton cache directory (`TRITON_CACHE_DIR`) and reused by later runs.
 
   Tool calling uses the `inkling` tool-call parser (opt-in above).
 
