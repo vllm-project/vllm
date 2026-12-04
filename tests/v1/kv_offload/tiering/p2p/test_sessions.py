@@ -775,6 +775,53 @@ class TestClientFlows:
         assert session.close().failed_jobs == []
         assert not session.has_pending_work
 
+    @pytest.mark.parametrize("symmetric", [False, True], ids=["pd", "symmetric"])
+    def test_late_abort_ack_after_crossed_transfer_done_and_id_reuse(
+        self, lookup_clock, symmetric
+    ):
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        req_id = "req-1"
+        if symmetric:
+            session.register_lookup(req_id, b"old")
+            session.flush_pending_lookups()
+            _answer_lookup(session, conn, {b"old": True})
+        session.request_blocks(8, req_id, [OffloadKey(b"old")], [0])
+        round_seq = conn._sent[-1][FetchMsg.ROUND_SEQ]
+        session.finish_request(req_id)
+        (failure,) = session.poll().loads
+        assert (failure.job_id, failure.success) == (8, False)
+
+        transfer_done = {
+            TYPE_KEY: TransferDoneMsg.TYPE,
+            TransferDoneMsg.KV_REQUEST_ID: req_id,
+            TransferDoneMsg.ROUND_SEQ: round_seq,
+            TransferDoneMsg.SUCCESS: True,
+        }
+        conn.enqueue(transfer_done.copy())
+        assert session.poll().loads == []
+        assert _released(failure)
+
+        if symmetric:
+            session.register_lookup(req_id, b"new")
+            session.flush_pending_lookups()
+            _answer_lookup(session, conn, {b"new": True})
+        session.request_blocks(9, req_id, [OffloadKey(b"new")], [1])
+        assert conn._sent[-1][FetchMsg.ROUND_SEQ] == round_seq
+        conn.enqueue(
+            {
+                TYPE_KEY: AbortAckMsg.TYPE,
+                AbortAckMsg.KV_REQUEST_ID: req_id,
+                AbortAckMsg.ROUND_SEQ: round_seq,
+            }
+        )
+        assert session.poll().loads == []
+        assert session.alive
+
+        conn.enqueue(transfer_done)
+        assert session.poll().loads == [LoadResult(9, req_id, success=True)]
+        assert not session.has_pending_work
+
     def test_finish_abort_timeout_emits_one_failure(self):
         """A missed AbortAck after finish() emits no second result: it ends
         the session, and close() releases the held blocks."""
