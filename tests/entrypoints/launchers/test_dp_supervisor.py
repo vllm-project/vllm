@@ -180,6 +180,42 @@ def test_build_multi_port_external_lb_child_args_sets_external_rank_server():
     assert child_args.api_server_count == 1
 
 
+@pytest.mark.parametrize(
+    ("parallelism", "expected_nodes", "expected_cpus"),
+    [
+        ({}, [1], ["8-11"]),
+        ({"tensor_parallel_size": 2}, [2, 2], ["16-19", "20-23"]),
+        ({"pipeline_parallel_size": 2}, [2, 2], ["16-19", "20-23"]),
+        ({"prefill_context_parallel_size": 2}, [2, 2], ["16-19", "20-23"]),
+    ],
+)
+def test_build_multi_port_external_lb_child_args_preserves_gpu_numa_bindings(
+    parallelism, expected_nodes, expected_cpus
+):
+    args = _make_unit_args(
+        data_parallel_size=16,
+        data_parallel_start_rank=8,
+        numa_bind_nodes=[0, 0, 1, 1, 2, 2, 3, 3],
+        numa_bind_cpus=[f"{i * 4}-{i * 4 + 3}" for i in range(8)],
+        **parallelism,
+    )
+    child_args = _build_vllm_dp_server_args(args, local_rank=2)
+
+    assert child_args.numa_bind_nodes == expected_nodes
+    assert child_args.numa_bind_cpus == expected_cpus
+    assert args.numa_bind_nodes == [0, 0, 1, 1, 2, 2, 3, 3]
+
+
+@pytest.mark.parametrize("binding", ["numa_bind_nodes", "numa_bind_cpus"])
+def test_build_multi_port_external_lb_child_args_rejects_incomplete_numa_bindings(
+    binding,
+):
+    args = _make_unit_args(**{binding: []})
+
+    with pytest.raises(ValueError, match=f"--{binding.replace('_', '-')}"):
+        _build_vllm_dp_server_args(args, local_rank=2)
+
+
 def test_run_vllm_dp_server_uses_python_server_by_default(monkeypatch):
     calls: list[str] = []
 
