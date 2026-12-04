@@ -9,13 +9,18 @@ whose experts cost the most in the step. Each rank here also holds copies of
 storage per expert tensor: the parameters are views of its first rows, the
 copies its last `R` rows in slot order.
 
-In a decode-size call an expert's cost is reading its weights, once per block
-of its routes, so a rank's cost follows the number of distinct experts its
-routes select, which varies from step to step. Splitting an expert's routes
-between two holders makes both read its weights; a copy helps only when the
-expert moves whole. In every compact-expert call (`ops/compact_moe.py`) the
-routing kernel computes from the step's routes, identically in every program of
-every rank, which replicated experts move to their copy.
+* Decode: in a decode-size call an expert's cost is reading its weights, once
+  per block of its routes, so a rank's cost follows the number of distinct
+  experts its routes select, which varies from step to step. Splitting an
+  expert's routes between two holders makes both read its weights; a copy
+  helps only when the expert moves whole. In every compact-expert call
+  (`ops/compact_moe.py`) the routing kernel computes from the step's routes,
+  identically in every program of every rank, which replicated experts move to
+  their copy.
+* Prefill: on token-sharded steps of at least `PREFILL_SPLIT_MIN_TOKENS` tokens
+  that take the pre-quantized native-routes experts, an expert's cost follows
+  its route count, and each replicated expert's routes are split between owner
+  and copy (`ops/prefill_replicas.py`).
 
 Every route is computed exactly once, by one rank, with the expert's own
 weights; only the rank whose partial sum carries it changes. Other calls run on
@@ -32,6 +37,7 @@ import torch
 from vllm.logger import init_logger
 
 from .ops.compact_moe import REPLICA_MAX_RANKS, ReplicaTable, replica_table
+from .ops.prefill_replicas import SplitTable, split_table
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -43,6 +49,9 @@ logger = init_logger(__name__)
 
 # The expert tensors of one layer: w13, w2, w13 scales, w2 scales.
 ExpertTensors = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+
+# Smallest token-sharded step whose routes are split over the copies.
+PREFILL_SPLIT_MIN_TOKENS = 8192
 
 
 @dataclass(frozen=True)
@@ -113,11 +122,17 @@ class ExpertReplicaPlan:
 class LayerExpertReplicas:
     # The `[local + R]`-expert storages.
     storages: ExpertTensors
-    # The compact experts' replica table, and the step's `[E]` local index
-    # (the rank's own experts at rest; each call rewrites the replicated
+    # Decode: the compact experts' replica table, and the step's `[E]` local
+    # index (the rank's own experts at rest; each call rewrites the replicated
     # experts' entries).
     table: ReplicaTable
     step_index: torch.Tensor
+    # Prefill: the split's entries, and the `[E + world * R + 1]` 0/1 mask over
+    # physical ids (AITER's EP convention) with the matching `[E + world * R]`
+    # local index (-1: another rank's).
+    split: SplitTable
+    mask: torch.Tensor
+    local_index: torch.Tensor
 
 
 def plan_layer(
@@ -180,10 +195,19 @@ def layer_replicas(
         assert t.shape[0] == local + replicas and t.is_contiguous()
     step_index = torch.full((num_experts,), -1, dtype=torch.int32)
     step_index[rank * local : (rank + 1) * local] = torch.arange(local)
+    mask = torch.zeros(num_experts + world * replicas + 1, dtype=torch.int32)
+    mask[rank * local : (rank + 1) * local] = 1
+    mask[num_experts + rank * replicas : num_experts + (rank + 1) * replicas] = 1
+    local_index = torch.where(
+        mask[:-1] > 0, mask[:-1].cumsum(0, dtype=torch.int32) - 1, -1
+    ).to(torch.int32)
     return LayerExpertReplicas(
         storages=storages,
         table=layer_table(plan, rank, world, num_experts, replicas, device),
         step_index=step_index.to(device),
+        split=split_table(plan, num_experts, world, replicas, device),
+        mask=mask.to(device),
+        local_index=local_index.to(device),
     )
 
 
@@ -369,8 +393,10 @@ def attach_expert_replicas(model: "MuseSparkForCausalLM") -> None:
         )
     torch.accelerator.empty_cache()
     logger.info(
-        "Muse Spark expert replicas: %d per rank on %d layers (%.2f GiB).",
+        "Muse Spark expert replicas: %d per rank on %d layers (%.2f GiB); prefill "
+        "steps of >= %d tokens split their routes over them.",
         replicas,
         layers,
         nbytes / 2**30,
+        PREFILL_SPLIT_MIN_TOKENS,
     )

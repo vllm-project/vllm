@@ -405,6 +405,34 @@ def local_routes(
     return routes, local_index
 
 
+def _prequant_stage_kernels(
+    num_tokens: int, top_k: int, w1: torch.Tensor, hidden: int
+) -> StageKernels | None:
+    """The expert stages `prequant_routes_experts` launches for `[T, top_k]`
+    routes on the experts `w1`, or None when it declines them."""
+    if not _prequant_kernels_available():
+        return None
+    return _stage_kernels(num_tokens, top_k, w1.shape[0], hidden, w1.shape[1] // 2)
+
+
+def prequant_split_replicas(
+    replicas: "LayerExpertReplicas",
+    num_tokens: int,
+    top_k: int,
+    w1: torch.Tensor,
+    hidden: int,
+    expert_mask: torch.Tensor | None,
+) -> "LayerExpertReplicas | None":
+    """`replicas` when a pre-quantized call of `[num_tokens, top_k]` routes on
+    the experts `w1` takes `prequant_routes_experts`, which runs the copies;
+    None when the call falls back to the owners."""
+    if expert_mask is None:
+        return None
+    if _prequant_stage_kernels(num_tokens, top_k, w1, hidden) is None:
+        return None
+    return replicas
+
+
 def prequant_routes_experts(
     a1: torch.Tensor,
     a1_scale: torch.Tensor,
@@ -413,16 +441,18 @@ def prequant_routes_experts(
     w2: torch.Tensor,
     quant_config: FusedMoEQuantConfig,
     expert_mask: torch.Tensor,
+    replicas: "LayerExpertReplicas | None" = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """This rank's unweighted per-(token, slot) expert outputs `[T, top_k, H]` of T
     pre-quantized MXFP4 rows (`a1`, token order; E8M0 scales `a1_scale`), and the
     `[E]` local expert index for the finalize. None when AITER lacks the kernels or
-    picks others for these routes."""
+    picks others for these routes.
+
+    With `replicas`, `topk_ids` holds routes split over the copies
+    (`ops.prefill_replicas.split_routes`), which run on the `[local + R]`
+    storages with the extended mask and local index."""
     num_tokens, top_k = topk_ids.shape
-    hidden = a1.shape[1] * 2
-    if not _prequant_kernels_available():
-        return None
-    kernels = _stage_kernels(num_tokens, top_k, w1.shape[0], hidden, w1.shape[1] // 2)
+    kernels = _prequant_stage_kernels(num_tokens, top_k, w1, a1.shape[1] * 2)
     if kernels is None:
         return None
     logger.info_once(
@@ -431,17 +461,20 @@ def prequant_routes_experts(
         kernels.stage1,
         kernels.block_m,
     )
-    # AITER's 0/1 `[E + 1]` EP mask as the `[E]` local expert index (-1: other
-    # ranks' experts).
-    mask = expert_mask[:-1].to(torch.int32)
-    local_index = torch.where(mask > 0, mask.cumsum(0, dtype=torch.int32) - 1, -1)
+    weights = (w1, w2, quant_config.w1_scale, quant_config.w2_scale)
+    if replicas is None:
+        # AITER's 0/1 `[E + 1]` EP mask as the `[E]` local expert index (-1:
+        # other ranks' experts).
+        mask = expert_mask[:-1].to(torch.int32)
+        local_index = torch.where(mask > 0, mask.cumsum(0, dtype=torch.int32) - 1, -1)
+    else:
+        # The stages are picked for the own experts' count (above).
+        weights = replicas.storages
+        expert_mask, local_index = replicas.mask, replicas.local_index
     routes = _native_routes_experts(
         a1,
         topk_ids,
-        w1,
-        w2,
-        quant_config.w1_scale,
-        quant_config.w2_scale,
+        *weights,
         expert_mask,
         local_index,
         kernels,
