@@ -255,8 +255,15 @@ def test_mixed_verify_slice_keeps_real_width(monkeypatch):
     assert base._decode_slice_max_query_len(meta, meta.num_decodes) == 1
 
 
-def _pool_cfg(max_seqs, max_tokens, capture, nspec, query_len):
-    spec = None if nspec is None else SimpleNamespace(num_speculative_tokens=nspec)
+def _pool_cfg(max_seqs, max_tokens, capture, nspec):
+    spec = (
+        None
+        if nspec is None
+        else SimpleNamespace(
+            num_speculative_tokens=nspec,
+            max_num_new_slots_for_drafting=0,
+        )
+    )
     return SimpleNamespace(
         compilation_config=SimpleNamespace(cudagraph_capture_sizes=capture),
         scheduler_config=SimpleNamespace(
@@ -264,28 +271,202 @@ def _pool_cfg(max_seqs, max_tokens, capture, nspec, query_len):
             max_num_batched_tokens=max_tokens,
         ),
         speculative_config=spec,
-        uniform_decode_query_len=query_len,
     )
 
 
-def test_partial_output_pool_covers_verify_rows(monkeypatch):
-    """The first pool allocation covers a verify step, not just one row per request."""
-    from vllm.v1.attention.ops import flydsl_ultraquant_decode as mod
+def test_pool_rows_cover_verify_rows():
+    """One rule: max_num_seqs times the widest decode request, capped by tokens."""
+    from vllm.v1.attention.ops.flydsl_ultraquant_decode import (
+        ultraquant_segm_pool_rows,
+    )
 
-    def install(cfg):
-        monkeypatch.setattr("vllm.config.get_current_vllm_config", lambda: cfg)
+    rows = ultraquant_segm_pool_rows
+    assert rows(_pool_cfg(256, 8192, [1, 2, 512], None)) == 512
 
-    install(_pool_cfg(256, 8192, [1, 2, 512], None, 1))
-    assert mod._detect_max_capture_B() == 512
-
-    # k=5 is width 6, and the kernel also accepts widths up to 8.
-    install(_pool_cfg(256, 8192, [1, 2, 512], 5, 6))
-    assert mod._detect_max_capture_B() == 256 * 8
+    # k=5 is width 6. No decode request is wider, so 6 rows per request.
+    assert rows(_pool_cfg(256, 8192, [1, 2, 512], 5)) == 256 * 6
 
     # max_num_batched_tokens is a hard cap on rows in one step.
-    install(_pool_cfg(256, 1000, [1, 2, 512], 5, 6))
-    assert mod._detect_max_capture_B() == 1000
+    assert rows(_pool_cfg(256, 1000, [1, 2, 512], 5)) == 1000
 
     # Wider than the kernel's verify range still has one row per token.
-    install(_pool_cfg(256, 8192, [512], 16, 17))
-    assert mod._detect_max_capture_B() == 256 * 17
+    assert rows(_pool_cfg(256, 8192, [512], 16)) == 256 * 17
+
+
+def _impl_cfg():
+    return SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=256, max_num_batched_tokens=8192),
+        model_config=SimpleNamespace(max_model_len=8192),
+        attention_config=SimpleNamespace(tq_max_kv_splits_for_cuda_graph=4),
+        compilation_config=SimpleNamespace(cudagraph_capture_sizes=[1, 2, 512]),
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=5,
+            max_num_new_slots_for_drafting=0,
+        ),
+    )
+
+
+def test_impl_reads_pool_rows_at_init_and_passes_them_on(monkeypatch):
+    """The size is read where the config is set and reaches every launch.
+
+    The first forward runs in CUDA-graph warmup, where the current config is
+    not set. The getter raises there, so a launch that looked the config up
+    would fail instead of falling back to a guess.
+    """
+    from vllm.v1.attention.backends import ultraquant_attn
+
+    cfg = _impl_cfg()
+    monkeypatch.setattr(ultraquant_attn, "get_current_vllm_config", lambda: cfg)
+    impl = UltraQuantAttentionImpl(
+        num_heads=24,
+        head_size=256,
+        scale=256**-0.5,
+        num_kv_heads=4,
+        kv_cache_dtype="ultraquant_4bit",
+    )
+    assert impl._pool_rows == 256 * 6
+
+    def no_config():
+        raise AssertionError("Current vLLM config is not set.")
+
+    monkeypatch.setattr(ultraquant_attn, "get_current_vllm_config", no_config)
+    monkeypatch.setattr(
+        "vllm.config.get_current_vllm_config",
+        no_config,
+    )
+
+    seen: dict[str, object] = {}
+
+    def launch(**kwargs):
+        seen.update(kwargs)
+        return torch.zeros(kwargs["query"].shape)
+
+    monkeypatch.setattr(ultraquant_attn, "flydsl_ultraquant_decode_attention", launch)
+    impl._flydsl_decode_eligible = True
+    impl._decode_attention(
+        torch.zeros(1, 24, 256),
+        torch.zeros(1),
+        SimpleNamespace(
+            seq_lens=torch.tensor([128], dtype=torch.int32),
+            max_query_len=1,
+            block_table=torch.zeros(1, 2, dtype=torch.int32),
+            max_seq_len=128,
+            query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+        ),
+        None,
+        None,
+        PiT=torch.eye(256),
+        layer=torch.nn.Module(),
+    )
+    assert seen["pool_rows"] == 256 * 6
+
+
+def test_pool_pairs_bound_every_launch_the_kernel_can_make():
+    """No launch of up to ``rows`` rows needs more (row, partition) pairs.
+
+    The pool is sized from ``_segm_row_partitions`` and the launcher picks its
+    partition cap from ``_max_partitions``. Both read the same constants, and
+    this checks the first is an upper bound on the second.
+    """
+    from vllm.v1.attention.ops import flydsl_ultraquant_decode as mod
+
+    rows = 256 * 6
+    cap = mod._segm_row_partitions(rows)
+    for B in (1, 2, 7, 8, 9, 16, 64, 143, 256, 858, rows):
+        for Hk in (1, 4, 8):
+            for num_reqs in (1, 2, 3, 4, 8, 64, 256):
+                for width in (1, 2, 6, 8):
+                    if width == 1 and num_reqs != B:
+                        continue
+                    if width > 1 and num_reqs > B:
+                        continue
+                    parts = mod._max_partitions(B, Hk, num_reqs, width)
+                    assert B * parts <= cap, (B, Hk, num_reqs, width, parts)
+
+
+def test_pool_pairs_value():
+    from vllm.v1.attention.ops import flydsl_ultraquant_decode as mod
+
+    # 256 partitions at full batch is the largest product. 512 partitions only
+    # occurs at 8 rows or fewer.
+    assert mod._segm_row_partitions(1536) == 1536 * 256
+    assert mod._segm_row_partitions(4) == 4 * 512
+    assert mod._segm_row_partitions(8) == 8 * 512
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP device")
+def test_pool_sized_up_front_never_reallocates(monkeypatch):
+    """After the first allocation, no launch moves the buffers.
+
+    A grow after CUDA-graph capture frees buffers the graphs still point at.
+    The config getter raises, so the pool cannot size itself from it. Launches
+    cover every partition count the launcher can pick, in one pool.
+    """
+    from vllm.v1.attention.ops import flydsl_ultraquant_decode as mod
+
+    def no_config():
+        raise AssertionError("Current vLLM config is not set.")
+
+    monkeypatch.setattr("vllm.config.get_current_vllm_config", no_config)
+
+    rows = 256 * 6
+    Hk, QG, D = 4, 6, 256
+    pool = mod._SegmBufPool()
+    args = dict(
+        Hk=Hk,
+        Hq=24,
+        QG=QG,
+        D=D,
+        device=torch.device("cuda"),
+        q_dtype=torch.bfloat16,
+    )
+    first = pool.get(B=512, num_partitions=64, min_rows=rows, **args)
+    # get() returns views. The allocation behind them is the whole pool.
+    pairs = mod._segm_row_partitions(rows)
+    assert first["segm_out"].untyped_storage().nbytes() == (
+        pairs * Hk * QG * D * first["segm_out"].element_size()
+    )
+    ptr = first["segm_out"].data_ptr()
+    out_ptr = first["output"].data_ptr()
+    for B, parts in (
+        (1, 512),
+        (8, 512),
+        (9, 256),
+        (143, 64),
+        (512, 128),
+        (858, 256),
+        (rows, 256),
+    ):
+        bufs = pool.get(B=B, num_partitions=parts, min_rows=rows, **args)
+        assert bufs["segm_out"].data_ptr() == ptr
+        assert bufs["output"].data_ptr() == out_ptr
+        assert bufs["segm_out"].shape == (B, Hk, parts, QG, D)
+        assert bufs["segm_max"].shape == (B, Hk, parts, QG)
+        assert bufs["segm_max"].is_contiguous()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP device")
+def test_pool_views_do_not_overlap_the_other_outputs():
+    """Views of one flat buffer are written independently of the other slots."""
+    from vllm.v1.attention.ops import flydsl_ultraquant_decode as mod
+
+    pool = mod._SegmBufPool()
+    bufs = pool.get(
+        B=4,
+        Hk=1,
+        Hq=6,
+        num_partitions=512,
+        QG=6,
+        D=256,
+        device=torch.device("cuda"),
+        q_dtype=torch.bfloat16,
+        min_rows=4,
+    )
+    bufs["segm_out"].fill_(1)
+    bufs["segm_max"].fill_(2)
+    bufs["segm_sum"].fill_(3)
+    bufs["output"].fill_(4)
+    assert bufs["segm_out"].float().eq(1).all()
+    assert bufs["segm_max"].eq(2).all()
+    assert bufs["segm_sum"].eq(3).all()
+    assert bufs["output"].float().eq(4).all()
