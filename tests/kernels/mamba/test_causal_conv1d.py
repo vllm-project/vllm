@@ -411,6 +411,28 @@ def test_causal_conv1d_update_ragged_varlen(
         assert torch.equal(state[entry], ref_state[entry])
 
 
+@pytest.mark.skipif(
+    current_platform.is_cpu(),
+    reason="The CPU kernel for causal_conv1d_update always stores the conv state.",
+)
+def test_causal_conv1d_update_without_state_update():
+    """With update_state=False the outputs are those of the default call, and
+    conv_state keeps its values (a read-only speculative decoding pass)."""
+    inputs, state = _create_ragged_varlen_inputs(
+        [3, 1, 0, 4, 2], 2048, 4, True, True, torch.bfloat16
+    )
+    updated, before = state.clone(), state.clone()
+    expected = causal_conv1d_update(
+        conv_state=updated, **{**inputs, "x": inputs["x"].clone()}
+    )
+
+    actual = causal_conv1d_update(conv_state=state, update_state=False, **inputs)
+
+    assert torch.equal(actual, expected)
+    assert torch.equal(state, before)
+    assert not torch.equal(updated, before)
+
+
 def _create_ragged_varlen_inputs(
     q_lens_cfg, dim, width, has_bias, silu_activation, itype
 ):
