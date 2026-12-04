@@ -19,6 +19,7 @@ meta:
 
 model:
   model_id: "ricursiveAI/Ripple-65B-Preview"
+  rust_frontend: unsupported
   min_vllm_version: "0.34.0"
   architecture: dense
   parameter_count: "65B"
@@ -131,6 +132,10 @@ guide: |
       "messages": [{"role": "user", "content": "Write a Python function that reverses a linked list."}]
     }'
   ```
+
+  ## Frontend compatibility
+
+  The Rust frontend has no registration for the recipe's `--reasoning-parser ripple` or `--tool-call-parser ripple`.
 
   ## References
 

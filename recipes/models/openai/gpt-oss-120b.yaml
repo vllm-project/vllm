@@ -20,6 +20,7 @@ meta:
 
 model:
   model_id: "openai/gpt-oss-120b"
+  rust_frontend: unsupported
   min_vllm_version: "0.10.1"
   architecture: moe
   parameter_count: "120B"
@@ -290,6 +291,11 @@ guide: |
 
   - Responses API: streaming is basic, annotations/citations unsupported, usage accounting returns zeros.
   - Function calling currently supports only `tool_choice="auto"`.
+
+  ## Frontend compatibility
+
+  The Rust frontend rejects explicit parser overrides for GPT-OSS Harmony.
+  This recipe sets tool-call and reasoning parsers for the Python frontend.
 
   ## References
 

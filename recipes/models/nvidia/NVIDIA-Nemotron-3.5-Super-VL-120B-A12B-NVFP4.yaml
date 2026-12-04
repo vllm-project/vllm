@@ -20,6 +20,7 @@ meta:
 
 model:
   model_id: "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4"
+  rust_frontend: unsupported
   min_vllm_version: "0.31.0"
   docker_image: "vllm/vllm-openai:v0.31.0"
   architecture: moe
@@ -312,6 +313,10 @@ guide: |
   `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` or the BF16 model ID,
   depending on the selected variant. The cookbook includes image and video
   requests, tool calls, and reasoning output examples.
+
+  ## Frontend compatibility
+
+  The Rust frontend rejects the recipe's `--media-io-kwargs` and `--allowed-local-media-path` flags.
 
   ## References
 

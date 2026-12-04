@@ -13,6 +13,7 @@ meta:
 
 model:
   model_id: "poolside/Laguna-M.1"
+  rust_frontend: unsupported
   min_vllm_version: "0.21.0"
   architecture: moe
   parameter_count: "225B"
@@ -130,6 +131,10 @@ guide: |
   Recommended sampling (matching Poolside's benchmark runs): **temperature=1.0, top_k=20**, thinking enabled.
 
   To disable thinking, omit `--default-chat-template-kwargs` at launch, or pass `extra_body={"chat_template_kwargs": {"enable_thinking": False}}` per request.
+
+  ## Frontend compatibility
+
+  The Rust frontend has no registration for the recipe's `--reasoning-parser poolside_v1` or `--tool-call-parser poolside_v1`.
 
   ## References
 

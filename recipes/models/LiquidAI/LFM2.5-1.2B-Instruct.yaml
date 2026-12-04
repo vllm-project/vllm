@@ -19,6 +19,7 @@ meta:
 
 model:
   model_id: "LiquidAI/LFM2.5-1.2B-Instruct"
+  rust_frontend: unsupported
   min_vllm_version: "0.23.0"
   architecture: dense
   parameter_count: "1.2B"
@@ -177,6 +178,10 @@ guide: |
   - Set `--max-model-len` to match your workload (up to 32K); lowering it frees VRAM for KV cache.
   - FP8 KV cache (`--kv-cache-dtype fp8`) roughly halves KV memory.
   - Sampling presets are per-request client defaults — don't bake them into `vllm serve`.
+
+  ## Frontend compatibility
+
+  The Rust frontend has no registration for the recipe's `--tool-call-parser lfm2`.
 
   ## References
   - [Model card](https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct)

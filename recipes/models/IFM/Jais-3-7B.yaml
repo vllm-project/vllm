@@ -12,6 +12,7 @@ meta:
     h200: verified
 model:
   model_id: "IFM/Jais-3-7B"
+  rust_frontend: unsupported
   architecture: dense
   parameter_count: "9B"
   active_parameters: "9B"
@@ -82,6 +83,10 @@ guide: |
 
   - `{"reasoning_effort": "high"}` — full thinking (default).
   - `{"reasoning_effort": "low"}` — no thinking.
+
+  ## Frontend compatibility
+
+  The Rust frontend has no registration for the recipe's `--reasoning-parser k2_horizon` or `--tool-call-parser k2_horizon`.
 
   ## References
 

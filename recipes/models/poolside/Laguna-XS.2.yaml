@@ -17,6 +17,7 @@ meta:
 
 model:
   model_id: "poolside/Laguna-XS.2"
+  rust_frontend: unsupported
   min_vllm_version: "0.21.0"
   architecture: moe
   parameter_count: "33B"
@@ -247,6 +248,10 @@ guide: |
     --reasoning-parser poolside_v1 \
     --speculative-config '{"model":"poolside/Laguna-XS.2-speculator.dflash","num_speculative_tokens":7,"method":"dflash"}'
   ```
+
+  ## Frontend compatibility
+
+  The Rust frontend has no registration for the recipe's `--reasoning-parser poolside_v1` or `--tool-call-parser poolside_v1`.
 
   ## References
 

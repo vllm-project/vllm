@@ -19,6 +19,7 @@ meta:
 
 model:
   model_id: "LiquidAI/LFM2.5-230M"
+  rust_frontend: unsupported
   min_vllm_version: "0.23.0"
   architecture: dense
   parameter_count: "230M"
@@ -174,6 +175,10 @@ guide: |
   - At 230M the model fits any GPU; raise `--max-num-seqs` to push batch throughput.
   - Set `--max-model-len` to match your workload (up to 32K).
   - Sampling presets are per-request client defaults — don't bake them into `vllm serve`.
+
+  ## Frontend compatibility
+
+  The Rust frontend has no registration for the recipe's `--tool-call-parser lfm2`.
 
   ## References
   - [Model card](https://huggingface.co/LiquidAI/LFM2.5-230M)

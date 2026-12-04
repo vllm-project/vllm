@@ -19,6 +19,7 @@ meta:
 
 model:
   model_id: "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16"
+  rust_frontend: unsupported
   min_vllm_version: "0.11.2"
   architecture: dense
   parameter_count: "4B"
@@ -211,6 +212,11 @@ guide: |
     --max-concurrency 256 \
     --num-prompts 1024
   ```
+
+  ## Frontend compatibility
+
+  The Rust frontend rejects the recipe's `--reasoning-parser-plugin` flag.
+  The Rust frontend has no registration for the recipe’s `--reasoning-parser nano_v3`.
 
   ## References
 

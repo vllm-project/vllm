@@ -17,6 +17,7 @@ meta:
 
 model:
   model_id: "poolside/Laguna-S-2.1"
+  rust_frontend: unsupported
   min_vllm_version: "0.25.0"
   architecture: moe
   parameter_count: "118B"
@@ -249,6 +250,10 @@ guide: |
   vLLM 0.25.1 + a FlashInfer nightly and DFlash — see the
   [Laguna-S-2.1-NVFP4 model card](https://huggingface.co/poolside/Laguna-S-2.1-NVFP4)
   for the full one-box recipe.
+
+  ## Frontend compatibility
+
+  The Rust frontend has no registration for the recipe's `--reasoning-parser poolside_v1` or `--tool-call-parser poolside_v1`.
 
   ## References
 
