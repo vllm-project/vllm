@@ -42,6 +42,9 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
     UnquantizedMoeBackend,
 )
+from vllm.model_executor.layers.fused_moe.post_expert_norm import (
+    fused_post_expert_finalize,
+)
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
@@ -74,9 +77,6 @@ from vllm.models.muse_spark.common.moe import (
     MuseSparkConsolidatedRoutedExperts,
     MuseSparkRouter,
     needs_pre_norm_all_reduce,
-)
-from vllm.models.muse_spark.common.ops.fused_finalize import (
-    fused_post_expert_finalize,
 )
 
 _FINALIZE_CHUNK_ELEMS = 32 * 1024 * 1024

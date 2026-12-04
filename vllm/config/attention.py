@@ -7,11 +7,8 @@ from typing import Any, Literal
 from pydantic import Field, field_validator
 
 from vllm.config.utils import CompileFactors, config, get_compile_factors
-from vllm.logger import init_logger
 from vllm.v1.attention.backends.mla.prefill.registry import MLAPrefillBackendEnum
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-
-logger = init_logger(__name__)
 
 IndexerKVDType = Literal["auto", "bf16", "fp8", "mxfp4", "nvfp4"]
 MiniMaxM3MSADecodeBackend = Literal["triton", "cutlass"]
@@ -92,7 +89,12 @@ class AttentionConfig:
     falls back to ROCM_AITER_FA for inputs the FlyDSL kernel cannot take."""
 
     use_prefill_query_quantization: bool = False
-    """If set, quantize query for attention in prefill."""
+    """If set, quantize query for attention in prefill. On ROCM_AITER_FA
+    (gfx942 and gfx950, FP8 KV cache) this applies to the full-attention
+    layers. As in the attention backends that quantize the query with an FP8
+    KV cache, the query uses the layer's static q scale, 1.0 unless the
+    checkpoint provides one, so values whose magnitude exceeds the FP8 maximum
+    are clipped."""
 
     flashinfer_paged_backend: Literal["trtllm-gen", "cake"] = "trtllm-gen"
     """FlashInfer backend of the FLASHINFER backend's paged TRTLLM decode and
