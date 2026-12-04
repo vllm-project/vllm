@@ -4,7 +4,7 @@
 
 Cold start records each tensor's checkpoint layout before post-load processing
 (PWAL). `begin` views re-laid-out tensors back to that layout on their
-storage, the loaders write the checkpoint in place, and `finish` reruns PWAL,
+storage and undoes the renames PWAL made, the loaders write the checkpoint in place, and `finish` reruns PWAL,
 which must keep addresses (captured CUDA graphs) and refill derived tensors.
 Between `begin` and a successful `finish` the model must not run; there is
 no rollback, the next full update repairs it.
