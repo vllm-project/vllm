@@ -476,8 +476,8 @@ class CPUFp8ChannelWiseScaledMMLinearKernel(CPUFp8PerTensorScaledMMLinearKernel)
 
     @classmethod
     def can_implement(cls, c: FP8ScaledMMLinearLayerConfig) -> tuple[bool, str | None]:
-        # Per-tensor scales are accepted too: W8A16 schemes expand them to
-        # per-channel before process_weights_after_loading.
+        # A per-tensor key is accepted too: the kernel takes a scalar or a
+        # per-channel scale (W8A16 schemes expand per-tensor scales).
         weight_gs = c.weight_quant_key.scale.group_shape
         if not (weight_gs.is_per_channel() or weight_gs.is_per_tensor()):
             return False, "requires a per-channel or per-tensor weight scale."
@@ -549,8 +549,11 @@ class CPUFp8BlockScaledMMLinearKernel(CPUFp8PerTensorScaledMMLinearKernel):
                 "requires N-dimension block size to be a positive multiple "
                 f"of 32, got {weight_gs.row}."
             )
-        if c.out_dtype not in (torch.bfloat16, torch.float32):
-            return False, "Only bfloat16/float32 output dtype supported."
+        # fp8_scaled_mm_cpu takes bf16/fp16 input and outputs the input dtype.
+        if c.out_dtype not in (torch.bfloat16, torch.float16):
+            return False, "Only bfloat16/float16 output dtype supported."
+        if c.input_dtype != c.out_dtype:
+            return False, "requires the same input and output dtype."
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:

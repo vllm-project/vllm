@@ -48,6 +48,16 @@ class CPUMxFp4LinearKernel(MxFp4LinearKernel):
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        # mxfp4_scaled_mm_cpu takes bf16/fp16 input only.
+        params_dtype = getattr(layer, "params_dtype", None)
+        if params_dtype is not None and params_dtype not in (
+            torch.bfloat16,
+            torch.float16,
+        ):
+            raise ValueError(
+                "CPU MXFP4 linear requires bfloat16/float16 activations, "
+                f"got {params_dtype}."
+            )
         # weight: [N, K // 2] packed fp4; weight_scale: [N, K // 32] E8M0.
         n = layer.weight.shape[0]
         if n % _BLOCK_N != 0:

@@ -767,8 +767,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
 
   // Adapted from sglang: MXFP4 W4A16 kernel
   ops.def(
-      "mxfp4_scaled_mm_cpu(Tensor(a0!) mat1, Tensor(a1!) mat2, Tensor(a2!) "
-      "scales2, Tensor? bias, bool is_vnni) -> Tensor");
+      "mxfp4_scaled_mm_cpu(Tensor mat1, Tensor mat2, Tensor scales2, "
+      "Tensor? bias, bool is_vnni) -> Tensor");
   ops.impl("mxfp4_scaled_mm_cpu", torch::kCPU, &mxfp4_scaled_mm_cpu);
 
   // Adapted from sglang: FP8 W8A8 kernels
