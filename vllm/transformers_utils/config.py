@@ -1351,8 +1351,8 @@ def get_hf_image_processor_config(
     revision: str | None = None,
     **kwargs,
 ) -> dict[str, Any]:
-    # ModelScope does not provide an interface for image_processor
-    if envs.VLLM_USE_MODELSCOPE:
+    # Local directories can be read directly, even when ModelScope is enabled.
+    if envs.VLLM_USE_MODELSCOPE and not Path(model).is_dir():
         return dict()
     return get_image_processor_config(
         model, token=hf_token, revision=revision, **kwargs
