@@ -591,6 +591,9 @@ impl From<&ChatToolChoice> for xgrammar_structural_tag::ToolChoice {
 /// Resolved tool state shared by rendering, output parsing, and constraints.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedToolContext {
+    /// Whether `none` was explicitly requested rather than resolved by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) explicit_none: bool,
     /// Request-level tools rendered before the ordered chat history.
     pub initial_tools: Vec<ChatTool>,
     /// Request-level and message-scoped tools available for this generation.
@@ -643,6 +646,7 @@ impl ResolvedToolContext {
 
         // With no tool available, `auto` (also the default) has nothing to
         // call and means `none`, while `required` cannot be satisfied.
+        let explicit_none = matches!(requested_tool_choice, Some(ChatToolChoice::None));
         let tool_choice = match requested_tool_choice {
             None | Some(ChatToolChoice::Auto) if effective_tools.is_empty() => ChatToolChoice::None,
             None => ChatToolChoice::Auto,
@@ -674,6 +678,7 @@ impl ResolvedToolContext {
         }
 
         Ok(Self {
+            explicit_none,
             initial_tools,
             effective_tools,
             tool_choice,
@@ -711,6 +716,7 @@ impl ResolvedToolContext {
 impl Default for ResolvedToolContext {
     fn default() -> Self {
         Self {
+            explicit_none: false,
             initial_tools: Vec::new(),
             effective_tools: Vec::new(),
             tool_choice: ChatToolChoice::None,
