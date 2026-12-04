@@ -85,7 +85,13 @@ message EngineReasoningGate {
   optional bool reasoning_ended = 1;
   // Chat template kwargs used to render the prompt, so the engine's reasoning
   // parser observes the same thinking mode.
-  google.protobuf.Struct chat_template_kwargs = 2;
+  oneof chat_template_kwargs_encoding {
+    // To be deprecated in favor of `chat_template_kwargs_json`: `Struct`
+    // numbers are doubles, so integers beyond 2^53 lose precision.
+    google.protobuf.Struct chat_template_kwargs = 2;
+    // A JSON object.
+    string chat_template_kwargs_json = 3;
+  }
 }
 
 message KVHintsEnvelope {
@@ -98,7 +104,14 @@ message KVHintAction {
   string action_id = 1;
   string action_type = 2;
   string action_version = 3;
-  google.protobuf.Struct payload = 4;
+  oneof payload_encoding {
+    // To be deprecated in favor of `payload_json`: `Struct` numbers are
+    // doubles, so integers beyond 2^53, such as 64-bit block hashes, lose
+    // precision.
+    google.protobuf.Struct payload = 4;
+    // A JSON object.
+    string payload_json = 5;
+  }
 }
 
 message RandomSampling {
@@ -111,8 +124,9 @@ message RandomSampling {
 
 message DecodingParameters {
   // Penalties
-  float presence_penalty = 1;  // Default (0.0) means no penalty
-  float frequency_penalty = 2;  // Default (0.0) means no penalty
+  // Omitted means the model default; 0.0 means no penalty.
+  optional float presence_penalty = 1;
+  optional float frequency_penalty = 2;
   float repetition_penalty = 3;  // Default (0.0) means no penalty
   map<uint32, float> logit_bias = 4;
   repeated uint32 allowed_token_ids = 5;
@@ -133,6 +147,15 @@ message DecodingParameters {
 
   // Structured-output constraint. Omitted means unconstrained.
   StructuredOutput structured_output = 13;
+
+  // Stop when a token pattern repeats. Omitted disables detection.
+  RepetitionDetectionParams repetition_detection = 14;
+}
+
+message RepetitionDetectionParams {
+  uint32 max_pattern_size = 1;  // Maximum pattern length in tokens. Zero disables detection.
+  uint32 min_pattern_size = 2;  // Minimum pattern length in tokens. Zero means one.
+  uint32 min_count = 3;  // Consecutive occurrences required. At least two when enabled.
 }
 
 // One structured-output constraint.
@@ -188,10 +211,22 @@ message KVCacheParameters {
   string cache_salt = 2;
 
   // KV Connector transfer parameters
-  google.protobuf.Struct kv_transfer_params = 3;
+  oneof kv_transfer_params_encoding {
+    // To be deprecated in favor of `kv_transfer_params_json`: `Struct`
+    // numbers are doubles, so integers beyond 2^53 lose precision.
+    google.protobuf.Struct kv_transfer_params = 3;
+    // A JSON object.
+    string kv_transfer_params_json = 5;
+  }
 
   // Encoder cache connector transfer parameters
-  google.protobuf.Struct ec_transfer_params = 4;
+  oneof ec_transfer_params_encoding {
+    // To be deprecated in favor of `ec_transfer_params_json`: `Struct`
+    // numbers are doubles, so integers beyond 2^53 lose precision.
+    google.protobuf.Struct ec_transfer_params = 4;
+    // A JSON object.
+    string ec_transfer_params_json = 6;
+  }
 }
 
 // Controls which extra candidate tokens at each position should be returned
@@ -234,9 +269,17 @@ message SequenceOutput {
 message PromptInfo {
   uint32 num_prompt_tokens = 1;
   repeated uint32 token_ids = 2;  // If requested
-  repeated float logprobs = 3;  // If requested
+  // If requested, aligned with token_ids. The first prompt token is unscored,
+  // so index 0 is a placeholder (logprob 0, rank 0, no candidates).
+  repeated float logprobs = 3;
   repeated uint32 ranks = 4;  // If logprobs were requested
   repeated CandidateTokenInfo candidate_tokens = 5;
+  // The prefix-cache counts are sent here so a client that ends the stream
+  // before FinishInfo (e.g. on a stop-string match) can still report them.
+  // Prompt tokens served from the prefix cache.
+  optional uint32 num_cached_tokens = 6;
+  // Prompt tokens newly written to the prefix cache.
+  optional uint32 num_cache_creation_tokens = 7;
 }
 
 // Finish info, returned in the final response
@@ -248,22 +291,31 @@ message FinishInfo {
     LENGTH = 1;  // Finished due to length constraint
     STOP = 2;  // Stop string/token or EOS encountered
     ABORTED = 3;  // Request aborted/cancelled
+    REPETITION = 4;  // Repeated token pattern detected
   }
 
   FinishReason finish_reason = 2;
-  // One of these will be set when finish_reason == STOP
+  // Optional detail for STOP or REPETITION. eos_token_id applies only to STOP.
   oneof stop_reason {
     uint32 stop_token_id = 3;
     uint32 eos_token_id = 4;
     string stop_string = 5;
   }
 
+  // To be deprecated in favor of `kv_transfer_params_json`: `Struct` numbers
+  // are doubles, so integers beyond 2^53 lose precision. Set together with
+  // `kv_transfer_params_json`.
   google.protobuf.Struct kv_transfer_params = 6;
   //uint64 seed = 7;
+  // To be deprecated in favor of `ec_transfer_params_json`, as above.
   google.protobuf.Struct ec_transfer_params = 8;
   optional uint32 num_cached_tokens = 9;
   // Absent when output tokens have no weight labels. Empty spans for zero tokens.
   optional WeightVersionSpans weight_versions = 10;
+  // KV Connector transfer parameters, as a JSON object.
+  optional string kv_transfer_params_json = 11;
+  // Encoder cache connector transfer parameters, as a JSON object.
+  optional string ec_transfer_params_json = 12;
 }
 
 message WeightVersionSpans {
