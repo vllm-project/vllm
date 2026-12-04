@@ -47,7 +47,11 @@ from vllm.model_executor.layers.fused_moe.utils import (
     moe_kernel_quantize_input,
     remap_topk_to_local,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Dynamic
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8DynamicTokenSym,
+    kFp8StaticChannelSym,
+    kMxfp4Dynamic,
+)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 
@@ -763,8 +767,8 @@ def run_8_bit(
     quant_config = fp8_w8a8_moe_quant_config(
         w1_scale=moe_tensors.w1_scale,
         w2_scale=moe_tensors.w2_scale,
-        per_act_token_quant=per_act_token,
-        per_out_ch_quant=per_out_ch,
+        activation_quant_key=(kFp8DynamicTokenSym if per_act_token else None),
+        weight_quant_key=(kFp8StaticChannelSym if per_out_ch else None),
         # Set to moe_tensors.a_scale iff static scales + per tensor.
         # This is not currently being tested.
         a1_scale=None,
