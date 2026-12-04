@@ -24,6 +24,10 @@ from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.determinism.batch_invariant import (
     linear_batch_invariant,
 )
+from vllm.model_executor.determinism.four_leaf import (
+    four_leaf_unsupported_reason,
+    row_parallel_four_leaf,
+)
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization import resolve_quant_method
 from vllm.model_executor.layers.quantization.base_config import (
@@ -1869,6 +1873,28 @@ class RowParallelLinear(LinearBase):
         self,
         input_,
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
+        use_four_leaf = False
+        if envs.VLLM_TP_INVARIANT:
+            if isinstance(input_, torch.Tensor):
+                reason = four_leaf_unsupported_reason(
+                    input_,
+                    getattr(self, "weight", None),
+                    unquantized=type(self.quant_method) is UnquantizedLinearMethod,
+                    reduce_results=self.reduce_results,
+                    tp_size=self.tp_size,
+                    global_k=self.input_size,
+                    local_k=self.input_size_per_partition
+                    if self.input_is_parallel
+                    else self.input_size,
+                )
+            else:
+                reason = "requires a dense activation tensor"
+            use_four_leaf = reason is None
+            if reason is not None:
+                logger.warning_once(
+                    "VLLM_TP_INVARIANT: using the default RowParallelLinear path: %s",
+                    reason,
+                )
         if self.input_is_parallel:
             input_parallel = input_
         else:
@@ -1877,17 +1903,17 @@ class RowParallelLinear(LinearBase):
             )
             input_parallel = split_input[self.tp_rank].contiguous()
 
-        # Matrix multiply.
-        # Only fuse bias add into GEMM for rank 0 (this ensures that
-        # bias will not get added more than once in TP>1 case)
-        bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
-        apply = partial(self.quant_method.apply, self, bias=bias_)
-        output_parallel = apply_flattened(apply, input_parallel)
-
-        if self.reduce_results and self.tp_size > 1:
-            output = tensor_model_parallel_all_reduce(output_parallel)
+        if use_four_leaf:
+            output = row_parallel_four_leaf(input_parallel, self.weight, self.tp_size)
+            if self.bias is not None and not self.skip_bias_add:
+                output = output + self.bias
         else:
-            output = output_parallel
+            # Fuse bias on rank 0 so it is added only once in the reduction.
+            bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
+            apply = partial(self.quant_method.apply, self, bias=bias_)
+            output = apply_flattened(apply, input_parallel)
+            if self.reduce_results and self.tp_size > 1:
+                output = tensor_model_parallel_all_reduce(output)
 
         if not self.return_bias:
             return output
