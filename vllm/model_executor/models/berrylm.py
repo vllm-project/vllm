@@ -86,9 +86,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.models.interfaces import (
+    EagleModelMixin,
     HasInnerState,
     IsHybrid,
     MixtureOfExperts,
+    SupportsEagle3,
     SupportsLoRA,
 )
 from vllm.model_executor.models.utils import (
@@ -1573,12 +1575,13 @@ class BerryLMKDAAttention(GatedDeltaNetAttention):
             assert qkv_spec is not None
             assert spec_query_start_loc is not None
             q_spec, k_spec, v_spec = self._split_qkv(qkv_spec)
+            # The low-level recurrence requires dense token strides.
             core_attn_out_spec, _ = fused_recurrent_kda_fwd(
-                q=q_spec,
-                k=k_spec,
-                v=v_spec,
-                g=self._fused_gate(g_spec),
-                beta=beta_spec,
+                q=q_spec.contiguous(),
+                k=k_spec.contiguous(),
+                v=v_spec.contiguous(),
+                g=self._fused_gate(g_spec).contiguous(),
+                beta=beta_spec.contiguous(),
                 scale=self.head_k_dim**-0.5,
                 initial_state=recurrent_state,
                 inplace_final_state=True,
@@ -1839,7 +1842,7 @@ class BerryLMDecoderLayer(nn.Module):
 
 
 @support_torch_compile
-class BerryLMModel(nn.Module):
+class BerryLMModel(nn.Module, EagleModelMixin):
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_stacked={
             # weight_name: (param_name, shard_id)
@@ -1925,6 +1928,9 @@ class BerryLMModel(nn.Module):
         # first); local graph intermediates, so CUDA-graph safe. The stream entering
         # the first layer of a block is committed by that layer's entry kernel.
         completed: list[torch.Tensor] = []
+        aux_hidden_states = self._maybe_add_hidden_state(
+            [], self.start_layer, hidden_states, residual
+        )
         for layer_idx, layer in enumerate(
             islice(self.layers, self.start_layer, self.end_layer),
             start=self.start_layer,
@@ -1942,12 +1948,17 @@ class BerryLMModel(nn.Module):
                 residual=residual,
                 input_normed=bool(block_size),
             )
+            self._maybe_add_hidden_state(
+                aux_hidden_states, layer_idx + 1, hidden_states, residual
+            )
 
         if not get_pp_group().is_last_rank:
             return IntermediateTensors(
                 {"hidden_states": hidden_states, "residual": residual}
             )
         hidden_states, _ = self.norm(hidden_states, residual)
+        if aux_hidden_states:
+            return hidden_states, aux_hidden_states
         return hidden_states
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -2011,6 +2022,7 @@ class BerryLMMixtureOfExperts(MixtureOfExperts):
 class BerryLMForCausalLM(
     nn.Module,
     HasInnerState,
+    SupportsEagle3,
     SupportsLoRA,
     BerryLMMixtureOfExperts,
     IsHybrid,
@@ -2045,6 +2057,10 @@ class BerryLMForCausalLM(
         self.model = BerryLMModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
+        self._reject_sharded_aux_streams = any(
+            getattr(layer, "use_attn_reduce_scatter_for_moe", False)
+            for layer in self.model.layers
+        )
         if get_pp_group().is_last_rank:
             if config.tie_word_embeddings:
                 self.lm_head = self.model.embed_tokens
@@ -2066,6 +2082,15 @@ class BerryLMForCausalLM(
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        if layers and self._reject_sharded_aux_streams:
+            raise NotImplementedError(
+                "BerryLM aux hidden states need the full residual stream; "
+                "attention reduce-scatter for MoE shards it across TP ranks. "
+                "Serve with tensor-parallel-size 1 (data parallel instead)."
+            )
+        SupportsEagle3.set_aux_hidden_state_layers(self, layers)
 
     def forward(
         self,
