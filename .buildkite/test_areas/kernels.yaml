@@ -1264,7 +1264,6 @@ steps:
 
 # Single-GPU SM90 FusedMoE layer tests (<1 GiB VRAM, ~90% of test_moe_layer.py
 # runtime) run on 18GB H200 MIG instead of idling a second H100.
-# No AMD mirror: amd-kernels-fusedmoe-layer-test-2-h100s already runs the full non-MoRI test_moe_layer suite.
 - label: ":nvidia: (H200 MIG 18GB) FusedMoE Layer Kernels (1 GPU)"
   key: kernels-fusedmoe-layer-test-1-gpu
   automatic_shard: true
@@ -1284,6 +1283,31 @@ steps:
     - pytest -v -s tests/kernels/moe/test_moe_layer.py::test_moe_layer_no_parallel
     - pytest -v -s tests/kernels/moe/test_moe_layer.py::test_group_configs_by_buffer_requirements
     - pytest -v -s 'tests/kernels/moe/test_moe_layer.py::test_moe_layer_tp_expert_bias[1]'
+  mirror:
+    amd:
+      label: ":amd: (MI355 DPX) FusedMoE Layer Kernels (1 GPU)"
+      dind: false
+      automatic_shard: true
+      device: mi355_dpx
+      timeout_in_minutes: 30
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - csrc/moe/
+      - csrc/rocm/
+      - tests/kernels/moe
+      - vllm/model_executor/layers/fused_moe/
+      - vllm/model_executor/layers/quantization/
+      - vllm/distributed/
+      - vllm/config/
+      - vllm/forward_context.py
+      - vllm/v1/worker/workspace.py
+      - vllm/utils/import_utils.py
+      - vllm/utils/math_utils.py
+      - vllm/utils/torch_utils.py
+      - vllm/platforms/
+      - vllm/_aiter_ops.py
 
 - label: ":nvidia: (H100) FusedMoE Layer Kernels (2 GPUs)"
   key: kernels-fusedmoe-layer-test-2-h100s
@@ -1305,7 +1329,7 @@ steps:
     - pytest -v -s 'tests/kernels/moe/test_moe_layer.py::test_moe_layer_tp_expert_bias[2]'
   mirror:
     amd:
-      label: ":amd: (MI355) FusedMoE Layer Kernels"
+      label: ":amd: (MI355) FusedMoE Layer Kernels (2 GPUs)"
       dind: false
       automatic_shard: true
       device: mi355_2
@@ -1328,9 +1352,6 @@ steps:
       - vllm/utils/torch_utils.py
       - vllm/platforms/
       - vllm/_aiter_ops.py
-      commands:
-      # MoRI graph cases run in the Fault Tolerance group's healthy EP baseline.
-      - pytest -v -s tests/kernels/moe/test_moe_layer.py -k "not test_moe_layer_mori_graph"
 
 - label: ":nvidia: (B200) FusedMoE Layer Kernels"
   key: kernels-fusedmoe-layer-test-2-b200s

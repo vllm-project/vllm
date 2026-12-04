@@ -436,9 +436,7 @@ steps:
       source_file_dependencies:
       - vllm/distributed/
       - tests/distributed/test_pynccl
-      - tests/distributed/test_pp_transport.py
       - tests/distributed/test_events
-      - tests/distributed/test_symm_mem_allreduce.py
       - tests/distributed/test_multiproc_executor.py
       - vllm/platforms/rocm.py
       - tests/models/test_muse_spark_rocm_fp8_dense.py
@@ -448,14 +446,11 @@ steps:
       - vllm/models/muse_spark/amd/model.py
       commands:
       - pytest -v -s tests/distributed/test_pynccl.py
-      - pytest -v -s tests/distributed/test_pp_transport.py
       - pytest -v -s tests/distributed/test_events.py
-      - pytest -v -s tests/distributed/test_symm_mem_allreduce.py
       - pytest -v -s tests/distributed/test_multiproc_executor.py::test_multiproc_executor_multi_node
       - pytest -v -s tests/models/test_muse_spark_rocm_fp8_dense.py -m 'distributed(num_gpus=4)'
 
 # Copy-engine PP transport and symmetric-memory comm/EPLB require NVLink.
-# No AMD mirror: ROCm runs test_pp_transport and test_symm_mem_allreduce in amd-distributed-compile-comm-4-gpus; symm_mem EPLB is CUDA-only.
 - label: ":nvidia: (H100) [Nightly] Distributed NVLink Comm"
   key: distributed-nvlink-comm-4xh100
   automatic_shard: true
@@ -475,6 +470,24 @@ steps:
   - pytest -v -s tests/distributed/test_pp_transport.py
   - pytest -v -s tests/distributed/test_symm_mem_allreduce.py
   - pytest -v -s tests/distributed/test_eplb_execute.py -k symm_mem
+  mirror:
+    amd:
+      automatic_shard: true
+      # Run on PRs even when the H100 step is optional (nightly only).
+      optional: false
+      label: ':amd: (MI355) Distributed xGMI Comm'
+      dind: false
+      device: mi355_4
+      timeout_in_minutes: 30
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/platforms/rocm.py
+      # symm_mem EPLB cases are CUDA-only.
+      commands:
+      - pytest -v -s tests/distributed/test_pp_transport.py
+      - pytest -v -s tests/distributed/test_symm_mem_allreduce.py
 
 - label: ":nvidia: (H100) [Nightly] Distributed DP + EP"
   key: distributed-tests-8xh100
