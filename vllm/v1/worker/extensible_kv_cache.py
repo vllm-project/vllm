@@ -121,7 +121,6 @@ class ExtensibleKVCache:
         # Bytes torch's caching allocator may reserve, set once the cache is
         # sized; None leaves it unlimited.
         self.torch_memory_limit: int | None = None
-        # Saved cap while physical pages are released (sleep / discard / borrow).
         self._released_torch_memory_limit: int | None = None
         self.buffer = ExtensibleTensor(
             self.size,
@@ -380,11 +379,9 @@ class ExtensibleKVCache:
         num_blocks = self.num_committed_blocks
         self.num_committed_blocks = 0
         self.commit(num_blocks)
-        saved_limit = getattr(self, "_released_torch_memory_limit", None)
-        if saved_limit is not None:
+        if (limit := self._released_torch_memory_limit) is not None:
             self._released_torch_memory_limit = None
-            if self.torch_memory_limit is None:
-                self.set_torch_memory_limit(saved_limit)
+            self.set_torch_memory_limit(limit)
 
     def set_torch_memory_limit(self, num_bytes: int | None) -> None:
         """Cap what torch's caching allocator reserves on this device, or lift

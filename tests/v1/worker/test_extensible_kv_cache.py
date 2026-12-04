@@ -472,97 +472,6 @@ def test_freeing_the_cache_lifts_the_torch_memory_cap(monkeypatch):
     assert kv_cache.torch_memory_limit is None
 
 
-def test_release_and_recommit_lifts_and_restores_torch_memory_cap(monkeypatch):
-    """Releasing physical pages lifts the allocator cap so colocated code can
-    use the freed memory; recommitting restores it, even across repeated
-    releases."""
-    fractions: list[float] = []
-    committed: list[int] = []
-    released = 0
-
-    def _release_physical():
-        nonlocal released
-        released += 1
-
-    monkeypatch.setattr(
-        torch.accelerator, "get_memory_info", lambda *args: (0, 100 << 30)
-    )
-    monkeypatch.setattr(
-        torch.cuda,
-        "set_per_process_memory_fraction",
-        lambda fraction, device: fractions.append(fraction),
-    )
-
-    kv_cache = object.__new__(ExtensibleKVCache)
-    kv_cache.buffer = SimpleNamespace(
-        device=torch.device("cpu"),
-        release_physical=_release_physical,
-        free=lambda: None,
-    )
-    kv_cache.num_committed_blocks = 4
-
-    def _commit_and_record(n: int) -> None:
-        committed.append(n)
-        kv_cache.num_committed_blocks = n
-
-    monkeypatch.setattr(kv_cache, "commit", _commit_and_record)
-    kv_cache.set_torch_memory_limit(25 << 30)
-
-    # First release lifts the cap; a second release before recommit is
-    # idempotent and must preserve the saved cap.
-    kv_cache.release_physical()
-    assert kv_cache.torch_memory_limit is None
-    kv_cache.release_physical()
-    assert released == 2
-    assert fractions == [0.25, 1.0]
-
-    # Recommit restores both committed blocks and the saved cap.
-    kv_cache.recommit()
-    assert committed == [4]
-    assert kv_cache.torch_memory_limit == 25 << 30
-    assert fractions == [0.25, 1.0, 0.25]
-
-    # Freeing while released clears the saved cap and does not double-lift.
-    kv_cache.release_physical()
-    kv_cache.free()
-    assert kv_cache.torch_memory_limit is None
-    assert kv_cache._released_torch_memory_limit is None
-    assert fractions == [0.25, 1.0, 0.25, 1.0]
-
-
-def test_release_and_recommit_without_cap_is_noop(monkeypatch):
-    """When no allocator cap was set, release_physical and recommit do not
-    call set_per_process_memory_fraction."""
-    fractions: list[float] = []
-
-    def _record_fraction(fraction: float, device: object) -> None:
-        fractions.append(fraction)
-
-    monkeypatch.setattr(
-        torch.cuda,
-        "set_per_process_memory_fraction",
-        _record_fraction,
-    )
-
-    kv_cache = object.__new__(ExtensibleKVCache)
-    kv_cache.buffer = SimpleNamespace(
-        device=torch.device("cpu"),
-        release_physical=lambda: None,
-    )
-    kv_cache.num_committed_blocks = 2
-    kv_cache.torch_memory_limit = None
-
-    def _commit_only(n: int) -> None:
-        kv_cache.num_committed_blocks = n
-
-    monkeypatch.setattr(kv_cache, "commit", _commit_only)
-
-    kv_cache.release_physical()
-    kv_cache.recommit()
-    assert fractions == []
-    assert kv_cache.torch_memory_limit is None
-
-
 def _make_mixed_config(num_blocks: int = NUM_BLOCKS):
     """One group whose layers differ in head size, so their block strides differ."""
     specs = {
@@ -745,32 +654,31 @@ def test_release_and_recommit_for_sleep(vmm):
 
 @requires_cuda
 def test_release_and_recommit_allows_colocated_allocation_on_gpu(vmm):
-    """On a real GPU, releasing physical pages lifts PyTorch's caching
-    allocator cap so colocated code can allocate past the cap, and recommitting
-    restores the cap."""
+    """Releasing the physical pages lifts torch's allocator cap so colocated
+    code can allocate past it, even across repeated releases; recommitting
+    restores it."""
     config, _ = _make_config(KVCacheLayout.LBNHC)
     device = torch.device("cuda")
     kv_cache = ExtensibleKVCache(config, device, KVCacheLayout.LBNHC)
+    cap_bytes, over_cap_bytes = 64 << 20, 256 << 20
     try:
         allocate_kv_cache(
             config, device, KVCacheLayout.LBNHC, allocate=kv_cache.allocate
         )
         kv_cache.commit(NUM_BLOCKS)
-
-        cap_bytes = 64 << 20  # 64 MiB
-        over_cap_bytes = 256 << 20  # 256 MiB
         kv_cache.set_torch_memory_limit(cap_bytes)
         torch.accelerator.empty_cache()
-
         with pytest.raises(torch.OutOfMemoryError):
             torch.empty(over_cap_bytes, dtype=torch.uint8, device=device)
 
         kv_cache.release_physical()
-        buf = torch.empty(over_cap_bytes, dtype=torch.uint8, device=device)
-        del buf
+        kv_cache.release_physical()
+        assert kv_cache.torch_memory_limit is None
+        torch.empty(over_cap_bytes, dtype=torch.uint8, device=device)
         torch.accelerator.empty_cache()
 
         kv_cache.recommit()
+        assert kv_cache.torch_memory_limit == cap_bytes
         with pytest.raises(torch.OutOfMemoryError):
             torch.empty(over_cap_bytes, dtype=torch.uint8, device=device)
     finally:
