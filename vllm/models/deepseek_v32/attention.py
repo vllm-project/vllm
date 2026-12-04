@@ -228,6 +228,7 @@ class DeepseekV32Attention(MLAAttention):
             and parallel_config.decode_context_parallel_size == 1
         )
         self.num_query_heads = num_heads if self.use_sp_shardq else num_local_heads
+        self.W_UV_shardq: torch.Tensor | None = None
         if indexer is not None:
             indexer.k_cache.use_sp_shardq = self.use_sp_shardq
         self.qk_head_dim = qk_head_dim
@@ -316,6 +317,19 @@ class DeepseekV32Attention(MLAAttention):
 
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()
+        if (
+            current_platform.is_cuda()
+            and self.use_shardq
+            and not self.use_sp_shardq
+            and not self.use_pcp
+            and self.impl.dcp_world_size == 1
+            and self.v_head_dim < self.kv_lora_rank
+        ):
+            replace_parameter(
+                self,
+                "W_UV_shardq",
+                get_tp_group().all_gather(self.W_UV.contiguous(), dim=0),
+            )
         if self.use_sp_shardq:
             replace_parameter(
                 self,
@@ -691,7 +705,24 @@ class DeepseekV32Attention(MLAAttention):
             mqa_q_arg, kv_cache, mqa_metadata, self
         )
         if shardq is not None:
-            attn_out = unshard_out(attn_out, shardq, decode_out)
+            if self.W_UV_shardq is not None:
+                # Project local tokens before exchanging the narrower value heads.
+                projected = attn_out.new_empty((*attn_out.shape[:2], self.v_head_dim))
+                torch.bmm(
+                    attn_out.transpose(0, 1),
+                    self.W_UV_shardq,
+                    out=projected.transpose(0, 1),
+                )
+                restored = unshard_out(projected, shardq, None)
+                num_decode = shardq.num_decode_tokens
+                output[num_decode:num_actual].copy_(restored[num_decode:].flatten(1))
+                if decode_out is None:
+                    return
+                # Mixed decode rows still use the local-head projection below.
+                attn_out = decode_out
+                num_actual = num_decode
+            else:
+                attn_out = unshard_out(attn_out, shardq, decode_out)
 
         if self.impl.dcp_world_size > 1:
             assert lse is not None and self.dcp_manager is not None

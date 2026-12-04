@@ -62,6 +62,21 @@ with KV connectors that share or register the KV cache in ways it doesn't suppor
 (LMCache's multi-process connector; NIXL, Mooncake or MoRIIO on ROCm), and with NIXL
 within a host that has no IMEX channel.
 
+## Sparse MLA Prefill
+
+ShardQ distributes sparse MLA prefill tokens across tensor-parallel ranks. On
+CUDA, DeepSeek-V3.2 and GLM models sharing its sparse MLA implementation project
+attention outputs before exchanging them in the default ShardQ mode with PCP=1
+and DCP=1 when `v_head_dim` is smaller than `kv_lora_rank`. Output exchange traffic
+becomes `v_head_dim / kv_lora_rank` of the latent-output exchange traffic.
+
+This requires an additional copy of the full-head Value projection on each GPU,
+allocated when loading the model, including for workloads that only decode.
+For 78 layers, 64 heads, `kv_lora_rank=512`, `v_head_dim=256`, and BF16 weights,
+the extra allocation is approximately 1.22 GiB per GPU and reduces the memory
+available for the KV cache. Setting
+`--attention-config '{"sparse_mla_shard_q": false}'` disables ShardQ and this copy.
+
 ## Preemption
 
 Due to the autoregressive nature of transformer architecture, there are times when KV cache space is insufficient to handle all batched requests.
