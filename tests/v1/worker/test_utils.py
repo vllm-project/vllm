@@ -28,10 +28,30 @@ from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import (
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonMetadata,
 )
+from vllm.model_executor.layers.linear_attention.lifecycle import make_step_lifecycles
+from vllm.model_executor.layers.linear_attention.mamba2.decode.replayssm_base import (
+    MambaReplaySSMLayerState,
+)
+from vllm.model_executor.layers.linear_attention.mamba2.decode.replayssm_flashinfer import (  # noqa: E501
+    FlashInferReplaySSMKernel,
+)
+from vllm.model_executor.layers.linear_attention.mamba2.decode.replayssm_triton import (
+    TritonReplaySSMDecodeMetadata,
+    TritonReplaySSMKernel,
+    TritonReplaySSMPlanner,
+)
+from vllm.model_executor.layers.linear_attention.replayssm.plan import (
+    ReplaySSMDecodePlan,
+    ReplaySSMRingPlanner,
+)
+from vllm.model_executor.layers.linear_attention.replayssm.state import (
+    ReplaySSMLayerState,
+)
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot
+from vllm.v1.attention.backends.mamba_attn import BaseMambaAttentionMetadata
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.hisparse.backend import CUDAHiSparseBackend, HiSparseBackend
@@ -41,9 +61,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayout,
     MambaSpec,
-)
-from vllm.v1.worker.replayssm_utils import (
-    assign_replayssm_decode_planners,
 )
 from vllm.v1.worker.utils import (
     allocate_kv_cache,
@@ -1536,13 +1553,19 @@ def test_hisparse_worker_shutdown_releases_pinned_state(monkeypatch):
 
 
 class _TestReplaySSMMixer(MambaMixer2):
+    ssu_state: MambaReplaySSMLayerState
+
     def __init__(self, backend: MambaBackendEnum = MambaBackendEnum.FLASHINFER):
         torch.nn.Module.__init__(self)
-        self.use_replayssm = True
-        self.use_flashinfer_replayssm = backend == MambaBackendEnum.FLASHINFER
-        self.use_replayssm_trackers = self.use_flashinfer_replayssm
+        self.ssu_kernel = (
+            FlashInferReplaySSMKernel
+            if backend == MambaBackendEnum.FLASHINFER
+            else TritonReplaySSMKernel
+        )
+        self.ssu_state = MambaReplaySSMLayerState(buffer_len=16, num_spec=0)
         self.mamba_config = MambaConfig(backend=backend)
-        self.cache_config = SimpleNamespace(enable_prefix_caching=True)
+        # No model: binding a cache registers no kernel warmups.
+        self.model_config = None
 
     def get_state_shape(self) -> tuple[tuple[int, ...], ...]:
         # conv, ssm, x, B, dt and the (ring_start, num_committed) trackers.
@@ -1613,8 +1636,14 @@ def test_bind_and_copy_replayssm_cache_by_group(monkeypatch, layout):
         assert not mixer.kv_cache
 
 
-def test_triton_replayssm_plans_in_first_layer_of_each_group():
-    mixers = [_TestReplaySSMMixer(MambaBackendEnum.TRITON) for _ in range(3)]
+@pytest.mark.parametrize(
+    "backend", [MambaBackendEnum.TRITON, MambaBackendEnum.FLASHINFER]
+)
+def test_triton_replayssm_step_lifecycle_plans_each_group_once(backend):
+    """Triton standard decode reads planned ring positions, so its step
+    lifecycle plans each cache group once. FlashInfer's rings are the tracker
+    context's, so its kernel builds none."""
+    mixers = [_TestReplaySSMMixer(backend) for _ in range(3)]
     names = [f"layers.{i}.mixer" for i in range(3)]
     ctx = dict(zip(names, mixers))
     spec = MambaSpec(
@@ -1635,9 +1664,57 @@ def test_triton_replayssm_plans_in_first_layer_of_each_group():
     bind_kv_cache_to_layers(
         {name: torch.zeros((4, 1, 1, 128), dtype=torch.int8) for name in names}, ctx
     )
-    assign_replayssm_decode_planners(config, ctx)
 
-    assert [m._plans_replayssm_decode for m in mixers] == [True, True, False]
+    lifecycles = make_step_lifecycles(config, ctx)
+    if backend == MambaBackendEnum.FLASHINFER:
+        assert lifecycles == []
+        return
+    [planner] = lifecycles
+    assert isinstance(planner, ReplaySSMRingPlanner)
+    assert [name for name, _ in planner.groups] == [names[2], names[1]]
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Triton planner")
+def test_replayssm_ring_planner_empties_prefill_rings_and_plans_decode_rows():
+    """Before the forward, the step's prefill slots get empty rings and each
+    decode row gets its write position, flushing a full ring. The planner works
+    in the first layer's in-page (ring_start, num_committed) trackers."""
+    device = torch.device("cuda")
+    ints = dict(dtype=torch.int32, device=device)
+    trackers = torch.tensor([[0, 1], [5, 1], [3, 1], [2, 1]], **ints)
+    layer = SimpleNamespace(
+        kv_cache=(trackers,), ssu_state=ReplaySSMLayerState(buffer_len=4)
+    )
+    write_pos = torch.full((2,), -1, **ints)
+    is_flush = torch.zeros(2, dtype=torch.int8, device=device)
+    decode_slots = torch.tensor([[3], [2]], **ints)
+    metadata = BaseMambaAttentionMetadata(
+        num_prefills=1,
+        num_prefill_tokens=8,
+        num_decodes=2,
+        num_decode_tokens=2,
+        num_reqs=3,
+        has_initial_states_p=None,
+        query_start_loc_p=None,
+        state_indices_tensor_p=torch.tensor([1], **ints),
+        state_indices_tensor_d=decode_slots,
+        query_start_loc_d=None,
+        num_accepted_tokens=None,
+        seq_lens=torch.tensor([9, 9, 8], **ints),
+        ssu_decode=TritonReplaySSMDecodeMetadata(
+            decode_slots,
+            None,
+            None,
+            bc_pre=torch.empty(0, device=device),
+            ring_plan=ReplaySSMDecodePlan(decode_slots, write_pos, is_flush, None, 0),
+        ),
+    )
+    TritonReplaySSMPlanner([("layers.0.mixer", layer)]).record_step(
+        {"layers.0.mixer": metadata}
+    )
+    assert write_pos.tolist() == [2, 3]
+    assert is_flush.tolist() == [0, 1]
+    assert trackers.tolist() == [[0, 1], [0, 1], [0, 1], [3, 1]]
 
 
 def test_bind_kv_cache(default_vllm_config):
