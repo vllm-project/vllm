@@ -337,7 +337,16 @@ class LayeredPrefillScheduler(Scheduler):
     ) -> dict[int, EngineCoreOutputs]:
         if scheduler_output.layered_completion_output is not None:
             scheduler_output = scheduler_output.layered_completion_output
-        for req_id in scheduler_output.num_scheduled_tokens:
+        # Publish the frontier this completion tick settles. The batch being
+        # completed is still counted in num_in_flight_tokens (it is released in
+        # the super() call below), so add back this tick's tokens and leave out
+        # tokens from newer ticks whose KV is not written yet.
+        for req_id, num_scheduled in scheduler_output.num_scheduled_tokens.items():
             if (request := self.requests.get(req_id)) is not None:
-                self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens)
+                settled = (
+                    request.num_computed_tokens
+                    - request.num_in_flight_tokens
+                    + num_scheduled
+                )
+                self.kv_cache_manager.cache_blocks(request, settled)
         return super().update_from_output(scheduler_output, model_runner_output)
