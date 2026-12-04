@@ -1384,9 +1384,6 @@ def test_mooncake_compile_cache_store_e2e_rocm(vllm_runner, tmp_path, monkeypatc
                 (gen2_cache / name).stat().st_mtime < gen2_start for name in compiled
             ), "gen2 recompiled instead of adopting the store's bundle"
 
-            # The engine hits the daemon-adopted kernels: same root. It also
-            # compiles the attention and sampling kernels the daemon never runs,
-            # so only the adopted files can keep gen1's mtime.
             monkeypatch.setenv("TRITON_CACHE_DIR", str(gen2_cache))
             gen2_outputs = generate(vllm_runner, case, gen2.socket_dir, fallback=False)
             # A cold engine compiles every kernel the daemon shipped under the
