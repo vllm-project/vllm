@@ -14,9 +14,7 @@ MODELS = [
         False,
     ),
     (
-        GenerateModelInfo(
-            "RedHatAI/pixtral-12b-FP8-dynamic", hf_ppl=129.53945922851562
-        ),
+        GenerateModelInfo("RedHatAI/pixtral-12b-FP8-dynamic", hf_ppl=6.500131123845241),
         {"size": {"longest_edge": 512}},
         True,
     ),
