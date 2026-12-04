@@ -6,6 +6,7 @@ from collections.abc import Hashable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import regex as re
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -43,10 +44,17 @@ from .interfaces import (
     IsHybrid,
     MultiModalEmbeddings,
     SupportsEncoderCudaGraph,
+    SupportsLoRA,
     SupportsMultiModal,
     SupportsPP,
 )
-from .lfm3 import Lfm3MLP, _short_conv_state_dtype, _short_conv_state_shape
+from .lfm3 import (
+    Lfm3ForCausalLM,
+    Lfm3MLP,
+    _short_conv_state_dtype,
+    _short_conv_state_shape,
+)
+from .module_mapping import MultiModelKeys
 from .qwen3_vl import (
     Qwen3VLDummyInputsBuilder,
     Qwen3VLMultiModalProcessor,
@@ -826,12 +834,7 @@ class Lfm3VlDummyInputsBuilder(Qwen3VLDummyInputsBuilder):
         return image * mm_counts.get("image", 0) + video * mm_counts.get("video", 0)
 
 
-@MULTIMODAL_REGISTRY.register_processor(
-    Qwen3VLMultiModalProcessor,
-    info=Lfm3VlProcessingInfo,
-    dummy_inputs=Lfm3VlDummyInputsBuilder,
-)
-class Lfm3VlForConditionalGeneration(
+class Lfm3VlBase(
     nn.Module,
     HasInnerState,
     IsHybrid,
@@ -1183,3 +1186,29 @@ class Lfm3VlForConditionalGeneration(
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+
+
+@MULTIMODAL_REGISTRY.register_processor(
+    Qwen3VLMultiModalProcessor,
+    info=Lfm3VlProcessingInfo,
+    dummy_inputs=Lfm3VlDummyInputsBuilder,
+)
+class Lfm3VlForConditionalGeneration(Lfm3VlBase, SupportsLoRA):
+    packed_modules_mapping = Lfm3ForCausalLM.packed_modules_mapping
+    embedding_modules = Lfm3ForCausalLM.embedding_modules
+
+    # The vision tower uses `conv` for its own projections.
+    hf_to_vllm_mapper = Lfm3VlBase.hf_to_vllm_mapper | WeightsMapper(
+        orig_to_new_regex={
+            re.compile(
+                r"^(model\.language_model\.layers\.\d+)\.conv\.(?=(?:in|out)_proj\.)"
+            ): r"\g<1>.short_conv.",
+        },
+    )
+
+    def get_mm_mapping(self) -> MultiModelKeys:
+        return MultiModelKeys.from_string_field(
+            language_model="language_model",
+            connector="multi_modal_projector",
+            tower_model="vision_tower",
+        )
