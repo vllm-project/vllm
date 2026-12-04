@@ -56,6 +56,47 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+
+def _supports_host_avx512_bf16() -> bool:
+    return current_platform.get_cpu_architecture() == CpuArchEnum.X86 and bool(
+        getattr(torch.cpu, "_is_avx512_bf16_supported", lambda: False)()
+    )
+
+
+def _maybe_remap_topk_ids(
+    topk_ids: torch.Tensor,
+    expert_map: torch.Tensor | None,
+) -> torch.Tensor:
+    if expert_map is None:
+        return topk_ids
+    if expert_map.device != topk_ids.device:
+        expert_map = expert_map.to(device=topk_ids.device)
+    valid = (topk_ids >= 0) & (topk_ids < expert_map.numel())
+    safe_ids = torch.where(valid, topk_ids, 0).to(torch.int64)
+    mapped = expert_map[safe_ids]
+    return torch.where(valid, mapped, -1).to(torch.int32)
+
+
+def _pack_experts_chunked(
+    fn,
+    tensor: torch.Tensor,
+    chunk_size: int = 16,
+) -> torch.Tensor:
+    num_experts = tensor.size(0)
+    if num_experts <= chunk_size:
+        return fn(tensor.contiguous())
+    first = fn(tensor[:chunk_size].contiguous())
+    out = torch.empty(
+        (num_experts, *first.shape[1:]), dtype=first.dtype, device=first.device
+    )
+    out[:chunk_size].copy_(first)
+    del first
+    for start in range(chunk_size, num_experts, chunk_size):
+        end = min(start + chunk_size, num_experts)
+        out[start:end].copy_(fn(tensor[start:end].contiguous()))
+    return out
+
+
 _CPU_ACT_METHODS = {
     MoEActivation.SILU: CPUActMethod.SILU_AND_MUL,
     MoEActivation.GELU: CPUActMethod.GELU_AND_MUL,
@@ -318,6 +359,7 @@ class CPUUnquantizedExperts(_CPUPaddedIntermediateMixin, mk.FusedMoEExpertsModul
     ) -> None:
         # apply_router_weight_on_input (topk=1 only) is already applied to
         # hidden_states by MoEPrepareAndFinalizeNoDPEPModular.prepare().
+        topk_ids = _maybe_remap_topk_ids(topk_ids, expert_map)
         if self._use_zentorch:
             torch.ops.zentorch.zentorch_fused_moe(
                 output,
@@ -355,12 +397,15 @@ class X86CPUUnquantizedExperts(CPUUnquantizedExperts):
     reduction_alignment = 32
 
     @staticmethod
+    def supports_host_cpu() -> bool:
+        return _supports_host_avx512_bf16()
+
+    @staticmethod
     def _supports_current_device() -> bool:
-        return (
-            current_platform.is_cpu()
-            and current_platform.get_cpu_architecture() == CpuArchEnum.X86
-            and torch.cpu._is_amx_tile_supported()
-        )
+        return current_platform.is_cpu() and torch.cpu._is_amx_tile_supported()
+
+    def supports_expert_map(self) -> bool:
+        return True
 
     @staticmethod
     def is_supported_config(
@@ -498,12 +543,15 @@ class CPUExpertsFp8(mk.FusedMoEExpertsModular):
         return mk.FusedMoEActivationFormat.Standard
 
     @staticmethod
+    def supports_host_cpu() -> bool:
+        return _supports_host_avx512_bf16()
+
+    @staticmethod
     def _supports_current_device() -> bool:
-        return (
-            current_platform.is_cpu()
-            and current_platform.get_cpu_architecture() == CpuArchEnum.X86
-            and torch.cpu._is_amx_tile_supported()
-        )
+        return current_platform.is_cpu() and torch.cpu._is_amx_tile_supported()
+
+    def supports_expert_map(self) -> bool:
+        return True
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
@@ -606,6 +654,7 @@ class CPUExpertsFp8(mk.FusedMoEExpertsModular):
             raise NotImplementedError(
                 "CPUExpertsFp8 does not support apply_router_weight_on_input=True."
             )
+        topk_ids = _maybe_remap_topk_ids(topk_ids, expert_map)
         block_shape = (
             list(self.quant_config.block_shape)
             if self.quant_config.block_shape
@@ -650,11 +699,13 @@ def prepare_mxfp4_moe_layer_for_cpu(
     w13_scale: torch.Tensor,
     w2_scale: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """VNNI-prepack MXFP4 MoE weights and repack scales for CPU AMX kernel."""
-    packed_w13 = torch.ops._C.convert_weight_packed(w13)
-    packed_w2 = torch.ops._C.convert_weight_packed(w2)
-    packed_w13_scale = torch.ops._C.convert_scale_packed(w13_scale)
-    packed_w2_scale = torch.ops._C.convert_scale_packed(w2_scale)
+    """VNNI-prepack MXFP4 MoE weights and repack scales for CPU kernel."""
+    packed_w13 = _pack_experts_chunked(torch.ops._C.convert_weight_packed, w13)
+    packed_w2 = _pack_experts_chunked(torch.ops._C.convert_weight_packed, w2)
+    packed_w13_scale = _pack_experts_chunked(
+        torch.ops._C.convert_scale_packed, w13_scale
+    )
+    packed_w2_scale = _pack_experts_chunked(torch.ops._C.convert_scale_packed, w2_scale)
     return packed_w13, packed_w2, packed_w13_scale, packed_w2_scale
 
 
@@ -680,12 +731,15 @@ class CPUExpertsMxfp4(mk.FusedMoEExpertsModular):
         return mk.FusedMoEActivationFormat.Standard
 
     @staticmethod
+    def supports_host_cpu() -> bool:
+        return _supports_host_avx512_bf16()
+
+    @staticmethod
     def _supports_current_device() -> bool:
-        return (
-            current_platform.is_cpu()
-            and current_platform.get_cpu_architecture() == CpuArchEnum.X86
-            and torch.cpu._is_amx_tile_supported()
-        )
+        return current_platform.is_cpu() and torch.cpu._is_amx_tile_supported()
+
+    def supports_expert_map(self) -> bool:
+        return True
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
@@ -780,6 +834,7 @@ class CPUExpertsMxfp4(mk.FusedMoEExpertsModular):
             raise NotImplementedError(
                 "CPUExpertsMxfp4 does not support apply_router_weight_on_input=True."
             )
+        topk_ids = _maybe_remap_topk_ids(topk_ids, expert_map)
         # Get bias and swiglu params from quant config
         w1_bias = self.quant_config.w1_bias
         w2_bias = self.quant_config.w2_bias
@@ -904,12 +959,15 @@ class CPUExpertsInt4(mk.FusedMoEExpertsModular):
         return mk.FusedMoEActivationFormat.Standard
 
     @staticmethod
+    def supports_host_cpu() -> bool:
+        return _supports_host_avx512_bf16()
+
+    @staticmethod
     def _supports_current_device() -> bool:
-        return (
-            current_platform.is_cpu()
-            and current_platform.get_cpu_architecture() == CpuArchEnum.X86
-            and torch.cpu._is_amx_tile_supported()
-        )
+        return current_platform.is_cpu() and CPUExpertsMxfp4.supports_host_cpu()
+
+    def supports_expert_map(self) -> bool:
+        return True
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
@@ -956,9 +1014,6 @@ class CPUExpertsInt4(mk.FusedMoEExpertsModular):
         routing_method: RoutingMethodType,
     ) -> bool:
         return True
-
-    def supports_expert_map(self) -> bool:
-        return False
 
     def moe_problem_size(
         self,
@@ -1021,6 +1076,7 @@ class CPUExpertsInt4(mk.FusedMoEExpertsModular):
                 "CPUExpertsInt4 (W4A16) does not support "
                 "apply_router_weight_on_input=True. "
             )
+        topk_ids = _maybe_remap_topk_ids(topk_ids, expert_map)
 
         fused_experts_cpu(
             output,
@@ -1071,12 +1127,15 @@ class CPUExpertsInt8(_CPUPaddedIntermediateMixin, mk.FusedMoEExpertsModular):
         return mk.FusedMoEActivationFormat.Standard
 
     @staticmethod
+    def supports_host_cpu() -> bool:
+        return _supports_host_avx512_bf16()
+
+    @staticmethod
     def _supports_current_device() -> bool:
-        return (
-            current_platform.is_cpu()
-            and current_platform.get_cpu_architecture() == CpuArchEnum.X86
-            and torch.cpu._is_amx_tile_supported()
-        )
+        return current_platform.is_cpu() and torch.cpu._is_amx_tile_supported()
+
+    def supports_expert_map(self) -> bool:
+        return True
 
     @staticmethod
     def is_supported_config(
@@ -1147,9 +1206,6 @@ class CPUExpertsInt8(_CPUPaddedIntermediateMixin, mk.FusedMoEExpertsModular):
     ) -> bool:
         return True
 
-    def supports_expert_map(self) -> bool:
-        return False
-
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """VNNI-prepack INT8 MoE weights for CPU kernel."""
         self._pad_moe_intermediate(layer)
@@ -1201,6 +1257,7 @@ class CPUExpertsInt8(_CPUPaddedIntermediateMixin, mk.FusedMoEExpertsModular):
             raise NotImplementedError(
                 "CPUExpertsInt8 does not support apply_router_weight_on_input=True."
             )
+        topk_ids = _maybe_remap_topk_ids(topk_ids, expert_map)
         fused_experts_cpu(
             output,
             hidden_states,
@@ -1897,6 +1954,7 @@ class CPUExpertsFp8W8A8(mk.FusedMoEExpertsModular):
             raise NotImplementedError(
                 "CPUExpertsFp8W8A8 does not support apply_router_weight_on_input=True."
             )
+        topk_ids = _maybe_remap_topk_ids(topk_ids, expert_map)
 
         block_shape = (
             list(self.quant_config.block_shape)
