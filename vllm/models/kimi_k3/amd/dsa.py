@@ -1111,7 +1111,7 @@ class KimiK3DSAMultiStreamMLAWrapper(MultiHeadLatentAttentionWrapper):
         # SP ShardQ: the attention op then builds the query and the o_proj rows.
         q = None
         if not skip_o_proj and self.ms_state.stage != 1:
-            q = sp_shardq.capture(self, hidden_states, q_c, gate)
+            q = sp_shardq.capture(self, hidden_states, q_c)
         shardq = q is not None
         if q is None:
             q = self.q_b_proj(q_c)[0].view(-1, self.num_heads, self.qk_head_dim)

@@ -19,6 +19,9 @@ import torch
 import torch.nn.functional as F
 
 import vllm.envs as envs
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 
 _CHUNKS = 2
 _cap: dict | None = None
@@ -66,9 +69,11 @@ def _full_weights(layer, sp) -> dict | None:
     tp = get_tp_group()
     ml = layer.mla_attn
     qb, og, gp = layer.q_b_proj, layer.o_proj, layer.g_proj
+    plain = layer.rotary_emb is None and not layer.dcp_q_replicate and layer.is_sparse
     uk, uv = getattr(ml, "W_UK_T", None), getattr(ml, "W_UV", None)
     if (
-        qb is None
+        not plain
+        or qb is None
         or gp is None
         or uk is None
         or uv is None
@@ -97,7 +102,7 @@ def _full_weights(layer, sp) -> dict | None:
     return w
 
 
-def capture(layer, x: torch.Tensor, q_c: torch.Tensor, gate: torch.Tensor):
+def capture(layer, x: torch.Tensor, q_c: torch.Tensor):
     """Register a DSA layer call; returns the query placeholder, or None."""
     from vllm.utils.torch_utils import weak_ref_tensor
 
@@ -115,7 +120,6 @@ def capture(layer, x: torch.Tensor, q_c: torch.Tensor, gate: torch.Tensor):
         layer=layer,
         x=weak_ref_tensor(x),
         q_c=weak_ref_tensor(q_c),
-        gate=weak_ref_tensor(gate),
         q=q,
         out=w["out"][: c["R"]],
         w=w,
@@ -146,19 +150,12 @@ def o_proj_forward(c: dict | None, base, o_proj, result: list):
     return forward
 
 
-def _gate_mul(a: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-    """A * sigmoid(gate), as the DSA wrapper's join computes it."""
-    import triton
+def _gate(layer, a: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    """Local heads' attention output times sigmoid(g_proj(x))."""
+    from vllm.model_executor.layers.mla import mla_output_gate
 
-    from vllm.models.kimi_k3.amd.dsa import _gate_mul_kernel
-
-    a, gate = a.contiguous(), gate.contiguous()
-    out = torch.empty_like(a)
-    if a.numel():
-        _gate_mul_kernel[(triton.cdiv(a.numel(), 1024),)](
-            a, gate, out, a.numel(), BLOCK=1024
-        )
-    return out
+    gate = F.linear(x, layer.g_proj.weight)
+    return mla_output_gate(a.contiguous(), gate, True)
 
 
 def taking() -> bool:
@@ -220,6 +217,9 @@ def enter(ml, q: torch.Tensor, md, q_rep, quant_key) -> torch.Tensor:
         r.update(q=qa, gate=torch.mm(st["x"].index_select(0, oi), w["g_t"]))
     r.update(sl=sl, oi=oi, n=n)
     _rt = r
+    logger.info_once(
+        "VLLM_K3_SP_SHARDQ: sparse MLA prefill attends own rows with all heads."
+    )
     return q
 
 
@@ -257,7 +257,9 @@ def attend(
     )
     v = torch.empty(n, heads, w["uv"].shape[2], dtype=o.dtype, device=dev)
     torch.bmm(o.transpose(0, 1), w["uv"], out=v.transpose(0, 1))
-    fin = torch.mm(_gate_mul(v.view(n, -1), r["gate"]), w["o_t"])
+    from vllm.model_executor.layers.mla import mla_output_gate
+
+    fin = torch.mm(mla_output_gate(v.view(n, -1), r["gate"], True), w["o_t"])
     r["q"] = r["gate"] = None
     out, p = st["out"], 0
     for j, ((a0, _), (a, b)) in enumerate(zip(st["sl"], r["sl"])):
@@ -277,7 +279,7 @@ def leave(ml, output: torch.Tensor) -> None:
     layer, out, cr = st["layer"], st["out"], st["cr"]
     if not r["fast"]:
         T = r["T"]
-        g = _gate_mul(output[:T], st["gate"][:T])
+        g = _gate(layer, output[:T], st["x"][:T])
         out.copy_(st["sp"].rs_rows(F.linear(g, layer.o_proj.weight), st["rows"]))
         return
     if not r["done"]:
@@ -286,7 +288,7 @@ def leave(ml, output: torch.Tensor) -> None:
     if nd:
         from vllm.distributed import get_tp_group
 
-        g = _gate_mul(output[:nd], st["gate"][:nd])
+        g = _gate(layer, output[:nd], st["x"][:nd])
         dec = get_tp_group().all_reduce(F.linear(g, layer.o_proj.weight))
         for j, (a, _) in enumerate(st["sl"]):
             k = min(a + cr, nd) - a
