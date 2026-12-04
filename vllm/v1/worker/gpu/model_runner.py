@@ -23,6 +23,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from copy import deepcopy
 from dataclasses import replace
+from itertools import groupby
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -1224,7 +1225,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         with self.draft_context():
                             self.speculator.capture()
                     if self.adaptive_verification is not None and not profile_only:
-                        self.profile_adaptive_verification()
+                        # Imported here: warmup imports this module.
+                        from vllm.v1.worker.gpu.warmup import _measure_sizing_step
+
+                        # extend_kv_cache profiles again on the final cache, so
+                        # size the cache for this profile, but not for capture.
+                        if self.extensible_kv_cache is not None:
+                            torch.accelerator.reset_peak_memory_stats(self.device)
+                        with _measure_sizing_step(self):
+                            self.profile_adaptive_verification()
                         # Release the profiling runs' activations, or the
                         # allocator cache is counted as graph memory below.
                         torch.accelerator.empty_cache()
@@ -1257,11 +1266,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         read KV context from the committed blocks."""
         assert self.adaptive_verification is not None
         assert self.cudagraph_manager is not None
+        batches = self.adaptive_verification.batches_to_profile(
+            self.cudagraph_manager.captured_token_counts()
+        )
         with self.step_timing.collect() as timings:
-            for batch in self.adaptive_verification.batches_to_profile(
-                self.cudagraph_manager.captured_token_counts()
-            ):
-                self._dummy_run(**batch, skip_eplb=True)
+            for _, same_shape in groupby(batches, key=lambda b: b["num_tokens"]):
+                # The eager shapes above the capture limit each allocate their
+                # own workspaces: free the previous shape's first.
+                torch.accelerator.empty_cache()
+                for batch in same_shape:
+                    self._dummy_run(**batch, skip_eplb=True)
         self.adaptive_verification.set_initial_cost_curves(timings)
 
     def _remove_request(self, req_id: str) -> bool:
