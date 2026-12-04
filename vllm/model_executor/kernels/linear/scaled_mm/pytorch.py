@@ -251,18 +251,14 @@ class ChannelWiseTorchFP8ScaledMMLinearKernel(TorchFP8ScaledMMLinearKernel):
         # For the scaled_mm fallback case, we break this down, since it
         # does not support s_w being a vector.
 
-        # Input scaling factors are no longer optional in _scaled_mm starting
-        # from pytorch 2.5.
-        dummy_tensor = self._unit_scale
-
         # GEMM
         # This computes C = (X * W).
         # Output in fp32 to allow subsequent ops to happen in-place
         output = torch._scaled_mm(
             A,
             B,
-            scale_a=dummy_tensor,
-            scale_b=dummy_tensor,
+            scale_a=self._unit_scale,
+            scale_b=self._unit_scale,
             out_dtype=torch.float32,
         )
         # A fix for discrepancy in scaled_mm which returns tuple
