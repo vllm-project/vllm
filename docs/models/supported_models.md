@@ -403,6 +403,7 @@ th {
 | `DomynEdgeForCausalLM` | Domyn Edge | `domyn/Domyn-Edge-Base`, `domyn/Domyn-Edge-SFT`, etc. | | |
 | `DoryForCausalLM` | Dory | `nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16` | | |
 | `DotsOCRForCausalLM` | [dots_ocr](../usage/troubleshooting.md#gpu-cpu-synchronization-errors) | `rednote-hilab/dots.ocr` | ✅︎ | ✅︎ |
+| `ErgoForCausalLM` | Ergo | `Amazon-FMR/Ergo`, `Amazon-FMR/Ergo-mxfp8`, `Amazon-FMR/Ergo-bf16` | | |
 | `Ernie4_5_MoeForCausalLM` | Ernie4.5MoE | `baidu/ERNIE-4.5-21B-A3B-PT`, `baidu/ERNIE-4.5-300B-A47B-PT`, etc. | ✅︎ | ✅︎ |
 | `ExaoneMoeForCausalLM` | K-EXAONE, K-EXAONE-2 | `LGAI-EXAONE/K-EXAONE-236B-A23B`, `LGAI-EXAONE/K-EXAONE-2.0-750B-A37B`, etc. | | |
 | `Exaone4ForCausalLM` | EXAONE-4 | `LGAI-EXAONE/EXAONE-4.0-32B`, etc. | ✅︎ | ✅︎ |
@@ -781,6 +782,16 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     accept `fine_route=True` in `--mm-processor-kwargs` or per request, for four times as many image tokens per tile.
     To choose the route of each page with the checkpoint's density router, see
     [examples/generate/multimodal/granite_docling_density_router_online.py](../../examples/generate/multimodal/granite_docling_density_router_online.py).
+
+!!! note
+    On ROCm, `Inkling2ForConditionalGeneration` requires CDNA3 (MI300 series) or CDNA4
+    (MI350 series) and a checkpoint whose routed experts are all MXFP8, such as
+    `thinkingmachines/Inkling-2-Small-MXFP8`: the NVFP4 experts of
+    `thinkingmachines/Inkling-2-Small` run on CUDA only. It is validated at
+    `--tensor-parallel-size 4` on MI355X and `--tensor-parallel-size 8` on MI300X, with
+    DSpark speculative decoding enabled by the same `--speculative-config` as on CUDA.
+    LoRA, `--enable-return-routed-experts` and Inkling 2 Mini
+    (`Inkling2LoopForConditionalGeneration`) are not supported on ROCm.
 
 !!! note
     For `InternVLChatModel`, only InternVL2.5 with Qwen2.5 text backbone (`OpenGVLab/InternVL2.5-1B` etc.), InternVL3 and InternVL3.5 have video inputs support currently.

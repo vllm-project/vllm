@@ -607,6 +607,11 @@ class HfRunner:
                     ),
                 }
 
+            # aiter-rope launches on the wrong GPU when the model is split across
+            # devices: https://github.com/huggingface/kernels-community/pull/1406
+            if current_platform.is_rocm() and model_kwargs.get("device_map") == "auto":
+                model_kwargs = {**model_kwargs, "use_kernels": False}
+
             model = cast(
                 nn.Module,
                 auto_cls.from_pretrained(
