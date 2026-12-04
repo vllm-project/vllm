@@ -939,6 +939,8 @@ class AsyncLLM(EngineClient):
                             outputs.timestamp,
                             iteration_stats,
                             weight_version=outputs.weight_version,
+                            packed_logprobs=outputs.packed_logprobs,
+                            first_output_idx=start,
                         )
                         # NOTE: RequestOutputs are pushed to their queues.
                         assert not processed_outputs.request_outputs
