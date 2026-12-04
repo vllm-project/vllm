@@ -479,18 +479,19 @@ fn gemma4_pair(input: &mut &str) -> ModalResult<(String, Value)> {
     Ok((key, value))
 }
 
-/// Parse a Gemma4 key, unwrapping `<|"|>` or stray ASCII quotes around it.
+/// Parse a Gemma4 key, unwrapping `<|"|>`, a quoted literal, or stray ASCII quotes around it.
 fn gemma4_key(input: &mut &str) -> ModalResult<String> {
     let key = alt((
-        gemma4_string,
+        gemma4_string.map(str::to_string),
+        terminated(gemma4_quoted_literal, peek((ws0, ':'))),
         take_till(1.., |char: char| char == ':')
-            .map(|key: &str| key.trim().trim_matches(['"', '\''])),
+            .map(|key: &str| key.trim().trim_matches(['"', '\'']).to_string()),
     ))
     .parse_next(input)?;
     if key.is_empty() {
         return Err(ErrMode::Cut(ContextError::new()));
     }
-    Ok(key.to_string())
+    Ok(key)
 }
 
 /// Parse a Gemma4 value.
@@ -509,6 +510,15 @@ fn gemma4_value(input: &mut &str) -> ModalResult<Value> {
 /// mostly inside arrays and objects. It counts only as the whole value; otherwise the
 /// value stays bare.
 fn gemma4_quoted_string(input: &mut &str) -> ModalResult<String> {
+    terminated(
+        gemma4_quoted_literal,
+        peek((ws0, alt((one_of([',', '}', ']']).void(), eof.void())))),
+    )
+    .parse_next(input)
+}
+
+/// Parse a double- or single-quoted literal with backslash escapes, decoded.
+fn gemma4_quoted_literal(input: &mut &str) -> ModalResult<String> {
     let quoted = |quote: char| {
         delimited(
             quote,
@@ -516,12 +526,10 @@ fn gemma4_quoted_string(input: &mut &str) -> ModalResult<String> {
             quote,
         )
     };
-    terminated(
-        alt((quoted('"'), quoted('\''))).take(),
-        peek((ws0, alt((one_of([',', '}', ']']).void(), eof.void())))),
-    )
-    .map(decode_quoted_string)
-    .parse_next(input)
+    alt((quoted('"'), quoted('\'')))
+        .take()
+        .map(decode_quoted_string)
+        .parse_next(input)
 }
 
 /// Decode a quoted literal as a JSON string, reading `\'` as `'` and a bare `"` as `\"` so
@@ -863,14 +871,14 @@ mod tests {
     fn gemma4_parse_args_unwraps_quoted_keys() {
         // String-keyed dicts get `<|"|>`-wrapped keys; JSON or Python slips leave ASCII quotes.
         let parsed = parse_gemma4_args(
-            "labels:{<|\"|>3<|\"|>:<|\"|>c<|\"|>,<|\"|>10:30<|\"|>:<|\"|>d<|\"|>},<|\"|>path<|\"|>:<|\"|>a.py<|\"|>,start_line\": 400,\"end_line\":500,'mode':1",
+            "labels:{<|\"|>3<|\"|>:<|\"|>c<|\"|>,<|\"|>10:30<|\"|>:<|\"|>d<|\"|>,\"10:45\": <|\"|>e<|\"|>},<|\"|>path<|\"|>:<|\"|>a.py<|\"|>,start_line\": 400,\"end_line\":500,'mode':1",
         )
         .unwrap();
 
         assert_eq!(
             Value::Object(parsed),
             json!({
-                "labels": { "3": "c", "10:30": "d" },
+                "labels": { "3": "c", "10:30": "d", "10:45": "e" },
                 "path": "a.py",
                 "start_line": 400,
                 "end_line": 500,
