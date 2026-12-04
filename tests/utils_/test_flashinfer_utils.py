@@ -12,6 +12,9 @@ import torch
 
 import vllm.utils.flashinfer as fi
 
+# The real check, before the autouse fixture below replaces it.
+_flashinfer_has_custom_bucket_mapper = fi._flashinfer_has_custom_bucket_mapper
+
 
 def _make_exe(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -28,6 +31,13 @@ def default_cuda_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     home = tmp_path / "usr_local_cuda"
     monkeypatch.setattr(fi, "_DEFAULT_CUDA_HOME", str(home))
     return home
+
+
+@pytest.fixture(autouse=True)
+def flashinfer_with_custom_bucket_mapper(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Loading a tuning file needs autotune(use_custom_bucket_mapper=...); the
+    tests do not depend on whether the installed FlashInfer has it."""
+    monkeypatch.setattr(fi, "_flashinfer_has_custom_bucket_mapper", lambda: True)
 
 
 @pytest.fixture(autouse=True)
@@ -446,6 +456,47 @@ def test_gemm_not_tuned_when_default_buckets_are_unavailable(
     monkeypatch.setattr(fi, "_bf16_tuning_points", _TUNED)
     monkeypatch.setattr(fi, "_bf16_gemm_tuning_buckets", None)
     assert not fi.is_flashinfer_bf16_gemm_tuned(16, 34816, 5120)
+
+
+def test_tuning_file_needs_custom_bucket_mapper(
+    tuner_gpus: dict[str, str], tuning_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Without autotune(use_custom_bucket_mapper=...) FlashInfer would look the M
+    buckets of a tuning file up under its own keys: the file is not used."""
+    monkeypatch.setattr(fi, "_flashinfer_has_custom_bucket_mapper", lambda: False)
+    _write_tuning_files(tuning_dir, _FILES)
+    _set_gpu(monkeypatch, "NVIDIA GB200", (10, 0))
+    assert not fi.load_flashinfer_bf16_tuning(("Qwen/Qwen3.8-27B",), 1)
+    assert tuner_gpus == {}
+    unusable = fi.flashinfer_bf16_unusable_tuning_file()
+    assert unusable is not None and unusable.name == "Qwen3.8-27B-tp1-blackwell.json"
+    assert not fi.is_flashinfer_bf16_tuning_loaded()
+
+
+# Default CUDA graph capture sizes up to 512 and max_num_batched_tokens 2048.
+_CAPTURE_SIZES = (1, 2, 4, *range(8, 257, 8), *range(272, 513, 16), 2048)
+
+
+def test_lookup_bucket_agrees_with_flashinfer(monkeypatch: pytest.MonkeyPatch):
+    """_bf16_lookup_bucket() is the M key FlashInfer looks a bf16 GEMM up under
+    in the context every bf16 GEMM runs in, for every M up to past the last
+    bucket."""
+    try:
+        supported = _flashinfer_has_custom_bucket_mapper()
+    except ImportError:
+        supported = False
+    if not supported:
+        pytest.skip("needs FlashInfer with autotune(use_custom_bucket_mapper=...)")
+    from flashinfer.autotuner import AutoTuner
+    from flashinfer.gemm.gemm_base import _BF16_GEMM_SM100_TUNING_CONFIG
+
+    monkeypatch.setattr(fi, "_bf16_gemm_tuning_buckets", _CAPTURE_SIZES)
+    with fi._bf16_autotune_context():
+        mapper = AutoTuner.get().get_effective_map_to_tuning_buckets(
+            _BF16_GEMM_SM100_TUNING_CONFIG
+        )
+        for m in range(1, _CAPTURE_SIZES[-1] + 64):
+            assert mapper(m) == fi._bf16_lookup_bucket(m), m
 
 
 def test_reload_loads_the_tuning_file_again(

@@ -253,6 +253,15 @@ def load_flashinfer_bf16_tuning(model_names: tuple[str, ...], tp_size: int) -> b
             _BF16_TUNING_DIR,
         )
         return False
+    if not _flashinfer_has_custom_bucket_mapper():
+        logger.warning(
+            "FlashInfer lacks autotune(use_custom_bucket_mapper=...) "
+            "(flashinfer-ai/flashinfer#10390), which the tuning file %s needs: "
+            "its M buckets would not be looked up.",
+            file,
+        )
+        _bf16_unusable_tuning_file = file
+        return False
     from flashinfer.autotuner import AutoTuner
 
     try:
@@ -381,12 +390,39 @@ def is_flashinfer_bf16_gemm_outside_cuda_graphs(m: int) -> bool:
     return _bf16_max_cuda_graph_m is not None and m > _bf16_max_cuda_graph_m
 
 
+def _flashinfer_has_custom_bucket_mapper() -> bool:
+    """Whether FlashInfer's autotune() can key lookups by the tuning buckets."""
+    from flashinfer import autotune as flashinfer_autotune
+
+    return (
+        "use_custom_bucket_mapper" in inspect.signature(flashinfer_autotune).parameters
+    )
+
+
+def _bf16_autotune_context():
+    """The FlashInfer autotune() context of a bf16 GEMM lookup.
+
+    The tuning buckets of init_flashinfer_bf16_tuning_buckets() are the cache keys
+    (use_custom_bucket_mapper=True), as in the tuning files written by
+    tools/tune_flashinfer_bf16_gemm.py; round_up=True maps an M that is not a
+    bucket to the next one. tune_mode=False does not end an enclosing
+    autotune(True): tuning mode is reference-counted.
+    """
+    return autotune(
+        tune_mode=False,
+        tuning_buckets=_bf16_gemm_tuning_buckets,
+        round_up=True,
+        use_custom_bucket_mapper=True,
+    )
+
+
 def _bf16_lookup_bucket(m: int) -> int | None:
     """The M bucket FlashInfer looks up a bf16 GEMM with m rows in.
 
-    With the buckets of init_flashinfer_bf16_tuning_buckets() FlashInfer rounds m
-    up to the smallest bucket that is not below it (the largest one if m is above
-    all of them). Without them it uses its own default mapping.
+    With the buckets of init_flashinfer_bf16_tuning_buckets(), which
+    _bf16_autotune_context() makes the cache keys, FlashInfer rounds m up to the
+    smallest bucket that is not below it (the largest one if m is above all of
+    them). Without them it uses its own default mapping.
     """
     buckets = _bf16_gemm_tuning_buckets
     if buckets is not None:
@@ -433,15 +469,8 @@ def _flashinfer_bf16_mm(
         return _mm()
     # autotune()'s bucket override is global to its context, so scope it to
     # this call to keep other FlashInfer ops (MoE, fp4, ...) on their own
-    # buckets. tune_mode=False does not end an enclosing autotune(True): tuning
-    # mode is reference-counted. The same override applies at serving time, so
-    # cache lookups hit the capture-size buckets. round_up=True matches the
-    # warmup in kernel_warmup.py for an M that is not a capture size.
-    with autotune(
-        tune_mode=False,
-        tuning_buckets=_bf16_gemm_tuning_buckets,
-        round_up=True,
-    ):
+    # buckets and mapping.
+    with _bf16_autotune_context():
         return _mm()
 
 

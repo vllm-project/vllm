@@ -10,8 +10,9 @@ divide N by TP; o_proj, down_proj and out_proj divide K. Fused layers (qkv,
 gate_up, in_proj_qkvz, in_proj_ba) are tuned as well as their parts.
 
 Every shape is tuned with `mm_bf16(pdl=True, backend="auto")` for the M buckets
-below (the sizes vLLM captures CUDA graphs for) and the winners are written to a
-FlashInfer autotune JSON file. Put
+below (the sizes vLLM captures CUDA graphs for), each profiled and keyed on its
+own (`autotune(use_custom_bucket_mapper=True)`, flashinfer-ai/flashinfer#10390),
+and the winners are written to a FlashInfer autotune JSON file. Put
 the file into `vllm/model_executor/layers/gemmbf16_configs` and start vLLM with
 `--linear-backend flashinfer`: matching shapes are then not tuned again at warmup.
 
@@ -569,7 +570,14 @@ def tune(args: argparse.Namespace, shapes: list[tuple[int, int]]) -> None:
     with (
         torch.inference_mode(),
         throttle_aware_profiling(clock),
-        autotune(tune_mode=True, cache=args.out, tuning_buckets=buckets, round_up=True),
+        # Every bucket is profiled and keyed on its own, as vLLM looks it up.
+        autotune(
+            tune_mode=True,
+            cache=args.out,
+            tuning_buckets=buckets,
+            round_up=True,
+            use_custom_bucket_mapper=True,
+        ),
     ):
         for i, (n, k) in enumerate(shapes):
             t = time.perf_counter()

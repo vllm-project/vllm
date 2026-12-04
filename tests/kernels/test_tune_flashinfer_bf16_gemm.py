@@ -18,7 +18,14 @@ pytestmark = pytest.mark.skipif(
     reason="FlashInfer mm_bf16(backend='auto') needs an SM100-family GPU",
 )
 
-N, K, BUCKETS = 256, 1024, (1, 8)
+N, K, BUCKETS = 256, 1024, (1, 8, 12)
+# As the script tunes and vLLM looks up: every bucket is its own key, so 12 is
+# not folded into FlashInfer's default bucket 16.
+BUCKET_KEYS = {
+    "tuning_buckets": BUCKETS,
+    "round_up": True,
+    "use_custom_bucket_mapper": True,
+}
 
 
 @pytest.fixture
@@ -80,7 +87,7 @@ def test_every_sample_follows_a_confirmed_clock(tune, tuner, tmp_path):
     with (
         torch.inference_mode(),
         tune.throttle_aware_profiling(clock),
-        autotune(tune_mode=True, cache=str(out), tuning_buckets=BUCKETS),
+        autotune(tune_mode=True, cache=str(out), **BUCKET_KEYS),
     ):
         replaced = tuner.__class__._profile_single_kernel
         assert replaced is not profile
@@ -122,7 +129,7 @@ def test_unconfirmed_clock_saves_no_winner(tune, tuner, tmp_path):
     with (
         torch.inference_mode(),
         tune.throttle_aware_profiling(clock),
-        autotune(tune_mode=True, cache=str(out), tuning_buckets=BUCKETS),
+        autotune(tune_mode=True, cache=str(out), **BUCKET_KEYS),
     ):
         with pytest.raises(tune.ClockNotRecovered):
             _mm(max(BUCKETS))
@@ -141,7 +148,7 @@ def test_tuned_file_is_used_without_retuning(tune, tuner, tmp_path):
     with (
         torch.inference_mode(),
         tune.throttle_aware_profiling(FakeClock()),
-        autotune(tune_mode=True, cache=str(out), tuning_buckets=BUCKETS),
+        autotune(tune_mode=True, cache=str(out), **BUCKET_KEYS),
     ):
         _mm(max(BUCKETS))
         tuner.save_configs(str(out))
@@ -165,14 +172,17 @@ def test_tuned_file_is_used_without_retuning(tune, tuner, tmp_path):
         tuner.clear_cache()
         with (
             torch.inference_mode(),
-            autotune(tune_mode=True, cache=str(out), tuning_buckets=BUCKETS),
+            autotune(tune_mode=True, cache=str(out), **BUCKET_KEYS),
         ):
             for m in BUCKETS:
                 _mm(m)
         assert profiled == []
         tuner.clear_cache()
         hits.clear()
-        with torch.inference_mode(), autotune(tune_mode=False, cache=str(merged)):
+        with (
+            torch.inference_mode(),
+            autotune(tune_mode=False, cache=str(merged), **BUCKET_KEYS),
+        ):
             for m in BUCKETS:
                 _mm(m)
         assert hits and all(hits)
