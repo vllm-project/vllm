@@ -279,9 +279,9 @@ def _inkling_moe_ep_size() -> int:
 def _experts_ignored_by_quant(
     quant_config: QuantizationConfig | None, prefix: str
 ) -> bool:
-    """Whether ``quant_config`` leaves the routed experts of the MoE layer at
-    ``prefix`` unquantized, as the FP8 checkpoint does for layer 2. Mirrors
-    the quant method choice for ``{prefix}.experts``."""
+    """Whether `quant_config` leaves the routed experts of the MoE layer at
+    `prefix` unquantized, as the FP8 checkpoint does for layer 2. Mirrors
+    the quant method choice for `{prefix}.experts`."""
     if quant_config is None:
         return False
     from vllm.model_executor.layers.quantization.modelopt import (
