@@ -107,7 +107,7 @@ ignore-var-parameters = true
 docstring-code-format = true
 
 [tool.ty]
-baseline = "ty-baseline.json"
+baseline = "tools/pre_commit/ty-baseline.json"
 
 [tool.ty.src]
 include = ["vllm", "tests"]
