@@ -91,6 +91,33 @@ def test_create_cpu_offloading_spec():
     assert spec.num_chunks > 0
 
 
+@pytest.mark.parametrize(
+    "spec_name, extra_config",
+    [
+        ("CPUOffloadingSpec", {}),
+        (
+            "SingleArgExternalOffloadingSpec",
+            {"spec_module_path": "tests.v1.kv_offload.test_factory"},
+        ),
+    ],
+)
+def test_spec_rejects_canonical_layout_by_default(spec_name, extra_config):
+    """Specs that don't apply the canonical mapping, including custom ones,
+    would store local pages under canonical names; fail at startup."""
+    with pytest.raises(
+        ValueError, match=f"canonical_layout is not supported by {spec_name}"
+    ):
+        _create_spec(
+            spec_name=spec_name, canonical_layout=True, extra_config=extra_config
+        )
+
+
+def test_tiering_spec_accepts_canonical_layout():
+    spec = _create_spec(spec_name="TieringOffloadingSpec", canonical_layout=True)
+    assert isinstance(spec, TieringOffloadingSpec)
+    assert spec.config.canonical_layout
+
+
 @pytest.mark.parametrize("shared_region", [False, True])
 def test_cpu_spec_sizes_normalized_worker_layout(monkeypatch, shared_region):
     import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
