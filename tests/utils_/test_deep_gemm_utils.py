@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import sys
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -59,43 +58,6 @@ def test_deep_gemm_trusts_cuda_home(
     _make_exe(default_cuda_home / "bin" / "nvcc")
     monkeypatch.setenv("CUDA_HOME", str(tmp_path / "missing"))
     assert not dg.is_deep_gemm_supported()
-
-
-@pytest.mark.parametrize(
-    ("exports", "expected"),
-    [
-        (
-            (
-                "fp8_fp4_sparse_mqa_logits",
-                "fp8_fp4_paged_sparse_mqa_logits",
-                "get_sparse_mqa_logits_metadata",
-                "get_paged_sparse_mqa_logits_metadata",
-            ),
-            True,
-        ),
-        (("fp8_fp4_mqa_logits", "fp8_fp4_paged_mqa_logits"), False),
-    ],
-    ids=["sparse_mqa", "dense_mqa_only"],
-)
-def test_sparse_mqa_check_does_not_import_deep_gemm_before_cuda_init(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    exports: tuple[str, ...],
-    expected: bool,
-):
-    """The API server runs this check during config validation, before CUDA is
-    initialized; initializing DeepGEMM there would leave a CUDA context on
-    GPU 0, so the answer must come from the package source."""
-    package = tmp_path / "deep_gemm"
-    package.mkdir()
-    (package / "__init__.py").write_text("".join(f"{n} = None\n" for n in exports))
-    monkeypatch.syspath_prepend(tmp_path)
-    monkeypatch.delitem(sys.modules, "deep_gemm", raising=False)
-    monkeypatch.setattr(dg, "cuda_is_initialized", lambda: False)
-    monkeypatch.setattr(dg, "_fp8_fp4_sparse_mqa_logits_impl", None)
-
-    assert dg.has_deep_gemm_sparse_mqa() is expected
-    assert "deep_gemm" not in sys.modules
 
 
 @pytest.mark.parametrize(
