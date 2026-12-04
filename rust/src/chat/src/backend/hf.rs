@@ -24,8 +24,8 @@ use crate::parser::unified::{HfTemplateError, ResponseTemplate};
 use crate::renderer::hf::{HfChatRenderer, MultimodalRenderInfo};
 use crate::renderer::{
     DeepSeekV4ChatRenderer, DeepSeekV32ChatRenderer, DeepSeekV41ChatRenderer, DynChatRenderer,
-    Glm5NextChatRenderer, HarmonyChatRenderer, InklingChatRenderer, KimiK3ChatRenderer,
-    KimiK3Variant,
+    ErgoChatRenderer, Glm5NextChatRenderer, HarmonyChatRenderer, InklingChatRenderer,
+    KimiK3ChatRenderer, KimiK3Variant,
 };
 use crate::request::ChatRequest;
 use crate::{DynChatOutputProcessor, RendererSelection};
@@ -123,6 +123,10 @@ impl HfChatBackend {
                 options.default_chat_template_kwargs,
                 KimiK3Variant::from_model_type(model_type),
             )),
+            RendererSelection::Ergo => Arc::new(ErgoChatRenderer::new(
+                tokenizer.clone(),
+                options.default_chat_template_kwargs,
+            )?),
             RendererSelection::Glm5Next => Arc::new(
                 Glm5NextChatRenderer::new(options.default_chat_template_kwargs)
                     .with_multimodal(model_type == "glm5_next")
