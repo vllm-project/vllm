@@ -367,18 +367,20 @@ expert adapter weights requires both `enable_mixed_moe_lora_format=True`
 on the engine and `is_3d_lora_weight=True` on the request. Otherwise, adapter
 loading raises a `ValueError` naming these settings before activation.
 
-## Ergo native-format adapters
+## Experimental Ergo per-expert adapter contract
 
-Ergo accepts native-format adapters with separate two-dimensional LoRA factors
-for each expert. For example, the adapter's keys can include
+This draft loader contract uses separate two-dimensional LoRA factors for each
+expert. It has been tested with synthetic adapter files; no public trainer or
+pinned adapter artifact producing this format has been verified. For example,
+the proposed adapter keys include
 `base_model.model.layers.1.feed_forward.experts.0.up.lora_A.weight` and the
 corresponding `lora_B.weight`, with `down` factors for the second projection.
 Attention (`attention.wqkv`, `attention.wo`), dense feed-forward (`up`, `down`),
 and shared-expert (`shared.up`, `shared.down`) adapters use the same native
 layer names. Expert factors must use a uniform rank.
 
-Use the usual `--enable-lora` and `--lora-modules` options. Routed-expert
-adapters require Triton or Marlin experts, so their contributions are included
+Engine construction and generation with these adapters remain unqualified.
+Routed-expert adapters require Triton or Marlin experts, so their contributions are included
 before per-expert output normalization. Backend selection must also match the
 base checkpoint's quantization format; DeepGEMM and TRTLLM-Gen expert backends
 are not supported with these adapters.
