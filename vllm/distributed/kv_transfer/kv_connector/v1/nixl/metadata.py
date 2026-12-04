@@ -17,6 +17,8 @@ logger = init_logger(__name__)
 
 TransferHandle = int
 ReqId = str
+# Router-assigned id shared by the prefill and decode request of one dispatch.
+TransferId = str
 
 GET_META_MSG = b"get_meta_msg"
 
@@ -58,8 +60,9 @@ HB_NOTIF_PREFIX = "HB:"
 #      region_members and the cache group of each layer
 #  17: Export remote_blocks_expiry_time for P blocks too, plus
 #      remote_lease_extension; the consumer gates every remote read on it
+#  18: Require transfer_id in kv_transfer_params and PUSH_REG for push mode
 #
-NIXL_CONNECTOR_VERSION: int = 17
+NIXL_CONNECTOR_VERSION: int = 18
 
 
 @dataclass(slots=True)
@@ -309,9 +312,10 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # Push mode (D side): registration data the D worker should send to
         # P workers via NIXL notification on this step.
         self.push_registrations: dict[ReqId, dict[str, Any]] = {}
-        # Push mode (P side): newly finished request blocks to be matched
-        # against pending D registrations on the P worker.
-        self.push_finished_blocks: dict[ReqId, BlockIds] = {}
+        # Push mode (P side): newly finished request blocks (and their
+        # transfer_id) to be matched against pending D registrations on the
+        # P worker.
+        self.push_finished_blocks: dict[ReqId, tuple[BlockIds, TransferId]] = {}
 
     def _add_new_req(
         self,
