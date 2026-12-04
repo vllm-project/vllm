@@ -91,3 +91,37 @@ def test_fused_recurrent_kda_output_has_value_shape(
     assert torch.count_nonzero(out) == 0
     if supply_out:
         assert out.data_ptr() == kwargs["out"].data_ptr()
+
+
+@pytest.mark.parametrize("bad_out", ["key_shape", "value_dtype"])
+def test_glm5next_fused_recurrent_kda_rejects_mismatched_out(bad_out):
+    """A caller-provided buffer must have v's shape and k's dtype.
+    A key-shaped buffer is smaller than what the kernel writes when V < K.
+    A buffer in v's dtype has the wrong element size when it differs from k's."""
+    device = "cuda"
+    num_tokens = 4
+    q = torch.zeros(1, num_tokens, 1, 64, dtype=torch.float16, device=device)
+    k = torch.ones_like(q)
+    v = torch.ones(1, num_tokens, 1, 32, dtype=torch.bfloat16, device=device)
+    g = -torch.ones(1, num_tokens, 1, 64, dtype=torch.float32, device=device)
+    beta = torch.ones(1, num_tokens, 1, dtype=torch.float16, device=device)
+    state = torch.zeros(num_tokens + 1, 1, 32, 64, dtype=torch.float32, device=device)
+    if bad_out == "key_shape":
+        out = torch.empty(k.shape, dtype=k.dtype, device=device)
+    else:
+        out = torch.empty(v.shape, dtype=v.dtype, device=device)
+
+    with pytest.raises(AssertionError):
+        glm5next_fused_recurrent_kda()(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state=state,
+            cu_seqlens=torch.arange(num_tokens + 1, dtype=torch.int32, device=device),
+            ssm_state_indices=torch.arange(
+                1, num_tokens + 1, dtype=torch.int32, device=device
+            ),
+            out=out,
+        )
