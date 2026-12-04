@@ -435,13 +435,23 @@ class TestRefusals:
             self.online.weight.weight_loader = default_weight_loader
 
         monkeypatch.setattr(_ToyModel, "__init__", with_bypass)
-        with pytest.raises(RuntimeError, match="without the weight loaders"):
+        with pytest.raises(RuntimeError, match="not loaded through the weight loaders"):
             _cold_start(_checkpoint())
+
+        # a mixed model (it cannot update) must not serve them either
+        def mixed_with_bypass(self):
+            with_bypass(self)
+            self._unreloadable = "a mixed model"
+
+        monkeypatch.setattr(_ToyModel, "__init__", mixed_with_bypass)
+        with pytest.raises(RuntimeError, match="not loaded through the weight loaders"):
+            _cold_start(_checkpoint())
+        monkeypatch.setattr(_ToyModel, "__init__", with_bypass)
         # after a dummy start (nothing loaded), the first update checks it
         with _DEVICE:
             model = _ToyModel()
         process_weights_after_loading(model, _MODEL_CONFIG, _DEVICE)
-        with pytest.raises(RuntimeError, match="without the weight loaders"):
+        with pytest.raises(RuntimeError, match="not loaded through the weight loaders"):
             _reload(model, _checkpoint())
 
     @pytest.mark.parametrize("method_cls", ["HummingLinearMethod", "HummingMoEMethod"])

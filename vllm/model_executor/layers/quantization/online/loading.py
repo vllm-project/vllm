@@ -149,19 +149,15 @@ def has_checkpoint_counterpart(weight: Any, is_moe: bool) -> bool:
 
 
 def block_dims_fit(hf_config: Any, tp_size: int) -> bool:
-    """Whether the MLP and attention widths split into whole 128 blocks per TP
-    shard, which the block FP8 checkpoint methods need (the online ones pad).
-    Widths it cannot read (e.g. per-layer lists of another kind) do not fit."""
+    """Whether every `*intermediate_size` and the attention widths split into
+    whole 128 blocks per TP shard, which the block FP8 checkpoint methods need.
+    Absent widths are skipped; unreadable ones (not ints or int lists) do not fit."""
     get = partial(getattr, hf_config)
     try:
         heads, kv_heads = get("num_attention_heads", 0), get("num_key_value_heads", 0)
         head_dim = get("head_dim", None) or (heads and get("hidden_size") // heads)
-        widths = [
-            get("intermediate_size", 0),
-            get("moe_intermediate_size", 0),
-            heads * head_dim,
-            kv_heads * head_dim,
-        ]
+        mlp = [v for k, v in vars(hf_config).items() if k.endswith("intermediate_size")]
+        widths = [*mlp, heads * head_dim, kv_heads * head_dim]
         flat = [x for w in widths for x in (w if isinstance(w, list) else [w])]
         return all(w // tp_size % 128 == 0 for w in flat if w)
     except (AttributeError, TypeError, ValueError):

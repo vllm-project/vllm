@@ -262,8 +262,8 @@ _LAYERWISE_HINT = "; start the engine with VLLM_RELOAD_MODE=layerwise"
 
 def _bypass_message(bypassed: list[str]) -> str:
     return (
-        f"{bypassed[:3]} were loaded without the weight loaders that quantize "
-        "them online, so they hold unquantized values" + _LAYERWISE_HINT
+        f"{bypassed[:3]} were not loaded through the weight loaders that "
+        "quantize them online, so they hold no quantized values" + _LAYERWISE_HINT
     )
 
 
@@ -287,10 +287,15 @@ def record_checkpoint_layout(model: torch.nn.Module) -> None:
     )
 
     reason: str | None
+    loaded = model.__dict__.get("_loaded_params", set())
     if is_weights_pre_processed():
         reason = "pre-processed weights"  # already in runtime layout
     elif keeps_online_methods():
         reason = "the weight cache"  # its daemon never reloads
+    elif loaded != set() and (bypassed := bypassed_loaders(model)):  # not dummy
+        # it would serve those values: known wrong, unlike a model that merely
+        # cannot reload (it starts, its first update fails)
+        raise RuntimeError(f"direct reload: {_bypass_message(bypassed)}")
     elif (reason := _module_refusal(model)) and envs.VLLM_RELOAD_MODE == "direct":
         raise RuntimeError(f"direct reload: {reason} is not supported")
     if reason and any(getattr(m, "quantizes_on_load", False) for m in model.modules()):
@@ -305,11 +310,6 @@ def record_checkpoint_layout(model: torch.nn.Module) -> None:
     if reason:
         _log_layerwise(reason)
         return
-    loaded = model.__dict__.get("_loaded_params", set())
-    if loaded != set() and (bypassed := bypassed_loaders(model)):  # not dummy
-        # it would serve those values: known wrong, unlike a model that merely
-        # cannot reload (it starts, its first update fails)
-        raise RuntimeError(f"direct reload: {_bypass_message(bypassed)}")
     # what cold start loaded, every update must load again; after a dummy
     # start (nothing loaded) the first update sets it
     model._required_params = model.__dict__.pop("_loaded_params", None)
