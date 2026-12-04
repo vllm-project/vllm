@@ -10,7 +10,6 @@ import torch
 
 import vllm.envs as envs
 from vllm.config.cache import MambaDType
-from vllm.config.mamba import MambaBackendEnum
 from vllm.config.model import ModelDType
 from vllm.distributed import divide
 from vllm.logger import init_logger
@@ -72,23 +71,13 @@ class MambaStateDtypeCalculator:
         )
 
     @classmethod
-    def append_replayssm_ring(
-        cls,
-        base_dtypes: tuple[torch.dtype, ...],
-        model_dtype: ModelDType | torch.dtype,
+    def replayssm_ring_dtypes(
+        cls, model_dtype: ModelDType | torch.dtype
     ) -> tuple[torch.dtype, ...]:
-        """Append the ReplaySSM ring dtypes to a base `(conv, ssm)` tuple:
-        `(x_cache, B_cache, dt_cache, trackers)` =
-        `(activation, activation, fp32, int32)`.
-        """
+        """The ReplaySSM ring dtypes `(x_cache, B_cache, dt_cache)` and the ring
+        trackers': `(activation, activation, fp32, int32)`."""
         activation_dtype = get_kv_cache_torch_dtype("auto", model_dtype)
-        return (
-            *base_dtypes,
-            activation_dtype,
-            activation_dtype,
-            torch.float32,
-            torch.int32,
-        )
+        return (activation_dtype, activation_dtype, torch.float32, torch.int32)
 
     @classmethod
     def _mamba_state_dtype(
@@ -205,46 +194,32 @@ class MambaStateShapeCalculator:
         return conv_state_shape, temporal_state_shape
 
     @classmethod
-    def append_replayssm_ring(
+    def replayssm_ring_shapes(
         cls,
-        base_shapes: tuple[tuple[int, int], tuple[int, int, int]],
+        ssm_state_shape: tuple[int, ...],
         n_groups: int,
         tp_world_size: int,
-        logical_window: int,
-        backend: MambaBackendEnum,
-        num_speculative_tokens: int = 0,
-    ) -> tuple[
-        tuple[int, int],
-        tuple[int, int, int],
-        tuple[int, int, int],
-        tuple[int, int, int],
-        tuple[int, int],
-        tuple[int],
-    ]:
-        """Append the physical ReplaySSM ring shapes `(x, B, dt)` and the
-        per-slot ring trackers `(ring_start, num_committed)`.
+        ring_len: int,
+    ) -> tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int], tuple[int]]:
+        """The ReplaySSM ring shapes `(x_cache, B_cache, dt_cache)`, `ring_len`
+        long, and the per-slot ring trackers `(ring_start, num_committed)`, for
+        an SSM state of `ssm_state_shape` (`(nheads // tp, head_dim,
+        state_size)`); B_cache extends `n_groups` for head shards as in
+        `mamba2_state_shape`.
 
         The fp32 dt ring goes after the x and B rings: FlashInfer reads the
         state and the x and B rings with 16-byte copies, while dt and the
         trackers need only 4-byte alignment. With dt after them, every
         16-byte-sensitive state starts at a multiple of 16 bytes for the
         supported head_dim / d_state values, without padding.
-
-        `base_shapes[1]` is `(nheads // tp, head_dim, state_size)`;
-        B_cache extends `n_groups` for head shards as in `mamba2_state_shape`.
         """
-        ring_buffer_len = logical_window
-        if backend == MambaBackendEnum.FLASHINFER or num_speculative_tokens > 0:
-            # The tracker contract keeps the live and current verify windows.
-            ring_buffer_len += 1 + num_speculative_tokens
-        local_nheads, head_dim, state_size = base_shapes[1]
+        local_nheads, head_dim, state_size = ssm_state_shape
         n_groups = n_groups + cls.extra_groups_for_head_shards(n_groups, tp_world_size)
         local_ngroups = divide(n_groups, tp_world_size)
         return (
-            *base_shapes,
-            (local_nheads, ring_buffer_len, head_dim),
-            (local_ngroups, ring_buffer_len, state_size),
-            (local_nheads, ring_buffer_len),
+            (local_nheads, ring_len, head_dim),
+            (local_ngroups, ring_len, state_size),
+            (local_nheads, ring_len),
             (2,),
         )
 
