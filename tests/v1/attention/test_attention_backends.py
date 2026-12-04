@@ -1090,7 +1090,6 @@ def test_flashinfer_sink_prefill_and_dcp_decode_q_scale(
     attn_metadata = flashinfer_backend.FlashInferMetadata(
         kv_cache_layout=KVCacheLayout.LBHNC,
         num_actual_tokens=2,
-        slot_mapping=torch.empty(0, dtype=torch.int64),
         q_data_type_prefill=q_dtype,
         q_data_type_decode=q_dtype,
         num_decodes=num_decodes,
