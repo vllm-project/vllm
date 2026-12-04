@@ -83,11 +83,11 @@ class VocabParallelEmbeddingWithLoRA(BaseLayerWithLoRA):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # NB: Don't use torch.narrow here. torch.narrow triggers some
         # Dynamic Shape specialization in torch.compile
-        num_tokens = x.shape[0]
+        num_tokens = x.numel()
         embeddings_indices = self.punica_wrapper._embeddings_indices[:num_tokens]
 
         full_lora_a_embeddings = F.embedding(
-            x + embeddings_indices,
+            x + embeddings_indices.view_as(x),
             self.lora_a_stacked_2d,
         )
         full_output = self.base_layer.forward(x)
