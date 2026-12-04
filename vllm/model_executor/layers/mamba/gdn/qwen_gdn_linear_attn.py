@@ -94,6 +94,9 @@ from vllm.third_party.flash_linear_attention.ops.chunk import l2norm_fwd
 from vllm.third_party.flash_linear_attention.ops.fused_gdn_decode_post_conv_mtp import (
     fused_gdn_decode_post_conv_mtp_triton,
 )
+from vllm.third_party.flash_linear_attention.ops.fused_sigmoid_gating import (
+    deferred_spec_state_fits,
+)
 from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
 from vllm.utils.math_utils import cdiv
 from vllm.utils.multi_stream_utils import execute_in_parallel
@@ -969,6 +972,25 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
         # Triton plans each decode step in one layer per cache group.
         self._plans_replayssm_decode = True
+        # The Triton spec decode kernel and the fused CUDA MTP op can store one
+        # state per step instead of one per draft token, deferring the rest to
+        # the next step. They share the record layout, so a request can move
+        # between the fused op and the Triton path from step to step. This
+        # needs an FP32 state, for exactness, no prefix caching, which reads
+        # the per-token states, and room in one state slot for the draft
+        # records. On ROCm the fused op is a Triton port without deferral.
+        self.defer_gdn_spec_state = (
+            (
+                self.gdn_decode_kernel == "triton"
+                or (self.gdn_decode_kernel == "cuda" and not current_platform.is_rocm())
+            )
+            and self.num_spec > 0
+            and not self.cache_config.enable_prefix_caching
+            and self.get_state_dtype()[1] == torch.float32
+            and deferred_spec_state_fits(
+                self.num_spec, self.head_k_dim, self.head_v_dim
+            )
+        )
 
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -2226,6 +2248,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     num_accepted_tokens=num_accepted_tokens,
                     use_qk_l2norm_in_kernel=True,
                     beta_scale=self.beta_scale,
+                    defer_spec_state=self.defer_gdn_spec_state,
                 )
             )
         else:
@@ -2823,6 +2846,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         assert num_accepted_tokens is not None
 
         num_requests = attn_metadata.num_spec_decodes
+        # Only the CUDA op takes defer_spec_state; the ROCm Triton port never defers.
+        defer_kwargs = {"defer_spec_state": True} if self.defer_gdn_spec_state else {}
         fused_mtp_decode_impl()(
             mixed_qkv=mixed_qkv,
             a=a,
@@ -2839,6 +2864,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             scale=self.head_k_dim**-0.5,
             norm_eps=self.layer_norm_epsilon,
             output_gate_activation=self.norm.activation,
+            **defer_kwargs,
         )
 
     def _forward_core_fused_norm_packed(
