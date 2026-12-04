@@ -189,12 +189,14 @@ troubleshooting:
   - title: "engine input registration timed out after 600s"
     when: { hardware: [dgx_spark_gb10] }
     body: |
-      On DGX Spark, a start made while the page cache holds the checkpoint,
-      as it does right after the download, stalls under memory pressure.
-      Three such starts took 233 s, 449 s and 739 s to become ready, against
-      169 s to 175 s after `sync; echo 1 > /proc/sys/vm/drop_caches`. Drop
-      the page cache before starting, or raise the limit with
-      `VLLM_ENGINE_READY_TIMEOUT_S=1800`.
+      On DGX Spark, a start made while the page cache still holds the
+      checkpoint, as it does right after the download, can take longer than
+      the 600 s default ready timeout: three such starts took 233 s, 449 s
+      and 739 s to become ready, against 169 s to 175 s with the cache
+      dropped. Raise the limit with `VLLM_ENGINE_READY_TIMEOUT_S=1800`, or
+      flush the buffer cache first as NVIDIA's
+      [DGX Spark known issues](https://docs.nvidia.com/dgx/dgx-spark/known-issues.html)
+      page describes.
 
 guide: |
   ## Overview
