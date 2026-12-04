@@ -181,6 +181,61 @@ def test_find_tuning_file_name_must_continue_after_a_separator(
     assert fi.find_flashinfer_bf16_tuning_file(("Qwen/Qwen3.8-27B_fp8",), 1) is not None
 
 
+_SNAPSHOT = "snapshots/37561816e66b5b9153b1b64c10968c18c1e6f4a0"
+
+
+@pytest.mark.parametrize(
+    "model_name, tp_size, expected",
+    [
+        (
+            f"/hf/hub/models--Qwen--Qwen3.8-27B/{_SNAPSHOT}",
+            1,
+            "Qwen3.8-27B-tp1-blackwell.json",
+        ),
+        (
+            f"/hf/hub/models--Qwen--Qwen3.8-27B/{_SNAPSHOT}/",
+            2,
+            "Qwen3.8-27B-tp2-blackwell.json",
+        ),
+        # a derived checkpoint, and the longest matching model
+        (
+            f"/hf/hub/models--nvidia--Qwen3.5-397B-A17B-NVFP4/{_SNAPSHOT}",
+            4,
+            "Qwen3.5-397B-A17B-tp4-blackwell.json",
+        ),
+        (
+            f"/hf/hub/models--Qwen--Qwen3.8-Flash-Next/{_SNAPSHOT}",
+            1,
+            "Qwen3.8-Flash-Next-tp1-blackwell.json",
+        ),
+        # a repository without an organization
+        (
+            f"/hf/hub/models--Qwen3.8-27B/{_SNAPSHOT}",
+            1,
+            "Qwen3.8-27B-tp1-blackwell.json",
+        ),
+        (f"/hf/hub/models--Qwen--Qwen3.9-27B/{_SNAPSHOT}", 1, None),
+        # only the cache layout counts: a local directory named "snapshots/..."
+        (f"/models/Qwen3.8-27B/{_SNAPSHOT}", 1, None),
+    ],
+)
+def test_find_tuning_file_for_hub_cache_snapshot(
+    tuning_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model_name: str,
+    tp_size: int,
+    expected: str | None,
+):
+    # With HF_HUB_OFFLINE=1 vLLM replaces the hub id by the snapshot path.
+    _write_tuning_files(
+        tuning_dir,
+        [*_FILES, "Qwen3.5-397B-A17B-tp4-blackwell.json", "Qwen3.5-tp4-blackwell.json"],
+    )
+    _set_gpu(monkeypatch, "NVIDIA GB200", (10, 0))
+    found = fi.find_flashinfer_bf16_tuning_file((model_name,), tp_size)
+    assert (found.name if found else None) == expected
+
+
 def test_find_tuning_file_missing_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(fi, "_BF16_TUNING_DIR", tmp_path / "missing")
     _set_gpu(monkeypatch, "NVIDIA GB200", (10, 0))

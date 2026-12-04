@@ -181,8 +181,20 @@ def _bf16_tuning_model_matches(file_model: str, name: str) -> bool:
     derived from that model (-FP8, -NVFP4, -Instruct, ...) share its BF16 GEMM
     shapes, so a name that continues the file's model after "-", "_" or "." also
     matches. The name may be a hub id, a local path or a served model name.
+
+    With HF_HUB_OFFLINE=1 the model is a Hugging Face cache snapshot,
+    .../models--<org>--<model>/snapshots/<revision>, whose last component is
+    the revision: the model is then taken from the repository directory.
     """
-    name = name.rstrip("/").rsplit("/", 1)[-1].lower()
+    parts = name.rstrip("/").split("/")
+    if (
+        len(parts) >= 3
+        and parts[-2] == "snapshots"
+        and parts[-3].startswith("models--")
+    ):
+        name = parts[-3].split("--", 2)[-1].lower()
+    else:
+        name = parts[-1].lower()
     model = file_model.lower()
     return name == model or (name.startswith(model) and name[len(model)] in "-_.")
 
