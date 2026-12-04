@@ -252,6 +252,18 @@ fn delimited_families() -> Vec<FamilyCase> {
 }
 
 #[test]
+fn deepseek_v3_preserves_special_tokens_only_for_special_delimiters() {
+    let create =
+        |tokenizer: TestTokenizer| DeepSeekV3ReasoningParser::create(Arc::new(tokenizer)).unwrap();
+    let special = TestTokenizer::new()
+        .with_regular_token("<think>", 300)
+        .with_special_token("</think>", 301);
+
+    assert!(!create(fake_tokenizer()).preserve_special_tokens());
+    assert!(create(special).preserve_special_tokens());
+}
+
+#[test]
 fn reasoning_parsers_conserve_token_attributions() {
     for (name, create, think_start_id, end_marker) in delimited_families() {
         let mut parser = create(Arc::new(fake_tokenizer())).unwrap();
