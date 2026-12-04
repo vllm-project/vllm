@@ -17,6 +17,7 @@ import torch
 from vllm.config import CUDAGraphMode
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.models.deepseek_v41.amd import mono_decode as md
+from vllm.platforms import current_platform
 
 M = 6
 
@@ -25,6 +26,10 @@ class _Runner:
     def __init__(self):
         self.calls = []
         self.draft = None
+        self.merge = False
+
+    def merges(self, rows):
+        return self.merge
 
     def forward(self, *args, **kwargs):
         self.calls.append((args, {**kwargs, "draft_runner": self.draft}))
@@ -91,6 +96,7 @@ def run(monkeypatch):
         layer=None,
         max_rows=md.MAX_ROWS,
         mono=None,
+        merges=False,
         **inputs,
     ):
         # The row limit depends on the GPU (MAX_ROWS_GFX942 on gfx942), so the
@@ -103,6 +109,7 @@ def run(monkeypatch):
             }
         fc = SimpleNamespace(cudagraph_runtime_mode=mode, attn_metadata=metadata)
         runner = _Runner()
+        runner.merge = merges
         monkeypatch.setattr(md, "is_forward_context_available", lambda: True)
         monkeypatch.setattr(md, "get_forward_context", lambda: fc)
 
@@ -198,6 +205,49 @@ def test_index_source_selects_between_the_kernels(run):
     assert out == ("mono outputs",) and callable(calls[0][1]["select"])
 
 
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="needs a GPU")
+def test_index_source_compressor_writes_its_main_cache_rows():
+    calls = []
+    rotary, indexer_rotary = object(), object()
+
+    class Compressor:
+        fused_wkv_wgate = SimpleNamespace(
+            weight=torch.randn(4, 16, dtype=torch.bfloat16, device="cuda")
+        )
+
+        def __call__(self, kv_score, positions, *args):
+            calls.append(("compress", kv_score.dtype, args))
+            return "latent"
+
+        def insert_cache(self, *args):
+            calls.append(("insert_cache",))
+
+    indexer = SimpleNamespace(
+        _produce_k=lambda latent, positions, rope: calls.append(
+            ("produce_k", latent, rope)
+        ),
+        weights_proj=lambda normed: ("weights", None),
+        forward_q=lambda qr, qr_scale, weights, positions, rope: ("q", None, weights),
+        indexer_op=lambda *args: calls.append(("indexer_op",)),
+    )
+    attn = SimpleNamespace(
+        compressor=Compressor(),
+        indexer=indexer,
+        rotary_emb=rotary,
+        indexer_rotary_emb=indexer_rotary,
+    )
+    normed = torch.randn(7, 16, dtype=torch.bfloat16, device="cuda")
+    md._select(
+        SimpleNamespace(attn=attn), torch.arange(7, device="cuda"), normed, normed
+    )
+
+    assert calls == [
+        ("compress", torch.float32, (rotary,)),
+        ("produce_k", "latent", indexer_rotary),
+        ("indexer_op",),
+    ]
+
+
 def test_padded_decode_step_runs_mono(run):
     """A FULL graph pads the step to its capture size: the kernels take it and
     skip the pad rows (their slot is -1)."""
@@ -250,6 +300,176 @@ def test_other_steps_take_the_original_path(run, case):
     assert out is None and not calls
 
 
+def _link(case):
+    layer, nxt = _layer(), _layer()
+    layer.attn.layer_id, nxt.attn.layer_id = 0, 1
+    layer.mono, nxt.mono = md.MonoDecodeLayer(), md.MonoDecodeLayer()
+    md.link_layers([layer, nxt])
+    kwargs = case(layer, nxt) or {}
+    md.link_layers([layer, nxt], blocked=(2,))
+    return dict(layer=layer, mono=layer.mono, merges=True) | kwargs
+
+
+@pytest.mark.parametrize(
+    ("case", "defers"),
+    [
+        pytest.param(lambda layer, nxt: None, True, id="linked"),
+        pytest.param(lambda layer, nxt: dict(merges=False), False, id="width"),
+        pytest.param(
+            lambda layer, nxt: setattr(nxt, "engram", object()),
+            False,
+            id="next-engram",
+        ),
+        pytest.param(
+            lambda layer, nxt: setattr(nxt.attn, "layer_id", 2), False, id="next-aux"
+        ),
+        pytest.param(
+            lambda layer, nxt: setattr(nxt, "mono", md.MonoDecodeLayer(True)),
+            False,
+            id="next-ffn",
+        ),
+        pytest.param(
+            lambda layer, nxt: setattr(nxt, "mono", md.MonoDecodeLayer(draft=True)),
+            False,
+            id="next-draft",
+        ),
+        pytest.param(
+            lambda layer, nxt: setattr(nxt.attn.swa_cache_layer, "prefix", "other"),
+            False,
+            id="next-declines",
+        ),
+        pytest.param(
+            lambda layer, nxt: setattr(layer, "_forward_hooks", {0: print}),
+            False,
+            id="hook",
+        ),
+        pytest.param(
+            lambda layer, nxt: setattr(nxt, "_forward_pre_hooks", {0: print}),
+            False,
+            id="next-pre-hook",
+        ),
+    ],
+)
+def test_layer_defers_k2_to_the_next_layers_k1(run, case, defers):
+    out, calls = run(**_link(case))
+    assert out == ("mono outputs",) and calls[0][1]["defer"] is defers
+
+
+def _logged(events, name, out=lambda x, *args: x):
+    def call(*args):
+        events.append(name)
+        return out(*args)
+
+    return call
+
+
+def _engram_layer(monkeypatch, run, events):
+    layer = _layer()
+    layer.mhc_post = _logged(events, "mhc_post")
+    layer.engram = _logged(events, "engram")
+    layer.engram.layer_hash_index = 0
+    run(layer=layer, engram_hashes=torch.zeros(M, 2, dtype=torch.int64))
+
+
+def _layers(events, n):
+    return [_logged(events, f"layer {i}", lambda x, *args: (x,) * 5) for i in range(n)]
+
+
+def _target_model(monkeypatch, events, **attrs):
+    from vllm.models.deepseek_v41.amd import model as model_mod
+
+    pp = SimpleNamespace(is_first_rank=True, is_last_rank=False)
+    monkeypatch.setattr(model_mod, "get_pp_group", lambda: pp)
+    model = SimpleNamespace(
+        layers=_layers(events, 4),
+        start_layer=0,
+        end_layer=4,
+        aux_hidden_state_layers=(2,),
+        decoder_replay_layers=None,
+        mhc_post=_logged(events, "mhc_post", lambda x, *args: x.unsqueeze(1)),
+        use_sequence_parallel=False,
+        use_mega_moe=False,
+        engram_hash=None,
+        _link_mono=lambda: None,
+        **attrs,
+    )
+    cls = model_mod.DeepseekV4Model
+    model._run_layers = lambda *args: cls._run_layers(model, *args)
+    return cls, model, torch.zeros(M, 8)
+
+
+def _target_forward(monkeypatch, run, events):
+    cls, model, x = _target_model(monkeypatch, events, decoder_replay_start=4)
+    cls.forward(model, None, x, None, inputs_embeds=x)
+
+
+def _target_replay_layers(monkeypatch, run, events):
+    cls, model, x = _target_model(monkeypatch, events, decoder_replay_start=2)
+    cls._run_replay_layers(model, x, x, None, x, x, x, x)
+
+
+def _draft_forward(monkeypatch, run, events):
+    from vllm.models.deepseek_v41.amd import dspark
+
+    monkeypatch.setattr(
+        dspark.DeepseekV4DecoderLayer, "_hc_collapse", lambda x, pre_mix: x
+    )
+    layers = _layers(events, 1)
+    layers[-1].mhc_post = _logged(events, "mhc_post")
+    model = SimpleNamespace(
+        layers=layers,
+        use_sequence_parallel=False,
+        hc_mult=4,
+        _mono_linked=True,
+    )
+    dspark.DSparkDeepseekV4Model.forward(model, None, torch.zeros(M), torch.zeros(M, 8))
+
+
+@pytest.mark.parametrize(
+    ("case", "want"),
+    [
+        pytest.param(
+            lambda monkeypatch, run, events: run(mode=CUDAGraphMode.PIECEWISE),
+            ["flush"],
+            id="declines",
+        ),
+        pytest.param(
+            lambda monkeypatch, run, events: run(
+                residual=None, x=torch.zeros(M, 4, 5120, dtype=torch.bfloat16)
+            ),
+            ["flush"],
+            id="stage-input",
+        ),
+        pytest.param(
+            lambda monkeypatch, run, events: run(ffn_only=True, entry="layer"),
+            ["flush"],
+            id="ffn-layer",
+        ),
+        pytest.param(_engram_layer, ["flush", "mhc_post", "engram"], id="engram"),
+        pytest.param(
+            _target_forward,
+            ["layer 0", "layer 1", "flush", "mhc_post"]
+            + ["layer 2", "layer 3", "flush", "mhc_post"],
+            id="target-forward",
+        ),
+        pytest.param(
+            _target_replay_layers,
+            ["flush", "mhc_post", "layer 2", "layer 3", "flush", "mhc_post"],
+            id="target-replay-layers",
+        ),
+        pytest.param(
+            _draft_forward, ["layer 0", "flush", "mhc_post"], id="draft-forward"
+        ),
+    ],
+)
+def test_reading_a_layers_outputs_flushes_a_deferred_k2(monkeypatch, run, case, want):
+    events: list[str] = []
+    pending = SimpleNamespace(pending=True, flush=lambda: events.append("flush"))
+    monkeypatch.setattr(md, "_runner", pending)
+    case(monkeypatch, run, events)
+    assert events == want
+
+
 def _linear():
     """A dense linear whose weights vLLM processes at load."""
     return SimpleNamespace(
@@ -281,7 +501,10 @@ def _decoder_layer(engram=None, routing=TARGET_ROUTING, **attn):
     backend = Mxfp4MoeBackend.AITER_MXFP4_BF16
     # On gfx942, create wraps process_weights_after_loading to copy the experts.
     quant_method = SimpleNamespace(
-        mxfp4_backend=backend, process_weights_after_loading=lambda layer: None
+        mxfp4_backend=backend,
+        weight_dtype="mxfp4",
+        activation_key=None,
+        process_weights_after_loading=lambda layer: None,
     )
     ffn = SimpleNamespace(
         experts=SimpleNamespace(
@@ -469,6 +692,26 @@ def _other_backend():
     return layer
 
 
+def _fp8_experts():
+    """A Quark FP8 checkpoint, as `weight_dtype` names it on its MoE method."""
+    layer = _decoder_layer()
+    qm = layer.ffn.experts.routed_experts.quant_method
+    qm.weight_dtype = "fp8"
+    return layer
+
+
+def _mxfp4_activation_experts():
+    """An MXFP4 checkpoint that asks for MXFP4 activations."""
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp4Dynamic,
+    )
+
+    layer = _decoder_layer()
+    qm = layer.ffn.experts.routed_experts.quant_method
+    qm.activation_key = kMxfp4Dynamic
+    return layer
+
+
 @pytest.mark.parametrize(
     "case, match",
     [
@@ -478,13 +721,30 @@ def _other_backend():
         (dict(a4w4=True), "A8W4"),
         (dict(layer=_other_backend), "AITER_MXFP4_BF16"),
         (dict(cus=128), "256 compute units"),
+        (
+            dict(cdna=3, layer=_fp8_experts),
+            "MXFP4 routed experts, not 'fp8'",
+        ),
+        (
+            dict(cdna=3, layer=_mxfp4_activation_experts),
+            "needs an MXFP8 MoE activation",
+        ),
     ],
-    ids=["expert-parallel", "data-parallel", "eplb", "a4w4", "moe-backend", "cus"],
+    ids=[
+        "expert-parallel",
+        "data-parallel",
+        "eplb",
+        "a4w4",
+        "moe-backend",
+        "cus",
+        "fp8-experts",
+        "mxfp4-activation",
+    ],
 )
 def test_opt_in_outside_the_kernels_moe_raises(monkeypatch, case, match):
     """The kernels read all 384 experts on each rank in AITER's A8W4 layout, with
     all 256 CTAs resident: any other deployment is an error, not garbage."""
-    _deployment(monkeypatch, cus=case.get("cus", 256))
+    _deployment(monkeypatch, cdna=case.get("cdna", 4), cus=case.get("cus", 256))
     if case.get("a4w4"):
         monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4", "1")
     layer = case.get("layer", _decoder_layer)()
@@ -733,18 +993,27 @@ def test_rocm_attention_takes_the_gfx942_indexer_with_the_flag(
     assert rocm.DeepseekV41Gfx942Indexer.attn_cls is Gfx942SparseAttnIndexer
 
 
-@pytest.mark.parametrize("monokernel", [True, False])
-@pytest.mark.parametrize("cdna", [3, 4])
-def test_swa_decode_meta_runs_on_cdna3_and_cdna4_with_the_flag(
-    monkeypatch, cdna, monokernel
+@pytest.mark.parametrize(
+    "cdna, monokernel, taken",
+    [
+        (4, False, True),
+        (4, True, True),
+        (3, True, True),
+        (3, False, False),
+        (2, True, False),
+    ],
+)
+def test_swa_decode_meta_runs_on_gfx950_and_gfx942_with_the_flag(
+    monkeypatch, cdna, monokernel, taken
 ):
-    """swa_decode_meta's kernel is plain Triton, so with --monokernel a decode
-    batch gets its SWA metadata from the one launch on CDNA4 (gfx950) as on
-    CDNA3 (gfx942). Without the flag, the builder keeps vLLM's build."""
+    """swa_decode_meta builds a decode batch's SWA metadata on CDNA4 (gfx950),
+    and on CDNA3 (gfx942) with --monokernel. Otherwise the builder keeps
+    vLLM's build."""
     import vllm.platforms.rocm as rocm_platform
     from vllm.models.deepseek_v41.amd import ops, rocm
     from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
 
+    monkeypatch.setattr(swa_decode_meta, "_ON_GFX950", cdna == 4)
     monkeypatch.setattr(ops, "current_platform", SimpleNamespace(is_rocm=lambda: True))
     monkeypatch.setattr(rocm_platform, "get_cdna_version", lambda: cdna)
     monkeypatch.setattr(ops, "_monokernel", ops._monokernel)
@@ -765,6 +1034,7 @@ def test_swa_decode_meta_runs_on_cdna3_and_cdna4_with_the_flag(
         no_replay_start=ints(2),
         decode_swa_ragged_indices_buffer=ints(64 * md.SWA_WIDTH),
         decode_swa_ragged_indptr_buffer=ints(65),
+        decode_swa_ragged_counts_buffer=ints(64),
         build_tile_scheduler=lambda rows: defaultdict(lambda: None),
         _build_deepseek_v4_metadata=lambda *args: {},
     )
@@ -787,8 +1057,8 @@ def test_swa_decode_meta_runs_on_cdna3_and_cdna4_with_the_flag(
     )
     # No later test may see this test's cached gate.
     ops.record_monokernel(_config(monokernel=False))
-    assert launches == ([False] if monokernel else [])
-    assert (out is not None) is monokernel
+    assert launches == ([False] if taken else [])
+    assert (out is not None) is taken
 
 
 def test_dspark_speculator_asks_the_draft_model_first():

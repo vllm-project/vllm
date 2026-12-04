@@ -21,7 +21,6 @@ import vllm.envs as envs
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
-from vllm.model_executor.kernels.mhc.torch import mhc_post_torch
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
@@ -43,13 +42,17 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_padding_mask,
     sp_shard,
 )
+from vllm.models.deepseek_v4.amd.mega_moe import finalize_mega_moe_weights
 
 from .model import (
     DeepseekV4DecoderLayer,
     DeepseekV4Model,
+    DeepseekV41LLMForCausalLM,
     _linear_scale_param_name,
     _use_sequence_parallel,
 )
+from .mono_decode import flush as mono_flush
+from .mono_decode import link_layers
 from .ops import draft_lm_head
 
 if TYPE_CHECKING:
@@ -63,6 +66,8 @@ _EXPERT_SCALE_RE = re.compile(r"\.experts\.\d+\.w[123]\.scale$")
 
 
 class DSparkDeepseekV4Model(nn.Module):
+    _mono_linked = False
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         assert vllm_config.speculative_config is not None
@@ -203,6 +208,9 @@ class DSparkDeepseekV4Model(nn.Module):
         hidden_states = inputs_embeds.unsqueeze(-2).repeat(1, self.hc_mult, 1)
 
         residual = post_mix = res_mix = pre_mix = None
+        if not self._mono_linked:
+            link_layers(list(self.layers))
+            self._mono_linked = True
         for layer in self.layers:
             hidden_states, residual, post_mix, res_mix, pre_mix = layer(
                 hidden_states,
@@ -213,7 +221,10 @@ class DSparkDeepseekV4Model(nn.Module):
                 res_mix,
                 residual,
             )
-        hidden_states = mhc_post_torch(hidden_states, residual, post_mix, res_mix)
+        mono_flush()
+        hidden_states = self.layers[-1].mhc_post(
+            hidden_states, residual, post_mix, res_mix
+        )
         if self.use_sequence_parallel:
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
             pre_mix = sp_all_gather(pre_mix)[:full_num_tokens]
@@ -302,12 +313,15 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
     # Full-vocab draft: draft ids are target ids, no remapping needed.
     draft_id_to_target_id = None
 
+    packed_modules_mapping = DeepseekV41LLMForCausalLM.packed_modules_mapping
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         assert vllm_config.speculative_config is not None
         self.draft_model_config = vllm_config.speculative_config.draft_model_config
         self.config = self.draft_model_config.hf_config
         self.quant_config = vllm_config.quant_config
+        self.use_mega_moe = vllm_config.kernel_config.moe_backend == "aiter_mega_moe"
         self.linear_scale_name = _linear_scale_param_name(
             vllm_config, getattr(self.config, "expert_dtype", "fp4")
         )
@@ -409,8 +423,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
         are skipped here. `embed_tokens`/`lm_head` are aliased from the target.
         """
         # Draft MoE layers use the dspark_* expert counts, not the
-        # backbone's (see DeepseekV4MoE and the reference
-        # ModelArgs.get_moe_config).
+        # backbone's (see the reference ModelArgs.get_moe_config).
         n_draft_experts = (
             getattr(self.config, "dspark_n_routed_experts", 0)
             or self.config.n_routed_experts
@@ -421,6 +434,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
             ckpt_down_proj_name="w2",
             ckpt_up_proj_name="w3",
             num_experts=n_draft_experts,
+            routed_experts_prefix="" if self.use_mega_moe else "routed_experts",
         )
         expert_scale_suffix = (
             ".weight_scale"
@@ -508,6 +522,10 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
 
         logger.info_once("DSpark draft model loaded: %d params", len(loaded_params))
         return loaded_params
+
+    def process_weights_after_loading(self) -> None:
+        if self.use_mega_moe:
+            finalize_mega_moe_weights(self)
 
     def _remap_dspark_name(self, name: str) -> str | None:
         """Map a checkpoint `mtp.{i}.*` name to this model's parameter path.

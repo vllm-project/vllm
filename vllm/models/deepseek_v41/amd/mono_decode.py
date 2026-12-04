@@ -29,6 +29,7 @@ other's pushes): the conditions read only metadata every rank holds alike.
 """
 
 import functools
+from collections.abc import Container, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -42,6 +43,7 @@ from vllm.distributed import (
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
+from vllm.models.deepseek_v41.amd.mono.stages.dims import Dims
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
@@ -69,9 +71,21 @@ DRAFT_UG_GROUPS = 1
 # (gfx942), where the kernels compute the same layer with FNUZ FP8 MFMAs on
 # their own copies of the weights (mono/weights942.py).
 CDNA_VERSIONS = (3, 4)
-# The routed experts' intermediate width a rank at TP 4 (2304 / 4). vLLM pads
-# it to 640 on gfx942, and the gfx942 copies keep only the real columns.
-INTER_TP4 = 576
+
+
+def _routed_inter_942() -> int:
+    """The routed experts' real intermediate width on this rank (576 at TP4,
+    288 at TP8). Read at weight-copy time, so a test that sets the TP group
+    per case gets that case's width."""
+    return Dims(get_tensor_model_parallel_world_size()).inter_real
+
+
+MERGE_WIDTHS: dict[tuple[int, bool], tuple[int, ...]] = {
+    (4, False): (7, 14),
+    (8, False): (7,),
+    (4, True): (6, 12),
+    (8, True): (6,),
+}
 
 _runner = None
 _draft_runner = None
@@ -92,8 +106,9 @@ def _mono_runner(device: torch.device, draft: "MonoDecodeLayer | None" = None):
                 )
             from vllm.models.deepseek_v41.amd.mono.runner import DSV41MonoLayer
 
+            tp = get_tensor_model_parallel_world_size()
             _draft_runner = DSV41MonoLayer(
-                get_tensor_model_parallel_world_size(),
+                tp,
                 get_tensor_model_parallel_rank(),
                 get_tp_group().cpu_group,
                 device,
@@ -101,6 +116,7 @@ def _mono_runner(device: torch.device, draft: "MonoDecodeLayer | None" = None):
                 topk=draft.topk,
                 ug_groups=DRAFT_UG_GROUPS,
                 swa_width=draft.swa_width,
+                merge_widths=MERGE_WIDTHS.get((tp, True), ()),
             )
         return _draft_runner
     if _runner is None:
@@ -114,13 +130,54 @@ def _mono_runner(device: torch.device, draft: "MonoDecodeLayer | None" = None):
         from vllm.models.deepseek_v41.amd.mono.runner import MAX_TOKENS, DSV41MonoLayer
 
         assert MAX_TOKENS >= MAX_ROWS, MAX_TOKENS
+        tp = get_tensor_model_parallel_world_size()
         _runner = DSV41MonoLayer(
-            get_tensor_model_parallel_world_size(),
+            tp,
             get_tensor_model_parallel_rank(),
             get_tp_group().cpu_group,
             device,
+            merge_widths=MERGE_WIDTHS.get((tp, False), ()),
         )
     return _runner
+
+
+def flush() -> None:
+    for runner in (_runner, _draft_runner):
+        if runner is not None and runner.pending:
+            runner.flush()
+
+
+def _hooked(layer, nxt) -> bool:
+    from torch.nn.modules import module as nn_module
+
+    return bool(
+        getattr(layer, "_forward_hooks", None)
+        or getattr(nxt, "_forward_pre_hooks", None)
+        or nn_module._global_forward_hooks
+        or nn_module._global_forward_pre_hooks
+    )
+
+
+def link_layers(
+    layers: Sequence["DeepseekV4DecoderLayer"], blocked: Container[int] = ()
+) -> None:
+    for i, layer in enumerate(layers):
+        mono = getattr(layer, "mono", None)
+        if mono is None or mono.ffn_only:
+            continue
+        nxt = layers[i + 1] if i + 1 < len(layers) else None
+        nmono = getattr(nxt, "mono", None)
+        mono.next_layer = None
+        if (
+            nxt is None
+            or nmono is None
+            or nmono.ffn_only
+            or nmono.draft != mono.draft
+            or getattr(nxt, "engram", None) is not None
+            or nxt.attn.layer_id in blocked
+        ):
+            continue
+        mono.next_layer = nxt
 
 
 def _record_view(kv: torch.Tensor, block: int) -> torch.Tensor:
@@ -165,7 +222,7 @@ def _capture_plain_experts(experts) -> None:
                     _scale_bytes(layer.w13_weight_scale.data),
                     layer.w2_weight.data,
                     _scale_bytes(layer.w2_weight_scale.data),
-                    INTER_TP4,
+                    _routed_inter_942(),
                 ),
             )
         return original(layer)
@@ -231,6 +288,16 @@ def _copy_942_at_load(layer: "DeepseekV4DecoderLayer", ffn_only: bool) -> None:
         _copy_linear_at_load(linear)
 
 
+def _keep_row_major_at_load(layer: "DeepseekV4DecoderLayer", ffn_only: bool) -> None:
+    """gfx950: the kernels read these linears' weights row-major, so their kernel
+    keeps them and preshuffles a copy for AITER's GEMMs."""
+    sh = layer.ffn.shared_experts
+    assert sh is not None
+    attn = [] if ffn_only else [getattr(layer.attn, n) for n in ATTN_LINEARS_942]
+    for linear in [sh.gate_up_proj, sh.down_proj, *attn]:
+        linear.keep_row_major_weight = True
+
+
 def _compute_units() -> int:
     return current_platform.num_compute_units(torch.accelerator.current_device_index())
 
@@ -259,11 +326,58 @@ def _unsupported_moe(layer: "DeepseekV4DecoderLayer", vllm_config) -> str | None
         # The gfx942 kernels read their own copies of the experts. They are
         # made from the loaded tensors before vLLM's MoE backend converts
         # them (_capture_plain_experts), and moe_copies checks those tensors.
-        # So the backend matters on gfx950 only.
+        # So the backend matters on gfx950 only. The weights themselves do:
+        # the copies are MXFP4 with E8M0 scales, and the block quantizes its
+        # activations to MXFP8. A checkpoint whose experts are in another
+        # format, or whose activation key asks for another format, would
+        # otherwise be read with the wrong scales and give wrong numbers
+        # instead of failing at load.
+        why = _other_expert_format(experts)
+        if why is not None:
+            return why
         return None
     backend = getattr(experts.quant_method, "mxfp4_backend", None)
     if backend != Mxfp4MoeBackend.AITER_MXFP4_BF16:
         return f"needs the AITER_MXFP4_BF16 MoE backend, not {backend}"
+    return None
+
+
+def _other_expert_format(experts) -> str | None:
+    """Why this rank's routed experts are not the MXFP4 weights the gfx942
+    kernels copy, or None.
+
+    The copies are made from the checkpoint's MXFP4 expert tensors with E8M0
+    scales (`weights942.moe_copies`), and the block quantizes its activations
+    to MXFP8 itself. A checkpoint whose experts come in another format, such
+    as the Quark PTPC-FP8, MXFP4 or NVFP4 ones, or whose MoE activation key
+    asks for another format, would be read with the wrong weights or scales
+    and give wrong numbers rather than fail. So the method must be vLLM's
+    MXFP4 MoE method for this deployment, and the activation key, when the
+    checkpoint names one, MXFP8."""
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+
+    qm = getattr(experts, "quant_method", None)
+    # Every MoE method names its weight format here: vLLM's MXFP4 one says
+    # "mxfp4", Quark's say "fp8", "int4", "nvfp4" and so on.
+    weight_dtype = getattr(qm, "weight_dtype", None)
+    if weight_dtype != "mxfp4":
+        return (
+            "needs the checkpoint's MXFP4 routed experts, not "
+            f"{weight_dtype!r} experts ({type(qm).__name__})"
+        )
+    act_key = getattr(qm, "activation_key", None)
+    if act_key is not None and act_key != kMxfp8Dynamic:
+        from vllm.model_executor.layers.quantization.utils.quant_utils import (
+            kMxfp4Dynamic,
+        )
+
+        name = "MXFP4" if act_key == kMxfp4Dynamic else "another format"
+        return (
+            "needs an MXFP8 MoE activation, the kernels quantize activations "
+            f"to MXFP8 themselves, not {name}"
+        )
     return None
 
 
@@ -283,8 +397,7 @@ def _select(
         kv_score = torch.mm(
             normed, comp.fused_wkv_wgate.weight.T, out_dtype=torch.float32
         )
-        latent = comp(kv_score, positions)
-        comp.insert_cache(latent, positions, attn.rotary_emb)
+        latent = comp(kv_score, positions, attn.rotary_emb)
         indexer._produce_k(latent, positions, attn.indexer_rotary_emb)
     weights, _ = indexer.weights_proj(normed)
     q, q_scale, weights = indexer.forward_q(
@@ -319,14 +432,7 @@ class MonoDecodeLayer:
             swa_width,
         )
         self._weights: MonoLayerWeights | None = None
-
-    @property
-    def unfolded_entry(self) -> bool:
-        """gfx942: when this whole first layer runs vLLM's path, its entry seam
-        projects the expanded residual with the unfolded hc_attn_fn, as K1
-        does, and not the embedding with the folded copy (model.py). The
-        folded form has no AITER kernel on gfx942."""
-        return not self.ffn_only and _on_gfx942()
+        self.next_layer: DeepseekV4DecoderLayer | None = None
 
     @staticmethod
     def create(
@@ -340,6 +446,8 @@ class MonoDecodeLayer:
         mono = MonoDecodeLayer._create(layer, vllm_config)
         if mono is not None and _on_gfx942():
             _copy_942_at_load(layer, mono.ffn_only)
+        elif mono is not None:
+            _keep_row_major_at_load(layer, mono.ffn_only)
         return mono
 
     @staticmethod
@@ -407,8 +515,8 @@ class MonoDecodeLayer:
             # stream to bf16 before its RMSNorm there, which the kernels'
             # fused seam does not, so the two paths differ by that rounding.
             why = "needs aiter's fused mHC seam"
-        elif gfx942 and get_tensor_model_parallel_world_size() != 4:
-            why = "gfx942 builds for tensor parallel size 4 only"
+        elif gfx942 and get_tensor_model_parallel_world_size() not in (4, 8):
+            why = "gfx942 builds for tensor parallel size 4 or 8"
         elif (
             ffn.shared_experts is None
             or ffn.gate.tid2eid is not None
@@ -486,10 +594,23 @@ class MonoDecodeLayer:
         logger.info_once("DSv4.1 mono decode: the whole standard backbone layers")
         return MonoDecodeLayer()
 
-    def build_runner(self, device: torch.device) -> None:
+    def build_runner(
+        self, device: torch.device, layer: "DeepseekV4DecoderLayer | None" = None
+    ) -> None:
         """Build the layer's runner after loading rather than at its first
-        decode step, which must not allocate, exchange handles or sync."""
+        decode step, which must not allocate, exchange handles or sync.
+
+        On gfx942 it also gives `layer` (the decoder layer) the large-step MoE
+        block for the decode steps above this layer's row limit
+        (`largestep.moe.LargeStepHook`), which reads the gfx942 weight copies
+        made here."""
         _mono_runner(device, self if self.draft else None)
+        if layer is not None:
+            from vllm.models.deepseek_v41.amd.largestep import gate
+
+            hook = gate.build(layer)
+            if hook is not None:
+                layer.ffn.largestep = hook
 
     def weights(self, layer: "DeepseekV4DecoderLayer"):
         if self._weights is not None:
@@ -559,7 +680,7 @@ class MonoDecodeLayer:
             sw2=sw2,
             sw2_s=sw2_s,
         )
-        weights.check_942(f.n_routed_experts)
+        weights.check_942(get_tensor_model_parallel_world_size(), f.n_routed_experts)
         return weights
 
     @staticmethod
@@ -617,10 +738,26 @@ class MonoDecodeLayer:
         return None
 
     @staticmethod
-    def _decode_step(layer: "DeepseekV4DecoderLayer", rows: int):
+    def decode_step(
+        layer: "DeepseekV4DecoderLayer", rows: int, max_rows: int
+    ) -> str | None:
+        """Why a step of `rows` rows takes the original path, or None for a
+        decode-only step of at most `max_rows` rows: the same check the mono
+        decode layer makes, for other blocks that take decode-only steps (the
+        gfx942 large-step MoE)."""
+        return MonoDecodeLayer._decode_step(layer, rows, max_rows)[0]
+
+    @staticmethod
+    def _decode_step(
+        layer: "DeepseekV4DecoderLayer", rows: int, max_rows: int | None = None
+    ):
         """(why this step takes the original path -- None for a decode-only step
-        the kernels take -- the layer's SWA metadata, its compressed cache's)."""
-        if not 1 <= rows <= _max_rows():
+        the kernels take -- the layer's SWA metadata, its compressed cache's).
+        `max_rows` defaults to the mono decode layer's limit. The gfx942
+        large-step MoE (`largestep.moe`) passes its own limit, so it takes the
+        same decode-only steps above the mono limit."""
+        limit = _max_rows() if max_rows is None else max_rows
+        if not 1 <= rows <= limit:
             return f"{rows} rows", None, None
         if not is_forward_context_available():
             return "no forward context", None, None
@@ -652,6 +789,30 @@ class MonoDecodeLayer:
             why = "more decode tokens than rows"
         return why, swa, comp
 
+    def _whole_step(self, layer: "DeepseekV4DecoderLayer", rows: int):
+        why, swa, comp = self._decode_step(layer, rows)
+        if why is None:
+            assert swa is not None
+            # the kernels' attention: causal SWA windows, the compressed cache
+            if comp is None and layer.attn.compress_ratio:
+                why = "layer metadata missing"
+            elif swa.decode_swa_width != self.swa_width:
+                why = f"SWA width {swa.decode_swa_width}"
+            elif (
+                swa.decode_swa_indices is None
+                or swa.decode_swa_lens is None
+                or swa.token_to_req_indices is None
+            ):
+                why = "SWA decode metadata missing"
+        return why, swa, comp
+
+    def _defers(self, layer: "DeepseekV4DecoderLayer", runner, rows: int) -> bool:
+        nxt = self.next_layer
+        if nxt is None or not runner.merges(rows) or _hooked(layer, nxt):
+            return False
+        assert nxt.mono is not None
+        return nxt.mono._whole_step(nxt, rows)[0] is None
+
     def __call__(
         self,
         layer: "DeepseekV4DecoderLayer",
@@ -668,30 +829,23 @@ class MonoDecodeLayer:
         mono kernels, or None when this step takes the original path (always for
         an `ffn_only` layer)."""
         if self.ffn_only:
+            flush()
             return None
         first = residual is None
         # the draft's first layer takes the embedding already broadcast to the
         # hc copies ([rows, hc, dim]), the target's the 2-D embedding
         if first and x.dim() != (3 if self.draft else 2):
+            flush()
             return self._skip("first layer of a pipeline stage")
-        why, swa, comp = self._decode_step(layer, x.shape[0])
+        why, swa, comp = self._whole_step(layer, x.shape[0])
         attn = layer.attn
         tensors = (x,) if first else (x, residual, post_mix, res_mix, pre_mix)
-        if why is None:
-            # the kernels' attention: causal SWA windows, the compressed cache
-            if comp is None and attn.compress_ratio:
-                why = "layer metadata missing"
-            elif swa.decode_swa_width != self.swa_width:
-                why = f"SWA width {swa.decode_swa_width}"
-            elif (
-                swa.decode_swa_indices is None
-                or swa.decode_swa_lens is None
-                or swa.token_to_req_indices is None
-            ):
-                why = "SWA decode metadata missing"
-            elif not all(t is not None and t.is_contiguous() for t in tensors):
-                why = "non-contiguous layer inputs"
+        if why is None and not all(
+            t is not None and t.is_contiguous() for t in tensors
+        ):
+            why = "non-contiguous layer inputs"
         if why is not None:
+            flush()
             return self._skip(why)
         assert swa is not None
         runner = _mono_runner(x.device, self if self.draft else None)
@@ -712,6 +866,7 @@ class MonoDecodeLayer:
             post_mix = res_mix = pre_mix  # unread without the fold
             fold = False
         elif layer.engram is not None and engram_hashes is not None:
+            flush()
             residual = layer.mhc_post(x, residual, post_mix, res_mix)
             hashes = engram_hashes[:, layer.engram.layer_hash_index]
             residual = layer.engram(residual, hashes, engram_mask)
@@ -742,6 +897,7 @@ class MonoDecodeLayer:
             swa.decode_swa_lens,
             swa.token_to_req_indices,
             fold=fold,
+            defer=self._defers(layer, runner, x.shape[0]),
             **kw,
         )
 
