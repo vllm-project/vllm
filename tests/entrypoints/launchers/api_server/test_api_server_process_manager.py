@@ -589,6 +589,7 @@ def test_rust_frontend_uses_pulled_object_storage_model(
     ("runner_type", "architecture", "logprobs_mode", "knowline_config", "expected"),
     [
         ("generate", "Qwen3ForCausalLM", "raw_logprobs", None, "NextTokenStrategy"),
+        # Forwarded even though the Rust frontend refuses it at startup.
         (
             "generate",
             "Qwen3_5ForConditionalGeneration",
@@ -596,7 +597,6 @@ def test_rust_frontend_uses_pulled_object_storage_model(
             {},
             "KnowLineStrategy",
         ),
-        # Forwarded even though the Rust frontend refuses it at startup.
         ("generate", "Qwen3_5ForSlotDecision", "raw_logprobs", None, "SlotLMStrategy"),
         ("pooling", "D3ForSequenceClassification", "raw_logits", None, "D3Strategy"),
         # Where Python answers 501, nothing is forwarded: architectures

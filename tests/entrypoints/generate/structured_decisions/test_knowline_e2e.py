@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""KnowLine served end to end: a tiny Qwen3.5 checkpoint opts in with the
-knowline marker, startup selects the strategy and discovers the labels on
-the real tokenizer, and /v1/systemone answers through the trained prompt."""
+"""KnowLine decision endpoints on a marked Qwen3.5 checkpoint."""
 
 import httpx
 import pytest
@@ -24,94 +22,72 @@ def server():
             "--max-num-seqs",
             "8",
         ],
-        max_wait_seconds=480,
     ) as server:
         yield server
 
 
-def test_systemone_answers_a_question(server):
-    response = httpx.post(
-        server.url_for("v1", "systemone"),
-        json={
-            "model": MODEL,
-            "state": "I was billed twice for the same order this month.",
-            "questions": {
-                "billed": {
-                    "type": "noul",
-                    "instructions": "Was the customer billed twice?",
-                }
-            },
-        },
-        timeout=120,
-    )
-    assert response.status_code == 200
-    body = response.json()
-    assert 0.0 <= body["answers"]["billed"]["noul"] <= 1.0
-    assert body["usage"]["input_tokens"] > 0
-
-
-def test_systemone_answers_130_options_without_flags(server):
-    criteria = {f"opt{i}": f"outcome {i}" for i in range(130)}
-    response = httpx.post(
-        server.url_for("v1", "systemone"),
-        json={
-            "model": MODEL,
-            "state": "The customer was billed twice for the same order.",
-            "questions": {
-                "big": {
-                    "type": "choice",
-                    "instructions": "Which outcome fits the ticket?",
-                    "criteria": criteria,
-                }
-            },
-        },
-        timeout=120,
-    )
-    assert response.status_code == 200
-    answer = response.json()["answers"]["big"]
-    assert answer["choice"] in criteria
-    assert set(answer["probabilities"]) == set(criteria)
-
-
-def test_systemone_answers_the_mixed_130_and_5_request(server):
-    # 130 options next to 5 in one read.
-    criteria = {f"opt{i}": f"outcome {i}" for i in range(130)}
-    small = {
-        "yes": "a refund is owed",
-        "no": "nothing is owed",
-        "maybe": "unclear",
-        "partial": "partially owed",
-        "other": "something else",
+def test_systemone_wide_mixed_and_trained_noul(server):
+    choices = {
+        name: {f"opt{i}": f"outcome {i}" for i in range(size)}
+        for name, size in [("big", 255), ("small", 5)]
     }
+    questions = {k: {"type": "choice", "criteria": v} for k, v in choices.items()}
     response = httpx.post(
         server.url_for("v1", "systemone"),
         json={
             "model": MODEL,
-            "state": "The customer was billed twice for the same order.",
-            "questions": {
-                "big": {
-                    "type": "choice",
-                    "instructions": "Which outcome fits the ticket?",
-                    "criteria": criteria,
-                },
-                "small": {
-                    "type": "choice",
-                    "instructions": "Is a refund owed?",
-                    "criteria": small,
-                },
-            },
+            "state": "The parcel is late.",
+            "questions": {**questions, "late": {"type": "noul"}},
         },
         timeout=120,
     )
-    assert response.status_code == 200
+    assert response.status_code == 200, response.text
     body = response.json()
-    big = body["answers"]["big"]
-    assert set(big["probabilities"]) == set(criteria)
-    assert big["choice"] in criteria
-    small_answer = body["answers"]["small"]
-    assert set(small_answer["probabilities"]) == set(small)
-    assert small_answer["choice"] in small
-    for answer in (big, small_answer):
-        assert sum(answer["probabilities"].values()) == pytest.approx(1.0, abs=1e-3)
-    for qid in ("big", "small"):
-        assert 0.0 < body["diagnostics"][qid]["label_mass"] <= 1.0 + 1e-3
+    noul = body["answers"]["late"]
+    assert noul.keys() == {"type", "noul"} and noul["type"] == "noul"
+    assert 0 <= noul["noul"] <= 1
+    for name, criteria in choices.items():
+        answer = body["answers"][name]
+        probs = answer["probabilities"]
+        assert probs.keys() == criteria.keys()
+        assert min(probs.values()) >= 0 and sum(probs.values()) == pytest.approx(1)
+        assert probs[answer["choice"]] == max(probs.values())
+        assert 0 < body["diagnostics"][name]["label_mass"] <= 1.001
+
+
+def test_decisions_endpoint_serves_trained_strategy(server):
+    response = httpx.post(
+        server.url_for("v1", "decisions"),
+        json={
+            "model": MODEL,
+            "input": "The parcel is late.",
+            "questions": [
+                {"type": "predicate", "instructions": "Refund?"},
+                {
+                    "type": "choice",
+                    "instructions": "Team?",
+                    "choices": [
+                        {"value": "billing"},
+                        {"value": "shipping", "description": "parcels"},
+                    ],
+                },
+                {
+                    "type": "score",
+                    "instructions": "Urgent?",
+                    "levels": [
+                        {"label": "low"},
+                        {"label": "high", "description": "today"},
+                    ],
+                },
+            ],
+        },
+        timeout=120,
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    predicate, choice, score = body["answers"]
+    assert predicate["type"] == "predicate" and 0 <= predicate["probability"] <= 1
+    assert choice["type"] == "choice" and choice["choice"] in {"billing", "shipping"}
+    assert score["type"] == "score" and 0 <= score["score"] <= 1
+    # The three short questions use the checkpoint's default two-pass layout.
+    assert body["usage"]["input_tokens"] == 506
