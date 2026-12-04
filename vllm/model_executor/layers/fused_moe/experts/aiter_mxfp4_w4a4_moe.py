@@ -235,7 +235,7 @@ def aiter_triton_kernel_w4a4_moe_forward(
         routing_data,
         gather_idx,
         scatter_idx,
-        None,
+        gate_valid,
         activation,
         quant_config,
         apply_router_weight_on_input,
