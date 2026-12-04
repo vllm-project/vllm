@@ -151,6 +151,8 @@ class AttentionBackendEnum(Enum, metaclass=_AttentionBackendEnumMeta):
     NEMOTRON_SHORTCUT_SDSA = (
         "vllm.models.nemotron_shortcut.nvidia.sdsa.backend.SdsaAttentionBackend"
     )
+    # FLASHINFER on FlashInfer's Cake FMHA kernels (see AttentionConfig).
+    CAKE = "vllm.v1.attention.backends.flashinfer.CakeBackend"
     KIMI_K3_KV_BALANCED_MLA = (
         "vllm.models.kimi_k3.nvidia.kv_balanced_mla.backend.KimiK3KvBalancedMLABackend"
     )
@@ -298,7 +300,6 @@ class MambaAttentionBackendEnum(Enum, metaclass=_AttentionBackendEnumMeta):
         logger.info("Registered new attention backend: %s -> %s", name, value)
         return member
 
-    MAMBA1 = "vllm.v1.attention.backends.mamba1_attn.Mamba1AttentionBackend"
     MAMBA2 = "vllm.v1.attention.backends.mamba2_attn.Mamba2AttentionBackend"
     SHORT_CONV = "vllm.v1.attention.backends.short_conv_attn.ShortConvAttentionBackend"
     LINEAR = "vllm.v1.attention.backends.linear_attn.LinearAttentionBackend"

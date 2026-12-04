@@ -96,7 +96,8 @@ denial of service:
 | `VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB` | `256` | Maximum size in MB for a single remote media response. Oversized responses are rejected while streaming before the full body is materialized in memory. |
 | `VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB` | `256` | Maximum total HTTP media bytes downloaded for one request, including concurrent downloads and retried attempts. Enforced while streaming. |
 | `VLLM_MAX_IMAGE_PIXELS` | `178956970` (~179M pixels) | Maximum decoded image size in pixels. Images exceeding this are rejected before raster memory is allocated. Default matches PIL's built-in 2x decompression-bomb threshold (~680 MB for RGB). |
-| `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES` | `715827880` (~683 MiB) | Maximum aggregate decoded image, video-frame, and audio bytes in one request. Images are charged at four bytes per pixel before decoding; audio is limited before decoding; video frames are charged at three bytes per pixel after frame sampling and before decoding. |
+| `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES` | `715827880` (~683 MiB) | Maximum aggregate decoded image, video-frame, and audio bytes in one request. Images are charged at four bytes per pixel before decoding; audio is limited before decoding; video frames are charged at three bytes per pixel after frame sampling and before decoding, and a `video/jpeg` frame sequence is additionally charged for the stacked output array at three bytes per pixel per frame before that array is allocated. |
+| `VLLM_MAX_MEDIA_PREPROCESSING_BYTES` | `715827880` (~683 MiB) | Maximum estimated preprocessing bytes per prompt in the supported Python processors below. This setting is independent of the request decode budget. |
 | `VLLM_MAX_AUDIO_CLIP_FILESIZE_MB` | `25` | Maximum compressed filesize in MB for a single audio file. Enforced on all audio inputs (multimodal chat URLs, speech-to-text uploads, data: URLs, and local file paths) before decoding begins. |
 | `VLLM_MAX_AUDIO_DECODE_DURATION_S` | `600` | Maximum decoded audio duration in seconds. Prevents compressed audio from expanding into gigabytes of float32 PCM. |
 | `VLLM_MAX_AUDIO_DECODE_BYTES` | `268435456` (256 MiB) | Maximum float32 PCM bytes that audio decoding may allocate. Guards against sample-rate forgery where an inflated header sample rate bypasses the duration guard while the actual frame count causes a multi-GiB allocation. |
@@ -105,9 +106,51 @@ denial of service:
 The request-wide media download and decode limits cover the entire batch in
 online pooling, scoring, reranking, embedding, and batched chat requests.
 
+Per-modality compressed file size limits can also be configured via
+`--media-io-kwargs` (e.g. `{"image": {"max_filesize_mb": 256}}` — default `256`
+MiB for images, or `{"audio": {"max_filesize_mb": ...}}` to override
+`VLLM_MAX_AUDIO_CLIP_FILESIZE_MB`).
+
 Setting any of these to `0` disables the corresponding limit. This is **not
 recommended** for deployments exposed to untrusted users, as it removes the
 protection against resource-exhaustion attacks.
+
+### 6. Media preprocessing limit
+
+The supported Python processors account for their allocations as follows.
+The image and video tensor checks count items processed on the current
+request. Cached items skip preprocessing, so a warm cache can admit a prompt
+that a cold cache rejects. FunAudioChat's waveform item cap runs before cache
+lookup.
+
+- FunAudioChat derives a waveform item cap from peak buffers for padding, FFT,
+  and log-Mel feature extraction. After decoding, it also counts waveform
+  copies using each clip's sample count. The configured multimodal item limit
+  applies to waveforms and `audio_embeds`.
+- Nano Nemotron VL estimates host-side image preprocessing. The CPU resize
+  path accounts for resized tiles, resize temporaries, and concatenation. It
+  includes the largest full-resolution float32 source buffer when CPU
+  normalization is enabled. The dynamic tiler charges the full-resolution
+  `uint8` images staged for upload when resizing on the device.
+- DeepSeek-VL2 and Molmo2 account for image tiles and temporary tensors before
+  materializing them.
+- DeepSeek-OCR and Unlimited-OCR account for all global views and local tiles
+  in the document plus temporary buffers for one view. Size the limit for the
+  page count and crop settings when serving long multi-page scans.
+- Qwen3-VL and LLaVA-OneVision reserve video pixel tensor bytes before each
+  clip is processed, then check the actual output bytes. Qwen3-VL also counts
+  the concatenated output while the individual tensors are live. In the Python
+  frontend, both processors accept up to 32 videos per prompt by default.
+  The Qwen3-VL default also applies to processors that
+  inherit from it: Qwen3.5, Qwen3-VL-MoE, Cosmos3, Cosmos3-Edge,
+  InternS1-Pro, InternS2-Preview, InternS2-Mobius, LFM3-VL, LFM3-Omni,
+  ColQwen3, ColQwen3.5, Alpamayo2-Super, and D3. Configure the count with
+  `--limit-mm-per-prompt.video`. Frame, size, and embedding options alone do
+  not change the default count.
+- Gemma 4 and EmbeddingGemma2 reserve video patch tensor bytes before each
+  clip is processed and account for the concatenated output while the
+  individual tensors are live. EmbeddingGemma2 counts the frames the processor
+  will keep when processor-side sampling is enabled.
 
 ## Security and Firewalls: Protecting Exposed vLLM Systems
 
@@ -227,6 +270,7 @@ The following endpoints **do not require authentication** even when `--api-key` 
 - `/tokenize` - Tokenize text (not gated by `--enable-scale-out`)
 - `/detokenize` - Detokenize tokens
 - `/health` - Health check
+- `/health_generate` - Generation readiness check (runs a GPU probe on idle engines)
 - `/ping` - SageMaker health check
 - `/version` - Version information
 - `/load` - Server load metrics
@@ -411,7 +455,7 @@ vLLM supports loading out-of-tree HTTP routes via the `vllm.endpoint_plugins` en
 
 ## gRPC Interface
 
-vLLM provides optional gRPC `Inference`, `Control`, and `Render` services on a separate TCP port, enabled via the `--grpc-port` flag. When not specified, no gRPC server is started. The gRPC listener binds to the same host address as the HTTP server.
+vLLM provides optional gRPC `Inference`, `Control`, `KvEvents`, and `Render` services on a separate TCP port, enabled via the `--grpc-port` flag. When not specified, no gRPC server is started. The gRPC listener binds to the same host address as the HTTP server.
 
 **Warning:** The gRPC interface is **insecure by default** — it does not implement authentication, authorization, or encryption. It should be considered a private, internal interface intended for use only between co-located services within a trusted network. Do not expose the gRPC port to the public internet or untrusted clients. If you enable the gRPC interface, protect it via network-level access controls such as firewall rules, network segmentation, or deployment on an isolated private network.
 
@@ -423,6 +467,7 @@ An attacker who can reach the gRPC port can:
 2. **Mutate engine state** by pausing generation, sleeping the engine, or initiating configured RL weight updates through the `Control` service
 3. **Consume GPU and compute resources** by submitting unbounded generation requests
 4. **Stop a managed engine** through `Control.Shutdown`, or cause denial of service by exploiting bugs in the gRPC interface.
+5. **Read other users' prompt and output tokens** through `KvEvents.SubscribeKvEvents` when KV cache events are enabled, because the events carry the token IDs of every cached block
 
 ### Recommendations
 
@@ -430,12 +475,15 @@ An attacker who can reach the gRPC port can:
 - Ensure the gRPC port is only accessible from trusted hosts or services
 - Use firewall rules to block external access to the gRPC port
 - Consider deploying the gRPC interface on a dedicated internal network interface
+- With KV cache events and `--grpc-port` both enabled, the Rust frontend also has each engine publish them on private addresses: IPC sockets when every engine it connects to runs on its node, and otherwise a TCP port on each engine's node IP (under `VLLM_USE_RUST_FRONTEND=1 vllm serve`, only for the engines on other nodes). Restrict those ports like the gRPC port; they carry the same token IDs
 
 ## Cache Directory Security
 
 vLLM assumes that its cache directories are **private and trusted**. Cache contents are loaded without cryptographic integrity verification, including formats that support arbitrary code execution. If an untrusted user or process can write to vLLM's cache directories, they may be able to crash vLLM or cause it to execute arbitrary code.
 
 **Do not share vLLM cache directories with untrusted users or mount them from untrusted storage.** Treat the cache directory with the same care as the vLLM installation itself.
+
+Use [`ExampleConnector`](../features/disagg_prefill.md) only in a trusted test environment. It writes KV cache data to disk. Set `shared_storage_path` to a private directory shared by the vLLM processes running the test.
 
 ### Cache Directory Configuration
 
