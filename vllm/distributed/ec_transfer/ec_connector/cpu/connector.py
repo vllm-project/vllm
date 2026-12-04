@@ -110,10 +110,6 @@ class ECCPUConnector(ECConnectorBase):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.reserve_cache_for_publication(request, input_id)
 
-    def reset(self) -> None:
-        if self.connector_scheduler is not None:
-            self.connector_scheduler.reset()
-
     def ensure_cache_available(
         self,
         request: "Request",

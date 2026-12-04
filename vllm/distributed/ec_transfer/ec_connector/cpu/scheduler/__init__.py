@@ -8,6 +8,7 @@ for the ECCPUConnector.
 """
 
 import time
+from collections import Counter
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -268,11 +269,6 @@ class ECCPUScheduler:
             self._cache.pin(mm_hash)
             pins.add(mm_hash)
         return True
-
-    def reset(self) -> None:
-        # CPU entries survive encoder-cache reset. Remove this guard once
-        # vllm-project/vllm#70949 adds CPU-tier invalidation.
-        self._publication_reuse_enabled = False
 
     def bind_encoder_cache_query(
         self, query: Callable[["Request", int], int | None]
@@ -633,20 +629,40 @@ class ECCPUScheduler:
         block_size = self._region.block_size_bytes
         return (size_bytes + block_size - 1) // block_size
 
-    def _prepare_save(self, feature: "MultiModalFeatureSpec") -> None:
+    def _prepare_save(
+        self,
+        feature: "MultiModalFeatureSpec",
+        *,
+        reclaim_publication_pins: bool = False,
+    ) -> None:
         mm_hash = feature.identifier
         if self._is_producer and self._cache.get(mm_hash) is None:
             shape = (
                 feature.mm_position.get_num_embeds(),
                 get_encoder_output_width(self._vllm_config, feature.modality),
             )
-            entry = self._cache.alloc(mm_hash, self._num_blocks(shape), shape)
+            n_blocks = self._num_blocks(shape)
+            entry = self._cache.alloc(mm_hash, n_blocks, shape)
+            if entry is None and reclaim_publication_pins and self._publication_pins:
+                counts = Counter(
+                    key for pins in self._publication_pins.values() for key in pins
+                )
+                keys = self._cache.pins_to_release_for_allocation(n_blocks, counts)
+                if keys:
+                    # Cold saves take priority over unpublished descriptors.
+                    for req_id, pins in list(self._publication_pins.items()):
+                        for key in pins & keys:
+                            self._cache.unpin(key)
+                        pins.difference_update(keys)
+                        if not pins:
+                            del self._publication_pins[req_id]
+                    entry = self._cache.alloc(mm_hash, n_blocks, shape)
             if entry is not None:
                 self._pending_saves[mm_hash] = list(entry.block_ids)
 
     def update_state_after_alloc(self, request: "Request", index: int) -> None:
         feature = request.mm_features[index]
-        self._prepare_save(feature)
+        self._prepare_save(feature, reclaim_publication_pins=True)
         mm_hash = feature.identifier
         if self._is_consumer and mm_hash not in self._pending_loads:
             entry = self._cache.get(mm_hash)

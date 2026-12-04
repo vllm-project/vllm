@@ -288,7 +288,7 @@ class ECConnectorBase(ABC):
         pass
 
     def reserve_cache_for_publication(self, request: "Request", input_id: int) -> bool:
-        """Reserve a ready entry through request completion without loading it."""
+        """Reserve a ready entry for publication without loading it."""
         return False
 
     def ensure_cache_available(
