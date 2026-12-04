@@ -214,41 +214,37 @@ class _RouteRuntime:
     """A MegaMoEV2 whose forward() picks its route from a max_tokens hint."""
 
     small_m_mtpr = 512
+    large_m_available = True
+
+    def __init__(self):
+        self.selected_slot = None
+
+    def select_layer_state(self, slot):
+        self.selected_slot = slot
 
     def forward(self, x, wts, ids, *, max_tokens=None, mask_invalid_slots=None):
-        return x
-
-
-class _StagedOnlyRuntime:
-    """An older MegaMoEV2 whose forward() takes no max_tokens (staged only)."""
-
-    small_m_mtpr = 0
-
-    def forward(self, x, wts, ids):
+        self.forward_max_tokens = max_tokens
         return x
 
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    "runtime_cls, max_tokens, capturing, expected",
+    "max_tokens, capturing, expected",
     [
         # No row bound (no forward context): keep the staged route.
-        (_RouteRuntime, None, False, {}),
-        # Older AITER (forward without max_tokens): never hint, any build.
-        (_StagedOnlyRuntime, 256, False, {}),
-        (_StagedOnlyRuntime, 8192, True, {}),
+        (None, False, {}),
         # Decode-sized call, eager and captured: small-input route is captured.
-        (_RouteRuntime, 256, False, {"max_tokens": 256}),
-        (_RouteRuntime, 512, True, {"max_tokens": 512}),
+        (256, False, {"max_tokens": 256}),
+        (512, True, {"max_tokens": 512}),
         # Prefill-sized call: hinted eagerly, but never while capturing a graph
         # (the large-input route is not graph-captured).
-        (_RouteRuntime, 8192, False, {"max_tokens": 8192}),
-        (_RouteRuntime, 8192, True, {}),
+        (8192, False, {"max_tokens": 8192}),
+        (8192, True, {}),
     ],
 )
-def test_route_hint(monkeypatch, runtime_cls, max_tokens, capturing, expected):
+def test_route_hint(monkeypatch, max_tokens, capturing, expected):
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
-    hint = DeepseekV4AiterMegaMoEExperts.route_hint(runtime_cls(), max_tokens)
+    hint = DeepseekV4AiterMegaMoEExperts.route_hint(_RouteRuntime(), max_tokens)
     assert hint == expected
 
 
@@ -264,28 +260,89 @@ def test_each_layer_gets_a_distinct_large_m_slot(monkeypatch):
 
 
 @pytest.mark.cpu_test
+def test_forward_selects_layer_slot_and_passes_hint(monkeypatch):
+    # forward() must pick this layer's large-input slot and pass the DP-group
+    # max row count as the route hint to the shared runtime.
+    experts = _make_experts(monkeypatch)
+    runtime = _RouteRuntime()
+    experts._capacities = [4096]
+    experts._runtimes = [(4096, runtime)]
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(mega_moe_module, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(
+        mega_moe_module,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            dp_metadata=SimpleNamespace(num_tokens_across_dp_cpu=torch.tensor([8, 256]))
+        ),
+    )
+
+    hidden = torch.zeros(8, HIDDEN)
+    weights = torch.zeros(8, 2)
+    ids = torch.zeros(8, 2, dtype=torch.int32)
+    out = experts.forward(hidden, weights, ids)
+
+    assert out is hidden
+    assert runtime.selected_slot == experts.layer_slot
+    # Hint is the DP-group max (256), not this rank's local 8 rows.
+    assert runtime.forward_max_tokens == 256
+
+
+def _finalize_on_cpu(monkeypatch, experts):
+    """Run finalize_weights() on CPU: stub the AITER weight shuffles and the
+    fixed-slot config it imports, so only the capacity/runtime bookkeeping
+    under test runs."""
+    monkeypatch.setattr(
+        mega_moe_module.rocm_aiter_ops,
+        "shuffle_weight_a16w4",
+        lambda data, *a, **k: data,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        mega_moe_module.rocm_aiter_ops,
+        "shuffle_scale_a16w4",
+        lambda data, *a, **k: data,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        DeepseekV4AiterMegaMoEExperts, "_uses_fixed_slot", lambda self, cap: False
+    )
+    cfg = ModuleType("aiter.ops.flydsl.kernels.mega_moe.mega_moe_config")
+    cfg.FIXED_SLOT_MAX_MTPR = 255  # type: ignore[attr-defined]
+    for name in (
+        "aiter",
+        "aiter.ops",
+        "aiter.ops.flydsl",
+        "aiter.ops.flydsl.kernels",
+        "aiter.ops.flydsl.kernels.mega_moe",
+    ):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    monkeypatch.setitem(
+        sys.modules, "aiter.ops.flydsl.kernels.mega_moe.mega_moe_config", cfg
+    )
+    experts.finalize_weights()
+
+
+@pytest.mark.cpu_test
 def test_runtime_built_lazily_accounts_for_later_layers(monkeypatch):
     """The MTP/DSpark drafter's MoE layers are constructed -- and claim their
-    large-input protocol slots -- only after the target model's own
-    finalize_weights() has already run (process_weights_after_loading runs
-    per model, target before drafter). If get_runtime() read
-    `_num_layer_slots` while building there, it would freeze
-    large_m_state_slots at the target-only count, and the drafter's
-    select_layer_state(layer_slot) calls would later land out of range.
-    Building the runtime lazily, on first actual use via select_runtime(),
-    instead picks up every layer's slot: forward() -- target's or the
-    drafter's -- only runs once the whole model has finished loading."""
+    large-input slots -- only after the target's finalize_weights() has run,
+    but before any forward(). finalize_weights() must therefore not build the
+    shared runtime eagerly (which would freeze large_m_state_slots at the
+    target-only slot count); it is built lazily on first use instead."""
     target = _make_experts(monkeypatch)
-    target._capacities = [128]
-    # Nothing is built yet: finalize_weights() (simulated above by setting
-    # _capacities directly) must not eagerly build a runtime.
+    _finalize_on_cpu(monkeypatch, target)
+    # finalize_weights() only records capacities; it must not build a runtime,
+    # or the drafter's slot (claimed below) would be missed.
+    assert target._capacities == [target.max_num_tokens]
     assert target._runtimes == []
+    slots_at_finalize = DeepseekV4AiterMegaMoEExperts._num_layer_slots
 
-    # A drafter's MoE layer is constructed, and claims a layer slot, after
-    # the target's weights are finalized but before the shared runtime is
-    # ever actually used.
+    # A drafter's MoE layer is constructed, and claims a layer slot, after the
+    # target's weights are finalized but before the shared runtime is used.
     drafter = _make_experts(monkeypatch)
     assert drafter.layer_slot == target.layer_slot + 1
+    assert DeepseekV4AiterMegaMoEExperts._num_layer_slots == slots_at_finalize + 1
 
     recorded_slot_counts = []
     monkeypatch.setattr(
@@ -299,90 +356,53 @@ def test_runtime_built_lazily_accounts_for_later_layers(monkeypatch):
         ),
     )
     target._ensure_runtimes()
-    assert recorded_slot_counts == [
-        (128, DeepseekV4AiterMegaMoEExperts._num_layer_slots)
-    ]
-    assert target._runtimes == [(128, "runtime")]
+    # Built lazily, the runtime sees the drafter's slot too -- not the frozen
+    # count from finalize time.
+    assert recorded_slot_counts == [(target.max_num_tokens, slots_at_finalize + 1)]
+    assert target._runtimes == [(target.max_num_tokens, "runtime")]
 
-    # A second call must not rebuild (or re-read the now-stale slot count).
+    # A second call must not rebuild.
     target._ensure_runtimes()
-    assert recorded_slot_counts == [
-        (128, DeepseekV4AiterMegaMoEExperts._num_layer_slots)
-    ]
+    assert len(recorded_slot_counts) == 1
 
 
 @pytest.mark.cpu_test
-def test_takes_routed():
-    class WithRouted:
-        def __init__(self, *, routed: bool = False, **kwargs):
-            pass
+def test_get_runtime_passes_routed_and_slots(monkeypatch):
+    """get_runtime() must construct MegaMoEV2 with routed=True (else its
+    small/large routes are not built and every call stays staged) and with
+    large_m_state_slots sized from the shared-layer count."""
+    calls = []
 
-    class WithoutRouted:
+    class FakeMegaMoEV2:
         def __init__(self, **kwargs):
-            pass
+            calls.append(kwargs)
 
-    assert mega_moe_module._takes_routed(WithRouted) is True
-    assert mega_moe_module._takes_routed(WithoutRouted) is False
+    fake_mod = ModuleType("aiter.ops.flydsl.kernels.mega_moe")
+    fake_mod.MegaMoEV2 = FakeMegaMoEV2  # type: ignore[attr-defined]
+    monkeypatch.setattr(DeepseekV4AiterMegaMoEExperts, "_runtime_cache", {})
+    for name in (
+        "aiter",
+        "aiter.ops",
+        "aiter.ops.flydsl",
+        "aiter.ops.flydsl.kernels",
+    ):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    monkeypatch.setitem(sys.modules, "aiter.ops.flydsl.kernels.mega_moe", fake_mod)
+    monkeypatch.setattr(
+        torch.accelerator, "current_device_index", lambda: 0, raising=False
+    )
 
+    # Two layers share the runtime, so large_m_state_slots must be 2.
+    _make_experts(monkeypatch, max_num_batched_tokens=128)
+    experts = _make_experts(monkeypatch, max_num_batched_tokens=128)
+    experts.get_runtime(128)
 
-@pytest.mark.cpu_test
-def test_get_runtime_passes_routed_only_when_supported(monkeypatch):
-    """ROCm/aiter#7788 (2d789d0) only builds the small-input and large-input
-    routes when MegaMoEV2 is constructed with routed=True; otherwise
-    small_m_mtprs is () and large_m_enabled is False, so max_tokens has no
-    fused route to pick and every call silently stays on the staged route."""
-
-    def _fake_mega_moe_v2_module(takes_routed: bool):
-        calls = []
-
-        if takes_routed:
-
-            class FakeMegaMoEV2:
-                def __init__(self, *, routed: bool = False, **kwargs):
-                    calls.append({"routed": routed, **kwargs})
-
-                def forward(self, *a, max_tokens=None, **k):
-                    raise NotImplementedError
-        else:
-
-            class FakeMegaMoEV2:
-                def __init__(self, **kwargs):
-                    calls.append(kwargs)
-
-                def forward(self, *a, max_tokens=None, **k):
-                    raise NotImplementedError
-
-        mod = ModuleType("aiter.ops.flydsl.kernels.mega_moe")
-        mod.MegaMoEV2 = FakeMegaMoEV2  # type: ignore[attr-defined]
-        return mod, calls
-
-    for takes_routed in (True, False):
-        mega_moe_module._takes_max_tokens.cache_clear()
-        mega_moe_module._takes_routed.cache_clear()
-        # A fresh cache per iteration: get_runtime() caches by (ep_group,
-        # device, dims, ...), which repeats across iterations here, and a hit
-        # would skip the (reconfigured) fake MegaMoEV2 entirely.
-        monkeypatch.setattr(DeepseekV4AiterMegaMoEExperts, "_runtime_cache", {})
-        fake_mod, calls = _fake_mega_moe_v2_module(takes_routed)
-        for name in (
-            "aiter",
-            "aiter.ops",
-            "aiter.ops.flydsl",
-            "aiter.ops.flydsl.kernels",
-        ):
-            monkeypatch.setitem(sys.modules, name, ModuleType(name))
-        monkeypatch.setitem(sys.modules, "aiter.ops.flydsl.kernels.mega_moe", fake_mod)
-        monkeypatch.setattr(
-            torch.accelerator, "current_device_index", lambda: 0, raising=False
-        )
-
-        experts = _make_experts(monkeypatch, max_num_batched_tokens=128)
-        experts.get_runtime(128)
-
-        assert len(calls) == 1
-        assert ("routed" in calls[0]) is takes_routed
-        if takes_routed:
-            assert calls[0]["routed"] is True
+    assert len(calls) == 1
+    assert calls[0]["routed"] is True
+    assert (
+        calls[0]["large_m_state_slots"]
+        == DeepseekV4AiterMegaMoEExperts._num_layer_slots
+    )
 
 
 @pytest.mark.cpu_test

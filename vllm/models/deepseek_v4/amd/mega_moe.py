@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """AITER MegaMoE experts (fused dispatch, MXFP4 GEMMs, combine) for DeepSeek V4."""
 
-import functools
-import inspect
 from typing import Any
 
 import torch
@@ -119,21 +117,6 @@ def _eplb_place_experts_kernel(
             tl.full([BLOCK_M], 1.0, tl.float32),
             mask=mask,
         )
-
-
-@functools.cache
-def _takes_max_tokens(mega_cls: type) -> bool:
-    """Whether MegaMoEV2 picks its route from a max_tokens hint."""
-    return "max_tokens" in inspect.signature(mega_cls.forward).parameters
-
-
-@functools.cache
-def _takes_routed(mega_cls: type) -> bool:
-    """Whether MegaMoEV2 needs an explicit `routed=True` to build its
-    small-input and large-input routes at all (otherwise `small_m_mtprs` is
-    `()` and `large_m_enabled` is False, so every call takes the staged
-    route regardless of the max_tokens hint)."""
-    return "routed" in inspect.signature(mega_cls.__init__).parameters
 
 
 class DeepseekV4AiterMegaMoEExperts(nn.Module):
@@ -318,17 +301,6 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         if runtime is None:
             from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
 
-            extra: dict[str, Any] = {}
-            if _takes_max_tokens(MegaMoEV2):
-                # _num_layer_slots is read here, not when each layer
-                # registers: see `_ensure_runtimes` for why this call is
-                # deferred past every layer that will share this runtime.
-                extra["large_m_state_slots"] = max(self._num_layer_slots, 1)
-            if _takes_routed(MegaMoEV2):
-                # Without this, small_m_mtprs is () and large_m_enabled is
-                # False, so max_tokens has no fused route to pick and every
-                # call stays on the staged route.
-                extra["routed"] = True
             runtime = MegaMoEV2(
                 rank=self.ep_rank,
                 world_size=self.ep_size,
@@ -343,7 +315,11 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
                 w2_scale=self.w2_weight_scale,
                 max_tok_per_rank=max_tok_per_rank,
                 swiglu_limit=self.swiglu_limit,
-                **extra,
+                # routed=True builds the small/large routes (else small_m_mtprs
+                # is () and every call stays staged). _num_layer_slots is read
+                # here, not per layer: see _ensure_runtimes for why.
+                routed=True,
+                large_m_state_slots=max(self._num_layer_slots, 1),
             )
             self._runtime_cache[key] = runtime
         return runtime
@@ -351,18 +327,10 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
     def _ensure_runtimes(self) -> None:
         """Build this layer's runtimes from `self._capacities`, once.
 
-        Deferred past `finalize_weights()`: a shared runtime's
-        large_m_state_slots is sized from `_num_layer_slots`, the count of
-        layers sharing it (see `get_runtime`). The MTP/DSpark drafter shares
-        the target model's runtime (same key) but is constructed, and claims
-        its layer slots, only after the target's own `finalize_weights()` has
-        run -- so building there would freeze the slot count before the
-        drafter's layers have registered, and later leave their
-        `select_layer_state(layer_slot)` calls out of range. Every forward()
-        call -- target's or drafter's -- happens only once the whole model
-        (including any drafter) has finished loading, so by the first actual
-        use here every layer that will ever share this runtime already has
-        its slot.
+        Deferred past `finalize_weights()` so `large_m_state_slots` (sized
+        from `_num_layer_slots`) counts every layer sharing the runtime,
+        including an MTP/DSpark drafter whose layers claim their slots only
+        after the target's `finalize_weights()` -- but before any forward().
         """
         if not self._runtimes:
             self._runtimes = [(c, self.get_runtime(c)) for c in self._capacities]
@@ -479,13 +447,12 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         """forward() kwargs that let MegaMoEV2 pick its staged, small-input or
         large-input route. Every rank passes the same hint, so every rank takes
         the same route; the large-input route is never graph-captured."""
-        if max_tokens is None or not _takes_max_tokens(type(runtime)):
+        if max_tokens is None:
             return {}
         # The large-input route is never graph-captured: under capture, only
-        # hint a row count the small-input route can serve. A runtime without
-        # small_m_mtpr (an unexpected build) keeps the staged route here.
+        # hint a row count the small-input route can serve.
         if torch.cuda.is_current_stream_capturing() and (
-            max_tokens > getattr(runtime, "small_m_mtpr", 0)
+            max_tokens > runtime.small_m_mtpr
         ):
             return {}
         return {"max_tokens": max_tokens}
@@ -544,8 +511,8 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         runtime._s1_w1_scale = self.w13_weight_scale
         runtime.w2 = self.w2_weight
         runtime.w2_scale = self.w2_weight_scale
-        if getattr(runtime, "large_m_available", False):
-            runtime.select_layer_state(self.layer_slot)
+        # A no-op on a build without the large-input route.
+        runtime.select_layer_state(self.layer_slot)
         return runtime.forward(
             hidden_states.contiguous(),
             topk_weights,
