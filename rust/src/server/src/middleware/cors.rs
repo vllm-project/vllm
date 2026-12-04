@@ -132,7 +132,10 @@ pub async fn strip_cors_on_no_origin(req: Request, next: Next) -> Response {
     let mut response = next.run(req).await;
     if !had_origin {
         let headers = response.headers_mut();
-        headers.remove(header::VARY);
+        // Encoded responses keep `Vary` from the compression layer.
+        if headers.get(header::CONTENT_ENCODING).is_none() {
+            headers.remove(header::VARY);
+        }
         headers.remove(header::ACCESS_CONTROL_ALLOW_ORIGIN);
         headers.remove(header::ACCESS_CONTROL_ALLOW_CREDENTIALS);
         headers.remove(header::ACCESS_CONTROL_ALLOW_METHODS);
