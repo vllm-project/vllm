@@ -101,6 +101,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
 
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     SHARED_REGION_PER_RANK = False
+    # create_worker certifies every layer for canonical offload.
+    supports_canonical_layout = True
 
     @classmethod
     @override
@@ -112,7 +114,10 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             OffloadingHistogramMetadata(
                 documentation=(
                     "Histogram of blocking time spent in a per-chunk tier lookup "
-                    "that resolved as a hit or miss, labeled by tier, in seconds."
+                    "that resolved as a hit or miss, labeled by tier, in seconds. "
+                    "DEPRECATED in v0.36.0, hidden in v0.37.0 and removed in "
+                    "v0.38.0. Use vllm:kv_offload_tiering_lookup_sync_time_seconds "
+                    "and vllm:kv_offload_tiering_lookup_keys_queried instead."
                 ),
                 labelnames=(TIER_LABEL,),
                 buckets=(
@@ -128,6 +133,23 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     0.5,
                     1,
                 ),
+            )
+        )
+        metrics[TieringOffloadingMetrics.LOOKUP_SYNC_TIME] = OffloadingCounterMetadata(
+            documentation=(
+                "Total blocking time spent in tier lookup calls, whatever their "
+                "result, in seconds, labeled by tier."
+            ),
+            labelnames=(TIER_LABEL,),
+        )
+        metrics[TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED] = (
+            OffloadingCounterMetadata(
+                documentation=(
+                    "Number of keys covered by the lookup calls timed in "
+                    "vllm:kv_offload_tiering_lookup_sync_time_seconds, labeled "
+                    "by tier."
+                ),
+                labelnames=(TIER_LABEL,),
             )
         )
         metrics[TieringOffloadingMetrics.LOOKUP_ASYNC_DELAY] = (
