@@ -212,7 +212,7 @@ def _build_harmony_online_renderer() -> OnlineRenderer:
     model_config.max_model_len = 8192
     model_config.max_tokenize_tokens = None
 
-    renderer = MagicMock()
+    renderer = MagicMock(chat_template_config=None)
     renderer.tokenizer = MagicMock()
     renderer.get_tokenizer.return_value = renderer.tokenizer
 
@@ -232,7 +232,7 @@ def test_harmony_tokenize_and_count_tokens_max_limit():
     model_config.max_model_len = 8192
     model_config.max_tokenize_tokens = None
 
-    renderer = MagicMock()
+    renderer = MagicMock(chat_template_config=None)
     renderer.tokenizer = MagicMock()
     renderer.get_tokenizer.return_value = renderer.tokenizer
 

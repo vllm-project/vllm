@@ -228,14 +228,16 @@ def model_config() -> MockModelConfig:
 @pytest.fixture
 def online_renderer(model_config: MockModelConfig, request) -> OnlineRenderer:
     exclude_tools_when_tool_choice_none = getattr(request, "param", False)
-    renderer = MagicMock(is_mistral_tokenizer=False)
-    renderer.tokenizer = MagicMock()
-    renderer.chat_template_config = ChatTemplateConfig()
+    renderer = MagicMock(
+        is_mistral_tokenizer=False,
+        tokenizer=MagicMock(),
+        chat_template_config=ChatTemplateConfig(),
+        mm_request_policy=MultiModalRequestPolicy(trust_request_mm_kwargs=True),
+    )
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     renderer.resolve_responses_chat_params = (
         BaseRenderer.resolve_responses_chat_params.__get__(renderer)
     )
-    renderer.mm_request_policy = MultiModalRequestPolicy(trust_request_mm_kwargs=True)
 
     return OnlineRenderer(
         model_config=model_config,

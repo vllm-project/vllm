@@ -52,11 +52,7 @@ from vllm.inputs import (
 )
 from vllm.logger import init_logger
 from vllm.parser import Parser, ParserManager
-from vllm.renderers import (
-    BaseRenderer,
-    TokenizeParams,
-    map_reasoning_effort,
-)
+from vllm.renderers import BaseRenderer, TokenizeParams
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
@@ -444,14 +440,14 @@ class OnlineRenderer:
                 tool_types,
                 tool_server,
             )
+            reasoning_effort = self.chat_template_config.resolve_reasoning_effort(
+                request.reasoning.effort if request.reasoning else None
+            )
             messages.extend(
                 build_harmony_preamble(
                     instructions=instructions,
                     tools=request.tools if with_custom_tools else None,
-                    reasoning_effort=map_reasoning_effort(
-                        request.reasoning.effort if request.reasoning else None,
-                        self.chat_template_config.reasoning_effort_map,
-                    ),
+                    reasoning_effort=reasoning_effort,
                     with_custom_tools=with_custom_tools,
                     **descriptions,
                 )
@@ -592,8 +588,8 @@ class OnlineRenderer:
         # if the model supports it. TODO: Support browsing.
         assert not self.supports_browsing
         assert not self.supports_code_interpreter
-        reasoning_effort = map_reasoning_effort(
-            request.reasoning_effort, self.chat_template_config.reasoning_effort_map
+        reasoning_effort = self.chat_template_config.resolve_reasoning_effort(
+            request.reasoning_effort
         )
         if reasoning_effort == "none":
             raise VLLMValidationError(

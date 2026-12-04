@@ -86,8 +86,10 @@ from vllm.v1.metrics.stats import RequestStateStats
 pytestmark = pytest.mark.skip_global_cleanup
 
 
-def _mock_responses_renderer(**kwargs) -> MagicMock:
-    renderer = MagicMock(chat_template_config=None, **kwargs)
+def _mock_responses_renderer(
+    *, chat_template_config: ChatTemplateConfig | None = None, **kwargs
+) -> MagicMock:
+    renderer = MagicMock(chat_template_config=chat_template_config, **kwargs)
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     renderer.resolve_responses_chat_params = (
         BaseRenderer.resolve_responses_chat_params.__get__(renderer)
@@ -365,11 +367,13 @@ def test_response_created_event_uses_public_json_schema_alias() -> None:
 async def test_online_renderer_renders_non_harmony_responses_with_explicit_history(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    base_renderer = _mock_responses_renderer(is_mistral_tokenizer=False)
-    base_renderer.chat_template_config = ChatTemplateConfig(
-        chat_template="server-template",
-        chat_template_content_format="string",
-        default_chat_template_kwargs={"server_default": "kept"},
+    base_renderer = _mock_responses_renderer(
+        is_mistral_tokenizer=False,
+        chat_template_config=ChatTemplateConfig(
+            chat_template="server-template",
+            chat_template_content_format="string",
+            default_chat_template_kwargs={"server_default": "kept"},
+        ),
     )
     renderer = OnlineRenderer(
         model_config=MockModelConfig(),

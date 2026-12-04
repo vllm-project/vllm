@@ -67,7 +67,7 @@ from .inputs import (
     TokPrompt,
 )
 from .inputs.preprocess import extract_target_prompt
-from .params import ChatParams, TokenizeParams, map_reasoning_effort, merge_kwargs
+from .params import ChatParams, TokenizeParams, merge_kwargs
 from .types import MultiModalRequestPolicy
 
 if TYPE_CHECKING:
@@ -248,6 +248,9 @@ class BaseRenderer(ABC, Generic[_T]):
     def set_chat_template_config(self, config: "ChatTemplateConfig | None") -> None:
         """Replace startup template defaults, or clear them with None."""
         self.chat_template_config = config
+
+    def set_mm_request_policy(self, policy: MultiModalRequestPolicy) -> None:
+        self.mm_request_policy = policy
 
     def _prepare_tokenizer(self, tokenizer: HfTokenizer) -> None:
         """Modify the renderer's copy of an HF tokenizer before it is pooled.
@@ -603,8 +606,9 @@ class BaseRenderer(ABC, Generic[_T]):
     ) -> ChatParams:
         """Resolve request reasoning effort and apply startup defaults."""
         config = template_config or self.chat_template_config
-        effort_map = config.reasoning_effort_map if config else None
-        effort = map_reasoning_effort(chat_params.reasoning_effort, effort_map)
+        effort = chat_params.reasoning_effort
+        if config is not None:
+            effort = config.resolve_reasoning_effort(effort)
         if effort is not None:
             kwargs = merge_kwargs(
                 chat_params.chat_template_kwargs, {"reasoning_effort": effort}
@@ -687,25 +691,9 @@ class BaseRenderer(ABC, Generic[_T]):
         media_io_kwargs: dict[str, dict[str, Any]] | None,
     ) -> None:
         """Reject untrusted per-request multimodal kwarg overrides."""
-        if self.mm_request_policy.trust_request_mm_kwargs:
-            return
-
-        if mm_processor_kwargs:
-            raise VLLMValidationError(
-                "Per-request mm_processor_kwargs are disabled by default because "
-                "they can change multimodal preprocessing resource usage. Start "
-                "the server with --trust-request-mm-kwargs only when clients "
-                "are trusted.",
-                parameter="mm_processor_kwargs",
-            )
-        if media_io_kwargs:
-            raise VLLMValidationError(
-                "Per-request media_io_kwargs are disabled by default because "
-                "they can change multimodal media loading resource usage. Start "
-                "the server with --trust-request-mm-kwargs only when clients "
-                "are trusted.",
-                parameter="media_io_kwargs",
-            )
+        self.mm_request_policy.validate(
+            mm_processor_kwargs=mm_processor_kwargs, media_io_kwargs=media_io_kwargs
+        )
 
     def validate_request_chat_template(self) -> None:
         """Check whether this renderer accepts template source from a request."""

@@ -52,6 +52,9 @@ async def test_render_app_state_uses_config_resolved_reasoning_parser(monkeypatc
         def set_chat_template_config(self, config):
             pass
 
+        def set_mm_request_policy(self, policy):
+            pass
+
     async def _noop_async(*args, **kwargs):
         return None
 

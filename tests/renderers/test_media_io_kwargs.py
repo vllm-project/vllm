@@ -301,9 +301,9 @@ class TestCmplPath:
     ):
         model_config = model_config_with_media_io_defaults
         renderer = _StubRenderer(model_config=model_config)
-        renderer.chat_template_config = None
-        renderer.mm_request_policy = MultiModalRequestPolicy(
-            trust_request_mm_kwargs=True
+        renderer.set_chat_template_config(None)
+        renderer.set_mm_request_policy(
+            MultiModalRequestPolicy(trust_request_mm_kwargs=True)
         )
         online_renderer = OnlineRenderer(
             model_config=model_config,
@@ -334,9 +334,9 @@ class TestCmplPath:
             rendered_prompt={"multi_modal_data": {"image": "<img>"}},
             model_config=model_config,
         )
-        renderer.chat_template_config = None
-        renderer.mm_request_policy = MultiModalRequestPolicy(
-            trust_request_mm_kwargs=True
+        renderer.set_chat_template_config(None)
+        renderer.set_mm_request_policy(
+            MultiModalRequestPolicy(trust_request_mm_kwargs=True)
         )
         online_renderer = OnlineRenderer(
             model_config=model_config,

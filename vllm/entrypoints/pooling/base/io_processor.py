@@ -295,7 +295,7 @@ class PoolingIOProcessor:
             resolve_chat_template(
                 self.renderer.tokenizer,
                 chat_template=config.chat_template,
-                tools=config.tool_dicts,
+                tools=None,
                 model_config=self.model_config,
             )
             is not None
@@ -313,10 +313,7 @@ class PoolingIOProcessor:
         return renderer.resolve_chat_params(
             chat_params,
             template_config=config,
-            template_kwargs={
-                "tools": config.tool_dicts,
-                "tokenize": renderer.is_mistral_tokenizer,
-            },
+            template_kwargs={"tokenize": renderer.is_mistral_tokenizer},
         )
 
     @staticmethod

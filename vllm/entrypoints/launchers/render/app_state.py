@@ -75,8 +75,8 @@ async def init_render_app_state(
             reasoning_effort_map=args.reasoning_effort_map,
         )
     )
-    renderer.mm_request_policy = MultiModalRequestPolicy(
-        trust_request_mm_kwargs=args.trust_request_mm_kwargs,
+    renderer.set_mm_request_policy(
+        MultiModalRequestPolicy(trust_request_mm_kwargs=args.trust_request_mm_kwargs)
     )
 
     state.online_renderer = OnlineRenderer(

@@ -1569,20 +1569,20 @@ class TestDetectMergeInlineSystem:
 
     def test_non_jinja_probe_uses_server_chat_template(self):
         """Renderers that honor --chat-template (e.g. Cohere) probe with it."""
-        renderer = MagicMock(chat_template_config=None)
+        config = ChatTemplateConfig(
+            chat_template="custom",
+            chat_template_content_format="string",
+            default_chat_template_kwargs={"thinking": False},
+        )
+        renderer = MagicMock(chat_template_config=config)
         renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
             renderer
         )
         renderer.render_messages.side_effect = ValueError
         online_renderer = SimpleNamespace(
             renderer=renderer,
-            chat_template_config=ChatTemplateConfig(
-                chat_template="custom",
-                chat_template_content_format="string",
-                default_chat_template_kwargs={"thinking": False},
-            ),
+            chat_template_config=config,
         )
-        renderer.chat_template_config = online_renderer.chat_template_config
         AnthropicServingMessages._should_merge_inline_system(online_renderer)
         params = renderer.render_messages.call_args.args[1]
         assert params.chat_template == "custom"

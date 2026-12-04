@@ -91,18 +91,15 @@ def _build_serving_render(monkeypatch: pytest.MonkeyPatch) -> ServingRender:
     serving.default_sampling_params = {}
     serving.override_max_tokens = None
     serving.tool_server = MagicMock()
-    serving.online_renderer = MagicMock()
+    config = ChatTemplateConfig(trust_request_chat_template=True)
+    renderer = MagicMock(chat_template_config=config)
+    serving.online_renderer = MagicMock(renderer=renderer, chat_template_config=config)
     serving.online_renderer.create_error_response = (
         OnlineRenderer.create_error_response.__get__(serving.online_renderer)
     )
     serving.online_renderer.validate_chat_template = (
         OnlineRenderer.validate_chat_template.__get__(serving.online_renderer)
     )
-    serving.online_renderer.chat_template_config = ChatTemplateConfig(
-        trust_request_chat_template=True
-    )
-    renderer = serving.online_renderer.renderer
-    renderer.chat_template_config = serving.online_renderer.chat_template_config
     renderer.validate_chat_template = BaseRenderer.validate_chat_template.__get__(
         renderer
     )

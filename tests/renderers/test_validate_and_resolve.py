@@ -35,7 +35,7 @@ def make_renderer(tmp_path: Path) -> Iterator[Callable[..., HfRenderer]]:
         if chat_template_config is not None:
             renderer.set_chat_template_config(chat_template_config)
         if mm_request_policy is not None:
-            renderer.mm_request_policy = mm_request_policy
+            renderer.set_mm_request_policy(mm_request_policy)
         created.append(renderer)
         return renderer
 

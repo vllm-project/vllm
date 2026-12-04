@@ -13,7 +13,6 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
 
 import httpx
 import msgspec
@@ -24,7 +23,6 @@ from aiohttp.test_utils import TestServer
 from vllm.exceptions import VLLMValidationError
 from vllm.multimodal.parse import MultiModalDataItems, VideoProcessorItems
 from vllm.multimodal.processing.inputs import ProcessorInputs
-from vllm.renderers import BaseRenderer
 from vllm.renderers.types import MultiModalRequestPolicy
 
 PROXY_REL = "examples/disaggregated/disaggregated_encoder/disagg_epd_proxy.py"
@@ -1063,17 +1061,14 @@ async def test_per_video_kwargs_http_validation(
         else "Per-request mm_processor_kwargs are disabled"
     )
     stream_finished = False
-    renderer = MagicMock(
-        mm_request_policy=MultiModalRequestPolicy(trust_request_mm_kwargs=trust)
-    )
-    validate_mm_kwargs = BaseRenderer.validate_request_mm_kwargs.__get__(renderer)
+    mm_request_policy = MultiModalRequestPolicy(trust_request_mm_kwargs=trust)
 
     async def backend(request):
         stage = request.match_info["stage"]
         payload = await request.json()
         seen[stage].append(payload)
         try:
-            validate_mm_kwargs(
+            mm_request_policy.validate(
                 mm_processor_kwargs=payload.get("mm_processor_kwargs"),
                 media_io_kwargs=payload.get("media_io_kwargs"),
             )
