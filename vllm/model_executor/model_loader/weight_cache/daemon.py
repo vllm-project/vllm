@@ -3,9 +3,9 @@
 """Weight cache daemon for fast engine restarts.
 
 One daemon process per GPU holds the post-quantized, TP-sharded weights of its
-rank in GPU memory and serves CUDA IPC handles to vLLM engines over a Unix
-domain socket. Restarting engines map the weights via zero-copy IPC instead of
-reloading from disk.
+rank in GPU memory and serves shared storage handles to vLLM engines over a Unix
+domain socket. Restarting engines map the weights zero-copy instead of reloading
+from disk.
 
 Launch one daemon per TP rank with a single command:
 
@@ -20,7 +20,7 @@ Engines then load from the daemons with:
 Tensor, expert, data and pipeline parallelism are supported.
 
 For multi-node tensor parallelism, run one launcher per node with a shared
-rendezvous so the global TP group forms across nodes (CUDA IPC handles are
+rendezvous so the global TP group forms across nodes (weight sharing is
 node-local, so each node serves only its local GPUs' shards). Reuse the same
 `--nnodes`/`--node-rank`/`--master-addr` flags you pass the engine, plus a
 `--weight-cache-master-port` distinct from the engine's `--master-port`:
@@ -84,6 +84,7 @@ with `--weight-cache-seed`; see `docs/features/preload.md`.
 """
 
 import contextlib
+import copy
 import fcntl
 import gc
 import multiprocessing
@@ -116,17 +117,25 @@ from vllm.distributed.device_communicators.flashinfer_all_reduce import (
 from vllm.logger import configure_logging, init_logger
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
+from vllm.model_executor.model_loader.weight_cache.ipc_backends.base import (
+    StorageEntry,
+    StorageRecord,
+)
+from vllm.model_executor.model_loader.weight_cache.ipc_backends.memfd_storage import (
+    collect_shared_host_entries,
+)
+from vllm.model_executor.model_loader.weight_cache.ipc_backends.serial_utils import (
+    recv_msg,
+    send_msg,
+)
 from vllm.model_executor.model_loader.weight_cache.protocol import (
-    TensorEntry,
-    TensorKind,
     WeightCacheKey,
+    WeightCacheState,
     WeightCacheUnavailableError,
     check_ipc_quant_support,
     ensure_private_socket_dir,
     get_current_device_uuid,
     get_socket_path,
-    recv_msg,
-    send_msg,
     verify_peer_is_owner,
 )
 from vllm.model_executor.model_loader.weight_cache.transport import (
@@ -137,7 +146,6 @@ from vllm.model_executor.model_loader.weight_cache.utils import (
     DaemonRole,
     build_weight_cache_key,
     collect_tensors,
-    export_entries,
     export_model_attrs,
     exported_weight_bytes,
     format_daemon_role,
@@ -151,22 +159,25 @@ from vllm.model_executor.model_loader.weight_cache.warmup_cache.flashinfer_autot
     FlashInferWarmupCache,
 )
 from vllm.model_executor.model_loader.weight_cache.weight_seed.loader import (
-    PeerModelLoader,
+    load_peer_model,
 )
 from vllm.model_executor.model_loader.weight_cache.weight_seed.seed import (
     WEIGHT_COPY_LEASE_TIMEOUT_S,
     WeightShardSeed,
+)
+from vllm.model_executor.model_loader.weight_cache.weight_seed.utils import (
+    build_manifest,
 )
 from vllm.platforms import current_platform
 from vllm.utils.mem_utils import format_gib
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.worker.workspace import init_workspace_manager
 
-logger = init_logger("vllm.model_executor.model_loader.weight_cache.daemon")
+logger = init_logger(__name__)
 
 
 class WeightCacheDaemon:
-    """Per-GPU process that loads one TP/PP shard and serves CUDA IPC handles."""
+    """Per-GPU process that loads one shard and serves its shared storage handles."""
 
     def __init__(
         self,
@@ -175,13 +186,19 @@ class WeightCacheDaemon:
         local_rank: int,
         distributed_init_method: str,
         socket_dir: str | None = None,
+        *,
         is_draft: bool = False,
-        dp_rank: int = 0,
-        pp_rank: int = 0,
         seed_config: SeedConfig | None = None,
         device_index: int | None = None,
         warmup_cache_stores: Iterable[str] = (),
+        weight_cache_backend: str = "torch_ipc",
     ):
+        from vllm.model_executor.model_loader.weight_cache.ipc_backends import (
+            IPC_BACKENDS,
+        )
+
+        self.backend_name = weight_cache_backend
+        self.backend = IPC_BACKENDS[weight_cache_backend]()
         parallel_config = vllm_config.parallel_config
         if parallel_config.enable_eplb:
             raise ValueError("The weight cache daemon does not support EPLB.")
@@ -197,22 +214,22 @@ class WeightCacheDaemon:
         )
         self.tp_size = parallel_config.tensor_parallel_size
         self.pp_size = parallel_config.pipeline_parallel_size
-        self.dp_size = parallel_config.data_parallel_size
-        if self.dp_size > 1:
+        ranks_per_dp = self.pp_size * self.tp_size
+        self.world_size = parallel_config.data_parallel_size * ranks_per_dp
+        dp_rank, rank_in_dp = divmod(global_rank, ranks_per_dp)
+        # Per-rank caches and expert placement follow the engine worker's rank.
+        parallel_updates: dict[str, int] = {"rank": rank_in_dp}
+        if parallel_config.data_parallel_size > 1:
             # The engine sets these on each DP rank's workers; the MoE/EP
             # layers read them to place their expert shards.
-            if parallel_config.nnodes > 1:
-                world_size = self.dp_size * self.tp_size
-                local_world = world_size // parallel_config.nnodes
-                start_dp_rank = parallel_config.node_rank * local_world // self.tp_size
-            else:
-                start_dp_rank = parallel_config.data_parallel_rank
-            parallel_config = replace(
-                parallel_config,
+            start_dp_rank = (global_rank - local_rank) // ranks_per_dp
+            parallel_updates.update(
                 data_parallel_rank=dp_rank,
                 data_parallel_rank_local=dp_rank - start_dp_rank,
             )
-            vllm_config = replace(vllm_config, parallel_config=parallel_config)
+        parallel_config = replace(parallel_config, **parallel_updates)
+        vllm_config = copy.copy(vllm_config)
+        vllm_config.parallel_config = parallel_config
         self.vllm_config = vllm_config
         # A draft daemon builds the draft with the target's VllmConfig, like
         # the engine does; only the ModelConfig differs.
@@ -223,17 +240,7 @@ class WeightCacheDaemon:
         else:
             self.model_config = vllm_config.model_config
         self.global_rank = global_rank
-        rank_in_dp = global_rank - dp_rank * self.pp_size * self.tp_size
-        # Set like the engine's workers do: per-rank state such as the
-        # torch.compile cache is keyed by it, and a compiled artifact shared
-        # across ranks would run every rank's kernels on rank 0's device.
-        vllm_config.parallel_config.rank = rank_in_dp
-        self.tp_rank = rank_in_dp % self.tp_size
-        self.pp_rank = rank_in_dp // self.tp_size
-        self.dp_rank = dp_rank
-        self.world_size = self.dp_size * self.pp_size * self.tp_size
-        self.local_rank = local_rank
-        # A peer's CUDA IPC handle names its device by index, so a same-host
+        # A peer's local weight handle names its device by index, so a same-host
         # mirror keeps every device visible and places its own ranks on the
         # GPUs the source does not use; the launcher infers the placement
         # from the source's GPU UUIDs and passes it explicitly.
@@ -242,8 +249,9 @@ class WeightCacheDaemon:
         self.socket_dir = socket_dir
         self.is_draft = is_draft
         self.role = format_daemon_role(is_draft)
-        self.serves_model = daemon_serves_model(is_draft, self.pp_rank, self.pp_size)
+        self.serves_model = daemon_serves_model(is_draft, global_rank, parallel_config)
         self.model: torch.nn.Module | None = None
+        self.state: WeightCacheState | None = None
         # Engine watch connections, held open for the daemon's lifetime.
         self._watchers: list[socket.socket] = []
         # Fingerprint before loading: process_weights_after_loading may
@@ -252,9 +260,6 @@ class WeightCacheDaemon:
         self.cache_key = build_weight_cache_key(
             vllm_config, self.model_config, is_draft=is_draft
         )
-        if is_draft:
-            # The engine builds the draft as the only pipeline stage.
-            self.cache_key = replace(self.cache_key, pp_size=1, pp_rank=0)
 
     def warmup(self) -> None:
         """Run each warmup cache's pass (adopting remote caches via D2D)."""
@@ -297,10 +302,46 @@ class WeightCacheDaemon:
             format_gib(torch.accelerator.memory_reserved()),
         )
 
+    def capture_state(self) -> None:
+        """Materialize canonical post-warmup storages and drop the model."""
+        assert self.model is not None
+        tensors, kinds, aliases = collect_tensors(self.model)
+        manifest, source_storages = build_manifest(tensors, kinds)
+        attrs = export_model_attrs(self.model)
+        shared_entries = collect_shared_host_entries(tensors, manifest, source_storages)
+        try:
+            for index in shared_entries:
+                source_storages[index] = torch.UntypedStorage(0)
+            from vllm.compilation.wrapper import remove_bytecode_hooks
+            from vllm.model_executor.layers.rotary_embedding import _ROPE_DICT
+
+            remove_bytecode_hooks(self.model)
+            self.model = None
+            self.vllm_config.compilation_config.static_forward_context.clear()
+            _ROPE_DICT.clear()
+            del tensors, kinds
+            gc.collect()
+            torch.accelerator.empty_cache()
+            storages = self.backend.materialize(source_storages)
+            for index, entry in shared_entries.items():
+                storages[index] = StorageRecord(
+                    owner=entry, storage=torch.UntypedStorage(0)
+                )
+        except BaseException:
+            for entry in shared_entries.values():
+                entry.fd.close()
+            raise
+        self.state = WeightCacheState(
+            storages=storages,
+            manifest=manifest,
+            aliases=aliases,
+            attrs=attrs,
+        )
+
     def release_distributed(self) -> None:
         """Release process groups and BLAS workspaces after loading and warmup.
 
-        Serving only exports CUDA IPC handles, so the communicators (NCCL,
+        Serving only exports shared storage handles, so the communicators (NCCL,
         custom all-reduce and FlashInfer workspaces) and cached BLAS scratch
         would otherwise pin GPU memory for the daemon's lifetime.
         """
@@ -340,7 +381,6 @@ class WeightCacheDaemon:
         vllm_config = self.vllm_config
         model_config = self.model_config
         load_config = vllm_config.load_config
-        loader = get_model_loader(load_config)
         device_config = vllm_config.device_config
         target_device = torch.device(
             device_config.device if load_config.device is None else load_config.device
@@ -348,16 +388,21 @@ class WeightCacheDaemon:
         # Attention backends may take workspace at construction, like in the
         # engine's worker init.
         init_workspace_manager(target_device)
-        if isinstance(loader, PeerModelLoader):
+        if self.d2d.seeds_weights:
             # The daemon is both ends of the weights kind: it fetches this
             # rank's shard from its source over its own D2D endpoint, and
-            # the loader installs the payload into a model.
+            # load_peer_model installs the payload into a model.
             payload = self.d2d.fetch(self.weight_seed, self)
             # The weights kind answers a payload or an error, never a miss.
             assert payload is not None
-            return loader.load_model(
-                vllm_config, model_config, payload=payload, transport=self.d2d
+            return load_peer_model(
+                vllm_config,
+                model_config,
+                is_draft=self.is_draft,
+                payload=payload,
+                transport=self.d2d,
             )
+        loader = get_model_loader(load_config)
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
                 model = loader.create_model(vllm_config, model_config)
@@ -481,19 +526,18 @@ class WeightCacheDaemon:
             is_draft=self.is_draft,
         )
 
-    def _export_state(self) -> tuple[dict[str, TensorEntry], dict[str, str], dict]:
-        """Export this rank's tensors, aliases and flags for one client."""
-        assert self.model is not None
-        entries, aliases = export_entries(self.model)
-        return entries, aliases, export_model_attrs(self.model)
-
-    def _seed_state(
+    def _export_state(
         self,
-    ) -> tuple[dict[str, torch.Tensor], dict[str, TensorKind], dict[str, str], dict]:
-        """This rank's canonical tensors, their kinds, aliases and flags."""
-        assert self.model is not None
-        tensors, kinds, aliases = collect_tensors(self.model)
-        return tensors, kinds, aliases, export_model_attrs(self.model)
+    ) -> tuple[list[StorageEntry], dict, dict[str, str], dict[str, bool]]:
+        """Export this rank's storage handles, manifest, aliases and flags."""
+        assert self.state is not None
+        state = self.state
+        return (
+            [self.backend.export_storage(record) for record in state.storages],
+            state.manifest,
+            state.aliases,
+            state.attrs,
+        )
 
     def _handle_connection(self, conn: socket.socket) -> None:
         request = recv_msg(conn)
@@ -501,11 +545,14 @@ class WeightCacheDaemon:
         if cmd == "get_state":
             self._handle_get_state(conn, request)
         elif cmd == "get_memory":
+            state = self.state
             send_msg(
                 conn,
                 {
                     "status": "ok",
-                    "memory_bytes": exported_weight_bytes(self.model),
+                    "memory_bytes": exported_weight_bytes(
+                        None if state is None else state.storages
+                    ),
                     # The launcher maps source GPUs to local device indices
                     # when it places a same-host mirror.
                     "gpu_uuid": get_current_device_uuid(),
@@ -513,7 +560,7 @@ class WeightCacheDaemon:
             )
         elif cmd == "seed":
             # A same-host peer's D2D request; the pickle plane can carry the
-            # peer_ipc seed's CUDA IPC handles, which JSON cannot.
+            # peer_ipc seed's local sharing handles, which JSON cannot.
             send_msg(conn, self.d2d.handle_request(request))
         elif cmd == "watch":
             self._handle_watch(conn)
@@ -530,22 +577,24 @@ class WeightCacheDaemon:
             logger.warning("WeightCacheKey mismatch on fields: %s", mismatched)
             send_msg(conn, {"status": "mismatch", "fields": mismatched})
             return
-        entries, aliases, attrs = self._export_state()
+        storages, manifest, aliases, attrs = self._export_state()
         send_msg(
             conn,
             {
                 "status": "ok",
-                "entries": entries,
+                "backend": self.backend_name,
+                "storages": storages,
+                "manifest": manifest,
                 "aliases": aliases,
                 "attrs": attrs,
                 "gpu_uuid": get_current_device_uuid(),
             },
         )
         logger.info_once(
-            "Weight cache %s daemon rank %d sent %d tensors (+%d aliases) to engine",
+            "Weight cache %s daemon rank %d sent %d storages (+%d aliases) to engine",
             self.role,
             self.global_rank,
-            len(entries),
+            len(storages),
             len(aliases),
         )
 
@@ -581,12 +630,12 @@ def _run_daemon(
     distributed_init_method: str,
     socket_dir: str | None,
     ready_queue: "multiprocessing.Queue[tuple[DaemonRole, int]]",
+    *,
     is_draft: bool = False,
-    dp_rank: int = 0,
-    pp_rank: int = 0,
     seed_config: SeedConfig | None = None,
     device_index: int | None = None,
     warmup_cache_stores: Iterable[str] = (),
+    weight_cache_backend: str = "torch_ipc",
 ) -> None:
     # Spawned daemons start with logging unconfigured, like engine workers.
     if logging_config := getattr(vllm_config, "logging_config", None):
@@ -597,18 +646,18 @@ def _run_daemon(
         local_rank,
         distributed_init_method,
         socket_dir,
-        is_draft,
-        dp_rank,
-        pp_rank,
+        is_draft=is_draft,
         seed_config=seed_config,
         device_index=device_index,
         warmup_cache_stores=warmup_cache_stores,
+        weight_cache_backend=weight_cache_backend,
     )
     daemon.load_model()
     if not daemon.serves_model:
         daemon.release_distributed()
         return
     daemon.warmup()
+    daemon.capture_state()
     # FlashInfer warmup has populated the compiler caches before the source
     # listener becomes available to target daemons.
     daemon.d2d.start_listener()
@@ -618,42 +667,16 @@ def _run_daemon(
     )
 
 
-def plan_local_ranks(
-    parallel_config: ParallelConfig,
-) -> list[tuple[int, int, int, int]]:
-    """`(local_rank, dp_rank, pp_rank, tp_rank)` for every local daemon.
-
-    Global ranks enumerate DP, PP, then TP: `global = dp_rank * pp_size *
-    tp_size + pp_rank * tp_size + tp_rank`.
-    With `--nnodes` the engine hands each node a contiguous block of global
-    ranks, so node `r` serves `node_rank * local + i`; without it a
-    launcher's block starts at `--data-parallel-start-rank * tp_size`.
-    """
-    tp_size = parallel_config.tensor_parallel_size
-    pp_size = parallel_config.pipeline_parallel_size
-    world_size = parallel_config.data_parallel_size * pp_size * tp_size
-    if parallel_config.nnodes > 1:
-        local_world_size = world_size // parallel_config.nnodes
-        base = parallel_config.node_rank * local_world_size
-    else:
-        local_world_size = parallel_config.data_parallel_size_local * pp_size * tp_size
-        base = parallel_config.data_parallel_rank * pp_size * tp_size
-    placements = []
-    for local_rank in range(local_world_size):
-        global_rank = base + local_rank
-        rank_in_dp = global_rank % (pp_size * tp_size)
-        dp_rank = global_rank // (pp_size * tp_size)
-        pp_rank, tp_rank = divmod(rank_in_dp, tp_size)
-        placements.append((local_rank, dp_rank, pp_rank, tp_rank))
-    return placements
-
-
-def daemon_serves_model(is_draft: bool, pp_rank: int, pp_size: int) -> bool:
+def daemon_serves_model(
+    is_draft: bool, global_rank: int, parallel_config: ParallelConfig
+) -> bool:
     """Whether the daemon at this placement loads and serves a model.
 
     The engine runs the draft model only on the last pipeline stage. Draft
     daemons on other stages join the group's rendezvous and then exit.
     """
+    pp_size = parallel_config.pipeline_parallel_size
+    pp_rank = global_rank // parallel_config.tensor_parallel_size % pp_size
     return not is_draft or pp_rank == pp_size - 1
 
 
@@ -665,8 +688,8 @@ def get_draft_daemon_config(vllm_config: VllmConfig) -> VllmConfig | None:
     return vllm_config.speculative_config.apply_draft_overrides(vllm_config)
 
 
-def _reject_unsupported_parallelism(parallel_config: ParallelConfig) -> None:
-    """Reject placements the daemon cannot map."""
+def plan_local_ranks(parallel_config: ParallelConfig) -> range:
+    """Contiguous global ranks on this node, ordered by DP, then PP, then TP."""
     dp_size = parallel_config.data_parallel_size
     tp_size = parallel_config.tensor_parallel_size
     pp_size = parallel_config.pipeline_parallel_size
@@ -679,14 +702,15 @@ def _reject_unsupported_parallelism(parallel_config: ParallelConfig) -> None:
                 f"{dp_size} x pipeline-parallel-size {pp_size} x "
                 f"tensor-parallel-size {tp_size})"
             )
-        return
-    if dp_size == 1:
-        return
-    end_rank = (
-        parallel_config.data_parallel_rank + parallel_config.data_parallel_size_local
-    )
-    if end_rank > dp_size:
+        local_size = world_size // parallel_config.nnodes
+        base = parallel_config.node_rank * local_size
+        return range(base, base + local_size)
+
+    first_dp = parallel_config.data_parallel_rank
+    end_dp = first_dp + parallel_config.data_parallel_size_local
+    if dp_size > 1 and end_dp > dp_size:
         raise ValueError(
             "--data-parallel-start-rank + --data-parallel-size-local "
-            f"({end_rank}) exceeds --data-parallel-size ({dp_size})"
+            f"({end_dp}) exceeds --data-parallel-size ({dp_size})"
         )
+    return range(first_dp * pp_size * tp_size, end_dp * pp_size * tp_size)

@@ -166,7 +166,7 @@ def test_stop_string_trims_speculative_overflow(
     req.sampling_params.logprobs = 0
     detok = _DummyDetokenizer(req)
     monkeypatch.setattr(detok, "decode_next", decoded_tokens.__getitem__)
-    processor = OutputProcessor(tokenizer=None, log_stats=False)
+    processor = OutputProcessor(tokenizer=None, collect_stats=False)
     processor.add_request(req, prompt=None)
     processor.request_states[req.request_id].detokenizer = detok
 
@@ -176,20 +176,22 @@ def test_stop_string_trims_speculative_overflow(
                 request_id=req.request_id,
                 new_token_ids=token_ids,
                 finish_reason=FinishReason.STOP if stop_terminated else None,
-                new_logprobs=LogprobsLists(
-                    np.array(token_ids).reshape(-1, 1),
-                    np.zeros((len(token_ids), 1)),
-                    np.ones(len(token_ids), dtype=int),
-                    None,
-                ),
                 new_sampling_mask=SamplingMaskLists(
                     np.array(token_ids), np.arange(len(token_ids) + 1)
                 ),
                 routed_experts=np.array(token_ids).reshape(-1, 1, 1),
             )
-        ]
+        ],
+        packed_logprobs=LogprobsLists(
+            np.array(token_ids).reshape(-1, 1),
+            np.zeros((len(token_ids), 1)),
+            np.ones(len(token_ids), dtype=int),
+            [0],
+        ),
     )
-    result = outputs.request_outputs[0].outputs[0]
+    completions = outputs.request_outputs[0].outputs
+    assert isinstance(completions, list)
+    result = completions[0]
 
     assert result.stop_reason == stop_string
     expected_text = "abcd" if include_stop_str_in_output else "ab"
