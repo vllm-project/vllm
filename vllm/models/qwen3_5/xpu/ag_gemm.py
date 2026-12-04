@@ -9,7 +9,6 @@ from vllm.model_executor.layers.linear import (
     UnquantizedLinearMethod,
 )
 from vllm.models.common.ops.sequence_parallel import (
-    _has_fused_all_gather_matmul,
     sp_all_gather,
     sp_all_gather_matmul,
 )
@@ -48,9 +47,7 @@ class BF16AgGemm(AgGemm):
         return (
             x.shape[0] >= self.min_tokens
             and x.dtype == weight.dtype == torch.bfloat16
-            and weight.ndim == 2
             and not torch.cuda.is_current_stream_capturing()
-            and _has_fused_all_gather_matmul()
         )
 
     def __call__(
