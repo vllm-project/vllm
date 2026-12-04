@@ -43,6 +43,9 @@ class AuxObjectStore(Protocol):
         """Remove the objects whose keys start with `prefix`, as built by
         `aux_prefix` or `aux_salt_prefix`."""
 
+    def remove(self, keys: Sequence[str]) -> None:
+        """Remove the objects `keys`; keys that do not exist are skipped."""
+
     def close(self) -> None: ...
 
 
@@ -130,6 +133,10 @@ class MooncakeAuxObjectStore:
             raise RuntimeError(
                 f"Mooncake failed to remove the objects under {prefix!r}: {code}"
             )
+
+    def remove(self, keys: Sequence[str]) -> None:
+        for key in keys:
+            self._store.remove(key, True)
 
     def close(self) -> None:
         self._store.close()
@@ -226,6 +233,68 @@ def read_aux_rows(
 
 def _drop_marker(key: str) -> str:
     return f"{key}.dropped"
+
+
+class AuxSampleReleaser:
+    """Release the objects of a cache salt shared by `num_samples` samples one
+    sample at a time. The samples share the salt's KV, so the objects of the
+    positions below `num_shared_tokens`, the longest token prefix requests of
+    different samples can have in common, stay until the last sample is
+    released: a sample still running can list them at any time, also in a
+    retry after a partial listing.
+
+    `add` registers the `aux_objects` of a sample's response as it arrives,
+    every response of a multi-turn sample, and ignores a released sample;
+    `release` releases the sample, also one that was never added (dropped
+    before it returned), and removes its other objects that no unreleased
+    sample has registered. The last of `num_samples` distinct releases removes
+    the salt's prefix, the objects no response listed included; calling it
+    again after the store raised retries the removal. Send no request with the
+    salt after its first release other than the turns of its unreleased
+    samples, a retry keeping its sample.
+    """
+
+    def __init__(
+        self,
+        store: AuxObjectStore,
+        key_prefix: str,
+        cache_salt: str | None,
+        num_samples: int,
+        num_shared_tokens: int,
+    ) -> None:
+        self._store = store
+        self._prefix = aux_salt_prefix(key_prefix, cache_salt)
+        self._num_samples = num_samples
+        self._num_shared_tokens = num_shared_tokens
+        self._lock = threading.Lock()
+        self._keys: dict[Any, set[str]] = {}
+        self._counts: dict[str, int] = {}
+        self._released: set[Any] = set()
+
+    def add(self, sample: Any, objects: Sequence[Sequence[Any]] | None) -> None:
+        """Register the `[key, start, end]` entries of a response of `sample`."""
+        with self._lock:
+            if sample in self._released:
+                return
+            own = self._keys.setdefault(sample, set())
+            for key, start, _ in objects or ():
+                if start >= self._num_shared_tokens and key not in own:
+                    own.add(key)
+                    self._counts[key] = self._counts.get(key, 0) + 1
+
+    def release(self, sample: Any) -> None:
+        """Release `sample` and remove its objects no other sample registered."""
+        with self._lock:
+            self._released.add(sample)
+            keys = self._keys.get(sample, ())
+            if len(self._released) >= self._num_samples:
+                self._store.remove_prefix(self._prefix)
+            elif unlisted := [key for key in keys if self._counts[key] == 1]:
+                self._store.remove(unlisted)
+            for key in self._keys.pop(sample, ()):
+                self._counts[key] -= 1
+                if not self._counts[key]:
+                    del self._counts[key]
 
 
 _RETRY_INTERVAL_S = 0.2
