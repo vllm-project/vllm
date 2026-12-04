@@ -202,6 +202,7 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
                 f"defer_write_release: key {key!r} is not a pending write"
             )
             self._policy.remove(key)
+            self._retention.on_chunk_evicted(key)
             self._deferred_release_chunk_ids.add(chunk.chunk_id)
             chunk_ids.append(chunk.chunk_id)
         if chunk_ids and self.events is not None:
