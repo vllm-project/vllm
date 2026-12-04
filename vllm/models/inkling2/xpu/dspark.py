@@ -416,7 +416,7 @@ def check_draft_kv_cache_dtype(kv_cache_dtype: str | None) -> None:
         )
 
 
-class Inkling2DSparkModel(nn.Module):
+class Inkling2DSparkModel(nn.Module):  # unref: ignore[unused-class]
     """DSpark draft for Inkling2; plugged in by `Inkling2DSparkSpeculator`."""
 
     # The speculator this is a draft model of (see SpeculativeDraftModel).
