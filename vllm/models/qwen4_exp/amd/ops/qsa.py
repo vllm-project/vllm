@@ -4,7 +4,10 @@
 
 from __future__ import annotations
 
+import functools
 import math
+from collections.abc import Callable
+from pathlib import Path
 
 import torch
 
@@ -14,9 +17,93 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 
 _LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
-# From this many query rows on, the gfx1100 WMMA kernel beats the Triton one;
-# decode-sized batches stay on Triton.
+# From this many query rows on, the gfx1100 WMMA and gfx942 MFMA kernels beat
+# the Triton one; decode-sized batches stay on Triton.
 _HIP_SCORES_MIN_ROWS = 64
+_CDNA_SCORES_SRC = Path(__file__).resolve().parents[5] / "csrc/rocm/qsa_index_cdna.cu"
+_CDNA_SCORES_DECL = """
+void qsa_index_scores_cdna(torch::Tensor q, torch::Tensor k_cache,
+                           torch::Tensor page_table, torch::Tensor token_to_req,
+                           torch::Tensor query_positions,
+                           torch::Tensor sequence_lengths,
+                           torch::Tensor visible, torch::Tensor logits,
+                           int64_t compress_ratio, double divisor);
+"""
+
+
+_CDNA_SPARSE_SRC = (
+    Path(__file__).resolve().parents[5] / "csrc/rocm/qsa_sparse_attn_cdna.cu"
+)
+_CDNA_SPARSE_DECL = """
+void qsa_sparse_attention_cdna(torch::Tensor q, torch::Tensor k_cache,
+                               torch::Tensor v_cache, torch::Tensor indices,
+                               torch::Tensor block_table,
+                               torch::Tensor token_to_req, torch::Tensor out,
+                               int64_t compress_ratio);
+"""
+# From this many query rows on, the gfx942 pair kernel beats the Triton
+# split-K one.
+_CDNA_SPARSE_MIN_ROWS = 256
+
+
+@functools.cache
+def _cdna_sparse_op() -> Callable:
+    """JIT-build the gfx942 MFMA sparse-attention kernel."""
+    import os
+
+    from torch.utils.cpp_extension import load_inline
+
+    os.environ["PYTORCH_ROCM_ARCH"] = "gfx942"
+    return load_inline(
+        name="qsa_sparse_attn_cdna",
+        cpp_sources=_CDNA_SPARSE_DECL,
+        cuda_sources=_CDNA_SPARSE_SRC.read_text(),
+        functions=["qsa_sparse_attention_cdna"],
+        extra_cuda_cflags=["-O3"],
+        verbose=False,
+    ).qsa_sparse_attention_cdna
+
+
+def _use_cdna_sparse(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    logical_indices: torch.Tensor,
+    compress_ratio: int | None,
+) -> bool:
+    if compress_ratio is None or q.shape[0] < _CDNA_SPARSE_MIN_ROWS:
+        return False
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx942
+
+    return (
+        on_gfx942()
+        and _CDNA_SPARSE_SRC.exists()
+        and q.dtype == torch.float16
+        and q.shape[2] == 256
+        and q.shape[1] == 8 * k_cache.shape[2]
+        and v_cache.stride() == k_cache.stride()
+        and logical_indices.shape[1] <= 2304
+    )
+
+
+@functools.cache
+def _cdna_scores_op() -> Callable:
+    """JIT-build the gfx942 MFMA indexer-scores kernel."""
+    import os
+
+    from torch.utils.cpp_extension import load_inline
+
+    os.environ["PYTORCH_ROCM_ARCH"] = "gfx942"
+    return load_inline(
+        name="qsa_index_cdna",
+        cpp_sources=_CDNA_SCORES_DECL,
+        cuda_sources=_CDNA_SCORES_SRC.read_text(),
+        functions=["qsa_index_scores_cdna"],
+        extra_cuda_cflags=["-O3"],
+        verbose=False,
+    ).qsa_index_scores_cdna
 
 
 @triton.jit
@@ -590,22 +677,20 @@ def _compress_qsa_groups_kernel(
     )
 
 
-def _use_hip_scores(
+def _hip_scores_op(
     q: torch.Tensor,
     k_cache: torch.Tensor,
     page_table: torch.Tensor,
     token_to_req: torch.Tensor,
     query_positions: torch.Tensor,
     sequence_lengths: torch.Tensor,
-) -> bool:
+) -> Callable | None:
     if q.shape[0] < _HIP_SCORES_MIN_ROWS or not current_platform.is_rocm():
-        return False
-    from vllm.platforms.rocm import on_gfx1100
+        return None
+    from vllm.platforms.rocm import on_gfx942, on_gfx1100
 
-    return (
-        on_gfx1100()
-        and hasattr(torch.ops._rocm_C, "qsa_index_scores_rdna3")
-        and q.dtype == torch.float16
+    supported = (
+        q.dtype == torch.float16
         and k_cache.dtype == torch.float16
         and q.shape[1:] == (4, 128)
         and q.stride(2) == 1
@@ -620,6 +705,13 @@ def _use_hip_scores(
         and sequence_lengths.dtype == torch.int32
         and sequence_lengths.is_contiguous()
     )
+    if not supported:
+        return None
+    if on_gfx1100() and hasattr(torch.ops._rocm_C, "qsa_index_scores_rdna3"):
+        return torch.ops._rocm_C.qsa_index_scores_rdna3
+    if on_gfx942() and _CDNA_SCORES_SRC.exists():
+        return _cdna_scores_op()
+    return None
 
 
 def _validate_mqa(q: torch.Tensor) -> None:
@@ -670,10 +762,11 @@ def qsa_mqa_paged(
     visible_blocks = torch.empty(q.shape[0], dtype=torch.int32, device=q.device)
     if not q.shape[0] or not columns:
         return logits, visible_blocks
-    if _use_hip_scores(
+    hip_scores = _hip_scores_op(
         q, k_cache, page_table, token_to_req, query_positions, sequence_lengths
-    ):
-        torch.ops._rocm_C.qsa_index_scores_rdna3(
+    )
+    if hip_scores is not None:
+        hip_scores(
             q,
             k_cache,
             page_table,
@@ -879,8 +972,13 @@ def qsa_sparse_paged_attention(
     block_table: torch.Tensor,
     token_to_req: torch.Tensor,
     out: torch.Tensor | None = None,
+    compress_ratio: int | None = None,
 ) -> torch.Tensor:
-    """Run sparse GQA directly over paged BF16 K/V caches."""
+    """Run sparse GQA directly over paged BF16 K/V caches.
+
+    ``compress_ratio`` says the indices are the indexer's expanded blocks,
+    which lets the gfx942 kernel share them between neighbouring rows.
+    """
     if not q.is_cuda or not HAS_TRITON:
         raise RuntimeError("paged QSA sparse attention requires a GPU and Triton")
     if q.ndim != 3 or k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
@@ -914,6 +1012,18 @@ def qsa_sparse_paged_attention(
     assert out.dtype == q.dtype and out.device == q.device
     assert out.stride(2) == 1
     if not q.shape[0]:
+        return out
+    if _use_cdna_sparse(q, k_cache, v_cache, logical_indices, compress_ratio):
+        _cdna_sparse_op()(
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            block_table,
+            token_to_req,
+            out,
+            compress_ratio,
+        )
         return out
 
     group_size = q.shape[1] // k_cache.shape[2]
