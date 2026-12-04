@@ -21,6 +21,7 @@ from torch.nn import Module, Parameter
 
 import vllm.envs as envs
 from vllm.config.quantization import DRAFT_LM_HEAD_PREFIX, QuantizationConfigArgs
+from vllm.config.speculative import may_share_verifier_lm_head
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     MPLinearKernel,
@@ -374,10 +375,7 @@ def verifier_head_needs_draft_source() -> bool:
 
     config = get_current_vllm_config_or_none()
     spec = config.speculative_config if config is not None else None
-    if spec is None or (
-        spec.method != "dflash"
-        and "draft_lm_head_quantization" not in spec.speculator_config.supported_options
-    ):
+    if not may_share_verifier_lm_head(spec):
         return False
     if direct_reload_enabled():
         raise NotImplementedError(

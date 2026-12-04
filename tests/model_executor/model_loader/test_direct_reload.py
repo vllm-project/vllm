@@ -732,61 +732,6 @@ def _config(**overrides) -> SimpleNamespace:
         ),
         (
             "direct",
-            {
-                "model_config": SimpleNamespace(
-                    quantization="online",
-                    quantization_config=QuantizationConfigArgs(
-                        draft_lm_head="fp8_per_channel"
-                    ),
-                )
-            },
-            "quantization_config.draft_lm_head",
-        ),
-        (
-            "direct",
-            {
-                "model_config": SimpleNamespace(
-                    quantization="online",
-                    quantization_config=QuantizationConfigArgs(
-                        targets={DRAFT_LM_HEAD_PREFIX: "fp8_per_channel"}
-                    ),
-                )
-            },
-            DRAFT_LM_HEAD_PREFIX,
-        ),
-        (
-            "direct",
-            {
-                "model_config": SimpleNamespace(
-                    quantization="online",
-                    quantization_config=QuantizationConfigArgs(
-                        lm_head="fp8_per_channel"
-                    ),
-                ),
-                "speculative_config": SimpleNamespace(
-                    method="eagle",
-                    draft_lm_head_quantization=None,
-                    speculator_config=SimpleNamespace(
-                        supported_options={"draft_lm_head_quantization"}
-                    ),
-                ),
-            },
-            "separate verifier and draft lm_heads",
-        ),
-        (
-            "direct",
-            {
-                "model_config": SimpleNamespace(
-                    quantization="online",
-                    quantization_config=QuantizationConfigArgs(
-                        lm_head="fp8_per_channel"
-                    ),
-                ),
-            },
-            None,
-        ),
-        (
-            "direct",
             {"weight_transfer_config": SimpleNamespace(backend="sharded_rdt")},
             None,
         ),
@@ -812,10 +757,6 @@ def _config(**overrides) -> SimpleNamespace:
         "offload-uva",
         "torchao",
         "draft-lm-head-quant",
-        "draft-lm-head-role",
-        "draft-lm-head-target",
-        "lm-head-with-drafter",
-        "lm-head-without-drafter",
         "sharded-rdt",
         "layerwise-sharded-rdt",
         "auto-lora-sharded-rdt",
@@ -840,42 +781,51 @@ _IPC = SimpleNamespace(backend="ipc")
         ({"weight_transfer_config": _IPC}, True),
         ({}, False),
         ({"weight_transfer_config": _IPC, "lora_config": object()}, False),
-        (
-            {
-                "weight_transfer_config": _IPC,
-                "model_config": SimpleNamespace(
-                    quantization="online",
-                    quantization_config=QuantizationConfigArgs(
-                        draft_lm_head="fp8_per_channel"
-                    ),
-                ),
-            },
-            False,
-        ),
-        (
-            {
-                "weight_transfer_config": _IPC,
-                "model_config": SimpleNamespace(
-                    quantization="online",
-                    quantization_config=QuantizationConfigArgs(
-                        lm_head="fp8_per_channel"
-                    ),
-                ),
-                "speculative_config": SimpleNamespace(
-                    method="dflash",
-                    draft_lm_head_quantization=None,
-                ),
-            },
-            False,
-        ),
     ],
-    ids=["updates", "no-updates", "lora", "draft-lm-head", "lm-head-dflash"],
+    ids=["updates", "no-updates", "lora"],
 )
 def test_direct_reload_enabled(monkeypatch, overrides, expected):
     monkeypatch.setenv("VLLM_RELOAD_MODE", "auto")
     config = _config(**overrides)
     monkeypatch.setattr(direct, "get_current_vllm_config_or_none", lambda: config)
     assert direct_reload_enabled() is expected
+
+
+_FP8 = "fp8_per_channel"
+_SPLIT_HEADS = "separate verifier and draft lm_heads"
+
+
+@pytest.mark.parametrize(
+    "recipe,method,refusal",
+    [
+        ({"draft_lm_head": _FP8}, None, "quantization_config.draft_lm_head"),
+        ({"targets": {DRAFT_LM_HEAD_PREFIX: _FP8}}, None, DRAFT_LM_HEAD_PREFIX),
+        ({"lm_head": _FP8}, "eagle", _SPLIT_HEADS),
+        ({"lm_head": _FP8}, "dflash", _SPLIT_HEADS),
+        ({"lm_head": _FP8}, None, None),
+    ],
+    ids=["draft-role", "draft-target", "eagle", "dflash", "no-drafter"],
+)
+def test_lm_head_direct_reload(monkeypatch, recipe, method, refusal):
+    config = _config(weight_transfer_config=_IPC)
+    config.model_config.quantization = "online"
+    config.model_config.quantization_config = QuantizationConfigArgs(**recipe)
+    if method is not None:
+        options = {"draft_lm_head_quantization"} if method == "eagle" else set()
+        config.speculative_config = SimpleNamespace(
+            method=method,
+            draft_lm_head_quantization=None,
+            speculator_config=SimpleNamespace(supported_options=options),
+        )
+    monkeypatch.setattr(direct, "get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
+    if refusal is None:
+        VllmConfig._verify_direct_reload_compat(config)
+    else:
+        with pytest.raises(ValueError, match=refusal):
+            VllmConfig._verify_direct_reload_compat(config)
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "auto")
+    assert direct_reload_enabled() is (refusal is None)
 
 
 def test_auto_refused_model_reloads_layerwise(monkeypatch):
