@@ -80,6 +80,28 @@ patch_dir, version)` and drive the client with `{"version": version}`.
   them. A patch of a tensor the model does not load, such as a tied alias, is
   checked and ignored.
 
+## Draft Models
+
+A draft model that loads from the target model's checkpoint, such as an MTP
+head, updates from the same patch files: a patch names one of its checkpoint
+tensors as it names the target's. In each pause, update the target model first
+and then the draft model, to the same version:
+
+1. `/start_weight_update`, `/update_weights` with `{"version": v}` and
+   `/finish_weight_update`, as `send_weights()` does.
+2. `/start_draft_weight_update`, then the same `/update_weights` and
+   `/finish_weight_update`.
+
+- The draft update must name the version the target's last update finished at.
+  Any other version is refused, and so is a draft update before the target's
+  first update or after a re-init.
+- Tensors the draft model shares with the target, such as the embedding and the
+  LM head, are written by the target's update only. The draft model's first
+  update builds a host copy of its own tensors.
+- A draft model with a checkpoint of its own, or at another tensor-parallel
+  size than the target's, is refused at its first update. So is a patch of a
+  tensor that only the draft model loads, into a tensor of the target's.
+
 ## Versions and Recovery
 
 - A server that starts later, or restarts, serves its startup checkpoint until
@@ -110,6 +132,5 @@ patch_dir, version)` and drive the client with `{"version": version}`.
   plan: direct reload, without EPLB or online quantization. Other
   configurations are refused at `init_weight_transfer_engine`; a model whose
   loads cannot be planned fails at the first update.
-- Draft model weights are not updated.
 - The host copy takes host memory for every server, pinned where available, and
   is rebuilt after a restart.

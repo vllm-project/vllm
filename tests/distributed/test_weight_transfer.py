@@ -1519,6 +1519,36 @@ def _sparse_disk_model(weights):
     return model
 
 
+def _sparse_disk_draft(target, weights):
+    """A draft model cold-started on the target's checkpoint, as an MTP head is:
+    it reads only the second shard, loads "unused" into its own parameter, and
+    then shares the target's "norm"."""
+    from vllm.model_executor.model_loader.reload.direct import track_loaded_params
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+
+    draft = torch.nn.Module()
+    for name in ("unused", "norm"):
+        p = torch.nn.Parameter(torch.zeros_like(weights[name]), requires_grad=False)
+        draft.register_parameter(name, p)
+    draft.is_unused_checkpoint_weight = lambda name: name not in ("unused", "norm")
+
+    def load_weights(weights):
+        loaded = set()
+        for name, w in weights:
+            if not draft.is_unused_checkpoint_weight(name):
+                p = draft.get_parameter(name)
+                getattr(p, "weight_loader", torch.Tensor.copy_)(p, w)
+                loaded.add(name)
+        return loaded
+
+    draft.load_weights = load_weights
+    track_loaded_params(draft)
+    draft.load_weights(weights.items())
+    process_weights_after_loading(draft, _SPARSE_DISK_MODEL_CONFIG, torch.device("cpu"))
+    draft.norm = target.norm  # as a drafter adopts the target's embedding
+    return draft
+
+
 def _bits(model):
     return {
         n: p.data.reshape(-1).view(torch.uint8).tolist()
@@ -1572,6 +1602,10 @@ class _SparseDiskServer:
         vllm_config.model_config = SimpleNamespace(
             model=str(checkpoint), revision=None, **vars(_SPARSE_DISK_MODEL_CONFIG)
         )
+        # a draft model at the target's tensor-parallel size
+        vllm_config.speculative_config.draft_tensor_parallel_size = (
+            vllm_config.parallel_config.tensor_parallel_size
+        )
         self.engine = WeightTransferEngineFactory.create_engine(
             WeightTransferConfig(backend="sparse_disk"),
             vllm_config,
@@ -1580,10 +1614,19 @@ class _SparseDiskServer:
         )
         assert isinstance(self.engine, SparseDiskWeightTransferEngine)
 
-    def catch_up(self, version):
-        self.start_weight_update()
-        self.update_weights({"version": version})
-        self.finish_weight_update()
+    def catch_up(self, version, draft=None, checkpoint=None):
+        if draft is not None:  # as the worker retargets a draft model's update
+            assert self.engine.supports_draft_weight_update
+            config = vars(self.engine.model_config) | {
+                "model": checkpoint or self.engine.model_config.model
+            }
+            self.engine.set_weight_update_target(draft, SimpleNamespace(**config))
+        try:
+            self.start_weight_update()
+            self.update_weights({"version": version})
+            self.finish_weight_update()
+        finally:
+            self.engine.reset_weight_update_target()
 
     def init_weight_transfer_engine(self, init_info):
         self.engine.init_transfer_engine(self.engine.parse_init_info(init_info))
@@ -1662,6 +1705,53 @@ def test_sparse_disk_updates_equal_a_cold_start_on_the_patched_checkpoint_cpu(
         )
         late.catch_up(2)
         assert _bits(late.model) == expected
+
+
+def test_sparse_disk_draft_update_follows_the_target_cpu(tmp_path, _sparse_disk):
+    """A draft model on the target's checkpoint updates from the same files, to
+    the version the target's last update finished at and to no other. Its own
+    tensors end as a cold start on the patched checkpoint; the target's, the one
+    it shares included, are not written. A draft model that cannot follow the
+    target is refused."""
+    checkpoint, patch_dir, server = _sparse_disk
+    base = _read_sparse_disk_checkpoint(checkpoint)
+    draft = _sparse_disk_draft(server.model, base)
+    server.start_weight_update()
+    server.update_weights({"version": 2})  # the target loaded it, and no more
+    with pytest.raises(RuntimeError, match="finished is at version None"):
+        server.catch_up(2, draft)
+    server.finish_weight_update()
+    server.model.norm.data.fill_(7)  # as post-load processing rewrites a tensor
+    target = _bits(server.model)
+    server.catch_up(2, draft)
+    assert _bits(server.model) == target and draft.norm is server.model.norm
+    assert draft.unused.tolist() == [0.0, 6.0]
+    v3 = [
+        _sparse_test_patch("b", [0], [4.0], torch.float32, (2, 2)),
+        _sparse_test_patch("unused", [0], [8.0], torch.float32, (2,)),
+    ]
+    save_sparse_patches(v3, patch_dir, 3)
+    with pytest.raises(RuntimeError, match="finished is at version 2"):
+        server.catch_up(3, draft)  # ahead of the target
+    server.catch_up(3)
+    server.catch_up(3, draft)
+    assert draft.unused.tolist() == [8.0, 6.0]
+    server.init_weight_transfer_engine({"patch_dir": str(patch_dir)})  # reconnect
+    with pytest.raises(RuntimeError, match="finished is at version None"):
+        server.catch_up(3, draft)
+    server.catch_up(3)
+
+    def refused(error, checkpoint=None):
+        with pytest.raises(ValueError, match=error):
+            server.catch_up(3, odd, checkpoint)
+
+    odd = _sparse_disk_draft(server.model, base)
+    refused("only in the target's checkpoint", str(tmp_path))
+    # the shared tensor through a loader that a load plan leaves to load_weights
+    odd.norm.weight_loader = lambda p, w: p.copy_(w.mul_(1))
+    refused("norm loads through load_weights into the draft model")
+    server.engine.vllm_config.speculative_config.draft_tensor_parallel_size = 2
+    refused("at the target's tensor-parallel size")
 
 
 def _rewrite_patch_file(path, edit):

@@ -165,12 +165,13 @@ class SparseDiskWeightTransferEngine(
     The first update builds the copy from the startup checkpoint, at
     `base_version`, and replays the files after it; a restarted server does the
     same. The copy holds what the load plan writes on this worker, in pinned
-    memory where available.
+    memory where available. A draft model has its own copy, without the tensors
+    it shares with the target model, and updates only to the target's version.
     """
 
     init_info_cls = SparseDiskWeightTransferInitInfo
     update_info_cls = SparseDiskWeightTransferUpdateInfo
-    supports_draft_weight_update = False
+    supports_draft_weight_update = True
 
     def __init__(
         self,
@@ -181,9 +182,13 @@ class SparseDiskWeightTransferEngine(
     ) -> None:
         super().__init__(config, vllm_config, device, model)
         self._init_info: SparseDiskWeightTransferInitInfo | None = None
-        self._copy: _HostCopy | None = None
-        # The version the model holds; it outlives the copy.
+        # per model: the target's and the draft's
+        self._copies: dict[torch.nn.Module, _HostCopy] = {}
+        # The version the target model holds; it outlives the copy.
         self._loaded = 0
+        # The version of the last target update that finished, which a draft
+        # update must match.
+        self._finished: int | None = None
 
     def init_transfer_engine(self, init_info: SparseDiskWeightTransferInitInfo) -> None:
         """Check that the model can load through a load plan from its startup
@@ -220,12 +225,16 @@ class SparseDiskWeightTransferEngine(
     def start_weight_update(self) -> None:
         from vllm.model_executor.model_loader.reload import start_reload
 
+        if self.model is self._default_model:
+            self._finished = None
         start_reload(self.model)
 
     def finish_weight_update(self) -> None:
         from vllm.model_executor.model_loader.reload import finish_reload
 
         finish_reload(self.model, self.model_config, self.device)
+        if self.model is self._default_model:
+            self._finished = self._loaded
 
     def receive_weights(self, update_info: SparseDiskWeightTransferUpdateInfo) -> None:
         """Bring the host copy to the version, then load it into the model."""
@@ -235,54 +244,71 @@ class SparseDiskWeightTransferEngine(
                 "Sparse disk weight transfer engine not initialized. "
                 "Call init_transfer_engine() first."
             )
-        newest = max(self._loaded, self._copy.version if self._copy else 0)
+        model = self.model
+        draft = model is not self._default_model
+        copy = self._copies.get(model)
+        newest = max(self._loaded, copy.version if copy else 0)
         if update_info.version < newest:
             raise RuntimeError(
                 f"this server has applied version {newest}, newer than "
                 f"{update_info.version}; versions only move forward"
             )
-        if self._copy is None:
-            self._copy = _HostCopy(self, init_info.base_version)
-        copy = self._copy
+        if draft and update_info.version != self._finished:
+            # the target's session checked those files and wrote the shared
+            # tensors
+            raise RuntimeError(
+                f"the last target update that finished is at version "
+                f"{self._finished}: update the draft model to it, not to "
+                f"{update_info.version}"
+            )
+        if copy is None:
+            copy = self._copies[model] = _HostCopy(self, init_info.base_version)
         with set_default_torch_num_threads():
             while copy.version < update_info.version:
                 path = patch_file(init_info.patch_dir, copy.version + 1)
                 started = time.perf_counter()
                 try:
                     with safe_open(path, framework="pt") as f:
-                        writes = copy.map(f)
+                        writes = copy.map(f, checked=draft)
                 except (ValueError, SafetensorError) as e:
                     raise ValueError(f"{path}: {e}") from e
                 try:
                     for dtype, positions, values in writes:  # bit for bit
                         copy.buffers[dtype].view(values.dtype)[positions] = values
                 except BaseException:
-                    self.shutdown()  # partly written: rebuilt at the next update
+                    self._drop(model)  # partly written: rebuilt at the next update
                     raise
                 del writes  # before the next file is mapped
                 copy.version += 1
                 logger.info("Applied %s in %.2f s", path, time.perf_counter() - started)
         if self.device.type != "cpu":
             torch.accelerator.empty_cache()  # the mapping's temporaries
-        copy.load(self.model)
+        copy.load(model)
         self._loaded = copy.version
 
-    def shutdown(self) -> None:
+    def _drop(self, model: torch.nn.Module) -> None:
         from vllm.v1.kv_offload.cpu.host_register import host_unregister
 
-        for ptr in self._copy.registered if self._copy else ():
+        copy = self._copies.pop(model, None)
+        for ptr in copy.registered if copy else ():
             host_unregister(ptr)
-        self._copy = None
+
+    def shutdown(self) -> None:
+        for model in list(self._copies):
+            self._drop(model)
+        self._finished = None
 
 
 class _HostCopy:
     """A worker's part of the checkpoint at `version`, as its load plan writes
     it: per checkpoint dtype, one host buffer of every box this worker loads.
-    A name the plan leaves to `load_weights` holds its whole tensor there."""
+    A name the plan leaves to `load_weights` holds its whole tensor there.
+    A draft's copy leaves out the names it loads into target tensors."""
 
     def __init__(self, engine: SparseDiskWeightTransferEngine, version: int) -> None:
         from vllm.model_executor.model_loader import get_model_loader
         from vllm.model_executor.model_loader.reload import plan_loads
+        from vllm.model_executor.model_loader.reload.direct import loadable_tensors
         from vllm.utils.platform_utils import is_pin_memory_available
         from vllm.v1.kv_offload.cpu.host_register import host_register
 
@@ -290,6 +316,18 @@ class _HostCopy:
         self.version = version
         self.device = device = engine.device
         model, model_config = engine.model, engine.model_config
+        target = engine._copies.get(engine._default_model)
+        spec = engine.vllm_config.speculative_config
+        if model is not engine._default_model and (
+            target is None
+            or model_config.model != engine._default_model_config.model
+            or spec.draft_tensor_parallel_size  # type: ignore[union-attr]
+            != engine.parallel_config.tensor_parallel_size
+        ):
+            raise ValueError(
+                "sparse_disk updates a draft model only in the target's checkpoint, "
+                "at the target's tensor-parallel size, after the target model"
+            )
         loader = get_model_loader(engine.vllm_config.load_config)
         # what the default loader feeds the model, as at the cold start
         meta = [
@@ -299,15 +337,45 @@ class _HostCopy:
         # every one of them, to check patch files against
         self.catalog = {m.name: (m.shape, m.dtype) for m in meta}
         self.plan = plan_loads(model, meta)
+        # names a draft loads into the target's tensors, which the target's
+        # session at the same version wrote
+        self.shared: list[str] = []
+        # of those, the ones the target loads under another name: a patch to
+        # one would go nowhere
+        self.unwritten: set[str] = set()
+        if target is not None:
+            owned = {
+                t.untyped_storage().data_ptr()
+                for _, t in loadable_tensors(engine._default_model)
+            }
+            for m in meta:
+                dest = self.plan.get_dest(m.name)
+                if dest is None and (
+                    m.name in target.parts or m.name in target.fallbacks
+                ):
+                    raise ValueError(
+                        f"{m.name} loads through load_weights into the draft model "
+                        "and is in the target model's copy"
+                    )
+                if dest and all(
+                    t.untyped_storage().data_ptr() in owned for _, t in dest
+                ):
+                    self.shared.append(m.name)
+                    if m.name not in target.parts and m.name not in target.fallbacks:
+                        self.unwritten.add(m.name)
         # name -> [(box, offset into its dtype's buffer)]
         self.parts: dict[str, list[tuple[Box, int]]] = {}
         sizes: dict[torch.dtype, int] = {}
         for m in meta:
+            if m.name in self.shared:
+                continue
             for box in self.plan.get_boxes(m.name) or ():
                 offset = sizes.get(m.dtype, 0)
                 self.parts.setdefault(m.name, []).append((box, offset))
                 sizes[m.dtype] = offset + _numel(box)
-        self.fallbacks = [m.name for m in meta if self.plan.get_dest(m.name) is None]
+        self.fallbacks: list[str] = [
+            m.name for m in meta if self.plan.get_dest(m.name) is None
+        ]
         self.buffers = {d: torch.empty(n, dtype=d) for d, n in sizes.items()}
         with set_default_torch_num_threads():
             for name, t in loader.get_all_weights(model_config, model):
@@ -365,21 +433,44 @@ class _HostCopy:
             torch.tensor(bases, dtype=torch.long, device=self.device).T,
         )
 
-    def map(self, f: Any) -> list[tuple[torch.dtype, torch.Tensor, torch.Tensor]]:
+    def map(
+        self, f: Any, checked: bool = False
+    ) -> list[tuple[torch.dtype, torch.Tensor, torch.Tensor]]:
         """Check every patch of the open file `f` against the checkpoint and
         find where its values land in this copy, without touching it: (buffer
-        dtype, positions in it, values as same-size integers)."""
+        dtype, positions in it, values as same-size integers). A file already
+        `checked` on this worker is read only where this copy has boxes."""
         metadata = f.metadata() or {}
         if metadata.get("format") != _FORMAT:
             raise ValueError(f"not a {_FORMAT} patch file")
         entries = json.loads(metadata["patches"])
         if len({e["name"] for e in entries}) != len(entries):
             raise ValueError("a tensor is patched twice")
+        if unwritten := [e["name"] for e in entries if e["name"] in self.unwritten]:
+            raise ValueError(
+                f"{unwritten[0]} is loaded into a target model tensor that the "
+                "target model loads under another name"
+            )
         writes = []
         for i in sorted({e["group"] for e in entries}):
             group = [e for e in entries if e["group"] == i]
-            indices = f.get_tensor(f"{i}.indices")
-            values = f.get_tensor(f"{i}.values")
+            if checked:
+                ends = torch.tensor([e["count"] for e in group]).cumsum(0).tolist()
+                spans = [
+                    (e, end - e["count"], end)
+                    for e, end in zip(group, ends)
+                    if e["name"] in self.parts
+                ]
+                if not spans:
+                    continue
+                group = [e for e, _, _ in spans]
+                indices, values = (
+                    torch.cat([f.get_slice(f"{i}.{k}")[a:b] for _, a, b in spans])
+                    for k in ("indices", "values")
+                )
+            else:
+                indices = f.get_tensor(f"{i}.indices")
+                values = f.get_tensor(f"{i}.values")
             for e in group:
                 if e["name"] not in self.catalog:
                     raise ValueError(f"{e['name']} is not in the checkpoint")
@@ -462,7 +553,7 @@ class _HostCopy:
 
         for dst, src in self.pairs:
             dst.copy_(src, non_blocking=src.dtype == dst.dtype)
-        for name in self.parts:
+        for name in [*self.parts, *self.shared]:
             for w in self.plan.entries[name].writes or ():
                 mark_loaded(model, f"{w.module}.{w.tensor}" if w.module else w.tensor)
         if self.fallbacks:
