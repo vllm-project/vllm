@@ -434,9 +434,10 @@ def _rocm_aiter_fused_moe_impl(
         )
     if q_dtype_a is not None:
         # DeepSeek V4.1 a4w4 override (use_mxfp4_w4a4_dsv4 in
-        # rocm_aiter_moe.py). rocm_aiter_ops.fused_moe_supports_quant_dtype_a()
-        # is checked at config time, so this is only reached on an AITER
-        # build new enough to accept it.
+        # rocm_aiter_moe.py) or an MXFP8 deferred_activation_key (oracle/mxfp4.py).
+        # rocm_aiter_ops.fused_moe_supports_quant_dtype_a() is checked at config
+        # time for both, so this is only reached on an AITER build new enough to
+        # accept it.
         extra_kwargs["quant_dtype_a"] = q_dtype_a
 
     return fused_moe(
@@ -2331,6 +2332,11 @@ def _resolve_situv2_activation() -> str:
     auto (default) and the legacy 1 mean a4w4; legacy 0 means a16w4.
     """
     value = envs.VLLM_ROCM_USE_AITER_MOE_SITUV2.lower()
+    if value == "auto" and current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx1250
+
+        if on_gfx1250():
+            return "a8w4"
     if value in ("auto", "1"):
         return "a4w4"
     if value == "0":
@@ -3050,11 +3056,14 @@ class rocm_aiter_ops:
         RMSNorm in one launch, plain and speculative decode) ships CDNA4+
         (gfx950, gfx1250) builds only, and is absent in older aiter releases.
         """
-        from vllm.platforms.rocm import get_cdna_version
+        from vllm.platforms.rocm import get_cdna_version, on_gfx1250
 
+        # Not yet validated for Kimi-K3 on gfx1250, which keeps the Triton
+        # decode there.
         return (
             cls._AITER_ENABLED
             and get_cdna_version() >= 4
+            and not on_gfx1250()
             and cls._kda_gluon_decode_importable()
         )
 
@@ -4719,6 +4728,7 @@ class rocm_aiter_ops:
         return_kv: bool,
         q_out_fp8: torch.Tensor | None = None,
         q_scale: torch.Tensor | None = None,
+        v_norm: bool = False,
     ) -> None:
         """Run the fused QK-norm+RoPE+KV-cache op on already-split k/v caches.
 
@@ -4731,7 +4741,8 @@ class rocm_aiter_ops:
         passes False, so the kernel skips that store). For fp8 caches the
         kernel writes the pre-quant K into k_out via k_out_unquantized. When
         q_out_fp8 is set, the kernel also writes Q statically quantized by the
-        fp32 device scalar q_scale (fp8 caches only).
+        fp32 device scalar q_scale (fp8 caches only). v_norm applies a
+        weightless RMS norm to V before the cache write (e.g. Gemma4).
         """
         is_fp8_cache = kv_cache_dtype.startswith("fp8")
         write_unquantized = return_kv and is_fp8_cache
@@ -4768,6 +4779,7 @@ class rocm_aiter_ops:
             block_size=key_cache.shape[1],
             x=16 // key_cache.element_size(),
             rotary_dim=kernel_rotary_dim,
+            v_norm=v_norm,
             k_out_unquantized=k_out if write_unquantized else None,
             q_out_fp8=q_out_fp8,
             per_tensor_q_scale=q_scale,
