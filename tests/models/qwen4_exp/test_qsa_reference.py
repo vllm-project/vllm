@@ -35,13 +35,20 @@ from vllm.v1.worker.utils import clear_layer_kv_caches
 
 from ...utils import create_new_process_for_each_test
 
+DEVICE_TYPE = current_platform.device_type
+
 requires_qsa_kernels = pytest.mark.skipif(
+    not (current_platform.is_cuda() or current_platform.is_xpu()) or not HAS_TRITON,
+    reason="QSA kernels require CUDA or XPU and Triton",
+)
+requires_qsa_hisparse = pytest.mark.skipif(
     not current_platform.is_cuda() or not HAS_TRITON,
-    reason="QSA kernels require CUDA and Triton",
+    reason="QSA HiSparse requires CUDA and Triton",
 )
 requires_qsa_metadata_kernels = pytest.mark.skipif(
-    not current_platform.is_cuda_alike() or not HAS_TRITON,
-    reason="QSA metadata kernels require CUDA or ROCm and Triton",
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu())
+    or not HAS_TRITON,
+    reason="QSA metadata kernels require CUDA, ROCm or XPU and Triton",
 )
 
 
@@ -433,7 +440,7 @@ def _qsa_sparse_paged_attention_reference(
 
 @requires_qsa_metadata_kernels
 def test_qsa_indexer_metadata_marks_cudagraph_padding_inert() -> None:
-    device = torch.device("cuda")
+    device = torch.device(DEVICE_TYPE)
     builder = QSAIndexerMetadataBuilder.__new__(QSAIndexerMetadataBuilder)
     builder.compress_ratio = 1
     builder.reorder_batch_threshold = 4
@@ -485,7 +492,7 @@ def test_qsa_indexer_metadata_marks_cudagraph_padding_inert() -> None:
 
 @requires_qsa_metadata_kernels
 def test_qsa_circular_buffer_metadata_keeps_only_each_requests_suffix() -> None:
-    device = torch.device("cuda")
+    device = torch.device(DEVICE_TYPE)
     builder = QSAIndexerMetadataBuilder.__new__(QSAIndexerMetadataBuilder)
     builder.compress_ratio = 4
     builder.reorder_batch_threshold = 1
@@ -655,7 +662,7 @@ def test_qsa_kv_cache_dtype_honors_skip_layers() -> None:
 
 @requires_qsa_metadata_kernels
 def test_qsa_compressed_metadata_keeps_dummy_slots_inert() -> None:
-    device = torch.device("cuda")
+    device = torch.device(DEVICE_TYPE)
     builder = QSAIndexerMetadataBuilder.__new__(QSAIndexerMetadataBuilder)
     builder.compress_ratio = 4
     builder.reorder_batch_threshold = 1
@@ -788,7 +795,7 @@ def test_qsa_unfused_cache_update_ignores_padded_qk() -> None:
     """Padded projected Q/K rows must not affect either indexer cache."""
     from vllm.model_executor.layers.rotary_embedding import get_rope
 
-    device = torch.device("cuda")
+    device = torch.device(DEVICE_TYPE)
     # Five tokens complete one compressed group and retain four keys in the ring.
     raw_metadata = SimpleNamespace(
         num_actual_tokens=5,
@@ -852,7 +859,7 @@ def test_qsa_unfused_cache_update_ignores_padded_qk() -> None:
 def test_qsa_triton_metadata_matches_pytorch(
     compress_ratio: int, num_reqs: int
 ) -> None:
-    device = torch.device("cuda")
+    device = torch.device(DEVICE_TYPE)
     num_tokens = 8
     query_start_loc = torch.tensor(
         [0, 3, *([3] * (num_reqs - 2)), 8], dtype=torch.int32, device=device
@@ -938,7 +945,7 @@ def test_qsa_triton_metadata_matches_pytorch(
 
 @requires_qsa_metadata_kernels
 def test_qsa_fused_metadata_matches_pytorch_for_large_padded_prefill() -> None:
-    device = torch.device("cuda")
+    device = torch.device(DEVICE_TYPE)
     num_mapped_tokens = 4096
     num_tokens = 4224
     query_start_loc = torch.tensor(
@@ -1003,9 +1010,9 @@ def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> 
 
     torch.manual_seed(7)
     # The packed selection's final column contains the valid count.
-    q = torch.randn(4, 24, 64, device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(4, 24, 64, device=DEVICE_TYPE, dtype=torch.bfloat16)
     gate = torch.randn_like(q)
-    cache = torch.randn(17, 16, 2, 128, device="cuda", dtype=torch.bfloat16)
+    cache = torch.randn(17, 16, 2, 128, device=DEVICE_TYPE, dtype=torch.bfloat16)
     if fp8:
         q = q.to(torch.float8_e4m3fn)
         cache_fp8 = cache.to(torch.float8_e4m3fn)
@@ -1019,10 +1026,10 @@ def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> 
     # Slice at row 1 to also cover offset views of Q/out/gate.
     q_view = q[1:]
     gate_view = gate[1:]
-    block_table = torch.zeros(2, 1, device="cuda", dtype=torch.int32)
-    requests = torch.tensor([0, 1, 1], device="cuda", dtype=torch.int32)
-    indices = torch.full((3, 32), -1, device="cuda", dtype=torch.int32)
-    indices[:, :16] = torch.arange(16, device="cuda")
+    block_table = torch.zeros(2, 1, device=DEVICE_TYPE, dtype=torch.int32)
+    requests = torch.tensor([0, 1, 1], device=DEVICE_TYPE, dtype=torch.int32)
+    indices = torch.full((3, 32), -1, device=DEVICE_TYPE, dtype=torch.int32)
+    indices[:, :16] = torch.arange(16, device=DEVICE_TYPE)
     indices[:, -1] = 16
     expected = _qsa_sparse_paged_attention_reference(
         q_view,
@@ -1050,7 +1057,7 @@ def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(triton.knobs.runtime, "jit_post_compile_hook", fail_compile)
         for num_blocks in (16, 1, 17):
-            out_buf = torch.empty(4, 24, 64, device="cuda", dtype=torch.bfloat16)
+            out_buf = torch.empty(4, 24, 64, device=DEVICE_TYPE, dtype=torch.bfloat16)
             actual = qsa_ops.qsa_sparse_paged_attention(
                 q_view,
                 k_cache[:num_blocks],
@@ -1085,7 +1092,7 @@ def test_qsa_decode_selection_correctness(
     torch.manual_seed(1)
     heads, head_dim = 4, 128
     rows = num_requests * decode_query_len
-    q = torch.randn(rows, heads, head_dim, device="cuda", dtype=torch.bfloat16).to(
+    q = torch.randn(rows, heads, head_dim, device=DEVICE_TYPE, dtype=torch.bfloat16).to(
         dtype
     )
     page_size, pages_per_request, max_sequence_length = (
@@ -1097,25 +1104,25 @@ def test_qsa_decode_selection_correctness(
         page_size,
         1,
         head_dim,
-        device="cuda",
+        device=DEVICE_TYPE,
         dtype=torch.bfloat16,
     ).to(dtype)
-    page_table = torch.randperm(num_pages, device="cuda", dtype=torch.int32).reshape(
-        num_requests, pages_per_request
-    )
+    page_table = torch.randperm(
+        num_pages, device=DEVICE_TYPE, dtype=torch.int32
+    ).reshape(num_requests, pages_per_request)
     token_to_req = torch.repeat_interleave(
-        torch.arange(num_requests, device="cuda", dtype=torch.int32),
+        torch.arange(num_requests, device=DEVICE_TYPE, dtype=torch.int32),
         decode_query_len,
     )
     sequence_lengths = max_sequence_length - 4 * (
-        torch.arange(num_requests, device="cuda", dtype=torch.int32) % 8
+        torch.arange(num_requests, device=DEVICE_TYPE, dtype=torch.int32) % 8
     )
     query_positions = torch.cat(
         [
             torch.arange(
                 length - decode_query_len,
                 length,
-                device="cuda",
+                device=DEVICE_TYPE,
                 dtype=torch.int32,
             )
             for length in sequence_lengths.tolist()
@@ -1128,7 +1135,7 @@ def test_qsa_decode_selection_correctness(
 
     token_topk, compress_ratio = 2048, 4
     actual = torch.empty(
-        (rows, token_topk // compress_ratio), device="cuda", dtype=torch.int32
+        (rows, token_topk // compress_ratio), device=DEVICE_TYPE, dtype=torch.int32
     )
     qsa_indexer_ops.qsa_select_paged_decode(
         q,
@@ -1206,28 +1213,32 @@ def test_qsa_prefill_selection_correctness(
         monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "0")
     torch.manual_seed(2)
     rows, heads, head_dim = sum(query_lens), 4, 128
-    q = torch.randn(rows, heads, head_dim, device="cuda", dtype=torch.bfloat16).to(
+    q = torch.randn(rows, heads, head_dim, device=DEVICE_TYPE, dtype=torch.bfloat16).to(
         dtype
     )
     pages_per_request = max(64, -(-max(sequence_lens) // (4 * 24)) + 1)
     num_pages = len(query_lens) * pages_per_request
     cache = torch.randn(
-        num_pages, 24, 1, head_dim, device="cuda", dtype=torch.bfloat16
+        num_pages, 24, 1, head_dim, device=DEVICE_TYPE, dtype=torch.bfloat16
     ).to(dtype)
-    page_table = torch.randperm(num_pages, device="cuda", dtype=torch.int32).reshape(
-        len(query_lens), -1
-    )
+    page_table = torch.randperm(
+        num_pages, device=DEVICE_TYPE, dtype=torch.int32
+    ).reshape(len(query_lens), -1)
     token_to_req = torch.repeat_interleave(
-        torch.arange(len(query_lens), device="cuda", dtype=torch.int32),
-        torch.tensor(query_lens, device="cuda"),
+        torch.arange(len(query_lens), device=DEVICE_TYPE, dtype=torch.int32),
+        torch.tensor(query_lens, device=DEVICE_TYPE),
     )
     query_start_loc = torch.tensor(
-        [0, *itertools.accumulate(query_lens)], device="cuda", dtype=torch.int32
+        [0, *itertools.accumulate(query_lens)], device=DEVICE_TYPE, dtype=torch.int32
     )
-    sequence_lengths = torch.tensor(sequence_lens, device="cuda", dtype=torch.int32)
+    sequence_lengths = torch.tensor(
+        sequence_lens, device=DEVICE_TYPE, dtype=torch.int32
+    )
     query_positions = torch.cat(
         [
-            torch.arange(length - query_len, length, device="cuda", dtype=torch.int32)
+            torch.arange(
+                length - query_len, length, device=DEVICE_TYPE, dtype=torch.int32
+            )
             for query_len, length in zip(
                 query_lens, sequence_lengths.tolist(), strict=True
             )
@@ -1240,7 +1251,7 @@ def test_qsa_prefill_selection_correctness(
     )
 
     actual = torch.empty(
-        (rows, token_topk // compress_ratio), device="cuda", dtype=torch.int32
+        (rows, token_topk // compress_ratio), device=DEVICE_TYPE, dtype=torch.int32
     )
     qsa_indexer_ops.init_gvr2(rows)
     qsa_indexer_ops.qsa_select_paged_prefill(
@@ -1292,10 +1303,10 @@ def test_qsa_prefill_selection_correctness(
 
 @requires_qsa_kernels
 def test_qsa_block_expansion_correctness() -> None:
-    blocks = torch.tensor([[0, -1], [1, 0]], device="cuda", dtype=torch.int32)
-    query_positions = torch.tensor([5, 10], device="cuda")
-    sequence_lengths = torch.tensor([6, 11], device="cuda")
-    token_to_req = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
+    blocks = torch.tensor([[0, -1], [1, 0]], device=DEVICE_TYPE, dtype=torch.int32)
+    query_positions = torch.tensor([5, 10], device=DEVICE_TYPE)
+    sequence_lengths = torch.tensor([6, 11], device=DEVICE_TYPE)
+    token_to_req = torch.tensor([0, 1], device=DEVICE_TYPE, dtype=torch.int32)
     visible_blocks = torch.minimum(
         (query_positions + 1) // 4,
         sequence_lengths.index_select(0, token_to_req.long()) // 4,
@@ -1304,7 +1315,7 @@ def test_qsa_block_expansion_correctness() -> None:
     # Packed layout: one trailing column per row holds the valid-entry count
     # (never a token index). Row 0: 1 visible block + 2 tail; row 1: 2 blocks
     # + 3 tail.
-    actual = torch.empty((2, 12), device="cuda", dtype=torch.int32)
+    actual = torch.empty((2, 12), device=DEVICE_TYPE, dtype=torch.int32)
     qsa_indexer_ops.expand_qsa_block_indices(
         blocks,
         query_positions,
@@ -1389,7 +1400,7 @@ def test_qsa_sparse_paged_attention_correctness(
     indexer_compress_ratio = 4
     selection_width = indexer_budget + indexer_compress_ratio - 1
     q = torch.randn(
-        num_rows, num_query_heads, head_dim, device="cuda", dtype=torch.bfloat16
+        num_rows, num_query_heads, head_dim, device=DEVICE_TYPE, dtype=torch.bfloat16
     )
     output_gate = torch.randn_like(q)
     kv_cache = torch.randn(
@@ -1397,21 +1408,21 @@ def test_qsa_sparse_paged_attention_correctness(
         page_size,
         num_kv_heads,
         2 * head_dim,
-        device="cuda",
+        device=DEVICE_TYPE,
         dtype=torch.bfloat16,
     )
     k_cache, v_cache = kv_cache.split(head_dim, dim=-1)
     block_table = (
-        torch.randperm(num_cache_blocks, device="cuda")
+        torch.randperm(num_cache_blocks, device=DEVICE_TYPE)
         .reshape(num_requests, num_pages_per_request)
         .to(torch.int32)
     )
     rows_per_request = math.ceil(num_rows / num_requests)
-    row_indices = torch.arange(num_rows, device="cuda", dtype=torch.int32)
+    row_indices = torch.arange(num_rows, device=DEVICE_TYPE, dtype=torch.int32)
     token_to_req = row_indices // rows_per_request
     # Uniform row split; the last request takes the remainder (possibly 0).
     request_row_counts = torch.full(
-        (num_requests,), rows_per_request, device="cuda", dtype=torch.int32
+        (num_requests,), rows_per_request, device=DEVICE_TYPE, dtype=torch.int32
     )
     request_row_counts[-1] = num_rows - rows_per_request * (num_requests - 1)
 
@@ -1420,14 +1431,14 @@ def test_qsa_sparse_paged_attention_correctness(
     context_lengths = torch.full(
         (num_requests,),
         num_pages_per_request * page_size - 1,
-        device="cuda",
+        device=DEVICE_TYPE,
         dtype=torch.int32,
     )
-    short_requests = torch.arange(num_requests, device="cuda") % 3 == 1
+    short_requests = torch.arange(num_requests, device=DEVICE_TYPE) % 3 == 1
     context_lengths[short_requests] = request_row_counts[short_requests] + 8
     block_topk = indexer_budget // indexer_compress_ratio
     compressed_blocks_per_page = page_size // indexer_compress_ratio
-    selection = torch.arange(block_topk, device="cuda")
+    selection = torch.arange(block_topk, device=DEVICE_TYPE)
     selected_pages = selection % num_selected_pages
     selected_offsets = selection // num_selected_pages
     row_shifts = 2 * row_indices.unsqueeze(1)
@@ -1450,7 +1461,7 @@ def test_qsa_sparse_paged_attention_correctness(
     # +1: the packed trailing column holds each row's valid-entry count
     # (never a token index); the reference reads only the selection region.
     logical_indices = torch.empty(
-        (num_rows, selection_width + 1), device="cuda", dtype=torch.int32
+        (num_rows, selection_width + 1), device=DEVICE_TYPE, dtype=torch.int32
     )
     qsa_indexer_ops.expand_qsa_block_indices(
         block_indices,
@@ -1782,7 +1793,7 @@ def test_qsa_fp8_kernel_correctness(
     assert not actual[-1].any()
 
 
-@requires_qsa_kernels
+@requires_qsa_hisparse
 # Physical indices bypass the logical-index Blackwell FP8 decode kernel.
 @pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "large-fp8"])
 def test_qsa_attention_consumes_hisparse_physical_indices(fp8: bool) -> None:
@@ -1880,7 +1891,7 @@ def test_qsa_attention_consumes_hisparse_physical_indices(fp8: bool) -> None:
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
 
-@requires_qsa_kernels
+@requires_qsa_hisparse
 @pytest.mark.parametrize("all_context_pages_resident", [False, True])
 def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
     tmp_path, dist_init, workspace_init, all_context_pages_resident: bool
@@ -2092,22 +2103,22 @@ def test_qsa_split_selection_correctness(workspace_init, decode_query_len: int) 
     rows, heads, head_dim = sum(query_lens), 4, 128
     token_topk, compress_ratio = 2048, 4
     torch.manual_seed(13)
-    q = torch.randn(rows, heads, head_dim, device="cuda", dtype=torch.bfloat16)
-    cache = torch.randn(120, 16, 1, head_dim, device="cuda", dtype=torch.bfloat16)
-    page_table = torch.arange(120, device="cuda", dtype=torch.int32).view(3, 40)
+    q = torch.randn(rows, heads, head_dim, device=DEVICE_TYPE, dtype=torch.bfloat16)
+    cache = torch.randn(120, 16, 1, head_dim, device=DEVICE_TYPE, dtype=torch.bfloat16)
+    page_table = torch.arange(120, device=DEVICE_TYPE, dtype=torch.int32).view(3, 40)
     token_to_req = torch.repeat_interleave(
-        torch.arange(3, device="cuda", dtype=torch.int32),
-        torch.tensor(query_lens, device="cuda"),
+        torch.arange(3, device=DEVICE_TYPE, dtype=torch.int32),
+        torch.tensor(query_lens, device=DEVICE_TYPE),
     )
     query_start_loc = torch.tensor(
         [0, decode_query_len, 2 * decode_query_len, rows],
-        device="cuda",
+        device=DEVICE_TYPE,
         dtype=torch.int32,
     )
-    sequence_lengths = torch.full((3,), 2560, device="cuda", dtype=torch.int32)
+    sequence_lengths = torch.full((3,), 2560, device=DEVICE_TYPE, dtype=torch.int32)
     query_positions = torch.cat(
         [
-            torch.arange(2560 - query_len, 2560, device="cuda")
+            torch.arange(2560 - query_len, 2560, device=DEVICE_TYPE)
             for query_len in query_lens
         ]
     )
@@ -2115,7 +2126,7 @@ def test_qsa_split_selection_correctness(workspace_init, decode_query_len: int) 
     block_indices = torch.empty(
         rows,
         token_topk // compress_ratio,
-        device="cuda",
+        device=DEVICE_TYPE,
         dtype=torch.int32,
     )
     visible_blocks = torch.minimum(
@@ -2151,7 +2162,7 @@ def test_qsa_split_selection_correctness(workspace_init, decode_query_len: int) 
     # +1: the packed trailing count column (never a token index; excluded
     # from the comparison).
     actual = torch.empty(
-        (rows, token_topk + compress_ratio), device="cuda", dtype=torch.int32
+        (rows, token_topk + compress_ratio), device=DEVICE_TYPE, dtype=torch.int32
     )
     qsa_indexer_ops.expand_qsa_block_indices(
         block_indices,
@@ -2187,19 +2198,19 @@ def test_qsa_split_selection_correctness(workspace_init, decode_query_len: int) 
 
 @requires_qsa_kernels
 def test_qsa_selection_handles_no_complete_compressed_blocks(workspace_init) -> None:
-    q = torch.zeros(2, 4, 8, device="cuda", dtype=torch.bfloat16)
-    cache = torch.zeros(1, 16, 1, 8, device="cuda", dtype=torch.bfloat16)
-    page_table = torch.zeros(1, 1, device="cuda", dtype=torch.int32)
-    query_positions = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
-    visible_blocks = torch.zeros(2, device="cuda", dtype=torch.int32)
+    q = torch.zeros(2, 4, 8, device=DEVICE_TYPE, dtype=torch.bfloat16)
+    cache = torch.zeros(1, 16, 1, 8, device=DEVICE_TYPE, dtype=torch.bfloat16)
+    page_table = torch.zeros(1, 1, device=DEVICE_TYPE, dtype=torch.int32)
+    query_positions = torch.tensor([1, 2], device=DEVICE_TYPE, dtype=torch.int32)
+    visible_blocks = torch.zeros(2, device=DEVICE_TYPE, dtype=torch.int32)
 
-    block_indices = torch.empty((2, 512), device="cuda", dtype=torch.int32)
+    block_indices = torch.empty((2, 512), device=DEVICE_TYPE, dtype=torch.int32)
     qsa_indexer_ops.init_gvr2(2)
     qsa_indexer_ops.qsa_select_paged_prefill(
         q,
         cache,
         page_table,
-        torch.tensor([0, 2], device="cuda", dtype=torch.int32),
+        torch.tensor([0, 2], device=DEVICE_TYPE, dtype=torch.int32),
         visible_blocks,
         token_topk=2048,
         compress_ratio=4,
@@ -2207,7 +2218,7 @@ def test_qsa_selection_handles_no_complete_compressed_blocks(workspace_init) -> 
         block_indices=block_indices,
         max_seq_len=64,  # clamps to the page-table capacity
     )
-    selected = torch.empty((2, 2052), device="cuda", dtype=torch.int32)
+    selected = torch.empty((2, 2052), device=DEVICE_TYPE, dtype=torch.int32)
     qsa_indexer_ops.expand_qsa_block_indices(
         block_indices,
         query_positions,
@@ -2251,44 +2262,46 @@ def test_qsa_streaming_compression_and_compressor_state_store_match_reference() 
     raw_keys = (
         torch.stack([key_row(request, position) for request, position in current_pairs])
         .unsqueeze(1)
-        .to(device="cuda", dtype=torch.bfloat16)
+        .to(device=DEVICE_TYPE, dtype=torch.bfloat16)
     )
     raw_positions = (
         torch.stack(
             [position_row(request, position) for request, position in current_pairs]
         )
         .unsqueeze(1)
-        .to(device="cuda")
+        .to(device=DEVICE_TYPE)
     )
     token_to_req = torch.tensor(
         [request for request, _ in current_pairs],
         dtype=torch.int32,
-        device="cuda",
+        device=DEVICE_TYPE,
     )
     logical_positions = torch.tensor(
         [position for _, position in current_pairs],
         dtype=torch.int64,
-        device="cuda",
+        device=DEVICE_TYPE,
     )
-    query_start_loc = torch.tensor([0, 7, 13], dtype=torch.int32, device="cuda")
+    query_start_loc = torch.tensor([0, 7, 13], dtype=torch.int32, device=DEVICE_TYPE)
     compressor_state_block_table = torch.tensor(
-        [[1], [0]], dtype=torch.int32, device="cuda"
+        [[1], [0]], dtype=torch.int32, device=DEVICE_TYPE
     )
     compressor_state_cache = torch.zeros(
-        2, 4, 1, head_dim, dtype=torch.bfloat16, device="cuda"
+        2, 4, 1, head_dim, dtype=torch.bfloat16, device=DEVICE_TYPE
     )
-    rope_cache = torch.zeros(2, 4, 1, 3, dtype=torch.int64, device="cuda")
+    rope_cache = torch.zeros(2, 4, 1, 3, dtype=torch.int64, device=DEVICE_TYPE)
     for request, position, block in ((0, 0, 1), (0, 1, 1), (1, 4, 0)):
         compressor_state_cache[block, position % 4, 0] = key_row(request, position).to(
-            device="cuda", dtype=torch.bfloat16
+            device=DEVICE_TYPE, dtype=torch.bfloat16
         )
-        rope_cache[block, position % 4, 0] = position_row(request, position).to("cuda")
+        rope_cache[block, position % 4, 0] = position_row(request, position).to(
+            DEVICE_TYPE
+        )
 
     compressed_slots = torch.full(
-        (len(current_pairs),), -1, dtype=torch.int64, device="cuda"
+        (len(current_pairs),), -1, dtype=torch.int64, device=DEVICE_TYPE
     )
-    valid_rows = torch.tensor([1, 5, 9], dtype=torch.int64, device="cuda")
-    compressed_slots[valid_rows] = torch.arange(3, device="cuda")
+    valid_rows = torch.tensor([1, 5, 9], dtype=torch.int64, device=DEVICE_TYPE)
+    compressed_slots[valid_rows] = torch.arange(3, device=DEVICE_TYPE)
     pooled, first_positions = qsa_ops.qsa_compress_groups_with_ratio(
         raw_keys,
         raw_positions,
@@ -2328,15 +2341,15 @@ def test_qsa_streaming_compression_and_compressor_state_store_match_reference() 
             ]
         )
         .unsqueeze(1)
-        .to(device="cuda", dtype=torch.bfloat16)
+        .to(device=DEVICE_TYPE, dtype=torch.bfloat16)
     )
     expected_positions = torch.stack(
         [position_row(0, 0), position_row(0, 4), position_row(1, 4)]
-    ).to("cuda")
+    ).to(DEVICE_TYPE)
     expected_scalar_positions = torch.tensor(
         [[0, 0, 0], [4, 4, 4], [4, 4, 4]],
         dtype=torch.int64,
-        device="cuda",
+        device=DEVICE_TYPE,
     )
 
     torch.testing.assert_close(pooled[valid_rows], expected_pooled)
@@ -2349,7 +2362,7 @@ def test_qsa_streaming_compression_and_compressor_state_store_match_reference() 
     compressor_state_slots = torch.tensor(
         [-1, -1, -1, 5, 6, 7, 4, -1, -1, 3, 0, 1, 2],
         dtype=torch.int64,
-        device="cuda",
+        device=DEVICE_TYPE,
     )
     qsa_ops.qsa_store_cache_rows(
         compressor_state_cache, compressor_state_slots, raw_keys
@@ -2359,9 +2372,9 @@ def test_qsa_streaming_compression_and_compressor_state_store_match_reference() 
         for position in positions:
             torch.testing.assert_close(
                 compressor_state_cache[block, position % 4, 0],
-                key_row(request, position).to(device="cuda", dtype=torch.bfloat16),
+                key_row(request, position).to(device=DEVICE_TYPE, dtype=torch.bfloat16),
             )
             torch.testing.assert_close(
                 rope_cache[block, position % 4, 0],
-                position_row(request, position).to("cuda"),
+                position_row(request, position).to(DEVICE_TYPE),
             )
