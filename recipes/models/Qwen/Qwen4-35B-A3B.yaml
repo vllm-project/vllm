@@ -18,6 +18,7 @@ meta:
     810e: bf16
   hardware:
     b300: verified
+    b200: verified
     gb200: verified
     h200: verified
     h100: supported
@@ -235,6 +236,8 @@ guide: |
     to skip the vision encoder for text-only workloads.
   - **Startup speed:** on NVIDIA, `--disable-flashinfer-autotune` speeds up
     startup; remove it for the best prefill speed.
+  - **B200:** the default command keeps the full 1,048,576-token window on
+    one GPU; a 1,038,392-token prompt passed pass-key retrieval.
   - **DGX Spark (GB10):** NVFP4 K/V cache is not supported on SM121; the
     command uses FP8 instead. GPU and CPU share memory, so
     `--gpu-memory-utilization 0.75` leaves room for the host.
