@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import tempfile
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from itertools import count
 from typing import TYPE_CHECKING, Any, Literal
@@ -244,6 +244,30 @@ def as_single_stage(kv_cache_config: KVCacheConfig) -> KVCacheConfig:
             else sum(group.page_size_bytes for group in groups),
             layers=frozenset(name for g in groups for name in g.layer_names),
         ),
+    )
+    return kv_cache_config
+
+
+def as_pipeline_stage(
+    kv_cache_config: KVCacheConfig,
+    global_groups: Sequence[KVCacheGroup],
+    stage_layers: Sequence[Collection[str]],
+    draft_layers: Collection[str] = (),
+) -> KVCacheConfig:
+    """`kv_cache_config`, the config of a pipeline stage's workers, as a stage
+    of the model whose groups are `global_groups` and whose stages hold
+    `stage_layers`, of which `draft_layers` belong to the draft model. A block
+    takes the bytes of its groups' pages."""
+    kv_cache_config.global_kv_cache_groups = tuple(global_groups)
+    kv_cache_config.pipeline_stages = tuple(
+        KVCacheStage(
+            bytes_per_block=sum(
+                group.for_layers(layers).page_size_bytes for group in global_groups
+            ),
+            layers=frozenset(layers),
+            draft_layers=frozenset(layers) & frozenset(draft_layers),
+        )
+        for layers in stage_layers
     )
     return kv_cache_config
 

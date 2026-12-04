@@ -29,12 +29,11 @@ import torch
 import zmq
 
 import vllm.envs as envs
-from vllm.config import ModelConfig, VllmConfig, get_layers_from_vllm_config
+from vllm.config import ModelConfig, VllmConfig
 from vllm.config.utils import hash_config, hash_factors
 from vllm.distributed import (
     get_dcp_group,
     get_pcp_group,
-    get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
@@ -92,7 +91,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.store_service i
 from vllm.distributed.mooncake_store import MooncakeStoreConfig, setup_mooncake_store
 from vllm.distributed.utils import get_default_pp_partition, get_pp_indices
 from vllm.logger import init_logger
-from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import get_ip, make_zmq_socket
@@ -148,17 +146,6 @@ def _store_spec_family(spec: KVCacheSpec) -> Literal["attention", "mamba"] | Non
 
 def _group_layer_specs(group: KVCacheGroup) -> tuple[KVCacheSpec, ...]:
     return tuple(group.kv_cache_specs[name] for name in group.layer_names)
-
-
-def _draft_layer_names(vllm_config: VllmConfig) -> frozenset[str]:
-    """Layers of the speculative decoding draft model."""
-    if vllm_config.speculative_config is None:
-        return frozenset()
-    layers = get_layers_from_vllm_config(
-        vllm_config,
-        AttentionLayerBase,  # type: ignore[type-abstract]
-    )
-    return frozenset(name for name, layer in layers.items() if layer.is_draft_layer)
 
 
 def _decoder_layer_index(layer_name: str) -> int:
@@ -1872,34 +1859,15 @@ class MooncakeStoreWorker:
         self._group_tp_replication_factors = (
             self._compute_group_tp_replication_factors()
         )
-        self.store_tp_size, rank_local_format, store_group_plans = (
-            self._select_store_layout(extra_config)
-        )
-        num_layers = model_config.get_total_num_hidden_layers()
-        stages = [
-            get_pp_indices(num_layers, rank, self.pp_size)
-            for rank in range(self.pp_size)
+        # Keys name each stage's own layers, and a block is reusable only when
+        # every stage stores it.
+        stage_token_dbs = [
+            self._build_stage_token_databases(vllm_config, cache_prefix, pp_rank)
+            for pp_rank in range(self.pp_size)
         ]
-        store_layer_ranges = self._resolve_store_layer_ranges(
-            extra_config, num_layers, stages, store_group_plans
-        )
-        metadata = KeyMetadata(
-            model_name=model_config.model.rstrip("/").split("/")[-1],
-            tp_rank=self.tp_rank,
-            pcp_rank=self.pcp_rank,
-            dcp_rank=self.dcp_rank,
-            layer_range=stages[self.pp_rank],
-            cache_prefix=cache_prefix,
-            store_namespace=(
-                self._store_namespace(rank_local_format) if rank_local_format else ""
-            ),
-        )
-        self.token_dbs = self._build_token_databases(
-            metadata,
-            store_group_plans,
-            store_layer_ranges,
-            _draft_layer_names(vllm_config),
-        )
+        self.store_tp_size, store_layer_ranges, self.token_dbs = stage_token_dbs[
+            self.pp_rank
+        ]
         if store_layer_ranges is not None:
             # Every object costs a Store operation per save, load and lookup.
             logger.info(
@@ -1909,7 +1877,7 @@ class MooncakeStoreWorker:
                 store_layer_ranges,
                 extra_config.get("store_pp_size"),
             )
-        self._init_lookup_key_prefixes()
+        self._init_lookup_key_prefixes([dbs for *_, dbs in stage_token_dbs])
         if envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE:
             self._selective_lease = SelectiveLookupLease(
                 self.store,
@@ -1919,10 +1887,63 @@ class MooncakeStoreWorker:
                 self._record_kv_connector_operation,
             )
 
+    def _build_stage_token_databases(
+        self, vllm_config: VllmConfig, cache_prefix: str, pp_rank: int
+    ) -> tuple[
+        int | None, tuple[tuple[int, int], ...] | None, list[ChunkedTokenDatabase]
+    ]:
+        """Store TP size, Store layer ranges and token databases of the worker
+        of PP stage `pp_rank` with this worker's TP, PCP and DCP ranks."""
+        assert vllm_config.kv_transfer_config is not None
+        extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+        model_config = vllm_config.model_config
+        stage = self._kv_cache_config.pipeline_stages[pp_rank]
+        global_groups = self._kv_cache_config.global_kv_cache_groups
+        groups = [
+            replace(global_groups[group_id], block_size=group.block_size).for_layers(
+                stage.layers
+            )
+            for group_id, group in zip(
+                self._kv_cache_config.prefix_cacheable_group_ids,
+                self._kv_cache_groups,
+                strict=True,
+            )
+        ]
+        store_tp_size, rank_local_format, plans = self._select_store_layout(
+            extra_config, groups, pp_rank
+        )
+        num_layers = model_config.get_total_num_hidden_layers()
+        stages = [
+            get_pp_indices(num_layers, rank, self.pp_size)
+            for rank in range(self.pp_size)
+        ]
+        layer_ranges = self._resolve_store_layer_ranges(
+            extra_config, num_layers, stages, plans, pp_rank
+        )
+        metadata = KeyMetadata(
+            model_name=model_config.model.rstrip("/").split("/")[-1],
+            tp_rank=self.tp_rank,
+            pcp_rank=self.pcp_rank,
+            dcp_rank=self.dcp_rank,
+            layer_range=stages[pp_rank],
+            cache_prefix=cache_prefix,
+            store_namespace=(
+                self._store_namespace(rank_local_format) if rank_local_format else ""
+            ),
+        )
+        token_dbs = self._build_token_databases(
+            metadata, groups, store_tp_size, plans, layer_ranges, stage.draft_layers
+        )
+        return store_tp_size, layer_ranges, token_dbs
+
     def _select_store_layout(
-        self, extra_config: dict[str, Any]
+        self,
+        extra_config: dict[str, Any],
+        groups: Sequence[KVCacheGroup],
+        pp_rank: int,
     ) -> tuple[int | None, str, tuple[_StoreGroupPlan | None, ...] | None]:
-        """Select compatible Store layouts for every KV-cache group."""
+        """Select compatible Store layouts for every KV-cache group of PP stage
+        `pp_rank`, whose groups are `groups`."""
         lcm_store_tp_enabled = extra_config.get("enable_store_tp_lcm") is True
         store_tp_requested = (
             lcm_store_tp_enabled or extra_config.get("store_tp_size") is not None
@@ -1933,7 +1954,7 @@ class MooncakeStoreWorker:
 
         requested_store_tp_size = resolve_store_tp_size(extra_config)
         store_chunk_requested = extra_config.get("store_chunk_size") is not None
-        hybrid_store_requested = len(self._kv_cache_groups) > 1
+        hybrid_store_requested = len(groups) > 1
         prefix_match_unit = self.cache_config.prefix_match_unit
         if (
             hybrid_store_requested
@@ -1981,11 +2002,7 @@ class MooncakeStoreWorker:
             assert requested_store_tp_size is not None
             assert store_layout_cls is not None
             for group_index, (group, replication_factor) in enumerate(
-                zip(
-                    self._kv_cache_groups,
-                    self._group_tp_replication_factors,
-                    strict=True,
-                )
+                zip(groups, self._group_tp_replication_factors, strict=True)
             ):
                 if not group.prefix_cacheable:
                     plans.append(None)
@@ -2019,14 +2036,15 @@ class MooncakeStoreWorker:
             if lcm_store_tp_enabled
             else extra_config.get("store_tp_size")
         )
-        logger.warning(
-            "Store TP configuration %r with KV layout %s falls back because %s; "
-            "using Store format %s",
-            requested_topology,
-            cache_layout,
-            fallback_reason,
-            rank_local_format,
-        )
+        if pp_rank == self.pp_rank:
+            logger.warning(
+                "Store TP configuration %r with KV layout %s falls back because "
+                "%s; using Store format %s",
+                requested_topology,
+                cache_layout,
+                fallback_reason,
+                rank_local_format,
+            )
         return None, rank_local_format, None
 
     @staticmethod
@@ -2044,14 +2062,14 @@ class MooncakeStoreWorker:
         )
 
     def _store_tp_range_namespace(
-        self, plan: _StoreGroupPlan, specs: Sequence[KVCacheSpec]
+        self, store_tp_size: int, plan: _StoreGroupPlan, specs: Sequence[KVCacheSpec]
     ) -> str:
         """Namespace of Store TP keys that name a layer range. It fingerprints
         the specs of the layers the range's object holds."""
         assert plan.store_chunk_size is not None
         return self._store_namespace(
             plan.layout_cls.store_format,
-            store_tp_size=self.store_tp_size,
+            store_tp_size=store_tp_size,
             schema=AttentionStoreLayout.schema_fingerprint(
                 cast(tuple[AttentionSpec, ...], tuple(specs)),
                 plan.logical_tp_size,
@@ -2066,8 +2084,9 @@ class MooncakeStoreWorker:
         num_layers: int,
         stages: Sequence[tuple[int, int]],
         plans: tuple[_StoreGroupPlan | None, ...] | None,
+        pp_rank: int,
     ) -> tuple[tuple[int, int], ...] | None:
-        """Layer ranges this PP stage stores as separate objects: those of
+        """Layer ranges PP stage `pp_rank` stores as separate objects: those of
         `store_pp_size`, by default the stage's own layers. None when the
         Store layout keeps one object per group, keyed by the stage's layers.
         """
@@ -2093,7 +2112,7 @@ class MooncakeStoreWorker:
         ):
             fallback_reason = "the Store TP layout has layers with different specs"
         if fallback_reason is not None:
-            if store_pp_size is not None:
+            if store_pp_size is not None and pp_rank == self.pp_rank:
                 logger.warning(
                     "Mooncake store ignores store_pp_size=%s because %s",
                     store_pp_size,
@@ -2108,7 +2127,7 @@ class MooncakeStoreWorker:
                 f"{boundaries} of store_pp_size={store_pp_size!r}; align "
                 "VLLM_PP_LAYER_PARTITION or store_pp_size"
             )
-        start, end = stages[self.pp_rank]
+        start, end = stages[pp_rank]
         return tuple(
             layer_range
             for layer_range in itertools.pairwise(boundaries)
@@ -2118,13 +2137,15 @@ class MooncakeStoreWorker:
     def _build_token_databases(
         self,
         metadata: KeyMetadata,
+        groups: Sequence[KVCacheGroup],
+        store_tp_size: int | None,
         plans: tuple[_StoreGroupPlan | None, ...] | None,
         layer_ranges: tuple[tuple[int, int], ...] | None = None,
         draft_layers: frozenset[str] = frozenset(),
     ) -> list[ChunkedTokenDatabase]:
-        """Construct token databases and their Store layouts."""
+        """Construct token databases and their Store layouts for `groups`."""
         token_dbs: list[ChunkedTokenDatabase] = []
-        for group_idx, group in enumerate(self._kv_cache_groups):
+        for group_idx, group in enumerate(groups):
             hash_block_size = (
                 self.hash_block_size if group.prefix_cacheable else group.block_size
             )
@@ -2158,11 +2179,11 @@ class MooncakeStoreWorker:
                     )
                 )
                 continue
-            assert self.store_tp_size is not None
+            assert store_tp_size is not None
             if layer_ranges is None:
                 group_namespace = self._store_namespace(
                     plan.layout_cls.store_format,
-                    store_tp_size=self.store_tp_size,
+                    store_tp_size=store_tp_size,
                     schema=plan.schema_fingerprint,
                 )
             else:
@@ -2170,7 +2191,7 @@ class MooncakeStoreWorker:
                 # layer, which every range shares at every PP size. Each
                 # range's keys use the schema of the layers they hold.
                 group_namespace = self._store_tp_range_namespace(
-                    plan, plan.layer_specs[:1]
+                    store_tp_size, plan, plan.layer_specs[:1]
                 )
             group_metadata = dataclasses.replace(
                 metadata,
@@ -2194,7 +2215,9 @@ class MooncakeStoreWorker:
                         group,
                         layer_ranges,
                         draft_layers,
-                        functools.partial(self._store_tp_range_namespace, plan),
+                        functools.partial(
+                            self._store_tp_range_namespace, store_tp_size, plan
+                        ),
                     ),
                 )
             else:
@@ -2310,7 +2333,12 @@ class MooncakeStoreWorker:
             for group_id in self._kv_cache_config.prefix_cacheable_group_ids
         )
 
-    def _init_lookup_key_prefixes(self) -> None:
+    def _init_lookup_key_prefixes(
+        self, stage_token_dbs: Sequence[Sequence[ChunkedTokenDatabase]]
+    ) -> None:
+        """Key prefixes of a block in every PP stage, given each stage's token
+        databases."""
+
         def rank_namespaces(factor: int) -> tuple[tuple[int, int, int], ...]:
             if self.dcp_size > 1:
                 # DCP is a TP subdivision: dcp_rank == tp_rank % dcp_size.
@@ -2326,23 +2354,15 @@ class MooncakeStoreWorker:
             )
 
         self._lookup_key_prefixes = tuple(
-            db.store_layout.lookup_key_prefixes(
-                rank_namespaces(self._group_tp_replication_factors[g_idx])
+            tuple(
+                prefix
+                for token_dbs in stage_token_dbs
+                for prefix in token_dbs[g_idx].store_layout.lookup_key_prefixes(
+                    rank_namespaces(factor)
+                )
             )
-            for g_idx, db in enumerate(self.token_dbs)
+            for g_idx, factor in enumerate(self._group_tp_replication_factors)
         )
-        if self.pp_size > 1:
-            # Each stage's schema describes its own layers, not the whole model.
-            stage_prefixes: list[tuple[tuple[str, ...], ...]] = [()] * self.pp_size
-            torch.distributed.all_gather_object(
-                stage_prefixes,
-                self._lookup_key_prefixes,
-                group=get_pp_group().cpu_group,
-            )
-            self._lookup_key_prefixes = tuple(
-                tuple(prefix for stage in stage_prefixes for prefix in stage[g_idx])
-                for g_idx in range(len(self.token_dbs))
-            )
 
     def register_kv_caches(
         self,

@@ -820,6 +820,8 @@ class KVCacheStage:
     stage: the size the engine core plans that worker's `num_blocks` with."""
     layers: frozenset[str]
     """The stage's layers."""
+    draft_layers: frozenset[str] = frozenset()
+    """The stage's layers that belong to the speculative decoding draft model."""
 
 
 @dataclass

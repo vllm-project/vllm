@@ -1316,6 +1316,12 @@ def _combine_kv_cache_configs(
             group.for_layers(layers) for group in global_kv_cache_groups
         ]
         stages.setdefault(layers, config)
+    draft_layers = {
+        name
+        for worker_layers in layer_configs
+        for name, layer_config in worker_layers.items()
+        if layer_config.is_draft
+    }
     parallel_config = vllm_config.parallel_config
     return replace(
         kv_cache_configs[0],
@@ -1333,6 +1339,7 @@ def _combine_kv_cache_configs(
                     builder, vllm_config, config.kv_cache_groups
                 ),
                 layers=layers,
+                draft_layers=layers & draft_layers,
             )
             for layers, config in stages.items()
         ),

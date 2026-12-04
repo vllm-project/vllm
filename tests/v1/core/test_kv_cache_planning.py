@@ -775,7 +775,8 @@ def test_kv_cache_group_for_layers():
 
 def test_pipeline_stages_describe_every_stage():
     """Every worker learns each PP stage's block size in bytes, draft layers on
-    the last stage included."""
+    the last stage included, and which of its layers belong to the draft
+    model."""
     layer = new_kv_cache_layer()
     stage0 = {"layer0": layer, "layer1": layer}
     stage1 = {
@@ -796,6 +797,7 @@ def test_pipeline_stages_describe_every_stage():
 
     page = kv_cache_planning._get_layer_block_stride(layer.spec)
     assert [stage.bytes_per_block for stage in stages] == [2 * page, 3 * page]
+    assert [stage.draft_layers for stage in stages] == [set(), {"draft.layer0"}]
 
 
 def test_workers_share_the_whole_model_stages():

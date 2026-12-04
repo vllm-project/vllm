@@ -28,7 +28,11 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     mamba_layer,
     sliding_window_layer,
 )
-from tests.v1.kv_connector.unit.utils import as_single_stage, create_model_runner_output
+from tests.v1.kv_connector.unit.utils import (
+    as_pipeline_stage,
+    as_single_stage,
+    create_model_runner_output,
+)
 from vllm.distributed import mooncake_store
 from vllm.distributed.kv_events import KVEventAggregator
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
@@ -491,6 +495,21 @@ def _make_kv_cache_config(
         prefix_cache_retention_interval=prefix_cache_retention_interval,
     )
     return as_single_stage(kv_cache_config)
+
+
+def _make_pp2_kv_cache_config(pp_rank: int) -> KVCacheConfig:
+    """Config of PP stage `pp_rank` of a two-layer model with one layer per
+    stage."""
+    spec = AttentionSpec(block_size=16, num_kv_heads=4, head_size=64, dtype=None)
+    group = make_kv_cache_group(["layer0", "layer1"], spec)
+    stage_layers = [{"layer0"}, {"layer1"}]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=10,
+        kv_cache_tensors=[],
+        kv_cache_groups=[group.for_layers(stage_layers[pp_rank])],
+        prefix_cache_retention_interval=0,
+    )
+    return as_pipeline_stage(kv_cache_config, [group], stage_layers)
 
 
 def _make_hybrid_gdn_kv_cache_config(
@@ -3506,12 +3525,6 @@ def test_store_tp_opt_in_isolates_different_pp_sizes(tmp_path, monkeypatch):
     store.setup.return_value = 0
     _install_fake_mooncake(monkeypatch, store)
     _patch_worker_runtime(monkeypatch, tp_size=2)
-    monkeypatch.setattr(worker, "get_pp_group", MagicMock())
-
-    def gather_prefixes(output, local, **kwargs):
-        output[:] = [local] * len(output)
-
-    monkeypatch.setattr(torch.distributed, "all_gather_object", gather_prefixes)
     monkeypatch.setattr(_FakeModelConfig, "get_total_num_kv_heads", lambda _self: 8)
     monkeypatch.setenv(
         "MOONCAKE_CONFIG_PATH",
@@ -3532,7 +3545,11 @@ def test_store_tp_opt_in_isolates_different_pp_sizes(tmp_path, monkeypatch):
                 extra_config={"store_tp_size": 4},
                 pipeline_parallel_size=pp_size,
             ),
-            _make_kv_cache_config(num_kv_heads=4),
+            (
+                _make_kv_cache_config(num_kv_heads=4)
+                if pp_size == 1
+                else _make_pp2_kv_cache_config(0)
+            ),
         )
         layout = w.token_dbs[0].store_layout
         keys.append(layout.key_for(layout.local_shard_ids[0], BlockHash(b"h")))
@@ -3549,12 +3566,6 @@ def test_pp_stages_write_distinct_keys_with_pcp(tmp_path, monkeypatch):
     store.setup.return_value = 0
     _install_fake_mooncake(monkeypatch, store)
     _patch_worker_runtime(monkeypatch, tp_size=2, pcp_size=2)
-    monkeypatch.setattr(worker, "get_pp_group", MagicMock())
-
-    def gather_prefixes(output, local, **kwargs):
-        output[:] = [local] * len(output)
-
-    monkeypatch.setattr(torch.distributed, "all_gather_object", gather_prefixes)
     monkeypatch.setattr(_FakeModelConfig, "get_total_num_kv_heads", lambda _self: 8)
     monkeypatch.setenv(
         "MOONCAKE_CONFIG_PATH",
@@ -3574,7 +3585,7 @@ def test_pp_stages_write_distinct_keys_with_pcp(tmp_path, monkeypatch):
             _make_vllm_config(
                 rank=rank, pipeline_parallel_size=2, tensor_parallel_size=2
             ),
-            _make_kv_cache_config(num_kv_heads=4),
+            _make_pp2_kv_cache_config(rank // 4),
         )
         layout = w.token_dbs[0].store_layout
         keys.append(layout.key_for(layout.local_shard_ids[0], BlockHash(b"h")))
@@ -3587,22 +3598,12 @@ _PP_ATTENTION = AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype
 
 
 @pytest.fixture
-def pp_stage_layouts(tmp_path, monkeypatch):
-    """Build the Store layouts of one PP stage. Stages of several instances
-    are built in one process: each sees its own lookup prefixes as every
-    stage's."""
+def pp_stage_worker(tmp_path, monkeypatch):
+    """Build the worker of one PP stage."""
     store = MagicMock()
     store.setup.return_value = 0
     _install_fake_mooncake(monkeypatch, store)
     _patch_worker_runtime(monkeypatch)
-    monkeypatch.setattr(worker, "get_pp_group", MagicMock())
-    monkeypatch.setattr(
-        torch.distributed,
-        "all_gather_object",
-        lambda output, local, **_: output.__setitem__(
-            slice(None), [local] * len(output)
-        ),
-    )
     monkeypatch.setattr(_FakeModelConfig, "get_total_num_kv_heads", lambda _self: 8)
     monkeypatch.setenv(
         "MOONCAKE_CONFIG_PATH",
@@ -3625,37 +3626,46 @@ def pp_stage_layouts(tmp_path, monkeypatch):
         draft_layers: tuple[str, ...] = (),
         **config,
     ):
-        """One attention group holds the stage's layers. The draft model's
+        """One attention group holds the model's layers. The draft model's
         layers run on the last stage, in that group."""
         monkeypatch.setattr(
             _FakeModelConfig, "get_total_num_hidden_layers", lambda _: num_layers
         )
-        monkeypatch.setattr(
-            worker, "_draft_layer_names", lambda _: frozenset(draft_layers)
-        )
-        stage = range(*worker.get_pp_indices(num_layers, rank, pp_size))
-        stage_groups = [
-            make_kv_cache_group(
-                [f"model.layers.{i}.self_attn.attn" for i in stage], _PP_ATTENTION
-            )
+        stage_layers = [
+            [
+                f"model.layers.{i}.self_attn.attn"
+                for i in range(*worker.get_pp_indices(num_layers, stage, pp_size))
+            ]
+            for stage in range(pp_size)
         ]
-        if rank == pp_size - 1:
-            for name in draft_layers:
-                stage_groups[0].kv_cache_specs[name] = _PP_ATTENTION
-        w = worker.MooncakeStoreWorker(
+        stage_layers[-1].extend(draft_layers)
+        group = make_kv_cache_group(
+            [name for layers in stage_layers for name in layers], _PP_ATTENTION
+        )
+        kv_cache_config = KVCacheConfig(
+            num_blocks=10,
+            kv_cache_tensors=[],
+            kv_cache_groups=[group.for_layers(stage_layers[rank])],
+        )
+        return worker.MooncakeStoreWorker(
             _make_vllm_config(
                 rank=rank,
                 pipeline_parallel_size=pp_size,
                 extra_config=extra_config,
                 **config,
             ),
-            KVCacheConfig(
-                num_blocks=10, kv_cache_tensors=[], kv_cache_groups=stage_groups
-            ),
+            as_pipeline_stage(kv_cache_config, [group], stage_layers, draft_layers),
         )
-        return [db.store_layout for db in w.token_dbs]
 
     return build
+
+
+@pytest.fixture
+def pp_stage_layouts(pp_stage_worker):
+    """Build the Store layouts of one PP stage."""
+    return lambda *args, **kwargs: [
+        db.store_layout for db in pp_stage_worker(*args, **kwargs).token_dbs
+    ]
 
 
 def _layout_keys(layout) -> list[str]:
@@ -3758,6 +3768,23 @@ def test_store_pp_size_stores_draft_model_layers_with_the_last_range(
         assert set(without_draft[first_range:]).isdisjoint(with_draft[first_range:])
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("store_config", [{}, {"store_tp_size": 2}])
+def test_every_pp_stage_looks_up_the_last_stage_with_its_draft_layers(
+    pp_stage_worker, store_config
+):
+    """Every PP stage looks a block up under the keys of every stage's layer
+    ranges, as a PP=1 instance does, also when the last stage stores several
+    ranges and the draft model's layers with the last one."""
+    config = {"store_pp_size": 4, **store_config}
+    draft = tuple(f"draft_model.model.layers.{i}.self_attn.attn" for i in range(2))
+
+    pp1 = pp_stage_worker(1, 0, config, num_layers=4, draft_layers=draft)
+    for rank in (0, 1):
+        stage = pp_stage_worker(2, rank, config, num_layers=4, draft_layers=draft)
+        assert stage._lookup_key_prefixes == pp1._lookup_key_prefixes
+
+
 @pytest.mark.parametrize("tp_size", [2, 4])
 @pytest.mark.parametrize("missing_group", [None, 0, 1])
 def test_hybrid_lookup_uses_each_pp_stage_schema(
@@ -3781,38 +3808,48 @@ def test_hybrid_lookup_uses_each_pp_stage_schema(
         ),
     )
 
-    stages = []
-    # Build both stage-local schemas before simulating the startup collective.
-    with patch.object(worker.MooncakeStoreWorker, "_init_lookup_key_prefixes"):
-        for pp_rank, layer_counts in enumerate(((2, 1), (1, 2))):
-            kv_config = _make_hybrid_gdn_kv_cache_config(tp_size)
-            kv_config.kv_cache_groups = [
+    kv_config = _make_hybrid_gdn_kv_cache_config(tp_size)
+    # Layers of each group on each stage.
+    layer_counts = ((2, 1), (1, 2))
+    groups = [
+        replace(
+            group,
+            kv_cache_specs=dict.fromkeys(
+                (
+                    f"pp{pp_rank}_g{g}_l{i}"
+                    for pp_rank, counts in enumerate(layer_counts)
+                    for i in range(counts[g])
+                ),
+                replace(next(iter(group.kv_cache_specs.values())), block_size=16),
+            ),
+            block_size=16,
+        )
+        for g, group in enumerate(kv_config.kv_cache_groups)
+    ]
+    stage_layers = [
+        {name for group in groups for name in group.layer_names if pp in name}
+        for pp in ("pp0_", "pp1_")
+    ]
+    stages = [
+        worker.MooncakeStoreWorker(
+            _make_vllm_config(
+                extra_config={"store_tp_size": 4},
+                rank=pp_rank * tp_size,
+                pipeline_parallel_size=2,
+                tensor_parallel_size=tp_size,
+                prefix_match_unit=16,
+            ),
+            as_pipeline_stage(
                 replace(
-                    group,
-                    kv_cache_specs=dict.fromkeys(
-                        (f"pp{pp_rank}_g{g}_l{i}" for i in range(count)),
-                        replace(
-                            next(iter(group.kv_cache_specs.values())), block_size=16
-                        ),
-                    ),
-                    block_size=16,
-                )
-                for g, (group, count) in enumerate(
-                    zip(kv_config.kv_cache_groups, layer_counts, strict=True)
-                )
-            ]
-            stages.append(
-                worker.MooncakeStoreWorker(
-                    _make_vllm_config(
-                        extra_config={"store_tp_size": 4},
-                        rank=pp_rank * tp_size,
-                        pipeline_parallel_size=2,
-                        tensor_parallel_size=tp_size,
-                        prefix_match_unit=16,
-                    ),
-                    as_single_stage(kv_config),
-                )
-            )
+                    kv_config,
+                    kv_cache_groups=[g.for_layers(layers) for g in groups],
+                ),
+                groups,
+                stage_layers,
+            ),
+        )
+        for pp_rank, layers in enumerate(stage_layers)
+    ]
 
     stage_prefixes = [
         tuple(
@@ -3841,25 +3878,15 @@ def test_hybrid_lookup_uses_each_pp_stage_schema(
                 )
             )
     store.batch_is_exist.side_effect = lambda keys: [int(k in present) for k in keys]
-    pp_group = SimpleNamespace(cpu_group=object())
-    monkeypatch.setattr(worker, "get_pp_group", lambda: pp_group)
-
-    def gather_prefixes(output, local, *, group):
-        assert group is pp_group.cpu_group
-        output[:] = stage_prefixes
 
     for stage in stages:
-        gather = MagicMock(side_effect=gather_prefixes)
-        monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
-        stage._init_lookup_key_prefixes()
-        assert _lookup(stage, 33, hashes).hit_length == (
-            32 if missing_group is None else 0
-        )
-        gather.assert_called_once()
-        assert gather.call_args.args[1] == stage_prefixes[stage.pp_rank]
+        # Each worker derives the other stage's keys from the whole model.
         assert stage._lookup_key_prefixes == tuple(
             tuple(prefix for groups in stage_prefixes for prefix in groups[g])
             for g in range(2)
+        )
+        assert _lookup(stage, 33, hashes).hit_length == (
+            32 if missing_group is None else 0
         )
 
 
@@ -4804,7 +4831,7 @@ def _refresh_group_tp_replication_factors(
     worker._group_tp_replication_factors = (
         worker._compute_group_tp_replication_factors()
     )
-    worker._init_lookup_key_prefixes()
+    worker._init_lookup_key_prefixes([worker.token_dbs])
 
 
 def _make_bare_worker(
@@ -5084,7 +5111,7 @@ def test_lookup_key_prefixes_cover_store_tp_shards():
             ),
         )
     ]
-    worker._init_lookup_key_prefixes()
+    worker._init_lookup_key_prefixes([worker.token_dbs])
 
     assert worker._lookup_key_prefixes[0] == (
         *(_tp_shared_prefix(tp_rank) for tp_rank in range(4)),
@@ -5994,10 +6021,13 @@ def test_register_kv_caches_uses_transfer_group_memory_domain(extra_config):
         worker._compute_group_tp_replication_factors()
     )
     worker.store_tp_size, store_format, plans = worker._select_store_layout(
-        extra_config
+        extra_config, worker._kv_cache_groups, worker.pp_rank
     )
     worker.token_dbs = worker._build_token_databases(
-        KeyMetadata("test-model", 0, 0, 0, (0, 2)), plans
+        KeyMetadata("test-model", 0, 0, 0, (0, 2)),
+        worker._kv_cache_groups,
+        worker.store_tp_size,
+        plans,
     )
     assert worker.store_tp_size is None
     assert isinstance(worker.token_dbs[0].store_layout, RankLocalStoreLayout)
