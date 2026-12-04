@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import copy
 import functools
 from dataclasses import dataclass
 from typing import Any, ClassVar, cast
@@ -19,6 +20,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.layers.rocm_paged_mxfp4_indexer import (
     RocmSparseAttnIndexer,
@@ -716,6 +718,23 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
     backend_cls = DeepseekV41ROCMAiterMLASparseBackend
     swa_backend_cls = DeepseekV41ROCMAiterSparseSWABackend
 
+    @classmethod
+    def _wo_a_quant_config(
+        cls, quant_config: QuantizationConfig | None
+    ) -> QuantizationConfig | None:
+        # CDNA3's einsum path dequantizes the MXFP8 wo_a itself.
+        from vllm.platforms.rocm import get_cdna_version
+
+        if (
+            quant_config is None
+            or quant_config.online_quantization_config is None
+            or get_cdna_version() != 3
+        ):
+            return quant_config
+        narrowed = copy.copy(quant_config)
+        narrowed.online_quantization_config = None
+        return narrowed
+
     def _indexer_cls(
         self, k_cache: DeepseekV4IndexerCache | None
     ) -> type[DeepseekV4Indexer]:
@@ -728,6 +747,14 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
     def __init__(self, *args, **kwargs):
         vllm_config = args[0] if args else kwargs["vllm_config"]
         super().__init__(*args, **kwargs)
+        # Only CDNA3 keeps wo_a on the checkpoint's method; the other wo_a paths
+        # read its MXFP8 block scales.
+        if getattr(self.wo_a.quant_method, "requantization_source", None) is not None:
+            raise ValueError(
+                f"Online quantization of {self.wo_a.prefix} is only supported on "
+                "CDNA3; it is slower on CDNA4 and untested on other GPUs. "
+                "Drop --quantization-config."
+            )
         # CUDA executes WO_A with a quantized grouped-BMM kernel.  ROCm's
         # correctness path below dequantizes WO_A once and uses torch.einsum,
         # so retain the ordinary MXFP8 linear kernel for post-load processing
