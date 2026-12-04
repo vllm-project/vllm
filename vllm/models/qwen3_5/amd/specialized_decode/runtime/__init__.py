@@ -113,11 +113,8 @@ def unsupported(vllm_config) -> list[str]:
         (vllm_config.speculative_config is not None, "speculative decoding"),
         # the GDN phase reads and writes one state slot a request in place
         (
-            cc.mamba_cache_mode != "none",
-            (
-                f"GDN prefix caching (mamba_cache_mode {cc.mamba_cache_mode!r}; "
-                "pass --no-enable-prefix-caching)"
-            ),
+            cc.enable_prefix_caching,
+            "GDN prefix caching (pass --no-enable-prefix-caching)",
         ),
         (
             MambaStateDtypeCalculator.gated_delta_net_state_dtype(
@@ -129,6 +126,8 @@ def unsupported(vllm_config) -> list[str]:
                 "recurrent state (mamba cache dtype)"
             ),
         ),
+        # the GDN phase keeps the recurrent state, not ReplaySSM's input rings
+        (cc.use_replayssm, "ReplaySSM (--use-replayssm)"),
         # the MoE phase runs the shared expert as routed expert 512
         (
             not envs.VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS,
@@ -159,6 +158,8 @@ def unsupported(vllm_config) -> list[str]:
         reasons.append(f"GDN output gate {gate!r} (silu only)")
     if getattr(text, "layer_scale", False):
         reasons.append("layer scales")
+    if getattr(text, "linear_allow_neg_eigval", False):
+        reasons.append("GDN negative eigenvalues (a scaled beta)")
     layers = getattr(text, "num_hidden_layers", 0)
     if layers > L.MAX_LAYERS:
         reasons.append(f"{layers} decoder layers (at most {L.MAX_LAYERS})")
