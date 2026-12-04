@@ -18,7 +18,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
-from vllm.utils.math_utils import cdiv, next_power_of_2
+from vllm.utils.math_utils import cdiv, next_power_of_2, round_up
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -56,9 +56,131 @@ logger = init_logger(__name__)
 
 # constants
 MIN_LAUNCH_GRID_SIZE_2D = 128  # Minimum launch grid size of 2D kernel
-# gfx1201 pure-decode batches with a 16-bit KV cache switch to 2D from this grid.
-GFX1201_DECODE_MIN_LAUNCH_GRID_SIZE_2D = 64
 NUM_PAR_SOFTMAX_SEGMENTS = 16  # Number of parallel tiled softmax segments
+
+
+@dataclass(frozen=True)
+class SplitKVConfig:
+    """Split-KV (3D) tuning for batches with one query token per request.
+
+    Attributes:
+        max_programs_3d: Split-KV while requests x KV heads <= max_programs_3d.
+        target_programs: Segments are the smallest power of two with requests x
+            KV heads x segments >= this. None keeps
+            NUM_PAR_SOFTMAX_SEGMENTS - vllm's default.
+        min_window: "swa_decode" only: shorter sliding windows keep
+            ``NUM_PAR_SOFTMAX_SEGMENTS``.
+
+    """
+
+    max_programs_3d: int = MIN_LAUNCH_GRID_SIZE_2D
+    target_programs: int | None = None
+    min_window: int = 0
+
+    def segments(self, num_reqs: int, num_kv_heads: int) -> int:
+        if self.target_programs is None:
+            return NUM_PAR_SOFTMAX_SEGMENTS
+        return next_power_of_2(cdiv(self.target_programs, num_reqs * num_kv_heads))
+
+
+# Split-KV tuning per architecture:
+#     KV cache -> padded head size -> {"decode": config, "swa_decode": config}
+# KV cache is "16bit" (bf16/fp16) or "fp8" (fp8 per-tensor). The query dtype
+# follows from it: an fp8 KV cache gets an fp8 query on gfx1201, while gfx1100
+# keeps a 16-bit query. Sliding-window layers use "swa_decode" if present, else
+# "decode". Head size None covers the head sizes not listed; anything else keeps
+# vLLM's default.
+_SplitKVTable = dict[str, dict[int | None, dict[str, SplitKVConfig]]]
+
+_GFX1201_SPLIT_KV: _SplitKVTable = {
+    "16bit": {
+        64: {
+            "decode": SplitKVConfig(max_programs_3d=64, target_programs=128),
+            "swa_decode": SplitKVConfig(
+                max_programs_3d=64, target_programs=128, min_window=2048
+            ),
+        },
+        128: {
+            "decode": SplitKVConfig(max_programs_3d=64, target_programs=128),
+            "swa_decode": SplitKVConfig(
+                max_programs_3d=64, target_programs=128, min_window=2048
+            ),
+        },
+        256: {
+            "decode": SplitKVConfig(max_programs_3d=64, target_programs=128),
+            "swa_decode": SplitKVConfig(
+                max_programs_3d=64, target_programs=128, min_window=2048
+            ),
+        },
+        # Placeholder until tuned.
+        512: {"decode": SplitKVConfig(max_programs_3d=64)},
+        None: {"decode": SplitKVConfig(max_programs_3d=64)},
+    },
+    # Not tuned yet.
+    "fp8": {},
+}
+_GFX1100_SPLIT_KV: _SplitKVTable = {
+    "16bit": {
+        64: {
+            "decode": SplitKVConfig(target_programs=512),
+            "swa_decode": SplitKVConfig(
+                max_programs_3d=31, target_programs=4096, min_window=512
+            ),
+        },
+        128: {
+            "decode": SplitKVConfig(target_programs=128),
+            "swa_decode": SplitKVConfig(target_programs=1024, min_window=512),
+        },
+        256: {
+            "decode": SplitKVConfig(target_programs=128),
+            "swa_decode": SplitKVConfig(target_programs=1024, min_window=512),
+        },
+        512: {
+            "decode": SplitKVConfig(target_programs=64),
+            "swa_decode": SplitKVConfig(
+                max_programs_3d=7, target_programs=512, min_window=512
+            ),
+        },
+    },
+    # Not tuned yet.
+    "fp8": {},
+}
+
+
+def get_split_kv_config(
+    head_size: int,
+    kv_cache_dtype: torch.dtype,
+    kv_quant_mode: KVQuantMode,
+    sliding_window: int,
+) -> SplitKVConfig | None:
+    """Decode split-KV tuning for an attention layer on RDNA (gfx1201, gfx1100),
+    or ``None`` for vLLM's default."""
+    if not current_platform.is_rocm() or envs.VLLM_BATCH_INVARIANT:
+        return None
+    if kv_quant_mode == KVQuantMode.FP8_PER_TENSOR:
+        kv_cache = "fp8"
+    elif kv_quant_mode == KVQuantMode.NONE and kv_cache_dtype.itemsize == 2:
+        kv_cache = "16bit"
+    else:
+        return None
+    from vllm.platforms.rocm import on_gfx1100, on_gfx1201
+
+    if on_gfx1201():
+        table = _GFX1201_SPLIT_KV
+    elif on_gfx1100() and not envs.VLLM_TRITON_USE_TD:
+        table = _GFX1100_SPLIT_KV
+    else:
+        return None
+    by_head_size = table[kv_cache]
+    entry = by_head_size.get(head_size, by_head_size.get(None))
+    if entry is None:
+        return None
+    if sliding_window == 0 or "swa_decode" not in entry:
+        return entry["decode"]
+    config = entry["swa_decode"]
+    if sliding_window < config.min_window:
+        return replace(config, target_programs=None)
+    return config
 
 
 @dataclass
@@ -99,8 +221,6 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
     # Step-dependent fields reference persistent input buffers directly.
     supports_draft_decode_metadata_update = True
-    # Whether to half the 2d/3d threshold for pure decode batches on gfx1201 (RDNA4)
-    gfx1201_decode_threshold: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -140,19 +260,14 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         self.seq_threshold_3D = self._snap_to_CG_capture_size(
             MIN_LAUNCH_GRID_SIZE_2D // self.num_heads_kv
         )
-        # Half 2d/3d threshold for pure decode batches on gfx1201 (RDNA4)
+        # Tuned split-KV for pure-decode batches: threshold and segment counts.
+        self.split_kv = self._split_kv_config(kv_cache_spec)
         self.seq_threshold_3D_decode = self.seq_threshold_3D
-        if (
-            self.gfx1201_decode_threshold
-            and current_platform.is_rocm()
-            and get_dtype_size(kv_cache_spec.dtype) == 2
-        ):
-            from vllm.platforms.rocm import on_gfx1201
-
-            if on_gfx1201():
-                self.seq_threshold_3D_decode = self._snap_to_CG_capture_size(
-                    max(1, GFX1201_DECODE_MIN_LAUNCH_GRID_SIZE_2D // self.num_heads_kv)
-                )
+        if self.split_kv is not None:
+            threshold = self.split_kv.max_programs_3d // self.num_heads_kv
+            self.seq_threshold_3D_decode = (
+                self._snap_to_CG_capture_size(threshold) if threshold > 0 else 0
+            )
 
         self.num_par_softmax_segments = NUM_PAR_SOFTMAX_SEGMENTS
         # On SM120, batches whose 16-segment decode grid under-fills the SMs use
@@ -184,6 +299,27 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             self.seq_threshold_3D, vllm_config.scheduler_config.max_num_seqs
         )
         max_num_tokens_3d = max_num_seqs_3d * max_query_len_3d
+        # Rows multi-token batches use (vLLM's split-KV).
+        self.max_num_tokens_3d = max_num_tokens_3d
+        if self.split_kv is not None:
+            # Decode batches up to the decode threshold, at their segment counts.
+            max_decode_seqs = min(
+                self.seq_threshold_3D_decode, vllm_config.scheduler_config.max_num_seqs
+            )
+            decode_slots = max(
+                (
+                    n * self.split_kv.segments(n, self.num_heads_kv)
+                    for n in range(1, max_decode_seqs + 1)
+                ),
+                default=0,
+            )
+            # Whole rows at the largest segment count (one request), so every
+            # segment count views the scratch exactly.
+            max_segments = self.split_kv.segments(1, self.num_heads_kv)
+            max_num_tokens_3d = round_up(
+                max(max_num_tokens_3d, cdiv(decode_slots, NUM_PAR_SOFTMAX_SEGMENTS)),
+                max(1, max_segments // NUM_PAR_SOFTMAX_SEGMENTS),
+            )
         if self.max_seqs_64_segments > 0:
             self.num_par_softmax_segments = 64
             # build() reuses this scratch at 16 segments with proportionally more rows.
@@ -226,6 +362,14 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                 device=device,
             )
 
+    def _split_kv_config(self, kv_cache_spec: AttentionSpec) -> SplitKVConfig | None:
+        return get_split_kv_config(
+            next_power_of_2(self.headdim),
+            kv_cache_spec.dtype,
+            kv_cache_spec.kv_quant_mode,
+            getattr(kv_cache_spec, "sliding_window", None) or 0,
+        )
+
     def _snap_to_CG_capture_size(self, threshold: int) -> int:
         # Move 2d/3d threshold to the nearest CG capture size so each captured decode
         # graph takes a single 2D/3D path.
@@ -234,6 +378,25 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         capture_sizes = self.vllm_config.compilation_config.cudagraph_capture_sizes
         assert capture_sizes, "CUDA Graphs enabled but no capture sizes specified."
         return min(capture_sizes, key=lambda x: abs(x - threshold))
+
+    def _view_scratch(
+        self,
+        attn_metadata: TritonAttentionMetadata,
+        segments: int,
+        max_rows: int | None = None,
+    ) -> None:
+        """Point ``attn_metadata`` at the split-KV scratch laid out with
+        ``segments`` segments per row, and at most ``max_rows`` rows."""
+        attn_metadata.num_par_softmax_segments = segments
+        attn_metadata.softmax_segm_output = self.softmax_segm_output.view(
+            -1, self.num_heads_q, segments, self.softmax_segm_output.shape[-1]
+        )[:max_rows]
+        attn_metadata.softmax_segm_max = self.softmax_segm_max.view(
+            -1, self.num_heads_q, segments
+        )[:max_rows]
+        attn_metadata.softmax_segm_expsum = self.softmax_segm_expsum.view(
+            -1, self.num_heads_q, segments
+        )[:max_rows]
 
     def build_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata
@@ -280,23 +443,25 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             softmax_segm_max=self.softmax_segm_max,
             softmax_segm_expsum=self.softmax_segm_expsum,
         )
+        if self.split_kv is not None:
+            if max_query_len == 1:
+                # Tuned decode: the segment count for this (padded) batch size.
+                self._view_scratch(
+                    attn_metadata,
+                    self.split_kv.segments(seq_lens.shape[0], self.num_heads_kv),
+                )
+            else:
+                # Multi-token batches keep vLLM's split-KV and scratch rows.
+                self._view_scratch(
+                    attn_metadata, NUM_PAR_SOFTMAX_SEGMENTS, self.max_num_tokens_3d
+                )
         if self.max_seqs_64_segments > 0 and (
             self.max_seqs_64_segments < seq_lens.shape[0]
             or self.softmax_segm_max.shape[0] < num_actual_tokens
         ):
             # The 16-segment grid fills the SMs, or the 64-segment rows cannot
             # hold every query token: same scratch, 16-segment layout.
-            segments = NUM_PAR_SOFTMAX_SEGMENTS
-            attn_metadata.num_par_softmax_segments = segments
-            attn_metadata.softmax_segm_output = self.softmax_segm_output.view(
-                -1, self.num_heads_q, segments, self.softmax_segm_output.shape[-1]
-            )
-            attn_metadata.softmax_segm_max = self.softmax_segm_max.view(
-                -1, self.num_heads_q, segments
-            )
-            attn_metadata.softmax_segm_expsum = self.softmax_segm_expsum.view(
-                -1, self.num_heads_q, segments
-            )
+            self._view_scratch(attn_metadata, NUM_PAR_SOFTMAX_SEGMENTS)
 
         mm_ranges = common_attn_metadata.mm_req_doc_ranges
         if mm_ranges is not None:
