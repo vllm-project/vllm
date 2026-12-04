@@ -150,7 +150,7 @@ def _make_draft_vllm_config(
                 "quantized_layers",
                 _remap_quantized_layers(quantized_layers, mtp_start_layer_idx),
             )
-        if draft_quant_config.get_name() == "quark":
+        if draft_quant_config.get_name() in ("quark", "compressed-tensors"):
             draft_quant_config.apply_vllm_mapper(
                 WeightsMapper(
                     orig_to_new_prefix={
