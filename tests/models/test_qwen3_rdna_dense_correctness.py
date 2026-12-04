@@ -452,6 +452,8 @@ def _compare_records(stock_records, mono_records) -> dict[str, object]:
 def _run_probe() -> dict[str, object]:
     os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+    os.environ["VLLM_TARGET_DEVICE"] = "rocm"
+    os.environ["VLLM_ROCM_USE_AITER"] = "0"
     _prepare_runtime()
 
     from vllm.model_executor.models.qwen3_amd.specialized_decode.executor import (
@@ -518,6 +520,8 @@ def test_qwen3_teacher_forced_decode_probe():
         env = os.environ.copy()
         env["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
         env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+        env["VLLM_TARGET_DEVICE"] = "rocm"
+        env["VLLM_ROCM_USE_AITER"] = "0"
         script_path = str(Path(__file__).resolve())
         repo_path = str(Path(__file__).resolve().parents[2])
         argv = [script_path, "--run-probe", "--output-json", str(output_path)]
