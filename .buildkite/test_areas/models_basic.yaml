@@ -635,6 +635,27 @@ steps:
       "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_no_compile_after_warmup[2]"
       "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_race_stress[2]"
 
+- label: ":nvidia: (4xB200) Qwen4 Mega MoE DEP4"
+  key: qwen4-mega-moe-dep4-4xb200
+  # On request: 4-GPU B200 pods wait hours behind smaller jobs on per-PR runs.
+  optional: true
+  timeout_in_minutes: 30
+  device: b200-k8s
+  num_devices: 4
+  source_file_dependencies:
+  - vllm/models/qwen4_exp/nvidia/moe/
+  - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+  - tests/models/qwen4_exp/nvidia/
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe.py -k dep4
+    - >-
+      pytest -v -s
+      "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_width_sweep[4]"
+      "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_float64_two_sided[4]"
+      "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_no_compile_after_warmup[4]"
+      "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_race_stress[4]"
+
 - label: ":amd: (MI300) Qwen4 Exp"
   key: qwen4-exp-unit-tests-mi300
   automatic_shard: true
