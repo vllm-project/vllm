@@ -238,13 +238,9 @@ class WorkerSentinel:
         self,
         retired: Sequence[Callable[[], None]],
     ) -> None:
-        try:
-            device = self.worker.device
-            assert device is not None
-            current_platform.set_device(device)
-        except Exception:
-            logger.exception("[FT] Failed to select device for communicator cleanup")
-            return
+        device = self.worker.device
+        assert device is not None
+        current_platform.set_device(device)
 
         for cleanup in retired:
             try:
