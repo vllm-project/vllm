@@ -64,6 +64,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from typing_extensions import TypeAliasType
 
 from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import (
@@ -76,6 +77,7 @@ from vllm.entrypoints.generate.base.protocol import (
     resolve_return_mm_kwargs_alias,
     validate_cache_salt,
 )
+from vllm.entrypoints.openai.utils import validate_integer_input
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
@@ -180,6 +182,20 @@ def _default_input_image_details(value: Any) -> Any:
 
     return {**value, "content": new_content} if changed else value
 
+
+# A named alias avoids hashing FailFast metadata in unions on Python 3.11.
+ResponseInputList = TypeAliasType(
+    "ResponseInputList",
+    Annotated[
+        list[
+            Annotated[
+                ResponseInputOutputItem,
+                BeforeValidator(_default_input_image_details),
+            ]
+        ],
+        FailFast(),
+    ],
+)
 
 RESPONSES_TOOL_ADAPTER: TypeAdapter[Tool] = TypeAdapter(Tool)
 
@@ -505,18 +521,7 @@ class ResponsesRequest(OpenAIBaseModel):
         ]
         | None
     ) = None
-    input: (
-        str
-        | Annotated[
-            list[
-                Annotated[
-                    ResponseInputOutputItem,
-                    BeforeValidator(_default_input_image_details),
-                ]
-            ],
-            FailFast(),
-        ]
-    )
+    input: str | ResponseInputList
     instructions: str | None = None
     max_output_tokens: int | None = None
     max_tool_calls: int | None = None
@@ -545,7 +550,7 @@ class ResponsesRequest(OpenAIBaseModel):
     tools: list[Tool] = Field(default_factory=list)
     top_logprobs: TopLogprobsParam = 0
     top_p: float | None = None
-    top_k: int | None = None
+    top_k: int | None = Field(None, le=_INT64_MAX)
     min_p: float | None = None
     truncation: Literal["auto", "disabled"] | None = "disabled"
     user: str | None = None
@@ -699,6 +704,7 @@ class ResponsesRequest(OpenAIBaseModel):
     stop: StopParam = []
     stop_token_ids: list[int] | None = []
     ignore_eos: bool = False
+    min_tokens: int = 0
     thinking_token_budget: ThinkingTokenBudget = None
     vllm_xargs: dict[str, str | int | float | list[str | int | float]] | None = Field(
         default=None,
@@ -734,18 +740,7 @@ class ResponsesRequest(OpenAIBaseModel):
     @field_validator("top_logprobs", mode="before")
     @classmethod
     def _validate_top_logprobs(cls, value: object) -> object:
-        if value is not None and (
-            isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or isinstance(value, float)
-            and not value.is_integer()
-        ):
-            raise VLLMValidationError(
-                "`top_logprobs` must be an integer.",
-                parameter="top_logprobs",
-                value=value,
-            )
-        return value
+        return validate_integer_input(value, "top_logprobs")
 
     def build_chat_params(
         self,
@@ -917,6 +912,7 @@ class ResponsesRequest(OpenAIBaseModel):
             top_k=top_k,
             min_p=min_p,
             max_tokens=max_tokens,
+            min_tokens=self.min_tokens,
             logprobs=self.top_logprobs if self.is_include_output_logprobs() else None,
             stop=stop,
             stop_token_ids=self.stop_token_ids,

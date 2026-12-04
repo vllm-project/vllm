@@ -73,6 +73,7 @@ impl<T: TextOutputStream> T {
                         prompt_logprobs: start_prompt_logprobs,
                         prompt_token_ids: start_prompt_token_ids,
                         prompt_token_id_logprobs: start_prompt_token_id_logprobs,
+                        ..
                     } => {
                         prompt_logprobs = start_prompt_logprobs;
                         prompt_token_id_logprobs = start_prompt_token_id_logprobs;
@@ -161,6 +162,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![10, 11].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: Some(DecodedPromptLogprobs {
                     first_token_id: 0,
                     first_token: "o".to_string(),
@@ -266,6 +268,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![10, 11].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),

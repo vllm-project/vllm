@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
 from collections import OrderedDict
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from time import monotonic
 
@@ -23,6 +23,8 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     RequestOffloadingContext,
     ScheduleEndContext,
+    StepEndContext,
+    StepResult,
     StoreTrigger,
     get_offload_group_idx,
 )
@@ -128,7 +130,8 @@ class CPUOffloadingManager(OffloadingManager):
             chunks.append(ChunkStatus(self._free_list.pop()))
         return chunks
 
-    def _free_chunk(self, chunk: ChunkStatus) -> None:
+    def _free_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
+        self._retention.on_chunk_evicted(key)
         self._free_list.append(chunk.chunk_id)
 
     def _get_load_store_spec(
@@ -244,10 +247,15 @@ class CPUOffloadingManager(OffloadingManager):
         return LookupResult.HIT
 
     @override
-    def get_load_source(
-        self, key: OffloadKey, req_context: ReqContext
-    ) -> CacheHitSource:
-        return CacheHitSource.HOST
+    def commit_hits(
+        self, keys: Collection[OffloadKey], req_context: ReqContext
+    ) -> Mapping[OffloadKey, CacheHitSource] | None:
+        # No pins yet: a present key is committable, even while still pending.
+        if not keys or any(
+            self.lookup(key, req_context) is LookupResult.MISS for key in keys
+        ):
+            return None
+        return dict.fromkeys(keys, CacheHitSource.HOST)
 
     @override
     def prepare_load(
@@ -281,7 +289,6 @@ class CPUOffloadingManager(OffloadingManager):
             self._record_request_cache_access(keys, req_context, reused_keys=keys)
         return self._get_load_store_spec(keys, chunks)
 
-    @override
     def complete_load(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> None:
@@ -448,7 +455,7 @@ class CPUOffloadingManager(OffloadingManager):
                     CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS,
                     labelvalues=("true" if chunk.ever_used else "false",),
                 )
-                self._free_chunk(chunk)
+                self._free_chunk(key, chunk)
                 to_evict.append(key)
 
         if to_evict and self.events is not None:
@@ -481,7 +488,6 @@ class CPUOffloadingManager(OffloadingManager):
             keys_to_retry=keys_to_retry,
         )
 
-    @override
     def complete_store(
         self,
         keys: Collection[OffloadKey],
@@ -518,7 +524,7 @@ class CPUOffloadingManager(OffloadingManager):
                 if chunk is not None and not chunk.is_ready:
                     self._num_write_pending_chunks -= 1
                     self._policy.remove(key)
-                    self._free_chunk(chunk)
+                    self._free_chunk(key, chunk)
                     removed_keys.append(key)
 
         if removed_keys and self.events is not None:
@@ -583,8 +589,9 @@ class CPUOffloadingManager(OffloadingManager):
         return state
 
     @override
-    def on_schedule_end(self, context: ScheduleEndContext) -> None:
+    def on_schedule_end(self, context: ScheduleEndContext) -> bool:
         self._retention.sweep_expired()
+        return False
 
     @override
     def reset_cache(self) -> None:
@@ -603,6 +610,19 @@ class CPUOffloadingManager(OffloadingManager):
         self._num_allocated_chunks = 0
 
     @override
+    def on_step_end(self, context: StepEndContext) -> StepResult:
+        for transfer in context.transfers:
+            if transfer.trigger is None:
+                self.complete_load(transfer.keys, transfer.req_context)
+            else:
+                self.complete_store(
+                    transfer.keys,
+                    transfer.req_context,
+                    trigger=transfer.trigger,
+                    success=transfer.success,
+                )
+        return StepResult(events=list(self.take_events()), stats=self.get_stats())
+
     def take_events(self) -> Iterable[OffloadingEvent]:
         if self.events is None:
             return
@@ -649,6 +669,20 @@ class CPUOffloadingManager(OffloadingManager):
         read_usage = max(usage - write_usage, 0.0)
         stats.set_gauge(CPUOffloadingMetrics.CPU_CACHE_WRITE_USAGE_PERC, write_usage)
         stats.set_gauge(CPUOffloadingMetrics.CPU_CACHE_READ_USAGE_PERC, read_usage)
+
+        # `usage` counts chunks in flight, not chunks resident: a ready chunk
+        # with no readers is evictable and is subtracted there. The share an
+        # operator needs is how much of the pool holds KV at all, so this
+        # reports the resident set and the part of it under a lease. The
+        # resident set also covers write-pending chunks -- a lease outliving an
+        # eviction can retain one before its write completes.
+        resident = self._num_allocated_chunks - len(self._free_list)
+        retained = self._retention.resident_retained
+        assert retained <= resident
+        retained_perc = retained / self._num_chunks if self._num_chunks > 0 else 0.0
+        resident_perc = resident / self._num_chunks if self._num_chunks > 0 else 0.0
+        stats.set_gauge(CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC, retained_perc)
+        stats.set_gauge(CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC, resident_perc)
 
         if self.store_threshold >= 2:
             stats.increase_counter(
