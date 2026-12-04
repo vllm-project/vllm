@@ -78,7 +78,11 @@ from vllm.model_executor.layers.quantization.online.lm_head import (
     share_source_lm_heads,
 )
 from vllm.model_executor.model_loader import get_model_loader
-from vllm.model_executor.model_loader.reload.direct import direct_reload_enabled
+from vllm.model_executor.model_loader.base_loader import (
+    BaseModelLoader,
+    get_bound_model_loader,
+    unbind_model_loader,
+)
 from vllm.model_executor.model_loader.weight_cache.utils import ExternalWeightCharges
 from vllm.model_executor.model_loader.weight_checksum import (
     compute_tensor_digests,
@@ -126,13 +130,19 @@ from vllm.v1.worker.extensible_kv_cache import (
     pad_kv_cache_segments,
     registers_kv_cache_memory,
 )
+from vllm.v1.worker.iteration_timing import (
+    finish_iteration_timing,
+    make_iteration_timer,
+    start_iteration_timing,
+    time_dummy_batch,
+)
 from vllm.v1.worker.sentinel.gpu_worker_sentinel import WorkerSentinel
 from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
     maybe_save_startup_plan,
 )
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
-from vllm.v1.worker.workspace import init_workspace_manager
+from vllm.v1.worker.workspace import current_workspace_manager, init_workspace_manager
 
 from ...model_executor.model_loader import TensorizerLoader
 from .gpu.cudagraph_utils import has_compiled_submodule
@@ -140,6 +150,11 @@ from .gpu.warmup import run_kv_cache_sizing_warmup, warmup_kernels
 from .utils import request_memory
 
 logger = init_logger(__name__)
+
+
+def _bound_model_loader(model_runner: "GPUModelRunner") -> BaseModelLoader | None:
+    """The loader that loaded the runner's model, if it recorded itself."""
+    return get_bound_model_loader(getattr(model_runner, "model", None))
 
 
 def _min_across_ranks(value: int) -> int:
@@ -234,8 +249,7 @@ class Worker(WorkerBase):
         distributed_init_method: str,
         is_driver_worker: bool = False,
     ):
-        if not HAS_TRITON and not current_platform.uses_standalone_cpu_model_runner():
-            raise ValueError("vLLM's model runner requires Triton.")
+        self._validate_triton()
 
         super().__init__(
             vllm_config=vllm_config,
@@ -250,9 +264,7 @@ class Worker(WorkerBase):
         precision = envs.VLLM_FLOAT32_MATMUL_PRECISION
         torch.set_float32_matmul_precision(precision)
 
-        from vllm.distributed.elastic_ep.elastic_execute import ElasticEPScalingExecutor
-
-        self.elastic_ep_executor = ElasticEPScalingExecutor(self)
+        self.elastic_ep_executor = self._make_elastic_ep_executor()
         self.worker_sentinel: WorkerSentinel | None = None
         if self.parallel_config.enable_fault_tolerance:
             self.worker_sentinel = WorkerSentinel(worker=self)
@@ -274,7 +286,7 @@ class Worker(WorkerBase):
         # so we have all the information needed for proper trace naming.
         self.profiler: Any | None = None
         self.profiler_config = vllm_config.profiler_config
-        validate_worker_profiler_config(self.profiler_config)
+        self._validate_profiler_config()
 
         # Device handles of the previous step's PP intermediate-tensor send.
         self._pp_send_work: list[Handle] = []
@@ -285,6 +297,23 @@ class Worker(WorkerBase):
 
         # Resolved lazily on first sleep/wake; persists worker-process state.
         self._sleep_mode_backend: SleepModeBackend | None = None
+
+        # Set on the worker that times engine iterations.
+        self.iteration_timer = make_iteration_timer(vllm_config, rank)
+
+    def _validate_triton(self) -> None:
+        """Validate Triton availability for the runner used by this worker."""
+        if not HAS_TRITON and not current_platform.uses_standalone_cpu_model_runner():
+            raise ValueError("vLLM's model runner requires Triton.")
+
+    def _validate_profiler_config(self) -> None:
+        validate_worker_profiler_config(self.profiler_config)
+
+    def _make_elastic_ep_executor(self):
+        """Construct elastic EP lazily so platform workers can opt out."""
+        from vllm.distributed.elastic_ep.elastic_execute import ElasticEPScalingExecutor
+
+        return ElasticEPScalingExecutor(self)
 
     @property
     def sleep_mode_backend(self) -> "SleepModeBackend":
@@ -334,6 +363,9 @@ class Worker(WorkerBase):
         return set(storage.values()) - preserved
 
     def sleep(self, level: int = 1) -> None:
+        if loader := _bound_model_loader(self.model_runner):
+            loader.on_sleep(level)
+
         torch.accelerator.synchronize()
         free_bytes_before_sleep = torch.accelerator.get_memory_info()[0]
         # Level 2 keeps everything the weight update doesn't rewrite.
@@ -384,6 +416,9 @@ class Worker(WorkerBase):
             resume_device_comms()
 
         self.synchronize_device()
+
+        if loader := _bound_model_loader(self.model_runner):
+            loader.on_wake_up(tags)
 
     def discard(self, tags: tuple[str, ...]) -> None:
         if has_kv_transfer_group() and "kv_cache" in tags:
@@ -586,7 +621,10 @@ class Worker(WorkerBase):
     def _init_workspace_and_model_runner(self) -> None:
         """Set up the workspace manager, build the model runner, report usage."""
         # DSpark target and draft CUDA graphs retain workspace views concurrently.
-        num_ubatches = 2 if self.vllm_config.parallel_config.enable_dbo else 1
+        pc = self.vllm_config.parallel_config
+        # all-reduce-overlap runs both microbatches on one stream: one workspace set.
+        per_ubatch = pc.enable_dbo and pc.dbo_schedule != "all-reduce-overlap"
+        num_ubatches = 2 if per_ubatch else 1
         init_workspace_manager(
             self.device,
             num_ubatches,
@@ -640,7 +678,9 @@ class Worker(WorkerBase):
             # After init_device, so memory profiling counts its buffers.
             from vllm.distributed.pp_transport import create_pp_transport
 
-            self._pp_transport = create_pp_transport(self.vllm_config, persistent)
+            self._pp_transport = create_pp_transport(
+                self.vllm_config, persistent, self.model_runner.pp_handler
+            )
 
         if has_ec_transfer():
             get_ec_transfer().start_worker_services()
@@ -702,6 +742,11 @@ class Worker(WorkerBase):
         may borrow its memory; see `EngineCore._set_kv_cache_reclaimable`."""
         self._kv_cache_reclaimable = reclaimable
 
+    def _reserve_dbo_workspaces(self) -> None:
+        # DBO runs the target model on lane 0. The DSpark draft runs outside
+        # the microbatch runner, so its lane only needs microbatch 0.
+        current_workspace_manager().reserve_ubatch_workspaces(lane=0)
+
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
         """Profiles the peak memory usage of the model to determine how much
@@ -725,6 +770,7 @@ class Worker(WorkerBase):
                 self.model_runner.profile_run(
                     randomize_inputs=self.randomize_dummy_inputs
                 )
+                self._reserve_dbo_workspaces()
 
             msg = (
                 f"Initial free memory {format_gib(self.init_snapshot.free_memory)} "
@@ -763,6 +809,7 @@ class Worker(WorkerBase):
             set_current_vllm_config(self.vllm_config),
         ):
             self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
+            self._reserve_dbo_workspaces()
 
         # Profile CUDA graph memory if graphs will be captured. The runner
         # decides itself, since encoder graphs don't depend on cudagraph_mode.
@@ -996,18 +1043,6 @@ class Worker(WorkerBase):
         ):
             self.model_runner._init_kv_zero_meta()
 
-    def get_simple_cpu_offload_num_cpu_blocks(self) -> int | None:
-        from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (  # noqa: E501
-            _find_simple_cpu_offload_connector,
-        )
-
-        if not has_kv_transfer_group():
-            return None
-        connector = _find_simple_cpu_offload_connector(get_kv_transfer_group())
-        if connector is None:
-            return None
-        return connector.get_aligned_num_cpu_blocks()
-
     def extensible_kv_cache_unsupported_reason(self) -> str | None:
         # Every rank must reach the same decision: one that keeps the feature
         # would wait in the block-count all-reduces for one that dropped it.
@@ -1117,6 +1152,9 @@ class Worker(WorkerBase):
             # nearly all the memory warmup may commit: release them, so the
             # sizing steps run beside only the blocks they address.
             kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
+            # Null stale ids past each row's last block, which the shrink unmapped:
+            # some kernels load whole KV tiles (e.g. AITER on gfx950, ROCm/aiter#8033).
+            self.model_runner.block_tables.clear_input_block_tables()
             run_kv_cache_sizing_warmup(
                 self.model_runner, self.execute_model, self.sample_tokens
             )
@@ -1245,6 +1283,11 @@ class Worker(WorkerBase):
             )
 
             trigger_inductor_lazy_init(self.device)
+
+        if current_platform.is_rocm():
+            from vllm._aiter_ops import rocm_aiter_ops
+
+            rocm_aiter_ops.log_untuned_gemm_shapes()
 
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
@@ -1480,6 +1523,7 @@ class Worker(WorkerBase):
 
     @torch.inference_mode()
     @with_gpu_sync_check
+    @finish_iteration_timing
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
@@ -1487,6 +1531,7 @@ class Worker(WorkerBase):
 
     @torch.inference_mode()
     @with_gpu_sync_check
+    @start_iteration_timing
     def execute_model(
         self, scheduler_output: "SchedulerOutput"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
@@ -1551,6 +1596,12 @@ class Worker(WorkerBase):
         if self.model_runner.is_pooling_model:
             return self.model_runner.pool()
         return None
+
+    def next_kv_transfer_poll_time(self) -> float | None:
+        return self.model_runner.kv_connector.next_poll_time()
+
+    def poll_kv_transfers(self) -> None:
+        self.model_runner.kv_connector.poll()
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         return self.model_runner.take_draft_token_ids()
@@ -1624,6 +1675,7 @@ class Worker(WorkerBase):
             and self.parallel_config.data_parallel_size > 1
         )
 
+    @time_dummy_batch  # returns the iteration records that have completed
     def execute_dummy_batch(self) -> None:
         self.model_runner._dummy_run(
             self.model_runner.decode_query_len,
@@ -1631,6 +1683,23 @@ class Worker(WorkerBase):
             randomize_inputs=self.randomize_dummy_inputs,
             num_active_loras=0,
         )
+
+    def probe_forward(self) -> str | None:
+        try:
+            # Not execute_dummy_batch: its timer drains the iteration records,
+            # which only the engine's own dummy batches report.
+            self.model_runner._dummy_run(
+                self.model_runner.decode_query_len,
+                uniform_decode=True,
+                num_active_loras=0,
+            )
+            self.synchronize_device()
+        except Exception as e:
+            logger.exception("Forward probe failed")
+            # The engine keeps serving: undo the dummy run's connector disable.
+            self.model_runner.kv_connector.set_disabled(False)
+            return repr(e)
+        return None
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
         return self.model_runner.add_lora(lora_request)
@@ -1836,10 +1905,9 @@ class Worker(WorkerBase):
             try:
                 self.weight_transfer_engine.finish_weight_update()
             except BaseException:
-                if direct_reload_enabled():
-                    # a failed direct finish cannot be retried: end the
-                    # session so that a new full update can start
-                    self._end_weight_update(refresh=False)
+                # a failed finish cannot be retried: end the session so that
+                # a new full update can start
+                self._end_weight_update(refresh=False)
                 raise
             finally:
                 self._weight_update_kv_cache_loan.close()
@@ -1851,6 +1919,11 @@ class Worker(WorkerBase):
             self.model_runner.on_target_weights_replaced()
 
     def shutdown(self) -> None:
+        if (model_runner := getattr(self, "model_runner", None)) is not None and (
+            eplb_state := getattr(model_runner, "eplb_state", None)
+        ) is not None:
+            eplb_state.stop_async_loop()
+
         gc.unfreeze()
 
         # has_kv_transfer_group can be None during interpreter shutdown.
@@ -1869,6 +1942,7 @@ class Worker(WorkerBase):
         # Release GPU resources held by the model runner so that memory
         # can be reclaimed when running in-process
         if model_runner := getattr(self, "model_runner", None):
+            unbind_model_loader(getattr(model_runner, "model", None))
             model_runner.shutdown()
 
         # Release kept-alive cumem pools while the pluggable allocator wrappers

@@ -55,6 +55,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
 from vllm.logger import init_logger
+from vllm.utils.host_memory import exclude_from_core_dump
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -70,14 +71,15 @@ from vllm.v1.kv_offload.base import (
     OffloadingMetricMetadata,
     OffloadKey,
     ReqContext,
-    RequestOffloadingContext,
     get_offload_block_hash,
 )
+from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.cpu.policies.base import order_request_keys
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentManager,
     SecondaryTierManager,
+    SecondaryTierRequestContext,
     TransferJob,
 )
 
@@ -134,6 +136,11 @@ def _kvcr_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
         _vllm_metric_name(TRANSFER_BLOCKS_METRIC): OffloadingCounterMetadata(
             documentation="KV blocks transferred by successful KVCR operations.",
             labelnames=("operation",),
+        ),
+        # Literal name: kvcr 0.2.0 does not export UNSERVED_BLOCKS_METRIC.
+        _vllm_metric_name("kvcr_unserved_blocks"): OffloadingCounterMetadata(
+            documentation="KV blocks a KVCR remote operation could not serve.",
+            labelnames=("scope", "reason"),
         ),
         _vllm_metric_name(STATE_METRIC): OffloadingGaugeMetadata(
             documentation="Current KVCR metadata and operation counts.",
@@ -213,6 +220,8 @@ class _FrameworkPinAdapter:
                 descriptors[BlockKey(key)] = [make_descriptor(chunk_id)]
             pin_handle = f"kvcr-job-{job.job_id}"
             self._pin_jobs[pin_handle] = job.job_id
+            # A pin request is the demand; the read itself happens remotely.
+            parent.on_demand(job_keys, time.monotonic())
             return pin_handle, descriptors
         except Exception:
             logger.warning("KVCR source acquisition failed", exc_info=True)
@@ -313,9 +322,14 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         local_dram_backend: str = "UCX",
         remote_fw_dram_backend: str = "UCX",
         backpressure_detector: "BackpressureDetector | None" = None,
+        access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
     ) -> None:
         super().__init__(
-            offloading_spec, primary_kv_view, tier_type, backpressure_detector
+            offloading_spec,
+            primary_kv_view,
+            tier_type,
+            backpressure_detector,
+            access_mode=access_mode,
         )
         selected_policy = _resolve_policy(policy)
         if (kvcr_service_socket_path is None) != (compatibility_digest is None):
@@ -391,6 +405,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                 local_mapping = mmap.mmap(
                     -1, secondary_g2_slots * self.block_size_bytes
                 )
+                exclude_from_core_dump(local_mapping)
                 local_dram = LocalDramOptions(
                     pools=[
                         (
@@ -623,13 +638,13 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         return events
 
     @override
-    def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
+    def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
         if (hint := req_context.kv_hints) is not None:
             self._kvcr.submit_hint(
                 request_id=req_context.req_id,
                 hints=hint,
             )
-        return RequestOffloadingContext()
+        return SecondaryTierRequestContext()
 
     def _align_sequence(
         self,

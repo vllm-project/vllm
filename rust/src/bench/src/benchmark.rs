@@ -522,6 +522,7 @@ pub async fn run_benchmark(config: &BenchConfig) -> Result<serde_json::Value> {
                 config.no_oversample,
                 config.disable_shuffle,
                 config.speed_bench_max_input_len,
+                config.prompt_token_ids,
             )?
         }
         DatasetName::Hf => {

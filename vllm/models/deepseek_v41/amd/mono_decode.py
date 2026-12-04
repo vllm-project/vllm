@@ -43,6 +43,7 @@ from vllm.distributed import (
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
+from vllm.models.deepseek_v41.amd.mono.stages.dims import Dims
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
@@ -70,11 +71,19 @@ DRAFT_UG_GROUPS = 1
 # (gfx942), where the kernels compute the same layer with FNUZ FP8 MFMAs on
 # their own copies of the weights (mono/weights942.py).
 CDNA_VERSIONS = (3, 4)
-# The routed experts' intermediate width a rank at TP 4 (2304 / 4). vLLM pads
-# it to 640 on gfx942, and the gfx942 copies keep only the real columns.
-INTER_TP4 = 576
+
+
+def _routed_inter_942() -> int:
+    """The routed experts' real intermediate width on this rank (576 at TP4,
+    288 at TP8). Read at weight-copy time, so a test that sets the TP group
+    per case gets that case's width."""
+    return Dims(get_tensor_model_parallel_world_size()).inter_real
+
+
 MERGE_WIDTHS: dict[tuple[int, bool], tuple[int, ...]] = {
+    (4, False): (7, 14),
     (8, False): (7,),
+    (4, True): (6, 12),
     (8, True): (6,),
 }
 
@@ -213,7 +222,7 @@ def _capture_plain_experts(experts) -> None:
                     _scale_bytes(layer.w13_weight_scale.data),
                     layer.w2_weight.data,
                     _scale_bytes(layer.w2_weight_scale.data),
-                    INTER_TP4,
+                    _routed_inter_942(),
                 ),
             )
         return original(layer)
@@ -245,16 +254,28 @@ def _copy_linear_at_load(linear) -> None:
     after vLLM has processed its weights at load. By default
     (VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD) vLLM dequantizes them to bf16
     there, and the copy re-encodes them as the gfx942 kernels read them.
-    Weights that stay e4m3 are copied as they are."""
+    Weights that stay e4m3 are copied as they are. An online method that
+    requantizes the checkpoint (`--quantization-config`) replaces its
+    weights, so those are copied before it runs."""
     qm = linear.quant_method
     original = qm.process_weights_after_loading
 
     def process_weights_after_loading(layer):
-        out = original(layer)
-        if layer is linear:
-            from vllm.models.deepseek_v41.amd.mono.weights942 import linear_copy
+        if layer is not linear:
+            return original(layer)
+        from vllm.models.deepseek_v41.amd.mono.weights942 import linear_copy
 
+        if getattr(qm, "requantization_source", None) is None:
+            out = original(layer)
             _keep_copies(layer, linear_copy(layer.weight, layer.weight_scale))
+            return out
+        # The layerwise loader requantizes each layer as it loads, and the
+        # model loader calls this again at the end; the first copies stay.
+        if getattr(layer, "_already_called_process_weights_after_loading", False):
+            return original(layer)
+        copies = linear_copy(layer.weight, layer.weight_scale)
+        out = original(layer)
+        _keep_copies(layer, copies)
         return out
 
     qm.process_weights_after_loading = process_weights_after_loading
@@ -277,6 +298,36 @@ def _copy_942_at_load(layer: "DeepseekV4DecoderLayer", ffn_only: bool) -> None:
         linears += [getattr(layer.attn, name) for name in ATTN_LINEARS_942]
     for linear in linears:
         _copy_linear_at_load(linear)
+
+
+def _keep_row_major_at_load(layer: "DeepseekV4DecoderLayer", ffn_only: bool) -> None:
+    """gfx950: the kernels read these linears' weights row-major, so their kernel
+    keeps them and preshuffles a copy for AITER's GEMMs."""
+    sh = layer.ffn.shared_experts
+    assert sh is not None
+    attn = [] if ffn_only else [getattr(layer.attn, n) for n in ATTN_LINEARS_942]
+    for linear in [sh.gate_up_proj, sh.down_proj, *attn]:
+        linear.keep_row_major_weight = True
+
+
+def _requantized_on_cdna4(layer: "DeepseekV4DecoderLayer") -> str | None:
+    """Why the CDNA4 kernels cannot take the layer: they read the dense
+    linears' MXFP8 weights, which online quantization replaces."""
+    from vllm.platforms.rocm import get_cdna_version
+
+    if get_cdna_version() != 4:
+        return None
+    sh = layer.ffn.shared_experts
+    linears = [] if sh is None else [sh.gate_up_proj, sh.down_proj]
+    linears += [getattr(layer.attn, n) for n in ATTN_LINEARS_942]
+    for linear in linears:
+        if getattr(linear.quant_method, "requantization_source", None) is not None:
+            return (
+                f"needs the checkpoint's MXFP8 {linear.prefix} on CDNA4, where "
+                "online quantization is slower. Drop --quantization-config or "
+                "--monokernel"
+            )
+    return None
 
 
 def _compute_units() -> int:
@@ -307,11 +358,58 @@ def _unsupported_moe(layer: "DeepseekV4DecoderLayer", vllm_config) -> str | None
         # The gfx942 kernels read their own copies of the experts. They are
         # made from the loaded tensors before vLLM's MoE backend converts
         # them (_capture_plain_experts), and moe_copies checks those tensors.
-        # So the backend matters on gfx950 only.
+        # So the backend matters on gfx950 only. The weights themselves do:
+        # the copies are MXFP4 with E8M0 scales, and the block quantizes its
+        # activations to MXFP8. A checkpoint whose experts are in another
+        # format, or whose activation key asks for another format, would
+        # otherwise be read with the wrong scales and give wrong numbers
+        # instead of failing at load.
+        why = _other_expert_format(experts)
+        if why is not None:
+            return why
         return None
     backend = getattr(experts.quant_method, "mxfp4_backend", None)
     if backend != Mxfp4MoeBackend.AITER_MXFP4_BF16:
         return f"needs the AITER_MXFP4_BF16 MoE backend, not {backend}"
+    return None
+
+
+def _other_expert_format(experts) -> str | None:
+    """Why this rank's routed experts are not the MXFP4 weights the gfx942
+    kernels copy, or None.
+
+    The copies are made from the checkpoint's MXFP4 expert tensors with E8M0
+    scales (`weights942.moe_copies`), and the block quantizes its activations
+    to MXFP8 itself. A checkpoint whose experts come in another format, such
+    as the Quark PTPC-FP8, MXFP4 or NVFP4 ones, or whose MoE activation key
+    asks for another format, would be read with the wrong weights or scales
+    and give wrong numbers rather than fail. So the method must be vLLM's
+    MXFP4 MoE method for this deployment, and the activation key, when the
+    checkpoint names one, MXFP8."""
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+
+    qm = getattr(experts, "quant_method", None)
+    # Every MoE method names its weight format here: vLLM's MXFP4 one says
+    # "mxfp4", Quark's say "fp8", "int4", "nvfp4" and so on.
+    weight_dtype = getattr(qm, "weight_dtype", None)
+    if weight_dtype != "mxfp4":
+        return (
+            "needs the checkpoint's MXFP4 routed experts, not "
+            f"{weight_dtype!r} experts ({type(qm).__name__})"
+        )
+    act_key = getattr(qm, "activation_key", None)
+    if act_key is not None and act_key != kMxfp8Dynamic:
+        from vllm.model_executor.layers.quantization.utils.quant_utils import (
+            kMxfp4Dynamic,
+        )
+
+        name = "MXFP4" if act_key == kMxfp4Dynamic else "another format"
+        return (
+            "needs an MXFP8 MoE activation, the kernels quantize activations "
+            f"to MXFP8 themselves, not {name}"
+        )
     return None
 
 
@@ -331,8 +429,7 @@ def _select(
         kv_score = torch.mm(
             normed, comp.fused_wkv_wgate.weight.T, out_dtype=torch.float32
         )
-        latent = comp(kv_score, positions)
-        comp.insert_cache(latent, positions, attn.rotary_emb)
+        latent = comp(kv_score, positions, attn.rotary_emb)
         indexer._produce_k(latent, positions, attn.indexer_rotary_emb)
     weights, _ = indexer.weights_proj(normed)
     q, q_scale, weights = indexer.forward_q(
@@ -369,14 +466,6 @@ class MonoDecodeLayer:
         self._weights: MonoLayerWeights | None = None
         self.next_layer: DeepseekV4DecoderLayer | None = None
 
-    @property
-    def unfolded_entry(self) -> bool:
-        """gfx942: when this whole first layer runs vLLM's path, its entry seam
-        projects the expanded residual with the unfolded hc_attn_fn, as K1
-        does, and not the embedding with the folded copy (model.py). The
-        folded form has no AITER kernel on gfx942."""
-        return not self.ffn_only and _on_gfx942()
-
     @staticmethod
     def create(
         layer: "DeepseekV4DecoderLayer", vllm_config
@@ -389,6 +478,8 @@ class MonoDecodeLayer:
         mono = MonoDecodeLayer._create(layer, vllm_config)
         if mono is not None and _on_gfx942():
             _copy_942_at_load(layer, mono.ffn_only)
+        elif mono is not None:
+            _keep_row_major_at_load(layer, mono.ffn_only)
         return mono
 
     @staticmethod
@@ -406,7 +497,7 @@ class MonoDecodeLayer:
         elif get_tensor_model_parallel_world_size() not in (2, 4, 8):
             why = "needs tensor parallel size 2, 4 or 8"
         else:
-            why = _unsupported_moe(layer, vllm_config)
+            why = _unsupported_moe(layer, vllm_config) or _requantized_on_cdna4(layer)
         if why is None:
             try:
                 from vllm.models.deepseek_v41.amd.mono.runner import BLOCKS
@@ -456,8 +547,8 @@ class MonoDecodeLayer:
             # stream to bf16 before its RMSNorm there, which the kernels'
             # fused seam does not, so the two paths differ by that rounding.
             why = "needs aiter's fused mHC seam"
-        elif gfx942 and get_tensor_model_parallel_world_size() != 4:
-            why = "gfx942 builds for tensor parallel size 4 only"
+        elif gfx942 and get_tensor_model_parallel_world_size() not in (4, 8):
+            why = "gfx942 builds for tensor parallel size 4 or 8"
         elif (
             ffn.shared_experts is None
             or ffn.gate.tid2eid is not None
@@ -535,10 +626,23 @@ class MonoDecodeLayer:
         logger.info_once("DSv4.1 mono decode: the whole standard backbone layers")
         return MonoDecodeLayer()
 
-    def build_runner(self, device: torch.device) -> None:
+    def build_runner(
+        self, device: torch.device, layer: "DeepseekV4DecoderLayer | None" = None
+    ) -> None:
         """Build the layer's runner after loading rather than at its first
-        decode step, which must not allocate, exchange handles or sync."""
+        decode step, which must not allocate, exchange handles or sync.
+
+        On gfx942 it also gives `layer` (the decoder layer) the large-step MoE
+        block for the decode steps above this layer's row limit
+        (`largestep.moe.LargeStepHook`), which reads the gfx942 weight copies
+        made here."""
         _mono_runner(device, self if self.draft else None)
+        if layer is not None:
+            from vllm.models.deepseek_v41.amd.largestep import gate
+
+            hook = gate.build(layer)
+            if hook is not None:
+                layer.ffn.largestep = hook
 
     def weights(self, layer: "DeepseekV4DecoderLayer"):
         if self._weights is not None:
@@ -608,7 +712,7 @@ class MonoDecodeLayer:
             sw2=sw2,
             sw2_s=sw2_s,
         )
-        weights.check_942(f.n_routed_experts)
+        weights.check_942(get_tensor_model_parallel_world_size(), f.n_routed_experts)
         return weights
 
     @staticmethod
@@ -666,10 +770,26 @@ class MonoDecodeLayer:
         return None
 
     @staticmethod
-    def _decode_step(layer: "DeepseekV4DecoderLayer", rows: int):
+    def decode_step(
+        layer: "DeepseekV4DecoderLayer", rows: int, max_rows: int
+    ) -> str | None:
+        """Why a step of `rows` rows takes the original path, or None for a
+        decode-only step of at most `max_rows` rows: the same check the mono
+        decode layer makes, for other blocks that take decode-only steps (the
+        gfx942 large-step MoE)."""
+        return MonoDecodeLayer._decode_step(layer, rows, max_rows)[0]
+
+    @staticmethod
+    def _decode_step(
+        layer: "DeepseekV4DecoderLayer", rows: int, max_rows: int | None = None
+    ):
         """(why this step takes the original path -- None for a decode-only step
-        the kernels take -- the layer's SWA metadata, its compressed cache's)."""
-        if not 1 <= rows <= _max_rows():
+        the kernels take -- the layer's SWA metadata, its compressed cache's).
+        `max_rows` defaults to the mono decode layer's limit. The gfx942
+        large-step MoE (`largestep.moe`) passes its own limit, so it takes the
+        same decode-only steps above the mono limit."""
+        limit = _max_rows() if max_rows is None else max_rows
+        if not 1 <= rows <= limit:
             return f"{rows} rows", None, None
         if not is_forward_context_available():
             return "no forward context", None, None
