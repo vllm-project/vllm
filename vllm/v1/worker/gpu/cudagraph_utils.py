@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
 import itertools
+import sys
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from contextlib import ExitStack
@@ -1169,6 +1170,9 @@ def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
         layers = itertools.chain(layers, model.modules())
     clear_layer_kv_caches(layers)
     unbind_hisparse_caches(runner.compilation_config.static_forward_context)
+    qsa_nvfp4_mod = sys.modules.get("vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4")
+    if qsa_nvfp4_mod is not None:
+        qsa_nvfp4_mod.clear_qsa_nvfp4_primts_plans()
     runner.cache_config.num_gpu_blocks = None
     runner.maybe_remove_all_loras(runner.lora_config)
     gc.collect()
