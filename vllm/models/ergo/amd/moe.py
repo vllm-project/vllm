@@ -20,6 +20,7 @@ from vllm.platforms import current_platform
 
 from ..configs import ErgoConfig
 from ..nvidia.moe import ErgoMoE as _ErgoMoE
+from .flat_router import MAX_ROWS, flat_routes_from_logits
 from .fused_ep import amd_kernels_fused_ep, get_fused_ep_workspace
 
 logger = init_logger(__name__)
@@ -31,6 +32,12 @@ class ErgoMoE(_ErgoMoE):
     ) -> None:
         super().__init__(vllm_config, config, prefix)
         self.use_fused_ep = envs.VLLM_ROCM_ERGO_FUSED_EP
+        self._ergo_flat_router_enabled = (
+            self.use_fused_ep
+            and envs.VLLM_ROCM_ERGO_ROUTER_V2
+            and config.num_experts == 256
+            and vllm_config.lora_config is None
+        )
         if self.use_fused_ep:
             self._check_fused_ep_config(vllm_config, config)
             self.prefix = prefix
@@ -147,21 +154,42 @@ class ErgoMoE(_ErgoMoE):
         assert dp_metadata is not None, "Ergo fused EP requires DP batch metadata"
         counts = dp_metadata.num_tokens_across_dp_cpu.tolist()
         # Every rank must choose the same dispatch, including when idle.
-        if max(counts) > self._fused_ep_max_tokens:
+        max_tokens = max(counts)
+        if max_tokens > self._fused_ep_max_tokens:
             return self.experts(
                 hidden_states=hidden_states, router_logits=router_logits
             )
 
         router = self.experts.router
-        if hidden_states.shape[0]:
-            topk_weights, topk_ids = router.select_experts(
-                hidden_states=hidden_states,
-                router_logits=router_logits,
-                topk_indices_dtype=torch.int32,
-            )
-            is_padding = get_moe_padding_mask(hidden_states.shape[0])
-            if is_padding is not None and not router.masks_padding:
-                topk_ids = topk_ids.masked_fill(is_padding.unsqueeze(1), -1)
+        num_tokens = hidden_states.shape[0]
+        if num_tokens:
+            is_padding = get_moe_padding_mask(num_tokens)
+            if (
+                self._ergo_flat_router_enabled
+                and get_forward_context().additional_kwargs.get("ergo_decode_capture")
+                and num_tokens <= MAX_ROWS
+                and max_tokens <= MAX_ROWS
+                and hidden_states.dtype == torch.bfloat16
+                and hidden_states.is_contiguous()
+                and self.gate.weight.is_contiguous()
+                and router_logits.is_contiguous()
+                and getattr(router, "capture_fn", None) is None
+            ):
+                topk_weights, topk_ids = flat_routes_from_logits(
+                    router_logits,
+                    self.router_bias,
+                    self.routed_scaling_factor,
+                    is_padding,
+                )
+                logger.info_once("Using Ergo's flat router for fused EP decode graphs.")
+            else:
+                topk_weights, topk_ids = router.select_experts(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    topk_indices_dtype=torch.int32,
+                )
+                if is_padding is not None and not router.masks_padding:
+                    topk_ids = topk_ids.masked_fill(is_padding.unsqueeze(1), -1)
         else:
             topk_weights = hidden_states.new_empty((0, self.top_k), dtype=torch.float32)
             topk_ids = hidden_states.new_empty((0, self.top_k), dtype=torch.int32)

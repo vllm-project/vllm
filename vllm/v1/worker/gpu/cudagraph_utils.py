@@ -35,7 +35,11 @@ from vllm.distributed.parallel_state import (
     graph_capture,
     is_global_first_rank,
 )
-from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.forward_context import (
+    BatchDescriptor,
+    get_forward_context,
+    set_forward_context,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import requires_raw_input_tokens
 from vllm.model_executor.offloader.base import get_offloader
@@ -673,6 +677,11 @@ class ModelCudaGraphManager(CudaGraphManager):
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         self.use_aux_hidden_state_outputs = use_aux_hidden_state_outputs
+        static_layers = self.vllm_config.compilation_config.static_forward_context
+        capture_ergo_router = any(
+            getattr(layer, "_ergo_flat_router_enabled", False)
+            for layer in static_layers.values()
+        )
         if self.use_breakable_cg:
             self.init_breakable_cg_runner(model)
 
@@ -827,6 +836,15 @@ class ModelCudaGraphManager(CudaGraphManager):
             if pcp_manager is not None:
                 is_padding = pcp_manager.moe_is_padding(is_padding)
 
+            use_ergo_router = (
+                capture_ergo_router
+                and desc.cg_mode == CUDAGraphMode.FULL
+                and (
+                    desc.uniform_token_count is not None
+                    or desc.max_query_len is not None
+                )
+            )
+
             def forward_fn(cg_mode: CUDAGraphMode) -> None:
                 batch_descriptor = None
                 if cg_mode == CUDAGraphMode.PIECEWISE:
@@ -849,6 +867,11 @@ class ModelCudaGraphManager(CudaGraphManager):
                         # run_pw_graph).
                         model_output = self.run_pw_graph(model, model_inputs)
                     else:
+                        if use_ergo_router:
+                            # Warm the same router variant before recording it.
+                            get_forward_context().additional_kwargs[
+                                "ergo_decode_capture"
+                            ] = True
                         model_output = model(**model_inputs)
 
                 if cg_mode == CUDAGraphMode.PIECEWISE:

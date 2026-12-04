@@ -1992,3 +1992,33 @@ def test_aiter_moe_alignment_rule_holds_across_block_m(intermediate, num_tokens)
         intermediate % alignment == 0
     )
     assert _aiter_accepts_intermediate(padded, num_tokens)
+
+
+@pytest.mark.skipif(not on_gfx950(), reason="Ergo AITER routing targets gfx950")
+@pytest.mark.parametrize("num_tokens", [1, 384])
+@pytest.mark.parametrize("score_case", ["normal", "tied", "near-tied"])
+def test_ergo_flat_router_matches_aiter(num_tokens: int, score_case: str):
+    from aiter import biased_grouped_topk
+
+    from vllm.models.ergo.amd.flat_router import flat_routes_from_logits
+
+    generator = torch.Generator(device="cuda").manual_seed(137)
+    logits = torch.randn((num_tokens, 256), device="cuda", generator=generator)
+    bias = 0.13 * torch.randn(256, device="cuda", generator=generator)
+    if score_case != "normal":
+        logits.fill_(0.5)
+        bias.zero_()
+        if score_case == "near-tied":
+            bias[:16] = torch.arange(16, device="cuda", dtype=torch.float32) * 2**-24
+    padding = torch.arange(num_tokens, device="cuda") % 11 == 3
+    scale = math.sqrt(8)
+    expected_weights = torch.empty((num_tokens, 8), device="cuda", dtype=torch.float32)
+    expected_ids = torch.empty_like(expected_weights, dtype=torch.int32)
+    biased_grouped_topk(logits, bias, expected_weights, expected_ids, 8, 8, True, 1.0)
+    expected_weights.mul_(scale).masked_fill_(padding[:, None], 0)
+    expected_ids.masked_fill_(padding[:, None], -1)
+
+    weights, ids = flat_routes_from_logits(logits, bias, scale, padding)
+
+    torch.testing.assert_close(ids, expected_ids, atol=0, rtol=0)
+    torch.testing.assert_close(weights, expected_weights, atol=2e-7, rtol=0)
