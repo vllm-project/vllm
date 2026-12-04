@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import copy
 import functools
 from dataclasses import dataclass
 from typing import Any, ClassVar, cast
 
 import torch
 
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
@@ -19,6 +20,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.layers.rocm_paged_mxfp4_indexer import (
     RocmSparseAttnIndexer,
@@ -92,6 +94,18 @@ def _trust_dsv4_extra_cache_nan_free(
         and kv_cache_dtype == "fp8_ds_mla"
         and not has_foreign_kv_writer
         and has_extra_cache
+    )
+
+
+def _indexer_shardq_enabled(vllm_config: VllmConfig) -> bool:
+    parallel = vllm_config.parallel_config
+    cudagraph_mode = vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
+    return (
+        vllm_config.attention_config.sparse_mla_shard_q
+        and parallel.tensor_parallel_size > 1
+        and parallel.decode_context_parallel_size == 1
+        and parallel.prefill_context_parallel_size == 1
+        and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL
     )
 
 
@@ -479,9 +493,9 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
             return AttentionCGSupport.ALWAYS
         return super().get_cudagraph_support(vllm_config, kv_cache_spec)
 
-    # Keep fused multi-step decode disabled until update_draft_decode_metadata()
-    # also refreshes the ROCm-specific ragged SWA indices and indptrs.
-    supports_draft_decode_metadata_update = False
+    # swa_decode_meta.update refreshes the ragged SWA indices and indptrs too
+    # (gfx950 only).
+    supports_draft_decode_metadata_update = _ON_GFX950
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -500,6 +514,10 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
             dtype=torch.int32,
             device=self.device,
         )
+        # Each row's ragged entry count, between swa_decode_meta's launches.
+        self.decode_swa_ragged_counts_buffer = torch.empty(
+            max_tokens, dtype=torch.int32, device=self.device
+        )
         self._use_aiter_sparse_mla = _aiter_sparse_mla_enabled(
             kv_connector_may_load_foreign_kv(self.vllm_config)
         )
@@ -511,10 +529,10 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
         fast_build: bool = False,
         replay_start: torch.Tensor | None = None,
     ) -> DeepseekV41ROCMAiterSparseSWAMetadata:
-        # On gfx942 and gfx950 with --monokernel, a decode batch gets this
-        # metadata from one launch instead of 8 launches per SWA group
-        # (swa_decode_meta.py). Other batches return None there and take
-        # the build below.
+        # On gfx950, and on gfx942 with --monokernel, a decode batch gets this
+        # metadata from one or two launches instead of 8 per SWA group
+        # (swa_decode_meta.py). Other batches return None there and take the
+        # build below.
         from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
 
         fused = swa_decode_meta.build(
@@ -579,6 +597,11 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
             prefill_swa_ragged_indices=prefill_ragged_indices,
             prefill_swa_ragged_indptr=prefill_ragged_indptr,
         )
+
+    def update_draft_decode_metadata(self, metadata: DeepseekSparseSWAMetadata) -> None:
+        from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
+
+        swa_decode_meta.update(self, metadata)
 
 
 class DeepseekV41RocmMxfp4Indexer(DeepseekV4Indexer):
@@ -695,6 +718,23 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
     backend_cls = DeepseekV41ROCMAiterMLASparseBackend
     swa_backend_cls = DeepseekV41ROCMAiterSparseSWABackend
 
+    @classmethod
+    def _wo_a_quant_config(
+        cls, quant_config: QuantizationConfig | None
+    ) -> QuantizationConfig | None:
+        # CDNA3's einsum path dequantizes the MXFP8 wo_a itself.
+        from vllm.platforms.rocm import get_cdna_version
+
+        if (
+            quant_config is None
+            or quant_config.online_quantization_config is None
+            or get_cdna_version() != 3
+        ):
+            return quant_config
+        narrowed = copy.copy(quant_config)
+        narrowed.online_quantization_config = None
+        return narrowed
+
     def _indexer_cls(
         self, k_cache: DeepseekV4IndexerCache | None
     ) -> type[DeepseekV4Indexer]:
@@ -707,6 +747,14 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
     def __init__(self, *args, **kwargs):
         vllm_config = args[0] if args else kwargs["vllm_config"]
         super().__init__(*args, **kwargs)
+        # Only CDNA3 keeps wo_a on the checkpoint's method; the other wo_a paths
+        # read its MXFP8 block scales.
+        if getattr(self.wo_a.quant_method, "requantization_source", None) is not None:
+            raise ValueError(
+                f"Online quantization of {self.wo_a.prefix} is only supported on "
+                "CDNA3; it is slower on CDNA4 and untested on other GPUs. "
+                "Drop --quantization-config."
+            )
         # CUDA executes WO_A with a quantized grouped-BMM kernel.  ROCm's
         # correctness path below dequantizes WO_A once and uses torch.einsum,
         # so retain the ordinary MXFP8 linear kernel for post-load processing
@@ -747,6 +795,11 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         self._plain_fp8_kv = self.kv_cache_torch_dtype == torch.float8_e4m3fn
         if self._plain_fp8_kv:
             _register_plain_fp8_kv_scales(self, self._use_aiter_sparse_mla)
+        if self.indexer is not None and _indexer_shardq_enabled(vllm_config):
+            # The indexer scores this rank's ShardQ tokens, then gathers the
+            # top-k back into token order: attention stays head-sharded.
+            k_cache = self.indexer.k_cache
+            k_cache.use_shardq = k_cache.gather_shardq_topk = True
         if self.compressor is None and self.indexer is None:
             # Dense layers have nothing to overlap; keep the base serial path.
             self.aux_stream_list = None
