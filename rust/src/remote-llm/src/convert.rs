@@ -36,9 +36,16 @@ pub(crate) fn to_grpc_request(
             seed: sampling_params.seed,
         }),
         decoding: Some(pb::DecodingParameters {
-            presence_penalty: sampling_params.presence_penalty,
-            frequency_penalty: sampling_params.frequency_penalty,
+            presence_penalty: Some(sampling_params.presence_penalty),
+            frequency_penalty: Some(sampling_params.frequency_penalty),
             repetition_penalty: sampling_params.repetition_penalty,
+            repetition_detection: sampling_params.repetition_detection.map(|r| {
+                pb::RepetitionDetectionParams {
+                    max_pattern_size: r.max_pattern_size,
+                    min_pattern_size: r.min_pattern_size,
+                    min_count: r.min_count,
+                }
+            }),
             allowed_token_ids: sampling_params.allowed_token_ids.unwrap_or_default(),
             logit_bias: sampling_params.logit_bias.unwrap_or_default(),
             bad_words_token_ids: sampling_params

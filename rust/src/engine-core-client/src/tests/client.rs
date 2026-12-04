@@ -3974,6 +3974,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     let simple_cpu_offload_stats_hex =
         lines.next().expect("missing SimpleCPUOffload stats fixture line");
     let kv_offload_stats_hex = lines.next().expect("missing kv offload stats fixture line");
+    let hisparse_stats_hex = lines.next().expect("missing HiSparse stats fixture line");
     let inline_packed_logprobs_frames =
         lines.next().expect("missing inline packed logprobs fixture line");
     let multipart_packed_logprobs_frames =
@@ -4252,6 +4253,13 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         KvConnectorStats::Umbp(stats) if stats.0["store"].num_bytes == 4096
     ));
 
+    let hisparse_stats: KvConnectorStats =
+        rmp_serde::from_slice(&hex::decode(hisparse_stats_hex).unwrap()).unwrap();
+    assert!(matches!(
+        hisparse_stats,
+        KvConnectorStats::HiSparse(stats) if stats.host_to_device_bytes == [8192, 4096]
+    ));
+
     let multi_connector_stats: KvConnectorStats =
         rmp_serde::from_slice(&hex::decode(multi_connector_stats_hex).unwrap()).unwrap();
     let KvConnectorStats::Multi(multi_connector_stats) = multi_connector_stats else {
@@ -4263,6 +4271,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(multi_connector_stats.umbp.is_some());
     assert!(multi_connector_stats.simple_cpu_offload.is_some());
     assert!(multi_connector_stats.offloading.is_some());
+    assert!(multi_connector_stats.hisparse.is_some());
     assert!(multi_connector_stats.other.contains_key("UnsupportedConnector"));
     let nixl_stats = multi_connector_stats.nixl.as_ref().expect("NIXL stats decode");
     assert_eq!(nixl_stats.num_failed_handshakes, [1]);
@@ -4323,6 +4332,17 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     ));
     assert!(rendered_metrics.contains(
         "vllm:kv_offload_load_bytes_total{model_name=\"test-model\",engine=\"0\"} 4096.0"
+    ));
+    assert!(
+        rendered_metrics
+            .contains("vllm:hisparse_cache_hits_total{model_name=\"test-model\",engine=\"0\"} 15")
+    );
+    assert!(rendered_metrics.contains(
+        "vllm:hisparse_host_cache_usage_perc{model_name=\"test-model\",engine=\"0\"} 0.5"
+    ));
+    assert!(rendered_metrics.contains(
+        "vllm:hisparse_host_block_reuse_gap_seconds_count{model_name=\"test-model\",\
+         engine=\"0\"} 2"
     ));
 
     let simple_cpu_offload_stats: KvConnectorStats =
