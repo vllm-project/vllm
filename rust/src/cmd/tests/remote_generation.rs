@@ -15,7 +15,8 @@ use vllm_engine_core_client::protocol::output::{
     EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
 };
 use vllm_engine_core_client::test_utils::{
-    decode_add_request, decode_prompt_token_ids, spawn_mock_engine_task,
+    decode_add_request, decode_prompt_token_ids, setup_mock_engine_with_init,
+    spawn_mock_engine_task,
 };
 use vllm_managed_engine::allocate_handshake_port;
 use zeromq::{SocketRecv as _, SocketSend as _, ZmqMessage};
@@ -62,6 +63,11 @@ async fn remote_completion_uses_worker_default_for_frontend_alias() -> Result<()
         model.join("config.json"),
         r#"{"model_type":"qwen3","vocab_size":128}"#,
     )?;
+    // Model defaults that an explicit zero in the request must override.
+    std::fs::write(
+        model.join("generation_config.json"),
+        r#"{"presence_penalty":1.5,"frequency_penalty":0.5}"#,
+    )?;
     let worker_socket = model.join("worker.sock");
     let frontend_socket = model.join("frontend.sock");
 
@@ -92,6 +98,8 @@ async fn remote_completion_uses_worker_default_for_frontend_alias() -> Result<()
                 let sampling = request.sampling_params.unwrap();
                 assert_eq!(sampling.seed, Some(9_007_199_254_740_993));
                 assert_eq!(sampling.max_tokens, 3);
+                assert_eq!(sampling.presence_penalty, 0.0);
+                assert_eq!(sampling.frequency_penalty, 0.0);
                 let outputs: EngineCoreOutputs = RequestBatchOutputs {
                     outputs: [
                         (vec![17], None),
@@ -134,6 +142,8 @@ async fn remote_completion_uses_worker_default_for_frontend_alias() -> Result<()
             "prompt": [21, 43],
             "max_tokens": 4,
             "seed": 9_007_199_254_740_993_i64,
+            "presence_penalty": 0,
+            "frequency_penalty": 0,
             "return_token_ids": true
         }))
         .send()
@@ -152,5 +162,50 @@ async fn remote_completion_uses_worker_default_for_frontend_alias() -> Result<()
     worker.kill().await?;
     drop(stop_engine);
     engine.await?;
+    Ok(())
+}
+
+/// A remote engine is told to publish KV events to the frontend only when gRPC,
+/// their only consumer, is enabled.
+#[tokio::test]
+async fn remote_engine_gets_kv_event_address_only_with_grpc() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let model = dir.path();
+    std::fs::write(
+        model.join("config.json"),
+        r#"{"model_type":"qwen3","vocab_size":128}"#,
+    )?;
+    let socket = model.join("frontend.sock");
+
+    for grpc_enabled in [false, true] {
+        let handshake_port = allocate_handshake_port("127.0.0.1")?.to_string();
+        let mut args = vec![
+            "--data-parallel-size-local",
+            "0",
+            "--handshake-port",
+            &handshake_port,
+        ];
+        let grpc_port;
+        if grpc_enabled {
+            let grpc = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+            grpc_port = grpc.local_addr()?.port().to_string();
+            args.extend(["--grpc-port", &grpc_port]);
+        }
+        let mut frontend = serve(model, &socket, "test-model", &args)?;
+        let (init, _dealer, _push) = timeout(
+            Duration::from_secs(15),
+            setup_mock_engine_with_init(
+                format!("tcp://127.0.0.1:{handshake_port}"),
+                EngineId::from_engine_index(0),
+            ),
+        )
+        .await
+        .context("engine handshake did not complete")?;
+        assert_eq!(
+            init.addresses.kv_events.as_deref(),
+            grpc_enabled.then_some("tcp://*:0")
+        );
+        frontend.kill().await?;
+    }
     Ok(())
 }

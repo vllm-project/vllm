@@ -171,6 +171,12 @@ class ECCPUConnector(ECConnectorBase):
         return ()
 
     # Shared.
+    def reset(self) -> None:
+        # The scheduler delegate owns the region's bookkeeping; the worker
+        # keeps no residency state of its own.
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.reset()
+
     def shutdown(self) -> None:
         if self.connector_scheduler is not None:
             self.connector_scheduler.shutdown()
