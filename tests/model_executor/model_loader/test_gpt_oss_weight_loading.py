@@ -69,25 +69,11 @@ def test_streamed_expert_resolves_wrapped_parameter(base_layer_prefix: str) -> N
     )
 
 
-def test_wrapped_loader_gets_out_in_and_only_local_experts() -> None:
-    """Online quantization wraps the loader, so it must see (out, in) weights
-    and never a non-local expert."""
-    experts = _TestExperts("w2_weight", (2, 3, 2))
-    experts.quantizes_on_load = True
-    seen = []
-    loader = experts.w2_weight.weight_loader
+def test_streamed_expert_skips_non_local_expert() -> None:
+    experts = _TestExperts("w2_bias", (2, 3))
 
-    def recording_loader(param, loaded_weight, **kwargs):
-        seen.append(loaded_weight)
-        return loader(param, loaded_weight, **kwargs)
-
-    experts.w2_weight.weight_loader = recording_loader
-    loaded_weight = torch.arange(6, dtype=torch.float32).reshape(2, 3)  # (in, out)
-
-    assert not _load(experts, "w2_weight", loaded_weight, "gpt_oss_w2", expert_id=6)
-    assert not seen
-    assert _load(experts, "w2_weight", loaded_weight, "gpt_oss_w2")
-    assert len(seen) == 1 and torch.equal(seen[0], loaded_weight.t())
+    assert not _load(experts, "w2_bias", torch.ones(3), "gpt_oss_w2", expert_id=6)
+    assert torch.count_nonzero(experts.w2_bias) == 0
 
 
 @pytest.mark.parametrize("param_name", ["w13_weight", "w2_weight"])

@@ -34,7 +34,6 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_BLOCK_SIZE
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.utils import rocm_unquantized_gemm
@@ -322,8 +321,6 @@ class GptOssRoutedExperts(RoutedExperts):
 
     def _checkpoint_is_transposed(self) -> bool:
         """Whether checkpoint expert weights arrive as (in, out), not (out, in)."""
-        if getattr(self, "quantizes_on_load", False):
-            return True  # BF16 that online quantization reads as (out, in)
         weight_dtype = getattr(self.quant_method, "weight_dtype", "")
         return weight_dtype not in _MXFP4_WEIGHT_DTYPES and (
             self.quant_method.__class__.__name__
@@ -352,7 +349,7 @@ class GptOssRoutedExperts(RoutedExperts):
         if transposed is None:
             transposed = self._checkpoint_is_transposed()
         if not param_name.endswith("_bias") and transposed:
-            # before the loader, as online quantization wraps it
+            # the loaders take (out, in)
             loaded_weight = loaded_weight.t()
         return param.weight_loader(
             param,
@@ -512,16 +509,15 @@ class GptOssModel(nn.Module, EagleModelMixin):
             self.norm = RMSNorm(self.config.hidden_size, eps=1e-5)
         else:
             self.norm = PPMissingLayer()
-        # Only MXFP4 is validated; FP8 blocks skip the 128 -> 64 scale-grid
-        # refinement and FP8 per-tensor drifts after reload (cause unknown).
+        # The checkpoint expert methods direct reload uses do not fit gpt-oss
+        # yet (e.g. MXFP4 serves wrong outputs).
         if any(
             isinstance(m, GptOssRoutedExperts)
             and getattr(m, "quantizes_on_load", False)
-            and not isinstance(m.quant_method, Mxfp4MoEMethod)
             for m in self.modules()
         ):
             raise NotImplementedError(
-                "gpt-oss supports only online mxfp4 expert quantization with "
+                "gpt-oss does not support online expert quantization with "
                 "VLLM_RELOAD_MODE=direct"
             )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
