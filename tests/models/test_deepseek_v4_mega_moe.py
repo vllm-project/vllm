@@ -82,7 +82,7 @@ def v41_moe_config(dist_init):
         parallel_config=SimpleNamespace(
             enable_expert_parallel=True,
             enable_eplb=False,
-            eplb_config=SimpleNamespace(num_redundant_experts=0, mode="periodic"),
+            eplb_config=SimpleNamespace(num_redundant_experts=0),
         ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=4),
         compilation_config=SimpleNamespace(static_forward_context={}),
