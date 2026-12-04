@@ -1821,25 +1821,106 @@ def _flydsl_pa_decode_config(block_size: int = 64):
     return config
 
 
+def test_aiter_fa_flydsl_pa_decode_routing():
+    """Only decode batches with one causal query length, up to the group's
+    limit, go to the FlyDSL decode; trailing rows of length 0 are full CUDA
+    graph padding. Host-only: needs no gfx950 or AITER kernel."""
+    from vllm.v1.attention.backends.rocm_aiter_fa import (
+        AiterFlashAttentionMetadataBuilder,
+    )
+
+    builder = object.__new__(AiterFlashAttentionMetadataBuilder)
+    builder.use_flydsl_pa_decode = True
+    builder._flydsl_max_query_len = 4
+
+    def takes(query_lens, num_decode_tokens=None, causal=True):
+        lens = torch.tensor(query_lens, dtype=torch.int32, device="cpu")
+        return builder._flydsl_takes_decodes(
+            lens,
+            int(lens.max()),
+            sum(query_lens) if num_decode_tokens is None else num_decode_tokens,
+            causal,
+        )
+
+    assert takes([1, 1, 1])
+    assert takes([4, 4, 4])
+    # Padded verify rows: the padded token count keeps the rows uniform.
+    assert takes([4, 4, 0, 0], num_decode_tokens=16)
+    assert not takes([4, 4, 0, 0])
+    assert not takes([2, 4, 4])
+    assert not takes([1, 1], num_decode_tokens=3)
+    assert not takes([4, 4], causal=False)
+    assert not takes([4, 4], causal=torch.tensor([True, False]))
+    # Longer than the group's FlyDSL limit.
+    assert not takes([8, 8])
+    builder.use_flydsl_pa_decode = False
+    assert not takes([1, 1])
+
+
+def test_aiter_fa_flydsl_pa_decode_kernel_block_sizes(monkeypatch):
+    """With the option on, 64-token kernel blocks are offered only for FP8
+    e4m3 caches in the unshuffled layout with a head size the kernel serves;
+    everything else, and everything with the option off, keeps 16/32.
+    Host-only: AITER's answers are stubbed."""
+    from tests.v1.attention.utils import create_vllm_config
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.config import set_current_vllm_config
+    from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
+
+    enabled = True
+    monkeypatch.setattr(rocm_aiter_ops, "is_flydsl_pa_decode_enabled", lambda: enabled)
+    monkeypatch.setattr(
+        rocm_aiter_ops,
+        "flydsl_pa_decode_max_query_len",
+        lambda kv_dtype, head_size, block_size, num_queries_per_kv: (
+            4 if head_size == 256 else 0
+        ),
+    )
+    monkeypatch.setattr(rocm_aiter_ops, "_SHUFFLE_KV_CACHE_ENABLED", False)
+
+    def spec(head_size=256, quant=KVQuantMode.FP8_PER_TENSOR):
+        return AttentionSpec(
+            block_size=64,
+            num_kv_heads=1,
+            head_size=head_size,
+            dtype=torch.uint8 if quant != KVQuantMode.NONE else torch.bfloat16,
+            kv_quant_mode=quant,
+        )
+
+    def sizes(kv_cache_spec=None):
+        return AiterFlashAttentionBackend.get_supported_kernel_block_sizes(
+            kv_cache_spec
+        )
+
+    config = create_vllm_config(dtype="bfloat16", block_size=16)
+    config.cache_config.cache_dtype = "fp8"
+    with set_current_vllm_config(config):
+        assert sizes(spec()) == [16, 32, 64]
+        assert AiterFlashAttentionBackend.get_preferred_block_size(16) == 64
+        assert sizes(spec(head_size=128)) == [16, 32]
+        assert sizes(spec(quant=KVQuantMode.NONE)) == [16, 32]
+        assert sizes() == [16, 32]
+        monkeypatch.setattr(rocm_aiter_ops, "_SHUFFLE_KV_CACHE_ENABLED", True)
+        assert sizes(spec()) == [16, 32]
+        monkeypatch.setattr(rocm_aiter_ops, "_SHUFFLE_KV_CACHE_ENABLED", False)
+    config.cache_config.cache_dtype = "fp8_e5m2"
+    with set_current_vllm_config(config):
+        assert sizes(spec()) == [16, 32]
+        assert AiterFlashAttentionBackend.get_preferred_block_size(16) == 16
+    config.cache_config.cache_dtype = "fp8"
+    enabled = False
+    with set_current_vllm_config(config):
+        assert sizes(spec()) == [16, 32]
+        assert AiterFlashAttentionBackend.get_preferred_block_size(16) == 16
+
+
 def test_aiter_fa_flydsl_pa_decode_requirements():
     """Layers the FlyDSL decode kernel cannot serve keep the default path."""
     from vllm.config import set_current_vllm_config
-    from vllm.v1.attention.backends.rocm_aiter_fa import (
-        AiterFlashAttentionBackend,
-        AiterFlashAttentionImpl,
-    )
-    from vllm.v1.kv_cache_interface import AttentionSpec
+    from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionImpl
 
     config = _flydsl_pa_decode_config()
-
-    def kernel_block_sizes(head_size: int) -> list:
-        spec = AttentionSpec(
-            block_size=64,
-            num_kv_heads=2,
-            head_size=head_size,
-            dtype=current_platform.fp8_dtype(),
-        )
-        return AiterFlashAttentionBackend.get_supported_kernel_block_sizes(spec)
 
     def use_flydsl(**overrides) -> bool:
         kwargs = dict(
@@ -1855,11 +1936,6 @@ def test_aiter_fa_flydsl_pa_decode_requirements():
         return AiterFlashAttentionImpl(**kwargs).use_flydsl_pa_decode
 
     with set_current_vllm_config(config):
-        assert AiterFlashAttentionBackend.get_preferred_block_size(16) == 64
-        assert 64 in kernel_block_sizes(256)
-        # Other head sizes keep the 16/32-token blocks their kernels need.
-        assert 64 not in kernel_block_sizes(64)
-
         assert use_flydsl()
         assert not use_flydsl(kv_cache_dtype="auto")
         assert not use_flydsl(head_size=128)
@@ -1871,10 +1947,6 @@ def test_aiter_fa_flydsl_pa_decode_requirements():
     config.attention_config.rocm_aiter_fa_flydsl_decode = False
     with set_current_vllm_config(config):
         assert not use_flydsl()
-        assert AiterFlashAttentionBackend.get_supported_kernel_block_sizes() == [
-            16,
-            32,
-        ]
 
 
 @pytest.mark.parametrize(
@@ -1883,9 +1955,11 @@ def test_aiter_fa_flydsl_pa_decode_requirements():
 )
 def test_aiter_fa_flydsl_pa_decode_matches_reference(monkeypatch, num_heads, query_len):
     """FP8 decode through the FlyDSL kernel matches the reference on the
-    backend's interleaved NHD cache, across page boundaries. query_len > 1 is a
+    backend's interleaved NHD cache, across page boundaries, and keeps matching
+    when the next step refreshes the same plan for other context lengths (a
+    captured CUDA graph keeps reading that plan's buffers). query_len > 1 is a
     speculative verify step: every sequence has the same number of causally
-    masked query tokens."""
+    masked query tokens. Building the metadata does not wait for the GPU."""
     from tests.v1.attention.utils import (
         BatchSpec,
         create_common_attn_metadata,
@@ -1898,7 +1972,7 @@ def test_aiter_fa_flydsl_pa_decode_matches_reference(monkeypatch, num_heads, que
         AiterFlashAttentionImpl,
         AiterFlashAttentionMetadataBuilder,
     )
-    from vllm.v1.kv_cache_interface import AttentionSpec
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
 
     _assert_aiter_supported()
     block_size, num_blocks, head_size = 64, 64, 256
@@ -1913,9 +1987,31 @@ def test_aiter_fa_flydsl_pa_decode_matches_reference(monkeypatch, num_heads, que
         cache_dtype, head_size, block_size, num_q_heads // num_kv_heads
     ):
         pytest.skip(f"installed AITER's FlyDSL decode takes < {query_len} tokens")
-    batch_spec = BatchSpec(
-        seq_lens=[query_len, 63, 64, 257, 1500], query_lens=[query_len] * 5
-    )
+    # Two steps of the same batch shape with different context lengths.
+    steps = [
+        BatchSpec(seq_lens=[query_len, 63, 64, 257, 1500], query_lens=[query_len] * 5),
+        BatchSpec(
+            seq_lens=[1200, query_len + 1, 130, 64, 700], query_lens=[query_len] * 5
+        ),
+    ]
+    num_decodes = steps[0].batch_size
+    # The batch fits a CUDA graph capture size, so its plan is cached.
+    config.compilation_config.cudagraph_capture_sizes = [num_decodes * query_len]
+
+    calls = 0
+    flydsl_pa_decode = rocm_aiter_ops.flydsl_pa_decode
+
+    def counting_flydsl_pa_decode(**kwargs):
+        nonlocal calls
+        calls += 1
+        flydsl_pa_decode(**kwargs)
+
+    monkeypatch.setattr(rocm_aiter_ops, "flydsl_pa_decode", counting_flydsl_pa_decode)
+
+    def dequant(x: torch.Tensor, s: float) -> torch.Tensor:
+        return ((x / s).to(cache_dtype).to(x.dtype) * s).reshape(
+            num_blocks, block_size, num_kv_heads, head_size
+        )
 
     with set_current_vllm_config(config):
         layer = Attention(
@@ -1930,37 +2026,21 @@ def test_aiter_fa_flydsl_pa_decode_matches_reference(monkeypatch, num_heads, que
         impl = layer.impl
         assert isinstance(impl, AiterFlashAttentionImpl)
         assert impl.use_flydsl_pa_decode
+        kv_cache_spec = AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=num_kv_heads,
+            head_size=head_size,
+            dtype=torch.uint8,
+            kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
+        )
+        backend = AiterFlashAttentionBackend
+        assert block_size in backend.get_supported_kernel_block_sizes(kv_cache_spec)
         builder = AiterFlashAttentionMetadataBuilder(
-            AttentionSpec(
-                block_size=block_size,
-                num_kv_heads=num_kv_heads,
-                head_size=head_size,
-                dtype=cache_dtype,
-            ),
-            ["layer"],
-            config,
-            torch.device("cuda"),
+            kv_cache_spec, ["layer"], config, torch.device("cuda")
         )
         # Verify steps count as decodes once speculative decoding raises the
         # reorder threshold to 1 + num_speculative_tokens.
         builder.reorder_batch_threshold = query_len
-        common = create_common_attn_metadata(
-            batch_spec, block_size, torch.device("cuda"), max_block_idx=num_blocks
-        )
-        with torch.device("cpu"):
-            metadata = builder.build(0, common)
-            decode = metadata.decode_metadata
-            assert decode is not None
-            # The next step with the same batch size refreshes the same plan,
-            # so a CUDA graph that captured it keeps reading valid buffers.
-            plan = decode.flydsl_plan
-            assert plan is not None
-            assert decode.flydsl_query_len == query_len
-            metadata = builder.build(0, common)
-        assert metadata.decode_metadata is not None
-        assert metadata.decode_metadata.flydsl_plan is plan
-        assert metadata.decode_metadata.flydsl_query_len == query_len
-        assert metadata.num_decodes == batch_spec.batch_size
 
         kv_cache = torch.empty(
             num_blocks, num_kv_heads, block_size, 2 * head_size, dtype=cache_dtype
@@ -1980,40 +2060,54 @@ def test_aiter_fa_flydsl_pa_decode_matches_reference(monkeypatch, num_heads, que
             torch.arange(num_blocks * block_size, dtype=torch.int64),
         )
 
-        calls = 0
-        flydsl_pa_decode = rocm_aiter_ops.flydsl_pa_decode
+        plan = None
+        for batch_spec in steps:
+            common = create_common_attn_metadata(
+                batch_spec, block_size, torch.device("cuda"), max_block_idx=num_blocks
+            )
+            previous_sync_debug_mode = torch.cuda.get_sync_debug_mode()
+            torch.cuda.set_sync_debug_mode("error")
+            try:
+                with torch.device("cpu"):
+                    metadata = builder.build(0, common)
+            finally:
+                torch.cuda.set_sync_debug_mode(previous_sync_debug_mode)
+            decode = metadata.decode_metadata
+            assert decode is not None
+            assert metadata.num_decodes == num_decodes
+            assert decode.flydsl_query_len == query_len
+            assert decode.flydsl_plan is not None
+            # The second step refreshes the first step's plan in place.
+            assert plan is None or decode.flydsl_plan is plan
+            plan = decode.flydsl_plan
 
-        def counting_flydsl_pa_decode(**kwargs):
-            nonlocal calls
-            calls += 1
-            flydsl_pa_decode(**kwargs)
+            query = torch.randn(
+                batch_spec.compute_num_tokens(),
+                num_q_heads,
+                head_size,
+                dtype=torch.bfloat16,
+            )
+            output = torch.empty_like(query)
+            calls = 0
+            impl.forward(layer, query, None, None, kv_cache, metadata, output)
+            assert calls == 1
+            expected = ref_paged_attn(
+                query,
+                dequant(key, k_scale),
+                dequant(value, v_scale),
+                batch_spec.query_lens,
+                batch_spec.seq_lens,
+                common.block_table_tensor,
+                scale,
+            )
+            # The kernel also quantizes Q and P to FP8; use the FP8 decode
+            # tolerance.
+            torch.testing.assert_close(output, expected, atol=6e-2, rtol=1e-1)
 
-        monkeypatch.setattr(
-            rocm_aiter_ops, "flydsl_pa_decode", counting_flydsl_pa_decode
-        )
-        query = torch.randn(
-            batch_spec.compute_num_tokens(),
-            num_q_heads,
-            head_size,
-            dtype=torch.bfloat16,
-        )
-        output = torch.empty_like(query)
-        impl.forward(layer, query, None, None, kv_cache, metadata, output)
-        assert calls == 1
-
-    def dequant(x: torch.Tensor, s: float) -> torch.Tensor:
-        return ((x / s).to(cache_dtype).to(x.dtype) * s).reshape(
-            num_blocks, block_size, num_kv_heads, head_size
-        )
-
-    expected = ref_paged_attn(
-        query,
-        dequant(key, k_scale),
-        dequant(value, v_scale),
-        batch_spec.query_lens,
-        batch_spec.seq_lens,
-        common.block_table_tensor,
-        scale,
-    )
-    # The kernel also quantizes Q and P to FP8; use the FP8 decode tolerance.
-    torch.testing.assert_close(output, expected, atol=6e-2, rtol=1e-1)
+        # A batch larger than every capture size never replays a graph, so it
+        # gets a fresh plan instead of growing the cache.
+        builder._flydsl_max_graph_tokens = num_decodes * query_len - 1
+        with torch.device("cpu"):
+            metadata = builder.build(0, common)
+        assert metadata.decode_metadata is not None
+        assert metadata.decode_metadata.flydsl_plan is not plan

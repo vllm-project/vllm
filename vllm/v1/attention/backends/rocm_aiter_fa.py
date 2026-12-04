@@ -46,6 +46,7 @@ from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
+    KVQuantMode,
     is_quantized_kv_cache,
 )
 
@@ -73,6 +74,18 @@ def _uses_fast_verify(vllm_config: VllmConfig | None, kv_cache_dtype: str) -> bo
 
 # KV cache block size of the NHD views the FlyDSL decode reads.
 FLYDSL_PA_DECODE_BLOCK_SIZE = 64
+
+
+def _flydsl_kv_cache_dtype_ok() -> bool:
+    # The cache spec stores every FP8 format as uint8, so read the format from
+    # the config: the kernel reads e4m3.
+    vllm_config = get_current_vllm_config_or_none()
+    return vllm_config is not None and vllm_config.cache_config.cache_dtype in (
+        "fp8",
+        "fp8_e4m3",
+    )
+
+
 if current_platform.is_rocm():
     from vllm.triton_utils import tl, triton
 
@@ -646,13 +659,17 @@ class AiterFlashAttentionMetadataBuilder(
         swa_tables_needed = False
         fp8_query: list[bool] = []
         windowed: list[bool] = []
-        # FlyDSL decode work plans, one per (decode batch size, query length).
-        # A captured CUDA graph keeps reading the buffers of the plan of its
-        # batch shape, which build() refreshes in place every step.
+        # FlyDSL decode work plans, one per (decode batch size, query length) up
+        # to the largest CUDA graph capture size. A captured graph keeps reading
+        # the buffers of the plan of its batch shape, which build() refreshes in
+        # place. No graph is captured above that size.
         self.use_flydsl_pa_decode = False
-        self._flydsl_max_query_len = 1 << 30
+        flydsl_max_query_lens: list[int] = []
         flydsl_num_queries_per_kv: set[int] = set()
         self._flydsl_plans: dict[tuple[int, int], Any] = {}
+        self._flydsl_max_graph_tokens = max(
+            vllm_config.compilation_config.cudagraph_capture_sizes or (), default=0
+        )
         layers = get_layers_from_vllm_config(self.vllm_config, Attention)
         for name, layer in layers.items():
             if name not in layer_names:
@@ -688,9 +705,7 @@ class AiterFlashAttentionMetadataBuilder(
             fp8_query.append(fp8_layer)
             if layer.impl.use_flydsl_pa_decode:
                 self.use_flydsl_pa_decode = True
-                self._flydsl_max_query_len = min(
-                    self._flydsl_max_query_len, layer.impl.flydsl_max_query_len
-                )
+                flydsl_max_query_lens.append(layer.impl.flydsl_max_query_len)
                 flydsl_num_queries_per_kv.add(layer.impl.num_queries_per_kv)
             if (
                 layer.kv_sharing_target_layer_name is not None
@@ -706,6 +721,17 @@ class AiterFlashAttentionMetadataBuilder(
                 tuple(sorted(flydsl_num_queries_per_kv)),
             )
             self.use_flydsl_pa_decode = False
+        # The kernel reads 64-token kernel blocks; a group that runs other
+        # backends' smaller blocks keeps the default decode.
+        if self.use_flydsl_pa_decode and self.block_size != FLYDSL_PA_DECODE_BLOCK_SIZE:
+            logger.warning_once(
+                "FlyDSL paged-attention decode needs 64-token kernel blocks, got "
+                "%d for this KV cache group; using the default decode path.",
+                self.block_size,
+            )
+            self.use_flydsl_pa_decode = False
+        # Longest uniform query every FlyDSL layer of the group takes.
+        self._flydsl_max_query_len = min(flydsl_max_query_lens, default=0)
         self._flydsl_num_queries_per_kv = min(flydsl_num_queries_per_kv, default=1)
 
         while len(sliding_window_configs) > 0:
@@ -884,14 +910,17 @@ class AiterFlashAttentionMetadataBuilder(
     def _flydsl_plan(
         self, seq_lens: torch.Tensor, num_decodes: int, query_len: int
     ) -> Any:
-        """Return the work plan for this decode batch, refreshed in place.
+        """Return the work plan for this decode batch.
 
-        One plan per (batch size, query length) serves the target model and the
-        draft passes. The refresh is a GPU kernel that reads seq_lens in stream
-        order, so a plan that the previous forward still reads is only
-        overwritten after that forward.
+        Batches up to the largest CUDA graph capture size keep one plan per
+        (batch size, query length), refreshed in place, which the target model
+        and the draft passes share; the refresh is a GPU kernel that reads
+        seq_lens in stream order, so a plan the previous forward still reads is
+        only overwritten after it. Larger batches never replay a graph and get a
+        fresh plan, so the cache stays bounded.
         """
         key = (num_decodes, query_len)
+        cached = num_decodes * query_len <= self._flydsl_max_graph_tokens
         plan = rocm_aiter_ops.flydsl_pa_decode_plan(
             seq_lens,
             self._kv_cache_num_heads,
@@ -900,9 +929,10 @@ class AiterFlashAttentionMetadataBuilder(
             block_size=FLYDSL_PA_DECODE_BLOCK_SIZE,
             num_queries_per_kv=self._flydsl_num_queries_per_kv,
             query_length=query_len,
-            plan=self._flydsl_plans.get(key),
+            plan=self._flydsl_plans.get(key) if cached else None,
         )
-        self._flydsl_plans[key] = plan
+        if cached:
+            self._flydsl_plans[key] = plan
         return plan
 
     def build(
@@ -1198,14 +1228,18 @@ class AiterFlashAttentionBackend(AttentionBackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
-        # FlyDSL decode only takes 64-token pages. Layers with a head size it
-        # can't serve keep 16/32, which other decode kernels need.
-        head_size = getattr(kv_cache_spec, "head_size", None)
-        if rocm_aiter_ops.is_flydsl_pa_decode_enabled() and (
-            head_size is None
-            or rocm_aiter_ops.flydsl_pa_decode_max_query_len(
+        # FlyDSL decode only takes 64-token pages of an FP8 e4m3 cache in the
+        # unshuffled layout. Other caches keep the 16/32-token blocks that the
+        # other decode kernels need.
+        if (
+            isinstance(kv_cache_spec, AttentionSpec)
+            and kv_cache_spec.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
+            and rocm_aiter_ops.is_flydsl_pa_decode_enabled()
+            and _flydsl_kv_cache_dtype_ok()
+            and not rocm_aiter_ops.is_shuffle_kv_cache_enabled()
+            and rocm_aiter_ops.flydsl_pa_decode_max_query_len(
                 current_platform.fp8_dtype(),
-                head_size,
+                kv_cache_spec.head_size,
                 FLYDSL_PA_DECODE_BLOCK_SIZE,
                 num_queries_per_kv=1,
             )
@@ -1216,7 +1250,7 @@ class AiterFlashAttentionBackend(AttentionBackend):
 
     @classmethod
     def get_preferred_block_size(cls, default_block_size: int) -> int:
-        if rocm_aiter_ops.is_flydsl_pa_decode_enabled():
+        if rocm_aiter_ops.is_flydsl_pa_decode_enabled() and _flydsl_kv_cache_dtype_ok():
             return max(default_block_size, FLYDSL_PA_DECODE_BLOCK_SIZE)
         return super().get_preferred_block_size(default_block_size)
 
@@ -1869,6 +1903,8 @@ class AiterFlashAttentionImpl(AttentionImpl):
             if (
                 self.use_flydsl_pa_decode
                 and attn_metadata.decode_metadata.flydsl_plan is not None
+                and attn_metadata.decode_metadata.flydsl_query_len
+                <= self.flydsl_max_query_len
                 and key_cache.shape[1] == FLYDSL_PA_DECODE_BLOCK_SIZE
             ):
                 rocm_aiter_ops.flydsl_pa_decode(
