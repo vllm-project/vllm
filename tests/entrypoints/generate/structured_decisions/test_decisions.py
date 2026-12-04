@@ -146,13 +146,13 @@ def test_score_levels_with_the_same_label_keep_their_positions():
                         "content": [
                             {
                                 "type": "input_image",
-                                "image_url": "data:image/png;base64,AA==",
+                                "image_url": 42,
                             }
                         ],
                     }
                 ]
             },
-            "text input only",
+            "valid string",
         ),
         ({"input": {"text": "x"}}, "Input should"),
         ({"questions": []}, "at least 1"),

@@ -93,6 +93,22 @@ def input_text(input: str | list[DecisionInputMessage]) -> str:
     return "\n\n".join(
         message.content
         if isinstance(message.content, str)
-        else "\n".join(part.text for part in message.content)
+        else "\n".join(
+            part.text for part in message.content if part.type == "input_text"
+        )
         for message in input
     )
+
+
+def input_media(input: str | list[DecisionInputMessage]) -> dict[str, list[str]]:
+    media: dict[str, list[str]] = {}
+    if not isinstance(input, str):
+        for message in input:
+            if isinstance(message.content, str):
+                continue
+            for part in message.content:
+                if part.type == "input_image":
+                    media.setdefault("image", []).append(part.image_url)
+                elif part.type == "input_video":
+                    media.setdefault("video", []).append(part.video_url)
+    return media

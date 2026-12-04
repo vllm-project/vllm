@@ -12,12 +12,13 @@ import math
 import random
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from functools import cached_property, partial
 from typing import Any, ClassVar, TypeVar
 
 import numpy as np
+import regex as re
 import torch
 from PIL import Image
 
@@ -26,7 +27,13 @@ from vllm.config import ModelConfig
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.label_reads import next_token_label_reads
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
-from vllm.inputs import EngineInput, MultiModalInput, TokensPrompt, tokens_input
+from vllm.inputs import (
+    EngineInput,
+    MultiModalInput,
+    TokensInput,
+    TokensPrompt,
+    tokens_input,
+)
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.media import (
@@ -39,19 +46,27 @@ from vllm.multimodal.media import (
 from vllm.outputs import RequestOutput
 from vllm.pooling_params import PoolingParams
 from vllm.renderers import ChatParams, TokenizeParams, merge_kwargs
-from vllm.renderers.chat_utils import ChatTemplateContentFormatOption
+from vllm.renderers.chat_utils import (
+    ChatCompletionContentPartParam,
+    ChatTemplateContentFormatOption,
+    parse_chat_messages_async,
+)
 from vllm.renderers.inputs.preprocess import extract_prompt_components
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
 from vllm.tasks import SupportedTask
 from vllm.tokenizers import TokenizerLike
+from vllm.transformers_utils.config import get_hf_file_to_dict
 from vllm.utils.math_utils import round_up
 from vllm.v1.core.sched.prefix_lm_scheduler import PREFIX_LM_LEN, prefix_lm_salt
 
 from . import slot_prompt
+from .adapters import make_read_question
+from .protocol import ChoiceQuestion, DecisionQuestion, PredicateQuestion
 from .question_types import (
     LABELS,
     QUESTION_TYPES,
+    Option,
     Question,
     StructuredDecisionError,
     label_softmax,
@@ -110,6 +125,9 @@ class QuestionRead:
     cache_write_tokens: int = 0
     #: Where a joint read found this answer. Usage sits on each canvas's first read.
     slot: JointSlot | None = None
+
+
+_ReadBatch = Callable[[list[Question], str], Awaitable[list[QuestionRead]]]
 
 
 class ReadPromptRequest(OpenAIBaseModel):
@@ -176,6 +194,15 @@ class ReadStrategy(ABC):
     def render_state(self, state: Any) -> str:
         """The request's state as the model reads it."""
         return state_text(state)
+
+    def supports_openai_decisions(self) -> bool:
+        return self.task == "generate"
+
+    def make_question(self, index: int, question: DecisionQuestion) -> Question:
+        limits = self.limits()
+        return make_read_question(index, question, limits.max_options, limits.labeled)
+
+    openai_decision_modalities: frozenset[str] = frozenset()
 
     def num_requests(self, questions: list[Question], joint: bool = False) -> int:
         """The engine requests a decision takes."""
@@ -1368,6 +1395,9 @@ class D3Strategy(ReadStrategy):
         assert engine_input["type"] == "multimodal"
         return engine_input
 
+    def _temperature(self, q: Question) -> float:
+        return self.temperature
+
     async def read(
         self,
         questions: list[Question],
@@ -1391,29 +1421,75 @@ class D3Strategy(ReadStrategy):
             for modality in ("image", "video")
             for _ in (media or {}).get(modality, ())
         ]
-        prompts = [self._prompt(state, q, placeholders) for q in questions]
+        prefix: str | None = None
+        media_input: MultiModalInput | None = None
 
-        engine_inputs: list[EngineInput] = []
-        prompt_ids: list[list[int]] = []
-        if placeholders:
-            # The media come first, so every prompt starts with the same
-            # prefix, which ends at the last media placeholder.
-            split = prompts[0].rindex(self.VISION_END) + len(self.VISION_END)
-            prefix = prompts[0][:split]
-            if any(not p.startswith(prefix) for p in prompts):
-                raise StructuredDecisionError(
-                    "the questions' prompts do not share their media"
-                )
-            media_input = await self._render_media(prefix, media or {}, cache_salt)
-            for p in prompts:
-                ids = media_input["prompt_token_ids"] + self._tokens(p[split:])
-                engine_inputs.append({**media_input, "prompt_token_ids": ids})
-                prompt_ids.append(ids)
-        else:
-            prompt_ids = [self._tokens(p) for p in prompts]
-            engine_inputs = [
-                tokens_input(ids, cache_salt=cache_salt) for ids in prompt_ids
-            ]
+        async def read_batch(batch: list[Question], suffix: str) -> list[QuestionRead]:
+            nonlocal prefix, media_input
+            prompts = [self._prompt(state, q, placeholders) for q in batch]
+            engine_inputs: list[TokensInput | MultiModalInput]
+            if placeholders:
+                if prefix is None:
+                    # Every round reads the same media, before the evidence.
+                    end = 0
+                    for _ in placeholders:
+                        start = prompts[0].find(self.VISION_END, end)
+                        if start < 0:
+                            raise StructuredDecisionError(
+                                "the chat template did not render the media"
+                            )
+                        end = start + len(self.VISION_END)
+                    prefix = prompts[0][:end]
+                if any(not p.startswith(prefix) for p in prompts):
+                    raise StructuredDecisionError(
+                        "the questions' prompts do not share their media"
+                    )
+                if media_input is None:
+                    media_input = await self._render_media(
+                        prefix, media or {}, cache_salt
+                    )
+                engine_inputs = [
+                    {
+                        **media_input,
+                        "prompt_token_ids": (
+                            media_input["prompt_token_ids"]
+                            + self._tokens(p[len(prefix) :])
+                        ),
+                    }
+                    for p in prompts
+                ]
+            else:
+                engine_inputs = [
+                    tokens_input(self._tokens(p), cache_salt=cache_salt)
+                    for p in prompts
+                ]
+            return await self._classify_batch(
+                batch,
+                engine_inputs,
+                request_id + suffix,
+                lora_request=lora_request,
+                priority=priority,
+                trace_headers=trace_headers,
+            )
+
+        return await self._read_rounds(questions, read_batch)
+
+    async def _read_rounds(
+        self, questions: list[Question], read_batch: _ReadBatch
+    ) -> list[QuestionRead]:
+        return await read_batch(questions, "")
+
+    async def _classify_batch(
+        self,
+        questions: list[Question],
+        engine_inputs: list[TokensInput | MultiModalInput],
+        request_id: str,
+        *,
+        lora_request: LoRARequest | None,
+        priority: int,
+        trace_headers: Mapping[str, str] | None,
+    ) -> list[QuestionRead]:
+        prompt_ids = [inputs["prompt_token_ids"] for inputs in engine_inputs]
         for q, ids in zip(questions, prompt_ids):
             if len(ids) > self.max_model_len:
                 raise StructuredDecisionError(
@@ -1440,14 +1516,23 @@ class D3Strategy(ReadStrategy):
                 )
             return result.outputs.data.tolist()
 
-        logits = await asyncio.gather(
-            *(read_one(n, inputs) for n, inputs in enumerate(engine_inputs))
-        )
+        tasks = [
+            asyncio.create_task(read_one(n, inputs))
+            for n, inputs in enumerate(engine_inputs)
+        ]
+        try:
+            logits = await asyncio.gather(*tasks)
+        finally:
+            pending = [task for task in tasks if not task.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
 
         reads = []
         for q, ids, code_logits in zip(questions, prompt_ids, logits):
             texts, order = self._options(q)
-            scaled = [v / self.temperature for v in code_logits[: len(texts)]]
+            scaled = [v / self._temperature(q) for v in code_logits[: len(texts)]]
             probs = label_softmax(scaled)
             reads.append(
                 QuestionRead(
@@ -1459,6 +1544,395 @@ class D3Strategy(ReadStrategy):
                 )
             )
         return reads
+
+
+class StartLuxStrategy(D3Strategy):
+    """StartLux v1 / Instant reads and wide choices through native pooling."""
+
+    openai_decision_modalities = D3Strategy.modalities
+    SYSTEM_PROMPT = (
+        "Apply the criterion to the evidence. Choose exactly one listed option. "
+        "Answer with its letter only."
+    )
+    THINK_OFF_SUFFIX = "<think>\n\n</think>\n\n"
+    ANNOTATE_MIN = 8
+    MAX_CHOICE_OPTIONS = 255
+    MAX_REQUEST_READS = 256
+
+    def supports_openai_decisions(self) -> bool:
+        return True
+
+    def __init__(self, context: ReadContext):
+        ReadStrategy.__init__(self, context)
+        config = context.engine_client.model_config
+        decision = get_hf_file_to_dict(
+            "decision_config.json", config.model, config.revision
+        )
+        if not decision:
+            raise ValueError("StartLux requires decision_config.json")
+        self.codes = list(LABELS)
+        wide = decision.get("wide_choice")
+        if wide is None:
+            wide = {}
+        if not isinstance(wide, dict):
+            raise ValueError("StartLux wide_choice must be an object")
+        group = wide.get("group", 25)
+        keep = wide.get("keep", 3)
+        residual = wide.get("residual", 0.001)
+        if (
+            type(group) is not int
+            or not 2 <= group <= len(self.codes)
+            or type(keep) is not int
+            or not 1 <= keep <= group
+            or type(residual) not in (float, int)
+            or not 0 <= residual < 1
+        ):
+            raise ValueError(
+                "StartLux wide_choice requires 2 <= group <= 26, "
+                "1 <= keep <= group and 0 <= residual < 1"
+            )
+        self.wide_group = group
+        self.wide_keep = keep
+        self.wide_residual = residual
+        self.temperatures = {
+            kind: float(decision["temperature_by_type"][kind])
+            for kind in ("choice", "noul", "score")
+        }
+        if any(not math.isfinite(t) or t <= 0 for t in self.temperatures.values()):
+            raise ValueError("StartLux temperatures must be finite and positive")
+        self.max_model_len = config.max_model_len
+        self.tokenizer = context.online_renderer.renderer.get_tokenizer()
+        probe = self._chat_prompt("s", "q", ["A) yes", "B) no"])
+        prefix = self._tokens(probe)
+        ids = []
+        for letter in self.codes:
+            encoded = self._tokens(letter)
+            if len(encoded) != 1 or self._tokens(probe + letter) != prefix + encoded:
+                raise ValueError("StartLux letters must be single reply tokens")
+            ids.append(encoded[0])
+        if len(set(ids)) != len(ids) or ids != decision["letter_token_ids"]:
+            raise ValueError("StartLux checkpoint and tokenizer letter IDs disagree")
+
+    def limits(self) -> DecisionLimits:
+        return DecisionLimits(
+            max_questions=64, max_options=self.MAX_CHOICE_OPTIONS, labeled=False
+        )
+
+    def _group_count(self, size: int) -> int:
+        return math.ceil(size / self.wide_group)
+
+    def num_requests(self, questions: list[Question], joint: bool = False) -> int:
+        reads = sum(
+            1 + self._group_count(len(q.options))
+            if q.type.name == "choice" and len(q.options) > len(self.codes)
+            else 1
+            for q in questions
+        )
+        if reads > self.MAX_REQUEST_READS:
+            raise StructuredDecisionError(
+                f"StartLux supports at most {self.MAX_REQUEST_READS} reads per request"
+            )
+        return reads
+
+    def _validate_choice(self, q: Question) -> None:
+        if not 2 <= len(q.options) <= self.MAX_CHOICE_OPTIONS:
+            raise StructuredDecisionError(
+                f"StartLux choices need 2 to {self.MAX_CHOICE_OPTIONS} options"
+            )
+        if len({o.name for o in q.options}) != len(q.options):
+            raise StructuredDecisionError("Duplicate StartLux option name")
+
+    async def _read_rounds(
+        self, questions: list[Question], read_batch: _ReadBatch
+    ) -> list[QuestionRead]:
+        self.num_requests(questions)
+        first_batch = []
+        groups_by_question: dict[int, list[range]] = {}
+        for i, q in enumerate(questions):
+            if q.type.name == "choice":
+                self._validate_choice(q)
+            if len(q.options) <= len(self.codes) or q.type.name != "choice":
+                first_batch.append(q)
+                continue
+            group_count = self._group_count(len(q.options))
+            size, extra = divmod(len(q.options), group_count)
+            groups = groups_by_question[i] = []
+            start = 0
+            for group_index in range(group_count):
+                end = start + size + (group_index < extra)
+                groups.append(range(start, end))
+                first_batch.append(replace(q, options=q.options[start:end]))
+                start = end
+
+        first_reads = await read_batch(first_batch, "")
+        if not groups_by_question:
+            return first_reads
+        first = iter(first_reads)
+        reads: list[QuestionRead] = []
+        finals: list[Question] = []
+        wide: list[tuple[int, list[int]]] = []
+        for i, q in enumerate(questions):
+            if i not in groups_by_question:
+                reads.append(next(first))
+                continue
+
+            probs: list[float] = []
+            finalists = []
+            tokens = 0
+            for group in groups_by_question[i]:
+                read = next(first)
+                probs.extend(read.probs)
+                tokens += read.input_tokens
+                finalists.extend(
+                    sorted(group, key=probs.__getitem__, reverse=True)[: self.wide_keep]
+                )
+            if len(finalists) > len(self.codes):
+                finalists = sorted(finalists, key=probs.__getitem__, reverse=True)[
+                    : len(self.codes)
+                ]
+            finals.append(replace(q, options=tuple(q.options[j] for j in finalists)))
+            wide.append((i, finalists))
+            reads.append(QuestionRead(probs, 1.0, True, tokens, 0))
+
+        for (i, finalists), final in zip(wide, await read_batch(finals, "-final")):
+            first_read = reads[i]
+            finalists_set = set(finalists)
+            eliminated = [
+                j for j in range(len(first_read.probs)) if j not in finalists_set
+            ]
+            mass = sum(first_read.probs[j] for j in eliminated) or 1.0
+            probs = [0.0] * len(first_read.probs)
+            for j in eliminated:
+                probs[j] = self.wide_residual * first_read.probs[j] / mass
+            for j, prob in zip(finalists, final.probs):
+                probs[j] = (1 - self.wide_residual) * prob
+            total = sum(probs)
+            reads[i] = replace(
+                final,
+                probs=[prob / total for prob in probs],
+                input_tokens=first_read.input_tokens + final.input_tokens,
+            )
+        return reads
+
+    def _temperature(self, q: Question) -> float:
+        return self.temperatures[q.type.name]
+
+    def make_question(self, index: int, question: DecisionQuestion) -> Question:
+        # Preserve the trained question type: flattening everything to choice
+        # loses score/predicate temperatures and their distinct prompt format.
+        if isinstance(question, PredicateQuestion):
+            return super().make_question(index, question)
+        if isinstance(question, ChoiceQuestion):
+            kind = "choice"
+            options = [
+                Option(
+                    c.value if isinstance(c.value, str) else json.dumps(c.value),
+                    c.description,
+                )
+                for c in question.choices
+            ]
+        else:
+            kind = "score"
+            options = [
+                Option(
+                    f"{level.label}: {level.description}"
+                    if level.description and level.description != level.label
+                    else level.label
+                )
+                for level in question.levels
+            ]
+        return Question(
+            id=str(index),
+            type=QUESTION_TYPES[kind],
+            instructions=question.instructions,
+            options=tuple(options),
+            labels=LABELS[: len(options)],
+        )
+
+    def render_state(self, state: Any) -> str:
+        def annotate(value: Any) -> Any:
+            if isinstance(value, list):
+                items = [annotate(v) for v in value]
+                if len(items) >= self.ANNOTATE_MIN:
+                    return [
+                        {"_index": i, **v}
+                        if isinstance(v, dict)
+                        else {"_index": i, "value": v}
+                        for i, v in enumerate(items)
+                    ]
+                return items
+            if isinstance(value, dict):
+                return {k: annotate(v) for k, v in value.items()}
+            return value
+
+        if isinstance(state, str):
+            return state
+        if state is None or state == {} or state == []:
+            return ""
+        return json.dumps(annotate(state), ensure_ascii=False)
+
+    def _options(self, q: Question) -> tuple[list[str], list[int]]:
+        kind = q.type.name
+        if kind not in ("choice", "noul", "score"):
+            raise StructuredDecisionError(f"Unsupported StartLux type: {kind}")
+        if not 1 <= len(q.options) <= len(self.codes):
+            raise StructuredDecisionError("StartLux reads use at most 26 options")
+        if kind == "score" and len(q.options) > self.MAX_SCORE_LEVELS:
+            raise StructuredDecisionError("StartLux scores have at most 10 levels")
+        names = [o.name for o in q.options]
+        descriptions = [
+            o.description.strip() if o.description else "" for o in q.options
+        ]
+        if kind == "score":
+            descriptions = names
+            names = [str(i) for i in range(len(names))]
+        order = list(range(len(names)))
+        if kind == "noul":
+            if names == ["no", "yes"]:
+                names.reverse()
+                descriptions.reverse()
+                order.reverse()
+            elif names != ["yes", "no"]:
+                raise StructuredDecisionError("StartLux noul requires yes/no options")
+        if any(not n.strip() or "\n" in n or "\r" in n or len(n) > 200 for n in names):
+            raise StructuredDecisionError(
+                "StartLux option names must be nonempty single lines"
+            )
+        if len(set(names)) != len(names):
+            raise StructuredDecisionError("Duplicate StartLux option name")
+        hide_names = (
+            kind == "choice"
+            and all(descriptions)
+            and all(
+                re.fullmatch(
+                    r"(?:\(?[A-Za-z][\).]?|\(?\d{1,3}[\).]?"
+                    r"|option[_ ]?\d{1,3}|opt[_ ]?\d{1,3})",
+                    n,
+                    re.I,
+                )
+                for n in names
+            )
+        )
+        texts = []
+        for name, description in zip(names, descriptions):
+            same = (
+                description
+                and re.sub(r"[\s_\-]+", " ", description).strip().lower()
+                == re.sub(r"[\s_\-]+", " ", name).strip().lower()
+            )
+            texts.append(
+                description
+                if hide_names
+                else name
+                if not description or same
+                else f"{name}: {description}"
+            )
+        return texts, order
+
+    async def _render_media(
+        self, prefix: str, media: Mapping[str, Sequence[str]], cache_salt: str | None
+    ) -> MultiModalInput:
+        config = self.context.engine_client.model_config
+        mm_config = config.get_multimodal_config()
+        for modality, urls in media.items():
+            if any(not url.strip() for url in urls):
+                raise StructuredDecisionError(f"{modality} URLs must be non-empty")
+            limit = mm_config.get_limit_per_prompt(modality)
+            if len(urls) > limit:
+                raise StructuredDecisionError(
+                    f"at most {limit} {modality} inputs are allowed per request"
+                )
+
+        parts: list[ChatCompletionContentPartParam] = []
+        parts.extend(
+            {"type": "image_url", "image_url": {"url": url}}
+            for url in media.get("image", ())
+        )
+        parts.extend(
+            {"type": "video_url", "video_url": {"url": url}}
+            for url in media.get("video", ())
+        )
+        video_kwargs = {
+            "num_frames": -1,
+            "fps": self.VIDEO_FPS,
+            "max_frames": self.VIDEO_MAX_FRAMES,
+            **mm_config.media_io_kwargs.get("video", {}),
+        }
+        renderer = self.context.online_renderer.renderer
+        try:
+            _, mm_data, mm_uuids = await parse_chat_messages_async(
+                [{"role": "user", "content": parts}],
+                config,
+                "openai",
+                media_io_kwargs={"video": video_kwargs},
+            )
+            prompt = TokensPrompt(
+                prompt_token_ids=self._tokens(prefix),
+                multi_modal_data=mm_data,
+                mm_processor_kwargs={"videos_kwargs": {"do_sample_frames": False}},
+            )
+            if mm_uuids is not None:
+                prompt["multi_modal_uuids"] = mm_uuids
+            if cache_salt is not None:
+                prompt["cache_salt"] = cache_salt
+            engine_input = await renderer.process_for_engine_async(
+                prompt, time.time(), skip_mm_cache=True
+            )
+        except ValueError as e:
+            raise StructuredDecisionError(f"media: {e}") from e
+        assert engine_input["type"] == "multimodal"
+        return engine_input
+
+    def _chat_prompt(
+        self,
+        state: str,
+        instructions: str,
+        lines: list[str],
+        media: Sequence[str] = (),
+    ) -> str:
+        content: Any = (
+            "Evidence:\n"
+            + (state if state.strip() else "(none)")
+            + "\n\nQuestion: "
+            + instructions.strip()
+            + "\nOptions:\n"
+            + "\n".join(lines)
+        )
+        if media:
+            content = [{"type": m} for m in media] + [{"type": "text", "text": content}]
+        prompt = self.tokenizer.apply_chat_template(
+            [
+                {"role": "system", "content": self.SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": content,
+                },
+            ],
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=False,
+        )
+        if not isinstance(prompt, str) or not prompt.endswith(self.THINK_OFF_SUFFIX):
+            raise StructuredDecisionError(
+                "StartLux tokenizer lacks the thinking-off prefix"
+            )
+        return prompt
+
+    def _prompt(self, state: str, q: Question, media: Sequence[str]) -> str:
+        texts, _ = self._options(q)
+        instructions = q.instructions.strip()
+        if not instructions:
+            if q.type.name != "noul":
+                raise StructuredDecisionError(
+                    "StartLux choice/score instructions are required"
+                )
+            instructions = "Which answer fits the evidence?"
+        return self._chat_prompt(
+            state,
+            instructions,
+            [f"{letter}) {text}" for letter, text in zip(self.codes, texts)],
+            media,
+        )
 
 
 class SlotLMStrategy(NextTokenStrategy):
@@ -1648,6 +2122,8 @@ READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
     "Qwen3_5ForConditionalGeneration": NextTokenStrategy,
     "Qwen3_5ForSlotDecision": SlotLMStrategy,
     "Qwen3_5MoeForConditionalGeneration": NextTokenStrategy,
+    "StartLuxDecisionForSequenceClassification": StartLuxStrategy,
+    "StartLuxDecisionMoeForSequenceClassification": StartLuxStrategy,
     "DiffusionGemmaForBlockDiffusion": DiffusionGemmaCanvasStrategy,
 }
 
