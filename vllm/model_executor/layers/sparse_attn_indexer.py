@@ -1246,7 +1246,7 @@ def sparse_attn_indexer(
             )
             q = (padded_q_quant_cast, padded_q_scale)
             if indexer_overlap.consume_deferred_topk_request():
-                # Defer the stock scan and top-k below (VLLM_INDEXER_OVERLAP).
+                # Defer the stock scan and top-k below.
                 def stock_scan_topk() -> None:
                     scores = fp8_fp4_paged_mqa_logits(
                         q,
@@ -1303,7 +1303,7 @@ def sparse_attn_indexer(
             decode_candidates = candidate_blocks[:num_rows]
             if candidate_write and indexer_overlap.candidate_defer_allowed():
                 # Defer the candidate selection and the first consumer's block-id
-                # expansion to the candidate stream (VLLM_INDEXER_OVERLAP).
+                # expansion to the candidate stream.
                 def select_and_expand() -> None:
                     _select_candidate_blocks(
                         logits,

@@ -18,7 +18,6 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-import vllm.envs as envs
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.distributed import get_dcp_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
@@ -716,10 +715,10 @@ class KimiK3DSAAttention(nn.Module):
             prefix,
             shardq_eligible=True,
         )
-        # VLLM_INDEXER_OVERLAP: FULL CUDA graph decode steps of the wrapper path
-        # run the indexer on the top-k stream (`_forward_deferred_topk`).
+        # FULL CUDA graph decode steps of the wrapper path run the indexer on
+        # the top-k stream (`_forward_deferred_topk`, which applies no RoPE).
         self.defer_topk = (
-            envs.VLLM_INDEXER_OVERLAP
+            self.use_nope
             and self.q_lora_rank is not None
             and vllm_config.speculative_config is None
             and indexer_overlap.index_group_joins_topk(self.mla_attn.mla_attn.impl)
