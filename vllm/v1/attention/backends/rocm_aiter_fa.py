@@ -14,12 +14,10 @@ from vllm.config import (
     get_layers_from_vllm_config,
 )
 from vllm.config.cache import CacheDType
-from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
-from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import (
@@ -35,6 +33,7 @@ from vllm.v1.attention.backend import (
     AttentionType,
     CommonAttentionMetadata,
     MultipleOf,
+    max_decode_query_len,
 )
 from vllm.v1.attention.backends.utils import (
     split_decodes_prefills_and_extends,
@@ -348,9 +347,6 @@ if current_platform.is_rocm():
         )
 
 
-logger = init_logger(__name__)
-
-
 @dataclass(slots=True)
 class AiterFlashAttentionDecodeMetadata:
     max_query_len: int
@@ -625,6 +621,10 @@ class AiterFlashAttentionMetadataBuilder(
         # populated on first build() call.
         self.aot_sliding_window: tuple[int, int] | None = None
         self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
+        # build() reads extend lengths from seq_lens_cpu_upper_bound, which
+        # overshoots on async speculative rows; those rows must stay decodes.
+        assert self.reorder_batch_threshold is not None
+        assert self.reorder_batch_threshold >= max_decode_query_len(vllm_config)
 
         sliding_window_configs: set[tuple[int, int] | None] = set()
         kv_sharing_shape = None
@@ -817,14 +817,13 @@ class AiterFlashAttentionMetadataBuilder(
 
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
 
-        with gpu_sync_allowed():
-            # Only copy seq_lens to CPU when prefill or extend is present to avoid a
-            # blocking device→host transfer.
-            seq_lens = (
-                common_attn_metadata.seq_lens.cpu()
-                if num_prefills > 0 or num_extends > 0
-                else None
-            )
+        # Async speculative rows are always decodes (supports_spec_as_decode),
+        # so the bound is exact for the prefill and extend rows read here.
+        seq_lens = (
+            common_attn_metadata.seq_lens_cpu_upper_bound
+            if num_prefills > 0 or num_extends > 0
+            else None
+        )
 
         query_lens_cpu = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
 
@@ -957,7 +956,7 @@ class AiterFlashAttentionMetadataBuilder(
             )
 
             chunk_starts = (
-                torch.arange(num_chunks, dtype=torch.int32)
+                torch.arange(num_chunks, dtype=torch.int32, device="cpu")
                 .unsqueeze(1)
                 .expand(-1, num_extends)
                 * max_context_chunk
@@ -968,7 +967,10 @@ class AiterFlashAttentionMetadataBuilder(
             chunk_seq_lens = chunk_ends - chunk_starts
             chunk_seq_lens.clamp_(min=0)  # [num_chunks, num_extends]
             cu_seq_lens_cpu = torch.zeros(
-                [num_chunks, num_extends + 1], dtype=torch.int32, pin_memory=True
+                [num_chunks, num_extends + 1],
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=True,
             )
             torch.cumsum(
                 chunk_seq_lens, dim=1, out=cu_seq_lens_cpu[:, 1:], dtype=torch.int32
@@ -979,7 +981,9 @@ class AiterFlashAttentionMetadataBuilder(
                 cu_seq_lens_cpu[:, -1].max().item() if num_chunks > 0 else 0
             )
 
-            range_idx = torch.arange(max_cum_tokens, dtype=torch.int32)[None, None, :]
+            range_idx = torch.arange(max_cum_tokens, dtype=torch.int32, device="cpu")[
+                None, None, :
+            ]
             idx_to_batch_tensor = range_idx == cu_seq_lens_cpu[:, 1:][:, :, None]
             idx_to_batch_tensor = idx_to_batch_tensor.sum(
                 dim=1
@@ -1000,13 +1004,6 @@ class AiterFlashAttentionMetadataBuilder(
             query_start_loc_device = common_attn_metadata.query_start_loc[
                 num_decodes : num_decodes + num_extends + 1
             ]
-            seq_lens_device = common_attn_metadata.seq_lens[num_extends_slice]
-            cu_seq_lens = torch.zeros(
-                num_extends + 1, dtype=torch.int32, device=seq_lens_device.device
-            )
-            torch.cumsum(
-                seq_lens_device, dim=0, dtype=cu_seq_lens.dtype, out=cu_seq_lens[1:]
-            )
             extend_metadata = AiterFlashAttentionChunkPrefillMetadata(
                 max_query_len=query_lens_for_extend.max().item(),
                 max_seq_len=seq_lens[num_extends_slice].max().item(),
@@ -1951,9 +1948,9 @@ class AiterFlashAttentionImpl(AttentionImpl):
         is_neox: bool,
         kv_cache: torch.Tensor,
         layer_slot_mapping: torch.Tensor,
-        v_norm: bool = False,
         q_out_fp8: torch.Tensor | None = None,
         q_scale: torch.Tensor | None = None,
+        v_norm: bool = False,
     ):
         key_cache, value_cache = self._split_kv_cache(kv_cache)
         rocm_aiter_ops.do_qk_norm_rope_kvcache_update(
@@ -1977,9 +1974,9 @@ class AiterFlashAttentionImpl(AttentionImpl):
             kv_cache_dtype=self.kv_cache_dtype,
             use_shuffle_layout=rocm_aiter_ops.is_shuffle_kv_cache_enabled(),
             return_kv=True,
-            v_norm=v_norm,
             q_out_fp8=q_out_fp8,
             q_scale=q_scale,
+            v_norm=v_norm,
         )
 
     def do_rope_and_kv_cache_update(

@@ -158,6 +158,8 @@ class DiffusionGemmaForConditionalGeneration(
     set by DiffusionGemmaModelState.prepare_inputs().
     """
 
+    supports_mm_device_do_normalize = True
+
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "model.decoder.self_conditioning.": "self_conditioning.",
@@ -1609,18 +1611,12 @@ class DiffusionSampler:
                 # Gumbel sampling, probs, and entropy all see the filtered
                 # distribution. The committed argmax (always the top-1 token)
                 # is unaffected; only the canvas exploration is constrained.
-                top_k, top_p, has_topp_only_rows = self.sampling_states.get_top_k_top_p(
+                top_k, top_p = self.sampling_states.get_top_k_top_p(
                     tile_slots.repeat_interleave(W, output_size=n * W),
                     decode_slots_np[sel_np],
-                    tile_logits.shape[-1],
                 )
                 if top_k is not None or top_p is not None:
-                    tile_logits = apply_top_k_top_p(
-                        tile_logits.float(),
-                        top_k,
-                        top_p,
-                        has_topp_only_rows=has_topp_only_rows,
-                    )
+                    tile_logits = apply_top_k_top_p(tile_logits.float(), top_k, top_p)
                     if phantom is not None:
                         tile_logits.masked_fill_(phantom, 0)
                 if per_row is not None:

@@ -38,9 +38,10 @@ logger = init_logger(__name__)
 
 P = ParamSpec("P")
 
-# Head sizes the fused kernel fused_qk_norm_rope_cache_pts_quant_shuffle() supports
+# Head sizes the fused AITER RoPE and MRoPE cache writers support.
 # Other sizes hard-abort, so skip those layers.
 SUPPORTED_FUSED_QK_NORM_ROPE_KVCACHE_HEAD_DIMS: tuple[int, ...] = (64, 128, 256, 512)
+SUPPORTED_FUSED_QK_NORM_MROPE_KVCACHE_HEAD_DIMS: tuple[int, ...] = (64, 128, 256)
 
 
 # ---------------------------------------------------------------------------
@@ -58,10 +59,10 @@ def fused_qk_norm_rope_and_unified_kv_cache_update_impl(
     rms_norm_eps: float,
     cos_sin_cache: torch.Tensor,
     is_neox: bool,
-    v_norm: bool,
     layer_name: LayerNameType,
     q_out_fp8: torch.Tensor | None = None,
     q_scale: torch.Tensor | None = None,
+    v_norm: bool = False,
 ) -> torch.Tensor:
     layer_name = _resolve_layer_name(layer_name)
     _, attn_layer, kv_cache, layer_slot_mapping = get_attention_context(layer_name)
@@ -79,9 +80,9 @@ def fused_qk_norm_rope_and_unified_kv_cache_update_impl(
             is_neox,
             kv_cache,
             layer_slot_mapping,
-            v_norm=v_norm,
             q_out_fp8=q_out_fp8,
             q_scale=q_scale,
+            v_norm=v_norm,
         )
     else:
         # Profiling/dummy run: define q_out/k_out/q_out_fp8 (consumed by attention).
@@ -103,10 +104,10 @@ def fused_qk_norm_rope_and_unified_kv_cache_update_fake(
     rms_norm_eps: float,
     cos_sin_cache: torch.Tensor,
     is_neox: bool,
-    v_norm: bool,
     layer_name: LayerNameType,
     q_out_fp8: torch.Tensor | None = None,
     q_scale: torch.Tensor | None = None,
+    v_norm: bool = False,
 ) -> torch.Tensor:
     return torch.empty(0, device=qkv.device, dtype=qkv.dtype)
 
@@ -203,6 +204,7 @@ class QkNormRopeKvCachePattern:
       q = q.view(num_heads, head_dim)
       k = k.view(num_kv_heads, head_dim)
       v = v.view(num_kv_heads, head_dim)
+      v = rms_norm(v, None)  # only with v_norm (weightless, e.g. Gemma4)
       dummy = unified_kv_cache_update(k, v, layer_name)
 
     Replace with:
@@ -301,12 +303,18 @@ class QkNormRopeKvCachePattern:
         k_rope = k_rope.view(-1, self.num_kv_heads, self.head_size)
         v = v.view(-1, self.num_kv_heads, self.head_size_v)
         if self.v_norm:
-            # Weightless V-norm (e.g. Gemma4 v_norm, has_weight=False).
             v = vllm.ir.ops.rms_norm(v, None, self.eps)
         dummy = torch.ops.vllm.unified_kv_cache_update(
             k_rope, v, self._get_layer_name(layer_name)
         )
         return dummy, q_rope, k_rope, v
+
+    def _unfused_v_view(self, qkv: torch.Tensor) -> torch.Tensor:
+        # With v_norm the kernel norms V only on its cache write, so this V
+        # stays un-normed; v_norm patterns are registered only for backends
+        # that read V from the cache, and _extra_check rejects other V users.
+        _, _, v = qkv.split([self.q_size, self.k_size, self.v_size], dim=-1)
+        return v.view(qkv.shape[0], self.num_kv_heads, self.head_size_v)
 
     def replacement_non_fp8_quant_query(
         self,
@@ -331,8 +339,7 @@ class QkNormRopeKvCachePattern:
             device=qkv.device,
             dtype=qkv.dtype,
         )
-        _, _, v = qkv.split([self.q_size, self.k_size, self.v_size], dim=-1)
-        v = v.view(qkv.shape[0], self.num_kv_heads, self.head_size_v)
+        v = self._unfused_v_view(qkv)
         results = auto_functionalized(
             self.FUSED_OP,
             q_out=q_out,
@@ -344,10 +351,10 @@ class QkNormRopeKvCachePattern:
             rms_norm_eps=self.eps,
             cos_sin_cache=cos_sin_cache,
             is_neox=self.is_neox,
-            v_norm=self.v_norm,
             layer_name=self._get_layer_name(layer_name),
             q_out_fp8=None,
             q_scale=None,
+            v_norm=self.v_norm,
         )
         return results[0], results[1], results[2], v
 
@@ -416,7 +423,6 @@ class QkNormRopeKvCachePattern:
         k_rope = k_rope.view(-1, self.num_kv_heads, self.head_size)
         v = v.view(-1, self.num_kv_heads, self.head_size_v)
         if self.v_norm:
-            # Weightless V-norm (e.g. Gemma4 v_norm, has_weight=False).
             v = vllm.ir.ops.rms_norm(v, None, self.eps)
         dummy = torch.ops.vllm.unified_kv_cache_update(
             k_rope, v, self._get_layer_name(layer_name)
@@ -449,8 +455,7 @@ class QkNormRopeKvCachePattern:
             device=qkv.device,
             dtype=qkv.dtype,
         )
-        _, _, v = qkv.split([self.q_size, self.k_size, self.v_size], dim=-1)
-        v = v.view(qkv.shape[0], self.num_kv_heads, self.head_size_v)
+        v = self._unfused_v_view(qkv)
         q_out_fp8 = (
             torch.empty(
                 qkv.shape[0],
@@ -472,10 +477,10 @@ class QkNormRopeKvCachePattern:
             rms_norm_eps=self.eps,
             cos_sin_cache=cos_sin_cache,
             is_neox=self.is_neox,
-            v_norm=self.v_norm,
             layer_name=self._get_layer_name(layer_name),
             q_out_fp8=q_out_fp8,
             q_scale=q_scale if self.fold_query_quant else None,
+            v_norm=self.v_norm,
         )
         if self.fold_query_quant:
             op_return, _, k_out, q_out_fp8 = results
@@ -513,52 +518,43 @@ class QkNormRopeKvCachePattern:
 
         view_to_reshape(gm)
 
+    def _matches_shape(self, match: pm.Match) -> bool:
+        # The search pattern ignores ints, so pin this layer's QKV split sizes
+        # and head size here.
+        split_op = torch.ops.aten.split_with_sizes.default
+        split = next((n for n in match.nodes if n.target == split_op), None)
+        return (
+            split is not None
+            and list(split.args[1]) == [self.q_size, self.k_size, self.v_size]
+            and match.kwargs["q_weight"].meta["val"].shape[-1] == self.head_size
+        )
+
     @staticmethod
-    def _pin_split_sizes(pattern, sizes: list[int]) -> None:
-        """Restore literal qkv split sizes in a search pattern.
+    def _only_feeds_unified_attention(match: pm.Match, output_index: int) -> bool:
+        """Whether the pattern output is used only inside the match or by
+        decoder unified attention, which reads K/V from the cache."""
+        output_nodes = match.output_nodes()
+        if len(output_nodes) <= output_index or output_nodes[output_index] is None:
+            return False
+        matched_nodes = set(match.nodes)
+        attention_op = torch.ops.vllm.unified_attention_with_output.default
 
-        Walks the PatternExpr tree and replaces the (wildcarded) size list of
-        each `aten.split_with_sizes` node with the concrete `sizes` so that
-        different attention shapes produce distinct, non-duplicate patterns.
-        """
-        seen: set[int] = set()
-
-        def is_split(p) -> bool:
-            fns = getattr(p, "fns", None)
-            if fns is None:
-                return False
-            fns = fns if isinstance(fns, (list, tuple)) else [fns]
-            return any(
-                "split_with_sizes" in str(getattr(fn, "_name", fn)) for fn in fns
+        def is_unified_attention_user(user: fx.Node) -> bool:
+            return user.op == "call_function" and (
+                user.target == attention_op
+                or (user.args and user.args[0] == attention_op)
             )
 
-        def walk(p) -> None:
-            if id(p) in seen:
-                return
-            seen.add(id(p))
-            if is_split(p):
-                args = list(p.args)
-                if len(args) >= 2 and isinstance(args[1], list):
-                    args[1] = list(sizes)
-                    p.args = tuple(args)
-                    # _TargetArgsExpr precomputes flat_args_kwargs at __init__ and
-                    # matching uses that, not .args -- recompute after mutating.
-                    p.flat_args_kwargs = p.flatten(p.args, p.kwargs)
-            for coll in (getattr(p, "outputs", None), getattr(p, "args", None)):
-                if not coll:
-                    continue
-                for a in coll:
-                    if hasattr(a, "args") or hasattr(a, "outputs") or hasattr(a, "fns"):
-                        walk(a)
-                    elif isinstance(a, (list, tuple)):
-                        for x in a:
-                            if hasattr(x, "args") or hasattr(x, "fns"):
-                                walk(x)
-
-        walk(pattern)
+        return all(
+            user in matched_nodes or is_unified_attention_user(user)
+            for user in output_nodes[output_index].users
+        )
 
     def _extra_check(self, match: pm.Match) -> bool:
-        return True
+        if not self._matches_shape(match):
+            return False
+        # The replacement returns un-normed V (see _unfused_v_view).
+        return not self.v_norm or self._only_feeds_unified_attention(match, 3)
 
     def _register(self, pattern, replacement, pm_pass) -> None:
         trace_fn = QkNormRopeKvCachePattern.wrap_trace_fn(
@@ -573,23 +569,11 @@ class QkNormRopeKvCachePattern:
         inputs = self.get_inputs()
         argnames = [*inspect.signature(pattern).parameters.keys()]
         search_gm = trace_fn(pattern, inputs)
-        # Ignore int/SymInt so the concrete traced batch dim (and dynamic-shape
-        # SymInts) match the graph's symbolic batch as wildcards.
         search_fn_pattern = pm.fx_to_pattern(
             search_gm,
             ignore_types=(int, torch.SymInt),
             argnames=argnames,
         )
-        # With a wildcard layer_name input (VLLM_USE_LAYERNAME), the only thing
-        # distinguishing this layer's shape (e.g. Gemma4 sliding-256 vs full-512)
-        # from another is the qkv split sizes -- but ignore_types just wildcarded
-        # them, collapsing the two shapes into a duplicate pattern. Restore the
-        # split sizes as literals so each shape stays a distinct, correctly
-        # replaced pattern while the batch dim remains a wildcard.
-        if _USE_LAYERNAME:
-            self._pin_split_sizes(
-                search_fn_pattern, [self.q_size, self.k_size, self.v_size]
-            )
 
         pm.register_replacement(
             pattern,
@@ -852,6 +836,8 @@ class QkNormMRopeKvCachePattern(QkNormRopeKvCachePattern):
         return results[0], q_fp8, k, v, q_scale_out
 
     def _extra_check(self, match: pm.Match) -> bool:
+        if not self._matches_shape(match):
+            return False
         expected = {
             "head_size": self.head_size,
             "rotary_dim": self.rotary_dim,
@@ -874,22 +860,7 @@ class QkNormMRopeKvCachePattern(QkNormRopeKvCachePattern):
         # cache and does not expose a BF16 K result. Returning the raw K view is
         # valid only for decoder unified attention, whose backend consumes K
         # from that cache. Reject graphs that observe K in any other way.
-        output_nodes = match.output_nodes()
-        if len(output_nodes) < 3 or output_nodes[2] is None:
-            return False
-        matched_nodes = set(match.nodes)
-        attention_op = torch.ops.vllm.unified_attention_with_output.default
-
-        def is_unified_attention_user(user: fx.Node) -> bool:
-            return user.op == "call_function" and (
-                user.target == attention_op
-                or (user.args and user.args[0] == attention_op)
-            )
-
-        return all(
-            user in matched_nodes or is_unified_attention_user(user)
-            for user in output_nodes[2].users
-        )
+        return self._only_feeds_unified_attention(match, 2)
 
 
 def _discover_mrope_configs(
@@ -946,9 +917,10 @@ class QkNormRopeKvCacheFusionPass(VllmPatternMatcherPass):
     def __init__(self, config: VllmConfig) -> None:
         super().__init__(config)
 
-        self.patterns: PatternMatcherPass = PatternMatcherPass(
-            pass_name="qk_norm_rope_kvcache_fusion_pass"
-        )
+        # One pass per attention shape: the search patterns ignore ints (and
+        # the layer name under _USE_LAYERNAME), so different shapes would
+        # otherwise collide as duplicates. _extra_check pins the shape.
+        self.patterns_by_shape: dict[tuple[int, int, int], PatternMatcherPass] = {}
 
         cc = config.compilation_config
         self.max_token_num = cc.pass_config.rope_kvcache_fusion_max_token_num
@@ -968,30 +940,31 @@ class QkNormRopeKvCacheFusionPass(VllmPatternMatcherPass):
 
         attn_layers = get_layers_from_vllm_config(config, Attention)
 
-        # When _USE_LAYERNAME, layer_name is a wildcard pattern input, so every
-        # layer of the same shape produces an identical search pattern. Register
-        # each distinct shape once to avoid duplicate patterns while still
-        # covering heterogeneous models (e.g. Gemma4's sliding head_dim 256 and
-        # full head_dim 512 attention layers).
-        registered_shapes: set[tuple[int, int, int, int]] = set()
+        # A pattern with opaque layer names serves every layer of its shape.
+        # Register V-norm only when none of those layers reads V directly.
+        v_norm_supported_by_shape: dict[tuple[int, int, int], bool] = {}
+        for layer in attn_layers.values():
+            shape = (layer.num_heads, layer.num_kv_heads, layer.head_size)
+            v_norm_supported_by_shape[shape] = (
+                v_norm_supported_by_shape.get(shape, True)
+                and layer.impl.fused_v_norm_kvcache_supported()
+            )
 
         for _, layer in attn_layers.items():
-            supports_rope = layer.impl.fused_qk_norm_rope_kvcache_supported()
+            supports_rope = (
+                layer.impl.fused_qk_norm_rope_kvcache_supported()
+                and self._head_size_supported(
+                    layer, "RoPE", SUPPORTED_FUSED_QK_NORM_ROPE_KVCACHE_HEAD_DIMS
+                )
+            )
             supports_mrope = (
                 bool(self.mrope_configs)
                 and layer.impl.fused_qk_norm_mrope_kvcache_supported()
+                and self._head_size_supported(
+                    layer, "MRoPE", SUPPORTED_FUSED_QK_NORM_MROPE_KVCACHE_HEAD_DIMS
+                )
             )
             if not supports_rope and not supports_mrope:
-                continue
-            if layer.head_size not in SUPPORTED_FUSED_QK_NORM_ROPE_KVCACHE_HEAD_DIMS:
-                logger.warning_once(
-                    "QK Norm+RoPE/MRoPE+KVCache fusion not enabled for a layer: "
-                    "head_size=%d is not supported by the "
-                    "fused_qk_norm_rope_cache_pts_quant_shuffle kernel "
-                    "(supported: %s). Falling back to the unfused path.",
-                    layer.head_size,
-                    SUPPORTED_FUSED_QK_NORM_ROPE_KVCACHE_HEAD_DIMS,
-                )
                 continue
             if layer.head_size_v != layer.head_size:
                 # The fused kernel uses a single head_dim for q/k/v.
@@ -1007,28 +980,30 @@ class QkNormRopeKvCacheFusionPass(VllmPatternMatcherPass):
             # interleaved V cache, including layers whose patterns are not
             # registered separately below.
             layer.impl.set_interleaved_v_cache()
-            shape_key = (
-                layer.num_heads,
-                layer.num_kv_heads,
-                layer.head_size,
-                layer.head_size_v,
+            # Opaque LayerName is a pattern wildcard on torch >= 2.11, so one
+            # layer per shape registers all style variants for that shape.
+            shape = (layer.num_heads, layer.num_kv_heads, layer.head_size)
+            if _USE_LAYERNAME and shape in self.patterns_by_shape:
+                continue
+            patterns = self.patterns_by_shape.setdefault(
+                shape,
+                PatternMatcherPass(pass_name="qk_norm_rope_kvcache_fusion_pass"),
             )
-            if _USE_LAYERNAME:
-                if shape_key in registered_shapes:
-                    continue
-                registered_shapes.add(shape_key)
             if supports_rope:
+                v_norms = [False]
+                if v_norm_supported_by_shape[shape]:
+                    v_norms.append(True)
                 for epsilon in [1e-5, 1e-6]:
                     for neox in [True, False]:
                         for quant_q in [False, True]:
-                            for v_norm in [False, True]:
+                            for v_norm in v_norms:
                                 QkNormRopeKvCachePattern(
                                     layer=layer,
                                     eps=epsilon,
                                     is_neox=neox,
                                     quant_query=quant_q,
                                     v_norm=v_norm,
-                                ).register(self.patterns)
+                                ).register(patterns)
             if supports_mrope:
                 for section, is_interleaved in self.mrope_configs:
                     rotary_dim = 2 * sum(section)
@@ -1068,13 +1043,32 @@ class QkNormRopeKvCacheFusionPass(VllmPatternMatcherPass):
                                     rotary_dim=rotary_dim,
                                     mrope_section=section,
                                     is_interleaved=is_interleaved,
-                                ).register(self.patterns)
+                                ).register(patterns)
 
-        self.dump_patterns(config, self.patterns)
+        for patterns in self.patterns_by_shape.values():
+            self.dump_patterns(config, patterns)
+
+    @staticmethod
+    def _head_size_supported(
+        layer: Attention, rope_kind: str, head_sizes: tuple[int, ...]
+    ) -> bool:
+        if layer.head_size in head_sizes:
+            return True
+        logger.warning_once(
+            "QK Norm+%s+KVCache fusion not enabled for a layer: head_size=%d "
+            "is not supported by the fused kernel (supported: %s). Falling "
+            "back to the unfused path.",
+            rope_kind,
+            layer.head_size,
+            head_sizes,
+        )
+        return False
 
     @VllmInductorPass.time_and_log
     def __call__(self, graph: fx.Graph) -> None:
-        self.matched_count = self.patterns.apply(graph)
+        self.matched_count = sum(
+            patterns.apply(graph) for patterns in self.patterns_by_shape.values()
+        )
         logger.info(
             "QK-Norm+RoPE/MRoPE+KVCache fusion: replaced %s pattern(s) "
             "with an AITER fused attention-prologue kernel",
