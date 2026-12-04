@@ -430,7 +430,9 @@ class _RetiredDeviceGroup(ProcessGroup):
 
     def __init__(self, original: ProcessGroup, unique_name: str):
         super().__init__(original.rank(), original.size())
-        self._retired_message = f"Device collectives for {unique_name!r} are retired"
+        self._retired_message = (  # unref: ignore[unused-attribute]
+            f"Device collectives for {unique_name!r} are retired"
+        )
 
     def __getattribute__(self, name: str) -> Any:
         raise RuntimeError(super().__getattribute__("_retired_message"))

@@ -113,7 +113,7 @@ class WorkerSentinel:
         )
 
     def shutdown(self) -> None:
-        self._device_cleanup_executor.shutdown(wait=False)
+        self._device_cleanup_executor.shutdown(wait=False, cancel_futures=True)
 
     def handle_command(self, ft_request: FaultToleranceRequest):
         """Dispatch an FT command by instruction name."""
@@ -242,10 +242,15 @@ class WorkerSentinel:
             device = self.worker.device
             assert device is not None
             current_platform.set_device(device)
-            for cleanup in retired:
-                cleanup()
         except Exception:
-            logger.exception("[FT] Failed to retire device communicators")
+            logger.exception("[FT] Failed to select device for communicator cleanup")
+            return
+
+        for cleanup in retired:
+            try:
+                cleanup()
+            except Exception:
+                logger.exception("[FT] Failed to retire device communicator")
 
     def query_mask(self, ft_request: FaultToleranceRequest) -> dict:
         """Query the mask on a side stream."""
