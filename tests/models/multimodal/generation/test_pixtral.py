@@ -23,8 +23,8 @@ from vllm.model_executor.models.pixtral import (
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-from ....utils import VLLM_PATH, large_gpu_test
-from ...utils import check_logprobs_close
+from ....utils import VLLM_PATH, large_gpu_test, multi_gpu_test
+from ...utils import check_embeddings_close, check_logprobs_close
 
 if TYPE_CHECKING:
     from _typeshed import StrPath
@@ -349,3 +349,96 @@ def test_chat_consolidated(vllm_runner, dtype: str, local_asset_server) -> None:
         name_0="h100_ref",
         name_1="output",
     )
+
+
+ENCODER_DP_IMAGE_SIZES = [(448, 224), (224, 224), (224, 224), (112, 336)]
+ENCODER_DP_MODELS = {
+    MINISTRAL_3B_ID: dict(
+        tokenizer_mode="mistral", load_format="mistral", config_format="mistral"
+    ),
+    "lightonai/LightOnOCR-1B-1025": {},
+}
+
+
+def _encode_images_on_rank(worker):
+    runner = worker.model_runner
+    model = runner.model
+    manager = runner.model_state.encoder_runner.cudagraph_manager
+    tower = model.encoder_cudagraph_vision_tower
+    key = model.encoder_cudagraph_pixel_key
+    generator = torch.Generator().manual_seed(0)
+    images = [
+        torch.rand(3, h, w, generator=generator).to(tower.patch_conv.weight)
+        for h, w in ENCODER_DP_IMAGE_SIZES
+    ]
+    encoded: list[torch.Tensor] = []
+    hook = tower.register_forward_pre_hook(lambda _, args: encoded.extend(args[0]))
+    with torch.inference_mode():
+        eager = model.embed_multimodal(**{key: images})
+        hook.remove()
+        stats = manager.get_cumulative_stats()
+        hit = manager.execute({key: images[1:2]})
+        stats_after_hit = manager.get_cumulative_stats()
+        fallback = manager.execute({key: images})
+    return {
+        "eager": [e.float().cpu() for e in eager],
+        "hit": [e.float().cpu() for e in hit],
+        "fallback": [e.float().cpu() for e in fallback],
+        "num_encoded": len(encoded),
+        "graph_hits": stats_after_hit["graph_hits"] - stats["graph_hits"],
+    }
+
+
+@multi_gpu_test(num_gpus=2)
+@pytest.mark.parametrize("model", ENCODER_DP_MODELS)
+def test_encoder_data_parallel_matches_weights(
+    vllm_runner, enable_pickle, model
+) -> None:
+    """Data mode splits images across ranks and matches weights mode on every
+    rank, through the eager path, an encoder graph replay and a graph miss."""
+    results = {}
+    for mode in ("weights", "data"):
+        with vllm_runner(
+            model,
+            tensor_parallel_size=2,
+            mm_encoder_tp_mode=mode,
+            max_model_len=4096,
+            max_num_seqs=2,
+            limit_mm_per_prompt={"image": len(ENCODER_DP_IMAGE_SIZES)},
+            compilation_config={
+                "cudagraph_mm_encoder": True,
+                "encoder_cudagraph_token_budgets": [64],
+            },
+            **ENCODER_DP_MODELS[model],
+        ) as vllm_model:
+            mm_config = vllm_model.llm.llm_engine.model_config.multimodal_config
+            assert mm_config.mm_encoder_tp_mode == mode
+            results[mode] = vllm_model.collective_rpc(_encode_images_on_rank)
+
+    num_images = len(ENCODER_DP_IMAGE_SIZES)
+    assert [r["num_encoded"] for r in results["weights"]] == [num_images] * 2
+    data_encoded = [r["num_encoded"] for r in results["data"]]
+    assert sum(data_encoded) == num_images and max(data_encoded) < num_images
+    assert [r["graph_hits"] for r in results["weights"]] == [1, 1]
+    assert sorted(r["graph_hits"] for r in results["data"]) == [0, 1]
+
+    for mode, ranks in results.items():
+        for rank, result in enumerate(ranks):
+            for path in ("hit", "fallback"):
+                expected = result["eager"][1:2] if path == "hit" else result["eager"]
+                for output, reference in zip(result[path], expected, strict=True):
+                    bound = 2 * reference.abs().max().item() * 2**-7
+                    torch.testing.assert_close(output, reference, rtol=0, atol=bound)
+            check_embeddings_close(
+                embeddings_0_lst=[e.flatten().tolist() for e in ranks[0]["eager"]],
+                embeddings_1_lst=[e.flatten().tolist() for e in result["eager"]],
+                name_0=f"{mode}_rank0",
+                name_1=f"{mode}_rank{rank}",
+            )
+    for weights_rank, data_rank in zip(results["weights"], results["data"]):
+        check_embeddings_close(
+            embeddings_0_lst=[e.flatten().tolist() for e in weights_rank["eager"]],
+            embeddings_1_lst=[e.flatten().tolist() for e in data_rank["eager"]],
+            name_0="weights",
+            name_1="data",
+        )

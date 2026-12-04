@@ -4,7 +4,7 @@
 import itertools
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Generic, Literal, Protocol, TypeAlias, TypeVar
 
 import torch
@@ -321,6 +321,39 @@ def run_dp_sharded_vision_model(
     vision_embeddings = tensor_model_parallel_all_gather(vision_embeddings, dim=0)
     vision_embeddings = vision_embeddings[:num_chunks, ...]
     return vision_embeddings
+
+
+def run_dp_sharded_vision_items(
+    encode: Callable[[list[torch.Tensor]], Sequence[torch.Tensor]],
+    items: list[torch.Tensor],
+    item_num_tokens: list[int],
+    hidden_size: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> tuple[torch.Tensor, ...]:
+    tp_size = get_tensor_model_parallel_world_size()
+    item_order, items_per_rank, tokens_per_rank = get_load_balance_assignment(
+        item_num_tokens, tp_size
+    )
+    rank_starts = [0, *itertools.accumulate(items_per_rank)]
+    rank = get_tensor_model_parallel_rank()
+    local_idxs = item_order[rank_starts[rank] : rank_starts[rank + 1]]
+
+    max_tokens = max(tokens_per_rank)
+    if local_idxs:
+        local = torch.cat(tuple(encode([items[i] for i in local_idxs])))
+        local = F.pad(local, (0, 0, 0, max_tokens - local.shape[0]))
+    else:
+        local = torch.empty((max_tokens, hidden_size), dtype=dtype, device=device)
+    gathered = tensor_model_parallel_all_gather(local, dim=0)
+
+    outputs: list[torch.Tensor | None] = [None] * len(items)
+    for r in range(tp_size):
+        idxs = item_order[rank_starts[r] : rank_starts[r + 1]]
+        rank_out = gathered[r * max_tokens : r * max_tokens + tokens_per_rank[r]]
+        for i, out in zip(idxs, rank_out.split([item_num_tokens[i] for i in idxs])):
+            outputs[i] = out
+    return tuple(out for out in outputs if out is not None)
 
 
 def get_load_balance_assignment(

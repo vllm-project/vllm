@@ -102,6 +102,7 @@ from .vision import (
     get_fp8_padded_hidden_size,
     is_vit_use_data_parallel,
     resolve_visual_encoder_outputs,
+    run_dp_sharded_vision_items,
 )
 
 PATCH_MERGE = "patch_merge"
@@ -428,6 +429,25 @@ class PixtralEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         """Map (N_patches, D) tower features to language model embeddings."""
         raise NotImplementedError
 
+    def encode_images(self, images: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        raise NotImplementedError
+
+    def embed_images(self, images: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        tower = self.encoder_cudagraph_vision_tower
+        if not tower.use_data_parallel:
+            return self.encode_images(images)
+        specs = self.get_encoder_cudagraph_item_specs(
+            {self.encoder_cudagraph_pixel_key: images}
+        )
+        return run_dp_sharded_vision_items(
+            self.encode_images,
+            images,
+            [spec.output_tokens for spec in specs],
+            self.config.text_config.hidden_size,
+            tower.patch_conv.weight.dtype,
+            tower.patch_conv.weight.device,
+        )
+
     def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
         tower = self.encoder_cudagraph_vision_tower
         attn = tower.encoder_attention
@@ -588,8 +608,9 @@ class PixtralEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         mm_kwargs: dict[str, Any],
         path: str = "default",
     ) -> torch.Tensor:
-        embeddings = cast(SupportsMultiModal, self).embed_multimodal(**mm_kwargs)
-        return torch.cat(tuple(embeddings))
+        return torch.cat(
+            self.encode_images(mm_kwargs[self.encoder_cudagraph_pixel_key])
+        )
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -605,6 +626,8 @@ class PixtralForConditionalGeneration(
     SupportsPP,
     PixtralEncoderCudaGraphMixin,
 ):
+    supports_encoder_tp_data = True
+
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_regex={
             re.compile(
@@ -721,11 +744,7 @@ class PixtralForConditionalGeneration(
             images=images,
         )
 
-    def _process_image_input(
-        self,
-        image_input: PixtralImagePixelInputs,
-    ) -> tuple[torch.Tensor, ...]:
-        images = image_input["images"]
+    def encode_images(self, images: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
         image_features = self.vision_encoder(images)
         feature_sizes = [image_feature.shape[0] for image_feature in image_features]
         image_features = torch.cat(image_features)
@@ -754,7 +773,7 @@ class PixtralForConditionalGeneration(
         if image_input is None:
             return []
 
-        return self._process_image_input(image_input)
+        return self.embed_images(image_input["images"])
 
     # -- SupportsEncoderCudaGraph --
 
@@ -1275,7 +1294,7 @@ class VisionTransformer(nn.Module):
     ):
         super().__init__()
         self.args = args
-        disable_tp = is_vit_use_data_parallel()
+        self.use_data_parallel = disable_tp = is_vit_use_data_parallel()
         self.patch_conv = Conv2dLayer(
             in_channels=args.num_channels,
             out_channels=args.hidden_size,
@@ -1910,6 +1929,7 @@ class PixtralHFVisionModel(nn.Module):
         super().__init__()
 
         self.config = config
+        self.use_data_parallel = is_vit_use_data_parallel()
         self.input_norm = input_norm
 
         self.patch_conv = Conv2dLayer(
