@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from types import SimpleNamespace
 from typing import cast
 
 import numpy as np
@@ -18,6 +19,8 @@ from transformers.models.pixtral import PixtralImageProcessor, PixtralProcessor
 from vllm.config import ModelConfig
 from vllm.models.nemotron_shortcut.nvidia.vision import (
     NemotronShortcutDummyInputsBuilder,
+    NemotronShortcutForConditionalGeneration,
+    video_prompt_token_ids,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache.base import MultiModalProcessorOnlyCache
@@ -33,6 +36,7 @@ def processor(
     video_target_num_patches=16,
     video_maintain_aspect_ratio=False,
     mm_processor_kwargs=None,
+    video_pruning_rate=None,
     **video_options,
 ):
     special_tokens = ["<unk>", "<img>", "<image_break>", "</img>"]
@@ -99,6 +103,7 @@ def processor(
             limit_mm_per_prompt={"image": 1, "video": 1},
             mm_processor_kwargs=mm_processor_kwargs,
             media_io_kwargs={"video": video_options},
+            video_pruning_rate=video_pruning_rate,
         )
     )
 
@@ -274,3 +279,47 @@ def test_video_accepts_channels_first_tensors(tmp_path):
         outputs[1]["mm_kwargs"]["video"][0]["pixel_values_videos"].data,
     ):
         torch.testing.assert_close(hwc, chw, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("temporal_patch_size", [1, 2])
+def test_evs_embeds_each_tubelet_after_its_timestamp(tmp_path, temporal_patch_size):
+    """EVS keeps uneven shares of the tubelets; the model still places each
+    tubelet's kept tokens after its own timestamp, in the placeholder's length."""
+    mm_processor = processor(tmp_path, temporal_patch_size, video_pruning_rate=0.5)
+    num_frames = 4 * temporal_patch_size
+    metadata = {"fps": 2.0, "frames_indices": list(range(num_frames))}
+    frames = np.zeros((num_frames, 56, 56, 3), dtype=np.uint8)
+    out = mm_processor(
+        "<video>",
+        mm_items=mm_processor.info.parse_mm_data({"video": [(frames, metadata)]}),
+    )
+    hf_processor = mm_processor.info.get_hf_processor()
+    timestamps = out["mm_kwargs"]["video"][0]["video_timestamps"].data
+    # 2 x 2 tokens per tubelet. Tubelets 1 and 3 repeat 0 and 2, so EVS keeps
+    # tubelets 0 and 2 whole and drops 1 and 3.
+    embeds = torch.randn(2, 4, 8).repeat_interleave(2, dim=0).flatten(0, 1)
+    model = SimpleNamespace(
+        config=mm_processor.info.get_hf_config(),
+        video_pruning_rate=0.5,
+        video_temporal_patch_size=temporal_patch_size,
+        _evs_processor=hf_processor,
+        language_model=SimpleNamespace(
+            embed_input_ids=lambda ids: ids[:, None].float().repeat(1, 8)
+        ),
+    )
+    pruned = NemotronShortcutForConditionalGeneration._prune_video(
+        model, embeds, (56, 56), timestamps
+    )
+
+    def encode(text):
+        return hf_processor.tokenizer.encode(text, add_special_tokens=False)
+
+    full = encode(hf_processor.replace_image_token({"image_sizes": [(56, 56)]}, 0))
+    empty = [hf_processor.image_break_token_id, hf_processor.image_end_token_id]
+    expected = video_prompt_token_ids(
+        encode, timestamps.tolist(), temporal_patch_size, [full, empty, full, empty]
+    )
+    is_image = torch.tensor(expected) == hf_processor.image_token_id
+    assert len(expected) == out["mm_placeholders"]["video"][0].length
+    torch.testing.assert_close(pruned[is_image], embeds[[0, 1, 2, 3, 8, 9, 10, 11]])
+    assert pruned[~is_image, 0].tolist() == torch.tensor(expected)[~is_image].tolist()

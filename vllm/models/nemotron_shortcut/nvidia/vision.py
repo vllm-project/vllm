@@ -32,6 +32,7 @@ from vllm.model_executor.models.interfaces import (
     IsHybrid,
     MultiModalEmbeddings,
     SupportsMultiModal,
+    SupportsMultiModalPruning,
     SupportsPP,
 )
 from vllm.model_executor.models.mistral3 import (
@@ -70,10 +71,17 @@ from vllm.multimodal.video_decoders import (
     VideoSourceMetadata,
     VideoTargetMetadata,
 )
+from vllm.multimodal.video_prune.evs import (
+    compute_retained_tokens_count,
+    compute_retention_mask,
+)
 from vllm.sequence import IntermediateTensors
+from vllm.tokenizers import cached_tokenizer_from_config
+from vllm.transformers_utils.processor import cached_processor_from_config
 from vllm.transformers_utils.processors.nano_nemotron_vl import (
     get_video_target_size_and_feature_size,
 )
+from vllm.utils.torch_utils import async_tensor_h2d
 
 from .model import NemotronShortcutForCausalLM, check_sdsa_indexer_loaded
 from .sdsa import SdsaKVCacheGrouping
@@ -706,6 +714,10 @@ class NemotronShortcutDummyInputsBuilder(Mistral3DummyInputsBuilder):
             processor = self.info.get_hf_processor()
             multiple = processor.patch_size * processor.spatial_merge_size
             tokens_per_frame = (width // multiple + 1) * (height // multiple)
+            if pruning_rate := self.info.ctx.get_mm_config().video_pruning_rate:
+                tokens_per_frame -= int(
+                    (width // multiple) * (height // multiple) * pruning_rate
+                )
             temporal_patch_size = self.info.get_video_temporal_patch_size()
             if temporal_patch_size == 1:
                 num_frames = min(
@@ -727,6 +739,14 @@ class NemotronShortcutDummyInputsBuilder(Mistral3DummyInputsBuilder):
                 num_videos=num_videos,
                 overrides=mm_options.get("video"),
             )
+            if pruning_rate:
+                # With EVS the timestamps are part of the embedded item: label
+                # every frame with a long time to bound real videos' labels.
+                metadata = {
+                    "fps": 1.0,
+                    "frames_indices": [10**7 + i for i in range(num_frames)],
+                }
+                data["video"] = [(video, metadata) for video in data["video"] or ()]
         return data
 
 
@@ -879,7 +899,9 @@ class NemotronShortcutMultiModalProcessor(Mistral3MultiModalProcessor):
         }
         if "video_timestamps" in hf_inputs:
             # The video prompt labels each frame with its time.
-            fields["video_timestamps"] = MultiModalFieldConfig.batched("video")
+            fields["video_timestamps"] = MultiModalFieldConfig.batched(
+                "video", keep_on_cpu=True
+            )
         return fields
 
     def _get_prompt_updates(
@@ -908,6 +930,8 @@ class NemotronShortcutMultiModalProcessor(Mistral3MultiModalProcessor):
         def encode(text: str) -> list[int]:
             return processor.tokenizer.encode(text, add_special_tokens=False)
 
+        pruning_rate = self.info.ctx.get_mm_config().video_pruning_rate
+
         def tubelet_video_replacement(item_idx: int):
             item = out_mm_kwargs["video"][item_idx]
             frames = item["pixel_values_videos"].data
@@ -933,7 +957,24 @@ class NemotronShortcutMultiModalProcessor(Mistral3MultiModalProcessor):
             tokens = video_prompt_token_ids(
                 encode, timestamps.tolist(), temporal_patch_size, tubelet_tokens
             )
-            return PromptUpdateDetails.select_token_id(tokens, processor.image_token_id)
+            if not pruning_rate:
+                return PromptUpdateDetails.select_token_id(
+                    tokens, processor.image_token_id
+                )
+            # EVS drops image tokens. Only the length matters: the model embeds
+            # every position, as the per-grid kept counts move the timestamps.
+            image_positions = [
+                i for i, t in enumerate(tokens) if t == processor.image_token_id
+            ]
+            num_kept = compute_retained_tokens_count(
+                len(image_positions) // len(tubelet_tokens),
+                len(tubelet_tokens),
+                pruning_rate,
+            )
+            dropped = set(image_positions[num_kept:])
+            return PromptUpdateDetails.from_seq(
+                [t for i, t in enumerate(tokens) if i not in dropped]
+            )
 
         return [
             PromptReplacement(
@@ -1036,7 +1077,12 @@ class NemotronShortcutMultiModalProjector(Mistral3MultiModalProjector):
     dummy_inputs=NemotronShortcutDummyInputsBuilder,
 )
 class NemotronShortcutForConditionalGeneration(
-    nn.Module, SupportsMultiModal, SupportsPP, IsHybrid, SdsaKVCacheGrouping
+    nn.Module,
+    SupportsMultiModal,
+    SupportsMultiModalPruning,
+    SupportsPP,
+    IsHybrid,
+    SdsaKVCacheGrouping,
 ):
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
@@ -1070,6 +1116,19 @@ class NemotronShortcutForConditionalGeneration(
             [config.image_token_id],
         )
         self.video_temporal_patch_size = get_video_temporal_patch_size(config)
+        model_config = vllm_config.model_config
+        assert model_config.multimodal_config is not None
+        self.video_pruning_rate = model_config.multimodal_config.video_pruning_rate
+        if self.video_pruning_rate:
+            if model_config.multimodal_config.mm_encoder_only:
+                raise ValueError("Nemotron Shortcut EVS needs the language model")
+            if getattr(config, "video_maintain_aspect_ratio", False):
+                # Row ends are embeddings with EVS, and the profiled square
+                # frames would undercount those of other aspect ratios.
+                raise ValueError("Nemotron Shortcut EVS needs square video frames")
+            self._evs_processor = cached_processor_from_config(
+                model_config, tokenizer=cached_tokenizer_from_config(model_config)
+            )
         with self._mark_tower_model(vllm_config, {"image", "video"}):
             vision_config = config.vision_config
             rope = dict(vision_config.rope_parameters or {})
@@ -1104,17 +1163,82 @@ class NemotronShortcutForConditionalGeneration(
                 embeddings.extend(self._embed_images(pixels))
             elif key == "pixel_values_videos":
                 assert isinstance(pixels, (list, tuple))
-                for frames in pixels:
+                timestamps = kwargs["video_timestamps"]
+                assert isinstance(timestamps, (torch.Tensor, list, tuple))
+                for frames, frame_times in zip(pixels, timestamps):
                     if self.video_temporal_patch_size == 1:
-                        embeddings.append(torch.cat(self._embed_images(frames)))
-                        continue
-                    tubelets = group_frames_into_tubelets(
-                        list(frames), self.video_temporal_patch_size
-                    )
-                    embeddings.append(
-                        torch.cat(self._embed_images(tubelets, video=True))
-                    )
+                        embeds = torch.cat(self._embed_images(frames))
+                    else:
+                        tubelets = group_frames_into_tubelets(
+                            list(frames), self.video_temporal_patch_size
+                        )
+                        embeds = torch.cat(self._embed_images(tubelets, video=True))
+                    if self.video_pruning_rate:
+                        embeds = self._prune_video(
+                            embeds, frames[0].shape[-2:], frame_times
+                        )
+                    embeddings.append(embeds)
         return embeddings
+
+    def _prune_video(
+        self,
+        embeds: torch.Tensor,
+        frame_size: tuple[int, int],
+        frame_times: torch.Tensor,
+    ) -> torch.Tensor:
+        """EVS on one video: embeddings of its pruned, timestamped prompt.
+
+        The layout is built on the device without a host sync: the kept count
+        and the text are known on the host, the per-row counts are not.
+        """
+        assert self.video_pruning_rate
+        processor = self._evs_processor
+        multiple = self.config.vision_config.patch_size * self.config.spatial_merge_size
+        rows, cols = frame_size[0] // multiple, frame_size[1] // multiple
+        num_tubelets = embeds.shape[0] // (rows * cols)
+        mask = compute_retention_mask(
+            embeds, (num_tubelets, rows, cols), 1, self.video_pruning_rate
+        ).view(num_tubelets, rows, cols)
+        num_kept = compute_retained_tokens_count(
+            rows * cols, num_tubelets, self.video_pruning_rate
+        )
+        # The text around the grids, encoded as video_prompt_token_ids does.
+        text = video_prompt_text(
+            frame_times.tolist(), self.video_temporal_patch_size, _VIDEO_TUBELET_MARKER
+        )
+        segments = [
+            processor.tokenizer.encode(segment, add_special_tokens=False)
+            for segment in text.split(_VIDEO_TUBELET_MARKER)
+        ]
+        segment_lens = torch.tensor([len(segment) for segment in segments])
+        # Each grid row holds its kept tokens, then its break (or end) token.
+        device = embeds.device
+        row_lens = mask.sum(-1) + 1
+        grid_lens = row_lens.sum(-1)
+        grid_ends = async_tensor_h2d(segment_lens[:-1].cumsum(0), device)
+        grid_ends += grid_lens.cumsum(0)
+        row_starts = (grid_ends - grid_lens)[:, None] + row_lens.cumsum(-1) - row_lens
+        ids = torch.full(
+            (num_kept + num_tubelets * rows + int(segment_lens.sum()),),
+            processor.image_token_id,
+            device=device,
+        )
+        row_ends = torch.full_like(row_starts, processor.image_break_token_id)
+        row_ends[:, -1] = processor.image_end_token_id
+        ids[row_starts + row_lens - 1] = row_ends
+        segment_starts = torch.cat([grid_ends.new_zeros(1), grid_ends])
+        text_offsets = torch.cat([torch.arange(n) for n in segment_lens.tolist()])
+        ids[
+            segment_starts.repeat_interleave(
+                async_tensor_h2d(segment_lens, device), output_size=len(text_offsets)
+            )
+            + async_tensor_h2d(text_offsets, device)
+        ] = async_tensor_h2d(sum(segments, []), device, torch.long)
+        kept = torch.nonzero_static(mask.flatten(), size=num_kept).squeeze(-1)
+        image_positions = (row_starts[..., None] + mask.cumsum(-1) - 1).flatten()
+        out = self.language_model.embed_input_ids(ids).to(embeds.dtype)
+        out[image_positions[kept]] = embeds[kept]
+        return out
 
     def _embed_images(
         self, pixels: object, video: bool = False
