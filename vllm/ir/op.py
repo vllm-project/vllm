@@ -210,7 +210,8 @@ class IrOp:
 
         # By default, fake routes directly to native,
         # can be overridden by register_fake
-        self._fake_fn = native_impl
+        # unwrap: shape inference runs the function, not what a decorator picks
+        self._fake_fn = inspect.unwrap(native_impl)
 
         # torch registration (resolve ``torch.ops`` subtree from ``lib.ns``)
         lib = vllm_ir_torch_lib

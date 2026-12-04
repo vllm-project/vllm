@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""FlashInfer sealed kernel packages at vLLM functions marked `kernel_site`."""
+"""FlashInfer kernel packages at vLLM functions marked `kernel_site`."""
 
 import functools
 import inspect
@@ -10,6 +10,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from torch._subclasses.fake_tensor import is_fake
+from torch.compiler import is_dynamo_compiling
 
 from vllm.logger import init_logger
 
@@ -18,23 +19,27 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-_routes: dict[str, list[tuple[dict[str, Any], Callable[..., Any]]]] = {}
+_sites: set[str] = set()
+# site -> (Definition, Solution, package digest) in the order selected
+_routes: dict[str, list[tuple[dict[str, Any], Callable[..., Any], str]]] = {}
 
 
 def kernel_site(fn: Callable[..., Any]) -> Callable[..., Any]:
     site = f"{fn.__module__}.{fn.__qualname__}"
     signature = inspect.signature(fn)
+    _sites.add(site)
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
-        if routes := _routes.get(site):
+        # Dynamo inlines this call where IR ops are not wrapped: it keeps `fn`.
+        if (routes := _routes.get(site)) and not is_dynamo_compiling():
             bound = signature.bind(*args, **kwargs)
             bound.apply_defaults()
             arguments = bound.arguments
-            # On fake tensors a compiler is tracing this call: the choice made
-            # here is compiled into its graph, and no request is being served.
+            # On fake tensors the lowering pass is tracing this call: the choice
+            # made here is compiled into its graph, and no request is being served.
             traced = any(map(is_fake, arguments.values()))
-            for definition, run in routes:
+            for definition, run, _ in routes:
                 if not (reason := _misfit(definition, arguments)):
                     result = run(**{n: arguments[n] for n in definition["inputs"]})
                     _count(site, "hit", traced)
@@ -43,6 +48,11 @@ def kernel_site(fn: Callable[..., Any]) -> Callable[..., Any]:
         return fn(*args, **kwargs)
 
     return wrapper
+
+
+def compile_factors() -> dict[str, list[str]]:
+    """The routed package digests by site, for every compile cache key."""
+    return {site: [digest for *_, digest in routes] for site, routes in _routes.items()}
 
 
 def refuse_weight_rewrites(*features: str) -> None:
@@ -55,36 +65,43 @@ def refuse_weight_rewrites(*features: str) -> None:
 
 
 def activate(vllm_config: "VllmConfig") -> None:
+    installed: list = []
+    if os.environ.get("FLASHINFER_KERNEL_PACKAGES", "").strip():
+        try:
+            from flashinfer.trace_apply import installed_packages
+        except ImportError:
+            logger.warning(
+                "Kernel packages at vLLM call sites need FlashInfer 0.7.7+; skipped."
+            )
+        else:
+            # Listing binds each package in this process, so the refusal below
+            # also sees the packages of a forked worker.
+            installed = installed_packages()
+        offload = vllm_config.offload_config
+        features = {
+            "sleep mode": vllm_config.model_config.enable_sleep_mode,
+            "EPLB": vllm_config.parallel_config.enable_eplb,
+            "weight transfer": vllm_config.weight_transfer_config is not None,
+            "CPU offload": offload.uva.cpu_offload_gb > 0
+            or offload.prefetch.offload_group_size > 0,
+        }
+        refuse_weight_rewrites(*(name for name, on in features.items() if on))
+
     _routes.clear()
-    if not os.environ.get("FLASHINFER_KERNEL_PACKAGES", "").strip():
-        return
-    try:
-        from flashinfer.trace_apply import installed_packages
-    except ImportError:
-        logger.warning(
-            "Kernel packages at vLLM call sites need FlashInfer's "
-            "installed_packages(); skipped."
-        )
-        return
-
-    # Listing binds each package in this process, so the refusal below also
-    # sees the packages of a forked worker.
-    installed = installed_packages()
-    offload = vllm_config.offload_config
-    features = {
-        "sleep mode": vllm_config.model_config.enable_sleep_mode,
-        "EPLB": vllm_config.parallel_config.enable_eplb,
-        "weight transfer": vllm_config.weight_transfer_config is not None,
-        "CPU offload": offload.uva.cpu_offload_gb > 0
-        or offload.prefetch.offload_group_size > 0,
-    }
-    refuse_weight_rewrites(*(name for name, on in features.items() if on))
-
     for package, run in installed:
-        tags = (package.definition or {}).get("tags")
+        definition = package.definition or {}
+        tags = definition.get("tags")
         tags = map(str, tags if isinstance(tags, list) else ())
         site = next((t[7:] for t in tags if t.startswith("fi_api:")), "")
-        _routes.setdefault(site, []).append((package.definition, run))
+        if site in _sites and isinstance(definition.get("inputs"), dict):
+            _routes.setdefault(site, []).append((definition, run, package.digest))
+        elif site.startswith("vllm."):
+            logger.warning(
+                "FlashInfer kernel package %s not served at %s: no site or no inputs.",
+                package.digest[:12],
+                site,
+            )
+            continue
         logger.info_once(
             "FlashInfer kernel package %s: %s.",
             package.digest[:12],
