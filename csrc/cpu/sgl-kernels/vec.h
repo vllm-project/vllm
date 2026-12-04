@@ -192,8 +192,7 @@ inline __attribute__((always_inline)) __m512i cvt_e4m3_to_fp16_bits(
 }
 
 // Decode 32 E4M3 values to fp32. The results are the exact E4M3 values
-// scaled by 2^-8; callers multiply by `scale * 256.0f` (instead of the
-// `scale * kFP8_BIAS` used with the bf16 path).
+// scaled by 2^-8; callers multiply by `scale * 256.0f`.
 inline __attribute__((always_inline)) void CVT_FP8_TO_FP32(__m256i a,
                                                             __m512& f_lo,
                                                             __m512& f_hi) {
@@ -203,10 +202,9 @@ inline __attribute__((always_inline)) void CVT_FP8_TO_FP32(__m256i a,
 }
 
 inline __attribute__((always_inline)) __m512bh CVT_FP8_TO_BF16_EXT(__m256i a) {
-  // Same pre-bias contract as before: the returned bf16 is the exact E4M3
-  // value scaled by 2^-8, so callers still multiply by `kFP8_BIAS`
-  // (2^-8). Every E4M3 value scaled by 2^-8 is exactly representable in
-  // bf16, so the fp32 -> bf16 round-trip here is exact.
+  // The returned bf16 is the exact E4M3 value scaled by 2^-8, so callers
+  // multiply by 256.0f (2^8). Every E4M3 value scaled by 2^-8 is exactly
+  // representable in bf16, so the fp32 -> bf16 round-trip here is exact.
   __m512 f_lo, f_hi;
   CVT_FP8_TO_FP32(a, f_lo, f_hi);
   return _mm512_cvtne2ps_pbh(f_hi, f_lo);
