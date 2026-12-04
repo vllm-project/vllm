@@ -962,6 +962,7 @@ class SamplingParams(
         self._validate_trace_replay(model_config, speculative_config)
         self._validate_stop_token_ids(model_config)
         self._validate_allowed_token_ids(model_config)
+        self._validate_litetree(speculative_config)
         self._validate_structured_outputs(
             model_config, structured_outputs_config, tokenizer
         )
@@ -1226,6 +1227,45 @@ class SamplingParams(
                 "allowed_token_ids contains out-of-vocab token id!",
                 parameter="allowed_token_ids",
                 value=invalid_token_ids,
+            )
+
+    def _validate_litetree(self, speculative_config: SpeculativeConfig | None) -> None:
+        # A config that is not a real one (the stand-in of a test) proposes no
+        # draft trees.
+        speculator_config = getattr(speculative_config, "speculator_config", None)
+        if getattr(speculator_config, "proposes_draft_trees", False) is not True:
+            return
+
+        # The verify rows of a LiteTree step are tree nodes, not a chain. Refused:
+        # processors that rebuild a row's prefix from the row order; logprobs (tree
+        # steps return none); `min_tokens`, `allowed_token_ids`, prompt logprobs (not
+        # validated). All logprobs pass with `max_tokens` 1: prefill steps compute them.
+        # `min_p` and `logit_bias` are not validated on tree steps either, and a tree
+        # step replays no trace.
+        single_token = self.max_tokens == 1
+        unsupported = {
+            "presence_penalty": self.presence_penalty != 0.0,
+            "frequency_penalty": self.frequency_penalty != 0.0,
+            "repetition_penalty": self.repetition_penalty != 1.0,
+            "bad_words": bool(self.bad_words or self._bad_words_token_ids),
+            "min_tokens": self.min_tokens > 0,
+            "allowed_token_ids": bool(self.allowed_token_ids),
+            "logprobs": self.logprobs is not None and not single_token,
+            "prompt_logprobs": self.prompt_logprobs is not None and not single_token,
+            "prompt_logprob_token_ids": (
+                self.prompt_logprob_token_ids is not None and not single_token
+            ),
+            "logprob_token_ids": bool(self.logprob_token_ids) and not single_token,
+            "structured_outputs": self.structured_outputs is not None,
+            "thinking_token_budget": self.thinking_token_budget is not None,
+            "min_p": self.min_p > _SAMPLING_EPS,
+            "logit_bias": bool(self.logit_bias),
+            "trace_decode_token_ids": self.trace_decode_token_ids is not None,
+        }
+        if names := [name for name, is_set in unsupported.items() if is_set]:
+            raise VLLMValidationError(
+                "The following sampling parameters are not yet supported with "
+                f"LiteTree speculative decoding: {', '.join(names)}."
             )
 
     def _validate_structured_outputs(
