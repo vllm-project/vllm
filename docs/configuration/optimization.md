@@ -354,7 +354,7 @@ Known supported models (with implementation references and benchmarks where avai
 - Llama4 (<https://github.com/vllm-project/vllm/pull/18368>)
 - MiniCPM-V-2.5 or above (<https://github.com/vllm-project/vllm/pull/23327>, <https://github.com/vllm-project/vllm/pull/23948>)
 - MiMo-V2.6 (<https://github.com/vllm-project/vllm/pull/64179>)
-- Mistral 3, Pixtral and LightOnOCR
+- Mistral 3, Pixtral and LightOnOCR (<https://github.com/vllm-project/vllm/pull/71968>)
 - Qwen2-VL or above (<https://github.com/vllm-project/vllm/pull/22742>, <https://github.com/vllm-project/vllm/pull/24955>, <https://github.com/vllm-project/vllm/pull/25445>)
 - Step3 (<https://github.com/vllm-project/vllm/pull/22697>)
 
