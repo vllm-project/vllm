@@ -196,6 +196,13 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"invalid api key: not-a-real-key")
             return
+        if kind == "echo-key-late":
+            self.send_response(401)
+            self.end_headers()
+            # The key starts at byte 150, so a cut at 160 bytes would keep a
+            # recognisable prefix of it.
+            self.wfile.write(b"x" * 150 + b"not-a-real-key")
+            return
         if kind == "garbage":
             body = b"not json"
         else:
@@ -276,6 +283,16 @@ def test_an_echoed_key_is_scrubbed_from_the_report(server):
     assert r["stage"] == "http_401" and "<key>" in r["detail"]
     assert "not-a-real-key" not in r["detail"]
     assert "not-a-real-key" not in json.dumps(ob.summarize([r], 1.0))
+
+
+def test_a_key_straddling_the_160_byte_cut_leaves_no_prefix(server):
+    c = client(server)
+    scripted("echo-key-late", "extract", 3)
+    r = c.send(("extract", 3))
+    assert r["stage"] == "http_401" and "<key>" in r["detail"]
+    # Truncating before scrubbing kept 'not-a-real-' here.
+    assert "not-a-real" not in r["detail"]
+    assert "not-a-real" not in json.dumps(ob.summarize([r], 1.0))
 
 
 def test_every_failing_path_carries_a_reason(server):

@@ -190,7 +190,13 @@ class Client:
                "detail": ""}
         if status != 200:
             out["stage"] = f"http_{status}"
-            out["detail"] = scrub(raw[:160].decode("utf-8", "replace"), self.secret)
+            # Scrub before truncating. Cutting at 160 bytes first would leave a
+            # recognisable prefix of the key in ``detail`` whenever the key
+            # straddles that byte. The window only has to cover the retained
+            # cut: 160 characters is at most 640 bytes, so 4 KiB always holds
+            # any occurrence that survives truncation.
+            body = raw[:4096].decode("utf-8", "replace")
+            out["detail"] = scrub(body, self.secret)[:160]
             return out
         try:
             payload = json.loads(raw.decode("utf-8", "replace"))
