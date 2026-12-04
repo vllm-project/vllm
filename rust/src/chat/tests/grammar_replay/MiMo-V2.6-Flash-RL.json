@@ -11,15 +11,24 @@
             {
               "type": "optional",
               "content": {
-                "type": "tag",
-                "begin": "<think>",
-                "content": {
-                  "type": "any_text",
-                  "excludes": [],
-                  "max_tokens": null,
-                  "max_chars": null
-                },
-                "end": "</think>"
+                "type": "sequence",
+                "elements": [
+                  {
+                    "type": "token",
+                    "token": "<think>"
+                  },
+                  {
+                    "type": "any_tokens",
+                    "exclude_tokens": [
+                      "</think>"
+                    ],
+                    "max_tokens": null
+                  },
+                  {
+                    "type": "token",
+                    "token": "</think>"
+                  }
+                ]
               }
             },
             {
@@ -151,15 +160,24 @@
             {
               "type": "optional",
               "content": {
-                "type": "tag",
-                "begin": "<think>",
-                "content": {
-                  "type": "any_text",
-                  "excludes": [],
-                  "max_tokens": null,
-                  "max_chars": null
-                },
-                "end": "</think>"
+                "type": "sequence",
+                "elements": [
+                  {
+                    "type": "token",
+                    "token": "<think>"
+                  },
+                  {
+                    "type": "any_tokens",
+                    "exclude_tokens": [
+                      "</think>"
+                    ],
+                    "max_tokens": null
+                  },
+                  {
+                    "type": "token",
+                    "token": "</think>"
+                  }
+                ]
               }
             },
             {
@@ -291,15 +309,24 @@
             {
               "type": "optional",
               "content": {
-                "type": "tag",
-                "begin": "<think>",
-                "content": {
-                  "type": "any_text",
-                  "excludes": [],
-                  "max_tokens": null,
-                  "max_chars": null
-                },
-                "end": "</think>"
+                "type": "sequence",
+                "elements": [
+                  {
+                    "type": "token",
+                    "token": "<think>"
+                  },
+                  {
+                    "type": "any_tokens",
+                    "exclude_tokens": [
+                      "</think>"
+                    ],
+                    "max_tokens": null
+                  },
+                  {
+                    "type": "token",
+                    "token": "</think>"
+                  }
+                ]
               }
             },
             {
@@ -363,15 +390,24 @@
             {
               "type": "optional",
               "content": {
-                "type": "tag",
-                "begin": "<think>",
-                "content": {
-                  "type": "any_text",
-                  "excludes": [],
-                  "max_tokens": null,
-                  "max_chars": null
-                },
-                "end": "</think>"
+                "type": "sequence",
+                "elements": [
+                  {
+                    "type": "token",
+                    "token": "<think>"
+                  },
+                  {
+                    "type": "any_tokens",
+                    "exclude_tokens": [
+                      "</think>"
+                    ],
+                    "max_tokens": null
+                  },
+                  {
+                    "type": "token",
+                    "token": "</think>"
+                  }
+                ]
               }
             },
             {
@@ -411,15 +447,24 @@
             {
               "type": "optional",
               "content": {
-                "type": "tag",
-                "begin": "<think>",
-                "content": {
-                  "type": "any_text",
-                  "excludes": [],
-                  "max_tokens": null,
-                  "max_chars": null
-                },
-                "end": "</think>"
+                "type": "sequence",
+                "elements": [
+                  {
+                    "type": "token",
+                    "token": "<think>"
+                  },
+                  {
+                    "type": "any_tokens",
+                    "exclude_tokens": [
+                      "</think>"
+                    ],
+                    "max_tokens": null
+                  },
+                  {
+                    "type": "token",
+                    "token": "</think>"
+                  }
+                ]
               }
             },
             {
