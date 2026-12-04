@@ -10,6 +10,7 @@ spatial merger, in front of the Nemotron Shortcut language model.
 import bisect
 import copy
 import math
+import os
 import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -120,6 +121,10 @@ def _transform_pool() -> ThreadPoolExecutor:
     )
 
 
+# A forked child inherits the cached pool but none of its threads.
+os.register_at_fork(after_in_child=_transform_pool.cache_clear)
+
+
 # Inputs above this size run one at a time: their float32 scratch is 4x larger.
 _PARALLEL_MAX_BYTES = 8 << 20
 
@@ -173,7 +178,7 @@ def resize_and_normalize(
     return pixels.copy_(torch.from_numpy(array).permute(2, 0, 1))
 
 
-def use_fast_image_transform(image_processor: Any, images: object) -> bool:
+def use_fast_image_transform(image_processor: Any, images: Sequence) -> bool:
     """Whether `resize_and_normalize` reproduces the checkpoint image processor
     for `images`: PIL images or HWC uint8 RGB arrays, all transforms on."""
     return (
@@ -183,7 +188,6 @@ def use_fast_image_transform(image_processor: Any, images: object) -> bool:
         and image_processor.do_rescale
         and image_processor.do_resize
         and image_processor.do_normalize
-        and isinstance(images, Sequence)
         and all(
             isinstance(image, PIL.Image.Image)
             or (
@@ -824,7 +828,7 @@ class NemotronShortcutMultiModalProcessor(Mistral3MultiModalProcessor):
             return super()._call_hf_processor(hf_data, hf_kwargs)
         processor = self.info.get_hf_processor()
         image_processor = processor.image_processor
-        images = hf_data["images"]
+        images = cast(list, hf_data["images"])
         if not use_fast_image_transform(image_processor, images):
             return super()._call_hf_processor(hf_data, hf_kwargs)
         longest_edge = image_processor.size["longest_edge"]
@@ -839,7 +843,7 @@ class NemotronShortcutMultiModalProcessor(Mistral3MultiModalProcessor):
             return resize_and_normalize(image, width, height, image_processor, dtype)
 
         try:
-            pixel_values = _parallel_map(transform, cast(list, images))
+            pixel_values = _parallel_map(transform, images)
         except Exception:
             pixel_values = None
         if pixel_values is None:
