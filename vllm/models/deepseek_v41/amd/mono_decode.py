@@ -81,7 +81,9 @@ def _routed_inter_942() -> int:
 
 
 MERGE_WIDTHS: dict[tuple[int, bool], tuple[int, ...]] = {
+    (4, False): (7, 14),
     (8, False): (7,),
+    (4, True): (6, 12),
     (8, True): (6,),
 }
 
