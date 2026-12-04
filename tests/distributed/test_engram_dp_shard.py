@@ -119,6 +119,54 @@ def _reference(weight, scale_inv, ids) -> torch.Tensor:
     return values.flatten(-2).to(torch.bfloat16).masked_fill(~valid.unsqueeze(-1), 0)
 
 
+def _init_engram_groups(
+    monkeypatch, architecture, options, tp_size, dp_size, node_local
+):
+    """Build rank 0's groups, with `node_local` DP replicas on each node."""
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architecture=architecture,
+            is_moe=False,
+            # DeepSeek-V4.1-Flash: 24 hash heads a table.
+            hf_text_config=SimpleNamespace(engram_max_ngram_size=4, engram_n_heads=8),
+        ),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=tp_size,
+            data_parallel_size=dp_size,
+            distributed_executor_backend="mp",
+        ),
+        engram_config=EngramConfig(**options),
+    )
+    for name in (
+        "_TP",
+        "_ETP",
+        "_ENGRAM_DP",
+        "_DCP",
+        "_PCP",
+        "_PP",
+        "_DP",
+        "_EP",
+        "_EPLB",
+    ):
+        monkeypatch.setattr(parallel_state, name, None)
+    monkeypatch.setattr(parallel_state, "_WORLD", SimpleNamespace(local_rank=0))
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: tp_size * dp_size)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(
+        parallel_state, "_engram_dp_shard_size", lambda *args: node_local
+    )
+
+    def make_group(group_ranks, *args, **kwargs):
+        ranks = next(ranks for ranks in group_ranks if 0 in ranks)
+        return SimpleNamespace(ranks=ranks, rank_in_group=0, world_size=len(ranks))
+
+    monkeypatch.setattr(parallel_state, "init_model_parallel_group", make_group)
+    with set_current_vllm_config(config):
+        initialize_model_parallel(tensor_model_parallel_size=tp_size, backend="nccl")
+    return get_engram_dp_group()
+
+
 @pytest.mark.parametrize(
     "architecture,options,tp_size,edp_ranks,etp_ranks",
     [
@@ -130,6 +178,21 @@ def _reference(weight, scale_inv, ids) -> torch.Tensor:
             {"cpu_offload": False, "embedding_across_dp": True},
             1,
             [0, 1, 2, 3],
+            [0, 1, 2, 3],
+        ),
+        # So do host tables, unless dp_shared_memory shares them per node.
+        (
+            "DeepseekV41ForCausalLM",
+            {"embedding_across_dp": True, "dp_shared_memory": False},
+            1,
+            [0, 1, 2, 3],
+            [0, 1, 2, 3],
+        ),
+        (
+            "DeepseekV41ForCausalLM",
+            {"embedding_across_dp": True, "dp_shared_memory": True},
+            1,
+            [0, 1],
             [0, 1, 2, 3],
         ),
         ("Qwen4ExpForCausalLM", {}, 2, None, [0, 1]),
@@ -156,47 +219,40 @@ def _reference(weight, scale_inv, ids) -> torch.Tensor:
 def test_engram_group_creation_honors_model_and_options(
     monkeypatch, architecture, options, tp_size, edp_ranks, etp_ranks
 ):
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(architecture=architecture, is_moe=False),
-        parallel_config=ParallelConfig(
-            tensor_parallel_size=tp_size,
-            data_parallel_size=4 // tp_size,
-            distributed_executor_backend="mp",
-        ),
-        engram_config=EngramConfig(**options),
-    )
-    for name in (
-        "_TP",
-        "_ETP",
-        "_ENGRAM_DP",
-        "_DCP",
-        "_PCP",
-        "_PP",
-        "_DP",
-        "_EP",
-        "_EPLB",
-    ):
-        monkeypatch.setattr(parallel_state, name, None)
-    monkeypatch.setattr(parallel_state, "_WORLD", SimpleNamespace(local_rank=0))
-    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
-    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 4)
-    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
     # Two ranks per node.
-    monkeypatch.setattr(parallel_state, "_engram_dp_shard_size", lambda *args: 2)
-
-    def make_group(group_ranks, *args, **kwargs):
-        ranks = next(ranks for ranks in group_ranks if 0 in ranks)
-        return SimpleNamespace(ranks=ranks, rank_in_group=0, world_size=len(ranks))
-
-    monkeypatch.setattr(parallel_state, "init_model_parallel_group", make_group)
-    with set_current_vllm_config(config):
-        initialize_model_parallel(tensor_model_parallel_size=tp_size, backend="nccl")
-    group = get_engram_dp_group()
+    group = _init_engram_groups(
+        monkeypatch, architecture, options, tp_size, 4 // tp_size, 2
+    )
     assert (group.ranks if group is not None else None) == edp_ranks
     assert parallel_state.get_etp_group().ranks == etp_ranks
     # A group with the DP group's ranks reuses its communicators.
     full_dp = edp_ranks is not None and len(edp_ranks) == 4 // tp_size
     assert (group is parallel_state._DP) == full_dp
+
+
+@pytest.mark.parametrize(
+    "tp_size,dp_size,node_local,edp_ranks",
+    [
+        # Two 4-GPU nodes: 8 TP x DP shards of 3 heads.
+        (4, 2, 1, [0, 4]),
+        # Two 8-GPU nodes: 16 shards would leave 4 without heads, so DEP16
+        # keeps its node-local split and TP8 x DP2 its per-replica tables.
+        (1, 16, 8, list(range(8))),
+        (8, 2, 1, None),
+    ],
+)
+def test_engram_host_tables_span_nodes_only_if_every_shard_gets_heads(
+    monkeypatch, tp_size, dp_size, node_local, edp_ranks
+):
+    group = _init_engram_groups(
+        monkeypatch,
+        "DeepseekV41ForCausalLM",
+        {"embedding_across_dp": True, "dp_shared_memory": False},
+        tp_size,
+        dp_size,
+        node_local,
+    )
+    assert (group.ranks if group is not None else None) == edp_ranks
 
 
 def _worker(rank: int, tp_size: int, port: int, store_dir: str) -> None:

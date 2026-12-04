@@ -56,6 +56,7 @@ from vllm.distributed.utils import (
 )
 from vllm.logger import init_logger
 from vllm.utils.import_utils import resolve_obj_by_qualname
+from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import get_distributed_init_method
 from vllm.utils.system_utils import suppress_stdout
 from vllm.utils.torch_utils import (
@@ -1631,7 +1632,8 @@ def get_engram_dp_group() -> GroupCoordinator | None:
     """Return the DP replicas that share one engram embedding table.
 
     None when every replica holds a full (TP-sharded) copy, which is the case
-    for models without engram layers and for replicas that span nodes.
+    for models without engram layers and for replicas that span nodes, unless
+    `embedding_across_dp` splits the tables across them.
     """
     return _ENGRAM_DP
 
@@ -2128,6 +2130,23 @@ def _engram_dp_shard_size(
     return shard_size
 
 
+def _engram_heads_fill_shards(model_config: Any, num_shards: int) -> bool:
+    """Whether every shard gets a hash head of each DeepSeek-V4.1 Engram table,
+    as ParallelEngramEmbedding's head split requires."""
+    text_config = model_config.hf_text_config
+    heads = (text_config.engram_max_ngram_size - 1) * text_config.engram_n_heads
+    if (num_shards - 1) * cdiv(heads, num_shards) < heads:
+        return True
+    logger.warning_once(
+        "embedding_across_dp: %d Engram hash heads over %d TP x DP shards would "
+        "leave ranks without heads, so host tables are only split across the "
+        "DP replicas of a node.",
+        heads,
+        num_shards,
+    )
+    return False
+
+
 def initialize_model_parallel(
     tensor_model_parallel_size: int = 1,
     pipeline_model_parallel_size: int = 1,
@@ -2254,7 +2273,7 @@ def initialize_model_parallel(
             group_name="etp",
         )
 
-    # Build the node-local DP group used to shard or share an Engram table.
+    # Build the DP group used to shard or share an Engram table.
     global _ENGRAM_DP
     assert _ENGRAM_DP is None, "engram data parallel group is already initialized"
     engram_dp_size = 1
@@ -2279,13 +2298,21 @@ def initialize_model_parallel(
         )
         and not enable_elastic_ep
     ):
-        if (
-            not engram_config.cpu_offload
-            and engram_config.embedding_across_dp
-            and tensor_model_parallel_size == 1
-        ):
+        if engram_config.embedding_across_dp and (
             # GPU tables are read from peers' HBM, so every DP rank must share
             # one NVLink domain (e.g. GB200 NVL72).
+            (not engram_config.cpu_offload and tensor_model_parallel_size == 1)
+            # Host tables exchange hash ids and rows over the group, which can
+            # span nodes; tables shared in host memory need co-located replicas.
+            or (
+                engram_config.cpu_offload
+                and not engram_config.dp_shared_memory
+                and _engram_heads_fill_shards(
+                    config.model_config,
+                    tensor_model_parallel_size * data_parallel_size,
+                )
+            )
+        ):
             engram_dp_size = data_parallel_size
         else:
             engram_dp_size = _engram_dp_shard_size(
