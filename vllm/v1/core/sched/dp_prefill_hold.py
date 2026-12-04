@@ -43,7 +43,7 @@ _STALL_FACTOR = 3.0
 _MAX_STALL_REJECTS = 5
 # Cold-start pure-decode samples collected before switching to EWMA.
 _DEC_INIT_SAMPLES = 3
-# Upper bound on startable waiting requests scanned per step.
+# Upper bound on waiting requests inspected per step; those behind are not seen.
 _MAX_QUEUE_SCAN = 256
 # Periodic summary log interval on DP rank 0, in seconds.
 _LOG_INTERVAL_S = 30.0
@@ -52,12 +52,22 @@ _LOG_INTERVAL_S = 30.0
 class _RankRow(NamedTuple):
     """Per-rank state all-gathered each step in `sync_dp_state`."""
 
+    # 1 if a step of this rank finished since its previous row, else 0.
     done: float
+    # Seconds since this rank's previous row.
     period: float
+    # Prefill tokens that finished step ran, full prefix hits excluded.
     done_tokens: float
+    # 1 if the rank has prefill to run (an in-flight prefill, or one of its
+    # first `_MAX_QUEUE_SCAN` waiting requests can start), else 0.
     work: float
+    # Prefill tokens the rank would run next step if released; 0 with `work`
+    # set means it has prefill but no room to run it.
     x: float
+    # Running requests that are decoding.
     decodes: float
+    # Requests with prefill left that could run now: in-flight prefills and
+    # waiting requests within the free slots, whether or not `x` fits them.
     queued: float
 
 
@@ -585,7 +595,9 @@ class PrefillHold:
         )
         # Sessions waiting for their next streaming input keep their slots.
         slots = sched.max_num_active_reqs - sched.num_waiting_for_streaming_input
-        slots = min(slots - len(sched.running), _MAX_QUEUE_SCAN)
+        slots -= len(sched.running)
+        if slots <= 0:
+            return
         for req in self._startable_waiting():
             slots -= 1
             if slots < 0:
@@ -600,9 +612,10 @@ class PrefillHold:
                 yield remaining
 
     def _startable_waiting(self) -> Iterator["Request"]:
-        """Waiting requests that can start now, in the order `schedule` admits
-        them: `kv_holding_waiting` first, then `waiting` and `async_kv_waiting`
-        merged as `_next_waiting_queue` picks."""
+        """Those of the first `_MAX_QUEUE_SCAN` waiting requests that can start
+        now, in the order `schedule` admits them: `kv_holding_waiting` first,
+        then `waiting` and `async_kv_waiting` merged as `_next_waiting_queue`
+        picks."""
         sched = self._scheduler
         merged = heapq.merge(
             sched.waiting,
@@ -611,9 +624,10 @@ class PrefillHold:
             if sched.policy == SchedulingPolicy.PRIORITY
             else lambda r: r.arrival_time,
         )
-        return filter(
-            sched._can_start_waiting, itertools.chain(sched.kv_holding_waiting, merged)
+        head = itertools.islice(
+            itertools.chain(sched.kv_holding_waiting, merged), _MAX_QUEUE_SCAN
         )
+        return filter(sched._can_start_waiting, head)
 
     def _num_blocks_to_admit(self, request: "Request", cached_tokens: int) -> int:
         """Roughly the KV blocks a waiting request needs to be admitted: those

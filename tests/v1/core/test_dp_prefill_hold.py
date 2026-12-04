@@ -468,6 +468,26 @@ def test_queue_scan_stops_at_free_slots():
     assert row.work == 1 and row.x == 0 and row.queued == 0
 
 
+def test_queue_scan_inspects_a_bounded_head(monkeypatch):
+    """Requests that cannot start count toward the scan bound, so a long
+    blocked queue is not walked before every DP sync; a request behind the
+    bound is not seen."""
+    monkeypatch.setattr(dph, "_MAX_QUEUE_SCAN", 2)
+    scheduler, hold = _hold_scheduler()
+    dec, *blocked, ready = create_requests(num_requests=4, num_tokens=8)
+    scheduler.add_request(dec)
+    _finish_step(scheduler, scheduler.schedule())
+    for req in blocked:
+        req.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+        scheduler.add_request(req)
+    scheduler.add_request(ready)
+    assert hold.local_row().work == 0
+
+    scheduler.finish_requests(blocked[0].request_id, RequestStatus.FINISHED_ABORTED)
+    row = hold.local_row()
+    assert row.work == 1 and row.x == 8 and row.queued == 1
+
+
 def test_finished_kv_load_is_queued_work():
     """A finished async KV load waits in `kv_holding_waiting` and counts as
     queued work; an in-progress load does not."""
