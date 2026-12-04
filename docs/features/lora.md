@@ -379,7 +379,6 @@ Attention (`attention.wqkv`, `attention.wo`), dense feed-forward (`up`, `down`),
 and shared-expert (`shared.up`, `shared.down`) adapters use the same native
 layer names. Expert factors must use a uniform rank.
 
-Engine construction and generation with these adapters remain unqualified.
 Routed-expert adapters require Triton or Marlin experts, so their contributions are included
 before per-expert output normalization. Backend selection must also match the
 base checkpoint's quantization format; DeepGEMM and TRTLLM-Gen expert backends
