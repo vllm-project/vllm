@@ -70,19 +70,108 @@ tonight: `fstier_pruner.py` walks the tier at a **fixed depth**
 never pruned, and the guest disk has only 68 GB free (the tier writes at
 ~17 GB/h).
 
-## Plan (next cycles)
+## Byte compatibility — settled by reading, then measured (2026-12-03 23:5xZ)
 
-1. Close the byte-compatibility question offline: diff the code that produces
-   and interprets the stored block bytes (`v1/kv_offload/tiering/spec.py`, the
-   file mapper, the offloading worker's copy path, the nvfp4 KV packing) and
-   establish whether the per-layer layout for *our* model config is identical.
-   No prod risk, no window needed.
-2. If compatible → run the window as announced (start + 25 min, abort at
-   +25 min, warm rollback on the v0.34.0 image and its warm compile-cache
-   volume).
-3. If not compatible → either distinct namespaces per image (with the pruner
-   taught the new layout) or the fs tier disabled for the bump, in both cases
-   as a reviewed change, not at 00:30Z.
+`file_mapper.py` is byte-identical in both images. The namespace
+`<model>_<sha256[:12]>` is computed from `{model_name, tokens_per_hash,
+blocks_per_file, tp/pp/pcp/dcp, dtype, kv_cache_groups[{tokens_per_block,
+layer_names}], inference_engine}` (plus `canonical_format`, only with the
+canonical layout, which we do not use). **It carries no layout version.**
+
+* v0.34.0 and the nightly compute the **same** descriptor —
+  `ukisai_Swift-1.5-Qwen3.8-27b-W4A16-AWQ_ce4802f80511`, `tokens_per_hash=16`,
+  `dtype=nvfp4`, `tp=2`, 4 groups, `tokens_per_block=1472`, the same 16
+  attention layers (`layers.3` … `layers.63`). All 6,015 stored blocks (157 GB)
+  live in that namespace. Without isolation the nightly opens v0.34.0's files
+  by name.
+* The page-geometry layer moved in between: `v1/kv_cache_interface.py` differs
+  by 1,187 changed lines (`page_size_padded`, `blocks_per_page`, `row_bytes`,
+  alignment), and `CANONICAL_FORMAT_VERSION` went 1 → 2.
+* The nightly's 12 blocks are **27,131,904 B each**, the same length as
+  v0.34.0's. Same namespace, same length: nothing would have flagged a
+  mismatch.
+
+So the inner layout's compatibility is **not established**, and a stale block
+would have been read silently. **Upstream gap, not yet reported:** without the
+canonical layout the tier namespace does not encode the KV byte format, so a
+version bump reuses the previous version's blocks.
+
+## Isolation that works: swap the root by rename
+
+`fstier_pruner.py` walks `root/ns/shard/mid/files`, so a sub-directory root is
+never pruned (the blocker of the previous section). But the **root itself** can
+be swapped by `mv` while the engine is down, with no pruner change:
+`/home/user/vllm/.kv-tier-fs` → `.kv-tier-fs.v0340-20261203T0000Z`, then a
+fresh `.kv-tier-fs` (mode 0777). Instant and reversible; the guest disk had
+171 GiB free.
+
+## Window of 2026-12-04 00:05Z — ROLLED BACK
+
+Announced on `global` at 23:57Z. Down ≈23:56Z, directory swap, the two knobs
+set in `.env`, up at 23:57:08Z.
+
+The nightly **boots and serves**: weights in 31 s, `FLASHINFER [kv_cache=nvfp4]`
+on the 16 attention layers, `GDN_ATTN` ×48, Marlin ×256,
+`TieringOffloadingSpec` created, `init engine` 316 s, healthy at 00:05Z (8 min
+on a cold compile-cache volume), `health=200` in 4.7 ms, **GPU KV cache 776,671
+tokens** (v0.34.0: 793,516, −2.1 %), concurrency 2.96×, `[shm-orphan purge]`
+ran.
+
+**Generation is degenerate.** Six probes, all `http=200`, all repeating one
+token (`duct`): chat with thinking off; thinking on (120 "reasoning" tokens of
+it); temperature 0.7; no template kwargs; raw `/v1/completions` (no chat
+template); `/v1/messages` (Anthropic path). The output at temperature 0.7 is
+**identical** to greedy, so the distribution is a point mass: degenerate
+logits, not a parser artefact. A 62,753-token prompt prefilled in 37 s
+(`cached_tokens=0`) and answered `Z000: Z`; its two replays had
+`cached_tokens=62,752` and degraded the same way. The one correct answer was a
+tool call (`get_weather {"city": "Lyon"}`, 27 tokens, 1.4 s) — not explained.
+
+**Cause not established.** Candidates, none separated: the AWQ pack-quantized
+load path (compressed-tensors 0.17.0 → 0.20.1, transformers 5.22.2 → 5.24.1),
+the GDN kernels, the nvfp4 KV packing with FlashInfer 0.7.3 → 0.7.6, or an
+interaction with one of our flags. The CPU validation could not see this: it
+builds a config, it never runs a forward. The engine log of the probe window
+was lost with the container (`compose down` removes it) — dump
+`docker logs` **before** the next `down`.
+
+Rollback at 00:11Z: announced, down, the two knobs removed from `.env`
+(64 → 62 lines), the directories swapped back (v0.34.0's 6,015 blocks restored;
+the nightly's 12 kept aside in
+`.kv-tier-fs.nightly-3d7020db-20261204T0005Z`, 326 MB), up on
+`vllm-openai-v0340-fsadmit:v1` and its warm compile-cache volume.
+
+**The first v0.34.0 boot crashed (RC 0 → 1, 00:14:04Z)**, and not because of the
+image: `RuntimeError: Insufficient space in /dev/shm for CPU KV offload shared
+region in /dev/shm: 32758 MiB required, 32708 MiB free`. The nightly writes its
+32 GiB RAM tier as **~29 numbered slices** `vllm_offload_<uuid>.mmap.1 … .N`
+(1,112,408,064 B each), where v0.34.0 writes one `…mmap` (34.35 GB). The
+entrypoint's orphan purge (PR #318) globs `vllm_offload_*.mmap`, so it removed
+the unsuffixed base (1.1 GB) and **left the 29 slices = 31 GiB orphaned**; the
+next boot missed by 50 MiB. Purged by hand with the documented recipe
+(`find /dev/shm -maxdepth 1 -name 'vllm_offload_*' ! -newermt <container start>
+-delete`): 63 G free, the restarted boot created its 34.35 GB region and came
+up. **Our purge has the defect the nightly exposed: the glob must be
+`vllm_offload_*`, not `vllm_offload_*.mmap`.** Note that a sharded tier also
+changes the steady-state `/dev/shm` reading (many files, same total).
+
+Also worth keeping: **the engine needs a real-generation gate, not `health=200`**
+— at 00:06Z the nightly answered `/health` 200 in 4.7 ms and the host watchdog
+posted its `RESTAURE` while the model was emitting garbage.
+
+## Plan (revised)
+
+1. The image bump does not proceed on this nightly. `main` keeps the overlay
+   sources and the two env knobs: harmless, the defaults are unchanged.
+2. Separate "nightly broken for this checkpoint" from "our flags": one window
+   with the **stock** nightly and a minimal flag set (`--kv-cache-dtype auto`,
+   no offload, no `prefix-match-unit`, a short `max-model-len`). If text is
+   sane there, add our flags back one at a time. Daytime only, announced.
+3. Any later attempt keeps the directory swap (the namespace is shared across
+   versions), dumps the engine log before `down`, and gates on a **real
+   completion checked for its content** — `health=200` proved nothing.
+4. Report upstream once the REST bucket allows, after searching for an existing
+   report (nightly ≥ 2026-12, Qwen3.5/3.8 hybrid GDN, degenerate output).
 
 ## Notes for the record
 
