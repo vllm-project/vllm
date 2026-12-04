@@ -1127,8 +1127,9 @@ def make_empty_intermediate_tensors_factory(
     sequence_parallel: bool = False,
 ):
     """`buffers` are token-major cross-layer state sent along with `keys`.
-    `sequence_parallel` marks `keys` as sharded across tensor-parallel ranks, each
-    holding `cdiv(batch_size, tp_size)` rows."""
+    `sequence_parallel` shards `keys` across tensor-parallel ranks, each holding
+    `cdiv(batch_size, tp_size)` rows; `PPHandler` reads the layout from the row
+    counts."""
     buffers = buffers or {}
 
     def make_empty_intermediate_tensors(
@@ -1149,8 +1150,7 @@ def make_empty_intermediate_tensors_factory(
                     (batch_size, *buffer.shape[1:]), dtype=buffer.dtype, device=device
                 )
                 for key, buffer in buffers.items()
-            },
-            frozenset(keys) if sequence_parallel else frozenset(),
+            }
         )
 
     return make_empty_intermediate_tensors

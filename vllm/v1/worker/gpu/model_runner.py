@@ -1208,6 +1208,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         lora_capture_hook=create_lora_capture_hook(
                             self.lora_config, self
                         ),
+                        pp_handler=self.pp_handler,
                     )
                     self.model_state.capture_inner_cudagraphs(
                         input_buffers,
@@ -2266,8 +2267,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
         if not self.is_last_pp_rank:
-            # Non-last PP rank: return IntermediateTensors for sending. Send only
-            # the unpadded tokens; the next stage pads for its own CUDA graphs.
+            # Non-last PP rank: return IntermediateTensors for sending. The first
+            # num_tokens rows of each tensor hold all its unpadded tokens, also of
+            # a sequence-parallel shard, as PPHandler.copy_received expects; the
+            # next stage pads for its own CUDA graphs.
             assert output_intermediate_tensors is not None
             assert self.pp_handler is not None
             output_intermediate_tensors = self.pp_handler.relay_aux_hidden_states(

@@ -135,8 +135,10 @@ def test_load_model_preserves_compiled_graphs_at_runtime(monkeypatch):
     )
 
     monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
-    # No PP group here; "auto" would set up a PP transport.
-    monkeypatch.setenv("VLLM_PP_TRANSPORT", "nccl")
+    # No PP group here to set up a PP transport over.
+    monkeypatch.setattr(
+        "vllm.distributed.pp_transport.create_pp_transport", lambda *args: None
+    )
     monkeypatch.setattr(gpu_worker, "has_ec_transfer", lambda: False)
     monkeypatch.setattr(
         gpu_worker, "set_current_vllm_config", lambda config: nullcontext()
@@ -147,10 +149,12 @@ def test_load_model_preserves_compiled_graphs_at_runtime(monkeypatch):
         model_runner=SimpleNamespace(
             load_model=lambda **kwargs: loading_threads.append(torch.get_num_threads()),
             intermediate_tensors=None,
+            pp_handler=None,
         ),
         _maybe_get_memory_pool_context=lambda **kwargs: nullcontext(),
         _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
         _external_weight_charges=ExternalWeightCharges(),
+        _pp_transport=None,
     )
     original_threads = torch.get_num_threads()
     try:

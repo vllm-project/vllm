@@ -51,11 +51,12 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import torch
 
 from vllm.distributed.pp_transport import (
+    AsyncIntermediateTensors,
     BroadcastSpec,
+    IntermediateTensorSpec,
     PPBroadcast,
     PPTransport,
     check_intermediate_tensors,
-    intermediate_tensor_specs,
 )
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -404,6 +405,7 @@ class CopyEngineTransport(PPTransport):
         vllm_config: "VllmConfig",
         pp_group: "GroupCoordinator",
         persistent: IntermediateTensors | None,
+        recv_specs: dict[str, IntermediateTensorSpec],
         broadcast_specs: dict[str, dict[str, BroadcastSpec]],
     ) -> None:
         """Collective over the PP, TP and PCP groups. Raises `CopyEngineUnavailable`
@@ -435,7 +437,7 @@ class CopyEngineTransport(PPTransport):
             phys = current_platform.visible_device_id_to_physical_device_id(device)
             props = torch.cuda.get_device_properties(device)
             pci = (props.pci_domain_id, props.pci_bus_id, props.pci_device_id)
-            return ptr, handle, layout, phys, pci, intermediate_tensor_specs(persistent)
+            return ptr, handle, layout, phys, pci, recv_specs
 
         ranks = setup.step(allocate_recv)
         ptr, _, layout, _, _, _ = ranks[rank]
@@ -505,8 +507,6 @@ class CopyEngineTransport(PPTransport):
         for the previous stage and the copy are queued on the current stream
         when `.tensors` is first read, so GPU work queued before then (input
         preparation) overlaps the transfer, as with NCCL."""
-        from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
-
         meta = pp_group.recv_object(src=self.src)
         src = _views(self.recv_buf, self.recv_layout, meta["rows"])
         out = {k: self.persistent[k][: v.shape[0]] for k, v in src.items()}

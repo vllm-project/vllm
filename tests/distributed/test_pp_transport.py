@@ -35,6 +35,7 @@ from vllm.distributed.pp_transport import (
     NcclTransport,
     PPTransport,
     create_pp_transport,
+    intermediate_tensor_specs,
 )
 from vllm.distributed.pp_transport.copy_engine import (
     CopyEngineTransport,
@@ -141,14 +142,15 @@ class PPTransportWorker:
                     {"residual": torch.empty(0, WIDTH, dtype=torch.bfloat16)},
                     sequence_parallel=True,
                 )(MAX_ROWS, torch.bfloat16, "cuda")
+            specs = intermediate_tensor_specs(persistent, frozenset({"hidden_states"}))
             # NCCL carries no broadcasts here, nor does ROCm's SDMA transport.
             broadcast = None
             chain: PPTransport
             if transport == "nccl":
-                chain = NcclTransport(pp_group, persistent)
+                chain = NcclTransport(pp_group, specs)
             else:
                 engines = CopyEngineTransport(
-                    _config(tp_size), pp_group, persistent, BROADCASTS
+                    _config(tp_size), pp_group, persistent, specs, BROADCASTS
                 )
                 broadcast = engines.broadcasts.get("tokens")
                 chain = engines
@@ -261,7 +263,8 @@ class PPTransportWorker:
         the persistent sequence-parallel tensor, whatever size the previous
         stage padded to and also when the transport received in place; a
         whole tensor keeps its first rows. The model's input views take those
-        rows."""
+        rows. The PP handler tells the sequence-parallel tensor from the rows
+        the model allocates."""
         if self.rank >= pp_size * tp_size:
             return
         self._init(pp_size, port, tp_size)
@@ -270,17 +273,23 @@ class PPTransportWorker:
             make_empty_intermediate_tensors_factory,
         )
         from vllm.utils.math_utils import cdiv
-        from vllm.v1.worker.gpu.pp_utils import PPHandler, intermediate_tensor_inputs
+        from vllm.v1.worker.gpu.pp_utils import PPHandler
 
         try:
             tp_rank = get_tp_group().rank_in_group
             handler = PPHandler(4, 0, torch.device("cuda"))
-            persistent = make_empty_intermediate_tensors_factory(
-                ["hidden_states"],
-                8,
-                {"positions": torch.empty(0, 8)},
-                sequence_parallel=True,
-            )(64, torch.float32, "cuda")
+            model = SimpleNamespace(
+                make_empty_intermediate_tensors=make_empty_intermediate_tensors_factory(
+                    ["hidden_states"],
+                    8,
+                    {"positions": torch.empty(0, 8)},
+                    sequence_parallel=True,
+                )
+            )
+            persistent = handler.allocate_intermediate_tensors(
+                model, torch.float32, 64, 1
+            )
+            assert handler.sequence_parallel == {"hidden_states"}
             for case in COPY_RECEIVED_CASES:
                 num_tokens, sent_padded, padded, in_place = case
                 # Row i of the previous stage's batch holds i, padding holds -1.
@@ -312,7 +321,7 @@ class PPTransportWorker:
                 assert torch.equal(got, want.float()), case
                 got = persistent["positions"][:num_tokens, 0]
                 assert torch.equal(got, batch[:num_tokens, 0]), case
-                inputs = intermediate_tensor_inputs(persistent, padded)
+                inputs = handler.intermediate_tensor_inputs(persistent, padded)
                 assert inputs["hidden_states"].shape[0] == rows, case
                 assert inputs["positions"].shape[0] == padded, case
         finally:

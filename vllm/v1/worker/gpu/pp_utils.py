@@ -21,20 +21,6 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 PP_POSITIONS_KEY = "pp_positions"
 
 
-def intermediate_tensor_inputs(
-    tensors: IntermediateTensors, num_tokens: int
-) -> IntermediateTensors:
-    """Views of a stage's receive buffers for a batch padded to `num_tokens`:
-    `cdiv(num_tokens, tp_size)` rows of the sequence-parallel tensors."""
-    sp_rows = cdiv(num_tokens, get_tp_group().world_size)
-    return IntermediateTensors(
-        {
-            k: v[: sp_rows if k in tensors.sequence_parallel else num_tokens]
-            for k, v in tensors.items()
-        }
-    )
-
-
 @dataclass(slots=True)
 class PendingRecv:
     """Per-step slot data for a deferred postprocess on the main stream."""
@@ -135,6 +121,8 @@ class PPHandler:
         # Whether positions depend on encoder outputs, which only the first
         # stage has, so later stages use the first stage's positions.
         self.relay_positions = False
+        # The intermediate tensors this stage receives sharded across TP ranks.
+        self.sequence_parallel: frozenset[str] = frozenset()
 
     def on_req_idx_freed(self, req_idx: int) -> None:
         self.req_idx_gen_np[req_idx] += 1
@@ -191,6 +179,17 @@ class PPHandler:
         tensors = model.make_empty_intermediate_tensors(
             max_num_tokens, dtype, self.device
         )
+        # A model declares a tensor sequence parallel by allocating one TP
+        # rank's rows of it.
+        rows = {k: t.shape[0] for k, t in tensors.items()}
+        self.sequence_parallel = frozenset(
+            k for k, n in rows.items() if n != max_num_tokens
+        )
+        if self.sequence_parallel:
+            sp_rows = cdiv(max_num_tokens, get_tp_group().world_size)
+            assert all(rows[k] == sp_rows for k in self.sequence_parallel), (
+                f"Intermediate tensors of {rows} rows for {max_num_tokens} tokens"
+            )
         if self.relay_positions:
             tensors[PP_POSITIONS_KEY] = torch.zeros(
                 (max_num_tokens, num_position_dims),
@@ -233,6 +232,20 @@ class PPHandler:
         received = intermediate_tensors[PP_POSITIONS_KEY][:num_tokens]
         positions[..., :num_tokens].copy_(received.movedim(0, -1))
 
+    def intermediate_tensor_inputs(
+        self, persistent: IntermediateTensors, num_tokens: int
+    ) -> IntermediateTensors:
+        """Views of the persistent intermediate tensors for a batch padded to
+        `num_tokens`: `cdiv(num_tokens, tp_size)` rows of the sequence-parallel
+        ones."""
+        sp_rows = cdiv(num_tokens, get_tp_group().world_size)
+        return IntermediateTensors(
+            {
+                k: v[: sp_rows if k in self.sequence_parallel else num_tokens]
+                for k, v in persistent.items()
+            }
+        )
+
     def copy_received(
         self,
         persistent: IntermediateTensors,
@@ -240,12 +253,18 @@ class PPHandler:
         num_tokens: int,
         num_tokens_padded: int,
     ) -> None:
-        """Copy the received tokens into the persistent intermediate tensors."""
+        """Copy the received tokens into the persistent intermediate tensors.
+
+        The previous stage sends the first `num_tokens` rows of each tensor, so
+        every TP rank receives `min(cdiv(padded, tp_size), num_tokens)` rows of a
+        sequence-parallel one, `padded` being that stage's padded batch size.
+        Where that differs from this stage's count, every TP rank sees it and
+        the rows are re-split for this stage's padding."""
         tp = get_tp_group()
         sp_rows = cdiv(num_tokens_padded, tp.world_size)
         for k, dst in persistent.items():
             src = received[k]
-            if k not in persistent.sequence_parallel:
+            if k not in self.sequence_parallel:
                 src = src[:num_tokens]
             elif src.shape[0] != min(sp_rows, num_tokens):
                 # The previous stage padded the batch to another size.
@@ -272,7 +291,7 @@ class PPHandler:
                 persistent, received, num_tokens, input_batch.num_tokens_after_padding
             )
             self.receive_positions(received, positions, num_tokens)
-        return intermediate_tensor_inputs(
+        return self.intermediate_tensor_inputs(
             persistent, input_batch.num_tokens_after_padding
         )
 
