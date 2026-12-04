@@ -440,8 +440,11 @@ def test_get_llama3_eos_token():
     tokenizer = get_tokenizer(model_name)
     assert tokenizer.eos_token_id == 128009
 
-    generation_config = try_get_generation_config(model_name, trust_remote_code=False)
+    generation_config, source = try_get_generation_config(
+        model_name, trust_remote_code=False
+    )
     assert generation_config is not None
+    assert source == f"generation_config.json of {model_name}"
     assert generation_config.eos_token_id == [128001, 128008, 128009]
 
 
@@ -451,8 +454,11 @@ def test_get_blip2_eos_token():
     tokenizer = get_tokenizer(model_name)
     assert tokenizer.eos_token_id == 2
 
-    generation_config = try_get_generation_config(model_name, trust_remote_code=False)
+    generation_config, source = try_get_generation_config(
+        model_name, trust_remote_code=False
+    )
     assert generation_config is not None
+    assert source == f"generation_config.json of {model_name}"
     assert generation_config.eos_token_id == 50118
 
 
@@ -484,7 +490,7 @@ def test_model_config_generation_fallback_forwards_code_revision():
             return_value=PreTrainedConfig(),
         ) as get_config,
     ):
-        ModelConfig.try_get_generation_config(model_config)
+        ModelConfig.load_generation_config(model_config)
 
     get_config.assert_called_once_with(
         "org/model",

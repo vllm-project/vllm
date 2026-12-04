@@ -45,10 +45,16 @@ from vllm.multimodal.cache import (
     engine_receiver_cache_from_config,
 )
 from vllm.outputs import RequestError
+from vllm.resolved_config import (
+    merge_pipeline_stages,
+    resolved_config_json,
+    worker_backends,
+)
 from vllm.tasks import POOLING_TASKS, SupportedTask
 from vllm.tracing import instrument, maybe_init_worker_tracer
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
 from vllm.utils import numa_utils
+from vllm.utils.func_utils import safely
 from vllm.utils.gc_utils import (
     freeze_gc_heap,
     maybe_attach_gc_debug_callback,
@@ -188,6 +194,7 @@ class EngineCore:
             except Exception:
                 logger.exception("Executor shutdown after failed startup failed")
             raise
+        self.log_resolved_config()
         self.structured_output_manager = StructuredOutputManager(vllm_config)
 
         # Setup scheduler.
@@ -294,6 +301,16 @@ class EngineCore:
         # Enable environment variable cache (e.g. assume no more
         # environment variable overrides after this point)
         enable_envs_cache()
+
+    @safely(warning="Could not log the resolved config.")  # never disrupt startup
+    def log_resolved_config(self) -> None:
+        if self.vllm_config.parallel_config.data_parallel_rank_local:
+            return  # only the first local DP engine logs
+        pp_size = self.vllm_config.parallel_config.pipeline_parallel_size
+        per_worker = self.collective_rpc(worker_backends)
+        backends = merge_pipeline_stages(per_worker, pp_size)
+        line: str = resolved_config_json(self.vllm_config, backends)
+        logger.info("Resolved config after model load: %s", line)
 
     @instrument(span_name="Prepare model")
     def _initialize_kv_caches(self, vllm_config: VllmConfig) -> KVCacheConfig:
