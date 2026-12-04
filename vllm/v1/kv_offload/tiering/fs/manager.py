@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, ClassVar
 from typing_extensions import override
 
 from vllm.logger import init_logger
+from vllm.v1.kv_identity import is_known_kv_identity
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
@@ -160,18 +161,7 @@ class FileSystemTierManager(SecondaryTierManager):
             parallel_agnostic=True,
         )
 
-        config_path = self.file_mapper.get_config_file_path()
-
-        # Write config file. A read-only tier must not write anything, and may
-        # be backed by a read-only mount (where even mkdir fails), so only a
-        # writable tier touches the directory or creates the file.
-        if self.access_mode.can_write:
-            os.makedirs(os.path.dirname(config_path), exist_ok=True)
-            if not os.path.exists(config_path):
-                with open(config_path, "w") as f:
-                    json.dump(
-                        self.file_mapper.get_run_config(), f, indent=2, sort_keys=True
-                    )
+        config_path = self._write_run_config()
 
         # Prefer O_DIRECT to bypass the page cache, but fall back to buffered
         # I/O on filesystems that reject it (e.g. overlayfs, some NFS mounts)
@@ -194,6 +184,27 @@ class FileSystemTierManager(SecondaryTierManager):
         )
 
         self._lookup_manager = FsAsyncLookupManager(self.file_mapper, self.tier_type)
+
+    def _write_run_config(self) -> str:
+        config_path = self.file_mapper.get_config_file_path()
+        # A read-only tier must not write anything, and may be backed by a
+        # read-only mount (where even mkdir fails), so only a writable tier
+        # touches the directory or creates the file.
+        if self.access_mode.can_write:
+            os.makedirs(os.path.dirname(config_path), exist_ok=True)
+            if not os.path.exists(config_path):
+                with open(config_path, "w") as f:
+                    json.dump(
+                        self.file_mapper.get_run_config(), f, indent=2, sort_keys=True
+                    )
+        return config_path
+
+    @override
+    def set_kv_identity(self, kv_identity: str) -> None:
+        self.file_mapper.set_kv_identity(kv_identity)
+        # Nothing is stored under an unknown identity.
+        if is_known_kv_identity(kv_identity):
+            self._write_run_config()
 
     @override
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:

@@ -346,6 +346,9 @@ class ObjectStoreSecondaryTierManager(SecondaryTierManager):
     def on_schedule_end(self, context: ScheduleEndContext) -> None:
         self._lookup_manager.flush()
 
+    def set_kv_identity(self, kv_identity: str) -> None:
+        self._file_mapper.set_kv_identity(kv_identity)
+
     def _poll_active_transfers(self) -> None:
         """Poll all in-flight transfers once; move newly-completed (success or
         failure) into `_pending_results` and release their NIXL handles."""

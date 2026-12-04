@@ -257,6 +257,12 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_scheduler.reset_cache()
         return True
 
+    def update_kv_identity(self) -> None:
+        if self.connector_scheduler is not None:
+            kv_identity = self._vllm_config.cache_config.kv_identity
+            assert kv_identity is not None
+            self.connector_scheduler.set_kv_identity(kv_identity)
+
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
         if self.connector_scheduler is not None:
             return self.connector_scheduler.get_stats()

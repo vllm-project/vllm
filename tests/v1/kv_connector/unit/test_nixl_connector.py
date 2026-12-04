@@ -2607,6 +2607,7 @@ def recv_worker():
     worker._disconnected_remote_engines = set()
     worker._invalid_remote_engines = set()
     worker._remote_registration_generations = {}
+    worker._stale_remote_engines = set()
     worker._replicated_pcp_done_sending = set()
     worker._expired_send_reqs = set()
     worker._invalid_block_ids = queue.Queue()
@@ -3946,6 +3947,30 @@ class TestPeerReplacement:
         assert not self.worker._failed_remote_engines
         assert not self.worker._invalid_remote_engines
 
+    def test_rehandshakes_peers_after_kv_identity_change(self):
+        """Peers handshaked against the previous KV identity are checked
+        against the new one before the next read."""
+        self.worker.xfer_handshake_metadata = NixlHandshakePayload(
+            compatibility_hash=self.worker.compat_hash, agent_metadata_bytes=b""
+        )
+        self.worker._compat_backend_name = MagicMock(  # type: ignore[method-assign]
+            return_value="FLASH_ATTN"
+        )
+        self.worker.vllm_config.cache_config.kv_identity = "new"
+
+        self.worker.update_kv_identity()
+        assert (
+            self.worker.xfer_handshake_metadata.compatibility_hash
+            == self.worker.compat_hash
+            == compute_nixl_compatibility_hash(
+                self.worker.vllm_config, "FLASH_ATTN", transfer_mode="pull"
+            )
+        )
+        self.worker.start_load_kv(self._request("old"))
+        self.transport.make_prepped_xfer.assert_not_called()
+        self.transport.remove_remote_agent.assert_called_once_with("old")
+        assert "old" in self.worker._handshake_futures
+
     def test_rehandshakes_re_registered_peer(self):
         metadata = self._request("old")
         metadata.reqs_to_recv["old-req"].remote.registration_generation = 1
@@ -4912,6 +4937,19 @@ def test_transfer_mode_changes_compatibility_hash():
         config, "FLASH_ATTN", transfer_mode="pull"
     )
     assert compute_nixl_compatibility_hash(config, "FLASH_ATTN") == pull_hash
+
+
+@pytest.mark.skip_global_cleanup
+def test_kv_identity_in_compatibility_hash():
+    """Engines whose KV identities differ fail the handshake."""
+
+    def compat_hash(kv_identity: str) -> str:
+        config = create_vllm_config()
+        config.cache_config.kv_identity = kv_identity
+        return compute_nixl_compatibility_hash(config, "FLASH_ATTN")
+
+    assert compat_hash("a") != compat_hash("b")
+    assert compat_hash("a") == compat_hash("a")
 
 
 @pytest.mark.skip_global_cleanup
