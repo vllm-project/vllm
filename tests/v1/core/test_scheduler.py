@@ -1537,6 +1537,72 @@ def test_schedule_prefills_gating(has_running: bool):
     assert any(r.req_id == "new0" for r in output.scheduled_new_reqs)
 
 
+def _run_step(scheduler, output: SchedulerOutput) -> None:
+    """Feed back one sampled token for every request scheduled in `output`."""
+    req_ids = list(output.num_scheduled_tokens)
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=req_ids,
+            sampled_token_ids=[[0] for _ in req_ids],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+
+
+def _start_decoding(scheduler, req_id: str) -> None:
+    """Admit one request and run its prefill, leaving it decoding."""
+    (req,) = create_requests(num_requests=1, num_tokens=8, req_ids=[req_id])
+    scheduler.add_request(req)
+    _run_step(scheduler, scheduler.schedule())
+
+
+def test_pure_prefill_steps():
+    """With `pure_prefill_steps`, a step that admits prefill runs only the
+    prefill; decodes run in the throttled steps and once no prefill is pending.
+    """
+    scheduler = create_scheduler(
+        max_num_seqs=16, max_num_batched_tokens=8192, pure_prefill_steps=True
+    )
+    _start_decoding(scheduler, "run0")
+
+    (new_req,) = create_requests(num_requests=1, num_tokens=8, req_ids=["new0"])
+    scheduler.add_request(new_req)
+    # Throttled (decode-only) step: the prompt waits, the decode runs.
+    output = scheduler.schedule(throttle_prefills=True)
+    assert set(output.num_scheduled_tokens) == {"run0"}
+    _run_step(scheduler, output)
+    # Prefill step: only the prompt runs.
+    output = scheduler.schedule()
+    assert set(output.num_scheduled_tokens) == {"new0"}
+    _run_step(scheduler, output)
+    # No prefill pending anymore: both decode together.
+    output = scheduler.schedule()
+    assert set(output.num_scheduled_tokens) == {"run0", "new0"}
+
+
+def test_pure_prefill_steps_fall_back_when_stalled():
+    """A pure prefill step that cannot admit anything must not starve decodes."""
+    scheduler = create_scheduler(
+        max_num_seqs=16,
+        max_num_batched_tokens=8192,
+        num_blocks=4,
+        block_size=16,
+        pure_prefill_steps=True,
+    )
+    _start_decoding(scheduler, "run0")
+
+    # Fits the KV cache, but not next to the running request.
+    (big,) = create_requests(num_requests=1, num_tokens=40, req_ids=["big"])
+    scheduler.add_request(big)
+    output = scheduler.schedule()
+    assert output.total_num_scheduled_tokens == 0
+    output = scheduler.schedule()
+    assert "run0" in output.num_scheduled_tokens
+
+
 def _setup_cache_aware(num_tokens: int = 48, **kwargs):
     """A scheduler where `warm`'s prompt is already cached and `cold`'s is not.
 
@@ -1868,13 +1934,18 @@ def test_throttle_defers_inflight_prefill_chunk():
     assert "chk0" in output.num_scheduled_tokens
 
 
-def test_throttle_capacity_bound_guard_admits():
+@pytest.mark.parametrize("pure_prefill_steps", [False, True])
+def test_throttle_capacity_bound_guard_admits(pure_prefill_steps: bool):
     """Saturation guard: if a cadence-aligned release step cannot drain the
     waiting prefill queue (it ran out of token budget), the throttle backs off on
     the next step so the backlog cannot grow into a TTFT avalanche -- prefills are
-    admitted even though throttle_prefills is set."""
+    admitted even though throttle_prefills is set. With `pure_prefill_steps` the
+    throttled step stays decode-only instead."""
     scheduler = create_scheduler(
-        max_num_seqs=16, max_num_batched_tokens=200, enable_chunked_prefill=True
+        max_num_seqs=16,
+        max_num_batched_tokens=200,
+        enable_chunked_prefill=True,
+        pure_prefill_steps=pure_prefill_steps,
     )
     a, b = create_requests(num_requests=2, num_tokens=200, req_ids=["a", "b"])
     scheduler.add_request(a)
@@ -1886,11 +1957,15 @@ def test_throttle_capacity_bound_guard_admits():
     assert "a" in output.num_scheduled_tokens
     assert "b" not in output.num_scheduled_tokens
     assert scheduler.prefill_capacity_bound
+    _run_step(scheduler, output)
 
     # Throttle. Because the previous release was capacity-bound, the guard backs
     # off and `b` is admitted rather than stalling the backlog.
     output = scheduler.schedule(throttle_prefills=True)
-    assert "b" in output.num_scheduled_tokens
+    if pure_prefill_steps:
+        assert set(output.num_scheduled_tokens) == {"a"}
+    else:
+        assert "b" in output.num_scheduled_tokens
 
 
 def test_same_step_duplicate_encoder_input_stays_cached():
