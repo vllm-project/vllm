@@ -411,12 +411,13 @@ def _target_replay_layers(monkeypatch, run, events):
 def _draft_forward(monkeypatch, run, events):
     from vllm.models.deepseek_v41.amd import dspark
 
-    monkeypatch.setattr(dspark, "mhc_post_torch", _logged(events, "mhc_post"))
     monkeypatch.setattr(
         dspark.DeepseekV4DecoderLayer, "_hc_collapse", lambda x, pre_mix: x
     )
+    layers = _layers(events, 1)
+    layers[-1].mhc_post = _logged(events, "mhc_post")
     model = SimpleNamespace(
-        layers=_layers(events, 1),
+        layers=layers,
         use_sequence_parallel=False,
         hc_mult=4,
         _mono_linked=True,
