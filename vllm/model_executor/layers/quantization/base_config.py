@@ -309,10 +309,11 @@ class QuantizationConfig(ABC):
 
 
 def _keep_layer_target_spec(method: Any, spec: Any) -> None:
-    """Re-enter `layer_target_spec_scope(spec)` around `method`'s later work.
+    """Re-enter `layer_target_spec_scope(spec)` around `method`'s weight work.
 
     Weight processing is where kernels are picked and the quant config is built,
     so a spec that only wraps the method's construction would be lost by then.
+    The forward path is left alone: it reads the config built here.
     """
     from vllm.config.quantization import layer_target_spec_scope
 
@@ -326,8 +327,6 @@ def _keep_layer_target_spec(method: Any, spec: Any) -> None:
     for name in (
         "process_weights_after_loading",
         "get_fused_moe_quant_config",
-        "apply",
-        "apply_monolithic",
     ):
         fn = getattr(method, name, None)
         if fn is not None:
