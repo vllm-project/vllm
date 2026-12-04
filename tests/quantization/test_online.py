@@ -449,7 +449,8 @@ def test_online_hadamard_target_wraps_resolved_method(default_vllm_config) -> No
 
 
 @pytest.mark.parametrize(
-    "case", ["fits", "no-updates", "moe-only", "width-misfit", "layer-misfit"]
+    "case",
+    ["fits", "no-updates", "moe-only", "width-misfit", "gdn-misfit", "layer-misfit"],
 )
 @override_parallel_groups(SingleRankGroup())
 def test_auto_reload_quantizes_on_load(default_vllm_config, monkeypatch, case):
@@ -465,7 +466,10 @@ def test_auto_reload_quantizes_on_load(default_vllm_config, monkeypatch, case):
         quantization="online",
         quantization_config=None,
         hf_text_config=SimpleNamespace(
-            intermediate_size=1024, shared_expert_intermediate_size=shared
+            intermediate_size=1024,
+            shared_expert_intermediate_size=shared,
+            # GDN's merged b/a projection is this wide
+            linear_num_value_heads=32 if case == "gdn-misfit" else None,
         ),
         is_multimodal_model=False,
     )
