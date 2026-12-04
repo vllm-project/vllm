@@ -10,6 +10,7 @@ from unittest.mock import Mock
 import pytest
 from openai.types.responses import ResponseFunctionToolCall
 
+from tests.parser.engine.replay_harness import collect_output
 from vllm.entrypoints.generate.base.protocol import FunctionCall
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
@@ -20,7 +21,6 @@ from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.entrypoints.openai.responses.utils import build_response_output_items
 from vllm.exceptions import GenerationError
 from vllm.parser.glm47_moe import Glm47MoeParser, glm47_moe_config
-from vllm.parser.utils import JsonContainerStreamer
 from vllm.tokenizers import get_tokenizer
 from vllm.tool_parsers.glm47_moe_tool_parser import Glm47MoeModelToolParser
 
@@ -325,6 +325,50 @@ class TestGlm47StreamingJsonArguments:
     """Object and array arguments stream while generated, as the JSON the
     non-streaming parse returns for them."""
 
+    def test_split_surrogate_in_key_and_value(self, glm47_tokenizer):
+        parser = Glm47MoeParser(glm47_tokenizer, [JSON_TOOL])
+        request = _json_request()
+        head, tail = _xml_call("options", "", first=True)
+        face = "\U0001f600"
+        expected = json.dumps(
+            {"options": {face: face}, "limit": 5, "context": "daily"},
+            ensure_ascii=False,
+        )
+        deltas = []
+        for chunk in (head + r'{"\uD83D', "", r'\uDE00":"\uD83D', r"\uDE"):
+            deltas.append(parser.parse_delta(chunk, [], request, finished=False))
+            prefix = collect_output(deltas).tool_calls[0]["arguments"]
+            assert expected.startswith(prefix)
+        assert face in prefix
+        deltas.append(parser.parse_delta('00"}' + tail, [], request, finished=True))
+        assert collect_output(deltas).tool_calls[0]["arguments"] == expected
+
+    @pytest.mark.parametrize("size", [1, None], ids=["character", "whole-response"])
+    def test_consecutive_calls_keep_separate_container_values(
+        self, glm47_tokenizer, size
+    ):
+        parser = Glm47MoeParser(glm47_tokenizer, [JSON_TOOL])
+        request = _json_request()
+        text = "".join(
+            f"<tool_call>collect<arg_key>items</arg_key><arg_value>{rows}"
+            f"</arg_value><arg_key>options</arg_key><arg_value>{options}"
+            "</arg_value></tool_call>"
+            for rows, options in [("[{}]", '{"nested":[]}'), ("[]", "null")]
+        )
+        size = size or len(text)
+        deltas = [
+            parser.parse_delta(
+                text[i : i + size], [], request, finished=i + size >= len(text)
+            )
+            for i in range(0, len(text), size)
+        ]
+        calls = collect_output(deltas).tool_calls
+        assert [call["name"] for call in calls] == ["collect", "collect"]
+        assert [json.loads(call["arguments"]) for call in calls] == [
+            {"items": [{}], "options": {"nested": []}},
+            {"items": [], "options": None},
+        ]
+
     def test_array_argument_streams_before_it_closes(self, glm47_tokenizer):
         request = _json_request()
         rows = [{"title": f"t{i}"} for i in range(20)]
@@ -391,7 +435,9 @@ class TestGlm47StreamingJsonArguments:
         assert json.loads(streamed)["items"] == [{"title": "b"}]
 
     @pytest.mark.parametrize("size", [1, 128])
-    @pytest.mark.parametrize("value", ["[1] trailing", "[1, 2", "[NaN]"])
+    @pytest.mark.parametrize(
+        "value", ["[1] trailing", "[1, 2", "[NaN]", "[1e309]", r'["x\u12"]']
+    )
     def test_invalid_container_aborts_stream(self, glm47_tokenizer, value, size):
         request = _json_request()
         text = "".join(_xml_call("items", value))
@@ -409,16 +455,29 @@ class TestGlm47StreamingJsonArguments:
         with pytest.raises(GenerationError, match="Incomplete"):
             parser.finish_streaming()
 
-    @pytest.mark.parametrize("second", ["[2]", "[true]", "[1]"])
-    def test_repeated_container_argument(self, glm47_tokenizer, second):
+    @pytest.mark.parametrize(
+        "first, between, second",
+        [
+            ("[1]", "", "[2]"),
+            ("[1]", "", "[true]"),
+            ("[1]", "", "[1]"),
+            pytest.param(
+                f"[{2**53}]",
+                "<arg_key>options</arg_key><arg_value>{}</arg_value>",
+                f"[{2**53 + 1}]",
+                id="large-integers",
+            ),
+        ],
+    )
+    def test_repeated_container_argument(self, glm47_tokenizer, first, between, second):
         request = _json_request()
-        head, tail = _xml_call("items", "[1]")
-        repeat = f"</arg_value><arg_key>items</arg_key><arg_value>{second}"
-        text = head + repeat + tail
+        head, tail = _xml_call("items", first)
+        repeat = f"<arg_key>items</arg_key><arg_value>{second}"
+        text = head + "</arg_value>" + between + repeat + tail
         parser = Glm47MoeParser(glm47_tokenizer, [JSON_TOOL])
-        if second == "[1]":
+        if first == second:
             streamed = _stream_tool_args(parser, request, text, size=3)
-            assert json.loads(streamed)["items"] == [1]
+            assert json.loads(streamed)["items"] == json.loads(first)
         else:
             with pytest.raises(GenerationError, match="changed"):
                 _stream_tool_args(parser, request, text, size=3)
@@ -471,6 +530,8 @@ class TestGlm47StreamingJsonArguments:
         assert streaming_conversions(rows=10) == streaming_conversions(rows=100)
 
     def test_many_strings_in_one_chunk_copy_linear_text(self):
+        from vllm.parser.utils import JsonContainerStreamer
+
         sliced_chars = 0
 
         class CountingText(str):
