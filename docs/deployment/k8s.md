@@ -422,14 +422,20 @@ kubectl port-forward "pod/$POD_NAME" 18000:8000
 curl -i --max-time 30 'http://127.0.0.1:18000/health_generate?timeout_s=20'
 ```
 
-A `503` with `"reason": "probe_timeout"` means an engine rank missed the probe deadline. Repeat the check and look for request progress in the replica's logs or metrics. For example, check whether `vllm:generation_tokens_total` has stopped increasing while the replica has requests in flight. A long prefill can also exceed the probe deadline, so choose an observation window based on how long healthy requests take to start producing tokens. A `sleeping` response can be expected during a weight sync.
+A `503` with `"reason": "probe_timeout"` means an engine rank missed the probe deadline. Repeat the check and look for request progress in the replica's logs or metrics. For example, sample the generation token counter over the same port-forward and check whether it stops increasing while the replica has requests in flight.
 
-If the replica repeatedly times out and generation remains stuck beyond that window, collect its logs and replace the affected pod. For a Deployment-managed replica, Kubernetes creates a replacement and routes Service traffic to it once it passes readiness:
+```bash
+curl -fsS --max-time 5 'http://127.0.0.1:18000/metrics' | grep '^vllm:generation_tokens_total[{ ]'
+```
+
+A long prefill can also exceed the probe deadline, so choose an observation window based on how long healthy requests take to start producing tokens. A `sleeping` response can be expected while the engine is asleep or paused, for example during a weight sync.
+
+If the replica repeatedly times out and generation remains stuck beyond that window, collect its logs and replace the affected pod. For a Deployment-managed replica, Kubernetes creates a replacement and routes Service traffic to it once it passes readiness. Set `POD_SELECTOR` to the Deployment's pod selector, such as `app=mistral-7b` for the GPU example above.
 
 ```bash
 kubectl logs "pod/$POD_NAME"
 kubectl delete "pod/$POD_NAME"
-kubectl get pods -l app.kubernetes.io/name=vllm --watch
+kubectl get pods -l "$POD_SELECTOR" --watch
 ```
 
 An external supervisor can use the same rule for automated recovery. Require consecutive `probe_timeout` responses and a sustained lack of generation progress, and restart one affected replica at a time. Keep `/health` as the Kubernetes liveness probe.
