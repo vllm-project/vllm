@@ -112,8 +112,8 @@ class BaseFrontendArgs:
     """JSON mapping that rewrites a request's reasoning effort to a value the
     chat template supports, for templates that silently fall back on efforts
     they do not recognize. Applies to the effort set through the Chat
-    Completions, Responses and Anthropic Messages APIs; efforts not listed
-    pass through unchanged. Example: '{"medium": "low", "xhigh": "max"}'
+    Completions, Responses, Anthropic Messages and `/tokenize` APIs; efforts
+    not listed pass through unchanged. Example: '{"medium": "low", "xhigh": "max"}'
     for a template that only knows low, high and max."""
     response_role: str = "assistant"
     """The role name to return if `request.add_generation_prompt=true`."""
@@ -306,9 +306,11 @@ class FrontendArgs(BaseFrontendArgs):
     """Port number."""
     mm_tensor_refs_config: MMTensorRefsConfig | None = None
     """Enable `features.kwargs_refs` in `/inference/v1/generate`, which loads
-    processed multimodal tensors that clients upload to an S3-compatible store.
-    Requires `--enable-scale-out` or `--tokens-only`. Off by default. Example:
-    `'{"s3_allowed_uri_prefix": "s3://bucket/prefix"}'`."""
+    processed multimodal tensors that clients upload to an S3-compatible store
+    or Azure Blob Storage. Requires `--enable-scale-out` or `--tokens-only`.
+    Off by default. Examples:
+    `'{"s3_allowed_uri_prefix": "s3://bucket/prefix"}'` or
+    `'{"azure_allowed_uri_prefix": "az://container/prefix"}'`."""
     grpc_port: int | None = None
     """Enable the Rust frontend's additional gRPC Inference and Control services
     on this port. Requires `VLLM_USE_RUST_FRONTEND=1 vllm serve`; HTTP remains on
