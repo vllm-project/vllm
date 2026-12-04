@@ -407,7 +407,7 @@ class NemotronHMambaDecoderLayer(nn.Module):
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.mixer",
-            replicate=envs.VLLM_NEMOTRON_H_REPLICATE_MIXER,
+            replicate=envs.VLLM_KNAPSACK_NEMOTRON_H_MIXER,
         )
 
         self.norm = RMSNorm(config.hidden_size, eps=config.layer_norm_epsilon)
@@ -533,7 +533,7 @@ class NemotronHAttentionDecoderLayer(nn.Module):
             cache_config,
             quant_config,
             prefix=f"{prefix}.mixer",
-            replicate=envs.VLLM_NEMOTRON_H_REPLICATE_MIXER,
+            replicate=envs.VLLM_KNAPSACK_NEMOTRON_H_MIXER,
         )
 
         self.norm = RMSNorm(config.hidden_size, eps=config.layer_norm_epsilon)
@@ -588,7 +588,7 @@ class NemotronHModel(nn.Module, EagleModelMixin):
         parallel_config = vllm_config.parallel_config
 
         self.config = config
-        if envs.VLLM_NEMOTRON_H_REPLICATE_MIXER and (
+        if envs.VLLM_KNAPSACK_NEMOTRON_H_MIXER and (
             parallel_config.use_sequence_parallel_moe
             or parallel_config.enable_expert_parallel
             or parallel_config.decode_context_parallel_size > 1
@@ -596,10 +596,10 @@ class NemotronHModel(nn.Module, EagleModelMixin):
         ):
             # These turn the TP-synced autotune off: replicated mixers would drift.
             raise NotImplementedError(
-                "VLLM_NEMOTRON_H_REPLICATE_MIXER is not supported with expert "
+                "VLLM_KNAPSACK_NEMOTRON_H_MIXER is not supported with expert "
                 "parallelism, sequence-parallel MoE or context parallelism."
             )
-        if envs.VLLM_NEMOTRON_H_REPLICATE_MIXER:
+        if envs.VLLM_KNAPSACK_NEMOTRON_H_MIXER:
             # Nothing re-syncs ranks after a replicated block: autotune must agree.
             from vllm.triton_utils.tp_synced_autotune import install
 
@@ -835,7 +835,7 @@ class NemotronHForCausalLM(
         # Replicated Mamba2 mixers keep the full conv/SSM state on every rank.
         tp_size = (
             1
-            if envs.VLLM_NEMOTRON_H_REPLICATE_MIXER
+            if envs.VLLM_KNAPSACK_NEMOTRON_H_MIXER
             else parallel_config.tensor_parallel_size
         )
         base_shape = MambaStateShapeCalculator.mamba2_state_shape(

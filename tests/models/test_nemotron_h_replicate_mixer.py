@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Nemotron-H with VLLM_NEMOTRON_H_REPLICATE_MIXER under a fake TP=2.
+"""Nemotron-H with VLLM_KNAPSACK_NEMOTRON_H_MIXER under a fake TP=2.
 
 Rank 1 must build every Mamba2 / attention mixer whole (all heads, no
 all-reduce) and size its Mamba state and attention KV cache for all heads.
@@ -26,7 +26,7 @@ HIDDEN, HEADS, HEAD_DIM, GROUPS, STATE, CONV = 16, 4, 4, 2, 8, 4
 INTERMEDIATE = HEADS * HEAD_DIM
 CONV_DIM = INTERMEDIATE + 2 * GROUPS * STATE
 ATTN_HEADS, KV_HEADS, ATTN_HEAD_DIM = 4, 2, 4
-ENV = "VLLM_NEMOTRON_H_REPLICATE_MIXER"
+ENV = "VLLM_KNAPSACK_NEMOTRON_H_MIXER"
 
 
 def _tiny_config() -> NemotronHConfig:

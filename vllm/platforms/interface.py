@@ -70,7 +70,7 @@ def _attn_kv_heads_per_rank(vllm_config: "VllmConfig") -> int:
     model_config = vllm_config.model_config
     # Nemotron-H replicated mixers keep every KV head on every TP rank.
     model_type = getattr(model_config.hf_text_config, "model_type", "") or ""
-    if envs.VLLM_NEMOTRON_H_REPLICATE_MIXER and model_type.startswith("nemotron_h"):
+    if envs.VLLM_KNAPSACK_NEMOTRON_H_MIXER and model_type.startswith("nemotron_h"):
         return model_config.get_total_num_kv_heads()
     return model_config.get_num_kv_heads(vllm_config.parallel_config)
 
