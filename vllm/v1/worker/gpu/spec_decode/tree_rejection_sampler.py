@@ -3,12 +3,10 @@
 import torch
 
 from vllm.config import VllmConfig
-from vllm.sampling_params import SamplingParams
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
-from vllm.v1.worker.gpu.sample.penalties import use_penalty
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     _iter_request_chunks,
@@ -42,19 +40,6 @@ def check_tree_verify_support(
         raise ValueError(
             f"Tree speculative decoding does not support {', '.join(names)}."
         )
-
-
-def requires_chain_verify(sampling_params: SamplingParams | None) -> bool:
-    """Whether a request's logits depend on the tokens before them in the
-    batch, which a tree's rows don't share: penalties, bad words, thinking
-    budgets and grammars read the verify rows as a chain."""
-    sp = sampling_params
-    return sp is None or (
-        use_penalty(sp)
-        or bool(sp.bad_words_token_ids)
-        or sp.thinking_token_budget is not None
-        or sp.structured_outputs is not None
-    )
 
 
 @triton.jit

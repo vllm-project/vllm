@@ -272,8 +272,8 @@ def test_single_token_sampled_counts_ignore_stale_buffer():
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="triton kernel")
 def test_spec_tree_inputs_move_positions_to_depth():
     """Verify rows sit at their tree depth; rows past the verify, bad parents,
-    prefills, padded rows, chain-only requests and dummy batches (as CUDA graphs
-    capture them) stay a chain."""
+    prefills, padded rows and dummy batches (as CUDA graphs capture them) stay
+    a chain."""
     from types import SimpleNamespace
 
     from vllm.v1.worker.gpu.input_batch import SpecTreeInputs
@@ -307,11 +307,6 @@ def test_spec_tree_inputs_move_positions_to_depth():
         [-1, 0, 1, 1],
         [-1, 0, 1, 2],
     ]
-    tree.set_chain_only(2, True)
-    positions[:4] = torch.tensor([10, 11, 12, 13])
-    tree.apply(batch, dummy=False)
-    assert positions[:4].tolist() == [10, 11, 12, 13]
-    assert batch.spec_tree_parents[0].tolist() == [-1, 0, 1, 2]
     tree.apply(batch, dummy=True)
     assert batch.spec_tree_parents.tolist() == [[-1, 0, 1, 2]] * 4
     dummy = InputBatch.make_dummy(3, 12, buffers)
