@@ -18,7 +18,7 @@ from transformers import AutoTokenizer
 
 from vllm.tokenizers.qwen4 import Qwen4Tokenizer
 from vllm.tokenizers.qwen4_encoding import parse_assistant_response_ids
-from vllm.tokenizers.registry import TokenizerRegistry
+from vllm.tokenizers.registry import TokenizerRegistry, get_tokenizer
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "qwen4"
 REPO_ID = "Qwen/Qwen4-35B-A3B"
@@ -95,6 +95,43 @@ def test_local_dir_matches_hub(tokenizer, local_tokenizer):
     assert local_tokenizer.vocab_size == tokenizer.vocab_size
     assert local_tokenizer.eos_token_id == tokenizer.eos_token_id
     assert local_tokenizer.pad_token_id == tokenizer.pad_token_id
+
+
+def test_registry_path_provides_vllm_surface():
+    """The engine's tokenizer surface must survive the full resolution path.
+
+    `get_tokenizer` with the auto-selected mode is what the engine calls;
+    the renderer, input processor, and detokenizer dereference
+    `max_token_id` / `max_chars_per_token` on every request.
+    """
+    tok = get_tokenizer(REPO_ID, tokenizer_mode="qwen4", revision=REVISION)
+    assert isinstance(tok, Qwen4Tokenizer)
+    assert tok.max_token_id == 248319
+    assert tok.max_chars_per_token > 0
+    assert tok.is_fast
+
+
+def test_special_tokens_match_reference(tokenizer, golden):
+    """Config-driven special tokens must match the reference exactly.
+
+    `all_special_ids` drives `skip_special_tokens` decoding and structured
+    output vocab filtering; dropping `additional_special_tokens` /
+    `extra_special_tokens` leaks thinking and tool-call markers into
+    generated text.
+    """
+    expected = golden["special_tokens"]
+    assert sorted(tokenizer.all_special_tokens) == expected["all_special_tokens"]
+    assert sorted(tokenizer.all_special_ids) == expected["all_special_ids"]
+    assert tokenizer.special_tokens_map == expected["special_tokens_map"]
+
+
+@pytest.mark.parametrize("case", ["no_specials", "reasoning_markers", "tool_markers"])
+def test_decode_skips_special_tokens(tokenizer, golden, case):
+    """Special-token ids must vanish from decoded output text."""
+    expected = golden["skip_special_decode"][case]
+    assert (
+        tokenizer.decode(expected["ids"], skip_special_tokens=True) == expected["text"]
+    )
 
 
 def test_vocab_basics(tokenizer, golden):
