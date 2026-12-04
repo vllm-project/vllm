@@ -304,6 +304,7 @@ class FusedMoEQuantSchema:
     deferred_activation_key: QuantKey | None = None
 
     is_scale_swizzled: bool = True
+    # Emit block-quant activation scales column-major (physical [G, M] layout).
     is_scale_transposed: bool = False
     mx_alignment: int = 0
 
@@ -720,21 +721,6 @@ class FusedMoEQuantConfig:
     _a2: FusedMoEQuantDesc
     _w1: FusedMoEQuantDesc
     _w2: FusedMoEQuantDesc
-    is_scale_swizzled: bool = True
-    # Emit block-quant activation scales column-major (physical [G, M] layout).
-    is_scale_transposed: bool = False
-
-    # MXFP4-specific TRTLLM parameters for SwiGLU activation clamping.
-    # These correspond to gemm1_alpha, gemm1_beta, gemm1_clamp_limit
-    # in TrtLlmMxfp4ExpertsBase.
-    gemm1_alpha: float | None = None
-    gemm1_beta: float | None = None
-    gemm1_clamp_limit: float | None = None
-
-    mx_alignment: int = 0
-
-    # Transitional static reference. Removed once consumers use the schema
-    # directly instead of reading static properties through the runtime config.
     _schema: FusedMoEQuantSchema = field(kw_only=True, repr=False)
 
     def __post_init__(self):
@@ -756,24 +742,35 @@ class FusedMoEQuantConfig:
 
     @property
     def quant_schema(self) -> FusedMoEQuantSchema:
-        if (
-            self._schema.is_scale_swizzled != self.is_scale_swizzled
-            or self._schema.is_scale_transposed != self.is_scale_transposed
-            or self._schema.mx_alignment != self.mx_alignment
-            or self._schema.gemm1_alpha != self.gemm1_alpha
-            or self._schema.gemm1_beta != self.gemm1_beta
-            or self._schema.gemm1_clamp_limit != self.gemm1_clamp_limit
-        ):
-            self._schema = replace(
-                self._schema,
-                is_scale_swizzled=self.is_scale_swizzled,
-                is_scale_transposed=self.is_scale_transposed,
-                mx_alignment=self.mx_alignment,
-                gemm1_alpha=self.gemm1_alpha,
-                gemm1_beta=self.gemm1_beta,
-                gemm1_clamp_limit=self.gemm1_clamp_limit,
-            )
         return self._schema
+
+    def with_schema(self, schema: FusedMoEQuantSchema) -> Self:
+        """Return a config with the given schema and shared runtime data."""
+        return replace(self, _schema=schema)
+
+    @property
+    def is_scale_swizzled(self) -> bool:
+        return self.quant_schema.is_scale_swizzled
+
+    @property
+    def is_scale_transposed(self) -> bool:
+        return self.quant_schema.is_scale_transposed
+
+    @property
+    def mx_alignment(self) -> int:
+        return self.quant_schema.mx_alignment
+
+    @property
+    def gemm1_alpha(self) -> float | None:
+        return self.quant_schema.gemm1_alpha
+
+    @property
+    def gemm1_beta(self) -> float | None:
+        return self.quant_schema.gemm1_beta
+
+    @property
+    def gemm1_clamp_limit(self) -> float | None:
+        return self.quant_schema.gemm1_clamp_limit
 
     @property
     def deferred_activation_key(self) -> QuantKey | None:
@@ -991,6 +988,7 @@ class FusedMoEQuantConfig:
         gemm1_clamp_limit: float | None = None,
         *,
         deferred_activation_key: QuantKey | None = None,
+        mx_alignment: int = 0,
     ) -> "FusedMoEQuantConfig":
         """General builder function for a FusedMoEQuantConfig.
         - quant_dtype: Optional quantization type. None if activations are
@@ -1032,6 +1030,7 @@ class FusedMoEQuantConfig:
         - gemm1_clamp_limit: Optional MXFP4 TRTLLM SwiGLU clamp limit.
         - deferred_activation_key: Optional quantization applied to unquantized
           input by the experts or before dispatch.
+        - mx_alignment: Padding alignment for MX activation scales.
         """
         assert not isinstance(quant_dtype, str) or quant_dtype in {
             "nvfp4",
@@ -1078,6 +1077,7 @@ class FusedMoEQuantConfig:
             deferred_activation_key=deferred_activation_key,
             is_scale_swizzled=is_scale_swizzled,
             is_scale_transposed=is_scale_transposed,
+            mx_alignment=mx_alignment,
             gemm1_alpha=gemm1_alpha,
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=gemm1_clamp_limit,
@@ -1108,6 +1108,12 @@ class FusedMoEQuantConfig:
         w1_bias: torch.Tensor | None = None,
         w2_bias: torch.Tensor | None = None,
         deferred_activation_key: QuantKey | None = None,
+        is_scale_swizzled: bool = True,
+        is_scale_transposed: bool = False,
+        mx_alignment: int = 0,
+        gemm1_alpha: float | None = None,
+        gemm1_beta: float | None = None,
+        gemm1_clamp_limit: float | None = None,
         **config_fields: Any,
     ) -> Self:
         """Build a config with independent activation and weight group shapes."""
@@ -1133,6 +1139,12 @@ class FusedMoEQuantConfig:
                 weight_dtype, weight_group_shape, w2, is_activation=False
             ),
             deferred_activation_key=deferred_activation_key,
+            is_scale_swizzled=is_scale_swizzled,
+            is_scale_transposed=is_scale_transposed,
+            mx_alignment=mx_alignment,
+            gemm1_alpha=gemm1_alpha,
+            gemm1_beta=gemm1_beta,
+            gemm1_clamp_limit=gemm1_clamp_limit,
         )
         return cls(_a1=a1, _a2=a2, _w1=w1, _w2=w2, _schema=schema, **config_fields)
 

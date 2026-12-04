@@ -447,34 +447,35 @@ def test_schema_keeps_deferred_activation_when_layout_changes() -> None:
     config = mxfp4_w4a16_moe_quant_config(
         _scale(), _scale(), deferred_activation_key=kMxfp8Dynamic
     )
-    config = replace(config, is_scale_swizzled=False)
+    schema = replace(config.quant_schema, is_scale_swizzled=False)
+    updated = config.with_schema(schema)
 
-    schema = config.quant_schema
-    assert schema.is_scale_swizzled is False
-    assert schema.activation_key is None
-    assert schema.deferred_activation_key == kMxfp8Dynamic
-    assert config.deferred_activation_key == schema.deferred_activation_key
-    assert config.use_mxfp4_w4a16
+    assert config.is_scale_swizzled is True
+    assert updated.is_scale_swizzled is False
+    assert updated.quant_schema is schema
+    assert updated.quant_schema.activation_key is None
+    assert updated.deferred_activation_key == kMxfp8Dynamic
+    assert updated.use_mxfp4_w4a16
+    assert updated.w1_scale is config.w1_scale
 
 
-def test_schema_snapshots_static_abi_and_activation_fields() -> None:
+def test_config_reads_static_abi_and_activation_values_from_schema() -> None:
     config = FusedMoEQuantConfig.make(
         current_platform.fp8_dtype(),
         is_scale_swizzled=False,
         is_scale_transposed=True,
+        mx_alignment=128,
         gemm1_alpha=1.5,
         gemm1_beta=2.5,
         gemm1_clamp_limit=3.5,
     )
-    config.mx_alignment = 128
-
     schema = config.quant_schema
-    assert schema.is_scale_swizzled is False
-    assert schema.is_scale_transposed is True
-    assert schema.mx_alignment == 128
-    assert schema.gemm1_alpha == 1.5
-    assert schema.gemm1_beta == 2.5
-    assert schema.gemm1_clamp_limit == 3.5
+    assert config.is_scale_swizzled is schema.is_scale_swizzled is False
+    assert config.is_scale_transposed is schema.is_scale_transposed is True
+    assert config.mx_alignment == schema.mx_alignment == 128
+    assert config.gemm1_alpha == schema.gemm1_alpha == 1.5
+    assert config.gemm1_beta == schema.gemm1_beta == 2.5
+    assert config.gemm1_clamp_limit == schema.gemm1_clamp_limit == 3.5
 
 
 def test_common_role_keys_require_uniform_roles() -> None:

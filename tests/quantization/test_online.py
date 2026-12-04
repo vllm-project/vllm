@@ -2116,8 +2116,9 @@ def test_one_sided_dispatch_format_preserves_payload_capacity(
     )
     from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 
-    quant_config = FusedMoEQuantConfig.make(quant_dtype, block_shape=block_shape)
-    quant_config.mx_alignment = alignment
+    quant_config = FusedMoEQuantConfig.make(
+        quant_dtype, block_shape=block_shape, mx_alignment=alignment
+    )
     layout = flashinfer_one_sided_dispatch_layout(hidden, quant_config)
     assert layout.dispatch_format.name == expected_format
     params = MoEEpCommParams(
