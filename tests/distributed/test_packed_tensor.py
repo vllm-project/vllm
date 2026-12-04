@@ -6,6 +6,8 @@ Unit tests for packed_nccl_broadcast_producer and packed_nccl_broadcast_consumer
 These utilities enable efficient batched tensor transfer over NCCL.
 """
 
+import weakref
+
 import pytest
 import torch
 
@@ -398,6 +400,120 @@ class TestPackedBroadcastDeferredConsumer:
 
 
 # --- Unit Tests: packed_ipc_producer ---
+
+
+@pytest.fixture
+def cpu_ipc_streams(monkeypatch):
+    """Supply native CPU streams for the accelerator service boundary."""
+    monkeypatch.setattr(
+        torch.accelerator,
+        "current_stream",
+        lambda device=None: torch.Stream(device="cpu"),
+    )
+    native_record_stream = torch.Tensor.record_stream
+    monkeypatch.setattr(
+        torch.Tensor,
+        "record_stream",
+        lambda tensor, stream: (
+            None
+            if tensor.device.type == "cpu"
+            else native_record_stream(tensor, stream)
+        ),
+    )
+
+
+def test_packed_ipc_native_mapping_reused_across_split_chunks(
+    monkeypatch, cpu_ipc_streams
+):
+    """A late-registered reducer and native import share one mapping per export."""
+    reductions = torch.multiprocessing.reductions
+    native_reduce = reductions.reduce_tensor
+    exports = []
+    imports = []
+
+    def reduce(tensor):
+        exports.append(tensor.untyped_storage().data_ptr())
+        return native_reduce(tensor)
+
+    def rebuild(args):
+        tensor = reductions.rebuild_tensor(*args)
+        imports.append(weakref.ref(tensor))
+        return tensor
+
+    monkeypatch.setattr(reductions, "reduce_tensor", reduce)
+    expected = {
+        "first": torch.arange(4, dtype=torch.float32),
+        "wide": torch.arange(19, dtype=torch.float32),
+    }
+    consumer = PackedIpcConsumer(
+        0, "cpu-plugin", device=torch.device("cpu"), rebuild_tensor=rebuild
+    )
+    received = {}
+    chunks_seen = []
+    for chunk in packed_ipc_producer(
+        iter(expected.items()),
+        "cpu-plugin",
+        0,
+        lambda item: item[1],
+        32,
+        device=torch.device("cpu"),
+    ):
+        chunks_seen.append(chunk)
+        received.update(
+            consumer.receive(
+                chunk.ipc_handle or {},
+                chunk.names,
+                chunk.shapes,
+                chunk.dtype_names,
+                chunk.chunk_capacity,
+                chunk.last,
+            )
+        )
+    assert len(chunks_seen) > 1
+    assert len(exports) == len(imports) == 1
+    assert received.keys() == expected.keys()
+    for name, tensor in received.items():
+        assert torch.equal(tensor, expected[name])
+        assert tensor.untyped_storage().nbytes() == tensor.nbytes
+    consumer.close()
+    assert imports[0]() is None
+
+
+def test_packed_ipc_device_plugin_without_bytes_exports_nothing(
+    monkeypatch, cpu_ipc_streams
+):
+    """An empty tensor uses the selected device without native storage handles."""
+    monkeypatch.setattr(
+        torch.multiprocessing.reductions,
+        "reduce_tensor",
+        lambda tensor: pytest.fail("an empty transfer exported storage"),
+    )
+    consumer = PackedIpcConsumer(
+        0,
+        "cpu-plugin",
+        device=torch.device("cpu"),
+        rebuild_tensor=lambda args: pytest.fail("an empty transfer imported storage"),
+    )
+    (chunk,) = packed_ipc_producer(
+        iter([("empty", torch.empty(0, 3))]),
+        "cpu-plugin",
+        0,
+        lambda item: item[1],
+        32,
+        device=torch.device("cpu"),
+    )
+    assert chunk.ipc_handle is None and chunk.last
+    [(name, tensor)] = consumer.receive(
+        {},
+        chunk.names,
+        chunk.shapes,
+        chunk.dtype_names,
+        chunk.chunk_capacity,
+        chunk.last,
+    )
+    assert name == "empty"
+    assert tensor.shape == (0, 3) and tensor.device.type == "cpu"
+    consumer.close()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")

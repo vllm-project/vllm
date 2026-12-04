@@ -497,8 +497,11 @@ class LLMEngine:
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
         """Load a new LoRA adapter into the engine for future requests."""
-        self._register_lora(lora_request)
-        return self.engine_core.add_lora(lora_request)
+        self._validate_lora_identity(lora_request)
+        loaded = self.engine_core.add_lora(lora_request)
+        if loaded:
+            self._register_lora(lora_request)
+        return loaded
 
     def remove_lora(self, lora_id: int) -> bool:
         """Remove an already loaded LoRA adapter."""
@@ -507,13 +510,21 @@ class LLMEngine:
             self._lora_adapters.pop(lora_id, None)
         return removed
 
-    def _register_lora(self, lora_request: LoRARequest) -> None:
+    def _validate_lora_identity(self, lora_request: LoRARequest) -> None:
         """Rejects a `lora_int_id` already used by a different adapter, since
         the workers would serve it with the other adapter's weights.
         `load_inplace` replaces the adapter behind the id. The online server
         assigns ids itself, so only offline callers can collide."""
         adapter = (lora_request.lora_name, lora_request.lora_path)
         known = self._lora_adapters.get(lora_request.lora_int_id)
+        if (
+            known is not None
+            and known[1].startswith("ipc://")
+            and (known != adapter or lora_request.load_inplace)
+        ):
+            raise VLLMValidationError(
+                "Use the IPC update APIs to replace an IPC LoRA adapter."
+            )
         if known is not None and known != adapter and not lora_request.load_inplace:
             raise VLLMValidationError(
                 f"lora_int_id {lora_request.lora_int_id} is already used by "
@@ -521,7 +532,13 @@ class LLMEngine:
                 f"for '{adapter[0]}' from '{adapter[1]}'. Give each adapter its "
                 "own lora_int_id."
             )
-        self._lora_adapters[lora_request.lora_int_id] = adapter
+
+    def _register_lora(self, lora_request: LoRARequest) -> None:
+        self._validate_lora_identity(lora_request)
+        self._lora_adapters[lora_request.lora_int_id] = (
+            lora_request.lora_name,
+            lora_request.lora_path,
+        )
 
     def list_loras(self) -> set[int]:
         """List all registered adapters."""
