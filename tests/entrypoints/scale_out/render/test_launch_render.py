@@ -124,7 +124,8 @@ def test_responses_render_preserves_explicit_custom_values(
 
 def test_responses_render_deepseek_v4_distinguishes_null_from_omitted(local_chat_model):
     with RemoteLaunchRenderServer(
-        local_chat_model, ["--tokenizer-mode", "deepseek_v4"]
+        local_chat_model,
+        ["--tokenizer-mode", "deepseek_v4", "--max-model-len", "1024"],
     ) as server:
         url = server.url_for("v1/responses/render")
         for kwargs, expected in (

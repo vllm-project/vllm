@@ -1481,6 +1481,7 @@ class MockEngine:
 
 async def _async_serving_chat_init():
     engine = MockEngine()
+    engine.renderer = _build_renderer(engine.model_config)
 
     models = OpenAIServingModels(engine, BASE_MODEL_PATHS)
     online_renderer = _build_online_renderer(engine, models.registry)
