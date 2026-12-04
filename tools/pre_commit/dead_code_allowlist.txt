@@ -387,7 +387,6 @@ vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py:unused-attribute:ROCMAit
 vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py:unused-function:reference_mla_sparse_prefill
 vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py:unused-method:ROCMAiterMLASparseBackend.get_metadata_cls
 vllm/v1/attention/backends/mla/xpu_mla_sparse.py:unused-method:XPUMLASparseBackend.get_metadata_cls
-vllm/v1/attention/backends/rocm_aiter_fa.py:unused-attribute:AiterFlashAttentionImpl.num_queries_per_kv
 vllm/v1/attention/backends/rocm_aiter_fa.py:unused-function:block_size
 vllm/v1/attention/backends/rocm_aiter_fa.py:unused-function:num_programs
 vllm/v1/attention/backends/rocm_octave_attn.py:unused-attribute:RocmOctaveAttentionBackend.accept_output_buffer
