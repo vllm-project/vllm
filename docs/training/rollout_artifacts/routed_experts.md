@@ -44,7 +44,8 @@ restorer; the existing buffer-write semantics are unchanged.
 | `/v1/completions`, `/v1/chat/completions` | `choices[i].routed_experts`: base64 `.npy`, **non-streaming only** |
 | `/inference/v1/generate` | `routed_experts` per choice (base64 `.npy`); with `stream: true`, on the final chunk |
 
-- **Shape:** `(num_tokens - 1 - routed_experts_prompt_start, num_moe_layers, num_experts_per_tok)`, `num_tokens` = prompt + output. The last sampled token has no row.
+- **Shape:** `(num_tokens - 1 - routed_experts_prompt_start, num_layer_visits, num_experts_per_tok)`, `num_tokens` = prompt + output. The layer axis has one entry per decoder layer visit, in execution order; the rows of dense layers are 0. The last sampled token has no row.
+- **Layer visits.** For most models a token visits each decoder layer once: `num_layer_visits` is `num_hidden_layers` and the layer axis is indexed by layer id. A loop transformer (Inkling 2 loop checkpoints) runs its core layers once per pass, so the axis follows `layer_visit_ids`: the prelude layers, every core layer of pass 0, of pass 1, and so on, then the coda. `loop_num_passes` is set for the engine, not per request: every request, and every object the engine writes, has the same number of visits, and objects written with a different pass count do not match the rows of this engine.
 - **Rows:** row `i` is position `routed_experts_prompt_start + i` of `prompt_token_ids + output_token_ids`.
 - **dtype:** `uint8` for at most 256 experts, else `uint16`; logical expert IDs.
 - Filled only when the request finishes. `None` if the flag is off or the request aborted before any forward pass.
@@ -62,7 +63,7 @@ Per-request, default `0`: drops the first N prompt-token rows (e.g. routing alre
 
 ## Row storage
 
-The aux output connector (`vllm/distributed/aux_output_connector/`) stores routing rows per engine, keyed by KV block hash, in the host memory of the engine's first tensor-parallel worker. Each row exists once, in the engine that computed it; there is no separate object store to deploy. Every data-parallel rank is a separate engine with its own rows.
+The aux output connector (`vllm/distributed/aux_output_connector/`) stores routing rows per engine, keyed by KV block hash, in the host memory of the engine's first tensor-parallel worker. Each row exists once, in the engine that computed it; inline rows need no separate object store. Every data-parallel rank is a separate engine with its own rows.
 
 The scheduler holds the rows of every block it keeps in the GPU prefix cache, and, when a KV connector is configured, of blocks the connector may load back, up to the store capacity. It reuses a cached block only while it holds that block's rows and otherwise computes the block again, producing new rows. Positions before `routed_experts_prompt_start` need no rows: a request reuses cached KV up to that position even when their rows are gone.
 
@@ -80,7 +81,7 @@ Route every request of a session (a multi-turn rollout, or a group of samples sh
 - Fall back to another engine only when the target is down or saturated, and accept that the next turn of that session recomputes its prefix.
 - Set `routed_experts_prompt_start` to the number of tokens whose rows the client already holds. A hit then needs rows only for the positions it returns, and a shared KV store can serve the earlier turns on another engine.
 
-Sessions whose rows are written as objects to a shared Mooncake store, readable from every replica and released per session, are developed on the `aux-pr/` branches of the [aoshen02/vllm](https://github.com/aoshen02/vllm/tree/aux-pr/7-rename-recomputed-positions) fork. Switch to them when requests of a session cannot be pinned to one engine or replicas share KV through a store.
+When requests of a session cannot be pinned to one engine, or replicas share KV through a store, deliver the rows through a shared object store instead (see [Delivering routed experts through a shared object store](#delivering-routed-experts-through-a-shared-object-store)).
 
 ## Weight updates and cache resets
 
@@ -102,7 +103,7 @@ Keeping the cache or the connector tier across an update means later turns reuse
 
 ## Sizing `max_bytes`
 
-Rows per token take `num_hidden_layers × num_experts_per_tok × itemsize` bytes, with `itemsize` 1 for at most 256 experts and 2 above; every hidden layer counts, dense ones included.
+Rows per token take `num_layer_visits × num_experts_per_tok × itemsize` bytes, with `itemsize` 1 for at most 256 experts and 2 above; every layer visit counts, dense ones included.
 
 - **Default (`max_bytes` unset).** One block of rows per KV block: the KV cache token capacity, logged at startup as `KV cache size: N tokens`, times the bytes per token, doubled when a KV connector is configured. The arena is anonymous memory, committed as rows are written.
 - **A smaller `max_bytes` does not save memory.** Rows of blocks in the GPU prefix cache are never evicted. When they outgrow `max_bytes`, the store copies its whole arena into one at least twice as large and logs a warning, a latency spike for the steps that wait on the store. The LRU drops only rows of blocks the scheduler no longer holds, so the rows of a session last as long as its KV does.
@@ -118,3 +119,37 @@ Rows per token take `num_hidden_layers × num_experts_per_tok × itemsize` bytes
 For Qwen3-30B-A3B the rows are 0.4% of the bfloat16 KV of the same tokens (96 KiB per token), so host memory is never the limit; the same holds for every row of the table on a node with hundreds of GB of host memory. What limits reuse is the KV cache capacity and replica affinity, not the row store.
 
 Example: [examples/rl/routed_experts_e2e.py](../../../examples/rl/routed_experts_e2e.py).
+
+## Delivering routed experts through a shared object store
+
+With inline return the client must hold every row it received and hand it to each request or trainer worker that needs the same prefix. An engine started with `object_key_prefix` instead writes every request's rows once to a shared object store, and the response lists object keys; any process that can reach the store reads them. The engine delivers one way for all requests: with `object_key_prefix` every request delivers objects and none returns inline rows, without it every request returns inline rows as above. The design, its guarantees and its limits are in [Aux Outputs for RL](aux_outputs.md).
+
+Start the server with an object store and a new key prefix per start. The default store is Mooncake in standalone-store mode (`"mode": "standalone-store"` and `"global_segment_size": 0` in its configuration file), separate from any Mooncake KV store; `object_store` names another implementation of `AuxObjectStore` ([the store](aux_outputs.md#the-store)):
+
+```bash
+vllm serve <model> --aux-output-config \
+  '{"enable_return_routed_experts": true, "object_key_prefix": "<run>",
+    "object_store_extra_config": {"config_path": "<mooncake config>"}}'
+```
+
+Send `cache_salt` (top-level) and `routed_experts_prompt_start` (inside `sampling_params`) on `/inference/v1/generate`, or offline `cache_salt` in the prompt and `SamplingParams(routed_experts_prompt_start=...)`:
+
+- **Scope.** On this engine `cache_salt` is the sharing and the deletion scope: set it to the session, group or trajectory id, chosen per rollout as in [choosing a cache salt](#choosing-a-cache-salt). Requests share KV and objects only within one salt, and no KV hit crosses salts. Requests without a salt share one scope, the directory `@none`. The salt appears, percent-encoded, in the object keys, so this mode is for single-tenant RL deployments, not for salts used as tenant secrets.
+- **Restrictions.** Every request to this engine is rejected with a validation error with `n > 1`, with `stop` strings (use `stop_token_ids`), and as a streaming-input request.
+- **Response.** The final output carries `aux_objects`: `[key, start, end]` entries, the rows of positions `[start, end)` being the first `end - start` rows of object `key`. They cover `[routed_experts_prompt_start, num_tokens - 1)`, the prefix-cache hits included.
+- **Turns.** Send `routed_experts_prompt_start = min(positions held, longest common token prefix of the new prompt and the held tokens, prompt length - 1)`, and splice each listing onto the trajectory with the earlier copy winning ([turns and splicing](aux_outputs.md#turns-and-splicing)).
+- **Reading.** `object_store.read_aux_rows(store, keys, "routed_experts")` from `vllm.distributed.aux_output_connector`, with `store = object_store.create_aux_object_store("mooncake", {"config_path": ...})`, reads the objects in order and concatenates their rows. Writes have no barrier: wait for a training batch's keys no shorter than the write deadline, 80% of `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS`; a key still missing then is lost, and the samples that need it are masked. Once the engine has written the drop marker of a key it dropped, `read_aux_rows` raises at once while that key is missing, with the cause the marker names: the store was full until the deadline (the engine also warns while it waits; raise `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS` to wait longer), the write was still queued behind another one, or the store failed the write. It raises also while a rewrite of the key is still queued; the writer removes the marker when it takes the rewrite.
+- **Release.** Once every sample of a scope is settled and none of its requests runs or will be sent, remove it with `store.remove_prefix(object_store.aux_salt_prefix(object_key_prefix, cache_salt))`, that is `<object_key_prefix>/<directory>/` with the directory `urllib.parse.quote(cache_salt, safe="")`, `@empty` for `""`, or `@none` without a salt; it is also the part of any listed key before its last `/`. The removal takes no object of another salt, also not of one that extends this salt. To release every salt that starts with one string at once, such as all samples of group `g1`, remove `f"{object_key_prefix}/{urllib.parse.quote('g1/', safe='')}"` instead. Never send a released salt again.
+- **KV cache layout.** Hybrid layouts are supported. With `object_key_prefix` and `enable_return_routed_experts` set, the engine refuses to start without prefix caching or with prefix replay (pass `--no-swa-bounded-replay` on DeepSeek-V4.1).
+
+### Choosing a cache salt
+
+The cache salt is the unit of both sharing and release. Requests with one salt reuse each other's KV and objects; requests with different salts share nothing, also when one salt is a prefix of the other; and one prefix removal releases one salt, or every salt that starts with a given string. Choose it by what the samples share and by when the trainer is done with them:
+
+| Rollout | `cache_salt` | Shared | Released |
+| --- | --- | --- | --- |
+| Several samples per prompt, trained once the group is complete (GRPO, RLOO, best-of-n) | the group id, `g1` | the prompt, computed and stored once for the group, and each sample's earlier turns | once every sample of the group is settled |
+| Several samples per prompt, each released on its own before its group completes (asynchronous or partial rollouts) | group and sample, `g1/s0` | only the requests of one sample: every sample computes and stores the prompt again | once the sample is settled, one removal per sample; the encoded prefix of `g1/` releases the whole group |
+| One sample per prompt (multi-turn agent rollouts) | the trajectory id, `t1` | the trajectory's earlier turns | once the trajectory is settled |
+
+Per-sample scopes give up the prompt hits of the other samples. In a GRPO rollout of DeepSeek-V4.1-Flash with 4 samples per group and multi-turn tool use, group scopes left generated tokens per second unchanged (0.997 of the run without objects, standard error 0.021), and per-sample scopes lowered them to 0.907 (standard error 0.017), the first-turn hit rate falling from 82% to 0%. Use them only when samples must be released before their group is done. Requests without a salt all share one scope, so they can be released only together.

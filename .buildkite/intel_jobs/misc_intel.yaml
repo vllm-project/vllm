@@ -19,17 +19,16 @@ steps:
     - .buildkite/scripts/hardware_ci/run-xpu-batch-invariance.sh
     - .buildkite/intel_jobs/misc_intel.yaml
   commands:
-    - cd tests
-    - pytest -v -s v1/determinism/test_xpu_batch_invariant_ut.py
-    - pytest -v -s v1/determinism/test_batch_invariance.py
+    - pytest -v -s tests/v1/determinism/test_xpu_batch_invariant_ut.py
+    - pytest -v -s tests/v1/determinism/test_batch_invariance.py
     - >-
-      VLLM_TEST_TP_SIZE=2 pytest -v -s v1/determinism/test_batch_invariance.py
+      VLLM_TEST_TP_SIZE=2 pytest -v -s tests/v1/determinism/test_batch_invariance.py
       -k "bs1_vs_bsN or without_batch_invariance_should_fail"
     - >-
       VLLM_TEST_MODEL=Qwen/Qwen3-30B-A3B-FP8
-      VLLM_TEST_TP_SIZE=2 pytest -v -s v1/determinism/test_batch_invariance.py
+      VLLM_TEST_TP_SIZE=2 pytest -v -s tests/v1/determinism/test_batch_invariance.py
       -k "test_logprobs_bitwise_batch_invariance_bs1_vs_bsN"
-    - bash ../.buildkite/scripts/hardware_ci/run-xpu-batch-invariance.sh
+    - bash .buildkite/scripts/hardware_ci/run-xpu-batch-invariance.sh
 
 - label: ":intel: (BMG) V1 Core"
   key: v1-core-intel
@@ -52,8 +51,7 @@ steps:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
-      cd tests &&
-      pytest -v -s -m "not cpu_test" v1/core'
+      pytest -v -s -m "not cpu_test" tests/v1/core'
 
 - label: ":intel: (BMG) V1 KV + EC Connectors"
   key: xpu-v1-kv-connectors
@@ -88,19 +86,18 @@ steps:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
-      cd tests &&
-      pytest -v -s -m "not cpu_test" v1/kv_connector/unit
-      --ignore=v1/kv_connector/unit/test_lmcache_integration.py
-      --ignore=v1/kv_connector/unit/test_hf3fs_client.py
-      --ignore=v1/kv_connector/unit/test_hf3fs_connector.py
-      --ignore=v1/kv_connector/unit/test_hf3fs_metadata_server.py
-      --ignore=v1/kv_connector/unit/test_offloading_connector.py
-      --ignore=v1/kv_connector/unit/test_multi_connector.py
-      --ignore=v1/kv_connector/unit/test_example_connector.py
+      pytest -v -s -m "not cpu_test" tests/v1/kv_connector/unit
+      --ignore=tests/v1/kv_connector/unit/test_lmcache_integration.py
+      --ignore=tests/v1/kv_connector/unit/test_hf3fs_client.py
+      --ignore=tests/v1/kv_connector/unit/test_hf3fs_connector.py
+      --ignore=tests/v1/kv_connector/unit/test_hf3fs_metadata_server.py
+      --ignore=tests/v1/kv_connector/unit/test_offloading_connector.py
+      --ignore=tests/v1/kv_connector/unit/test_multi_connector.py
+      --ignore=tests/v1/kv_connector/unit/test_example_connector.py
       --deselect=tests/v1/kv_connector/unit/test_nixl_connector.py::test_abort_timeout_on_prefiller[ray] &&
       export VLLM_BATCH_INVARIANT=1 &&
-      pytest -v -s -m "not cpu_test" v1/ec_connector/unit
-      --ignore=v1/ec_connector/unit/test_ec_cpu_connector.py'
+      pytest -v -s -m "not cpu_test" tests/v1/ec_connector/unit
+      --ignore=tests/v1/ec_connector/unit/test_ec_cpu_connector.py'
 
 - label: ":intel: (BMG) EC CPU Connector"
   key: ec-cpu-connector-xpu
@@ -121,8 +118,7 @@ steps:
     - vllm/v1/worker/gpu/
     - tests/v1/ec_connector/unit/test_ec_cpu_connector.py
   commands:
-    - cd tests
-    - pytest -v -s v1/ec_connector/unit/test_ec_cpu_connector.py
+    - pytest -v -s tests/v1/ec_connector/unit/test_ec_cpu_connector.py
 
 - label: ":intel: (BMG) V1 Metrics + LM Eval"
   key: v1-metrics-lmeval-intel
@@ -147,8 +143,7 @@ steps:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
-      cd tests &&
-      pytest -v -s -m "not cpu_test" v1/metrics
+      pytest -v -s -m "not cpu_test" tests/v1/metrics
       --deselect="tests/v1/metrics/test_ray_metrics.py::test_engine_log_metrics_ray[16-half-distilbert/distilgpt2]"'
 
 - label: ":intel: (BMG) V1 Sample + Logits"
@@ -186,14 +181,13 @@ steps:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
-      cd tests &&
       pytest -v -s
-      v1/logits_processors &&
+      tests/v1/logits_processors &&
       pytest -v -s
-      v1/test_oracle.py
-      v1/test_request.py
-      v1/test_outputs.py &&
-      pytest -v -s v1/sample'
+      tests/v1/test_oracle.py
+      tests/v1/test_request.py
+      tests/v1/test_outputs.py &&
+      pytest -v -s tests/v1/sample'
   retry:
     automatic:
       - exit_status: 1  # Test command failed
@@ -222,8 +216,7 @@ steps:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'export VLLM_XPU_FUSED_MOE_USE_REF=1 &&
-      cd tests &&
-      pytest -v -s models/test_initialization.py::test_can_initialize_large_subset[Eagle3MiniMaxM2ForCausalLM]'
+      pytest -v -s tests/models/test_initialization.py::test_can_initialize_large_subset[Eagle3MiniMaxM2ForCausalLM]'
 
 - label: ":intel: (BMG) CPU Offload"
   key: xpu-cpu-offload
@@ -248,9 +241,8 @@ steps:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
-      cd tests &&
-      pytest -v -s v1/kv_offload &&
-      pytest -v -s v1/kv_connector/unit/test_offloading_connector.py'
+      pytest -v -s tests/v1/kv_offload &&
+      pytest -v -s tests/v1/kv_connector/unit/test_offloading_connector.py'
 
 - label: ":intel: (BMG) NixlConnector PD accuracy (4 GPUs)"
   key: nixlconnector-pd-accuracy-4-gpus
@@ -266,11 +258,10 @@ steps:
     - tests/v1/kv_connector/nixl_integration/
     - vllm/platforms/xpu.py
   commands:
-    - cd tests
-    - UCX_PROTO_INFO=y bash v1/kv_connector/nixl_integration/run_xpu_disagg_accuracy_test.sh
-    - PREFILLER_TP_SIZE=2 DECODER_TP_SIZE=1 bash v1/kv_connector/nixl_integration/run_xpu_disagg_accuracy_test.sh
-    - PREFILLER_TP_SIZE=1 DECODER_TP_SIZE=2 bash v1/kv_connector/nixl_integration/run_xpu_disagg_accuracy_test.sh
-    - PREFILLER_TP_SIZE=2 DECODER_TP_SIZE=2 bash v1/kv_connector/nixl_integration/run_xpu_disagg_accuracy_test.sh
+    - UCX_PROTO_INFO=y bash tests/v1/kv_connector/nixl_integration/run_xpu_disagg_accuracy_test.sh
+    - PREFILLER_TP_SIZE=2 DECODER_TP_SIZE=1 bash tests/v1/kv_connector/nixl_integration/run_xpu_disagg_accuracy_test.sh
+    - PREFILLER_TP_SIZE=1 DECODER_TP_SIZE=2 bash tests/v1/kv_connector/nixl_integration/run_xpu_disagg_accuracy_test.sh
+    - PREFILLER_TP_SIZE=2 DECODER_TP_SIZE=2 bash tests/v1/kv_connector/nixl_integration/run_xpu_disagg_accuracy_test.sh
 
 - label: ":intel: (BMG) Hybrid SSM NixlConnector PD prefix cache (2 GPUs)"
   key: xpu-hybrid-ssm-nixlconnector-pd-prefix-cache-2-gpus
@@ -288,8 +279,7 @@ steps:
     - tests/v1/kv_connector/nixl_integration/
     - vllm/platforms/xpu.py
   commands:
-    - cd tests
-    - pytest -v -s v1/kv_connector/nixl_integration/test_pd_scripts.py::test_mamba_prefix_cache
+    - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_mamba_prefix_cache
 
 - label: ":intel: (BMG) EPD Correctness (4 GPUs)"
   key: epd-correctness-4-gpus
@@ -307,8 +297,7 @@ steps:
     - examples/disaggregated/disaggregated_encoder/
     - tests/v1/ec_connector/integration/
   commands:
-      - cd tests
-      - USE_TWO_IMAGE_PROMPT=0 DEVICE_PLATFORM=xpu GPU_MEMORY_UTILIZATION=0.8 bash v1/ec_connector/integration/run_epd_correctness_test.sh
+      - USE_TWO_IMAGE_PROMPT=0 DEVICE_PLATFORM=xpu GPU_MEMORY_UTILIZATION=0.8 bash tests/v1/ec_connector/integration/run_epd_correctness_test.sh
 
 - label: ":intel: (BMG) Regression"
   key: regression
@@ -340,8 +329,7 @@ steps:
   commands:
   - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'cd tests &&
-      pytest -v -s test_regression.py'
+      'pytest -v -s tests/test_regression.py'
 
 - label: ":intel: (BMG) Metrics, Tracing (2 GPUs)"
   key: metrics-tracing-2-gpus
@@ -375,8 +363,7 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest -v -s v1/tracing'
+    'pytest -v -s tests/v1/tracing'
 
 - label: ":intel: (BMG) Async Engine, Inputs, Utils, Worker"
   key: async-engine-inputs-utils-worker
@@ -412,14 +399,13 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
+    'pytest -v -s
+    tests/detokenizer
+    --ignore=tests/detokenizer/test_stop_strings.py &&
+    pytest -v -s -m "not cpu_test" tests/multimodal &&
     pytest -v -s
-    detokenizer
-    --ignore=detokenizer/test_stop_strings.py &&
-    pytest -v -s -m "not cpu_test" ./multimodal &&
-    pytest -v -s
-    utils_
-    --ignore=utils_/test_mem_utils.py'
+    tests/utils_
+    --ignore=tests/utils_/test_mem_utils.py'
 
 - label: ":intel: (BMG) Detokenizer Stop Strings (XPU)"
   key: detokenizer-stop-strings-xpu
@@ -448,8 +434,7 @@ steps:
   - tests/multimodal
   - tests/utils_
   commands:
-    - cd tests
-    - pytest -v -s detokenizer/test_stop_strings.py
+    - pytest -v -s tests/detokenizer/test_stop_strings.py
 
 - label: ":intel: (BMG) Fusion Unit Tests"
   key: fusion-unit-tests
@@ -472,9 +457,8 @@ steps:
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'cd tests &&
-      pytest -v -s compile/passes/test_qk_norm_rope_fusion.py &&
-      pytest -v -s compile/test_compile_ranges.py'
+      'pytest -v -s tests/compile/passes/test_qk_norm_rope_fusion.py &&
+      pytest -v -s tests/compile/test_compile_ranges.py'
 
 - label: ":intel: (BMG) V1 Executor + Worker"
   key: v1-executor-worker-intel
@@ -517,9 +501,8 @@ steps:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
-      cd tests &&
-      pytest -v -s v1/executor &&
-      pytest -v -s v1/worker
+      pytest -v -s tests/v1/executor &&
+      pytest -v -s tests/v1/worker
       --deselect=tests/v1/worker/test_gpu_worker.py::test_startup_heap_frozen_before_weight_loading
       --deselect=tests/v1/worker/test_worker_memory_snapshot.py::test_init_distributed_is_called_before_memory_snapshot &&
-      pytest -v -s v1/streaming_input'
+      pytest -v -s tests/v1/streaming_input'
