@@ -181,17 +181,29 @@ async def shutdown_weight_transfer_engine(raw_request: Request):
 
 
 @router.post("/start_weight_update")
-async def start_weight_update(raw_request: Request):
+async def start_weight_update(
+    raw_request: Request,
+    weight_version: Annotated[str | None, Body(embed=True)] = None,
+):
     with weight_operation_metrics().record("start"):
-        await engine_client(raw_request).start_weight_update()
-    return JSONResponse(content={"message": "Weight update started"})
+        await engine_client(raw_request).start_weight_update(weight_version)
+    content: dict[str, Any] = {"message": "Weight update started"}
+    if weight_version is not None:
+        content["weight_version"] = weight_version
+    return JSONResponse(content=content)
 
 
 @router.post("/start_draft_weight_update")
-async def start_draft_weight_update(raw_request: Request):
+async def start_draft_weight_update(
+    raw_request: Request,
+    weight_version: Annotated[str | None, Body(embed=True)] = None,
+):
     with weight_operation_metrics().record("start_draft"):
-        await engine_client(raw_request).start_draft_weight_update()
-    return JSONResponse(content={"message": "Draft weight update started"})
+        await engine_client(raw_request).start_draft_weight_update(weight_version)
+    content: dict[str, Any] = {"message": "Draft weight update started"}
+    if weight_version is not None:
+        content["weight_version"] = weight_version
+    return JSONResponse(content=content)
 
 
 @router.post("/update_weights")
@@ -216,7 +228,12 @@ async def finish_weight_update(
     client = engine_client(raw_request)
     with weight_operation_metrics().record("finish"):
         await client.finish_weight_update(weight_version)
-    content: dict[str, Any] = {"message": "Weight update finished"}
+    content: dict[str, Any] = {
+        "message": "Weight update finished",
+        "status": "COMMITTED",
+    }
+    if weight_version is not None:
+        content["weight_version"] = weight_version
     if baseline is not None:
         content |= _compare(await _weight_checksums(client), baseline)
     return JSONResponse(content=content)
@@ -233,8 +250,34 @@ async def update_weight_version(
 
 @router.get("/weight_info")
 async def weight_info(raw_request: Request):
-    weight_version = await engine_client(raw_request).get_weight_version()
-    return JSONResponse(content={"weight_version": weight_version})
+    client = engine_client(raw_request)
+    if getattr(client, "errored", False):
+        return JSONResponse(
+            content={
+                "weight_version": None,
+                "has_incomplete_weight_update": True,
+                "status": "POISONED",
+            }
+        )
+    weight_version = await client.get_weight_version()
+    engine_core = getattr(client, "engine_core", None)
+    call_all = getattr(engine_core, "call_utility_all_async", None)
+    if callable(call_all):
+        per_dp_flags = await call_all(
+            "collective_rpc", "has_incomplete_weight_update", None, (), None
+        )
+        has_incomplete = any(flag for rank_flags in per_dp_flags for flag in rank_flags)
+    else:
+        incomplete_flags = await client.collective_rpc("has_incomplete_weight_update")
+        has_incomplete = bool(any(incomplete_flags))
+    status = "INCOMPLETE" if has_incomplete else "COMMITTED"
+    return JSONResponse(
+        content={
+            "weight_version": weight_version,
+            "has_incomplete_weight_update": has_incomplete,
+            "status": status,
+        }
+    )
 
 
 @router.post("/weight_checker")

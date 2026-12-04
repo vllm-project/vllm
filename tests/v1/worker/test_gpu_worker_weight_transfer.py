@@ -85,6 +85,9 @@ def _make_worker(engine: _RecordingEngine | None) -> Worker:
     worker._weight_update_active = False
     worker._incomplete_weight_updates = set()
     worker._weight_update_is_draft = False
+    worker._active_weight_update_version = None
+    worker._weight_update_chunks_applied = False
+    worker._committed_weight_versions = {}
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
     worker.model_runner = _RecordingModelRunner()
@@ -321,3 +324,53 @@ def test_missing_engine_raises():
     worker = _make_worker(None)
     with pytest.raises(RuntimeError, match="Weight transfer not configured"):
         Worker.start_weight_update(worker)
+
+
+def test_version_idempotent_start_and_finish():
+    engine = _RecordingEngine()
+    worker = _make_worker(engine)
+
+    # 1. Duplicate start_weight_update(weight_version="v1") before any chunks
+    # is an idempotent no-op.
+    Worker.start_weight_update(worker, weight_version="v1")
+    Worker.start_weight_update(worker, weight_version="v1")
+    assert len(engine.seen_configs) == 1
+    assert Worker.has_incomplete_weight_update(worker) is True
+
+    # 2. Simulate an interrupted multi-chunk update: chunk 1 applied, then caller
+    # restarts roll-forward from start_weight_update(weight_version="v1").
+    Worker.update_weights(worker, {"chunk": 0})
+    assert len(engine.seen_configs) == 2
+    Worker.start_weight_update(worker, weight_version="v1")
+    assert engine.reset_count == 1
+    # Incomplete guard stays armed throughout roll-forward restart!
+    assert Worker.has_incomplete_weight_update(worker) is True
+
+    # 3. Complete update and finish with matching version.
+    Worker.update_weights(worker, {"chunk": 0})
+    Worker.update_weights(worker, {"chunk": 1})
+    Worker.finish_weight_update(worker, weight_version="v1")
+    assert Worker.has_incomplete_weight_update(worker) is False
+    finish_seen_before_dup = len(engine.seen_configs)
+
+    # 4. Duplicate finish_weight_update(weight_version="v1") after a lost HTTP
+    # response is an idempotent no-op, whereas an unknown version still raises.
+    Worker.finish_weight_update(worker, weight_version="v1")
+    assert len(engine.seen_configs) == finish_seen_before_dup
+    with pytest.raises(RuntimeError, match="without a matching"):
+        Worker.finish_weight_update(worker, weight_version="v2")
+
+
+def test_version_mismatch_and_incomplete_guard_on_finish():
+    engine = _RecordingEngine()
+    worker = _make_worker(engine)
+
+    Worker.start_weight_update(worker, weight_version="v2")
+    with pytest.raises(ValueError, match="does not match"):
+        Worker.finish_weight_update(worker, weight_version="v1")
+    assert worker._weight_update_active is False
+    assert Worker.has_incomplete_weight_update(worker) is True
+
+    # Even if "v2" was attempted, duplicate finish cannot bypass incomplete state!
+    with pytest.raises(RuntimeError, match="without a matching"):
+        Worker.finish_weight_update(worker, weight_version="v2")

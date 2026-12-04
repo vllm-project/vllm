@@ -82,8 +82,11 @@ class HTTPVLLMWeightSyncClient:
     def shutdown_weight_transfer_engine(self) -> None:
         self._post("shutdown_weight_transfer_engine")
 
-    def start_weight_update(self) -> None:
-        self._post("start_weight_update")
+    def start_weight_update(self, weight_version: str | None = None) -> None:
+        body = (
+            {"weight_version": weight_version} if weight_version is not None else None
+        )
+        self._post("start_weight_update", body)
 
     def update_weights(self, update_info: WeightTransferUpdatePayload) -> None:
         self._post(
@@ -127,10 +130,11 @@ class RayVLLMWeightSyncClient:
 
         ray.get([h.shutdown_weight_transfer_engine.remote() for h in self.handles])
 
-    def start_weight_update(self) -> None:
+    def start_weight_update(self, weight_version: str | None = None) -> None:
         import ray
 
-        ray.get([h.start_weight_update.remote() for h in self.handles])
+        args = (weight_version,) if weight_version is not None else ()
+        ray.get([h.start_weight_update.remote(*args) for h in self.handles])
 
     def update_weights(self, update_info: WeightTransferUpdatePayload) -> None:
         import ray
@@ -141,8 +145,5 @@ class RayVLLMWeightSyncClient:
     def finish_weight_update(self, weight_version: str | None = None) -> None:
         import ray
 
-        ray.get([h.finish_weight_update.remote() for h in self.handles])
-        if weight_version is not None:
-            ray.get(
-                [h.update_weight_version.remote(weight_version) for h in self.handles]
-            )
+        args = (weight_version,) if weight_version is not None else ()
+        ray.get([h.finish_weight_update.remote(*args) for h in self.handles])

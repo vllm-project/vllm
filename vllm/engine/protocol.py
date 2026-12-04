@@ -333,11 +333,13 @@ class EngineClient(ABC):
         """Release the trainer connection without shutting down inference."""
         raise NotImplementedError
 
-    async def start_weight_update(self) -> None:
+    async def start_weight_update(self, weight_version: str | None = None) -> None:
         """Start a new weight update."""
         raise NotImplementedError
 
-    async def start_draft_weight_update(self) -> None:
+    async def start_draft_weight_update(
+        self, weight_version: str | None = None
+    ) -> None:
         """Start a new weight update targeting the speculative draft model."""
         raise NotImplementedError
 
