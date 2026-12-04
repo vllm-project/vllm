@@ -4,7 +4,9 @@
 import asyncio
 import contextlib
 import enum
+import hashlib
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from threading import Event, Thread
 from typing import TYPE_CHECKING, Any
@@ -45,6 +47,72 @@ class ExternalElasticEPScalePhase(enum.StrEnum):
     COMMITTING = "committing"
     FAILED = "failed"
     COMPLETED = "completed"
+
+
+class ExternalElasticEPScaleConflict(RuntimeError):
+    pass
+
+
+class _ExternalElasticEPSharedStatus(msgspec.Struct, frozen=True):  # type: ignore[call-arg]
+    epoch: str
+    operation_id: str
+    phase: ExternalElasticEPScalePhase
+    requested_dp_size: int
+    effective_dp_size: int
+    topology_known: bool
+    committed_epoch: str
+    error: str | None = None
+
+    @property
+    def terminal(self) -> bool:
+        return self.phase in (
+            ExternalElasticEPScalePhase.COMPLETED,
+            ExternalElasticEPScalePhase.FAILED,
+        )
+
+
+class ExternalElasticEPResizeRequest(msgspec.Struct, frozen=True):  # type: ignore[call-arg]
+    operation_id: str
+    base_topology_token: str
+    new_data_parallel_size: int
+    drain_timeout: int
+
+
+class ExternalElasticEPSubmission(msgspec.Struct, frozen=True):  # type: ignore[call-arg]
+    request: ExternalElasticEPResizeRequest
+    first_rank: int
+    local_size: int
+    started: bool = False
+    finished: bool = False
+    error: str | None = None
+
+
+class ExternalElasticEPScaleStatus(msgspec.Struct):
+    instance_id: str
+    operation_id: str | None
+    epoch: str | None
+    phase: ExternalElasticEPScalePhase
+    requested_data_parallel_size: int | None
+    effective_data_parallel_size: int
+    topology_known: bool
+    error: str | None
+    asynchronous_submission: bool = True
+    topology_token: str = ""
+    local_submission: ExternalElasticEPSubmission | None = None
+
+    @property
+    def active(self) -> bool:
+        return self.phase in (
+            ExternalElasticEPScalePhase.PREPARING,
+            ExternalElasticEPScalePhase.COMMITTING,
+        )
+
+    @property
+    def terminal(self) -> bool:
+        return self.phase in (
+            ExternalElasticEPScalePhase.COMPLETED,
+            ExternalElasticEPScalePhase.FAILED,
+        )
 
 
 @dataclass(slots=True)
@@ -205,6 +273,7 @@ class _PreparedExternalElasticEPScale:
 class ExternalElasticEPScaleCoordinator:
     def __init__(self, client: "DPAsyncMPClient") -> None:
         self.client = client
+        self.instance_id = uuid.uuid4().hex
         self.active_reconfig_store: tuple[str, int] | None = None
         # Keep the previous rank-0 TCPStore server alive while the next scale
         # operation publishes bootstrap metadata through it. Overwriting
@@ -214,6 +283,7 @@ class ExternalElasticEPScaleCoordinator:
         self.reconfig_store_ref: Any | None = None
         self.active_epoch: str | None = None
         self.prepared_scale: _PreparedExternalElasticEPScale | None = None
+        self._submission: ExternalElasticEPSubmission | None = None
 
     @staticmethod
     def key(*parts: str | int) -> str:
@@ -307,97 +377,294 @@ class ExternalElasticEPScaleCoordinator:
         )
         return ip, self.reconfig_store_ref.port
 
+    def _read_shared_status(
+        self, store: Any, epoch: str | None = None
+    ) -> _ExternalElasticEPSharedStatus | None:
+        if epoch is None:
+            current_epoch_key = self.key("current_epoch")
+            if not store.check([current_epoch_key]):
+                return None
+            epoch = store.get(current_epoch_key).decode()
+        key = self.key(epoch, "status")
+        if not store.check([key]):
+            raise RuntimeError("Published external Elastic EP status is missing.")
+        return msgspec.msgpack.decode(
+            store.get(key), type=_ExternalElasticEPSharedStatus
+        )
+
     def _get_error(self, store: Any, epoch: str) -> str | None:
-        error_key = self.key(epoch, "error")
-        if not store.check([error_key]):
-            return None
-        return store.get(error_key).decode()
+        status = self._read_shared_status(store, epoch)
+        assert status is not None
+        return status.error
 
-    def get_status(self) -> dict[str, str | int | None]:
-        store = self._get_reconfig_store()
-        current_epoch_key = self.key("current_epoch")
-        if not store.check([current_epoch_key]):
-            return {
-                "phase": ExternalElasticEPScalePhase.IDLE.value,
-                "epoch": None,
-                "error": None,
-                "requested_data_parallel_size": None,
-            }
-
-        epoch = store.get(current_epoch_key).decode()
-        error = self._get_error(store, epoch)
-        if error is not None:
-            phase = ExternalElasticEPScalePhase.FAILED
-        elif store.check([self.key(epoch, "completed")]):
-            phase = ExternalElasticEPScalePhase.COMPLETED
-        elif store.check([self.key(epoch, "phase")]):
-            phase = ExternalElasticEPScalePhase(
-                store.get(self.key(epoch, "phase")).decode()
+    def get_status(self) -> ExternalElasticEPScaleStatus:
+        shared = self._read_shared_status(self._get_reconfig_store())
+        submission = self._submission
+        # Acceptance also invalidates the preceding token, even on a safe failure.
+        accepted = submission.request.base_topology_token if submission else ""
+        committed = shared.committed_epoch if shared is not None else "initial"
+        token = hashlib.sha256(
+            f"{self.instance_id}:{committed}:{accepted}".encode()
+        ).hexdigest()
+        if shared is None:
+            return ExternalElasticEPScaleStatus(
+                instance_id=self.instance_id,
+                operation_id=None,
+                epoch=None,
+                phase=ExternalElasticEPScalePhase.IDLE,
+                requested_data_parallel_size=None,
+                effective_data_parallel_size=(
+                    self.client.vllm_config.parallel_config.data_parallel_size
+                ),
+                topology_known=True,
+                error=None,
+                topology_token=token,
+                local_submission=submission,
             )
-        else:
-            phase = ExternalElasticEPScalePhase.IDLE
-        requested_dp_size = None
-        bootstrap_key = self.key(epoch, "bootstrap")
-        if store.check([bootstrap_key]):
-            bootstrap = msgspec.msgpack.decode(
-                store.get(bootstrap_key), type=ReconfigureDistributedRequest
-            )
-            requested_dp_size = bootstrap.new_data_parallel_size
-        return {
-            "phase": phase.value,
-            "epoch": epoch,
-            "error": error,
-            "requested_data_parallel_size": requested_dp_size,
-        }
+        return ExternalElasticEPScaleStatus(
+            instance_id=self.instance_id,
+            operation_id=shared.operation_id,
+            epoch=shared.epoch,
+            phase=shared.phase,
+            requested_data_parallel_size=shared.requested_dp_size,
+            effective_data_parallel_size=shared.effective_dp_size,
+            topology_known=shared.topology_known,
+            error=shared.error,
+            topology_token=token,
+            local_submission=submission,
+        )
 
-    def _set_phase(
-        self, store: Any, epoch: str, phase: ExternalElasticEPScalePhase
+    def _update_shared_status(
+        self,
+        store: Any,
+        epoch: str,
+        transition: Callable[
+            [_ExternalElasticEPSharedStatus], _ExternalElasticEPSharedStatus
+        ],
+    ) -> _ExternalElasticEPSharedStatus:
+        key = self.key(epoch, "status")
+        if not store.check([key]):
+            raise RuntimeError("External Elastic EP status snapshot is unavailable.")
+        payload = store.get(key)
+        while True:
+            status = msgspec.msgpack.decode(
+                payload, type=_ExternalElasticEPSharedStatus
+            )
+            if status.terminal:
+                return status
+            updated = transition(status)
+            if updated == status:
+                return status
+            encoded = msgspec.msgpack.encode(updated)
+            payload = store.compare_set(key, payload, encoded)
+            if payload == encoded:
+                return updated
+
+    def _publish_phase(
+        self,
+        control_store: Any,
+        reconfig_store: Any | None,
+        epoch: str,
+        phase: ExternalElasticEPScalePhase,
+        *,
+        error: str | None = None,
     ) -> None:
-        store.set(self.key(epoch, "phase"), phase.value.encode())
+        def transition(
+            status: _ExternalElasticEPSharedStatus,
+        ) -> _ExternalElasticEPSharedStatus:
+            if phase == ExternalElasticEPScalePhase.COMMITTING:
+                return msgspec.structs.replace(
+                    status, phase=phase, topology_known=False
+                )
+            if phase == ExternalElasticEPScalePhase.COMPLETED:
+                return msgspec.structs.replace(
+                    status,
+                    phase=phase,
+                    effective_dp_size=status.requested_dp_size,
+                    topology_known=True,
+                    committed_epoch=epoch,
+                )
+            return msgspec.structs.replace(status, phase=phase, error=error)
+
+        # Resolve competing transitions on the control store before mirroring
+        # the exact snapshot, including topology certainty on failure.
+        status = self._update_shared_status(control_store, epoch, transition)
+        if reconfig_store is not None:
+            self._update_shared_status(reconfig_store, epoch, lambda _: status)
+        if status.error is not None and phase != ExternalElasticEPScalePhase.FAILED:
+            raise RuntimeError(status.error)
+
+    def accept_request(
+        self,
+        request: ExternalElasticEPResizeRequest,
+    ) -> ExternalElasticEPSubmission:
+        for value in (request.operation_id, request.base_topology_token):
+            if not isinstance(value, str) or not value.strip() or len(value) > 256:
+                raise ValueError(
+                    "Operation ID and base token must contain 1–256 characters."
+                )
+        if (
+            type(request.new_data_parallel_size) is not int
+            or type(request.drain_timeout) is not int
+            or request.drain_timeout <= 0
+        ):
+            raise ValueError("Resize size and drain timeout must be positive integers.")
+        previous = self._submission
+        if (
+            previous is not None
+            and previous.request.operation_id == request.operation_id
+        ):
+            if previous.request != request:
+                raise ExternalElasticEPScaleConflict(
+                    "Operation ID has a different immutable request."
+                )
+            return previous
+        status = self.validate_request(
+            request.new_data_parallel_size,
+            request.operation_id,
+        )
+        if status.operation_id == request.operation_id and status.terminal:
+            raise ExternalElasticEPScaleConflict(
+                "The completed operation has no matching local submission receipt."
+            )
+        if request.base_topology_token != status.topology_token:
+            raise ExternalElasticEPScaleConflict("Resize base topology token is stale.")
+        parallel = self.client.vllm_config.parallel_config
+        if parallel.data_parallel_rank >= status.effective_data_parallel_size:
+            raise ExternalElasticEPScaleConflict(
+                "This client's local rank range is retired "
+                "and cannot start another resize."
+            )
+        maximum = parallel.elastic_ep_max_dp_size
+        if not 0 < request.new_data_parallel_size <= maximum:
+            raise ValueError(f"Data parallel size must be within [1, {maximum}].")
+        if request.new_data_parallel_size != status.effective_data_parallel_size:
+            self._calculate_num_redundant_experts(
+                status.effective_data_parallel_size, request.new_data_parallel_size
+            )
+        first, end = (
+            parallel.data_parallel_rank,
+            parallel.data_parallel_rank + parallel.data_parallel_size_local,
+        )
+        if first < request.new_data_parallel_size < end:
+            raise ValueError(
+                "Resize cannot split an existing client's local rank range."
+            )
+        self._submission = ExternalElasticEPSubmission(
+            request=request,
+            first_rank=parallel.data_parallel_rank,
+            local_size=parallel.data_parallel_size_local,
+        )
+        return self._submission
+
+    def record_participation(
+        self, operation_id: str, *, finished: bool = False, error: str | None = None
+    ) -> None:
+        submission = self._submission
+        if submission is None or submission.request.operation_id != operation_id:
+            raise ExternalElasticEPScaleConflict("No matching accepted request.")
+        self._submission = msgspec.structs.replace(
+            submission,
+            started=submission.started or error is None,
+            finished=finished or error is not None,
+            error=error,
+        )
+
+    def validate_request(
+        self,
+        new_data_parallel_size: int,
+        operation_id: str | None,
+    ) -> ExternalElasticEPScaleStatus:
+        submission = self._submission
+        if (
+            submission is not None
+            and not submission.finished
+            and operation_id != submission.request.operation_id
+        ):
+            raise ExternalElasticEPScaleConflict(
+                "Local resize participation is still unresolved."
+            )
+        status = self.get_status()
+        if status.operation_id == operation_id and operation_id is not None:
+            if status.requested_data_parallel_size != new_data_parallel_size:
+                raise ExternalElasticEPScaleConflict(
+                    f"Operation {operation_id} already targets data parallel size "
+                    f"{status.requested_data_parallel_size}."
+                )
+            return status
+        if (
+            operation_id is None
+            and status.active
+            and status.requested_data_parallel_size == new_data_parallel_size
+        ):
+            return status
+        if status.active:
+            raise ExternalElasticEPScaleConflict(
+                f"Operation {status.operation_id} is already active for data "
+                f"parallel size {status.requested_data_parallel_size}."
+            )
+        if not status.topology_known:
+            raise ExternalElasticEPScaleConflict(
+                "External Elastic EP topology is unknown after a failed operation; "
+                "restart or recover the runtime before scaling again."
+            )
+        return status
 
     async def _wait_for_bootstrap(
         self,
         store: Any,
         requested_new_dp_size: int,
+        operation_id: str | None = None,
         timeout_s: float = 300,
     ) -> tuple[str, ReconfigureDistributedRequest]:
         """Wait for rank 0 to publish matching scale bootstrap metadata.
         Non-zero ranks poll the old control store until prepared or errored."""
         loop = asyncio.get_running_loop()
         start = loop.time()
-        current_epoch_key = self.key("current_epoch")
         previous_epoch = self.active_epoch
-        if store.check([current_epoch_key]):
-            current_epoch = store.get(current_epoch_key).decode()
-            if store.check([self.key(current_epoch, "completed")]):
-                previous_epoch = current_epoch
+        status = self._read_shared_status(store)
+        if status is not None and status.phase == ExternalElasticEPScalePhase.COMPLETED:
+            previous_epoch = status.epoch
         backoff_step = 0
         while True:
-            if store.check([current_epoch_key]):
-                epoch = store.get(current_epoch_key).decode()
-                if epoch != previous_epoch:
-                    error = self._get_error(store, epoch)
-                    if error is not None:
-                        self.active_epoch = epoch
-                        raise RuntimeError(error)
-
-                    bootstrap_key = self.key(epoch, "bootstrap")
-                    if store.check([bootstrap_key]):
-                        bootstrap = msgspec.msgpack.decode(
-                            store.get(bootstrap_key),
-                            type=ReconfigureDistributedRequest,
+            status = self._read_shared_status(store)
+            if status is not None and status.epoch != previous_epoch:
+                matches = operation_id is None or operation_id == status.operation_id
+                if (
+                    operation_id is not None
+                    and matches
+                    and status.requested_dp_size != requested_new_dp_size
+                ):
+                    raise ExternalElasticEPScaleConflict(
+                        f"Operation {operation_id} already targets data parallel "
+                        f"size {status.requested_dp_size}."
+                    )
+                if status.error is not None:
+                    if matches:
+                        self.active_epoch = status.epoch
+                        raise RuntimeError(status.error)
+                    if not status.topology_known:
+                        raise ExternalElasticEPScaleConflict(
+                            "External Elastic EP topology is unknown after a "
+                            "failed operation; restart or recover the runtime "
+                            "before scaling again."
                         )
-                        prepared_key = self.key(epoch, "prepared")
-                        completed = store.check([self.key(epoch, "completed")])
-                        if bootstrap.new_data_parallel_size != requested_new_dp_size:
-                            if store.check([prepared_key]) and not completed:
-                                raise RuntimeError(
-                                    "A different external Elastic EP scaling "
-                                    "operation is already in progress for target "
-                                    f"dp size {bootstrap.new_data_parallel_size}."
-                                )
-                        elif store.check([prepared_key]):
-                            return epoch, bootstrap
+                elif store.check([self.key(status.epoch, "prepared")]):
+                    if matches and status.requested_dp_size == requested_new_dp_size:
+                        bootstrap_key = self.key(status.epoch, "bootstrap")
+                        if not store.check([bootstrap_key]):
+                            raise RuntimeError(
+                                "Published external Elastic EP bootstrap is missing."
+                            )
+                        return status.epoch, msgspec.msgpack.decode(
+                            store.get(bootstrap_key), type=ReconfigureDistributedRequest
+                        )
+                    if not status.terminal:
+                        raise ExternalElasticEPScaleConflict(
+                            f"External Elastic EP operation {status.operation_id} "
+                            "is already active for data parallel size "
+                            f"{status.requested_dp_size}."
+                        )
 
             now = loop.time()
             if now - start > timeout_s:
@@ -412,22 +679,25 @@ class ExternalElasticEPScaleCoordinator:
         store: Any,
         cur_data_parallel_size: int,
         new_data_parallel_size: int,
+        operation_id: str | None,
     ) -> tuple[str, ReconfigureDistributedRequest]:
         from vllm.utils.network_utils import get_open_ports_list
 
-        current_epoch_key = self.key("current_epoch")
-        if store.check([current_epoch_key]):
-            current_epoch = store.get(current_epoch_key).decode()
-            current_error = self._get_error(store, current_epoch)
-            if current_error is None and not store.check(
-                [self.key(current_epoch, "completed")]
-            ):
-                raise RuntimeError(
+        previous = self._read_shared_status(store)
+        if previous is not None:
+            if not previous.topology_known:
+                raise ExternalElasticEPScaleConflict(
+                    "External Elastic EP topology is unknown after a failed "
+                    "operation; restart or recover the runtime before scaling again."
+                )
+            if not previous.terminal:
+                raise ExternalElasticEPScaleConflict(
                     "Another external Elastic EP scaling operation is already active."
                 )
 
         ip, coord_store_port = self._setup_reconfig_bootstrap()
         epoch = uuid.uuid4().hex
+        operation_id = operation_id or epoch
         master_ports = get_open_ports_list(5)
         bootstrap = ReconfigureDistributedRequest(
             new_data_parallel_size=new_data_parallel_size,
@@ -444,11 +714,21 @@ class ExternalElasticEPScaleCoordinator:
         stores = [store]
         if self.reconfig_store_ref is not None:
             stores.append(self.reconfig_store_ref)
+        status = _ExternalElasticEPSharedStatus(
+            epoch=epoch,
+            operation_id=operation_id,
+            phase=ExternalElasticEPScalePhase.PREPARING,
+            requested_dp_size=new_data_parallel_size,
+            effective_dp_size=cur_data_parallel_size,
+            topology_known=True,
+            committed_epoch=previous.committed_epoch if previous else "initial",
+        )
+        status_payload = msgspec.msgpack.encode(status)
         for target_store in stores:
             target_store.set(bootstrap_key, bootstrap_payload)
-            self._set_phase(target_store, epoch, ExternalElasticEPScalePhase.PREPARING)
-            # Publish the epoch only after its metadata is ready for readers.
-            target_store.set(current_epoch_key, epoch.encode())
+            target_store.set(self.key(epoch, "status"), status_payload)
+            # Workers use the epoch to address their completion notifications.
+            target_store.set(self.key("current_epoch"), epoch.encode())
         return epoch, bootstrap
 
     def _start_scale_up_handshake_server(
@@ -606,22 +886,26 @@ class ExternalElasticEPScaleCoordinator:
 
     def _publish_error(
         self,
-        prepared: _PreparedExternalElasticEPScale,
-        error: BaseException,
+        control_store: Any,
+        reconfig_store: Any | None,
+        epoch: str,
+        error: str,
     ) -> None:
-        error_key = self.key(prepared.epoch, "error")
-        error_payload = (str(error) or type(error).__name__).encode()
-        for store in (prepared.control_store, prepared.reconfig_store):
-            with contextlib.suppress(Exception):
-                store.set(error_key, error_payload)
-                self._set_phase(
-                    store, prepared.epoch, ExternalElasticEPScalePhase.FAILED
-                )
+        with contextlib.suppress(Exception):
+            self._publish_phase(
+                control_store,
+                reconfig_store,
+                epoch,
+                ExternalElasticEPScalePhase.FAILED,
+                error=error,
+            )
 
     def abort(self, error: str) -> None:
         prepared = self.prepared_scale
         if prepared is not None:
-            self._publish_error(prepared, RuntimeError(error))
+            self._publish_error(
+                prepared.control_store, prepared.reconfig_store, prepared.epoch, error
+            )
             self._stop_handshake_server(prepared.handshake_server, suppress_errors=True)
             self.prepared_scale = None
 
@@ -655,7 +939,10 @@ class ExternalElasticEPScaleCoordinator:
             backoff_step = await self._sleep_with_backoff(backoff_step)
 
     async def prepare(
-        self, cur_data_parallel_size: int, new_data_parallel_size: int
+        self,
+        cur_data_parallel_size: int,
+        new_data_parallel_size: int,
+        operation_id: str | None = None,
     ) -> None:
         from vllm.distributed.utils import get_cached_tcp_store_client
 
@@ -701,6 +988,7 @@ class ExternalElasticEPScaleCoordinator:
                     control_store,
                     cur_data_parallel_size,
                     new_data_parallel_size,
+                    operation_id,
                 )
                 control_store.set(
                     self.key(epoch, "num_redundant_experts"),
@@ -716,7 +1004,9 @@ class ExternalElasticEPScaleCoordinator:
                 control_store.set(self.key(epoch, "prepared"), b"1")
             else:
                 epoch, bootstrap = await self._wait_for_bootstrap(
-                    control_store, new_data_parallel_size
+                    control_store,
+                    new_data_parallel_size,
+                    operation_id,
                 )
                 num_redundant_experts = int(
                     control_store.get(self.key(epoch, "num_redundant_experts")).decode()
@@ -730,10 +1020,6 @@ class ExternalElasticEPScaleCoordinator:
                 bootstrap.coord_store_port,
             )
             reconfig_store = self._get_reconfig_store()
-            reconfig_store.set(self.key("current_epoch"), epoch.encode())
-            self._set_phase(
-                reconfig_store, epoch, ExternalElasticEPScalePhase.PREPARING
-            )
 
             if scale_up or dp_rank < bootstrap.new_data_parallel_size:
                 await self.client.call_utility_async(
@@ -761,26 +1047,14 @@ class ExternalElasticEPScaleCoordinator:
         except BaseException as e:
             if epoch is not None:
                 self.active_epoch = epoch
-                error_key = self.key(epoch, "error")
-                error_payload = (str(e) or type(e).__name__).encode()
-                with contextlib.suppress(Exception):
-                    control_store.set(error_key, error_payload)
-                    self._set_phase(
-                        control_store, epoch, ExternalElasticEPScalePhase.FAILED
-                    )
-                failed_reconfig_store = (
+                self._publish_error(
+                    control_store,
                     reconfig_store
                     if reconfig_store is not None
-                    else self.reconfig_store_ref
+                    else self.reconfig_store_ref,
+                    epoch,
+                    str(e) or type(e).__name__,
                 )
-                if failed_reconfig_store is not None:
-                    with contextlib.suppress(Exception):
-                        failed_reconfig_store.set(error_key, error_payload)
-                        self._set_phase(
-                            failed_reconfig_store,
-                            epoch,
-                            ExternalElasticEPScalePhase.FAILED,
-                        )
             self.active_reconfig_store = None
             self._stop_handshake_server(handshake_server, suppress_errors=True)
             raise
@@ -796,10 +1070,12 @@ class ExternalElasticEPScaleCoordinator:
         )
         try:
             await self._wait_for_commit_ready(prepared)
-            for store in (prepared.control_store, prepared.reconfig_store):
-                self._set_phase(
-                    store, prepared.epoch, ExternalElasticEPScalePhase.COMMITTING
-                )
+            self._publish_phase(
+                prepared.control_store,
+                prepared.reconfig_store,
+                prepared.epoch,
+                ExternalElasticEPScalePhase.COMMITTING,
+            )
             await self.client.pause_scheduler_async(
                 mode=self.client._eep_commit_pause_mode() if remaining else "abort",
                 clear_cache=False,
@@ -825,13 +1101,12 @@ class ExternalElasticEPScaleCoordinator:
             )
             if prepared.dp_rank == 0:
                 await self._wait_for_all_old_ranks(prepared)
-                completed_key = self.key(prepared.epoch, "completed")
-                prepared.control_store.set(completed_key, b"1")
-                prepared.reconfig_store.set(completed_key, b"1")
-                for store in (prepared.control_store, prepared.reconfig_store):
-                    self._set_phase(
-                        store, prepared.epoch, ExternalElasticEPScalePhase.COMPLETED
-                    )
+                self._publish_phase(
+                    prepared.control_store,
+                    prepared.reconfig_store,
+                    prepared.epoch,
+                    ExternalElasticEPScalePhase.COMPLETED,
+                )
 
             if remaining:
                 self._update_parallel_config(bootstrap, prepared.num_redundant_experts)
@@ -848,7 +1123,12 @@ class ExternalElasticEPScaleCoordinator:
                 prepared.handshake_server, suppress_errors=False
             )
         except BaseException as e:
-            self._publish_error(prepared, e)
+            self._publish_error(
+                prepared.control_store,
+                prepared.reconfig_store,
+                prepared.epoch,
+                str(e) or type(e).__name__,
+            )
             self._stop_handshake_server(prepared.handshake_server, suppress_errors=True)
             raise
         finally:

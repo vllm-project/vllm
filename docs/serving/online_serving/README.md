@@ -116,7 +116,10 @@ The `timeout_s` query parameter sets how long to wait for each engine rank befor
 
 Use `/health_generate` for readiness checks and keep `/health` for liveness checks, so that a sleeping or temporarily slow server is taken out of rotation instead of restarted. `/health_generate` is not authenticated with `--api-key`, like `/health`.
 
-While elastic EP is scaling, the server answers every request, including `/health_generate`, with a 503 and an `{"error": ...}` body instead.
+In the Python frontend, inference routes and `/health_generate` return 503
+with an `{"error": ...}` body during Elastic EP scaling. `/health` and
+`/is_scaling_elastic_ep` remain queryable. `/scale_elastic_ep` remains
+available for correlated external operations.
 
 ### Metrics APIs
 
@@ -197,6 +200,84 @@ For further details on derenderer APIs, please refer to [this page](derenderer.m
 
 - `/scale_elastic_ep` - Trigger scaling operations
 - `/is_scaling_elastic_ep` - Check if scaling is in progress
+
+### External scaling operation status
+
+With external DP load balancing, read `POST /is_scaling_elastic_ep` on each
+existing client. To correlate a resize, send `operation_id` and that client's
+`topology_token` as `base_topology_token` to `POST /scale_elastic_ep`.
+
+```json
+{
+  "new_data_parallel_size": 4,
+  "drain_timeout": 120,
+  "operation_id": "resize-42",
+  "base_topology_token": "<this client's topology_token>"
+}
+```
+
+Send the same operation ID and target to every existing client, using each
+client's own token. The orchestrator launches joiners and controls routing.
+Status reports the most recent operation's ID, epoch, phase, requested and
+effective DP sizes, topology certainty, and error. It also reports the
+client's `instance_id` for identifying the runtime.
+
+The token binds a new request to the observed runtime and topology. A restart
+behind the same Service URL or an intervening resize makes the old token stale.
+Retry the identical request with its original token and drain timeout. A retry
+can observe the retained operation after the token advances. A stale new
+request or changed parameters for the same operation ID return HTTP 409.
+A target equal to the current DP size is a no-op. Status describes the last
+actual resize. Reconcile each operation before submitting a successor.
+
+When `topology_known` is false, the effective size is the last known size. This
+is normal while a commit is active: continue observing or replaying that
+operation. After a failed operation with unknown topology, further operations
+are rejected; replaying the failed operation remains available for observation.
+Restart or recover the runtime before issuing another resize. Inference
+admission remains closed after commit failure, while health and status remain
+queryable. These fields do not provide an engine recovery mechanism.
+
+### Bounded external scaling submission
+
+Set `"blocking": false` on `POST /scale_elastic_ep` when your orchestrator must
+return before joining engines start or a collective finishes. `blocking`
+defaults to true. Nonblocking submission requires externally managed Elastic EP
+and the Python frontend; existing synchronous and Ray callers keep their behavior.
+Both correlated modes require `operation_id` and `base_topology_token` together.
+The HTTP `drain_timeout` defaults to 120 seconds in both modes.
+
+```json
+{
+  "blocking": false,
+  "operation_id": "resize-42",
+  "base_topology_token": "<this client's topology_token>",
+  "new_data_parallel_size": 4,
+  "drain_timeout": 120
+}
+```
+
+HTTP 202 acknowledges only this client's participation, not delivery to its
+peers or completed membership. Native execution continues independently of the
+HTTP connection. Status exposes the retained `local_submission`, including the
+owned `first_rank`/`local_size`, execution progress and error. Observe collective
+completion and every client's finished receipt, then check inference readiness.
+Serving readiness remains engine/runtime-owned, not an orchestrator grant.
+An active replay does not finish local participation. Successful local execution
+records its finished receipt before any later status read, so a failed poll does
+not turn a completed resize into an unresolved local submission.
+
+After a timeout or lost response, replay the identical request with its original
+token. A terminal replay returns HTTP 200; conflicting reuse or a
+stale new request returns HTTP 409. One client's refusal does not establish that
+the collective was rejected. Pending or uncertain participation cannot be
+superseded. The latest receipt remains observable for the API process lifetime
+until a safe successor is accepted; tokens change on acceptance and commit, so
+delayed old requests cannot start again after that successor. A process restart
+changes its instance and requires external recovery.
+
+A retired client rejects new operations without replacing its retained retirement
+receipt. Status and identical replay of that retirement remain available.
 
 ## Process Checkpoint APIs
 

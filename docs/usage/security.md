@@ -251,7 +251,8 @@ The following endpoints **do not require authentication** even when `--api-key` 
 - `/resume` - Resume generation
 - `/is_paused` - Check if generation is paused
 - `/abort_requests` - Abort in-flight requests (causes loss of in-flight work)
-- `/scale_elastic_ep` - Trigger scaling operations
+- `/scale_elastic_ep` - Trigger scaling operations; with `blocking: false`,
+  accepted execution continues after the HTTP caller disconnects
 - `/is_scaling_elastic_ep` - Check if scaling is in progress
 - `/checkpoint/prepare` - Prepare for a process checkpoint (stops serving, needs `--enable-sleep-mode`)
 - `/checkpoint/restore` - Restore after a process checkpoint (needs `--enable-sleep-mode`)

@@ -17,6 +17,12 @@ from vllm.config.profiler import (
     validate_profile_iteration_bounds,
     validate_profile_prefix,
 )
+from vllm.distributed.elastic_ep.external_elastic_ep import (
+    ExternalElasticEPResizeRequest,
+    ExternalElasticEPScaleConflict,
+    ExternalElasticEPScaleStatus,
+    ExternalElasticEPSubmission,
+)
 from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
     WeightTransferUpdateRequest,
@@ -154,6 +160,13 @@ class AsyncLLM(EngineClient):
 
         self.vllm_config = vllm_config
         self._elastic_ep_lock = asyncio.Lock()
+        self._elastic_ep_submission_task: asyncio.Task[None] | None = None
+        self._elastic_ep_submission_request: ExternalElasticEPResizeRequest | None = (
+            None
+        )
+        self._elastic_ep_receipt: asyncio.Future[ExternalElasticEPSubmission] | None = (
+            None
+        )
         self.model_config = vllm_config.model_config
         self.scheduler_config = vllm_config.scheduler_config
         self.observability_config = vllm_config.observability_config
@@ -324,6 +337,8 @@ class AsyncLLM(EngineClient):
     def shutdown(self, timeout: float | None = None) -> None:
         """Shutdown, cleaning up the background proc and IPC."""
         shutdown_prometheus()
+        if submission := getattr(self, "_elastic_ep_submission_task", None):
+            cancel_task_threadsafe(submission)
 
         if renderer := getattr(self, "renderer", None):
             renderer.shutdown()
@@ -1426,15 +1441,146 @@ class AsyncLLM(EngineClient):
                 set_scaling_elastic_ep(False)
             raise
 
+    async def submit_elastic_ep(
+        self,
+        request: ExternalElasticEPResizeRequest,
+    ) -> ExternalElasticEPSubmission:
+        """Accept this client's participation without waiting for the collective."""
+        _, receipt, _ = self._start_elastic_ep_submission(request)
+        return await asyncio.wait_for(asyncio.shield(receipt), timeout=5)
+
+    def _start_elastic_ep_submission(
+        self, request: ExternalElasticEPResizeRequest
+    ) -> tuple[asyncio.Task[None], asyncio.Future[ExternalElasticEPSubmission], bool]:
+        parallel = self.vllm_config.parallel_config
+        if not (parallel.enable_elastic_ep and parallel.data_parallel_external_lb):
+            raise ValueError("Correlated resize requires external Elastic EP.")
+        task = self._elastic_ep_submission_task
+        if task is not None and not task.done():
+            if request != self._elastic_ep_submission_request:
+                raise ExternalElasticEPScaleConflict(
+                    "Another local resize request is unresolved."
+                )
+            assert self._elastic_ep_receipt is not None
+            return task, self._elastic_ep_receipt, True
+        receipt = asyncio.get_running_loop().create_future()
+        receipt.add_done_callback(self._consume_receipt_exception)
+        task = asyncio.create_task(
+            self._execute_submitted_resize(request, receipt),
+            name=f"elastic-ep-{request.operation_id}",
+        )
+        task.add_done_callback(self._log_submission_failure)
+        self._elastic_ep_receipt = receipt
+        self._elastic_ep_submission_request = request
+        self._elastic_ep_submission_task = task
+        return task, receipt, False
+
+    @staticmethod
+    def _consume_receipt_exception(
+        receipt: asyncio.Future[ExternalElasticEPSubmission],
+    ) -> None:
+        if not receipt.cancelled():
+            receipt.exception()
+
+    @staticmethod
+    def _log_submission_failure(task: asyncio.Task[None]) -> None:
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.error(
+                "External Elastic EP execution failed",
+                exc_info=error,
+            )
+
+    async def _execute_submitted_resize(
+        self,
+        request: ExternalElasticEPResizeRequest,
+        acknowledgment: asyncio.Future[ExternalElasticEPSubmission],
+    ) -> None:
+        try:
+            async with self._elastic_ep_lock:
+                receipt = await self.engine_core.accept_external_elastic_ep_request(
+                    request
+                )
+                acknowledgment.set_result(receipt)
+                if receipt.started or receipt.finished:
+                    return
+                try:
+                    await self.engine_core.record_external_elastic_ep_participation(
+                        request.operation_id
+                    )
+                    await self._scale_elastic_ep(
+                        request.new_data_parallel_size,
+                        request.drain_timeout,
+                        request.operation_id,
+                    )
+                except BaseException as error:
+                    await self.engine_core.record_external_elastic_ep_participation(
+                        request.operation_id,
+                        error=str(error) or type(error).__name__,
+                    )
+                    raise
+                await self.engine_core.record_external_elastic_ep_participation(
+                    request.operation_id, finished=True
+                )
+        except asyncio.CancelledError:
+            acknowledgment.cancel()
+            raise
+        except Exception as error:
+            if acknowledgment.done():
+                raise
+            acknowledgment.set_exception(error)
+
     async def scale_elastic_ep(
-        self, new_data_parallel_size: int, drain_timeout: int = 300
-    ):
+        self,
+        new_data_parallel_size: int,
+        drain_timeout: int = 300,
+        operation_id: str | None = None,
+        base_topology_token: str | None = None,
+    ) -> ExternalElasticEPScaleStatus | None:
         """Scale the elastic EP data parallel size."""
+        if operation_id is not None and base_topology_token is not None:
+            request = ExternalElasticEPResizeRequest(
+                operation_id=operation_id,
+                base_topology_token=base_topology_token,
+                new_data_parallel_size=new_data_parallel_size,
+                drain_timeout=drain_timeout,
+            )
+            task, acknowledgment, replaying = self._start_elastic_ep_submission(request)
+            receipt = await asyncio.shield(acknowledgment)
+            if replaying or receipt.finished:
+                status = await self.get_external_elastic_ep_status()
+                if status is not None and status.operation_id == operation_id:
+                    return status
+                if receipt.error is not None:
+                    raise ExternalElasticEPScaleConflict(receipt.error)
+            await asyncio.shield(task)
+            return await self.get_external_elastic_ep_status()
+        if operation_id is not None or base_topology_token is not None:
+            raise ValueError(
+                "operation_id and base_topology_token are required together."
+            )
+
+        submission_task = self._elastic_ep_submission_task
+        if submission_task is not None and not submission_task.done():
+            raise ExternalElasticEPScaleConflict(
+                "Another local resize request is unresolved."
+            )
+        if get_elastic_ep_rank_retired():
+            raise ExternalElasticEPScaleConflict(
+                "This data-parallel rank is retired and cannot start another resize."
+            )
         async with self._elastic_ep_lock:
-            await self._scale_elastic_ep(new_data_parallel_size, drain_timeout)
+            # Validate inside the same lock used for correlated submissions.
+            await self.engine_core.validate_external_elastic_ep_request(
+                new_data_parallel_size
+            )
+            await self._scale_elastic_ep(new_data_parallel_size, drain_timeout, None)
+        return await self.get_external_elastic_ep_status()
 
     async def _scale_elastic_ep(
-        self, new_data_parallel_size: int, drain_timeout: int
+        self,
+        new_data_parallel_size: int,
+        drain_timeout: int,
+        operation_id: str | None,
     ) -> None:
         parallel_config = self.vllm_config.parallel_config
         old_data_parallel_size = parallel_config.data_parallel_size
@@ -1461,7 +1607,7 @@ class AsyncLLM(EngineClient):
                 self._logger_ref[0] = self.logger_manager
             self.logger_manager.log_engine_initialized()
 
-        await self.engine_core.prepare_elastic_ep(new_data_parallel_size)
+        await self.engine_core.prepare_elastic_ep(new_data_parallel_size, operation_id)
 
         set_scaling_elastic_ep(True)
         if envs.VLLM_ELASTIC_EP_DRAIN_REQUESTS:
@@ -1495,7 +1641,7 @@ class AsyncLLM(EngineClient):
 
     async def get_external_elastic_ep_status(
         self,
-    ) -> dict[str, str | int | None] | None:
+    ) -> ExternalElasticEPScaleStatus | None:
         return await self.engine_core.get_external_elastic_ep_status()
 
     async def handle_fault(
