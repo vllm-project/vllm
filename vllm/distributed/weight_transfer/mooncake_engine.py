@@ -103,7 +103,7 @@ class _PageAlignedHostBuffer:
         raw = (ctypes.c_ubyte * (reg_nbytes + _PAGE_ALIGN))()
         raw_addr = ctypes.addressof(raw)
         offset = (-raw_addr) % _PAGE_ALIGN
-        self._raw = raw
+        self._raw = raw  # unref: ignore[unused-attribute]
         self.addr: int = raw_addr + offset
         self.nbytes: int = nbytes
         self.reg_nbytes: int = reg_nbytes
@@ -1045,19 +1045,21 @@ class MooncakeWeightTransferEngine(
                 )
                 offset = 0
                 while offset < nbytes:
-                    clen = min(bucket.nbytes, nbytes - offset)
+                    chunk_len = min(bucket.nbytes, nbytes - offset)
                     ret = self._engine.transfer_sync_read(
-                        src_session, bucket.addr, rem_base + offset, clen
+                        src_session, bucket.addr, rem_base + offset, chunk_len
                     )
                     if ret != 0:
                         raise RuntimeError(f"Mooncake transfer_sync_read failed: {ret}")
                     if staging is None:
-                        lt.reshape(-1).view(torch.uint8)[offset : offset + clen].copy_(
-                            bucket.tensor[:clen]
-                        )
+                        lt.reshape(-1).view(torch.uint8)[
+                            offset : offset + chunk_len
+                        ].copy_(bucket.tensor[:chunk_len])
                     else:
-                        staging[offset : offset + clen].copy_(bucket.tensor[:clen])
-                    offset += clen
+                        staging[offset : offset + chunk_len].copy_(
+                            bucket.tensor[:chunk_len]
+                        )
+                    offset += chunk_len
                 if staging is not None:
                     lt.copy_(staging.view(lt.dtype).reshape(lt.shape))
             return
@@ -1217,12 +1219,12 @@ class MooncakeWeightTransferEngine(
                 sub_off = 0
                 win_len = win_end - win_start
                 while sub_off < win_len:
-                    clen = min(local_bucket.nbytes, win_len - sub_off)
+                    chunk_len = min(local_bucket.nbytes, win_len - sub_off)
                     ret = self._engine.transfer_sync_read(
                         src_session,
                         local_bucket.addr,
                         rem_chunk_addr + sub_off,
-                        clen,
+                        chunk_len,
                     )
                     if ret != 0:
                         raise RuntimeError(
@@ -1230,10 +1232,10 @@ class MooncakeWeightTransferEngine(
                         )
                     consume_fn(
                         win_start + sub_off,
-                        win_start + sub_off + clen,
-                        local_bucket.tensor[:clen],
+                        win_start + sub_off + chunk_len,
+                        local_bucket.tensor[:chunk_len],
                     )
-                    sub_off += clen
+                    sub_off += chunk_len
             return
 
         if transfer_mode != "bucket_stream":
@@ -1250,12 +1252,12 @@ class MooncakeWeightTransferEngine(
             win_start = chunk_idx * src_bucket_size
             sub_off = 0
             while sub_off < win_len:
-                clen = min(local_bucket.nbytes, win_len - sub_off)
+                chunk_len = min(local_bucket.nbytes, win_len - sub_off)
                 ret = self._engine.transfer_sync_read(
                     src_session,
                     local_bucket.addr,
                     rem_bucket_addr + sub_off,
-                    clen,
+                    chunk_len,
                 )
                 if ret != 0:
                     raise RuntimeError(
@@ -1263,10 +1265,10 @@ class MooncakeWeightTransferEngine(
                     )
                 consume_fn(
                     win_start + sub_off,
-                    win_start + sub_off + clen,
-                    local_bucket.tensor[:clen],
+                    win_start + sub_off + chunk_len,
+                    local_bucket.tensor[:chunk_len],
                 )
-                sub_off += clen
+                sub_off += chunk_len
 
     def _receive_inline_chunk(
         self, update_info: MooncakeWeightTransferUpdateInfo
@@ -1310,19 +1312,19 @@ class MooncakeWeightTransferEngine(
                 )
                 off = 0
                 while off < packed_nbytes:
-                    clen = min(bucket.nbytes, packed_nbytes - off)
+                    chunk_len = min(bucket.nbytes, packed_nbytes - off)
                     ret = self._engine.transfer_sync_read(
                         update_info.source_session,
                         bucket.addr,
                         update_info.remote_addr + off,
-                        clen,
+                        chunk_len,
                     )
                     if ret != 0:
                         raise RuntimeError(
                             f"Mooncake inline transfer_sync_read failed: {ret}"
                         )
-                    host_payload[off : off + clen].copy_(bucket.tensor[:clen])
-                    off += clen
+                    host_payload[off : off + chunk_len].copy_(bucket.tensor[:chunk_len])
+                    off += chunk_len
 
             for p_idx, b_start, b_end, buf_off in update_info.piece_offsets:
                 name = update_info.names[p_idx]
@@ -1384,8 +1386,6 @@ class MooncakeTrainerWeightTransferEngine(
     Streams checkpoint parameters via a reusable page-aligned RDMA bucket so
     all inference workers pull each chunk concurrently via one-sided RDMA Read.
     """
-
-    init_info_cls = MooncakeTrainerInitInfo
 
     def __init__(
         self,
@@ -1729,6 +1729,7 @@ class MooncakeVersionStore:
                         },
                     )
                     return
+                stored: _StoredVersion | None
                 if expected_ver is None:
                     # Latest published version
                     ver_key = next(reversed(self._versions))

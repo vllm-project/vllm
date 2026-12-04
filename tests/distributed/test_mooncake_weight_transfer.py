@@ -23,6 +23,7 @@ from vllm.distributed.weight_transfer.factory import (
 )
 from vllm.distributed.weight_transfer.mooncake_engine import (
     MooncakeTrainerInitInfo,
+    MooncakeTrainerWeightTransferEngine,
     MooncakeVersionStore,
     MooncakeWeightTransferEngine,
     MooncakeWeightTransferInitInfo,
@@ -258,11 +259,12 @@ def test_factory_registers_mooncake(monkeypatch: pytest.MonkeyPatch) -> None:
     imported: list[str] = []
     fake_mod = MagicMock()
     fake_mod.MooncakeWeightTransferEngine.__name__ = "MooncakeWeightTransferEngine"
-    monkeypatch.setattr(
-        factory.importlib,
-        "import_module",
-        lambda name: imported.append(name) or fake_mod,
-    )
+
+    def _fake_import(name: str) -> Any:
+        imported.append(name)
+        return fake_mod
+
+    monkeypatch.setattr(factory.importlib, "import_module", _fake_import)
     assert imported == []
     WeightTransferEngineFactory.create_engine(
         cfg.weight_transfer_config, cfg, device, model
@@ -299,6 +301,7 @@ def test_trainer_push_splits_large_tensors_across_small_buckets(
         client=client,
         source=ModuleSource(trainer_model),
     )
+    assert isinstance(trainer_engine, MooncakeTrainerWeightTransferEngine)
     try:
         trainer_engine.send_weights(weight_version="step-7")
         assert client.last_version == "step-7"
