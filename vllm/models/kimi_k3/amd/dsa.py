@@ -1455,8 +1455,15 @@ class KimiK3DSAMultiStreamMLAWrapper(MultiHeadLatentAttentionWrapper):
                 kv_c_normed = self.kv_a_layernorm(kv_c)
             idx_w = token
         k_pe = k_pe.unsqueeze(1)
+        # SP ShardQ: the attention op then builds the query and the o_proj rows.
+        sq = None
+        if not skip_o_proj and self.ms_state.stage != 1:
+            sq = sp_shardq.capture(self, hidden_states, q_c)
+        shardq = sq is not None
         q_token = token
-        if self.akr_qg:
+        if shardq:
+            q = sq
+        elif self.akr_qg:
             # before the indexer op: its aux-stream score gather waits for this one
             q, q_token = torch.ops.vllm.kimi_dsa_ms_q(q_c, token, name)
         gate = torch.ops.vllm.kimi_dsa_ms_indexer(
@@ -1464,14 +1471,7 @@ class KimiK3DSAMultiStreamMLAWrapper(MultiHeadLatentAttentionWrapper):
         )
         self.mla_attn.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
         q_dcp_replicated = None
-        # SP ShardQ: the attention op then builds the query and the o_proj rows.
-        sq = None
-        if not skip_o_proj and self.ms_state.stage != 1:
-            sq = sp_shardq.capture(self, hidden_states, q_c, gate)
-        shardq = sq is not None
-        if shardq:
-            q = sq
-        elif not self.akr_qg:
+        if not shardq and not self.akr_qg:
             heads = self.num_heads
             if self.dcp_q_replicate:
                 heads *= self.q_b_proj.group_size
