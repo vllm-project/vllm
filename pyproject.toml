@@ -116,7 +116,6 @@ exclude = ["**/third_party/**"]
 [tool.ty.rules]
 # Minimize noise from optional/extra dependencies not installed in pre-commit environment
 import-not-found = "ignore"
-missing-attribute = "ignore"
 
 [[tool.ty.overrides]]
 # Tests deliberately pass mocks and stand-ins where real types are expected,
