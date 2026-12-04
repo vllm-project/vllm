@@ -20,7 +20,11 @@ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from tests.kernels.moe.utils import make_dummy_moe_config
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import KernelConfig, VllmConfig
-from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
+from vllm.config.quantization import (
+    QuantizationConfigArgs,
+    QuantSpec,
+    layer_target_spec_scope,
+)
 from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
     CutlassExpertsW4A8Fp8,
@@ -827,6 +831,43 @@ def test_make_kernel_delegates() -> None:
     assert built_kernel is sentinel_kernel
 
 
+@pytest.mark.parametrize(("oracle_class", "backend"), TRY_BACKEND_CASES)
+def test_activation_override_is_resolved_by_every_oracle(oracle_class, backend):
+    """Every oracle applies `quantization_config.moe.activation` (and a layer's
+    `targets` spec) through the one shared resolver: it wins over the key the
+    checkpoint declares, `activation: null` requests unquantized activations,
+    and a static key is rejected since only a checkpoint can calibrate one."""
+    resolve = oracle_class.resolve_activation_key
+    request = QuantSpec(activation=kFp8DynamicTokenSym)
+
+    assert resolve(kMxfp4Dynamic) is kMxfp4Dynamic
+    with layer_target_spec_scope(request):
+        assert resolve(kMxfp4Dynamic) is kFp8DynamicTokenSym
+    with layer_target_spec_scope(QuantSpec(activation=None)):
+        assert resolve(kMxfp4Dynamic) is None
+    with (
+        layer_target_spec_scope(QuantSpec(activation=kFp8StaticTensorSym)),
+        pytest.raises(NotImplementedError, match="static activation"),
+    ):
+        resolve(kMxfp4Dynamic)
+
+    # Whatever the oracle, a requested activation is never traded for another
+    # one; only a key a checkpoint or the model declares may fall back.
+    oracle = oracle_class(make_dummy_moe_config())
+    with layer_target_spec_scope(request):
+        assert oracle.check_activation_fallback(backend, kFp8DynamicTokenSym, None)
+    assert oracle.check_activation_fallback(backend, kFp8DynamicTokenSym, None) is None
+
+    if oracle_class is UnquantizedMoEKernelOracle:
+        # A request needs weight-quantized layers, so this one raises instead of
+        # running the unquantized backends it knows.
+        with (
+            layer_target_spec_scope(request),
+            pytest.raises(NotImplementedError, match="weight-quantized MoE layers"),
+        ):
+            select_unquantized_moe_backend(make_dummy_moe_config())
+
+
 @pytest.mark.parametrize(
     ("strict", "expected"),
     [(False, NvFp4MoeBackend.MARLIN), (True, NvFp4MoeBackend.EMULATION)],
@@ -885,7 +926,6 @@ def test_mxfp4_marlin_moe_runs_w4a4_as_w4a16_unless_strict(monkeypatch, strict):
     monkeypatch.setattr(
         MarlinExperts, "_supports_current_device", staticmethod(lambda: True)
     )
-    monkeypatch.setattr(mxfp4_oracle, "moe_activation_override", lambda: (None, False))
     config = make_dummy_moe_config(hidden_dim=256, intermediate_size=256)
     config.moe_backend = "marlin"
 
@@ -917,7 +957,12 @@ def test_rdna3_int4_int8_experts_check_the_activation_key():
             "int8_per_group_32", "auto", True, False, "RDNA3_INT4_INT8", id="int8"
         ),
         pytest.param(
-            "int8_per_group_32", "auto", False, False, "TRITON", id="int8-fallback"
+            "int8_per_group_32",
+            "auto",
+            False,
+            False,
+            NotImplementedError,
+            id="int8-unavailable",
         ),
         pytest.param(
             "int8_per_group_32",
@@ -927,7 +972,9 @@ def test_rdna3_int4_int8_experts_check_the_activation_key():
             NotImplementedError,
             id="int8-fallback-strict",
         ),
-        pytest.param("fp8_per_token", "auto", True, False, "TRITON", id="fp8"),
+        pytest.param(
+            "fp8_per_token", "auto", True, False, NotImplementedError, id="fp8"
+        ),
         pytest.param(
             None, "rdna3_int4_int8", True, False, "RDNA3_INT4_INT8", id="explicit"
         ),
@@ -940,7 +987,7 @@ def test_rdna3_int4_int8_experts_check_the_activation_key():
             id="explicit-other-activation",
         ),
         pytest.param(
-            "int8_per_group_32", "triton", True, False, "TRITON", id="explicit-16-bit"
+            "int8_per_group_32", "triton", True, False, ValueError, id="explicit-16-bit"
         ),
         pytest.param(
             "int8_per_group_32",
@@ -957,8 +1004,7 @@ def test_wna16_dispatches_on_moe_activation(
 ):
     """`--quantization-config.moe.activation int8_per_group_32` selects the
     RDNA3 int4 x int8 backend; without a request it is never auto-selected, and
-    a request no backend runs falls back to 16-bit activations unless
-    VLLM_STRICT_QUANT_SCHEME forbids it."""
+    a request no backend runs is an error rather than a silent 16-bit run."""
     monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
     moe_args = None if activation is None else QuantSpec(activation=activation)
     # The shared resolver reads the current vLLM config lazily from `vllm.config`.

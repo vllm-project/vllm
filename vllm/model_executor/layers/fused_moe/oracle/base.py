@@ -345,12 +345,6 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
         """
         raise NotImplementedError
 
-    # Whether an activation the user requests explicitly must be honoured by
-    # the selected backend. When it may instead fall back to another format,
-    # `check_activation_fallback` warns (or forbids it under
-    # `VLLM_STRICT_QUANT_SCHEME`).
-    require_requested_activation: bool = False
-
     def applies_requested_activation(
         self, backend: BackendT, activation_key: "QuantKey | None"
     ) -> bool:
@@ -363,11 +357,13 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
     ) -> list[BackendT]:
         """Order `backends` for a deployment requesting `activation_key`.
 
-        Backends running it come first, followed by the fp16/bf16 ones as a
-        higher-precision fallback, which `check_activation_fallback` warns about
-        or, under `VLLM_STRICT_QUANT_SCHEME`, forbids. Without a request, the
-        fp16/bf16 variants are preferred when the list has any; otherwise it is
-        kept as-is, so an explicit non-BF16 pick still lands.
+        Only backends computing the requested activation are offered: an
+        explicit request is never traded for another one. A key the checkpoint
+        or the model declares may fall back to the fp16/bf16 backends, which
+        `check_activation_fallback` warns about or, under
+        `VLLM_STRICT_QUANT_SCHEME`, forbids. Without a request, the fp16/bf16
+        variants are preferred when the list has any; otherwise it is kept
+        as-is, so an explicit non-BF16 pick still lands.
         """
         bf16 = [b for b in backends if self.backend_activation_key(b) is None]
         if activation_key is not None:
@@ -376,19 +372,10 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
                 for b in backends
                 if self.applies_requested_activation(b, activation_key)
             ]
-            # An activation the oracle must honour is never traded for another
-            # one; only a key a checkpoint or the model declares may fall back.
-            if (
-                envs.VLLM_STRICT_QUANT_SCHEME
-                or self.require_requested_activation
-                and moe_activation_override()[1]
-            ):
-                bf16 = [
-                    b
-                    for b in bf16
-                    if self.applies_requested_activation(b, activation_key)
-                ]
-            return matching + [b for b in bf16 if b not in matching]
+            _, override_set = moe_activation_override()
+            if not override_set and not envs.VLLM_STRICT_QUANT_SCHEME:
+                matching += [b for b in bf16 if b not in matching]
+            return matching
         return bf16 if bf16 else backends
 
     def check_activation_fallback(
@@ -417,7 +404,8 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
             )
         if executed == activation_key:
             return None
-        if self.require_requested_activation and moe_activation_override()[1]:
+        _, override_set = moe_activation_override()
+        if override_set:
             runs = "unquantized" if executed is None else str(executed)
             return (
                 f"{self.name} MoE backend '{backend.value}' cannot honour the "

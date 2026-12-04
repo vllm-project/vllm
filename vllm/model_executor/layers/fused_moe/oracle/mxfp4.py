@@ -533,7 +533,7 @@ def _aiter_deferred_activation_key(
     A user request for an activation the experts do not compute with raises,
     an explicit `null` (BF16) included.
     """
-    user_requested = moe_activation_override()[1]
+    _, user_requested = moe_activation_override()
     if activation_key is None and not user_requested:
         return None
 
@@ -571,9 +571,10 @@ def _humming_input_schema(model_activation_key: QuantKey | None):
     activation_key = resolve_moe_activation_key(model_activation_key)
     if activation_key is None or envs.VLLM_HUMMING_INPUT_QUANT_CONFIG:
         return None
+    override_key, _ = moe_activation_override()
     if (
         activation_key == kMxfp8Dynamic
-        and moe_activation_override()[0] is None
+        and override_key is None
         and current_platform.is_device_capability_family(90)
     ):
         # Humming's SM90 W4A8 kernels are tuned for block FP8 activations, so
@@ -595,11 +596,6 @@ class Mxfp4MoEKernelOracle(MoEKernelOracle[Mxfp4MoeBackend]):
 
     name = "Mxfp4"
     placeholder_backend = Mxfp4MoeBackend.NONE
-    # An activation requested through `quantization_config.moe.activation` must
-    # be computed by the backend that runs, or the layer raises: MXFP4 backends
-    # differ enough in what they compute (BF16, FP8, MXFP8, MXFP4) that a silent
-    # switch would change the model's numerics.
-    require_requested_activation = True
 
     def backend_to_kernel_cls(
         self, backend: Mxfp4MoeBackend
@@ -614,13 +610,11 @@ class Mxfp4MoEKernelOracle(MoEKernelOracle[Mxfp4MoeBackend]):
     ) -> bool:
         # EMULATION and Humming quantize activations themselves, the latter to
         # the user's override; other backends run the key their variant names.
+        override_key, _ = moe_activation_override()
         return (
             super().applies_requested_activation(backend, activation_key)
             or backend == Mxfp4MoeBackend.EMULATION
-            or (
-                backend == Mxfp4MoeBackend.HUMMING
-                and activation_key == moe_activation_override()[0]
-            )
+            or (backend == Mxfp4MoeBackend.HUMMING and activation_key == override_key)
         )
 
 
