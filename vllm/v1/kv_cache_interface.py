@@ -820,8 +820,6 @@ class KVCacheStage:
     stage: the size the engine core plans that worker's `num_blocks` with."""
     layers: frozenset[str]
     """The stage's layers."""
-    draft_layers: frozenset[str] = frozenset()
-    """The stage's layers that belong to the speculative decoding draft model."""
 
 
 @dataclass
@@ -868,6 +866,9 @@ class KVCacheConfig:
     pipeline_stages: tuple[KVCacheStage, ...] = ()
     """The KV cache of every pipeline stage, by PP rank, set by planning so that
     both halves of a KV connector see every stage."""
+
+    draft_layers: frozenset[str] = frozenset()
+    """The layers of the speculative decoding draft model; set by planning."""
 
     needs_kv_cache_zeroing: bool = False
     """Whether newly allocated attention blocks must be zeroed before use,

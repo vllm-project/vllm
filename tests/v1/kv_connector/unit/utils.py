@@ -265,10 +265,10 @@ def as_pipeline_stage(
                 group.for_layers(layers).page_size_bytes for group in global_groups
             ),
             layers=frozenset(layers),
-            draft_layers=frozenset(layers) & frozenset(draft_layers),
         )
         for layers in stage_layers
     )
+    kv_cache_config.draft_layers = frozenset(draft_layers)
     return kv_cache_config
 
 

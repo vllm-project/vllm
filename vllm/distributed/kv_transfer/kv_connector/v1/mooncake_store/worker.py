@@ -1932,7 +1932,12 @@ class MooncakeStoreWorker:
             ),
         )
         token_dbs = self._build_token_databases(
-            metadata, groups, store_tp_size, plans, layer_ranges, stage.draft_layers
+            metadata,
+            groups,
+            store_tp_size,
+            plans,
+            layer_ranges,
+            self._kv_cache_config.draft_layers,
         )
         return store_tp_size, layer_ranges, token_dbs
 
