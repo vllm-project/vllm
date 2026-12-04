@@ -1441,7 +1441,6 @@ mod tests {
             &spec,
             preprocessed,
             vec!["first".to_string(), "second".to_string()],
-            vec![None, None],
             ModelDtype::Float32,
         )
         .unwrap();
@@ -1514,6 +1513,7 @@ mod tests {
                 vec![clip(2, "two"), clip(5, "five")],
                 vec![None, None],
                 ModelDtype::Float32,
+                None,
             )
             .await
             .unwrap();

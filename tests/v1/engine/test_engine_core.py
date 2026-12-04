@@ -7,6 +7,7 @@ import time
 import uuid
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
+from functools import partial
 from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
@@ -49,12 +50,13 @@ from vllm.v1.outputs import ModelRunnerOutput
 
 from ...utils import create_new_process_for_each_test, multi_gpu_test
 
-if not current_platform.is_cuda_alike():
+if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
     pytest.skip(
-        reason="V1 currently only supported on CUDA and ROCm.", allow_module_level=True
+        reason="V1 is currently supported only on CUDA, ROCm, and XPU.",
+        allow_module_level=True,
     )
 
-MODEL_NAME = "vllm-project/tiny-random-LlamaForCausalLM"
+MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 TOKENIZER = AutoTokenizer.from_pretrained(MODEL_NAME)
 # test_engine_core_concurrent_batches assumes exactly 12 tokens per prompt.
 # Adjust prompt if changing model to maintain 12-token length.
@@ -456,16 +458,24 @@ def test_engine_core_concurrent_batches():
         expected_num_tokens[request_id] += 1
 
 
-@pytest.mark.parametrize("encoder_only", [True, False])
-def test_async_step_skips_sampling_for_mm_encoder_only(encoder_only):
-    """Encoder outputs are complete; only language-model steps need sampling."""
+def _mock_batch_queue_core() -> MagicMock:
+    """A mock EngineCore for step_with_batch_queue, without PP admission."""
     core = MagicMock()
     core.batch_queue = deque()
     core.batch_queue_size = 2
     core.deferred_step = None
+    core._pp_admission = False
+    core._wait_for_new_request = partial(EngineCore._wait_for_new_request, core)
+    return core
+
+
+@pytest.mark.parametrize("encoder_only", [True, False])
+def test_async_step_skips_sampling_for_mm_encoder_only(encoder_only):
+    """Encoder outputs are complete; only language-model steps need sampling."""
+    core = _mock_batch_queue_core()
     core.is_mm_encoder_only = encoder_only
     core.is_pooling_model = False
-    core.scheduler.has_requests.side_effect = [True, False, False]
+    core.scheduler.should_schedule.side_effect = [True, False, False]
     scheduled = core.scheduler.schedule.return_value
     scheduled.total_num_scheduled_tokens = 16
     scheduled.pending_structured_output_tokens = False
@@ -493,15 +503,13 @@ def test_async_step_skips_sampling_for_mm_encoder_only(encoder_only):
 @pytest.mark.parametrize("step_fn", [EngineCore.step, EngineCore.step_with_batch_queue])
 def test_prefill_interval_counts_only_executed_steps(step_fn):
     """Prefills run every Nth executed step; empty schedules don't advance it."""
-    core = MagicMock()
-    core.batch_queue = deque()
-    core.batch_queue_size = 2
-    core.deferred_step = None
+    core = _mock_batch_queue_core()
     core.is_mm_encoder_only = False
     core.is_pooling_model = False
     core.prefill_schedule_interval = 3
     core.num_executed_steps = 0
     core.scheduler.has_requests.return_value = True
+    core.scheduler.should_schedule.return_value = True
     core._should_throttle_prefills = lambda: EngineCore._should_throttle_prefills(core)
 
     scheduled_tokens = [16, 0, 0, 16, 16, 16]
@@ -835,6 +843,7 @@ def test_paused_dp_rank_ignores_start_wave(paused):
 def _pausable_engine_core_proc() -> tuple[EngineCoreProc, MagicMock]:
     """A bare EngineCoreProc holding just the state pause_scheduler touches."""
     core = object.__new__(EngineCoreProc)
+    core.vllm_config = VllmConfig()
     core._checkpoint_state = CheckpointState.RUNNING
     core._checkpoint_error = None
     core._kv_cache_reclaimable = False
@@ -843,6 +852,7 @@ def _pausable_engine_core_proc() -> tuple[EngineCoreProc, MagicMock]:
     scheduler = MagicMock()
     core.scheduler = scheduler
     scheduler.has_requests.return_value = False
+    scheduler.aux_output_connector.flush_metadata.return_value = None
     core.batch_queue = None
     core.engines_running = False
     core._idle_state_callbacks = []
@@ -955,23 +965,32 @@ def _executor_calls(core: EngineCoreProc) -> list[str]:
 
 
 def test_checkpoint_prepare_then_restore_run_in_order():
-    """Preparing drains, then discards the KV cache and releases external
-    state. Restoring brings external state back before the KV cache wakes and
-    scheduling resumes. Repeating either is a no-op."""
+    """Preparing drains and releases the KV cache and external state. Restoring
+    suffixes the startup KV engine id, then brings them back. Repeating is a
+    no-op."""
     core, scheduler = _pausable_engine_core_proc()
     core.vllm_config = MagicMock()
     core.model_executor.is_sleeping = False
     core._reset_caches = MagicMock()  # type: ignore[method-assign]
     core.reject_new_requests = False
-    scheduler.get_kv_connector.return_value = None
+    kv_connector = MagicMock()
+    kv_connector.supports_checkpoint.return_value = True
+    scheduler.get_kv_connector.return_value = kv_connector
+    core.vllm_config.kv_transfer_config.engine_id = "source"
+    core._startup_kv_engine_id = "source"
+    # Record the connector calls among the executor calls.
+    core.model_executor.attach_mock(kv_connector, "kv_connector")
+    core.model_executor.get_kv_connector_handshake_metadata.return_value = []
 
     assert core.checkpoint_prepare("wait") is None
     assert core.checkpoint_prepare("wait") is None
     assert core.checkpoint_state() == (CheckpointState.PREPARED, None)
     assert core.reject_new_requests
     assert _executor_calls(core) == [
+        "kv_connector.supports_checkpoint",
         "synchronize_device",
         "discard",
+        "kv_connector.checkpoint_prepare",
         "checkpoint_prepare",
         "synchronize_device",
     ]
@@ -980,9 +999,60 @@ def test_checkpoint_prepare_then_restore_run_in_order():
     core.checkpoint_restore()
     core.checkpoint_restore()
     assert core.checkpoint_state() == (CheckpointState.RUNNING, None)
-    assert _executor_calls(core) == ["checkpoint_restore", "wake_up"]
+    assert _executor_calls(core) == [
+        "checkpoint_restore",
+        "kv_connector.checkpoint_restore",
+        "wake_up",
+        "get_kv_connector_handshake_metadata",
+    ]
+    engine_id = core.vllm_config.kv_transfer_config.engine_id
+    assert engine_id.startswith("source_") and len(engine_id) == len("source_") + 16
+    core.model_executor.collective_rpc.assert_any_call(
+        "checkpoint_restore", None, (engine_id,), None
+    )
     scheduler.set_pause_state.assert_called_with(PauseState.UNPAUSED)
     assert not core.reject_new_requests
+
+    # Another cycle replaces the suffix instead of adding one.
+    assert core.checkpoint_prepare("wait") is None
+    core.checkpoint_restore()
+    next_engine_id = core.vllm_config.kv_transfer_config.engine_id
+    assert next_engine_id.startswith("source_") and next_engine_id != engine_id
+    assert len(next_engine_id) == len(engine_id)
+
+
+def test_checkpoint_restore_without_kv_transfer_passes_no_engine_id():
+    """Workers whose `checkpoint_restore` takes no arguments keep working."""
+    core, scheduler = _pausable_engine_core_proc()
+    core.vllm_config = MagicMock(kv_transfer_config=None)
+    core.model_executor.is_sleeping = False
+    core._reset_caches = MagicMock()  # type: ignore[method-assign]
+    core.reject_new_requests = False
+    scheduler.get_kv_connector.return_value = None
+
+    assert core.checkpoint_prepare("wait") is None
+    core.checkpoint_restore()
+
+    core.model_executor.collective_rpc.assert_any_call(
+        "checkpoint_restore", None, (), None
+    )
+
+
+def test_checkpoint_prepare_refuses_unsupported_kv_connector():
+    """A KV connector whose process checkpoint cannot be restored makes the
+    engine refuse to prepare, with nothing paused."""
+    core, scheduler = _pausable_engine_core_proc()
+    core.vllm_config = MagicMock()
+    core.model_executor.is_sleeping = False
+    kv_connector = MagicMock()
+    kv_connector.supports_checkpoint.return_value = False
+    scheduler.get_kv_connector.return_value = kv_connector
+
+    refusal = core.checkpoint_prepare("wait")
+    assert refusal is not None and "does not support process checkpoints" in refusal
+    kv_connector.supports_checkpoint.assert_called_once_with(core.vllm_config)
+    assert core.checkpoint_state() == (CheckpointState.RUNNING, None)
+    scheduler.set_pause_state.assert_not_called()
 
 
 @pytest.mark.parametrize("deferred", [False, True])
@@ -1015,7 +1085,7 @@ def test_kv_cache_discard_resets_connector_unless_kept(entry, kwargs, expected):
     core.model_executor.is_sleeping = False
     reset_calls: list[bool] = []
 
-    def _reset_caches(reset_connector: bool) -> None:
+    def _reset_caches(reset_connector: bool, reset_mm_cache: bool = True) -> None:
         reset_calls.append(reset_connector)
 
     core._reset_caches = _reset_caches  # type: ignore[method-assign]
@@ -1034,6 +1104,7 @@ def test_inproc_sleep_drains_before_keeping_connector_cache(reset_connector):
     """Keeping the connector's cache steps the in-process engine until its
     pending work, such as connector stores, is done; a reset does not step."""
     core = object.__new__(EngineCore)
+    core.vllm_config = VllmConfig()
     core._checkpoint_state = CheckpointState.RUNNING
     core._kv_cache_reclaimable = False
     core.model_executor = MagicMock()
@@ -1050,7 +1121,7 @@ def test_inproc_sleep_drains_before_keeping_connector_cache(reset_connector):
 
     core.step_fn = step
 
-    def _reset_caches(reset_connector: bool) -> None:
+    def _reset_caches(reset_connector: bool, reset_mm_cache: bool = True) -> None:
         order.append("reset_caches")
 
     core._reset_caches = _reset_caches  # type: ignore[method-assign]
@@ -1086,3 +1157,22 @@ def test_pause_synchronizes_device_before_cache_reset(deferred: bool):
     else:
         assert result is None
     assert order == ["synchronize_device", "reset_caches"]
+
+
+@pytest.mark.parametrize("mode", ["abort", "wait", "keep"])
+def test_clearing_pause_keeps_mm_cache_only_for_keep(mode: str):
+    """Every clearing pause preempts running requests and clears the prefix
+    and encoder caches, which new weights make stale. Only "keep" keeps the
+    multimodal processor cache, which the requests it keeps may still read."""
+    core, scheduler = _pausable_engine_core_proc()
+    core.reject_new_requests = False
+    core.mm_receiver_cache = None
+
+    core.pause_generation(mode=mode, clear_cache=True)
+
+    scheduler.reset_prefix_cache.assert_called_once_with(True, True)
+    resets = [name for name in _executor_calls(core) if name.startswith("reset_")]
+    if mode == "keep":
+        assert resets == ["reset_encoder_cache"]
+    else:
+        assert resets == ["reset_mm_cache", "reset_encoder_cache"]
