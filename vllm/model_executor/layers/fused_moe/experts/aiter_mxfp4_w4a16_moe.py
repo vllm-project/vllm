@@ -141,10 +141,11 @@ def aiter_triton_kernel_w4a16_moe_forward(
     input_ids: torch.Tensor | None = None,
     hash_indices_table: torch.Tensor | None = None,
     activation_config: ApplyMoEActivationConfig | None = None,
+    routing_replay_out: torch.Tensor | None = None,
 ):
     assert quant_config is not None and rocm_aiter_ops.is_enabled()
     from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
-        should_use_cdna4_mx_scale_swizzle,
+        get_aiter_mx_scale_swizzle,
     )
     from vllm.platforms.rocm import on_gfx950, on_gfx1250
 
@@ -200,6 +201,11 @@ def aiter_triton_kernel_w4a16_moe_forward(
         routing_data, gather_idx, scatter_idx = aiter_routing(
             gating_output, topk, sm_first=not renormalize
         )
+
+    if routing_replay_out is not None:
+        topk_ids = routing_data.topk_ids
+        assert topk_ids is not None, "aiter routing must expose topk_ids"
+        routing_replay_out[: topk_ids.shape[0]].copy_(topk_ids)
 
     if on_gfx1250():
         gather_src = gather_idx.to(torch.long) // topk
@@ -287,10 +293,7 @@ def aiter_triton_kernel_w4a16_moe_forward(
         swiglu_limit = activation_config.clamp_limit
         swiglu_add_residual = activation_config.beta == 1.0
 
-    # Weight loading already swizzled the block scales on gfx950, so the kernel
-    # has to be told; the load-time swizzle and this gate must agree or the
-    # kernel indexes a swizzled buffer as if it were linear.
-    swz = "CDNA4_SCALE" if should_use_cdna4_mx_scale_swizzle() else None
+    swz = get_aiter_mx_scale_swizzle()
 
     # AITER's gfx950 Gluon a16w4 kernel (default backend="None"/auto-detect
     # picks it) calls a Triton-Gluon AMD API that isn't available in vLLM's
@@ -457,6 +460,9 @@ class AiterW4A16ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
     ) -> bool:
         return True
 
+    def supports_routing_replay_capture(self) -> bool:
+        return True
+
     @property
     def expects_unquantized_inputs(self) -> bool:
         return True
@@ -521,4 +527,5 @@ class AiterW4A16ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             input_ids=input_ids,
             hash_indices_table=hash_indices_table,
             activation_config=self.activation_config,
+            routing_replay_out=routing_replay_out,
         )
