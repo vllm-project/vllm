@@ -731,6 +731,18 @@ kv_offload_stats = {
         }
     ],
 }
+# `HiSparseKVConnectorStats.data`: worker counter snapshots and the scheduler's
+# host-tier levels and eviction samples, merged as `aggregate` does.
+hisparse_stats = {
+    "cache_hits": [10, 5],
+    "cache_misses": [2, 1],
+    "host_to_device_bytes": [8192, 4096],
+    "host_cache_usage_perc": [0.5],
+    "pending_page_transfers": [3],
+    "host_block_lifetime_seconds": [12.0],
+    "host_block_idle_before_evict_seconds": [3.0],
+    "host_block_reuse_gap_seconds": [1.0, 2.0],
+}
 multi_connector_stats = {
     "NixlConnector": nixl_stats,
     "MooncakeConnector": mooncake_transfer_stats,
@@ -738,6 +750,7 @@ multi_connector_stats = {
     "UMBPStoreConnector": umbp_stats,
     "SimpleCPUOffloadConnector": simple_cpu_offload_stats,
     "OffloadingConnector": kv_offload_stats,
+    "HiSparseConnector": hisparse_stats,
     "UnsupportedConnector": {"sample_count": 1},
 }
 
@@ -771,6 +784,7 @@ print(msgspec.msgpack.encode(lora_request).hex())
 print(msgspec.msgpack.encode(inplace_lora_request).hex())
 print(msgspec.msgpack.encode(simple_cpu_offload_stats).hex())
 print(msgspec.msgpack.encode(kv_offload_stats).hex())
+print(msgspec.msgpack.encode(hisparse_stats).hex())
 print(
     " ".join(
         frame.hex() for frame in encode_output_frames(packed_logprobs_outputs_wire())
