@@ -14,7 +14,13 @@ MODELS = [
         False,
     ),
     (
-        GenerateModelInfo("RedHatAI/pixtral-12b-FP8-dynamic", hf_ppl=6.500131123845241),
+        GenerateModelInfo(
+            "RedHatAI/pixtral-12b-FP8-dynamic",
+            hf_ppl=6.500131123845241,
+            # [IMG_BREAK] and [IMG_END]: image layout tokens the model is
+            # never trained to predict.
+            ignore_token_ids=[12, 13],
+        ),
         {"size": {"longest_edge": 512}},
         True,
     ),

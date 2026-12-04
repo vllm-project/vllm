@@ -36,16 +36,7 @@ def vqa_ppl_test(
 
     processor = AutoProcessor.from_pretrained(model_info.name)
     image_token_id = model_info.image_token_id or processor.image_token_id
-    # Image layout tokens (Pixtral's [IMG_BREAK] and [IMG_END]) are inputs the
-    # model is never trained to predict, so they are left out of the PPL.
-    ignore_token_ids = [
-        image_token_id,
-        *(
-            token_id
-            for name in ("image_break_token_id", "image_end_token_id")
-            if (token_id := getattr(processor, name, None)) is not None
-        ),
-    ]
+    ignore_token_ids = [image_token_id, *(model_info.ignore_token_ids or [])]
 
     images = []
     prompts = []
