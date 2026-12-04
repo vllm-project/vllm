@@ -2116,6 +2116,7 @@ def test_batched_marlin_activation_uses_expert_token_counts(
         activation_config=ApplyMoEActivationConfig(
             clamp_limit=3.0, alpha=1.3, beta=0.5
         ),
+        _maybe_emulate_act_quant=lambda x: x,
     )
     hidden_states = torch.empty(2, 3, 4)
     expert_num_tokens = torch.tensor([1, 2], dtype=torch.int32)
