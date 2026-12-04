@@ -345,6 +345,8 @@ if TYPE_CHECKING:
     VLLM_WEIGHT_OFFLOADING_DISABLE_UVA: bool = False
     VLLM_RELOAD_MODE: Literal["auto", "layerwise", "direct"] = "auto"
     VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS: int = 0
+    VLLM_KV_OFFLOAD_MAX_LOAD_SUBMIT_DESCRIPTORS: int = 8192
+    VLLM_KV_OFFLOAD_MAX_LOAD_INFLIGHT_DESCRIPTORS: int = 16384
     VLLM_WSL2_ENABLE_PIN_MEMORY: bool = False
     VLLM_DISABLE_LOG_LOGO: bool = False
     VLLM_LORA_DISABLE_PDL: bool = False
@@ -2383,6 +2385,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rocm 7.14/7.15 when batch copy is optimized; CUDA uncapped). Set >0 to override.
     "VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS": lambda: int(
         os.getenv("VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS", "0")
+    ),
+    # Max copy descriptors an async CPU-KV-offload load submits per engine step;
+    # the rest go out on later steps. One batch-memcpy call with more
+    # descriptors than the GPU command queue holds blocks the worker thread
+    # until the copy engine drains it, stalling the next model step. 0 = submit
+    # each load in one call.
+    "VLLM_KV_OFFLOAD_MAX_LOAD_SUBMIT_DESCRIPTORS": lambda: int(
+        os.getenv("VLLM_KV_OFFLOAD_MAX_LOAD_SUBMIT_DESCRIPTORS", "8192")
+    ),
+    # Cap on CPU->GPU load copy descriptors submitted but not finished yet. Each
+    # engine step tops them up to the cap. Keep it below the copies a stream's
+    # copy queue holds (about 29K on A100 and H100 with driver 580, fewer on
+    # some GPUs), or the submitting call blocks until the copy engine drains.
+    # 0 = cap the descriptors per step with
+    # VLLM_KV_OFFLOAD_MAX_LOAD_SUBMIT_DESCRIPTORS only. Loads on the Triton
+    # path (pages under 28 KiB) have no copy queue and keep the per-step cap.
+    "VLLM_KV_OFFLOAD_MAX_LOAD_INFLIGHT_DESCRIPTORS": lambda: int(
+        os.getenv("VLLM_KV_OFFLOAD_MAX_LOAD_INFLIGHT_DESCRIPTORS", "16384")
     ),
     # On WSL2 with a compatible kernel (>= 4.19.121), pinned memory is
     # supported but disabled by default due to a small performance regression.
