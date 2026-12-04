@@ -568,12 +568,9 @@ class PunicaWrapperBase(PunicaWrapperABC):
         tp_rank: int,
         use_tuned_config: bool,
         add_inputs: bool = True,
-        *,
-        mul_routed_weight: bool = True,
     ) -> None:
         """Apply w2 LoRA to y (intermediate_cache3) in-place before moe_sum.
 
-        Reuses routing tensors returned by add_lora_w13. Set
-        mul_routed_weight=False when a post-GEMM2 consumer applies the weights.
+        Reuses routing tensors returned by add_lora_w13.
         """
         raise NotImplementedError
