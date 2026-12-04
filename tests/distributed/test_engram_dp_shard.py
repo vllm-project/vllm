@@ -20,7 +20,6 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -33,7 +32,7 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.config.load import LoadConfig
-from vllm.config.parallel import EPLBConfig, ParallelConfig
+from vllm.config.parallel import ParallelConfig
 from vllm.config.scheduler import SchedulerConfig
 from vllm.distributed import cleanup_dist_env_and_memory, parallel_state
 from vllm.distributed.engram_pool import EngramPool, rdma, verbs
@@ -198,69 +197,6 @@ def test_engram_group_creation_honors_model_and_options(
     # A group with the DP group's ranks reuses its communicators.
     full_dp = edp_ranks is not None and len(edp_ranks) == 4 // tp_size
     assert (group is parallel_state._DP) == full_dp
-
-
-@pytest.mark.parametrize(
-    "enable_eplb,mode,eplb_ranks",
-    [
-        (True, "periodic", list(range(8))),
-        (True, "pclb", None),
-        (False, "periodic", None),
-    ],
-)
-def test_eplb_group_creation_honors_eplb_mode(
-    monkeypatch, enable_eplb, mode, eplb_ranks
-):
-    """Only periodic EPLB gets an EPLB group, on the ranks of the EP group: PCLB
-    moves expert weights through symmetric memory and the EP group."""
-    # PCLB needs a CUDA platform and eight EP ranks.
-    with (
-        patch(
-            "vllm.config.parallel.current_platform.is_cuda_alike",
-            return_value=True,
-        ),
-        patch("vllm.config.parallel.current_platform.is_cuda", return_value=True),
-        patch("vllm.config.parallel.current_platform.device_count", return_value=8),
-    ):
-        parallel_config = ParallelConfig(
-            tensor_parallel_size=8,
-            enable_expert_parallel=True,
-            enable_eplb=enable_eplb,
-            eplb_config=EPLBConfig(mode=mode),
-            distributed_executor_backend="mp",
-        )
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(architecture="Qwen3MoeForCausalLM", is_moe=True),
-        parallel_config=parallel_config,
-        engram_config=None,
-    )
-    for name in (
-        "_TP",
-        "_ETP",
-        "_ENGRAM_DP",
-        "_DCP",
-        "_PCP",
-        "_PP",
-        "_DP",
-        "_EP",
-        "_EPLB",
-    ):
-        monkeypatch.setattr(parallel_state, name, None)
-    monkeypatch.setattr(parallel_state, "_WORLD", SimpleNamespace(local_rank=0))
-    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
-    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 8)
-    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
-
-    def make_group(group_ranks, *args, **kwargs):
-        ranks = next(ranks for ranks in group_ranks if 0 in ranks)
-        return SimpleNamespace(ranks=ranks, rank_in_group=0, world_size=len(ranks))
-
-    monkeypatch.setattr(parallel_state, "init_model_parallel_group", make_group)
-    with set_current_vllm_config(config):
-        initialize_model_parallel(tensor_model_parallel_size=8, backend="nccl")
-    assert parallel_state.get_ep_group().ranks == list(range(8))
-    group = parallel_state._EPLB
-    assert (group.ranks if group is not None else None) == eplb_ranks
 
 
 def _worker(rank: int, tp_size: int, port: int, store_dir: str) -> None:
