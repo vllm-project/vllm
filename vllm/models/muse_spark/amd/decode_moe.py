@@ -234,6 +234,7 @@ class MuseSparkDecodeMoE:
                 post_norm.variance_epsilon,
                 post_norm.fused_gain_center,
                 quant=quant,
+                prefetch=fp8_dense.triton_gemm_weight(unpooler) if quant else None,
             )
             logger.info_once(
                 "Muse Spark decode MoE: finalize and all-reduce fused%s.",

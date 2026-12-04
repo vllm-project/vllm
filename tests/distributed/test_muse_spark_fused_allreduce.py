@@ -379,6 +379,49 @@ def _epilogue_variants(fused, generator, shared) -> None:
                 )  # fmt: skip
 
 
+def _bits(t: torch.Tensor) -> torch.Tensor:
+    return t.view(torch.uint8) if t.element_size() == 1 else t
+
+
+def _prefetch_keeps_the_outputs(fused, rank, generator, shared) -> None:
+    """The L2 prefetch of the next GEMM's weight (blocks appended to the launch)
+    leaves the outputs bit for bit as without it, and the weight unchanged, at
+    the row counts of AITER's Triton GEMM and of the skinny GEMM."""
+    # The pooler follows the boundary, the unpooler the FP8 finalize.
+    pooler = torch.randn(4096, 8192, device="cuda", generator=shared).to(
+        torch.float8_e4m3fn
+    )
+    unpooler = torch.randn(8192, 4096, device="cuda", generator=shared).to(
+        torch.float8_e4m3fn
+    )
+    saved = (pooler.clone(), unpooler.clone())
+    rows = [m for m in (1, 8, 32, 64, 96, 160) if m <= fused.boundary_max_rows]
+    for m in rows:
+        f = _finalize_inputs(m, rank, generator)
+        b = _boundary_inputs(m, generator, shared)
+        _, q, q_scale = fused.finalize(*f["args"], quant=True)
+        bnd = _call_boundary(fused, b)
+        _, q_pf, q_scale_pf = fused.finalize(*f["args"], quant=True, prefetch=unpooler)
+        bnd_pf = fused.boundary(*b["args"], *b["eps"], **b["kwargs"], prefetch=pooler)
+        torch.testing.assert_close(
+            q_pf.view(torch.uint8), q.view(torch.uint8), rtol=0, atol=0
+        )
+        torch.testing.assert_close(q_scale_pf, q_scale, rtol=0, atol=0)
+        for got, ref in zip(bnd_pf, bnd):
+            ref = ref.view(torch.uint8) if ref.dtype == torch.float8_e4m3fn else ref
+            got = got.view(torch.uint8) if got.dtype == torch.float8_e4m3fn else got
+            torch.testing.assert_close(got, ref, rtol=0, atol=0)
+    torch.testing.assert_close(
+        pooler.view(torch.uint8), saved[0].view(torch.uint8), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        unpooler.view(torch.uint8), saved[1].view(torch.uint8), rtol=0, atol=0
+    )
+    # Non-vacuity: some of these calls launched prefetch blocks.
+    assert any(fused._prefetch(pooler, m, m, 0)[0] is not None for m in rows)
+    assert any(fused._prefetch(unpooler, m, m, 0)[0] is not None for m in rows)
+
+
 def fused_allreduces_match_the_unfused_kernels(
     env: dict[str, str], world_size: int, inbox: str
 ) -> None:
@@ -411,6 +454,7 @@ def fused_allreduces_match_the_unfused_kernels(
         _epilogue_variants(fused, generator, shared)
         _back_to_back(fused, rank, generator, shared)
         _graph_replay(fused, rank, generator, shared)
+        _prefetch_keeps_the_outputs(fused, rank, generator, shared)
         # The row states stay bounded: slots in [0, 3), plus 3 after the first
         # call in the multi-block ops.
         for op in (fused.finalize_op, fused.boundary_op):
@@ -433,7 +477,7 @@ def test_muse_spark_fused_allreduces_match_the_unfused_kernels(world_size, inbox
     attention all-reduce + boundary match the kernels they replace, with the
     same values on every rank, with either inbox allocation: across the epilogue
     variants, back to back and in a replayed CUDA graph, with bounded row
-    states."""
+    states; the L2 prefetch of the next GEMM's weight changes no output."""
     from vllm.models.muse_spark.amd.ops.fused_allreduce import is_supported
 
     if not is_supported():

@@ -166,7 +166,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor topk_weights, Tensor topk_ids, Tensor expert_map, "
       "Tensor!? out, Tensor!? q, Tensor!? q_scale, float eps, float gain, "
       "int[] inboxes, Tensor! state, int rank, int max_rows, int mode, "
-      "bool read_all) -> ()");
+      "bool read_all, Tensor? prefetch_weight, int[] prefetch) -> ()");
   rocm_ops.impl("muse_fused_allreduce_finalize", torch::kCUDA,
                 &muse_fused_allreduce_finalize);
   rocm_ops.def(
@@ -175,7 +175,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor! new_stream, Tensor!? out, Tensor! q, Tensor! q_scale, "
       "float post_eps, float pre_eps, float post_gain, float pre_gain, "
       "bool post_input_scale, bool pre_input_scale, int[] inboxes, "
-      "Tensor! state, int rank, int max_rows, int mode) -> ()");
+      "Tensor! state, int rank, int max_rows, int mode, "
+      "Tensor? prefetch_weight, int[] prefetch) -> ()");
   rocm_ops.impl("muse_fused_allreduce_boundary", torch::kCUDA,
                 &muse_fused_allreduce_boundary);
   rocm_ops.def(

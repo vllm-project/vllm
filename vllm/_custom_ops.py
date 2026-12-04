@@ -2192,10 +2192,13 @@ def muse_fused_allreduce_finalize(
     max_rows: int,
     mode: int,
     read_all: bool,
+    prefetch_weight: torch.Tensor | None = None,
+    prefetch: list[int] | None = None,
 ) -> None:
     torch.ops._rocm_C.muse_fused_allreduce_finalize(
         routes, weight, topk_weights, topk_ids, expert_map, out, q, q_scale,
         eps, gain, inboxes, state, rank, max_rows, mode, read_all,
+        prefetch_weight, prefetch or [],
     )  # fmt: skip
 
 
@@ -2221,11 +2224,14 @@ def muse_fused_allreduce_boundary(
     rank: int,
     max_rows: int,
     mode: int,
+    prefetch_weight: torch.Tensor | None = None,
+    prefetch: list[int] | None = None,
 ) -> None:
     torch.ops._rocm_C.muse_fused_allreduce_boundary(
         partial, stream, alpha, beta, post_weight, pre_weight, new_stream, out,
         q, q_scale, post_eps, pre_eps, post_gain, pre_gain, post_input_scale,
         pre_input_scale, inboxes, state, rank, max_rows, mode,
+        prefetch_weight, prefetch or [],
     )  # fmt: skip
 
 

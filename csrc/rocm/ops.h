@@ -122,7 +122,9 @@ void muse_fused_allreduce_finalize(
     const std::optional<torch::Tensor>& q,
     const std::optional<torch::Tensor>& q_scale, double eps, double gain,
     const std::vector<int64_t>& inboxes, torch::Tensor& state, int64_t rank,
-    int64_t max_rows, int64_t mode, bool read_all);
+    int64_t max_rows, int64_t mode, bool read_all,
+    const std::optional<torch::Tensor>& prefetch_weight,
+    const std::vector<int64_t>& prefetch);
 void muse_fused_allreduce_boundary(
     const torch::Tensor& partial, const torch::Tensor& stream_in,
     const torch::Tensor& alpha, const torch::Tensor& beta,
@@ -131,7 +133,9 @@ void muse_fused_allreduce_boundary(
     torch::Tensor& q, torch::Tensor& q_scale, double post_eps, double pre_eps,
     double post_gain, double pre_gain, bool post_input_scale,
     bool pre_input_scale, const std::vector<int64_t>& inboxes,
-    torch::Tensor& state, int64_t rank, int64_t max_rows, int64_t mode);
+    torch::Tensor& state, int64_t rank, int64_t max_rows, int64_t mode,
+    const std::optional<torch::Tensor>& prefetch_weight,
+    const std::vector<int64_t>& prefetch);
 void muse_fused_allreduce_fill(int64_t ptr, int64_t nbytes, int64_t pattern,
                                int64_t device);
 

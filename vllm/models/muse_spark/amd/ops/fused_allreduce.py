@@ -26,6 +26,7 @@ import torch.distributed as dist
 
 from vllm import _custom_ops as ops
 from vllm.logger import init_logger
+from vllm.models.muse_spark.amd.ops import skinny_gemm
 from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
@@ -59,6 +60,19 @@ BOUNDARY_MIN_ROWS = {4: 16, 8: 128}
 # of every row, which spreads the second hop over all blocks; unchunked, a row
 # owner can push the FP8 rows of its sum instead (half the bytes).
 FINALIZE_TWO_HOP_MODE = {4: _TWO_HOP, 8: _TWO_HOP_CHUNKED}
+# L2 prefetch of the next GEMM's weight by blocks appended to the all-reduce
+# launch (`prefetch=`): for the skinny GEMM's row counts (`skinny_gemm.TABLE`),
+# and for AITER's Triton GEMM up to this many rows per world size, where its time
+# is mostly the weight read and the extra blocks stay off the all-reduce's
+# critical path; at most this many blocks, within one block per CU with the
+# all-reduce's own.
+PREFETCH_MAX_ROWS = {4: 64, 8: 32}
+PREFETCH_MAX_BLOCKS = 192
+# Realtime ticks (10 ns) the prefetch blocks wait, so that the rows' own loads
+# (the boundary's partial and stream rows, the finalize's route rows) are issued
+# first.
+PREFETCH_DELAY_BOUNDARY = 150
+PREFETCH_DELAY_FINALIZE = 300
 
 _FP8 = torch.float8_e4m3fn
 # Empty inbox records: bf16 -0.0 pairs; FP8 records: FP8 -0 bytes.
@@ -88,6 +102,30 @@ def _mode(rows: int, two_hop: int = _TWO_HOP) -> int:
         )
         return _TWO_HOP_INT8
     return two_hop
+
+
+@functools.cache
+def _gemm_tiles(n: int, k: int, m: int) -> tuple[int, int, int, int, int] | None:
+    """How AITER's Triton per-token FP8 GEMM (`gemm_a8w8_per_token_scale`)
+    tiles an `[N, K]` FP8 weight at M rows: `(tile_rows, splits, n_tiles,
+    workgroups, xcd_major=0)`, workgroup g reading K split g % splits of N tile
+    (g / splits) % n_tiles (see `L2Prefetch` in fused_allreduce_rocm.h); None
+    where its config does not map that way."""
+    try:
+        from aiter.ops.triton._triton_kernels.gemm.basic.gemm_a8w8_per_token_scale import (  # noqa: E501
+            _get_config,
+        )
+
+        config, _ = _get_config(m, n, k)
+        block_m, block_n = config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"]
+        splits, group_m = config["NUM_KSPLIT"], config.get("GROUP_SIZE_M", 1)
+    except Exception as e:  # a private AITER helper; the prefetch is only a hint
+        logger.debug("no GEMM tiling for [%d, %d] at M=%d: %s", n, k, m, e)
+        return None
+    m_tiles, n_tiles = -(-m // block_m), -(-n // block_n)
+    if (group_m > 1 and m_tiles > 1) or -(-k // splits) % 16:
+        return None
+    return block_n, splits, n_tiles, splits * m_tiles * n_tiles, 0
 
 
 def _row_bytes(world: int, hidden: int, max_rows: int) -> int:
@@ -223,7 +261,8 @@ class MuseFusedAllReduce:
             dtype=torch.int64,
         )
         dist.all_reduce(cus, op=dist.ReduceOp.MIN, group=cpu_group)
-        self.boundary_max_rows = min(MAX_ROWS, int(cus.item()))
+        self.cus = int(cus.item())
+        self.boundary_max_rows = min(MAX_ROWS, self.cus)
         # Three blocks per row, all resident at once.
         self.mb_max_rows = min(MULTI_BLOCK_MAX_ROWS[world], self.boundary_max_rows // 3)
 
@@ -352,6 +391,28 @@ class MuseFusedAllReduce:
             ops.free_shared_buffer(self._ipc_ptr)
             self._ipc_ptr = 0
 
+    def _prefetch(
+        self, weight: torch.Tensor | None, m: int, own_blocks: int, delay: int
+    ) -> tuple[torch.Tensor | None, list[int]]:
+        """The kernel's L2-prefetch arguments for `weight`, the `[N, K]` FP8
+        weight of the AITER Triton per-token GEMM that runs next on these `m`
+        rows (or the skinny GEMM in its place); `(None, [])`: no prefetch."""
+        if weight is None or weight.dim() != 2:
+            return None, []
+        tiles = skinny_gemm.prefetch_tiles(weight, m)
+        if tiles is None and m <= PREFETCH_MAX_ROWS[self.world]:
+            tiles = _gemm_tiles(weight.shape[0], weight.shape[1], m)
+        blocks = min(PREFETCH_MAX_BLOCKS, (self.cus - own_blocks) // 8 * 8)
+        if tiles is None or blocks <= 0 or not weight.is_contiguous():
+            return None, []
+        logger.info_once(
+            "Muse Spark fused all-reduces: L2 prefetch of the next GEMM's "
+            "[%d, %d] weight active.",
+            *weight.shape,
+            scope="local",
+        )
+        return weight, [*tiles, blocks, delay]
+
     def applies(self, rows: int) -> bool:
         return 0 < rows <= self.mb_max_rows or (
             FINALIZE_MIN_ROWS[self.world] <= rows <= MAX_ROWS
@@ -374,12 +435,14 @@ class MuseFusedAllReduce:
         *,
         quant: bool = False,
         mode: int | None = None,
+        prefetch: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, None, None] | tuple[None, torch.Tensor, torch.Tensor]:
         """The all-reduced weight-first post-expert finalize of `routes`
         `[M, 8, 4096]` (rows of routes whose `expert_map` entry is negative are
         not read): `(out, None, None)` in bf16, or with `quant` its per-token FP8
         rows and scales `(None, q, q_scale)`. `mode` forces a communication mode
-        of the one-block-per-row kernel (tests)."""
+        of the one-block-per-row kernel (tests). `prefetch`: the weight of the
+        GEMM that takes the result (`_prefetch`)."""
         m = topk_ids.shape[0]
         assert not self.closed
         assert 0 < m <= MAX_ROWS and routes.shape == (m, TOP_K, FINALIZE_HIDDEN)
@@ -404,10 +467,16 @@ class MuseFusedAllReduce:
                 else _mode(m, FINALIZE_TWO_HOP_MODE[self.world])
             )
         op = self.mb_finalize_op if mode == _MULTI_BLOCK else self.finalize_op
+        pf_weight, pf = self._prefetch(
+            prefetch,
+            m,
+            3 * m if mode == _MULTI_BLOCK else m,
+            PREFETCH_DELAY_FINALIZE,
+        )
         ops.muse_fused_allreduce_finalize(
             routes, weight, topk_weights, topk_ids, expert_map, *res,
             eps, gain, op.inboxes, op.state, self.rank, op.max_rows, mode,
-            m <= FINALIZE_READ_ALL_MAX_ROWS,
+            m <= FINALIZE_READ_ALL_MAX_ROWS, pf_weight, pf,
         )  # fmt: skip
         return res
 
@@ -428,13 +497,15 @@ class MuseFusedAllReduce:
         pre_input_scale: bool,
         out_dtype: torch.dtype | None,
         mode: int | None = None,
+        prefetch: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor]:
         """All-reduce `partial` `[M, 8192]` into one residual boundary:
         `new_stream = alpha * stream + beta * post_norm(sum)`, then the pre-norm
         of `new_stream` quantized per token to FP8, as
         `fused_norm_residual_norm_quant_fwd`: `(out | None, new_stream, q,
         q_scale)`, with `out` in `out_dtype` (bf16) if given. `mode` forces a
-        communication mode of the one-block-per-row kernel (tests)."""
+        communication mode of the one-block-per-row kernel (tests). `prefetch`:
+        as `finalize`."""
         m = partial.shape[0]
         assert not self.closed
         assert 0 < m <= self.boundary_max_rows and partial.shape == (m, BOUNDARY_HIDDEN)
@@ -454,6 +525,12 @@ class MuseFusedAllReduce:
         if mode is None:
             mode = _MULTI_BLOCK if m <= self.mb_max_rows else _mode(m)
         op = self.mb_boundary_op if mode == _MULTI_BLOCK else self.boundary_op
+        pf_weight, pf = self._prefetch(
+            prefetch,
+            m,
+            3 * m if mode == _MULTI_BLOCK else m,
+            PREFETCH_DELAY_BOUNDARY,
+        )
         ops.muse_fused_allreduce_boundary(
             partial, stream, alpha, beta,
             post_weight if post_weight is not None else self._ones,
@@ -463,7 +540,7 @@ class MuseFusedAllReduce:
             pre_gain_center if pre_weight is not None else 0.0,
             post_input_scale and post_weight is not None,
             pre_input_scale and pre_weight is not None,
-            op.inboxes, op.state, self.rank, op.max_rows, mode,
+            op.inboxes, op.state, self.rank, op.max_rows, mode, pf_weight, pf,
         )  # fmt: skip
         return out, new_stream, q, qs
 

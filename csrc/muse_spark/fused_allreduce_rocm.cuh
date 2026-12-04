@@ -95,6 +95,46 @@ __device__ __forceinline__ void wg_barrier() {
   asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 }
 
+// Prefetch block b (of p.blocks, after the all-reduce's blocks) reads the
+// weight tiles of the GEMM workgroups on its XCD (see L2Prefetch).
+__device__ __forceinline__ void l2_prefetch(const L2Prefetch& p, int b) {
+  if (p.delay > 0) {
+    const uint64_t t0 = __builtin_amdgcn_s_memrealtime();
+    while (__builtin_amdgcn_s_memrealtime() - t0 < (uint64_t)p.delay)
+      __builtin_amdgcn_s_sleep(8);
+  }
+  const int xcd = (int)(blockIdx.x % 8);
+  const int nth = b / 8, per_xcd = p.blocks / 8;
+  for (int g = xcd + 8 * nth; g < p.workgroups; g += 8 * per_xcd) {
+    const int tile = p.xcd_major ? (g / 8 / p.splits) * 8 + g % 8
+                                 : (g / p.splits) % p.n_tiles;
+    const int split = p.xcd_major ? (g / 8) % p.splits : g % p.splits;
+    const int n0 = tile * p.tile_rows;
+    const uint32_t k0 = (uint32_t)split * p.split_bytes;
+    if (n0 >= p.rows || k0 >= p.row_bytes) continue;
+    const int rows = min(p.tile_rows, p.rows - n0);
+    const int per_row = (int)(min(p.split_bytes, p.row_bytes - k0) / 16);
+    const int chunks = rows * per_row;
+    const uint8_t* base = p.w + (size_t)n0 * p.row_bytes + k0;
+    for (int c0 = threadIdx.x; c0 < chunks; c0 += blockDim.x * 8) {
+      uint4 t[8];
+  #pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        const int c = c0 + u * blockDim.x;
+        t[u] =
+            c < chunks
+                ? *(const uint4*)(base + (size_t)(c / per_row) * p.row_bytes +
+                                  (c % per_row) * 16)
+                : make_uint4(0, 0, 0, 0);
+      }
+      // Keep the loads: their only purpose is to fill L2.
+  #pragma unroll
+      for (int u = 0; u < 8; ++u)
+        asm volatile("" ::"v"(t[u].x), "v"(t[u].y), "v"(t[u].z), "v"(t[u].w));
+    }
+  }
+}
+
 __device__ __forceinline__ float bf2f(uint32_t b16) {
   return __uint_as_float(b16 << 16);
 }
@@ -1416,79 +1456,114 @@ __device__ __forceinline__ void mb_finalize(const FinalizeArgs& a) {
   R::commit(c, w, st);
 }
 
+// PF: the launch carries L2 prefetch blocks after its own `n` blocks. Without
+// them the row blocks start at once, with no branch on a kernel argument.
+template <bool PF, class Args>
+__device__ __forceinline__ bool prefetch_block(const Args& a, int n) {
+  if constexpr (PF) {
+    if ((int)blockIdx.x >= n) {
+      l2_prefetch(a.pf, (int)blockIdx.x - n);
+      return true;
+    }
+  }
+  return false;
+}
+
 #endif  // defined(__gfx950__)
 
-template <int NR, bool READ_ALL, bool I8 = false>
+template <int NR, bool READ_ALL, bool PF, bool I8 = false>
 __global__ void __launch_bounds__(FIN_NT) finalize_kernel(FinalizeArgs a) {
 #if defined(__gfx950__)
+  if (prefetch_block<PF>(a, a.comm.rows)) return;
   finalize_row<NR, READ_ALL, I8>(a);
 #else
   __builtin_trap();
 #endif
 }
 
-template <int NR, bool I8 = false>
+template <int NR, bool PF, bool I8 = false>
 __global__ void __launch_bounds__(BND_NT) boundary_kernel(BoundaryArgs a) {
 #if defined(__gfx950__)
+  if (prefetch_block<PF>(a, a.comm.rows)) return;
   boundary_row<NR, I8>(a);
 #else
   __builtin_trap();
 #endif
 }
 
-template <int NR>
+template <int NR, bool PF>
 __global__ void __launch_bounds__(BND_NT) mb_boundary_kernel(BoundaryArgs a) {
 #if defined(__gfx950__)
+  if (prefetch_block<PF>(a, 3 * a.comm.rows)) return;
   mb_boundary<NR>(a);
 #else
   __builtin_trap();
 #endif
 }
 
-template <int NR, bool READ_ALL>
+template <int NR, bool READ_ALL, bool PF>
 __global__ void __launch_bounds__(FIN_NT) mb_finalize_kernel(FinalizeArgs a) {
 #if defined(__gfx950__)
+  if (prefetch_block<PF>(a, 3 * a.comm.rows)) return;
   mb_finalize<NR, READ_ALL>(a);
 #else
   __builtin_trap();
 #endif
 }
 
-template <int NR>
-void launch_finalize(const FinalizeArgs& a, bool read_all,
-                     cudaStream_t stream) {
-  const int m = a.comm.rows;
+// PF: with the a.pf.blocks prefetch blocks appended (see L2Prefetch).
+template <int NR, bool PF>
+void launch_finalize_pf(const FinalizeArgs& a, bool read_all,
+                        cudaStream_t stream) {
+  const int m = a.comm.rows, pf = PF ? a.pf.blocks : 0;
   if (a.comm.mode == MULTI_BLOCK) {
     if (read_all)
-      mb_finalize_kernel<NR, true><<<3 * m, FIN_NT, 0, stream>>>(a);
+      mb_finalize_kernel<NR, true, PF><<<3 * m + pf, FIN_NT, 0, stream>>>(a);
     else
-      mb_finalize_kernel<NR, false><<<3 * m, FIN_NT, 0, stream>>>(a);
+      mb_finalize_kernel<NR, false, PF><<<3 * m + pf, FIN_NT, 0, stream>>>(a);
   } else if (a.comm.mode == TWO_HOP_INT8) {
     FinalizeArgs b = a;
     b.comm.mode = TWO_HOP;
     if (read_all)
-      finalize_kernel<NR, true, true><<<m, FIN_NT, 0, stream>>>(b);
+      finalize_kernel<NR, true, PF, true><<<m + pf, FIN_NT, 0, stream>>>(b);
     else
-      finalize_kernel<NR, false, true><<<m, FIN_NT, 0, stream>>>(b);
+      finalize_kernel<NR, false, PF, true><<<m + pf, FIN_NT, 0, stream>>>(b);
   } else if (read_all) {
-    finalize_kernel<NR, true><<<m, FIN_NT, 0, stream>>>(a);
+    finalize_kernel<NR, true, PF><<<m + pf, FIN_NT, 0, stream>>>(a);
   } else {
-    finalize_kernel<NR, false><<<m, FIN_NT, 0, stream>>>(a);
+    finalize_kernel<NR, false, PF><<<m + pf, FIN_NT, 0, stream>>>(a);
+  }
+}
+
+template <int NR>
+void launch_finalize(const FinalizeArgs& a, bool read_all,
+                     cudaStream_t stream) {
+  if (a.pf.blocks > 0)
+    launch_finalize_pf<NR, true>(a, read_all, stream);
+  else
+    launch_finalize_pf<NR, false>(a, read_all, stream);
+}
+
+template <int NR, bool PF>
+void launch_boundary_pf(const BoundaryArgs& a, cudaStream_t stream) {
+  const int m = a.comm.rows, pf = PF ? a.pf.blocks : 0;
+  if (a.comm.mode == MULTI_BLOCK) {
+    mb_boundary_kernel<NR, PF><<<3 * m + pf, BND_NT, 0, stream>>>(a);
+  } else if (a.comm.mode == TWO_HOP_INT8) {
+    BoundaryArgs b = a;
+    b.comm.mode = TWO_HOP;
+    boundary_kernel<NR, PF, true><<<m + pf, BND_NT, 0, stream>>>(b);
+  } else {
+    boundary_kernel<NR, PF><<<m + pf, BND_NT, 0, stream>>>(a);
   }
 }
 
 template <int NR>
 void launch_boundary(const BoundaryArgs& a, cudaStream_t stream) {
-  const int m = a.comm.rows;
-  if (a.comm.mode == MULTI_BLOCK) {
-    mb_boundary_kernel<NR><<<3 * m, BND_NT, 0, stream>>>(a);
-  } else if (a.comm.mode == TWO_HOP_INT8) {
-    BoundaryArgs b = a;
-    b.comm.mode = TWO_HOP;
-    boundary_kernel<NR, true><<<m, BND_NT, 0, stream>>>(b);
-  } else {
-    boundary_kernel<NR><<<m, BND_NT, 0, stream>>>(a);
-  }
+  if (a.pf.blocks > 0)
+    launch_boundary_pf<NR, true>(a, stream);
+  else
+    launch_boundary_pf<NR, false>(a, stream);
 }
 
 }  // namespace vllm::muse_far

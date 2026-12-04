@@ -142,3 +142,18 @@ def gemm(
         list(cfg),
     )
     return out
+
+
+def prefetch_tiles(
+    weight: torch.Tensor, m: int
+) -> tuple[int, int, int, int, int] | None:
+    """How the GEMM of `m` rows reads `weight`, for the fused all-reduce's L2
+    prefetch: `(tile_rows, splits, n_tiles, workgroups, xcd_major)` (see
+    `L2Prefetch` in csrc/muse_spark/fused_allreduce_rocm.h); None: the skinny
+    GEMM does not run it."""
+    cfg = config(weight, m)
+    if cfg is None:
+        return None
+    n, k = weight.shape
+    splits, n_tiles = k // cfg.kt, n // cfg.nt
+    return cfg.nt, splits, n_tiles, splits * n_tiles, 1

@@ -46,6 +46,31 @@ struct Comm {
   int32_t mode;
 };
 
+// L2 prefetch of the weight of the GEMM that runs after the all-reduce, by
+// blocks appended after the all-reduce's own blocks: while the rows wait on
+// their peers, HBM is idle. The GEMM is a grid of `workgroups` workgroups that
+// the hardware assigns to the XCDs round robin (workgroup g on XCD g % 8);
+// workgroup g reads the weight rows [n * tile_rows, +tile_rows) and the bytes
+// [k * split_bytes, +split_bytes) of each, with k = g % splits and
+// n = (g / splits) % n_tiles, or with xcd_major (the splits of a tile on one
+// XCD) k = (g / 8) % splits and n = (g / 8 / splits) * 8 + g % 8. Each
+// prefetch block reads the tiles of the GEMM workgroups of its own XCD, so
+// they sit in that XCD's L2 when the GEMM runs.
+struct L2Prefetch {
+  const uint8_t* w;    // [rows, row_bytes] weight; null: no prefetch
+  uint32_t row_bytes;  // a multiple of 16
+  int32_t rows;
+  int32_t tile_rows;
+  uint32_t split_bytes;  // a multiple of 16
+  int32_t splits;
+  int32_t n_tiles;
+  int32_t workgroups;
+  int32_t xcd_major;
+  int32_t blocks;  // prefetch blocks, a multiple of 8
+  int32_t delay;   // realtime ticks (10 ns) to wait first, so that the
+                   // all-reduce's own loads are issued ahead of the prefetch
+};
+
 struct FinalizeArgs {
   const uint16_t* y;      // [M * 8, 4096] bf16 per-route expert rows
   const uint16_t* gamma;  // [4096] bf16 post-expert norm weight
@@ -58,6 +83,7 @@ struct FinalizeArgs {
   float eps;
   float gain;
   Comm comm;
+  L2Prefetch pf;
 };
 
 struct BoundaryArgs {
@@ -78,6 +104,7 @@ struct BoundaryArgs {
   int32_t post_input_scale;
   int32_t pre_input_scale;
   Comm comm;
+  L2Prefetch pf;
 };
 
 template <int NR>
