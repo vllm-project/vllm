@@ -38,6 +38,10 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
     union_columns,
     union_group,
 )
+from vllm.models.nemotron_shortcut.nvidia.sdsa.sdsa_cache import (
+    SdsaCoreSpec,
+    SdsaIndexerSpec,
+)
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import (
@@ -54,6 +58,9 @@ from vllm.v1.attention.backend import (
     AttentionType,
     CommonAttentionMetadata,
     MultipleOf,
+)
+from vllm.v1.attention.backends.mla.compressor_utils import (
+    get_compressed_slot_mapping,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import (
@@ -93,15 +100,22 @@ class SdsaIndexerBackend(AttentionBackend):
     def supports_device_cpu_query_lens_mismatch(cls) -> bool:
         return False
 
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        return SdsaIndexerSpec.from_spec(spec)
+
 
 @dataclass
 class SdsaPagesMetadata(AttentionMetadata):
-    """A step's token count and each request's pages, shared by the indexer
-    cache and the core: they locate the indexer's keys and map its selected
-    keys to core cache slots."""
+    """A step's token count, each request's pages, shared by the indexer cache
+    and the core (they locate the indexer's keys and map its selected keys to
+    core cache slots), and the slots of this cache to write the step's tokens
+    at (-1: none), in its kernel pages of PAGE tokens: its builder derives them
+    from its block table (`kernel_page_slots`)."""
 
     num_actual_tokens: int
     block_table: torch.Tensor
+    slot_mapping: torch.Tensor
 
 
 class SdsaPagesMetadataBuilder(AttentionMetadataBuilder[SdsaPagesMetadata]):
@@ -117,6 +131,56 @@ class SdsaPagesMetadataBuilder(AttentionMetadataBuilder[SdsaPagesMetadata]):
         device: torch.device,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        # The step's slots, which CUDA graphs read: persistent buffers.
+        tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        self.slots = torch.full((tokens,), -1, dtype=torch.int64, device=device)
+        self.written = torch.zeros_like(self.slots)
+        # Decode context parallelism (sdsa/dcp.py), when this group's caches
+        # are sharded over the DCP ranks: a rank holds the positions p with
+        # p // I % W == rank (I the interleave), at local position
+        # p // (I W) * I + p % I.
+        parallel_config = vllm_config.parallel_config
+        self.dcp_world, self.dcp_rank = get_dcp_world_size_and_rank(
+            parallel_config.decode_context_parallel_size > 1
+            and kv_cache_spec.dcp_sharded
+        )
+        self.dcp_interleave = parallel_config.cp_kv_cache_interleave_size
+        self.tokens = torch.arange(tokens, device=device)
+
+    def kernel_page_slots(self, common: CommonAttentionMetadata) -> torch.Tensor:
+        """The step's tokens' slots in this cache's kernel pages: vLLM computes
+        none for a self-addressed cache, and `block_table_tensor` holds the
+        cache's kernel pages. As vLLM's own slots, -1 for the padding and for
+        a token without a position (a padded request's), whose slot would be
+        another page's; under DCP, also for the positions other ranks hold."""
+        num_tokens = len(common.slot_mapping)
+        written = self.written[:num_tokens]
+        if not common.num_reqs:
+            written.fill_(-1)
+        else:
+            # Each token's position, from its request's length and query.
+            tokens = self.tokens[:num_tokens]
+            starts = common.query_start_loc[: common.num_reqs + 1].long()
+            request = torch.searchsorted(starts[1:], tokens, right=True)
+            request.clamp_(max=common.num_reqs - 1)
+            position = common.seq_lens[request] - starts[request + 1] + tokens
+            keep = (position >= 0) & (tokens < common.num_actual_tokens)
+            if self.dcp_world > 1:
+                owner = position // self.dcp_interleave % self.dcp_world
+                keep &= owner == self.dcp_rank
+            written.copy_(keep).sub_(1)  # 0 written, else -1
+        return get_compressed_slot_mapping(
+            num_tokens,
+            self.written,
+            common.query_start_loc,
+            common.seq_lens,
+            common.block_table_tensor,
+            self.kv_cache_spec.block_size,
+            compress_ratio=1,
+            out=self.slots,
+            dcp_world_size=self.dcp_world,
+            cp_interleave=self.dcp_interleave,
+        )
 
     def build(
         self,
@@ -127,6 +191,7 @@ class SdsaPagesMetadataBuilder(AttentionMetadataBuilder[SdsaPagesMetadata]):
         return SdsaPagesMetadata(
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
             block_table=common_attn_metadata.block_table_tensor,
+            slot_mapping=self.kernel_page_slots(common_attn_metadata),
         )
 
 
@@ -201,12 +266,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         # this builder's layers, hold it.
         context = config.compilation_config.static_forward_context
         self.sdsa_config = context[self.layer_names[0]].sdsa_config
-        # Decode context parallelism (sdsa/dcp.py), when this group's caches
-        # are sharded over the DCP ranks.
-        self.dcp_world, self.dcp_rank = get_dcp_world_size_and_rank(
-            config.parallel_config.decode_context_parallel_size > 1
-            and self.kv_cache_spec.dcp_sharded
-        )
+        # Decode context parallelism (sdsa/dcp.py): see SdsaPagesMetadataBuilder.
         if self.dcp_world > 1:
             if self.sdsa_config.fused("decode") is not False:
                 raise NotImplementedError(
@@ -317,6 +377,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         return SdsaIndexerMetadata(
             num_actual_tokens=common.num_actual_tokens,
             block_table=table,
+            slot_mapping=self.kernel_page_slots(common),
             num_decodes=num_decodes,
             decode_rows=rows,
             query_slots=(
@@ -453,6 +514,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         return SdsaIndexerMetadata(
             num_actual_tokens=common.num_actual_tokens,
             block_table=common.block_table_tensor[:num_reqs],
+            slot_mapping=self.kernel_page_slots(common),
             num_decodes=groups,
             decode_rows=rows,
             query_slots=query_slots,
@@ -483,6 +545,7 @@ class SdsaAttentionBackend(AttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        spec = SdsaCoreSpec.from_spec(spec)
         # NVFP4: 2 x 144 B per token; the core reads each kernel page as the K
         # of its tokens, then their V, each its values, then their block scales.
         if spec.state_content_bytes is not None or not spec.kv_quant_mode.is_nvfp4:
@@ -491,7 +554,8 @@ class SdsaAttentionBackend(AttentionBackend):
             spec, state_content_bytes=2 * nvfp4_kv_cache_full_dim(spec.head_size)
         )
 
-    # Attention caches the K/V first, with SdsaAttentionImpl.do_kv_cache_update.
+    # Attention caches the K/V first, with SdsaAttentionImpl.do_kv_cache_update,
+    # at SdsaPagesMetadata.slot_mapping.
     forward_includes_kv_cache_update: bool = False
 
     @staticmethod
@@ -805,6 +869,16 @@ class SdsaAttentionImpl(AttentionImpl):
             key_cache, value_cache = kv_cache.transpose(1, 2).split(
                 self.head_size, dim=-1
             )
+        # The core's own slots, in its kernel pages: vLLM's slot mapping holds
+        # none for a self-addressed cache (SdsaCoreSpec).
+        metadata = get_forward_context().attn_metadata
+        if isinstance(metadata, list):  # speculative decoding: [0] the target's
+            metadata = metadata[0]
+        own = metadata.get(layer.layer_name) if isinstance(metadata, dict) else None
+        if own is None:
+            return  # no step to write, e.g. a profiling run
+        assert isinstance(own, SdsaPagesMetadata)
+        slot_mapping = own.slot_mapping[: len(slot_mapping)]
         ops.reshape_and_cache_flash(
             key,
             value,
