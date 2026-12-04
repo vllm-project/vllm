@@ -730,6 +730,30 @@ def test_aiter_mxfp4_asm_layout_follows_aiter_tuned_configs(
 # RDNA4 FP8 activations / MXFP4 weights -----------------------------
 
 
+@pytest.mark.skipif(not on_rdna4(), reason="requires ROCm RDNA4")
+def test_rdna4_flydsl_auto_stores_fp8_activation_key(monkeypatch):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.kernels.linear import (
+        Rdna4Mxfp4LinearKernel,
+        init_mxfp4_linear_kernel,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8DynamicTokenSym,
+        kMxfp4Dynamic,
+    )
+
+    supported, reason = Rdna4Mxfp4LinearKernel.is_supported()
+    if not supported:
+        pytest.skip(reason or "requires FlyDSL MXFP4 support")
+
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "0")
+    with set_current_vllm_config(VllmConfig()):
+        kernel = init_mxfp4_linear_kernel(kMxfp4Dynamic)
+
+    assert isinstance(kernel, Rdna4Mxfp4LinearKernel)
+    assert kernel.config.activation_quant_key == kFp8DynamicTokenSym
+
+
 def _make_static_fp8_mxfp4_layer(packed, scales, backend):
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.quantization.quark.schemes.quark_w4a8_mxfp4_fp8 import (  # noqa: E501

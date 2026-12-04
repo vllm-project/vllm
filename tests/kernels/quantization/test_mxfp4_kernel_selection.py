@@ -19,6 +19,7 @@ from vllm.model_executor.kernels.linear import (
     MarlinMxFp4LinearKernel,
     MxFp4LinearKernel,
     MxFp4LinearLayerConfig,
+    Rdna4Mxfp4LinearKernel,
     XPUMxFp4LinearKernel,
     init_mxfp4_linear_kernel,
     register_linear_kernel,
@@ -72,6 +73,34 @@ def test_can_implement_is_abstract():
     """Test that can_implement()/is_supported() are properly defined."""
     assert hasattr(MxFp4LinearKernel, "can_implement")
     assert hasattr(MxFp4LinearKernel, "is_supported")
+
+
+@pytest.mark.parametrize("has_static_input_scale", [False, True])
+def test_flydsl_static_fp8_requires_checkpoint_input_scale(has_static_input_scale):
+    config = MxFp4LinearLayerConfig(
+        activation_quant_key=kFp8StaticTensorSym,
+        has_static_input_scale=has_static_input_scale,
+    )
+    supported, reason = Rdna4Mxfp4LinearKernel.can_implement(config)
+    assert supported == has_static_input_scale
+    if not supported:
+        assert reason is not None and "requires a checkpoint input_scale" in reason
+
+
+@pytest.mark.parametrize("activation_key", [None, kMxfp4Dynamic])
+def test_flydsl_converts_implicit_activation_defaults_only(activation_key):
+    config = MxFp4LinearLayerConfig(activation_quant_key=activation_key)
+    supported, reason = Rdna4Mxfp4LinearKernel.can_implement(config)
+    assert supported, reason
+    assert Rdna4Mxfp4LinearKernel.executed_activation_key(activation_key) == (
+        kFp8DynamicTokenSym
+    )
+
+    explicit_config = MxFp4LinearLayerConfig(
+        activation_quant_key=activation_key, activation_override_is_set=True
+    )
+    supported, _ = Rdna4Mxfp4LinearKernel.can_implement(explicit_config)
+    assert not supported
 
 
 @pytest.mark.parametrize("kernel_cls", _TRUE_W4A4_KERNELS)

@@ -271,13 +271,10 @@ from vllm.model_executor.layers.quantization.utils.humming import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     check_activation_quant_fallback,
-    kFp8DynamicTokenSym,
-    kFp8StaticTensorSym,
     kInt8DynamicTokenAsym,
     kInt8DynamicTokenSym,
     kInt8StaticTensorAsym,
     kInt8StaticTensorSym,
-    kMxfp4Dynamic,
     kMxfp4Static,
     kMxfp8Dynamic,
     kMxfp8Static,
@@ -1211,7 +1208,6 @@ def init_mxfp4_linear_kernel(
     """Select and instantiate the best MXFP4 linear kernel for the
     current platform.
 
-    FlyDSL static FP8 requires a scheme that loads the checkpoint input scale.
     Returns a placeholder for requantization sources, which have no kernel."""
     # TODO: migrate to oracle base method.
     if LinearKernelOracle.maybe_skip_for_requantization_source():
@@ -1236,44 +1232,18 @@ def init_mxfp4_linear_kernel(
         quantization="mxfp4",
     )
 
-    failure_reasons = []
-    for candidate in possible:
-        candidate_activation = activation_quant_key
-        if (
-            candidate is Rdna4Mxfp4LinearKernel
-            and activation_quant_key in (None, kMxfp4Dynamic)
-            and not _user_linear_activation_override_is_set()
-        ):
-            candidate_activation = kFp8DynamicTokenSym
-
-        config = MxFp4LinearLayerConfig(activation_quant_key=candidate_activation)
-        kernel_cls, reasons = _first_usable_kernel(
-            [candidate],
-            config,
-            candidate_activation,
-            _quant_scheme_check(kMxfp4Static, candidate_activation),
-        )
-        failure_reasons.extend(reasons)
-        if kernel_cls is None:
-            continue
-        if (
-            kernel_cls is Rdna4Mxfp4LinearKernel
-            and candidate_activation == kFp8StaticTensorSym
-            and not has_static_input_scale
-        ):
-            failure_reasons.append(
-                "FlyDSL fp8_per_tensor_static activation for an MXFP4 linear layer "
-                "requires a checkpoint input_scale."
-            )
-            continue
-
-        if candidate_activation != activation_quant_key:
-            if reason := check_activation_quant_fallback(
-                kernel_cls.__name__, activation_quant_key, candidate_activation
-            ):
-                failure_reasons.append(reason)
-                continue
-            logger.info_once("Using per-token FP8 activations for RDNA4 MXFP4")
+    config = MxFp4LinearLayerConfig(
+        activation_quant_key=activation_quant_key,
+        has_static_input_scale=has_static_input_scale,
+        activation_override_is_set=_user_linear_activation_override_is_set(),
+    )
+    kernel_cls, failure_reasons = _first_usable_kernel(
+        possible,
+        config,
+        activation_quant_key,
+        _quant_scheme_check(kMxfp4Static, activation_quant_key),
+    )
+    if kernel_cls is not None:
         logger.debug_once("Using %s for MXFP4 GEMM", kernel_cls.__name__)
         return kernel_cls(config)
 

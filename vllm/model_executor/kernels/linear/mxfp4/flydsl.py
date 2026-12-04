@@ -1,17 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib.metadata import PackageNotFoundError, version
 
 import torch
 from packaging.version import Version
 
+from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     get_fp8_min_max,
     kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
+    kMxfp4Dynamic,
     kMxfp4Static,
 )
 from vllm.model_executor.utils import replace_parameter
@@ -20,6 +22,8 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from .base import MxFp4LinearKernel, MxFp4LinearLayerConfig
+
+logger = init_logger(__name__)
 
 
 class _FlydslMxfp4Gemm(VllmJitKernel["_FlydslMxfp4Gemm.CompileKey"]):
@@ -155,6 +159,13 @@ direct_register_custom_op(
 class Rdna4Mxfp4LinearKernel(MxFp4LinearKernel):
     """Lossless MXFP4 weights and FP8 activations on ROCm RDNA4."""
 
+    def __init__(self, config: MxFp4LinearLayerConfig) -> None:
+        super().__init__(config)
+        activation_key = self.executed_activation_key(config.activation_quant_key)
+        if activation_key != config.activation_quant_key:
+            self.config = replace(config, activation_quant_key=activation_key)
+            logger.info_once("Using per-token FP8 activations for RDNA4 MXFP4")
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
@@ -177,14 +188,26 @@ class Rdna4Mxfp4LinearKernel(MxFp4LinearKernel):
     def _supports_quant_scheme(
         cls, weight_key: QuantKey | None, activation_key: QuantKey | None
     ) -> bool:
+        activation_key = cls.executed_activation_key(activation_key)
         return weight_key == kMxfp4Static and activation_key in (
             kFp8StaticTensorSym,
             kFp8DynamicTokenSym,
         )
 
     @classmethod
+    def executed_activation_key(
+        cls, activation_quant_key: QuantKey | None
+    ) -> QuantKey | None:
+        if activation_quant_key in (None, kMxfp4Dynamic):
+            return kFp8DynamicTokenSym
+        return activation_quant_key
+
+    @classmethod
     def can_implement(cls, config: MxFp4LinearLayerConfig) -> tuple[bool, str | None]:
-        if config.activation_quant_key not in (
+        activation_key = config.activation_quant_key
+        if not config.activation_override_is_set:
+            activation_key = cls.executed_activation_key(activation_key)
+        if activation_key not in (
             kFp8StaticTensorSym,
             kFp8DynamicTokenSym,
         ):
@@ -192,6 +215,8 @@ class Rdna4Mxfp4LinearKernel(MxFp4LinearKernel):
                 False,
                 "FlyDSL MXFP4 requires static tensor or dynamic token FP8 activations",
             )
+        if activation_key == kFp8StaticTensorSym and not config.has_static_input_scale:
+            return False, "Static FP8 requires a checkpoint input_scale"
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
