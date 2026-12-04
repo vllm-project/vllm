@@ -312,7 +312,7 @@ cache_file = model._get_cache_dir() / model._get_cache_filename()
 assert not cache_file.exists(), "VLLM_CACHE_ROOT is not empty"
 
 # Cache miss: the model class is inspected in a subprocess and the result is
-# written to VLLM_CACHE_ROOT/modelinfos/<module>-<class>.json.
+# written to VLLM_CACHE_ROOT/modelinfos/<module>-<class>-<platform>.json.
 saved = model.inspect_model_cls()
 assert cache_file.exists(), "model-info cache file was not written"
 assert_clean("after the model-info cache save")
@@ -353,6 +353,40 @@ def test_lazy_modelinfo_cache_roundtrip_stays_light(tmp_path):
         check=True,
         env=env,
     )
+
+
+_SUPPORTS_MULTIMODAL_SCRIPT = """
+from vllm.model_executor.models import registry
+
+model = registry._LazyRegisteredModel(
+    module_name="vllm.models.deepseek_v4",
+    class_name="DeepseekV4ForConditionalGeneration",
+)
+print(model.inspect_model_cls().supports_multimodal)
+"""
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="needs the CUDA/ROCm class"
+)
+def test_lazy_modelinfo_cache_is_per_platform(tmp_path):
+    """`vllm.models.deepseek_v4` exports a text-only stub of its VL class on
+    CPU, so a host on another platform sharing VLLM_CACHE_ROOT must not read
+    the model info the CPU host cached."""
+    env = {**os.environ, "VLLM_CACHE_ROOT": str(tmp_path)}
+
+    def supports_multimodal(**extra_env: str) -> str:
+        result = subprocess.run(
+            [sys.executable, "-c", _SUPPORTS_MULTIMODAL_SCRIPT],
+            check=True,
+            capture_output=True,
+            text=True,
+            env={**env, **extra_env},
+        )
+        return result.stdout.strip().splitlines()[-1]
+
+    assert supports_multimodal(VLLM_TARGET_DEVICE="cpu") == "False"
+    assert supports_multimodal() == "True"
 
 
 def test_weight_utils_atomic_writer_reexport():
