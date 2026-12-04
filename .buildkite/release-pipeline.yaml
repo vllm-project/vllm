@@ -753,6 +753,7 @@ steps:
       - "cpu"
     secrets:
       RELEASE_DOCKERHUB_TOKEN: VLLM_DOCKERHUB_TOKEN
+      HF_REGISTRY_TOKEN: VLLM_HF_REGISTRY_TOKEN
     plugins:
       - docker-login#v3.0.0:
           username: vllm
