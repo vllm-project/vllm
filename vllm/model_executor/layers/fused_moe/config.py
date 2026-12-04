@@ -214,7 +214,9 @@ class FusedMoEQuantDesc:
     """
 
     # TODO: add FusedMoEQuantDesc.key: QuantKey | None and remove
-    # FusedMoEQuantDesc.dtype, shape.
+    # FusedMoEQuantDesc.dtype, shape. `dtype` is a kernel tag, not the key's
+    # storage dtype; `shape` is the key's group shape, except for the W4A16
+    # `row=0` layouts and Humming's schema-derived shapes, which no key spells.
 
     # The quantized type of this parameters.  None means unquantized or
     # already quantized.
