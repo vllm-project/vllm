@@ -67,19 +67,25 @@ fn rank_key(value: f64) -> f64 {
     }
 }
 
-/// Entry indices of a step's top `limit` tokens, best first. Entry 0 is the
-/// step's sampled token, not a candidate, and entries past the top `limit`
-/// only carry requested logprobs. The engine's top-k leaves the order of equal
-/// logprobs unspecified, so ties go to the lower token ID, as greedy sampling's
-/// argmax does: a width-1 search decodes greedily unless more tokens tie for
-/// the top than the top-k holds.
+/// Entry indices of a step's candidates: its top `limit` tokens, best first,
+/// then, like Python, its sampled token (entry 0) unless already among them.
+/// Entries past the top `limit` only carry requested logprobs. The engine's
+/// top-k leaves the order of equal logprobs unspecified, so ties go to the
+/// lower token ID, as greedy sampling's argmax does: a width-1 search decodes
+/// greedily unless more tokens tie for the top than the top-k holds.
 fn ranked_candidates(position: &PositionLogprobs, limit: usize) -> Vec<usize> {
-    let mut ranked = (1..position.entries.len()).take(limit).collect::<Vec<_>>();
+    let entries = &position.entries;
+    let mut ranked = (1..entries.len()).take(limit).collect::<Vec<_>>();
     ranked.sort_by(|&a, &b| {
-        let (a, b) = (&position.entries[a], &position.entries[b]);
+        let (a, b) = (&entries[a], &entries[b]);
         let logprob = |entry: &TokenLogprob| rank_key(f64::from(entry.logprob));
         (logprob(b).total_cmp(&logprob(a))).then(a.token_id.cmp(&b.token_id))
     });
+    if let Some(sampled) = entries.first()
+        && !ranked.iter().any(|&entry| entries[entry].token_id == sampled.token_id)
+    {
+        ranked.push(0);
+    }
     ranked
 }
 
@@ -247,7 +253,7 @@ impl BeamSearch {
     /// rest by cumulative logprob become the live beams.
     fn step(&mut self, positions: &[Option<PositionLogprobs>]) {
         let live = std::mem::take(&mut self.live);
-        let mut candidates = Vec::with_capacity(live.len() * 2 * self.beam_width);
+        let mut candidates = Vec::with_capacity(live.len() * (2 * self.beam_width + 1));
         for (beam_index, (beam, position)) in live.iter().zip(positions).enumerate() {
             let Some(position) = position else {
                 continue;
@@ -447,9 +453,9 @@ pub fn validate_beam_search_request(
 /// the requested number if larger. Python asks for the former only, so it
 /// returns fewer logprobs than requested when `logprobs > 2 * beam_width`.
 ///
-/// Candidates come from the top-k alone, never from the token the step
-/// samples, so the search is deterministic. The temperature is still passed
-/// on: it changes the ranking only when the engine returns processed logprobs.
+/// Like Python, the temperature only picks the step's sampled token, one extra
+/// candidate; it changes the ranking only when the engine returns processed
+/// logprobs.
 fn step_sampling_params(request: &SamplingParams, beam_width: NonZeroU32) -> SamplingParams {
     let candidates = beam_width.get().saturating_mul(2).try_into().unwrap_or(i32::MAX);
     let logprobs = match request.logprobs {
@@ -877,16 +883,29 @@ mod tests {
         );
     }
 
-    /// The step's sampled token is not a candidate, so a temperature above 0
-    /// cannot add a random continuation.
+    /// Like Python, the step's sampled token is a candidate even outside the
+    /// top-k, and one inside it is not counted twice.
     #[test]
-    fn the_sampled_token_is_not_a_candidate() {
-        let mut search = search(1);
-        // Token 3 was sampled, though it is outside the top-k.
-        search.step(&[Some(position(&[(3, -0.05), (1, -0.5), (2, -1.0)]))]);
+    fn the_sampled_token_is_also_a_candidate() {
+        let mut outside = search(2);
+        // Token 3 was sampled outside the top-2; EOS (0) leaves one live slot.
+        outside.step(&[Some(position(&[(3, -3.0), (1, -0.5), (0, -1.0)]))]);
         assert_eq!(
-            summary(&search, &search.live),
-            [(vec![1], "-0.50".to_string())]
+            summary(&outside, &outside.live),
+            [
+                (vec![1], "-0.50".to_string()),
+                (vec![3], "-3.00".to_string())
+            ]
+        );
+
+        let mut inside = search(2);
+        inside.step(&[Some(position(&[(1, -0.5), (1, -0.5), (2, -1.0)]))]);
+        assert_eq!(
+            summary(&inside, &inside.live),
+            [
+                (vec![1], "-0.50".to_string()),
+                (vec![2], "-1.00".to_string())
+            ]
         );
     }
 
