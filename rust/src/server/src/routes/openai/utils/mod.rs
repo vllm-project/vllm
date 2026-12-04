@@ -72,7 +72,6 @@ pub(crate) fn resolve_generation_prompt_truncation(
 pub(crate) fn validate_beam_search(
     use_beam_search: bool,
     length_penalty: Option<f64>,
-    logprob_token_ids: Option<&[u32]>,
     unsupported_params: &[(&'static str, bool)],
 ) -> Result<(), ApiError> {
     if !use_beam_search {
@@ -84,12 +83,6 @@ pub(crate) fn validate_beam_search(
             );
         }
         return Ok(());
-    }
-    if logprob_token_ids.is_some_and(|ids| !ids.is_empty()) {
-        bail_invalid_request!(
-            param = "logprob_token_ids",
-            "`logprob_token_ids` is not supported with beam search."
-        );
     }
     // Checked here, since they reach the text crate under other names:
     // `vllm_xargs` for the transfer params, `structured_outputs` for

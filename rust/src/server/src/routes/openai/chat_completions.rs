@@ -14,7 +14,7 @@ use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use futures::{StreamExt as _, TryStreamExt as _, future};
+use futures::{StreamExt as _, future};
 use serde_json::Value;
 use thiserror_ext::AsReport as _;
 use tracing::{debug, error, info};
@@ -98,24 +98,22 @@ pub async fn chat_completions(
     );
 
     let created = unix_timestamp();
-    let api_server_options = state.api_server_options;
+    let api_server_options = ApiServerOptions {
+        // A search spans many engine requests; Python reports no metrics either.
+        enable_per_request_metrics: state.api_server_options.enable_per_request_metrics
+            && prepared.beam_search.is_none(),
+        ..state.api_server_options
+    };
     // Like Python, report reasoning-token details only when a reasoning parser
     // is configured to count them.
     let count_reasoning_tokens = state.chat.reasoning_parser_name().is_some();
-    let beam_search = prepared.beam_search;
-    let chat_streams = match beam_search {
+    let chat_streams = match prepared.beam_search {
         // The search finishes before the response starts, so a stream sends
         // each beam whole, as Python's does.
-        Some(params) => {
-            let beams = (state.chat.beam_search(prepared.chat_request, params))
-                .instrument(request_span.clone())
-                .await
-                .map_err(|error| chat_request_error("failed to run beam search", error))?;
-            if beams.is_empty() {
-                bail_server_error!("beam search returned no beams");
-            }
-            beams
-        }
+        Some(params) => (state.chat.beam_search(prepared.chat_request, params))
+            .instrument(request_span.clone())
+            .await
+            .map_err(|error| chat_request_error("failed to run beam search", error))?,
         None => state
             .chat
             .chat_n(prepared.chat_request, prepared.n)
@@ -142,14 +140,8 @@ pub async fn chat_completions(
                 )
             })
             .collect();
-        // A search spans many engine requests; Python reports no metrics either.
-        let chunks = merge_choice_chunk_streams(chunk_streams).map_ok(move |mut chunk| {
-            if beam_search.is_some() {
-                chunk.clear_metrics();
-            }
-            chunk
-        });
-        let sse_stream = openai_sse_stream(chunks).instrument(request_span);
+        let sse_stream =
+            openai_sse_stream(merge_choice_chunk_streams(chunk_streams)).instrument(request_span);
 
         Ok(sse_response(
             sse_stream,
@@ -170,11 +162,7 @@ pub async fn chat_completions(
         }))
         .instrument(request_span.clone())
         .await?;
-        let mut merged = merge_choice_responses(responses);
-        if beam_search.is_some() {
-            merged.metrics = None;
-        }
-        Ok(Json(merged).into_response())
+        Ok(Json(merge_choice_responses(responses)).into_response())
     }
 }
 

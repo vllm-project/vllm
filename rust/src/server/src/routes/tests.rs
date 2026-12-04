@@ -17038,51 +17038,11 @@ async fn request_validation_reports_canonical_param_across_routes() {
 
 mod beam_search {
     use tokio::sync::mpsc;
-    use vllm_text::SamplingHints;
 
     use super::*;
 
     /// A visible byte, so a leaked EOS shows up in the text.
     const EOS: u32 = b'.' as u32;
-
-    /// [`FakeChatBackend`] with an EOS token.
-    #[derive(Debug)]
-    struct BeamTestBackend(FakeChatBackend);
-
-    impl TextBackend for BeamTestBackend {
-        fn tokenizer(&self) -> DynTokenizer {
-            self.0.tokenizer()
-        }
-
-        fn model_id(&self) -> &str {
-            self.0.model_id()
-        }
-
-        fn sampling_hints(&self) -> vllm_text::Result<SamplingHints> {
-            Ok(SamplingHints {
-                primary_eos_token_id: Some(EOS),
-                ..SamplingHints::default()
-            })
-        }
-    }
-
-    impl ChatBackend for BeamTestBackend {
-        fn chat_renderer(&self) -> DynChatRenderer {
-            self.0.chat_renderer()
-        }
-
-        fn multimodal_model_info(&self) -> Option<&vllm_chat::multimodal::MultimodalModelInfo> {
-            self.0.multimodal_model_info()
-        }
-
-        fn new_chat_output_processor(
-            &self,
-            request: &mut ChatRequest,
-            options: NewChatOutputProcessorOptions,
-        ) -> vllm_chat::Result<DynChatOutputProcessor> {
-            self.0.new_chat_output_processor(request, options)
-        }
-    }
 
     /// The engine's answer to one single-token beam-search step.
     enum Step {
@@ -17096,6 +17056,14 @@ mod beam_search {
     enum EngineEvent {
         Add(Box<EngineCoreRequest>),
         Abort(Vec<String>),
+    }
+
+    /// Answers the first step, then never the second.
+    fn hang_after_first_step(generated: &str) -> Step {
+        match generated {
+            "" => two_step_script(generated),
+            _ => Step::Hang,
+        }
     }
 
     /// Greedy decoding takes "a" then "x"; beam search keeps "b".
@@ -17135,7 +17103,7 @@ mod beam_search {
     }
 
     async fn beam_test_app_with_backend(
-        backend: FakeChatBackend,
+        mut backend: FakeChatBackend,
         mm_processor_cache: Option<Arc<vllm_chat::multimodal::MmProcessorCache>>,
         script: fn(&str) -> Step,
     ) -> (
@@ -17207,9 +17175,9 @@ mod beam_search {
         )
         .await
         .expect("connect client");
-        let chat =
-            ChatLlm::from_shared_backend(test_llm(client), Arc::new(BeamTestBackend(backend)))
-                .with_mm_processor_cache(mm_processor_cache);
+        backend.sampling_hints.primary_eos_token_id = Some(EOS);
+        let chat = ChatLlm::from_shared_backend(test_llm(client), Arc::new(backend))
+            .with_mm_processor_cache(mm_processor_cache);
         // Dev mode serves `/abort_requests`.
         let app = build_router_with_gates(
             Arc::new(
@@ -17641,13 +17609,7 @@ mod beam_search {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn dropped_beam_search_aborts_in_flight_steps() {
-        fn script(generated: &str) -> Step {
-            match generated {
-                "" => two_step_script(generated),
-                _ => Step::Hang,
-            }
-        }
-        let (app, engine_task, mut events) = beam_test_app(script).await;
+        let (app, engine_task, mut events) = beam_test_app(hang_after_first_step).await;
         // The router outlives the request, as in a server.
         let mut request_app = app.clone();
         let request = tokio::spawn(async move {
@@ -17693,13 +17655,7 @@ mod beam_search {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn abort_by_request_id_cancels_in_flight_beam_steps() {
-        fn script(generated: &str) -> Step {
-            match generated {
-                "" => two_step_script(generated),
-                _ => Step::Hang,
-            }
-        }
-        let (app, engine_task, mut events) = beam_test_app(script).await;
+        let (app, engine_task, mut events) = beam_test_app(hang_after_first_step).await;
         let mut request_app = app.clone();
         let request = tokio::spawn(async move {
             post_json(

@@ -249,9 +249,6 @@ async fn beam_search_completion(
                 let (_, beams) = (state.chat.text().beam_search(text_request, params))
                     .await
                     .map_err(|error| text_request_error("failed to run beam search", error))?;
-                if beams.is_empty() {
-                    bail_server_error!("beam search returned no beams");
-                }
                 let tokenizer = state.chat.text().tokenizer();
                 future::try_join_all(beams.into_iter().map(|beam| {
                     collect_completion(
@@ -262,7 +259,12 @@ async fn beam_search_completion(
                         response_model.clone(),
                         created,
                         state.system_fingerprint.clone(),
-                        state.api_server_options,
+                        // A search spans many engine requests; Python reports
+                        // no metrics either.
+                        ApiServerOptions {
+                            enable_per_request_metrics: false,
+                            ..state.api_server_options
+                        },
                         options.clone(),
                     )
                 }))
@@ -271,10 +273,7 @@ async fn beam_search_completion(
         },
     ))
     .await?;
-    let mut merged = merge_batch_choice_responses(responses);
-    // A search spans many engine requests; Python reports no metrics either.
-    merged.metrics = None;
-    Ok(merged)
+    Ok(merge_batch_choice_responses(responses))
 }
 
 async fn collect_completion(

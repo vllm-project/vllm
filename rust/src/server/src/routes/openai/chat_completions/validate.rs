@@ -53,7 +53,6 @@ fn reject_unsupported_fields(request: &ChatCompletionRequest) -> Result<(), ApiE
     validate_beam_search(
         request.use_beam_search,
         request.length_penalty,
-        request.logprob_token_ids.as_deref(),
         &[
             ("kv_transfer_params", request.kv_transfer_params.is_some()),
             ("ec_transfer_params", request.ec_transfer_params.is_some()),
