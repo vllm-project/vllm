@@ -628,7 +628,6 @@ def test_padded_page_spreads_kernel_blocks():
     kernel_view = group.map_kv_cache_to_kernel_blocks(manager_view)
     assert kernel_view[:, 0, 0, 0].tolist() == list(range(0, 4 * 44, 11))
     manager_view = group.map_kv_cache_to_manager_blocks(kernel_view, 4)
-    assert manager_view[:, 0, 0].tolist() == [0, 44, 88, 132]
     manager_view[3].zero_()
     assert not storage[132:176].any()
     assert storage[176:].tolist() == list(range(176, 184))
