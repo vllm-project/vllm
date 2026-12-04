@@ -27,6 +27,7 @@ from tests.v1.core.utils import (
     new_mla_spec,
     sliding_window_layer,
 )
+from tests.v1.kv_connector.unit.utils import create_scheduler
 from vllm.config import (
     CacheConfig,
     KVTransferConfig,
@@ -78,6 +79,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     HiSparseHotManager,
     HiSparseResidentManager,
@@ -1795,6 +1797,64 @@ def test_pipeline_stages_resolve_a_layout_every_stage_supports(monkeypatch):
     config.cache_config.kv_cache_layout = None
     with pytest.raises(ValueError, match="No KV cache layout satisfies"):
         resolve_kv_cache_layout(config, [["LBHNC"], ["LBNHC"]])
+
+
+def test_dflash_replay_reuses_cached_pages_between_gaps():
+    block_size = 16
+    prompt = list(range(257))
+    spec = new_kv_cache_spec(block_size=block_size)
+    config = KVCacheConfig(
+        num_blocks=128,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["main"], spec),
+            new_kv_cache_group(
+                ["draft"],
+                DFlashSlidingWindowManager.layer_config(spec, sliding_window=128),
+            ),
+        ],
+    )
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(model="facebook/opt-125m", max_model_len=512),
+        cache_config=CacheConfig(block_size=block_size, enable_prefix_caching=True),
+        scheduler_config=SchedulerConfig(
+            max_model_len=512,
+            max_num_batched_tokens=512,
+            async_scheduling=False,
+            max_num_seqs=4,
+            is_encoder_decoder=False,
+        ),
+    )
+    # Exercise the scheduling policy without initializing a GPU drafter.
+    spec_config = SpeculativeConfig(model="ngram", num_speculative_tokens=3)
+    spec_config.method = "dflash"
+    vllm_config.speculative_config = spec_config
+    scheduler = create_scheduler(vllm_config, num_blocks=128, kv_cache_config=config)
+    cache = scheduler.kv_cache_manager
+    warm = make_request("warm", prompt, block_size=block_size, hash_fn=sha256)
+    assert cache.allocate_slots(warm, len(prompt)) is not None
+    _, draft = cache.get_block_ids(warm.request_id)
+    cache.free(warm)
+    request = make_request("replay", prompt, block_size=block_size, hash_fn=sha256)
+    missing = {8, 11}
+    cache.evict_blocks({draft[i] for i in missing})
+    scheduler.add_request(request)
+    step = scheduler.schedule()
+    assert step.scheduled_new_reqs[0].num_computed_tokens == 128
+    assert step.num_scheduled_tokens[request.request_id] == 129
+    reused = sorted(set(range(8, 16)) - missing)
+    assert step.reused_draft_spans == {
+        request.request_id: tuple(
+            (i * block_size, (i + 1) * block_size) for i in reused
+        )
+    }
+    main_hit = 256
+    _, replay_draft = cache.get_block_ids(request.request_id)
+    assert [replay_draft[i] for i in reused] == [draft[i] for i in reused]
+    assert all(replay_draft[i] != draft[i] for i in missing)
+    cache.free(request)
+    _, hit_after_replay, _ = cache.get_computed_blocks(request)
+    assert hit_after_replay == main_hit
 
 
 @pytest.mark.parametrize("use_mla", [False, True])

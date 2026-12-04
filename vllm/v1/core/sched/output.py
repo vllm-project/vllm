@@ -341,6 +341,8 @@ class SchedulerOutput:
     # when the step schedules no tokens but frees encoder cache entries.
     encoder_cache_events: "list[ECCacheEvent] | None" = None
     encoder_cache_epoch: int = 0
+    # Absolute token spans of resident Draft pages adopted in this step.
+    reused_draft_spans: dict[str, tuple[tuple[int, int], ...]] | None = None
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

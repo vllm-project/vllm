@@ -4,7 +4,9 @@
 from contextlib import nullcontext
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
+import torch
 
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
@@ -98,3 +100,30 @@ def test_dummy_run_keeps_already_fitting_parallel_draft_batch():
 def test_dummy_run_keeps_default_speculator_batch():
     scheduler_output = _run_dummy_batch(_DefaultSpeculator())
     assert len(scheduler_output.num_scheduled_tokens) == 512
+
+
+def test_sparse_context_projection_keeps_hidden_positions_and_slots_aligned():
+    projected = []
+
+    def store_context(hidden_states, positions, slots):
+        projected.append((hidden_states.tolist(), positions.tolist(), slots.tolist()))
+
+    speculator = DFlashSpeculator.__new__(DFlashSpeculator)
+    speculator.device = torch.device("cpu")
+    speculator.draft_kv_cache_group_ids = [1]
+    speculator.context_positions = torch.tensor([8, 9, 10, 11, 12, 13, 0, 1])
+    speculator._context_slot_mappings = torch.arange(20, 28).reshape(1, -1)
+    speculator.model = SimpleNamespace(precompute_and_store_context_kv=store_context)
+    batch = SimpleNamespace(
+        num_tokens=8,
+        req_ids=["replay", "other"],
+        query_start_loc_np=np.array([0, 6, 8]),
+        num_computed_tokens_np=np.array([8, 0]),
+        reused_draft_spans={"replay": ((9, 10), (11, 13))},
+    )
+
+    speculator._project_new_context_rows(batch, torch.arange(8).reshape(-1, 1), None)
+
+    assert projected == [
+        ([[0], [2], [5], [6], [7]], [8, 10, 13, 0, 1], [20, 22, 25, 26, 27])
+    ]

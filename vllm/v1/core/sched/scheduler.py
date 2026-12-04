@@ -398,6 +398,18 @@ class Scheduler(SchedulerInterface):
                 self.cache_config.enable_mamba_shared_prefix_checkpoint
             ),
         )
+        self.reuse_local_draft_pages = (
+            speculative_config is not None
+            and speculative_config.method in ("dflash", "dspark")
+            and self.connector is None
+            and not vllm_config.aux_output_config.enabled
+            and not self.prefix_replay_tokens
+            and self.parallel_config.pipeline_parallel_size == 1
+            and self.parallel_config.data_parallel_size == 1
+            and self.parallel_config.prefill_context_parallel_size == 1
+            and self.dcp_world_size == 1
+            and self.kv_cache_manager.supports_local_draft_page_reuse
+        )
         # Mamba managers already account for their speculative state blocks.
         num_spec_decode_tokens = (
             1 + self.num_spec_tokens + self.num_lookahead_tokens
@@ -770,6 +782,7 @@ class Scheduler(SchedulerInterface):
         encoder_compute_budget = self.max_num_encoder_input_tokens
         # Spec decode-related.
         scheduled_spec_decode_tokens: dict[str, list[int]] = {}
+        reused_draft_spans: dict[str, tuple[tuple[int, int], ...]] = {}
         # Whether a request scheduled this step can use the drafts proposed after
         # it. Stays set if that request is preempted later in the step.
         drafts_needed = not self.can_skip_drafts
@@ -1514,6 +1527,18 @@ class Scheduler(SchedulerInterface):
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
                 num_tokens_past_hit = max(num_new_tokens - num_replay_tokens, 0)
+                draft_replay_end = request.shared_prefix_boundary
+                reuse_draft = (
+                    self.reuse_local_draft_pages
+                    and did_prefix_cache_lookup
+                    and request.status == RequestStatus.WAITING
+                    and not request.resumable
+                    and not request.has_encoder_inputs
+                    and num_new_local_computed_tokens < draft_replay_end
+                    and num_new_local_computed_tokens % self.block_size == 0
+                    and draft_replay_end % self.block_size == 0
+                    and num_computed_tokens + num_new_tokens == request.num_tokens
+                )
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     num_tokens_past_hit,
@@ -1521,7 +1546,7 @@ class Scheduler(SchedulerInterface):
                     new_computed_blocks=new_computed_blocks,
                     num_lookahead_tokens=effective_lookahead_tokens,
                     num_external_computed_tokens=num_external_computed_tokens,
-                    delay_cache_blocks=load_kv_async,
+                    delay_cache_blocks=load_kv_async or reuse_draft,
                     skip_zeroing_group_ids=(
                         self.connector.get_loaded_kv_cache_group_ids(request)
                         if load_kv_async and self.connector is not None
@@ -1542,10 +1567,15 @@ class Scheduler(SchedulerInterface):
                         self.encoder_cache_manager.free(request)
                     break
 
+                if reuse_draft:
+                    spans = self.kv_cache_manager.reuse_local_draft_pages(
+                        request, num_new_local_computed_tokens, draft_replay_end
+                    )
+                    if spans:
+                        reused_draft_spans[request_id] = spans
+
                 # KVTransfer: the connector uses this info to determine
-                # if a load is needed. Note that
-                # This information is used to determine if a load is
-                # needed for this request.
+                # if a load is needed for this request.
                 if self.connector is not None:
                     defer_load = (
                         load_kv_async
@@ -1815,6 +1845,7 @@ class Scheduler(SchedulerInterface):
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,
+            reused_draft_spans=reused_draft_spans or None,
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:

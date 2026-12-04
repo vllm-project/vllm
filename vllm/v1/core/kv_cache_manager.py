@@ -17,6 +17,7 @@ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
     get_kv_cache_kind,
@@ -815,6 +816,28 @@ class KVCacheManager:
             num_valid_blocks = cdiv(num_computed_tokens, group.block_size)
             clipped_block_ids.append(ids[:num_valid_blocks])
         return tuple(clipped_block_ids)
+
+    @property
+    def supports_local_draft_page_reuse(self) -> bool:
+        managers = self.coordinator.single_type_managers
+        return (
+            self.enable_caching
+            and not self.enable_kv_cache_events
+            and len(managers) == 2
+            and type(managers[0]) is FullAttentionManager
+            and type(managers[1]) is DFlashSlidingWindowManager
+            and managers[0].block_size == managers[1].block_size
+        )
+
+    def reuse_local_draft_pages(
+        self, request: Request, start: int, end: int
+    ) -> tuple[tuple[int, int], ...]:
+        draft = self.coordinator.single_type_managers[1]
+        assert isinstance(draft, DFlashSlidingWindowManager)
+        assert start % draft.block_size == end % draft.block_size == 0
+        reused = draft.reuse_replay_blocks(request, start, end)
+        self.cache_blocks(request, request.num_tokens)
+        return reused
 
     def estimate_cached_tokens(self, request: Request) -> int:
         """Estimate the number of tokens cached by the request."""

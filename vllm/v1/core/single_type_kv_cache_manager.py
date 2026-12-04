@@ -1422,6 +1422,60 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         self.tail_tokens = params.tail_tokens
         # req_id -> length of the block-table prefix known to be all null.
         self._num_null_prefix_blocks: dict[str, int] = {}
+        self._reused_replay_blocks: dict[str, list[int]] = {}
+
+    def reuse_replay_blocks(
+        self, request: Request, start: int, end: int
+    ) -> tuple[tuple[int, int], ...]:
+        """Replace fresh replay slots with resident, fully hashed Draft pages."""
+        block_size = self.block_size
+        hashes = resolve_block_hashes(
+            request.block_hashes, self.block_pool.hash_block_size, block_size
+        )
+        blocks = self.req_to_blocks[request.request_id]
+        replaced = []
+        reused = []
+        for index in range(start // block_size, end // block_size):
+            if blocks[index].is_null:
+                continue
+            cached = self.block_pool.get_cached_block(
+                hashes[index], [self.kv_cache_group_id]
+            )
+            if cached is not None:
+                assert blocks[index].block_hash is None
+                self.block_pool.touch(cached)
+                replaced.append(blocks[index])
+                blocks[index] = cached[0]
+                reused.append(index)
+
+        if not reused:
+            return ()
+
+        if self.records_new_block_ids:
+            discarded = {block.block_id for block in replaced}
+            self.new_block_ids = [
+                block_id for block_id in self.new_block_ids if block_id not in discarded
+            ]
+        self.block_pool.free_blocks(replaced)
+        self._reused_replay_blocks[request.request_id] = reused
+        return tuple((i * block_size, (i + 1) * block_size) for i in reused)
+
+    def _refine_block_mask(
+        self,
+        request: Request,
+        start_block: int,
+        end_block: int,
+        block_mask: list[bool] | None,
+    ) -> list[bool] | None:
+        reused = self._reused_replay_blocks.pop(request.request_id, None)
+        if not reused:
+            return block_mask
+        if block_mask is None:
+            block_mask = [True] * (end_block - start_block)
+        for index in reused:
+            assert start_block <= index < end_block
+            block_mask[index - start_block] = False
+        return block_mask
 
     def _remove_blocks_in_range(
         self,
