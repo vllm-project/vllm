@@ -1137,19 +1137,19 @@ async fn unary_generate_prepares_multimodal_input_for_engine_core() {
                     );
                 }
                 assert_eq!(features[0].mm_position.offset, 1);
-                let xargs = request
+                let extra_args = request
                     .sampling_params
                     .as_ref()
                     .and_then(|params| params.extra_args.as_ref())
                     .expect("KV transfer args");
                 let kv_transfer_params =
-                    xargs.get("kv_transfer_params").expect("KV transfer params");
+                    extra_args.get("kv_transfer_params").expect("KV transfer params");
                 assert_eq!(kv_transfer_params["pp_size"].as_i64(), Some(1));
                 assert_eq!(
                     kv_transfer_params["remote_block_ids"][0][0].as_i64(),
                     Some(7)
                 );
-                assert!(!xargs.contains_key("ec_transfer_params"));
+                assert!(!extra_args.contains_key("ec_transfer_params"));
                 assert_eq!(
                     token_ids.len(),
                     features.iter().map(|feature| feature.mm_position.length).sum::<usize>() + 3

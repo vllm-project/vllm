@@ -168,7 +168,7 @@ pub fn lower_sampling_params(
         structured_outputs,
         skip_reading_prefix_cache,
         routed_experts_prompt_start,
-        vllm_xargs,
+        extra_args,
         stream_interval,
     } = sampling_params;
 
@@ -282,7 +282,7 @@ pub fn lower_sampling_params(
         structured_outputs,
         logprob_token_ids,
         skip_reading_prefix_cache,
-        extra_args: vllm_xargs,
+        extra_args,
         routed_experts_prompt_start,
         stream_interval,
     };

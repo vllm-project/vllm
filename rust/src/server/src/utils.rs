@@ -136,53 +136,53 @@ where
     }
 }
 
-/// Merge `kv_transfer_params` into the `vllm_xargs` map, mirroring the Python
+/// Merge `kv_transfer_params` into the `extra_args` map, mirroring the Python
 /// vLLM behavior where `kv_transfer_params` is injected into `extra_args` for
 /// engine-core consumption.
 pub fn merge_kv_transfer_params(
-    mut xargs: Option<HashMap<String, Value>>,
+    mut extra_args: Option<HashMap<String, Value>>,
     kv_transfer_params: Option<&HashMap<String, Value>>,
 ) -> Option<HashMap<String, Value>> {
     if let Some(kv_params) = kv_transfer_params {
-        let map = xargs.get_or_insert_with(HashMap::new);
+        let map = extra_args.get_or_insert_with(HashMap::new);
         map.insert(
             "kv_transfer_params".to_string(),
             // This is safe because we know that `kv_params` is already valid JSON.
             serde_json::to_value(kv_params).unwrap(),
         );
     }
-    xargs
+    extra_args
 }
 
-/// Merge `ec_transfer_params` into the `vllm_xargs` map, mirroring the Python
+/// Merge `ec_transfer_params` into the `extra_args` map, mirroring the Python
 /// vLLM behavior where `ec_transfer_params` is injected into `extra_args` for
 /// engine-core consumption.
 pub fn merge_ec_transfer_params(
-    mut xargs: Option<HashMap<String, Value>>,
+    mut extra_args: Option<HashMap<String, Value>>,
     ec_transfer_params: Option<&HashMap<String, Value>>,
 ) -> Option<HashMap<String, Value>> {
     if let Some(ec_params) = ec_transfer_params {
-        let map = xargs.get_or_insert_with(HashMap::new);
+        let map = extra_args.get_or_insert_with(HashMap::new);
         map.insert(
             "ec_transfer_params".to_string(),
             // This is safe because we know that `ec_params` is already valid JSON.
             serde_json::to_value(ec_params).unwrap(),
         );
     }
-    xargs
+    extra_args
 }
 
 pub fn resolve_session_id(
     ctx: &ResolvedRequestContext,
     request_session_id: Option<&str>,
-    xargs: Option<&HashMap<String, Value>>,
+    extra_args: Option<&HashMap<String, Value>>,
 ) -> Option<String> {
     request_session_id
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
         .or_else(|| ctx.session_id.clone())
         .or_else(|| {
-            xargs
+            extra_args
                 .and_then(|map| map.get("session_id"))
                 .and_then(Value::as_str)
                 .filter(|value| !value.is_empty())

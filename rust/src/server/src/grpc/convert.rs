@@ -99,7 +99,7 @@ pub fn to_text_request(
 
     let mut sampling_params =
         build_sampling_params(req.temperature, sampling, decoding, stopping, response)?;
-    sampling_params.vllm_xargs = req
+    sampling_params.extra_args = req
         .extra_args_json
         .as_deref()
         .map(|json| parse_json_object("extra_args_json", json))
@@ -113,18 +113,17 @@ pub fn to_text_request(
 
     // Thread KVCacheParameters → SamplingParams fields.
     if let Some(kv) = kv {
-        // Thread kv_transfer_params through vllm_xargs, matching the HTTP route
-        // convention.
+        // Thread kv_transfer_params through extra_args, matching the HTTP handler convention.
         let kv_json: Option<serde_json::Map<_, _>> =
             json_object!(kv, kv_cache_parameters::kv_transfer_params)?;
         if let Some(kv_json) = kv_json {
-            let map = sampling_params.vllm_xargs.get_or_insert_with(Default::default);
+            let map = sampling_params.extra_args.get_or_insert_with(Default::default);
             map.insert("kv_transfer_params".to_string(), kv_json.into());
         }
         let ec_json: Option<serde_json::Map<_, _>> =
             json_object!(kv, kv_cache_parameters::ec_transfer_params)?;
         if let Some(ec_json) = ec_json {
-            let map = sampling_params.vllm_xargs.get_or_insert_with(Default::default);
+            let map = sampling_params.extra_args.get_or_insert_with(Default::default);
             map.insert("ec_transfer_params".to_string(), ec_json.into());
         }
         if kv.bypass_prefix_cache {
@@ -742,7 +741,7 @@ mod tests {
             };
             let text = to_text_request(request, false, &served()).unwrap();
             assert_eq!(
-                serde_json::to_value(text.sampling_params.vllm_xargs).unwrap(),
+                serde_json::to_value(text.sampling_params.extra_args).unwrap(),
                 expected
             );
         }
@@ -1124,9 +1123,9 @@ mod tests {
         let text = to_text_request(req, false, &served()).expect("convert ok");
         let payload = &text.kv_hints.expect("kv hints").actions[0].payload;
         assert_eq!(serde_json::json!(payload), object);
-        let xargs = text.sampling_params.vllm_xargs.expect("vllm_xargs");
-        assert_eq!(xargs["kv_transfer_params"], object);
-        assert_eq!(xargs["ec_transfer_params"], object);
+        let extra_args = text.sampling_params.extra_args.expect("extra_args");
+        assert_eq!(extra_args["kv_transfer_params"], object);
+        assert_eq!(extra_args["ec_transfer_params"], object);
     }
 
     #[test]

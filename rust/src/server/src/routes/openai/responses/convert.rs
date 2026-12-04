@@ -242,7 +242,7 @@ pub(crate) fn prepare_responses_request(
             logprob_token_ids: None,
             structured_outputs,
             skip_reading_prefix_cache: None,
-            vllm_xargs: merge_kv_transfer_params(
+            extra_args: merge_kv_transfer_params(
                 merge_ec_transfer_params(
                     vllm_xargs.map(VllmXargs::into_inner),
                     ec_transfer_params.as_ref(),
