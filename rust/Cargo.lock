@@ -5552,6 +5552,7 @@ dependencies = [
  "easy-ext",
  "educe",
  "expect-test",
+ "flate2",
  "futures",
  "http-body",
  "http-body-util",
