@@ -82,7 +82,7 @@ def v41_moe_config(dist_init):
         parallel_config=SimpleNamespace(
             enable_expert_parallel=True,
             enable_eplb=False,
-            eplb_config=SimpleNamespace(num_redundant_experts=0),
+            eplb_config=SimpleNamespace(num_redundant_experts=0, mode="periodic"),
         ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=4),
         compilation_config=SimpleNamespace(static_forward_context={}),
@@ -439,7 +439,7 @@ def dspark_draft_config(request, dist_init):
             prefill_context_parallel_size=1,
             enable_expert_parallel=True,
             enable_eplb=True,
-            eplb_config=SimpleNamespace(num_redundant_experts=4),
+            eplb_config=SimpleNamespace(num_redundant_experts=4, mode="periodic"),
         ),
         attention_config=SimpleNamespace(backend=None),
         cache_config=cache_config,
