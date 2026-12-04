@@ -423,10 +423,17 @@ class FlashInferMoeEp:
         if epilogue is None:
             epilogue = FlashInferMoeEpEpilogue()
         ep_group = get_ep_group()
+        # The CuTeDSL megakernels broadcast the NVSHMEM unique id over this group
+        # once at start-up, which needs no NCCL communicator for the EP group.
+        # DeepGEMM gets the group in get_symm_buffer_for_mega_moe: the device
+        # group, as in vLLM's own DeepGEMM MegaMoE.
+        process_group = (
+            ep_group.cpu_group if spec.kernel == "cutedsl" else ep_group.device_group
+        )
         bootstrap = api.BootstrapConfig(
             world_size=ep_group.world_size,
             rank=ep_group.rank_in_group,
-            process_group=ep_group.device_group,
+            process_group=process_group,
             device=torch.accelerator.current_device_index(),
         )
         fleet_params = api.FleetParams(
