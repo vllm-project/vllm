@@ -157,8 +157,6 @@ guide: |
   `--reasoning-parser ling3` separates thinking traces from the final answer.
   Keep the prompt and requested output within the configured context limit.
 
-  ## Frontend compatibility
-
   The Rust frontend has no registration for the recipe's `--reasoning-parser ling3` or `--tool-call-parser ling3`.
 
   ## References

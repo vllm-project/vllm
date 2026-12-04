@@ -314,8 +314,6 @@ guide: |
   depending on the selected variant. The cookbook includes image and video
   requests, tool calls, and reasoning output examples.
 
-  ## Frontend compatibility
-
   The Rust frontend rejects the recipe's `--media-io-kwargs` and `--allowed-local-media-path` flags.
 
   ## References

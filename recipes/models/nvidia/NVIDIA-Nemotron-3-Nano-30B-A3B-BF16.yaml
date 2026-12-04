@@ -245,10 +245,7 @@ guide: |
   - Use `--kv-cache-dtype fp8` only with the FP8 checkpoint.
   - Balance TP and `--max-num-seqs` for throughput vs. per-user latency.
 
-  ## Frontend compatibility
-
-  The Rust frontend rejects the recipe's `--reasoning-parser-plugin` flag.
-  The Rust frontend has no registration for the recipe’s `--reasoning-parser nano_v3`.
+  The Rust frontend rejects the recipe's `--reasoning-parser-plugin` flag. The Rust frontend has no registration for the recipe's `--reasoning-parser nano_v3`.
 
   ## References
 

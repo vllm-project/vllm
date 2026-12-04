@@ -179,8 +179,6 @@ guide: |
   - FP8 KV cache (`--kv-cache-dtype fp8`) roughly halves KV memory.
   - Sampling presets are per-request client defaults — don't bake them into `vllm serve`.
 
-  ## Frontend compatibility
-
   The Rust frontend has no registration for the recipe's `--tool-call-parser lfm2`.
 
   ## References

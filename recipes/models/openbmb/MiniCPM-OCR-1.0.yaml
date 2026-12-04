@@ -154,8 +154,6 @@ guide: |
   per-request image-processing options such as `downsample_mode`. Keep it only
   for trusted clients: without it, vLLM rejects per-request image options.
 
-  ## Frontend compatibility
-
   The Rust frontend rejects the recipe's `--trust-request-mm-kwargs` flag.
 
   ## References

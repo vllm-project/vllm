@@ -192,8 +192,6 @@ guide: |
     --max-concurrency 1024 --num-prompts 2048
   ```
 
-  ## Frontend compatibility
-
   The Rust frontend rejects the recipe's `--media-io-kwargs` flag.
 
   ## References

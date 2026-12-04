@@ -297,8 +297,6 @@ guide: |
   - `--tool-call-parser dots` supports the model's XML invoke/parameter format and its
     JSON fallback format, including multiple tool calls in one response.
 
-  ## Frontend compatibility
-
   The Rust frontend has no registration for the recipe's `--tool-call-parser dots`.
 
   ## References

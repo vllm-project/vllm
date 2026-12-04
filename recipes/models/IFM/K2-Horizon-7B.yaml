@@ -85,8 +85,6 @@ guide: |
   - `{"reasoning_effort": "medium"}` — faster thinking.
   - `{"reasoning_effort": "low"}` — fastest thinking.
 
-  ## Frontend compatibility
-
   The Rust frontend has no registration for the recipe's `--reasoning-parser k2_horizon` or `--tool-call-parser k2_horizon`.
 
   ## References

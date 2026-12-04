@@ -155,8 +155,6 @@ guide: |
     `--max-num-seqs` to prevent OOM.
   - **Video loading errors:** Ensure OpenCV or PyAV is installed for video decoding.
 
-  ## Frontend compatibility
-
   The Rust frontend rejects the recipe's `--allowed-local-media-path` flag.
 
   ## References

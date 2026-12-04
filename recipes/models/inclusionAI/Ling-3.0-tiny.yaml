@@ -154,8 +154,6 @@ guide: |
   Set `enable_thinking` to `false` for direct answers. When using a quantized
   variant, set the client `model` to its FP8 or INT4 checkpoint ID.
 
-  ## Frontend compatibility
-
   The Rust frontend has no registration for the recipe's `--reasoning-parser ling3` or `--tool-call-parser ling3`.
 
   ## References

@@ -213,10 +213,7 @@ guide: |
     --num-prompts 1024
   ```
 
-  ## Frontend compatibility
-
-  The Rust frontend rejects the recipe's `--reasoning-parser-plugin` flag.
-  The Rust frontend has no registration for the recipe’s `--reasoning-parser nano_v3`.
+  The Rust frontend rejects the recipe's `--reasoning-parser-plugin` flag. The Rust frontend has no registration for the recipe's `--reasoning-parser nano_v3`.
 
   ## References
 

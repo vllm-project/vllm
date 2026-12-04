@@ -251,8 +251,6 @@ guide: |
   [Laguna-S-2.1-NVFP4 model card](https://huggingface.co/poolside/Laguna-S-2.1-NVFP4)
   for the full one-box recipe.
 
-  ## Frontend compatibility
-
   The Rust frontend has no registration for the recipe's `--reasoning-parser poolside_v1` or `--tool-call-parser poolside_v1`.
 
   ## References

@@ -156,8 +156,6 @@ guide: |
   with `--reasoning-parser ling3`, the parsed trace is in `message.reasoning`
   and the final answer is in `message.content`.
 
-  ## Frontend compatibility
-
   The Rust frontend has no registration for the recipe's `--reasoning-parser ling3` or `--tool-call-parser ling3`.
 
   ## References

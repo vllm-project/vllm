@@ -148,10 +148,7 @@ guide: |
     --num-prompts 1024
   ```
 
-  ## Frontend compatibility
-
-  The Rust frontend rejects the recipe's `--tool-parser-plugin` flag.
-  The Rust frontend has no registration for the recipe’s `--tool-call-parser nemotron_json`.
+  The Rust frontend rejects the recipe's `--tool-parser-plugin` flag. The Rust frontend has no registration for the recipe's `--tool-call-parser nemotron_json`.
 
   ## References
 

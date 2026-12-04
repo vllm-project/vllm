@@ -199,8 +199,6 @@ guide: |
     --moe-backend triton
   ```
 
-  ## Frontend compatibility
-
   The Rust frontend has no registration for the recipe's `--reasoning-parser poolside_v1` or `--tool-call-parser poolside_v1`.
 
   ## References

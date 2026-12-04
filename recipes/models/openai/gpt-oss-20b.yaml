@@ -259,10 +259,7 @@ guide: |
   - **`tl.language not defined`:** make sure no extra Triton (e.g., `pytorch-triton`) is installed alongside vLLM's bundled Triton.
   - **Harmony vocab download failure:** pre-download tiktoken files and set `TIKTOKEN_ENCODINGS_BASE`.
 
-  ## Frontend compatibility
-
-  The Rust frontend rejects explicit parser overrides for GPT-OSS Harmony.
-  This recipe sets tool-call and reasoning parsers for the Python frontend.
+  The Rust frontend rejects explicit parser overrides for GPT-OSS Harmony. This recipe sets tool-call and reasoning parsers for the Python frontend.
 
   ## References
 

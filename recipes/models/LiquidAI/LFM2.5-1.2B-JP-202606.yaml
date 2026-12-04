@@ -151,8 +151,6 @@ guide: |
   - Set `--max-model-len` to match your workload (up to 32K); lowering it frees VRAM for KV cache.
   - Sampling presets are per-request client defaults — don't bake them into `vllm serve`.
 
-  ## Frontend compatibility
-
   The Rust frontend has no registration for the recipe's `--tool-call-parser lfm2`.
 
   ## References

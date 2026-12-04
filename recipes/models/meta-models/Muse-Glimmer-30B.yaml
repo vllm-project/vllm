@@ -380,6 +380,4 @@ guide: |
   target — so it stores neither and is useless on its own. It must be paired with
   the specific target it was distilled against, not merely a compatible one.
 
-  ## Frontend compatibility
-
   The Rust frontend has no registration for the recipe's `--reasoning-parser muse_glimmer` or `--tool-call-parser muse_glimmer`.
