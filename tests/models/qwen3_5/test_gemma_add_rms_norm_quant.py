@@ -138,12 +138,7 @@ def test_gemma_add_rms_norm_quant_matches_chain(
 # power of 2 (40 groups of 128).
 @pytest.mark.parametrize("H", [2048, 4096, 5120])
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
-@pytest.mark.skipif(
-    not current_platform.has_device_capability(100),
-    reason="fused Gemma norm + FP8/NVFP4 quant targets SM100+",
-)
 @pytest.mark.parametrize("has_residual", [True, False])
-@torch.inference_mode()
 def test_gemma_add_rms_norm_group128_quant_matches_chain(
     H: int, num_tokens: int, has_residual: bool
 ):
