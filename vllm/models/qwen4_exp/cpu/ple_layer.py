@@ -2,9 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU-resident Qwen4Exp position-learning enhancement layers."""
 
-# TODO(refactor): Share the host-side PLE orchestration once prefetch and
-# outer-residual behavior are explicit backend hooks.
-
 from collections.abc import Sequence
 
 import torch
@@ -60,7 +57,6 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         self.conv_kernel_size = int(config.ple_conv_kernel_size)
         self.short_conv_dilation = int(config.ngram_size)
         self.conv_state_len = (self.conv_kernel_size - 1) * self.short_conv_dilation
-        self.num_spec_tokens = vllm_config.num_speculative_tokens
         self.activation = "silu"
         self.ple_embedding = Qwen4ExpNGramEmbedding(
             config,
@@ -106,16 +102,6 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
 
-    def _dequantize_embeddings(
-        self,
-        embeddings: torch.Tensor,
-        output_dtype: torch.dtype,
-    ) -> torch.Tensor:
-        return self.ple_embedding.ngram_embedding.dequantize(
-            embeddings,
-            output_dtype,
-        )
-
     @property
     def mamba_type(self) -> MambaAttentionBackendEnum:
         return MambaAttentionBackendEnum.SHORT_CONV
@@ -140,7 +126,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             tp_world_size=1,
             intermediate_size=self.hc_hidden_size,
             conv_kernel=self.conv_state_len + 1,
-            num_spec=self.num_spec_tokens,
+            num_spec=0,
         )
 
     def _short_conv_dilated_dispatch(
@@ -155,50 +141,20 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             raise NotImplementedError(
                 "CPU Qwen4Exp PLE does not support prefill checkpoint export."
             )
+        if metadata.spec_sequence_masks is not None:
+            raise NotImplementedError(
+                "CPU Qwen4Exp PLE does not support speculative decoding."
+            )
         num_prefills = metadata.num_prefills
         num_decodes = metadata.num_decodes
         num_decode_tokens = metadata.num_decode_tokens
         num_prefill_tokens = metadata.num_prefill_tokens
         has_prefill = num_prefills > 0
         has_decode = num_decodes > 0
-        has_spec = metadata.spec_sequence_masks is not None
-        has_non_spec = has_prefill or has_decode
+        if not (has_prefill or has_decode):
+            return
         inputs = inputs[: metadata.num_actual_tokens]
         residual = residual[: metadata.num_actual_tokens]
-
-        spec_token_indices = None
-        non_spec_token_indices = None
-        if has_spec and has_non_spec:
-            assert metadata.spec_token_indx is not None
-            assert metadata.non_spec_token_indx is not None
-            spec_token_indices = metadata.spec_token_indx
-            non_spec_token_indices = metadata.non_spec_token_indx
-
-        if has_spec:
-            assert metadata.spec_state_indices_tensor is not None
-            query_start_loc = metadata.spec_query_start_loc
-            num_accepted_tokens = metadata.num_accepted_tokens
-            assert query_start_loc is not None
-            assert num_accepted_tokens is not None
-            spec_state_indices = metadata.spec_state_indices_tensor[
-                : metadata.num_spec_decodes
-            ]
-            ple_conv(
-                inputs=inputs,
-                residual=residual,
-                conv_state=conv_state,
-                conv_weights=conv_weights,
-                state_indices=spec_state_indices,
-                mode="spec",
-                dilation=self.short_conv_dilation,
-                query_start_loc=query_start_loc,
-                num_accepted_tokens=num_accepted_tokens,
-                spec_query_len=metadata.spec_query_len,
-                token_indices=spec_token_indices,
-            )
-
-        if not has_non_spec:
-            return
 
         state_indices = metadata.state_indices_tensor
         assert state_indices is not None
@@ -206,23 +162,12 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             state_indices_d, state_indices_p = torch.split(
                 state_indices, [num_decodes, num_prefills], dim=0
             )
-            if non_spec_token_indices is None:
-                inputs_d, inputs_p = torch.split(
-                    inputs, [num_decode_tokens, num_prefill_tokens], dim=0
-                )
-                residual_d, residual_p = torch.split(
-                    residual, [num_decode_tokens, num_prefill_tokens], dim=0
-                )
-                token_indices_d = None
-                token_indices_p = None
-            else:
-                inputs_d = inputs_p = inputs
-                residual_d = residual_p = residual
-                token_indices_d, token_indices_p = torch.split(
-                    non_spec_token_indices,
-                    [num_decode_tokens, num_prefill_tokens],
-                    dim=0,
-                )
+            inputs_d, inputs_p = torch.split(
+                inputs, [num_decode_tokens, num_prefill_tokens], dim=0
+            )
+            residual_d, residual_p = torch.split(
+                residual, [num_decode_tokens, num_prefill_tokens], dim=0
+            )
 
             if has_decode:
                 ple_conv(
@@ -234,7 +179,6 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
                     mode="decode",
                     dilation=self.short_conv_dilation,
                     has_initial_states=metadata.has_initial_states_d,
-                    token_indices=token_indices_d,
                 )
 
             query_start_loc = metadata.query_start_loc_p
@@ -255,24 +199,17 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
                 dilation=self.short_conv_dilation,
                 query_start_loc=query_start_loc,
                 has_initial_states=has_initial_states,
-                token_indices=token_indices_p,
             )
         else:
-            num_decode_rows = (
-                non_spec_token_indices.numel()
-                if non_spec_token_indices is not None
-                else inputs.size(0)
-            )
             ple_conv(
                 inputs=inputs,
                 residual=residual,
                 conv_state=conv_state,
                 conv_weights=conv_weights,
-                state_indices=state_indices[:num_decode_rows],
+                state_indices=state_indices[: inputs.size(0)],
                 mode="decode",
                 dilation=self.short_conv_dilation,
                 has_initial_states=metadata.has_initial_states_d,
-                token_indices=non_spec_token_indices,
             )
 
     def _short_conv(self, inputs: torch.Tensor, residual: torch.Tensor) -> None:
@@ -302,7 +239,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             conv_state = conv_state.transpose(-1, -2)
         conv_weights = self.conv1d.weight.squeeze(1)
 
-        state_capacity = self.conv_state_len + self.num_spec_tokens
+        state_capacity = self.conv_state_len
         if state_capacity > 0:
             state_size = conv_state.size(-1)
             if state_size < state_capacity:
@@ -339,7 +276,10 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             query_start_loc,
             ngram_context,
         )
-        embeddings = self._dequantize_embeddings(embeddings, hidden_states.dtype)
+        embeddings = self.ple_embedding.ngram_embedding.dequantize(
+            embeddings,
+            hidden_states.dtype,
+        )
         kv, _ = self.kv_proj(embeddings)
         key, value = kv.split(self.kv_proj.output_sizes, dim=-1)
         gated_output, conv_input = ple_gate(

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU QSA owner with portable sparse-attention Triton kernels."""
+"""CPU QSA owner backed by AMX dense (`CPU_ATTN`) and sparse attention kernels."""
 
 from __future__ import annotations
 
@@ -55,15 +55,6 @@ from ..common.qsa import Qwen4ExpQSAMetadata, Qwen4ExpQSAMetadataBuilder
 from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from .qsa_indexer import QSAIndexer
 
-
-def _without_modelopt_fp4(
-    quant_config: QuantizationConfig | None,
-) -> QuantizationConfig | None:
-    if quant_config is not None and quant_config.get_name() == "modelopt_fp4":
-        return None
-    return quant_config
-
-
 _AMX_SUPPORTED_HEAD_SIZES = frozenset({32, 64, 96, 128, 160, 192, 224, 256, 512})
 
 
@@ -110,7 +101,12 @@ class Qwen4ExpQSACPUMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
         self.token_topk = int(
             getattr(vllm_config.model_config.hf_text_config, "indexer_budget", 2048)
         )
-        self.use_amx_qsa = _can_use_amx_qsa(self.head_dim, self.block_size)
+        if not _can_use_amx_qsa(self.head_dim, self.block_size):
+            raise NotImplementedError(
+                "Qwen4Exp CPU QSA requires AMX with block_size divisible by 32 "
+                f"and head_dim in {sorted(_AMX_SUPPORTED_HEAD_SIZES)}, "
+                f"got head_dim={self.head_dim}, block_size={self.block_size}"
+            )
 
     def build(
         self,
@@ -121,8 +117,7 @@ class Qwen4ExpQSACPUMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
         del common_prefix_len, fast_build
         scheduler_metadata = None
         if (
-            self.use_amx_qsa
-            and common_attn_metadata.num_actual_tokens > 0
+            common_attn_metadata.num_actual_tokens > 0
             and common_attn_metadata.max_seq_len <= self.token_topk
         ):
             scheduler_metadata = cpu_ops.cpu_attn_get_scheduler_metadata(
@@ -161,7 +156,7 @@ class Qwen4ExpQSACPUAttentionBackend(AttentionBackend):
 
     @staticmethod
     def get_name() -> str:
-        return "QWEN4_EXP_QSA_TRITON_CPU"
+        return "QWEN4_EXP_QSA_CPU"
 
     @staticmethod
     def get_supported_kernel_block_sizes(
@@ -191,7 +186,7 @@ class Qwen4ExpQSACPUAttentionBackend(AttentionBackend):
 
 
 class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
-    """Update a CPU QSA cache and dispatch dense AMX, sparse AMX, or Triton."""
+    """Update a CPU QSA AMX cache and dispatch dense or sparse AMX attention."""
 
     def __init__(
         self,
@@ -200,28 +195,16 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         num_kv_heads: int,
         kv_cache_dtype: str = "auto",
     ) -> None:
-        if self.dcp_world_size != 1:
+        if not _can_use_amx_qsa(head_size):
             raise NotImplementedError(
-                "Qwen4Exp QSA does not support decode context parallelism"
+                "Qwen4Exp CPU QSA requires AMX and head_size in "
+                f"{sorted(_AMX_SUPPORTED_HEAD_SIZES)}, got {head_size}"
             )
-        if kv_cache_dtype not in ("auto", "bfloat16"):
-            raise NotImplementedError("Qwen4Exp QSA requires a BF16 main KV cache")
         self.num_heads = num_heads
         self.head_size = head_size
         self.num_kv_heads = num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
         self.scale = head_size**-0.5
-        self._amx_capable = _can_use_amx_qsa(head_size)
-
-    def use_amx(self, kv_cache: torch.Tensor) -> bool:
-        return (
-            self._amx_capable
-            and kv_cache.ndim == 4
-            and kv_cache.shape[2] > 0
-            and kv_cache.shape[2] % 32 == 0
-            and kv_cache.stride(3) == 1
-            and kv_cache.stride(2) == 2 * self.head_size
-        )
 
     def do_kv_cache_update(
         self,
@@ -240,32 +223,21 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
                 "QSA K/V rows must cover slot_mapping: "
                 f"got key={key.shape[0]}, value={value.shape[0]}, slots={num_slots}"
             )
-        if self.use_amx(kv_cache):
-            key_cache, value_cache = _split_amx_kv_cache(kv_cache)
-            slots = (
-                slot_mapping
-                if slot_mapping.dtype == torch.int64 and slot_mapping.is_contiguous()
-                else slot_mapping.to(torch.int64).contiguous()
-            )
-            cpu_ops.cpu_attn_reshape_and_cache(
-                key[:num_slots],
-                value[:num_slots],
-                key_cache,
-                value_cache,
-                slots,
-                "amx",
-                kv_cache_dtype=self.kv_cache_dtype,
-            )
-            return
-        valid = slot_mapping >= 0
-        if not torch.any(valid):
-            return
-        slots = slot_mapping[valid].long()
-        block_size = kv_cache.shape[2]
-        blocks = slots // block_size
-        offsets = slots % block_size
-        kv_cache[blocks, :, offsets, : self.head_size] = key[:num_slots][valid]
-        kv_cache[blocks, :, offsets, self.head_size :] = value[:num_slots][valid]
+        key_cache, value_cache = _split_amx_kv_cache(kv_cache)
+        slots = (
+            slot_mapping
+            if slot_mapping.dtype == torch.int64 and slot_mapping.is_contiguous()
+            else slot_mapping.to(torch.int64).contiguous()
+        )
+        cpu_ops.cpu_attn_reshape_and_cache(
+            key[:num_slots],
+            value[:num_slots],
+            key_cache,
+            value_cache,
+            slots,
+            "amx",
+            kv_cache_dtype=self.kv_cache_dtype,
+        )
 
     def forward_dense(
         self,
@@ -341,41 +313,7 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         )
         return output
 
-    def forward(
-        self,
-        layer: torch.nn.Module,
-        query: torch.Tensor,
-        kv_cache: torch.Tensor,
-        attn_metadata: Qwen4ExpQSAMetadata,
-        output: torch.Tensor,
-        *,
-        token_to_req: torch.Tensor,
-    ) -> torch.Tensor:
-        num_tokens = attn_metadata.num_actual_tokens
-        output.zero_()
-        if num_tokens == 0:
-            return output
-        topk_buffer = getattr(layer, "topk_indices_buffer", None)
-        if topk_buffer is None:
-            raise RuntimeError("QSA owner did not provide its top-k buffer")
-        key_cache, value_cache = kv_cache.split(self.head_size, dim=-1)
 
-        from .ops.qsa import qsa_sparse_paged_attention
-
-        qsa_sparse_paged_attention(
-            query[:num_tokens],
-            key_cache.transpose(1, 2),
-            value_cache.transpose(1, 2),
-            topk_buffer[:num_tokens],
-            attn_metadata.block_table,
-            token_to_req[:num_tokens],
-            output[:num_tokens],
-        )
-        return output
-
-
-# TODO(refactor): Hoist the shared QSA owner lifecycle once attention metadata
-# and cache-layout handling are supplied by backend-local hooks.
 class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     """Merged Qwen full-attention owner with a CPU QSA side branch."""
 
@@ -444,7 +382,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             self.total_num_heads * (1 + self.attn_output_gate),
             self.total_num_kv_heads,
             bias=False,
-            quant_config=_without_modelopt_fp4(quant_config),
+            quant_config=quant_config,
             prefix=f"{prefix}.qkv_proj",
         )
         self.o_proj = RowParallelLinear(
@@ -495,7 +433,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             "topk_indices_buffer",
             torch.empty(
                 max_tokens,
-                self.indexer.output_width,
+                self.indexer.block_topk,
                 dtype=torch.int32,
             ),
             persistent=False,
@@ -535,7 +473,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if not isinstance(metadata, dict):
             output.zero_()
             return
-        main_metadata = cast(Qwen4ExpQSAMetadata, metadata[self.layer_name])
+        main_metadata = cast(Qwen4ExpQSACPUMetadata, metadata[self.layer_name])
         if self.kv_cache.numel() == 0:
             raise RuntimeError("QSA main K/V cache is not bound")
 
@@ -549,60 +487,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         if side_metadata.num_actual_tokens != num_tokens:
             raise RuntimeError("QSA main and side metadata token counts disagree")
-        if self.impl.use_amx(self.kv_cache) and isinstance(
-            main_metadata, Qwen4ExpQSACPUMetadata
-        ):
-            updated = self.indexer.update_caches(hidden_states, positions)
-            self.impl.do_kv_cache_update(
-                self,
-                key[:num_tokens],
-                value[:num_tokens],
-                self.kv_cache,
-                main_metadata.slot_mapping[:num_tokens],
-            )
-            if (
-                main_metadata.scheduler_metadata is not None
-                and main_metadata.max_seq_len <= self.indexer.token_topk
-            ):
-                self.impl.forward_dense(
-                    self,
-                    query,
-                    self.kv_cache,
-                    main_metadata,
-                    output,
-                )
-            else:
-                if updated is None:
-                    output.zero_()
-                    return
-                q_raw, compressed_metadata = updated
-                block_topk = self.indexer.token_topk // self.indexer.compress_ratio
-                block_indices = self.indexer.select_blocks(
-                    q_raw,
-                    positions,
-                    compressed_metadata,
-                    out_blocks=self.topk_indices_buffer[:num_tokens, :block_topk],
-                )
-                self.impl.forward_sparse_amx(
-                    self,
-                    query,
-                    self.kv_cache,
-                    main_metadata,
-                    output,
-                    block_indices=block_indices,
-                    token_to_req=compressed_metadata.token_to_req,
-                    query_positions=compressed_metadata.logical_positions,
-                    seq_lens=compressed_metadata.seq_lens,
-                    compress_ratio=self.indexer.compress_ratio,
-                )
-            return
-        selected = self.indexer(
-            hidden_states,
-            positions,
-            self.topk_indices_buffer[:num_tokens],
-        )
-        if selected.shape != (num_tokens, self.indexer.output_width):
-            raise RuntimeError("QSA indexer returned an invalid selection shape")
+        updated = self.indexer.update_caches(hidden_states, positions)
         self.impl.do_kv_cache_update(
             self,
             key[:num_tokens],
@@ -610,13 +495,39 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             self.kv_cache,
             main_metadata.slot_mapping[:num_tokens],
         )
-        self.impl.forward(
+        if (
+            main_metadata.scheduler_metadata is not None
+            and main_metadata.max_seq_len <= self.indexer.token_topk
+        ):
+            self.impl.forward_dense(
+                self,
+                query,
+                self.kv_cache,
+                main_metadata,
+                output,
+            )
+            return
+        if updated is None:
+            output.zero_()
+            return
+        q_raw, compressed_metadata = updated
+        block_indices = self.indexer.select_blocks(
+            q_raw,
+            positions,
+            compressed_metadata,
+            out_blocks=self.topk_indices_buffer[:num_tokens],
+        )
+        self.impl.forward_sparse_amx(
             self,
             query,
             self.kv_cache,
             main_metadata,
             output,
-            token_to_req=side_metadata.token_to_req,
+            block_indices=block_indices,
+            token_to_req=compressed_metadata.token_to_req,
+            query_positions=compressed_metadata.logical_positions,
+            seq_lens=compressed_metadata.seq_lens,
+            compress_ratio=self.indexer.compress_ratio,
         )
 
     def forward(

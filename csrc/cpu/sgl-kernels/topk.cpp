@@ -703,8 +703,6 @@ void topk_transform_512_cpu_kernel_impl(
   int page_bits = 0;
   int64_t page_mask = 0;
   if (write_page) {
-    TORCH_CHECK(page_size > 0, "page_size must be positive");
-    TORCH_CHECK((page_size & (page_size - 1)) == 0, "page_size must be a power of 2");
     page_bits = page_size > 1 ? static_cast<int>(std::log2(static_cast<double>(page_size))) : 0;
     page_mask = page_size - 1;
   }
@@ -817,16 +815,15 @@ void topk_transform_512_cpu(
     const std::optional<at::Tensor>& out_page_indices,
     int64_t page_size,
     const std::optional<at::Tensor>& out_raw_indices) {
+  TORCH_CHECK(scores.scalar_type() == at::kFloat && scores.dim() == 2,
+              "scores must be a 2D float32 tensor");
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(scores);
   CHECK_INPUT(seq_lens);
 
-  TORCH_CHECK(scores.scalar_type() == at::kFloat && scores.dim() == 2,
-              "scores must be a 2D float32 tensor");
-  TORCH_CHECK(seq_lens.dim() == 1, "seq_lens must be a 1D tensor");
-
   const int64_t batch_size = scores.size(0);
   const int64_t max_seq_len = scores.size(1);
-  TORCH_CHECK(seq_lens.size(0) == batch_size, "seq_lens row count must match scores");
+  TORCH_CHECK(seq_lens.dim() == 1 && seq_lens.size(0) == batch_size,
+              "seq_lens must be a 1D tensor matching scores rows");
 
   const bool write_page = out_page_indices.has_value();
   int32_t* page_out_ptr = nullptr;
@@ -835,6 +832,8 @@ void topk_transform_512_cpu(
   int64_t topk = kC4Topk;
 
   if (write_page) {
+    TORCH_CHECK(page_size > 0 && (page_size & (page_size - 1)) == 0,
+                "page_size must be a positive power of 2");
     TORCH_CHECK(page_tables.has_value(),
                 "page_tables is required when out_page_indices is provided");
     const at::Tensor& pt = page_tables.value();

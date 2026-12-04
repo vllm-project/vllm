@@ -1626,7 +1626,7 @@ class SparseAttnIndexer(CustomOp):
         """CPU sparse attention indexer: cache write stays eager Python glue
         (own K-cache layout, not shared with the main attention cache
         write). PREFILL and DECODE both call the ported
-        `fp8_paged_mqa_logits_cpu`/`topk_transform_512_cpu` kernels,
+        `paged_mqa_logits_cpu`/`topk_transform_512_cpu` kernels,
         which read the paged K-cache directly via `page_table` -- no
         eager gather step, no per-request Python loop.
 

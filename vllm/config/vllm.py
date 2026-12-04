@@ -96,15 +96,6 @@ _QWEN3_5_ARCHITECTURES = frozenset(
     }
 )
 
-_QWEN4_CPU_COMPILED_ARCHITECTURES = frozenset(
-    {
-        "Qwen4ExpForCausalLM",
-        "Qwen4ExpForConditionalGeneration",
-        "Qwen4MoeForConditionalGeneration",
-        "Qwen4ExpMTP",
-    }
-)
-
 DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
     {
         "AliceAIForCausalLM",
@@ -184,12 +175,12 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
     if current_platform.is_xpu():
         return DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES | _QWEN3_5_ARCHITECTURES
     if current_platform.is_cpu():
-        # Keep Qwen4Exp / Qwen4Moe on CPU torch.compile (DYNAMO_TRACE_ONCE)
-        # rather than forcing eager mode via breakable CUDA graphs.
-        return (
-            DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES
-            - _QWEN4_CPU_COMPILED_ARCHITECTURES
-        )
+        # Keep Qwen4Exp on CPU torch.compile (DYNAMO_TRACE_ONCE) rather than
+        # forcing eager mode via breakable CUDA graphs.
+        return DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES - {
+            "Qwen4ExpForCausalLM",
+            "Qwen4ExpForConditionalGeneration",
+        }
     return DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES
 
 

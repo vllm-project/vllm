@@ -21,6 +21,11 @@ from vllm.model_executor.models.config import (
 from vllm.models.qwen4_exp.amd.model_state import (
     Qwen4ExpModelState as AmdQwen4ExpModelState,
 )
+from vllm.models.qwen4_exp.cpu.model import _pad_moe_checkpoint_weights
+from vllm.models.qwen4_exp.cpu.model_state import (
+    Qwen4ExpModelState as CpuQwen4ExpModelState,
+)
+from vllm.models.qwen4_exp.cpu.runtime import verify_cpu_config
 from vllm.models.qwen4_exp.nvidia.model import (
     Qwen4ExpForCausalLM,
     Qwen4ExpForConditionalGeneration,
@@ -466,3 +471,138 @@ def test_qwen4_exp_model_state_pads_replayed_request_range(state_cls) -> None:
         model_state.ple_query_start_loc[:3], torch.tensor([0, 2, 5], dtype=torch.int32)
     )
     assert torch.all(model_state.ple_query_start_loc[3:] >= 5)
+
+
+def test_cpu_model_state_ngram_views_and_zero_reqs() -> None:
+    model_state = object.__new__(CpuQwen4ExpModelState)
+    model_state.uses_ngram_embedding = True
+    model_state.ngram_context_len = 3
+    model_state.ngram_eos_token_id = 99
+    model_state.ngram_context = torch.empty((8, 3), dtype=torch.int32)
+    model_state.ngram_context_offsets = torch.arange(-3, 0, dtype=torch.int64)
+    model_state.ple_query_start_loc = torch.empty(9, dtype=torch.int32)
+
+    input_batch = SimpleNamespace(
+        num_reqs=2,
+        num_reqs_after_padding=3,
+        idx_mapping=torch.tensor([1, 0]),
+        query_start_loc=torch.tensor([0, 2, 3, 3], dtype=torch.int32),
+    )
+    req_states = SimpleNamespace(
+        num_computed_tokens=SimpleNamespace(gpu=torch.tensor([3, 1])),
+        all_token_ids=SimpleNamespace(
+            gpu=torch.tensor([[1, 2, 3, 4], [20, 21, 22, 23]], dtype=torch.int32)
+        ),
+    )
+    with patch.object(MambaHybridModelState, "prepare_inputs", return_value={}):
+        model_inputs = model_state.prepare_inputs(input_batch, req_states)
+    torch.testing.assert_close(
+        model_inputs["query_start_loc"],
+        torch.tensor([0, 2, 3, 3], dtype=torch.int32),
+    )
+    torch.testing.assert_close(
+        model_inputs["ngram_context"],
+        torch.tensor([[99, 99, 20], [1, 2, 3], [99, 99, 99]], dtype=torch.int32),
+    )
+
+    with patch.object(MambaHybridModelState, "prepare_dummy_inputs", return_value={}):
+        dummy = model_state.prepare_dummy_inputs(0, 0)
+    assert dummy["query_start_loc"].tolist() == [0]
+    assert dummy["ngram_context"].shape == (0, 3)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "has_amx", "expected_exc", "match"),
+    [
+        ({}, False, NotImplementedError, "AMX"),
+        ({"dtype": torch.float16}, True, NotImplementedError, "BF16"),
+        ({"speculative_config": object()}, True, NotImplementedError, "speculative"),
+        (
+            {"language_model_only": False},
+            True,
+            NotImplementedError,
+            "--language-model-only",
+        ),
+    ],
+)
+def test_cpu_verify_config_rejects_unsupported_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+    overrides: dict[str, object],
+    has_amx: bool,
+    expected_exc: type[Exception],
+    match: str,
+) -> None:
+    from vllm.platforms import current_platform
+    from vllm.platforms.interface import CpuArchEnum
+
+    monkeypatch.setattr(
+        current_platform, "get_cpu_architecture", lambda: CpuArchEnum.X86
+    )
+    monkeypatch.setattr(torch.cpu, "_is_amx_tile_supported", lambda: has_amx)
+    monkeypatch.setattr(
+        "vllm.models.qwen4_exp.cpu.runtime.has_active_triton_cpu_backend",
+        lambda: True,
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=_text_config(),
+            dtype=overrides.get("dtype", torch.bfloat16),
+            multimodal_config=SimpleNamespace(
+                language_model_only=overrides.get("language_model_only", True)
+            ),
+        ),
+        cache_config=CacheConfig(),
+        parallel_config=ParallelConfig(),
+        speculative_config=overrides.get("speculative_config"),
+        lora_config=None,
+    )
+    with pytest.raises(expected_exc, match=match):
+        verify_cpu_config(config)  # type: ignore[arg-type]
+
+
+def test_cpu_block_fp8_moe_checkpoint_padding_is_aligned_and_idempotent() -> None:
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                moe_intermediate_size=640,
+                shared_expert_intermediate_size=0,
+            )
+        ),
+        parallel_config=ParallelConfig(tensor_parallel_size=2),
+        quant_config=SimpleNamespace(
+            get_name=lambda: "fp8",
+            is_checkpoint_fp8_serialized=True,
+            weight_block_size=[128, 128],
+        ),
+    )
+    weights = [
+        ("model.layers.0.mlp.experts.0.gate_proj.weight", torch.ones(640, 2)),
+        ("model.layers.0.mlp.experts.0.up_proj.weight_scale_inv", torch.ones(5, 1)),
+        ("model.layers.0.mlp.experts.0.down_proj.weight", torch.ones(2, 640)),
+        ("model.layers.0.mlp.experts.0.down_proj.weight_scale_inv", torch.ones(1, 5)),
+        (
+            "model.layers.0.mlp.experts.0.gate_up_proj.weight",
+            torch.cat((torch.ones(640, 2), torch.full((640, 2), 2.0))),
+        ),
+    ]
+
+    padded = dict(_pad_moe_checkpoint_weights(weights, vllm_config))  # type: ignore[arg-type]
+    assert padded["model.layers.0.mlp.experts.0.gate_proj.weight"].shape == (768, 2)
+    assert padded["model.layers.0.mlp.experts.0.up_proj.weight_scale_inv"].shape == (
+        6,
+        1,
+    )
+    assert padded["model.layers.0.mlp.experts.0.down_proj.weight"].shape == (2, 768)
+    assert padded["model.layers.0.mlp.experts.0.down_proj.weight_scale_inv"].shape == (
+        1,
+        6,
+    )
+    gate_up = padded["model.layers.0.mlp.experts.0.gate_up_proj.weight"]
+    assert gate_up.shape == (1536, 2)
+    assert torch.count_nonzero(gate_up[640:768]) == 0
+    assert torch.equal(gate_up[768:1408], torch.full((640, 2), 2.0))
+    assert torch.count_nonzero(gate_up[1408:]) == 0
+
+    padded_twice = dict(_pad_moe_checkpoint_weights(padded.items(), vllm_config))  # type: ignore[arg-type]
+    for name, tensor in padded.items():
+        assert torch.equal(padded_twice[name], tensor)

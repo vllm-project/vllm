@@ -124,46 +124,15 @@ inline void online_softmax_and_pack_p(int32_t m, int32_t n_tokens,
   }
 }
 
-// Run one tile of `n_blocks` (1..8) 4-token aligned compressed blocks.
-inline void run_block4_tile(
-    int32_t m, int32_t n_blocks, int64_t head_dim, int64_t block_size,
-    int64_t kc_block_stride, int64_t kc_head_stride, int64_t vc_block_stride,
-    int64_t vc_head_stride, int64_t kv_head, float scale,
-    const at::BFloat16* __restrict__ q_buf, const at::BFloat16* __restrict__ kc,
-    const at::BFloat16* __restrict__ vc, const BlockLoc* __restrict__ locs,
-    int32_t* __restrict__ k_tile_0, int32_t* __restrict__ k_tile_1,
-    float* __restrict__ logits_buf, at::BFloat16* __restrict__ p_bf16,
-    at::BFloat16* __restrict__ v_tile_0, at::BFloat16* __restrict__ v_tile_1,
-    float* __restrict__ running_max, float* __restrict__ running_sum,
-    float* __restrict__ acc_out) {
-  const int64_t hd_pairs = head_dim / 2;
-  const int64_t hd_tiles32 = head_dim / 32;
-  const int64_t k_group_i32_stride = 16 * hd_pairs;
-
-  const int32_t* k_ptrs[8];
-  const at::BFloat16* v_ptrs[8];
-  for (int32_t bi = 0; bi < n_blocks; ++bi) {
-    const int64_t page = locs[bi].phys_page;
-    const int64_t off = locs[bi].block_offset;
-    const int64_t k_group = off >> 4;
-    const int64_t k_goff = off & 15;
-    k_ptrs[bi] = reinterpret_cast<const int32_t*>(kc + page * kc_block_stride +
-                                                  kv_head * kc_head_stride) +
-                 k_group * k_group_i32_stride + k_goff;
-    v_ptrs[bi] = vc + page * vc_block_stride + kv_head * vc_head_stride +
-                 (off >> 1) * 32;
-  }
-
-  // Gather K into AMX B-tile format: 4 consecutive int32s per 4-token block.
-  const int32_t n0 = std::min<int32_t>(n_blocks, 4);
-  const __m128i zero128 = _mm_setzero_si128();
-  if (n0 == 4) {
+inline void gather_k_half_tile(const int32_t* const* k_ptrs, int32_t n_blk,
+                               int64_t hd_pairs, int32_t* __restrict__ k_tile) {
+  if (n_blk == 4) {
     const int32_t* p0 = k_ptrs[0];
     const int32_t* p1 = k_ptrs[1];
     const int32_t* p2 = k_ptrs[2];
     const int32_t* p3 = k_ptrs[3];
     for (int64_t j = 0; j < hd_pairs; ++j) {
-      int32_t* dst = k_tile_0 + j * 16;
+      int32_t* dst = k_tile + j * 16;
       const int64_t j16 = j * 16;
       _mm_storeu_si128(
           reinterpret_cast<__m128i*>(dst),
@@ -179,69 +148,38 @@ inline void run_block4_tile(
           _mm_loadu_si128(reinterpret_cast<const __m128i*>(p3 + j16)));
     }
   } else {
+    const __m128i zero128 = _mm_setzero_si128();
     for (int64_t j = 0; j < hd_pairs; ++j) {
-      int32_t* dst = k_tile_0 + j * 16;
+      int32_t* dst = k_tile + j * 16;
       const int64_t j16 = j * 16;
-      for (int32_t bi = 0; bi < n0; ++bi) {
+      for (int32_t bi = 0; bi < n_blk; ++bi) {
         _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + bi * 4),
                          _mm_loadu_si128(reinterpret_cast<const __m128i*>(
                              k_ptrs[bi] + j16)));
       }
-      for (int32_t bi = n0; bi < 4; ++bi) {
+      for (int32_t bi = n_blk; bi < 4; ++bi) {
         _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + bi * 4), zero128);
       }
     }
   }
+}
 
-  const bool has_right = n_blocks > 4;
-  if (has_right) {
-    const int32_t n1 = n_blocks - 4;
-    if (n1 == 4) {
-      const int32_t* p4 = k_ptrs[4];
-      const int32_t* p5 = k_ptrs[5];
-      const int32_t* p6 = k_ptrs[6];
-      const int32_t* p7 = k_ptrs[7];
-      for (int64_t j = 0; j < hd_pairs; ++j) {
-        int32_t* dst = k_tile_1 + j * 16;
-        const int64_t j16 = j * 16;
-        _mm_storeu_si128(
-            reinterpret_cast<__m128i*>(dst),
-            _mm_loadu_si128(reinterpret_cast<const __m128i*>(p4 + j16)));
-        _mm_storeu_si128(
-            reinterpret_cast<__m128i*>(dst + 4),
-            _mm_loadu_si128(reinterpret_cast<const __m128i*>(p5 + j16)));
-        _mm_storeu_si128(
-            reinterpret_cast<__m128i*>(dst + 8),
-            _mm_loadu_si128(reinterpret_cast<const __m128i*>(p6 + j16)));
-        _mm_storeu_si128(
-            reinterpret_cast<__m128i*>(dst + 12),
-            _mm_loadu_si128(reinterpret_cast<const __m128i*>(p7 + j16)));
-      }
-    } else {
-      for (int64_t j = 0; j < hd_pairs; ++j) {
-        int32_t* dst = k_tile_1 + j * 16;
-        const int64_t j16 = j * 16;
-        for (int32_t bi = 0; bi < n1; ++bi) {
-          _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + bi * 4),
-                           _mm_loadu_si128(reinterpret_cast<const __m128i*>(
-                               k_ptrs[4 + bi] + j16)));
-        }
-        for (int32_t bi = n1; bi < 4; ++bi) {
-          _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + bi * 4), zero128);
-        }
-      }
-    }
-  }
-
-  // AMX QK^T: [m, head_dim] x [head_dim, 32] -> logits_buf[m, 32]
+inline void amx_qk_and_softmax(
+    int32_t m, int32_t n_valid, int64_t head_dim, bool has_right, float scale,
+    const at::BFloat16* __restrict__ q_buf,
+    const int32_t* __restrict__ k_tile_0, const int32_t* __restrict__ k_tile_1,
+    float* __restrict__ logits_buf, float* __restrict__ running_max,
+    float* __restrict__ running_sum, float* __restrict__ acc_out,
+    at::BFloat16* __restrict__ p_bf16) {
+  const int64_t hd_tiles32 = head_dim / 32;
   _tile_zero(3);
   if (has_right) {
     _tile_zero(4);
     for (int64_t kd = 0; kd < hd_tiles32; ++kd) {
       _tile_loadd(0, const_cast<at::BFloat16*>(q_buf + kd * m * 32), 64);
-      _tile_loadd(1, k_tile_0 + kd * 256, 64);
+      _tile_loadd(1, const_cast<int32_t*>(k_tile_0 + kd * 256), 64);
       _tile_dpbf16ps(3, 0, 1);
-      _tile_loadd(2, k_tile_1 + kd * 256, 64);
+      _tile_loadd(2, const_cast<int32_t*>(k_tile_1 + kd * 256), 64);
       _tile_dpbf16ps(4, 0, 2);
     }
     _tile_stored(3, logits_buf, 32 * sizeof(float));
@@ -249,16 +187,68 @@ inline void run_block4_tile(
   } else {
     for (int64_t kd = 0; kd < hd_tiles32; ++kd) {
       _tile_loadd(0, const_cast<at::BFloat16*>(q_buf + kd * m * 32), 64);
-      _tile_loadd(1, k_tile_0 + kd * 256, 64);
+      _tile_loadd(1, const_cast<int32_t*>(k_tile_0 + kd * 256), 64);
       _tile_dpbf16ps(3, 0, 1);
     }
     _tile_stored(3, logits_buf, 32 * sizeof(float));
   }
-
-  online_softmax_and_pack_p(m, n_blocks * 4, head_dim, scale, logits_buf,
+  online_softmax_and_pack_p(m, n_valid, head_dim, scale, logits_buf,
                             running_max, running_sum, acc_out, p_bf16);
+}
 
-  // AMX PV: p_bf16[m, 32] x V[32, head_dim] -> acc_out[m, head_dim]
+inline void amx_pv_pair_accum(float* __restrict__ acc_out, int64_t strip,
+                              int64_t acc_stride_bytes,
+                              const at::BFloat16* __restrict__ v_tile_0,
+                              const at::BFloat16* __restrict__ v_tile_1) {
+  _tile_loadd(3, acc_out + strip * 16, acc_stride_bytes);
+  _tile_loadd(1, const_cast<at::BFloat16*>(v_tile_0), 64);
+  _tile_dpbf16ps(3, 0, 1);
+  _tile_stored(3, acc_out + strip * 16, acc_stride_bytes);
+
+  _tile_loadd(4, acc_out + (strip + 1) * 16, acc_stride_bytes);
+  _tile_loadd(2, const_cast<at::BFloat16*>(v_tile_1), 64);
+  _tile_dpbf16ps(4, 0, 2);
+  _tile_stored(4, acc_out + (strip + 1) * 16, acc_stride_bytes);
+}
+
+// Run one tile of `n_blocks` (1..8) 4-token aligned compressed blocks.
+inline void run_block4_tile(
+    int32_t m, int32_t n_blocks, int64_t head_dim, int64_t block_size,
+    int64_t kc_block_stride, int64_t kc_head_stride, int64_t vc_block_stride,
+    int64_t vc_head_stride, int64_t kv_head, float scale,
+    const at::BFloat16* __restrict__ q_buf, const at::BFloat16* __restrict__ kc,
+    const at::BFloat16* __restrict__ vc, const BlockLoc* __restrict__ locs,
+    int32_t* __restrict__ k_tile_0, int32_t* __restrict__ k_tile_1,
+    float* __restrict__ logits_buf, at::BFloat16* __restrict__ p_bf16,
+    at::BFloat16* __restrict__ v_tile_0, at::BFloat16* __restrict__ v_tile_1,
+    float* __restrict__ running_max, float* __restrict__ running_sum,
+    float* __restrict__ acc_out) {
+  const int64_t hd_pairs = head_dim / 2;
+  const int64_t k_group_i32_stride = 16 * hd_pairs;
+
+  const int32_t* k_ptrs[8];
+  const at::BFloat16* v_ptrs[8];
+  for (int32_t bi = 0; bi < n_blocks; ++bi) {
+    const int64_t page = locs[bi].phys_page;
+    const int64_t off = locs[bi].block_offset;
+    k_ptrs[bi] = reinterpret_cast<const int32_t*>(kc + page * kc_block_stride +
+                                                  kv_head * kc_head_stride) +
+                 (off >> 4) * k_group_i32_stride + (off & 15);
+    v_ptrs[bi] = vc + page * vc_block_stride + kv_head * vc_head_stride +
+                 (off >> 1) * 32;
+  }
+
+  gather_k_half_tile(k_ptrs, std::min<int32_t>(n_blocks, 4), hd_pairs,
+                     k_tile_0);
+  const bool has_right = n_blocks > 4;
+  if (has_right) {
+    gather_k_half_tile(k_ptrs + 4, n_blocks - 4, hd_pairs, k_tile_1);
+  }
+
+  amx_qk_and_softmax(m, n_blocks * 4, head_dim, has_right, scale, q_buf,
+                     k_tile_0, k_tile_1, logits_buf, running_max, running_sum,
+                     acc_out, p_bf16);
+
   _tile_loadd(0, p_bf16, 64);
   const int64_t v_strip_stride = block_size * 16;
   const int64_t num_strips = head_dim / 16;
@@ -282,16 +272,7 @@ inline void run_block4_tile(
       _mm512_storeu_si512(v_tile_0 + row * 32, zero512);
       _mm512_storeu_si512(v_tile_1 + row * 32, zero512);
     }
-
-    _tile_loadd(3, acc_out + strip * 16, acc_stride_bytes);
-    _tile_loadd(1, v_tile_0, 64);
-    _tile_dpbf16ps(3, 0, 1);
-    _tile_stored(3, acc_out + strip * 16, acc_stride_bytes);
-
-    _tile_loadd(4, acc_out + (strip + 1) * 16, acc_stride_bytes);
-    _tile_loadd(2, v_tile_1, 64);
-    _tile_dpbf16ps(4, 0, 2);
-    _tile_stored(4, acc_out + (strip + 1) * 16, acc_stride_bytes);
+    amx_pv_pair_accum(acc_out, strip, acc_stride_bytes, v_tile_0, v_tile_1);
   }
 }
 
@@ -309,7 +290,6 @@ inline void run_token_tile(
     float* __restrict__ running_max, float* __restrict__ running_sum,
     float* __restrict__ acc_out) {
   const int64_t hd_pairs = head_dim / 2;
-  const int64_t hd_tiles32 = head_dim / 32;
   const int64_t k_group_i32_stride = 16 * hd_pairs;
 
   std::memset(k_tile_0, 0,
@@ -333,29 +313,9 @@ inline void run_token_tile(
     }
   }
 
-  _tile_zero(3);
-  if (has_right) {
-    _tile_zero(4);
-    for (int64_t kd = 0; kd < hd_tiles32; ++kd) {
-      _tile_loadd(0, const_cast<at::BFloat16*>(q_buf + kd * m * 32), 64);
-      _tile_loadd(1, k_tile_0 + kd * 256, 64);
-      _tile_dpbf16ps(3, 0, 1);
-      _tile_loadd(2, k_tile_1 + kd * 256, 64);
-      _tile_dpbf16ps(4, 0, 2);
-    }
-    _tile_stored(3, logits_buf, 32 * sizeof(float));
-    _tile_stored(4, logits_buf + 16, 32 * sizeof(float));
-  } else {
-    for (int64_t kd = 0; kd < hd_tiles32; ++kd) {
-      _tile_loadd(0, const_cast<at::BFloat16*>(q_buf + kd * m * 32), 64);
-      _tile_loadd(1, k_tile_0 + kd * 256, 64);
-      _tile_dpbf16ps(3, 0, 1);
-    }
-    _tile_stored(3, logits_buf, 32 * sizeof(float));
-  }
-
-  online_softmax_and_pack_p(m, n_tokens, head_dim, scale, logits_buf,
-                            running_max, running_sum, acc_out, p_bf16);
+  amx_qk_and_softmax(m, n_tokens, head_dim, has_right, scale, q_buf, k_tile_0,
+                     k_tile_1, logits_buf, running_max, running_sum, acc_out,
+                     p_bf16);
 
   _tile_loadd(0, p_bf16, 64);
   const int64_t v_strip_stride = block_size * 16;
@@ -383,16 +343,7 @@ inline void run_token_tile(
         dst1[c * 2] = src1[c * 2];
       }
     }
-
-    _tile_loadd(3, acc_out + strip * 16, acc_stride_bytes);
-    _tile_loadd(1, v_tile_0, 64);
-    _tile_dpbf16ps(3, 0, 1);
-    _tile_stored(3, acc_out + strip * 16, acc_stride_bytes);
-
-    _tile_loadd(4, acc_out + (strip + 1) * 16, acc_stride_bytes);
-    _tile_loadd(2, v_tile_1, 64);
-    _tile_dpbf16ps(4, 0, 2);
-    _tile_stored(4, acc_out + (strip + 1) * 16, acc_stride_bytes);
+    amx_pv_pair_accum(acc_out, strip, acc_stride_bytes, v_tile_0, v_tile_1);
   }
 }
 
@@ -757,16 +708,6 @@ void qsa_sparse_attention_cpu(
     const at::Tensor& block_table, const at::Tensor& token_to_req,
     const at::Tensor& query_positions, const at::Tensor& seq_lens,
     int64_t compress_ratio, double scale, at::Tensor& output) {
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(query);
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(key_cache);
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(value_cache);
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(block_indices);
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(block_table);
-  CHECK_INPUT(token_to_req);
-  CHECK_INPUT(query_positions);
-  CHECK_INPUT(seq_lens);
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(output);
-
   TORCH_CHECK(query.dim() == 3 && query.scalar_type() == at::kBFloat16,
               "qsa_sparse_attention_cpu: query must be 3D bfloat16");
   TORCH_CHECK(key_cache.dim() == 4 && key_cache.scalar_type() == at::kBFloat16,
@@ -777,6 +718,23 @@ void qsa_sparse_attention_cpu(
   TORCH_CHECK(
       output.sizes() == query.sizes() && output.scalar_type() == at::kBFloat16,
       "qsa_sparse_attention_cpu: output must match query");
+  TORCH_CHECK(block_indices.dim() == 2 &&
+                  block_indices.scalar_type() == at::kInt &&
+                  block_indices.size(0) == query.size(0),
+              "qsa_sparse_attention_cpu: block_indices must be 2D int32 "
+              "[num_tokens, block_topk]");
+  TORCH_CHECK(block_table.dim() == 2,
+              "qsa_sparse_attention_cpu: block_table must be 2D");
+
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(query);
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(key_cache);
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(value_cache);
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(block_indices);
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(block_table);
+  CHECK_INPUT(token_to_req);
+  CHECK_INPUT(query_positions);
+  CHECK_INPUT(seq_lens);
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(output);
 
   const int64_t num_tokens = query.size(0);
   const int64_t num_heads = query.size(1);
@@ -802,13 +760,6 @@ void qsa_sparse_attention_cpu(
   TORCH_CHECK(num_kv_heads > 0 && num_heads % num_kv_heads == 0,
               "qsa_sparse_attention_cpu: num_heads must be divisible by "
               "num_kv_heads");
-  TORCH_CHECK(block_indices.dim() == 2 &&
-                  block_indices.scalar_type() == at::kInt &&
-                  block_indices.size(0) == num_tokens,
-              "qsa_sparse_attention_cpu: block_indices must be 2D int32 "
-              "[num_tokens, block_topk]");
-  TORCH_CHECK(block_table.dim() == 2,
-              "qsa_sparse_attention_cpu: block_table must be 2D");
   TORCH_CHECK(token_to_req.dim() == 1 && token_to_req.size(0) == num_tokens,
               "qsa_sparse_attention_cpu: token_to_req must match num_tokens");
   TORCH_CHECK(
@@ -816,8 +767,8 @@ void qsa_sparse_attention_cpu(
       "qsa_sparse_attention_cpu: query_positions must match num_tokens");
   TORCH_CHECK(seq_lens.dim() == 1 && seq_lens.size(0) == num_reqs,
               "qsa_sparse_attention_cpu: seq_lens must match block_table rows");
-  TORCH_CHECK(compress_ratio > 0,
-              "qsa_sparse_attention_cpu: compress_ratio must be positive");
+  TORCH_CHECK(compress_ratio > 0 && compress_ratio <= 32,
+              "qsa_sparse_attention_cpu: compress_ratio must be in [1, 32]");
 
   if (num_tokens == 0) {
     return;

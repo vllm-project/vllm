@@ -23,6 +23,11 @@ from ..common.qsa_indexer import (
     QSARawKeyCache,
     canonical_qsa_rope_positions,
 )
+from .ops.qsa import (
+    qsa_compress_groups_with_ratio,
+    qsa_select_paged_blocks,
+    qsa_store_cache_rows,
+)
 
 
 def apply_qsa_rope(
@@ -86,17 +91,24 @@ class QSAIndexer(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
-        if vllm_config.cache_config is None:
-            raise ValueError("QSA requires a paged KV cache")
-        if vllm_config.model_config.dtype != torch.bfloat16:
-            raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
-
         self.layer_id = int(layer_id)
         self.index_n_heads = int(config.indexer_n_heads)
         self.index_kv_heads = int(config.indexer_kv_heads)
         self.index_head_dim = int(config.indexer_head_dim)
+        if self.index_head_dim != 128:
+            raise NotImplementedError(
+                f"CPU QSA indexer requires indexer_head_dim=128, "
+                f"got {self.index_head_dim}"
+            )
         self.token_topk = int(config.indexer_budget)
         self.compress_ratio = int(config.indexer_compress_ratio)
+        if (
+            self.compress_ratio <= 0
+            or self.token_topk <= 0
+            or self.token_topk % self.compress_ratio
+        ):
+            raise ValueError("QSA token top-k must be positive and divisible by ratio")
+        self.block_topk = self.token_topk // self.compress_ratio
         self.rotary_emb = rotary_emb
         self.prefix = prefix
 
@@ -151,10 +163,6 @@ class QSAIndexer(nn.Module):
             vllm_config=vllm_config,
         )
 
-    @property
-    def output_width(self) -> int:
-        return self.token_topk + self.compress_ratio - 1
-
     def _prepare_q(self, q_raw: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         q = q_raw.reshape(-1, self.index_n_heads, self.index_head_dim)
         q = self.q_layernorm(q.reshape(-1, self.index_head_dim)).reshape_as(q)
@@ -199,7 +207,6 @@ class QSAIndexer(nn.Module):
     ) -> None:
         raw_key_cache = self.raw_key_cache.key_cache
         rope_position_cache = self.raw_key_cache.rope_position_cache
-        from .ops.qsa import qsa_compress_groups_with_ratio, qsa_store_cache_rows
 
         logical_positions = raw_metadata.logical_positions
         if rope_position_cache is None:
@@ -285,9 +292,6 @@ class QSAIndexer(nn.Module):
         """Norm/rotate Q and select top-k compressed block indices."""
         num_tokens = compressed_metadata.num_actual_tokens
         q = self._prepare_q(q_raw, positions[..., :num_tokens])
-
-        from .ops.qsa import qsa_select_paged_blocks
-
         return qsa_select_paged_blocks(
             q,
             self.compressed_key_cache.kv_cache,
@@ -300,50 +304,6 @@ class QSAIndexer(nn.Module):
             out_blocks,
             visible_blocks=compressed_metadata.visible_blocks,
         )
-
-    def _select(
-        self,
-        q: torch.Tensor,
-        metadata: QSAIndexerMetadata,
-        out: torch.Tensor | None,
-    ) -> torch.Tensor:
-        from .ops.qsa import qsa_select_paged_tokens
-
-        return qsa_select_paged_tokens(
-            q,
-            self.compressed_key_cache.kv_cache,
-            metadata.block_table,
-            metadata.token_to_req,
-            metadata.logical_positions,
-            metadata.seq_lens,
-            self.token_topk,
-            self.compress_ratio,
-            out,
-        )
-
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        positions: torch.Tensor,
-        out: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Return fixed-width request-relative token indices padded with `-1`."""
-        updated = self.update_caches(hidden_states, positions)
-        if updated is None:
-            result = torch.full(
-                (hidden_states.shape[0], self.output_width),
-                -1,
-                dtype=torch.int32,
-                device=hidden_states.device,
-            )
-            if out is not None:
-                out.copy_(result)
-                return out
-            return result
-        q_raw, compressed_metadata = updated
-        num_tokens = compressed_metadata.num_actual_tokens
-        q = self._prepare_q(q_raw, positions[..., :num_tokens])
-        return self._select(q, compressed_metadata, out)
 
 
 __all__ = ["QSAIndexer", "apply_qsa_rope"]

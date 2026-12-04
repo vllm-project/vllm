@@ -2,9 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inference-only Qwen4Exp model."""
 
-# TODO(refactor): Hoist the platform-neutral model orchestration into
-# `common` once backend-local QSA, PLE, and HC components share factories.
-
 from collections.abc import Iterable
 from itertools import islice
 from math import lcm
@@ -272,10 +269,6 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
 
     def __init__(self, vllm_config: VllmConfig, prefix: str = "") -> None:
         parallel_config = vllm_config.parallel_config
-        if parallel_config.use_sequence_parallel_moe:
-            raise NotImplementedError(
-                "Qwen4Exp HC does not support sequence-parallel MoE"
-            )
         config = vllm_config.model_config.hf_text_config
         intermediate_size = config.moe_intermediate_size
         moe_tp_size = _get_moe_tp_size(parallel_config)
@@ -723,8 +716,8 @@ class Qwen4ExpForCausalLM(
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors:
-        # Forward kwargs unchanged so the runner's _maybe_add_ngram_kwargs
-        # path (query_start_loc / ngram_context) reaches Qwen4ExpModel.
+        # Forward kwargs unchanged so Qwen4ExpModelState.prepare_inputs
+        # (query_start_loc / ngram_context) reaches Qwen4ExpModel.
         return self.model(
             input_ids,
             positions,
@@ -928,10 +921,6 @@ class Qwen4ExpForConditionalGeneration(
         if multimodal_config is None:
             raise ValueError(
                 "Qwen4ExpForConditionalGeneration requires multimodal_config"
-            )
-        if not multimodal_config.language_model_only:
-            raise NotImplementedError(
-                "Qwen4Exp CPU support is text-only; pass --language-model-only."
             )
 
         self.config = config

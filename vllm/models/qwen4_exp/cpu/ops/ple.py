@@ -418,9 +418,7 @@ def _ple_conv_kernel(
     residual_ptr,
     state_idx_ptr,
     query_start_ptr,
-    num_accepted_ptr,
     has_initial_ptr,
-    token_idx_ptr,
     num_reqs,
     bs_iters,
     state_idx_stride,
@@ -432,25 +430,20 @@ def _ple_conv_kernel(
     STATE_LEN: tl.constexpr,
     DILATION: tl.constexpr,
     KERNEL_SIZE: tl.constexpr,
-    SPEC_QUERY_LEN: tl.constexpr,
     MODE: tl.constexpr,
     HAS_INIT: tl.constexpr,
-    HAS_TOKEN_MAP: tl.constexpr,
     NULL_STATE_ID: tl.constexpr,
 ):
     token = tl.program_id(0)
     channel_block = tl.program_id(1)
     channels = channel_block * BLOCK_C + tl.arange(0, BLOCK_C)
     channel_mask = channels < C
-    output_token = (tl.load(token_idx_ptr + token) if HAS_TOKEN_MAP else token).to(
-        tl.int64
-    )
+    output_token = token.to(tl.int64)
 
     if MODE == "decode":
         request = token
         query_start = token
         query_offset = tl.full([], 0, tl.int32)
-        state_offset = tl.full([], 0, tl.int32)
         in_range = True
     else:
         lower = tl.full([], 1, tl.int32)
@@ -466,13 +459,6 @@ def _ple_conv_kernel(
         query_start = tl.load(query_start_ptr + request)
         query_offset = (token - query_start).to(tl.int32)
         in_range = token < tl.load(query_start_ptr + num_reqs)
-        if MODE == "spec":
-            num_accepted = tl.load(num_accepted_ptr + request)
-            state_offset = tl.minimum(
-                tl.maximum(num_accepted - 1, 0), SPEC_QUERY_LEN - 1
-            ).to(tl.int32)
-        else:
-            state_offset = tl.full([], 0, tl.int32)
 
     state_id = tl.load(state_idx_ptr + request * state_idx_stride).to(tl.int64)
     state_valid = state_id != NULL_STATE_ID
@@ -481,12 +467,8 @@ def _ple_conv_kernel(
         has_initial = tl.load(has_initial_ptr + request, mask=state_valid, other=0) != 0
     else:
         has_initial = state_valid
-    if MODE == "spec":
-        read_state = state_valid
-        output_valid = in_range
-    else:
-        read_state = state_valid & has_initial
-        output_valid = in_range & state_valid
+    read_state = state_valid & has_initial
+    output_valid = in_range & state_valid
 
     state_base = state_ptr + safe_state_id * state_bs
     accumulator = tl.zeros([BLOCK_C], tl.float32)
@@ -494,19 +476,11 @@ def _ple_conv_kernel(
         history_offset = query_offset + DILATION * kernel_index
         from_state = history_offset <= STATE_LEN - 1
         state_value = tl.load(
-            state_base
-            + (history_offset + state_offset) * state_ws
-            + channels * state_cs,
+            state_base + history_offset * state_ws + channels * state_cs,
             mask=channel_mask & read_state & from_state,
             other=0.0,
         )
         input_token = (query_start + history_offset - STATE_LEN).to(tl.int64)
-        if HAS_TOKEN_MAP:
-            input_token = tl.load(
-                token_idx_ptr + input_token,
-                mask=output_valid & (~from_state),
-                other=input_token,
-            ).to(tl.int64)
         input_value = tl.load(
             x_ptr + input_token * C + channels,
             mask=channel_mask & output_valid & (~from_state),
@@ -564,9 +538,7 @@ def _ple_conv_writeback_kernel(
     state_ptr,
     state_idx_ptr,
     query_start_ptr,
-    num_accepted_ptr,
     has_initial_ptr,
-    token_idx_ptr,
     state_idx_stride,
     state_bs,
     state_ws,
@@ -574,11 +546,7 @@ def _ple_conv_writeback_kernel(
     C: tl.constexpr,
     BLOCK_C: tl.constexpr,
     STATE_LEN: tl.constexpr,
-    SPEC_QUERY_LEN: tl.constexpr,
-    STATE_WIDTH: tl.constexpr,
-    MODE: tl.constexpr,
     HAS_INIT: tl.constexpr,
-    HAS_TOKEN_MAP: tl.constexpr,
     NULL_STATE_ID: tl.constexpr,
 ):
     request = tl.program_id(0)
@@ -593,58 +561,35 @@ def _ple_conv_writeback_kernel(
     query_start = tl.load(query_start_ptr + request)
     query_end = tl.load(query_start_ptr + request + 1)
     query_length = (query_end - query_start).to(tl.int32)
-    if MODE == "prefill" and query_length <= 0:
+    if query_length <= 0:
         return
-    if MODE == "spec":
-        num_accepted = tl.load(num_accepted_ptr + request)
-        state_offset = tl.minimum(
-            tl.maximum(num_accepted - 1, 0), SPEC_QUERY_LEN - 1
-        ).to(tl.int32)
-        shift = 1
-    else:
-        state_offset = tl.full([], 0, tl.int32)
-        shift = query_length
 
     has_initial = (
         tl.load(has_initial_ptr + request, mask=state_valid, other=0) != 0
         if HAS_INIT
         else True
     )
-    source_valid = state_valid if MODE == "spec" else state_valid & has_initial
-    write_width: tl.constexpr = STATE_WIDTH if MODE == "spec" else STATE_LEN
+    source_valid = state_valid & has_initial
     state_base = state_ptr + state_id * state_bs
-    for state_index in tl.static_range(0, write_width):
-        history_offset = shift + state_index
+    for state_index in tl.static_range(0, STATE_LEN):
+        history_offset = query_length + state_index
         from_state = history_offset <= STATE_LEN - 1
-        do_write = (
-            state_index < STATE_LEN + query_length - 1
-            if MODE == "spec"
-            else query_length > 0
-        )
         state_value = tl.load(
-            state_base
-            + (state_offset + history_offset) * state_ws
-            + channels * state_cs,
+            state_base + history_offset * state_ws + channels * state_cs,
             mask=channel_mask & from_state & source_valid,
             other=0.0,
         )
         input_token = (query_start + history_offset - STATE_LEN).to(tl.int64)
-        if HAS_TOKEN_MAP:
-            input_token = tl.load(
-                token_idx_ptr + input_token,
-                mask=(~from_state) & do_write,
-                other=input_token,
-            ).to(tl.int64)
         input_value = tl.load(
             x_ptr + input_token * C + channels,
-            mask=channel_mask & (~from_state) & do_write,
+            mask=channel_mask & (~from_state),
             other=0.0,
         )
         value = tl.where(from_state, state_value, input_value)
         tl.store(
             state_base + state_index * state_ws + channels * state_cs,
             value,
-            mask=channel_mask & do_write,
+            mask=channel_mask,
         )
 
 
@@ -657,22 +602,12 @@ def _ple_conv(
     conv_mode: str,
     dilation: int,
     query_start_loc: torch.Tensor | None = None,
-    num_accepted_tokens: torch.Tensor | None = None,
     has_initial_states: torch.Tensor | None = None,
-    spec_query_len: int = 1,
-    token_indices: torch.Tensor | None = None,
 ) -> None:
     """Add short-convolution output and update CPU-resident state."""
     required = [inputs, residual, conv_state, conv_weights, state_indices]
     required.extend(
-        tensor
-        for tensor in (
-            query_start_loc,
-            num_accepted_tokens,
-            has_initial_states,
-            token_indices,
-        )
-        if tensor is not None
+        tensor for tensor in (query_start_loc, has_initial_states) if tensor is not None
     )
     _require_cpu_triton(*required)
     if inputs.ndim != 2 or residual.shape != inputs.shape:
@@ -687,18 +622,14 @@ def _ple_conv(
     token_count, channels = inputs.shape
     kernel_size = conv_weights.shape[1]
     state_len = (kernel_size - 1) * dilation
-    kernel_spec_query_len = spec_query_len if conv_mode == "spec" else 1
-    state_width = state_len + kernel_spec_query_len - 1
-    if token_indices is not None:
-        token_count = token_indices.numel()
     if (
         conv_state.ndim != 3
         or conv_state.shape[1] != channels
-        or conv_state.shape[2] < state_width
+        or conv_state.shape[2] < state_len
     ):
         raise ValueError(
             "conv_state must have shape [slots, channels, window], with "
-            f"channels={channels} and window >= {state_width}"
+            f"channels={channels} and window >= {state_len}"
         )
     if dilation <= 0 or kernel_size <= 0:
         raise ValueError("PLE convolution kernel size and dilation must be positive")
@@ -707,18 +638,6 @@ def _ple_conv(
         num_reqs = token_count
         binary_search_iters = 1
         has_initial_states_arg = has_initial_states is not None
-    elif conv_mode == "spec":
-        if spec_query_len <= 0:
-            raise ValueError("spec_query_len must be positive for spec decode")
-        if query_start_loc is None or num_accepted_tokens is None:
-            raise ValueError(
-                "query_start_loc and num_accepted_tokens are required for spec decode"
-            )
-        num_reqs = state_indices.numel()
-        if token_count and num_reqs == 0:
-            raise ValueError("PLE convolution tokens require at least one request")
-        binary_search_iters = max(num_reqs, 1).bit_length()
-        has_initial_states_arg = False
     elif conv_mode == "prefill":
         if query_start_loc is None or has_initial_states is None:
             raise ValueError(
@@ -735,7 +654,6 @@ def _ple_conv(
     state_bs, state_cs, state_ws = conv_state.stride()
     state_idx_stride = state_indices.stride(0)
     block_channels = min(256, triton.next_power_of_2(channels))
-    token_map = token_indices if token_indices is not None else state_indices
     if token_count:
         _ple_conv_kernel[(token_count, triton.cdiv(channels, block_channels))](
             inputs,
@@ -744,9 +662,7 @@ def _ple_conv(
             residual,
             state_indices,
             query_start_loc,
-            num_accepted_tokens,
             has_initial_states,
-            token_map,
             num_reqs,
             binary_search_iters,
             state_idx_stride,
@@ -758,10 +674,8 @@ def _ple_conv(
             STATE_LEN=state_len,
             DILATION=dilation,
             KERNEL_SIZE=kernel_size,
-            SPEC_QUERY_LEN=kernel_spec_query_len,
             MODE=conv_mode,
             HAS_INIT=has_initial_states_arg,
-            HAS_TOKEN_MAP=token_indices is not None,
             NULL_STATE_ID=NULL_BLOCK_ID,
             num_cpu_threads=0,
         )
@@ -771,9 +685,7 @@ def _ple_conv(
             conv_state,
             state_indices,
             query_start_loc,
-            num_accepted_tokens,
             has_initial_states,
-            token_map,
             state_idx_stride,
             state_bs,
             state_ws,
@@ -781,11 +693,7 @@ def _ple_conv(
             C=channels,
             BLOCK_C=block_channels,
             STATE_LEN=state_len,
-            SPEC_QUERY_LEN=kernel_spec_query_len,
-            STATE_WIDTH=state_width,
-            MODE=conv_mode,
             HAS_INIT=has_initial_states_arg,
-            HAS_TOKEN_MAP=token_indices is not None,
             NULL_STATE_ID=NULL_BLOCK_ID,
             num_cpu_threads=0,
         )
@@ -798,13 +706,10 @@ def ple_conv(
     conv_weights: torch.Tensor,
     state_indices: torch.Tensor,
     *,
-    mode: Literal["decode", "spec", "prefill"],
+    mode: Literal["decode", "prefill"],
     dilation: int,
     query_start_loc: torch.Tensor | None = None,
-    num_accepted_tokens: torch.Tensor | None = None,
     has_initial_states: torch.Tensor | None = None,
-    spec_query_len: int = 1,
-    token_indices: torch.Tensor | None = None,
 ) -> None:
     _ple_conv(
         inputs,
@@ -815,10 +720,7 @@ def ple_conv(
         mode,
         dilation,
         query_start_loc,
-        num_accepted_tokens,
         has_initial_states,
-        spec_query_len,
-        token_indices,
     )
 
 

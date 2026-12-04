@@ -4,8 +4,8 @@
 
 Implements the HyperConnection residual scheme proposed in
 "HyperConnections" (https://arxiv.org/abs/2409.19606). This CPU variant
-delays each HC combine to the following HC mix boundary. HC glue kernels,
-including fused combine+RMSNorm, live in `ops/hc.py`; projections remain
+delays each HC combine to the following HC mix boundary. HC glue ops remain
+plain PyTorch so CPU torch.compile (Inductor) fuses them; projections remain
 standard vLLM Linear modules.
 
 Hidden states between layers have shape `[..., HC*HS]` with HS inner
@@ -21,9 +21,6 @@ Typical usage inside a transformer decoder layer:
         hidden_states, attention_output, injection
     )
 """
-
-# TODO(refactor): Share `GatedResidual` once backend-local HC operations can
-# be injected without importing another platform's implementation.
 
 import torch
 from torch import nn
@@ -55,8 +52,7 @@ class GatedResidual(nn.Module):
 
     Weights: the norm owns the grouped GemmaRMSNorm affine; the projections
     are vLLM Linear modules (merged replicated linear for down+inject), so
-    GEMM dispatch (e.g. the low-latency skinny GEMM) applies through the
-    standard quant_method mechanism.
+    standard quant_method dispatch applies.
     """
 
     def __init__(

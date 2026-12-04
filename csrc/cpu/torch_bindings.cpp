@@ -182,7 +182,7 @@ void compress_norm_rope_store_cpu(
 
 // head_dim=128 indexer-compressor variant of the above (single fp8 quant
 // block + raw fp32 scale -- matches the paged indexer K-cache layout
-// fp8_paged_mqa_logits_cpu/topk_transform_512_cpu read).
+// paged_mqa_logits_cpu/topk_transform_512_cpu read).
 void compress_norm_rope_store_indexer_cpu(
     at::Tensor& state_cache, at::Tensor& gather_slots, at::Tensor& positions,
     at::Tensor& kv_slot_mapping, at::Tensor& rms_norm_weight,

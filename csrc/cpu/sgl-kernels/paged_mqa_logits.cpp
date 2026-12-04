@@ -258,11 +258,6 @@ at::Tensor paged_mqa_logits_cpu(at::Tensor& q, at::Tensor& kvcache,
                                 int64_t block_size, int64_t max_seq_len,
                                 bool has_k_scale, double score_scale,
                                 const std::optional<at::Tensor>& token_to_req) {
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(q);
-  CHECK_CPU(kvcache);
-  CHECK_INPUT(seq_lens);
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(page_table);
-
   const auto st = q.scalar_type();
   TORCH_CHECK(q.dim() == 3 && (st == at::kFloat8_e4m3fn || st == at::kBFloat16),
               "paged_mqa_logits_cpu: q must be a 3D float8_e4m3fn or bfloat16 "
@@ -272,6 +267,14 @@ at::Tensor paged_mqa_logits_cpu(at::Tensor& q, at::Tensor& kvcache,
   TORCH_CHECK(kvcache.dim() == 2,
               "paged_mqa_logits_cpu: kvcache must be a 2D tensor "
               "[num_pages, buf_numel_per_page]");
+  TORCH_CHECK(page_table.dim() == 2,
+              "paged_mqa_logits_cpu: page_table must be a 2D tensor "
+              "[reqs, pages]");
+
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(q);
+  CHECK_CPU(kvcache);
+  CHECK_INPUT(seq_lens);
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(page_table);
   if (st == at::kBFloat16) {
     TORCH_CHECK(kvcache.scalar_type() == at::kBFloat16 && !has_k_scale,
                 "paged_mqa_logits_cpu: bfloat16 q requires bfloat16 "
@@ -307,9 +310,6 @@ at::Tensor paged_mqa_logits_cpu(at::Tensor& q, at::Tensor& kvcache,
   }
   TORCH_CHECK(seq_lens.dim() == 1 && seq_lens.size(0) == batch_size,
               "paged_mqa_logits_cpu: seq_lens must be a 1D tensor [batch]");
-  TORCH_CHECK(page_table.dim() == 2,
-              "paged_mqa_logits_cpu: page_table must be a 2D tensor "
-              "[reqs, pages]");
 
   std::vector<int32_t> row_req_buf;
   const int32_t* row_req_ptr = nullptr;

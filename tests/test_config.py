@@ -1256,8 +1256,6 @@ def test_dsa_models_default_to_breakable_cudagraph(
         ("Qwen4ExpForConditionalGeneration", "cpu", False),
         ("Qwen4ExpMTP", "cuda", True),
         ("Qwen4ExpMTP", "rocm", False),
-        ("Qwen4ExpMTP", "cpu", False),
-        ("Qwen4MoeForConditionalGeneration", "cpu", False),
         ("Qwen3_5ForConditionalGeneration", "rocm", True),
     ],
 )
@@ -1287,29 +1285,6 @@ def test_breakable_cudagraph_platform_default(
         if expected:
             assert config.compilation_config.mode == CompilationMode.NONE
         assert "VLLM_USE_BREAKABLE_CUDAGRAPH" not in os.environ
-    finally:
-        default_breakable_cudagraph_architectures.cache_clear()
-
-
-def test_cpu_qwen4exp_breakable_cudagraph_can_be_forced(monkeypatch):
-    from vllm.config.vllm import default_breakable_cudagraph_architectures
-    from vllm.platforms import current_platform
-
-    monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "1")
-    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
-    monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
-    monkeypatch.setattr(current_platform, "is_cpu", lambda: True)
-    default_breakable_cudagraph_architectures.cache_clear()
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(architectures=["Qwen4ExpForCausalLM"]),
-        compilation_config=CompilationConfig(),
-    )
-
-    try:
-        assert VllmConfig._maybe_enable_breakable_cudagraph(config)
-        assert config.compilation_config.use_breakable_cudagraph is True
-        assert config.compilation_config.mode == CompilationMode.NONE
     finally:
         default_breakable_cudagraph_architectures.cache_clear()
 
