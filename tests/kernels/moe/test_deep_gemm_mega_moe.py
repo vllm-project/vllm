@@ -147,8 +147,7 @@ def test_deep_gemm_mega_moe_capture_precedes_eplb(monkeypatch):
 
 
 def test_deep_gemm_mega_moe_pclb_maps_ids_after_capture(monkeypatch):
-    """With PCLB, capture sees logical ids, staging gets the layer's physical
-    ids without remapping them, and the PCLB hook runs after the kernel."""
+    """Capture sees logical ids; staging receives mapped physical ids."""
     events: list[str] = []
     topk_ids = torch.tensor([[1, 2], [3, 0]])
     physical_ids = torch.tensor([[1, 2], [3, 4]])
@@ -162,20 +161,18 @@ def test_deep_gemm_mega_moe_pclb_maps_ids_after_capture(monkeypatch):
         def after_experts(self) -> None:
             events.append("after_experts")
 
-    def stage(hidden_states, topk_weights, ids, *args, eplb_state, **kwargs):
+    def stage(_h, _w, ids, *_, eplb_state, **__):
         events.append("stage")
-        assert ids is physical_ids
-        assert eplb_state is None
-
-    def kernel(y, l1, l2, symm_buffer, **kwargs):
-        events.append("kernel")
+        assert ids is physical_ids and eplb_state is None
 
     monkeypatch.setattr(
         f"{DeepGemmMegaMoEExperts.__module__}.prepare_megamoe_inputs", stage
     )
     monkeypatch.setattr(
         "vllm.utils.deep_gemm._import_deep_gemm",
-        lambda: SimpleNamespace(fp8_fp4_mega_moe=kernel),
+        lambda: SimpleNamespace(
+            fp8_fp4_mega_moe=lambda *_, **__: events.append("kernel")
+        ),
     )
     experts = _make_experts(
         num_experts=4,
@@ -199,17 +196,16 @@ def test_deep_gemm_mega_moe_pclb_maps_ids_after_capture(monkeypatch):
     )
     experts.eplb_state.pclb = PclbHandle()
     captured: list[tuple[int, torch.Tensor]] = []
-
-    def capture(layer_id: int, ids: torch.Tensor) -> None:
-        events.append("capture")
-        captured.append((layer_id, ids))
-
     bind_routed_experts_capturer(
-        SimpleNamespace(modules=lambda: [experts]), SimpleNamespace(capture=capture)
+        SimpleNamespace(modules=lambda: [experts]),
+        SimpleNamespace(
+            capture=lambda layer_id, ids: (
+                events.append("capture"),
+                captured.append((layer_id, ids)),
+            )
+        ),
     )
-
     experts(torch.zeros(2, 128, dtype=torch.bfloat16), torch.ones(2, 2), topk_ids)
-
     assert captured == [(3, topk_ids)]
     assert events == ["capture", "map_ids", "stage", "kernel", "after_experts"]
 
@@ -277,16 +273,9 @@ def test_deep_gemm_mega_moe_weight_loader_uses_ep_expert_ownership():
 
 @pytest.mark.parametrize(
     ("eplb_mode", "expected"),
-    [
-        # Physical experts 6-11 of [0..7, 0, 1, 2, 3].
-        ("periodic", [6, 7, 0, 1, 2, 3]),
-        # Rank 1's own experts, then copies of its first two.
-        ("pclb", [4, 5, 6, 7, 4, 5]),
-    ],
+    [("periodic", [6, 7, 0, 1, 2, 3]), ("pclb", [4, 5, 6, 7, 4, 5])],
 )
 def test_deep_gemm_mega_moe_weight_loader_follows_eplb_layout(eplb_mode, expected):
-    """With redundant experts the loader fills each local slot with the expert
-    the initial EPLB layout of the configured mode places there."""
     experts = _make_experts(
         eplb_mode=eplb_mode,
         num_experts=12,
@@ -297,22 +286,19 @@ def test_deep_gemm_mega_moe_weight_loader_follows_eplb_layout(eplb_mode, expecte
         intermediate_size=128,
         num_logical_experts=8,
     )
-
-    for expert_id in range(8):
+    for eid in range(8):
         loaded = experts.weight_loader(
             experts.w2_weight,
-            torch.full((128, 64), expert_id + 1, dtype=torch.uint8),
+            torch.full((128, 64), eid + 1, dtype=torch.uint8),
             "experts.w2_weight",
             shard_id="w2",
-            expert_id=expert_id,
+            expert_id=eid,
             return_success=True,
         )
-        assert bool(loaded) == (expert_id in expected)
-
-    held = [
-        int(experts.w2_weight[slot].view(torch.uint8).max()) - 1 for slot in range(6)
-    ]
-    assert held == expected
+        assert bool(loaded) == (eid in expected)
+    assert [
+        int(experts.w2_weight[s].view(torch.uint8).max()) - 1 for s in range(6)
+    ] == expected
 
 
 def _reference_mega_moe_layout(w13, s13, w2, s2):
