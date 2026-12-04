@@ -21,6 +21,7 @@ from vllm.model_executor.layers.quantization.turboquant.config import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import next_power_of_2
+from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
 
 # ============================================================================
 # Helpers
@@ -673,6 +674,101 @@ class TestHadamardRotation:
 class TestStoreDecodeRoundTrip:
     """End-to-end: store KV into TQ cache, decode, compare vs fp16 ref."""
 
+    @pytest.mark.parametrize("preset", ["turboquant_k8v4", "turboquant_4bit_nc"])
+    def test_decode_alibi_across_pages_and_splits(self, preset):
+        from vllm.v1.attention.ops.triton_turboquant_decode import (
+            _tq_full_dequant_kv,
+            _use_fp8_e4b15,
+            triton_turboquant_decode_attention,
+        )
+        from vllm.v1.attention.ops.triton_turboquant_store import (
+            triton_turboquant_store,
+        )
+
+        device = torch.device(DEVICE_TYPE)
+        head_dim, page_size, seq_len = 64, 16, 37
+        cfg = TurboQuantConfig.from_cache_dtype(preset, head_dim)
+        rotation = _build_hadamard(head_dim, DEVICE_TYPE)
+        centroids, _ = solve_lloyd_max(head_dim, cfg.centroid_bits)
+        centroids = centroids.to(device=device, dtype=torch.float32)
+        midpoints = (centroids[:-1] + centroids[1:]) / 2
+        generator = torch.Generator(device=device).manual_seed(103)
+        key = torch.randn(seq_len, 1, head_dim, generator=generator, device=device)
+        value = torch.randn(seq_len, 1, head_dim, generator=generator, device=device)
+        value[:, 0, 0] = torch.linspace(-1, 1, seq_len, device=device)
+        query = key[-1:].expand(-1, 2, -1).half().contiguous()
+        slopes = torch.tensor([0.02, 0.4], device=device)
+        positions = torch.arange(seq_len, device=device)
+        block_table = torch.tensor([[2, 0, 1]], dtype=torch.int32, device=device)
+        slots = (
+            block_table[0, positions // page_size] * page_size + positions % page_size
+        )
+        cache = torch.empty(
+            (3, page_size, 1, cfg.slot_size_aligned), device=device, dtype=torch.uint8
+        )
+        triton_turboquant_store(
+            key.half(),
+            value.half(),
+            cache,
+            slots,
+            rotation,
+            midpoints,
+            mse_bits=cfg.key_mse_bits,
+            key_packed_size=cfg.key_packed_size,
+            value_quant_bits=cfg.effective_value_quant_bits,
+            key_fp8=cfg.key_fp8,
+        )
+
+        key_dequant = torch.empty((1, 1, seq_len, head_dim), device=device)
+        value_dequant = torch.empty_like(key_dequant)
+        _tq_full_dequant_kv[(seq_len, 1)](
+            cache,
+            block_table,
+            centroids,
+            key_dequant,
+            value_dequant,
+            *key_dequant.stride()[:3],
+            *value_dequant.stride()[:3],
+            *cache.stride()[:3],
+            block_table.stride(0),
+            HEAD_DIM=head_dim,
+            BLOCK_SIZE=page_size,
+            NUM_KV_HEADS=1,
+            MSE_BYTES=math.ceil(head_dim * cfg.key_mse_bits / 8),
+            KPS=cfg.key_packed_size,
+            VQB=cfg.effective_value_quant_bits,
+            VAL_DATA_BYTES=math.ceil(head_dim * cfg.effective_value_quant_bits / 8),
+            MSE_BITS=cfg.key_mse_bits,
+            KEY_FP8=cfg.key_fp8,
+            BLOCK_D=head_dim,
+            NORM_CORRECTION=cfg.norm_correction,
+            FP8_E4B15=_use_fp8_e4b15(query.device.index or 0),
+        )
+        scale = head_dim**-0.5
+        q = query[0].float()
+        if not cfg.key_fp8:
+            q = q @ rotation
+        scores = (q @ key_dequant[0, 0].T) * scale
+        scores += slopes[:, None] * (positions - (seq_len - 1))
+        expected = scores.softmax(dim=-1) @ value_dequant[0, 0]
+        actual = triton_turboquant_decode_attention(
+            query,
+            cache,
+            block_table,
+            torch.tensor([seq_len], dtype=torch.int32, device=device),
+            rotation,
+            centroids,
+            scale,
+            cfg.key_mse_bits,
+            cfg.key_packed_size,
+            cfg.effective_value_quant_bits,
+            key_fp8=cfg.key_fp8,
+            norm_correction=cfg.norm_correction,
+            max_num_kv_splits=4,
+            alibi_slopes=slopes,
+        )
+        torch.testing.assert_close(actual[0].float(), expected, atol=1e-3, rtol=2e-3)
+
     @pytest.mark.parametrize(
         "preset",
         ["turboquant_k8v4", "turboquant_4bit_nc"],
@@ -782,3 +878,47 @@ class TestStoreDecodeRoundTrip:
             assert cos_sim > threshold, (
                 f"Preset {preset} head {h}: cosine_sim={cos_sim:.4f} < {threshold}"
             )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not is_fa_version_supported(2),
+    reason="TurboQuant ALiBi requires CUDA with FlashAttention 2",
+)
+def test_bloom_alibi_turboquant_chunked_prefill(vllm_runner):
+    from vllm import SamplingParams
+
+    text = (
+        "Distributed consensus protocols maintain replicated state machines across "
+        "asynchronous networks by ordering client operations into immutable log "
+        "entries protected by quorum acknowledgements and periodic snapshots. "
+        "Applications rely on this ordering to recover after a node restarts. "
+    )
+    chunk_size = 192
+    sampling = SamplingParams(temperature=0, max_tokens=1, prompt_logprobs=1)
+    scores = []
+    for cache_dtype in ("auto", "turboquant_k8v4"):
+        with vllm_runner(
+            "bigscience/bloom-560m",
+            dtype="float16",
+            kv_cache_dtype=cache_dtype,
+            max_model_len=512,
+            max_num_seqs=1,
+            max_num_batched_tokens=chunk_size,
+            kv_cache_memory_bytes=128 * 1024**2,
+            gpu_memory_utilization=0.75,
+            enable_chunked_prefill=True,
+            enforce_eager=True,
+        ) as model:
+            tokenizer = model.llm.get_tokenizer()
+            tokens = tokenizer.encode(text * 32, add_special_tokens=False)[:384]
+            result = model.llm.generate(
+                [{"prompt_token_ids": tokens}], sampling, use_tqdm=False
+            )[0]
+            assert result.prompt_logprobs is not None
+            continuation = zip(tokens[chunk_size:], result.prompt_logprobs[chunk_size:])
+            scores.append(
+                torch.tensor([row[token].logprob for token, row in continuation])
+            )
+
+    # Compare teacher-forced continuation scores while allowing quantization error.
+    assert (scores[0] - scores[1]).abs().mean() < 0.08

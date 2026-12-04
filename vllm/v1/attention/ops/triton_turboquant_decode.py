@@ -51,6 +51,7 @@ def _tq_decode_stage1(
     Seq_lens_ptr,  # [B] int32
     # TQ parameters
     Centroids_ptr,  # [n_centroids] float32
+    Alibi_slopes_ptr,  # [Hq] float32
     # Output (intermediate for stage2)
     Mid_o_ptr,  # [B, Hq, NUM_KV_SPLITS, D+1] float32
     # Strides
@@ -77,6 +78,7 @@ def _tq_decode_stage1(
     VAL_DATA_BYTES: tl.constexpr,  # ceil(D * vqb / 8) or D for FP8
     # Score constants
     ATTN_SCALE: tl.constexpr,  # 1/sqrt(D)
+    USE_ALIBI: tl.constexpr,
     # Block tile sizes
     BLOCK_D: tl.constexpr,  # next_power_of_2(HEAD_DIM)
     BLOCK_KV: tl.constexpr,  # tokens per tile (16)
@@ -92,6 +94,9 @@ def _tq_decode_stage1(
 
     # Sequence length for this batch
     seq_len = tl.load(Seq_lens_ptr + bid)
+    if USE_ALIBI:
+        alibi_slope = tl.load(Alibi_slopes_ptr + hid)
+        query_pos = seq_len - 1
 
     # KV split range
     split_len = tl.cdiv(seq_len, NUM_KV_SPLITS)
@@ -172,7 +177,6 @@ def _tq_decode_stage1(
                 )
                 * ATTN_SCALE
             )
-            scores = tl.where(kv_mask, scores, -float("inf"))
         else:
             # MSE unpack + norms
             mse_addrs0 = slot_bases[:, None] + mse_byte_idx[None, :]
@@ -221,7 +225,9 @@ def _tq_decode_stage1(
             vec_norms = (n_lo | (n_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
 
             scores = vec_norms * term1 * ATTN_SCALE
-            scores = tl.where(kv_mask, scores, -float("inf"))
+        if USE_ALIBI:
+            scores += alibi_slope * (kv_offs - query_pos)
+        scores = tl.where(kv_mask, scores, -float("inf"))
 
         # ============================================================
         # ONLINE SOFTMAX UPDATE (block-level)
@@ -503,6 +509,7 @@ def triton_turboquant_decode_attention(
     lse_buf: torch.Tensor | None = None,
     buf_holder: Any = None,
     max_num_kv_splits: int = 32,  # fixed split count (must be constant for cudagraph)
+    alibi_slopes: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Launch fused TQ decode attention (Triton stage1 + stage2).
 
@@ -557,6 +564,7 @@ def triton_turboquant_decode_attention(
         block_table,
         seq_lens,
         centroids,
+        alibi_slopes,
         mid_o,
         q_rot.stride(0),
         q_rot.stride(1),
@@ -578,6 +586,7 @@ def triton_turboquant_decode_attention(
         VQB=value_quant_bits,
         VAL_DATA_BYTES=cfg["val_data_bytes"],
         ATTN_SCALE=scale,
+        USE_ALIBI=alibi_slopes is not None,
         BLOCK_D=cfg["BLOCK_D"],
         BLOCK_KV=BLOCK_KV,
         KEY_FP8=1 if key_fp8 else 0,
