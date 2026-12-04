@@ -36,12 +36,13 @@ class _RequestMetricsState:
     )
 
 
-@dataclass
+@dataclass(slots=True)
 class _TierState:
     active_promotion_count: int = 0
     active_cascade_count: int = 0
     primary_write_chunk_count: int = 0
     primary_read_chunk_count: int = 0
+    deferred_release_chunk_count: int = 0
 
 
 class TieringMetricsTracker:
@@ -86,6 +87,17 @@ class TieringMetricsTracker:
         result: LookupResult,
         lookup_duration: float,
     ) -> None:
+        # Every sync lookup call counts, whatever its result.
+        self._stats.increase_counter(
+            TieringOffloadingMetrics.LOOKUP_SYNC_TIME,
+            lookup_duration,
+            labelvalues=tier_label,
+        )
+        self._stats.increase_counter(
+            TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED,
+            labelvalues=tier_label,
+        )
+
         state = self._request_states.get(req_context.req_id)
         if state is None:
             state = _RequestMetricsState()
@@ -127,6 +139,21 @@ class TieringMetricsTracker:
         if job_metadata.transfer_job.is_promotion:
             self._observe_promotion_latency(job_metadata, result)
         self._decrement_tier_state(job_metadata)
+
+    def on_release_deferred(self, tier_idx: int, chunk_count: int) -> None:
+        self._tier_states[tier_idx].deferred_release_chunk_count += chunk_count
+
+    def on_deferred_release_done(
+        self, tier_idx: int, chunk_count: int, hold_duration: float
+    ) -> None:
+        state = self._tier_states[tier_idx]
+        state.deferred_release_chunk_count -= chunk_count
+        assert state.deferred_release_chunk_count >= 0
+        self._stats.observe_histogram(
+            TieringOffloadingMetrics.DEFERRED_RELEASE_HOLD,
+            hold_duration,
+            self.tier_label(tier_idx),
+        )
 
     def on_promotion_allocation_failure(self) -> None:
         self._stats.increase_counter(
@@ -184,6 +211,7 @@ class TieringMetricsTracker:
             and state.active_cascade_count == 0
             and state.primary_write_chunk_count == 0
             and state.primary_read_chunk_count == 0
+            and state.deferred_release_chunk_count == 0
             for state in self._tier_states
         )
 
@@ -233,6 +261,8 @@ class TieringMetricsTracker:
             else TieringOffloadingMetrics.WRITE_TIME
         )
         transfer_size = completed_key_count * self._primary_chunk_size
+        if completed_job.success and completed_job.transfer_bytes is not None:
+            transfer_size = completed_job.transfer_bytes
         self._stats.increase_counter(bytes_metric, transfer_size, labelvalues)
         if completed_job.transfer_time is not None:
             self._stats.increase_counter(
@@ -288,6 +318,11 @@ class TieringMetricsTracker:
             stats.set_gauge(
                 TieringOffloadingMetrics.ACTIVE_CASCADE_JOBS,
                 state.active_cascade_count,
+                labelvalues,
+            )
+            stats.set_gauge(
+                TieringOffloadingMetrics.DEFERRED_RELEASE_CHUNKS,
+                state.deferred_release_chunk_count,
                 labelvalues,
             )
 
