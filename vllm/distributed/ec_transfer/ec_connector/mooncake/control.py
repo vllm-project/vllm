@@ -327,9 +327,9 @@ class ControlClient:
                     wait_seconds = 0.0
                 else:
                     # pyzmq's poll returns at once when no socket is registered,
-                    # so wait for the next request on the queue instead.
+                    # so wait on the queue only when no requests are pending.
                     events = {}
-                    wait_seconds = timeout_ms / 1000
+                    wait_seconds = 0.0 if deadlines else timeout_ms / 1000
 
                 # A reply is authoritative if both it and a disconnect
                 # notification become ready in the same poll cycle.
