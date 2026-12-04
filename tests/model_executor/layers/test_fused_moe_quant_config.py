@@ -7,6 +7,7 @@ from inspect import Parameter, signature
 import pytest
 import torch
 
+from tests.kernels.moe.utils import make_dummy_moe_config
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
     FusedMoEQuantDesc,
@@ -28,10 +29,19 @@ from vllm.model_executor.layers.fused_moe.config import (
     nvfp4_w4a16_moe_quant_config,
     ocp_mx_moe_quant_config,
 )
+from vllm.model_executor.layers.fused_moe.experts.int4_emulation_moe import (
+    Int4EmulationTritonExperts,
+)
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+    Mxfp4MoeBackend,
+    make_mxfp4_moe_quant_config,
+)
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_Scheme
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
+    kFp8Dynamic128Sym,
     kFp8DynamicTokenSym,
+    kFp8Static128BlockSym,
     kFp8StaticTensorSym,
     kMxfp4Dynamic,
     kMxfp4Static,
@@ -273,6 +283,11 @@ def test_canonical_quant_keys() -> None:
     assert dynamic_fp8.quant_schema.a1.is_scale_static is False
     assert dynamic_fp8.quant_schema.a1.is_scale_dynamic is True
 
+    block_fp8 = fp8_w8a8_moe_quant_config(_scale(), _scale(), block_shape=[128, 128])
+    assert block_fp8.quant_schema.activation_key == kFp8Dynamic128Sym
+    assert block_fp8.quant_schema.weight_key == kFp8Static128BlockSym
+    assert block_fp8.block_shape == [128, 128]
+
     nvfp4 = nvfp4_moe_quant_config(
         _scale(), _scale(), _scale(), _scale(), _scale(), _scale()
     )
@@ -291,6 +306,27 @@ def test_canonical_quant_keys() -> None:
     mxfp4_mxfp8 = mxfp4_mxfp8_moe_quant_config(_scale(), _scale())
     assert mxfp4_mxfp8.quant_schema.activation_key == kMxfp8Dynamic
     assert mxfp4_mxfp8.quant_schema.weight_key == kMxfp4Static
+
+
+def test_deepgemm_mxfp4_config_uses_native_fp8_activations() -> None:
+    config = make_mxfp4_moe_quant_config(
+        Mxfp4MoeBackend.DEEPGEMM_MXFP4, _scale(), _scale()
+    )
+
+    assert config is not None
+    assert config.quant_dtype == current_platform.fp8_dtype()
+    assert config.use_fp8_w8a8
+    assert not config.use_mxfp4_w4a8
+
+
+def test_int4_emulation_uses_bf16_tuning_config() -> None:
+    config = int4_w4a16_moe_quant_config(_scale(), _scale(), block_shape=[0, 128])
+    assert config.config_name(torch.bfloat16) == "int4_w4a16"
+
+    moe = make_dummy_moe_config(hidden_dim=128, intermediate_size=128)
+    experts = Int4EmulationTritonExperts(moe, config)
+
+    assert experts.quant_config.config_name(torch.bfloat16) is None
 
 
 def test_schema_keeps_deferred_activation_when_layout_changes() -> None:

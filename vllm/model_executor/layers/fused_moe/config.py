@@ -258,6 +258,9 @@ class FusedMoEStaticQuantDesc:
     has_bias: bool = False
     has_zero_point: bool = False
 
+    # The legacy "fp8" string and the torch FP8 dtype can share a QuantKey.
+    legacy_fp8_string: bool = False
+
     def __post_init__(self) -> None:
         assert (
             self.alignment_shape is None
@@ -278,6 +281,10 @@ class FusedMoEStaticQuantDesc:
         if self.alignment_shape is not None:
             return self.alignment_shape
         return self.group_shape
+
+    @property
+    def legacy_dtype(self) -> torch.dtype | str | None:
+        return "fp8" if self.legacy_fp8_string else _legacy_quant_dtype(self.key)
 
     @property
     def is_quantized(self) -> bool:
@@ -344,19 +351,11 @@ class FusedMoEQuantSchema:
 
     @property
     def quant_dtype(self) -> torch.dtype | str | None:
-        activation_dtype = _legacy_quant_dtype(self.a1_key)
-        weight_dtype = _legacy_quant_dtype(self.w1_key)
-        if (
-            activation_dtype == FP8_DTYPE
-            and weight_dtype == "mxfp4"
-            and not _is_mxfp8_key(self.a1_key)
-        ):
-            return "fp8"
-        return activation_dtype
+        return self.a1.legacy_dtype
 
     @property
     def weight_quant_dtype(self) -> torch.dtype | str | None:
-        return _legacy_quant_dtype(self.w1_key)
+        return self.w1.legacy_dtype
 
     @property
     def is_quantized(self) -> bool:
@@ -544,12 +543,15 @@ def _tensor_scale_dtype(desc: FusedMoEQuantDesc, default: torch.dtype) -> torch.
 def _fp8_scale_group_shape(
     desc: FusedMoEQuantDesc, *, is_activation: bool
 ) -> GroupShape:
-    if desc.shape is not None:
-        if desc.shape == GroupShape.PER_TOKEN:
-            return GroupShape.PER_TOKEN if is_activation else GroupShape.PER_CHANNEL
-        if desc.shape != GroupShape.PER_TENSOR:
-            return desc.shape
-    return GroupShape.PER_TENSOR
+    shape = desc.shape
+    if shape is None or shape == GroupShape.PER_TENSOR:
+        return GroupShape.PER_TENSOR
+    if is_activation:
+        # Activation scale groups span a single token regardless of weight block rows.
+        return GroupShape(1, shape.col)
+    if shape == GroupShape.PER_TOKEN:
+        return GroupShape.PER_CHANNEL
+    return shape
 
 
 def _static_quant_key(
@@ -664,6 +666,7 @@ def _static_quant_desc(
         alignment_shape=alignment_shape,
         has_bias=desc.bias is not None,
         has_zero_point=desc.zp is not None,
+        legacy_fp8_string=desc.dtype == "fp8",
     )
 
 
@@ -983,7 +986,14 @@ class FusedMoEQuantConfig:
         tuning info for a particular quantization scheme.  See
         try_get_optimal_moe_config in fused_moe.py.
         """
-        return self.quant_schema.config_name(dtype)
+        return _get_config_dtype_str(
+            use_fp8_w8a8=self.use_fp8_w8a8,
+            use_fp8_w8a16=self.use_fp8_w8a16,
+            use_int8_w8a16=self.use_int8_w8a16,
+            use_int4_w4a16=self.use_int4_w4a16,
+            ocp_mx_scheme=self.ocp_mx_scheme,
+            dtype=dtype,
+        )
 
     def scale_shape(
         self,
