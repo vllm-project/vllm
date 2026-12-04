@@ -440,6 +440,7 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
             gemm1_beta=1.0,
             swiglu_limit=7.0,
             layer=layer,
+            moe_config=self.moe,
         )
 
     def apply(
@@ -522,8 +523,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     def __init__(self, moe: FusedMoEConfig, activation_key: QuantKey | None = None):
         super().__init__(moe)
         self.weight_dtype = "mxfp4"
-        # Checkpoint-declared activation quantization. Only backends that pick
-        # their activation format from the layer (Humming) consume it.
+        # Activation quantization the checkpoint declares or defaults to, with
+        # any user override applied. Only backends that pick their activation
+        # format from the layer (Humming, AITER w4a16) consume it.
         self.activation_key = activation_key
         # A requantization source only dequantizes its weights.
         self.is_k3_situ_aiter = (
@@ -934,6 +936,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             w2_bias=w2_bias,
             swiglu_limit=swiglu_limit,
             layer=layer,
+            moe_config=self.moe,
+            activation_key=self.activation_key,
         )
 
     def apply(
