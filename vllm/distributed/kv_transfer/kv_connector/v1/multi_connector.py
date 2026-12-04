@@ -320,14 +320,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                     **ktc,
                 }
             )
-            if (
-                temp_config.kv_transfer_config.kv_load_failure_policy
-                != parent.kv_load_failure_policy
-            ):
-                raise ValueError(
-                    "MultiConnector children must share the parent's "
-                    "KV load failure policy"
-                )
             ret.append(
                 (
                     KVConnectorFactory.get_connector_class(

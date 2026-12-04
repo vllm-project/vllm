@@ -4055,9 +4055,6 @@ class Scheduler(SchedulerInterface):
             if not self.recompute_kv_load_failures:
                 affected_req_ids.add(req_id)
                 continue
-            request.prefix_cache_hit_limit = 0
-            if request.prefill_stats is not None:
-                request.prefill_stats.set(request.num_prompt_tokens, 0, 0)
             logger.warning(
                 "Recomputing request %s after KV load failure (status=%s)",
                 req_id,
