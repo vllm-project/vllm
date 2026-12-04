@@ -180,7 +180,7 @@ def test_packed_prepare_matches_unpacked():
         assert torch.equal(packed[i].view(torch.uint8), unpacked[i].view(torch.uint8))
 
 
-def test_packed_prepare_needs_agrs_manager():
+def test_packed_prepare_needs_ag_rs_manager():
     _, ep_group, manager = _prepare(packed=True, manager_ok=False)
     ep_group.dispatch.assert_called_once()
     manager.dispatch_packed.assert_not_called()
@@ -214,9 +214,11 @@ def test_pack_kernels_match_reference(m, hidden, topk):
 
     # Four ranks with different row counts, gathered.
     ranks = [_random_inputs(r, hidden, topk, scale_rows=r) for r in (m, 1, 5, m)]
-    gathered = torch.cat([pack.pack_mxfp4_dispatch(*r, layout) for r in ranks]).view(
-        torch.bfloat16
-    )
+    packed = [
+        pack.pack_mxfp4_dispatch(r_q, r_s, r_w, r_ids, layout)
+        for r_q, r_s, r_w, r_ids in ranks
+    ]
+    gathered = torch.cat(packed).view(torch.bfloat16)
     out = pack.unpack_mxfp4_dispatch(gathered, layout, q.dtype, s.dtype)
     expected = (
         torch.cat([r[0].view(torch.uint8) for r in ranks]),
