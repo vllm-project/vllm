@@ -22,13 +22,10 @@ from vllm.entrypoints.serve.tokenize.protocol import (
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import TokensPrompt, tokens_input
-from vllm.logger import init_logger
 from vllm.renderers.chat_utils import ChatTemplateContentFormatOption
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import apply_max_tokenize_tokens, resolve_max_tokenize_tokens
 from vllm.tokenizers import TokenizerLike
-
-logger = init_logger(__name__)
 
 
 class ServingTokenization(BaseServing):
@@ -144,7 +141,10 @@ class ServingTokenization(BaseServing):
         token_strs = None
         if request.return_token_strs:
             tokenizer = self.renderer.get_tokenizer()
-            token_strs = tokenizer.convert_ids_to_tokens(input_ids)
+            token_strs = [
+                t.decode("utf-8", errors="replace") if isinstance(t, bytes) else t
+                for t in tokenizer.convert_ids_to_tokens(input_ids)
+            ]
 
         return TokenizeResponse(
             tokens=input_ids,
