@@ -36,6 +36,10 @@ from vllm.model_executor.kernels.linear.nvfp4.flashinfer import (
 from vllm.model_executor.kernels.linear.nvfp4.marlin import (
     MarlinNvFp4LinearKernel,
 )
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    _mxfp8_e4m3_quantize_torch,
+    dequant_mxfp8_to_bf16,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8Static128BlockSym,
@@ -44,6 +48,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import PlatformEnum
 from vllm.platforms.interface import DeviceCapability
+from vllm.utils.torch_utils import set_default_torch_dtype
 
 
 @pytest.mark.parametrize(
@@ -415,11 +420,22 @@ def test_b12x_mxfp8_support_respects_runtime_probe(monkeypatch) -> None:
     assert reason == "b12x.gemm.mxfp8_linear is not supported"
 
 
-def test_b12x_mxfp8_process_weights_packs_modelopt_layout(monkeypatch) -> None:
+# b12x plans packed MXFP8 for BF16 sources only, and a compiled encoder always
+# uses the plan, so neither model is planned.
+@pytest.mark.parametrize(
+    ("dtype", "compile_mm_encoder"),
+    [(torch.float16, False), (torch.bfloat16, True)],
+)
+def test_b12x_mxfp8_process_weights_packs_modelopt_layout(
+    monkeypatch, default_vllm_config, dtype, compile_mm_encoder
+) -> None:
     import vllm.model_executor.kernels.linear.mxfp8.b12x as b12x_mod
 
+    default_vllm_config.compilation_config.compile_mm_encoder = compile_mm_encoder
     calls = []
-    packed = types.SimpleNamespace(out_features=48)
+    packed = types.SimpleNamespace(
+        in_features=128, padded_in_features=128, out_features=48
+    )
 
     def pack(weight: torch.Tensor, weight_scale: torch.Tensor):
         calls.append((weight, weight_scale))
@@ -447,9 +463,11 @@ def test_b12x_mxfp8_process_weights_packs_modelopt_layout(monkeypatch) -> None:
     layer.weight_scale.weight_loader = scale_loader
     kernel = object.__new__(B12xMxfp8LinearKernel)
 
-    kernel.process_weights_after_loading(layer)
+    with set_default_torch_dtype(dtype):
+        kernel.process_weights_after_loading(layer)
 
     assert layer.b12x_mxfp8_packed_weight is packed
+    assert layer.b12x_mxfp8_plan is None
     assert layer.b12x_warmup_provider is kernel
     assert len(calls) == 1
     weight, weight_scale = calls[0]
@@ -471,6 +489,8 @@ def test_b12x_mxfp8_reload_reuses_packed_tensor_addresses(monkeypatch) -> None:
         values: torch.Tensor
         scales: torch.Tensor
         out_features: int
+        in_features: int = 128
+        padded_in_features: int = 128
 
     def pack(weight: torch.Tensor, weight_scale: torch.Tensor) -> PackedWeight:
         return PackedWeight(
@@ -623,6 +643,7 @@ def test_b12x_mxfp8_apply_uses_packed_weight(monkeypatch) -> None:
     layer = torch.nn.Module()
     packed = types.SimpleNamespace(out_features=48)
     layer.b12x_mxfp8_packed_weight = packed
+    layer.b12x_mxfp8_plan = None
     x = torch.empty((2, 3, 128), dtype=torch.bfloat16)
     bias = torch.empty((48,), dtype=torch.bfloat16)
     kernel = object.__new__(B12xMxfp8LinearKernel)
@@ -637,6 +658,93 @@ def test_b12x_mxfp8_apply_uses_packed_weight(monkeypatch) -> None:
     assert called_packed is packed
     assert called_bias is bias
     assert expected_m == 6
+
+
+def test_b12x_mxfp8_bf16_plans_mxfp8_activations_for_every_call(
+    monkeypatch, default_vllm_config
+) -> None:
+    """A BF16 model plans MXFP8 activations for every row count the scheduler
+    can send, including the calls of up to 8 rows that b12x's default runs with
+    BF16 activations. Each layer keeps its plan across a reload, prepares it in
+    the warmup and passes it to every call up to the planned capacity."""
+    import vllm.model_executor.kernels.linear.mxfp8.b12x as b12x_mod
+    from vllm.model_executor.warmup.b12x_warmup import _collect_warmup_units
+
+    default_vllm_config.scheduler_config.max_num_batched_tokens = 64
+    default_vllm_config.scheduler_config.max_num_scheduled_tokens = 64
+    default_vllm_config.compilation_config.cudagraph_capture_sizes = [1, 8]
+    packed = types.SimpleNamespace(
+        in_features=128,
+        padded_in_features=128,
+        out_features=48,
+        weight=types.SimpleNamespace(values=torch.empty(1)),
+    )
+    plans = []
+    calls = []
+
+    def plan_regimes(query, *, exact_m, a16_max_tokens):
+        plans.append((query, exact_m, a16_max_tokens))
+        return types.SimpleNamespace(handle=len(plans), token_counts=exact_m)
+
+    def mm(source, packed_weight, **kwargs):
+        assert packed_weight is packed
+        assert source.is_contiguous()
+        calls.append((source.shape[0], kwargs))
+        return source.new_full((source.shape[0], 48), 3.0)
+
+    mxfp8 = types.SimpleNamespace(pack_weight=lambda *args: packed, mm=mm)
+    monkeypatch.setattr(b12x_mod, "_import_b12x_mxfp8", lambda: mxfp8)
+    monkeypatch.setattr(
+        b12x_mod,
+        "_import_b12x_blockscaled",
+        lambda: types.SimpleNamespace(
+            plan_regimes=plan_regimes, BlockscaledQuery=types.SimpleNamespace
+        ),
+    )
+    model = torch.nn.ModuleList([torch.nn.Module(), torch.nn.Module()])
+    kernel = object.__new__(B12xMxfp8LinearKernel)
+    # The first layer is reloaded with unchanged shapes and keeps its plan.
+    for layer in (model[0], model[0], model[1]):
+        layer.weight = torch.nn.Parameter(
+            torch.empty((48, 128), dtype=torch.float8_e4m3fn), requires_grad=False
+        )
+        layer.weight_scale = torch.nn.Parameter(
+            torch.empty((48, 4), dtype=torch.uint8), requires_grad=False
+        )
+        with set_default_torch_dtype(torch.bfloat16):
+            kernel.process_weights_after_loading(layer)
+
+    [(query, exact_m, a16_max_tokens), _] = plans
+    assert (query.activation_mode, a16_max_tokens) == ("quantized", 0)
+    assert (query.num_tokens, exact_m) == (64, (1, 8))
+    for unit in _collect_warmup_units(model, (1, 64), torch.bfloat16):
+        unit.compile()
+    assert calls == [
+        (rows, {"plan": layer.b12x_mxfp8_plan, "required_mode": "any"})
+        for layer in model
+        for rows in (1, 8, 64)
+    ]
+
+    calls.clear()
+    layer = model[0]
+    planned = {"plan": layer.b12x_mxfp8_plan, "required_mode": "any"}
+    x = torch.randn((2, 3, 256), dtype=torch.bfloat16)[..., ::2]
+    output = kernel.apply_weights(layer, x, torch.ones(48, dtype=torch.bfloat16))
+    torch.testing.assert_close(output, torch.full((2, 3, 48), 4.0, dtype=x.dtype))
+    # Eager calls above the scheduler's token budget keep b12x's per-call path.
+    kernel.apply_weights(layer, torch.zeros((65, 128), dtype=torch.bfloat16))
+    # Compiled code skips the capacity check, which cannot guard an unbacked
+    # row count.
+    x = torch.zeros((16, 128), dtype=torch.bfloat16)
+    torch._dynamo.decorators.mark_unbacked(x, 0)
+    torch.compile(
+        lambda x: kernel.apply_weights(layer, x), fullgraph=True, backend="eager"
+    )(x)
+    assert calls == [
+        (6, planned),
+        (65, {"bias": None, "expected_m": 65}),
+        (16, planned),
+    ]
 
 
 def test_b12x_block_fp8_apply_uses_b12x_recipe_api(monkeypatch) -> None:
@@ -924,11 +1032,20 @@ def test_b12x_nvfp4_apply_calls_native_blockscaled_gemm(monkeypatch) -> None:
     assert kwargs == {"out_dtype": torch.bfloat16}
 
 
-def test_b12x_nvfp4_w4a16_uses_weight_only_scale_and_a16_dispatch(monkeypatch):
+def test_b12x_nvfp4_w4a16_uses_weight_only_scale_and_a16_dispatch(
+    monkeypatch, default_vllm_config
+):
     import vllm.model_executor.kernels.linear.nvfp4.b12x as b12x_mod
 
+    default_vllm_config.compilation_config.cudagraph_capture_sizes = []
     calls = []
-    packed_weight = object()
+    plans: list[types.SimpleNamespace] = []
+    packed_weight = types.SimpleNamespace(
+        in_features=128,
+        padded_in_features=128,
+        out_features=48,
+        global_scale_kind="multiplier",
+    )
 
     def pack_weight(weight, scale, *, recipe, global_scale):
         assert weight is layer.weight
@@ -937,8 +1054,13 @@ def test_b12x_nvfp4_w4a16_uses_weight_only_scale_and_a16_dispatch(monkeypatch):
         assert global_scale is layer.weight_global_scale
         return packed_weight
 
-    def mm(source, weight, *, required_mode):
+    def plan_regimes(query, *, exact_m):
+        plans.append(types.SimpleNamespace(handle=len(plans), token_counts=exact_m))
+        return plans[-1]
+
+    def mm(source, weight, *, plan, required_mode):
         assert weight is packed_weight
+        assert plan is plans[-1]
         assert required_mode == "a16"
         assert source.dtype == torch.bfloat16
         assert source.is_contiguous()
@@ -952,7 +1074,12 @@ def test_b12x_nvfp4_w4a16_uses_weight_only_scale_and_a16_dispatch(monkeypatch):
     monkeypatch.setattr(
         b12x_mod,
         "_import_b12x_blockscaled",
-        lambda: types.SimpleNamespace(pack_weight=pack_weight, mm=mm),
+        lambda: types.SimpleNamespace(
+            pack_weight=pack_weight,
+            mm=mm,
+            plan_regimes=plan_regimes,
+            BlockscaledQuery=types.SimpleNamespace,
+        ),
     )
     monkeypatch.setattr(
         b12x_mod,
@@ -970,6 +1097,9 @@ def test_b12x_nvfp4_w4a16_uses_weight_only_scale_and_a16_dispatch(monkeypatch):
     kernel = object.__new__(B12xNvFp4W4A16LinearKernel)
     kernel.process_weights_after_loading(layer)
     assert layer.b12x_warmup_provider is kernel
+    # A reload with unchanged shapes keeps the prepared plan.
+    kernel.process_weights_after_loading(layer)
+    assert len(plans) == 1
     kernel.get_b12x_warmup_unit(layer, (1, 8), torch.bfloat16).compile()
     assert [source.shape[0] for source in calls] == [1, 8]
 
@@ -981,21 +1111,8 @@ def test_b12x_nvfp4_w4a16_uses_weight_only_scale_and_a16_dispatch(monkeypatch):
         kernel.apply_weights(layer, x.float())
 
 
-@pytest.mark.parametrize("m,n,k", [(2, 136, 96), (17, 256, 256)])
-@torch.inference_mode()
-def test_b12x_nvfp4_w4a16_preserves_bf16_activations_under_graph_replay(
-    monkeypatch, default_vllm_config, m, n, k
-) -> None:
-    import vllm.model_executor.kernels.linear.nvfp4.b12x as b12x_mod
-
-    supported, reason = B12xNvFp4W4A16LinearKernel.is_supported()
-    if not supported:
-        pytest.skip(reason)
-
-    def reject_activation_quantization(*args, **kwargs):
-        pytest.fail("W4A16 must not quantize activations")
-
-    monkeypatch.setattr(b12x_mod, "scaled_fp4_quant", reject_activation_quantization)
+def _nvfp4_w4a16_layer(n, k):
+    """A random NVFP4 W4A16 layer and its decoded fp32 weight."""
     torch.manual_seed(17)
     codes = torch.randint(0, 16, (n, k), device="cuda")
     scales = (2.0 ** torch.randint(-2, 2, (n, k // 16), device="cuda")).to(
@@ -1014,6 +1131,73 @@ def test_b12x_nvfp4_w4a16_preserves_bf16_activations_under_graph_replay(
         device="cuda",
     )
     decoded = lut[codes] * scales.float().repeat_interleave(16, dim=1) * 0.125
+    return layer, decoded
+
+
+@torch.inference_mode()
+def test_b12x_nvfp4_w4a16_does_not_prepare_after_first_call(
+    monkeypatch, default_vllm_config
+) -> None:
+    """Every serving token count is planned at load time.
+
+    A b12x preparation evicts programs no prepared plan retains, including
+    routed-MoE kernels compiled earlier in the same forward, which then fails
+    CUDA graph capture. Only the first (profile run) call may prepare.
+    """
+    supported, reason = B12xNvFp4W4A16LinearKernel.is_supported()
+    if not supported:
+        pytest.skip(reason)
+    import b12x.preparation.session as session
+
+    default_vllm_config.compilation_config.cudagraph_capture_sizes = [1, 2, 4, 8]
+    k = 256
+    layer, decoded = _nvfp4_w4a16_layer(256, k)
+    kernel = B12xNvFp4W4A16LinearKernel(None)
+    kernel.process_weights_after_loading(layer)
+    scheduler = default_vllm_config.scheduler_config
+    capacity = max(
+        scheduler.max_num_batched_tokens, scheduler.max_num_scheduled_tokens or 0, 8
+    )
+    source = torch.zeros(capacity, k, device="cuda", dtype=torch.bfloat16)
+    kernel.apply_weights(layer, source)
+
+    prepared = []
+    prepare_default = session.prepare_default
+
+    def record_prepare(request):
+        prepared.append(request)
+        return prepare_default(request)
+
+    monkeypatch.setattr(session, "prepare_default", record_prepare)
+    for m in (8, 4, 2, 1, 3, 40, capacity):
+        x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        expected = (x.double() @ decoded.double().T).bfloat16()
+        actual = kernel.apply_weights(layer, x)
+        torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.01)
+    # A call above the planned capacity fails instead of preparing a new plan.
+    with pytest.raises(ValueError, match="capacity"):
+        kernel.apply_weights(
+            layer, torch.zeros(capacity + 1, k, device="cuda", dtype=torch.bfloat16)
+        )
+    assert not prepared
+
+
+@pytest.mark.parametrize("m,n,k", [(2, 136, 96), (17, 256, 256)])
+@torch.inference_mode()
+def test_b12x_nvfp4_w4a16_preserves_bf16_activations_under_graph_replay(
+    monkeypatch, default_vllm_config, m, n, k
+) -> None:
+    import vllm.model_executor.kernels.linear.nvfp4.b12x as b12x_mod
+
+    supported, reason = B12xNvFp4W4A16LinearKernel.is_supported()
+    if not supported:
+        pytest.skip(reason)
+
+    def reject_activation_quantization(*args, **kwargs):
+        pytest.fail("W4A16 must not quantize activations")
+
+    monkeypatch.setattr(b12x_mod, "scaled_fp4_quant", reject_activation_quantization)
+    layer, decoded = _nvfp4_w4a16_layer(n, k)
     x_storage = torch.randn(1, m, k * 2, device="cuda", dtype=torch.bfloat16)
     x = x_storage[..., ::2]
     bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
@@ -1035,6 +1219,77 @@ def test_b12x_nvfp4_w4a16_preserves_bf16_activations_under_graph_replay(
         graph.replay()
         expected = (x.double() @ decoded.double().T).bfloat16() + bias
         torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.01)
+
+
+@pytest.mark.parametrize("k", [256, 2880])
+@torch.inference_mode()
+def test_b12x_mxfp8_quantizes_every_call_under_graph_replay(
+    monkeypatch, default_vllm_config, k
+) -> None:
+    """Calls of every size, including the up to 8 rows that b12x runs with BF16
+    activations by default, match an MXFP8-activation reference when compiled
+    and replayed from a CUDA graph, without preparing after the warmup. b12x
+    pads K=2880 to 2944."""
+    supported, reason = B12xMxfp8LinearKernel.is_supported()
+    if not supported:
+        pytest.skip(reason)
+    import b12x.preparation.session as session
+
+    def activations(m):
+        # Every 32-element block has amax 1, so any E8M0 rounding convention
+        # picks the same MXFP8 scale as the reference.
+        x = torch.rand(m, k, device="cuda") * 2 - 1
+        x[:, ::32] = 1
+        return x.bfloat16()
+
+    default_vllm_config.scheduler_config.max_num_batched_tokens = 64
+    default_vllm_config.scheduler_config.max_num_scheduled_tokens = 64
+    default_vllm_config.compilation_config.cudagraph_capture_sizes = [1, 8]
+    torch.manual_seed(17)
+    n = 256
+    values, scales = _mxfp8_e4m3_quantize_torch(
+        torch.randn(n, k, device="cuda", dtype=torch.bfloat16) / 16
+    )
+    decoded = dequant_mxfp8_to_bf16(values, scales).double()
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(values, requires_grad=False)
+    layer.weight_scale = torch.nn.Parameter(scales, requires_grad=False)
+    kernel = B12xMxfp8LinearKernel(Mxfp8LinearLayerConfig(weight_shape=(n, k)))
+    with set_default_torch_dtype(torch.bfloat16):
+        kernel.process_weights_after_loading(layer)
+    kernel.get_b12x_warmup_unit(layer, (1, 64), torch.bfloat16).compile()
+
+    prepared = []
+    prepare_default = session.prepare_default
+
+    def record_prepare(request):
+        prepared.append(request)
+        return prepare_default(request)
+
+    monkeypatch.setattr(session, "prepare_default", record_prepare)
+    run = torch.compile(
+        lambda inputs: kernel.apply_weights(layer, inputs),
+        fullgraph=True,
+        dynamic=True,
+    )
+    # 1 and 8 rows run exact-size states, 9 and 64 the capacity state.
+    for m in (1, 8, 9, 64):
+        x = activations(m)
+        run(x)
+        torch.accelerator.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = run(x)
+        x.copy_(activations(m))
+        graph.replay()
+        x_mxfp8 = dequant_mxfp8_to_bf16(*_mxfp8_e4m3_quantize_torch(x)).double()
+        expected = (x_mxfp8 @ decoded.T).bfloat16()
+        torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.01)
+        # BF16 activations would fail the check above.
+        bf16 = (x.double() @ decoded.T).bfloat16()
+        assert not torch.allclose(bf16, expected, atol=0.005, rtol=0.01)
+        graph.reset()
+    assert not prepared
 
 
 def _block_weights(n, k, codec):
