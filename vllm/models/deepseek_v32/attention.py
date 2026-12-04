@@ -47,7 +47,7 @@ from vllm.v1.attention.ops.pcp import (
     finalize_mla_pcp_decode,
     maybe_gather_mla_latent_cache_inputs,
 )
-from vllm.v1.attention.ops.shardq import shard_q, unshard_out
+from vllm.v1.attention.ops.shardq import remap_parallelism
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
 if TYPE_CHECKING:
@@ -734,22 +734,27 @@ class DeepseekV32Attention(MLAAttention):
                 assert self.dcp_manager.query_gather is not None
                 mqa_q_arg = self.dcp_manager.query_gather(mqa_q_arg)
         if shardq is not None:
+            if isinstance(mqa_q_arg, tuple):
+                mqa_q_arg = torch.cat(mqa_q_arg, dim=-1)
+            decode_q = mqa_q_arg[: shardq.num_decode_tokens]
             decode_out = None
-            if sequence_parallel:
-                if isinstance(mqa_q_arg, tuple):
-                    mqa_q_arg = torch.cat(mqa_q_arg, dim=-1)
-            else:
-                decode_q, mqa_q_arg = shard_q(mqa_q_arg, shardq)
-                if decode_q.shape[0] and gathered_context is not None:
-                    # Decode tokens keep the DCP path.
-                    decode_out = self._forward_dcp_decode(
-                        decode_q, kv_cache, attn_metadata, gathered_context
-                    )
-                elif decode_q.shape[0]:
-                    # Decode tokens attend head-sharded.
-                    decode_out, _ = self.impl.forward_mqa(  # type: ignore[attr-defined]
-                        decode_q, kv_cache, attn_metadata, self
-                    )
+            # Sequence-parallel projections already split the query by token.
+            if not sequence_parallel:
+                mqa_q_arg = remap_parallelism(
+                    mqa_q_arg,
+                    self.q_proj_parallel_config,
+                    self.attention_parallel_config,
+                    shardq,
+                )
+            if decode_q.shape[0] and gathered_context is not None:
+                decode_out = self._forward_dcp_decode(
+                    decode_q, kv_cache, attn_metadata, gathered_context
+                )
+            elif decode_q.shape[0]:
+                # Decode tokens attend head-sharded.
+                decode_out, _ = self.impl.forward_mqa(  # type: ignore[attr-defined]
+                    decode_q, kv_cache, attn_metadata, self
+                )
             mqa_metadata = shardq.attn_metadata
             if gathered_context is not None:
                 mqa_kv_cache = gathered_context.mla_view(kv_cache)
@@ -757,7 +762,14 @@ class DeepseekV32Attention(MLAAttention):
             mqa_q_arg, mqa_kv_cache, mqa_metadata, self
         )
         if shardq is not None:
-            attn_out = unshard_out(attn_out, shardq, decode_out)
+            attn_out = remap_parallelism(
+                attn_out,
+                self.attention_parallel_config,
+                self._vllm_config.parallel_config,
+                shardq,
+            )
+            if decode_out is not None:
+                attn_out[: shardq.num_decode_tokens] = decode_out
 
         if self.impl.dcp_world_size > 1 and gathered_context is None:
             assert lse is not None and self.dcp_manager is not None
