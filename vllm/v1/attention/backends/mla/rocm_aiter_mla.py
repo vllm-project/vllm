@@ -1152,7 +1152,7 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
                 max_decode_query_len(vllm_config),
             )
             self._varlen_decode_qlen = self._mtp_decode_qlen
-            self.query_len_support = QueryLenSupport.VARLEN  # ty: ignore[invalid-attribute-access]
+            self.query_len_support = QueryLenSupport.VARLEN  # type: ignore[misc]
             max_rows = vllm_config.scheduler_config.max_num_seqs * (
                 self._varlen_decode_qlen
             )

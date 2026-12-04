@@ -872,7 +872,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             emits_sparse_block_table=self.indexer_emits_table,
         )
         # impl is AttentionImplBase (broader than AttentionLayerBase's annotation).
-        self.impl: MiniMaxM3SparseImpl = main_impl_cls(  # ty: ignore[incompatible-attribute-override]
+        self.impl: MiniMaxM3SparseImpl = main_impl_cls(  # type: ignore[assignment]
             self.num_heads,
             self.head_dim,
             self.scaling,

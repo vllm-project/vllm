@@ -1048,7 +1048,7 @@ class MockMLAAttentionLayer(MLAAttention):
     # AttentionLayerBase declares ``impl`` as the dense AttentionImpl; an MLA
     # layer holds an MLAAttentionImpl (vLLM's own MLAAttention.__init__ ignores
     # the same mismatch).
-    impl: MLAAttentionImpl  # ty: ignore[incompatible-attribute-override]
+    impl: MLAAttentionImpl
 
     def __init__(
         self,

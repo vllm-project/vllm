@@ -863,7 +863,7 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         itself is to process it by itself.
         """
         audios = mm_data.get("audio")
-        if not isinstance(audios, Iterable) or not audios:  # ty: ignore[truthiness-test-of-iterable]
+        if not isinstance(audios, Iterable) or not audios:
             return
         audios = list(audios)
         tensors = {
@@ -1047,7 +1047,7 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
     ) -> list[int] | None:
         """Ask the HF processor how many rows of image data each image produces."""
         images = mm_data.get("images")
-        if not isinstance(images, Iterable) or not images:  # ty: ignore[truthiness-test-of-iterable]
+        if not isinstance(images, Iterable) or not images:
             return None
         try:
             sizes = [(image.height, image.width) for image in images]

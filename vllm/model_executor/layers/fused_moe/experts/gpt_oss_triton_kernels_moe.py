@@ -986,7 +986,7 @@ def routing_data_from_sparse_topk(
     # Unlike make_routing_data, no bfloat16 cast: gate_scal inherits the
     # gating dtype, which is bfloat16 for all callers of this path.
     gate_scal = sparse_topk.vals.flatten()[combine_indx]
-    routing_data = RoutingData(  # ty: ignore[missing-argument]
+    routing_data = RoutingData(
         gate_scal,
         ragged_batch_metadata.block_sizes,
         n_expts,

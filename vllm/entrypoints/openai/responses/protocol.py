@@ -219,7 +219,7 @@ def _merge_additional_tools(tools: list[Any], added: list[Any]) -> list[Any]:
     namespaced: dict[tuple, tuple[int, int]] = {}
     for index, tool in enumerate(merged):
         if is_namespace(tool):
-            namespaces.setdefault(tool["name"], index)  # ty: ignore[no-matching-overload]
+            namespaces.setdefault(tool["name"], index)
             for position, namespaced_tool in enumerate(tool["tools"]):
                 if (k := key(namespaced_tool, tool["name"])) is not None:
                     namespaced.setdefault(k, (index, position))

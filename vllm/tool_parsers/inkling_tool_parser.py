@@ -4,7 +4,7 @@
 from vllm.parser.engine.registered_adapters import InklingParserToolAdapter
 
 
-class InklingEngineToolParser(InklingParserToolAdapter):  # ty: ignore[unsupported-base]
+class InklingEngineToolParser(InklingParserToolAdapter):  # type: ignore[valid-type, misc]
     # No Inkling structural-tag grammar is wired up yet; fall back to auto
     # parsing for named/required tool choice.
     structural_tag_model = None

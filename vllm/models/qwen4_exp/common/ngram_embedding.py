@@ -662,9 +662,9 @@ class Qwen4ExpPLEDeviceEmbedding(Qwen4ExpPLEEmbedding):
 
 @triton.jit
 def _lookup_ple_embedding_from_pinned_kernel(
-    weight_ptr: tl.pointer_type(tl.uint8),  # ty: ignore[invalid-type-form]
+    weight_ptr: tl.pointer_type(tl.uint8),  # type: ignore[valid-type]
     ids_ptr,
-    output_ptr: tl.pointer_type(tl.uint8),  # ty: ignore[invalid-type-form]
+    output_ptr: tl.pointer_type(tl.uint8),  # type: ignore[valid-type]
     row_bytes,
     tp_vocab_start,
     tp_vocab_end,

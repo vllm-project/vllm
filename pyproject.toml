@@ -106,6 +106,9 @@ ignore-var-parameters = true
 [tool.ruff.format]
 docstring-code-format = true
 
+[tool.ty]
+baseline = "ty-baseline.json"
+
 [tool.ty.src]
 include = ["vllm", "tests"]
 exclude = ["**/third_party/**"]

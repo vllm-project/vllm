@@ -811,7 +811,7 @@ class DotsOCRForCausalLM(
     # -- SupportsEncoderCudaGraph protocol methods --
 
     @property
-    def visual(self) -> DotsVisionTransformer:  # ty: ignore[incompatible-property-override]
+    def visual(self) -> DotsVisionTransformer:
         """Vision tower under the name `Qwen2VLEncoderCudaGraphMixin` reads."""
         return self.vision_tower
 

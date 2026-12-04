@@ -4,5 +4,5 @@
 from vllm.parser.engine.registered_adapters import MuseParserToolAdapter
 
 
-class MuseEngineToolParser(MuseParserToolAdapter):  # ty: ignore[unsupported-base]
+class MuseEngineToolParser(MuseParserToolAdapter):  # type: ignore[valid-type, misc]
     supports_required_and_named = False

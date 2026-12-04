@@ -4,5 +4,5 @@
 from vllm.parser.engine.registered_adapters import SeedOssParserToolAdapter
 
 
-class SeedOssEngineToolParser(SeedOssParserToolAdapter):  # ty: ignore[unsupported-base]
+class SeedOssEngineToolParser(SeedOssParserToolAdapter):  # type: ignore[valid-type, misc]
     structural_tag_model = None

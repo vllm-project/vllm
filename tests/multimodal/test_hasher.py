@@ -35,7 +35,7 @@ def test_hash_algorithm(algorithm: MMHasherAlgorithm):
 
 def test_hash_algorithm_required():
     with pytest.raises(TypeError, match="algorithm"):
-        MultiModalHasher.hash_kwargs(value="test")  # ty: ignore[missing-argument]
+        MultiModalHasher.hash_kwargs(value="test")  # type: ignore[call-arg]
 
 
 def test_hash_single_item_different_shape():

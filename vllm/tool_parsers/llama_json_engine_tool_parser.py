@@ -4,5 +4,5 @@
 from vllm.parser.engine.registered_adapters import LlamaJsonParserToolAdapter
 
 
-class LlamaJsonEngineToolParser(LlamaJsonParserToolAdapter):  # ty: ignore[unsupported-base]
+class LlamaJsonEngineToolParser(LlamaJsonParserToolAdapter):  # type: ignore[valid-type, misc]
     structural_tag_model = "llama"

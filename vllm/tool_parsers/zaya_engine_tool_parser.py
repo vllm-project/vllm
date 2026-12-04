@@ -4,5 +4,5 @@
 from vllm.parser.engine.registered_adapters import ZayaParserToolAdapter
 
 
-class ZayaEngineToolParser(ZayaParserToolAdapter):  # ty: ignore[unsupported-base]
+class ZayaEngineToolParser(ZayaParserToolAdapter):  # type: ignore[valid-type, misc]
     pass

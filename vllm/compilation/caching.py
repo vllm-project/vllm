@@ -197,7 +197,7 @@ def patch_pytree_map_over_slice():
         pytree._deregister_pytree_node(slice)
 
 
-class VllmSerializableFunction(SerializableCallable):  # ty: ignore[unsupported-base]
+class VllmSerializableFunction(SerializableCallable):  # type: ignore[misc]
     """A wrapper around a compiled function by vllm. It will forward the tensor
     inputs to the compiled function and return the result.
     It also implements a serialization interface to support PyTorch's precompile

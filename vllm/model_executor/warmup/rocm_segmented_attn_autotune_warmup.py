@@ -1688,7 +1688,7 @@ def warmup_segmented_attention(
     if result["fatal"]:
         raise RuntimeError(
             "ROCm segmented attention distributed tuning failed: "
-            + "; ".join(result["fatal"])  # ty: ignore[no-matching-overload]
+            + "; ".join(result["fatal"])
         )
 
 

@@ -3268,7 +3268,7 @@ class ModelOptLinearMethod(LinearMethodBase):
         self.kernel: Any = None
 
     @property
-    def supports_pre_processed_weights(self) -> bool:  # ty: ignore[incompatible-property-override]
+    def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
         w = self.spec.weight
         return isinstance(w, QuantKey) and (
             w.dtype == FP4_DTYPE

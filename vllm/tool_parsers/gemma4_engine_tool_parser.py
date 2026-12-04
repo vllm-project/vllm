@@ -11,7 +11,7 @@ from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.parser.engine.registered_adapters import Gemma4ParserToolAdapter
 
 
-class Gemma4EngineToolParser(Gemma4ParserToolAdapter):  # ty: ignore[unsupported-base]
+class Gemma4EngineToolParser(Gemma4ParserToolAdapter):  # type: ignore[valid-type, misc]
     supports_required_and_named = False
 
     def adjust_request(

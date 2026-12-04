@@ -4,5 +4,5 @@
 from vllm.parser.engine.registered_adapters import GraniteParserToolAdapter
 
 
-class GraniteEngineToolParser(GraniteParserToolAdapter):  # ty: ignore[unsupported-base]
+class GraniteEngineToolParser(GraniteParserToolAdapter):  # type: ignore[valid-type, misc]
     structural_tag_model = None

@@ -479,7 +479,7 @@ class MusePostExpertFinalize:
 
 
 def _attach_post_expert_finalize(
-    quant_method: "MuseSparkModelOptNvFp4FusedMoE | MuseSparkUnquantizedFusedMoE "  # ty: ignore[implicit-string-concatenation-in-annotation]
+    quant_method: "MuseSparkModelOptNvFp4FusedMoE | MuseSparkUnquantizedFusedMoE "
     "| MuseSparkFp8FusedMoE",
 ) -> None:
     """Hand the layer's finalizer to its experts, which exist only now."""

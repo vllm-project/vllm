@@ -381,7 +381,7 @@ class ImageProcessorItems(ProcessorBatchItems[HfImageItem | None]):
                 _, h, w = image.shape
             return ImageSize(w, h)
 
-        assert_never(image)  # ty: ignore[type-assertion-failure]
+        assert_never(image)
 
 
 class ImageEmbeddingItems(EmbeddingItems):
@@ -446,7 +446,7 @@ class VideoProcessorItems(ProcessorBatchItems[HfVideoItem | None]):
                 _, h, w = image.shape
             return ImageSize(w, h)
 
-        assert_never(image)  # ty: ignore[type-assertion-failure]
+        assert_never(image)
 
 
 class VideoEmbeddingItems(EmbeddingItems):
@@ -653,7 +653,7 @@ class MultiModalDataParser:
         if isinstance(audio, torch.Tensor):
             return audio.detach().cpu().numpy(), None
 
-        assert_never(audio)  # ty: ignore[type-assertion-failure]
+        assert_never(audio)
 
     def _get_video_with_metadata(
         self,
@@ -673,7 +673,7 @@ class MultiModalDataParser:
             # stay on-device to avoid a D2H round-trip.
             return video, None
 
-        assert_never(video)  # ty: ignore[type-assertion-failure]
+        assert_never(video)
 
     def _parse_audio_embedding_data(
         self, data: dict[str, torch.Tensor]

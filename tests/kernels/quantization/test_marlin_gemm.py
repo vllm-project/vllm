@@ -247,7 +247,7 @@ def marlin_generate_valid_test_cases():
         size_k = mnk_factors[2] * k_chunk
 
         f16_types = [scalar_types.float16, scalar_types.bfloat16]
-        inner_combinations = itertools.product(  # ty: ignore[no-matching-overload]
+        inner_combinations = itertools.product(
             quant_test_config.get("a_type", f16_types),
             [quant_test_config["b_type"]],
             quant_test_config.get("c_type", f16_types),

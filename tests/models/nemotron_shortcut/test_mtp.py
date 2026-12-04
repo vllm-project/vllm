@@ -23,7 +23,7 @@ def test_mtp_merges_multimodal_embeddings():
 
     mm_embeds = [torch.full((2, 3), -1.0)]
     is_multimodal = torch.tensor([False, True, True, False])
-    merged = NemotronShortcutMTP.embed_input_ids(  # ty: ignore[no-matching-overload]
+    merged = NemotronShortcutMTP.embed_input_ids(
         drafter, input_ids, mm_embeds, is_multimodal=is_multimodal
     )
     assert torch.equal(merged[[0, 3]], table[[1, 2]])

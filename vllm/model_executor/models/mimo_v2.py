@@ -972,7 +972,7 @@ class MiMoV2Model(nn.Module, EagleModelMixin):
 
                 param = params_dict[name_rewritten]
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                weight_loader(param, loaded_weight, stacked_shard_id)  # ty: ignore[too-many-positional-arguments]
+                weight_loader(param, loaded_weight, stacked_shard_id)
                 loaded_params.add(name_rewritten)
 
                 stacked_matched = True

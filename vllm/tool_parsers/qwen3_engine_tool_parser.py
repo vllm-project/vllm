@@ -4,5 +4,5 @@
 from vllm.parser.engine.registered_adapters import Qwen3ParserToolAdapter
 
 
-class Qwen3EngineToolParser(Qwen3ParserToolAdapter):  # ty: ignore[unsupported-base]
+class Qwen3EngineToolParser(Qwen3ParserToolAdapter):  # type: ignore[valid-type, misc]
     structural_tag_model = "qwen_3_coder"

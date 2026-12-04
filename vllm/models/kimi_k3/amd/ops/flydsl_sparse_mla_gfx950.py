@@ -483,7 +483,7 @@ def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
         # are masked as usual.
         n_scan = ((r_len + 255) // 256) if has_invalid else fx.Int32(0)
         zero = _raw(fx.Int32(0).ir_value())
-        for sc_c, sc_st in range(0, n_scan, 1, init=[zero, zero]):  # ty: ignore[no-matching-overload]
+        for sc_c, sc_st in range(0, n_scan, 1, init=[zero, zero]):
             lastp = fx.Int32(sc_st[0])
             p0 = fx.Int32(sc_c) * 256 + lane * 4
             v = Vec(idx_t.load(r_beg + p0, vec_size=4))
@@ -609,7 +609,7 @@ def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
         init += [_raw(Vec(x).ir_value()) for x in side0]
         init += [_raw(fx.Int32(x).ir_value()) for x in ixq0]
         ns = 10  # loop-state slots before the index/side-data ones
-        for tile, st in range(0, nt, 1, init=init):  # ty: ignore[no-matching-overload]
+        for tile, st in range(0, nt, 1, init=init):
             m_old = fx.Float32(st[0])
             l_old = fx.Float32(st[1])
             o = [Vec(st[2 + i]) for i in range(8)]

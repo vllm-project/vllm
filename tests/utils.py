@@ -832,7 +832,7 @@ class RemoteOpenAIServerCustom(RemoteOpenAIServer):
     ) -> None:
         method = "spawn" if requires_spawn_multiprocessing() else "fork"
         ctx = get_context(method)
-        self.proc: Process = cast(Any, ctx).Process(  # ty: ignore[incompatible-attribute-override]
+        self.proc: Process = cast(Any, ctx).Process(
             target=_run_in_new_process_group,
             args=(self.child_process_fxn, env_dict, model, vllm_serve_args),
         )

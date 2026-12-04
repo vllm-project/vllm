@@ -386,7 +386,7 @@ def _load_inkling_mtp_weights(
             else:
                 loader(param, weight)
         else:
-            loader(param, weight, shard_id)  # ty: ignore[too-many-positional-arguments]
+            loader(param, weight, shard_id)  # type: ignore[call-arg]
         loaded.add(name)
         return True
 

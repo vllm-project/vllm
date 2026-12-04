@@ -577,7 +577,7 @@ class BertWithRope(nn.Module, SupportsQuant):
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 if name.endswith((".w1", ".w2")):
                     # Nomic-MoE has fused experts weights
-                    weight_loader(param, loaded_weight, name)  # ty: ignore[too-many-positional-arguments]
+                    weight_loader(param, loaded_weight, name)
                 else:
                     weight_loader(param, loaded_weight)
             loaded_params.add(name)

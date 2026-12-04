@@ -631,7 +631,7 @@ def test_platform_capture_policy_preserves_users_and_drafter(
 ):
     """Custom policy preserves user overrides and one-token draft coverage."""
 
-    class CapturePlatform(NativePlatform):  # ty: ignore[unsupported-base]
+    class CapturePlatform(NativePlatform):
         def get_cudagraph_capture_defaults(self, vllm_config):
             from vllm.config.compilation import CUDAGraphCaptureDefaults
 
@@ -668,7 +668,7 @@ def test_platform_capture_policy_preserves_users_and_drafter(
 def test_platform_adaptive_capture_grid(capture_platform_config):
     """Adaptive graphs use the platform grid within the decode token budget."""
 
-    class AdaptivePlatform(NativePlatform):  # ty: ignore[unsupported-base]
+    class AdaptivePlatform(NativePlatform):
         @classmethod
         def get_varlen_decode_cudagraph_capture_grid(cls, max_tokens, dense_head=False):
             return [1, 7, max_tokens]
@@ -688,7 +688,7 @@ def test_platform_adaptive_capture_grid(capture_platform_config):
 def test_platform_capture_grid_cannot_exceed_its_limit(capture_platform_config):
     """Reject invalid platform sizes before graph buffers are allocated."""
 
-    class InvalidGridPlatform(NativePlatform):  # ty: ignore[unsupported-base]
+    class InvalidGridPlatform(NativePlatform):
         @classmethod
         def get_decode_cudagraph_capture_grid(cls, max_requests):
             return [max_requests + 1]
@@ -701,7 +701,7 @@ def test_sm100_capture_defaults_are_cuda_only(capture_platform_config):
     """Capability 10 on ROCm must not select NVIDIA SM100 capture defaults."""
     from vllm.platforms.interface import DeviceCapability
 
-    class Capability10Platform(NativePlatform):  # ty: ignore[unsupported-base]
+    class Capability10Platform(NativePlatform):
         @classmethod
         @lru_cache(maxsize=8)
         def get_device_capability(cls, device_id=0):

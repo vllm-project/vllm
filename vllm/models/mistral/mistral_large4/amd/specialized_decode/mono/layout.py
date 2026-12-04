@@ -125,7 +125,7 @@ def paged_row_contract(
         "active": active,
         "context": end - start,
         "index_base": start if active else 0,
-        "safe_row": rows[0] if active else 0,  # ty: ignore[index-out-of-bounds]
+        "safe_row": rows[0] if active else 0,  # type: ignore[misc]
         "write_cache": active if slot_mapping is None else slot_owned,
     }
 

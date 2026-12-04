@@ -2807,7 +2807,7 @@ class Scheduler(SchedulerInterface):
         # collect KV cache events from connector
         if self.connector is not None:
             connector_events = self.connector.take_events()
-            if connector_events:  # ty: ignore[truthiness-test-of-iterable]
+            if connector_events:
                 if events is None:
                     events = list(connector_events)
                 else:

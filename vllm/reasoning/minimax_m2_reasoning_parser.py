@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 
 
-class MiniMaxM2ReasoningParser(MinimaxM2ParserReasoningAdapter):  # ty: ignore[unsupported-base]
+class MiniMaxM2ReasoningParser(MinimaxM2ParserReasoningAdapter):  # type: ignore[valid-type, misc]
     """Reasoning parser for MiniMax M2 model.
 
     MiniMax M2 models don't generate <think> start token, only </think> end

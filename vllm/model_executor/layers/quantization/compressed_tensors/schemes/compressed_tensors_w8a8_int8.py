@@ -40,7 +40,7 @@ class CompressedTensorsW8A8Int8(CompressedTensorsScheme):
         return 75
 
     @property
-    def supports_pre_processed_weights(self) -> bool:  # ty: ignore[incompatible-property-override]
+    def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
         kernel = getattr(self, "kernel", None)
         return (
             self.strategy == QuantizationStrategy.CHANNEL

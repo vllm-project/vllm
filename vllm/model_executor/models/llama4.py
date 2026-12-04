@@ -611,7 +611,7 @@ class Llama4Model(LlamaModel):
                 if weight_loader == default_weight_loader:
                     weight_loader(param, loaded_weight)
                 else:
-                    weight_loader(param, loaded_weight, shard_id)  # ty: ignore[too-many-positional-arguments]
+                    weight_loader(param, loaded_weight, shard_id)
 
                 loaded_params.add(name)
                 break
@@ -672,11 +672,7 @@ class Llama4Model(LlamaModel):
                         # Load the weight into the module parameter with
                         # corresponding shard id and expert id.
                         weight_loader(
-                            param,
-                            loaded_weight,
-                            name,  # ty: ignore[too-many-positional-arguments]
-                            shard_id=shard_id,
-                            expert_id=0,
+                            param, loaded_weight, name, shard_id=shard_id, expert_id=0
                         )
 
                     else:

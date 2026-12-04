@@ -6,7 +6,7 @@ from collections.abc import Iterable, Sequence
 from vllm.parser.engine.registered_adapters import MuseParserReasoningAdapter
 
 
-class MuseEngineReasoningParser(MuseParserReasoningAdapter):  # ty: ignore[unsupported-base]
+class MuseEngineReasoningParser(MuseParserReasoningAdapter):  # type: ignore[valid-type, misc]
     def is_reasoning_end_streaming(
         self, input_ids: Sequence[int], delta_ids: Iterable[int]
     ) -> bool:

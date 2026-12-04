@@ -509,7 +509,7 @@ def build(key: K2Build):
     @fx.union
     class MainLds:
         k2: K2Lds
-        m1c: M1cLds  # ty: ignore[invalid-type-form]
+        m1c: M1cLds  # type: ignore[valid-type]
 
     @fx.struct
     class Smem:
