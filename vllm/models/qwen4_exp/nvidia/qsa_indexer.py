@@ -28,23 +28,6 @@ if TYPE_CHECKING:
     from .qsa import Qwen4ExpQSAAttention
 
 
-def qsa_indexer_dtype(indexer_kv_dtype: str) -> torch.dtype:
-    if indexer_kv_dtype == "bf16":
-        return torch.bfloat16
-    if indexer_kv_dtype != "fp8":
-        raise NotImplementedError(
-            f"indexer_kv_dtype={indexer_kv_dtype!r} is not supported "
-            "by the Qwen4Exp QSA indexer (only 'bf16' or 'fp8')."
-        )
-    # The indexer's Triton kernels take e4m3 tensors (fp8e4nv).
-    if not current_platform.has_device_capability(89):
-        raise ValueError(
-            "indexer_kv_dtype='fp8' requires SM89+ for the Qwen4Exp QSA indexer; "
-            'use --attention-config \'{"indexer_kv_dtype": "bf16"}\' or "auto".'
-        )
-    return torch.float8_e4m3fn
-
-
 def apply_qsa_rope(
     rotary_emb: nn.Module,
     positions: torch.Tensor,
@@ -185,7 +168,22 @@ class QSAIndexer(nn.Module):
         self.indexer_kv_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype(
             "bf16"
         )
-        self.indexer_dtype = indexer_dtype = qsa_indexer_dtype(self.indexer_kv_dtype)
+        if self.indexer_kv_dtype == "fp8":
+            # The indexer's Triton kernels use e4m3 (fp8e4nv), which needs SM89+.
+            if not current_platform.supports_fp8():
+                raise ValueError(
+                    "indexer_kv_dtype='fp8' requires SM89+ for the Qwen4Exp QSA "
+                    "indexer; use indexer_kv_dtype='bf16' or 'auto'."
+                )
+            indexer_dtype = torch.float8_e4m3fn
+        elif self.indexer_kv_dtype == "bf16":
+            indexer_dtype = torch.bfloat16
+        else:
+            raise NotImplementedError(
+                f"indexer_kv_dtype={self.indexer_kv_dtype!r} is not supported "
+                "by the Qwen4Exp QSA indexer (only 'bf16' or 'fp8')."
+            )
+        self.indexer_dtype = indexer_dtype
         self.raw_key_cache = QSARawKeyCache(
             head_size=self.index_head_dim,
             dtype=torch.bfloat16,

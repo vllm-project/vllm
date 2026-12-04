@@ -176,10 +176,6 @@ def test_qsa_fused_prepare_matches_unfused(
     query_lens,
     history_lens,
 ) -> None:
-    if indexer_dtype == torch.float8_e4m3fn and not (
-        current_platform.has_device_capability(89)
-    ):
-        pytest.skip("The FP8 indexer cache requires sm_89 or newer")
     from flashinfer.norm import gemma_rmsnorm
 
     from vllm.model_executor.layers.rotary_embedding import get_rope

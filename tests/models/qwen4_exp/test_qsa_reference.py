@@ -151,16 +151,6 @@ def test_qsa_speculative_ring_divides_hybrid_block(tmp_path, vllm_runner):
         assert effective_size is not None and effective_size % 32 == 0
 
 
-@pytest.mark.skipif(
-    current_platform.has_device_capability(89),
-    reason="The FP8 indexer cache is supported on sm_89 and newer",
-)
-def test_qsa_fp8_indexer_rejected_before_sm89() -> None:
-    """Below sm_89 an FP8 indexer cache fails at init, not in Triton warmup."""
-    with pytest.raises(ValueError, match="requires SM89"):
-        qsa_indexer.qsa_indexer_dtype("fp8")
-
-
 @requires_qsa_kernels
 def test_qsa_kv_cache_spec_ignores_language_model_only(
     tmp_path, vllm_runner, enable_pickle
@@ -1092,8 +1082,6 @@ def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> 
 def test_qsa_decode_selection_correctness(
     decode_query_len: int, num_requests: int, dtype: torch.dtype
 ) -> None:
-    if dtype == torch.float8_e4m3fn and not current_platform.has_device_capability(89):
-        pytest.skip("The FP8 indexer cache requires sm_89 or newer")
     torch.manual_seed(1)
     heads, head_dim = 4, 128
     rows = num_requests * decode_query_len
@@ -1208,8 +1196,6 @@ def test_qsa_prefill_selection_correctness(
     query_lens: list[int],
     sequence_lens: list[int],
 ) -> None:
-    if dtype == torch.float8_e4m3fn and not current_platform.has_device_capability(89):
-        pytest.skip("The FP8 indexer cache requires sm_89 or newer")
     # page_size=24 (does not divide the 64-aligned clipped width) and an
     # oversized page table, so the clipped logits width comes from
     # max_seq_len, not page geometry. seq_len_slack > 0 simulates the
