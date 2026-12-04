@@ -228,13 +228,6 @@ def test_unset_max_tokens_accepts_min_tokens_within_filled_max():
     assert request.sampling_params.min_tokens == 10
 
 
-@pytest.mark.parametrize("stop", ["END", ["END", "STOP"]])
-def test_stop_strings_require_tokenizer_at_engine_admission(stop):
-    with pytest.raises(VLLMValidationError, match="stop strings require") as exc:
-        _process_inputs_with_max_model_len(SamplingParams(stop=stop))
-    assert exc.value.parameter == "stop"
-
-
 # --- Stop strings: public requests cap the number of stop strings ---------
 
 

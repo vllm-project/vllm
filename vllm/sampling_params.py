@@ -966,6 +966,10 @@ class SamplingParams(
         self._validate_logit_bias(model_config)
         self._validate_trace_replay(model_config, speculative_config)
         self._validate_stop_token_ids(model_config)
+        if self.stop and tokenizer is None and not self.trace_decode_token_ids:
+            raise VLLMValidationError(
+                STOP_STRINGS_REQUIRE_TOKENIZER_ERROR, parameter="stop"
+            )
         self._validate_allowed_token_ids(model_config)
         self._validate_structured_outputs(
             model_config, structured_outputs_config, tokenizer

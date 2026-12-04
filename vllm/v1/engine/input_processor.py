@@ -25,11 +25,7 @@ from vllm.platforms import current_platform
 from vllm.pooling_params import PoolingParams
 from vllm.renderers import BaseRenderer, renderer_from_config
 from vllm.renderers.inputs.preprocess import parse_model_prompt
-from vllm.sampling_params import (
-    STOP_STRINGS_REQUIRE_TOKENIZER_ERROR,
-    BeamSearchParams,
-    SamplingParams,
-)
+from vllm.sampling_params import BeamSearchParams, SamplingParams
 from vllm.tasks import GENERATION_TASKS, POOLING_TASKS, SupportedTask
 from vllm.tokenizers import TokenizerLike
 from vllm.utils import length_from_prompt_token_ids_or_embeds, random_uuid
@@ -455,15 +451,6 @@ class InputProcessor:
         encoder_input, decoder_input = split_enc_dec_input(engine_input)
         try:
             current_platform.validate_request(engine_input, params)
-            if (
-                isinstance(params, SamplingParams)
-                and params.stop
-                and self.tokenizer is None
-            ):
-                raise VLLMValidationError(
-                    STOP_STRINGS_REQUIRE_TOKENIZER_ERROR,
-                    parameter="stop",
-                )
             self._validate_model_inputs(encoder_input, decoder_input)
         except Exception:
             # Rendering recorded the multimodal items as sent to the engine,
