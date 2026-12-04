@@ -279,12 +279,36 @@ The two profiler-event-name failures (`8193-*`) are **not** in the 84: they pass
      into a fused layer is exactly what this Qwen4 checkpoint is. The plugin already has a
      per-shard-type path (`mixed_types`), so the fix would be to view the unquantized shard as bytes
      and give it its own weight type - a real change, not a one-liner.
-2. **SGLang legs**: never ran (the loop ended with the vLLM legs). The SGLang script had to be rewritten
-   first - it lost its server log because it ran the server with `--rm`.
+2. **SGLang 1.0.0**: ran on Qwen2.5 (second pass, `logs/sglang_server_qwen25.log`); on OLMoE it refused the
+   file outright (see §7.3). The script had to be rewritten first - it lost its server log because it ran
+   the server with `--rm`.
 
 ### 7.5 Measured performance (RTX 4090, GPU 2 shared with an 8.76 GB container of another workspace)
 
-llama.cpp b12977, native:
+Same GGUF files, same client (`vllm bench serve --dataset-name random --ignore-eos --seed 0`), one server
+at a time on GPU 2. Requests: prefill 2 048 in / 8 out at concurrency 1; decode 128 in / 256 out at
+concurrency 1 (6 prompts); mixed 512 in / 256 out at concurrency 8 (32 prompts) and 16 (64 prompts).
+vLLM at `--gpu-memory-utilization 0.40 --max-model-len 4096 --max-num-seqs 16`, llama.cpp at
+`-ngl 999 -fa on -c 16384 -np 16 --kv-unified`. **One run per cell - magnitudes, not error bars.**
+
+vLLM + plugin, per build (`integ2` = the integration branch with the two fixes of §7.1):
+
+| Build | Model | decode_c1 | mixed_c8 | mixed_c16 | prefill_c1 TTFT | decode TTFT |
+|---|---|---|---|---|---|---|
+| integ2, CUDA graphs | OLMoE-1B-7B | 202.3 | 1 344.5 | 1 893.2 | 126 ms | 89 ms |
+| integ2, CUDA graphs | Qwen2.5-1.5B | 123.2 | 1 045.8 | 2 719.5 | 131 ms | 107 ms |
+| integ2, legacy kernels | OLMoE-1B-7B | 204.5 | 980.7 | 1 509.2 | 264 ms | 98 ms |
+| integ2, legacy kernels | Qwen2.5-1.5B | 226.4 | 1 299.1 | 2 061.5 | 108 ms | 80 ms |
+| integ2, `--enforce-eager` | OLMoE-1B-7B | 13.8 | 89.9 | 165.5 | 209 ms | 177 ms |
+| integ2, `--enforce-eager` | Qwen2.5-1.5B | 11.3 | 66.5 | 131.2 | 216 ms | 207 ms |
+| base commit, CUDA graphs | OLMoE-1B-7B | does not start (engine dies after the weights load) | | | | |
+| base commit, CUDA graphs | Qwen2.5-1.5B | 120.7 | 594.6 | 1 111.4 | 334 ms | 106 ms |
+| base commit, `--enforce-eager` | OLMoE-1B-7B | does not start (`_dummy_sampler_run` -> illegal memory access, the #163 fault) | | | | |
+| base commit, `--enforce-eager` | Qwen2.5-1.5B | 10.6 | 96.4 | 175.4 | 378 ms | 248 ms |
+| SGLang 1.0.0 | OLMoE-1B-7B | refused: `GGUF model with architecture olmoe is not supported yet` | | | | |
+| SGLang 1.0.0 | Qwen2.5-1.5B | 172.9 | 962.2 | 1 469.2 | 349 ms | 104 ms |
+
+llama.cpp b12977, native + API:
 
 | Model | prefill (llama-bench pp512) | pp2048 | tg128 | API decode_c1 | prefill_c1 TTFT | mixed_c8 | mixed_c16 |
 |---|---|---|---|---|---|---|---|
@@ -292,8 +316,23 @@ llama.cpp b12977, native:
 | Qwen2.5-1.5B Q4_K_M | 25 523 ± 5 782 | 28 142 ± 2 787 | 454.6 ± 1.9 | 319.6 tok/s | 136 ms | 830.8 | 966.1 |
 | **Qwen4-35B-A3B UD-IQ2_XXS** | 3 346 ± 369 | 3 238 ± 65 | **138.8 ± 0.5** | 124.0 tok/s | 887 ms | 291.9 | 314.4 |
 
-(tok/s; `mixed_cN` = N concurrent streams. The vLLM legs of the small-model matrix still owe their
-numbers - the servers died before the fixes were applied.)
+Reading it:
+
+- **CUDA graphs dominate single-stream**, far more than any pending PR: same branch, eager instead of
+  graphed, 13.8 -> 202.3 (OLMoE) and 11.3 -> 123.2 (Qwen2.5). A c1 comparison not graphed on both sides
+  measures the graph.
+- **The two conflicts block serving, they do not slow it down**: Qwen2.5 serves on the base commit
+  (120.7) and does not start at all on the merged branch before the fixes (the #164 path). OLMoE serves on
+  no build before this one.
+- **Against llama.cpp: concurrency to vLLM, single-stream to llama.cpp.** OLMoE 1.44x / 1.79x at c8/c16 but
+  0.49x at c1; Qwen2.5 1.26x / 2.81x at c8/c16 but 0.39x at c1 (0.71x on the legacy route). Native tg128
+  puts the gap at 3.0x / 3.7x; the server path narrows it. Prefill TTFT is the one column where vLLM
+  leads on OLMoE (126 vs 235 ms for 2 048 tokens).
+- **SGLang serves one of the two models**: on Qwen2.5 it takes c1 (172.9 = 1.40x the default route) and
+  loses both concurrent arms (1.09x, 1.85x to vLLM). Its two passes differ by up to 28 % on c1
+  (134.5 -> 172.9): about ±20 % is noise before reading a single cell.
+- **Legacy vs default kernels is not settled**: Qwen2.5 legacy is 1.8x faster at c1 (226.4 vs 123.2) while
+  the default route is 1.32x faster at c16 (2 719.5 vs 2 061.5); on OLMoE the two are a tie at c1.
 
 ### 7.6 Method notes (learned the hard way)
 
