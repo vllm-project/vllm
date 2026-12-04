@@ -223,6 +223,7 @@ fn sample_multimodal_request() -> EngineCoreRequest {
                 is_embed: None,
             },
             mm_hash: Some("processor-hash".to_string()),
+            is_metadata_only: false,
         }]),
         sampling_params: None,
         pooling_params: None,
@@ -338,6 +339,7 @@ fn handshake_test_config(
         model_name: model_name.to_string(),
         client_index,
         engine_stats_enabled: true,
+        assign_kv_event_addresses: false,
     }
 }
 
@@ -369,6 +371,7 @@ fn bootstrapped_test_config(
         model_name: "test-model".to_string(),
         client_index,
         engine_stats_enabled: true,
+        assign_kv_event_addresses: false,
     }
 }
 
@@ -422,6 +425,7 @@ fn client_config_validates_bootstrapped_dp_range() {
         model_name: "test-model".to_string(),
         client_index: 0,
         engine_stats_enabled: true,
+        assign_kv_event_addresses: false,
     };
     config.validate().expect("frontend may own a subset of global DP ranks");
 
@@ -617,17 +621,12 @@ fn ndarray_value(dtype: &str, shape: &[usize], data: Value) -> Value {
 }
 
 fn multipart_logprob_output_frames(request_id: &str) -> Vec<bytes::Bytes> {
+    // The sample logprobs travel batched in `packed_logprobs`.
     let main = Value::Array(vec![
         Value::from(0),
         Value::Array(vec![Value::Array(vec![
             Value::from(request_id),
             Value::Array(vec![Value::from(7), Value::from(8)]),
-            Value::Array(vec![
-                ndarray_value("<i4", &[2, 3], Value::from(1)),
-                ndarray_value("<f4", &[2, 3], Value::from(2)),
-                ndarray_value("<i4", &[2], Value::from(3)),
-                Value::Nil,
-            ]),
             Value::Nil,
             Value::Nil,
             Value::from(EngineCoreFinishReason::Length as u8),
@@ -636,6 +635,15 @@ fn multipart_logprob_output_frames(request_id: &str) -> Vec<bytes::Bytes> {
         Value::from(0.0),
         Value::Nil,
         Value::Array(vec![Value::from(request_id)]),
+        Value::Nil,
+        Value::Nil,
+        Value::Nil,
+        Value::Array(vec![
+            ndarray_value("<i4", &[2, 3], Value::from(1)),
+            ndarray_value("<f4", &[2, 3], Value::from(2)),
+            ndarray_value("<i4", &[2], Value::from(3)),
+            Value::Array(vec![Value::from(0)]),
+        ]),
     ]);
 
     vec![
@@ -3966,6 +3974,10 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     let simple_cpu_offload_stats_hex =
         lines.next().expect("missing SimpleCPUOffload stats fixture line");
     let kv_offload_stats_hex = lines.next().expect("missing kv offload stats fixture line");
+    let inline_packed_logprobs_frames =
+        lines.next().expect("missing inline packed logprobs fixture line");
+    let multipart_packed_logprobs_frames =
+        lines.next().expect("missing multipart packed logprobs fixture line");
 
     let request_bytes = hex::decode(request_hex).unwrap();
     let multimodal_request_bytes = hex::decode(multimodal_request_hex).unwrap();
@@ -4060,7 +4072,8 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         vec![vec![2, 12, 16, 17, 18]]
     );
 
-    let decoded_outputs: EngineCoreOutputs = rmp_serde::from_slice(&outputs_bytes).unwrap();
+    let decoded_outputs =
+        EngineCoreOutputs::from_frames(&[bytes::Bytes::copy_from_slice(&outputs_bytes)]).unwrap();
     // Match msgspec's base-schema result for the same extended Python message.
     let extended_frames = [bytes::Bytes::from(
         hex::decode(extended_outputs_hex).unwrap(),
@@ -4123,6 +4136,15 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
                         watermarking: Some(
                             true,
                         ),
+                        aux_objects: Some(
+                            [
+                                (
+                                    "job/@none/ab",
+                                    0,
+                                    16,
+                                ),
+                            ],
+                        ),
                     },
                 ],
                 scheduler_stats: None,
@@ -4181,6 +4203,28 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
             .as_ref()
             .expect("multipart prompt logprobs decoded"),
     );
+
+    // Sample logprobs batched for transport: each output gets its rows back.
+    for frames in [
+        inline_packed_logprobs_frames,
+        multipart_packed_logprobs_frames,
+    ] {
+        let packed = EngineCoreOutputs::from_frames(&decode_frames(frames)).unwrap();
+        let outputs = &packed.as_request_batch().unwrap().outputs;
+        assert_eq!(outputs.len(), 3);
+        expect_sample_logprobs(outputs[0].new_logprobs.as_ref().expect("packed logprobs unpacked"));
+        assert!(outputs[1].new_logprobs.is_none());
+        let last = &outputs[2].new_logprobs.as_ref().unwrap().positions;
+        assert_eq!(last.len(), 1);
+        assert_eq!(
+            last[0]
+                .entries
+                .iter()
+                .map(|entry| (entry.token_id, entry.logprob, entry.rank))
+                .collect::<Vec<_>>(),
+            vec![(7, 7.0, 3), (8, 8.0, 1), (9, 9.0, 2)]
+        );
+    }
 
     let nixl_stats: KvConnectorStats =
         rmp_serde::from_slice(&hex::decode(nixl_stats_hex).unwrap()).unwrap();
@@ -4388,13 +4432,18 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     legacy_ready.as_object_mut().unwrap().remove("effective_attention_block_size");
     legacy_ready.as_object_mut().unwrap().remove("supports_prompt_logprobs");
     legacy_ready.as_object_mut().unwrap().remove("allow_missing_mm_embeddings");
+    legacy_ready.as_object_mut().unwrap().remove("is_kv_consumer");
     legacy_ready.as_object_mut().unwrap().remove("max_mm_embeds_per_request");
+    legacy_ready.as_object_mut().unwrap().remove("device_type");
     let legacy_ready: EngineCoreReadyResponse =
         rmp_serde::from_slice(&rmp_serde::to_vec_named(&legacy_ready).unwrap()).unwrap();
     assert!(legacy_ready.effective_attention_block_size.is_none());
     assert!(legacy_ready.supports_prompt_logprobs);
     assert!(!legacy_ready.allow_missing_mm_embeddings);
+    assert!(!legacy_ready.is_kv_consumer);
     assert!(legacy_ready.max_mm_embeds_per_request.is_none());
+    assert!(legacy_ready.device_type.is_none());
+    assert_eq!(legacy_ready.kv_cache_device(), "GPU");
     assert!(ready_response.supports_lora);
     assert_eq!(ready_response.max_loras, 8);
     assert_eq!(
@@ -4408,7 +4457,15 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(ready_response.enable_expert_parallel);
     assert!(!ready_response.supports_prompt_logprobs);
     assert!(ready_response.allow_missing_mm_embeddings);
+    assert!(ready_response.is_kv_consumer);
     assert_eq!(ready_response.max_mm_embeds_per_request, Some(16384));
+    assert_eq!(ready_response.device_type.as_deref(), Some("cpu"));
+    assert_eq!(ready_response.kv_cache_device(), "CPU");
+    let cuda_ready = EngineCoreReadyResponse {
+        device_type: Some("cuda".to_string()),
+        ..ready_response.clone()
+    };
+    assert_eq!(cuda_ready.kv_cache_device(), "GPU");
     assert_eq!(
         ready_response.cache_config_info,
         Some(BTreeMap::from([

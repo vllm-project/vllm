@@ -627,6 +627,7 @@ def make_nixl_scheduler(
     sched = object.__new__(NixlConnectorScheduler)
     sched._has_mamba = has_mamba
     sched._bounded_replay = bounded_replay
+    sched._mamba_checkpoint_backoff = False
     sched._kv_cache_manager = SimpleNamespace(
         get_state_checkpoint_tokens=lambda num_tokens: 0
     )
@@ -707,6 +708,7 @@ def make_nixl_push_scheduler(
     sched.is_bidirectional_kv_xfer_enabled = is_bidirectional_kv_xfer_enabled
     sched._has_mamba = has_mamba
     sched._bounded_replay = False
+    sched._mamba_checkpoint_backoff = False
     sched._kv_cache_manager = SimpleNamespace(
         get_state_checkpoint_tokens=lambda num_tokens: 0
     )
@@ -769,6 +771,7 @@ def make_moriio_writer(fake_worker: Any) -> Any:
     writer._scheduled_writes = defaultdict(int)
     writer._scheduled_layers = defaultdict(set)
     writer._sealed_writes = {}
+    writer._unconnected = set()
     writer._transfer_states = {}
     writer._deferred_tasks = []
     writer._defer_timeout = 60.0
