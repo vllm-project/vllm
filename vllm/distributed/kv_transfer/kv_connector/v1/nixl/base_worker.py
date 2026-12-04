@@ -504,25 +504,27 @@ class NixlBaseConnectorWorker:
     def _compat_backend_name(self) -> str:
         """Attention backend name folded into the compatibility hash.
 
-        Backends of indexer caches do not count: a model may build indexers on
-        some layers only, so a PP stage may start on, or hold only, layers
-        without one.
+        Only backends of attention KV caches count: every PP stage holds some,
+        while other caches (Mamba/SSM states, indexer keys) may sit on some
+        layers only, so a stage may start on, or hold none of, their layers.
         """
-        indexer_layers = [
+        other_layers = [
             name
             for group in self.kv_cache_config.kv_cache_groups
             for name, spec in group.kv_cache_specs.items()
-            if isinstance(spec, AttentionSpec)
-            and spec.cache_role is SparseCacheRole.INDEXER
+            if not isinstance(spec, AttentionSpec)
+            or spec.cache_role is SparseCacheRole.INDEXER
         ]
         layer_type = cast(type[Any], AttentionLayerBase)
-        indexer_backends = {
+        other_backends = {
             layer.get_attn_backend()
             for layer in get_layers_from_vllm_config(
-                self.vllm_config, layer_type, indexer_layers
+                self.vllm_config, layer_type, other_layers
             ).values()
         }
-        backends = [b for b in self.attn_backends if b not in indexer_backends]
+        backends = [
+            b for b in self.attn_backends if b not in other_backends
+        ] or self.attn_backends
         if self._supports_pp_hma and self._has_packed_cache:
             # PP can reorder the same backends across stages of a packed model.
             return ",".join(sorted({backend.get_name() for backend in backends}))
