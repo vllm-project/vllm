@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -15,6 +17,8 @@ from vllm.models.common.ops import sequence_parallel as sp_ops
 from vllm.models.kimi_k3.nvidia import model as kimi_model
 from vllm.models.kimi_k3.nvidia import mtp as kimi_mtp
 from vllm.platforms import current_platform
+from vllm.sequence import IntermediateTensors
+from vllm.utils.math_utils import cdiv
 
 
 class _IdentityNorm(nn.Module):
@@ -461,3 +465,506 @@ def test_sp_collectives_fall_back_without_custom_kernel(monkeypatch):
     torch.testing.assert_close(sp_ops.sp_reduce_scatter(hidden_states), hidden_states)
     all_gather.assert_called_once_with(hidden_states, 0)
     reduce_scatter.assert_called_once_with(hidden_states, 0)
+
+
+class _SimpleRMSNorm(nn.Module):
+    def __init__(self, weight: torch.Tensor, eps: float = 1e-5) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(weight, requires_grad=False)
+        self.variance_epsilon = eps
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None = None,
+    ):
+        if residual is not None:
+            hidden_states = hidden_states + residual
+            residual = hidden_states
+        inv_rms = torch.rsqrt(
+            hidden_states.pow(2).mean(dim=-1, keepdim=True) + self.variance_epsilon
+        )
+        out = hidden_states * inv_rms * self.weight
+        return (out, residual) if residual is not None else out
+
+
+def _reference_attn_res(
+    prefix: torch.Tensor,
+    delta: torch.Tensor | None,
+    blocks: torch.Tensor,
+    norm_weight: torch.Tensor,
+    qk_weight: torch.Tensor,
+    output_norm_weight: torch.Tensor | None,
+    *,
+    num_blocks: int,
+    block_write_idx: int,
+    eps: float = 1e-5,
+    output_norm_eps: float = 0.0,
+) -> torch.Tensor:
+    if delta is not None:
+        prefix.add_(delta)
+    if block_write_idx >= 0:
+        blocks[:, block_write_idx, :].copy_(prefix)
+    if num_blocks == 0:
+        mixed = prefix
+    else:
+        sources = torch.cat([blocks[:, :num_blocks, :], prefix.unsqueeze(1)], dim=1)
+        inv_rms = torch.rsqrt(sources.pow(2).mean(dim=-1, keepdim=True) + eps)
+        scores = (sources * inv_rms * (norm_weight * qk_weight)).sum(dim=-1)
+        weights = torch.softmax(scores, dim=-1).unsqueeze(-1)
+        mixed = (sources * weights).sum(dim=1)
+    if output_norm_weight is None:
+        return mixed
+    out_inv_rms = torch.rsqrt(mixed.pow(2).mean(dim=-1, keepdim=True) + output_norm_eps)
+    return mixed * out_inv_rms * output_norm_weight
+
+
+class _FakeTPGroupComm:
+    """Two-rank barrier-synchronized SP collective harness on CPU threads."""
+
+    def __init__(self, world_size: int, tls: threading.local) -> None:
+        self.world_size = world_size
+        self.tls = tls
+        self._ag_slots: list[torch.Tensor | None] = [None] * world_size
+        self._rs_slots: list[torch.Tensor | None] = [None] * world_size
+        self._ag_barrier = threading.Barrier(world_size, timeout=2.0)
+        self._rs_barrier = threading.Barrier(world_size, timeout=2.0)
+
+    def custom_all_gather(self, x: torch.Tensor) -> torch.Tensor:
+        rank = self.tls.tp_rank
+        self._ag_slots[rank] = x.clone()
+        self._ag_barrier.wait()
+        gathered = torch.cat(
+            [t for t in self._ag_slots if t is not None], dim=0
+        ).contiguous()
+        self._ag_barrier.wait()
+        return gathered
+
+    def custom_reduce_scatter(self, x: torch.Tensor) -> torch.Tensor:
+        rank = self.tls.tp_rank
+        self._rs_slots[rank] = x.clone()
+        self._rs_barrier.wait()
+        reduced = torch.stack([t for t in self._rs_slots if t is not None], dim=0).sum(
+            dim=0
+        )
+        chunk = reduced.shape[0] // self.world_size
+        shard = reduced[rank * chunk : (rank + 1) * chunk].contiguous()
+        self._rs_barrier.wait()
+        return shard
+
+
+def _build_stub_kimi_linear_model(
+    layer_weights: list[tuple[torch.Tensor, torch.Tensor]],
+    res_weights: dict[str, torch.Tensor],
+    *,
+    start_layer: int,
+    end_layer: int,
+    hidden_size: int,
+    attn_res_block_size: int | None,
+    use_sequence_parallel: bool,
+    tp_size: int,
+    tls: threading.local | None = None,
+) -> kimi_model.KimiLinearModel:
+    model = object.__new__(kimi_model.KimiLinearModel)
+    nn.Module.__init__(model)
+    model.config = SimpleNamespace(hidden_size=hidden_size)
+    model.attn_res_block_size = attn_res_block_size
+    model.use_attn_res = attn_res_block_size is not None
+    model.use_sequence_parallel = use_sequence_parallel
+    model.start_layer = start_layer
+    model.end_layer = end_layer
+    model.num_attn_res_blocks = (
+        cdiv(end_layer, attn_res_block_size) if attn_res_block_size is not None else 0
+    )
+    model.aux_hidden_state_layers = ()
+
+    layers: list[nn.Module | None] = [None] * len(layer_weights)
+    for idx in range(start_layer, end_layer):
+        attn_w, mlp_w = layer_weights[idx]
+        layer = object.__new__(kimi_model.KimiDecoderLayer)
+        nn.Module.__init__(layer)
+        layer.layer_idx = idx
+        layer.use_attn_res = model.use_attn_res
+        layer.use_sequence_parallel = use_sequence_parallel
+        layer.input_layernorm = _SimpleRMSNorm(res_weights[f"in_norm_{idx}"])
+        layer.post_attention_layernorm = _SimpleRMSNorm(res_weights[f"post_norm_{idx}"])
+        if model.use_attn_res:
+            assert attn_res_block_size is not None
+            layer.attn_res_block_size = attn_res_block_size
+            layer.is_block_write_layer = idx % attn_res_block_size == 0
+            layer.block_write_idx = idx // attn_res_block_size
+            layer.prev_valid_blocks = cdiv(idx, attn_res_block_size)
+            layer.self_attention_res_norm = _SimpleRMSNorm(
+                res_weights[f"attn_res_norm_{idx}"]
+            )
+            layer.mlp_res_norm = _SimpleRMSNorm(res_weights[f"mlp_res_norm_{idx}"])
+            layer.self_attention_res_proj = SimpleNamespace(
+                weight=res_weights[f"attn_res_proj_{idx}"].unsqueeze(0)
+            )
+            layer.mlp_res_proj = SimpleNamespace(
+                weight=res_weights[f"mlp_res_proj_{idx}"].unsqueeze(0)
+            )
+        if use_sequence_parallel and tp_size > 1:
+            assert tls is not None
+            split_attn = attn_w / tp_size
+            layer.self_attn = (  # type: ignore[method-assign]
+                lambda positions, hidden_states, w=split_attn: hidden_states @ w.T
+            )
+        else:
+            layer.self_attn = (  # type: ignore[method-assign]
+                lambda positions, hidden_states, w=attn_w: hidden_states @ w.T
+            )
+        layer._run_self_attn = MethodType(  # type: ignore[method-assign]
+            lambda self, positions, hidden_states: self.self_attn(
+                positions, hidden_states
+            ),
+            layer,
+        )
+        layer.mlp = lambda hidden_states, w=mlp_w: hidden_states @ w.T
+        layers[idx] = layer
+
+    model.layers = layers  # type: ignore[assignment]
+    if model.use_attn_res:
+        model.output_attn_res_norm = _SimpleRMSNorm(res_weights["out_res_norm"])
+        model.output_attn_res_proj = SimpleNamespace(
+            weight=res_weights["out_res_proj"].unsqueeze(0)
+        )
+    return model
+
+
+def _install_pp_sp_runtime(
+    monkeypatch,
+    tls: threading.local,
+    tp_size: int,
+    pp_state: SimpleNamespace,
+    *,
+    is_forward_ctx_available: bool = False,
+) -> None:
+    comm = _FakeTPGroupComm(tp_size, tls)
+    monkeypatch.setattr(kimi_model, "attn_res", _reference_attn_res)
+    monkeypatch.setattr(kimi_model, "get_pp_group", lambda: pp_state)
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.get_pp_group", lambda: pp_state
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.model_parallel_is_initialized",
+        lambda: True,
+    )
+    monkeypatch.setattr(sp_ops, "get_tensor_model_parallel_world_size", lambda: tp_size)
+    monkeypatch.setattr(sp_ops, "get_tensor_model_parallel_rank", lambda: tls.tp_rank)
+    monkeypatch.setattr(
+        sp_ops, "get_tp_group", lambda: SimpleNamespace(device_communicator=comm)
+    )
+    monkeypatch.setattr(
+        kimi_model,
+        "is_forward_context_available",
+        lambda: is_forward_ctx_available,
+    )
+    monkeypatch.setattr(kimi_model, "get_forward_context", lambda: tls.forward_context)
+
+
+@pytest.mark.parametrize(
+    ("pp_size", "tp_size", "dp_size", "enable_ep", "moe_backend", "expected"),
+    [
+        (2, 8, 1, True, "deep_gemm_mega_moe", True),
+        (2, 8, 2, True, "auto", True),
+        (2, 8, 1, True, "auto", False),
+        (2, 1, 1, True, "deep_gemm_mega_moe", False),
+        (2, 8, 1, False, "deep_gemm_mega_moe", False),
+        (1, 8, 1, True, "deep_gemm_mega_moe", True),
+    ],
+)
+def test_use_sequence_parallel_with_pipeline_parallel(
+    pp_size: int,
+    tp_size: int,
+    dp_size: int,
+    enable_ep: bool,
+    moe_backend: str,
+    expected: bool,
+):
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=pp_size,
+            tensor_parallel_size=tp_size,
+            data_parallel_size=dp_size,
+            enable_expert_parallel=enable_ep,
+        ),
+        kernel_config=SimpleNamespace(moe_backend=moe_backend),
+    )
+
+    assert kimi_model._use_sequence_parallel(vllm_config) is expected
+
+
+def _make_stub_weights(
+    num_layers: int, hidden_size: int
+) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], dict[str, torch.Tensor]]:
+    layer_weights = [
+        (
+            torch.randn(hidden_size, hidden_size) * 0.2,
+            torch.randn(hidden_size, hidden_size) * 0.2,
+        )
+        for _ in range(num_layers)
+    ]
+    res_weights = {
+        "out_res_norm": torch.rand(hidden_size) + 0.5,
+        "out_res_proj": torch.randn(hidden_size) * 0.2,
+    }
+    for i in range(num_layers):
+        res_weights[f"in_norm_{i}"] = torch.rand(hidden_size) + 0.5
+        res_weights[f"post_norm_{i}"] = torch.rand(hidden_size) + 0.5
+        res_weights[f"attn_res_norm_{i}"] = torch.rand(hidden_size) + 0.5
+        res_weights[f"mlp_res_norm_{i}"] = torch.rand(hidden_size) + 0.5
+        res_weights[f"attn_res_proj_{i}"] = torch.randn(hidden_size) * 0.2
+        res_weights[f"mlp_res_proj_{i}"] = torch.randn(hidden_size) * 0.2
+    return layer_weights, res_weights
+
+
+@pytest.mark.parametrize("use_attn_res", [False, True])
+def test_kimi_linear_model_pp_sp_matches_single_stage(monkeypatch, use_attn_res: bool):
+    torch.manual_seed(42)
+    num_layers, num_tokens, hidden_size, tp_size = 5, 5, 4, 2
+    split_layer = 3
+    attn_res_block_size = 2 if use_attn_res else None
+    layer_weights, res_weights = _make_stub_weights(num_layers, hidden_size)
+
+    inputs_embeds = torch.randn(num_tokens, hidden_size)
+    positions = torch.arange(num_tokens)
+
+    # Single-stage non-SP reference.
+    pp_single = SimpleNamespace(world_size=1, is_first_rank=True, is_last_rank=True)
+    monkeypatch.setattr(kimi_model, "attn_res", _reference_attn_res)
+    monkeypatch.setattr(kimi_model, "get_pp_group", lambda: pp_single)
+    ref_model = _build_stub_kimi_linear_model(
+        layer_weights,
+        res_weights,
+        start_layer=0,
+        end_layer=num_layers,
+        hidden_size=hidden_size,
+        attn_res_block_size=attn_res_block_size,
+        use_sequence_parallel=False,
+        tp_size=1,
+    )
+    ref_out = ref_model(
+        input_ids=None,
+        positions=positions,
+        intermediate_tensors=None,
+        inputs_embeds=inputs_embeds.clone(),
+    )
+    assert isinstance(ref_out, torch.Tensor)
+
+    # 2-stage PP + 2-rank SP execution.
+    tls = threading.local()
+    pp_state = SimpleNamespace(world_size=2, is_first_rank=True, is_last_rank=False)
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
+    _install_pp_sp_runtime(
+        monkeypatch, tls, tp_size, pp_state, is_forward_ctx_available=True
+    )
+
+    stage0 = _build_stub_kimi_linear_model(
+        layer_weights,
+        res_weights,
+        start_layer=0,
+        end_layer=split_layer,
+        hidden_size=hidden_size,
+        attn_res_block_size=attn_res_block_size,
+        use_sequence_parallel=True,
+        tp_size=tp_size,
+        tls=tls,
+    )
+    stage1 = _build_stub_kimi_linear_model(
+        layer_weights,
+        res_weights,
+        start_layer=split_layer,
+        end_layer=num_layers,
+        hidden_size=hidden_size,
+        attn_res_block_size=attn_res_block_size,
+        use_sequence_parallel=True,
+        tp_size=tp_size,
+        tls=tls,
+    )
+
+    base_padding = torch.tensor([False, False, False, False, True])
+    stage0_pad_lens: list[int] = []
+    stage1_pad_lens: list[int] = []
+
+    def _run_stage0(rank: int) -> IntermediateTensors:
+        tls.tp_rank = rank
+        tls.forward_context = SimpleNamespace(is_padding=base_padding.clone())
+        out = stage0(
+            input_ids=None,
+            positions=positions,
+            intermediate_tensors=None,
+            inputs_embeds=inputs_embeds.clone(),
+        )
+        stage0_pad_lens.append(tls.forward_context.is_padding.shape[0])
+        assert isinstance(out, IntermediateTensors)
+        return out
+
+    with ThreadPoolExecutor(max_workers=tp_size) as pool:
+        stage0_outs = list(pool.map(_run_stage0, range(tp_size)))
+
+    assert stage0_pad_lens == [cdiv(num_tokens, tp_size)] * tp_size
+    expected_template = stage1.make_empty_intermediate_tensors(
+        num_tokens, inputs_embeds.dtype, inputs_embeds.device
+    )
+    assert set(stage0_outs[0].tensors) == set(expected_template.tensors)
+    for k, expected_tensor in expected_template.tensors.items():
+        t0, t1 = stage0_outs[0][k], stage0_outs[1][k]
+        assert t0.shape == expected_tensor.shape
+        assert t0.is_contiguous() and t1.is_contiguous()
+        torch.testing.assert_close(t0, t1)
+
+    pp_state.is_first_rank = False
+    pp_state.is_last_rank = True
+
+    def _run_stage1(rank: int) -> torch.Tensor:
+        tls.tp_rank = rank
+        tls.forward_context = SimpleNamespace(is_padding=base_padding.clone())
+        inter = IntermediateTensors(
+            {k: v.clone() for k, v in stage0_outs[rank].tensors.items()}
+        )
+        out = stage1(
+            input_ids=None,
+            positions=positions,
+            intermediate_tensors=inter,
+            inputs_embeds=None,
+        )
+        stage1_pad_lens.append(tls.forward_context.is_padding.shape[0])
+        assert isinstance(out, torch.Tensor)
+        return out
+
+    with ThreadPoolExecutor(max_workers=tp_size) as pool:
+        stage1_outs = list(pool.map(_run_stage1, range(tp_size)))
+
+    assert stage1_pad_lens == [cdiv(num_tokens, tp_size)] * tp_size
+    torch.testing.assert_close(stage1_outs[0], stage1_outs[1])
+    torch.testing.assert_close(stage1_outs[0], ref_out, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("use_attn_res", "aux_attn_res_stream"),
+    [(False, False), (True, False), (True, True)],
+)
+def test_kimi_linear_model_pp_sp_aux_hidden_states(
+    monkeypatch, use_attn_res: bool, aux_attn_res_stream: bool
+):
+    torch.manual_seed(7)
+    num_layers, num_tokens, hidden_size, tp_size = 5, 5, 4, 2
+    split_layer = 3
+    aux_layers = (1, 4)
+    attn_res_block_size = 2 if use_attn_res else None
+    layer_weights, res_weights = _make_stub_weights(num_layers, hidden_size)
+
+    inputs_embeds = torch.randn(num_tokens, hidden_size)
+    positions = torch.arange(num_tokens)
+
+    monkeypatch.setenv(
+        "VLLM_KIMI_K3_AUX_ATTN_RES_STREAM", "1" if aux_attn_res_stream else "0"
+    )
+    pp_state = SimpleNamespace(world_size=1, is_first_rank=True, is_last_rank=True)
+    monkeypatch.setattr(kimi_model, "attn_res", _reference_attn_res)
+    monkeypatch.setattr(kimi_model, "get_pp_group", lambda: pp_state)
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.get_pp_group", lambda: pp_state
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.model_parallel_is_initialized",
+        lambda: True,
+    )
+    ref_model = _build_stub_kimi_linear_model(
+        layer_weights,
+        res_weights,
+        start_layer=0,
+        end_layer=num_layers,
+        hidden_size=hidden_size,
+        attn_res_block_size=attn_res_block_size,
+        use_sequence_parallel=False,
+        tp_size=1,
+    )
+    ref_model._set_aux_hidden_state_layers(aux_layers)
+    ref_out, ref_aux = ref_model(
+        input_ids=None,
+        positions=positions,
+        intermediate_tensors=None,
+        inputs_embeds=inputs_embeds.clone(),
+    )
+
+    tls = threading.local()
+    pp_state.world_size = 2
+    pp_state.is_first_rank = True
+    pp_state.is_last_rank = False
+    _install_pp_sp_runtime(monkeypatch, tls, tp_size, pp_state)
+
+    stage0 = _build_stub_kimi_linear_model(
+        layer_weights,
+        res_weights,
+        start_layer=0,
+        end_layer=split_layer,
+        hidden_size=hidden_size,
+        attn_res_block_size=attn_res_block_size,
+        use_sequence_parallel=True,
+        tp_size=tp_size,
+        tls=tls,
+    )
+    stage0._set_aux_hidden_state_layers(aux_layers)
+
+    # A non-last rank returns the IntermediateTensors it hands to the next
+    # stage, not a tuple, so the aux states are read by key from it.
+    with ThreadPoolExecutor(max_workers=tp_size) as pool:
+
+        def run_stage0(r):
+            tls.tp_rank = r
+            out = stage0(
+                input_ids=None,
+                positions=positions,
+                intermediate_tensors=None,
+                inputs_embeds=inputs_embeds.clone(),
+            )
+            assert isinstance(out, IntermediateTensors)
+            return out
+
+        stage0_outs = list(pool.map(run_stage0, range(tp_size)))
+
+    assert "aux_hidden_states_0" in stage0_outs[0].tensors
+    aux0 = stage0_outs[0]["aux_hidden_states_0"]
+    assert aux0.shape == (num_tokens, hidden_size)
+    assert aux0.is_contiguous()
+    torch.testing.assert_close(aux0, ref_aux[0], atol=1e-5, rtol=1e-5)
+
+    pp_state.is_first_rank = False
+    pp_state.is_last_rank = True
+    stage1 = _build_stub_kimi_linear_model(
+        layer_weights,
+        res_weights,
+        start_layer=split_layer,
+        end_layer=num_layers,
+        hidden_size=hidden_size,
+        attn_res_block_size=attn_res_block_size,
+        use_sequence_parallel=True,
+        tp_size=tp_size,
+        tls=tls,
+    )
+    stage1._set_aux_hidden_state_layers(aux_layers)
+
+    # The last rank returns (hidden_states, aux_hidden_states).
+    with ThreadPoolExecutor(max_workers=tp_size) as pool:
+
+        def run_stage1(r):
+            tls.tp_rank = r
+            out = stage1(
+                input_ids=None,
+                positions=positions,
+                intermediate_tensors=IntermediateTensors(
+                    {k: v.clone() for k, v in stage0_outs[r].tensors.items()}
+                ),
+                inputs_embeds=None,
+            )
+            assert isinstance(out, tuple)
+            return out
+
+        stage1_outs = list(pool.map(run_stage1, range(tp_size)))
+
+    out1, local_aux1 = stage1_outs[0]
+    assert len(local_aux1) == 1
+    torch.testing.assert_close(out1, ref_out, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(local_aux1[0], ref_aux[1], atol=1e-5, rtol=1e-5)
