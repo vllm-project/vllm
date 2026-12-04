@@ -2305,12 +2305,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Size cap for the lm_head skinny-GEMM (wvSplitK) weight guard: weights
     # larger than this skip the skinny path at 1 < n <= 5 (see
     # vllm.model_executor.layers.utils.lmhead_skinny_guard_permits).
-    # wvSplitK's cost at n activation rows scales as ~n passes over the
-    # weight, so once the weight exceeds the last-level (memory-side)
-    # cache those extra passes are HBM round trips. 0 (the default)
-    # derives the cap from that cache size once at first use (256 MiB on
-    # MI355X, 128 MiB on MI300X-class parts), with a 256 MiB fallback
-    # where the size cannot be read — see the guard for how it's read.
+    # wvSplitK streams a weight once for its whole 16-row tile, so its
+    # cost is nearly flat in the row count; what changes with weight
+    # size is the win over the generic GEMM, because hipBLASLt reaches
+    # HBM peak on the largest weights. Measured at n=2 and n=5 on
+    # MI355X (gfx950) the boundary sits between 340 MiB (skinny 15-21%
+    # faster) and 500 MiB (skinny 0.4-0.5% slower in situ on Qwen3-32B),
+    # so the default is 1.5x the last-level (memory-side) cache: 384 MiB
+    # on MI355X, 192 MiB on MI300X-class parts, with a 1.5x 256 MiB
+    # fallback where the size cannot be read — see the guard for how it's
+    # read. Weight size is a proxy for the real variable (hipBLASLt's
+    # efficiency at the output size N), so the 341-384 MiB range is
+    # admitted but unmeasured.
     # The portable device-properties API cannot be used: it exposes only
     # the far smaller L2 (4 MiB on gfx950), which would disable the
     # fastpath on every real lm_head shard. Set a value explicitly to

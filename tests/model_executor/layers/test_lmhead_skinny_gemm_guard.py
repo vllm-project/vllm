@@ -8,9 +8,10 @@ bandwidth collapses. At the DSV4.1-Flash TP=4 serving point the draft
 vocab-parallel lm_head shard ([32320, 5120] bf16, ~315 MiB, one call per
 decode step) hit this collapse. The guard keeps every weight above
 VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES on the generic GEMM fall-through at
-0 < n <= 5; the default cap is the memory-side cache size, read once
-from the hardware (256 MiB on MI355X, 128 MiB on MI300X-class parts),
-with a 256 MiB fallback where that cannot be read. The swap is NOT
+0 < n <= 5; the default cap is 1.5x the memory-side cache size, read
+once from the hardware (384 MiB on MI355X, 192 MiB on MI300X-class
+parts), with a 1.5x 256 MiB fallback where that cannot be read. The swap
+is NOT
 bit-exact (different GEMM kernel, different accumulation order) -- these
 tests check the decision table, dispatch selection, cap tuning and
 hardware-derivation, and numerical agreement within bf16 GEMM tolerance.
@@ -48,10 +49,14 @@ pytestmark = [
 _MAX_BYTES_VAR = "VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES"
 
 # The serving-site shape: the DSpark draft vocab-parallel lm_head shard at
-# TP=4 (draft hidden size 5120), above the 256 MiB default cap.
+# TP=4 (draft hidden size 5120). Above the old 256 MiB cap, below the current
+# one (1.5x the memory-side cache = 384 MiB on MI355X), where the skinny kernel is
+# measured faster than the generic GEMM at 1 < n <= 5.
 BIG_SHAPE = (32320, 5120)  # 315.5 MiB bf16
 # A dense-projection-class weight: far below the cap.
 SMALL_SHAPE = (2048, 7168)  # 29 MiB bf16
+# A weight the default cap still gates: the dense-vocab lm_head class.
+GATED_SHAPE = (115200, 5120)  # 1100 MiB bf16
 
 
 @pytest.fixture(autouse=True)
@@ -116,25 +121,31 @@ def _skinny_dispatch(monkeypatch, x, w):
 
 def test_guard_decision():
     """Decision table: bytes-gated at 0 < n <= 5; n=1 (no pathology)
-    always permits; the cap is tunable. The default (auto) cap gates the
-    315.5 MiB site shape on every part it can run on: the memory-side
-    cache is 256 MiB (MI355X) / 128 MiB (MI300X-class), and the fallback
-    is 256 MiB."""
+    always permits; the cap is tunable. The default (auto) cap is 1.5x the
+    memory-side cache (384 MiB on MI355X, 192 MiB on MI300X-class parts),
+    so it admits the sub-384 MiB dense projections the skinny kernel is
+    measured faster on and still gates the multi-GiB lm_head class."""
     small = torch.zeros(SMALL_SHAPE, dtype=torch.bfloat16)
     big = torch.zeros(BIG_SHAPE, dtype=torch.bfloat16)
+    gated = torch.zeros(GATED_SHAPE, dtype=torch.bfloat16, device="meta")
     assert lmhead_skinny_guard_permits(small, 5)
+    assert lmhead_skinny_guard_permits(big, 5), (
+        "the 315.5 MiB site shape is under the auto cap and must keep the "
+        "skinny path"
+    )
     for n in (2, 3, 4, 5):
-        assert not lmhead_skinny_guard_permits(big, n)
-    assert lmhead_skinny_guard_permits(big, 1), "n=1 carve-out missing"
+        assert not lmhead_skinny_guard_permits(gated, n)
+    assert lmhead_skinny_guard_permits(gated, 1), "n=1 carve-out missing"
 
-    _set_cap(1024 * 1024 * 1024)
-    assert lmhead_skinny_guard_permits(big, 5), "raised cap must permit"
+    _set_cap(4 * 1024 * 1024 * 1024)
+    assert lmhead_skinny_guard_permits(gated, 5), "raised cap must permit"
 
     _set_cap(128 * 1024 * 1024)
     assert not lmhead_skinny_guard_permits(big, 5), "lowered cap must gate"
 
     _set_cap(None)
-    assert not lmhead_skinny_guard_permits(big, 5), "auto cap must gate"
+    assert lmhead_skinny_guard_permits(big, 5), "auto cap must permit 315.5 MiB"
+    assert not lmhead_skinny_guard_permits(gated, 5), "auto cap must gate 1.1 GiB"
 
 
 # Canned amdsmi cache lists (amdsmi_get_gpu_cache_info(...)["cache"]),
@@ -186,47 +197,55 @@ def test_l3_parse_selects_level3_data_cache():
 
 
 def test_cap_env_hardware_fallback_precedence(monkeypatch):
-    """Unset env: the cap is the L3 size the library reports; an
-    unreadable L3 falls back to the documented 256 MiB; an explicit env
-    value overrides the hardware."""
+    """Unset env: the cap is the L3 size the library reports times the
+    documented multiple; an unreadable L3 falls back to the documented
+    256 MiB times that multiple; an explicit env value overrides the
+    hardware."""
     _set_cap(None)
     monkeypatch.setattr(
         "vllm.model_executor.layers.utils._amd_l3_cache_bytes",
         lambda cache_info=None: 128 * 1024 * 1024,
     )
     _skinny_gemm_max_weight_bytes.cache_clear()
-    assert _skinny_gemm_max_weight_bytes() == 128 * 1024 * 1024
+    assert _skinny_gemm_max_weight_bytes() == 3 * 128 * 1024 * 1024 // 2
 
     monkeypatch.setattr(
         "vllm.model_executor.layers.utils._amd_l3_cache_bytes",
         lambda cache_info=None: None,
     )
     _skinny_gemm_max_weight_bytes.cache_clear()
-    assert _skinny_gemm_max_weight_bytes() == 256 * 1024 * 1024
+    assert _skinny_gemm_max_weight_bytes() == 3 * 256 * 1024 * 1024 // 2
 
     _set_cap(1024 * 1024 * 1024)
     assert _skinny_gemm_max_weight_bytes() == 1024 * 1024 * 1024
 
 
 def test_census_warning_fires_once_per_site(caplog):
-    w = torch.zeros(BIG_SHAPE, dtype=torch.bfloat16)
+    w = torch.zeros(GATED_SHAPE, dtype=torch.bfloat16, device="meta")
     with caplog.at_level("WARNING", logger="vllm.model_executor.layers.utils"):
         lmhead_skinny_guard_permits(w, 5)
         lmhead_skinny_guard_permits(w, 5)  # same (shape, n): once
         lmhead_skinny_guard_permits(w, 4)  # new n: second line
     warns = [r for r in caplog.records if "skinny-GEMM guard engaged" in r.message]
     assert len(warns) == 2
-    assert "32320" in warns[0].message and "n=5" in warns[0].message
+    assert "115200" in warns[0].message and "n=5" in warns[0].message
 
 
-@pytest.mark.parametrize("cap_gib,expect_skinny", [(None, False), (1, True)])
-def test_n5_big_weight_dispatch(monkeypatch, cap_gib, expect_skinny):
-    """The draft-lm_head shape (n=5, >256 MiB): under the default cap the
-    guard redirects to the generic GEMM (the same path its n=6 verify twin
-    dispatches to); a raised cap keeps the stock wvSplitK path."""
+@pytest.mark.parametrize(
+    "shape,cap_gib,expect_skinny",
+    [
+        (GATED_SHAPE, None, False),  # above the default cap: redirected
+        (GATED_SHAPE, 4, True),  # raised cap keeps the stock path
+        (BIG_SHAPE, None, True),  # the draft-lm_head shard is under the cap
+    ],
+)
+def test_n5_big_weight_dispatch(monkeypatch, shape, cap_gib, expect_skinny):
+    """A weight above the default cap at n=5 is redirected to the generic GEMM
+    (the same path its n=6 verify twin dispatches to); under the cap, or with
+    a raised one, it keeps the stock wvSplitK path."""
     _set_cap(cap_gib * 1024 * 1024 * 1024 if cap_gib else None)
-    w = _weight(BIG_SHAPE)
-    x = _x(5, BIG_SHAPE[1])
+    w = _weight(shape)
+    x = _x(5, shape[1])
     ref = torch.nn.functional.linear(x, w)
     skinny, out = _skinny_dispatch(monkeypatch, x, w)
     assert skinny == expect_skinny
