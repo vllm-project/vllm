@@ -32,7 +32,6 @@ steps:
     - .buildkite/image_build/arm64.hcl
     - tests/tools/test_image_build.py
     - tools/kv_connector_lock.py
-    - requirements/kv_connectors.txt
     - tests/tools/test_kv_connector_lock.py
   working_dir: "/vllm-workspace/"
   commands:

@@ -14,7 +14,6 @@ import pytest
 from packaging.utils import canonicalize_name
 
 ROOT = Path(__file__).resolve().parents[2]
-RELEASE = ROOT / "requirements/kv_connectors.txt"
 
 spec = importlib.util.spec_from_file_location(
     "kv_connector_lock", ROOT / "tools/kv_connector_lock.py"
@@ -23,15 +22,31 @@ assert spec is not None and spec.loader is not None
 lock = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lock)
 
+# Same shape as requirements/kv_connectors.txt, which test images do not ship.
+RELEASE_REQUIREMENTS = """\
+lmcache == 1.0
+# Comments and blank lines are skipped.
 
-def release_image() -> dict[str, str]:
+cupy-cuda13x != 14.1.0
+nixl == 2.0
+mooncake-transfer-engine == 3.0
+"""
+
+
+@pytest.fixture
+def release(tmp_path) -> Path:
+    path = tmp_path / "kv_connectors.txt"
+    path.write_text(RELEASE_REQUIREMENTS)
+    return path
+
+
+def release_image(release: Path) -> dict[str, str]:
     """Installed versions on a CUDA 13 release image: every release requirement
     as its CUDA 13 variant, plus nixl-cu13 and no nixl-cu12."""
     versions = {}
-    for req in lock.read_requirements(RELEASE):
+    for req in lock.read_requirements(release):
         pins = [s.version for s in req.specifier if s.operator == "=="]
         version = pins[0] if pins else "1000"
-        assert req.specifier.contains(version, prereleases=True), req
         name = canonicalize_name(req.name)
         versions[lock.CUDA13_VARIANTS.get(name, name)] = version
     versions["nixl-cu13"] = versions["nixl"]
@@ -65,10 +80,10 @@ def use_environment(monkeypatch, versions, requires):
     monkeypatch.setattr(lock, "metadata", fake)
 
 
-def test_verify_release_accepts_cuda13_release_image(monkeypatch):
-    versions = release_image()
+def test_verify_release_accepts_cuda13_release_image(monkeypatch, release):
+    versions = release_image(release)
     use_environment(monkeypatch, versions, nixl_requires(versions))
-    assert lock.verify_release(RELEASE) == []
+    assert lock.verify_release(release) == []
 
 
 def drop_nixl_cu13(versions, requires):
@@ -82,7 +97,11 @@ def cuda12_mooncake(versions, requires):
 
 
 def unpinned_lmcache(versions, requires):
-    versions["lmcache"] = "0.0.1"
+    versions["lmcache"] = "0.1"
+
+
+def excluded_cupy(versions, requires):
+    versions["cupy-cuda13x"] = "14.1.0"
 
 
 def unmet_lmcache_dependency(versions, requires):
@@ -95,30 +114,31 @@ def unmet_lmcache_dependency(versions, requires):
     [
         (drop_nixl_cu13, "nixl-cu13: not installed"),
         (cuda12_mooncake, "mooncake-transfer-engine-cuda13: not installed"),
-        (unpinned_lmcache, "lmcache: image has 0.0.1, kv_connectors.txt requires"),
+        (unpinned_lmcache, "lmcache: image has 0.1, kv_connectors.txt requires"),
+        (excluded_cupy, "cupy-cuda13x: image has 14.1.0, kv_connectors.txt"),
         (
             unmet_lmcache_dependency,
             "lmcache requires example-dep>=2, but image has 1.0",
         ),
     ],
 )
-def test_verify_release_reports_broken_image(monkeypatch, change, expected):
-    versions = release_image()
+def test_verify_release_reports_broken_image(monkeypatch, release, change, expected):
+    versions = release_image(release)
     requires = nixl_requires(versions)
     change(versions, requires)
     use_environment(monkeypatch, versions, requires)
-    errors = lock.verify_release(RELEASE)
+    errors = lock.verify_release(release)
     assert any(error.startswith(expected) for error in errors), errors
 
 
 @pytest.mark.parametrize("broken", [False, True])
-def test_verify_release_cli(monkeypatch, capsys, broken):
-    versions = release_image()
+def test_verify_release_cli(monkeypatch, capsys, release, broken):
+    versions = release_image(release)
     if broken:
         del versions["nixl-cu13"]
     use_environment(monkeypatch, versions, nixl_requires(versions))
     monkeypatch.setattr(
-        sys, "argv", ["kv_connector_lock.py", "verify-release", str(RELEASE)]
+        sys, "argv", ["kv_connector_lock.py", "verify-release", str(release)]
     )
     assert lock.main() == int(broken)
     assert ("nixl-cu13: not installed" in capsys.readouterr().err) == broken
