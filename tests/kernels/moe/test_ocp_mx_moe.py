@@ -24,6 +24,10 @@ from vllm.model_executor.layers.fused_moe.experts.ocp_mx_emulation_moe import (
 )
 from vllm.model_executor.layers.fused_moe.utils import moe_kernel_quantize_input
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_Scheme
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kMxfp8Dynamic,
+    kMxfp8Static,
+)
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer
 from vllm.utils.math_utils import next_power_of_2
@@ -2683,7 +2687,8 @@ def test_rocm_mxfp8_moe_oracle(
         w2_scale=w2_scale,
         a1_scale=None,
         a2_scale=None,
-        block_shape=[1, 32],
+        activation_quant_key=kMxfp8Dynamic,
+        weight_quant_key=kMxfp8Static,
     )
 
     # MXFP8-representable input, so the kernel's input quantization is exact.
