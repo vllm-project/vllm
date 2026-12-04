@@ -34,8 +34,13 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.quantization.online.mxfp4 import Mxfp4OnlineMoEMethod
-from vllm.model_executor.layers.quantization.online.nvfp4 import Nvfp4OnlineMoEMethod
+from vllm.model_executor.layers.quantization.online.fp8 import (
+    Fp8PerBlockOnlineMoEMethod,
+    Fp8PerTensorOnlineMoEMethod,
+)
+from vllm.model_executor.layers.quantization.online.moe_base import (
+    OnlineMoEMethodBase,
+)
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_BLOCK_SIZE
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.utils import rocm_unquantized_gemm
@@ -521,16 +526,19 @@ class GptOssModel(nn.Module, EagleModelMixin):
                 "gpt-oss does not support online expert quantization with "
                 "VLLM_RELOAD_MODE=direct"
             )
-        # measured: perplexity 29 (MXFP4) and 145 (NVFP4) vs 2.6 in BF16
-        fp4 = (Mxfp4OnlineMoEMethod, Nvfp4OnlineMoEMethod)
+        # measured: other schemes serve wrong outputs (perplexity 23 for
+        # fp8_per_channel, 29 for mxfp4, 145 for nvfp4, vs 2.6 in BF16)
+        validated = (Fp8PerTensorOnlineMoEMethod, Fp8PerBlockOnlineMoEMethod)
         if any(
-            isinstance(m, GptOssRoutedExperts) and type(m.quant_method) in fp4
+            isinstance(m, GptOssRoutedExperts)
+            and isinstance(m.quant_method, OnlineMoEMethodBase)
+            and type(m.quant_method) not in validated
             for m in self.modules()
         ):
             raise NotImplementedError(
-                "gpt-oss serves wrong outputs with online mxfp4 or nvfp4 expert "
-                "quantization; use the MXFP4 checkpoint (openai/gpt-oss-20b) or "
-                "online fp8_per_tensor"
+                "gpt-oss supports online expert quantization only with "
+                "fp8_per_tensor or fp8_per_block; for MXFP4 use the MXFP4 "
+                "checkpoint (openai/gpt-oss-20b)"
             )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"], self.config.hidden_size
