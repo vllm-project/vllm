@@ -1379,8 +1379,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Muse Spark DSpark draft on ROCm with TP > 1: run the sequential Markov
     # sampling on each rank's vocabulary shard of the draft lm_head (1/tp of
     # markov_w2 a rank, one small all-gather a draft position) instead of
-    # all-gathering the draft logits. It runs ahead of the --monokernel Markov
-    # rounds, which then take only the steps it declines.
+    # all-gathering the draft logits. Steps it declines fall back to the
+    # draft's fused Markov sampling (with or without --monokernel).
     "VLLM_MUSE_DSPARK_MARKOV_VOCAB_SHARD": lambda: bool(
         int(os.getenv("VLLM_MUSE_DSPARK_MARKOV_VOCAB_SHARD", "0"))
     ),
