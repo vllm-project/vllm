@@ -491,9 +491,9 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
             return AttentionCGSupport.ALWAYS
         return super().get_cudagraph_support(vllm_config, kv_cache_spec)
 
-    # Keep fused multi-step decode disabled until update_draft_decode_metadata()
-    # also refreshes the ROCm-specific ragged SWA indices and indptrs.
-    supports_draft_decode_metadata_update = False
+    # swa_decode_meta.update refreshes the ragged SWA indices and indptrs too
+    # (gfx950 only).
+    supports_draft_decode_metadata_update = _ON_GFX950
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -512,6 +512,10 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
             dtype=torch.int32,
             device=self.device,
         )
+        # Each row's ragged entry count, between swa_decode_meta's launches.
+        self.decode_swa_ragged_counts_buffer = torch.empty(
+            max_tokens, dtype=torch.int32, device=self.device
+        )
         self._use_aiter_sparse_mla = _aiter_sparse_mla_enabled(
             kv_connector_may_load_foreign_kv(self.vllm_config)
         )
@@ -523,10 +527,10 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
         fast_build: bool = False,
         replay_start: torch.Tensor | None = None,
     ) -> DeepseekV41ROCMAiterSparseSWAMetadata:
-        # On gfx942 and gfx950 with --monokernel, a decode batch gets this
-        # metadata from one launch instead of 8 launches per SWA group
-        # (swa_decode_meta.py). Other batches return None there and take
-        # the build below.
+        # On gfx950, and on gfx942 with --monokernel, a decode batch gets this
+        # metadata from one or two launches instead of 8 per SWA group
+        # (swa_decode_meta.py). Other batches return None there and take the
+        # build below.
         from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
 
         fused = swa_decode_meta.build(
@@ -591,6 +595,11 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
             prefill_swa_ragged_indices=prefill_ragged_indices,
             prefill_swa_ragged_indptr=prefill_ragged_indptr,
         )
+
+    def update_draft_decode_metadata(self, metadata: DeepseekSparseSWAMetadata) -> None:
+        from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
+
+        swa_decode_meta.update(self, metadata)
 
 
 class DeepseekV41RocmMxfp4Indexer(DeepseekV4Indexer):
