@@ -20,18 +20,12 @@ use super::*;
 use crate::config::ApiServerOptions;
 use crate::routes::build_router;
 
-/// The worker's gRPC server running `script` as its engine, and a `GrpcLlm`
-/// that generates on it.
-async fn remote_llm<F>(script: F) -> (GrpcLlm, tokio::task::JoinHandle<()>, MockEngineTask)
-where
-    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
-{
-    remote_llm_on(FakeTextBackend::default(), script).await
-}
-
-/// [`remote_llm`] with `worker` as the worker's text backend.
+/// The worker's gRPC server, with `worker` as its text backend and `script`
+/// as its engine, serving `vllm.Control` only with `serve_control`, and a
+/// `GrpcLlm` that generates on it.
 async fn remote_llm_on<F>(
     worker: FakeTextBackend,
+    serve_control: bool,
     script: F,
 ) -> (GrpcLlm, tokio::task::JoinHandle<()>, MockEngineTask)
 where
@@ -47,7 +41,7 @@ where
     .await;
     let (channel, server_task) = start_grpc_test_server(
         inference,
-        control,
+        serve_control.then_some(control),
         engine_health,
         tokio_util::sync::CancellationToken::new(),
     )
@@ -81,7 +75,7 @@ async fn remote_llm_app_on<F>(
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
-    let (llm, server_task, engine_task) = remote_llm_on(worker, script).await;
+    let (llm, server_task, engine_task) = remote_llm_on(worker, true, script).await;
     let chat = ChatLlm::from_shared_backend(llm, Arc::new(FakeTextBackend::default()));
     let state = AppState::new(vec!["test-model".to_string()], chat).with_api_server_options(
         ApiServerOptions {
@@ -205,9 +199,24 @@ async fn remote_llm_completion_stops_on_a_stop_string_that_spans_tokens() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn remote_llm_request_ends_with_the_worker_stop_string_finish() {
+    request_ends_with_the_worker_stop_string_finish(true).await;
+}
+
+/// A gateway that routes only `vllm.Inference` hides the worker's
+/// `vllm.Control`. `GrpcLlm` then assumes a worker with a tokenizer, and the
+/// worker still ends the request on the stop string.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_request_ends_with_the_worker_stop_string_finish_without_control() {
+    request_ends_with_the_worker_stop_string_finish(false).await;
+}
+
+async fn request_ends_with_the_worker_stop_string_finish(serve_control: bool) {
     let (llm, server_task, engine_task) =
-        remote_llm(|dealer, push| boxed_test_future(generate_hello_until_aborted(dealer, push)))
-            .await;
+        remote_llm_on(FakeTextBackend::default(), serve_control, |dealer, push| {
+            boxed_test_future(generate_hello_until_aborted(dealer, push))
+        })
+        .await;
     let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), 1024);
     let mut request = TextRequest::for_test();
     request.prompt = Prompt::Text("hello".to_string());

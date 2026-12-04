@@ -548,10 +548,11 @@ async fn grpc_test_server(
 
 async fn start_grpc_test_server(
     inference_service: InferenceServer<InferenceServiceImpl>,
-    control_service: ControlServer<ControlServiceImpl>,
+    control_service: impl Into<Option<ControlServer<ControlServiceImpl>>>,
     engine_health: EngineHealth,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> (Channel, tokio::task::JoinHandle<()>) {
+    let control_service = control_service.into();
     let (health_reporter, health_service) = health_reporter();
     let health_monitor = HealthMonitor::register(health_reporter, engine_health, true).await;
 
@@ -565,7 +566,7 @@ async fn start_grpc_test_server(
             .serve(shutdown, std::future::pending(), |stop| {
                 let server = TonicServer::builder()
                     .add_service(health_service)
-                    .add_service(control_service)
+                    .add_optional_service(control_service)
                     .add_service(inference_service)
                     .serve_with_incoming_shutdown(incoming, stop);
                 async move {
