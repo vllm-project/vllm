@@ -94,6 +94,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
 )
+from vllm.v1.hisparse.runtime import get_hisparse_host_leader_rank
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
@@ -1053,8 +1054,8 @@ class NixlBaseConnectorWorker:
         self.region_names: list[str] = []
         self.region_num_blocks: list[int] = []
         self._mixed_mem_types = False
-        # True on TP ranks that share a HiSparse host pool with TP rank 0 and
-        # leave its NIXL registration and DRAM reads to rank 0.
+        # True on TP ranks that share a HiSparse host pool with their node's
+        # host leader and leave its NIXL registration and DRAM reads to it.
         self._skip_dram_xfer = False
         self._desc_is_dram_by_block_size: dict[int, np.ndarray] = {}
         self._desc_pos_by_block_size: dict[int, np.ndarray] = {}
@@ -1075,11 +1076,20 @@ class NixlBaseConnectorWorker:
                     "hybrid KV cache layouts (HMA) only for attention KV without "
                     "MLA or CSA-linear caches; use NixlPushConnector for those."
                 )
-            # Mamba/SSM hybrid PP stages are not validated yet.
-            if self._has_mamba:
+            if self._has_mamba and self._TRANSFER_MODE != "push":
                 raise NotImplementedError(
-                    "NIXL connectors do not support pipeline_parallel_size > 1 "
-                    "with Mamba/SSM hybrid KV cache layouts yet."
+                    "NixlConnector (pull) does not support pipeline_parallel_size "
+                    "> 1 with Mamba/SSM hybrid KV cache layouts; use "
+                    "NixlPushConnector for those."
+                )
+            # A stage of SSM layers alone has no kernel blocks, so its block
+            # geometry cannot match a decoder that also holds attention.
+            if self._has_mamba and all(
+                isinstance(spec, MambaSpec) for spec in self._layer_specs.values()
+            ):
+                raise NotImplementedError(
+                    "NixlPushConnector requires every pipeline stage of a "
+                    "Mamba/SSM hybrid to hold an attention layer."
                 )
         # Keep heartbeat handshakes to a PP-sharded producer notif-only.
         self._hb_handshake_notif_only = False
@@ -1111,6 +1121,9 @@ class NixlBaseConnectorWorker:
         # Replicated-KV PCP ranks > 0 never transfer; requests they are asked
         # to send are reported finished immediately (see get_finished).
         self._replicated_pcp_done_sending: set[ReqId] = set()
+        # Requests whose send lease expired, reaped once per step in
+        # start_load_kv() and reported by the next get_transfer_results().
+        self._expired_send_reqs: set[ReqId] = set()
         # Set of requests that have been part of a batch, regardless of status.
         self._reqs_to_process: set[ReqId] = set()
 
@@ -2076,7 +2089,7 @@ class NixlBaseConnectorWorker:
         # Total local FA descriptors (boundary between FA and mamba descs).
         self.num_descs = sum(self.region_num_blocks)
 
-        self._skip_dram_xfer = self._leaves_dram_xfer_to_rank0()
+        self._skip_dram_xfer = self._leaves_dram_xfer_to_host_leader()
         if self._mixed_mem_types:
             assert self.use_mla and not self._has_mamba, (
                 "Mixed-device KV registration is only supported for MLA "
@@ -3458,22 +3471,25 @@ class NixlBaseConnectorWorker:
                 indices=indices,
             )
 
-    def _leaves_dram_xfer_to_rank0(self) -> bool:
-        """Whether this rank leaves the DRAM regions' NIXL work to TP rank 0.
+    def _leaves_dram_xfer_to_host_leader(self) -> bool:
+        """Whether this rank leaves the DRAM regions' NIXL work to its node's
+        HiSparse host leader.
 
-        A HiSparse host pool shared by the local TP ranks (one mmap per DP
-        rank) is registered with NIXL and filled by TP rank 0 alone: every
-        rank would otherwise register the same pages on every NIC and READ the
-        same host KV into them. Private pools are unaffected.
+        A HiSparse host pool shared by a node's TP ranks (one mmap per node)
+        is registered with NIXL and filled by the node's host leader alone:
+        every rank would otherwise register the same pages on every NIC and
+        READ the same host KV into them. Private pools are unaffected.
         """
         if not (
             self._mixed_mem_types and self.kv_cache_config.hisparse_shared_host_pool
         ):
             return False
-        skip = self.tp_rank != 0
+        leader = get_hisparse_host_leader_rank(self.vllm_config, self.tp_rank)
+        skip = self.tp_rank != leader
         logger.info(
-            "HiSparse host pool: NIXL DRAM registration and reads on TP rank 0 "
-            "only (tp_rank=%d, skip=%s)",
+            "HiSparse host pool: NIXL DRAM registration and reads on host "
+            "leader TP rank %d only (tp_rank=%d, skip=%s)",
+            leader,
             self.tp_rank,
             skip,
         )
@@ -3488,7 +3504,7 @@ class NixlBaseConnectorWorker:
             if not blocks:
                 continue
             if self._skip_dram_xfer and self.region_mem_types[region] == "DRAM":
-                # The shared pool is rank 0's to write.
+                # The shared pool is the node's host leader's to write.
                 continue
             cache = self.device_kv_caches[self.region_names[region]]
             storage = cache.untyped_storage()
@@ -3515,6 +3531,8 @@ class NixlBaseConnectorWorker:
 
         done_sending.update(self._replicated_pcp_done_sending)
         self._replicated_pcp_done_sending.clear()
+        done_sending.update(self._expired_send_reqs)
+        self._expired_send_reqs.clear()
 
         # Process receive failures reported by background threads. Each
         # producer already recorded a specific metric (handshake or
@@ -3638,10 +3656,6 @@ class NixlBaseConnectorWorker:
 
         self._sync_device_after_direct_recv(direct_device_recving)
 
-        # Handle timeout to avoid stranding blocks on remote.
-        self._reap_expired_send_leases(done_sending)
-
-        self._cleanup_remote_engines()
         return KVConnectorTransferResults(
             finished_sending=done_sending,
             finished_recving=done_recving,
@@ -3671,6 +3685,13 @@ class NixlBaseConnectorWorker:
     def _get_lease_lapsed_recvs(self, done_recving: set[ReqId]) -> set[ReqId]:
         """Completed receives whose remote lease may have lapsed mid-read."""
         return set()
+
+    def _step_housekeeping(self) -> None:
+        """Per-step work kept out of get_transfer_results(), which may be
+        polled between steps. Called at the end of start_load_kv()."""
+        # Reap expired leases, so as not to strand blocks on remote.
+        self._reap_expired_send_leases(self._expired_send_reqs)
+        self._cleanup_remote_engines()
 
     def _reap_expired_send_leases(self, done_sending: set[str]) -> None:
         """Reclaim expired send-side KV leases into `done_sending`.
