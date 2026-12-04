@@ -19,7 +19,8 @@ kernels for JIT warmup with every variant serving reaches.
 On SM90, SM100 and SM103, `flashinfer_softcap_sample_row_stats` replaces
 `softcap_logits` plus `sample_row_stats` with FlashInfer's fused kernel
 (`flashinfer.sampling.softcap_sampling_from_logits`), which reads the BF16
-logits once. The Gumbel noise of `_row_stats_kernel` is drawn from that
+logits once; `flashinfer_softcap_sampling_supported` says whether a model can
+use it. The Gumbel noise of `_row_stats_kernel` is drawn from that
 kernel's Philox stream, so either path samples the same tokens from the same
 logits and seed.
 
@@ -113,6 +114,11 @@ def _empty(like: Any, *shape: int, dtype: torch.dtype) -> Any:
     return torch.empty(shape, dtype=dtype, device=like.device)
 
 
+# `_row_stats_kernel` draws its Gumbel noise from the Philox stream of
+# FlashInfer's `softcap_sampling_from_logits`, so a tile that falls back to
+# Triton (top_k/top_p, logprobs, allowed sets) samples like a fused one. These
+# helpers are inlined into that Triton kernel, so they live here rather than
+# in FlashInfer, whose kernel is CuTe-DSL.
 @triton.jit
 def _philox_uniform(seed, idx):
     """Uniform for flat index `idx` (`row * V + col`) of the stream shared with
@@ -333,33 +339,43 @@ def sample_row_stats_reference(
 
 
 # The contract of flashinfer.sampling.softcap_sampling_from_logits
-# (flashinfer-ai/flashinfer#9997): SM90 / SM100 / SM103, BF16 [rows, 262144] logits with at
-# most 65535 rows, a softcap in [2**-16, 64] and BF16 probabilities.
-_FI_SOFTCAP_SAMPLE_VOCAB = 262144
-FI_SOFTCAP_SAMPLE_MAX_ROWS = 65535
-_FI_SOFTCAP_RANGE = (2.0**-16, 64.0)
+# (flashinfer-ai/flashinfer#9997): SM90 / SM100 / SM103, BF16 [rows, 262144]
+# logits with at most 65535 rows, a softcap in [2**-16, 64] and BF16
+# probabilities.
+_FLASHINFER_SOFTCAP_SAMPLING_VOCAB = 262144
+_FLASHINFER_SOFTCAP_SAMPLING_MAX_ROWS = 65535
+_FLASHINFER_SOFTCAP_SAMPLING_SOFTCAP_RANGE = (2.0**-16, 64.0)
 
 
 @functools.cache
-def _flashinfer_softcap_sample_supported() -> bool:
+def _flashinfer_softcap_sampling_available() -> bool:
     return current_platform.is_cuda() and has_flashinfer_softcap_sampling_from_logits()
 
 
-def use_flashinfer_softcap_sample(
-    vocab: int, softcap: float | None, probs_dtype: torch.dtype
+def flashinfer_softcap_sampling_supported(
+    vocab: int, softcap: float | None, dtype: torch.dtype
 ) -> bool:
-    """Whether the sampler tail can run FlashInfer's fused softcap + row stats.
+    """Whether the sampler can run FlashInfer's fused softcap + row stats for
+    this model: the device and FlashInfer support it, and the vocabulary,
+    softcap and model dtype (of the logits and the probabilities) are within
+    its contract.
 
     `VLLM_USE_FLASHINFER_SAMPLER=0` keeps `softcap_logits` + `sample_row_stats`.
     """
+    lo, hi = _FLASHINFER_SOFTCAP_SAMPLING_SOFTCAP_RANGE
     return (
         envs.VLLM_USE_FLASHINFER_SAMPLER
         and softcap is not None
-        and _FI_SOFTCAP_RANGE[0] <= softcap <= _FI_SOFTCAP_RANGE[1]
-        and vocab == _FI_SOFTCAP_SAMPLE_VOCAB
-        and probs_dtype == torch.bfloat16
-        and _flashinfer_softcap_sample_supported()
+        and lo <= softcap <= hi
+        and vocab == _FLASHINFER_SOFTCAP_SAMPLING_VOCAB
+        and dtype == torch.bfloat16
+        and _flashinfer_softcap_sampling_available()
     )
+
+
+def flashinfer_softcap_sampling_fits(rows: int) -> bool:
+    """Whether one fused launch takes `rows` rows."""
+    return rows <= _FLASHINFER_SOFTCAP_SAMPLING_MAX_ROWS
 
 
 def flashinfer_softcap_sample_row_stats(
@@ -383,8 +399,8 @@ def flashinfer_softcap_sample_row_stats(
     return argmax, sample, entropy, probs if probs_dtype is not None else None
 
 
-class FlashInferSoftcapSampleKernel(
-    VllmJitKernel["FlashInferSoftcapSampleKernel.CompileKey"]
+class FlashInferSoftcapSamplingKernel(
+    VllmJitKernel["FlashInferSoftcapSamplingKernel.CompileKey"]
 ):
     """Builds FlashInfer's fused softcap + row stats kernels at startup.
 
@@ -407,14 +423,22 @@ class FlashInferSoftcapSampleKernel(
         rows = 164
         device = torch.device("cuda", compile_key.device_index)
         logits = torch.zeros(
-            rows, _FI_SOFTCAP_SAMPLE_VOCAB, dtype=torch.bfloat16, device=device
+            rows,
+            _FLASHINFER_SOFTCAP_SAMPLING_VOCAB,
+            dtype=torch.bfloat16,
+            device=device,
         )
         temps = torch.ones(1, dtype=torch.float32, device=device)
         flashinfer_softcap_sample_row_stats(logits, temps, 0, 30.0, torch.bfloat16)
         self._compiled_cache[compile_key] = True
 
 
-FLASHINFER_SOFTCAP_SAMPLE_KERNEL = FlashInferSoftcapSampleKernel()
+_FLASHINFER_SOFTCAP_SAMPLING_KERNEL = FlashInferSoftcapSamplingKernel()
+
+
+def register_flashinfer_softcap_sampling_warmup() -> None:
+    """Build the fused kernels at startup; see `FlashInferSoftcapSamplingKernel`."""
+    _FLASHINFER_SOFTCAP_SAMPLING_KERNEL.register_warmup()
 
 
 @triton.jit(do_not_specialize=["W"])
