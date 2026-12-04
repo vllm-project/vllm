@@ -3,7 +3,7 @@
 import socket
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import uvicorn
 from fastapi import FastAPI, HTTPException
@@ -23,6 +23,8 @@ class RegisterWorkerPayload(BaseModel):
     tp_rank: int
     pp_rank: int
     addr: WorkerAddr
+    # KV layers of each pipeline stage of the engine.
+    pipeline_stage_layers: list[list[str]] = []
 
 
 @dataclass(slots=True)
@@ -30,6 +32,7 @@ class EngineEntry:
     engine_id: EngineId
     # {tp_rank: {pp_rank: worker_addr}}
     worker_addr: dict[int, dict[int, WorkerAddr]]
+    pipeline_stage_layers: list[list[str]] = field(default_factory=list)
 
 
 class MooncakeBootstrapServer:
@@ -130,6 +133,7 @@ class MooncakeBootstrapServer:
             self.workers[payload.dp_rank] = EngineEntry(
                 engine_id=payload.engine_id,
                 worker_addr={},
+                pipeline_stage_layers=payload.pipeline_stage_layers,
             )
 
         dp_entry = self.workers[payload.dp_rank]

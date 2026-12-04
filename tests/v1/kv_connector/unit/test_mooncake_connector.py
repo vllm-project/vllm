@@ -66,6 +66,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     KVCacheLayout,
+    KVCacheStage,
     MLAAttentionSpec,
 )
 from vllm.v1.request import RequestStatus
@@ -200,6 +201,28 @@ def _make_test_kv_cache_config() -> KVCacheConfig:
                 ),
             )
         ],
+    )
+
+
+def _make_staged_kv_cache_config(stage_layers: list[list[str]]) -> KVCacheConfig:
+    """An engine's KV cache config whose layers are split into PP stages."""
+    spec = AttentionSpec(
+        block_size=maybe_update_block_size(16),
+        num_kv_heads=4,
+        head_size=64,
+        dtype=torch.float16,
+    )
+    return KVCacheConfig(
+        num_blocks=0,
+        kv_cache_tensors=[],
+        kv_cache_groups=[make_kv_cache_group(sum(stage_layers, []), spec)],
+        pipeline_stages=tuple(
+            KVCacheStage(
+                bytes_per_block=0,
+                kv_cache_groups=(make_kv_cache_group(layers, spec),),
+            )
+            for layers in stage_layers
+        ),
     )
 
 
@@ -939,6 +962,7 @@ def _make_local_register_worker_stub():
         dp_rank=0,
         tp_rank=0,
         pp_rank=0,
+        _pipeline_stage_layers=[["layer0"]],
     )
 
 
@@ -951,6 +975,7 @@ def _make_register_worker_stub():
         dp_rank=0,
         tp_rank=0,
         pp_rank=0,
+        _pipeline_stage_layers=[["layer0"]],
     )
 
 
@@ -1505,6 +1530,68 @@ async def test_receive_kv_selects_remote_pp_workers(
         decode_worker.shutdown()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("decode_stages", "pp_rank", "expected_pp_ranks"),
+    [
+        ([[0, 1], [2, 3]], 0, [0]),
+        ([[0, 1], [2, 3]], 1, [0, 1]),
+        ([[0], [1], [2], [3]], 1, [0]),
+        ([[0], [1], [2], [3]], 3, [1]),
+    ],
+    ids=["same_pp_stage0", "same_pp_stage1", "pp4_stage1", "pp4_stage3"],
+)
+async def test_decode_pulls_the_prefill_stages_holding_its_layers(
+    bootstrap_server: MooncakeBootstrapServer,
+    decode_stages: list[list[int]],
+    pp_rank: int,
+    expected_pp_ranks: list[int],
+):
+    """A decode stage pulls exactly the prefill stages holding its layers.
+
+    The prefill engine holds layers 0-2 on stage 0 and layer 3 on stage 1, so
+    PP-size comparisons pull a stage missing layer 2 or a stage without any
+    of this stage's layers.
+    """
+
+    def names(layers: list[int]) -> list[str]:
+        return [f"model.layers.{i}.self_attn" for i in layers]
+
+    base_url = f"http://127.0.0.1:{bootstrap_server.port}"
+    async with httpx.AsyncClient() as client:
+        for prefill_pp_rank in range(2):
+            response = await client.post(
+                f"{base_url}/register",
+                json={
+                    "engine_id": "p-engine",
+                    "dp_rank": 0,
+                    "tp_rank": 0,
+                    "pp_rank": prefill_pp_rank,
+                    "addr": f"tcp://producer-pp{prefill_pp_rank}:1234",
+                    "pipeline_stage_layers": [names([0, 1, 2]), names([3])],
+                },
+            )
+            response.raise_for_status()
+
+    vllm_config = _make_worker_vllm_config("kv_consumer")
+    with set_current_vllm_config(vllm_config), patch_worker_dependencies():
+        decode_worker = MooncakeConnector(
+            vllm_config,
+            KVConnectorRole.WORKER,
+            _make_staged_kv_cache_config([names(s) for s in decode_stages]),
+        ).connector_worker
+        assert decode_worker is not None
+    try:
+        decode_worker.pp_size = len(decode_stages)
+        decode_worker.pp_rank = pp_rank
+        await decode_worker._query_bootstrap(base_url)
+        assert decode_worker._select_remote_workers("p-engine") == {
+            0: expected_pp_ranks
+        }
+    finally:
+        decode_worker.shutdown()
+
+
 @pytest.mark.cpu_test
 @pytest.mark.asyncio
 async def test_prefill_early_abort_cleanup_is_idempotent():
@@ -1635,6 +1722,109 @@ async def test_heterogeneous_pp_waits_for_consumer_without_shared_layers():
                         set() if pp_rank == 0 else {"p-req"}
                     )
                 send.assert_called_once_with("consumer:1234", [0x1100], [0x2200], [256])
+        finally:
+            worker.shutdown()
+            worker.is_kv_consumer = True
+
+
+@pytest.mark.asyncio
+async def test_prefill_stage_waits_for_decode_stages_sharing_its_layers():
+    """Same PP size, different layer split: two decode stages pull stage 0.
+
+    Prefill stage 0 holds layers 0-2; decode stage 0 holds layers 0-1 and
+    decode stage 1 holds layers 2-3. Each pull sends only the shared layers,
+    and stage 0 keeps the KV until both decode stages pulled, also when later
+    pulls carry only the layout id.
+    """
+    names = [f"model.layers.{i}.self_attn" for i in range(4)]
+    decode_stages = [names[:2], names[2:]]
+    config = _make_worker_vllm_config("kv_producer")
+    with (
+        set_current_vllm_config(config),
+        patch_worker_dependencies(),
+        patch.object(MooncakeConnectorWorker, "_sync_block_size_with_kernel"),
+    ):
+        worker = MooncakeConnector(
+            config,
+            KVConnectorRole.WORKER,
+            _make_staged_kv_cache_config([names[:3], names[3:]]),
+        ).connector_worker
+        assert worker is not None
+        try:
+            worker.pp_size = 2
+            worker.kv_caches_base_addr = [0x10000, 0x20000, 0x30000]
+            worker.block_len_per_layer = [256] * 3
+            worker.kv_block_len_per_layer = [256] * 3
+            worker.registered_layer_names = names[:3]
+            worker.registered_layer_indices = [0, 1, 2]
+            sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
+
+            async def pull(transfer_id: str, stage: int, with_layout: bool):
+                send_meta = SendBlockMeta(
+                    p_req_id=f"p-{transfer_id}",
+                    transfer_id=transfer_id,
+                    local_block_ids=[[1]],
+                    ready=asyncio.Event(),
+                )
+                send_meta.ready.set()
+                worker.reqs_need_send.setdefault(transfer_id, send_meta)
+                regions = [
+                    _region(
+                        0xA0000 + 0x10000 * names.index(name),
+                        row_offset=-1,
+                        layer_name=name,
+                        layer_index=names.index(name),
+                    )
+                    for name in decode_stages[stage]
+                ]
+                metadata = _xfer_meta(
+                    regions,
+                    {"d-req": (transfer_id, [[2]])},
+                    remote_hostname="consumer",
+                    remote_port=1234 + stage,
+                    remote_pp_size=2,
+                    layout_id=7,
+                    pipeline_stage_layers=decode_stages,
+                )
+                if not with_layout:
+                    metadata = _xfer_meta(
+                        [],
+                        metadata.req_blocks,
+                        remote_hostname="consumer",
+                        remote_port=1234 + stage,
+                        remote_pp_size=2,
+                        layout_id=7,
+                    )
+                await worker.send_kv_to_decode(b"consumer", sock, metadata)
+                response = worker._xfer_resp_decoder.decode(
+                    sock.send_multipart.call_args.args[0][1]
+                )
+                assert response.status == MooncakeXferResponseStatus.FINISH
+                assert response.ok_reqs == ["d-req"]
+
+            with (
+                patch.object(worker, "sender_loop", asyncio.get_running_loop()),
+                patch.object(worker, "_send_blocks", return_value=None) as send,
+            ):
+
+                def assert_sent(session: str, src, dst, lengths) -> None:
+                    assert send.call_args.args[0] == session
+                    for got, want in zip(send.call_args.args[1:], (src, dst, lengths)):
+                        np.testing.assert_array_equal(got, want)
+
+                for transfer_id, with_layout in [("first", True), ("later", False)]:
+                    await pull(transfer_id, 0, with_layout)
+                    assert transfer_id in worker.reqs_need_send
+                    assert_sent(
+                        "consumer:1234",
+                        [0x10100, 0x20100],
+                        [0xA0200, 0xB0200],
+                        [256, 256],
+                    )
+                    await pull(transfer_id, 1, with_layout)
+                    assert transfer_id not in worker.reqs_need_send
+                    assert f"p-{transfer_id}" in worker.finished_sending_reqs
+                    assert_sent("consumer:1235", [0x30100], [0xC0200], [256])
         finally:
             worker.shutdown()
             worker.is_kv_consumer = True
@@ -3067,21 +3257,21 @@ def test_pp_mismatch_rejects_opaque_row_in_both_directions():
         remote_kv_block_lens=[4096],
         remote_block_lens=[4096],
     )
-    # P pp=2, D pp=1, local row is opaque.
+    # Local row is opaque.
     assert _pp_mismatch_hides_packed_layers(
-        2, 1, local_has_opaque_row=True, **page_view
+        True, local_has_opaque_row=True, **page_view
     )
-    # P pp=1, D pp=2, remote row is opaque.
+    # Remote row is opaque.
     assert _pp_mismatch_hides_packed_layers(
-        1, 2, local_has_opaque_row=False, **opaque_row
+        True, local_has_opaque_row=False, **opaque_row
     )
-    # Matching PP still aligns by the shared first layer name.
+    # Matching PP layouts still align by the shared first layer name.
     assert not _pp_mismatch_hides_packed_layers(
-        2, 2, local_has_opaque_row=True, **opaque_row
+        False, local_has_opaque_row=True, **opaque_row
     )
-    # Hetero PP with page-contiguous views is not this rejection.
+    # Different PP layouts with page-contiguous views are not this rejection.
     assert not _pp_mismatch_hides_packed_layers(
-        2, 1, local_has_opaque_row=False, **page_view
+        True, local_has_opaque_row=False, **page_view
     )
 
 
@@ -3263,7 +3453,7 @@ async def test_steady_pull_omits_layout_and_unknown_id_asks_for_resend():
     assert prepared[2] is None
     assert calls == 2
     stored = worker._layout_by_peer[worker._peer_layout_key(handshake(1))]
-    assert stored == (prepared[0], prepared[1])
+    assert stored == (prepared[0], prepared[1], 1)
 
     # Same layout under a new id hits the tuple cache and must still be stored.
     worker._prepare_transfer_regions(handshake(3))

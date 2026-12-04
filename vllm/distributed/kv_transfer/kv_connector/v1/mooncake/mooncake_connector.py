@@ -10,7 +10,7 @@ import secrets
 import threading
 import time
 from collections import OrderedDict, defaultdict
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import IntEnum
@@ -619,24 +619,39 @@ def _has_opaque_packed_row(
 
 
 def _pp_mismatch_hides_packed_layers(
-    local_pp_size: int,
-    remote_pp_size: int,
+    pp_layouts_differ: bool,
     *,
     local_has_opaque_row: bool,
     remote_row_offsets: list[int],
     remote_kv_block_lens: list[int],
     remote_block_lens: list[int],
 ) -> bool:
-    """A row that dropped per-layer names cannot be aligned across PP sizes.
+    """A row that dropped per-layer names cannot be aligned across PP layouts.
 
-    Either side may be the one that collapsed the row. Matching PP still
-    lines up, because both stages keep the same first layer name.
+    Either side may be the one that collapsed the row. Matching layouts still
+    line up, because both stages keep the same first layer name.
     """
-    if local_pp_size == remote_pp_size:
+    if not pp_layouts_differ:
         return False
     return local_has_opaque_row or _has_opaque_packed_row(
         remote_row_offsets, remote_kv_block_lens, remote_block_lens
     )
+
+
+def _paired_pipeline_stages(
+    stage_layers: Collection[str], peer_stage_layers: Sequence[Collection[str]]
+) -> list[int]:
+    """PP ranks of the peer engine's stages that exchange KV with a stage.
+
+    Stages pair when they hold a common KV layer. A stage without KV layers
+    pairs with every stage, so its requests still complete.
+    """
+    layers = set(stage_layers)
+    return [
+        pp_rank
+        for pp_rank, peer_layers in enumerate(peer_stage_layers)
+        if not layers or not peer_layers or not layers.isdisjoint(peer_layers)
+    ]
 
 
 def _get_tensor_dense_flag(tensor: torch.Tensor) -> bool | None:
@@ -1459,6 +1474,8 @@ class MooncakeConnectorWorker:
             )
 
         self._remote_agents: dict[EngineId, dict[int, dict[int, str]]] = {}
+        # KV layers of each pipeline stage of a remote engine, if it sent them.
+        self._remote_stage_layers: dict[EngineId, list[list[str]]] = {}
         self._pending_bootstrap_queries: dict[str, asyncio.Event] = {}
         self.side_channel_port: int = 0  # we will bind it in register_kv_caches()
         self.engine_id: EngineId = engine_id
@@ -1483,10 +1500,11 @@ class MooncakeConnectorWorker:
             tuple,
             tuple[list[TransferRegion], list[TransferRegion], str | None],
         ] = {}
-        # (host, port, tp_rank, pp_size, tp_size, layout_id) -> regions, in LRU
-        # order. Filled only after a pull that actually carried the layout.
+        # (host, port, tp_rank, pp_size, tp_size, layout_id) -> regions and the
+        # number of consumer stages pulling this stage, in LRU order. Filled
+        # only after a pull that actually carried the layout.
         self._layout_by_peer: OrderedDict[
-            tuple, tuple[list[TransferRegion], list[TransferRegion]]
+            tuple, tuple[list[TransferRegion], list[TransferRegion], int]
         ] = OrderedDict()
         self._kv_layout_id = 0
         # Decode side: worker addresses that echoed the current layout_id.
@@ -1662,6 +1680,7 @@ class MooncakeConnectorWorker:
             tp_rank=self.tp_rank,
             pp_rank=self.pp_rank,
             addr=worker_addr,
+            pipeline_stage_layers=self._pipeline_stage_layers,
         )
         timeout = envs.VLLM_MOONCAKE_CONNECTOR_TIMEOUT
         max_attempts = _BOOTSTRAP_MAX_ATTEMPTS
@@ -1813,8 +1832,7 @@ class MooncakeConnectorWorker:
             await sock.send_multipart((identity, self._encoder.encode(response)))
             return
         if _pp_mismatch_hides_packed_layers(
-            self.pp_size,
-            meta.remote_pp_size,
+            self._pp_layouts_differ(meta),
             local_has_opaque_row=bool(self.opaque_packed_storages),
             remote_row_offsets=meta.registered_row_offsets,
             remote_kv_block_lens=meta.kv_block_lens,
@@ -1822,8 +1840,8 @@ class MooncakeConnectorWorker:
         ):
             msg = (
                 "Mooncake non-page-contiguous packed regions keep only the "
-                "first layer name, so they cannot be aligned across PP sizes "
-                f"{self.pp_size} and {meta.remote_pp_size}."
+                "first layer name, so they cannot be aligned across engines "
+                "that split the layers into different pipeline stages."
             )
             logger.error(msg)
             response = MooncakeXferResponse(
@@ -1844,8 +1862,9 @@ class MooncakeConnectorWorker:
                 )
                 await sock.send_multipart((identity, self._encoder.encode(response)))
                 return
-            local_regions, remote_regions = stored
+            local_regions, remote_regions, consumer_stages = stored
         else:
+            consumer_stages = self._num_consumer_stages(meta)
             local_regions, remote_regions, prep_err = self._prepare_transfer_regions(
                 meta
             )
@@ -1956,7 +1975,7 @@ class MooncakeConnectorWorker:
                     send_meta.sending += 1
                     if not send_meta.need_send:
                         self.resolve_need_send(
-                            send_meta, remote_tp_ranks, meta.remote_pp_size
+                            send_meta, remote_tp_ranks, consumer_stages
                         )
                     ready_reqs.append((d_req_id, send_meta))
                 else:
@@ -2032,20 +2051,36 @@ class MooncakeConnectorWorker:
         self,
         send_meta: SendBlockMeta,
         remote_tp_ranks: list[int],
-        remote_pp_size: int = 1,
+        consumer_stages: int = 1,
     ):
         # Prepare for heterogeneous TP (one P pairs to multiple D)
-        send_meta.need_send = len(remote_tp_ranks)
-        if remote_pp_size > 1 and remote_pp_size != self.pp_size:
-            # Each consumer PP stage pulls every producer stage, including
-            # peers with no shared layers.
-            send_meta.need_send *= remote_pp_size
+        send_meta.need_send = len(remote_tp_ranks) * consumer_stages
         logger.debug(
             "Mooncake request %s will be served by %d consumer workers: TP ranks=%s",
             send_meta.transfer_id,
             send_meta.need_send,
             remote_tp_ranks,
         )
+
+    def _num_consumer_stages(self, meta: MooncakeXferMetadata) -> int:
+        """Consumer pipeline stages that pull this stage's KV."""
+        if meta.pipeline_stage_layers:
+            return len(
+                _paired_pipeline_stages(
+                    self._pipeline_stage_layers[self.pp_rank],
+                    meta.pipeline_stage_layers,
+                )
+            )
+        if meta.remote_pp_size > 1 and meta.remote_pp_size != self.pp_size:
+            # A consumer without stage layers pulls every producer stage.
+            return meta.remote_pp_size
+        return 1
+
+    def _pp_layouts_differ(self, meta: MooncakeXferMetadata) -> bool:
+        """Whether the peer engine splits the KV layers into other stages."""
+        if meta.pipeline_stage_layers:
+            return meta.pipeline_stage_layers != self._pipeline_stage_layers
+        return meta.remote_pp_size != self.pp_size
 
     def _logical_to_kernel_block_ids(
         self, block_ids: list[list[int]]
@@ -3032,6 +3067,9 @@ class MooncakeConnectorWorker:
                         for tp_rank, tp_entry in dp_entry["worker_addr"].items()
                     }
                     self._tp_size[remote_engine_id] = len(dp_entry["worker_addr"])
+                    self._remote_stage_layers[remote_engine_id] = dp_entry.get(
+                        "pipeline_stage_layers", []
+                    )
         except Exception as e:
             logger.error(
                 "Failed to connect to bootstrap server %s (%s): %s",
@@ -3051,10 +3089,15 @@ class MooncakeConnectorWorker:
         remote_tp_ranks = self.transfer_topo.handshake_target_ranks(
             self._tp_size[remote_engine_id]
         )
+        remote_stage_layers = self._remote_stage_layers.get(remote_engine_id)
         selected_remote_pp: dict[int, list[int]] = {}
         for remote_tp_rank in remote_tp_ranks:
             pp_to_addr = self._remote_agents[remote_engine_id][remote_tp_rank]
-            if self.pp_size == len(pp_to_addr) and self.pp_rank in pp_to_addr:
+            if remote_stage_layers:
+                selected_remote_pp[remote_tp_rank] = _paired_pipeline_stages(
+                    self._pipeline_stage_layers[self.pp_rank], remote_stage_layers
+                )
+            elif self.pp_size == len(pp_to_addr) and self.pp_rank in pp_to_addr:
                 selected_remote_pp[remote_tp_rank] = [self.pp_rank]
             else:
                 selected_remote_pp[remote_tp_rank] = sorted(pp_to_addr)
@@ -3350,7 +3393,7 @@ class MooncakeConnectorWorker:
         local_regions, remote_regions, align_err = _align_transfer_regions(
             local_regions,
             remote_regions,
-            allow_partial_layers=meta.remote_pp_size != self.pp_size,
+            allow_partial_layers=self._pp_layouts_differ(meta),
         )
         if align_err is not None:
             return finish([], [], align_err)
@@ -3412,14 +3455,18 @@ class MooncakeConnectorWorker:
         if err is not None or not meta.layout_id:
             return
         key = self._peer_layout_key(meta)
-        self._layout_by_peer[key] = (local_regions, remote_regions)
+        self._layout_by_peer[key] = (
+            local_regions,
+            remote_regions,
+            self._num_consumer_stages(meta),
+        )
         self._layout_by_peer.move_to_end(key)
         while len(self._layout_by_peer) > _MAX_PEER_LAYOUTS:
             self._layout_by_peer.popitem(last=False)
 
     def _lookup_peer_layout(
         self, meta: MooncakeXferMetadata
-    ) -> tuple[list[TransferRegion], list[TransferRegion]] | None:
+    ) -> tuple[list[TransferRegion], list[TransferRegion], int] | None:
         key = self._peer_layout_key(meta)
         stored = self._layout_by_peer.get(key)
         if stored is not None:
