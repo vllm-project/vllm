@@ -104,6 +104,29 @@ def test_model_rpc_uses_execute_model_timeout(monkeypatch, method, result, stall
         assert getattr(executor, method)() is result
 
 
+def test_collective_rpc_drains_all_replies_on_worker_failure():
+    """A failure on one rank must not leave other ranks' replies for the next RPC."""
+    ok, fail = WorkerProc.ResponseStatus.SUCCESS, WorkerProc.ResponseStatus.FAILURE
+    replies = [
+        deque([(fail, "refused"), (ok, "r0-second")]),
+        deque([(ok, "r1-first"), (ok, "r1-second")]),
+    ]
+    executor: Any = MultiprocExecutor.__new__(MultiprocExecutor)
+    executor.is_failed = False
+    executor.futures_queue = deque()
+    executor.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(enable_fault_tolerance=False)
+    )
+    executor.rpc_broadcast_mq = SimpleNamespace(enqueue=lambda payload: None)
+    executor.response_mqs = [
+        SimpleNamespace(dequeue=lambda timeout=None, q=q: q.popleft()) for q in replies
+    ]
+
+    with pytest.raises(RuntimeError, match="refused"):
+        executor.collective_rpc("update_weights")
+    assert executor.collective_rpc("check") == ["r0-second", "r1-second"]
+
+
 @pytest.mark.parametrize(
     "inherited_fds, local_world_size, is_cpu, numa_bind, expected",
     [
