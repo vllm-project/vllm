@@ -20,7 +20,7 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - export PYTHONPATH=/opt/quantization-deps$${PYTHONPATH:+:$$PYTHONPATH}
-  - VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s quantization/ --ignore quantization/test_blackwell_moe.py --ignore quantization/test_rocm_moe.py -k 'not test_compressed_tensors_w4a8_fp8'
+  - VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s tests/quantization/ --ignore tests/quantization/test_blackwell_moe.py --ignore tests/quantization/test_rocm_moe.py -k 'not test_compressed_tensors_w4a8_fp8'
   source_file_dependencies:
   - csrc/
   - vllm/model_executor/layers/quantization
@@ -36,8 +36,7 @@ steps:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'export PYTHONPATH=/opt/quantization-deps$${PYTHONPATH:+:$$PYTHONPATH} || true &&
-    cd tests &&
-    VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest --continue-on-collection-errors -v -s quantization/ --ignore quantization/test_blackwell_moe.py --ignore quantization/test_rocm_moe.py -k not test_compressed_tensors_w4a8_fp8 || true'
+    VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest --continue-on-collection-errors -v -s tests/quantization/ --ignore tests/quantization/test_blackwell_moe.py --ignore tests/quantization/test_rocm_moe.py -k not test_compressed_tensors_w4a8_fp8 || true'
 - label: ':nvidia: (H200 MIG 35GB) Quantized Fusions'
   key: quantized-fusions
   device: intel_gpu
@@ -55,7 +54,7 @@ steps:
     mem: 16+
   automatic_shard: true
   _raw_old_commands:
-  - pytest -v -s fusion/
+  - pytest -v -s tests/fusion/
   source_file_dependencies:
   - tests/fusion
   - vllm/model_executor/layers/fusion
@@ -65,8 +64,7 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s fusion/ || true'
+    'pytest --continue-on-collection-errors -v -s tests/fusion/ || true'
 - label: ':nvidia: (B200) Quantized MoE'
   key: quantized-moe-test-b200
   device: intel_gpu
@@ -126,10 +124,10 @@ steps:
   agent_tags:
     label: production
     gpu: 1+
-    mem: 24+
+    mem: 16+
   automatic_shard: true
   _raw_old_commands:
-  - pytest -v -s models/quantization
+  - pytest -v -s tests/models/quantization tests/quantization/test_fp8_dequant.py
   source_file_dependencies:
   - vllm/model_executor/layers/quantization
   - vllm/model_executor/layers/sparse_attn_indexer.py
@@ -144,6 +142,4 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s models/quantization quantization/test_fp8_dequant.py --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB || true'
-  
+    'pytest --continue-on-collection-errors -v -s tests/models/quantization tests/quantization/test_fp8_dequant.py --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB || true'

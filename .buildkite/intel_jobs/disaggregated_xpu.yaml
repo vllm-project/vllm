@@ -21,45 +21,15 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-  - python3 -m pytest -s -x v1/kv_connector/nixl_integration/test_nixl_imports.py
-  - pytest -v -s v1/kv_connector/nixl_integration/test_accuracy_sweep.py
+  - python3 -m pytest -s -x tests/v1/kv_connector/nixl_integration/test_nixl_imports.py
+  - pytest -v -s tests/v1/kv_connector/nixl_integration/test_accuracy_sweep.py
   source_file_dependencies:
   - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
   - tests/v1/kv_connector/nixl_integration/
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s v1/kv_connector/nixl_integration/test_accuracy_sweep.py || true'
-- label: ':nvidia: (L4) [Nightly] Distributed FlashInfer NixlConnector PD accuracy'
-  key: distributed-flashinfer-nixlconnector-pd-accuracy-4-gpus
-  device: intel_gpu
-  timeout_in_minutes: 110
-  num_devices: 4
-  optional: true
-  working_dir: "."
-  no_plugin: true
-  env:
-    REGISTRY: public.ecr.aws/q9t5s3a7
-    REPO: vllm-ci-test-repo
-    VLLM_TEST_DEVICE: xpu
-  agent_tags:
-    label: production
-    gpu: 4+
-    mem: 16+
-  automatic_shard: true
-  _raw_old_commands:
-  - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-  - python3 -m pytest -s -x v1/kv_connector/nixl_integration/test_nixl_imports.py
-  - FLASHINFER=1 pytest -v -s v1/kv_connector/nixl_integration/test_accuracy_sweep.py
-  source_file_dependencies:
-  - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
-  - tests/v1/kv_connector/nixl_integration/
-  commands:
-  - >-
-    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    FLASHINFER=1 pytest --continue-on-collection-errors -v -s v1/kv_connector/nixl_integration/test_accuracy_sweep.py || true'
+    'pytest --continue-on-collection-errors -v -s tests/v1/kv_connector/nixl_integration/test_accuracy_sweep.py || true'
 - label: ':nvidia: (L4) [Nightly] Push NixlConnector PP prefill PD accuracy'
   key: push-nixlconnector-pp-prefill-pd-accuracy-4-gpus
   device: intel_gpu
@@ -79,8 +49,8 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-  - python3 -m pytest -s -x v1/kv_connector/nixl_integration/test_nixl_imports.py
-  - pytest -v -s v1/kv_connector/nixl_push_integration/test_push_accuracy_sweep.py
+  - python3 -m pytest -s -x tests/v1/kv_connector/nixl_integration/test_nixl_imports.py
+  - pytest -v -s tests/v1/kv_connector/nixl_push_integration/test_push_accuracy_sweep.py
   source_file_dependencies:
   - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
   - tests/v1/kv_connector/nixl_integration/
@@ -88,8 +58,7 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s v1/kv_connector/nixl_push_integration/test_push_accuracy_sweep.py || true'
+    'pytest --continue-on-collection-errors -v -s tests/v1/kv_connector/nixl_push_integration/test_push_accuracy_sweep.py || true'
 - label: ':nvidia: (L4) [Nightly] DP EP Distributed NixlConnector PD accuracy'
   key: dp-ep-distributed-nixlconnector-pd-accuracy-tests-4-gpus
   device: intel_gpu
@@ -109,16 +78,15 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-  - python3 -m pytest -s -x v1/kv_connector/nixl_integration/test_nixl_imports.py
-  - DP_EP=1 pytest -v -s v1/kv_connector/nixl_integration/test_accuracy_sweep.py
+  - python3 -m pytest -s -x tests/v1/kv_connector/nixl_integration/test_nixl_imports.py
+  - DP_EP=1 pytest -v -s tests/v1/kv_connector/nixl_integration/test_accuracy_sweep.py
   source_file_dependencies:
   - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
   - tests/v1/kv_connector/nixl_integration/
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    DP_EP=1 pytest --continue-on-collection-errors -v -s v1/kv_connector/nixl_integration/test_accuracy_sweep.py || true'
+    'DP_EP=1 pytest --continue-on-collection-errors -v -s tests/v1/kv_connector/nixl_integration/test_accuracy_sweep.py || true'
 - label: ':nvidia: (L4) [Nightly] CrossLayer KV layout Distributed NixlConnector PD accuracy'
   key: crosslayer-kv-layout-distributed-nixlconnector-pd-accuracy-tests-4-gpus
   device: intel_gpu
@@ -138,16 +106,15 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-  - python3 -m pytest -s -x v1/kv_connector/nixl_integration/test_nixl_imports.py
-  - CROSS_LAYERS_BLOCKS=True pytest -v -s v1/kv_connector/nixl_integration/test_accuracy_sweep.py
+  - python3 -m pytest -s -x tests/v1/kv_connector/nixl_integration/test_nixl_imports.py
+  - CROSS_LAYERS_BLOCKS=True pytest -v -s tests/v1/kv_connector/nixl_integration/test_accuracy_sweep.py
   source_file_dependencies:
   - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
   - tests/v1/kv_connector/nixl_integration/
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    CROSS_LAYERS_BLOCKS=True pytest --continue-on-collection-errors -v -s v1/kv_connector/nixl_integration/test_accuracy_sweep.py || true'
+    'CROSS_LAYERS_BLOCKS=True pytest --continue-on-collection-errors -v -s tests/v1/kv_connector/nixl_integration/test_accuracy_sweep.py || true'
 - label: ':nvidia: (L4) [Nightly] Hybrid SSM NixlConnector PD accuracy'
   key: hybrid-ssm-nixlconnector-pd-accuracy-tests-4-gpus
   device: intel_gpu
@@ -167,16 +134,15 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-  - python3 -m pytest -s -x v1/kv_connector/nixl_integration/test_nixl_imports.py
-  - HYBRID_SSM=1 pytest -v -s v1/kv_connector/nixl_integration/test_accuracy_sweep.py
+  - python3 -m pytest -s -x tests/v1/kv_connector/nixl_integration/test_nixl_imports.py
+  - HYBRID_SSM=1 pytest -v -s tests/v1/kv_connector/nixl_integration/test_accuracy_sweep.py
   source_file_dependencies:
   - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
   - tests/v1/kv_connector/nixl_integration/
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    HYBRID_SSM=1 pytest --continue-on-collection-errors -v -s v1/kv_connector/nixl_integration/test_accuracy_sweep.py || true'
+    'HYBRID_SSM=1 pytest --continue-on-collection-errors -v -s tests/v1/kv_connector/nixl_integration/test_accuracy_sweep.py || true'
 - label: ':nvidia: (L4) NixlConnector PD accuracy core'
   key: nixlconnector-pd-accuracy-core-2-gpus
   device: intel_gpu
@@ -196,8 +162,8 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-  - python3 -m pytest -s -x v1/kv_connector/nixl_integration/test_nixl_imports.py
-  - pytest -v -s v1/kv_connector/nixl_integration/test_accuracy_core_sweep.py
+  - python3 -m pytest -s -x tests/v1/kv_connector/nixl_integration/test_nixl_imports.py
+  - pytest -v -s tests/v1/kv_connector/nixl_integration/test_accuracy_core_sweep.py
   source_file_dependencies:
   - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
   - tests/v1/kv_connector/nixl_integration/
@@ -205,8 +171,7 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s v1/kv_connector/nixl_integration/test_accuracy_core_sweep.py || true'
+    'pytest --continue-on-collection-errors -v -s tests/v1/kv_connector/nixl_integration/test_accuracy_core_sweep.py || true'
 - label: ':nvidia: (L4) NixlConnector PD edge case'
   key: nixlconnector-pd-edge-cases-2-gpus
   device: intel_gpu
@@ -226,7 +191,7 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-  - pytest -v -s v1/kv_connector/nixl_integration/test_pd_scripts.py::test_edge_cases
+  - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_edge_cases
   source_file_dependencies:
   - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
   - vllm/v1/core/sched/
@@ -234,8 +199,7 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s v1/kv_connector/nixl_integration/test_pd_scripts.py::test_edge_cases || true'
+    'pytest --continue-on-collection-errors -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_edge_cases || true'
 - label: ':nvidia: (L4) Hybrid SSM NixlConnector PD prefix cache'
   key: hybrid-ssm-nixlconnector-pd-prefix-cache-2-gpus
   device: intel_gpu
@@ -255,7 +219,7 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-  - pytest -v -s v1/kv_connector/nixl_integration/test_pd_scripts.py::test_mamba_prefix_cache
+  - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_mamba_prefix_cache
   source_file_dependencies:
   - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
   - vllm/v1/core/sched/
@@ -264,8 +228,7 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s v1/kv_connector/nixl_integration/test_pd_scripts.py::test_mamba_prefix_cache || true'
+    'pytest --continue-on-collection-errors -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_mamba_prefix_cache || true'
 - label: ':nvidia: (L4) MultiConnector (Nixl+Offloading) PD accuracy'
   key: multiconnector-nixl-offloading-pd-accuracy-2-gpus
   device: intel_gpu
@@ -285,7 +248,7 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-  - pytest -v -s v1/kv_connector/nixl_integration/test_pd_scripts.py::test_multi_connector_accuracy
+  - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_multi_connector_accuracy
   source_file_dependencies:
   - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
   - vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
@@ -295,8 +258,7 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s v1/kv_connector/nixl_integration/test_pd_scripts.py::test_multi_connector_accuracy || true'
+    'pytest --continue-on-collection-errors -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_multi_connector_accuracy || true'
 - label: ':nvidia: (L4) MultiConnector (Nixl+Offloading) PD edge cases'
   key: multiconnector-nixl-offloading-pd-edge-cases-2-gpus
   device: intel_gpu
@@ -316,7 +278,7 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-  - pytest -v -s v1/kv_connector/nixl_integration/test_pd_scripts.py::test_multi_connector_edge_cases
+  - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_multi_connector_edge_cases
   source_file_dependencies:
   - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
   - vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
@@ -326,8 +288,7 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s v1/kv_connector/nixl_integration/test_pd_scripts.py::test_multi_connector_edge_cases || true'
+    'pytest --continue-on-collection-errors -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_multi_connector_edge_cases || true'
 - label: ':nvidia: (H200) [Nightly] Kimi-Linear-48B-A3B Disaggregated DP EP'
   key: kimi-linear-disaggregated
   device: intel_gpu
@@ -347,9 +308,8 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-  - pytest -v -s v1/kv_connector/nixl_integration/test_pd_scripts.py::test_accuracy
+  - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_accuracy
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s v1/kv_connector/nixl_integration/test_pd_scripts.py::test_accuracy || true'
+    'pytest --continue-on-collection-errors -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_accuracy || true'

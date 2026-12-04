@@ -20,14 +20,14 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - pip freeze | grep -E 'torch'
-  - pytest -v -s models/language -m core_model -k 'not slow_test'
+  - pytest -v -s tests/models/language -m core_model -k 'not slow_test'
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
   - tests/models/language
   commands:
   - >-
-    VLLM_TEST_COMMANDS="$$(printf %s Y2QgdGVzdHMgJiYgcHl0ZXN0IC0tY29udGludWUtb24tY29sbGVjdGlvbi1lcnJvcnMgLXYgLXMgbW9kZWxzL2xhbmd1YWdlIC1tIGNvcmVfbW9kZWwgLWsgJ25vdCBzbG93X3Rlc3QnIHx8IHRydWU= | base64 --decode)" bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+    VLLM_TEST_COMMANDS="$$(printf %s cHl0ZXN0IC0tY29udGludWUtb24tY29sbGVjdGlvbi1lcnJvcnMgLXYgLXMgdGVzdHMvbW9kZWxzL2xhbmd1YWdlIC1tIGNvcmVfbW9kZWwgLWsgJ25vdCBzbG93X3Rlc3QnIHx8IHRydWU= | base64 --decode)" bash .buildkite/scripts/hardware_ci/run-intel-test.sh
 - label: ':nvidia: (H200 MIG 35GB) Language Models (Extra Standard)'
   key: language-models-tests-extra-standard
   device: intel_gpu
@@ -47,7 +47,7 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - pip freeze | grep -E 'torch'
-  - pytest -v -s models/language -m 'core_model and slow_test' --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
+  - pytest -v -s tests/models/language -m 'core_model and slow_test'
   source_file_dependencies:
   - vllm/model_executor/models/
   - tests/models/language/pooling/test_embedding.py
@@ -56,8 +56,7 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s models/language -m 'core_model and slow_test' --deselect="tests/models/language/generation/test_common.py::test_models[True-False-5-32-bigscience/bloom-560m]" --deselect="tests/models/language/generation/test_common.py::test_models[False-False-5-32-bigscience/bloom-560m]" --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB || true'
+    'pytest --continue-on-collection-errors -v -s tests/models/language -m 'core_model and slow_test' --deselect="tests/models/language/generation/test_common.py::test_models[True-False-5-32-bigscience/bloom-560m]" --deselect="tests/models/language/generation/test_common.py::test_models[False-False-5-32-bigscience/bloom-560m]" --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB || true'
 - label: ':nvidia: (H200 MIG 35GB) Language Models (Hybrid)'
   key: language-models-tests-hybrid
   device: intel_gpu
@@ -76,9 +75,8 @@ steps:
     mem: 24+
   automatic_shard: true
   _raw_old_commands:
-  - rm -rf /tmp/mamba-src && git clone --depth 1 --branch v2.3.0 https://github.com/state-spaces/mamba /tmp/mamba-src && sed -i 's/-std=c++17/-std=c++20/g' /tmp/mamba-src/setup.py && MAMBA_FORCE_BUILD=TRUE uv pip install --system --no-build-isolation /tmp/mamba-src
-  - CAUSAL_CONV1D_FORCE_BUILD=TRUE uv pip install --system --no-build-isolation 'git+https://github.com/Dao-AILab/causal-conv1d@v1.6.0'
-  - pytest -v -s models/language/generation -m hybrid_model -k 'not granite-4.0-tiny-preview' --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
+  - python3 .buildkite/scripts/check-hybrid-test-deps.py
+  - pytest -v -s tests/models/language/generation -m hybrid_model -k 'not granite-4.0-tiny-preview'
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
@@ -90,7 +88,7 @@ steps:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'cd tests &&
-    pytest --continue-on-collection-errors -v -s models/language/generation -m hybrid_model -k not granite-4.0-tiny-preview --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB || true'
+    pytest --continue-on-collection-errors -v -s tests/models/language/generation -m hybrid_model -k not granite-4.0-tiny-preview --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB || true'
 - label: ':nvidia: (L4) Granite Language Model Compatibility'
   key: language-models-tests-granite-l4-compatibility
   device: intel_gpu
@@ -109,8 +107,8 @@ steps:
     mem: 24+
   automatic_shard: true
   _raw_old_commands:
-  - python3 ../.buildkite/scripts/check-hybrid-test-deps.py
-  - pytest -v -s models/language/generation -m hybrid_model -k 'granite-4.0-tiny-preview'
+  - python3 .buildkite/scripts/check-hybrid-test-deps.py
+  - pytest -v -s tests/models/language/generation -m hybrid_model -k 'granite-4.0-tiny-preview'
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
@@ -121,8 +119,7 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s models/language/generation -m hybrid_model -k granite-4.0-tiny-preview || true'
+    'pytest --continue-on-collection-errors -v -s tests/models/language/generation -m hybrid_model -k granite-4.0-tiny-preview || true'
 - label: ':nvidia: (H200 MIG 35GB) [Nightly] Language Models (Extended Generation)'
   key: language-models-test-extended-generation
   device: intel_gpu
@@ -141,9 +138,8 @@ steps:
     mem: 24+
   automatic_shard: true
   _raw_old_commands:
-  - rm -rf /tmp/mamba-src && git clone --depth 1 --branch v2.3.0 https://github.com/state-spaces/mamba /tmp/mamba-src && sed -i 's/-std=c++17/-std=c++20/g' /tmp/mamba-src/setup.py && MAMBA_FORCE_BUILD=TRUE uv pip install --system --no-build-isolation /tmp/mamba-src
-  - CAUSAL_CONV1D_FORCE_BUILD=TRUE uv pip install --system --no-build-isolation 'git+https://github.com/Dao-AILab/causal-conv1d@v1.6.0'
-  - pytest -v -s models/language/generation -m '(not core_model) and (not hybrid_model)'
+  - python3 .buildkite/scripts/check-hybrid-test-deps.py
+  - pytest -v -s tests/models/language/generation -m '(not core_model) and (not hybrid_model)' --ignore=tests/models/language/generation/test_hybrid.py --ignore=tests/models/language/generation/test_gdn_sleep_wake.py
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
@@ -154,8 +150,7 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s models/language/generation -m (not core_model) and (not hybrid_model) --ignore=models/language/generation/test_hybrid.py --ignore=models/language/generation/test_gdn_sleep_wake.py --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB || true'
+    'pytest --continue-on-collection-errors -v -s tests/models/language/generation -m (not core_model) and (not hybrid_model) --ignore=tests/models/language/generation/test_hybrid.py --ignore=tests/models/language/generation/test_gdn_sleep_wake.py --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB || true'
 - label: ':nvidia: (H200 MIG 18GB) [Nightly] Language Models (PPL)'
   key: language-models-test-ppl
   device: intel_gpu
@@ -173,7 +168,7 @@ steps:
     mem: 24+
   automatic_shard: true
   _raw_old_commands:
-  - pytest -v -s models/language/generation_ppl_test
+  - pytest -v -s tests/models/language/generation_ppl_test
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
@@ -181,8 +176,7 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s models/language/generation_ppl_test || true'
+    'pytest --continue-on-collection-errors -v -s tests/models/language/generation_ppl_test || true'
 - label: ':nvidia: (H200 MIG 35GB) [Nightly] Language Models (Extended Pooling)'
   key: language-models-test-extended-pooling
   device: intel_gpu
@@ -201,7 +195,7 @@ steps:
     mem: 24+
   automatic_shard: true
   _raw_old_commands:
-  - pytest -v -s models/language/pooling -m 'not core_model'
+  - pytest -v -s tests/models/language/pooling -m 'not core_model' --timeout=900 --timeout-method=thread
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
@@ -209,8 +203,7 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s models/language/pooling -m not core_model --timeout=900 --timeout-method=thread --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB || true'
+    'pytest --continue-on-collection-errors -v -s tests/models/language/pooling -m not core_model --timeout=900 --timeout-method=thread --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB || true'
 - label: ':nvidia: (H200 MIG 35GB) [Nightly] Language Models (MTEB)'
   key: language-models-test-mteb
   device: intel_gpu
@@ -229,7 +222,7 @@ steps:
     mem: 24+
   automatic_shard: true
   _raw_old_commands:
-  - pytest -v -s models/language/pooling_mteb_test
+  - pytest -v -s tests/models/language/pooling_mteb_test
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
@@ -237,5 +230,4 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s models/language/pooling_mteb_test --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB || true'
+    'pytest --continue-on-collection-errors -v -s tests/models/language/pooling_mteb_test --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB || true'
