@@ -49,7 +49,9 @@ Remote code: the repo ships `encoding_qwen4.py`, `processing_qwen4.py`, `qwen4_d
   merges, the architecture is carried by the dedicated image the upstream recipe
   names: `vllm/vllm-openai:qwen4` (Docker Hub tag pushed 2026-12-04T02:02:47Z, index
   digest `sha256:63a160daa7b2…`, 9.70 GB amd64). ⇒ support arrives with the **first
-  release after v0.34.0**: watch the release tag, not a branch.
+  release after v0.34.0**: watch the release tag, not a branch. **Probed 2026-12-04
+  (§7)**: that digest's registry does carry `Qwen4MoeForConditionalGeneration`, mapped
+  to `Qwen4ExpForConditionalGeneration` — the mapping our v0.34.0 image lacks.
 - The upstream recipe (`recipes/models/Qwen/Qwen4-35B-A3B.yaml`, PR #71737 merged
   2026-12-04T02:14Z) also names the `qwen4` tool-call and reasoning parsers, a Rust
   frontend (`VLLM_USE_RUST_FRONTEND=1`), `--kv-cache-dtype nvfp4`,
@@ -71,9 +73,11 @@ Remote code: the repo ships `encoding_qwen4.py`, `processing_qwen4.py`, `qwen4_d
   GB** PLE table, mapped to the existing `Qwen4ExpForConditionalGeneration`
   implementation; issue **#166** is the companion report. That path fits 2x4090 where
   the 25.2 GB W4A16 + 20.5 GB host table is tight. The plugin's kernels are legacy
-  llama.cpp CUDA + Triton MoE, and its PRs have been stalling since November — a
-  read-only comparison against llama.cpp / SGLang is in flight and will be recorded
-  separately (user request of 2026-12-04).
+  llama.cpp CUDA + Triton MoE, and its PRs have been stalling since November — the
+  read-only comparison against llama.cpp / SGLang is recorded in
+  `_iteration_log/gguf_plugin_recon/NOTES.md` (2026-12-04, PR #689): exactly one
+  genuinely uncovered defect there (the missing expert-id bound, which blocks CUDA-graph
+  capture), everything else already covered by open PRs.
 
 ## 3. Feasibility on this host — measured arithmetic
 
@@ -154,12 +158,80 @@ Remote code: the repo ships `encoding_qwen4.py`, `processing_qwen4.py`, `qwen4_d
 
 ## 7. Image probe (pinned digest, CPU-only container)
 
-_(filled in §7bis once the pull completes)_
+Measured 2026-12-04 09:12-09:16Z. `docker pull` of
+`vllm/vllm-openai@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286`
+(34 989 917 465 B, created 2026-12-03T12:37:11Z) — `RepoDigests` reads back the same
+digest, so the local image is the pinned one. Every probe ran
+`docker run --rm --network none --entrypoint /bin/bash`, **no `--gpus`**: nothing on the
+host was touched.
+
+**1. Version and layout.** `vllm.__version__` = `0.1.dev26393+gf247de72b` — a nightly
+build, not a release tag. It ships a **new per-model package tree** `vllm/models/`
+(`qwen3_5`, `qwen4_exp`, `glm5next`, `inkling`, `inkling2`, `kimi_k3`, `minimax_m3`,
+`deepseek_v4`, …) next to the classic `model_executor/models/`, and `models/qwen4_exp/`
+carries `common/`, `nvidia/`, `amd/` subpackages.
+
+**2. Qwen4 is registered in this image** (`model_executor/models/registry.py`) — this is
+the fact the whole $Q87 window depends on:
+
+| registry key | implementation |
+|---|---|
+| `Qwen4ExpForCausalLM` | `vllm.models.qwen4_exp` |
+| `Qwen4ExpForConditionalGeneration` | idem |
+| `Qwen4MoeForConditionalGeneration` | **maps to `Qwen4ExpForConditionalGeneration`** |
+| `Qwen4ExpMTP` | idem (the MTP head exists) |
+
+Meanwhile `model_executor/models/` holds **no `qwen4*.py` file** — the early "NONE" of the
+first probe was a wrong path, not an absent architecture. The GGUF adapter of plugin #167
+also targets `Qwen4ExpForConditionalGeneration`, so both 4-bit routes land on the same
+class.
+
+**3. Parsers — registered under the name `qwen4`, not `qwen4_engine`.** The *files* are
+`tool_parsers/qwen4_engine_tool_parser.py` and `reasoning/qwen4_engine_reasoning_parser.py`,
+but the registry keys in `tool_parsers/__init__.py:219` and `reasoning/__init__.py:171`
+are `"qwen4"` (classes `Qwen4EngineToolParser` / `Qwen4ParserReasoningAdapter`). The
+profile's `--tool-call-parser qwen4` / `--reasoning-parser qwen4` are therefore correct —
+the file name would have led a reader to the wrong value.
+
+**4. Flag audit of the whole profile, against the image.** `vllm serve --help` **cannot
+run** here: parser construction itself calls device inference and dies
+`RuntimeError: Failed to infer device type` (`vllm/config/device.py:46`) in a GPU-less
+container. The audit was done on the dataclasses and the `add_argument` literals instead:
+
+- `EngineArgs` has **272 fields**; present ones the profile needs: `attention_config`,
+  `language_model_only`, `enable_extensible_kv_cache`, `prefix_match_unit`,
+  `prefix_caching_hash_algo`, `speculative_config`, `enable_chunked_prefill`,
+  `enable_prefix_caching`, `max_num_batched_tokens`, `max_num_seqs`, `enforce_eager`,
+  `gpu_memory_utilization`, `kv_cache_dtype`.
+- **Correction found (`--disable-extensible-kv-cache` does not exist).** The image declares
+  the positive `enable_extensible_kv_cache`, and the kwargs builder gives **every** bool
+  `argparse.BooleanOptionalAction` (`engine/arg_utils.py:383-385`). The profile now passes
+  `--no-enable-extensible-kv-cache` (same intent: the v0.34 extensible cache resized
+  itself after warmup, so it stays off). This would have been a hard boot failure.
+- Three flags have **no literal** in the source but are still valid: they are declared on
+  `FrontendArgs` (`entrypoints/common/cli_args.py:300`) and generated from the dataclass —
+  `enable_prompt_tokens_details`, `enable_auto_tool_choice`, `middleware` (with
+  `tool_call_parser`, `reasoning_parser`, `chat_template`, `api_key`, `host`, `port`).
+  Their `--enable-*` names follow from the field names.
+- `--no-enable-flashinfer-autotune` is legitimate by the same BooleanOptionalAction rule
+  (`--enable-flashinfer-autotune` exists at `arg_utils.py:1859`).
+- `--attention-config.indexer_kv_dtype fp8` uses the dotted-override form for a
+  dataclass-typed argument. The field exists; the **dotted CLI syntax is the one thing not
+  provable without a device**, so it stays the first thing to read in the boot log.
+  Upstream #71748 says `indexer_kv_dtype=fp8` needs SM89+ — this host is exactly SM89, the
+  edge of that bound.
+- `docker compose -f … config -q` → **exit 0** after the correction.
+
+**5. What the probe does not say.** A CPU-only container proves nothing about whether the
+4-bit checkpoint loads, what KV capacity results, or whether `nvfp4` is accepted on the QSA
+path. Those are window facts, and the profile keeps them as first-boot knobs
+(`KV_DTYPE_QWEN4`, `GPU_UTIL_QWEN4`, `MAXLEN_QWEN4`).
 
 ## 8. Gates before any window (checklist for the next session)
 
-- [ ] image pulled **by digest** and probed: architecture in its registry, `qwen4`
-      parsers present, vLLM version, quant methods available for `qwen4_moe`
+- [x] image pulled **by digest** and probed: architecture in its registry, `qwen4`
+      parsers present, vLLM version, quant methods available for `qwen4_moe` — **done
+      2026-12-04, §7** (one flag corrected: `--no-enable-extensible-kv-cache`)
 - [ ] candidate revision pinned (sha above) and its README read (base, calibration set,
       tool) — a community quant is not evidence by itself
 - [ ] bench items sha256 match the reference set; venv with `openai` + `datasets`
