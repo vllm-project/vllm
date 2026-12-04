@@ -174,44 +174,15 @@ class PCLBConfig:
     """Predict-and-correct expert load balancing (EPLBConfig.mode == "pclb")."""
 
     min_move_tokens: int = Field(default=128, ge=1, le=2**31 - 1)
-    """Smallest per-layer token count the planner and the data-parallel router
-    move to a replica."""
+    """Smallest per-layer token count moved to a replica."""
     swap_cost: int | None = Field(default=None, ge=0, le=2**31 - 1)
-    """Token-equivalent cost of pulling one expert, scaled by the squared cosine
-    similarity of consecutive histograms. None: 320 with tensor-parallel EP, 256
-    with data-parallel EP."""
+    """Pull cost in forecast tokens (None: 320 TP, 256 DP)."""
     swap_cost_floor: int = Field(default=128, ge=0, le=2**31 - 1)
     """Lower bound of the swap cost."""
     forecast_decay: float | None = Field(default=None, ge=0.0, lt=1.0)
-    """Base decay of the per-layer routing-histogram forecast. None: 0.88 with
-    tensor-parallel EP, 0.80 with data-parallel EP."""
+    """Base decay of per-layer forecast (None: 0.88 TP, 0.80 DP)."""
     max_balanced_layers: int | None = Field(default=None, ge=1)
     """Balance only the first N MoE layers; None balances all."""
-    decode_rebalance_interval: int = Field(default=0, ge=0, le=65536)
-    """Re-place replicas every N decode steps from the expert counts of those
-    steps, between CUDA graph replays; tensor-parallel EP only. 0 routes every
-    decode token to its home expert."""
-    decode_max_balanced_layers: int | None = Field(default=None, ge=1)
-    """Balance only the first N MoE layers during decode; None balances all.
-    Tensor-parallel EP only."""
-    decode_active_weight: float = Field(default=0.0, ge=0.0, le=10000.0)
-    """Token-equivalent cost of reading one active expert's weights in a decode
-    step. Decode is bound by weight reads when experts are large, so moving
-    whole experts that keep few ranks active matters more than balancing
-    tokens; 0 balances tokens only. Tensor-parallel EP only."""
-    decode_forecast_decay: float = Field(default=0.35, ge=0.0, lt=1.0)
-    """Decay of the expert-count forecast across decode re-placements.
-    Tensor-parallel EP only."""
-    decode_swap_cost: int | None = Field(default=None, ge=0, le=2**31 - 1)
-    """Token-equivalent cost of pulling one expert at a decode re-placement,
-    scaled by the squared cosine similarity of consecutive windows' counts. It
-    never drops below min(decode_swap_cost, round((2 + 0.04 * w) * N)), with N
-    the interval and w the active weight; the first re-placement after prefill
-    steps pays that floor. None: max(swap_cost_floor,
-    round((4 + 0.08 * w) * N)). Tensor-parallel EP only."""
-    decode_min_move_tokens: int | None = Field(default=None, ge=1, le=2**31 - 1)
-    """Smallest per-layer token count moved at a decode re-placement. None:
-    decode_rebalance_interval. Tensor-parallel EP only."""
 
 
 @config
@@ -264,6 +235,12 @@ class EPLBConfig:
     """Built-in or platform-defined policy name. None selects the platform default
     ("default" on built-in platforms). Validated by the platform.
     """
+
+    mode: EPLBMode = "periodic"
+    """Rebalancing mode: `"periodic"` or `"pclb"`."""
+
+    pclb: PCLBConfig = Field(default_factory=PCLBConfig)
+    """Predict-and-correct settings used when `mode == "pclb"`."""
 
     communicator: EPLBCommunicatorBackend | str | None = None
     """
@@ -831,12 +808,7 @@ class ParallelConfig:
         return self
 
     def _validate_pclb_topology(self) -> None:
-        """Reject deployments the predict-and-correct EPLB kernels cannot run.
-
-        The EP group must be 8 tensor-parallel or 8 data-parallel ranks, the
-        size the kernels are built for, each with one or two replica slots. Decode
-        re-placement needs tensor-parallel EP.
-        """
+        """Validate deployment constraints for PCLB (8 TP or 8 DP ranks)."""
         tp = self.tensor_parallel_size
         dp = self.data_parallel_size
         ep_size = tp * dp
@@ -858,12 +830,6 @@ class ParallelConfig:
                 "eplb_config.mode='pclb' needs exactly one of "
                 "tensor_parallel_size and data_parallel_size to be greater than "
                 f"1 (got {tp} and {dp})."
-            )
-        if dp > 1 and self.eplb_config.pclb.decode_rebalance_interval > 0:
-            raise ValueError(
-                "eplb_config.pclb.decode_rebalance_interval needs tensor-parallel "
-                "EP; with data-parallel EP, PCLB routes decode steps home. Set it "
-                "to 0."
             )
         if ep_size != 8:
             raise ValueError(
@@ -1473,7 +1439,7 @@ class ParallelConfig:
                 "backend is mp, uni or external_launcher."
             )
 
-        if self.enable_eplb:
+        if self.enable_eplb and self.eplb_config.mode != "pclb":
             current_platform.check_and_update_eplb_config(self)
 
     @property
