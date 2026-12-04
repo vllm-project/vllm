@@ -75,6 +75,7 @@ def compute_eplb_local_expert_ids(
     num_redundant_experts: int,
     ep_size: int,
     ep_rank: int,
+    mode: "EPLBMode" = "periodic",
 ) -> set[int] | None:
     """Compute the logical expert ids *ep_rank* must load when EPLB is on.
 
