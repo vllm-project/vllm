@@ -193,12 +193,24 @@ fn list_loras_status(error: LoraDisabledError) -> Status {
     Status::failed_precondition(error.to_report_string())
 }
 
-fn kv_transfer_role(ready: &EngineCoreReadyResponse) -> pb::KvTransferRole {
+fn engine_kv_transfer_role(ready: &EngineCoreReadyResponse) -> pb::KvTransferRole {
     match (ready.is_kv_producer, ready.is_kv_consumer) {
         (false, false) => pb::KvTransferRole::None,
         (true, false) => pb::KvTransferRole::Producer,
         (false, true) => pb::KvTransferRole::Consumer,
         (true, true) => pb::KvTransferRole::Both,
+    }
+}
+
+fn kv_transfer_role(ready: &[&EngineCoreReadyResponse]) -> pb::KvTransferRole {
+    let mut roles = ready.iter().map(|ready| engine_kv_transfer_role(ready));
+    let Some(role) = roles.next() else {
+        return pb::KvTransferRole::Unspecified;
+    };
+    if roles.all(|other| other == role) {
+        role
+    } else {
+        pb::KvTransferRole::Mixed
     }
 }
 
@@ -236,7 +248,7 @@ impl pb::control_server::Control for ControlServiceImpl {
             proto_version: pb::VERSION.to_string(),
             effective_attention_block_size: self.client().effective_attention_block_size(),
             num_hash_lookahead_tokens: self.client().num_hash_lookahead_tokens(),
-            kv_transfer_role: kv_transfer_role(ready).into(),
+            kv_transfer_role: kv_transfer_role(&self.client().ready_responses()).into(),
         }))
     }
 
@@ -637,7 +649,7 @@ mod tests {
     use tonic::Code;
     use vllm_engine_core_client::mock_engine::default_ready_response;
 
-    use super::{kv_transfer_role, load_lora_status, pb};
+    use super::{engine_kv_transfer_role, kv_transfer_role, load_lora_status, pb};
     use crate::lora::{LoadLoraError, LoraPathAccessError};
 
     #[test]
@@ -649,7 +661,7 @@ mod tests {
     }
 
     #[test]
-    fn maps_kv_transfer_capabilities_to_role() {
+    fn maps_engine_kv_transfer_capabilities_to_role() {
         for (producer, consumer, expected) in [
             (false, false, pb::KvTransferRole::None),
             (true, false, pb::KvTransferRole::Producer),
@@ -659,7 +671,31 @@ mod tests {
             let mut ready = default_ready_response();
             ready.is_kv_producer = producer;
             ready.is_kv_consumer = consumer;
-            assert_eq!(kv_transfer_role(&ready), expected);
+            assert_eq!(engine_kv_transfer_role(&ready), expected);
         }
+    }
+
+    #[test]
+    fn summarizes_kv_transfer_role_across_engines() {
+        let none = default_ready_response();
+        let mut producer = default_ready_response();
+        producer.is_kv_producer = true;
+        let mut consumer = default_ready_response();
+        consumer.is_kv_consumer = true;
+
+        assert_eq!(kv_transfer_role(&[]), pb::KvTransferRole::Unspecified);
+        assert_eq!(kv_transfer_role(&[&none, &none]), pb::KvTransferRole::None);
+        assert_eq!(
+            kv_transfer_role(&[&producer, &producer]),
+            pb::KvTransferRole::Producer
+        );
+        assert_eq!(
+            kv_transfer_role(&[&producer, &consumer]),
+            pb::KvTransferRole::Mixed
+        );
+        assert_eq!(
+            pb::ServerInfo::default().kv_transfer_role(),
+            pb::KvTransferRole::Unspecified
+        );
     }
 }
