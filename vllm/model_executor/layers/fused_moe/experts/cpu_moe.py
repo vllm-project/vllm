@@ -606,15 +606,10 @@ class CPUExpertsFp8(mk.FusedMoEExpertsModular):
             raise NotImplementedError(
                 "CPUExpertsFp8 does not support apply_router_weight_on_input=True."
             )
-        block_shape = (
-            list(self.quant_config.block_shape)
-            if self.quant_config.block_shape
-            else (
-                [self.quant_config._w1.shape.row, self.quant_config._w1.shape.col]
-                if self.quant_config._w1.shape is not None
-                else None
-            )
-        )
+        block_shape = self.quant_config.block_shape
+        if block_shape is None:
+            weight_shape = self.quant_config.quant_schema.w1.legacy_group_shape
+            block_shape = list(weight_shape) if weight_shape is not None else None
 
         fused_experts_cpu(
             output,
@@ -1898,18 +1893,10 @@ class CPUExpertsFp8W8A8(mk.FusedMoEExpertsModular):
                 "CPUExpertsFp8W8A8 does not support apply_router_weight_on_input=True."
             )
 
-        block_shape = (
-            list(self.quant_config.block_shape)
-            if self.quant_config.block_shape
-            else (
-                [
-                    self.quant_config._w1.shape.row,
-                    self.quant_config._w1.shape.col,
-                ]
-                if self.quant_config._w1.shape is not None
-                else None
-            )
-        )
+        block_shape = self.quant_config.block_shape
+        if block_shape is None:
+            weight_shape = self.quant_config.quant_schema.w1.legacy_group_shape
+            block_shape = list(weight_shape) if weight_shape is not None else None
 
         # Quantize hidden_states (BF16) → FP8 with per-token scales
         hidden_states_2d = hidden_states.reshape(-1, hidden_states.shape[-1])

@@ -207,23 +207,7 @@ def get_routing_method_type(
 
 @dataclass
 class FusedMoEQuantDesc:
-    """A quantization descriptor for fused MoE ops. This class can describe
-    either activations or weights.
-    """
-
-    # The quantized type of this parameters.  None means unquantized or
-    # already quantized.
-    # TODO (bnell): use scalar_type instead of Union.
-    dtype: torch.dtype | str | None = None
-
-    # A field that describes the quantization group shape, from quant_utils.py.
-    #  * (-1, -1)   for per-tensor quantization
-    #  * (1, -1)    for per-row quantization
-    #  * (-1, 1)    for per-column quantization
-    #  * (128, 128) for 128x128 deepseek style block quantization
-    #  * (1, 128)   for deepseek style activation quantization
-    #               (i.e. per-token-per-group)
-    shape: GroupShape | None = None
+    """Runtime quantization data for one MoE activation or weight role."""
 
     # Quantization scales.
     # TODO(bnell): maybe put PrecisionConfigs in subclass of QuantDesc?
@@ -258,8 +242,8 @@ class FusedMoEStaticQuantDesc:
     has_bias: bool = False
     has_zero_point: bool = False
 
-    # The legacy "fp8" string and the torch FP8 dtype can share a QuantKey.
-    legacy_fp8_string: bool = False
+    # Opaque formats and legacy execution tags that a key cannot recover.
+    legacy_dtype_override: str | None = None
 
     def __post_init__(self) -> None:
         assert (
@@ -284,7 +268,9 @@ class FusedMoEStaticQuantDesc:
 
     @property
     def legacy_dtype(self) -> torch.dtype | str | None:
-        return "fp8" if self.legacy_fp8_string else _legacy_quant_dtype(self.key)
+        if self.legacy_dtype_override is not None:
+            return self.legacy_dtype_override
+        return _legacy_quant_dtype(self.key)
 
     @property
     def is_quantized(self) -> bool:
@@ -351,11 +337,11 @@ class FusedMoEQuantSchema:
 
     @property
     def quant_dtype(self) -> torch.dtype | str | None:
-        return self.a1.legacy_dtype
+        return self.a1.legacy_dtype if self.a1_key is not None else None
 
     @property
     def weight_quant_dtype(self) -> torch.dtype | str | None:
-        return self.w1.legacy_dtype
+        return self.w1.legacy_dtype if self.w1_key is not None else None
 
     @property
     def is_quantized(self) -> bool:
@@ -541,9 +527,8 @@ def _tensor_scale_dtype(desc: FusedMoEQuantDesc, default: torch.dtype) -> torch.
 
 
 def _fp8_scale_group_shape(
-    desc: FusedMoEQuantDesc, *, is_activation: bool
+    shape: GroupShape | None, *, is_activation: bool
 ) -> GroupShape:
-    shape = desc.shape
     if shape is None or shape == GroupShape.PER_TENSOR:
         return GroupShape.PER_TENSOR
     if is_activation:
@@ -555,9 +540,12 @@ def _fp8_scale_group_shape(
 
 
 def _static_quant_key(
-    desc: FusedMoEQuantDesc, *, is_activation: bool
+    dtype: torch.dtype | str | None,
+    shape: GroupShape | None,
+    desc: FusedMoEQuantDesc,
+    *,
+    is_activation: bool,
 ) -> QuantKey | None:
-    dtype = desc.dtype
     if dtype is None:
         return None
 
@@ -597,7 +585,7 @@ def _static_quant_key(
                 symmetric=symmetric,
             )
         if dtype == "int4":
-            group_shape = desc.shape or GroupShape(1, -1)
+            group_shape = shape or GroupShape(1, -1)
             int4_dtype = scalar_types.uint4 if desc.zp is not None else INT4_DTYPE
             return QuantKey(
                 int4_dtype,
@@ -621,16 +609,16 @@ def _static_quant_key(
             ScaleDesc(
                 _tensor_scale_dtype(desc, torch.float32),
                 static,
-                _fp8_scale_group_shape(desc, is_activation=is_activation),
+                _fp8_scale_group_shape(shape, is_activation=is_activation),
             ),
             symmetric=symmetric,
         )
     if key_dtype == torch.int8:
-        if desc.shape is not None:
+        if shape is not None:
             group_shape = (
                 GroupShape.PER_CHANNEL
-                if desc.shape == GroupShape.PER_TOKEN and not is_activation
-                else desc.shape
+                if shape == GroupShape.PER_TOKEN and not is_activation
+                else shape
             )
         else:
             group_shape = (
@@ -642,7 +630,7 @@ def _static_quant_key(
             symmetric=symmetric,
         )
 
-    group_shape = desc.shape or GroupShape(1, -1)
+    group_shape = shape or GroupShape(1, -1)
     return QuantKey(
         key_dtype,
         ScaleDesc(_tensor_scale_dtype(desc, torch.float16), static, group_shape),
@@ -651,51 +639,28 @@ def _static_quant_key(
 
 
 def _static_quant_desc(
-    desc: FusedMoEQuantDesc, *, is_activation: bool
+    dtype: torch.dtype | str | None,
+    shape: GroupShape | None,
+    desc: FusedMoEQuantDesc,
+    *,
+    is_activation: bool,
 ) -> FusedMoEStaticQuantDesc:
-    key = _static_quant_key(desc, is_activation=is_activation)
+    key = _static_quant_key(dtype, shape, desc, is_activation=is_activation)
     alignment_shape = None
-    if desc.shape is None and key is not None:
+    if shape is None and key is not None:
         alignment_shape = _NO_GROUP_SHAPE
-    elif desc.shape is not None and (
-        key is None or desc.shape != key.scale.group_shape
-    ):
-        alignment_shape = desc.shape
+    elif shape is not None and (key is None or shape != key.scale.group_shape):
+        alignment_shape = shape
     return FusedMoEStaticQuantDesc(
         key=key,
         alignment_shape=alignment_shape,
         has_bias=desc.bias is not None,
         has_zero_point=desc.zp is not None,
-        legacy_fp8_string=desc.dtype == "fp8",
-    )
-
-
-def _schema_from_legacy_descs(
-    a1: FusedMoEQuantDesc,
-    a2: FusedMoEQuantDesc,
-    w1: FusedMoEQuantDesc,
-    w2: FusedMoEQuantDesc,
-    *,
-    deferred_activation_key: QuantKey | None = None,
-    is_scale_swizzled: bool = True,
-    is_scale_transposed: bool = False,
-    mx_alignment: int = 0,
-    gemm1_alpha: float | None = None,
-    gemm1_beta: float | None = None,
-    gemm1_clamp_limit: float | None = None,
-) -> FusedMoEQuantSchema:
-    return FusedMoEQuantSchema(
-        a1=_static_quant_desc(a1, is_activation=True),
-        a2=_static_quant_desc(a2, is_activation=True),
-        w1=_static_quant_desc(w1, is_activation=False),
-        w2=_static_quant_desc(w2, is_activation=False),
-        deferred_activation_key=deferred_activation_key,
-        is_scale_swizzled=is_scale_swizzled,
-        is_scale_transposed=is_scale_transposed,
-        mx_alignment=mx_alignment,
-        gemm1_alpha=gemm1_alpha,
-        gemm1_beta=gemm1_beta,
-        gemm1_clamp_limit=gemm1_clamp_limit,
+        legacy_dtype_override=(
+            dtype
+            if isinstance(dtype, str) and (key is None or dtype == "fp8")
+            else None
+        ),
     )
 
 
@@ -704,8 +669,8 @@ def _schema_from_legacy_descs(
 @dataclass
 class FusedMoEQuantConfig:
     """The FusedMoEQuantConfig contains all the quantization parameters for
-    a single FusedMoEMethodBase operation.  It consists of four
-    FusedMoEQuantDescs, one for each activation and set of weights.
+    a single FusedMoEMethodBase operation. It holds the static schema and four
+    runtime descriptors, one for each activation and set of weights.
 
     Each FusedMoEMethodBase must implement a get_fused_moe_quant_config
     method to construct a FusedMoEQuantConfig for use with that class.
@@ -755,24 +720,9 @@ class FusedMoEQuantConfig:
 
     # Transitional static reference. Removed once consumers use the schema
     # directly instead of reading static properties through the runtime config.
-    _schema: FusedMoEQuantSchema | None = field(
-        default=None, kw_only=True, repr=False, compare=False
-    )
+    _schema: FusedMoEQuantSchema = field(kw_only=True, repr=False)
 
     def __post_init__(self):
-        if self._schema is None:
-            self._schema = _schema_from_legacy_descs(
-                self._a1,
-                self._a2,
-                self._w1,
-                self._w2,
-                is_scale_swizzled=self.is_scale_swizzled,
-                is_scale_transposed=self.is_scale_transposed,
-                mx_alignment=self.mx_alignment,
-                gemm1_alpha=self.gemm1_alpha,
-                gemm1_beta=self.gemm1_beta,
-                gemm1_clamp_limit=self.gemm1_clamp_limit,
-            )
         assert not self.per_act_token_quant or self.block_shape is None, (
             "illegal quantization"
         )
@@ -783,25 +733,14 @@ class FusedMoEQuantConfig:
 
     @property
     def quant_dtype(self) -> torch.dtype | str | None:
-        schema_dtype = self.quant_schema.quant_dtype
-        if self._a1.dtype is None and schema_dtype is not None:
-            return None
-        if self._a1.dtype is not None and schema_dtype is None:
-            return self._a1.dtype
-        return schema_dtype
+        return self.quant_schema.a1.legacy_dtype
 
     @property
     def weight_quant_dtype(self) -> torch.dtype | str | None:
-        schema_dtype = self.quant_schema.weight_quant_dtype
-        if self._w1.dtype is None and schema_dtype is not None:
-            return None
-        if self._w1.dtype is not None and schema_dtype is None:
-            return self._w1.dtype
-        return schema_dtype
+        return self.quant_schema.w1.legacy_dtype
 
     @property
     def quant_schema(self) -> FusedMoEQuantSchema:
-        assert self._schema is not None
         if (
             self._schema.is_scale_swizzled != self.is_scale_swizzled
             or self._schema.is_scale_transposed != self.is_scale_transposed
@@ -947,19 +886,19 @@ class FusedMoEQuantConfig:
 
     @property
     def use_int8_w8a16(self) -> bool:
-        return self._w1.dtype is not None and self.quant_schema.use_int8_w8a16
+        return self.quant_schema.use_int8_w8a16
 
     @property
     def use_fp8_w8a16(self) -> bool:
-        return self._w1.dtype is not None and self.quant_schema.use_fp8_w8a16
+        return self.quant_schema.use_fp8_w8a16
 
     @property
     def use_int4_w4a16(self) -> bool:
-        return self._w1.dtype is not None and self.quant_schema.use_int4_w4a16
+        return self.quant_schema.use_int4_w4a16
 
     @property
     def use_nvfp4_w4a16(self) -> bool:
-        return self._w1.dtype is not None and self.quant_schema.use_nvfp4_w4a16
+        return self.quant_schema.use_nvfp4_w4a16
 
     @property
     def ocp_mx_scheme(self) -> str | None:
@@ -967,7 +906,7 @@ class FusedMoEQuantConfig:
 
     @property
     def use_mxfp4_w4a16(self) -> bool:
-        return self._w1.dtype is not None and self.quant_schema.use_mxfp4_w4a16
+        return self.quant_schema.use_mxfp4_w4a16
 
     @property
     def use_mxfp4_w4a4(self) -> bool:
@@ -986,14 +925,7 @@ class FusedMoEQuantConfig:
         tuning info for a particular quantization scheme.  See
         try_get_optimal_moe_config in fused_moe.py.
         """
-        return _get_config_dtype_str(
-            use_fp8_w8a8=self.use_fp8_w8a8,
-            use_fp8_w8a16=self.use_fp8_w8a16,
-            use_int8_w8a16=self.use_int8_w8a16,
-            use_int4_w4a16=self.use_int4_w4a16,
-            ocp_mx_scheme=self.ocp_mx_scheme,
-            dtype=dtype,
-        )
+        return self.quant_schema.config_name(dtype)
 
     def scale_shape(
         self,
@@ -1111,37 +1043,29 @@ class FusedMoEQuantConfig:
         a_shape, w_shape = _quant_flags_to_group_shape(
             quant_dtype, per_act_token_quant, per_out_ch_quant, block_shape
         )
-        a1 = FusedMoEQuantDesc(quant_dtype, a_shape, a1_scale, a1_gscale)
-        a2 = FusedMoEQuantDesc(quant_dtype, a_shape, a2_scale, a2_gscale)
-        w1 = FusedMoEQuantDesc(
-            weight_dtype, w_shape, w1_scale, g1_alphas, w1_zp, w1_bias
-        )
-        w2 = FusedMoEQuantDesc(
-            weight_dtype, w_shape, w2_scale, g2_alphas, w2_zp, w2_bias
-        )
-        schema = _schema_from_legacy_descs(
-            a1,
-            a2,
-            w1,
-            w2,
+        quant_config = FusedMoEQuantConfig.from_group_shapes(
+            quant_dtype=quant_dtype,
+            weight_dtype=weight_dtype,
+            activation_group_shape=a_shape,
+            weight_group_shape=w_shape,
+            a1_scale=a1_scale,
+            a2_scale=a2_scale,
+            a1_gscale=a1_gscale,
+            a2_gscale=a2_gscale,
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            g1_alphas=g1_alphas,
+            g2_alphas=g2_alphas,
+            w1_zp=w1_zp,
+            w2_zp=w2_zp,
+            w1_bias=w1_bias,
+            w2_bias=w2_bias,
             deferred_activation_key=deferred_activation_key,
             is_scale_swizzled=is_scale_swizzled,
             is_scale_transposed=is_scale_transposed,
             gemm1_alpha=gemm1_alpha,
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=gemm1_clamp_limit,
-        )
-        quant_config = FusedMoEQuantConfig(
-            _a1=a1,
-            _a2=a2,
-            _w1=w1,
-            _w2=w2,
-            is_scale_swizzled=is_scale_swizzled,
-            is_scale_transposed=is_scale_transposed,
-            gemm1_alpha=gemm1_alpha,
-            gemm1_beta=gemm1_beta,
-            gemm1_clamp_limit=gemm1_clamp_limit,
-            _schema=schema,
         )
         assert quant_config.per_act_token_quant == per_act_token_quant
         assert quant_config.per_out_ch_quant == per_out_ch_quant
@@ -1152,33 +1076,50 @@ class FusedMoEQuantConfig:
     def from_group_shapes(
         cls,
         *,
-        quant_dtype: torch.dtype | str | None,
-        weight_dtype: torch.dtype | str | None,
-        activation_group_shape: GroupShape | None,
-        weight_group_shape: GroupShape | None,
-        w1_scale: torch.Tensor | None = None,
-        w2_scale: torch.Tensor | None = None,
+        quant_dtype: torch.dtype | str | None = None,
+        weight_dtype: torch.dtype | str | None = None,
+        activation_group_shape: GroupShape | None = None,
+        weight_group_shape: GroupShape | None = None,
+        a1_scale: torch.Tensor | None = None,
+        a2_scale: torch.Tensor | None = None,
+        a1_gscale: torch.Tensor | None = None,
+        a2_gscale: torch.Tensor | None = None,
+        w1_scale: Union[torch.Tensor, "PrecisionConfig", None] = None,
+        w2_scale: Union[torch.Tensor, "PrecisionConfig", None] = None,
         g1_alphas: torch.Tensor | None = None,
         g2_alphas: torch.Tensor | None = None,
         w1_zp: torch.Tensor | None = None,
         w2_zp: torch.Tensor | None = None,
         w1_bias: torch.Tensor | None = None,
         w2_bias: torch.Tensor | None = None,
+        deferred_activation_key: QuantKey | None = None,
         **config_fields: Any,
     ) -> Self:
         """Build a config with independent activation and weight group shapes."""
-        activation = FusedMoEQuantDesc(quant_dtype, activation_group_shape)
-        return cls(
-            _a1=activation,
-            _a2=activation,
-            _w1=FusedMoEQuantDesc(
-                weight_dtype, weight_group_shape, w1_scale, g1_alphas, w1_zp, w1_bias
-            ),
-            _w2=FusedMoEQuantDesc(
-                weight_dtype, weight_group_shape, w2_scale, g2_alphas, w2_zp, w2_bias
-            ),
-            **config_fields,
+        a1 = FusedMoEQuantDesc(scale=a1_scale, alpha_or_gscale=a1_gscale)
+        a2 = FusedMoEQuantDesc(scale=a2_scale, alpha_or_gscale=a2_gscale)
+        w1 = FusedMoEQuantDesc(
+            scale=w1_scale, alpha_or_gscale=g1_alphas, zp=w1_zp, bias=w1_bias
         )
+        w2 = FusedMoEQuantDesc(
+            scale=w2_scale, alpha_or_gscale=g2_alphas, zp=w2_zp, bias=w2_bias
+        )
+        schema = FusedMoEQuantSchema(
+            a1=_static_quant_desc(
+                quant_dtype, activation_group_shape, a1, is_activation=True
+            ),
+            a2=_static_quant_desc(
+                quant_dtype, activation_group_shape, a2, is_activation=True
+            ),
+            w1=_static_quant_desc(
+                weight_dtype, weight_group_shape, w1, is_activation=False
+            ),
+            w2=_static_quant_desc(
+                weight_dtype, weight_group_shape, w2, is_activation=False
+            ),
+            deferred_activation_key=deferred_activation_key,
+        )
+        return cls(_a1=a1, _a2=a2, _w1=w1, _w2=w2, _schema=schema, **config_fields)
 
 
 def fp8_w8a8_moe_quant_config(
@@ -1274,11 +1215,16 @@ def gptq_marlin_moe_quant_config(
     else:
         raise ValueError(f"Unsupported weight_bits: {weight_bits}")
 
-    return FusedMoEQuantConfig(
-        _a1=FusedMoEQuantDesc(dtype=None, shape=a_shape),
-        _a2=FusedMoEQuantDesc(dtype=None, shape=a_shape),
-        _w1=FusedMoEQuantDesc(weight_dtype, w_shape, w1_scale, None, w1_zp, w1_bias),
-        _w2=FusedMoEQuantDesc(weight_dtype, w_shape, w2_scale, None, w2_zp, w2_bias),
+    return FusedMoEQuantConfig.from_group_shapes(
+        weight_dtype=weight_dtype,
+        activation_group_shape=a_shape,
+        weight_group_shape=w_shape,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        w1_zp=w1_zp,
+        w2_zp=w2_zp,
+        w1_bias=w1_bias,
+        w2_bias=w2_bias,
     )
 
 
@@ -1322,11 +1268,13 @@ def mxfp4_mxfp8_moe_quant_config(
     is_scale_swizzled: bool = True,
 ) -> FusedMoEQuantConfig:
     """Construct a quant config for mxfp4 activations and mxfp4 weights."""
-    return FusedMoEQuantConfig(
-        _a1=FusedMoEQuantDesc("mxfp8"),
-        _a2=FusedMoEQuantDesc("mxfp8"),
-        _w1=FusedMoEQuantDesc("mxfp4", None, w1_scale, None, None, w1_bias),
-        _w2=FusedMoEQuantDesc("mxfp4", None, w2_scale, None, None, w2_bias),
+    return FusedMoEQuantConfig.from_group_shapes(
+        quant_dtype="mxfp8",
+        weight_dtype="mxfp4",
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        w1_bias=w1_bias,
+        w2_bias=w2_bias,
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
         gemm1_clamp_limit=gemm1_clamp_limit,
@@ -1351,11 +1299,16 @@ def mxfp4_w4a8_moe_quant_config(
 ) -> FusedMoEQuantConfig:
     """Construct a quant config for fp8 activations and mxfp4 weights."""
     activation_shape = GroupShape(*block_shape) if block_shape is not None else None
-    return FusedMoEQuantConfig(
-        _a1=FusedMoEQuantDesc(activation_dtype, activation_shape, a1_scale),
-        _a2=FusedMoEQuantDesc(activation_dtype, activation_shape, a2_scale),
-        _w1=FusedMoEQuantDesc("mxfp4", None, w1_scale, None, None, w1_bias),
-        _w2=FusedMoEQuantDesc("mxfp4", None, w2_scale, None, None, w2_bias),
+    return FusedMoEQuantConfig.from_group_shapes(
+        quant_dtype=activation_dtype,
+        weight_dtype="mxfp4",
+        activation_group_shape=activation_shape,
+        a1_scale=a1_scale,
+        a2_scale=a2_scale,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        w1_bias=w1_bias,
+        w2_bias=w2_bias,
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
         gemm1_clamp_limit=gemm1_clamp_limit,
@@ -1488,11 +1441,18 @@ def int4_w4a16_moe_quant_config(
 ) -> FusedMoEQuantConfig:
     """Construct a quant config for 16-bit float activations and int4 weights."""
     group_shape = GroupShape(*block_shape) if block_shape is not None else None
-    return FusedMoEQuantConfig(
-        _a1=FusedMoEQuantDesc(shape=group_shape, alpha_or_gscale=a1_gscale),
-        _a2=FusedMoEQuantDesc(shape=group_shape, alpha_or_gscale=a2_gscale),
-        _w1=FusedMoEQuantDesc("int4", group_shape, w1_scale, None, w1_zp, w1_bias),
-        _w2=FusedMoEQuantDesc("int4", group_shape, w2_scale, None, w2_zp, w2_bias),
+    return FusedMoEQuantConfig.from_group_shapes(
+        weight_dtype="int4",
+        activation_group_shape=group_shape,
+        weight_group_shape=group_shape,
+        a1_gscale=a1_gscale,
+        a2_gscale=a2_gscale,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        w1_zp=w1_zp,
+        w2_zp=w2_zp,
+        w1_bias=w1_bias,
+        w2_bias=w2_bias,
         gemm1_clamp_limit=gemm1_clamp_limit,
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
@@ -1512,25 +1472,13 @@ def fp8_w8a16_moe_quant_config(
     """Construct a quant config for 16-bit float activations and fp8 weights."""
     group_shape = GroupShape(*block_shape) if block_shape is not None else None
     fp8_dtype = current_platform.fp8_dtype()
-    return FusedMoEQuantConfig(
-        _a1=FusedMoEQuantDesc(),
-        _a2=FusedMoEQuantDesc(),
-        _w1=FusedMoEQuantDesc(
-            fp8_dtype,
-            group_shape,
-            w1_scale,
-            None,
-            None,
-            w1_bias,
-        ),
-        _w2=FusedMoEQuantDesc(
-            fp8_dtype,
-            group_shape,
-            w2_scale,
-            None,
-            None,
-            w2_bias,
-        ),
+    return FusedMoEQuantConfig.from_group_shapes(
+        weight_dtype=fp8_dtype,
+        weight_group_shape=group_shape,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        w1_bias=w1_bias,
+        w2_bias=w2_bias,
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
         gemm1_clamp_limit=gemm1_clamp_limit,
@@ -1553,11 +1501,18 @@ def int8_w8a16_moe_quant_config(
 ) -> FusedMoEQuantConfig:
     """Construct a quant config for 16-bit float activations and int8 weights."""
     group_shape = GroupShape(*block_shape) if block_shape is not None else None
-    return FusedMoEQuantConfig(
-        _a1=FusedMoEQuantDesc(shape=group_shape, alpha_or_gscale=a1_gscale),
-        _a2=FusedMoEQuantDesc(shape=group_shape, alpha_or_gscale=a2_gscale),
-        _w1=FusedMoEQuantDesc(torch.int8, group_shape, w1_scale, None, w1_zp, w1_bias),
-        _w2=FusedMoEQuantDesc(torch.int8, group_shape, w2_scale, None, w2_zp, w2_bias),
+    return FusedMoEQuantConfig.from_group_shapes(
+        weight_dtype=torch.int8,
+        activation_group_shape=group_shape,
+        weight_group_shape=group_shape,
+        a1_gscale=a1_gscale,
+        a2_gscale=a2_gscale,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        w1_zp=w1_zp,
+        w2_zp=w2_zp,
+        w1_bias=w1_bias,
+        w2_bias=w2_bias,
         gemm1_clamp_limit=gemm1_clamp_limit,
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
@@ -1599,11 +1554,9 @@ def biased_moe_quant_config(
     gemm1_alpha/gemm1_beta/gemm1_clamp_limit carry the SwiGLU gate params
     through to the fused activation kernel (e.g. swigluoai_uninterleave).
     """
-    return FusedMoEQuantConfig(
-        _a1=FusedMoEQuantDesc(),
-        _a2=FusedMoEQuantDesc(),
-        _w1=FusedMoEQuantDesc(bias=w1_bias),
-        _w2=FusedMoEQuantDesc(bias=w2_bias),
+    return FusedMoEQuantConfig.make(
+        w1_bias=w1_bias,
+        w2_bias=w2_bias,
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
         gemm1_clamp_limit=gemm1_clamp_limit,

@@ -95,25 +95,58 @@ def _configs() -> list[FusedMoEQuantConfig]:
     ]
 
 
-def _legacy_surface(config: FusedMoEQuantConfig) -> dict[str, object]:
-    a1 = config._a1
-    w1 = config._w1
-    quant_dtype = a1.dtype
-    weight_quant_dtype = w1.dtype
+def _legacy_metadata():
+    fp8 = current_platform.fp8_dtype()
+    tensor = GroupShape.PER_TENSOR
+    token = GroupShape.PER_TOKEN
+    block = GroupShape(128, 128)
+    group = GroupShape(1, 128)
+    return [
+        (None, None, None, None),  # Unquantized
+        (None, None, None, None),  # Biased
+        (fp8, fp8, tensor, None),  # Dynamic FP8
+        (fp8, fp8, tensor, None),  # Static FP8
+        (fp8, fp8, token, None),  # Per-token FP8
+        (fp8, fp8, tensor, token),  # Per-channel weight scales
+        (fp8, fp8, block, block),  # Block FP8
+        (torch.int8, torch.int8, tensor, None),
+        (None, "int4", group, group),  # GPTQ INT4
+        (None, torch.int8, None, None),  # GPTQ INT8
+        (None, "mxfp4", None, None),
+        ("mxfp8", "mxfp4", None, None),
+        ("fp8", "mxfp4", None, None),
+        ("mxfp4", "mxfp4", tensor, None),  # OCP MX
+        ("nvfp4", "nvfp4", tensor, None),
+        ("mxfp4", "mxfp4", tensor, None),
+        (None, "nvfp4", None, None),
+        (None, "int4", group, group),
+        (None, fp8, None, None),
+        (None, torch.int8, None, None),
+        (torch.float8_e4m3fn, "int4", block, block),
+        (fp8, "int4", group, group),
+    ]
+
+
+def _legacy_surface(
+    quant_dtype: torch.dtype | str | None,
+    weight_quant_dtype: torch.dtype | str | None,
+    a_shape: GroupShape | None,
+    w_shape: GroupShape | None,
+) -> dict[str, object]:
     is_quantized = quant_dtype is not None
 
-    if a1.shape is not None and a1.shape not in (
+    if a_shape is not None and a_shape not in (
         GroupShape.PER_TENSOR,
         GroupShape.PER_TOKEN,
     ):
-        block_shape = [a1.shape.row, a1.shape.col]
+        block_shape = list(a_shape)
     else:
         block_shape = None
 
     if is_quantized:
         if block_shape is not None:
             scale_shape = (32, cdiv(4096, block_shape[1]))
-        elif a1.shape == GroupShape.PER_TOKEN:
+        elif a_shape == GroupShape.PER_TOKEN:
             scale_shape = (32, 1)
         else:
             scale_shape = (1, 1)
@@ -155,10 +188,10 @@ def _legacy_surface(config: FusedMoEQuantConfig) -> dict[str, object]:
         "quant_dtype": quant_dtype,
         "weight_quant_dtype": weight_quant_dtype,
         "is_quantized": is_quantized,
-        "is_per_act_token": a1.shape == GroupShape.PER_TOKEN,
-        "per_act_token_quant": a1.shape == GroupShape.PER_TOKEN,
-        "per_out_ch_quant": w1.shape == GroupShape.PER_TOKEN,
-        "is_per_tensor": a1.shape == GroupShape.PER_TENSOR,
+        "is_per_act_token": a_shape == GroupShape.PER_TOKEN,
+        "per_act_token_quant": a_shape == GroupShape.PER_TOKEN,
+        "per_out_ch_quant": w_shape == GroupShape.PER_TOKEN,
+        "is_per_tensor": a_shape == GroupShape.PER_TENSOR,
         "block_shape": block_shape,
         "is_block_quantized": block_shape is not None,
         "use_fp8_w8a8": use_fp8_w8a8,
@@ -208,8 +241,20 @@ def _current_surface(config: FusedMoEQuantConfig) -> dict[str, object]:
     }
 
 
-@pytest.mark.parametrize("config", _configs())
-def test_schema_delegates_static_properties(config: FusedMoEQuantConfig) -> None:
+@pytest.mark.parametrize(
+    ("config", "quant_dtype", "weight_dtype", "a_shape", "w_shape"),
+    [
+        (config, *metadata)
+        for config, metadata in zip(_configs(), _legacy_metadata(), strict=True)
+    ],
+)
+def test_schema_delegates_static_properties(
+    config: FusedMoEQuantConfig,
+    quant_dtype: torch.dtype | str | None,
+    weight_dtype: torch.dtype | str | None,
+    a_shape: GroupShape | None,
+    w_shape: GroupShape | None,
+) -> None:
     schema = config.quant_schema
 
     assert config.quant_dtype == schema.quant_dtype
@@ -239,7 +284,11 @@ def test_schema_delegates_static_properties(config: FusedMoEQuantConfig) -> None
     for dtype in (torch.float16, torch.float32):
         assert config.config_name(dtype) == schema.config_name(dtype)
 
-    assert _current_surface(config) == _legacy_surface(config)
+    assert _current_surface(config) == _legacy_surface(
+        quant_dtype, weight_dtype, a_shape, w_shape
+    )
+    assert schema.a1.legacy_group_shape == a_shape
+    assert schema.w1.legacy_group_shape == w_shape
 
 
 def test_schema_preserves_legacy_shape_absence() -> None:
@@ -325,13 +374,39 @@ def test_deepgemm_mxfp4_config_uses_native_fp8_activations() -> None:
 
 
 def test_int4_emulation_uses_bf16_tuning_config() -> None:
-    config = int4_w4a16_moe_quant_config(_scale(), _scale(), block_shape=[0, 128])
+    w1_bias, w2_bias = _scale(), _scale()
+    config = int4_w4a16_moe_quant_config(
+        _scale(),
+        _scale(),
+        w1_zp=_scale(),
+        w2_zp=_scale(),
+        w1_bias=w1_bias,
+        w2_bias=w2_bias,
+        block_shape=[0, 128],
+        gemm1_alpha=1.5,
+        gemm1_beta=0.5,
+        gemm1_clamp_limit=7.0,
+    )
     assert config.config_name(torch.bfloat16) == "int4_w4a16"
 
     moe = make_dummy_moe_config(hidden_dim=128, intermediate_size=128)
     experts = Int4EmulationTritonExperts(moe, config)
 
-    assert experts.quant_config.config_name(torch.bfloat16) is None
+    execution_config = experts.quant_config
+    assert execution_config.config_name(torch.bfloat16) is None
+    assert execution_config.quant_dtype is None
+    assert execution_config.weight_quant_dtype is None
+    assert execution_config.block_shape is None
+    assert execution_config.w1_scale is None
+    assert execution_config.w2_scale is None
+    assert execution_config.w1_zp is None
+    assert execution_config.w2_zp is None
+    assert execution_config.w1_bias is w1_bias
+    assert execution_config.w2_bias is w2_bias
+    assert experts.activation_config.alpha == 1.5
+    assert experts.activation_config.beta == 0.5
+    assert experts.activation_config.clamp_limit == 7.0
+    assert config.config_name(torch.bfloat16) == "int4_w4a16"
 
 
 def test_schema_keeps_deferred_activation_when_layout_changes() -> None:
@@ -385,6 +460,7 @@ def test_opaque_legacy_weight_dtype_is_not_dropped(codec: str) -> None:
     config = FusedMoEQuantConfig.make(weight_dtype=codec)
 
     assert config.quant_schema.weight_key is None
+    assert config.quant_schema.weight_quant_dtype is None
     assert config.weight_quant_dtype == codec
 
 
