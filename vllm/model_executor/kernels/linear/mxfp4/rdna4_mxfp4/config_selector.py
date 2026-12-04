@@ -5,6 +5,7 @@
 """Analytical RDNA4 MXFP4 configuration selection using shape and GPU capacities."""
 
 from functools import lru_cache
+from typing import cast
 
 __all__ = ["choose_config", "rank_configurations"]
 
@@ -623,24 +624,24 @@ def _hybrid(m, n, k, processors):
         cfg["tile_m"], cfg["waves_m"] = 16, 1
     # The cooperative copy layout requires power-of-two K tiles. Register
     # unrolling can still use odd divisors of K32 groups.
-    cfg["tile_k"] = max(
-        b for b in (32, 64, 128, 256) if b <= cfg["tile_k"] and k % b == 0
-    )
-    cfg["operand_prefetch"] = min(cfg["operand_prefetch"], cfg["tile_k"] // 16 - 1)
-    if preset == "medium_prefill" and cfg["tile_k"] <= 64:
+    max_tile_k = cast(int, cfg["tile_k"])
+    tile_k = max(b for b in (32, 64, 128, 256) if b <= max_tile_k and k % b == 0)
+    cfg["tile_k"] = tile_k
+    cfg["operand_prefetch"] = min(cast(int, cfg["operand_prefetch"]), tile_k // 16 - 1)
+    if preset == "medium_prefill" and tile_k <= 64:
         cfg.update(
             table_mode="alu",
-            operand_prefetch=cfg["tile_k"] // 16 - 1,
-            schedule="barrier" if cfg["tile_k"] == 32 else "groups",
+            operand_prefetch=tile_k // 16 - 1,
+            schedule="barrier" if tile_k == 32 else "groups",
         )
-    if preset == "small_wide" and cfg["tile_k"] == 32:
+    if preset == "small_wide" and tile_k == 32:
         cfg.update(schedule="none", epilogue_prefetch=True)
-    if preset == "partial96" and cfg["tile_k"] <= 64:
-        cfg.update(stages=2, operand_prefetch=min(2, cfg["tile_k"] // 16 - 1))
-    if preset == "long_k" and m <= 256 and cfg["tile_k"] == 64:
+    if preset == "partial96" and tile_k <= 64:
+        cfg.update(stages=2, operand_prefetch=min(2, tile_k // 16 - 1))
+    if preset == "long_k" and m <= 256 and tile_k == 64:
         cfg.update(schedule="barrier")
     if (
-        cfg["tile_k"] == 32
+        tile_k == 32
         and 32 < n <= 128
         and _ceil_div(n, 128) * 128 <= _ceil_div(n, 32) * 32 * 1.125
         and _ceil_div(m, 128) * _ceil_div(n, 128) >= 2 * processors
@@ -656,7 +657,7 @@ def _hybrid(m, n, k, processors):
             epilogue_prefetch=False,
         )
     if (
-        cfg["tile_k"] == 32
+        tile_k == 32
         and m >= 256
         and k >= 2048
         and n >= processors * 8

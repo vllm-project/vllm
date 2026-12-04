@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
 
@@ -68,7 +69,7 @@ def _device_capacities(index):
 def get_device_capabilities(device_id=0):
     """Read and cache launch capacities during initialization on the owning GPU.
 
-    Pass these values to ``get_warmup_keys`` in compile-only worker processes.
+    Pass these values to `get_warmup_keys` in compile-only worker processes.
     Last-level data cache uses AMD SMI where available, then Torch's L2 size.
     This function may initialize HIP; the pure selector and warmup do not.
     """
@@ -82,7 +83,7 @@ def get_device_capabilities(device_id=0):
 
 @dataclass(frozen=True)
 class PreparedMXFP4:
-    """Immutable compressed weights and metadata returned by ``prepare_weights``."""
+    """Immutable compressed weights and metadata returned by `prepare_weights`."""
 
     packed: torch.Tensor
     scales: torch.Tensor
@@ -93,14 +94,6 @@ class PreparedMXFP4:
     table: torch.Tensor | None = None
     normal_only: bool = False
     nibble_layout: str = "linear"
-
-    @property
-    def storage_bytes(self):
-        return (
-            self.packed.numel() * self.packed.element_size()
-            + self.scales.numel() * self.scales.element_size()
-            + (0 if self.base_exponents is None else self.base_exponents.numel() * 4)
-        )
 
 
 _tables = {}
@@ -126,9 +119,9 @@ def prepare_weights(packed, scales, *, mode="auto", nibble_layout="split"):
     Args:
         packed: RDNA4 uint8 tensor [N, K/2], even K in the low nibble.
         scales: E8M0 uint8 tensor [N, K/32] on the same device.
-        mode: ``auto`` uses lossless E5M2 folding or grouped K32 scaling.
+        mode: `auto` uses lossless E5M2 folding or grouped K32 scaling.
             Forced E5M2 raises if the scale span cannot be represented.
-        nibble_layout: ``split`` enables byte-permute decoding; ``linear``
+        nibble_layout: `split` enables byte-permute decoding; `linear`
             retains interleaved nibbles inside each packed word.
 
     Returns:
@@ -199,7 +192,7 @@ def prepare_weights(packed, scales, *, mode="auto", nibble_layout="split"):
     return PreparedMXFP4(w, s, n, k, selected, base, table, normal_only, nibble_layout)
 
 
-_executables = {}
+_executables: dict[tuple, Callable[..., None]] = {}
 
 
 def specialization_key(
@@ -302,10 +295,10 @@ def gemm(x, weights, x_scale, *, out=None, dtype=None, config=None):
 
     Args:
         x: Contiguous E4M3 tensor [M, K].
-        weights: Result of ``prepare_weights`` on the activation device.
+        weights: Result of `prepare_weights` on the activation device.
         x_scale: Contiguous FP32 tensor [M] or [M, 1].
         out: Optional contiguous output tensor [M, N].
-        dtype: BF16 (default) or FP16, matching ``out`` when supplied.
+        dtype: BF16 (default) or FP16, matching `out` when supplied.
         config: Optional register/hybrid factory parameters. Otherwise use
             analytical host rules with cached device capacities.
 
@@ -330,7 +323,8 @@ def gemm(x, weights, x_scale, *, out=None, dtype=None, config=None):
         or x_scale.device != x.device
     ):
         raise ValueError("activation scales must be contiguous FP32 [M] or [M,1]")
-    _check_device(x.device.index)
+    device_index = x.device.index
+    _check_device(device_index)
     n = weights.n
     if max(m * k, m * n * 2, weights.packed.numel(), weights.scales.numel()) >= 2**32:
         raise ValueError(
@@ -355,7 +349,7 @@ def gemm(x, weights, x_scale, *, out=None, dtype=None, config=None):
         options = dict(config)
     else:
         options = choose_config(
-            m, n, k, weights.mode, **get_device_capabilities(x.device.index)
+            m, n, k, weights.mode, **get_device_capabilities(device_index)
         )
     key = specialization_key(
         m,
@@ -365,7 +359,7 @@ def gemm(x, weights, x_scale, *, out=None, dtype=None, config=None):
         normal_only=weights.normal_only,
         nibble_layout=weights.nibble_layout,
         dtype=dtype,
-        device_id=x.device.index,
+        device_id=device_index,
         config=options,
     )
     engine, kernel_m, _, _, parameters = key
@@ -386,15 +380,14 @@ def gemm(x, weights, x_scale, *, out=None, dtype=None, config=None):
     compiled = _executables.get(key)
     if compiled is None:
         launcher = factory(kernel_m, n, k, **options)
-        with torch.cuda.device(x.device):
+        with torch.accelerator.device_index(device_index):
             compiled = flyc.compile(launcher, *args, stream)
         _executables[key] = compiled
+    elif torch.accelerator.current_device_index() == device_index:
+        compiled(*args, stream)
     else:
-        if torch.cuda.current_device() == x.device.index:
+        with torch.accelerator.device_index(device_index):
             compiled(*args, stream)
-        else:
-            with torch.cuda.device(x.device):
-                compiled(*args, stream)
     return out
 
 
@@ -414,7 +407,7 @@ def get_warmup_keys(
 ):
     """Enumerate analytical launch keys without querying or initializing a GPU.
 
-    Capacity defaults describe R9700. Pass ``get_device_capabilities`` values
+    Capacity defaults describe R9700. Pass `get_device_capabilities` values
     from initialization to match runtime selection on the target device.
     """
     if max_m < 1:
