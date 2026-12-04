@@ -21,6 +21,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio_openssl::SslStream;
 use tonic::transport::{Channel, Endpoint, Server as TonicServer, Uri};
+use tonic::{Code, Request, Status};
 use tonic_health::pb::HealthCheckRequest;
 use tonic_health::pb::health_check_response::ServingStatus as HealthServingStatus;
 use tonic_health::pb::health_client::HealthClient;
@@ -39,6 +40,9 @@ use vllm_engine_core_client::mock_engine::{
 use vllm_engine_core_client::protocol::decode_value;
 use vllm_engine_core_client::protocol::dtype::{ModelDtype, TensorDtype};
 use vllm_engine_core_client::protocol::handshake::{EngineCoreReadyResponse, KvEventsConfig};
+use vllm_engine_core_client::protocol::kv_events::{
+    BlockRemoved, BlockStored, ExternalBlockHash, ExtraKeyValue, KvCacheEvent, KvEventBatch,
+};
 use vllm_engine_core_client::protocol::multimodal::{
     MmBatchedField, MmField, MmFieldElem, MmKwargValue,
 };
@@ -51,7 +55,8 @@ use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsPara
 use vllm_engine_core_client::protocol::tensor::WireTensor;
 use vllm_engine_core_client::protocol::utility::{UtilityOutput, UtilityResultEnvelope};
 use vllm_engine_core_client::test_utils::{
-    IpcNamespace, decode_add_request, decode_prompt_token_ids, spawn_mock_engine_task_with_ready,
+    IpcNamespace, MockKvEventPublisher, decode_add_request, decode_prompt_token_ids,
+    spawn_mock_engine_task_with_ready,
 };
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, EngineId, TransportMode};
 use vllm_llm::EngineCoreLlm;
@@ -62,14 +67,15 @@ use vllm_tokenizer::test_utils::{PanickingTokenizer, TestTokenizer};
 use zeromq::prelude::{SocketRecv, SocketSend};
 use zeromq::{DealerSocket, PushSocket, ZmqMessage};
 
-use super::control::kv_event_source;
+use super::control::kv_event_sources;
 use super::convert::json_to_proto_struct;
 use super::health::{EngineHealth, HealthMonitor};
 use super::pb::control_client::ControlClient;
 use super::pb::inference_client::InferenceClient;
 use super::pb::render_server::Render as _;
 use super::{
-    ControlServer, ControlServiceImpl, InferenceServer, InferenceServiceImpl, RenderServiceImpl, pb,
+    ControlServer, ControlServiceImpl, InferenceServer, InferenceServiceImpl, KvEventsServiceImpl,
+    RenderServiceImpl, pb,
 };
 use crate::listener::{Listener, MaybeTlsListener};
 use crate::model_names::ServedModelNames;
@@ -447,6 +453,28 @@ async fn setup_grpc_service_with_engine_script<F>(
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
+    let (state, engine_health, engine_task) =
+        setup_app_state_with_engine_script(engine_id, ready, backend, script).await;
+    (
+        InferenceServer::new(InferenceServiceImpl::new(state.clone()))
+            .max_decoding_message_size(crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES),
+        ControlServer::new(ControlServiceImpl::new(state).with_engine_shutdown(engine_shutdown)),
+        engine_health,
+        engine_task,
+    )
+}
+
+/// Build the application state over a mock engine that reports `ready` and
+/// then runs `script`.
+async fn setup_app_state_with_engine_script<F>(
+    engine_id: impl Into<EngineId>,
+    ready: EngineCoreReadyResponse,
+    backend: Arc<dyn ChatTextBackend>,
+    script: F,
+) -> (Arc<AppState>, EngineHealth, MockEngineTask)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
     let ipc = IpcNamespace::new().expect("create ipc namespace");
     let handshake_address = ipc.handshake_endpoint();
     let engine_id = engine_id.into();
@@ -473,13 +501,7 @@ where
 
     let chat = ChatLlm::from_shared_backend(llm, backend).with_served_model_name("test-model");
     let state = Arc::new(AppState::new(vec!["test-model".to_string()], chat));
-    (
-        InferenceServer::new(InferenceServiceImpl::new(state.clone()))
-            .max_decoding_message_size(crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES),
-        ControlServer::new(ControlServiceImpl::new(state).with_engine_shutdown(engine_shutdown)),
-        engine_health,
-        engine_task,
-    )
+    (state, engine_health, engine_task)
 }
 
 /// Spin up a plaintext gRPC server backed by a mock engine. Returns the client,
@@ -752,6 +774,92 @@ async fn unary_generate_returns_collected_text() {
 
     engine_task.await.expect("mock engine task");
     server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn weight_versions_cover_the_whole_output_for_unary_and_streaming() {
+    let (inference, control, health, engine_task) = setup_grpc_service_with_engine_script(
+        b"engine-grpc-weight-versions",
+        default_ready_response(),
+        Arc::new(FakeTextBackend::default()),
+        None,
+        |dealer, push| {
+            boxed_test_future(async move {
+                for finish in [
+                    EngineCoreFinishReason::Length,
+                    EngineCoreFinishReason::Abort,
+                ] {
+                    let request = decode_add_request(&recv_engine_message(dealer).await);
+                    for (label, tokens, reason) in
+                        [("v7", vec![65, 66], None), ("v8", vec![67], Some(finish))]
+                    {
+                        let batch = RequestBatchOutputs {
+                            outputs: vec![request_output(&request.request_id, tokens, reason)],
+                            weight_version: Some(label.into()),
+                            ..Default::default()
+                        };
+                        send_outputs(push, batch.into()).await;
+                    }
+                }
+            })
+        },
+    )
+    .await;
+    let (channel, server_task) =
+        start_grpc_test_server(inference, control, health, Default::default()).await;
+    let mut client = InferenceClient::new(channel);
+    let request = pb::GenerateRequest {
+        prompt: Some(pb::generate_request::Prompt::Text("hello".into())),
+        ..Default::default()
+    };
+    let unary = client.generate(request.clone()).await.unwrap().into_inner();
+    let mut stream = client.generate_stream(request).await.unwrap().into_inner();
+    let mut streamed = Vec::new();
+    while let Some(response) = stream.message().await.unwrap() {
+        streamed.extend(response.outputs);
+    }
+    let last = streamed.pop().expect("terminal output");
+    assert!(!streamed.is_empty());
+    assert!(streamed.iter().all(|delta| delta.finish_info.is_none()));
+    for output in [unary.outputs.unwrap(), last] {
+        let versions = output.finish_info.unwrap().weight_versions.expect("weight versions");
+        let spans: Vec<_> = versions
+            .spans
+            .iter()
+            .map(|span| (span.version.as_str(), span.start, span.end))
+            .collect();
+        assert_eq!(spans, [("v7", 0, 2), ("v8", 2, 3)]);
+    }
+    engine_task.await.unwrap();
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn weight_versions_distinguish_zero_tokens_from_unlabelled_tokens() {
+    for (tokens, expected) in [(vec![], Some(vec![])), (vec![65], None)] {
+        let (mut client, server_task, engine_task) = grpc_test_server(
+            b"engine-grpc-unlabelled",
+            vec![(tokens, Some(EngineCoreFinishReason::Abort))],
+        )
+        .await;
+        let response = client
+            .generate(pb::GenerateRequest {
+                prompt: Some(pb::generate_request::Prompt::Text("hello".into())),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let finish = response.outputs.unwrap().finish_info.unwrap();
+        assert_eq!(
+            finish.weight_versions.map(|versions| versions.spans),
+            expected
+        );
+        engine_task.await.unwrap();
+        server_task.abort();
+    }
 }
 
 /// `vllm:request_render_duration_seconds` observations of `completion`
@@ -1741,6 +1849,48 @@ async fn streaming_generate_yields_incremental_responses() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn streaming_generate_batches_tokens_by_request_stream_interval() {
+    for (stream_interval, expected) in [
+        (None, vec![1; 10]),
+        (Some(1), vec![1; 10]),
+        (Some(4), vec![1, 4, 4, 1]),
+        (Some(65_536), vec![1, 9]),
+    ] {
+        let output_specs = (0..10)
+            .map(|i| {
+                (
+                    vec![u32::from(b'a') + i],
+                    (i == 9).then_some(EngineCoreFinishReason::Length),
+                )
+            })
+            .collect();
+        let (mut client, server_task, engine_task) =
+            grpc_test_server(b"engine-grpc-stream-interval", output_specs).await;
+
+        let mut stream = client
+            .generate_stream(pb::GenerateRequest {
+                prompt: Some(pb::generate_request::Prompt::Text("hi".into())),
+                stream_interval,
+                ..Default::default()
+            })
+            .await
+            .expect("start stream")
+            .into_inner();
+        let mut sizes = Vec::new();
+        while let Some(reply) = stream.message().await.expect("stream message") {
+            if let Some(output) = reply.outputs {
+                sizes.push(output.num_tokens);
+            }
+        }
+        assert_eq!(sizes, expected);
+
+        engine_task.await.expect("mock engine task");
+        server_task.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn streaming_generate_missing_prompt_returns_invalid_argument() {
     let (mut client, server_task, _engine_task) = grpc_test_server(
         b"engine-grpc-stream-no-prompt",
@@ -2690,6 +2840,7 @@ async fn control_aggregates_multi_engine_capacity() {
             model_name: "test-model".to_string(),
             client_index: 0,
             engine_stats_enabled: true,
+            assign_kv_event_addresses: false,
         };
         let client_task = tokio::spawn(EngineCoreClient::connect(client_config));
         let mut engine_sockets = Vec::new();
@@ -2745,7 +2896,7 @@ async fn control_aggregates_multi_engine_capacity() {
 }
 
 #[test]
-fn kv_event_source_filters_and_exposes_zmq_publisher() {
+fn kv_event_sources_expose_the_zmq_publisher_and_this_frontends_stream() {
     let mut ready = default_ready_response();
     ready.data_parallel_rank = 2;
     ready.kv_events_config = Some(KvEventsConfig {
@@ -2757,14 +2908,15 @@ fn kv_event_source_filters_and_exposes_zmq_publisher() {
         hwm: 100_000,
         max_queue_size: 100_000,
         topic: "kv".to_string(),
+        frontend_endpoint: None,
     });
 
-    assert!(kv_event_source(&ready).is_none());
+    assert!(kv_event_sources(&ready).is_empty());
 
     let config = ready.kv_events_config.as_mut().unwrap();
     config.enable_kv_cache_events = true;
     config.publisher = "zmq".to_string();
-    let source = kv_event_source(&ready).expect("configured ZMQ event source");
+    let [source] = kv_event_sources(&ready).try_into().expect("only the ZMQ publisher");
     assert_eq!(source.transport, "zmq");
     assert_eq!(source.endpoint, "tcp://*:5559");
     assert_eq!(source.topic, "kv");
@@ -2775,6 +2927,21 @@ fn kv_event_source_filters_and_exposes_zmq_publisher() {
     assert_eq!(source.buffer_steps, 10_000);
     assert_eq!(source.hwm, 100_000);
     assert_eq!(source.max_queue_size, 100_000);
+
+    let config = ready.kv_events_config.as_mut().unwrap();
+    config.frontend_endpoint = Some("ipc:///tmp/vllm-rs-i-kv0".to_string());
+    let [zmq, grpc] = kv_event_sources(&ready).try_into().expect("both sources");
+    assert_eq!(zmq.transport, "zmq");
+    assert_eq!(
+        grpc,
+        pb::KvEventSource {
+            transport: "grpc".to_string(),
+            data_parallel_rank: Some(2),
+            encoding: "protobuf".to_string(),
+            schema_version: 1,
+            ..Default::default()
+        }
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4218,4 +4385,196 @@ async fn render_grpc_server_shutdown_ends_health_watches() {
         .expect("server task")
         .expect("server result");
     drop(client);
+}
+
+type KvEventStream =
+    <KvEventsServiceImpl as pb::kv_events_server::KvEvents>::SubscribeKvEventsStream;
+
+/// A KV event service over a mock engine that reports `config` as its
+/// publisher.
+async fn kv_events_service(
+    config: Option<KvEventsConfig>,
+) -> (KvEventsServiceImpl, MockEngineTask) {
+    let mut ready = default_ready_response();
+    ready.kv_events_config = config;
+    let (state, _engine_health, engine_task) = setup_app_state_with_engine_script(
+        b"engine-kv-events".to_vec(),
+        ready,
+        Arc::new(FakeTextBackend::default()),
+        |_, _| boxed_test_future(std::future::pending()),
+    )
+    .await;
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    (KvEventsServiceImpl::new(state, shutdown), engine_task)
+}
+
+/// Subscribe to rank 0.
+async fn subscribe_kv_events(service: &KvEventsServiceImpl) -> Result<KvEventStream, Status> {
+    use pb::kv_events_server::KvEvents as _;
+
+    let request = pb::SubscribeKvEventsRequest {
+        data_parallel_rank: 0,
+    };
+    Ok(service.subscribe_kv_events(Request::new(request)).await?.into_inner())
+}
+
+async fn next_kv_event_batch(stream: &mut KvEventStream) -> Result<pb::KvEventBatch, Status> {
+    stream.next().await.expect("the stream never ends on its own")
+}
+
+fn kv_event_batch(events: Vec<KvCacheEvent>) -> KvEventBatch {
+    KvEventBatch {
+        ts: 1.5,
+        events,
+        data_parallel_rank: Some(0),
+    }
+}
+
+/// A batch with every event type and field: as the engine publishes it, and
+/// as the stream carries it.
+fn kv_event_batch_with_every_field() -> (KvEventBatch, pb::KvEventBatch) {
+    use pb::block_hash::Value as Hash;
+    use pb::extra_key_value::Value as Key;
+    use pb::kv_cache_event::Event;
+
+    let published = kv_event_batch(vec![
+        KvCacheEvent::BlockStored(BlockStored {
+            block_hashes: vec![
+                ExternalBlockHash::Unsigned(1),
+                ExternalBlockHash::Signed(-2),
+            ],
+            parent_block_hash: Some(ExternalBlockHash::Digest(vec![0xab])),
+            token_ids: vec![11, 12],
+            block_size: 1,
+            lora_id: Some(7),
+            medium: Some("GPU".to_string()),
+            lora_name: Some("adapter".to_string()),
+            extra_keys: Some(vec![
+                Some(vec![
+                    ExtraKeyValue::Text("adapter".to_string()),
+                    ExtraKeyValue::Tuple(vec![
+                        ExtraKeyValue::Text("image-hash".to_string()),
+                        ExtraKeyValue::Integer(3),
+                    ]),
+                    ExtraKeyValue::Data(b"digest".to_vec()),
+                ]),
+                None,
+            ]),
+            group_idx: Some(1),
+            kv_cache_spec_kind: Some("sliding_window".to_string()),
+            kv_cache_spec_sliding_window: Some(4096),
+            locality: Some("LOCAL".to_string()),
+            ownership: Some("kvcr".to_string()),
+            session_id: Some("session-1".to_string()),
+            lookahead_token_ids: Some(vec![vec![12], vec![13]]),
+        }),
+        KvCacheEvent::BlockRemoved(BlockRemoved {
+            block_hashes: vec![ExternalBlockHash::Unsigned(1)],
+            medium: Some("GPU".to_string()),
+            group_idx: Some(1),
+            locality: Some("REMOTE".to_string()),
+            ownership: Some("kvcr".to_string()),
+        }),
+        KvCacheEvent::AllBlocksCleared,
+    ]);
+
+    let hash = |value| pb::BlockHash { value: Some(value) };
+    let key = |value| pb::ExtraKeyValue { value: Some(value) };
+    let tokens = |ids: &[u32]| pb::TokenIds { ids: ids.to_vec() };
+    let events = vec![
+        Event::BlockStored(pb::BlockStored {
+            block_hashes: vec![hash(Hash::UnsignedValue(1)), hash(Hash::SignedValue(-2))],
+            parent_block_hash: Some(hash(Hash::Digest(vec![0xab]))),
+            token_ids: vec![11, 12],
+            block_size: 1,
+            lora_id: Some(7),
+            medium: Some("GPU".to_string()),
+            lora_name: Some("adapter".to_string()),
+            extra_keys: vec![
+                pb::BlockExtraKeys {
+                    keys: vec![
+                        key(Key::Text("adapter".to_string())),
+                        key(Key::Tuple(pb::ExtraKeyTuple {
+                            items: vec![
+                                key(Key::Text("image-hash".to_string())),
+                                key(Key::Integer(3)),
+                            ],
+                        })),
+                        key(Key::Data(b"digest".to_vec())),
+                    ],
+                },
+                pb::BlockExtraKeys { keys: vec![] },
+            ],
+            group_idx: Some(1),
+            kv_cache_spec_kind: Some("sliding_window".to_string()),
+            kv_cache_spec_sliding_window: Some(4096),
+            locality: Some("LOCAL".to_string()),
+            ownership: Some("kvcr".to_string()),
+            session_id: Some("session-1".to_string()),
+            lookahead_token_ids: vec![tokens(&[12]), tokens(&[13])],
+        }),
+        Event::BlockRemoved(pb::BlockRemoved {
+            block_hashes: vec![hash(Hash::UnsignedValue(1))],
+            medium: Some("GPU".to_string()),
+            group_idx: Some(1),
+            locality: Some("REMOTE".to_string()),
+            ownership: Some("kvcr".to_string()),
+        }),
+        Event::AllBlocksCleared(pb::AllBlocksCleared {}),
+    ];
+    let streamed = pb::KvEventBatch {
+        sequence_number: 0,
+        ts: 1.5,
+        data_parallel_rank: Some(0),
+        events: events
+            .into_iter()
+            .map(|event| pb::KvCacheEvent { event: Some(event) })
+            .collect(),
+    };
+    (published, streamed)
+}
+
+/// Publish an empty batch until the stream yields it. A PUB socket drops what
+/// it sends before the subscription reaches it; a late copy can still follow.
+async fn publish_kv_events_until_received(
+    publisher: &mut MockKvEventPublisher,
+    sequence_number: u64,
+    stream: &mut KvEventStream,
+) {
+    loop {
+        publisher.publish(sequence_number, &kv_event_batch(vec![])).await;
+        let received = tokio::time::timeout(Duration::from_millis(20), next_kv_event_batch(stream));
+        if let Ok(batch) = received.await {
+            batch.unwrap();
+            return;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kv_events_stream_live_batches_to_each_subscriber() {
+    let ipc = IpcNamespace::new().expect("create ipc namespace");
+    let mut publisher = MockKvEventPublisher::bind(&ipc).await;
+    let (service, _engine_task) = kv_events_service(Some(publisher.config.clone())).await;
+    let mut first = subscribe_kv_events(&service).await.unwrap();
+    publish_kv_events_until_received(&mut publisher, 0, &mut first).await;
+    let mut second = subscribe_kv_events(&service).await.unwrap();
+
+    let (published, mut streamed) = kv_event_batch_with_every_field();
+    streamed.sequence_number = 1;
+    publisher.publish(1, &published).await;
+    for stream in [&mut first, &mut second] {
+        let mut batch = next_kv_event_batch(stream).await.unwrap();
+        while batch.sequence_number == 0 {
+            batch = next_kv_event_batch(stream).await.unwrap();
+        }
+        assert_eq!(batch, streamed);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kv_events_require_an_engine_that_publishes_them() {
+    let (service, _engine_task) = kv_events_service(None).await;
+    let status = subscribe_kv_events(&service).await.err().unwrap();
+    assert_eq!(status.code(), Code::FailedPrecondition);
 }
