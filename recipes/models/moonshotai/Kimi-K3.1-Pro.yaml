@@ -5,7 +5,7 @@ meta:
   provider: "Moonshot AI"
   description: "2.8T-parameter native multimodal MoE with Kimi Delta Attention, sparse MLA, and a 1M-token context window"
   date_added: 2026-11-02
-  date_updated: 2026-11-27
+  date_updated: 2026-12-04
   tasks:
     - multimodal
     - text
@@ -16,6 +16,7 @@ meta:
   hardware:
     gb300: verified
     gb200: verified
+    b200: verified
     vr200: supported
     810e: verified
     m890: verified
@@ -159,7 +160,7 @@ variants:
     precision: mxfp4
     # 1561 GB of safetensors x 1.2.
     vram_minimum_gb: 1874
-    supported_hardware: [b300, gb300, gb200, vr200, mi355x, mi325x, 810e, m890, ironwood]
+    supported_hardware: [b300, b200, gb300, gb200, vr200, mi355x, mi325x, 810e, m890, ironwood]
     description: "MXFP4 routed-expert weights (~1.56 TB on disk); attention, shared experts and the vision tower stay in BF16."
     hardware_overrides:
       ppu:
@@ -227,17 +228,24 @@ strategy_hardware:
   # Multi-Node DEP has not been run on its own.
   multi_node_dep:
     gb300: supported
+  # One B200 node (1440 GB) is short of the checkpoint, so B200 serves only
+  # TP8 x PP2 over two nodes, the layout of the B200 AgentX preset.
+  multi_node_tp_pp:
+    b200: supported
   single_node_tp:
     810e: unsupported
     m890: unsupported
+    b200: unsupported
   single_node_tep:
     810e: unsupported
     m890: unsupported
+    b200: unsupported
     # Selects deep_gemm_mega_moe and NVLink one-sided all-to-all.
     mi325x: unsupported
   multi_node_tp:
     810e: unsupported
     m890: unsupported
+    b200: unsupported
     # TPU offers only TP+EP (the validated layout); plain multi-node TP is
     # not offered there.
     ironwood: unsupported
@@ -247,6 +255,7 @@ strategy_hardware:
   pd_cluster:
     810e: unsupported
     m890: unsupported
+    b200: unsupported
     ironwood: unsupported
     mi325x: unsupported
 
@@ -258,6 +267,7 @@ strategy_min_gpus:
   # Every DEP rank holds the full non-expert weights; the qualified DEP pool
   # spans 16 GPUs. This is also the floor of a DEP PD pool.
   multi_node_dep: 16
+  multi_node_tp_pp: 16
   810e: 32
   m890: 32
   # Two GB200 trays (1536 GB) are short of the checkpoint; the qualified
@@ -2655,12 +2665,122 @@ presets:
 
       Synthetic acceptance skips real verification. Never use it to serve users or to evaluate accuracy.
 
+  # B200: the vLLM AgentX lane of SemiAnalysisAI/InferenceX#5279, one point per
+  # benchmark concurrency. Low-latency decode inside a pipeline stage exists
+  # only in the image the preset pins.
+  b200_agentx:
+    label: "AgentX TP8 x PP2 + DCP8"
+    hardware: b200
+    strategy: multi_node_tp_pp
+    workload: "Agentic (InferenceX AgentX)"
+    description: "Concurrency 1 to 64 on two B200 nodes: one aggregated TP8 x PP2 + DCP8 engine on the low-latency decode backend, with the K3.1 DSpark draft (4 tokens) and KV offload to host DRAM."
+    source: { label: "InferenceX #5279", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5279", key: "kimik3.1-fp4-b200-dynamo-vllm-agentic-dspark-tp8pp2-agg", revision: "85c86ae80a42a8b8809a0e661b10637560859978" }
+    image: "vllm/vllm-openai:kimi-k31-x86_64-cu135-1ef4684@sha256:fa1abb0baf9f0a023ba50377648e401519922b9703124380f74ee840a64799bd"
+    # Low-latency decode is in args: the feature toggle covers the plain TP
+    # strategies only.
+    select:
+      nodes: 2
+      frontend: python
+      features: { tool_calling: true, reasoning: true, spec_decoding: true, text_only: true, low_latency_decode: false, nvfp4_kv_cache: false, strict_tool_calls: false }
+      dcp: 8
+      kv_offload: simple
+    args:
+      - "--decode-context-parallel-size"
+      - "8"
+      - "--dcp-comm-backend"
+      - "a2a"
+      - "--cp-kv-cache-interleave-size"
+      - "1"
+      - "--additional-config"
+      - '{"decode_backend":"latency_specialized"}'
+      - "--kv-cache-dtype"
+      - "fp8"
+      - "--attention-config"
+      - '{"indexer_kv_dtype":"mxfp4","tokenspeed_mla_min_split_kv":32}'
+      - "--mamba-ssm-cache-dtype"
+      - "float32"
+      - "--enable-prefix-caching"
+      - "--no-enable-flashinfer-autotune"
+      - "--stream-interval"
+      - "10"
+      - "--gpu-memory-utilization"
+      - "0.95"
+      - "--max-num-batched-tokens"
+      - "8192"
+    env:
+      VLLM_USE_V2_MODEL_RUNNER: "1"
+      VLLM_USE_DIRECT_DCP_A2A: "1"
+      VLLM_USE_DIRECT_DCP_Q_GATHER: "1"
+      VLLM_USE_DIRECT_DCP_KV_GATHER: "1"
+      VLLM_ALLREDUCE_USE_FLASHINFER: "1"
+      VLLM_USE_NCCL_SYMM_MEM: "0"
+      VLLM_ENABLE_GEMM_RS: "0"
+      VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: "0"
+      VLLM_XPU_PP_MICROBATCH: "0"
+      VLLM_PP_LAYER_PARTITION: "46,47"
+      TOKENSPEED_MLA_FP16_PARTIALS: "0"
+      NCCL_CUMEM_ENABLE: "1"
+      VLLM_RPC_TIMEOUT: "600000"
+    json_args:
+      "--speculative-config": *k31_gb200_spec
+      # 105 GiB of host DRAM per rank.
+      "--kv-transfer-config": { kv_connector_extra_config: { cpu_bytes_to_use_per_rank: 112742379520, lazy_offload: false } }
+    # Capture sizes are every multiple of 5 rows (1 + 4 draft tokens per
+    # request) up to 5 x max-num-seqs.
+    points:
+      c1: &k31_b200_s16
+        label: "1"
+        concurrency: 1
+        description: "max-num-seqs 16."
+        args: ["--max-num-seqs", "16", "--compilation-config", '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[5,10,15,20,25,30,35,40,45,50,55,60,65,70,75,80]}']
+      c2: { <<: *k31_b200_s16, label: "2", concurrency: 2 }
+      c4: { <<: *k31_b200_s16, label: "4", concurrency: 4 }
+      c8: { <<: *k31_b200_s16, label: "8", concurrency: 8 }
+      c12: &k31_b200_s32
+        label: "12"
+        concurrency: 12
+        description: "max-num-seqs 32."
+        args: ["--max-num-seqs", "32", "--compilation-config", '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[5,10,15,20,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,115,120,125,130,135,140,145,150,155,160]}']
+      c16: { <<: *k31_b200_s32, label: "16", concurrency: 16 }
+      c20: { <<: *k31_b200_s32, label: "20", concurrency: 20 }
+      c24: { <<: *k31_b200_s32, label: "24", concurrency: 24 }
+      c28: { <<: *k31_b200_s32, label: "28", concurrency: 28 }
+      c32: &k31_b200_s64
+        label: "32"
+        concurrency: 32
+        description: "max-num-seqs 64."
+        args: ["--max-num-seqs", "64", "--compilation-config", '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[5,10,15,20,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,115,120,125,130,135,140,145,150,155,160,165,170,175,180,185,190,195,200,205,210,215,220,225,230,235,240,245,250,255,260,265,270,275,280,285,290,295,300,305,310,315,320]}']
+      c48: { <<: *k31_b200_s64, label: "48", concurrency: 48 }
+      c64: { <<: *k31_b200_s64, label: "64", concurrency: 64 }
+    runbook: |
+      The B200 AgentX lane in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) (`kimik3.1-fp4-b200-dynamo-vllm-agentic-dspark-tp8pp2-agg`, [SemiAnalysisAI/InferenceX#5279](https://github.com/SemiAnalysisAI/InferenceX/pull/5279)): one engine serves prefill and decode across two 8-GPU B200 nodes, TP8 inside each node and PP2 across them, without expert parallelism. One B200 node (1440 GB) is short of the checkpoint, so each pipeline stage is one node. The lane ran the image digest the preset pins; running the low-latency decode backend inside a pipeline stage and switching off pipeline decode microbatching exist only in that image.
+
+      **Serving config.**
+      - **TP8 x PP2 + DCP8.** `VLLM_PP_LAYER_PARTITION=46,47` puts 46 of the 93 layers on the first stage. DCP8 shards the MLA latent and indexer-key caches across each TP group, with the A2A DCP backend, `--cp-kv-cache-interleave-size 1` and the direct DCP paths (`VLLM_USE_DIRECT_DCP_*`). FP8 MLA KV cache with an MXFP4 indexer key cache (`--attention-config`, which also sets `tokenspeed_mla_min_split_kv` to 32); FP32 KDA recurrent state.
+      - **Low-latency decode** (`--additional-config '{"decode_backend":"latency_specialized"}'`) runs pure decode steps on the fused path in both pipeline stages, with pipeline decode microbatching off (`VLLM_XPU_PP_MICROBATCH=0`). `--max-num-seqs` is 16 up to concurrency 8, 32 from 12 to 28 and 64 from 32, and each point captures `FULL_DECODE_ONLY` CUDA graphs at every multiple of 5 rows (1 + 4 draft tokens per request) up to that batch.
+      - **Spec decoding** (on in this preset) uses the K3.1 DSpark draft [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) at revision `e4e6e626` with 4 tokens, probabilistic drafting and block rejection.
+      - **KV offload** to host DRAM through `SimpleCPUOffloadConnector` (the Simple option on the **KV Offload** row), 105 GiB per rank, with `lazy_offload` off.
+      - `--gpu-memory-utilization 0.95` and `--max-num-batched-tokens 8192`.
+
+      **Benchmark-only settings left out.** `--served-model-name` (the model ID), `--max-model-len 1048576` (the model's own context length), `--moe-backend auto` (vLLM's default selection), `VLLM_SERVER_DEV_MODE=1`, `VLLM_HTTP_TIMEOUT_KEEP_ALIVE=600` (the benchmark client holds each session's connection across turns), `PYTHONHASHSEED=0`, the Hugging Face cache paths, and the job and benchmark-client settings.
+
+      ### Throughput measurement only (synthetic acceptance)
+
+      To measure throughput the AgentX way, replace real verification with synthetic acceptance at InferenceX's K3.1 DSpark golden acceptance length for 4 draft tokens, 3.46. Only `--speculative-config` changes:
+
+      ```bash
+      --speculative-config '{"model":"Inferact/Kimi-K3.1-Pro-DSpark","revision":"e4e6e6261e9f8b6d5f249f9627eb6b109d762d5f","num_speculative_tokens":4,"method":"dspark","draft_sample_method":"probabilistic","rejection_sample_method":"synthetic","synthetic_acceptance_length":3.46}'
+      ```
+
+      Synthetic acceptance skips real verification. Never use it to serve users or to evaluate accuracy.
+
 # DCP8 over the TP8 group (one B300 node, two GB300 trays, or one MI325X
 # node); on GB300 also DCP16 over a TP16 group of four trays (the AgentX
 # concurrency-1 preset).
 decode_context_parallel:
   sizes:
     b300: [8]
+    b200: [8]
     gb300: [8, 16]
     gb200: [8, 16]
     mi325x: [8]

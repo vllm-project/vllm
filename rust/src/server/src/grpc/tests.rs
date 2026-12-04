@@ -84,6 +84,8 @@ use crate::state::AppState;
 use crate::tls;
 use crate::tls_tests::{TestCerts, server_tls};
 
+mod remote_llm;
+
 // ========================================================================================
 // Helpers (mirrors the patterns in routes/tests.rs)
 // ========================================================================================
@@ -168,6 +170,17 @@ fn default_stream_output_specs() -> Vec<(Vec<u32>, Option<EngineCoreFinishReason
         (vec![b'i' as u32], None),
         (vec![b'!' as u32], Some(EngineCoreFinishReason::Stop)),
     ]
+}
+
+/// Chat template kwargs a render response forwards to generation, which are
+/// always sent as JSON text.
+fn gate_chat_template_kwargs(gate: pb::EngineReasoningGate) -> serde_json::Value {
+    match gate.chat_template_kwargs_encoding {
+        Some(pb::engine_reasoning_gate::ChatTemplateKwargsEncoding::ChatTemplateKwargsJson(
+            json,
+        )) => serde_json::from_str(&json).unwrap(),
+        other => panic!("expected chat_template_kwargs_json, got {other:?}"),
+    }
 }
 
 fn ec_proto_struct(mm_hashes: &[&str]) -> prost_types::Struct {
@@ -1139,8 +1152,16 @@ async fn unary_generate_prepares_multimodal_input_for_engine_core() {
                 })
                 .collect(),
             kv: Some(pb::KvCacheParameters {
-                kv_transfer_params: Some(decode_kv_proto_struct()),
-                ec_transfer_params: Some(ec_proto_struct(&["uuid:image-2", "uuid:image-1"])),
+                kv_transfer_params_encoding: Some(
+                    pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(
+                        decode_kv_proto_struct(),
+                    ),
+                ),
+                ec_transfer_params_encoding: Some(
+                    pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParams(
+                        ec_proto_struct(&["uuid:image-2", "uuid:image-1"]),
+                    ),
+                ),
                 ..Default::default()
             }),
             stopping: Some(pb::StoppingCriteria {
@@ -3399,7 +3420,11 @@ fn weather_chat_request() -> pb::ChatRequest {
                 .to_string(),
             ..Default::default()
         }],
-        chat_template_kwargs: json_to_proto_struct(&serde_json::json!({"enable_thinking": true})),
+        chat_template_kwargs_encoding: Some(
+            pb::chat_request::ChatTemplateKwargsEncoding::ChatTemplateKwargsJson(
+                serde_json::json!({"enable_thinking": true}).to_string(),
+            ),
+        ),
         ..Default::default()
     }
 }
@@ -3461,8 +3486,8 @@ async fn render_chat_returns_rendered_prompt_and_reasoning_gate() {
     // The engine's reasoning parser sees the same thinking mode as the template.
     let gate = rendered.engine_reasoning_gate.expect("engine_reasoning_gate");
     assert_eq!(
-        gate.chat_template_kwargs,
-        json_to_proto_struct(&serde_json::json!({"enable_thinking": true}))
+        gate_chat_template_kwargs(gate),
+        serde_json::json!({"enable_thinking": true})
     );
 }
 
@@ -3954,8 +3979,8 @@ async fn render_raw_chat_returns_rendered_prompt_token_ids_and_reasoning_gate() 
     assert_eq!(rendered.structured_output, None);
     let gate = rendered.engine_reasoning_gate.expect("engine_reasoning_gate");
     assert_eq!(
-        gate.chat_template_kwargs,
-        json_to_proto_struct(&serde_json::json!({"enable_thinking": true}))
+        gate_chat_template_kwargs(gate),
+        serde_json::json!({"enable_thinking": true})
     );
 }
 
@@ -4018,7 +4043,7 @@ async fn render_raw_chat_parity_with_http_render_route() {
         let gate = raw.engine_reasoning_gate.expect("reasoning gate");
         assert_eq!(gate.reasoning_ended, http["reasoning_ended"].as_bool());
         let kwargs = &http["reasoning_parser_kwargs"]["chat_template_kwargs"];
-        assert_eq!(gate.chat_template_kwargs, json_to_proto_struct(kwargs));
+        assert_eq!(&gate_chat_template_kwargs(gate), kwargs);
         assert!(raw.media.is_empty());
         assert!(http.get("features").is_none());
     }
