@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import socket
 import threading
 import time
 
@@ -19,6 +18,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
+from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
+from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 from vllm.v1.metrics.reader import Gauge
 
@@ -51,7 +52,7 @@ elif current_platform.is_xpu():
 #
 # - Llama: tested with each attention backend and a custom block_size.
 # - Gemma-3: HMA (sliding window + full attention), default backend.
-# - Mamba-130m: HMA (attention-free, acts like sliding_window=1),
+# - Mamba2-130m: HMA (attention-free, acts like sliding_window=1),
 #   default backend.  Prefix caching must be force-enabled.
 # - Falcon-H1-0.5B-Instruct: HMA (parallel SSM/attention in every layer).
 #   After page-size unification the mamba and attention groups have
@@ -63,7 +64,7 @@ MODEL_PARAMS: list[tuple[str, str | None, int | None, bool]] = [
 if current_platform.is_cuda_alike():
     MODEL_PARAMS += [
         ("google/gemma-3-1b-it", None, CPU_BLOCK_SIZES, True),
-        ("state-spaces/mamba-130m-hf", None, CPU_BLOCK_SIZES, True),
+        ("vllm/mamba2-130m-hf", None, CPU_BLOCK_SIZES, True),
         # Falcon-H1: parallel hybrid (every layer has both attention and SSM).
         # The mamba and attention groups end up with different GPU block sizes
         # after page-size unification, so we leave cpu_block_size=None
@@ -164,32 +165,44 @@ def _latency_test(llm: LLM, subscriber: MockSubscriber | None):
     # layer KV Cache. See https://github.com/vllm-project/vllm/pull/45947
     if current_platform.is_rocm():
         return
-    sampling_params = SamplingParams(max_tokens=1)
+    sampling_params = SamplingParams(max_tokens=1, temperature=0)
 
     num_times_cpu_better_than_cold = 0
     num_tests = 10
     total_cold_time = 0.0
     total_gpu_hit_time = 0.0
     total_cpu_hit_time = 0.0
-    max_model_len = llm.llm_engine.vllm_config.model_config.max_model_len
-    # Use a long prompt that fits within the model's context window.
-    prompt_len = min(10001, max_model_len - 1)
-    prompt_token_ids = [0] * prompt_len
+    vllm_config = llm.llm_engine.vllm_config
+    max_model_len = vllm_config.model_config.max_model_len
+    assert vllm_config.kv_transfer_config is not None
+    extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+    cpu_block_size = extra_config.get(
+        "block_size",
+        vllm_config.cache_config.block_size * extra_config.get("blocks_per_chunk", 1),
+    )
+    # Leave only the final token to recompute so partial-tail prefill cannot
+    # dominate the cache-hit timings.
+    prefix_len = min(10000, max_model_len - 2)
+    prefix_len -= prefix_len % cpu_block_size
+    assert prefix_len > 0
+    prompt_token_ids = [0] * (prefix_len + 1)
     for i in tqdm(range(num_tests), desc="Running tests"):
         prompt_token_ids[0] = i
         prompts = [TokensPrompt(prompt_token_ids=prompt_token_ids)]
 
         # run generation - this should trigger saving KV cache
-        start_time = time.time()
-        llm.generate(prompts, sampling_params, use_tqdm=False)
-        cold_time = time.time() - start_time
+        start_time = time.perf_counter()
+        [cold] = llm.generate(prompts, sampling_params, use_tqdm=False)
+        cold_time = time.perf_counter() - start_time
         total_cold_time += cold_time
+        assert cold.num_cached_tokens == 0
 
         # run generation again - should hit the GPU prefix cache
-        start_time = time.time()
-        llm.generate(prompts, sampling_params, use_tqdm=False)
-        gpu_hit_time = time.time() - start_time
+        start_time = time.perf_counter()
+        [gpu_hit] = llm.generate(prompts, sampling_params, use_tqdm=False)
+        gpu_hit_time = time.perf_counter() - start_time
         total_gpu_hit_time += gpu_hit_time
+        assert gpu_hit.num_cached_tokens == prefix_len
 
         # Wait for the async CPU offload to finish, then reset prefix cache
         # so the next generate() must reload from CPU rather than GPU.
@@ -204,14 +217,16 @@ def _latency_test(llm: LLM, subscriber: MockSubscriber | None):
             )
 
         # run generation again - this should trigger loading from CPU
-        start_time = time.time()
-        llm.generate(prompts, sampling_params, use_tqdm=False)
-        cpu_hit_time = time.time() - start_time
+        start_time = time.perf_counter()
+        [cpu_hit] = llm.generate(prompts, sampling_params, use_tqdm=False)
+        cpu_hit_time = time.perf_counter() - start_time
         total_cpu_hit_time += cpu_hit_time
+        assert cpu_hit.num_cached_tokens == prefix_len
 
         if cpu_hit_time < cold_time:
             num_times_cpu_better_than_cold += 1
 
+    print(f"Reusable prefix length: {prefix_len}")
     print("Average times:")
     print(f"    Cold: {total_cold_time * 1000 / num_tests:.2f}ms")
     print(f"    GPU hit: {total_gpu_hit_time * 1000 / num_tests:.2f}ms")
@@ -222,6 +237,7 @@ def _latency_test(llm: LLM, subscriber: MockSubscriber | None):
 
 def _accuracy_test(llm: LLM, subscriber: MockSubscriber | None):
     sampling_params = SamplingParams(max_tokens=1)
+    assert llm.llm_engine.vllm_config.kv_transfer_config is not None
     extra_config = (
         llm.llm_engine.vllm_config.kv_transfer_config.kv_connector_extra_config
     )
@@ -268,6 +284,7 @@ def test_cpu_offloading(
     attn_backend: str | None,
     cpu_block_size: int | None,
     uses_hma: bool,
+    reserve_ports,
 ) -> None:
     """Tests OffloadingConnector with CPUOffloadingSpec."""
     # configure OffloadingConnector (spec_name=CPUOffloadingSpec by default)
@@ -281,10 +298,7 @@ def test_cpu_offloading(
     )
 
     subscriber: MockSubscriber | None = None
-    port: int
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("0.0.0.0", 0))
-        port = s.getsockname()[1]
+    (port,) = reserve_ports(1)
 
     events_endpoint = f"tcp://*:{port}"
     kv_events_config = KVEventsConfig(
@@ -328,6 +342,7 @@ def test_cpu_offloading(
 
 def _sliding_window_partial_chunk_test(llm: LLM) -> None:
     vllm_config = llm.llm_engine.vllm_config
+    assert vllm_config.kv_transfer_config is not None
     extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
     assert extra_config["store_threshold"] == 2
     blocks_per_chunk = extra_config["blocks_per_chunk"]
@@ -400,13 +415,25 @@ def test_cpu_offloading_sliding_window_partial_chunk() -> None:
         del llm
 
 
+class _OlderMetricSpec(CPUOffloadingSpec):
+    """Simulate a manager that reports a newer metric than its spec declares."""
+
+    @classmethod
+    def build_metric_definitions(cls, extra_config):
+        definitions = super().build_metric_definitions(extra_config)
+        del definitions[CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC]
+        return definitions
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="Requires CUDA or ROCm"
 )
-def test_cpu_offloading_metrics() -> None:
+def test_cpu_offloading_metrics(caplog_vllm) -> None:
     """Verify that offloading Prometheus metrics (new flat and deprecated
     labeled) are emitted after stores and loads."""
     extra_config: dict = {
+        "spec_module_path": __name__,
+        "spec_name": _OlderMetricSpec.__name__,
         "cpu_bytes_to_use": 500 << 20,
         "block_size": CPU_BLOCK_SIZES,
     }
@@ -487,6 +514,8 @@ def test_cpu_offloading_metrics() -> None:
                         total += sample.value
             return total
 
+        assert CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC in caplog_vllm.text
+
         # New flat counter metrics
         store_bytes = _get_counter_value("vllm:kv_offload_store_bytes")
         assert store_bytes > 0, f"Expected store_bytes > 0, got {store_bytes}"
@@ -547,6 +576,34 @@ def test_cpu_offloading_metrics() -> None:
         del llm
 
 
+def test_fs_offloading_rejects_canonical_layout(
+    monkeypatch, vllm_runner, tmp_path
+) -> None:
+    """Direct storage writes each rank's local pages into files shared by all
+    ranks under canonical_layout, so the engine must refuse it at startup."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    with (
+        pytest.raises(ValueError, match="canonical_layout.*FSOffloadingSpec"),
+        vllm_runner(
+            "facebook/opt-125m",
+            max_model_len=128,
+            gpu_memory_utilization=0.2,
+            enforce_eager=True,
+            enable_prefix_caching=True,
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="OffloadingConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={
+                    "spec_name": "FSOffloadingSpec",
+                    "root_dir": str(tmp_path),
+                    "canonical_layout": True,
+                },
+            ),
+        ),
+    ):
+        pass
+
+
 @pytest.mark.parametrize("multiprocessing", [True, False])
 def test_sleep_keeps_offloaded_blocks_unless_reset(
     monkeypatch: pytest.MonkeyPatch, multiprocessing: bool
@@ -589,7 +646,7 @@ def test_sleep_keeps_offloaded_blocks_unless_reset(
         del llm
 
 
-def test_tiering_offloading() -> None:
+def test_tiering_offloading(reserve_ports) -> None:
     """Tests OffloadingConnector with TieringOffloadingSpec."""
     extra_config: dict = {
         "cpu_bytes_to_use": 500 << 20,
@@ -603,10 +660,7 @@ def test_tiering_offloading() -> None:
         kv_connector_extra_config=extra_config,
     )
 
-    port: int
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("0.0.0.0", 0))
-        port = s.getsockname()[1]
+    (port,) = reserve_ports(1)
     events_endpoint = f"tcp://*:{port}"
     kv_events_config = KVEventsConfig(
         enable_kv_cache_events=True,
@@ -634,7 +688,7 @@ def test_tiering_offloading() -> None:
         del llm
 
 
-def test_fs_tiering_offloading(tmp_path) -> None:
+def test_fs_tiering_offloading(tmp_path, reserve_ports) -> None:
     """Tests OffloadingConnector with TieringOffloadingSpec
     + fs secondary tier."""
     extra_config: dict = {
@@ -649,10 +703,7 @@ def test_fs_tiering_offloading(tmp_path) -> None:
         kv_connector_extra_config=extra_config,
     )
 
-    port: int
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("0.0.0.0", 0))
-        port = s.getsockname()[1]
+    (port,) = reserve_ports(1)
     events_endpoint = f"tcp://*:{port}"
     kv_events_config = KVEventsConfig(
         enable_kv_cache_events=True,
@@ -688,10 +739,9 @@ def test_fs_tiering_offloading(tmp_path) -> None:
     "model,block_size,tp_size",
     [
         # ("Qwen/Qwen3.6-35B-A3B", 1056, 2),
-        # ("tiiuae/falcon-mamba-7b", 16, 1),
         # The chunk size must be a multiple of the GPU block size, which
         # defaults to 64 tokens.
-        ("state-spaces/mamba-1.4b-hf", 64, 1),
+        ("vllm/mamba2-1.3b-hf", 64, 1),
     ],
 )
 def test_mamba_cpu_offload_boundary(model: str, block_size: int, tp_size: int):
@@ -706,6 +756,7 @@ def test_mamba_cpu_offload_boundary(model: str, block_size: int, tp_size: int):
     llm = LLM(
         model=model,
         max_model_len=block_size * 10,
+        max_num_seqs=8,
         gpu_memory_utilization=0.85,
         tensor_parallel_size=tp_size,
         kv_transfer_config=kv_transfer_config,
@@ -719,7 +770,7 @@ def test_mamba_cpu_offload_boundary(model: str, block_size: int, tp_size: int):
     )
 
     _PROMPT_SIZE: int = block_size * 2
-    # Cold prefill and offload-resume are not bit-exact (selective_scan_fn over
+    # Cold prefill and offload-resume are not bit-exact (the chunked scan over
     # the whole prompt vs selective_state_update for the recomputed token), so
     # exact-text equality only holds while the rounding difference never flips a
     # greedy argmax. Use a long, highly predictable prompt: it needs no "...."

@@ -180,6 +180,10 @@ class RemoteSpeculator(BaseSpeculator):
                 self._terminal_requests.clear()
                 logger.info("Remote drafter verifier statistics: %s", self._stats)
 
+    def shutdown(self) -> None:
+        self.close()
+        super().shutdown()
+
     def propose(
         self,
         input_batch: InputBatch,

@@ -7,8 +7,6 @@ import pytest
 
 from vllm import PoolingParams
 from vllm.entrypoints.pooling.base.io_processor import PoolingIOProcessor
-from vllm.entrypoints.pooling.offline import PoolingOfflineMixin
-from vllm.entrypoints.pooling.scoring.io_processor import CrossEncoderIOProcessor
 from vllm.entrypoints.pooling.types import OfflineEncodeInputsContext
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers import TokenizeParams
@@ -225,36 +223,44 @@ def test_qwen3_reranker_no_warning_when_template_provided(monkeypatch):
     mock_logger.warning.assert_not_called()
 
 
-def _make_score_llm(monkeypatch) -> PoolingOfflineMixin:
-    """A scoring LLM with no model behind it.
-
-    Input validation runs for real; only the rendering, engine and
-    post-processing boundaries are stubbed out. The pooling task is filled in
-    before any of them, so the mutation is observable without inference.
-    """
-    proc = CrossEncoderIOProcessor.__new__(CrossEncoderIOProcessor)
-    proc.is_multimodal_model = False
-    proc.architecture = "CrossEncoder"
-    monkeypatch.setattr(proc, "get_request_factory_offline", lambda ctx: (None, 0))
-    monkeypatch.setattr(proc, "post_process_offline", lambda ctx: [])
-
-    llm = PoolingOfflineMixin.__new__(PoolingOfflineMixin)
-    llm.runner_type = "pooling"
-    llm.pooling_task = "classify"  # SCORE_TYPE_MAP -> "cross-encoder"
-    llm.model_config = SimpleNamespace(hf_config=SimpleNamespace(num_labels=1))
-    llm.pooling_io_processors = {"cross-encoder": proc}
-    monkeypatch.setattr(llm, "_run_tiling_engine", lambda *args, **kwargs: [])
-    return llm
+# =============================================================================
+# Prompt Extras Isolation
+# =============================================================================
 
 
-def test_score_leaves_caller_pooling_params_untouched(monkeypatch):
-    llm = _make_score_llm(monkeypatch)
+def _make_prompt_token_ids_dict():
+    return {"prompt_token_ids": [11, 12, 13]}
 
-    params = PoolingParams()
-    llm.score("query", "doc", pooling_params=params)
 
-    assert params.task is None, (
-        "LLM.score() wrote the model's own pooling task into the caller's "
-        "PoolingParams; reusing that object with another pooling model now "
-        "fails with 'You cannot overwrite ...' before any inference runs."
-    )
+def _call_copy_prompt_for_render(prompt):
+    return PoolingIOProcessor._copy_prompt_for_render(prompt)
+
+
+class TestRequestLocalPromptExtras:
+    """Extras belong to each rendered request and never persist on caller input."""
+
+    def test_reused_prompt_dict_does_not_carry_mm_processor_kwargs(self):
+        prompt = _make_prompt_token_ids_dict()
+
+        first_request = _call_copy_prompt_for_render(prompt)
+        first_request["mm_processor_kwargs"] = {"do_rescale": False}
+        second_request = _call_copy_prompt_for_render(prompt)
+
+        assert "mm_processor_kwargs" not in prompt
+        assert "mm_processor_kwargs" not in second_request
+        assert first_request["mm_processor_kwargs"] == {"do_rescale": False}
+
+    def test_encoder_decoder_prompt_copies_each_target_mapping(self):
+        encoder_prompt = {"prompt_token_ids": [1, 2]}
+        decoder_prompt = {"prompt_token_ids": [3]}
+        prompt = {
+            "encoder_prompt": encoder_prompt,
+            "decoder_prompt": decoder_prompt,
+        }
+
+        copied = _call_copy_prompt_for_render(prompt)
+        copied["encoder_prompt"]["mm_processor_kwargs"] = {"do_rescale": False}
+        copied["decoder_prompt"]["mm_processor_kwargs"] = {"do_rescale": False}
+
+        assert "mm_processor_kwargs" not in encoder_prompt
+        assert "mm_processor_kwargs" not in decoder_prompt

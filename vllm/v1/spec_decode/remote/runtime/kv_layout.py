@@ -22,7 +22,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     KVQuantMode,
     MLAAttentionSpec,
-    SparseCacheRole,
     compute_layout_strides,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -60,17 +59,22 @@ def select_standalone_kv_layer_config(
         or first.page_size_padded is not None
     ):
         raise ValueError("standalone runtime requires dense unquantized KV pages")
+    is_sparse = (
+        first.cache_role is not None
+        or first.is_index_group_leader
+        or first.topk_buffer_width is not None
+    )
     if isinstance(first, MLAAttentionSpec) and (
         first.num_kv_heads != 1
         or first.head_size_v != 0
         or first.model_version is not None
-        or first.is_index_group_leader
-        or first.cache_role != SparseCacheRole.SPARSE
-        or first.topk_buffer_width is not None
+        or is_sparse
         or first.alignment is not None
         or first_layer.manager_cls is not FullAttentionManager
     ):
         raise ValueError("standalone runtime supports dense MLA without an indexer")
+    if is_sparse:
+        raise ValueError("standalone runtime requires dense attention KV")
     if first_layer.manager_cls not in (FullAttentionManager, SlidingWindowManager):
         raise ValueError("standalone runtime requires causal token-addressed KV")
     if first_layer.manager_cls is SlidingWindowManager:
@@ -115,6 +119,6 @@ def make_standalone_kv_config(
                 block_stride=block_stride,
             )
         ],
-        kv_cache_groups=[KVCacheGroup.from_layers(layers, is_eagle_group=True)],
+        kv_cache_groups=[KVCacheGroup.from_layers(layers)],
         kv_cache_layout=layout.name,
     )

@@ -35,9 +35,16 @@ steps:
   - vllm/models/deepseek_v41/nvidia/model_state.py
   - tests/models/test_dsv41_mono_numerics.py
   - tests/models/test_dsv41_mono_layers.py
+  - tests/models/common/specialized_decode/reference.py
+  - tests/models/common/specialized_decode/harness.py
+  - tests/models/common/specialized_decode/inputs.py
+  - tests/models/common/specialized_decode/bounds.py
+  - tests/models/deepseek_v41/amd/mono/test_primitives.py
   commands:
   - pytest -v -s tests/models/test_dsv41_mono_numerics.py
   - pytest -v -s tests/models/test_dsv41_mono_layers.py
+  # The gfx950 arm of the device helpers. The gfx942 arm is on the MI300 step.
+  - pytest -v -s tests/models/deepseek_v41/amd/mono/test_primitives.py
 
 - label: ':amd: (MI355) DeepSeek-V4.1 Mono Decode Numerics TP8'
   key: dsv41-mono-decode-numerics-tp8-amd
@@ -79,6 +86,8 @@ steps:
   - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
   - tests/models/test_dsv41_mono_numerics.py
   - tests/models/test_dsv41_mono_layers.py
+  - tests/kernels/models/amd/dsv41_largestep_reference.py
+  - tests/models/common/specialized_decode/reference.py
   commands:
   - pytest -v -s tests/models/test_dsv41_mono_numerics.py
   - pytest -v -s tests/models/test_dsv41_mono_layers.py
@@ -105,6 +114,13 @@ steps:
   - tests/kernels/models/amd/test_dsv41_gfx942_fused_markov.py
   - tests/kernels/models/amd/test_dsv41_gfx942_draft_lm_head.py
   - tests/kernels/models/amd/test_dsv41_mono_gfx942.py
+  - tests/models/deepseek_v41/amd/mono/test_primitives.py
+  - tests/models/common/specialized_decode/harness.py
+  - tests/models/common/specialized_decode/inputs.py
+  - tests/models/common/specialized_decode/reference.py
+  - tests/kernels/models/amd/test_dsv41_largestep_moe.py
+  - tests/kernels/models/amd/dsv41_largestep_reference.py
+  - tests/models/common/specialized_decode/bounds.py
   commands:
   - >-
     pytest -v -s
@@ -115,6 +131,8 @@ steps:
     tests/kernels/models/amd/test_dsv41_gfx942_fused_markov.py
     tests/kernels/models/amd/test_dsv41_gfx942_draft_lm_head.py
     tests/kernels/models/amd/test_dsv41_mono_gfx942.py
+    tests/models/deepseek_v41/amd/mono/test_primitives.py
+    tests/kernels/models/amd/test_dsv41_largestep_moe.py
 
 - label: ':amd: (MI355) DeepSeek-V4-Pro Mono Decode Numerics'
   key: dsv4-mono-decode-numerics-amd
@@ -142,12 +160,13 @@ steps:
   timeout_in_minutes: 45
   device: mi355_4
   num_devices: 4
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   depends_on:
   - image-build-amd
   source_file_dependencies:
   - vllm/models/minimax_m3/amd/
   - tests/models/minimax_m3/amd_specialized_decode/
+  - tests/models/minimax_m3/test_mono_host.py
   - tests/models/minimax_m3/test_dspark_drafter.py
   commands:
   # Named one by one, not as a directory: a directory selection silently adopts
@@ -155,10 +174,11 @@ steps:
   # counts it as covered, so nothing warns. Adding a file here is deliberate.
   - >-
     pytest -v -s
-    models/minimax_m3/amd_specialized_decode/test_ops.py
-    models/minimax_m3/amd_specialized_decode/test_model.py
-    models/minimax_m3/amd_specialized_decode/test_runtime.py
-  - pytest -v -s models/minimax_m3/test_dspark_drafter.py
+    tests/models/minimax_m3/amd_specialized_decode/test_ops.py
+    tests/models/minimax_m3/amd_specialized_decode/test_model.py
+    tests/models/minimax_m3/amd_specialized_decode/test_runtime.py
+  - pytest -v -s tests/models/minimax_m3/test_mono_host.py
+  - pytest -v -s tests/models/minimax_m3/test_dspark_drafter.py
 
 - label: ':amd: (MI355) Kimi-K3 Specialized Decode'
   key: kimi-k3-specialized-decode-amd
