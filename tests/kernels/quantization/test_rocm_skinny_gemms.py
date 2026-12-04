@@ -110,9 +110,12 @@ NKM_FACTORS_WVSPLITK = [
     (5, 1000, 2048),
     # Speculative-decode batch
     (5, 2048, 2560),
-    # N = 5 past the YTILE 2 range: the YTILE 3 and 4 rows on MI3xx
-    (5, 4096, 10240),
-    (5, 4096, 16384),
+    # N = 5 past the YTILE 2 range: the YTILE 3 and 4 rows on wave64, and the
+    # YTILE 2 fallback when M is not a multiple of the tile
+    (5, 4096, 10240),  # M % 3 != 0: YTILE 2 fallback
+    (5, 4096, 12288),  # YTILE 3, sml_
+    (5, 4096, 16384),  # YTILE 4, sml_
+    (4, 4096, 16384),  # YTILE 4, UNRL 1 (the N = 4 row)
 ]
 
 # N is bucketed up to its next ^2 (16/32/64/128) and the remainder is masked
