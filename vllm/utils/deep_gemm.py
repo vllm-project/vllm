@@ -8,6 +8,8 @@ Users of vLLM should always import **only** these wrappers.
 import contextlib
 import functools
 import importlib
+import importlib.util
+import regex as re
 import os
 import shutil
 import subprocess
@@ -26,6 +28,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_deep_gemm
 from vllm.utils.math_utils import cdiv
+from vllm.utils.platform_utils import cuda_is_initialized
 
 if TYPE_CHECKING:
     from vllm.config import KernelConfig
