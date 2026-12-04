@@ -358,6 +358,11 @@ class ConfigInfo:
 
 class OffloadingManager(ABC):
     @property
+    def supports_request_cache_bypass(self) -> bool:
+        """Whether a request may skip offloading without omitting a KV handoff."""
+        return False
+
+    @property
     def lock(self) -> AbstractContextManager[Any]:
         """Context manager granting exclusive access to this manager's state.
 

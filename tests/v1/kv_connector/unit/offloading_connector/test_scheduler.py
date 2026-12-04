@@ -1584,6 +1584,7 @@ def test_offloading_bypasses_isolated_request():
         transferred_mrope_position_delta=1,
     )
     manager = connector.scheduler.manager
+    assert isinstance(manager, CPUOffloadingManager)
     producer = ReqContext("producer")
     keys = [make_offload_key(block_hash, 0) for block_hash in request.block_hashes]
     assert manager.prepare_store(keys[:1], producer, trigger=StoreTrigger.ON_COMPUTE)
@@ -7845,7 +7846,9 @@ class TestMambaHybridOffloadServing:
         assert self._roundtrip_served_tokens(self._make_scheduler()) == 16
 
 
-def _make_real_dcp_offload_scheduler(cache_hit_alignment=4, hash_size=4):
+def _make_real_mamba_offload_scheduler(
+    cache_hit_alignment=4, hash_size=4, *, dcp_size=2
+):
     config = create_vllm_config(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
@@ -7853,7 +7856,7 @@ def _make_real_dcp_offload_scheduler(cache_hit_alignment=4, hash_size=4):
     )
     config.cache_config.prefix_match_unit = hash_size
     config.parallel_config = ParallelConfig(
-        tensor_parallel_size=2, decode_context_parallel_size=2
+        tensor_parallel_size=dcp_size, decode_context_parallel_size=dcp_size
     )
     kv_config = _make_mamba_hybrid_kv_cache_config()
     kv_config.cache_hit_alignment_tokens = cache_hit_alignment
@@ -7865,41 +7868,49 @@ def _make_real_dcp_offload_scheduler(cache_hit_alignment=4, hash_size=4):
 @pytest.mark.cpu_test
 def test_dcp_partial_tail_follows_core_hit_alignment(alignment, enabled):
     """CPU tails must use boundaries core's prefix-cache managers can resume."""
-    scheduler = _make_real_dcp_offload_scheduler(alignment)
+    scheduler = _make_real_mamba_offload_scheduler(alignment)
     assert scheduler.config.supports_partial_tail is enabled
 
 
 @pytest.mark.cpu_test
 def test_dcp_partial_tail_supports_hash_sized_recurrent_blocks():
     """DCP still needs tails when hashing equals the unsharded Mamba block."""
-    scheduler = _make_real_dcp_offload_scheduler(16, hash_size=16)
+    scheduler = _make_real_mamba_offload_scheduler(16, hash_size=16)
     assert scheduler.config.supports_partial_tail
     assert scheduler.config.partial_tail_block_size == 32
 
 
-def test_offloading_bypasses_isolated_request_handoffs():
+@pytest.mark.parametrize("isolated", [False, True])
+def test_offloading_bypasses_isolated_request_handoffs(isolated: bool):
     """Neither aligned nor partial handoff blocks may enter shared offloading."""
-    scheduler = _make_real_dcp_offload_scheduler()
+    scheduler = _make_real_mamba_offload_scheduler(dcp_size=1)
     request = _make_real_partial_tail_request(
-        scheduler, "isolated", num_tokens=60, transferred_mrope_position_delta=1
+        scheduler, "req", transferred_mrope_position_delta=1 if isolated else None
     )
     output = SchedulerOutput.make_empty()
     output.scheduled_new_reqs = [
         NewRequestData.from_request(
-            request, ([11, 12], [0, 0, 24, 25]), request.prefill_token_ids
+            request, ([11, 12], [0, 23]), request.prefill_token_ids
         )
     ]
-    output.num_scheduled_tokens = {request.request_id: 60}
-    output.total_num_scheduled_tokens = 60
+    output.num_scheduled_tokens = {request.request_id: request.num_prompt_tokens}
+    output.total_num_scheduled_tokens = request.num_prompt_tokens
     output.kv_connector_block_state = KVConnectorBlockState(
         req_ids=set(),
         resolve_block_ids={}.__getitem__,
-        boundary_state_offloads={request.request_id: [(1, 24, 32), (1, 25, 56)]},
+        boundary_state_offloads={request.request_id: [(1, 24, 16), (1, 25, 28)]},
     )
 
     metadata = scheduler.build_connector_meta(output)
     assert isinstance(metadata, OffloadingConnectorMetadata)
-    assert not metadata.store_jobs
+    if isolated:
+        assert not metadata.store_jobs
+    else:
+        stored_blocks: set[int] = set()
+        for job in metadata.store_jobs.values():
+            assert isinstance(job.src_spec, GPULoadStoreSpec)
+            stored_blocks.update(job.src_spec.block_ids.tolist())
+        assert {24, 25} <= stored_blocks
     scheduler.shutdown()
 
 
@@ -7907,7 +7918,7 @@ def test_offloading_bypasses_isolated_request_handoffs():
 @pytest.mark.cpu_test
 def test_dcp_partial_tail_store_is_independent_of_handoff_batching(split_handoffs):
     """Only the prompt checkpoint pairs attention with its recurrent state."""
-    scheduler = _make_real_dcp_offload_scheduler()
+    scheduler = _make_real_mamba_offload_scheduler()
     request = create_request(num_tokens=60, block_size=4)
     scheduler.on_new_request(request)
     request.status = RequestStatus.RUNNING
