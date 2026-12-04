@@ -292,7 +292,7 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `use_async` | Use non-blocking EPLB with policy computation in a persistent CPU subprocess per worker | `true` |
 | `policy` | The policy type for expert parallel load balancing | `"default"` |
 | `mode` | `"periodic"` rearranges experts every `step_interval` steps; `"pclb"` re-places 1 or 2 redundant experts per EP rank on every prefill step | `"periodic"` |
-| `pclb.min_move_tokens` | Smallest per-layer token count moved to a replica | `128` |
+| `pclb.min_move_tokens` | Smallest per-layer token count moved to a replica (planner in TP, planner and router in DP) | `128` |
 | `pclb.swap_cost` | Pull cost in forecast tokens (`null`: 320 TP, 256 DP) | `null` |
 | `pclb.swap_cost_floor` | Lower bound of the swap cost | `128` |
 | `pclb.forecast_decay` | Base decay of per-layer forecast (`null`: 0.88 TP, 0.80 DP) | `null` |
@@ -367,13 +367,15 @@ With `"mode": "pclb"`, each EP rank keeps 1 or 2 redundant expert slots and re-p
 - **Predict**: at the end of each prefill step, an async planner forecasts next-step load per layer, re-places replicas to relieve the busiest rank, and pulls new weights over NVLink.
 - **Correct**: before each balanced MoE layer, a router splits replicated experts' tokens between home and replica slots using the step's exact routing histogram. Decode steps route tokens home via a CUDA-graph-safe lookup.
 
-Requirements: single-node 8-GPU NVLink SM100 (CUDA >= 12.9), `--enable-expert-parallel --enable-eplb`, pure TP=8 (`E=256`) or pure DP=8 (`E∈{256,384}`), `num_redundant_experts ∈ {8, 16}` (default `16`), `--max-num-batched-tokens >= 2048` (TP) or `256` (DP), and `cudagraph_mode` `FULL_DECODE_ONLY` or `NONE`.
+Requirements: single-node 8-GPU NVLink SM100 (CUDA >= 12.9), `--enable-expert-parallel --enable-eplb`, pure TP=8 (`E=256`) or pure DP=8 (`E∈{256,384}`), and `num_redundant_experts ∈ {8, 16}` (default `16`). PCLB balances steps whose largest per-rank token count is at least 2048 (TP) / 256 (DP), and downgrades `FULL` and `FULL_AND_PIECEWISE` CUDA graph modes to `FULL_DECODE_ONLY` and `PIECEWISE` to `NONE` with a warning. Not supported: monolithic or sequence-parallel MoE, odd `top_k`, speculative decoding, LoRA, sleep mode, or PP/PCP.
 
 Inkling-FP8 (TP=8):
 
 ```bash
-VLLM_MOE_USE_DEEP_GEMM=1 vllm serve thinkingmachines/Inkling \
+vllm serve RedHatAI/Inkling-FP8-block \
     --tensor-parallel-size 8 --enable-expert-parallel \
+    --moe-backend deep_gemm \
+    --language-model-only \
     --enable-eplb --eplb-config '{"mode":"pclb"}' \
     --compilation-config '{"mode":0,"cudagraph_mode":"NONE"}'
 ```
