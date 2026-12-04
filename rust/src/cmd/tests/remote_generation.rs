@@ -63,6 +63,11 @@ async fn remote_completion_uses_worker_default_for_frontend_alias() -> Result<()
         model.join("config.json"),
         r#"{"model_type":"qwen3","vocab_size":128}"#,
     )?;
+    // Model defaults that an explicit zero in the request must override.
+    std::fs::write(
+        model.join("generation_config.json"),
+        r#"{"presence_penalty":1.5,"frequency_penalty":0.5}"#,
+    )?;
     let worker_socket = model.join("worker.sock");
     let frontend_socket = model.join("frontend.sock");
 
@@ -93,6 +98,8 @@ async fn remote_completion_uses_worker_default_for_frontend_alias() -> Result<()
                 let sampling = request.sampling_params.unwrap();
                 assert_eq!(sampling.seed, Some(9_007_199_254_740_993));
                 assert_eq!(sampling.max_tokens, 3);
+                assert_eq!(sampling.presence_penalty, 0.0);
+                assert_eq!(sampling.frequency_penalty, 0.0);
                 let outputs: EngineCoreOutputs = RequestBatchOutputs {
                     outputs: [
                         (vec![17], None),
@@ -135,6 +142,8 @@ async fn remote_completion_uses_worker_default_for_frontend_alias() -> Result<()
             "prompt": [21, 43],
             "max_tokens": 4,
             "seed": 9_007_199_254_740_993_i64,
+            "presence_penalty": 0,
+            "frequency_penalty": 0,
             "return_token_ids": true
         }))
         .send()
