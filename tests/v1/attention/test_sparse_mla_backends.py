@@ -171,6 +171,46 @@ ROCM_PORTABLE_TESTS = {
     "test_sparse_mla_common_impl_resolves_buffer_lazily",
 }
 
+# HiSparse runtime and kernels, which ROCm builds too. HiSparse on ROCm needs
+# gfx950 (and its 160 KiB of LDS), so these skip on gfx942.
+ROCM_GFX950_TESTS = {
+    "test_rocm_aiter_mla_sparse_hisparse_limits",
+    "test_hisparse_compact_gather_preserves_strided_payload",
+    "test_hisparse_flashmla_reorders_full_speculative_window_as_decode",
+    "test_hisparse_fp8_decode_resolves_rows_once_then_runs_batched_attention",
+    "test_hisparse_fp8_prefill_gather_uses_dedicated_stream",
+    "test_hisparse_gather_prefill_cache_prefers_resident_rows",
+    "test_hisparse_gather_zeroes_unaligned_destination",
+    "test_hisparse_generic_stream_orders_ipc_event",
+    "test_hisparse_index_group_preserves_row_width",
+    "test_hisparse_invalidation_covers_every_index_group",
+    "test_hisparse_kv_update_writes_resident_cache",
+    "test_hisparse_maps_speculative_rows_through_request_state",
+    "test_hisparse_mixed_single_token_batch_is_not_decode_only",
+    "test_hisparse_multi_step_swaps_match_independent",
+    "test_hisparse_multi_step_writes_request_major_output",
+    "test_hisparse_newest_write_and_recycled_slot_invalidation",
+    "test_hisparse_prefill_resident_sources_follow_each_resident_group",
+    "test_hisparse_prefill_reuses_builder_staging_plan",
+    "test_hisparse_prefill_staging_plan_masks_unused_blocks",
+    "test_hisparse_prefill_staging_plan_resolves_resident_sources",
+    "test_hisparse_prefill_staging_remap",
+    "test_hisparse_profiling_releases_device_storage",
+    "test_hisparse_rejects_union_bound_beyond_shared_memory",
+    "test_hisparse_remaps_strided_hma_rows_for_attention",
+    "test_hisparse_resident_prefill_reads_residency_by_state_row",
+    "test_hisparse_resident_rows_bypass_hot_lru",
+    "test_hisparse_resolver_reads_current_request_ids",
+    "test_hisparse_row_dma_copies_discontiguous_spans_across_layers",
+    "test_hisparse_speculative_prefetch_preserves_current_resident_kv",
+    "test_hisparse_speculative_rows_count_a_shared_load_once",
+    "test_hisparse_speculative_rows_resolve_host_misses_consistently",
+    "test_hisparse_staged_prefill_cache_backs_min_attention_rows",
+    "test_hisparse_swap_in_preserves_rows_across_eviction",
+    "test_hisparse_union_table_scales_with_union_bound",
+    "test_hisparse_uses_graph_stable_request_state_mapping",
+}
+
 XPU_PORTABLE_TESTS = {
     "test_sparse_backend_decode_correctness",
     "test_triton_convert_req_index_to_global_index_decode_only",
@@ -186,7 +226,11 @@ XPU_PORTABLE_TESTS = {
 def _skip_cuda_specific_sparse_mla_tests(request):
     """Skip tests whose helpers exercise CUDA-only sparse MLA APIs."""
     if current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx950
+
         portable_tests = ROCM_PORTABLE_TESTS
+        if on_gfx950():
+            portable_tests = portable_tests | ROCM_GFX950_TESTS
     elif current_platform.is_xpu():
         portable_tests = XPU_PORTABLE_TESTS
     else:
@@ -2994,6 +3038,8 @@ def test_hisparse_speculative_rows_resolve_host_misses_consistently(
     another row's KV. Overlapping rows must share one slot per host row, and
     long_mtp's rows span several resolution passes.
     """
+    if current_platform.is_rocm() and top_k == 2048:
+        pytest.skip("The 2048-wide union table exceeds the 160 KiB of LDS on CDNA")
     device = torch.device(DEVICE_TYPE)
     block_size, row_width = 64, 64
     num_blocks = 2 * num_rows * top_k // block_size
@@ -6273,3 +6319,32 @@ def test_rocm_fused_v32_dense_prefill_matches_mqa(
                 rtol=0.01,
                 atol=0.01,
             )
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm backend")
+@pytest.mark.parametrize(
+    "head_size,kv_cache_dtype,has_sink,rejected",
+    [
+        (576, "fp8", False, None),
+        (576, "auto", False, None),
+        (576, "fp8_ds_mla", False, "kv-cache dtype"),
+        (576, "mxfp4_mla", False, "kv-cache dtype"),
+        (576, "fp8", True, "sinks"),
+        (512, "fp8", False, "head layout"),
+    ],
+)
+def test_rocm_aiter_mla_sparse_hisparse_limits(
+    head_size: int, kv_cache_dtype: str, has_sink: bool, rejected: str | None
+):
+    from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+        ROCMAiterMLASparseBackend,
+    )
+
+    assert ROCMAiterMLASparseBackend.supports_hisparse()
+    reason = ROCMAiterMLASparseBackend.hisparse_unsupported_reason(
+        head_size, torch.bfloat16, kv_cache_dtype, has_sink
+    )
+    if rejected is None:
+        assert reason is None
+    else:
+        assert reason is not None and rejected in reason

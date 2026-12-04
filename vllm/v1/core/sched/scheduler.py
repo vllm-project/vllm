@@ -630,10 +630,13 @@ class Scheduler(SchedulerInterface):
         )
 
         end = start + num_new_tokens
-        checkpoint_position = get_reusable_prefix_length(
-            prefill_end,
+        prompt_checkpoint = get_reusable_prefix_length(
+            request.num_prompt_tokens,
             num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
             alignment_tokens=ckpt_block_size,
+        )
+        checkpoint_position = (
+            prompt_checkpoint if prompt_checkpoint > start else last_cache_position
         )
         use_internal_checkpoint = (
             self.mamba_has_prefill_checkpoint_blocks
@@ -643,7 +646,6 @@ class Scheduler(SchedulerInterface):
                 query_end=end,
                 checkpoint_position=checkpoint_position,
                 hash_block_size=self.hash_block_size,
-                mamba_block_size=block_size,
                 checkpoint_alignment=self.mamba_prefill_checkpoint_alignment,
             )
         )
@@ -665,11 +667,7 @@ class Scheduler(SchedulerInterface):
 
         next_block_boundary = (start // block_size + 1) * block_size
         tail_boundary = (
-            get_reusable_prefix_length(
-                request.num_prompt_tokens,
-                num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
-                alignment_tokens=self.hash_block_size,
-            )
+            prompt_checkpoint
             if self.mamba_partial_cache_hit and not use_internal_checkpoint
             else 0
         )
@@ -1785,13 +1783,20 @@ class Scheduler(SchedulerInterface):
         kv_cache_block_copies, cow_retained_blocks = (
             self.kv_cache_manager.take_kv_cache_block_copies()
         )
-        if kv_cache_block_copies:
-            # The copies run with this step's execution; the first non-empty
-            # step at or after it gets seq `sched_step_seq + 1` (0-token steps
-            # do not advance the seq), and its completion implies the copies
-            # have run.
-            self._free_cow_retained_blocks(cow_retained_blocks, self.sched_step_seq + 1)
+        mamba_prefill_checkpoints, checkpoint_retained_blocks = (
+            self.kv_cache_manager.take_mamba_prefill_checkpoints()
+        )
+        step_retained_blocks = cow_retained_blocks + checkpoint_retained_blocks
+        if step_retained_blocks:
+            # The copies and checkpoints run with this step's execution; the
+            # first non-empty step at or after it gets seq `sched_step_seq + 1`
+            # (0-token steps do not advance the seq), and its completion implies
+            # they have run.
+            self._free_cow_retained_blocks(
+                step_retained_blocks, self.sched_step_seq + 1
+            )
         pending_kv_cache_block_copies = kv_cache_block_copies or None
+        pending_mamba_prefill_checkpoints = mamba_prefill_checkpoints or None
 
         # Dynamic speculative decoding: compute optimal K
         num_spec_tokens_to_schedule = self.num_spec_tokens
@@ -1824,6 +1829,7 @@ class Scheduler(SchedulerInterface):
             has_sync_kv_loads=has_sync_kv_loads,
             has_pending_kv_transfers=bool(self._kv_transfer_req_ids),
             kv_cache_block_copies=pending_kv_cache_block_copies,
+            mamba_prefill_checkpoints=pending_mamba_prefill_checkpoints,
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,
@@ -2449,6 +2455,9 @@ class Scheduler(SchedulerInterface):
             perf_stats = self.perf_metrics.get_step_perf_stats_per_gpu(scheduler_output)
 
         outputs: dict[int, list[EngineCoreOutput]] = defaultdict(list)
+        # Per client: (output index, request index, num positions) of the
+        # outputs with sample logprobs, gathered into one batch per client.
+        logprob_rows: dict[int, list[tuple[int, int, int]]] = defaultdict(list)
         # Updates dropped on arrival precede outputs of any later update.
         self._emit_dropped_streaming_updates(outputs)
         spec_decoding_stats: SpecDecodingStats | None = None
@@ -2567,7 +2576,7 @@ class Scheduler(SchedulerInterface):
                 self._free_encoder_inputs(request)
 
             stopped = False
-            new_logprobs = None
+            num_logprob_positions = None
             new_sampling_mask = None
             new_token_ids = generated_token_ids
             pooler_output = pooler_outputs[req_index] if pooler_outputs else None
@@ -2662,7 +2671,7 @@ class Scheduler(SchedulerInterface):
                 and request.sampling_params.num_logprobs is not None
                 and logprobs
             ):
-                new_logprobs = logprobs.slice_request(req_index, len(new_token_ids))
+                num_logprob_positions = len(new_token_ids)
 
             finish_reason = None
             if stopped:
@@ -2706,13 +2715,17 @@ class Scheduler(SchedulerInterface):
             prompt_logprobs_tensors = prompt_logprobs_dict.get(req_id)
             prompt_token_id_logprobs = prompt_token_id_logprobs_dict.get(req_id)
             if should_emit_output:
+                client_outputs = outputs[request.client_index]
+                if num_logprob_positions is not None:
+                    logprob_rows[request.client_index].append(
+                        (len(client_outputs), req_index, num_logprob_positions)
+                    )
                 # Add EngineCoreOutput for this Request.
-                outputs[request.client_index].append(
+                client_outputs.append(
                     EngineCoreOutput(
                         request_id=req_id,
                         new_token_ids=new_token_ids,
                         finish_reason=finish_reason,
-                        new_logprobs=new_logprobs,
                         new_sampling_mask=new_sampling_mask,
                         new_prompt_logprobs_tensors=prompt_logprobs_tensors,
                         prompt_token_id_logprobs=prompt_token_id_logprobs,
@@ -2857,6 +2870,12 @@ class Scheduler(SchedulerInterface):
             client_index: EngineCoreOutputs(outputs=outs)
             for client_index, outs in outputs.items()
         }
+        for client_index, rows in logprob_rows.items():
+            assert logprobs is not None
+            client_eco = engine_core_outputs[client_index]
+            client_eco.packed_logprobs = logprobs.gather_requests(
+                rows, len(client_eco.outputs)
+            )
 
         finished_req_ids = self.finished_req_ids_dict
         if finished_req_ids:
@@ -3426,8 +3445,9 @@ class Scheduler(SchedulerInterface):
     def _free_cow_retained_blocks(
         self, blocks: list[KVCacheBlock], fence_seq: int
     ) -> None:
-        """Release CoW copy retentions, deferring their return to the block
-        pool while the step that runs the copy may still be in flight.
+        """Release step-retained blocks (CoW copies and detached prefill
+        checkpoints), deferring their return to the block pool while the step
+        that writes them may still be in flight.
         """
         if not self.defer_block_free or fence_seq <= self.processed_step_seq:
             self.kv_cache_manager.block_pool.free_blocks(blocks)
@@ -3786,6 +3806,7 @@ class Scheduler(SchedulerInterface):
             num_tokens_main_model=full_num_tokens,
             apply_admission_cap=True,
             prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
+            num_prompt_tokens=request.num_prompt_tokens,
         )
 
     def _set_kv_fetch_stage(self, request: Request, stage: str | None) -> None:
