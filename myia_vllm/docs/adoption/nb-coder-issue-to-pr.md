@@ -4,6 +4,12 @@
 (« lire et exécuter des cellules… et en sortir des issues (fait aujourd'hui), mais aussi **écrire et exécuter**
 des cellules… et en sortir des PRs »).
 
+> **Read as history.** The nb_coder harness no longer lives in this repository. The folder
+> `myia_vllm/scripts/adoption/nb_coder/` is a copy frozen at its 22/11 state
+> ([FROZEN.md](../../scripts/adoption/nb_coder/FROZEN.md)); the tree that serves is
+> `servers/sk-agent/harness/nb_coder/` in `jsboige/jsboige-mcp-servers`. The commands below
+> describe the groundwork as it stood then: do not run them from this repository.
+
 ---
 
 ## 1. What nbaudit does today (baseline, verified)
@@ -466,7 +472,8 @@ lancement (`detach-failed`), le lancement attaché d'avant est utilisé ; un lan
 60 s (`detach-timeout`) n'est jamais relancé et compte comme échec d'exécution.
 `--no-detach-drivers` rétablit le lancement attaché.
 
-**Commande** :
+**Commande** — à lancer depuis l'arbre qui sert (`jsboige-mcp-servers`), pas de ce dépôt : la
+copie d'ici est gelée à son état du 22/11 (voir `FROZEN.md` dans le dossier).
 
 ```powershell
 python myia_vllm/scripts/adoption/nb_coder/nb_coder_scheduler.py `
