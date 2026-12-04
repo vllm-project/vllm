@@ -204,7 +204,6 @@ class TestIsReasoningEndDerivedFromGrammar:
             ([_THINK_START_ID, 1, _TOOL_CALL_ID], True, True),
             # Still inside the block.
             ([_THINK_START_ID, 1], True, False),
-            ([_THINK_START_ID, 1], None, False),
             ([_THINK_END_ID, _THINK_START_ID, 1], True, False),
             # Uncommitted: a bare turn, an empty sequence. Thinking on starts
             # in REASONING, so reasoning is expected.
@@ -214,6 +213,7 @@ class TestIsReasoningEndDerivedFromGrammar:
             # a <think> the template left behind is inert, and a silent tail
             # is ended because no block is expected.
             ([_THINK_START_ID, 1], False, True),
+            ([_THINK_START_ID, 1], None, True),
             ([_THINK_END_ID, _THINK_START_ID, 1], False, True),
             ([_IM_END_ID, _IM_START_ID, 1], False, True),
             ([], False, True),
@@ -777,10 +777,11 @@ class TestThinkingDisabled:
         assert content == "The answer is 42."
         assert reasoning == ""
 
-    def test_thinking_disabled_non_streaming(self, mock_tokenizer):
+    @pytest.mark.parametrize("enable_thinking", [False, None])
+    def test_thinking_disabled_non_streaming(self, mock_tokenizer, enable_thinking):
         p = Qwen3Parser(
             mock_tokenizer,
-            chat_template_kwargs={"enable_thinking": False},
+            chat_template_kwargs={"enable_thinking": enable_thinking},
         )
         reasoning, content = p.extract_reasoning("The answer is 42.", None)
         assert reasoning is None

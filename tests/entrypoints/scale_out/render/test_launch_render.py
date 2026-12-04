@@ -14,16 +14,27 @@ from tests.utils import RemoteLaunchRenderServer
 from vllm.multimodal.utils import encode_video_url
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
+THINK_START_ID = 4
+THINK_END_ID = 5
 
 
 @pytest.fixture
 def local_chat_model(tmp_path):
-    vocab = {"[UNK]": 0, "<s>": 1, "</s>": 2, "rendered": 3}
+    vocab = {
+        "[UNK]": 0,
+        "<s>": 1,
+        "</s>": 2,
+        "rendered": 3,
+        "<think>": THINK_START_ID,
+        "</think>": THINK_END_ID,
+    }
     LlamaConfig(max_position_embeddings=32, vocab_size=len(vocab)).save_pretrained(
         tmp_path
     )
+    backend = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
+    backend.add_special_tokens(["<think>", "</think>"])
     tokenizer = TokenizersBackend(
-        tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="[UNK]")),
+        tokenizer_object=backend,
         unk_token="[UNK]",
         bos_token="<s>",
         eos_token="</s>",
@@ -109,6 +120,22 @@ def test_responses_render_preserves_explicit_custom_values(
 
     assert response.status_code == 200, response.text
     assert response.json()["token_ids"] == [3]
+
+
+def test_responses_render_deepseek_v4_distinguishes_null_from_omitted(local_chat_model):
+    with RemoteLaunchRenderServer(
+        local_chat_model, ["--tokenizer-mode", "deepseek_v4"]
+    ) as server:
+        url = server.url_for("v1/responses/render")
+        for kwargs, expected in (
+            ({}, THINK_START_ID),
+            ({"enable_thinking": None}, THINK_END_ID),
+        ):
+            response = httpx.post(
+                url, json={"input": "Hello", "chat_template_kwargs": kwargs}, timeout=10
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["token_ids"][-1] == expected
 
 
 @pytest.mark.parametrize(
