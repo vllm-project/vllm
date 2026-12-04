@@ -191,6 +191,11 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"boom")
             return
+        if kind == "echo-key":
+            self.send_response(401)
+            self.end_headers()
+            self.wfile.write(b"invalid api key: not-a-real-key")
+            return
         if kind == "garbage":
             body = b"not json"
         else:
@@ -198,11 +203,12 @@ class Handler(BaseHTTPRequestHandler):
                 "ok": ideal_answer(*self._contract(n)),
                 "wrong": "aucune valeur demandee ici",
                 "empty": "",
-            }[kind]
+            }[kind if kind != "usage-string" else "ok"]
             message = {"role": "assistant", "content": content}
             if kind == "empty":
                 message["reasoning_content"] = "je reflechis sans conclure"
-            body = json.dumps({"model": "served-as", "usage": {"completion_tokens": 7},
+            tokens = "7" if kind == "usage-string" else 7
+            body = json.dumps({"model": "served-as", "usage": {"completion_tokens": tokens},
                                "choices": [{"message": message}]}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -250,6 +256,26 @@ def test_ok_wrong_and_http_error_paths(server):
 def test_transport_failure_is_reported_not_raised():
     r = client("http://127.0.0.1:9").send(("classify", 0))
     assert r["stage"] == "transport" and not r["ok"] and r["wall"] >= 0
+
+
+def test_a_non_numeric_token_count_does_not_stop_the_report(server):
+    c = client(server)
+    scripted("ok", "extract", 3)
+    good = c.send(("extract", 3))
+    scripted("usage-string", "extract", 3)
+    r = c.send(("extract", 3))
+    assert r["stage"] == "ok" and r["completion_tokens"] is None
+    s = ob.summarize([good, r], 1.0)
+    assert s["tasks"] == 2 and s["completion_tokens_mean"] == 7.0
+
+
+def test_an_echoed_key_is_scrubbed_from_the_report(server):
+    c = client(server)
+    scripted("echo-key", "extract", 3)
+    r = c.send(("extract", 3))
+    assert r["stage"] == "http_401" and "<key>" in r["detail"]
+    assert "not-a-real-key" not in r["detail"]
+    assert "not-a-real-key" not in json.dumps(ob.summarize([r], 1.0))
 
 
 def test_every_failing_path_carries_a_reason(server):
