@@ -24,6 +24,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.inkling.amd.sconv_swa_attn import InklingConvState
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     canonicalize_singleton_dim_strides,
     kv_cache_dtype_str_to_dtype,
@@ -197,7 +198,11 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         )
 
         vllm_config = get_current_vllm_config()
-        supported = ("auto", "bfloat16")
+        # FP8 stores K and V unit-scale in the platform's E4M3 (e4m3fnuz on
+        # gfx942): K is L2-clipped to `qk_l2_clip_threshold` and V
+        # RMS-normalized per head, so both stay far inside its range, and the
+        # prologue's cache write saturates.
+        supported = ("auto", "bfloat16", "fp8", "fp8_e4m3")
         if vllm_config.cache_config.cache_dtype not in supported:
             raise ValueError(f"Inkling2 KV cache dtype must be one of {supported}")
         self.max_decode_query_len = max_decode_query_len(vllm_config)
@@ -258,9 +263,11 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         return [*projected.split(self.q_side_splits, dim=-1)[:4], k, v]
 
     def _split_kv_cache(self) -> tuple[torch.Tensor, torch.Tensor]:
-        key_cache, value_cache = self.kv_cache.transpose(1, 2).split(
-            self.head_dim, dim=-1
-        )
+        kv_cache = self.kv_cache
+        if kv_cache.dtype == torch.uint8:
+            # An FP8 cache is allocated as bytes (`kv_cache_dtype_str_to_dtype`).
+            kv_cache = kv_cache.view(current_platform.fp8_dtype())
+        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_dim, dim=-1)
         return (
             canonicalize_singleton_dim_strides(key_cache),
             canonicalize_singleton_dim_strides(value_cache),
