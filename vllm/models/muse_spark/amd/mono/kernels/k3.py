@@ -1528,6 +1528,11 @@ def build(key: Build):
                 )
         return ops
 
+    def py_slot(part, tile, tt, rr):
+        """K part `part`'s partial of (tile, row rr, token tt) in the py region
+        (token-major)."""
+        return (part * NTL + tile) * 16 * S + tt * 16 + rr
+
     @traced
     def post_proj(
         w_pp_ops, scratch, peer, pl, tag, health, tid, bid, lane, wave, rank, ml, red
@@ -1585,8 +1590,9 @@ def build(key: Build):
         gpu.barrier()
         if tid < TPC * 8 * S:
             i = tid // (8 * S)
-            rp = (tid // S) % 8
-            tt = tid % S
+            # 8 lanes = one token's 64 contiguous y bytes: the push to every rank coalesces
+            rp = tid % 8
+            tt = (tid // 8) % S
             v = []
             for h2 in range_constexpr(2):
                 rr = 2 * rp + h2
@@ -1603,7 +1609,7 @@ def build(key: Build):
                     mb_put(
                         tag,
                         scratch + fx.Int64(lay["py"][0]),
-                        ((kh - 1) * NTL * 16 + tile * 16 + 2 * rp + h2) * S + tt,
+                        py_slot(kh - 1, tile, tt, 2 * rp + h2),
                         v[h2],
                     )
             else:
@@ -1613,7 +1619,7 @@ def build(key: Build):
                     [
                         (
                             scratch + fx.Int64(lay["py"][0]),
-                            ((q - 1) * NTL * 16 + tile * 16 + 2 * rp + h2) * S + tt,
+                            py_slot(q - 1, tile, tt, 2 * rp + h2),
                             1,
                         )
                         for q in range(1, KSP)
