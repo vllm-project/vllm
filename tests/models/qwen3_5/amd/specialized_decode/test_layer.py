@@ -49,16 +49,16 @@ STAGE_TOL = 1e-2
 MX_INPUT_TOL = 2e-2
 
 
-def _on_8_gfx950() -> bool:
+def _on_8_cdna4() -> bool:
     if not current_platform.is_rocm() or torch.accelerator.device_count() < TP:
         return False
-    from vllm.platforms.rocm import on_gfx950
+    from vllm.platforms.rocm import get_cdna_version
 
-    return on_gfx950()
+    return get_cdna_version() == 4
 
 
 pytestmark = pytest.mark.skipif(
-    not _on_8_gfx950(), reason="the wide kernels run TP8 on 8 gfx950 (MI355X)"
+    not _on_8_cdna4(), reason="the wide kernels run TP8 on 8 gfx950 (MI355X)"
 )
 
 

@@ -43,12 +43,12 @@ STAGE_TOL = 1e-2
 RESIDUAL_ADD_TOL = 1e-6
 
 
-def _gfx950(n: int) -> bool:
+def _cdna4(n: int) -> bool:
     if not current_platform.is_rocm() or torch.accelerator.device_count() < n:
         return False
-    from vllm.platforms.rocm import on_gfx950
+    from vllm.platforms.rocm import get_cdna_version
 
-    return on_gfx950()
+    return get_cdna_version() == 4
 
 
 def rel(a, b):
@@ -420,7 +420,7 @@ def _worker(rank, S, variant, port, out_q):
     mpeers.close()
 
 
-@pytest.mark.skipif(not _gfx950(TP), reason="layer_block runs TP8 on 8 gfx950")
+@pytest.mark.skipif(not _cdna4(TP), reason="layer_block runs TP8 on 8 gfx950")
 @pytest.mark.parametrize("variant", VARIANTS)
 @pytest.mark.parametrize("rows", WIDTHS)
 def test_split_layers_tp8(rows, variant):

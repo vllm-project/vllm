@@ -172,13 +172,10 @@ def text_shapes(text) -> tuple:
 
 def platform_reasons() -> list[str]:
     from vllm.platforms import current_platform
+    from vllm.platforms.rocm import get_cdna_version
 
-    if not current_platform.is_rocm():
-        return ["this platform (ROCm only)"]
-    from vllm.platforms.rocm import on_gfx950
-
-    if not on_gfx950():
-        return ["this GPU (gfx950 / MI355X only)"]
+    if get_cdna_version() != 4:
+        return ["this GPU (CDNA4 / MI355X only)"]
     import torch
 
     cus = current_platform.num_compute_units(torch.accelerator.current_device_index())
