@@ -322,6 +322,31 @@ def _build_prompt(
     return tokens, mm_features, torch.tensor(expected).T, pos
 
 
+def test_mrope_positions_across_partial_grid():
+    # Pruning puts nine retained video tokens into the first frame: one
+    # full 2x3 grid followed by the first row of the next grid.
+    tokens, features, _, next_pos = _build_prompt(
+        ["image", "video", "image"], (3, 2, 3), 1, num_retained=9
+    )
+    positions, delta = Qwen3VLForConditionalGeneration._get_mrope_input_positions(
+        tokens, features, DummyConfig()
+    )
+    start = tokens.index(VIDEO_TOKEN_ID)
+    base = positions[0, start - 1] + 1
+    expected = (
+        torch.tensor(
+            [
+                [0, 0, 0, 0, 0, 0, 3, 3, 3],
+                [0, 0, 0, 1, 1, 1, 3, 3, 3],
+                [0, 1, 2, 0, 1, 2, 3, 4, 5],
+            ]
+        )
+        + base
+    )
+    torch.testing.assert_close(positions[:, start : start + 9], expected)
+    assert len(tokens) + delta == next_pos
+
+
 def _num_retained(
     pruning: tuple[str, float] | None, grid_thw: tuple[int, int, int], merge: int
 ) -> int | None:

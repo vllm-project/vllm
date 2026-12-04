@@ -2657,7 +2657,7 @@ class Qwen3VLForConditionalGeneration(
         mm_features: list[MultiModalFeatureSpec],
         config: Qwen3VLConfig,
     ):
-        llm_pos_ids_list: list[np.ndarray] = []
+        positions = np.empty((3, len(input_tokens)), dtype=np.int64)
         st = 0
         st_idx = 0
         for (
@@ -2674,9 +2674,7 @@ class Qwen3VLForConditionalGeneration(
             spatial_merge_size=config.vision_config.spatial_merge_size,
         ):
             text_len = offset - st
-            llm_pos_ids_list.append(
-                np.broadcast_to(np.arange(text_len), (3, text_len)) + st_idx
-            )
+            positions[:, st:offset] = np.arange(st_idx, st_idx + text_len)
             st_idx += text_len
 
             # With video pruning, the retained tokens of all frames are lumped
@@ -2686,26 +2684,32 @@ class Qwen3VLForConditionalGeneration(
             # pruning: the positions after the video are used as computed here
             # when the video is a prefix cache hit.
             grid_extent = max(llm_grid_h, llm_grid_w)
-            num_grids, remainder = divmod(actual_num_tokens, llm_grid_h * llm_grid_w)
-            if actual_num_tokens > 0:
-                grid_indices = np.indices((1, llm_grid_h, llm_grid_w)).reshape(3, -1)
-                for i in range(num_grids):
-                    llm_pos_ids_list.append(grid_indices + st_idx + i * grid_extent)
-                if remainder > 0:
-                    llm_pos_ids_list.append(
-                        grid_indices[:, :remainder] + st_idx + num_grids * grid_extent
-                    )
+            grid_size = llm_grid_h * llm_grid_w
+            num_grids, remainder = divmod(actual_num_tokens, grid_size)
+            for i in range(num_grids):
+                start = offset + i * grid_size
+                base = st_idx + i * grid_extent
+                grid = positions[:, start : start + grid_size].reshape(
+                    3, llm_grid_h, llm_grid_w
+                )
+                grid[0] = base
+                grid[1] = np.arange(base, base + llm_grid_h)[:, None]
+                grid[2] = np.arange(base, base + llm_grid_w)
+            if remainder:
+                start = offset + num_grids * grid_size
+                base = st_idx + num_grids * grid_extent
+                tail = positions[:, start : start + remainder]
+                rows, cols = np.divmod(np.arange(remainder), llm_grid_w)
+                tail[0] = base
+                tail[1] = base + rows
+                tail[2] = base + cols
             st_idx += grid_extent
             st = offset + actual_num_tokens
 
         text_len = len(input_tokens) - st
-        llm_pos_ids_list.append(
-            np.broadcast_to(np.arange(text_len), (3, text_len)) + st_idx
-        )
-
-        llm_positions = np.concatenate(llm_pos_ids_list, axis=1).reshape(3, -1)
-        mrope_position_delta = (llm_positions.max() + 1 - len(input_tokens)).item()
-        return torch.from_numpy(llm_positions), mrope_position_delta
+        positions[:, st:] = np.arange(st_idx, st_idx + text_len)
+        mrope_position_delta = (positions.max() + 1 - len(input_tokens)).item()
+        return torch.from_numpy(positions), mrope_position_delta
 
     def recompute_mrope_positions(
         self,
