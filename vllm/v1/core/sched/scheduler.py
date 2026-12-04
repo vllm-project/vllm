@@ -1514,6 +1514,15 @@ class Scheduler(SchedulerInterface):
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
                 num_tokens_past_hit = max(num_new_tokens - num_replay_tokens, 0)
+                # A connector hit may keep blocks already resident in the
+                # local prefix cache inside its external range.
+                external_computed_blocks = (
+                    self.connector.get_external_computed_blocks(
+                        request, num_external_computed_tokens
+                    )
+                    if self.connector is not None and num_external_computed_tokens
+                    else None
+                )
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     num_tokens_past_hit,
@@ -1531,6 +1540,7 @@ class Scheduler(SchedulerInterface):
                     full_sequence_must_fit=self.scheduler_reserve_full_isl,
                     reserved_blocks=reserved_blocks,
                     has_scheduled_reqs=bool(self.running),
+                    external_computed_blocks=external_computed_blocks,
                 )
 
                 if new_blocks is None:

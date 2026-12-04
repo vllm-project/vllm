@@ -6,7 +6,7 @@ import contextlib
 from collections.abc import Iterable
 from dataclasses import dataclass, field, fields, replace
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import (
@@ -21,12 +21,17 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import (
+    HybridKVCacheCoordinator,
     KVCacheCoordinator,
+    UnitaryKVCacheCoordinator,
     get_kv_cache_coordinator,
 )
 from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
     BlockHashWithGroupId,
     ExternalBlockHash,
+    ExternalComputedBlocks,
+    KVCacheBlock,
     get_block_hash,
     get_group_id,
     is_mamba_group,
@@ -40,10 +45,12 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     FullAttentionManager,
+    MambaManager,
     SlidingWindowManager,
     get_kv_cache_kind,
 )
 from vllm.v1.kv_cache_interface import get_reusable_prefix_length
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.simple_kv_offload.metadata import (
     SimpleCPUOffloadMetadata,
@@ -58,7 +65,7 @@ from vllm.v1.simple_kv_offload.sizing import gpu_total_bytes, num_offload_blocks
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-    from vllm.v1.core.kv_cache_utils import BlockHashList, KVCacheBlock
+    from vllm.v1.core.kv_cache_utils import BlockHashList
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
@@ -109,6 +116,73 @@ class StoreRequestState:
     finished: bool = False
 
 
+class _JointGroupKind(Enum):
+    """How a prefix-cacheable group takes part in a joint GPU+CPU hit."""
+
+    # Every block of the prefix is needed (full attention).
+    ATTENTION = "attention"
+    # Only the state block at the hit boundary is needed (Mamba / GDN).
+    RECURRENT = "recurrent"
+
+
+@dataclass(slots=True)
+class JointHitPlan:
+    """A prefix hit over the union of the GPU and CPU prefix caches.
+
+    Found by `get_num_new_matched_tokens()` and consumed by
+    `update_state_after_alloc()`. In between, every selected block is pinned:
+    `gpu_pins` hold the GPU blocks the request adopts, `cpu_pins` the CPU
+    blocks it loads.
+
+    The hit covers `[num_local_tokens, num_local_tokens + num_external_tokens)`
+    beyond the scheduler's local prefix. Per group and block position of that
+    range, `external_blocks` holds the plan the KV cache manager allocates
+    from (see `ExternalComputedBlocks`) and `cpu_sources` the CPU block a new
+    destination is loaded from (None elsewhere). Groups outside the plan
+    (e.g. scratch groups) hold None in both.
+    """
+
+    num_local_tokens: int
+    num_external_tokens: int
+    external_blocks: ExternalComputedBlocks
+    cpu_sources: tuple[list[KVCacheBlock | None] | None, ...]
+    gpu_pins: list[KVCacheBlock]
+    cpu_pins: list[KVCacheBlock]
+
+
+class _JointPoolView:
+    """Read-only view over the GPU and CPU prefix caches, GPU first.
+
+    Passed to the coordinator's `find_longest_cache_hit()` as its block pool,
+    so the hit is resolved with each group's own lookup rules over the union
+    of both tiers. Each group of a lookup picks its block independently: the
+    GPU copy when one is cached, otherwise the CPU copy.
+    """
+
+    def __init__(self, gpu_pool: BlockPool, cpu_pool: BlockPool):
+        assert gpu_pool.hash_block_size == cpu_pool.hash_block_size
+        self.gpu_pool = gpu_pool
+        self.cpu_pool = cpu_pool
+        self.null_block = gpu_pool.null_block
+        self.hash_block_size = gpu_pool.hash_block_size
+
+    def get_cached_block(
+        self, block_hash: BlockHash, kv_cache_group_ids: list[int]
+    ) -> list[KVCacheBlock] | None:
+        gpu_cache = self.gpu_pool.cached_block_hash_to_block
+        cpu_cache = self.cpu_pool.cached_block_hash_to_block
+        cached_blocks = []
+        for group_id in kv_cache_group_ids:
+            key = make_block_hash_with_group_id(block_hash, group_id)
+            block = gpu_cache.get_one_block(key)
+            if block is None:
+                block = cpu_cache.get_one_block(key)
+                if block is None:
+                    return None
+            cached_blocks.append(block)
+        return cached_blocks
+
+
 class _StoreAdmission(Enum):
     READY = auto()
     NULL_BLOCK = auto()
@@ -154,6 +228,7 @@ class SimpleCPUOffloadScheduler:
         disk_capacity_bytes: int = 0,
         use_page_cache: bool = False,
         num_cpu_blocks: int | None = None,
+        joint_lookup: bool = True,
     ):
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
@@ -244,6 +319,23 @@ class SimpleCPUOffloadScheduler:
         # Eager mode: local prefix length from get_num_new_matched_tokens(),
         # whose CPU copy update_state_after_alloc() refreshes.
         self._pending_local_hits: dict[str, int] = {}
+        # Joint GPU+CPU lookup: group policies (None when the path is off),
+        # pending plans awaiting update_state_after_alloc(), and the
+        # per-source token split of accepted hits for the hit-source metrics.
+        self._joint_group_kinds: dict[int, _JointGroupKind] | None = (
+            self._joint_lookup_group_kinds(vllm_config, lazy_offload)
+            if joint_lookup
+            else None
+        )
+        self._pending_joint_hits: dict[str, JointHitPlan] = {}
+        self._joint_hit_sources: dict[str, dict[CacheHitSource, int]] = {}
+        # Blocks of accepted joint hits by (source tier, group kind), drained
+        # by get_stats().
+        self._interval_joint_hit_blocks: dict[tuple[str, str], int] = {}
+        logger.info(
+            "SimpleCPUOffloadScheduler: joint GPU+CPU prefix lookup %s",
+            "enabled" if self._joint_group_kinds is not None else "disabled",
+        )
 
         # Store metadata
         self._lazy_mode = lazy_offload
@@ -356,6 +448,171 @@ class SimpleCPUOffloadScheduler:
         Called by Scheduler after kv_cache_manager is ready."""
         self._gpu_block_pool = gpu_block_pool
 
+    def _joint_lookup_group_kinds(
+        self, vllm_config: VllmConfig, lazy_offload: bool
+    ) -> dict[int, _JointGroupKind] | None:
+        """Per-group policies of the joint GPU+CPU lookup, or None if the
+        layout keeps the GPU-prefix + CPU-suffix lookup.
+
+        The joint path places loads anywhere in the hit, so it needs groups
+        whose blocks are addressed by position at whole scheduler blocks:
+        full attention (every block of the prefix) and prefix-caching Mamba
+        (one state block at the boundary). Scratch groups that hold no prefix
+        (e.g. a ring buffer) keep their own allocation. Eager mode keeps its
+        inclusive CPU copy and the existing lookup.
+        """
+        coordinator = self.cpu_coordinator
+        if (
+            not lazy_offload
+            or self.cp_world_size != 1
+            or vllm_config.parallel_config.prefill_context_parallel_size != 1
+            or vllm_config.aux_output_config.enabled
+            or coordinator.enable_partial_hash_hits
+            or not isinstance(
+                coordinator, (HybridKVCacheCoordinator, UnitaryKVCacheCoordinator)
+            )
+        ):
+            return None
+        kinds: dict[int, _JointGroupKind] = {}
+        for group_id in self.prefix_cacheable_group_ids:
+            group = self.cpu_kv_cache_config.kv_cache_groups[group_id]
+            # Exact classes: subclasses (sink, R-SWA, sparse sources) change
+            # which blocks a hit needs.
+            if group.manager_cls is FullAttentionManager:
+                kinds[group_id] = _JointGroupKind.ATTENTION
+            elif group.manager_cls is MambaManager and getattr(
+                group.manager_config.params, "enable_prefix_caching", False
+            ):
+                kinds[group_id] = _JointGroupKind.RECURRENT
+            else:
+                return None
+        if self.fa_gidx not in kinds:
+            return None
+        return kinds
+
+    def _joint_lookup(
+        self, request: "Request", num_computed_tokens: int
+    ) -> tuple[int, bool]:
+        """Find the longest prefix hit over the union of GPU and CPU caches.
+
+        The coordinator resolves the hit with each group's own rules over a
+        GPU-first view of both prefix caches: full attention needs every
+        block of the prefix from either tier, each recurrent group only its
+        state at the boundary, and the hit falls back to an earlier boundary
+        when a later state is missing. Positions below `num_computed_tokens`
+        are the scheduler's local hit. Beyond it, GPU copies are adopted in
+        place and only CPU-only blocks are loaded into new GPU blocks; the
+        hit is reported only if it loads at least one block.
+        """
+        gpu_pool = self._gpu_block_pool
+        assert gpu_pool is not None and self._joint_group_kinds is not None
+        # Must recompute at least the last token, matching
+        # kv_cache_manager.get_computed_blocks().
+        max_hit_len = request.num_tokens - 1
+        if max_hit_len <= num_computed_tokens:
+            return 0, False
+        hit_blocks, hit_length, _ = self.cpu_coordinator.find_longest_cache_hit(
+            request.block_hashes,
+            max_hit_len,
+            request.num_tokens,
+            # Duck-typed: the lookup only reads the members the view defines.
+            block_pool=cast(BlockPool, _JointPoolView(gpu_pool, self.cpu_block_pool)),
+        )
+        if hit_length <= num_computed_tokens:
+            return 0, False
+        assert hit_length % self.block_size == 0
+
+        num_groups = len(self.cpu_kv_cache_config.kv_cache_groups)
+        external_blocks: list[list[KVCacheBlock | None] | None] = [None] * num_groups
+        cpu_sources: list[list[KVCacheBlock | None] | None] = [None] * num_groups
+        gpu_pins: list[KVCacheBlock] = []
+        cpu_pins: list[KVCacheBlock] = []
+        gpu_blocks = gpu_pool.blocks
+        for group_id in self._joint_group_kinds:
+            group_block_size = self.group_block_sizes[group_id]
+            start = num_computed_tokens // group_block_size
+            end = hit_length // group_block_size
+            group_hit = hit_blocks[group_id]
+            assert len(group_hit) == end, (group_id, len(group_hit), end)
+            planned: list[KVCacheBlock | None] = []
+            sources: list[KVCacheBlock | None] = []
+            for block in group_hit[start:end]:
+                if block.is_null:
+                    planned.append(gpu_pool.null_block)
+                    sources.append(None)
+                elif (
+                    # Tier by identity; CPU block ids can exceed the GPU pool.
+                    block.block_id < len(gpu_blocks)
+                    and gpu_blocks[block.block_id] is block
+                ):
+                    # Prefer the GPU copy: adopt it where it is.
+                    planned.append(block)
+                    sources.append(None)
+                    gpu_pins.append(block)
+                else:
+                    planned.append(None)
+                    sources.append(block)
+                    cpu_pins.append(block)
+            external_blocks[group_id] = planned
+            cpu_sources[group_id] = sources
+        if not cpu_pins:
+            # Every block is already on the GPU: nothing to load. The local
+            # lookup resolves such hits itself.
+            return 0, False
+
+        # Pin both tiers until update_state_after_alloc() hands the GPU blocks
+        # to the request and the CPU blocks to the load.
+        gpu_pool.touch(gpu_pins)
+        self.cpu_block_pool.touch(cpu_pins)
+        num_external_tokens = hit_length - num_computed_tokens
+        self._pending_joint_hits[request.request_id] = JointHitPlan(
+            num_local_tokens=num_computed_tokens,
+            num_external_tokens=num_external_tokens,
+            external_blocks=tuple(external_blocks),
+            cpu_sources=tuple(cpu_sources),
+            gpu_pins=gpu_pins,
+            cpu_pins=cpu_pins,
+        )
+        return num_external_tokens, True
+
+    def _free_joint_hit(self, plan: JointHitPlan) -> None:
+        """Release the pins a joint hit took in get_num_new_matched_tokens()."""
+        if plan.cpu_pins:
+            self.cpu_block_pool.free_blocks(reversed(plan.cpu_pins))  # tail first
+        if plan.gpu_pins:
+            assert self._gpu_block_pool is not None
+            self._gpu_block_pool.free_blocks(reversed(plan.gpu_pins))
+
+    def get_external_computed_blocks(
+        self, request: "Request", num_external_tokens: int
+    ) -> ExternalComputedBlocks | None:
+        """The joint hit's plan for the KV cache manager's allocation."""
+        plan = self._pending_joint_hits.get(request.request_id)
+        if plan is None:
+            return None
+        # A joint hit is all-or-nothing: its recurrent states exist only at
+        # its boundary. The capability check excludes the scheduler paths
+        # that shorten an external hit (bounded replay, aux output caps).
+        if num_external_tokens != plan.num_external_tokens:
+            raise RuntimeError(
+                f"Joint GPU+CPU hit of request {request.request_id} was "
+                f"shortened from {plan.num_external_tokens} to "
+                f"{num_external_tokens} external tokens"
+            )
+        return plan.external_blocks
+
+    def get_external_cache_hit_sources(
+        self, request: "Request", num_external_tokens: int
+    ) -> dict[CacheHitSource, int] | None:
+        """Per-tier split of a joint hit's external tokens, or None when the
+        hit was not joint (all external tokens come from the offload tier)."""
+        if not self._joint_hit_sources:
+            return None
+        sources = self._joint_hit_sources.pop(request.request_id, None)
+        if sources is None or sum(sources.values()) != num_external_tokens:
+            return None
+        return sources
+
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int | None, bool]:
@@ -366,7 +623,10 @@ class SimpleCPUOffloadScheduler:
         # is dropped first.
         if stale := self._pending_cpu_hits.pop(request.request_id, None):
             self._free_pending_cpu_hit(stale)
+        if stale_joint := self._pending_joint_hits.pop(request.request_id, None):
+            self._free_joint_hit(stale_joint)
         self._pending_local_hits.pop(request.request_id, None)
+        self._joint_hit_sources.pop(request.request_id, None)
 
         if request.skip_reading_external_kv:
             return 0, False
@@ -389,6 +649,9 @@ class SimpleCPUOffloadScheduler:
                 self.block_size,
             )
             return 0, False
+
+        if self._joint_group_kinds is not None:
+            return self._joint_lookup(request, num_computed_tokens)
 
         # Suffix-relative chunk boundaries must match absolute token positions.
         for group_id in self.prefix_cacheable_group_ids:
@@ -435,8 +698,9 @@ class SimpleCPUOffloadScheduler:
             return hit_length, True
         return 0, False
 
-    # TODO(yifan): this API now only matches the suffix part of the prefix cache. A more
-    # general API should scan blocks in both GPU and CPU block pool in a single pass.
+    # Lazy mode with a supported layout resolves hits over both GPU and CPU
+    # caches in a single pass (`_joint_lookup`); the path below still matches
+    # only a CPU suffix after the local GPU prefix (eager mode, fallbacks).
     def update_state_after_alloc(
         self,
         request: "Request",
@@ -461,6 +725,11 @@ class SimpleCPUOffloadScheduler:
             # Eager CPU is inclusive: a GPU prefix hit also uses the CPU copy,
             # but eager stores skip it, so move it to the MRU end here.
             self._requeue_cpu_prefix(request, num_local_tokens)
+
+        joint = self._pending_joint_hits.pop(req_id, None)
+        if joint is not None:
+            self._start_joint_load(request, blocks, num_external_tokens, joint)
+            return
 
         # Pop the CPU hit cached by get_num_new_matched_tokens(). The
         # found blocks were pinned there to survive LRU eviction in the window
@@ -553,6 +822,100 @@ class SimpleCPUOffloadScheduler:
         assert self._reqs_to_load.get(req_id) is None
         self._reqs_to_load[req_id] = LoadRequestState(
             request=request, transfer_meta=TransferMeta(gpu_block_ids, cpu_block_ids)
+        )
+
+    def _start_joint_load(
+        self,
+        request: "Request",
+        blocks: "KVCacheBlocks",
+        num_external_tokens: int,
+        plan: JointHitPlan,
+    ) -> None:
+        """Turn an allocated joint hit into a CPU->GPU load.
+
+        The KV cache manager placed the plan: adopted GPU blocks at their
+        positions, new blocks where a CPU block is loaded. The load is tracked
+        like any other: the request waits for it, and its blocks are cached
+        only after it completes.
+        """
+        req_id = request.request_id
+        if num_external_tokens == 0:
+            # The scheduler dropped the external hit (e.g. after a failed
+            # allocation the request is looked up again).
+            self._free_joint_hit(plan)
+            return
+        if num_external_tokens != plan.num_external_tokens:
+            self._free_joint_hit(plan)
+            raise RuntimeError(
+                f"Joint GPU+CPU hit of request {req_id} was allocated for "
+                f"{num_external_tokens} instead of "
+                f"{plan.num_external_tokens} external tokens"
+            )
+        gpu_pool = self._gpu_block_pool
+        assert gpu_pool is not None and self._joint_group_kinds is not None
+        block_ids_by_group = blocks.get_block_ids()
+        gpu_block_ids: list[int] = []
+        cpu_block_ids: list[int] = []
+        num_blocks: dict[tuple[str, str], int] = {}
+        for group_id, kind in self._joint_group_kinds.items():
+            planned = plan.external_blocks[group_id]
+            sources = plan.cpu_sources[group_id]
+            assert planned is not None and sources is not None
+            start = plan.num_local_tokens // self.group_block_sizes[group_id]
+            group_ids = block_ids_by_group[group_id]
+            assert len(group_ids) >= start + len(planned)
+            for i, (block, source) in enumerate(zip(planned, sources)):
+                gpu_block_id = group_ids[start + i]
+                if source is not None:
+                    destination = gpu_pool.blocks[gpu_block_id]
+                    # A new, unpublished block owned only by this request.
+                    assert (
+                        not destination.is_null
+                        and destination.block_hash is None
+                        and destination.ref_cnt == 1
+                    ), destination
+                    gpu_block_ids.append(gpu_block_id)
+                    cpu_block_ids.append(source.block_id)
+                    tier = "cpu"
+                elif block is not None and not block.is_null:
+                    # The adopted GPU hit must not have been replaced.
+                    assert gpu_block_id == block.block_id, (gpu_block_id, block)
+                    tier = "gpu"
+                else:
+                    continue
+                key = (tier, kind.value)
+                num_blocks[key] = num_blocks.get(key, 0) + 1
+
+        # Touch the load's CPU sources and GPU destinations for the transfer,
+        # then drop the lookup pins: the request now holds its GPU blocks.
+        self.cpu_block_pool.touch(
+            [self.cpu_block_pool.blocks[bid] for bid in cpu_block_ids]
+        )
+        gpu_pool.touch([gpu_pool.blocks[bid] for bid in gpu_block_ids])
+        self._free_joint_hit(plan)
+
+        for key, count in num_blocks.items():
+            self._interval_joint_hit_blocks[key] = (
+                self._interval_joint_hit_blocks.get(key, 0) + count
+            )
+        # Token split by where the full-attention KV comes from.
+        fa_block_size = self.group_block_sizes[self.fa_gidx]
+        fa_sources = plan.cpu_sources[self.fa_gidx]
+        assert fa_sources is not None
+        num_host_tokens = sum(src is not None for src in fa_sources) * fa_block_size
+        self._joint_hit_sources[req_id] = {
+            source: count
+            for source, count in (
+                (CacheHitSource.DEVICE, num_external_tokens - num_host_tokens),
+                (CacheHitSource.HOST, num_host_tokens),
+            )
+            if count
+        }
+
+        assert self._reqs_to_load.get(req_id) is None
+        self._reqs_to_load[req_id] = LoadRequestState(
+            request=request,
+            transfer_meta=TransferMeta(gpu_block_ids, cpu_block_ids),
         )
 
     def build_connector_meta(
@@ -1048,6 +1411,9 @@ class SimpleCPUOffloadScheduler:
                 self._interval_load_blocks_completed,
             )
             self._interval_load_blocks_completed = 0
+        for (tier, kind), count in self._interval_joint_hit_blocks.items():
+            stats.increase_counter(MetricName.JOINT_HIT_BLOCKS, count, (tier, kind))
+        self._interval_joint_hit_blocks.clear()
 
         stats.set_gauge(
             MetricName.USED_BLOCKS,
@@ -1269,7 +1635,10 @@ class SimpleCPUOffloadScheduler:
         pending = self._pending_cpu_hits.pop(req_id, None)
         if pending is not None:
             self._free_pending_cpu_hit(pending)
+        if (joint := self._pending_joint_hits.pop(req_id, None)) is not None:
+            self._free_joint_hit(joint)
         self._pending_local_hits.pop(req_id, None)
+        self._joint_hit_sources.pop(req_id, None)
 
         # Handle load: defer cleanup if load is in-flight
         load_state = self._reqs_to_load.get(req_id)
@@ -1513,6 +1882,10 @@ class SimpleCPUOffloadScheduler:
         for pending in self._pending_cpu_hits.values():
             self._free_pending_cpu_hit(pending)
         self._pending_cpu_hits.clear()
+        for joint in self._pending_joint_hits.values():
+            self._free_joint_hit(joint)
+        self._pending_joint_hits.clear()
+        self._joint_hit_sources.clear()
         self._pending_local_hits.clear()
 
         self._abandoned_store_event_to_blocks.update(self._store_event_to_blocks)

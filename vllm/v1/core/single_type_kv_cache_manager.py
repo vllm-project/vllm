@@ -489,6 +489,52 @@ class SingleTypeKVCacheManager(ABC):
         if self._record_new_block_ids and record_for_zeroing:
             self.new_block_ids.extend(b.block_id for b in allocated_blocks)
 
+    def adopt_external_computed_blocks(
+        self,
+        request_id: str,
+        num_local_computed_tokens: int,
+        external_blocks: Sequence[KVCacheBlock | None],
+        record_for_zeroing: bool = True,
+    ) -> None:
+        """Place a KV connector's planned blocks for the external range.
+
+        `external_blocks` has one entry per block position after the local
+        prefix: a resident block (already touched by the coordinator), the
+        null block, or None for a new block the connector's load fills. Used
+        instead of `allocate_external_computed_blocks` when the connector's hit
+        reuses blocks already in the device pool, so they are neither
+        reallocated nor reloaded. Like that method, it must run only after
+        every group's hit blocks were touched (issue #33775).
+
+        Args:
+            request_id: The request ID.
+            num_local_computed_tokens: The number of local computed tokens.
+            external_blocks: The planned blocks of the external range.
+            record_for_zeroing: Whether the new blocks need zeroing.
+
+        """
+        req_blocks = self.req_to_blocks[request_id]
+        assert num_local_computed_tokens % self.block_size == 0
+        # `add_local_computed_blocks` already padded the positions this group
+        # skips (e.g. Mamba keeps only the boundary state) with null blocks.
+        num_padded = len(req_blocks) - num_local_computed_tokens // self.block_size
+        assert 0 <= num_padded <= len(external_blocks)
+        assert all(
+            blk is not None and blk.is_null for blk in external_blocks[:num_padded]
+        ), "a skipped position cannot hold a planned block"
+        external_blocks = external_blocks[num_padded:]
+        num_new = sum(blk is None for blk in external_blocks)
+        new_blocks = iter(self.block_pool.get_new_blocks(num_new))
+        for blk in external_blocks:
+            req_blocks.append(next(new_blocks) if blk is None else blk)
+        if num_new and self._record_new_block_ids and record_for_zeroing:
+            start = len(req_blocks) - len(external_blocks)
+            self.new_block_ids.extend(
+                req_blocks[start + i].block_id
+                for i, blk in enumerate(external_blocks)
+                if blk is None
+            )
+
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int
     ) -> list[KVCacheBlock]:

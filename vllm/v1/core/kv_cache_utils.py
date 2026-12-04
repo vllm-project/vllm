@@ -245,6 +245,16 @@ class KVCacheBlockCopy(NamedTuple):
     dst_block_id: int
 
 
+# A KV connector's plan for the external range of a hit, one entry per KV
+# cache group. A group's list has one entry per block position of the range
+# `[num_local_computed_tokens, num_local_computed_tokens + num_external_tokens)`:
+# a block already resident in the device pool that the request adopts, the
+# null block for a position the group leaves unbacked, or None for a new block
+# that the connector fills. A group entry of None keeps the default allocation
+# of the whole range for that group.
+ExternalComputedBlocks = tuple[list[KVCacheBlock | None] | None, ...]
+
+
 class FreeKVCacheBlockQueue:
     """This class organizes a list of KVCacheBlock objects to a doubly linked
     list of free blocks. We implement this class instead of using Python

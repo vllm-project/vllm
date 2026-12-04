@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backend import AttentionMetadata
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_utils import ExternalComputedBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
@@ -117,6 +118,9 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError("num_cpu_blocks must be a positive integer")
 
         lazy_offload = bool(extra_config.get("lazy_offload", False))
+        # Lazy mode resolves hits over the union of the GPU and CPU prefix
+        # caches; False keeps the GPU prefix + CPU suffix lookup.
+        joint_lookup = bool(extra_config.get("joint_lookup", True))
 
         kv_offload_backend = str(extra_config.get("kv_offload_backend", "cpu"))
         if kv_offload_backend not in VALID_KV_OFFLOAD_BACKENDS:
@@ -206,6 +210,7 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 disk_capacity_bytes=disk_capacity_bytes if disk_mode else 0,
                 use_page_cache=use_page_cache if disk_mode else False,
                 num_cpu_blocks=num_cpu_blocks,
+                joint_lookup=joint_lookup,
             )
         elif role == KVConnectorRole.WORKER:
             self.worker_handler = SimpleCPUOffloadWorker(
@@ -299,6 +304,26 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 request, num_computed_tokens
             )
         return 0, False
+
+    def get_external_computed_blocks(
+        self, request: "Request", num_external_tokens: int
+    ) -> "ExternalComputedBlocks | None":
+        if self.scheduler_manager is not None:
+            return self.scheduler_manager.get_external_computed_blocks(
+                request, num_external_tokens
+            )
+        return None
+
+    def get_external_cache_hit_sources(
+        self, request: "Request", num_external_tokens: int
+    ) -> dict[CacheHitSource, int]:
+        if self.scheduler_manager is not None:
+            sources = self.scheduler_manager.get_external_cache_hit_sources(
+                request, num_external_tokens
+            )
+            if sources is not None:
+                return sources
+        return super().get_external_cache_hit_sources(request, num_external_tokens)
 
     def update_state_after_alloc(
         self,

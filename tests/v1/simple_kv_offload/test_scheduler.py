@@ -1107,7 +1107,6 @@ def test_lazy_store_and_load_roundtrip(num_lookahead) -> None:
     # Free fillers to restore pool capacity.
     gpu_pool.free_blocks(fillers)
 
-    # --- Step 3: Re-schedule req_old — should get CPU cache hit ---
     req_old2 = Request(
         request_id="req-old-reload",
         prompt_token_ids=req_old.prompt_token_ids,
@@ -1116,6 +1115,16 @@ def test_lazy_store_and_load_roundtrip(num_lookahead) -> None:
         mm_features=None,
         block_hasher=req_old._block_hasher,
     )
+    # While the GPU still holds its copies, the lookup over both tiers prefers
+    # them: nothing to load (the local GPU lookup finds such hits itself).
+    assert sched.get_num_new_matched_tokens(req_old2, num_computed_tokens=0) == (
+        0,
+        False,
+    )
+    # Lazy offload stores blocks ahead of their eviction; evict them now.
+    gpu_pool.evict_blocks({b.block_id for b in gpu_blocks_old})
+
+    # --- Step 3: Re-schedule req_old — should get CPU cache hit ---
     hit_tokens, is_async = sched.get_num_new_matched_tokens(
         req_old2, num_computed_tokens=0
     )

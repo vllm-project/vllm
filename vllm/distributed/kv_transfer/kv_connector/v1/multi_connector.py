@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+    from vllm.v1.core.kv_cache_utils import ExternalComputedBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
@@ -519,6 +520,16 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
         connector = self._connectors[self._requests_to_connector[request.request_id]]
         return connector.get_loaded_kv_cache_group_ids(request)
+
+    def get_external_computed_blocks(
+        self, request: "Request", num_external_tokens: int
+    ) -> "ExternalComputedBlocks | None":
+        chosen_connector = self._requests_to_connector.get(request.request_id)
+        if chosen_connector is None:
+            return None
+        return self._connectors[chosen_connector].get_external_computed_blocks(
+            request, num_external_tokens
+        )
 
     def get_num_new_matched_tokens(
         self,

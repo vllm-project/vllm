@@ -14,7 +14,12 @@ from vllm.v1.core.kv_cache_coordinator import (
     get_kv_cache_coordinator,
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
-from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
+from vllm.v1.core.kv_cache_utils import (
+    ExternalComputedBlocks,
+    KVCacheBlock,
+    KVCacheBlockCopy,
+    trim_null_head,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     FullAttentionManager,
@@ -439,6 +444,7 @@ class KVCacheManager:
         reserved_blocks: int = 0,
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
+        external_computed_blocks: ExternalComputedBlocks | None = None,
     ) -> KVCacheBlocks | None:
         """Add slots for a request with new tokens to append.
 
@@ -473,6 +479,10 @@ class KVCacheManager:
                 this step, controls whether watermark is applied.
             skip_zeroing_group_ids: Groups whose external-token blocks will be
                 written by an async load and must not be zeroed concurrently.
+            external_computed_blocks: Optional KV connector plan for the
+                `ext_comp` range (see `ExternalComputedBlocks`): blocks already
+                resident in this pool that the request adopts there instead of
+                new blocks. Only valid with `num_external_computed_tokens > 0`.
 
         Blocks layout:
         ```
@@ -528,6 +538,7 @@ class KVCacheManager:
         # A step may need no slots of its own while still adopting computed
         # tokens: an async KV load, or a chunk that ends inside the replayed
         # range of a hit (SWA bounded replay).
+        assert external_computed_blocks is None or num_external_computed_tokens > 0
         if (
             num_new_tokens == 0
             and num_external_computed_tokens == 0
@@ -591,6 +602,7 @@ class KVCacheManager:
                 num_tokens_main_model=full_num_tokens,
                 apply_admission_cap=True,
                 prefill_end=prefill_end,
+                external_computed_blocks=external_computed_blocks,
             )
             required_blocks = num_blocks_to_allocate + watermark_blocks
             full_sequence_shortfall = (
@@ -629,6 +641,7 @@ class KVCacheManager:
             num_local_computed_tokens=num_local_computed_tokens,
             num_tokens_main_model=num_tokens_main_model,
             prefill_end=prefill_end,
+            external_computed_blocks=external_computed_blocks,
         )
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
@@ -663,6 +676,7 @@ class KVCacheManager:
                 num_external_computed_tokens=num_external_computed_tokens,
                 num_tokens_main_model=num_tokens_main_model,
                 skip_zeroing_group_ids=skip_zeroing_group_ids,
+                external_computed_blocks=external_computed_blocks,
             )
 
         new_blocks = self.coordinator.allocate_new_blocks(
