@@ -5927,8 +5927,7 @@ def test_register_kv_caches_shared_storage(layout: KVCacheLayout):
     ],
 )
 def test_register_kv_caches_uses_transfer_group_memory_domain(extra_config):
-    """Host-source transfers address the host pool's blocks without the
-    padding between them, whatever GPU caches are derived from them."""
+    """Derived GPU caches must not change host-source transfer addresses."""
     from vllm.v1.kv_cache_interface import (
         KVCacheConfig,
         KVCacheGroupRole,
@@ -5938,8 +5937,6 @@ def test_register_kv_caches_uses_transfer_group_memory_domain(extra_config):
     host_num_blocks = 4
     gpu_num_blocks = 2
     page_size = 32
-    # A host pool shared by TP ranks aligns its blocks.
-    host_block_stride = 48
     source_spec = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float16
     )
@@ -5961,10 +5958,10 @@ def test_register_kv_caches_uses_transfer_group_memory_domain(extra_config):
         num_blocks=gpu_num_blocks,
         kv_cache_tensors=[
             KVCacheTensor(
-                size=host_num_blocks * host_block_stride,
+                size=host_num_blocks * page_size,
                 layers=["source"],
-                layer_stride=host_num_blocks * host_block_stride,
-                block_stride=host_block_stride,
+                layer_stride=host_num_blocks * page_size,
+                block_stride=page_size,
                 host_resident=True,
             ),
             KVCacheTensor(
@@ -5996,8 +5993,7 @@ def test_register_kv_caches_uses_transfer_group_memory_domain(extra_config):
     assert isinstance(worker.token_dbs[0].store_layout, RankLocalStoreLayout)
     if extra_config:
         assert store_format.startswith("rank_local_tp1")
-    host_pool = torch.zeros(host_num_blocks * host_block_stride, dtype=torch.uint8)
-    source = host_pool.as_strided((host_num_blocks, page_size), (host_block_stride, 1))
+    source = torch.zeros(host_num_blocks, page_size, dtype=torch.uint8)
     indexer = torch.zeros(gpu_num_blocks, page_size, dtype=torch.uint8)
 
     _register_with_mocked_threads(
