@@ -24,8 +24,8 @@ use crate::parser::unified::{HfTemplateError, ResponseTemplate};
 use crate::renderer::hf::{HfChatRenderer, MultimodalRenderInfo};
 use crate::renderer::{
     DeepSeekV4ChatRenderer, DeepSeekV32ChatRenderer, DeepSeekV41ChatRenderer, DynChatRenderer,
-    Glm5NextChatRenderer, HarmonyChatRenderer, InklingChatRenderer, KimiK3ChatRenderer,
-    KimiK3Variant,
+    ErgoChatRenderer, Glm5NextChatRenderer, HarmonyChatRenderer, InklingChatRenderer,
+    KimiK3ChatRenderer, KimiK3Variant, Qwen4ChatRenderer,
 };
 use crate::request::ChatRequest;
 use crate::{DynChatOutputProcessor, RendererSelection};
@@ -123,11 +123,19 @@ impl HfChatBackend {
                 options.default_chat_template_kwargs,
                 KimiK3Variant::from_model_type(model_type),
             )),
+            RendererSelection::Ergo => Arc::new(ErgoChatRenderer::new(
+                tokenizer.clone(),
+                options.default_chat_template_kwargs,
+            )?),
             RendererSelection::Glm5Next => Arc::new(
                 Glm5NextChatRenderer::new(options.default_chat_template_kwargs)
                     .with_multimodal(model_type == "glm5_next")
                     .with_tokenizer(tokenizer.clone())?,
             ),
+            RendererSelection::Qwen4 => Arc::new(Qwen4ChatRenderer::new(
+                tokenizer.clone(),
+                options.default_chat_template_kwargs,
+            )),
         };
 
         info!(
@@ -888,7 +896,7 @@ mod tests {
                     ),
                 ),
                 Err(
-                    "tool parser `json` is not registered (choose from: deepseek_v3, deepseek_v31, deepseek_v32, deepseek_v4, deepseek_v41, glm45, glm47, granite4, hermes, internlm, kimi_k2, llama3_json, llama4_json, mimo, minimax_m2, minimax_m3, mistral, qwen3_coder, qwen3_json, qwen3_xml, seed_oss, step5)",
+                    "tool parser `json` is not registered (choose from: deepseek_v3, deepseek_v31, deepseek_v32, deepseek_v4, deepseek_v41, glm45, glm47, granite4, hermes, internlm, kimi_k2, llama3_json, llama4_json, mimo, minimax_m2, minimax_m3, mistral, qwen3_coder, qwen3_json, qwen3_xml, qwen4, seed_oss, step5)",
                 ),
             ]
         "#]].assert_debug_eq(&results);
