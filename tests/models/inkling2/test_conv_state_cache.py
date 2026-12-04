@@ -42,12 +42,22 @@ pytestmark = pytest.mark.cpu_test
 CHUNK = 256  # prefill chunk (max_num_batched_tokens)
 PROMPT = 1000  # the first request's prompt: four chunks, not hit-aligned
 
+PLANS = [(1, 16), (2, 16)]  # (TP size, attention block size)
+# 128-token attention blocks raise the prefix-hit alignment to 128, above the
+# planned conv-state margin, as for Inkling 2 Small at TP4 on MI355X.
+WIDE_PLANS = [(1, 128), (2, 128)]
 
-@pytest.fixture(params=[1, 2], ids=lambda tp: f"tp{tp}")
+
+def plan_id(plan: tuple[int, int]) -> str:
+    tp_size, attn_block_size = plan
+    return f"tp{tp_size}-attn{attn_block_size}"
+
+
+@pytest.fixture(params=PLANS, ids=plan_id)
 def manager(request, tmp_path, monkeypatch):
     """A prefix-caching KV cache manager over one full-attention layer and one
     Inkling 2 conv state, as planned by the engine."""
-    tp_size = request.param
+    tp_size, attn_block_size = request.param
     for module in (sconv_swa_attn, inkling2_sconv):
         monkeypatch.setattr(
             module, "get_tensor_model_parallel_world_size", lambda: tp_size
@@ -76,7 +86,7 @@ def manager(request, tmp_path, monkeypatch):
         layers = {
             "layers.0.attn": full_layer(
                 AttentionSpec(
-                    block_size=16,
+                    block_size=attn_block_size,
                     num_kv_heads=num_kv_heads // tp_size,
                     head_size=text["head_dim"],
                     dtype=torch.bfloat16,
@@ -167,6 +177,7 @@ def assert_hit_reads_cached_conv_state(manager, request):
     return hit
 
 
+@pytest.mark.parametrize("manager", PLANS + WIDE_PLANS, ids=plan_id, indirect=True)
 def test_follow_up_hit_reads_cached_conv_state(manager):
     """A chat follow-up (the earlier prompt plus new tokens) hits at the last
     aligned position below the earlier prompt's end, with its conv state."""
@@ -178,6 +189,20 @@ def test_follow_up_hit_reads_cached_conv_state(manager):
     assert hit == PROMPT // manager.alignment * manager.alignment
 
 
+@pytest.mark.parametrize("manager", WIDE_PLANS, ids=plan_id, indirect=True)
+def test_conv_tail_grows_to_an_alignment_above_the_margin(manager):
+    """The manager backs, and admits requests for, the tail it would have with
+    the alignment as its planned margin."""
+    assert manager.alignment > inkling2_sconv.CONV_TAIL_MARGIN
+    conv = manager.kv.coordinator.single_type_managers[manager.conv_group]
+    planned = conv.manager_config.replace_params(tail_margin=manager.alignment)
+    assert conv.tail_tokens == planned.params.tail_tokens
+    assert conv.max_admission_blocks_per_request == type(conv).max_admission_blocks(
+        planned, conv.group_block_size, max_in_flight_tokens=4096, max_model_len=4096
+    )
+
+
+@pytest.mark.parametrize("manager", PLANS + WIDE_PLANS, ids=plan_id, indirect=True)
 @pytest.mark.parametrize("num_shared", [300, 700, 900])
 def test_mid_prompt_hit_reads_cached_conv_state(manager, num_shared):
     """A request sharing only part of an earlier prompt must not hit at an

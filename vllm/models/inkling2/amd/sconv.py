@@ -25,6 +25,7 @@ from vllm.models.inkling.amd.sconv_swa_attn import (
     InklingConvState,
     InklingSconvMetadata,
 )
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.single_type_kv_cache_manager import (
     DFlashSlidingWindowManager,
     SlidingWindowManager,
@@ -37,9 +38,9 @@ from .ops.sconv import short_conv
 K_STREAM, V_STREAM, ATTN_STREAM, MLP_STREAM = range(4)
 
 
-# Conv-state positions each allocation backs beyond the window: at least the
-# prefix-hit alignment (the LCM of the KV cache groups' block sizes, 64 tokens
-# for Inkling 2 Mini on ROCm; checked by `Inkling2ConvStateManager`).
+# Conv-state positions each allocation backs beyond the window, as planned:
+# the prefix-hit alignment (the LCM of the KV cache groups' block sizes) of
+# Inkling 2 Mini on ROCm. `Inkling2ConvStateManager` raises it to a larger one.
 CONV_TAIL_MARGIN = 64
 
 
@@ -63,8 +64,9 @@ class Inkling2ConvStateManager(DFlashSlidingWindowManager):
     @dataclass(frozen=True, slots=True)
     class Params(DFlashSlidingWindowManager.Params):
         tail_margin: int = 0
-        """Positions backed below the window: at least the prefix-hit
-        alignment. (`extra_retained_tokens` is reset by the KV cache planner.)"""
+        """Positions backed below the window, raised to the prefix-hit
+        alignment by the manager. (`extra_retained_tokens` is reset by the KV
+        cache planner.)"""
 
         @property
         def tail_tokens(self) -> int:
@@ -81,11 +83,17 @@ class Inkling2ConvStateManager(DFlashSlidingWindowManager):
         params = self.manager_config.params
         assert isinstance(params, Inkling2ConvStateManager.Params)
         # Hits land on multiples of the alignment: the backed tail must reach
-        # back across one, or no hit finds the blocks before it.
-        assert params.tail_margin >= self.cache_hit_alignment_tokens, (
-            f"conv-state tail margin {params.tail_margin} is below the "
-            f"prefix-hit alignment {self.cache_hit_alignment_tokens}"
-        )
+        # back across one, or no hit finds the blocks before it. The alignment
+        # (128 tokens for Inkling 2 Small at TP4 on MI355X) is resolved only
+        # after the layer config is made, so the tail and each in-flight
+        # step's share of the admission bound grow by the difference here.
+        extra = self.cache_hit_alignment_tokens - params.tail_margin
+        if extra > 0:
+            self.tail_tokens += extra
+            assert self.max_admission_blocks_per_request is not None
+            self.max_admission_blocks_per_request += (
+                params.max_in_flight_steps + 1
+            ) * cdiv(extra, self.group_block_size)
 
 
 class Inkling2ConvState(InklingConvState):
