@@ -36,6 +36,7 @@ from vllm.v1.attention.backends.fa_utils import (
     is_flash_attn_varlen_func_available,
 )
 from vllm.v1.attention.backends.utils import (
+    build_doc_range_segments,
     fill_mm_prefix_query_ranges,
     find_attention_impl_variant,
     get_dcp_local_seq_lens,
@@ -100,7 +101,7 @@ FA4_DENSE_LONG_SEQLEN_K = 16384
 
 
 class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"]):
-    """Warm paged, causal FA4 on Blackwell and Hopper."""
+    """Warm paged FA4 on Blackwell and Hopper, causal or with segment masks."""
 
     @dataclass(frozen=True, slots=True)
     class CompileKey:
@@ -120,6 +121,8 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         use_batch_lookup: bool
         variant: str
         seqlen_k_capacity: int
+        # "causal", or "noncausal" or "dynamic" for document-range segments.
+        mask: str = "causal"
 
     @staticmethod
     def kernel(*args: Any, **kwargs: Any) -> Any:
@@ -143,6 +146,7 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         is_static_persistent: bool = True,
         use_batch_lookup: bool = False,
         variant: str = "",
+        mask: str = "causal",
     ) -> CompileKey:
         return self.CompileKey(
             q_stage=q_stage,
@@ -165,6 +169,7 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             use_batch_lookup=use_batch_lookup,
             variant=variant,
             seqlen_k_capacity=seqlen_k_capacity,
+            mask=mask,
         )
 
     def get_warmup_keys(
@@ -174,6 +179,7 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         kv_cache_spec: AttentionSpec,
         num_qo_heads: int,
         window_size: tuple[int, int],
+        doc_segments: bool = False,
     ) -> list[CompileKey]:
         capability = current_platform.get_device_capability()
         major = capability.major if capability is not None else None
@@ -196,6 +202,7 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         single_batches = WarmupChoices(False)
         split_counts = WarmupChoices(1)
         batch_lookups = WarmupChoices(False)
+        masks = WarmupChoices("causal")
         seqlen_k_capacity = FA4_DENSE_MAX_SEQLEN_K
         if major in (10, 11) and (8 <= head_dim <= 128 or head_dim == 256):
             from vllm.vllm_flash_attn.cute.interface import BIN_BATCH_SEARCH_THRESH
@@ -244,6 +251,8 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             # combine specializes at 32/64/128/256 splits.
             q_tiles = zip_inputs(dict(q_stage=1, is_static_persistent=True, variant=""))
             split_counts = WarmupChoices(1, 32, 64, 128, 256)
+            if doc_segments:
+                masks = WarmupChoices("causal", "noncausal", "dynamic")
         else:
             return []
 
@@ -253,7 +262,7 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             num_splits=split_counts,
             use_batch_lookup=batch_lookups,
             # SplitKV schedules with a tile semaphore, not the batch lookup.
-            _when=lambda *, num_splits, use_batch_lookup, variant: (
+            _when=lambda *, num_splits, use_batch_lookup, variant, mask: (
                 (
                     (num_splits > 1) == (variant == "long_kv")
                     or variant in ("", "decode")
@@ -262,6 +271,8 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
                     not use_batch_lookup
                     or (num_splits == 1 and variant in ("", "packed_tile"))
                 )
+                # One split variant covers the forward kernel for each mask.
+                and (mask == "causal" or num_splits in (1, 32))
             ),
             dtype=vllm_config.model_config.dtype,
             num_qo_heads=num_qo_heads,
@@ -271,6 +282,7 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             window_size=WarmupChoices(window_size),
             softcap=softcap,
             seqlen_k_capacity=seqlen_k_capacity,
+            mask=masks,
         )
 
     def compile(self, compile_key: CompileKey) -> None:
@@ -345,7 +357,10 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             ),
             max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seqlen_k,
-            causal=True,
+            causal=compile_key.mask != "noncausal",
+            dynamic_causal_shape=(
+                (batch_size,) if compile_key.mask == "dynamic" else None
+            ),
             window_size=[
                 (max_seqlen_k if compile_key.variant == "long_kv" else 1)
                 if compile_key.has_window_left
@@ -810,11 +825,10 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         self.max_num_splits = 0  # No upper bound on the number of splits.
         # Use the FA versions the layers' impls run: they also account for
         # softcap and sinks, which can keep a layer on FA3.
+        layers = get_layers_from_vllm_config(vllm_config, Attention, layer_names)
         fa_versions = {
             impl.vllm_flash_attn_version
-            for layer in get_layers_from_vllm_config(
-                vllm_config, Attention, layer_names
-            ).values()
+            for layer in layers.values()
             if (impl := find_attention_impl_variant(layer.impl, FlashAttentionImpl))
             is not None
         }
@@ -831,12 +845,13 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         # FA3 layers need the AOT scheduler metadata under full CUDA graphs.
         self.aot_schedule = 3 in fa_versions
 
+        self.use_doc_segments = any(
+            getattr(layer, "doc_range_segments", False) for layer in layers.values()
+        )
+
         if vllm_config.kernel_config.enable_jit_warmup and fa_versions == {4}:
             window_sizes = {
-                getattr(layer.impl, "sliding_window", None)
-                for layer in get_layers_from_vllm_config(
-                    vllm_config, Attention, layer_names
-                ).values()
+                getattr(layer.impl, "sliding_window", None) for layer in layers.values()
             }
             if len(window_sizes) == 1:
                 _FA4_DENSE_ATTENTION_KERNEL.register_warmup(
@@ -844,6 +859,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                     kv_cache_spec=kv_cache_spec,
                     num_qo_heads=self.num_heads_q,
                     window_size=window_sizes.pop() or (-1, -1),
+                    doc_segments=self.use_doc_segments,
                 )
 
         self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(
@@ -919,7 +935,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         self.mm_prefix_query_ranges_cpu: torch.Tensor | None = None
         self.mm_prefix_query_ranges_np: np.ndarray | None = None
         self.mm_prefix_query_ranges_gpu: torch.Tensor | None = None
-        if self.model_config.is_mm_prefix_lm:
+        if self.model_config.is_mm_prefix_lm and not self.use_doc_segments:
             max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
             self.mm_prefix_query_ranges_cpu = torch.empty(
                 (max_num_tokens, 2), dtype=torch.int32, pin_memory=PIN_MEMORY
@@ -938,6 +954,10 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         """fast_build disables AOT scheduling, used when there will be few
         iterations i.e. spec-decode
         """
+        if self.use_doc_segments and (
+            segments := build_doc_range_segments(common_attn_metadata)
+        ):
+            common_attn_metadata = segments
         num_reqs = common_attn_metadata.num_reqs
         num_actual_tokens = common_attn_metadata.num_actual_tokens
         max_query_len = common_attn_metadata.max_query_len
