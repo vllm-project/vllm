@@ -609,6 +609,15 @@ class Qwen4ExpLowLatencyEmbeddingMethod(
     pass
 
 
+def _sm120_lm_head_pad_m(m: int) -> int:
+    """Return padded M for SM120 BF16 lm_head (248320, 2048) cuBLAS cliffs, or 0."""
+    if 17 <= m < 32:
+        return 32
+    if 64 <= m < 128:
+        return 128
+    return 0
+
+
 def _qwen4_exp_low_latency_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     plans = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(
         current_platform.get_device_capability(), {}
@@ -635,7 +644,7 @@ def _qwen4_exp_low_latency_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.
         and weight.shape == (248320, 2048)
     ):
         m = x.shape[0]
-        pad_to = 32 if 17 <= m < 32 else (128 if 64 <= m < 128 else 0)
+        pad_to = _sm120_lm_head_pad_m(m)
         if pad_to:
             x_pad = torch.nn.functional.pad(x, (0, 0, 0, pad_to - m))
             return torch.nn.functional.linear(x_pad, weight)[:m]
