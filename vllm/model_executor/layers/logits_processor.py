@@ -114,7 +114,9 @@ def _soft_cap_triton_(logits: torch.Tensor, cap: float) -> DispatchSpec:
 
 
 # Below this many elements one Triton launch costs more host time than the
-# three ATen ops it replaces (crossover ~16 rows of a 256K vocab on L40S).
+# three ATen ops it replaces. Wall time per call (eager, fp32, L40S), torch vs
+# Triton, vocab 262144: 12 rows 20.0 vs 21.0 us, 16 rows 25.1 vs 22.3 us; the
+# tie is at ~3.5M elements for vocab 131072 too.
 _SOFT_CAP_MIN_NUMEL = 1 << 22
 _SOFT_CAP_TRITON = HAS_TRITON and current_platform.is_cuda()
 
