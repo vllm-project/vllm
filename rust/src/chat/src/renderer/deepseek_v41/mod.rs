@@ -32,7 +32,10 @@ impl DeepSeekV41ChatRenderer {
     /// Render token IDs in which special-token spellings in client text are
     /// plain text, as in deepseek-recipe.
     pub fn with_tokenizer(mut self, tokenizer: DynTokenizer) -> Result<Self> {
-        self.tokenizer = Some(Arc::new(deepseek::special_tokenizer(tokenizer)?));
+        self.tokenizer = Some(Arc::new(deepseek::special_tokenizer(
+            tokenizer,
+            DsDialect::V41,
+        )?));
         Ok(self)
     }
 }
