@@ -434,9 +434,10 @@ def _rocm_aiter_fused_moe_impl(
         )
     if q_dtype_a is not None:
         # DeepSeek V4.1 a4w4 override (use_mxfp4_w4a4_dsv4 in
-        # rocm_aiter_moe.py). rocm_aiter_ops.fused_moe_supports_quant_dtype_a()
-        # is checked at config time, so this is only reached on an AITER
-        # build new enough to accept it.
+        # rocm_aiter_moe.py) or an MXFP8 deferred_activation_key (oracle/mxfp4.py).
+        # rocm_aiter_ops.fused_moe_supports_quant_dtype_a() is checked at config
+        # time for both, so this is only reached on an AITER build new enough to
+        # accept it.
         extra_kwargs["quant_dtype_a"] = q_dtype_a
 
     return fused_moe(
@@ -4719,6 +4720,7 @@ class rocm_aiter_ops:
         return_kv: bool,
         q_out_fp8: torch.Tensor | None = None,
         q_scale: torch.Tensor | None = None,
+        v_norm: bool = False,
     ) -> None:
         """Run the fused QK-norm+RoPE+KV-cache op on already-split k/v caches.
 
@@ -4731,7 +4733,8 @@ class rocm_aiter_ops:
         passes False, so the kernel skips that store). For fp8 caches the
         kernel writes the pre-quant K into k_out via k_out_unquantized. When
         q_out_fp8 is set, the kernel also writes Q statically quantized by the
-        fp32 device scalar q_scale (fp8 caches only).
+        fp32 device scalar q_scale (fp8 caches only). v_norm applies a
+        weightless RMS norm to V before the cache write (e.g. Gemma4).
         """
         is_fp8_cache = kv_cache_dtype.startswith("fp8")
         write_unquantized = return_kv and is_fp8_cache
@@ -4768,6 +4771,7 @@ class rocm_aiter_ops:
             block_size=key_cache.shape[1],
             x=16 // key_cache.element_size(),
             rotary_dim=kernel_rotary_dim,
+            v_norm=v_norm,
             k_out_unquantized=k_out if write_unquantized else None,
             q_out_fp8=q_out_fp8,
             per_tensor_q_scale=q_scale,
