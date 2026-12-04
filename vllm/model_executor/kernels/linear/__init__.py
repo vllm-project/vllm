@@ -212,6 +212,7 @@ from vllm.model_executor.kernels.linear.scaled_mm.b12x import (
 )
 from vllm.model_executor.kernels.linear.scaled_mm.cpu import (
     CPUFp8BlockScaledMMKernel,
+    CPUFp8BlockScaledMMLinearKernel,
     CPUFp8ChannelWiseScaledMMLinearKernel,
     CPUFp8PerTensorScaledMMLinearKernel,
     CPUFp8W8A8BlockScaledMMKernel,
@@ -557,6 +558,7 @@ _POSSIBLE_WFP8A16_KERNELS: dict[PlatformEnum, list[type[FP8ScaledMMLinearKernel]
         # To be added
     ],
     PlatformEnum.CPU: [
+        CPUFp8BlockScaledMMLinearKernel,
         CPUFp8ChannelWiseScaledMMLinearKernel,
     ],
     PlatformEnum.XPU: [

@@ -476,8 +476,11 @@ class CPUFp8ChannelWiseScaledMMLinearKernel(CPUFp8PerTensorScaledMMLinearKernel)
 
     @classmethod
     def can_implement(cls, c: FP8ScaledMMLinearLayerConfig) -> tuple[bool, str | None]:
-        if not c.weight_quant_key.scale.group_shape.is_per_channel():
-            return False, "requires a per-channel weight scale."
+        # Per-tensor scales are accepted too: W8A16 schemes expand them to
+        # per-channel before process_weights_after_loading.
+        weight_gs = c.weight_quant_key.scale.group_shape
+        if not (weight_gs.is_per_channel() or weight_gs.is_per_tensor()):
+            return False, "requires a per-channel or per-tensor weight scale."
         if c.out_dtype != torch.bfloat16:
             return False, "Only bfloat16 output dtype supported."
         n = c.weight_shape[0]
@@ -523,6 +526,68 @@ class CPUFp8ChannelWiseScaledMMLinearKernel(CPUFp8PerTensorScaledMMLinearKernel)
         out = (out.float() * getattr(layer, w_s_name)).to(x.dtype)
         if bias is not None:
             out += bias
+        return out.reshape(x.shape[:-1] + (out.size(-1),)) if x.dim() > 2 else out
+
+
+class CPUFp8BlockScaledMMLinearKernel(CPUFp8PerTensorScaledMMLinearKernel):
+    """FP8 W8A16 block-quantized GEMM via AMX BRGEMM on CPU.
+
+    Mirrors CPUFp8BlockScaledMMKernel as a FP8ScaledMMLinearKernel, for W8A16
+    schemes that keep the checkpoint [N, K] weight and block scale.
+    """
+
+    @classmethod
+    def can_implement(cls, c: FP8ScaledMMLinearLayerConfig) -> tuple[bool, str | None]:
+        weight_gs = c.weight_quant_key.scale.group_shape
+        if weight_gs.col != _BLOCK_SIZE_K:
+            return False, (
+                f"requires K-dimension block size of {_BLOCK_SIZE_K}, "
+                f"got {weight_gs.col}."
+            )
+        if weight_gs.row <= 0 or weight_gs.row % 32 != 0:
+            return False, (
+                "requires N-dimension block size to be a positive multiple "
+                f"of 32, got {weight_gs.row}."
+            )
+        if c.out_dtype not in (torch.bfloat16, torch.float32):
+            return False, "Only bfloat16/float32 output dtype supported."
+        return True, None
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        w_name, w_s_name, _, _ = self.layer_param_names
+        packed_weight = torch.ops._C.convert_weight_packed(getattr(layer, w_name))
+        replace_parameter(
+            layer, w_name, torch.nn.Parameter(packed_weight, requires_grad=False)
+        )
+
+        weight_scale = getattr(layer, w_s_name).data
+        if weight_scale.dtype in (torch.float8_e8m0fnu, torch.uint8):
+            weight_scale = _upcast_e8m0_to_fp32(weight_scale)
+        replace_parameter(
+            layer,
+            w_s_name,
+            torch.nn.Parameter(weight_scale.contiguous(), requires_grad=False),
+        )
+        _convert_bias_to_fp32(layer)
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        w_name, w_s_name, _, _ = self.layer_param_names
+        weight_gs = self.config.weight_quant_key.scale.group_shape
+        x_2d = x.reshape(-1, x.shape[-1]) if x.dim() > 2 else x
+        out = torch.ops._C.fp8_scaled_mm_cpu(
+            x_2d,
+            getattr(layer, w_name),
+            getattr(layer, w_s_name),
+            [weight_gs.row, weight_gs.col],
+            bias,
+            x.dtype,
+            True,  # is_vnni (weight already prepacked)
+        )
         return out.reshape(x.shape[:-1] + (out.size(-1),)) if x.dim() > 2 else out
 
 
