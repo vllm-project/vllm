@@ -1461,10 +1461,11 @@ def _fp8_extend_single_query(
     window: int,
     exp_free: bool,
     gqa: int = 8,
+    scale: float = 1.0,
 ) -> torch.Tensor:
     """One new token (the last key) over `key_rows` / `value_rows` ([L, D] float,
     rounded to FP8 in a 16-token-page cache, 1 KV head, `gqa` query heads, query =
-    e0), returned as the output row of query head 0 (float)."""
+    e0, softmax `scale`), returned as the output row of query head 0 (float)."""
     fp8 = torch.float8_e4m3fn
     seq_len, head_size = key_rows.shape
     pages = -(-seq_len // 16)
@@ -1487,50 +1488,54 @@ def _fp8_extend_single_query(
         one,
         one,
         one,
-        1.0,
+        scale,
         window,
         exp_free,
     )
     return output[0, 0].float()
 
 
+# Octaves below the running row maximum from which the kernel's FP8 P rounds to
+# zero, per softmax mode (exp_free), with P = 2^8 at the maximum: exp2 P at or
+# below 2^-10 (half of e4m3's smallest subnormal), exp-free codes 8 log2(P) + 56
+# below 0.5.
+FP8_EXTEND_FLUSH_OCTAVES = {False: 18.0, True: 8.0 + 55.5 / 8.0}
+
+
 @pytest.mark.skipif(get_cdna_version() != 4, reason="gfx950 FlyDSL kernel only")
 @pytest.mark.parametrize("exp_free", [False, True], ids=["exp2", "exp_free"])
-@pytest.mark.parametrize("window", [0, 4096], ids=["full", "swa"])
-@pytest.mark.parametrize("gqa", [1, 8, 32])
+@pytest.mark.parametrize("window", [0, 8192], ids=["full", "swa"])
 @pytest.mark.parametrize("head_size", rocm_fp8_extend.HEAD_SIZES)
-def test_rocm_fp8_extend_far_keys_by_layer_type(exp_free, window, gqa, head_size):
-    """Keys 11-13 octaves below the row maximum: sliding-window layers keep them
-    (they replace BF16 attention), full-attention layers may flush some or all of
-    them to zero (as the FP8 probabilities underflow), but never add weight. One
-    key at the maximum (V = 0) and 2048 far keys (V = 1): the output is the far
-    keys' share of the softmax, about 0.2 with all of them kept."""
-    set_random_seed(0)
+@pytest.mark.parametrize("octaves", [10, 14, 15, 17, 18, 19])
+def test_rocm_fp8_extend_flush_depth(exp_free, window, head_size, octaves):
+    """Keys `octaves` below the row maximum contribute iff `octaves` is less than the
+    mode's flush depth, on full-attention and sliding-window layers alike (the
+    window is wider than the sequence: the windowed kernel variant, nothing
+    masked). One key at the maximum (V = 0) is followed by 2048 keys exactly
+    `octaves` below it (V = 1), so they are encoded against that maximum and the
+    output is their share of the softmax: it matches float32 attention while they
+    are kept and is zero once they are flushed. The scores are exact in FP8 (query
+    e0, softmax scale ln 2, integer octaves). The depth does not depend on the
+    number of query heads per KV head (each query column keeps its own maximum);
+    `test_rocm_fp8_extend_matches_reference` covers every ratio."""
+    depth = FP8_EXTEND_FLUSH_OCTAVES[exp_free]
     far = 2048
     keys = torch.zeros((far + 2, head_size))
     values = torch.zeros((far + 2, head_size))
-    # Scores are K[:, 0] (query e0, scale 1); P = 2^((s - m) log2(e)).
+    # log2 P = (s - m) for scores s = K[:, 0] (query e0, scale ln 2).
     keys[0, 0] = 16.0
-    octaves = 11.0 + 2.0 * torch.rand(far)
-    keys[1 : far + 1, 0] = 16.0 - octaves / math.log2(math.e)
+    keys[1 : far + 1, 0] = 16.0 - octaves
     keys[far + 1, 0] = -448.0  # the new token's own key, negligible
     values[1 : far + 1, 0] = 1.0
-    q0 = _exp_free_query(torch.ones(1), 1.0, exp_free=exp_free).item()
-    scores = q0 * keys.to(torch.float8_e4m3fn).float()[:, 0]
-    p = torch.exp(scores - scores.max())
-    with_far = (p * values[:, 0]).sum() / p.sum()
-    got = _fp8_extend_single_query(keys, values, window, exp_free, gqa)[0]
-    assert with_far > 0.1
-    if window:
-        # FP8 rounding of P (exp2) or the codes' approximation of 2^x (exp_free);
-        # the far keys' scores take few distinct FP8 values, so it does not average
-        tol = 0.05
-        torch.testing.assert_close(
-            got.cpu(), with_far.cpu(), atol=tol * with_far, rtol=0
-        )
+    scores = keys.to(torch.float8_e4m3fn).float()[:, 0]
+    p = torch.exp2(scores - scores.max())
+    expected = (p * values[:, 0]).sum() / p.sum()
+    got = _fp8_extend_single_query(keys, values, window, exp_free, scale=math.log(2))
+    got, expected = got[0].cpu(), expected.cpu()
+    if octaves < depth:
+        torch.testing.assert_close(got, expected, atol=0, rtol=2e-2)
     else:
-        # Bounded above by the exact share, as far keys can only be dropped.
-        assert 0.0 <= got <= with_far * 1.05
+        assert abs(got) < 1e-2 * expected
 
 
 @pytest.mark.skipif(not on_mi3xx(), reason="MI300/MI350 ROCm only")
