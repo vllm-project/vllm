@@ -74,3 +74,26 @@ RUN echo test-only
     assert k_rust["rust"] != k0["rust"]
     assert k_rust["csrc"] == k_csrc["csrc"]
     assert k_rust["deps"] == k0["deps"]
+
+
+def test_lint_requirements_change_rotates_deps_key_only(tmp_path: Path):
+    """`test-deps` COPYs `requirements/lint.txt`, so a lint-only change must
+    rotate the `deps` cache key while `csrc` and `rust` stay stable."""
+    (tmp_path / "docker").mkdir()
+    (tmp_path / "docker/Dockerfile").write_text(
+        "FROM baseimg AS csrc-build\n"
+        "FROM baseimg AS test-deps\n"
+        "FROM baseimg AS rust-build-cache\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "requirements").mkdir()
+    lint = tmp_path / "requirements/lint.txt"
+    lint.write_text("ruff==0.1.0\n", encoding="utf-8")
+
+    k0 = image_cache_keys.compute_cache_keys(tmp_path)
+    lint.write_text("ruff==0.2.0\n", encoding="utf-8")
+    k1 = image_cache_keys.compute_cache_keys(tmp_path)
+
+    assert k1["deps"] != k0["deps"]
+    assert k1["csrc"] == k0["csrc"]
+    assert k1["rust"] == k0["rust"]

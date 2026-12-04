@@ -214,8 +214,26 @@ prepare_content_cache_overlay() {
         echo "Warning: failed to compute content cache keys; continuing without them" >&2
         return 0
     fi
-    # shellcheck disable=SC2086
-    eval "${key_exports}"
+    # Assign the three recognized keys, ignore any other output, then require
+    # each to be exactly 12 lowercase hex chars. Missing or bad values warn
+    # and the build continues without the overlay; extra output (e.g. a future
+    # fourth key) must not disable it.
+    local VLLM_CACHE_KEY_CSRC="" VLLM_CACHE_KEY_DEPS="" VLLM_CACHE_KEY_RUST=""
+    local key_line key_value
+    while IFS= read -r key_line; do
+        case "${key_line}" in
+            VLLM_CACHE_KEY_CSRC=*) VLLM_CACHE_KEY_CSRC="${key_line#*=}" ;;
+            VLLM_CACHE_KEY_DEPS=*) VLLM_CACHE_KEY_DEPS="${key_line#*=}" ;;
+            VLLM_CACHE_KEY_RUST=*) VLLM_CACHE_KEY_RUST="${key_line#*=}" ;;
+        esac
+    done <<< "${key_exports}"
+    for key_value in "${VLLM_CACHE_KEY_CSRC}" "${VLLM_CACHE_KEY_DEPS}" \
+        "${VLLM_CACHE_KEY_RUST}"; do
+        if [[ ! "${key_value}" =~ ^[0-9a-f]{12}$ ]]; then
+            echo "Warning: malformed content cache key output; continuing without the overlay" >&2
+            return 0
+        fi
+    done
 
     local csrc_ref="${MAIN_CACHE_ECR}:csrc-${VLLM_CACHE_KEY_CSRC}${TAG_SUFFIX}"
     local deps_ref="${MAIN_CACHE_ECR}:deps-${VLLM_CACHE_KEY_DEPS}${TAG_SUFFIX}"

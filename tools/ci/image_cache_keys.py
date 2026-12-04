@@ -59,6 +59,7 @@ STAGE_GROUPS: dict[str, dict[str, list[str]]] = {
             "requirements/common.txt",
             "requirements/cuda.txt",
             "requirements/dev.txt",
+            "requirements/lint.txt",
             "requirements/test",
             "requirements/build/hybrid-test-deps.txt",
             "pyproject.toml",

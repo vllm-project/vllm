@@ -30,19 +30,32 @@ FAKE_CURL = """#!/bin/bash
 while [[ $# -gt 0 ]]; do [[ $1 == -o ]] && { : > "$2"; exit 0; }; shift; done
 exit 1
 """
+# Variant that also stashes the generated cache-keys.hcl before the script's
+# EXIT trap removes it.
+CAPTURE_DOCKER = FAKE_DOCKER.replace(
+    '  "buildx bake")',
+    '  "buildx bake")\n'
+    '    for a in "$@"; do\n'
+    '      [[ $a == *cache-keys.hcl ]] && cp "$a" "$CAPTURE_HCL"\n'
+    "    done",
+)
 
 
-def run_image_build(tmp_path: Path, tag: str, **env: str) -> tuple[int, list[str]]:
+def run_image_build(
+    tmp_path: Path, tag: str, extra_bins: dict[str, str] | None = None, **env: str
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     for path in ("docker", ".buildkite"):
         (tmp_path / path).symlink_to(ROOT / path)
     fake = tmp_path / "bin"
     fake.mkdir()
-    for name, script in [
-        ("docker", FAKE_DOCKER),
-        ("curl", FAKE_CURL),
-        ("aws", "#!/bin/bash\n"),
-        ("buildkite-agent", "#!/bin/bash\n"),
-    ]:
+    bins = {
+        "docker": FAKE_DOCKER,
+        "curl": FAKE_CURL,
+        "aws": "#!/bin/bash\n",
+        "buildkite-agent": "#!/bin/bash\n",
+        **(extra_bins or {}),
+    }
+    for name, script in bins.items():
         (fake / name).write_text(script)
         (fake / name).chmod(0o755)
     calls = tmp_path / "calls"
@@ -68,7 +81,7 @@ def run_image_build(tmp_path: Path, tag: str, **env: str) -> tuple[int, list[str
         capture_output=True,
         text=True,
     )
-    return result.returncode, calls.read_text().splitlines()
+    return result, calls.read_text().splitlines()
 
 
 @pytest.mark.parametrize(
@@ -93,8 +106,8 @@ def run_image_build(tmp_path: Path, tag: str, **env: str) -> tuple[int, list[str
     ],
 )
 def test_cache_refs_per_image(tmp_path, tag, env, bake_file, target, cache_refs):
-    status, calls = run_image_build(tmp_path, tag, **env)
-    assert status == 0
+    result, calls = run_image_build(tmp_path, tag, **env)
+    assert result.returncode == 0
     [call] = calls
     args, refs = call.split(" | ")
     assert args.split()[-1] == target
@@ -104,8 +117,8 @@ def test_cache_refs_per_image(tmp_path, tag, env, bake_file, target, cache_refs)
 
 
 def test_unknown_tag_suffix_fails_before_building(tmp_path):
-    status, calls = run_image_build(tmp_path, "R/repo:c1-aarch64")
-    assert status == 1
+    result, calls = run_image_build(tmp_path, "R/repo:c1-aarch64")
+    assert result.returncode == 1
     assert calls == []
 
 
@@ -128,19 +141,12 @@ def test_content_cache_overlay_reads_on_pr_and_writes_on_main(tmp_path):
     # Capture generated cache-keys.hcl before image_build.sh's EXIT trap removes it.
     capture_dir = tmp_path / "captured"
     capture_dir.mkdir()
-    capture_docker = FAKE_DOCKER.replace(
-        '  "buildx bake")',
-        '  "buildx bake")\n'
-        '    for a in "$@"; do\n'
-        '      [[ $a == *cache-keys.hcl ]] && cp "$a" "$CAPTURE_HCL"\n'
-        "    done",
-    )
     for path in ("docker", ".buildkite"):
         (tmp_path / path).symlink_to(ROOT / path)
     fake = tmp_path / "bin"
     fake.mkdir()
     for name, script in [
-        ("docker", capture_docker),
+        ("docker", CAPTURE_DOCKER),
         ("curl", FAKE_CURL),
         ("aws", "#!/bin/bash\n"),
         ("buildkite-agent", "#!/bin/bash\n"),
@@ -215,3 +221,60 @@ def test_content_cache_overlay_reads_on_pr_and_writes_on_main(tmp_path):
     main_text = main_hcl.read_text()
     assert "cache-to = compact([" in main_text
     assert "compression=zstd,compression-level=1,ignore-error=true" in main_text
+
+
+VALID_KEYS = (
+    "VLLM_CACHE_KEY_CSRC=0123456789ab\n"
+    "VLLM_CACHE_KEY_DEPS=0123456789ab\n"
+    "VLLM_CACHE_KEY_RUST=0123456789ab\n"
+)
+
+
+def run_with_key_payload(tmp_path: Path, payload: str):
+    (tmp_path / "tools").symlink_to(ROOT / "tools")
+    key_payload = tmp_path / "payload"
+    key_payload.write_text(payload)
+    capture_hcl = tmp_path / "captured-cache-keys.hcl"
+    result, calls = run_image_build(
+        tmp_path,
+        "R/repo:c1",
+        extra_bins={
+            "docker": CAPTURE_DOCKER,
+            "python3": '#!/bin/bash\ncat "$KEY_PAYLOAD"\n',
+        },
+        CAPTURE_HCL=str(capture_hcl),
+        KEY_PAYLOAD=str(key_payload),
+    )
+    return result, calls, capture_hcl
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        VALID_KEYS.replace("DEPS=0123456789ab", "DEPS=0123456789abc"),
+        VALID_KEYS.replace("DEPS=0123456789ab", "DEPS=0123456789AB"),
+        VALID_KEYS.replace("VLLM_CACHE_KEY_RUST=0123456789ab\n", ""),
+    ],
+    ids=["value-too-long", "non-lowercase-hex", "missing-key"],
+)
+def test_bad_cache_key_output_warns_and_builds_without_overlay(tmp_path, payload):
+    # Robustness: if the key tool ever emits a missing or malformed value, the
+    # build must warn and continue without the overlay, not abort.
+    result, calls, capture_hcl = run_with_key_payload(tmp_path, payload)
+    assert result.returncode == 0, result.stderr
+    assert "malformed content cache key output" in result.stderr
+    assert not capture_hcl.exists()
+    [call] = calls
+    assert call.startswith("bake ")
+
+
+def test_unknown_cache_key_output_lines_do_not_disable_overlay(tmp_path):
+    # A future fourth STAGE_GROUPS key, or any other extra line, must not
+    # break the overlay for the keys this build understands.
+    result, _, capture_hcl = run_with_key_payload(
+        tmp_path, VALID_KEYS + "VLLM_CACHE_KEY_FUTURE=0123456789ab\n"
+    )
+    assert result.returncode == 0, result.stderr
+    text = capture_hcl.read_text()
+    for group in ("csrc", "deps", "rust"):
+        assert f"{ECR}/vllm-ci-postmerge-cache:{group}-0123456789ab" in text
