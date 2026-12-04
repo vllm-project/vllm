@@ -12,6 +12,9 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
     RoutingMethodType,
 )
+from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
+    TopKWeightAndReduceNoOP,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp4Dynamic,
@@ -19,6 +22,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 
 __all__ = [
+    "AiterW4A4Experts",
     "AiterW4A4ExpertsMonolithic",
     "aiter_triton_kernel_w4a4_moe_forward",
 ]
@@ -121,11 +125,9 @@ def aiter_triton_kernel_w4a4_moe_forward(
 
     gammas = routing_data.gate_scal if routing_data else None
 
-    swiglu_limit = (
-        quant_config.gemm1_clamp_limit
-        if quant_config.gemm1_clamp_limit is not None
-        else 7.0
-    )
+    swiglu_limit = quant_config.gemm1_clamp_limit
+    if swiglu_limit is None and activation != MoEActivation.SILU:
+        swiglu_limit = 7.0
     # Every supported activation runs the swiglu fused into the GEMM1
     # epilogue, which reads gate/up interleaved along N (see the oracle's
     # weight prep). SILU is the same epilogue with alpha 1 and no residual:
@@ -265,6 +267,30 @@ class AiterW4A4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
         return mk.FusedMoEActivationFormat.Standard
 
     @staticmethod
+    def is_supported_config(
+        cls: type[mk.FusedMoEExperts],
+        moe_config: FusedMoEConfig,
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+        activation_format: mk.FusedMoEActivationFormat,
+    ) -> tuple[bool, str | None]:
+        supported, reason = mk.FusedMoEExperts.is_supported_config(
+            cls,
+            moe_config,
+            weight_key,
+            activation_key,
+            activation_format,
+        )
+        if not supported:
+            return supported, reason
+        if moe_config.num_local_experts > moe_config.num_experts:
+            return (
+                False,
+                "AiterW4A4ExpertsMonolithic does not support fused shared experts.",
+            )
+        return True, None
+
+    @staticmethod
     def _supports_hash_routing() -> bool:
         return True
 
@@ -389,4 +415,252 @@ class AiterW4A4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             input_ids=input_ids,
             hash_indices_table=hash_indices_table,
             preshuffle_weights=self.preshuffle_weights,
+        )
+
+
+class AiterW4A4Experts(mk.FusedMoEExpertsModular):
+    """Modular counterpart of `AiterW4A4ExpertsMonolithic`.
+
+    Runs the same GEMMs on vLLM's top-k instead of the router logits, so it
+    also runs the fused shared experts that the router appends to the top-k.
+    """
+
+    kept_constants: tuple[str, ...] = ("identity_expert_map",)
+
+    def __init__(
+        self,
+        moe_config: FusedMoEConfig,
+        quant_config: FusedMoEQuantConfig,
+    ):
+        super().__init__(moe_config, quant_config)
+        self.topk = moe_config.experts_per_token
+        self.identity_expert_map = torch.arange(
+            moe_config.num_local_experts,
+            dtype=torch.int32,
+            device=torch.accelerator.current_device_index(),
+        )
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        """Shuffle the oracle's weights into the WMMA 16x16 tile order.
+
+        The oracle leaves w13 gate/up-interleaved and both weights as
+        [E, K/2, N] views of [E, N, K/2] storage, with the scales already
+        swizzled for gfx1250; the preshuffled layout only reorders the weight
+        bytes, so the scales are untouched.
+        """
+        # Expert biases are per output column, so the byte shuffle leaves them
+        # as they are.
+
+        from aiter.ops.shuffle import shuffle_weight
+        from aiter.ops.triton.utils.shuffle import moe_weight_decode_view
+
+        from vllm.model_executor.utils import replace_parameter
+
+        for name in ("w13_weight", "w2_weight"):
+            w = getattr(layer, name).data.transpose(1, 2).contiguous()  # [E, N, K/2]
+            replace_parameter(
+                layer, name, moe_weight_decode_view(shuffle_weight(w, layout=(16, 16)))
+            )
+
+    @staticmethod
+    def activation_format() -> mk.FusedMoEActivationFormat:
+        return mk.FusedMoEActivationFormat.Standard
+
+    @staticmethod
+    def _supports_current_device() -> bool:
+        return AiterW4A4ExpertsMonolithic._supports_current_device()
+
+    @staticmethod
+    def _supports_no_act_and_mul() -> bool:
+        return False
+
+    @staticmethod
+    def _supports_quant_scheme(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> bool:
+        return AiterW4A4ExpertsMonolithic._supports_quant_scheme(
+            weight_key, activation_key
+        )
+
+    @staticmethod
+    def _supports_activation(activation: MoEActivation) -> bool:
+        return AiterW4A4ExpertsMonolithic._supports_activation(activation)
+
+    @staticmethod
+    def _supports_parallel_config(
+        moe_parallel_config: FusedMoEParallelConfig,
+    ) -> bool:
+        return (
+            AiterW4A4ExpertsMonolithic._supports_parallel_config(moe_parallel_config)
+            and not moe_parallel_config.use_ep
+        )
+
+    @property
+    def expects_unquantized_inputs(self) -> bool:
+        return True
+
+    def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
+        return TopKWeightAndReduceNoOP()
+
+    def workspace_dtype(self, act_dtype: torch.dtype) -> torch.dtype:
+        return torch.bfloat16
+
+    def workspace_shapes(
+        self,
+        M: int,
+        N: int,
+        K: int,
+        topk: int,
+        global_num_experts: int,
+        local_num_experts: int,
+        expert_tokens_meta: mk.ExpertTokensMetadata | None,
+        activation: MoEActivation,
+    ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+        return (0,), (0,), (M, K)
+
+    def apply(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        expert_map: torch.Tensor | None,
+        a1q_scale: torch.Tensor | None,
+        a2_scale: torch.Tensor | None,
+        workspace13: torch.Tensor,
+        workspace2: torch.Tensor,
+        expert_tokens_meta: mk.ExpertTokensMetadata | None,
+        apply_router_weight_on_input: bool,
+    ) -> None:
+        from aiter.ops.triton.moe.moe_op_gemm_a4w4 import moe_gemm_a4w4, mxfp4_quant
+        from aiter.ops.triton.moe.moe_routing.routing import (
+            ExptData,
+            RoutingData,
+            _compute_expt_data_internal,
+            ep_sort_routing,
+        )
+
+        from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+            get_aiter_mx_scale_swizzle,
+        )
+        from vllm.platforms.rocm import on_gfx1250
+
+        assert expert_map is None and not apply_router_weight_on_input
+        assert self.moe_config.intermediate_size_per_partition_unpadded is not None
+        n_tokens, topk = topk_ids.shape
+        n_gates = n_tokens * topk
+        n_expts = self.identity_expert_map.numel()
+        # The block_m that AITER's routing() picks for the routed top-k.
+        tokens_per_expt = max(1, n_tokens * self.topk // global_num_experts)
+        block_m = max(16, min(1 << (tokens_per_expt - 1).bit_length(), 128))
+        expt_data_bufs = _compute_expt_data_internal(
+            n_expts, n_gates, block_m, topk_ids.device
+        )
+        hist, gather_idx, scatter_idx, gate_scal, _, _ = ep_sort_routing(
+            topk_weights,
+            topk_ids,
+            self.identity_expert_map,
+            n_expts,
+            None,
+            n_tokens,
+            topk,
+            n_gates,
+            expt_data_bufs,
+        )
+        # ep_sort_routing pads hist past the local experts.
+        hist = hist[:n_expts]
+        routing_data = RoutingData(
+            block_m,
+            gate_scal,
+            hist,
+            n_expts,
+            topk,
+            ExptData(hist, *expt_data_bufs[:3]),
+        )
+
+        quant_config = self.quant_config
+        w1_data = _aiter_raw(w1)
+        w2_data = _aiter_raw(w2)
+        w1_scale = _aiter_raw(quant_config.w1_scale)
+        w2_scale = _aiter_raw(quant_config.w2_scale)
+
+        swiglu_limit = quant_config.gemm1_clamp_limit
+        if swiglu_limit is None and activation != MoEActivation.SILU:
+            swiglu_limit = 7.0
+        # Every supported activation runs the swiglu fused into the GEMM1
+        # epilogue, which reads gate/up interleaved along N (see the oracle's
+        # weight prep). SILU is the same epilogue with alpha 1 and no residual:
+        # plain silu(gate) * up, whatever gemm1_alpha / gemm1_beta say.
+        assert self._supports_activation(activation), activation
+        is_silu = activation == MoEActivation.SILU
+        assert is_silu or quant_config.gemm1_beta in (None, 1.0), (
+            "aiter's fused swiglu hardcodes the residual to (up + 1); "
+            f"gemm1_beta={quant_config.gemm1_beta} cannot be expressed"
+        )
+        swiglu_kwargs: dict[str, object] = {
+            "alpha": (
+                1.0
+                if is_silu or quant_config.gemm1_alpha is None
+                else quant_config.gemm1_alpha
+            ),
+            "limit": swiglu_limit,
+            "swiglu_add_residual": not is_silu and quant_config.gemm1_beta == 1.0,
+        }
+        swizzle_mx_scale = get_aiter_mx_scale_swizzle()
+
+        x_q, x_scale = mxfp4_quant(hidden_states.to(torch.bfloat16))
+
+        # The preshuffled weight is viewed as (E, K*16, N//16), so its last dim
+        # is N//16 rather than N; aiter's launcher corrects the same way
+        # (`if preshuffle_weights: N = N * 16`).
+        n_w1 = w1_data.shape[-1] * 16
+        unpadded_N_w1 = self.moe_config.intermediate_size_per_partition_unpadded * 2
+        # Quantize GEMM1's output to MXFP4 in its epilogue, feeding GEMM2 directly.
+        fused_out_quant = (
+            on_gfx1250() and unpadded_N_w1 == n_w1 and (n_w1 // 2) % 32 == 0
+        )
+
+        # GEMM1: gate+up projection.
+        raw_intermediate = moe_gemm_a4w4(
+            x_q,
+            w1_data,
+            x_scale,
+            w1_scale,
+            bias=quant_config.w1_bias,
+            routing_data=routing_data,
+            gather_indx=gather_idx,
+            gammas=None,
+            preshuffle_weights=True,
+            swizzle_mx_scale=swizzle_mx_scale,
+            apply_swiglu=True,
+            out_mx_quant=fused_out_quant,
+            **swiglu_kwargs,
+        )
+
+        if fused_out_quant:
+            mid_q, mid_scale = raw_intermediate
+        else:
+            # The swiglu epilogue already halved N.
+            intermediate = raw_intermediate[:, : unpadded_N_w1 // 2]
+            mid_q, mid_scale = mxfp4_quant(intermediate.to(torch.bfloat16))
+
+        # GEMM2: down projection with scatter-reduce, written into `output`.
+        moe_gemm_a4w4(
+            mid_q,
+            w2_data,
+            mid_scale,
+            w2_scale,
+            bias=quant_config.w2_bias,
+            routing_data=routing_data,
+            scatter_indx=scatter_idx,
+            gammas=gate_scal,
+            preshuffle_weights=True,
+            swizzle_mx_scale=swizzle_mx_scale,
+            apply_swiglu=False,
+            y_out=output,
         )
