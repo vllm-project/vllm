@@ -162,7 +162,7 @@ impl ResolvedModelFiles {
             };
             let tokenizer_files = tokenizer_files.as_ref().unwrap_or(&model_files);
             let tokenizer_config_path =
-                tokenizer_files.get("tokenizer_config.json", Need::Optional).await?;
+                tokenizer_files.get_optional("tokenizer_config.json").await?;
             let tokenizer_config = load_tokenizer_config(tokenizer_config_path.as_deref())?;
             (
                 Some(tokenizer_files.tokenizer(&tokenizer_config).await?),
@@ -176,7 +176,7 @@ impl ResolvedModelFiles {
         };
         let config_files = config_files.as_ref().unwrap_or(&model_files);
 
-        let config_path = config_files.get("config.json", Need::Required).await?;
+        let config_path = config_files.get_required("config.json").await?;
         if config_path.is_none()
             && let Some(source) = hf_config
         {
@@ -190,16 +190,12 @@ impl ResolvedModelFiles {
         Ok(Self {
             tokenizer,
             tokenizer_config_path,
-            generation_config_path: config_files
-                .get("generation_config.json", Need::Optional)
-                .await?,
-            preprocessor_config_path: model_files
-                .get("preprocessor_config.json", Need::Optional)
-                .await?,
+            generation_config_path: config_files.get_optional("generation_config.json").await?,
+            preprocessor_config_path: model_files.get_optional("preprocessor_config.json").await?,
             video_preprocessor_config_path: model_files
-                .get("video_preprocessor_config.json", Need::Optional)
+                .get_optional("video_preprocessor_config.json")
                 .await?,
-            processor_config_path: model_files.get("processor_config.json", Need::Optional).await?,
+            processor_config_path: model_files.get_optional("processor_config.json").await?,
             chat_template_path,
             config_path,
             config_temp_path: None,
@@ -338,7 +334,18 @@ impl SourceFiles {
         Ok(files)
     }
 
-    /// Return the path of `filename`, or `None` when the source lacks it.
+    /// Return the path of `filename`, or `None` when the source lacks it. A failed
+    /// download fails the load.
+    async fn get_required(&self, filename: &str) -> Result<Option<PathBuf>> {
+        self.get(filename, Need::Required).await
+    }
+
+    /// Like [`Self::get_required`], but a file the Hub fails to serve while a snapshot
+    /// is cached counts as absent.
+    async fn get_optional(&self, filename: &str) -> Result<Option<PathBuf>> {
+        self.get(filename, Need::Optional).await
+    }
+
     async fn get(&self, filename: &str, need: Need) -> Result<Option<PathBuf>> {
         match self {
             Self::Dir(dir) => Ok(local_file_if_exists(dir, filename)),
@@ -346,7 +353,7 @@ impl SourceFiles {
         }
     }
 
-    /// Find a file without a fixed name: the first whose path relative to the source
+    /// Find a file without a fixed name: the first at the source root whose name
     /// matches `predicate`.
     async fn find(&self, predicate: impl Fn(&str) -> bool, need: Need) -> Result<Option<PathBuf>> {
         match self {
@@ -359,7 +366,7 @@ impl SourceFiles {
     async fn contains(&self, required: RequiredFile) -> Result<bool> {
         Ok(match required {
             RequiredFile::Tokenizer => self.tokenizer_file().await?.is_some(),
-            RequiredFile::Config => self.get("config.json", Need::Required).await?.is_some(),
+            RequiredFile::Config => self.get_required("config.json").await?.is_some(),
             RequiredFile::Nothing => true,
         })
     }
@@ -373,20 +380,20 @@ impl SourceFiles {
     /// different token IDs; that is accepted.
     async fn tokenizer_file(&self) -> Result<Option<PathBuf>> {
         for filename in ["tokenizer.json", "tekken.json"] {
-            if let Some(path) = self.get(filename, Need::Required).await? {
+            if let Some(path) = self.get_required(filename).await? {
                 return Ok(Some(path));
             }
         }
-        self.tiktoken_file(|name| name.ends_with(".tiktoken")).await
+        self.tiktoken_file().await
     }
 
-    /// Find a tiktoken model file: `tiktoken.model`, or else a `*.tiktoken` file whose
-    /// path relative to the source matches `bpe_file`.
-    async fn tiktoken_file(&self, bpe_file: impl Fn(&str) -> bool) -> Result<Option<PathBuf>> {
-        if let Some(path) = self.get("tiktoken.model", Need::Required).await? {
+    /// Find a tiktoken model file at the source root: `tiktoken.model`, or else a
+    /// `*.tiktoken` file. The tiktoken tokenizer reads the configs beside it.
+    async fn tiktoken_file(&self) -> Result<Option<PathBuf>> {
+        if let Some(path) = self.get_required("tiktoken.model").await? {
             return Ok(Some(path));
         }
-        self.find(bpe_file, Need::Required).await
+        self.find(|name| name.ends_with(".tiktoken"), Need::Required).await
     }
 
     /// Select the tokenizer source from the files found by [`Self::tokenizer_file`].
@@ -422,9 +429,7 @@ impl SourceFiles {
             .tokenizer_class
             .as_deref()
             .is_some_and(|cls| cls.to_ascii_lowercase().contains("tiktoken"))
-            && let Some(tiktoken_path) = self
-                .tiktoken_file(|name| !name.contains('/') && name.ends_with(".tiktoken"))
-                .await?
+            && let Some(tiktoken_path) = self.tiktoken_file().await?
         {
             return Ok(TokenizerSource::Tiktoken(tiktoken_path));
         }
@@ -434,18 +439,14 @@ impl SourceFiles {
     /// Find the dedicated chat template file, if any.
     async fn chat_template(&self) -> Result<Option<PathBuf>> {
         for filename in ["chat_template.json", "chat_template.jinja"] {
-            if let Some(path) = self.get(filename, Need::Optional).await? {
+            if let Some(path) = self.get_optional(filename).await? {
                 return Ok(Some(path));
             }
         }
         // Chat templates are sometimes stored as dedicated .jinja files rather than as
-        // a fixed-name config entry. Select a root-level template, keeping auxiliary
-        // tokenizer templates separate.
-        self.find(
-            |name| !name.contains('/') && name.ends_with(".jinja"),
-            Need::Optional,
-        )
-        .await
+        // a fixed-name config entry. `find` only selects a root-level template, keeping
+        // auxiliary tokenizer templates in subdirectories separate.
+        self.find(|name| name.ends_with(".jinja"), Need::Optional).await
     }
 }
 
@@ -504,9 +505,13 @@ impl HubFiles {
             None => self.listing().await?,
         };
         let filename = match listing {
-            Some(listing) => listing.siblings.iter().find(|name| predicate(name)).cloned(),
+            Some(listing) => listing
+                .siblings
+                .iter()
+                .find(|name| !name.contains('/') && predicate(name))
+                .cloned(),
             None => self.snapshot.as_deref().and_then(|snapshot| {
-                snapshot_files(snapshot).into_iter().find(|name| predicate(name))
+                snapshot_root_files(snapshot).into_iter().find(|name| predicate(name))
             }),
         };
         match filename {
@@ -671,25 +676,15 @@ fn find_in_dir(dir: &Path, predicate: impl Fn(&str) -> bool) -> Option<PathBuf> 
         .find(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(&predicate))
 }
 
-/// The files under a snapshot directory as paths relative to it, in the form and
-/// order of the repo listing.
-fn snapshot_files(snapshot: &Path) -> BTreeSet<String> {
-    let mut files = BTreeSet::new();
-    let mut dirs = vec![PathBuf::new()];
-    while let Some(dir) = dirs.pop() {
-        let Ok(entries) = std::fs::read_dir(snapshot.join(&dir)) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = dir.join(entry.file_name());
-            if entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
-                dirs.push(path);
-            } else if let Some(path) = path.to_str() {
-                files.insert(path.to_string());
-            }
-        }
-    }
-    files
+/// The file names at the root of a snapshot directory, in the order of the repo listing.
+fn snapshot_root_files(snapshot: &Path) -> BTreeSet<String> {
+    std::fs::read_dir(snapshot)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|file_type| !file_type.is_dir()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect()
 }
 
 /// Returns `true` if `path` points to a tiktoken-format file (by name).
@@ -1324,15 +1319,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hub_tiktoken_file_in_a_subdirectory_resolves_from_the_cache() {
+    async fn hub_tiktoken_file_resolves_from_the_cache() {
         if hub_child().await {
             return;
         }
         let dir = tempdir().unwrap();
-        let hub = MockHub::serve(&["config.json", "vocab/model.tiktoken"], &[]);
+        let hub = MockHub::serve(&["config.json", "model.tiktoken"], &[]);
         let resolve = || {
             resolve_in_child(
-                "hub_tiktoken_file_in_a_subdirectory_resolves_from_the_cache",
+                "hub_tiktoken_file_resolves_from_the_cache",
                 dir.path(),
                 &hub.endpoint,
                 &[],
@@ -1343,7 +1338,7 @@ mod tests {
         // finds it in the snapshot.
         let resolved = resolve();
         expect![[r#"
-            tokenizer: vocab/model.tiktoken
+            tokenizer: model.tiktoken
             config: config.json
         "#]]
         .assert_eq(&resolved);
@@ -1351,7 +1346,7 @@ mod tests {
             {
                 "/api/models/test/model/revision/main": 1,
                 "/test/model/resolve/main/config.json": 2,
-                "/test/model/resolve/main/vocab/model.tiktoken": 2,
+                "/test/model/resolve/main/model.tiktoken": 2,
             }
         "#]]
         .assert_debug_eq(&hub.take_requests());
