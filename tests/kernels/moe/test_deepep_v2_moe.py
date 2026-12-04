@@ -300,12 +300,11 @@ def _make_experts(
         class activation:
             is_gated = True
 
+    experts_cls = (
+        DeepGemmExperts if experts_backend == "deep_gemm" else TrtLlmFp8ExpertsModular
+    )
     w1_ep, w2_ep, w1_scale_ep, w2_scale_ep = convert_to_fp8_moe_kernel_format(
-        experts_cls=(
-            DeepGemmExperts
-            if experts_backend == "deep_gemm"
-            else TrtLlmFp8ExpertsModular,
-        ),
+        experts_cls=experts_cls,
         layer=_MockLayer(),
         w13=qw.w13_weight[e_start:e_end],
         w2=qw.w2_weight[e_start:e_end],
@@ -469,6 +468,14 @@ def _deep_ep_v2_moe(
 
                 dg.deepgemm_moe_permute = unexpected_permutation
                 dg.deepgemm_unpermute_and_reduce = unexpected_permutation
+                if experts_backend == "deep_gemm" and (
+                    current_platform.is_device_capability_family(90)
+                ):
+                    # DeepEP's expert ends go to DeepGEMM as they are.
+                    def unexpected_prepare(*args, **kwargs):
+                        raise AssertionError("Expanded DeepGEMM must use DeepEP ends")
+
+                    dg.prepare_expanded_deepgemm_input = unexpected_prepare
 
         def apply():
             return mk_kernel.apply(
