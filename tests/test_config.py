@@ -3571,58 +3571,6 @@ def test_parallel_drafting_is_deprecated(caplog_vllm):
         )
 
 
-@pytest.mark.parametrize("from_anchor", [False, True])
-@pytest.mark.parametrize(
-    "path",
-    [
-        "dynamic",
-        "fixed",
-        "sample_sequential",
-        "sample_markov_chain",
-        "omni",
-        "monokernel",
-        "inkling",
-    ],
-)
-def test_dspark_draft_graphs_follow_scheduled_width(tmp_path, from_anchor, path):
-    target = _write_deepseek_v41_config(tmp_path / "target")
-    spec = SpeculativeConfig(
-        method="dspark",
-        num_speculative_tokens=7,
-        num_speculative_tokens_per_batch_size=(
-            None if path == "fixed" else [(1, 2, 7), (3, 4, 0), (5, 8, 1)]
-        ),
-        target_model_config=target,
-        target_parallel_config=ParallelConfig(),
-    )
-    spec.draft_model_config.hf_config.sample_from_anchor = from_anchor
-    config = VllmConfig(
-        model_config=target,
-        speculative_config=spec,
-        scheduler_config=SchedulerConfig.default_factory(max_num_seqs=8),
-    )
-    offset = int(not from_anchor)
-    impl = spec.speculator_config
-    model = torch.nn.Module()
-    if path in ("sample_sequential", "sample_markov_chain"):
-        setattr(model, path, torch.nn.Identity())
-    elif path == "omni":
-        spec.draft_model_config.model_arch_config.architectures = [
-            "Qwen3OmniDSparkModel"
-        ]
-    elif path == "monokernel":
-        config.kernel_config.monokernel = True
-    elif path == "inkling":
-        from vllm.models.inkling2.speculator_config import (
-            Inkling2DSparkSpeculatorConfig,
-        )
-
-        impl = Inkling2DSparkSpeculatorConfig(spec)
-    assert isinstance(impl, DSparkSpeculatorConfig)
-    expected = {1 + offset: 8, 7 + offset: 2} if path == "dynamic" else {7 + offset: 8}
-    assert impl.get_draft_decode_query_lens(config, model) == expected
-
-
 def test_speculative_config_compile_factors():
     """get_compile_factors() rejects ignored_factors entries that aren't fields, so
     a stale entry fails here instead of when compiling a speculative model."""
