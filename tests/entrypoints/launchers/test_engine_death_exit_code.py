@@ -138,6 +138,48 @@ def test_serve_http_exits_zero_on_graceful_sigterm(monkeypatch):
     asyncio.run(_run())
 
 
+def test_serve_http_exits_zero_when_watchdog_ticks_during_sigterm(monkeypatch):
+    async def _run():
+        monkeypatch.setattr(launcher.envs, "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH", False)
+        config = SimpleNamespace(load=MagicMock())
+        engine = _make_fake_engine(errored=False, is_running=True)
+        registered_handlers = {}
+
+        def _capture_signal_handler(sig, handler):
+            registered_handlers[sig] = handler
+
+        async def _fake_serve(sockets=None):
+            # Simulate SIGTERM arriving, engine.shutdown() flipping errored/is_running,
+            # and a watchdog tick calling terminate_if_errored before server_task
+            # is cancelled, so serve_http returns normally into the engine_died check.
+            registered_handlers[signal.SIGTERM]()
+            engine.shutdown()
+            launcher.terminate_if_errored(server, engine)
+
+        server = SimpleNamespace(
+            should_exit=False,
+            engine_errored=False,
+            serve=_fake_serve,
+            shutdown=AsyncMock(),
+        )
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "add_signal_handler", _capture_signal_handler)
+        monkeypatch.setattr(
+            launcher.uvicorn, "Config", lambda *_args, **_kwargs: config
+        )
+        monkeypatch.setattr(
+            launcher, "NoSignalServer", lambda _config, **_kwargs: server
+        )
+        monkeypatch.setattr(launcher, "watchdog_loop", AsyncMock())
+        app = SimpleNamespace(routes=[], state=SimpleNamespace(engine_client=engine))
+
+        shutdown_coro = await launcher.serve_http(app, sock=None, port=8000)
+        assert server.engine_errored is True
+        await shutdown_coro
+
+    asyncio.run(_run())
+
+
 def test_serve_http_exits_zero_when_healthy_server_stops(monkeypatch):
     async def _run():
         monkeypatch.setattr(launcher.envs, "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH", False)
