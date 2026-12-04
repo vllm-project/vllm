@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from dataclasses import replace
-from inspect import signature
+from inspect import Parameter, signature
 
 import pytest
 import torch
@@ -285,11 +285,26 @@ def test_canonical_quant_keys() -> None:
 
     mxfp4_w4a16 = mxfp4_w4a16_moe_quant_config(_scale(), _scale())
     assert mxfp4_w4a16.quant_schema.activation_key is None
+    assert mxfp4_w4a16.quant_schema.deferred_activation_key is None
     assert mxfp4_w4a16.quant_schema.weight_key == kMxfp4Static
 
     mxfp4_mxfp8 = mxfp4_mxfp8_moe_quant_config(_scale(), _scale())
     assert mxfp4_mxfp8.quant_schema.activation_key == kMxfp8Dynamic
     assert mxfp4_mxfp8.quant_schema.weight_key == kMxfp4Static
+
+
+def test_schema_keeps_deferred_activation_when_layout_changes() -> None:
+    config = mxfp4_w4a16_moe_quant_config(
+        _scale(), _scale(), deferred_activation_key=kMxfp8Dynamic
+    )
+    config = replace(config, is_scale_swizzled=False)
+
+    schema = config.quant_schema
+    assert schema.is_scale_swizzled is False
+    assert schema.activation_key is None
+    assert schema.deferred_activation_key == kMxfp8Dynamic
+    assert not hasattr(config, "deferred_activation_key")
+    assert config.use_mxfp4_w4a16
 
 
 def test_schema_snapshots_static_abi_and_activation_fields() -> None:
@@ -372,5 +387,7 @@ def test_schema_is_immutable() -> None:
         schema.mx_alignment = 128  # type: ignore[misc]
 
 
-def test_schema_reference_does_not_change_constructor_signature() -> None:
-    assert "_schema" not in signature(FusedMoEQuantConfig).parameters
+def test_schema_reference_is_keyword_only() -> None:
+    assert signature(FusedMoEQuantConfig).parameters["_schema"].kind == (
+        Parameter.KEYWORD_ONLY
+    )

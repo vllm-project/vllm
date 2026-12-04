@@ -379,7 +379,7 @@ def maybe_make_prepare_finalize(
         # per rank it was replicated to, and halves the dispatch payload.
         use_mxfp8_dispatch = (
             not use_fp4_dispatch
-            and quant_config.deferred_activation_key == kMxfp8Dynamic
+            and quant_config.quant_schema.deferred_activation_key == kMxfp8Dynamic
         )
         # Note: We may want to use FP8 dispatch just to reduce
         # data movement.

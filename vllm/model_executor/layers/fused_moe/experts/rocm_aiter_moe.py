@@ -356,7 +356,7 @@ def mxfp4_w4a16_extra_kwargs(
         "bias1": quant_config.w1_bias,
         "bias2": quant_config.w2_bias,
     }
-    if quant_config.deferred_activation_key == kMxfp8Dynamic:
+    if quant_config.quant_schema.deferred_activation_key == kMxfp8Dynamic:
         # Must match what a MoRI MXFP8 dispatch hands over.
         from aiter import dtypes
 

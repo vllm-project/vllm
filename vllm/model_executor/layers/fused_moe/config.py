@@ -301,6 +301,11 @@ class FusedMoEQuantSchema:
     w1: FusedMoEStaticQuantDesc
     w2: FusedMoEStaticQuantDesc
 
+    # Quantization the experts apply to their own unquantized (``a1``) input,
+    # e.g. MXFP8 for AITER's MXFP4 w4a16 kernels. An all-to-all may apply it
+    # before dispatch instead, which the experts then consume as is.
+    deferred_activation_key: QuantKey | None = None
+
     is_scale_swizzled: bool = True
     is_scale_transposed: bool = False
     mx_alignment: int = 0
@@ -662,18 +667,32 @@ def _static_quant_desc(
     )
 
 
-def _schema_from_legacy_config(config: "FusedMoEQuantConfig") -> FusedMoEQuantSchema:
+def _schema_from_legacy_descs(
+    a1: FusedMoEQuantDesc,
+    a2: FusedMoEQuantDesc,
+    w1: FusedMoEQuantDesc,
+    w2: FusedMoEQuantDesc,
+    *,
+    deferred_activation_key: QuantKey | None = None,
+    is_scale_swizzled: bool = True,
+    is_scale_transposed: bool = False,
+    mx_alignment: int = 0,
+    gemm1_alpha: float | None = None,
+    gemm1_beta: float | None = None,
+    gemm1_clamp_limit: float | None = None,
+) -> FusedMoEQuantSchema:
     return FusedMoEQuantSchema(
-        a1=_static_quant_desc(config._a1, is_activation=True),
-        a2=_static_quant_desc(config._a2, is_activation=True),
-        w1=_static_quant_desc(config._w1, is_activation=False),
-        w2=_static_quant_desc(config._w2, is_activation=False),
-        is_scale_swizzled=config.is_scale_swizzled,
-        is_scale_transposed=config.is_scale_transposed,
-        mx_alignment=config.mx_alignment,
-        gemm1_alpha=config.gemm1_alpha,
-        gemm1_beta=config.gemm1_beta,
-        gemm1_clamp_limit=config.gemm1_clamp_limit,
+        a1=_static_quant_desc(a1, is_activation=True),
+        a2=_static_quant_desc(a2, is_activation=True),
+        w1=_static_quant_desc(w1, is_activation=False),
+        w2=_static_quant_desc(w2, is_activation=False),
+        deferred_activation_key=deferred_activation_key,
+        is_scale_swizzled=is_scale_swizzled,
+        is_scale_transposed=is_scale_transposed,
+        mx_alignment=mx_alignment,
+        gemm1_alpha=gemm1_alpha,
+        gemm1_beta=gemm1_beta,
+        gemm1_clamp_limit=gemm1_clamp_limit,
     )
 
 
@@ -734,17 +753,23 @@ class FusedMoEQuantConfig:
     # Transitional static reference. Removed once consumers use the schema
     # directly instead of reading static properties through the runtime config.
     _schema: FusedMoEQuantSchema | None = field(
-        default=None, init=False, repr=False, compare=False
+        default=None, kw_only=True, repr=False, compare=False
     )
-
-    # Quantization the experts apply to their own unquantized (``_a1``) input,
-    # e.g. MXFP8 for AITER's MXFP4 w4a16 kernels. An all-to-all may apply it
-    # before dispatch instead, which the experts then consume as is.
-    deferred_activation_key: QuantKey | None = None
 
     def __post_init__(self):
         if self._schema is None:
-            self._schema = _schema_from_legacy_config(self)
+            self._schema = _schema_from_legacy_descs(
+                self._a1,
+                self._a2,
+                self._w1,
+                self._w2,
+                is_scale_swizzled=self.is_scale_swizzled,
+                is_scale_transposed=self.is_scale_transposed,
+                mx_alignment=self.mx_alignment,
+                gemm1_alpha=self.gemm1_alpha,
+                gemm1_beta=self.gemm1_beta,
+                gemm1_clamp_limit=self.gemm1_clamp_limit,
+            )
         assert not self.per_act_token_quant or self.block_shape is None, (
             "illegal quantization"
         )
@@ -1003,6 +1028,8 @@ class FusedMoEQuantConfig:
         gemm1_alpha: float | None = None,
         gemm1_beta: float | None = None,
         gemm1_clamp_limit: float | None = None,
+        *,
+        deferred_activation_key: QuantKey | None = None,
     ) -> "FusedMoEQuantConfig":
         """General builder function for a FusedMoEQuantConfig.
         - quant_dtype: Optional quantization type. None if activations are
@@ -1041,6 +1068,8 @@ class FusedMoEQuantConfig:
         - gemm1_alpha: Optional MXFP4 TRTLLM SwiGLU alpha parameter.
         - gemm1_beta: Optional MXFP4 TRTLLM SwiGLU beta parameter.
         - gemm1_clamp_limit: Optional MXFP4 TRTLLM SwiGLU clamp limit.
+        - deferred_activation_key: Optional quantization applied to unquantized
+          input by the experts or before dispatch.
         """
         assert not isinstance(quant_dtype, str) or quant_dtype in {
             "nvfp4",
@@ -1064,20 +1093,37 @@ class FusedMoEQuantConfig:
         a_shape, w_shape = _quant_flags_to_group_shape(
             quant_dtype, per_act_token_quant, per_out_ch_quant, block_shape
         )
-        quant_config = FusedMoEQuantConfig(
-            _a1=FusedMoEQuantDesc(quant_dtype, a_shape, a1_scale, a1_gscale),
-            _a2=FusedMoEQuantDesc(quant_dtype, a_shape, a2_scale, a2_gscale),
-            _w1=FusedMoEQuantDesc(
-                weight_dtype, w_shape, w1_scale, g1_alphas, w1_zp, w1_bias
-            ),
-            _w2=FusedMoEQuantDesc(
-                weight_dtype, w_shape, w2_scale, g2_alphas, w2_zp, w2_bias
-            ),
+        a1 = FusedMoEQuantDesc(quant_dtype, a_shape, a1_scale, a1_gscale)
+        a2 = FusedMoEQuantDesc(quant_dtype, a_shape, a2_scale, a2_gscale)
+        w1 = FusedMoEQuantDesc(
+            weight_dtype, w_shape, w1_scale, g1_alphas, w1_zp, w1_bias
+        )
+        w2 = FusedMoEQuantDesc(
+            weight_dtype, w_shape, w2_scale, g2_alphas, w2_zp, w2_bias
+        )
+        schema = _schema_from_legacy_descs(
+            a1,
+            a2,
+            w1,
+            w2,
+            deferred_activation_key=deferred_activation_key,
             is_scale_swizzled=is_scale_swizzled,
             is_scale_transposed=is_scale_transposed,
             gemm1_alpha=gemm1_alpha,
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=gemm1_clamp_limit,
+        )
+        quant_config = FusedMoEQuantConfig(
+            _a1=a1,
+            _a2=a2,
+            _w1=w1,
+            _w2=w2,
+            is_scale_swizzled=is_scale_swizzled,
+            is_scale_transposed=is_scale_transposed,
+            gemm1_alpha=gemm1_alpha,
+            gemm1_beta=gemm1_beta,
+            gemm1_clamp_limit=gemm1_clamp_limit,
+            _schema=schema,
         )
         assert quant_config.per_act_token_quant == per_act_token_quant
         assert quant_config.per_out_ch_quant == per_out_ch_quant
@@ -1194,16 +1240,20 @@ def mxfp4_w4a16_moe_quant_config(
     gemm1_alpha: float | None = None,
     gemm1_beta: float | None = None,
     gemm1_clamp_limit: float | None = None,
+    *,
+    deferred_activation_key: QuantKey | None = None,
 ) -> FusedMoEQuantConfig:
     """Construct a quant config for unquantized activations and mxfp4 weights."""
-    return FusedMoEQuantConfig(
-        _a1=FusedMoEQuantDesc(),
-        _a2=FusedMoEQuantDesc(),
-        _w1=FusedMoEQuantDesc("mxfp4", None, w1_scale, None, None, w1_bias),
-        _w2=FusedMoEQuantDesc("mxfp4", None, w2_scale, None, None, w2_bias),
+    return FusedMoEQuantConfig.make(
+        weight_dtype="mxfp4",
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        w1_bias=w1_bias,
+        w2_bias=w2_bias,
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
         gemm1_clamp_limit=gemm1_clamp_limit,
+        deferred_activation_key=deferred_activation_key,
     )
 
 
