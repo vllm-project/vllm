@@ -366,7 +366,9 @@ a scheduler pause and does not perform a CUDA checkpoint.
 
 For tensor parallel sizes greater than 1, use NCCL 2.29.7 or later with memory
 suspension support, set `enable_nccl_comm_suspend=True`, and pass
-`disable_custom_all_reduce=True`. The following explicit configuration retains
+`disable_custom_all_reduce=True`. That setting also turns off the MiniMax-M3
+fused MoE finalize, which holds an NVLink multicast mailbox. The following
+explicit configuration retains
 NCCL GPU peer-to-peer or legacy shared-memory communication, selected by NCCL.
 `NCCL_P2P_DISABLE` and `NCCL_SHM_DISABLE` need not be set when communicator
 suspension is enabled. NCCL CUDA host-memory allocation remains disabled; it
