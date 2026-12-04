@@ -27,7 +27,14 @@ def test_dummy_profile_context_preserves_padded_rows():
     batch = InputBatch.make_dummy(8, 8, buffers, uniform_token_count=3)
     blocks = BlockTables([16], 8, 8, [4], device)
     tables = blocks.get_dummy_block_tables(batch.num_reqs_after_padding)
-    set_dummy_context(batch, blocks, 16, 64, 64, input_block_tables=tables)
+    set_dummy_context(
+        batch,
+        blocks,
+        context_len=16,
+        num_kv_blocks_per_group=[64],
+        max_model_len=64,
+        input_block_tables=tables,
+    )
     assert batch.seq_lens.tolist() == [19, 19, 0, 0, 0, 0, 0, 0]
     assert batch.seq_lens_cpu_upper_bound.tolist() == [19, 19, 0, 0, 0, 0, 0, 0]
     assert batch.positions.tolist() == [16, 17, 18, 16, 17, 18, 0, 0]
