@@ -596,8 +596,7 @@ def serialize_extra_artifacts(
 ) -> None:
     if not isinstance(model, str):
         raise ValueError(
-            f"model must be a str for serialize_extra_artifacts, "
-            f"not {type(model)}."
+            f"model must be a str for serialize_extra_artifacts, not {type(model)}."
         )
 
     ignore_patterns = [
@@ -607,10 +606,17 @@ def serialize_extra_artifacts(
         "*.cache",
         "*.gitattributes",
         "*.md",
+        "*.tensors",
     ]
 
     with tempfile.TemporaryDirectory() as tmpdir:
         if os.path.isdir(model):
+            if os.path.realpath(model) == os.path.realpath(
+                tensorizer_args.tensorizer_dir or ""
+            ):
+                # Artifacts already sit next to the tensors; copying a file
+                # onto itself would truncate it before it is read.
+                return
             # Local model directory: copy the extra artifacts directly
             # instead of looking them up on the Hub.
             source_dir = model
@@ -626,8 +632,7 @@ def serialize_extra_artifacts(
             if not artifact.is_file():
                 continue
             if any(
-                fnmatch.fnmatch(artifact.name, pattern)
-                for pattern in ignore_patterns
+                fnmatch.fnmatch(artifact.name, pattern) for pattern in ignore_patterns
             ):
                 continue
             with (
