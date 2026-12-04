@@ -78,7 +78,8 @@ def test_softcap_rounds_into_original_logits_without_touching_padding(dtype, row
         )
     original = storage.clone()
     # An fp64 reference: the fp32 `torch.tanh` of each platform has its own
-    # last-place error. FP32 output within 4 ulp, BF16 within 1 (its rounding).
+    # last-place error. FP32 output within 4 ulp, BF16 within 1 (its rounding),
+    # plus `cap` subnormal ulps where `logits / cap` is an fp32 subnormal.
     expected = torch.tanh(logits.double() / cap) * cap
     rounded = expected.to(dtype)
     magnitude = rounded.abs()
@@ -89,7 +90,7 @@ def test_softcap_rounds_into_original_logits_without_touching_padding(dtype, row
     assert actual.dtype == dtype
     assert torch.equal(actual.isnan(), expected.isnan())
     error = (actual.double() - expected).abs()
-    bound = (4 if dtype == torch.float32 else 1) * ulp.double()
+    bound = (4 if dtype == torch.float32 else 1) * ulp.double() + cap * 2.0**-149
     assert ((error <= bound) | expected.isnan()).all()
     torch.testing.assert_close(
         storage[:, 257:], original[:, 257:], rtol=0, atol=0, equal_nan=True

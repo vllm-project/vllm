@@ -44,7 +44,7 @@ def _conv_reference(hidden, delta, base, block_size, group_size):
 )
 @torch.inference_mode()
 def test_grouped_conv_rounds_only_the_output(
-    default_vllm_config, dtype, batch, groups, group_size, block_size, taps
+    default_vllm_config, dist_init, dtype, batch, groups, group_size, block_size, taps
 ):
     """Both convolutions of a drafter layer (`prepare`, `finish`) round only
     their output: within one ulp plus fp32 accumulation error of fp64."""
@@ -79,7 +79,7 @@ def test_grouped_conv_rounds_only_the_output(
 @pytest.mark.parametrize("batch,steps,top_k,rank", [(1, 1, 3, 5), (32, 15, 16, 256)])
 @torch.inference_mode()
 def test_candidate_selector_edges_accumulate_in_fp32(
-    default_vllm_config, batch, steps, top_k, rank
+    default_vllm_config, dist_init, batch, steps, top_k, rank
 ):
     """The selector's edge scores (bf16 codebooks, fp32 output) keep the fp32
     dot product: within fp32 accumulation error of fp64, with anchors past

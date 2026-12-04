@@ -246,6 +246,7 @@ def test_beam_nvfp4_experts_match_reference(inter, tokens):
         BeamXpuNvfp4Experts,
         beam_nvfp4_quant_config,
     )
+    from vllm.models.beam.xpu.nvfp4_moe import use_split_dots
 
     torch.manual_seed(0)
     experts = 256
@@ -281,19 +282,26 @@ def test_beam_nvfp4_experts_match_reference(inter, tokens):
         shared_experts_input=None,
     )
     assert isinstance(out, torch.Tensor)
-    # Per expert, its slots: bf16 GEMM outputs and SiLU * up, as the kernel
-    # rounds them, then the routing-weighted fp32 sum per token.
+    # Per expert, its slots: bf16 GEMM outputs, SiLU * up and routing-weighted
+    # down outputs, as the kernel rounds them, then the fp32 sum per token.
+    # The default path also rounds the scaled weights to bf16 before its dot.
+    split_dots = use_split_dots(tokens, TOPK, experts, HIDDEN)
+
+    def weight(values, scales, global_scale):
+        w = dequant_nvfp4(values, scales) * global_scale
+        return w if split_dots else w.bfloat16().float()
+
     ref = torch.zeros(tokens, HIDDEN, device=DEVICE)
     flat_ids = topk_ids.flatten()
     for e in flat_ids.unique().tolist():
         (slots,) = (flat_ids == e).nonzero(as_tuple=True)
         rows = slots // TOPK
-        w1 = dequant_nvfp4(w13[e], w13_scale[e]) * w13_gs[e]
+        w1 = weight(w13[e], w13_scale[e], w13_gs[e])
         gate, up = (x[rows].float() @ w1.T).bfloat16().float().chunk(2, -1)
         h = (torch.nn.functional.silu(gate) * up).bfloat16().float()
-        w = dequant_nvfp4(w2[e], w2_scale[e]) * w2_gs[e]
+        w = weight(w2[e], w2_scale[e], w2_gs[e])
         down = (h @ w.T) * topk_weights.flatten()[slots, None]
-        ref.index_add_(0, rows, down)
+        ref.index_add_(0, rows, down.bfloat16().float())
     # About one bf16 ulp in the rounded intermediates, where the SiLU-mul op
     # and torch round differently.
     rel = (out.float() - ref).norm() / ref.norm()
