@@ -1726,7 +1726,7 @@ class MLADCPManager:
             vllm_config.kernel_config.enable_jit_warmup
             and self.use_a2a
             and (
-                self.direct_a2a is None
+                (self.direct_a2a is None and not self.use_flashinfer)
                 or self.max_num_tokens
                 < vllm_config.scheduler_config.max_num_batched_tokens
             )
@@ -1785,7 +1785,6 @@ class MLADCPManager:
                 head_dim,
                 dtype,
             )
-            self._has_direct_a2a_workspace = True
             logger.info_once("Using FlashInfer fused DCP A2A + LSE reduce for MLA.")
             return functools.partial(
                 self._direct_workspace_combine,
