@@ -34,8 +34,11 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
+from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.kernels.linear.cute_dsl import ll_bf16
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+from vllm.model_executor.layers.fused_moe.router.base_router import get_moe_padding_mask
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
@@ -81,6 +84,7 @@ def _inkling_gate_select_kernel(
     logits_ptr,  # [T, G] fp32 gate logits (stride_logits_0 may include pad)
     bias_ptr,  # [R] fp32 selection bias (or 0 ptr if HAS_BIAS=False)
     global_scale_ptr,  # [1] fp32 (or unused if HAS_GSCALE=False)
+    is_padding_ptr,  # [T] bool padding rows (or unused if HAS_PADDING=False)
     ids_ptr,  # [T, K + S] int32 out: selected expert ids
     weights_ptr,  # [T, K + S] fp32 out: renormalized weights
     route_scale,
@@ -92,6 +96,7 @@ def _inkling_gate_select_kernel(
     S: tl.constexpr,  # shared (sink) experts
     HAS_BIAS: tl.constexpr,
     HAS_GSCALE: tl.constexpr,
+    HAS_PADDING: tl.constexpr,
     BLOCK_G: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
@@ -110,6 +115,12 @@ def _inkling_gate_select_kernel(
     if HAS_BIAS:
         bias = tl.load(bias_ptr + offs, mask=mask_r, other=0.0).to(tl.float32)
         sel = tl.where(mask_r, sel + bias, float("-inf"))
+    # Every argmax comparison with a NaN is false, so NaN scores (from
+    # non-finite activations) can make argmax return a non-routed lane: an
+    # id >= R, past the end of the expert map. Rank NaN below every finite
+    # score but above the -inf non-routed lanes; the ids then stay distinct
+    # and in [0, R).
+    sel = tl.where(sel == sel, sel, -1e30)
 
     scale = route_scale
     if HAS_GSCALE:
@@ -144,6 +155,14 @@ def _inkling_gate_select_kernel(
     sum_exp = tl.sum(exp_shifted, axis=0)
     weights = exp_shifted / sum_exp * scale
 
+    if HAS_PADDING:
+        # Padding rows (CUDA graph / DP padding) route to no expert: routed
+        # ids -1 and weights 0, which the dispatch and the experts skip. The
+        # sink gammas are kept; the sink experts run densely on every row.
+        is_routed_padding = tl.load(is_padding_ptr + pid) & (offs_a < K)
+        top_ids = tl.where(is_routed_padding, -1, top_ids)
+        weights = tl.where(is_routed_padding, 0.0, weights)
+
     tl.store(ids_ptr + pid * A + offs_a, top_ids)
     tl.store(weights_ptr + pid * A + offs_a, weights)
 
@@ -157,10 +176,17 @@ def inkling_gate_select(
     bias: torch.Tensor | None,
     route_scale: float,
     global_scale: torch.Tensor | None,
+    is_padding: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Sigmoid + bias + top-k + log-sigmoid renorm; returns (weights, ids)."""
+    """Sigmoid + bias + top-k + log-sigmoid renorm; returns (weights, ids).
+
+    Rows set in ``is_padding`` [T] get routed ids -1 and routed weights 0.
+    """
     assert logits.dtype == torch.float32
     tokens = logits.shape[0]
+    if is_padding is not None:
+        assert is_padding.dtype == torch.bool and is_padding.shape == (tokens,)
+        assert is_padding.is_contiguous()
     active = topk + n_shared_experts
     topk_ids = torch.empty((tokens, active), dtype=torch.int32, device=logits.device)
     topk_weights = torch.empty(
@@ -172,6 +198,7 @@ def inkling_gate_select(
         logits,
         bias if bias is not None else logits,
         global_scale if global_scale is not None else logits,
+        is_padding if is_padding is not None else logits,
         topk_ids,
         topk_weights,
         route_scale,
@@ -183,6 +210,7 @@ def inkling_gate_select(
         n_shared_experts,
         HAS_BIAS=bias is not None,
         HAS_GSCALE=global_scale is not None,
+        HAS_PADDING=is_padding is not None,
         BLOCK_G=triton.next_power_of_2(n_gate_experts),
     )
     return topk_weights, topk_ids
@@ -239,10 +267,11 @@ class InklingGate(nn.Module):
         return _linear_with_fp32_out(x, self.weight)
 
     def select_experts(
-        self, gating_output: torch.Tensor
+        self, gating_output: torch.Tensor, is_padding: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Full selection: (weights, ids) of [T, K + S]. The first K entries
-        are the routed top-k; the S trailing entries are the sink gammas."""
+        are the routed top-k (-1 / 0 on ``is_padding`` rows); the S trailing
+        entries are the sink gammas."""
         return inkling_gate_select(
             gating_output,
             self.n_total_experts,
@@ -252,6 +281,7 @@ class InklingGate(nn.Module):
             self.bias,
             self.route_scale,
             self.global_scale,
+            is_padding,
         )
 
 
@@ -273,6 +303,48 @@ def _inkling_moe_ep_size() -> int:
         * get_pcp_group().world_size
     )
     return world if world > 1 else 1
+
+
+def _experts_ignored_by_quant(
+    quant_config: QuantizationConfig | None, prefix: str
+) -> bool:
+    """Whether ``quant_config`` leaves the routed experts of the MoE layer at
+    ``prefix`` unquantized, as the FP8 checkpoint does for layer 2. Mirrors
+    the quant method choice for ``{prefix}.experts``."""
+    if quant_config is None:
+        return False
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptQuantConfigBase,
+    )
+
+    if isinstance(quant_config, ModelOptQuantConfigBase):
+        return quant_config.is_layer_excluded(f"{prefix}.experts")
+    ignore = getattr(quant_config, "ignore", None)
+    if not ignore:
+        return False
+    from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
+        should_ignore_layer,
+    )
+
+    return should_ignore_layer(f"{prefix}.experts.0.down_proj", ignore=ignore)
+
+
+def _padding_mask_for_rows(num_rows: int) -> torch.Tensor | None:
+    """The MoE padding mask (``get_moe_padding_mask``) if it describes exactly
+    ``num_rows`` rows, else None.
+
+    The gate can see rows the mask does not describe: the runner may hand the
+    routing function re-gathered logits (see ``InklingMoE._select_routed``)
+    and PCP may gather the mask. Such rows stay unmasked rather than take
+    another row's padding flag.
+    """
+    is_padding = get_moe_padding_mask(num_rows)
+    if is_padding is None:
+        return None
+    described = get_forward_context().is_padding
+    if described is None or described.shape[0] != num_rows:
+        return None
+    return is_padding
 
 
 class InklingSinkExperts(nn.Module):
@@ -431,11 +503,26 @@ class InklingMoE(nn.Module):
             use_gate_bias=config.use_gate_bias,
         )
 
+        # EPLB moves raw expert bytes, so it skips layers whose experts the
+        # checkpoint leaves unquantized.
+        parallel_config = get_current_vllm_config().parallel_config
+        self.enable_eplb = (
+            parallel_config.enable_eplb
+            and not _experts_ignored_by_quant(quant_config, prefix)
+        )
+        self.n_redundant_experts = (
+            parallel_config.eplb_config.num_redundant_experts if self.enable_eplb else 0
+        )
+        self.eplb_mode = parallel_config.eplb_config.mode
+
         # TRTLLM MoE kernels assume equal, contiguous per-rank expert slabs
         # (local_expert_offset = ep_rank * local_num_experts), so pad the
         # expert count to a multiple of the EP size. A no-op for the usual
-        # power-of-two EP sizes (n_routed is a power of two).
-        num_experts = n_routed + (-n_routed) % _inkling_moe_ep_size()
+        # power-of-two EP sizes (n_routed is a power of two). Under EPLB the
+        # redundant experts align the slabs instead.
+        num_experts = n_routed
+        if not self.enable_eplb:
+            num_experts += (-n_routed) % _inkling_moe_ep_size()
 
         self.experts = FusedMoEFactory(
             num_experts=num_experts,
@@ -448,6 +535,8 @@ class InklingMoE(nn.Module):
             custom_routing_function=self._select_routed,
             router_logits_dtype=torch.float32,
             activation="silu",
+            enable_eplb=self.enable_eplb,
+            num_redundant_experts=self.n_redundant_experts,
         )
         # The decoder layer reduce-scatters the MoE delta into the sconv
         # stream itself (RS -> shard sconv -> AG); the runner must return the
@@ -488,7 +577,8 @@ class InklingMoE(nn.Module):
 
         forward() stashes its selection (keyed by logits identity) so the
         gate select runs once per layer; the fallback covers paths where the
-        runner re-derives the logits (e.g. naive DP dispatch).
+        runner re-derives the logits (e.g. naive DP dispatch). Padding rows
+        route to no expert (ids -1) in both.
         """
         del hidden_states, renormalize
         assert topk == self.gate.topk
@@ -496,7 +586,9 @@ class InklingMoE(nn.Module):
         self._routed_sel = None
         if cached is not None and cached[0] is gating_output:
             return cached[1], cached[2]
-        weights, ids = self.gate.select_experts(gating_output)
+        weights, ids = self.gate.select_experts(
+            gating_output, _padding_mask_for_rows(gating_output.shape[0])
+        )
         return weights[:, :topk].contiguous(), ids[:, :topk].contiguous()
 
     def forward_partials(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -506,7 +598,9 @@ class InklingMoE(nn.Module):
         # routing function inside the FusedMoE op; the sink gammas are the
         # trailing columns.
         k = self.gate.topk
-        weights, ids = self.gate.select_experts(router_logits)
+        weights, ids = self.gate.select_experts(
+            router_logits, _padding_mask_for_rows(num_tokens)
+        )
         self._routed_sel = (
             router_logits,
             weights[:, :k].contiguous(),
@@ -533,13 +627,29 @@ class InklingMoE(nn.Module):
 
     # -- weight loading ----------------------------------------------------
 
-    def _local_expert_slots(self) -> dict[int, int]:
-        """Global expert id -> local slot for this rank's expert partition."""
+    def _local_expert_pairs(self) -> list[tuple[int, int]]:
+        """(expert id, local slot) pairs of this rank's expert partition.
+
+        With EPLB redundant experts the slots follow the initial EPLB
+        placement, so an expert can fill several slots.
+        """
         manager = self.experts.routed_experts.expert_map_manager
-        if manager.expert_map is None:
-            return {g: g for g in range(manager.global_num_experts)}
-        emap = manager.expert_map.tolist()
-        return {g: slot for g, slot in enumerate(emap) if slot >= 0}
+        num_physical = manager.global_num_experts
+        physical_to_expert = (
+            EplbState.build_initial_global_physical_to_logical_map(
+                self.n_routed_experts, self.n_redundant_experts, self.eplb_mode
+            )
+            if self.n_redundant_experts > 0
+            else range(num_physical)
+        )
+        slots = (
+            range(num_physical)
+            if manager.expert_map is None
+            else manager.expert_map.tolist()
+        )
+        return [
+            (physical_to_expert[p], slot) for p, slot in enumerate(slots) if slot >= 0
+        ]
 
     def load_expert_weight(self, name: str, weight: torch.Tensor) -> list[str]:
         """Load one checkpoint expert tensor.
@@ -571,9 +681,9 @@ class InklingMoE(nn.Module):
             return [f"experts.routed_experts.{projection}_input_scale"]
 
         param = getattr(experts, key)
-        slots = self._local_expert_slots()
-        gids = sorted(slots)
-        lids = [slots[g] for g in gids]
+        pairs = self._local_expert_pairs()
+        gids = [gid for gid, _ in pairs]
+        lids = [lid for _, lid in pairs]
         tp_rank = experts.moe_config.moe_parallel_config.tp_rank
 
         if key.endswith(("_scale_2", "_global_scale")):
@@ -602,7 +712,7 @@ class InklingMoE(nn.Module):
             # untrimmed tensors pins the mmap pages of the entire checkpoint
             # and OOMs the host) and de-interleave on device.
             half = param.shape[1] // 2
-            for gid, lid in slots.items():
+            for gid, lid in pairs:
                 slab = weight[gid].narrow(0, tp_rank * 2 * half, 2 * half)
                 slab = slab.to(param.device)
                 param.data[lid, :half].copy_(slab[0::2])
@@ -610,7 +720,7 @@ class InklingMoE(nn.Module):
         else:
             # w2: shard the packed intermediate (last) dim.
             shard = param.shape[2]
-            for gid, lid in slots.items():
+            for gid, lid in pairs:
                 param.data[lid].copy_(weight[gid].narrow(1, tp_rank * shard, shard))
         return [f"experts.routed_experts.{key}"]
 
@@ -620,10 +730,8 @@ class InklingMoE(nn.Module):
         out: list[str] = []
         # Zero the EP-alignment padding experts (if any) so their
         # (never-routed) slots hold defined values.
-        slots = self._local_expert_slots()
-        for gid in range(self.n_routed_experts, experts.global_num_experts):
-            lid = slots.get(gid)
-            if lid is None:
+        for gid, lid in self._local_expert_pairs():
+            if gid < self.n_routed_experts:
                 continue
             for pname in (
                 "w13_weight",
