@@ -58,7 +58,8 @@ def _clear_unused_rows_kernel(
     BLOCK_K: tl.constexpr,
 ):
     # One program per receive row; rows past the received count become inert.
-    row = tl.program_id(0)
+    # int64 so the row offsets cannot wrap on large receive buffers.
+    row = tl.program_id(0).to(tl.int64)
     if row >= tl.load(recv_token_num):
         offs_k = tl.arange(0, BLOCK_K)
         mask_k = offs_k < topk
