@@ -109,7 +109,7 @@ def _run_gemm(nvfp4_moe, a, weights, ids, a_div, tokens, use_td=None, expert_map
         global_experts,
         experts,
         HIDDEN,
-        nvfp4_moe.use_nvfp4_moe_td(values),
+        nvfp4_moe.use_nvfp4_moe_td(values, split_dots=True),
     )
     alignment = moe_align_block_size(
         ids, config["BLOCK_SIZE_M"], global_experts, expert_map
@@ -173,7 +173,7 @@ def test_descriptor_loads_match_pointer_loads_bitwise(n, k, a_div, tokens):
     from vllm.models.beam.xpu import nvfp4_moe
 
     a, weights, ids = _gemm_problem(n, k, tokens, a_div)
-    assert nvfp4_moe.use_nvfp4_moe_td(weights[0], True)
+    assert nvfp4_moe.use_nvfp4_moe_td(weights[0], False, use_td=True)
     td, _ = _run_gemm(nvfp4_moe, a, weights, ids, a_div, tokens, use_td=True)
     ptr, _ = _run_gemm(nvfp4_moe, a, weights, ids, a_div, tokens, use_td=False)
     assert torch.equal(td.isnan(), ptr.isnan())

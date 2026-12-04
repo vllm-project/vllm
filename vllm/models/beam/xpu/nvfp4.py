@@ -122,7 +122,7 @@ class BeamXpuNvfp4Experts(Nvfp4QuantizationEmulationTritonExperts):
             global_num_experts,
             num_experts,
             k,
-            use_nvfp4_moe_td(w1),
+            use_nvfp4_moe_td(w1, split_dots=True),
         )
         gate_up = _resize_cache(workspace2, (num_tokens, top_k, n))
         activated = _resize_cache(

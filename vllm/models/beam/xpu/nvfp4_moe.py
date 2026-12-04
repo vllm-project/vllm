@@ -6,8 +6,8 @@ XPU-only module (no counterpart in `nvidia/` or `amd/`): a copy of
 `fused_moe_nvfp4_emulation_kernel` and its launcher from
 `vllm/model_executor/layers/fused_moe/experts/nvfp4_emulation_moe.py`, adapted
 for Intel GPU: W4A16 only (bf16 activations, no activation QDQ), a split-dots
-path for small batches, an opt-in tensor-descriptor load of the packed weight
-tile (`use_nvfp4_moe_td`) and tiles autotuned per path with the fixed config
+path for small batches, a tensor-descriptor load of the packed weight tile on
+that path (`use_nvfp4_moe_td`) and tiles autotuned per path with the fixed config
 first (`triton.autotune`). The shared kernel is unchanged.
 
 The weights are the ModelOpt NVFP4 checkpoint layout: e2m1 pairs packed along K
@@ -112,15 +112,17 @@ def default_config(num_tokens: int, num_local_experts: int) -> dict:
     }
 
 
-def use_nvfp4_moe_td(weight: torch.Tensor, use_td: bool | None = None) -> bool:
+def use_nvfp4_moe_td(
+    weight: torch.Tensor, split_dots: bool, use_td: bool | None = None
+) -> bool:
     """Whether `nvfp4_moe_w4a16` loads the packed tiles of `weight` through
-    a tensor descriptor: only when asked for (`use_td=True`, or
-    `VLLM_TRITON_USE_TD=1` when `use_td` is None), for a per-expert
-    `[N, K // 2]` descriptor of 16-byte aligned rows. Unlike the other Triton
-    kernels on XPU, unset means off."""
-    # FIXME(triton-xpu): default to `use_tensor_descriptor(use_td)` once
+    a tensor descriptor, for a per-expert `[N, K // 2]` descriptor of 16-byte
+    aligned rows: as `use_tensor_descriptor(use_td)` on the split-dots path;
+    on the default path only when asked for (`use_td=True`, or
+    `VLLM_TRITON_USE_TD=1` when `use_td` is None)."""
+    # FIXME(triton-xpu): drop the default-path exception once
     # https://github.com/intel/intel-xpu-backend-for-triton/issues/9082 is fixed.
-    if use_td is None:
+    if use_td is None and not split_dots:
         use_td = envs.VLLM_TRITON_USE_TD is True
     return use_tensor_descriptor(use_td) and tensor_descriptor_compatible(weight)
 
@@ -135,10 +137,11 @@ def nvfp4_moe_config(
 ) -> tuple[dict, bool]:
     """`(config, split_dots)` of a batch of `num_tokens` tokens routed to
     `top_k` of `num_global_experts` experts (`num_local_experts` here) at
-    hidden size `hidden`, with (`td`) or without tensor-descriptor loads:
-    the split-dots path and config below `split_dots_bound`, else the
-    default path and `default_config`. One config serves both GEMMs;
-    `config["BLOCK_SIZE_M"]` is the row block of `moe_align_block_size`."""
+    hidden size `hidden`, with (`td`) or without tensor-descriptor loads on
+    the split-dots path: the split-dots path and config below
+    `split_dots_bound`, else the default path and `default_config`. One
+    config serves both GEMMs; `config["BLOCK_SIZE_M"]` is the row block of
+    `moe_align_block_size`."""
     split = use_split_dots(num_tokens, top_k, num_global_experts, hidden, td)
     if split:
         return split_dots_config(num_tokens, top_k, num_global_experts), True
@@ -568,8 +571,8 @@ def nvfp4_moe_w4a16(
     (see `nvfp4_moe_config`). The weight tile, warps and stages are
     autotuned per shape and path, starting from the config's (the row block
     is the config's), and the packed weight tiles load through a tensor
-    descriptor where `use_nvfp4_moe_td(weight, use_td)`. `split_dots`
-    selects the split-dots path; its rounding differs from the default path
+    descriptor where `use_nvfp4_moe_td(weight, split_dots, use_td)`.
+    `split_dots` selects the split-dots path; its rounding differs from the default path
     (exact dequantized weights, global scale on the fp32 accumulator).
     Returns the launched kernel.
     """
@@ -638,7 +641,7 @@ def nvfp4_moe_w4a16(
         group_size=GROUP_SIZE,
         SPLIT_DOTS=split_dots,
     )
-    td = use_nvfp4_moe_td(weight, use_td)
+    td = use_nvfp4_moe_td(weight, split_dots, use_td)
     if td:
         # On every launch: Triton's allocator is a per-thread ContextVar.
         set_triton_allocator(a.device)
