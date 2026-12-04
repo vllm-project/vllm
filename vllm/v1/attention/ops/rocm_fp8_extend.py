@@ -7,12 +7,11 @@ in-kernel). The kernel is `flydsl_kernels.fp8_extend`.
 
 The softmax probabilities P are formed in FP8 either with exp2 or, in exp-free
 mode, as FP8 codes computed directly from the log2-domain score (a piecewise-linear
-approximation of 2^x). P is encoded relative to the running row maximum, so keys
-far enough below it round to zero; `bias` sets that depth per layer type.
+approximation of 2^x). P is encoded relative to the running row maximum, scaled
+so that P there is 2^`P_MAX_LOG2`; keys far enough below the maximum round to zero.
 """
 
 import functools
-import math
 
 import torch
 
@@ -24,19 +23,12 @@ HEAD_SIZES = (64, 128)
 # Query heads per KV head the kernel handles: a wave holds 32 query columns, so the
 # ratio must divide 32.
 GQA_RATIOS = (1, 2, 4, 8, 16, 32)
-# log2 of P at the running maximum, (full attention, sliding window), for exp2 P
-# (False) and exp-free codes (True). exp2 P underflows bias + 10 octaves below the
-# maximum, the codes bias + 6.94 octaves below it; log2(448) and 8.75 are each
-# encoding's largest value.
-_BIAS = {
-    False: (0.0, math.log2(448.0)),
-    True: (3.0, 8.75),
-}
-
-
-def bias(exp_free: bool, sliding_window: int) -> float:
-    """log2 of P at the running maximum for a layer (see `_BIAS`)."""
-    return _BIAS[exp_free][1 if sliding_window > 0 else 0]
+# log2 of P at the running maximum, on every layer and in both softmax modes (P is
+# scaled to 256 there, as in FlashAttention-3's FP8 path). exp2 P underflows
+# P_MAX_LOG2 + 10 = 18 octaves below the maximum, the exp-free codes
+# P_MAX_LOG2 + 55.5 / 8 = 14.9375 octaves below it (code 8 P_MAX_LOG2 + 56 = 120 at the
+# maximum, under the largest finite code 126 = 448).
+P_MAX_LOG2 = 8.0
 
 
 def supports_layer(
@@ -193,6 +185,6 @@ def extend(
         v_scale.reshape(1).to(torch.float32),
         softmax_scale,
         window=window,
-        bias=bias(exp_free, window),
+        bias=P_MAX_LOG2,
         exp_free=exp_free,
     )
