@@ -183,7 +183,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 quant_config=quant_config,
                 prefix=f"{prefix}.mlp",
                 # Whole MLP on every rank: its output is complete, no all-reduce.
-                disable_tp=envs.VLLM_QWEN3_5_REPLICATE_FFN,
+                disable_tp=envs.VLLM_KNAPSACK_QWEN3_5_FFN,
             )
         else:
             raise ValueError(f"Invalid model_type {config.model_type}")
@@ -242,7 +242,7 @@ class Qwen3_5Model(Qwen3NextModel):
             vllm_config.model_config.hf_text_config
         )
         parallel_config = vllm_config.parallel_config
-        if envs.VLLM_QWEN3_5_REPLICATE_FFN:
+        if envs.VLLM_KNAPSACK_QWEN3_5_FFN:
             setup_replicated_ffn(config, parallel_config)
 
         eplb_config = parallel_config.eplb_config

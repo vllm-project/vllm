@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Qwen3.5 replicated MLP (VLLM_QWEN3_5_REPLICATE_FFN): setup checks.
+"""Qwen3.5 replicated MLP (VLLM_KNAPSACK_QWEN3_5_FFN): setup checks.
 
 CPU-only: the layouts the switch refuses, and the cross-rank determinism it turns on
 (TP-synced Triton autotune, deterministic Inductor).

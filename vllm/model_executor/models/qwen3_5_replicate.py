@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""VLLM_QWEN3_5_REPLICATE_FFN: every TP rank holds each dense MLP whole.
+"""VLLM_KNAPSACK_QWEN3_5_FFN: every TP rank holds each dense MLP whole.
 
 Shared by the CUDA model (`vllm.models.qwen3_5.nvidia.model`) and the generic one
 (`vllm.model_executor.models.qwen3_5`).
@@ -10,10 +10,10 @@ from typing import Any
 
 
 def setup_replicated_ffn(config: Any, parallel_config: Any) -> None:
-    """Checks and cross-rank determinism for VLLM_QWEN3_5_REPLICATE_FFN."""
+    """Checks and cross-rank determinism for VLLM_KNAPSACK_QWEN3_5_FFN."""
     if config.model_type != "qwen3_5_text":
         raise NotImplementedError(
-            "VLLM_QWEN3_5_REPLICATE_FFN applies to dense Qwen3.5 models only."
+            "VLLM_KNAPSACK_QWEN3_5_FFN applies to dense Qwen3.5 models only."
         )
     # The layouts where tp_synced_autotune.configure() turns syncing off: ranks
     # would tune the replicated MLP each on their own.
@@ -32,7 +32,7 @@ def setup_replicated_ffn(config: Any, parallel_config: Any) -> None:
     ]
     if unsynced:
         raise NotImplementedError(
-            "VLLM_QWEN3_5_REPLICATE_FFN is not supported with "
+            "VLLM_KNAPSACK_QWEN3_5_FFN is not supported with "
             + ", ".join(unsynced)
             + "."
         )

@@ -376,7 +376,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                     moe_config.skip_final_all_reduce = False
                 self.mlp_output_is_partial = moe_partial_ok
         elif config.model_type == "qwen3_5_text":
-            replicate_mlp = envs.VLLM_QWEN3_5_REPLICATE_FFN
+            replicate_mlp = envs.VLLM_KNAPSACK_QWEN3_5_FFN
             self.mlp = Qwen3NextMLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
@@ -510,7 +510,7 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             vllm_config.model_config.hf_text_config
         )
         parallel_config = vllm_config.parallel_config
-        if envs.VLLM_QWEN3_5_REPLICATE_FFN:
+        if envs.VLLM_KNAPSACK_QWEN3_5_FFN:
             setup_replicated_ffn(config, parallel_config)
 
         eplb_config = parallel_config.eplb_config
