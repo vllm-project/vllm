@@ -39,12 +39,14 @@ from ..common.hyperconnection import (
 )
 from .ops.cute_dsl.hc_down_silu import MAX_FUSED_M, hc_down_silu
 from .ops.hc import (
+    HC_DOWN_TRITON_MAX_M,
     SM100_DOWN_MIN_M,
     grouped_gemma_rmsnorm,
     hc_combine,
     hc_combine_norm,
     hc_down_silu_sm100,
     hc_down_silu_sm100_supported,
+    hc_down_silu_triton,
     hc_gate_mix,
     hc_silu,
     hc_up_gate_mix_small_m_supported,
@@ -126,6 +128,11 @@ class GatedResidual(nn.Module):
                 not envs.VLLM_BATCH_INVARIANT
                 and hc_down_silu_sm100_supported(weight, self.hc_lowrank, self.hc_count)
             )
+            self._use_hc_down_silu_triton = (
+                not envs.VLLM_BATCH_INVARIANT
+                and current_platform.is_device_capability_family(80)
+                and weight.shape[1] % 1024 == 0  # split-K 16 x BLOCK_K 64
+            )
         else:
             self._use_hc_down_silu_sm100 = False
             self.input_mix_weight_down = ReplicatedLinear(
@@ -196,6 +203,13 @@ class GatedResidual(nn.Module):
             and 1 <= num_tokens <= cutedsl_max_m
         ):
             return hc_down_silu(
+                xn,
+                self.input_mix_weight_down_block_inject.weight,
+                self.hc_lowrank,
+                self.hc_count,
+            )
+        if self._use_hc_down_silu_triton and 1 <= num_tokens <= HC_DOWN_TRITON_MAX_M:
+            return hc_down_silu_triton(
                 xn,
                 self.input_mix_weight_down_block_inject.weight,
                 self.hc_lowrank,
