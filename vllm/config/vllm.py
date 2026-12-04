@@ -1659,11 +1659,6 @@ class VllmConfig:
         parallel = self.parallel_config
         if scheduler.scheduler_cls is not None:
             raise ValueError("Layered prefill requires the built-in scheduler.")
-        # Async scheduling is accepted but has no effect here: layered keeps one
-        # engine step in flight (see max_concurrent_batches), and the engine
-        # waits for each step's output before scheduling the next. Accepting the
-        # flag keeps layered usable with the default scheduler config instead of
-        # refusing to start.
         if envs.VLLM_PP_TRANSPORT == "copy_engine":
             # create_pp_transport would silently fall back to NCCL; an explicit
             # opt-in to copy engines is a configuration error, not a surprise.

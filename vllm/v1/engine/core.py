@@ -806,7 +806,7 @@ class EngineCore:
             if model_executed:
                 self.num_executed_steps += 1
 
-            completion = scheduler_output.layered_completion_output
+            completion = getattr(scheduler_output, "layered_completion_output", None)
             if (
                 self.is_pooling_model
                 or not model_executed

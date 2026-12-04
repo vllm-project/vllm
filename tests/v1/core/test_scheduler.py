@@ -10475,6 +10475,26 @@ def test_layered_prefill_keeps_partial_kv_out_of_prefix_cache():
     assert cached_tokens > 0
 
 
+def test_layered_completion_carries_structured_output_state():
+    """The merged completion tick keeps both halves' structured-output state.
+
+    Async scheduling appends placeholders for the rows it defers; dropping either
+    flag on the completion tick makes the engine skip the grammar bitmask for a
+    request that is still inside the prefill batch.
+    """
+    decode = SchedulerOutput.make_empty()
+    decode.pending_structured_output_tokens = True
+    decode.has_structured_output_requests = False
+    prefill = SchedulerOutput.make_empty()
+    prefill.has_structured_output_requests = True
+    prefill.has_structured_output_spec_decode = True
+
+    merged = LayeredPrefillScheduler._merge_completion(decode, prefill)
+    assert merged.pending_structured_output_tokens
+    assert merged.has_structured_output_requests
+    assert merged.has_structured_output_spec_decode
+
+
 def test_layered_prefill_publishes_only_written_kv():
     """A second batch in flight must not be advertised to the prefix cache.
 

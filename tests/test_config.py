@@ -92,7 +92,7 @@ DEVICE_TYPE = current_platform.device_type
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("enforce_eager", [False, True])
 @pytest.mark.parametrize("gpt_oss", [False, True])
-def test_layered_prefill_keeps_async_scheduling(
+def test_layered_prefill_selects_scheduler_for_async_mode(
     monkeypatch, enforce_eager, gpt_oss, tmp_path
 ):
     from transformers import GptOssConfig, LlamaConfig
@@ -118,10 +118,35 @@ def test_layered_prefill_keeps_async_scheduling(
                 max_model_len=256, is_encoder_decoder=False, num_layer_groups=2
             ),
         )
-        # Async scheduling is left at its default; layered no longer holds a
-        # single batch in flight, so the pipeline stays pp_size deep.
-        assert config.max_concurrent_batches > 1
+        # Async scheduling is supported: the layered scheduler gains an async
+        # variant that keeps output placeholders, so one extra batch stays in
+        # flight and the host can overlap with the GPU.
+        from vllm.v1.core.sched.layered_prefill import (
+            AsyncLayeredPrefillScheduler,
+            LayeredPrefillScheduler,
+        )
+
         assert config.scheduler_config.async_scheduling
+        assert config.max_concurrent_batches > 1
+        assert (
+            config.scheduler_config.get_scheduler_cls() is AsyncLayeredPrefillScheduler
+        )
+        # With async off, the same config keeps exactly one batch per PP stage.
+        sync_config = VllmConfig(
+            model_config=model,
+            device_config=DeviceConfig(device="cpu"),
+            scheduler_config=SchedulerConfig(
+                max_model_len=256,
+                is_encoder_decoder=False,
+                num_layer_groups=2,
+                async_scheduling=False,
+            ),
+        )
+        assert not sync_config.scheduler_config.async_scheduling
+        assert sync_config.max_concurrent_batches == 1
+        assert (
+            sync_config.scheduler_config.get_scheduler_cls() is LayeredPrefillScheduler
+        )
         assert model.enforce_eager == enforce_eager
         assert config.compilation_config.mode == CompilationMode.NONE
         if enforce_eager:
@@ -202,8 +227,6 @@ def test_layered_prefill_accepts_hybrid_model(tmp_path):
     """Hybrid (linear-attention) models are admitted, not refused."""
     from transformers import Lfm2Config
 
-    from vllm.v1.core.sched.layered_prefill import LayeredPrefillScheduler
-
     hf_config = Lfm2Config(
         architectures=["Lfm2ForCausalLM"],
         num_hidden_layers=8,
@@ -226,7 +249,11 @@ def test_layered_prefill_accepts_hybrid_model(tmp_path):
             max_model_len=256, is_encoder_decoder=False, num_layer_groups=2
         ),
     )
-    assert config.scheduler_config.get_scheduler_cls() is LayeredPrefillScheduler
+    from vllm.v1.core.sched.layered_prefill import AsyncLayeredPrefillScheduler
+
+    # Async scheduling is on by default, which selects the async variant. Assert
+    # the exact class: `in (...)` would pass even if selection fell back to sync.
+    assert config.scheduler_config.get_scheduler_cls() is AsyncLayeredPrefillScheduler
 
 
 @pytest.mark.cpu_test

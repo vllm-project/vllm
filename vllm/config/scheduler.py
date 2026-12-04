@@ -174,8 +174,9 @@ class SchedulerConfig:
     """Number of prefill layer groups within each pipeline rank. Values above
     one enable layered prefill: a prefill batch advances one local layer group
     per iteration while running requests decode through all layers every
-    iteration. Runs one engine step at a time, so async scheduling and
-    `async_scheduling_depth` have no effect. Defaults to 1 (disabled)."""
+    iteration. Works with synchronous scheduling (`LayeredPrefillScheduler`) and
+    asynchronous scheduling (`AsyncLayeredPrefillScheduler`). Defaults to 1
+    (disabled)."""
 
     is_multimodal_model: bool = False
     """True if the model is multimodal."""
@@ -311,6 +312,12 @@ class SchedulerConfig:
     def get_scheduler_cls(self) -> type["SchedulerInterface"]:
         if self.scheduler_cls is None:
             if self.num_layer_groups > 1:
+                if self.async_scheduling:
+                    from vllm.v1.core.sched.layered_prefill import (
+                        AsyncLayeredPrefillScheduler,
+                    )
+
+                    return AsyncLayeredPrefillScheduler
                 from vllm.v1.core.sched.layered_prefill import LayeredPrefillScheduler
 
                 return LayeredPrefillScheduler
