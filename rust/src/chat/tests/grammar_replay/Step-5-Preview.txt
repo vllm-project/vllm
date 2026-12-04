@@ -1,6 +1,8 @@
 # auto (from_token_zero)
 sequence
-  tag `` text `</think>`
+  sequence
+    tokens excluding [`</think>`]
+    token `</think>`
   token_triggered_tags [`<tool_call>`] excluding [`<think>`, `</think>`]
     tag token `<tool_call>` .. token `</tool_call>`
       sequence
@@ -15,7 +17,9 @@ sequence
 
 # required (from_token_zero)
 sequence
-  tag `` text `</think>`
+  sequence
+    tokens excluding [`</think>`]
+    token `</think>`
   token_triggered_tags [`<tool_call>`] excluding [`<think>`, `</think>`] at_least_one
     tag token `<tool_call>` .. token `</tool_call>`
       sequence
@@ -30,7 +34,9 @@ sequence
 
 # named (from_token_zero)
 sequence
-  tag `` text `</think>`
+  sequence
+    tokens excluding [`</think>`]
+    token `</think>`
   tag token `<tool_call>` .. token `</tool_call>`
     sequence
       `\n<function=get_weather>\n`
@@ -39,12 +45,16 @@ sequence
 
 # none_schema (from_token_zero)
 sequence
-  tag `` text `</think>`
+  sequence
+    tokens excluding [`</think>`]
+    token `</think>`
   json({ answer: string })
 
 # auto_schema_content, auto_schema_calls (from_token_zero)
 sequence
-  tag `` text `</think>`
+  sequence
+    tokens excluding [`</think>`]
+    token `</think>`
   or
     token_triggered_tags [`<tool_call>`] excluding [`<think>`, `</think>`] at_least_one
       tag token `<tool_call>` .. token `</tool_call>`
