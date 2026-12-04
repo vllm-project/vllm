@@ -104,6 +104,8 @@ def eager_break_during_capture(fn: F) -> F:
             ...
     """
 
+    # Always wrap: VllmConfig may enable breakable graphs after this decorator
+    # runs at import time. Without an active capture the call passes through.
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         capture = BreakableCUDAGraphCapture.current()

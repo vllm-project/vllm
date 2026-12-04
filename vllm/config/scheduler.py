@@ -170,6 +170,13 @@ class SchedulerConfig:
     In real usage, this should be set in `EngineArgs.create_engine_config`.
     """
 
+    num_layer_groups: int = Field(default=1, ge=1)
+    """Number of prefill layer groups within each pipeline rank. Values above
+    one enable layered prefill: a prefill batch advances one local layer group
+    per iteration while running requests decode through all layers every
+    iteration. Runs one engine step at a time, so async scheduling and
+    `async_scheduling_depth` have no effect. Defaults to 1 (disabled)."""
+
     is_multimodal_model: bool = False
     """True if the model is multimodal."""
 
@@ -303,6 +310,10 @@ class SchedulerConfig:
 
     def get_scheduler_cls(self) -> type["SchedulerInterface"]:
         if self.scheduler_cls is None:
+            if self.num_layer_groups > 1:
+                from vllm.v1.core.sched.layered_prefill import LayeredPrefillScheduler
+
+                return LayeredPrefillScheduler
             if self.async_scheduling:
                 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 
@@ -345,6 +356,7 @@ class SchedulerConfig:
         # Their shapes are captured in compiled graphs.
         ignored_factors = {
             "runner_type",
+            "num_layer_groups",
             "max_num_scheduled_tokens",
             "max_num_active_seqs",
             "max_num_inflight_kv_loads",

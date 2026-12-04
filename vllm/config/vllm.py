@@ -442,6 +442,12 @@ def _one_sided_model_unsupported_reason(model_config: "ModelConfig") -> str | No
     return f"quantization={quantization!r}"
 
 
+def _uses_layered_prefill(config: "VllmConfig") -> bool:
+    # Partial configs (e.g. in tests) may omit the scheduler config.
+    scheduler_config = getattr(config, "scheduler_config", None)
+    return getattr(scheduler_config, "num_layer_groups", 1) > 1
+
+
 @config(config=ConfigDict(arbitrary_types_allowed=True))
 class VllmConfig:
     """Dataclass which contains all vllm-related configuration. This
@@ -874,6 +880,9 @@ class VllmConfig:
         model_config = self.model_config
         if model_config is None:
             return False
+
+        if _uses_layered_prefill(self) and not model_config.enforce_eager:
+            return True
 
         architectures = set(model_config.architectures)
         # Multimodal wrappers (e.g. Pixtral) may host a breakable text model.
@@ -1603,6 +1612,63 @@ class VllmConfig:
                 )
         logger.info_once("Resolved Engram configuration: %s", str(self.engram_config))
 
+    def _validate_layered_prefill(self) -> None:
+        scheduler = self.scheduler_config
+        parallel = self.parallel_config
+        if scheduler.scheduler_cls is not None:
+            raise ValueError("Layered prefill requires the built-in scheduler.")
+        # Async scheduling is accepted but has no effect here: layered keeps one
+        # engine step in flight (see max_concurrent_batches), and the engine
+        # waits for each step's output before scheduling the next. Accepting the
+        # flag keeps layered usable with the default scheduler config instead of
+        # refusing to start.
+        if envs.VLLM_PP_TRANSPORT == "copy_engine":
+            # create_pp_transport would silently fall back to NCCL; an explicit
+            # opt-in to copy engines is a configuration error, not a surprise.
+            raise ValueError(
+                "Layered prefill does not support VLLM_PP_TRANSPORT=copy_engine."
+            )
+        unsupported = {
+            "speculative decoding": self.speculative_config is not None,
+            "KV transfer": self.kv_transfer_config is not None,
+            "encoder transfer": self.ec_transfer_config is not None,
+            "data parallelism": parallel.data_parallel_size > 1,
+            "context parallelism": parallel.decode_context_parallel_size > 1
+            or parallel.prefill_context_parallel_size > 1,
+            "DBO": parallel.enable_dbo,
+            "EPLB": parallel.enable_eplb,
+            "HiSparse": self.attention_config.hisparse_config is not None,
+            # A group forward would run the logits-only batch while the runner
+            # still expects activations for every row.
+            "KV-sharing fast prefill": self.cache_config.kv_sharing_fast_prefill,
+        }
+        for feature, enabled in unsupported.items():
+            if enabled:
+                raise ValueError(f"Layered prefill does not yet support {feature}.")
+        model = self.model_config
+        if model is None:
+            return
+        if model.runner_type != "generate" or model.is_multimodal_model:
+            raise ValueError("Layered prefill requires text generation.")
+        if model.is_hybrid or model.is_attention_free:
+            raise ValueError("Layered prefill does not yet support recurrent layers.")
+        from vllm.distributed.utils import get_pp_indices
+
+        for rank in range(parallel.pipeline_parallel_size):
+            start, end = get_pp_indices(
+                model.hf_text_config.num_hidden_layers,
+                rank,
+                parallel.pipeline_parallel_size,
+            )
+            if end - start < scheduler.num_layer_groups:
+                raise ValueError(
+                    "num_layer_groups must not exceed the layer count on any PP rank."
+                )
+        # Layer selection is Python control flow. Capture each group directly
+        # instead of tracing a single full-depth torch.compile graph.
+        self.compilation_config.mode = CompilationMode.NONE
+        logger.info("Layered prefill runs without torch.compile.")
+
     def _reject_mismatched_float_kv_cache(self) -> None:
         """Reject an explicit float16/bfloat16 KV dtype that differs from the model."""
         cache_dtype = self.cache_config.cache_dtype
@@ -1648,6 +1714,9 @@ class VllmConfig:
             return
 
         self._resolve_specialized_decode_switch()
+        if self.scheduler_config.num_layer_groups > 1:
+            self._validate_layered_prefill()
+
         self._resolve_mm_encoder_only()
 
         if self.is_mm_encoder_only and self.cache_config.enable_prefix_caching:
@@ -1791,6 +1860,11 @@ class VllmConfig:
 
         executor_backend = self.parallel_config.distributed_executor_backend
         executor_class = Executor.get_class(self)
+        if self.scheduler_config.num_layer_groups > 1 and executor_backend not in (
+            "mp",
+            "uni",
+        ):
+            raise ValueError("Layered prefill requires the mp or uni executor.")
         executor_supports_async_sched = executor_class.supports_async_scheduling()
         uses_rocm_deepep_ht_dbo = (
             current_platform.is_rocm()
