@@ -89,7 +89,7 @@ variants:
     model_id: "Qwen/Qwen4-35B-A3B-FP8"
     precision: fp8
     vram_minimum_gb: 48
-    supported_hardware: [h100, h200, b200, gb200, b300, gb300, rtx_pro_6000, mi350x, mi355x]
+    supported_hardware: [h100, h200, b200, gb200, b300, gb300, rtx_pro_6000, mi350x, mi355x, m890]
     precision_hardware: {}
     description: "Official FP8 checkpoint: 39.7 GB model and 20.5 GB N-gram table; the MI350X / MI355X command adds --quantization-config '{\"moe\":\"mxfp4\"}' to re-quantize the routed experts to MXFP4 at load"
     hardware_overrides:
@@ -97,6 +97,15 @@ variants:
         extra_args:
           - "--quantization-config"
           - '{"moe":"mxfp4"}'
+      m890:
+        extra_env:
+          VLLM_ENGINE_READY_TIMEOUT_S: "3600"
+        docker_image: "egslingjun-registry.cn-wulanchabu.cr.aliyuncs.com/egslingjun-tmp/vllm:sail-qwen4-35b-a3b"
+        docker_serve_command: "vllm serve"
+        install:
+          pip: false
+          docker:
+            vllm_version: "0.34.0"
   bf16:
     precision: bf16
     vram_minimum_gb: 88
@@ -217,8 +226,8 @@ guide: |
     16 rows (4 requests with MTP) as persistent kernel launches, -22% per
     decode step at concurrency 1; larger steps and prefill take the standard
     path, so it stays on for every workload.
-  - **Zhenwu:** M890 (TP1) and 810E (TP2 with expert parallelism) serve the
-    BF16 checkpoint on the Zhenwu PPU image.
+  - **Zhenwu:** M890 (TP1) serves BF16 and FP8 on the Zhenwu PPU image.
+    810E (TP2 with expert parallelism) offers BF16 only.
 
   ## Client usage
 
