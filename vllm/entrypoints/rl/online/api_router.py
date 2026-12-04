@@ -242,11 +242,20 @@ async def weight_checker(
     raw_request: Request,
     action: Annotated[Literal["checksum", "reset", "compare"], Body(embed=True)],
     baseline: Annotated[dict[str, str] | None, Body(embed=True)] = None,
+    randomize: Annotated[bool, Body(embed=True)] = False,
 ) -> JSONResponse:
-    """Checksum, reset, or compare model weights against a baseline."""
+    """Checksum, reset, or compare model weights against a baseline.
+
+    With ``action="reset"``, pass ``randomize=True`` to perturb every
+    parameter instead of zeroing it, so that omitting an all-zero
+    parameter from a subsequent weight update is caught by ``compare``.
+    The default zero-reset behavior is unchanged.
+    """
     client = engine_client(raw_request)
     if action == "reset":
-        await client.collective_rpc("reset_weights")
+        await client.collective_rpc(
+            "reset_weights", kwargs={"randomize": randomize}
+        )
         return JSONResponse(content={"status": "reset"})
     if action == "compare" and baseline is None:
         raise HTTPException(

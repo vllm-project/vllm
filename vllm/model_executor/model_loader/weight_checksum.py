@@ -41,3 +41,22 @@ def compute_tensor_digests(model: nn.Module) -> dict[str, str]:
 def zero_weights(model: nn.Module) -> None:
     for _, weight in _weights(model):
         weight.data.zero_()
+
+
+def randomize_weights(model: nn.Module) -> None:
+    """Perturb every parameter away from its current value.
+
+    ``zero_weights`` is reset-invariant for parameters that are already
+    all-zero, so a weight update that omits such a parameter can still
+    match the baseline. Randomized reset guarantees every supported
+    parameter (scalars and small tensors included) moves, so a later
+    compare catches the omission. Buffers are left alone, and the
+    default ``zero_weights`` behavior is unchanged.
+    """
+    for _, weight in _weights(model):
+        delta = torch.randn(weight.shape, dtype=torch.float32, device=weight.device)
+        # Keep |delta| >= 1 before the cast so every parameter moves,
+        # even scalars, small tensors, and low-precision or integer
+        # storage where a sub-1 delta could vanish.
+        delta = torch.where(delta >= 0, delta + 1.0, delta - 1.0)
+        weight.data.add_(delta.to(weight.dtype))
