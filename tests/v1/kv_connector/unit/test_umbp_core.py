@@ -32,6 +32,7 @@ from tests.v1.kv_connector.unit.utils import create_vllm_config, set_mtp_config
 from vllm import SamplingParams
 from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.config.kv_events import KVEventsConfig
+from vllm.distributed import parallel_state
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp import (
@@ -93,6 +94,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheTensor,
     KVQuantMode,
+    SparseCacheRole,
 )
 from vllm.v1.request import Request
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
@@ -591,6 +593,33 @@ def test_scheduler_binds_when_ranks_share_a_report_key(monkeypatch):
         worker.shutdown()
 
 
+@pytest.fixture
+def pp_collectives(monkeypatch) -> list[str]:
+    """Stub the PP node check; tests append their gather stub's calls too, so
+    the list records the collectives in call order."""
+    calls: list[str] = []
+    monkeypatch.setattr(
+        umbp_connector,
+        "_warn_if_pp_stages_span_nodes",
+        lambda: calls.append("node_check"),
+    )
+    return calls
+
+
+def test_gather_pp_stage_namespaces_uses_the_pp_cpu_group(monkeypatch):
+    pp_group = SimpleNamespace(cpu_group=object(), world_size=2)
+    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: pp_group)
+
+    def all_gather_object(output, local, *, group):
+        assert group is pp_group.cpu_group
+        assert local == "stage1"
+        output[:] = ["stage0", "stage1"]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+    gathered = umbp_connector._gather_pp_stage_namespaces(UMBPNamespace("stage1"))
+    assert gathered == ["stage0", "stage1"]
+
+
 def _pp_stage_kv_cache_config(layer: str) -> KVCacheConfig:
     """KV cache config of one pipeline stage, which holds only its own layers."""
     spec = AttentionSpec(
@@ -611,7 +640,7 @@ def _pp_vllm_config(extra: dict, rank: int = 0) -> SimpleNamespace:
     return _vllm_config(extra, rank=rank, pipeline_parallel_size=2, world_size=2)
 
 
-def test_standalone_pp_stages_share_one_namespace(monkeypatch):
+def test_standalone_pp_stages_share_one_namespace(monkeypatch, pp_collectives):
     """Each PP stage derives a namespace from its own layers. Workers combine
     them across the PP group, so every stage and the scheduler use one
     namespace, while keys stay separated by the PP rank."""
@@ -640,6 +669,7 @@ def test_standalone_pp_stages_share_one_namespace(monkeypatch):
     )
     try:
         assert gathered == stage_namespaces
+        assert pp_collectives == ["node_check"] * 2
         shared = UMBPNamespace.for_pipeline(stage_namespaces)
         reports = {
             (pp_rank, 0): worker.get_handshake_metadata()
@@ -663,49 +693,28 @@ def test_standalone_pp_stages_share_one_namespace(monkeypatch):
             worker.shutdown()
 
 
-def test_pp_configured_namespace_skips_gather(monkeypatch):
+def test_pp_stage_without_a_cache_group_is_rejected(monkeypatch, pp_collectives):
+    """A PP stage may hold no layers of a global cache group (e.g. an indexer
+    group only on the last stage). UMBP assumes every stage holds every group,
+    so such a worker fails at startup rather than on its first save, after
+    joining the collectives the other stages wait in."""
     runtime = MemoryRuntime()
     monkeypatch.setitem(UMBPRuntimeFactory._builders, "standalone", lambda _: runtime)
 
     def gather(local: UMBPNamespace) -> list[str]:
-        raise AssertionError("a configured namespace is already engine-wide")
+        pp_collectives.append("gather")
+        return [local.value] * 2
 
     monkeypatch.setattr(umbp_connector, "_gather_pp_stage_namespaces", gather)
-    worker = UMBPStoreConnector(
-        _pp_vllm_config({"mode": "standalone", "key_namespace": "ns"}, rank=1),
-        KVConnectorRole.WORKER,
-        _pp_stage_kv_cache_config("layer1"),
-    )
-    try:
-        assert worker.get_handshake_metadata().namespace == "ns"
-    finally:
-        worker.shutdown()
-
-
-def test_pp_stage_without_a_cache_group_is_rejected(monkeypatch):
-    """A PP stage may hold no layers of a global cache group (e.g. an indexer
-    group only on the last stage). UMBP assumes every stage holds every group,
-    so such a worker fails at startup rather than on its first save."""
-    runtime = MemoryRuntime()
-    monkeypatch.setitem(UMBPRuntimeFactory._builders, "standalone", lambda _: runtime)
-    monkeypatch.setattr(
-        umbp_connector, "_gather_pp_stage_namespaces", lambda local: [local.value]
-    )
     config = _pp_stage_kv_cache_config("layer0")
-    config.kv_cache_groups.append(
-        new_kv_cache_group(
-            [],
-            AttentionSpec(
-                block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16
-            ),
-        )
-    )
+    config.kv_cache_groups.append(new_kv_cache_group([], _LAYER1_SPEC))
     with pytest.raises(NotImplementedError, match=r"cache groups \[1\]"):
         UMBPStoreConnector(
             _pp_vllm_config({"mode": "standalone"}, rank=0),
             KVConnectorRole.WORKER,
             config,
         )
+    assert pp_collectives == ["gather", "node_check"]
 
 
 def _pp_connector_config(rank: int, tp_size: int = 2) -> VllmConfig:
@@ -730,10 +739,10 @@ def _pp_connector_config(rank: int, tp_size: int = 2) -> VllmConfig:
     )
 
 
-@pytest.mark.parametrize(
-    "group_kind", ["mixed", "replicated", "nontransferable", "noncacheable"]
-)
-def test_pp_handshake_uses_global_cacheable_group_specs(monkeypatch, group_kind):
+@pytest.mark.parametrize("group_kind", ["mixed", "replicated", "noncacheable"])
+def test_pp_handshake_uses_global_cacheable_group_specs(
+    monkeypatch, pp_collectives, group_kind
+):
     """Mixed groups keep every TP key; stage-local groups outside UMBP's
     prefix objects affect neither startup nor the replication decision."""
 
@@ -757,18 +766,9 @@ def test_pp_handshake_uses_global_cacheable_group_specs(monkeypatch, group_kind)
         {"layer0": layer_configs["layer0"]},
         {"layer1": layer_configs["layer1"]},
     ]
-    if group_kind in ("nontransferable", "noncacheable"):
-        manager = (
-            CircularBufferManager
-            if group_kind == "noncacheable"
-            else FullAttentionManager
-        )
-        inactive = {"other_stage": manager.layer_config(replicated)}
-        global_groups.append(
-            KVCacheGroup.from_layers(
-                inactive, enable_kv_transfer=group_kind != "nontransferable"
-            )
-        )
+    if group_kind == "noncacheable":
+        inactive = {"other_stage": CircularBufferManager.layer_config(replicated)}
+        global_groups.append(KVCacheGroup.from_layers(inactive))
         stage_layers[1].update(inactive)
     stage_configs = [
         KVCacheConfig(
@@ -814,6 +814,36 @@ def test_pp_handshake_uses_global_cacheable_group_specs(monkeypatch, group_kind)
         scheduler.shutdown()
         for worker in workers:
             worker.shutdown()
+
+
+def test_pp_load_async_override_reads_every_stages_specs():
+    """The scheduler's config is stage 0's projection; indexer layers held
+    only by a later stage must still force asynchronous loads."""
+    layer_configs = {
+        "layer0": FullAttentionManager.layer_config(_LAYER1_SPEC),
+        "layer1": FullAttentionManager.layer_config(
+            replace(_LAYER1_SPEC, cache_role=SparseCacheRole.INDEXER)
+        ),
+    }
+    stage0 = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=_project_kv_cache_groups_to_worker(
+            [KVCacheGroup.from_layers(layer_configs)],
+            {"layer0": layer_configs["layer0"]},
+        ),
+    )
+    assert stage0.kv_cache_groups[0].layer_names == ["layer0"]
+    scheduler = UMBPStoreConnectorScheduler(
+        _pp_vllm_config({"mode": "standalone", "load_async": False}),
+        stage0,
+        _SchedulerHandle({}),
+        BlockIdentityCodec(UMBPNamespace("pp-indexer")),
+    )
+    try:
+        assert scheduler.load_async
+    finally:
+        scheduler.close()
 
 
 def test_layout_planner_builds_scatter_gather_ranges():

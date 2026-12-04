@@ -26,6 +26,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     PromMetricT,
 )
 from vllm.forward_context import ForwardContext
+from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
 
@@ -49,6 +50,8 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
+
+logger = init_logger(__name__)
 
 
 class UMBPStoreKVEvents(KVConnectorKVEvents):
@@ -124,6 +127,22 @@ def _gather_pp_stage_namespaces(local: UMBPNamespace) -> list[str]:
     return [str(value) for value in gathered]
 
 
+def _warn_if_pp_stages_span_nodes() -> None:
+    """Warn when pipeline stages run on several nodes; collective over PP."""
+    from vllm.distributed.parallel_state import get_pp_group, in_the_same_node_as
+
+    pp_group = get_pp_group()
+    same_node = in_the_same_node_as(pp_group.cpu_group, source_rank=0)
+    if pp_group.is_first_rank and not all(same_node):
+        logger.warning(
+            "UMBP: pipeline stages run on several nodes. Each node's "
+            "standalone server holds only the blocks of the stages on that "
+            "node and the scheduler queries its own node's server, so stored "
+            "prefixes are never hit; keep each pipeline-parallel engine on "
+            "one node."
+        )
+
+
 class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
     """vLLM connector lifecycle shared by every UMBP runtime mode."""
 
@@ -169,9 +188,6 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             vllm_config
         ).resolve_for_rank_count(topology.rank_count)
         if topology.pp_size > 1 and runtime_config.mode != "standalone":
-            # Only standalone mode has been validated with PP. Embedded mode
-            # looks up each rank's private pool through a node-local socket,
-            # so a scheduler cannot reach stages placed on other nodes.
             raise NotImplementedError(
                 f"{runtime_config.mode} UMBP does not support pipeline "
                 "parallelism; use mode='standalone'"
@@ -201,14 +217,15 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             self._namespace = UMBPNamespace.from_vllm_config(
                 vllm_config, kv_cache_config
             )
-            if topology.pp_size > 1 and UMBPNamespace.configured(vllm_config) is None:
-                # Every stage must report, and key objects by, the same
-                # namespace; collective across the PP group.
-                self._namespace = UMBPNamespace.for_pipeline(
-                    _gather_pp_stage_namespaces(self._namespace)
-                )
             if topology.pp_size > 1:
-                # After the collective, so that no stage is left waiting in it.
+                if UMBPNamespace.configured(vllm_config) is None:
+                    # Every stage must report, and key objects by, the same
+                    # namespace; collective across the PP group.
+                    self._namespace = UMBPNamespace.for_pipeline(
+                        _gather_pp_stage_namespaces(self._namespace)
+                    )
+                _warn_if_pp_stages_span_nodes()
+                # After the collectives, so that no stage is left waiting in them.
                 _reject_stage_missing_groups(kv_cache_config)
             layout = KVLayoutPlanner.from_kv_cache_config(kv_cache_config)
             if self._dedup_tp_replicated:
