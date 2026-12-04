@@ -188,6 +188,11 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     get_max_chunk_logits,
 )
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+from vllm.v1.worker.gpu.spec_decode.tree_rejection_sampler import (
+    TreeRejectionSampler,
+    check_tree_verify_support,
+    requires_chain_verify,
+)
 from vllm.v1.worker.gpu.spec_decode.utils import (
     DraftTokensHandler,
     get_drafter_hidden_states,
@@ -365,7 +370,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Samplers and decode_query_len created in load_model() after
         # model_state exists (num_new_sampled_tokens_per_step from ModelState).
         self.sampler: Sampler | None = None
-        self.rejection_sampler: RejectionSampler | None = None
+        self.rejection_sampler: RejectionSampler | TreeRejectionSampler | None = None
         self.spec_tree: SpecTreeInputs | None = None
         self.batch_sharder: BatchSharder | None = None
         self.prompt_logprobs_worker: PromptLogprobsWorker | None = None
@@ -462,6 +467,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         )
                     self.speculator.free_unused_weights(self.model)
                     if self.speculator.spec_tree_parents is not None:
+                        if not self.speculative_config.speculator_config.drafts_trees:
+                            raise ValueError(
+                                "A speculator that drafts trees needs a "
+                                "SpeculatorConfig with drafts_trees = True."
+                            )
                         self.spec_tree = SpecTreeInputs(
                             self.speculator.spec_tree_parents, self.input_buffers
                         )
@@ -559,6 +569,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     **sampler_kwargs,
                 )
             custom = self.model_state.custom_sampler(self.sampler)
+            if self.spec_tree is not None:
+                check_tree_verify_support(
+                    self.vllm_config,
+                    model_sampler=custom is not None,
+                    custom_logits_processors=bool(custom_logits_processors),
+                    batch_sharded_sampling=self.batch_sharder is not None,
+                )
 
             if custom:
                 assert draft_logits is None or draft_logits.row_mapping is None, (
@@ -566,11 +583,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
                 self.vllm_config._check_supports_watermarking(custom_sampler=True)
                 self.sampler, self.rejection_sampler = custom
+            elif self.spec_tree is not None:
+                self.rejection_sampler = TreeRejectionSampler(
+                    self.sampler,
+                    self.max_num_reqs,
+                    self.spec_tree.parents.shape[1],
+                    self.device,
+                )
             elif self.speculative_config is not None:
-                assert self.speculator is not None
-                self.rejection_sampler = self.speculator.custom_rejection_sampler(
-                    self.sampler
-                ) or RejectionSampler(
+                self.rejection_sampler = RejectionSampler(
                     self.sampler,
                     self.speculative_config,
                     self.device,
@@ -1349,6 +1370,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.adaptive_verification.add_request(req_index)
             if self.speculator is not None:
                 self.speculator.add_request(req_index, new_req_data)
+            if self.spec_tree is not None:
+                self.spec_tree.set_chain_only(
+                    req_index, requires_chain_verify(sampling_params)
+                )
 
             if self.pooling_runner is not None:
                 assert new_req_data.pooling_params is not None
