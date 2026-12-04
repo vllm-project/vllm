@@ -785,7 +785,8 @@ def select_mxfp4_moe_backend(
                 f"activation={requested_activation_key}{strict}"
             )
         oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, requested_activation_key)
-        last_error: Exception | None = None
+        # An alias expands to several variants; report every rejection reason.
+        rejections: list[str] = []
         for requested_backend in requested_backends:
             act_key = (
                 requested_activation_key
@@ -799,12 +800,11 @@ def select_mxfp4_moe_backend(
                     activation_key=act_key,
                 )
             except ValueError as e:
-                last_error = e
+                rejections.append(str(e))
             else:
                 _warn_on_bf16_fallback(requested_backend, requested_activation_key)
                 return selected
-        assert last_error is not None
-        raise last_error
+        raise ValueError("\n".join(rejections))
 
     # Select kernels in order of backend.
     AVAILABLE_BACKENDS = _filter_by_activation(
@@ -887,7 +887,7 @@ def select_deepseek_v4_mxfp4_moe_backend(
                 Mxfp4MoeBackend.BATCHED_MARLIN if b == Mxfp4MoeBackend.MARLIN else b
                 for b in requested_backends
             ]
-        last_error: Exception | None = None
+        rejections: list[str] = []
         oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, None)
         for requested_backend in requested_backends:
             try:
@@ -897,9 +897,8 @@ def select_deepseek_v4_mxfp4_moe_backend(
                     activation_key=_backend_activation_key(requested_backend),
                 )
             except ValueError as e:
-                last_error = e
-        assert last_error is not None
-        raise last_error
+                rejections.append(str(e))
+        raise ValueError("\n".join(rejections))
 
     # DeepSeek-V4 on ROCm: prefer AITER FlyDSL MoE (better perf + accuracy
     # after shuffle/TP-offset fixes), with Triton-unfused as fallback.
@@ -911,6 +910,10 @@ def select_deepseek_v4_mxfp4_moe_backend(
             Mxfp4MoeBackend.AITER_MXFP4_BF16,
             Mxfp4MoeBackend.TRITON_UNFUSED,
         ]
+        if envs.VLLM_BATCH_INVARIANT:
+            # Neither backend above is batch invariant; emulation is the only
+            # ROCm MXFP4 path that is, so keep it as the fallback.
+            priority_backends.append(Mxfp4MoeBackend.EMULATION)
     else:
         priority_backends = _get_priority_backends()
 
