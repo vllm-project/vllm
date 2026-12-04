@@ -231,7 +231,7 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: bool = False
     VLLM_KIMI_K3_GEMM_AR: bool = True
     VLLM_ENABLE_GEMM_RS: bool = False
-    VLLM_DSV41_REPLICATE_MIXER: bool = False
+    VLLM_KNAPSACK_DSV41_MIXER: bool = False
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = True
     VLLM_USE_FLASHINFER_MOE_INT4: bool = False
     VLLM_USE_LOCALITY_DOMAINS: bool = False
@@ -1791,8 +1791,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ENABLE_GEMM_RS": lambda: bool(int(os.getenv("VLLM_ENABLE_GEMM_RS", "0"))),
     # Experimental: DeepSeek-V4.1 keeps every attention layer whole on each TP rank
     # (no attention all-reduce); MoE stays tensor-parallel. For TP over slow links.
-    "VLLM_DSV41_REPLICATE_MIXER": lambda: bool(
-        int(os.getenv("VLLM_DSV41_REPLICATE_MIXER", "0"))
+    "VLLM_KNAPSACK_DSV41_MIXER": lambda: bool(
+        int(os.getenv("VLLM_KNAPSACK_DSV41_MIXER", "0"))
     ),
     # Allow use of FlashInfer FP8 block-scale GEMM for linear layers.
     # This uses TensorRT-LLM kernels and requires SM90+ (Hopper).

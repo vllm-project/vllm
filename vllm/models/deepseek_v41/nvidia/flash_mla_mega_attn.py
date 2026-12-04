@@ -206,7 +206,7 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
         # A replicated mixer keeps every head on every rank.
         tp_size = (
             1
-            if envs.VLLM_DSV41_REPLICATE_MIXER
+            if envs.VLLM_KNAPSACK_DSV41_MIXER
             else vllm_config.parallel_config.tensor_parallel_size
         )
         if n_heads % tp_size or n_groups % tp_size:

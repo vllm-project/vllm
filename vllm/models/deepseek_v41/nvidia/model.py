@@ -396,7 +396,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         )
         self.use_sequence_parallel = _use_sequence_parallel(vllm_config)
         # Replicated mixer: attention runs whole on every TP rank, no reduce after it.
-        self.replicate_mixer = envs.VLLM_DSV41_REPLICATE_MIXER
+        self.replicate_mixer = envs.VLLM_KNAPSACK_DSV41_MIXER
         if self.replicate_mixer:
             # Nothing re-syncs ranks after a replicated block: autotune must agree.
             from vllm.triton_utils.tp_synced_autotune import install
@@ -409,7 +409,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                 require_deterministic_sparse_topk,
             )
 
-            require_deterministic_sparse_topk("VLLM_DSV41_REPLICATE_MIXER")
+            require_deterministic_sparse_topk("VLLM_KNAPSACK_DSV41_MIXER")
         pc = vllm_config.parallel_config
         if self.replicate_mixer and (
             self.use_sequence_parallel
@@ -419,7 +419,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             or pc.prefill_context_parallel_size > 1
         ):
             raise NotImplementedError(
-                "VLLM_DSV41_REPLICATE_MIXER is not supported with expert parallelism "
+                "VLLM_KNAPSACK_DSV41_MIXER is not supported with expert parallelism "
                 "(including MegaMoE), context parallelism or LoRA."
             )
 
