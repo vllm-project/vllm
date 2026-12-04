@@ -346,10 +346,10 @@ _FP8_DTYPE = current_platform.fp8_dtype()
 def _cublaslt_overreads_strided_bmm() -> bool:
     """Whether the loaded cuBLASLt can over-read strided-batched operands.
 
-    cuBLAS 13.5.x and 13.6.0 run nvjet_sm120 kernels that read past the end of
-    an operand whose batch stride is smaller than one batch matrix; 13.6.1
-    fixes it (vllm-project/vllm#70328). Assume affected if the version can't
-    be read.
+    From cuBLAS 13.1.0 through 13.6.0, nvjet_sm120 kernels can read past the
+    end of an operand whose batch stride is smaller than one batch matrix;
+    13.6.1 fixes it (vllm-project/vllm#70328). Assume affected if the version
+    can't be read.
     """
     assert torch.version.cuda is not None
     try:
@@ -358,7 +358,7 @@ def _cublaslt_overreads_strided_bmm() -> bool:
         version = lib.cublasLtGetVersion()
     except (OSError, AttributeError):
         return True
-    return 130500 <= version < 130601
+    return 130100 <= version < 130601
 
 
 def _detect_output_quant_key(
