@@ -2,11 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The copy-engine PP transport (CUDA copy engines, or SDMA engines on ROCm
 gfx950) carries every step's tensors intact through a PP chain (one per TP
-rank), with varying sizes and stages that take turns lagging behind, and every
-rank makes the same transport choice when one rank cannot set it up. A
-receiving stage that pads the batch differently re-splits each TP rank's
-sequence-parallel rows, and both transports carry sequence-parallel and whole
-tensors side by side.
+rank), with varying sizes and stages that take turns lagging behind, the last
+stage's broadcast reaches every other stage intact (CUDA), and every rank makes
+the same transport choice when one rank cannot set it up. A receiving stage that
+pads the batch differently re-splits each TP rank's sequence-parallel rows, and
+both transports carry sequence-parallel and whole tensors side by side.
 
 Every scenario runs on one shared set of Ray workers (one per GPU): a worker
 keeps its vLLM import and CUDA context across scenarios and only
@@ -31,7 +31,11 @@ from vllm.distributed.parallel_state import (
     get_pp_group,
     get_tp_group,
 )
-from vllm.distributed.pp_transport import NcclTransport, create_pp_transport
+from vllm.distributed.pp_transport import (
+    NcclTransport,
+    PPTransport,
+    create_pp_transport,
+)
 from vllm.distributed.pp_transport.copy_engine import (
     CopyEngineTransport,
     CopyEngineUnavailable,
@@ -49,6 +53,7 @@ from ..utils import (
 
 MAX_ROWS, WIDTH, STEPS = 4096, 1024, 40
 KEYS = ("hidden_states", "residual")
+BROADCASTS = {"tokens": {"tokens": (torch.int64, MAX_ROWS)}}
 # (tokens, the previous stage's padded batch, this stage's, received in place)
 COPY_RECEIVED_CASES = [
     (5, 8, 8, False),
@@ -102,11 +107,12 @@ class PPTransportWorker:
     ) -> None:
         """Every step's tensors flow through the chain with varying row
         counts and stages that take turns lagging; the last stage checks
-        every step's values. The hidden states are sequence parallel: each TP
-        rank sends its own rows and values, so crossed chains would show. The
-        residual is whole and the same on every TP rank (NCCL splits it across
-        them when its size allows). `fabric` makes the chain look multi-node,
-        so it shares buffers through FABRIC handles."""
+        every step's values, and the others the last stage's broadcast. The
+        hidden states are sequence parallel: each TP rank sends its own rows and
+        values, so crossed chains would show. The residual is whole and the same
+        on every TP rank (NCCL splits it across them when its size allows).
+        `fabric` makes the chain look multi-node, so it shares buffers through
+        FABRIC handles."""
         if self.rank >= pp_size * tp_size:
             return
         pp_group = self._init(pp_size, port, tp_size)
@@ -135,10 +141,20 @@ class PPTransportWorker:
                     {"residual": torch.empty(0, WIDTH, dtype=torch.bfloat16)},
                     sequence_parallel=True,
                 )(MAX_ROWS, torch.bfloat16, "cuda")
+            # NCCL carries no broadcasts here, nor does ROCm's SDMA transport.
+            broadcast = None
+            chain: PPTransport
             if transport == "nccl":
                 chain = NcclTransport(pp_group, persistent)
             else:
-                chain = CopyEngineTransport(_config(tp_size), pp_group, persistent)
+                engines = CopyEngineTransport(
+                    _config(tp_size),
+                    pp_group,
+                    None if persistent is None else persistent.tensors,
+                    BROADCASTS,
+                )
+                broadcast = engines.broadcasts.get("tokens")
+                chain = engines
 
             lag = torch.randn(4096, 4096, device="cuda")
             for step in range(STEPS):
@@ -149,6 +165,15 @@ class PPTransportWorker:
                     for _ in range(20):
                         lag @ lag
                 rows, sent = _rows(step), step % 100
+                if broadcast is not None:
+                    tokens = torch.full(
+                        (rows,), base + step, dtype=torch.int64, device="cuda"
+                    )
+                    if last:
+                        broadcast.send({"tokens": tokens})
+                    else:
+                        got = broadcast.recv({"tokens": (rows,)})["tokens"]
+                        assert torch.equal(got, tokens), step
                 if first:
                     h = torch.full(
                         (cdiv(rows, tp_size), WIDTH),

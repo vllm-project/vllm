@@ -952,8 +952,8 @@ class PPMissingLayer(torch.nn.Identity):
         super().__init__()
 
     def forward(self, *args, **kwargs):
-        """Return the first arg from args or the first value from kwargs."""
-        return args[0] if args else next(iter(kwargs.values()))
+        """Return the first input that is not `None`."""
+        return next((x for x in (*args, *kwargs.values()) if x is not None), None)
 
 
 def spec_decode_needs_target_embed(vllm_config: VllmConfig) -> bool:
