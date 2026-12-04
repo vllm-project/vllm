@@ -28,6 +28,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import (
     SdsaAttentionBackend,
     SdsaIndexerBackend,
     SdsaIndexerMetadata,
+    SdsaPagesMetadata,
 )
 from vllm.models.nemotron_shortcut.nvidia.sdsa.dcp import (
     MAX_EXCHANGE_ROWS,
@@ -532,6 +533,9 @@ class SdsaAttention(nn.Module):
                 gathered = sp_all_gather(own.view(torch.float32))[:num_decode_rows]
                 self.topk_indices[:num_decode_rows] = gathered.view(torch.int32)
         if prefill is not None:
+            # The core's own pages (block-outer: its kernel pages' ids).
+            core = attn_metadata[self.core.layer_name]
+            assert isinstance(core, SdsaPagesMetadata)
             prefill.run(
                 packed_query[num_decode_rows:],
                 _rows(query_scales, slice(num_decode_rows, None)),
@@ -541,6 +545,7 @@ class SdsaAttention(nn.Module):
                 valid_counts=self.valid_counts,
                 mask=self.mask,
                 topk_workspace=topk_workspace,
+                core_table=core.block_table,
             )
 
     def _select_dcp(
@@ -593,6 +598,7 @@ class SdsaAttention(nn.Module):
                     valid_counts=self.valid_counts[first:],
                     mask=self.mask[round_.first_token :],
                     topk_workspace=topk_workspace,
+                    core_table=plan.block_table,  # both caches paged alike
                 )
                 union_row += cdiv(plan.unions.numel(), self.sdsa_config.top_k)
         if num_decode_rows == 0:
