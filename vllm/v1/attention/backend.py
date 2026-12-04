@@ -77,6 +77,16 @@ class AttentionBackend(ABC):
         return [MultipleOf(1)]
 
     @classmethod
+    def get_kv_cache_page_segments(
+        cls, kv_cache_spec: "KVCacheSpec"
+    ) -> tuple[int, tuple[int, ...]] | None:
+        """How a kernel page stores rows that are not contiguous: (tokens per
+        row, bytes of each segment of a row), where the page holds the first
+        segment of all its rows, then the second, and so on. None when a page
+        holds its tokens one after another."""
+        return None
+
+    @classmethod
     def get_supported_kernel_block_sizes_for_layers(
         cls,
         kv_cache_spec: "KVCacheSpec | None",
