@@ -18,11 +18,14 @@ from vllm.models.common.ops import model_sp_adapter
 from vllm.models.common.ops.model_sp_adapter import (
     MODEL_SP_ADAPTERS,
     ModelSPAdapter,
+    PPSPTemplate,
     SPRuntime,
+    StandardSPTemplate,
     TemplateSPAdapter,
     register_model_sp_adapter,
 )
 from vllm.models.common.ops.sp_linear import AGMM, MMRS
+from vllm.sequence import IntermediateTensors
 
 
 def _linear(column: bool) -> ColumnParallelLinear | RowParallelLinear:
@@ -310,3 +313,125 @@ def test_custom_module_callbacks_use_reentrant_per_forward_contexts(
     assert len({id(context) for context in contexts}) == 2
     assert contexts[0] is contexts[-1]
     assert contexts[1] is contexts[2]
+
+
+class _EmbedModel(nn.Module):
+    use_sequence_parallel = True
+
+    def __init__(self, with_aux: bool = False) -> None:
+        super().__init__()
+        self.with_aux = with_aux
+        self.seen_inputs_embeds: torch.Tensor | None = None
+        self.seen_intermediate: IntermediateTensors | None = None
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return torch.arange(16, dtype=torch.float32).reshape(4, 4) / 16 + (
+            input_ids[:, None].float()
+        )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+    ):
+        assert input_ids is None or inputs_embeds is None
+        if inputs_embeds is None:
+            if intermediate_tensors is not None:
+                inputs_embeds = intermediate_tensors["hidden_states"]
+            else:
+                inputs_embeds = self.embed_input_ids(input_ids)
+        self.seen_inputs_embeds = inputs_embeds
+        self.seen_intermediate = intermediate_tensors
+        hidden_states = inputs_embeds + 1
+        if self.with_aux:
+            return hidden_states, [inputs_embeds * 3]
+        return hidden_states
+
+
+def _full_inputs_embeds() -> torch.Tensor:
+    return (
+        torch.arange(16, dtype=torch.float32).reshape(4, 4) / 16
+        + torch.arange(4, dtype=torch.float32)[:, None]
+    )
+
+
+def _mock_sp_collectives(monkeypatch):
+    # Half of a 4-token sequence on this rank, doubled back by the gather.
+    monkeypatch.setattr(model_sp_adapter, "sp_shard", lambda x: x[:2])
+    monkeypatch.setattr(model_sp_adapter, "sp_all_gather", lambda x: torch.cat((x, x)))
+
+
+def _expected_restored(sharded: torch.Tensor) -> torch.Tensor:
+    return torch.cat((sharded, sharded))
+
+
+def test_standard_template_shards_and_restores_model_io(dist_init, monkeypatch):
+    _mock_sp_collectives(monkeypatch)
+    model = _EmbedModel()
+    StandardSPTemplate().apply(model, SPRuntime(lambda: 4))
+
+    full = _full_inputs_embeds()
+    output = model(torch.arange(4), torch.arange(4))
+
+    # Pre-hook embedded, sharded and injected the inputs; post-hook
+    # gathered the sharded output back to the full 4 tokens.
+    torch.testing.assert_close(model.seen_inputs_embeds, full[:2])
+    torch.testing.assert_close(output, _expected_restored(full[:2] + 1))
+
+
+def test_standard_template_restores_aux_hidden_states(dist_init, monkeypatch):
+    _mock_sp_collectives(monkeypatch)
+    model = _EmbedModel(with_aux=True)
+    StandardSPTemplate().apply(model, SPRuntime(lambda: 4))
+
+    full = _full_inputs_embeds()
+    hidden_states, aux_hidden_states = model(torch.arange(4), torch.arange(4))
+
+    # Aux states are packed into the same collective and restored
+    # alongside the main hidden states.
+    torch.testing.assert_close(hidden_states, _expected_restored(full[:2] + 1))
+    assert len(aux_hidden_states) == 1
+    torch.testing.assert_close(aux_hidden_states[0], _expected_restored(full[:2] * 3))
+
+
+def test_pp_template_reads_inputs_from_intermediate_tensors(dist_init, monkeypatch):
+    _mock_sp_collectives(monkeypatch)
+    adapter = PPSPTemplate()
+    adapter.is_first_rank = lambda: False
+    adapter.is_last_rank = lambda: True
+    model = _EmbedModel()
+    adapter.apply(model, SPRuntime(lambda: 4))
+
+    full = _full_inputs_embeds()
+    output = model(
+        None,
+        torch.arange(4),
+        intermediate_tensors=IntermediateTensors({"hidden_states": full}),
+    )
+
+    # Non-first rank takes the stage input from intermediate_tensors and
+    # injects the sharded layout back into it.
+    assert model.seen_intermediate is not None
+    torch.testing.assert_close(model.seen_intermediate["hidden_states"], full[:2])
+    torch.testing.assert_close(output, _expected_restored(full[:2] + 1))
+
+
+def test_pp_template_wraps_intermediate_output_for_next_stage(dist_init, monkeypatch):
+    _mock_sp_collectives(monkeypatch)
+    adapter = PPSPTemplate()
+    adapter.is_first_rank = lambda: True
+    adapter.is_last_rank = lambda: False
+    model = _EmbedModel()
+    adapter.apply(model, SPRuntime(lambda: 4))
+
+    full = _full_inputs_embeds()
+    output = model(torch.arange(4), torch.arange(4))
+
+    # Non-last rank still restores the full layout, then hands it to the
+    # next stage wrapped in IntermediateTensors.
+    assert isinstance(output, IntermediateTensors)
+    torch.testing.assert_close(
+        output["hidden_states"], _expected_restored(full[:2] + 1)
+    )
