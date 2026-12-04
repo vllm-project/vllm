@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
     from vllm.config import CacheConfig, ModelConfig, VllmConfig
     from vllm.config.cache import MambaDType
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 
 logger = init_logger(__name__)
@@ -575,12 +576,8 @@ class Gemma4Config(VerifyAndUpdateConfig):
         Gemma4 uses different head dimensions for sliding window vs full attention
         layers. The default FA3 on Hopper cannot handle head_dim > 256.
 
-        On SM90 with FP8 KV cache, use FA3 for supported layers and let the generic
-        FlashAttention selector upgrade larger head dimensions to FA4.
-        The multimodal-prefix composite routes image masks to Triton and causal
-        requests to this per-layer FA3/FA4 selection. For other configurations,
-        force FA4 for all layers to avoid the mixed
-        FA3+FA4 penalty.
+        Use FA4 for all layers by default, including SM90 with FP8 KV cache, to
+        avoid the mixed FA3+FA4 penalty.
         When FA4 is not available, fall back to Triton, or to FlashInfer for a
         plain Gemma4 with an NVFP4 KV cache, which Triton cannot read.
         """
@@ -611,22 +608,12 @@ class Gemma4Config(VerifyAndUpdateConfig):
                 and vllm_config.attention_config.backend
                 in (None, AttentionBackendEnum.FLASH_ATTN)
             ):
-                use_per_layer_fa = current_platform.is_device_capability_family(
-                    90
-                ) and vllm_config.cache_config.cache_dtype.startswith("fp8")
-                if use_per_layer_fa:
-                    logger.info(
-                        "Gemma4 model has heterogeneous head dimensions %s. Using "
-                        "per-layer FA3/FA4 selection for FP8 KV cache on SM90.",
-                        head_dims,
-                    )
-                else:
-                    vllm_config.attention_config.flash_attn_version = 4
-                    logger.info(
-                        "Gemma4 model has heterogeneous head dimensions %s. Using FA4 "
-                        "for all layers to avoid mixed FA3/FA4 penalty.",
-                        head_dims,
-                    )
+                vllm_config.attention_config.flash_attn_version = 4
+                logger.info(
+                    "Gemma4 model has heterogeneous head dimensions %s. Using FA4 "
+                    "for all layers to avoid mixed FA3/FA4 penalty.",
+                    head_dims,
+                )
         elif current_platform.is_xpu():
             logger.info(
                 "Gemma4 model has heterogeneous head dimensions %s. Leaving the "
@@ -1007,6 +994,36 @@ class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):
                 )
 
 
+ERGO_STRICT_THINKING = (
+    "vllm.models.ergo.strict_thinking:ErgoStrictThinkingLogitsProcessor"
+)
+
+
+class ErgoForCausalLMConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        # Ergo is served with strict thinking; it reads the Ergo tokenizer.
+        if model_config.skip_tokenizer_init or model_config.tokenizer_mode != "ergo":
+            return
+        processors = list(model_config.logits_processors or [])
+        if ERGO_STRICT_THINKING not in processors:
+            model_config.logits_processors = [*processors, ERGO_STRICT_THINKING]
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        # The per-expert output norm hooks into TRTLLM-Gen on SM100; on other
+        # CUDA GPUs the MXFP4 auto pick (Humming on SM90) has no hook, so use
+        # Marlin.
+        kernel_config = vllm_config.kernel_config
+        if (
+            vllm_config.model_config.quantization == "mxfp4"
+            and kernel_config.moe_backend == "auto"
+            and current_platform.is_cuda()
+            and not current_platform.is_device_capability_family(100)
+        ):
+            kernel_config.moe_backend = "marlin"
+
+
 class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
     """Route MXFP4-checkpointed Kimi-K3 MoE experts to the MXFP4 interface.
 
@@ -1366,6 +1383,24 @@ class MiniMaxM3SparseForConditionalGenerationConfig(MiniMaxM3SparseConfig):
             )
 
 
+class NemotronShortcutConfig(VerifyAndUpdateConfig):
+    """Default Nemotron Shortcut EP to `allgather_reducescatter`."""
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        parallel_config = vllm_config.parallel_config
+        if (
+            parallel_config._all2all_backend_auto_one_sided
+            and parallel_config.all2all_backend == "flashinfer_nvlink_one_sided"
+        ):
+            logger.info_once(
+                "Nemotron Shortcut requires every EP rank to see every token, "
+                "including with NVFP4 experts. Using 'allgather_reducescatter' "
+                "for all2all_backend='auto'."
+            )
+            parallel_config.all2all_backend = "allgather_reducescatter"
+
+
 class NemotronHForCausalLMConfig(VerifyAndUpdateConfig):
     DEFAULT_MAMBA_SSM_CACHE_DTYPE: "MambaDType" = "float32"
     """Only `float32` is known to have no accuracy issues by default."""
@@ -1715,46 +1750,121 @@ class D3ForSequenceClassificationConfig(Qwen3_5ForConditionalGenerationConfig):
             pooler_config.use_activation = False
 
 
+def _verify_slot_overrides(
+    model_config: "ModelConfig", key: str, causal_layer: str, trained_len: int
+) -> None:
+    served = {
+        "attention": {"full_attention": "block_bidirectional", causal_layer: "causal"},
+        "readout": "slot_lm",
+    }
+    hf_config = model_config.hf_config
+    overrides = getattr(hf_config, key, None)
+    found = dict(overrides) if isinstance(overrides, dict) else {}
+    # head_dim sizes the learned "head" readout, which vLLM does not serve.
+    found.pop("head_dim", None)
+    n_slots = found.pop("n_slots", 256)
+    if found != served or type(n_slots) is not int or not 1 <= n_slots <= 256:
+        raise ValueError(
+            f"unsupported {key} {overrides!r}; vLLM serves "
+            f"{served} with 1 to 256 n_slots"
+        )
+    # The slot read needs the fp32 LM head; an explicit head_dtype wins.
+    if getattr(hf_config, "head_dtype", None) is None:
+        hf_config.head_dtype = "float32"
+    # The checkpoints are trained on prompts far below max_position_embeddings.
+    if model_config.original_max_model_len is None:
+        model_config.max_model_len = min(model_config.max_model_len, trained_len)
+
+
+def _verify_prefix_lm_serving(
+    vllm_config: "VllmConfig",
+    model_unsupported: dict[str, object] | None = None,
+    segments_backend: "AttentionBackendEnum | None" = None,
+) -> None:
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    model_config = vllm_config.model_config
+    cache_config = vllm_config.cache_config
+    scheduler_config = vllm_config.scheduler_config
+    prefix_lm = "vllm.v1.core.sched.prefix_lm_scheduler.PrefixLM"
+    prefix_lm_schedulers = (f"{prefix_lm}Scheduler", f"{prefix_lm}AsyncScheduler")
+    unsupported = {
+        "KV transfer connectors": vllm_config.kv_transfer_config,
+        "--kv-offloading-size": cache_config.kv_offloading_size is not None,
+        "speculative decoding": vllm_config.speculative_config,
+        "context parallelism": (
+            vllm_config.parallel_config.prefill_context_parallel_size > 1
+            or vllm_config.parallel_config.decode_context_parallel_size > 1
+        ),
+        "micro-batching": vllm_config.parallel_config.use_ubatching,
+        "--prefix-match-unit": (
+            cache_config.enable_prefix_caching and cache_config.prefix_match_unit
+        ),
+        "--scheduler-cls": (
+            scheduler_config.scheduler_cls not in (None, *prefix_lm_schedulers)
+        ),
+        **(model_unsupported or {}),
+    }
+    if features := [name for name, enabled in unsupported.items() if enabled]:
+        raise ValueError(
+            f"{model_config.architecture} does not support {', '.join(features)}"
+        )
+
+    # Triton applies PrefixLM ranges in every layer, segments_backend in full attention.
+    attention_config = vllm_config.attention_config
+    per_kind = attention_config.backend_per_kind
+    if attention_config.backend is None:
+        if segments_backend is not None:
+            per_kind.setdefault("full_attention", segments_backend)
+        if per_kind.get("full_attention") in (None, AttentionBackendEnum.TRITON_ATTN):
+            attention_config.backend = AttentionBackendEnum.TRITON_ATTN
+    backend = per_kind.get("full_attention", attention_config.backend)
+    assert backend is not None
+    supported = [b for b in (AttentionBackendEnum.TRITON_ATTN, segments_backend) if b]
+    if backend not in supported:
+        raise ValueError(
+            f"{model_config.architecture} needs the "
+            f"{' or '.join(b.name for b in supported)} attention backend for "
+            f"full attention, not {backend.name}"
+        )
+
+    if backend == AttentionBackendEnum.FLASH_ATTN:
+        attention_config.flash_attn_version = 4
+
+    # Each prompt is prefilled from its cache hit in one step, or waits.
+    scheduler_config.enable_chunked_prefill = False
+    scheduler_config.scheduler_cls = prefix_lm_schedulers[0]
+    scheduler_config.long_prefill_token_threshold = 0
+    if scheduler_config.max_num_batched_tokens < model_config.max_model_len:
+        logger.info(
+            "Raising max_num_batched_tokens from %d to %d: %s prefills each "
+            "prompt in one step",
+            scheduler_config.max_num_batched_tokens,
+            model_config.max_model_len,
+            model_config.architecture,
+        )
+        scheduler_config.max_num_batched_tokens = model_config.max_model_len
+    scheduled = scheduler_config.max_num_scheduled_tokens
+    if scheduled is not None and scheduled < model_config.max_model_len:
+        raise ValueError(
+            f"{model_config.architecture} prefills each prompt in one step, "
+            f"so --max-num-scheduled-tokens ({scheduled}) must be at least "
+            f"--max-model-len ({model_config.max_model_len})"
+        )
+
+
 class Qwen3_5ForSlotDecisionConfig(Qwen3_5ForConditionalGenerationConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
-        hf_config = model_config.hf_config
-        overrides = getattr(hf_config, "modeling_overrides", None)
-        served = {
-            "attention": {
-                "full_attention": "block_bidirectional",
-                "linear_attention": "causal",
-            },
-            "readout": "slot_lm",
-        }
-        found = dict(overrides) if isinstance(overrides, dict) else {}
-        # head_dim sizes the learned "head" readout, which vLLM does not serve.
-        found.pop("head_dim", None)
-        n_slots = found.pop("n_slots", 256)
-        if found != served or type(n_slots) is not int or not 1 <= n_slots <= 256:
-            raise ValueError(
-                f"unsupported modeling_overrides {overrides!r}; vLLM serves "
-                f"{served} with 1 to 256 n_slots"
-            )
-        # The slot read needs the fp32 LM head; an explicit head_dtype wins.
-        if getattr(hf_config, "head_dtype", None) is None:
-            hf_config.head_dtype = "float32"
-        # The checkpoints are trained on prompts of up to 16,384 tokens, far
-        # below max_position_embeddings. Each prompt is prefilled in one step,
-        # so the default step budget follows this length.
-        if model_config.original_max_model_len is None:
-            model_config.max_model_len = min(model_config.max_model_len, 16384)
+        _verify_slot_overrides(
+            model_config, "modeling_overrides", "linear_attention", 16384
+        )
 
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
-        from vllm.v1.attention.backends.registry import AttentionBackendEnum
-
         Qwen3_5ForConditionalGenerationConfig.verify_and_update_config(vllm_config)
         model_config = vllm_config.model_config
         cache_config = vllm_config.cache_config
-        scheduler_config = vllm_config.scheduler_config
-        prefix_lm = "vllm.v1.core.sched.prefix_lm_scheduler.PrefixLM"
-        prefix_lm_schedulers = (f"{prefix_lm}Scheduler", f"{prefix_lm}AsyncScheduler")
         if cache_config.enable_prefix_caching:
             from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn
 
@@ -1768,64 +1878,70 @@ class Qwen3_5ForSlotDecisionConfig(Qwen3_5ForConditionalGenerationConfig):
                     gdn,
                 )
                 cache_config.enable_prefix_caching = False
-        unsupported = {
-            "KV transfer connectors": vllm_config.kv_transfer_config,
-            "--kv-offloading-size": cache_config.kv_offloading_size is not None,
-            "speculative decoding": vllm_config.speculative_config,
-            "context parallelism": (
-                vllm_config.parallel_config.prefill_context_parallel_size > 1
-                or vllm_config.parallel_config.decode_context_parallel_size > 1
-            ),
-            "micro-batching": vllm_config.parallel_config.use_ubatching,
-            "--prefix-match-unit": (
-                cache_config.enable_prefix_caching and cache_config.prefix_match_unit
-            ),
-            "--scheduler-cls": (
-                scheduler_config.scheduler_cls not in (None, *prefix_lm_schedulers)
-            ),
-        }
-        if features := [name for name, enabled in unsupported.items() if enabled]:
-            raise ValueError(
-                f"{model_config.architecture} does not support {', '.join(features)}"
-            )
+        _verify_prefix_lm_serving(vllm_config)
 
-        # Triton attention applies the PrefixLM ranges to every request. A
-        # per-kind backend wins over the global one, as in the selector.
-        attention_config = vllm_config.attention_config
-        if attention_config.backend is None:
-            attention_config.backend = AttentionBackendEnum.TRITON_ATTN
-        backend = attention_config.backend_per_kind.get(
-            "full_attention", attention_config.backend
+
+def _doc_segments_backend(vllm_config: "VllmConfig") -> "AttentionBackendEnum | None":
+    import torch
+
+    from vllm.utils.flashinfer import has_flashinfer, supports_trtllm_attention
+    from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    attention_config = vllm_config.attention_config
+    if (
+        not current_platform.is_cuda()
+        or vllm_config.cache_config.cache_dtype != "auto"
+        or vllm_config.model_config.dtype not in (torch.float16, torch.bfloat16)
+    ):
+        return None
+    if (
+        current_platform.is_device_capability_family(90)
+        and attention_config.flash_attn_version in (None, 4)
+        and not envs.VLLM_BATCH_INVARIANT
+        and is_fa_version_supported(4)
+    ):
+        return AttentionBackendEnum.FLASH_ATTN
+    if (
+        current_platform.is_device_capability_family(100)
+        and attention_config.use_trtllm_attention is not False
+        and has_flashinfer()
+        and supports_trtllm_attention(is_prefill=True)
+    ):
+        return AttentionBackendEnum.FLASHINFER
+    return None
+
+
+class Gemma4ForSlotDecisionConfig(Gemma4Config):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        _verify_slot_overrides(
+            model_config, "baseten_modeling_overrides", "sliding_attention", 131072
         )
-        if backend != AttentionBackendEnum.TRITON_ATTN:
-            raise ValueError(
-                f"{model_config.architecture} needs the TRITON_ATTN attention "
-                f"backend for full attention, not {backend.name}"
-            )
+        hf_config = model_config.hf_config
+        text_config = hf_config.get_text_config()
+        if getattr(text_config, "head_dtype", None) is None:
+            text_config.head_dtype = hf_config.head_dtype
+        else:
+            hf_config.head_dtype = text_config.head_dtype
 
-        # Each prompt is prefilled from its cache hit in one step, or waits.
-        # PrefixLMScheduler also reads streamed requests causally.
-        scheduler_config.enable_chunked_prefill = False
-        scheduler_config.scheduler_cls = prefix_lm_schedulers[0]
-        scheduler_config.long_prefill_token_threshold = 0
-        # As EngineArgs does with chunked prefill off, raise the step budget to
-        # --max-model-len so a full prompt fits in one step.
-        if scheduler_config.max_num_batched_tokens < model_config.max_model_len:
-            logger.info(
-                "Raising max_num_batched_tokens from %d to %d: %s prefills each "
-                "prompt in one step",
-                scheduler_config.max_num_batched_tokens,
-                model_config.max_model_len,
-                model_config.architecture,
-            )
-            scheduler_config.max_num_batched_tokens = model_config.max_model_len
-        scheduled = scheduler_config.max_num_scheduled_tokens
-        if scheduled is not None and scheduled < model_config.max_model_len:
-            raise ValueError(
-                f"{model_config.architecture} prefills each prompt in one step, "
-                f"so --max-num-scheduled-tokens ({scheduled}) must be at least "
-                f"--max-model-len ({model_config.max_model_len})"
-            )
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        scheduler_config = vllm_config.scheduler_config
+        # Picks the backend before the Gemma 4 hook, which otherwise picks its own.
+        _verify_prefix_lm_serving(
+            vllm_config,
+            {
+                # The sliding layers would join the full-attention group.
+                "--disable-hybrid-kv-cache-manager": (
+                    scheduler_config.disable_hybrid_kv_cache_manager
+                ),
+            },
+            _doc_segments_backend(vllm_config),
+        )
+        Gemma4Config.verify_and_update_config(vllm_config)
+        # vLLM then raises instead of turning the hybrid KV cache manager off.
+        scheduler_config.disable_hybrid_kv_cache_manager = False
 
 
 class SnowflakeGteNewModelConfig(VerifyAndUpdateConfig):
@@ -1883,10 +1999,12 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "DeepseekV32ForCausalLM": DeepseekV32ForCausalLM,
     "DiffusionGemmaForBlockDiffusion": DiffusionGemmaModelForBlockDiffusionConfig,  # noqa: E501
     "EmbeddingGemma2Model": EmbeddingGemma2ModelConfig,
+    "ErgoForCausalLM": ErgoForCausalLMConfig,
     "Ernie4_5_VLMoeForConditionalGeneration": Ernie4_5_VLMoeForConditionalGenerationConfig,  # noqa: E501
     "Gemma3TextModel": Gemma3TextModelConfig,
     "Gemma4ForCausalLM": Gemma4Config,
     "Gemma4ForConditionalGeneration": Gemma4Config,
+    "Gemma4ForSlotDecision": Gemma4ForSlotDecisionConfig,
     "Gemma4UnifiedForConditionalGeneration": Gemma4Config,
     "Glm5NextForCausalLM": Glm5NextModelConfig,
     "Glm5NextForConditionalGeneration": Glm5NextModelConfig,
@@ -1916,6 +2034,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "MistralLarge4ForCausalLM": MistralLarge4ForCausalLM,
     "MuseGlimmerForCausalLM": MuseGlimmerAttentionConfig,
     "MuseGlimmerForConditionalGeneration": MuseGlimmerAttentionConfig,
+    "Nemotron4ForConditionalGeneration": NemotronShortcutConfig,
     "NemotronHForCausalLM": NemotronHForCausalLMConfig,
     "NemotronHPuzzleForCausalLM": NemotronHForCausalLMConfig,
     "NemotronH_Nano_VL_V2": NemotronHNanoVLV2Config,
@@ -1940,6 +2059,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Qwen3_5MoeForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
     "Qwen4ExpForCausalLM": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4ExpForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
+    "Qwen4MoeForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4ExpMTP": Qwen4ExpForConditionalGenerationConfig,
     "ShieldGemma2ForImageClassification": (ShieldGemma2ForImageClassificationConfig),
     "UnlimitedOCRForCausalLM": UnlimitedOCRForCausalLMConfig,
