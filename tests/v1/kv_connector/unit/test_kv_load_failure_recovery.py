@@ -410,12 +410,15 @@ def test_sync_hybrid_failure_restarts_without_exposing_unconfirmed_kv(
     scheduler = create_scheduler(
         config, kv_cache_config=make_kv_cache_config(16, swa_enabled=True)
     )
+    seed = create_request(num_tokens=32, common_prefix_len=16)
+    scheduler.kv_cache_manager.allocate_slots(seed, 16)
+    scheduler.kv_cache_manager.free(seed)
     failed = create_request(num_tokens=64, common_prefix_len=48)
     healthy = create_request(num_tokens=64, common_prefix_len=48)
     scheduler.connector = create_mock_connector(type(scheduler.connector))
     scheduler.connector.get_loaded_kv_cache_group_ids.return_value = (0, 1)
     scheduler.connector.get_num_new_matched_tokens.side_effect = lambda request, _: (
-        32 if request is failed else 0,
+        32 if request is failed and request.num_preemptions == 0 else 0,
         False,
     )
     scheduler.connector.request_finished.return_value = (False, None)
@@ -425,9 +428,10 @@ def test_sync_hybrid_failure_restarts_without_exposing_unconfirmed_kv(
     scheduler.add_request(healthy)
     plan = scheduler.schedule()
     admitted = {r.req_id: r for r in plan.scheduled_new_reqs}
-    # The healthy request must compute its prefix while the shared hash's
-    # external load is unconfirmed, even in the same scheduler batch.
-    assert admitted[healthy.request_id].num_computed_tokens == 0
+    # Both requests can use the valid local prefix, but neither can borrow
+    # the other's unconfirmed external load in the same scheduler batch.
+    assert admitted[failed.request_id].num_computed_tokens == 48
+    assert admitted[healthy.request_id].num_computed_tokens == 16
     in_flight = scheduler.schedule() if async_scheduling else None
     output = KVOutputAggregator(2).aggregate(
         [
@@ -446,7 +450,8 @@ def test_sync_hybrid_failure_restarts_without_exposing_unconfirmed_kv(
         return
     assert failed.status == RequestStatus.PREEMPTED
     assert failed.num_computed_tokens == 0
-    assert failed.skip_reading_external_kv
+    assert scheduler.kv_cache_manager.prefix_cache_lookup_enabled(failed)
+    assert not failed.skip_reading_external_kv
     barrier = scheduler.schedule()
     assert barrier.preempted_req_ids is not None
     assert failed.request_id in barrier.preempted_req_ids
@@ -460,12 +465,16 @@ def test_sync_hybrid_failure_restarts_without_exposing_unconfirmed_kv(
     restarted = next(
         r for r in retry.scheduled_new_reqs if r.req_id == failed.request_id
     )
-    assert restarted.num_computed_tokens == 0
+    # The healthy request published a valid copy of the common prefix.
+    assert restarted.num_computed_tokens >= 32
 
 
 @pytest.mark.parametrize("policy", ["fail", "recompute"])
 @pytest.mark.parametrize("child_engine_id", [None, "child-engine"])
-def test_multi_connector_children_inherit_failure_policy(policy, child_engine_id):
+@pytest.mark.parametrize("override", [False, True])
+def test_multi_connector_failure_policy_defaults_preserve_overrides(
+    policy, child_engine_id, override
+):
     config = create_vllm_config(kv_load_failure_policy=policy)
     parent = config.kv_transfer_config
     assert parent is not None
@@ -474,6 +483,10 @@ def test_multi_connector_children_inherit_failure_policy(policy, child_engine_id
     child = {"kv_connector": "ExampleConnector", "kv_role": "kv_both"}
     if child_engine_id is not None:
         child["engine_id"] = child_engine_id
+    expected_policy = policy
+    if override:
+        expected_policy = "recompute" if policy == "fail" else "fail"
+        child["kv_load_failure_policy"] = expected_policy
     parent.kv_connector_extra_config = {"connectors": [child]}
     [(connector_class, child_config)] = (
         MultiConnector._get_connector_classes_and_configs(config)
@@ -481,27 +494,9 @@ def test_multi_connector_children_inherit_failure_policy(policy, child_engine_id
     assert connector_class.__name__ == "ExampleConnector"
     transfer_config = child_config.kv_transfer_config
     assert transfer_config is not None
-    assert transfer_config.kv_load_failure_policy == policy
+    assert transfer_config.kv_load_failure_policy == expected_policy
     assert transfer_config.engine_id == (child_engine_id or parent.engine_id)
     assert config.kv_transfer_config is parent
-
-
-@pytest.mark.parametrize("policy", ["fail", "recompute"])
-def test_multi_connector_rejects_conflicting_failure_policy(policy):
-    config = create_vllm_config(kv_load_failure_policy=policy)
-    assert config.kv_transfer_config is not None
-    config.kv_transfer_config.kv_connector = "MultiConnector"
-    config.kv_transfer_config.kv_connector_extra_config = {
-        "connectors": [
-            {
-                "kv_connector": "ExampleConnector",
-                "kv_role": "kv_both",
-                "kv_load_failure_policy": "recompute" if policy == "fail" else "fail",
-            }
-        ]
-    }
-    with pytest.raises(ValueError, match="must share the parent's"):
-        MultiConnector._get_connector_classes_and_configs(config)
 
 
 def test_successful_sync_hybrid_load_makes_prefix_reusable():

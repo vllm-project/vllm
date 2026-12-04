@@ -146,12 +146,11 @@ The figure below shows how the worker connector works with the attention module 
 ## KV load failure policy with multiple connectors
 
 For `MultiConnector`, set `kv_load_failure_policy` on the top-level
-`--kv-transfer-config`. All child connectors inherit this policy. A child may
-repeat the same value; a conflicting value is rejected at initialization.
-This gives the scheduler a single policy for both peer transfers and external
-cache reads: `fail` terminates affected requests, while `recompute` discards the
-failed work and retries from locally computed state. A request retried after a
-load failure bypasses external cache reads to avoid repeating the failed load.
+`--kv-transfer-config`. Child connectors inherit this value unless explicitly
+configured otherwise. The scheduler uses the top-level policy: `fail` terminates
+affected requests, while `recompute` discards the failed work and retries with
+valid local prefixes still available. Connectors should avoid retrying failed
+external loads for the same request.
 
 ## Third-party contributions
 
