@@ -149,6 +149,10 @@ steps:
       - vllm/v1/worker/
       - tests/v1/distributed
       - tests/entrypoints/launchers/api_server/test_multi_api_servers.py
+      - tests/v1/e2e/general/test_sharded_sampling.py
+      - tests/models/inkling2/test_model.py
+      - vllm/models/inkling2/
+      - vllm/models/inkling/
       - vllm/platforms/rocm.py
 
 - label: ":nvidia: (L4) Distributed Compile + RPC"

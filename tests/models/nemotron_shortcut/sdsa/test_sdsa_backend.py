@@ -95,7 +95,7 @@ class SdsaFixture:
     """One SDSA layer set up as a worker does, with `history`: 3 requests' keys and
     values at every position, and 7 spare pages per request, as next to Mamba."""
 
-    def __init__(self, config, sdsa_config=NVFP4_KEYS, slack=0) -> None:
+    def __init__(self, config, sdsa_config=NVFP4_KEYS, slack=0, lock=True) -> None:
         self.config, self.sdsa, self.slack = config, sdsa_config, slack
         heads = config.model_config.get_num_attention_heads(config.parallel_config)
         tokens = config.scheduler_config.max_num_batched_tokens
@@ -146,7 +146,8 @@ class SdsaFixture:
             )
         with set_forward_context(None, config):  # the profiling run
             self.layer(*self.split_inputs(tokens))
-        current_workspace_manager().lock()
+        if lock:  # else the caller locks it, once every layer has profiled
+            current_workspace_manager().lock()
 
     def split_inputs(self, rows: int) -> list[torch.Tensor]:
         """The layer's inputs: indexer query and key, core query, key, value."""
@@ -392,6 +393,64 @@ def test_selector_repairs_rows_that_miss(
         keys.copy_(grid_keys(*keys.shape) if pattern == "over" else level)
         keys[:, :, 0] = -6
     fixture.run([spec], indexer_query=0 if pattern == "ties" else 6)
+
+
+@pytest.mark.parametrize("indexer_dtype", ["nvfp4", "bf16"])
+@torch.inference_mode()
+def test_fused_selector_gathers_one_panel_at_a_time(
+    indexer_dtype, monkeypatch, workspace_init
+) -> None:
+    """The fused selector gathers the threshold samples of one panel's requests
+    at a time, into an arena sized for one panel, not for every request a step
+    can hold. With panels of one tile, the decode and prefill requests after
+    the first read samples gathered at the arena's first slot."""
+    for module in (prefill, sdsa.attention):
+        monkeypatch.setattr(module, "PANEL_ROWS", 128)
+    requested = []
+    layout = prefill._arena_layout
+
+    def spy(num_requests, *args):
+        requested.append(num_requests)
+        return layout(num_requests, *args)
+
+    for module in (prefill, sdsa.attention):
+        monkeypatch.setattr(module, "_arena_layout", spy)
+    config = SdsaConfig(
+        indexer_dtype=indexer_dtype,
+        decode_fused=True,
+        prefill_fused=True,
+        prefill_core="union",
+    )
+    fixture = SdsaFixture(worker_config(20, 20480, 307), config)
+    steps = [
+        BatchSpec([4097, 8193, 20000], [1, 1, 1]),
+        BatchSpec([9000, 5000, 20000], [129, 7, 171]),
+    ]
+    fixture.run(steps)
+    assert requested and max(requested) == 1
+
+
+@pytest.mark.parametrize("drafts", [0, 3])
+@torch.inference_mode()
+def test_dense_decode_scores_in_chunks(drafts, monkeypatch, workspace_init) -> None:
+    """The dense decode selector scores a rank's decode rows a chunk of whole
+    requests at a time when the workspace budget holds fewer rows than a step
+    has: here one request's rows, so each decode step runs one chunk per
+    request, and still matches the reference."""
+    context = 20480
+    monkeypatch.setattr(
+        sdsa.attention, "_DECODE_SCORE_BYTES", 4 * (1 + drafts) * context
+    )
+    config = SdsaConfig(indexer_dtype="nvfp4", decode_fused=False)
+    rows = 1 + drafts
+    worker = worker_config(20, context, 3 * rows + 300, drafts=drafts)
+    fixture = SdsaFixture(worker, config, slack=drafts)
+    assert fixture.layer.decode_scores[0][0] == rows
+    steps = [
+        BatchSpec([4097, 8193, 20000], [rows, rows, rows]),
+        BatchSpec([9000, 5000, 20000], [rows, rows, 300]),
+    ]
+    fixture.run(steps)
 
 
 @pytest.mark.parametrize("top_k", [2048, 512])
