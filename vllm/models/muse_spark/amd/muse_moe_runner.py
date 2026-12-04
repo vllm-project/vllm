@@ -42,6 +42,9 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
     UnquantizedMoeBackend,
 )
+from vllm.model_executor.layers.fused_moe.post_expert_norm import (
+    fused_post_expert_finalize,
+)
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
@@ -74,9 +77,6 @@ from vllm.models.muse_spark.common.moe import (
     MuseSparkConsolidatedRoutedExperts,
     MuseSparkRouter,
     needs_pre_norm_all_reduce,
-)
-from vllm.models.muse_spark.common.ops.fused_finalize import (
-    fused_post_expert_finalize,
 )
 
 _FINALIZE_CHUNK_ELEMS = 32 * 1024 * 1024
@@ -114,10 +114,6 @@ def _validate_tp_post_norm_deployment(
         raise NotImplementedError(
             f"Muse Spark {precision} on ROCm does not support sequence-parallel MoE."
         )
-    if parallel_config.enable_eplb:
-        raise NotImplementedError(
-            f"Muse Spark {precision} on ROCm does not support EPLB."
-        )
     if moe_config.is_lora_enabled:
         raise NotImplementedError(
             f"Muse Spark {precision} on ROCm does not support MoE LoRA."
@@ -142,6 +138,8 @@ def validate_bf16_deployment(moe_config: FusedMoEConfig) -> None:
 def validate_mxfp4_deployment(moe_config: FusedMoEConfig) -> None:
     """Reject deployments whose MXFP4 finalization is not implemented."""
     _validate_tp_post_norm_deployment(moe_config, "MXFP4")
+    if moe_config.moe_parallel_config.enable_eplb:
+        raise NotImplementedError("Muse Spark MXFP4 on ROCm does not support EPLB.")
 
 
 def validate_fp8_deployment(moe_config: FusedMoEConfig) -> None:
@@ -696,6 +694,11 @@ class MuseSparkQuarkW8A8Fp8FusedMoE(QuarkW8A8Fp8MoEMethod):
                 "the AITER backend with per-channel weight and per-token "
                 f"activation scales; got {self.fp8_backend.value}."
             )
+
+    @property
+    def supports_eplb(self) -> bool:
+        # Per-expert weights and scales are moved; shared scales are left alone.
+        return True
 
     def get_fused_moe_quant_config(
         self, layer: RoutedExperts
