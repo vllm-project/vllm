@@ -191,7 +191,6 @@ from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.tree_rejection_sampler import (
     TreeRejectionSampler,
     check_tree_verify_support,
-    requires_chain_verify,
 )
 from vllm.v1.worker.gpu.spec_decode.utils import (
     DraftTokensHandler,
@@ -1370,10 +1369,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.adaptive_verification.add_request(req_index)
             if self.speculator is not None:
                 self.speculator.add_request(req_index, new_req_data)
-            if self.spec_tree is not None:
-                self.spec_tree.set_chain_only(
-                    req_index, requires_chain_verify(sampling_params)
-                )
 
             if self.pooling_runner is not None:
                 assert new_req_data.pooling_params is not None

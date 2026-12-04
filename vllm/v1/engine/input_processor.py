@@ -66,10 +66,6 @@ class InputProcessor:
         self.lora_config = vllm_config.lora_config
         self.scheduler_config = vllm_config.scheduler_config
         self.speculative_config = vllm_config.speculative_config
-        self.spec_drafts_trees = (
-            self.speculative_config is not None
-            and self.speculative_config.speculator_config.drafts_trees
-        )
         self.structured_outputs_config = vllm_config.structured_outputs_config
         self.observability_config = vllm_config.observability_config
         self.diffusion_config = vllm_config.diffusion_config
@@ -160,6 +156,28 @@ class InputProcessor:
         )
         params.watermarking = watermarking
 
+    @staticmethod
+    def _validate_spec_tree_params(params: SamplingParams) -> None:
+        """Tree verification computes no logprobs, and a tree's verify rows
+        don't share the preceding rows that these features read as each row's
+        history."""
+        unsupported = {
+            "logprobs": params.logprobs is not None,
+            "logprob_token_ids": params.logprob_token_ids is not None,
+            "repetition_penalty": params.repetition_penalty != 1.0,
+            "frequency_penalty": params.frequency_penalty != 0.0,
+            "presence_penalty": params.presence_penalty != 0.0,
+            "bad_words": bool(params.bad_words),
+            "thinking_token_budget": params.thinking_token_budget is not None,
+            "structured_outputs": params.structured_outputs is not None,
+        }
+        for name, used in unsupported.items():
+            if used:
+                raise VLLMValidationError(
+                    f"{name} is not supported with tree speculative decoding",
+                    parameter=name,
+                )
+
     def _validate_params(
         self,
         params: SamplingParams | PoolingParams,
@@ -195,13 +213,11 @@ class InputProcessor:
                     parameter="prompt_logprob_token_ids",
                 )
 
-            if self.spec_drafts_trees and (
-                params.logprobs is not None or params.logprob_token_ids is not None
+            if (
+                self.speculative_config is not None
+                and self.speculative_config.speculator_config.drafts_trees
             ):
-                raise VLLMValidationError(
-                    "logprobs are not supported with tree speculative decoding",
-                    parameter="logprobs",
-                )
+                self._validate_spec_tree_params(params)
 
             self.validate_logits_processors_params(params)
 

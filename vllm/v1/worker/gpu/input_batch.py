@@ -10,7 +10,6 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.utils import random_uuid
 from vllm.utils.math_utils import cdiv
-from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.attn_utils import FastPrefillBatchMetadata
@@ -458,7 +457,6 @@ def _apply_spec_tree_kernel(
     out_stride,
     pos_ptr,
     idx_mapping_ptr,
-    chain_only_ptr,
     query_start_loc_ptr,
     cu_num_logits_ptr,
     num_reqs,
@@ -475,11 +473,9 @@ def _apply_spec_tree_kernel(
     par = tl.load(
         parents_ptr + req * parents_stride + r, mask=real & (r < ROWS), other=0
     )
-    chain_only = tl.load(chain_only_ptr + req, mask=real, other=1)
-    # Rows past the verify, any row whose parent does not precede it, and
-    # every row of a chain-only request are a chain.
+    # Rows past the verify, and any row whose parent does not precede it,
+    # are a chain.
     par = tl.where((r > 0) & (r < n) & (par >= 0) & (par < r), par, r - 1)
-    par = tl.where(chain_only != 0, r - 1, par)
     tl.store(out_ptr + b * out_stride + r, par, mask=r < ROWS)
     if n > 1:
         depth = tl.zeros([ROWS_P], dtype=tl.int32)
@@ -509,14 +505,6 @@ class SpecTreeInputs:
         self.chain = chain.expand(input_buffers.max_num_reqs, -1).contiguous()
         self.parents = self.chain.clone()
         input_buffers.spec_tree_chain = self.chain
-        self.chain_only = UvaBackedTensor(input_buffers.max_num_reqs, torch.int32)
-        self._chain_only_dirty = False
-
-    def set_chain_only(self, req_idx: int, chain_only: bool) -> None:
-        """Whether to verify the drafts of the request in this slot as a chain,
-        whatever the speculator's parents."""
-        self.chain_only.np[req_idx] = chain_only
-        self._chain_only_dirty = True
 
     def apply(self, input_batch: InputBatch, dummy: bool) -> None:
         """Set `input_batch.spec_tree_parents`. Must run after slot mappings
@@ -525,9 +513,6 @@ class SpecTreeInputs:
         if dummy or input_batch.num_draft_tokens == 0:
             input_batch.spec_tree_parents = self.chain[:num_reqs_padded]
             return
-        if self._chain_only_dirty:
-            self.chain_only.copy_to_uva()
-            self._chain_only_dirty = False
         rows = self.parents.shape[1]
         _apply_spec_tree_kernel[(num_reqs_padded,)](
             self.parents_by_req,
@@ -536,7 +521,6 @@ class SpecTreeInputs:
             self.parents.stride(0),
             input_batch.positions,
             input_batch.idx_mapping,
-            self.chain_only.gpu,
             input_batch.query_start_loc,
             input_batch.cu_num_logits,
             input_batch.num_reqs,

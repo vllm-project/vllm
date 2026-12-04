@@ -169,8 +169,10 @@ its `SpeculatorConfig`. The model runner then:
   path's KV and recurrent state into chain order, for example in
   `prepare_propose`.
 
-Requests with penalties, bad words, a thinking budget or structured outputs
-are verified as chains. Requests for logprobs are rejected. Watermarking,
+Requests for logprobs, penalties, bad words, a thinking budget or structured
+outputs are rejected: a tree's verify rows don't share the history those read.
+If the model's `generation_config.json` sets a penalty, serve with
+`--generation-config vllm`. Watermarking,
 adaptive verification, rejection sampling methods other than `standard`, trace
 replay, sampling masks, custom logits processors and batch-sharded sampling
 are refused at startup.
