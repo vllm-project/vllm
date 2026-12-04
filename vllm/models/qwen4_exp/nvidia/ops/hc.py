@@ -2,10 +2,25 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """NVIDIA HyperConnection kernels for Qwen4Exp."""
 
+from dataclasses import dataclass
+from typing import TypeAlias
+
 import torch
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+
+
+@dataclass(slots=True)
+class GatedSharedMoEOutput:
+    """A MoE output whose block output is `routed + sigmoid(shared_gate) * shared`."""
+
+    routed: torch.Tensor  # [M, H]
+    shared: torch.Tensor  # [M, H], ungated shared expert
+    shared_gate: torch.Tensor  # [M, 1] gate logits
+
+
+BlockOutput: TypeAlias = torch.Tensor | GatedSharedMoEOutput
 
 
 @triton.jit
@@ -184,14 +199,13 @@ def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Ten
     return out
 
 
-# On B300 the fused kernel beats the GEMM + hc_gate_mix chain from M ~ 32
-# on (CUPTI, cold L2): 5.5x at M=32, ~5x at M=192.
-MIN_FUSED_UP_M = 48
-
-
-# Benchmarked on the full PDL chain (not isolated kernels), so the crossover
-# includes the early-trigger overlap.
-SM100_DOWN_MIN_M = 9
+# (hidden_size, rank) the SM100 tcgen05 HC kernels are instantiated for (HC=4)
+# -> first M for hc_down_silu_sm100. Benchmarked on the full PDL chain (not
+# isolated kernels), so the crossover includes the early-trigger overlap.
+SM100_DOWN_MIN_M: dict[tuple[int, int], int] = {
+    (2560, 320): 9,
+    (2048, 256): 20,
+}
 
 
 def hc_down_silu_sm100_supported(
@@ -201,32 +215,33 @@ def hc_down_silu_sm100_supported(
         hasattr(torch.ops._C, "qwen4_exp_hc_down_silu")
         and current_platform.is_device_capability_family(100)
         and hc_count == 4
-        and rank == 320
         and w_down.dtype == torch.bfloat16
         and w_down.ndim == 2
-        and w_down.shape[0] >= rank + hc_count
-        and w_down.shape[1] == 4 * 2560
+        and (w_down.shape[1] // 4, rank) in SM100_DOWN_MIN_M
+        and w_down.shape[1] % 4 == 0
+        and w_down.shape[0] >= rank + 4
     )
 
 
 def hc_down_silu_sm100(
     xn: torch.Tensor, w_down: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused down+inject GEMM + SiLU on SM100 (tcgen05), H=10240, rank=320.
+    """Fused down+inject GEMM + SiLU on SM100 (tcgen05).
 
     SiLU reads the fp32 accumulator: results differ from the unfused path
     at bf16 noise level. `w_down` must be a static weight: it is loaded
     before the PDL wait, so no in-flight earlier kernel may write it.
     """
     M = xn.shape[0]
-    lowrank = xn.new_empty(M, 320)
+    rank = 320 if xn.shape[1] == 4 * 2560 else 256
+    lowrank = xn.new_empty(M, rank)
     inj_out = xn.new_empty(M, 4)
     torch.ops._C.qwen4_exp_hc_down_silu(lowrank, inj_out, xn, w_down)
     return lowrank, inj_out
 
 
 @triton.jit(do_not_specialize=["num_tokens"])
-def _hc_up_gate_mix_sm90_kernel(
+def _hc_up_gate_mix_triton_kernel(
     lowrank,
     weight,
     xn,
@@ -238,14 +253,14 @@ def _hc_up_gate_mix_sm90_kernel(
     stride_weight_k: tl.constexpr,
     stride_xn_m: tl.constexpr,
     stride_xn_n: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    RANK: tl.constexpr,
+    HC: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
     # Each output tile needs matching features from all four HC streams.
-    HIDDEN: tl.constexpr = 2560
-    RANK: tl.constexpr = 320
-    HC: tl.constexpr = 4
     GROUP_M: tl.constexpr = 8
     tile = tl.program_id(0)
     num_m = tl.cdiv(num_tokens, BLOCK_M)
@@ -278,8 +293,8 @@ def _hc_up_gate_mix_sm90_kernel(
         )
         acc = tl.dot(a, tl.trans(w), acc)
 
-    # Match F.linear's bf16 output and the original stream accumulation order.
-    gate = tl.sigmoid(acc.to(tl.bfloat16).to(tl.float32))
+    # Match F.linear's rounded output and the original stream accumulation order.
+    gate = tl.sigmoid(acc.to(output.dtype.element_ty).to(tl.float32))
     x = tl.load(
         xn + rows[:, None] * stride_xn_m + gate_cols[None, :] * stride_xn_n,
         rows[:, None] < num_tokens,
@@ -302,58 +317,86 @@ def _hc_up_gate_mix_sm90_kernel(
     )
 
 
-def hc_up_gate_mix_supported(w_up: torch.Tensor, hc_count: int) -> bool:
+def hc_up_gate_mix_small_m_supported(w_up: torch.Tensor, hc_count: int) -> bool:
+    """`hc_up_gate_mix_small_m`: warp MMAs over 32-wide K tiles, 16 hidden
+    columns per CTA. Kept here so the check does not import CuTe DSL."""
+    width, rank = w_up.shape
     return (
-        (
-            current_platform.is_device_capability(90)
-            or (
-                current_platform.is_device_capability_family(100)
-                and hasattr(torch.ops._C, "qwen4_exp_hc_up_gate_mix")
-            )
-        )
+        current_platform.has_device_capability(80)
         and hc_count == 4
-        and w_up.dtype == torch.bfloat16
-        and tuple(w_up.shape) == (4 * 2560, 320)
+        and w_up.dtype in (torch.bfloat16, torch.float16)
+        and rank % 32 == 0
+        and width % 64 == 0
     )
 
 
-def hc_up_gate_mix(
+def hc_up_gate_mix_tcgen05_supported(w_up: torch.Tensor, hc_count: int) -> bool:
+    return (
+        current_platform.is_device_capability_family(100)
+        and hasattr(torch.ops._C, "qwen4_exp_hc_up_gate_mix")
+        and hc_count == 4
+        and w_up.dtype == torch.bfloat16
+        and w_up.ndim == 2
+        and w_up.shape[0] % 4 == 0
+        and (w_up.shape[0] // 4, w_up.shape[1]) in SM100_DOWN_MIN_M
+    )
+
+
+def hc_up_gate_mix_tcgen05(
     lowrank: torch.Tensor, xn: torch.Tensor, w_up: torch.Tensor
 ) -> torch.Tensor:
-    """Fuse the BF16 up projection and gate mix for four streams, H=2560, K=320.
+    """tcgen05 up projection + gate mix for four streams, (H, R) in
+    SM100_DOWN_MIN_M.
 
-    SM90 rounds the gate to BF16 before sigmoid. SM100 keeps it in FP32.
-
-    `w_up` must be a static weight: the kernel loads it before its PDL wait,
-    so it must not be written by the kernel launched just before.
+    The gate stays in FP32. `w_up` must be a static weight: it is loaded
+    before the PDL wait.
     """
-    if current_platform.is_device_capability(90):
-        assert lowrank.shape == (xn.shape[0], 320)
-        assert xn.ndim == 2 and xn.shape[1] == 10240
-        assert w_up.shape == (10240, 320)
-        assert lowrank.dtype == xn.dtype == w_up.dtype == torch.bfloat16
-        assert lowrank.device == xn.device == w_up.device
-        out = xn.new_empty(xn.shape[0], 2560)
-        block_m, block_n, block_k = 64, 128, 32
-        grid = (triton.cdiv(xn.shape[0], block_m) * (xn.shape[1] // block_n),)
-        _hc_up_gate_mix_sm90_kernel[grid](
-            lowrank,
-            w_up,
-            xn,
-            out,
-            xn.shape[0],
-            *lowrank.stride(),
-            *w_up.stride(),
-            *xn.stride(),
-            block_m,
-            block_n,
-            block_k,
-            num_warps=4,
-            num_stages=4,
-        )
-        return out
     out = xn.new_empty(xn.shape[0], xn.shape[1] // 4)
     torch.ops._C.qwen4_exp_hc_up_gate_mix(out, lowrank, xn, w_up)
+    return out
+
+
+def hc_up_gate_mix_triton_supported(w_up: torch.Tensor, hc_count: int) -> bool:
+    """32-wide K tiles and 32 hidden columns per stream per tile."""
+    width, rank = w_up.shape
+    return (
+        hc_count == 4
+        and w_up.dtype in (torch.bfloat16, torch.float16)
+        and rank % 32 == 0
+        and width % 128 == 0
+    )
+
+
+def hc_up_gate_mix_triton(
+    lowrank: torch.Tensor, xn: torch.Tensor, w_up: torch.Tensor
+) -> torch.Tensor:
+    """Triton up projection + gate mix for four streams.
+
+    Rounds the gate to the input dtype before the sigmoid, as F.linear does.
+    """
+    hidden = xn.shape[1] // 4
+    rank = lowrank.shape[1]
+    out = xn.new_empty(xn.shape[0], hidden)
+    block_m, block_n, block_k = 64, 128, 32
+    grid = (triton.cdiv(xn.shape[0], block_m) * (xn.shape[1] // block_n),)
+    _hc_up_gate_mix_triton_kernel[grid](
+        lowrank,
+        w_up,
+        xn,
+        out,
+        xn.shape[0],
+        *lowrank.stride(),
+        *w_up.stride(),
+        *xn.stride(),
+        hidden,
+        rank,
+        4,
+        block_m,
+        block_n,
+        block_k,
+        num_warps=4,
+        num_stages=4,
+    )
     return out
 
 
@@ -362,10 +405,13 @@ def _hc_combine_kernel(
     block_ptr,
     res_ptr,
     inj_ptr,
+    shared_ptr,
+    gate_ptr,
     out_ptr,
     stride_block,
     stride_res,
     stride_inj,
+    stride_shared,
     stride_out,
     HC_DIM: tl.constexpr,
     HC: tl.constexpr,
@@ -391,6 +437,13 @@ def _hc_combine_kernel(
         inj = tl.load(inj_ptr + row * stride_inj + offs_hc, mask_hc, other=0.0)
     block = tl.load(block_ptr + row * stride_block + offs_inner, mask_inner, other=0.0)
     res = tl.load(res_ptr + row * stride_res + offs, mask, other=0.0)
+    if shared_ptr is not None:
+        shared = tl.load(
+            shared_ptr + row * stride_shared + offs_inner, mask_inner, other=0.0
+        )
+        gate = tl.sigmoid(tl.load(gate_ptr + row).to(tl.float32))
+        # FP32, without the BF16 roundings of the unfused tail.
+        block = block.to(tl.float32) + gate * shared.to(tl.float32)
 
     # Keeping HC as a broadcast dimension is faster here than four separate
     # residual load/store sequences.
@@ -404,12 +457,29 @@ def _hc_combine_kernel(
     tl.store(out_ptr + row * stride_out + offs, out, mask=mask)
 
 
+def _split_block_output(
+    block_output: BlockOutput,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, int]:
+    if not isinstance(block_output, GatedSharedMoEOutput):
+        return block_output, None, None, 0
+    routed, shared, gate = (
+        block_output.routed,
+        block_output.shared,
+        block_output.shared_gate,
+    )
+    assert shared.shape == routed.shape and shared.stride(1) == 1
+    assert shared.dtype == routed.dtype
+    assert gate.shape == (routed.shape[0], 1) and gate.is_contiguous()
+    return routed, shared, gate, shared.stride(0)
+
+
 def hc_combine(
     residual: torch.Tensor,
-    block_output: torch.Tensor,
+    block_output: BlockOutput,
     injection_logits: torch.Tensor | None,
     hc_count: int,
 ) -> torch.Tensor:
+    block_output, shared, shared_gate, stride_shared = _split_block_output(block_output)
     N, DIM = residual.shape
     assert DIM % hc_count == 0
     hc_dim = DIM // hc_count
@@ -428,10 +498,13 @@ def hc_combine(
         block_output,
         residual,
         injection_logits,
+        shared,
+        shared_gate,
         out,
         block_output.stride(0),
         residual.stride(0),
         stride_injection,
+        stride_shared,
         out.stride(0),
         hc_dim,
         hc_count,
@@ -446,12 +519,15 @@ def _hc_combine_norm_kernel(
     block_ptr,
     res_ptr,
     inj_ptr,
+    shared_ptr,
+    gate_ptr,
     w_ptr,
     out_ptr,
     y_ptr,
     stride_block,
     stride_res,
     stride_inj,
+    stride_shared,
     stride_out,
     stride_y,
     HC_DIM: tl.constexpr,
@@ -493,6 +569,13 @@ def _hc_combine_norm_kernel(
         mask_inner,
         other=0.0,
     )
+    if shared_ptr is not None:
+        shared = tl.load(
+            shared_ptr + row * stride_shared + offs_inner, mask_inner, other=0.0
+        )
+        gate = tl.sigmoid(tl.load(gate_ptr + row).to(tl.float32))
+        # FP32, without the BF16 roundings of the unfused tail.
+        block = block.to(tl.float32) + gate * shared.to(tl.float32)
     if inj_ptr is not None:
         inj = 2.0 * tl.sigmoid(inj.to(tl.float32) / HC)
         block = block.to(tl.float32) * tl.sum(tl.where(offs_hc == stream, inj, 0.0))
@@ -518,12 +601,13 @@ def _hc_combine_norm_kernel(
 
 def hc_combine_norm(
     residual: torch.Tensor,
-    block_output: torch.Tensor,
+    block_output: BlockOutput,
     injection_logits: torch.Tensor | None,
     norm_weight: torch.Tensor,
     eps: float,
     hc_count: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    block_output, shared, shared_gate, stride_shared = _split_block_output(block_output)
     N, DIM = residual.shape
     assert DIM % hc_count == 0
     hc_dim = DIM // hc_count
@@ -545,12 +629,15 @@ def hc_combine_norm(
         block_output,
         residual,
         injection_logits,
+        shared,
+        shared_gate,
         norm_weight,
         out,
         y,
         block_output.stride(0),
         residual.stride(0),
         stride_injection,
+        stride_shared,
         out.stride(0),
         y.stride(0),
         hc_dim,
