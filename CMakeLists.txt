@@ -1028,29 +1028,6 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
 endif()
 
 if(VLLM_GPU_LANG STREQUAL "CUDA")
-  # PCLB: predict-and-correct expert load balancing (EPLBConfig.mode "pclb").
-  # The kernels use no arch-specific instructions but are built for the SM100
-  # family only.
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.9)
-    cuda_archs_loose_intersection(PCLB_ARCHS "10.0f" "${CUDA_ARCHS}")
-  endif()
-  if(PCLB_ARCHS)
-    set(PCLB_SRCS
-      "csrc/moe/pclb/planner.cu"
-      "csrc/moe/pclb/router_tp.cu"
-      "csrc/moe/pclb/router_dp.cu")
-    set_gencode_flags_for_srcs(
-      SRCS "${PCLB_SRCS}"
-      CUDA_ARCHS "${PCLB_ARCHS}")
-    list(APPEND VLLM_MOE_EXT_SRC ${PCLB_SRCS})
-    message(STATUS "Building PCLB kernels for archs: ${PCLB_ARCHS}")
-  else()
-    message(STATUS "Not building PCLB kernels: needs CUDA >= 12.9 and an "
-                   "SM100-family target")
-  endif()
-endif()
-
-if(VLLM_GPU_LANG STREQUAL "CUDA")
   set(VLLM_MOE_WNA16_SRC
     "csrc/moe/moe_wna16.cu")
 
@@ -1059,6 +1036,16 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
     CUDA_ARCHS "${CUDA_ARCHS}")
 
   list(APPEND VLLM_MOE_EXT_SRC "${VLLM_MOE_WNA16_SRC}")
+
+  # PCLB: predict-and-correct expert load balancing (SM100 family, CUDA >= 12.9).
+  optional_cuda_sources(pclb
+    ARCHS 12.9: 10.0f
+    SRCS
+      "csrc/moe/pclb/planner.cu"
+      "csrc/moe/pclb/router_tp.cu"
+      "csrc/moe/pclb/router_dp.cu"
+    EXT VLLM_MOE_EXT
+  )
 
   # Rubin LUT-B MoE GEMM; tcgen05 decompress::lut::b needs CUDA 13.4.
   optional_cuda_sources(lut_b_moe
