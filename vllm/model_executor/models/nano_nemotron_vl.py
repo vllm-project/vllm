@@ -957,6 +957,9 @@ class NemotronH_Nano_VL_V2(
     lora_skip_prefixes = NemotronHForCausalLM.lora_skip_prefixes
 
     hf_to_vllm_mapper = WeightsMapper(
+        # The quant config sees only this mapper, so it repeats the NemotronH
+        # ``embeddings`` -> ``embed_tokens`` rename for quantized embeddings.
+        orig_to_new_substr={"backbone.embeddings": "backbone.embed_tokens"},
         orig_to_new_prefix={
             "language_model.backbone": "language_model.model",
         },
