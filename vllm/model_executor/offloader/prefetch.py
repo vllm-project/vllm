@@ -27,7 +27,7 @@ from vllm.utils.torch_utils import get_dtype_size
 logger = init_logger(__name__)
 
 
-@dataclass
+@dataclass(slots=True)
 class ParamInfo:
     """Metadata about an offloaded parameter."""
 
@@ -625,7 +625,7 @@ class _BaseParamOffloader(ABC):
 
 
 def _empty_cpu_like(tensor: torch.Tensor, pin_memory: bool) -> torch.Tensor:
-    """CPU storage with ``tensor``'s size and stride, pinned at its exact size."""
+    """CPU storage with `tensor`'s size and stride, pinned at its exact size."""
     if pin_memory and tensor.layout == torch.strided:
         return empty_pinned(tensor.size(), tensor.dtype, stride=tensor.stride())
     return torch.empty_strided(

@@ -12,7 +12,7 @@ use vllm_chat::{
     ChatRole, SamplingParams, load_model_backends,
 };
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, TransportMode};
-use vllm_llm::Llm;
+use vllm_llm::EngineCoreLlm;
 use vllm_text::TextLlm;
 
 #[derive(Debug, Parser)]
@@ -73,6 +73,7 @@ async fn main() -> Result<()> {
         model_name: args.model.clone(),
         client_index: CLIENT_INDEX,
         engine_stats_enabled: true,
+        assign_kv_event_addresses: false,
     })
     .await
     .context("failed to connect to external vLLM engine")?;
@@ -86,7 +87,7 @@ async fn main() -> Result<()> {
     println!("output_address={}", client.output_address());
     println!("engine_identities={:x?}", client.engine_identities());
 
-    let llm = Llm::new(client);
+    let llm = EngineCoreLlm::new(client);
     let chat = ChatLlm::new(TextLlm::new(llm, text_backend), chat_backend);
 
     let request = ChatRequest {

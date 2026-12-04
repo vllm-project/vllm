@@ -10,13 +10,16 @@ import torch
 
 import vllm.envs as envs
 from vllm.distributed.parallel_state import get_pp_group
+from vllm.distributed.pp_transport import BroadcastSpec, NcclBroadcast, PPBroadcast
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
+PP_POSITIONS_KEY = "pp_positions"
 
-@dataclass
+
+@dataclass(slots=True)
 class PendingRecv:
     """Per-step slot data for a deferred postprocess on the main stream."""
 
@@ -57,9 +60,10 @@ class PPHandler:
     default stream isn't gated by the matching peer call. Step T's recv is
     consumed at step T+pp_size via `get_prev_sampled_outputs`.
 
-    Uses a dedicated NCCL communicator (sibling of the PP `device_group`)
-    for the broadcast so it does not serialize on the wire with the
-    inter-stage hidden-state p2p send/recv ops.
+    The broadcasts (`broadcast_specs`) use the PP transport when it carries
+    them, and otherwise a dedicated NCCL communicator (sibling of the PP
+    `device_group`), so they do not serialize on the wire with the
+    inter-stage hidden-state p2p ops.
     """
 
     def __init__(
@@ -90,13 +94,31 @@ class PPHandler:
         # between PP decodes.
         self.req_idx_gen_np = np.zeros(max_num_reqs, dtype=np.int32)
 
-        # Dedicated subgroup for the sampled-token broadcast.
-        self.broadcast_group = get_pp_group().make_sibling_device_group(
-            group_desc="pp_broadcast"
-        )
+        n = max_num_reqs
+        self.broadcast_specs: dict[str, dict[str, BroadcastSpec]] = {
+            "sampled": {
+                "tokens": (torch.int64, n * self.max_sample_len),
+                "counts": (torch.int32, 2 * n),
+            }
+        }
+        if num_speculative_steps > 0:
+            self.broadcast_specs["drafts"] = {
+                "drafts": (torch.int64, n * num_speculative_steps)
+            }
+        group = get_pp_group().make_sibling_device_group(group_desc="pp_broadcast")
+        self.broadcasts: dict[str, PPBroadcast] = {
+            name: NcclBroadcast(group, self.last_rank, specs, device)
+            for name, specs in self.broadcast_specs.items()
+        }
         # Whether sampled tokens were broadcast this step.
         self.sampled_tokens_broadcast = False
-        self.aux_hidden_state_relay_keys: tuple[str, ...] = ()
+        # Aux hidden states taken by earlier stages, and by this non-last stage.
+        self.upstream_aux_keys: tuple[str, ...] = ()
+        self.local_aux_keys: tuple[str, ...] = ()
+        self.num_aux_hidden_states = 0
+        # Whether positions depend on encoder outputs, which only the first
+        # stage has, so later stages use the first stage's positions.
+        self.relay_positions = False
 
     def on_req_idx_freed(self, req_idx: int) -> None:
         self.req_idx_gen_np[req_idx] += 1
@@ -106,27 +128,102 @@ class PPHandler:
         return self.max_sample_len if input_batch.num_draft_tokens > 0 else 1
 
     def configure_aux_hidden_state_relay(self, model: torch.nn.Module) -> None:
-        from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
-            aux_hidden_state_relay_keys,
-        )
+        from vllm.model_executor.models.interfaces import get_eagle_decoder
 
-        self.aux_hidden_state_relay_keys = aux_hidden_state_relay_keys(model)
+        decoder = get_eagle_decoder(model)
+        assert decoder is not None
+        self.upstream_aux_keys, self.local_aux_keys = (
+            decoder.aux_hidden_state_slot_keys()
+        )
+        self.num_aux_hidden_states = len(decoder.aux_hidden_state_layers)
 
     def relay_aux_hidden_states(
         self,
         intermediate_tensors: IntermediateTensors | None,
         output_intermediate_tensors: IntermediateTensors,
     ) -> IntermediateTensors:
-        if not self.aux_hidden_state_relay_keys:
+        """Forward earlier stages' aux hidden states next to this stage's."""
+        missing = [
+            key
+            for key in self.local_aux_keys
+            if key not in output_intermediate_tensors.tensors
+        ]
+        if missing:
+            raise RuntimeError(
+                f"The model did not send aux hidden states {missing} to the next "
+                "PP stage; its forward must add pack_local_aux_hidden_states() "
+                "to the IntermediateTensors it returns."
+            )
+        if not self.upstream_aux_keys:
             return output_intermediate_tensors
         assert intermediate_tensors is not None
         return IntermediateTensors(
             output_intermediate_tensors.tensors
-            | {
-                key: intermediate_tensors[key]
-                for key in self.aux_hidden_state_relay_keys
-            }
+            | {key: intermediate_tensors[key] for key in self.upstream_aux_keys}
         )
+
+    def add_positions_buffer(
+        self,
+        intermediate_tensors: IntermediateTensors,
+        max_num_tokens: int,
+        num_dims: int,
+    ) -> None:
+        """Add the relayed positions to the persistent intermediate tensors,
+        which every PP transport checks received tensors against."""
+        if not self.relay_positions:
+            return
+        intermediate_tensors[PP_POSITIONS_KEY] = torch.zeros(
+            (max_num_tokens, num_dims), dtype=torch.int64, device=self.device
+        )
+
+    def send_positions(
+        self, output_intermediate_tensors: IntermediateTensors, positions: torch.Tensor
+    ) -> IntermediateTensors:
+        """Add this step's positions to the tensors sent to the next stage."""
+        if not self.relay_positions:
+            return output_intermediate_tensors
+        # Token-major, since IntermediateTensors are sliced along dim 0.
+        token_major = positions.movedim(-1, 0).contiguous()
+        return IntermediateTensors(
+            output_intermediate_tensors.tensors | {PP_POSITIONS_KEY: token_major}
+        )
+
+    def receive_positions(
+        self,
+        intermediate_tensors: IntermediateTensors,
+        positions: torch.Tensor,
+        num_tokens: int,
+    ) -> None:
+        """Overwrite the locally prepared positions with the first stage's."""
+        if not self.relay_positions:
+            return
+        received = intermediate_tensors[PP_POSITIONS_KEY][:num_tokens]
+        positions[..., :num_tokens].copy_(received.movedim(0, -1))
+
+    def add_upstream_aux_hidden_states(
+        self,
+        intermediate_tensors: IntermediateTensors | None,
+        model_output: torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]],
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """Turn the last stage's model output, which carries only the aux hidden
+        states this stage took, into the full list the speculator reads. Call it
+        once per forward."""
+        if isinstance(model_output, tuple):
+            hidden_states, aux_hidden_states = model_output
+        else:
+            hidden_states, aux_hidden_states = model_output, []
+        if self.upstream_aux_keys:
+            assert intermediate_tensors is not None
+            aux_hidden_states = [
+                intermediate_tensors[key] for key in self.upstream_aux_keys
+            ] + aux_hidden_states
+        if len(aux_hidden_states) != self.num_aux_hidden_states:
+            raise RuntimeError(
+                f"The last PP stage has {len(aux_hidden_states)} aux hidden states "
+                f"for {self.num_aux_hidden_states} requested layers; the model's "
+                "forward must take them at global layer indices."
+            )
+        return hidden_states, aux_hidden_states
 
     def get_prev_sampled_outputs(self) -> dict[str, torch.Tensor | None] | None:
         """Consume the entry from pp_size steps ago and wait for its recv event,
@@ -168,9 +265,7 @@ class PPHandler:
         if self.sampled_tokens_broadcast:
             with torch.cuda.stream(self.broadcast_stream):
                 self.broadcast_stream.wait_stream(self.main_stream)
-                torch.distributed.broadcast(
-                    draft_tokens, src=self.last_rank, group=self.broadcast_group
-                )
+                self.broadcasts["drafts"].send({"drafts": draft_tokens})
                 draft_tokens.record_stream(self.broadcast_stream)
 
     def receive(self, input_batch: InputBatch, recv_drafts: bool) -> bool:
@@ -190,25 +285,18 @@ class PPHandler:
         num_reqs = input_batch.num_reqs
         with torch.cuda.stream(self.broadcast_stream):
             self.broadcast_stream.wait_stream(self.main_stream)
-            sample_len = self._sample_len(input_batch)
-            sampled_tokens = torch.empty(
-                num_reqs, sample_len, dtype=torch.int64, device=self.device
+            received = self.broadcasts["sampled"].recv(
+                {
+                    "tokens": (num_reqs, self._sample_len(input_batch)),
+                    "counts": (2, num_reqs),
+                }
             )
-            combined = torch.empty(2, num_reqs, dtype=torch.int32, device=self.device)
-            torch.distributed.broadcast(
-                sampled_tokens, src=self.last_rank, group=self.broadcast_group
-            )
-            torch.distributed.broadcast(
-                combined, src=self.last_rank, group=self.broadcast_group
-            )
+            sampled_tokens, combined = received["tokens"], received["counts"]
             draft_tokens = None
             if recv_drafts:
-                draft_tokens = sampled_tokens.new_empty(
-                    num_reqs, self.num_speculative_steps
-                )
-                torch.distributed.broadcast(
-                    draft_tokens, src=self.last_rank, group=self.broadcast_group
-                )
+                draft_tokens = self.broadcasts["drafts"].recv(
+                    {"drafts": (num_reqs, self.num_speculative_steps)}
+                )["drafts"]
             event = self.broadcast_stream.record_event()
             num_sampled, num_rejected = combined.unbind(dim=0)
             # Must record_stream since these were allocated on broadcast stream but
@@ -253,14 +341,9 @@ class PPHandler:
             self.broadcast_stream.wait_stream(self.main_stream)
             # receive() allocates the same width on the other ranks.
             assert sampled_token_ids.shape[-1] == self._sample_len(input_batch)
-            torch.distributed.broadcast(
-                sampled_token_ids.contiguous(),
-                src=self.last_rank,
-                group=self.broadcast_group,
-            )
             combined = torch.stack((num_sampled, num_rejected), dim=0)
-            torch.distributed.broadcast(
-                combined, src=self.last_rank, group=self.broadcast_group
+            self.broadcasts["sampled"].send(
+                {"tokens": sampled_token_ids, "counts": combined}
             )
             for tensor in (sampled_token_ids, num_sampled, num_rejected):
                 tensor.record_stream(self.broadcast_stream)

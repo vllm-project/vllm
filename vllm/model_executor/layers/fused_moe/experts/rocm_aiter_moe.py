@@ -29,33 +29,24 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt4Static32,
     kMxfp4Dynamic,
     kMxfp4Static,
+    kMxfp8Dynamic,
 )
 
 if TYPE_CHECKING:
     from aiter import ActivationType
 
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
-class QuantMethod(IntEnum):
-    # This allows interfacing with AITER QuantType Enum
-    # without importing the QuantType from AITER globally.
 
-    # Note that these quantization methods are
-    # supported in AITER package. However,
-    # not all are used in this module.
+class AiterQuantType(IntEnum):
+    """Mirror of `aiter.QuantType`, usable without importing AITER."""
 
     NO = 0  # a16w16
-    PER_TENSOR = 1  # w8a8 (pre_Tensor)
+    PER_TENSOR = 1  # w8a8 (per_Tensor)
     PER_TOKEN = 2  # w8a8/w8a4 (per_Token)
     BLOCK_1X32 = 3  # fp4x2
     BLOCK_1X128 = 4  # block quantized w8a8 (per_1x128)
     BLOCK_128x128 = 5  # block quantized w8a8 (per_128x128)
-
-
-class ActivationMethod(IntEnum):
-    # This allows interfacing with AITER ActivationType enum
-    # without importing the ActivationType enum from AITER globally.
-    SILU = 0
-    GELU = 1
 
 
 aiter_topK_meta_data: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -241,6 +232,7 @@ def aiter_moe_pads(
     intermediate_pad: int,
     activation: MoEActivation,
     use_mxfp4_w4a4: bool,
+    use_mxfp4_w4a16: bool,
     tp_size: int,
 ) -> tuple[int, int]:
     """Round the padding deltas to what AITER's MoE dispatch expects.
@@ -248,51 +240,58 @@ def aiter_moe_pads(
     SITU's A16W4 FlyDSL kernel pads per gate/up half, so its pads pass through
     unrounded. Otherwise the pads are rounded to AITER's CK/FlyDSL tile
     granularity, and at tp_size == 1 the intermediate pad is doubled for the
-    fused gate/up weight. The W4A4 SiLU path doubles it inside AITER, so it is
-    passed undoubled; doubling it here as well masks live intermediate rows.
+    fused gate/up weight. The W4A4 SiLU and W4A16 paths double it inside AITER,
+    so it is passed undoubled; doubling it here as well masks live
+    intermediate rows.
 
-    Where AITER doubles it (v0.1.24.post1):
+    Where AITER doubles it (v0.1.28.post1):
     - CK-Tile stage 1, aiter/fused_moe.py:
-      ``n_pad_zeros=intermediate_pad // 64 * 64 * (2 if use_g1u1 else 1)``.
-    - FlyDSL stage 1 takes ``inter_dim_pad`` unchanged and doubles it in the
+      `n_pad_zeros=intermediate_pad // 64 * 64 * (2 if use_g1u1 else 1)`.
+    - FlyDSL stage 1 takes `inter_dim_pad` unchanged and doubles it in the
       kernel, aiter/ops/flydsl/kernels/mixed_moe_gemm_2stage_common.py:
-      ``inter_dim_pad_total = 2 * inter_dim_pad`` is subtracted from the fused
-      gate/up width. Stage 2 masks the K tail with the undoubled value
-      (``base_k < inter_dim - inter_dim_pad``).
+      `inter_dim_pad_total = 2 * inter_dim_pad` is subtracted from the fused
+      gate/up width. Stage 2 skips the padded K tail with the undoubled value
+      (`pad_ku_skip_s2 = min(k_unroll, inter_dim_pad // K_per_ku_s2)`).
     So both stage 1 kernels expect the undoubled pad. Recheck these lines on an
     AITER bump.
     """
     if activation == MoEActivation.SITU:
         return hidden_pad, intermediate_pad
-    double = tp_size == 1 and not (use_mxfp4_w4a4 and activation == MoEActivation.SILU)
+    double = (
+        tp_size == 1
+        and not use_mxfp4_w4a16
+        and not (use_mxfp4_w4a4 and activation == MoEActivation.SILU)
+    )
     return (
         hidden_pad // 128 * 128,
         intermediate_pad // 64 * 64 * (2 if double else 1),
     )
 
 
+_AITER_ACTIVATION_NAMES = {
+    MoEActivation.SILU: "silu",
+    MoEActivation.GELU: "gelu",
+    MoEActivation.SWIGLUOAI: "swiglu",
+    MoEActivation.SWIGLUOAI_UNINTERLEAVE: "swiglu",
+    MoEActivation.SITU: "situ",
+}
+
+
 def _resolve_aiter_activation(
     activation: MoEActivation,
-) -> tuple["ActivationMethod | ActivationType", bool | None]:
+) -> tuple["ActivationType", bool | None]:
     """Map a vLLM activation to AITER's activation_method, plus a gate/up
     interleave hint (only SWIGLUOAI_UNINTERLEAVE sets it)."""
-    activation_interleave = None
-    activation_method: ActivationMethod | ActivationType
-    if activation == MoEActivation.SILU:
-        activation_method = ActivationMethod.SILU
-    elif activation == MoEActivation.GELU:
-        activation_method = ActivationMethod.GELU
-    elif activation == MoEActivation.SWIGLUOAI:
-        activation_method = rocm_aiter_ops.get_aiter_activation_type("swiglu")
-    elif activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE:
-        activation_method = rocm_aiter_ops.get_aiter_activation_type("swiglu")
-        activation_interleave = False
-    elif activation == MoEActivation.SITU:
-        activation_method = rocm_aiter_ops.get_aiter_activation_type("situ")
-    else:
+    if activation not in _AITER_ACTIVATION_NAMES:
         raise ValueError(f"Unsupported activation: {activation}")
+    activation_method = rocm_aiter_ops.get_aiter_activation_type(
+        _AITER_ACTIVATION_NAMES[activation]
+    )
     if activation_method is None:
         raise ValueError(f"AITER does not support activation: {activation}")
+    activation_interleave = (
+        False if activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE else None
+    )
     return activation_method, activation_interleave
 
 
@@ -320,17 +319,17 @@ def _write_moe_output(output: torch.Tensor, result: torch.Tensor) -> None:
         output.copy_(result)
 
 
-def derive_aiter_quant_method(quant_config: FusedMoEQuantConfig) -> QuantMethod:
-    """`AiterExperts._AITER_QUANT_METHOD` for callers that bypass the leaves."""
+def derive_aiter_quant_type(quant_config: FusedMoEQuantConfig) -> AiterQuantType:
+    """`AiterExperts._AITER_QUANT_TYPE` for callers that bypass the subclasses."""
     if quant_config.use_mxfp4_w4a4 or quant_config.use_mxfp4_w4a16:
-        return QuantMethod.BLOCK_1X32
+        return AiterQuantType.BLOCK_1X32
     if quant_config.block_shape is not None and quant_config.use_fp8_w8a8:
-        return QuantMethod.BLOCK_128x128
+        return AiterQuantType.BLOCK_128x128
     if quant_config.use_fp8_w8a8 and quant_config.per_out_ch_quant:
-        return QuantMethod.PER_TOKEN
+        return AiterQuantType.PER_TOKEN
     if quant_config.use_fp8_w8a8:
-        return QuantMethod.PER_TENSOR
-    return QuantMethod.NO
+        return AiterQuantType.PER_TENSOR
+    return AiterQuantType.NO
 
 
 def mxfp4_w4a16_extra_kwargs(
@@ -352,11 +351,17 @@ def mxfp4_w4a16_extra_kwargs(
             "bias1": quant_config.w1_bias,
             "bias2": quant_config.w2_bias,
         }
-    return {
+    kwargs = {
         "gate_mode_override": GateMode.INTERLEAVE.value,
         "bias1": quant_config.w1_bias,
         "bias2": quant_config.w2_bias,
     }
+    if quant_config.deferred_activation_key == kMxfp8Dynamic:
+        # Must match what a MoRI MXFP8 dispatch hands over.
+        from aiter import dtypes
+
+        kwargs["q_dtype_a"] = dtypes.fp8
+    return kwargs
 
 
 def rocm_aiter_fused_experts(
@@ -366,7 +371,7 @@ def rocm_aiter_fused_experts(
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
     moe_config: FusedMoEConfig,
-    quant_method: QuantMethod,
+    quant_type: AiterQuantType,
     activation: MoEActivation = MoEActivation.SILU,
     apply_router_weight_on_input: bool = False,
     expert_mask: torch.Tensor | None = None,
@@ -421,8 +426,19 @@ def rocm_aiter_fused_experts(
         intermediate_pad,
         activation,
         quant_config.use_mxfp4_w4a4,
+        quant_config.use_mxfp4_w4a16,
         moe_config.tp_size,
     )
+
+    # AITER's bias-less W4A16 FlyDSL stage 1 leaves the padded intermediate
+    # columns unwritten (ROCm/aiter#6598); the padded weights are zero, so
+    # declare no pad there. SITU zeroes its own scratch on a non-zero pad.
+    if (
+        quant_config.use_mxfp4_w4a16
+        and bias1 is None
+        and activation != MoEActivation.SITU
+    ):
+        intermediate_pad = 0
 
     # AITER's stage1 GEMM needs gate_mode to match how weights were shuffled
     # at load time (oracle/mxfp4.py).
@@ -451,7 +467,7 @@ def rocm_aiter_fused_experts(
         topk_weights,
         topk_ids,
         expert_mask=expert_mask,
-        quant_method=quant_method.value,
+        quant_method=quant_type.value,
         activation_method=activation_method,
         w1_scale=quant_config.w1_scale,
         w2_scale=quant_config.w2_scale,
@@ -483,7 +499,22 @@ def rocm_aiter_fused_experts(
 class AiterExperts(mk.FusedMoEExpertsModular):
     consumes_expert_mask = True
 
-    _AITER_QUANT_METHOD: QuantMethod
+    @staticmethod
+    def prepare_fp8_weights(
+        layer: "RoutedExperts",
+        w13: torch.Tensor,
+        w2: torch.Tensor,
+        w13_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+        w13_input_scale: torch.Tensor | None,
+        w2_input_scale: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        w13, w2 = rocm_aiter_ops.shuffle_weights(w13, w2)
+        w13.is_shuffled = True
+        w2.is_shuffled = True
+        return w13, w2, w13_scale, w2_scale
+
+    _AITER_QUANT_TYPE: AiterQuantType
     _SUPPORTS_ROUTER_WEIGHT_ON_INPUT = True
 
     def _extra_fused_moe_kwargs(self) -> dict:
@@ -609,7 +640,7 @@ class AiterExperts(mk.FusedMoEExpertsModular):
             expert_mask=expert_map,
             quant_config=self.quant_config,
             moe_config=self.moe_config,
-            quant_method=self._AITER_QUANT_METHOD,
+            quant_type=self._AITER_QUANT_TYPE,
             a1q_scale=a1q_scale,
             num_local_tokens=num_local_tokens,
             output_dtype=output.dtype,
@@ -622,7 +653,7 @@ class AiterExperts(mk.FusedMoEExpertsModular):
 class AiterUnquantizedExperts(AiterExperts):
     """Unquantized (bf16/fp16) weights and activations."""
 
-    _AITER_QUANT_METHOD = QuantMethod.NO
+    _AITER_QUANT_TYPE = AiterQuantType.NO
 
     @staticmethod
     def _supports_quant_scheme(
@@ -637,7 +668,7 @@ class AiterFp8BlockExperts(AiterExperts):
     """128x128 block-quantized weight scale, 128-grouped dynamic
     activation scale."""
 
-    _AITER_QUANT_METHOD = QuantMethod.BLOCK_128x128
+    _AITER_QUANT_TYPE = AiterQuantType.BLOCK_128x128
     _SUPPORTS_ROUTER_WEIGHT_ON_INPUT = False
 
     @staticmethod
@@ -653,7 +684,7 @@ class AiterFp8TensorExperts(AiterExperts):
     """Per-tensor static weight scale, either per-tensor static or
     per-tensor dynamic activation scale."""
 
-    _AITER_QUANT_METHOD = QuantMethod.PER_TENSOR
+    _AITER_QUANT_TYPE = AiterQuantType.PER_TENSOR
 
     @staticmethod
     def _supports_quant_scheme(
@@ -671,7 +702,7 @@ class AiterFp8ChannelExperts(AiterExperts):
     """Per-output-channel static weight scale, per-token dynamic
     activation scale."""
 
-    _AITER_QUANT_METHOD = QuantMethod.PER_TOKEN
+    _AITER_QUANT_TYPE = AiterQuantType.PER_TOKEN
 
     @staticmethod
     def _supports_quant_scheme(
@@ -719,8 +750,13 @@ class AiterFp8ChannelExperts(AiterExperts):
             )
 
         # tkw1 applies topk_weights to FC1's output instead of FC2's.
-        assert expert_tokens_meta is None, (
-            "AITER tkw1 kernel does not support `num_local_tokens`"
+        assert (
+            expert_tokens_meta is None or expert_tokens_meta.expert_num_tokens is None
+        ), "AITER tkw1 kernel does not support `num_local_tokens`"
+        # tkw1 quantizes the activation itself, so a dispatch-side `a1q_scale`
+        # would be silently dropped, unlike on the generic route.
+        assert a1q_scale is None, (
+            "AITER tkw1 kernel does not support pre-quantized activations"
         )
         _assert_topk1_for_router_weight_on_input(topk_weights)
         activation_method, _ = _resolve_aiter_activation(activation)
@@ -744,20 +780,17 @@ class AiterFp8ChannelExperts(AiterExperts):
 
 class AiterMxfp4Experts(AiterExperts):
     """MXFP4-quantized weights, with either unquantized (bf16/fp16) or
-    MXFP4-quantized dynamic activations. gfx950-only (not gfx1250), except for
-    Kimi-K3's MXFP4 experts requantized to packed int4 at load on gfx942."""
+    MXFP4-quantized dynamic activations. gfx950-only (not gfx1250)."""
 
-    _AITER_QUANT_METHOD = QuantMethod.BLOCK_1X32
+    _AITER_QUANT_TYPE = AiterQuantType.BLOCK_1X32
 
     @staticmethod
     def _supports_quant_scheme(
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
-        from vllm.platforms.rocm import on_gfx942, on_gfx950, on_gfx1250
+        from vllm.platforms.rocm import on_gfx950, on_gfx1250
 
-        if (weight_key, activation_key) == (kInt4Static32, None):
-            return on_gfx942()
         SUPPORTED_W_A = [
             (kMxfp4Static, None),
             (kMxfp4Static, kMxfp4Dynamic),
@@ -768,3 +801,50 @@ class AiterMxfp4Experts(AiterExperts):
 
     def _extra_fused_moe_kwargs(self) -> dict:
         return mxfp4_w4a16_extra_kwargs(self.quant_config, self.moe_config)
+
+
+@lru_cache(maxsize=1)
+def _a16wi4_honours_activation() -> bool:
+    """Whether this AITER build's a16wi4 stage 1 takes the activation, rather
+    than always computing SiLU."""
+    import inspect
+
+    try:
+        from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import flydsl_a16w4_gemm1
+    except ImportError:
+        return False
+    return "act" in inspect.signature(flydsl_a16w4_gemm1).parameters
+
+
+class AiterInt4Experts(AiterExperts):
+    """Symmetric int4 weights with one bf16 scale per 32 input channels and
+    unquantized activations, on the gfx942 FlyDSL a16wi4 kernels. Weights are
+    in the layout of `int_wna16._process_weights_aiter`."""
+
+    _AITER_QUANT_TYPE = AiterQuantType.BLOCK_1X32
+    # The a16wi4 stage 1 ignores doweight_stage1, and stage 2 then scales by
+    # an uninitialized weight buffer.
+    _SUPPORTS_ROUTER_WEIGHT_ON_INPUT = False
+
+    @staticmethod
+    def _supports_current_device() -> bool:
+        from vllm.platforms.rocm import on_gfx942
+
+        return rocm_aiter_ops.is_fused_moe_enabled() and on_gfx942()
+
+    @staticmethod
+    def _supports_activation(activation: MoEActivation) -> bool:
+        if activation == MoEActivation.SITU:
+            # The weights are shuffled with gate and up separated.
+            return (
+                _a16wi4_honours_activation()
+                and not rocm_aiter_ops.is_fused_moe_situv2_gate_up_interleaved()
+            )
+        return activation == MoEActivation.SILU
+
+    @staticmethod
+    def _supports_quant_scheme(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> bool:
+        return (weight_key, activation_key) == (kInt4Static32, None)

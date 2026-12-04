@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Exact-size pinned host memory.
 
-``pin_memory()`` and ``pin_memory=True`` go through torch's caching host
+`pin_memory()` and `pin_memory=True` go through torch's caching host
 allocator, which rounds every block up to the next power of two. A buffer that
 lives for the whole process gains nothing from that cache, and one sized just
 above a power of two pins up to twice its size in page-locked RAM.
@@ -49,10 +49,10 @@ def empty_pinned(
     Args:
         size: Shape of the tensor, or its length if an int.
         dtype: Element type of the tensor.
-        stride: Strides in elements; contiguous for ``size`` when omitted.
+        stride: Strides in elements; contiguous for `size` when omitted.
         register: Page-lock an anonymous mapping with cudaHostRegister /
             hipHostRegister instead of allocating with cudaHostAlloc. Both pin
-            exactly ``size``; registered memory is reported differently by the
+            exactly `size`; registered memory is reported differently by the
             driver and is faster to read from the device on some links, so
             callers that have measured a difference can ask for it.
         fallback: Fall back to torch's pinned allocator, with a warning naming
@@ -61,7 +61,7 @@ def empty_pinned(
             and the fallback asks for the same bytes rounded up to the next
             power of two, which is the waste this helper exists to avoid.
             Registration can fail for reasons unrelated to free memory, so
-            callers using ``register`` may prefer it.
+            callers using `register` may prefer it.
 
     """
     shape = (size,) if isinstance(size, int) else tuple(size)

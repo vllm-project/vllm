@@ -372,11 +372,11 @@ def test_kvcr_tier_adapts_request_and_load(monkeypatch, backpressure):
     assert bindings is not None
     assert bindings.key_adapter is not None
     monkeypatch.setenv("VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES", "0")
-    decode = bindings.key_adapter.decode
+    encode_to_router = bindings.key_adapter.encode_to_router
     hash_123 = (123).to_bytes(8, "big")
-    assert decode(BlockKey(bytes(key))) == hash_123
-    assert decode(BlockKey(bytes(same_hash_other_group))) == hash_123
-    assert decode(BlockKey(bytes(other_key))) == (124).to_bytes(8, "big")
+    assert encode_to_router(BlockKey(bytes(key))) == hash_123
+    assert encode_to_router(BlockKey(bytes(same_hash_other_group))) == hash_123
+    assert encode_to_router(BlockKey(bytes(other_key))) == (124).to_bytes(8, "big")
 
     tier.submit_load(_job(7, ctx, key=key, chunk_id=2))
 
@@ -517,11 +517,17 @@ def test_kvcr_tier_serves_primary_pin_request(
         def on_request_finished(self, req_context):
             lifecycle.append("finished")
 
+        def on_demand(self, demanded_keys, at):
+            demands.append(set(demanded_keys))
+
+    demands: list[set] = []
     bindings = kvcr.constructor_bindings
     assert bindings is not None
     request = bindings.request_pin(keys)
 
     tier.serve_external_requests(Parent())
+    # A pin request that is served is a demand for the hit keys.
+    assert demands == ([set(hit_keys)] if success else [])
 
     [(queued_request, result)] = bindings.poll_pin_results()
     assert queued_request == request
@@ -554,14 +560,30 @@ def test_kvcr_tier_serves_primary_pin_request(
     assert list(tier.get_finished_jobs()) == [JobResult(11, True)]
 
 
-def test_kvcr_telemetry_is_opt_in_and_namespaced_at_vllm_boundary(monkeypatch):
+@pytest.mark.parametrize(
+    ("metric_name", "labelnames", "labels", "value"),
+    [
+        ("kvcr_transfer_blocks", ("operation",), ("remote_deliver",), 2),
+        (
+            "kvcr_unserved_blocks",
+            ("scope", "reason"),
+            ("remote_deliver", "not_resident"),
+            128,
+        ),
+    ],
+    ids=["transfer-blocks", "unserved-blocks"],
+)
+def test_kvcr_telemetry_is_opt_in_and_namespaced_at_vllm_boundary(
+    monkeypatch, metric_name, labelnames, labels, value
+):
     """Keep telemetry opt-in and namespace metrics only at the vLLM boundary."""
     assert KVCRSecondaryTierManager.build_metric_definitions({}) == {}
     definitions = KVCRSecondaryTierManager.build_metric_definitions(
         {"enable_telemetry": True}
     )
     assert "vllm:kvcr_duration_seconds" in definitions
-    assert "vllm:kvcr_transfer_blocks" in definitions
+    namespaced_name = f"vllm:{metric_name}"
+    assert definitions[namespaced_name].labelnames == labelnames
 
     kvcr = RecordingKVCR()
     tier = _make_tier(monkeypatch, kvcr, enable_telemetry=True)
@@ -569,17 +591,13 @@ def test_kvcr_telemetry_is_opt_in_and_namespaced_at_vllm_boundary(monkeypatch):
     assert bindings is not None
     assert bindings.stats_factory is not None
     stats = bindings.stats_factory()
-    stats.increase_counter(
-        "kvcr_transfer_blocks",
-        2,
-        ("remote_deliver",),
-    )
+    stats.increase_counter(metric_name, value, labels)
     kvcr.stats = stats
 
     returned = tier.get_stats()
 
     assert returned is stats
-    assert returned.reduce() == {"vllm:kvcr_transfer_blocks:('remote_deliver',)": 2}
+    assert returned.reduce() == {f"{namespaced_name}:{labels}": value}
 
 
 @pytest.mark.parametrize(

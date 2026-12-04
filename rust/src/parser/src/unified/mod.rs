@@ -5,7 +5,9 @@
 
 mod beam;
 mod combined;
+mod ergo;
 mod gemma4;
+mod harmony;
 mod hf;
 mod hy;
 mod inkling;
@@ -14,7 +16,9 @@ mod muse;
 
 pub use beam::BeamUnifiedParser;
 pub use combined::CombinedParser;
+pub use ergo::ErgoUnifiedParser;
 pub use gemma4::Gemma4UnifiedParser;
+pub use harmony::HarmonyUnifiedParser;
 pub use hf::{HfPosition, HfTemplateError, HfUnifiedParser, ResponseTemplate};
 pub use hy::{HyV3UnifiedParser, HyV4UnifiedParser};
 pub use inkling::InklingUnifiedParser;
@@ -27,7 +31,7 @@ use vllm_tokenizer::{DecodedText, DynTokenizer};
 use crate::output_grammar::{self, BuiltOutputGrammar, OutputGrammarContext, ToolStrictLevel};
 use crate::reasoning::ReasoningError;
 use crate::tool::{Tool, ToolCallDelta, ToolParserError, ToolParserEvent, ToolParserOutput};
-use crate::utils::SpecialToken;
+use crate::utils::MarkerToken;
 
 /// Result alias for unified parser operations.
 pub type Result<T> = std::result::Result<T, UnifiedParserError>;
@@ -294,10 +298,26 @@ pub enum UnifiedParserError {
     MissingToken { token: String },
     #[error("unified parser parsing failed: {message}")]
     ParsingFailed { message: String },
+    /// The output ended inside a tool call, e.g. at `max_tokens` or a stop
+    /// string: the call's markup is truncated rather than malformed.
+    #[error("incomplete {parser} tool call")]
+    IncompleteToolCall { parser: &'static str },
     #[error(transparent)]
     Reasoning(#[from] ReasoningError),
     #[error(transparent)]
     Tool(#[from] ToolParserError),
+}
+
+impl UnifiedParserError {
+    /// Whether the output ended inside a tool call, from this parser or the
+    /// tool parser it drives.
+    pub fn is_incomplete_tool_call(&self) -> bool {
+        matches!(
+            self,
+            Self::IncompleteToolCall { .. }
+                | Self::Tool(ToolParserError::IncompleteToolCall { .. })
+        )
+    }
 }
 
 /// Returns the ID for the given token, or an error if it's not found.
@@ -307,9 +327,9 @@ fn token_id(tokenizer: &dyn vllm_tokenizer::Tokenizer, token: &str) -> Result<u3
     })
 }
 
-/// Resolves `token` to a [`SpecialToken`], or an error if it's not found.
-fn special_token(tokenizer: &dyn vllm_tokenizer::Tokenizer, token: &str) -> Result<SpecialToken> {
-    Ok(SpecialToken {
+/// Resolves `token` to a [`MarkerToken`], or an error if it's not found.
+fn marker_token(tokenizer: &dyn vllm_tokenizer::Tokenizer, token: &str) -> Result<MarkerToken> {
+    Ok(MarkerToken {
         id: token_id(tokenizer, token)?,
         text: token.to_string(),
     })

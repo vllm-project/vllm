@@ -2,21 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """ROCm entry points for the fused Kimi-K3 KDA decode kernel.
 
-The kernel in ``csrc/kimi_k3/fused_kda_decode_kernel_rocm.cu``
+The kernel in `csrc/kimi_k3/fused_kda_decode_kernel_rocm.cu`
 replaces, for a pure non-speculative decode batch, the three Triton launches
 and two copies the AMD KDA layer otherwise runs per layer: the packed causal
 conv1d update, the recurrent delta-rule step, and the gated output RMSNorm.
 
 The kernel wants a width-major conv weight and an fp32 norm weight, so the
-layer stages both once in ``process_weights_after_loading``.
+layer stages both once in `process_weights_after_loading`.
 """
 
 import torch
 
-from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
-
-logger = init_logger(__name__)
 
 # Head counts the kernel is instantiated for (Kimi-K3 has 96 KDA heads, so this
 # covers TP1/2/4/8).
