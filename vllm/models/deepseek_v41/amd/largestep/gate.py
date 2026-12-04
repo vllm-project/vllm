@@ -90,9 +90,17 @@ def report_coverage(model) -> None:
     cost a measurement round on 3 Dec.
     """
     if _built:
-        layers = getattr(model.config, "num_hidden_layers", 0)
+        # The total counts the MTP layers too: this checkpoint has 40 backbone
+        # layers plus 3 MTP, and the block is built on the backbone only, so a
+        # count of 40 is full coverage and not a partial one. Say which total
+        # it is against so the line cannot be misread either way.
+        total = getattr(model.config, "num_hidden_layers", 0)
+        mtp = getattr(model.config, "num_nextn_predict_layers", 0)
         logger.info(
-            "DSv4.1 gfx942 large-step MoE covers %d of %d decoder layers",
+            "DSv4.1 gfx942 large-step MoE covers %d of %d backbone decoder layers "
+            "(%d total including %d MTP)",
             _built,
-            layers,
+            total - mtp,
+            total,
+            mtp,
         )
