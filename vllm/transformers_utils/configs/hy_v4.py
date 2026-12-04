@@ -148,10 +148,8 @@ class HYV4Config(PreTrainedConfig):
                 "full" if layer_idx == 0 or (layer_idx - 1) % 4 == 0 else "shared"
                 for layer_idx in range(self.num_hidden_layers)
             ]
-        # `PreTrainedConfig` validates `layer_types` against a fixed allow-list
-        # in which "indexed_attention" is the spelling of a DSA layer. The model
-        # treats "sparse_attention" and "sparse" as equivalent, so fold them in
-        # before the base class validates.
+        # `PreTrainedConfig` only accepts "indexed_attention" for a DSA layer, so
+        # fold in the "sparse_attention" and "sparse" spellings the model accepts.
         if self.layer_types is not None:
             self.layer_types = [
                 "indexed_attention" if lt in ("sparse_attention", "sparse") else lt

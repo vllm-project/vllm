@@ -121,12 +121,7 @@ HfOverrides = dict[str, Any] | Callable[[PreTrainedConfig], PreTrainedConfig]
 ModelImpl = Literal["auto", "vllm", "transformers", "terratorch"]
 LayerBlockType = Literal["attention", "linear_attention", "mamba"]
 
-_ATTENTION_LAYER_TYPES = frozenset(
-    {
-        "full_attention",
-        "indexed_attention",
-    }
-)
+_ATTENTION_LAYER_TYPES = frozenset({"full_attention", "indexed_attention"})
 """`layer_types` spellings that consume a full attention KV cache. Sparse
 attention still caches every token, so it counts as attention here."""
 

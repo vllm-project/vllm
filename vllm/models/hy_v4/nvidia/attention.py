@@ -65,11 +65,7 @@ from vllm.v1.attention.selector import get_attn_backend
 
 logger = init_logger(__name__)
 
-_SPARSE_LAYER_TYPES = (
-    "sparse_attention",
-    "sparse",
-    "indexed_attention",
-)
+_SPARSE_LAYER_TYPES = ("sparse_attention", "sparse", "indexed_attention")
 _WEIGHT_LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
 
 
