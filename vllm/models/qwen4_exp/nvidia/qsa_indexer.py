@@ -14,6 +14,7 @@ from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
+from vllm.platforms import current_platform
 
 from ..common.qsa_indexer import (
     QSACompressedKeyCache,
@@ -168,6 +169,12 @@ class QSAIndexer(nn.Module):
             "bf16"
         )
         if self.indexer_kv_dtype == "fp8":
+            # The indexer's Triton kernels use e4m3 (fp8e4nv), which needs SM89+.
+            if not current_platform.supports_fp8():
+                raise ValueError(
+                    "indexer_kv_dtype='fp8' requires SM89+ for the Qwen4Exp QSA "
+                    "indexer; use indexer_kv_dtype='bf16' or 'auto'."
+                )
             indexer_dtype = torch.float8_e4m3fn
         elif self.indexer_kv_dtype == "bf16":
             indexer_dtype = torch.bfloat16
