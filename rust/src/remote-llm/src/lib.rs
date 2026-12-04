@@ -6,6 +6,8 @@
 mod convert;
 
 use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use asynk_strim_attr::{TryYielder, try_stream};
@@ -28,6 +30,7 @@ use vllm_llm::{
 
 use vllm_proto as pb;
 
+use self::pb::control_client::ControlClient;
 use self::pb::inference_client::InferenceClient;
 
 /// Token-only client for a vllm.Inference endpoint.
@@ -37,6 +40,9 @@ pub struct GrpcLlm {
     channel: Channel,
     info: LlmInfo,
     health: watch::Sender<bool>,
+    /// Whether the worker has a tokenizer, which matching stop strings needs.
+    /// Read from its `ModelInfo` whenever it turns serving.
+    worker_has_tokenizer: Arc<AtomicBool>,
 }
 
 impl GrpcLlm {
@@ -63,7 +69,10 @@ impl GrpcLlm {
             fingerprint: None,
         };
         let (ready, readiness) = watch::channel(false);
+        let worker_has_tokenizer = Arc::new(AtomicBool::new(false));
+        let has_tokenizer = Arc::clone(&worker_has_tokenizer);
         let mut health = HealthClient::new(channel.clone());
+        let mut control = ControlClient::new(channel.clone());
         let readiness_task = tokio::spawn(async move {
             let set_ready = |serving| {
                 ready.send_if_modified(|current| std::mem::replace(current, serving) != serving);
@@ -75,7 +84,16 @@ impl GrpcLlm {
                 if let Ok(response) = health.watch(request).await {
                     let mut statuses = response.into_inner();
                     while let Some(Ok(status)) = statuses.next().await {
-                        set_ready(status.status == ServingStatus::Serving as i32);
+                        let serving = status.status == ServingStatus::Serving as i32;
+                        if serving && !*ready.borrow() {
+                            // Without the Control service, assume no tokenizer.
+                            let info = control.get_model_info(pb::GetModelInfoRequest {}).await;
+                            has_tokenizer.store(
+                                info.is_ok_and(|info| info.into_inner().supports_text_input),
+                                Ordering::Relaxed,
+                            );
+                        }
+                        set_ready(serving);
                     }
                 }
                 set_ready(false);
@@ -88,6 +106,7 @@ impl GrpcLlm {
             _readiness_task: AbortOnDropHandle::new(readiness_task),
             info,
             health: watch::channel(true).0,
+            worker_has_tokenizer,
         }
     }
 }
@@ -124,6 +143,11 @@ impl Llm for GrpcLlm {
             return Err(Error::Unsupported { field: "n > 1" });
         }
         reject_unsupported_fields(&request)?;
+        if !self.worker_has_tokenizer.load(Ordering::Relaxed) {
+            // The worker would reject them. The text layer above matches them
+            // instead and drops the stream on a match.
+            request.stop_strings = None;
+        }
         let external_request_id = std::mem::take(&mut request.request_id);
         let rpc_request_id = Uuid::new_v4();
         let grpc_request = convert::to_grpc_request(rpc_request_id, request)?;

@@ -26,10 +26,21 @@ async fn remote_llm<F>(script: F) -> (GrpcLlm, tokio::task::JoinHandle<()>, Mock
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
+    remote_llm_on(FakeTextBackend::default(), script).await
+}
+
+/// [`remote_llm`] with `worker` as the worker's text backend.
+async fn remote_llm_on<F>(
+    worker: FakeTextBackend,
+    script: F,
+) -> (GrpcLlm, tokio::task::JoinHandle<()>, MockEngineTask)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
     let (inference, control, engine_health, engine_task) = setup_grpc_service_with_engine_script(
         b"engine-remote-llm",
         default_ready_response(),
-        Arc::new(FakeTextBackend::default()),
+        Arc::new(worker),
         None,
         script,
     )
@@ -42,6 +53,14 @@ where
     )
     .await;
     let llm = GrpcLlm::new(channel, NonZeroU32::new(1024).unwrap());
+    // `GrpcLlm` turns ready once it knows whether the worker has a tokenizer.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        llm.subscribe_readiness().wait_for(|r| *r),
+    )
+    .await
+    .expect("the worker turns serving")
+    .expect("readiness channel");
     (llm, server_task, engine_task)
 }
 
@@ -51,7 +70,18 @@ async fn remote_llm_app<F>(script: F) -> (axum::Router, tokio::task::JoinHandle<
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
-    let (llm, server_task, engine_task) = remote_llm(script).await;
+    remote_llm_app_on(FakeTextBackend::default(), script).await
+}
+
+/// [`remote_llm_app`] with `worker` as the worker's text backend.
+async fn remote_llm_app_on<F>(
+    worker: FakeTextBackend,
+    script: F,
+) -> (axum::Router, tokio::task::JoinHandle<()>, MockEngineTask)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
+    let (llm, server_task, engine_task) = remote_llm_on(worker, script).await;
     let chat = ChatLlm::from_shared_backend(llm, Arc::new(FakeTextBackend::default()));
     let state = AppState::new(vec!["test-model".to_string()], chat).with_api_server_options(
         ApiServerOptions {
@@ -210,5 +240,97 @@ async fn remote_llm_request_ends_with_the_worker_stop_string_finish() {
         output.finish_reason,
     ));
     engine_task.await.expect("mock engine task");
+    server_task.abort();
+}
+
+/// `include_stop_str_in_output` stays in the frontend: the worker ends the
+/// request on the token that completes the stop string, and the frontend keeps
+/// the string in the text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_completion_keeps_the_stop_string_on_request() {
+    let (app, server_task, engine_task) = remote_llm_app(|dealer, push| {
+        boxed_test_future(generate_hello_until_aborted(dealer, push))
+    })
+    .await;
+
+    let completion = post_completion(
+        app,
+        json!({
+            "model": "test-model",
+            "prompt": "hello",
+            "max_tokens": 8,
+            "stop": ["ll"],
+            "include_stop_str_in_output": true,
+        }),
+    )
+    .await;
+
+    expect![[r#"
+        {
+          "text": "hell",
+          "finish_reason": "stop",
+          "stop_reason": "ll",
+          "usage": {
+            "prompt_tokens": 5,
+            "total_tokens": 9,
+            "completion_tokens": 4,
+            "prompt_tokens_details": {
+              "cached_tokens": 2,
+              "created_cache_tokens": 3
+            },
+            "completion_tokens_details": null
+          }
+        }"#]]
+    .assert_eq(&completion);
+    tokio::time::timeout(Duration::from_secs(10), engine_task)
+        .await
+        .expect("the worker aborts the request")
+        .expect("mock engine task");
+    server_task.abort();
+}
+
+/// A worker without a tokenizer (`--skip-tokenizer-init`, `--tokens-only`)
+/// rejects stop strings, so `GrpcLlm` keeps them and the frontend matches them
+/// itself, as before the worker could.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_completion_stops_on_a_stop_string_without_a_worker_tokenizer() {
+    let worker = FakeTextBackend {
+        skip_tokenizer_init: true,
+        ..Default::default()
+    };
+    let (app, server_task, engine_task) = remote_llm_app_on(worker, |dealer, push| {
+        boxed_test_future(generate_hello_until_aborted(dealer, push))
+    })
+    .await;
+
+    let completion = post_completion(
+        app,
+        json!({"model": "test-model", "prompt": "hello", "max_tokens": 8, "stop": ["ll"]}),
+    )
+    .await;
+
+    expect![[r#"
+        {
+          "text": "he",
+          "finish_reason": "stop",
+          "stop_reason": "ll",
+          "usage": {
+            "prompt_tokens": 5,
+            "total_tokens": 9,
+            "completion_tokens": 4,
+            "prompt_tokens_details": {
+              "cached_tokens": 2,
+              "created_cache_tokens": 3
+            },
+            "completion_tokens_details": null
+          }
+        }"#]]
+    .assert_eq(&completion);
+    tokio::time::timeout(Duration::from_secs(10), engine_task)
+        .await
+        .expect("the frontend cancels the request")
+        .expect("mock engine task");
     server_task.abort();
 }

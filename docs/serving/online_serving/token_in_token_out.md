@@ -282,3 +282,5 @@ Set `--remote-generation-url` to the worker’s gRPC address. This requires `--m
 ```bash
 vllm-rs serve Qwen/Qwen3-0.6B --remote-generation-url http://worker:50051 --max-model-len 512
 ```
+
+The frontend sends stop strings to a worker that has a tokenizer, and the worker ends the request on a match. The worker checks stop strings against its own `VLLM_MAX_STOP_STRINGS`, so set it to the same value on both sides. With `--skip-tokenizer-init` or `--tokens-only` on the worker, the frontend matches stop strings itself and cancels the request.
