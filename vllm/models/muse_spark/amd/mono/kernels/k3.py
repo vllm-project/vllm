@@ -1721,6 +1721,17 @@ def build(key: Build):
     # Q = bf16(w_in b z) before the norm round, QKV runs its MFMAs on both and combines
     # r2 (accP + r1 accQ) when the round lands. The residual stream and xn_out keep the
     # unfolded arithmetic.
+    def pq_unit(k, t):
+        """The 16 B unit of P / Q column k, token t: ordered (128-K chunk, MFMA step qq,
+        lane group g, token) as stage_qkv8_f1 reads its B operands."""
+        if const_expr(F8):  # f8_tile_load's K permutation (kofs)
+            qq = 2 * ((k % 128) // 64) + (k % 16) // 8
+            g = (k % 64) // 16
+        else:
+            qq = (k % 128) // 32
+            g = (k % 32) // 8
+        return (((k // 128) * 4 + qq) * 4 + g) * S + t
+
     @traced
     def stage_g_f1(
         peer, scratch, w_pff, alpha, beta, w_in, tag, health, tid, bid, lane
@@ -1769,29 +1780,30 @@ def build(key: Build):
         if live:
             pw = bf16_pair(a0 * bf_lo(wi), a1 * bf_hi(wi))
             qw = bf16_pair(b0 * bf_lo(wi), b1 * bf_hi(wi))
+            # dword (c % 8) / 2 of the 16 B unit (tt, c / 8), in the order stage_qkv8_f1's
+            # MFMA B operands read them: one contiguous run a load
             for region, w in (("xn", pw), ("xn2", qw)):
                 bo.buffer_store(
                     w,
                     rsrc(scratch + fx.Int64(lay[region][0])),
-                    (tt * HID + c) // 2,
+                    pq_unit(c, tt) * 4 + (c % 8) // 2,
                     cache_modifier=CM_DEV,
                 )
         rocdl.s_waitcnt(vmcnt=0, expcnt=0, lgkmcnt=0)
         gpu.barrier()
         if tid == 0:
             mb_put(tag, scratch + fx.Int64(lay["xnf"][0]), bid, fx.Int32(1))
-        return z0, z1, a0, a1
+        return z0, z1, a0, a1, be, wi
 
     @traced
-    def stage_g_f2(beta, w_in, stream_out, xn_out, tid, bid, rsl, z0, z1, a0, a1):
-        """Stage G after the norm round: the residual stream and xn_out."""
+    def stage_g_f2(stream_out, xn_out, tid, bid, rsl, z0, z1, a0, a1, be, wi):
+        """Stage G after the norm round: the residual stream and xn_out (no reader in
+        the launch, so it runs after QKV's K-eighth puts)."""
         tid = fresh(tid)
         pp = tid % 16
         tt = fx.min(tid // 16, S - 1)
         live = tid < 16 * S
         c = bid * 32 + 2 * pp
-        be = ld_vec(beta, c, 2)
-        wi = ld_i32(w_in, c // 2)
         r1 = fx.ptr_load(rsl + tt)
         m0 = bf16_round(z0 * r1)
         m1 = bf16_round(z1 * r1)
@@ -2173,11 +2185,8 @@ def build(key: Build):
         t = fx.min(lane % 16, S - 1)
         xp_, xq_ = [], []
         for qq in range_constexpr(4):
-            if const_expr(F8):
-                kk = wave * KCH + kofs(g, qq)
-            else:
-                kk = wave * KCH + 8 * g + 32 * qq
-            o_ = (t * HID + k8 * XQ8 + kk) // 2
+            # the 64 lanes' units are contiguous (lanes with lane % 16 >= S re-read t = S - 1)
+            o_ = ((((k8 * XQ8 + wave * KCH) // 128) * 4 + qq) * 4 * S + g * S + t) * 4
             xp_.append(ld_vec(scratch + fx.Int64(lay["xn"][0]), o_, 4, CM_DEV))
             xq_.append(ld_vec(scratch + fx.Int64(lay["xn2"][0]), o_, 4, CM_DEV))
         rocdl.sched_barrier(0)  # keep the x loads issued here, before the MFMA loop
@@ -2220,9 +2229,10 @@ def build(key: Build):
         wave,
         red,
         own,
+        post,
     ):
         """Combine r2 (accP + r1 accQ) per token (MFMA lane % 16 = token), then the
-        K-eighth reduction and the owners' finish."""
+        K-eighth reduction, `post()` (stage G's tail) and the owners' finish."""
         tid = fresh(tid)
         lane = fresh(lane)
         k8 = bid % 8
@@ -2267,6 +2277,7 @@ def build(key: Build):
                             v[h2],
                         )
         gpu.barrier()
+        post()
         # owner wave j: token tt = k8 + 8 j; lane p < 40 = (tile n = p / 8, row pair p % 8); a head's 32 pairs
         # are lanes 0 .. 31 (pair p of the head = lane p)
         if (tid < 64 * SO) & (lane < NQT * 8):
@@ -2639,7 +2650,6 @@ def build(key: Build):
             rsl + 2 * S,
             part=2,
         )
-        stage_g_f2(beta, w_in, stream_out, xn_out, tid, bid, rsl, *gz)
         stage_qkv8_f2(
             accp,
             accq,
@@ -2662,6 +2672,7 @@ def build(key: Build):
             wave,
             sq.red.ptr,
             sq.own.ptr,
+            lambda: stage_g_f2(stream_out, xn_out, tid, bid, rsl, *gz),
         )
         if (bid == 0) & (tid < P):
             bo.buffer_store(
