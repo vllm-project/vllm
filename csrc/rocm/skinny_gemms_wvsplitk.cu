@@ -162,6 +162,18 @@ torch::Tensor wvSplitK(const at::Tensor& in_a, const at::Tensor& in_b,
       case 5:
         WVSPLIT_TILE(sYT, 5)
         break;
+      // n=6: the dense decode step between the 5-row rows and the 10..128
+      // wvSplitKrc window. The tile kernels are parameterized on N
+      // (sum[N][YTILE], c[N]), so these rows cost the same single weight pass
+      // as n<=5, and hipBLASLt is 11-33% behind them on the served shapes.
+      // n=7/8 are NOT instantiated: 7 rows of K=5120 (71.7 kB of bf16) no
+      // longer fit the 64 kB LDS staging that WVSPLITK_CFG_AC requires, so
+      // they fall back to wvSplitK_hf_big_, which measured 34-79% SLOWER than
+      // hipBLASLt at M >= 14336. Covering them needs a staged/chunked
+      // activation tile, not another switch case.
+      case 6:
+        WVSPLIT_TILE(sYT, 6)
+        break;
       default:
         throw std::runtime_error(
             "Unsupported N value: " + std::to_string(M_in) + "," +

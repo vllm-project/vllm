@@ -458,14 +458,13 @@ def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
     wvSplitK_hf_sml streams the weight once for the whole 16-row tile, so
     its cost is nearly flat in the row count (MI355X: 64.4 us at n=2 and
     66.8 us at n=5 on a 340 MiB weight, i.e. one HBM pass, not n). What
-    does shrink with weight size is the win over the generic GEMM:
-    hipBLASLt reaches HBM peak on the largest weights, and the crossover
-    measured on MI355X at n=2 and n=5 sits between 340 MiB (skinny 15-21%
-    faster) and 500 MiB (0.4-0.5% slower in situ) -- see
+    does collapse is the win over the generic GEMM as the weight grows:
+    hipBLASLt reaches HBM peak on the largest weights while wvSplitK
+    stays ahead only up to the crossover measured just under
     VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES (default: 1.5x the memory-side
     cache size, read from the hardware once at first use, 384 MiB on
     MI355X; see envs.py for what the cap controls and how to tune it).
-    Weights above it therefore skip the skinny path at 1 < n <= 5 and
+    Weights above it therefore skip the skinny path at 1 < n <= 6 and
     fall through to the generic GEMM.
 
     n == 1 always keeps wvSplitK: the n=1 kernel variant shows no
@@ -589,7 +588,7 @@ def rocm_unquantized_gemm_impl(
         and weight_ok_for_wvsplitk
         and (bias is None or bias.is_contiguous())
         and (m == 1 or m > 8)
-        and 0 < n <= 5
+        and 0 < n <= 6
         and lmhead_skinny_guard_permits(weight, n)
     )
 

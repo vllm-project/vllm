@@ -2303,7 +2303,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.getenv("VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION", "0"))
     ),
     # Size cap for the lm_head skinny-GEMM (wvSplitK) weight guard: weights
-    # larger than this skip the skinny path at 1 < n <= 5 (see
+    # larger than this skip the skinny path at 1 < n <= 6 (see
     # vllm.model_executor.layers.utils.lmhead_skinny_guard_permits).
     # wvSplitK streams a weight once for its whole 16-row tile, so its
     # cost is nearly flat in the row count; what changes with weight

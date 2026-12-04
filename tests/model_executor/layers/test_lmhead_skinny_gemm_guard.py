@@ -2,19 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """lm_head skinny-GEMM weight-size guard: core contracts.
 
-wvSplitK_hf_sml's cost at n activation rows scales as ~n passes over the
-weight, so past the last-level (memory-side) cache its effective
-bandwidth collapses. At the DSV4.1-Flash TP=4 serving point the draft
-vocab-parallel lm_head shard ([32320, 5120] bf16, ~315 MiB, one call per
-decode step) hit this collapse. The guard keeps every weight above
-VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES on the generic GEMM fall-through at
-0 < n <= 5; the default cap is 1.5x the memory-side cache size, read
-once from the hardware (384 MiB on MI355X, 192 MiB on MI300X-class
-parts), with a 1.5x 256 MiB fallback where that cannot be read. The swap
-is NOT
-bit-exact (different GEMM kernel, different accumulation order) -- these
-tests check the decision table, dispatch selection, cap tuning and
-hardware-derivation, and numerical agreement within bf16 GEMM tolerance.
+wvSplitK_hf_sml streams a weight once for its whole 16-row tile, so its
+cost is nearly flat in the row count (one HBM pass, not n). What shrinks
+as the weight grows is the win over the generic GEMM, because hipBLASLt
+reaches HBM peak on the largest weights: measured at n=2 and n=5 on
+MI355X and K=5120, the skinny kernel is -17% at 250 MiB, -21% at 340
+MiB, -2% at 2 GiB, and only slower past ~2.4 GiB (+0.6..+3.8%). The
+guard keeps every weight above VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES on the
+generic GEMM fall-through at 0 < n <= 6; the default cap is 1.5x the
+memory-side cache size, read once from the hardware (384 MiB on MI355X,
+192 MiB on MI300X-class parts), with a 1.5x 256 MiB fallback where that
+cannot be read. The swap is NOT bit-exact (different GEMM kernel,
+different accumulation order) -- these tests check the decision table,
+dispatch selection, cap tuning and hardware-derivation, and numerical
+agreement within bf16 GEMM tolerance.
 """
 
 import os
@@ -51,7 +52,7 @@ _MAX_BYTES_VAR = "VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES"
 # The serving-site shape: the DSpark draft vocab-parallel lm_head shard at
 # TP=4 (draft hidden size 5120). Above the old 256 MiB cap, below the current
 # one (1.5x the memory-side cache = 384 MiB on MI355X), where the skinny kernel is
-# measured faster than the generic GEMM at 1 < n <= 5.
+# measured faster than the generic GEMM at 0 < n <= 6.
 BIG_SHAPE = (32320, 5120)  # 315.5 MiB bf16
 # A dense-projection-class weight: far below the cap.
 SMALL_SHAPE = (2048, 7168)  # 29 MiB bf16
@@ -120,10 +121,10 @@ def _skinny_dispatch(monkeypatch, x, w):
 
 
 def test_guard_decision():
-    """Decision table: bytes-gated at 0 < n <= 5; n=1 (no pathology)
+    """Decision table: bytes-gated at 0 < n <= 6; n=1 (no pathology)
     always permits; the cap is tunable. The default (auto) cap is 1.5x the
     memory-side cache (384 MiB on MI355X, 192 MiB on MI300X-class parts),
-    so it admits the sub-384 MiB dense projections the skinny kernel is
+    so it admits the sub-GiB dense projections the skinny kernel is
     measured faster on and still gates the multi-GiB lm_head class."""
     small = torch.zeros(SMALL_SHAPE, dtype=torch.bfloat16)
     big = torch.zeros(BIG_SHAPE, dtype=torch.bfloat16)
@@ -241,7 +242,7 @@ def test_census_warning_fires_once_per_site(caplog):
 )
 def test_n5_big_weight_dispatch(monkeypatch, shape, cap_gib, expect_skinny):
     """A weight above the default cap at n=5 is redirected to the generic GEMM
-    (the same path its n=6 verify twin dispatches to); under the cap, or with
+    (the same path its n=7 verify twin dispatches to); under the cap, or with
     a raised one, it keeps the stock wvSplitK path."""
     _set_cap(cap_gib * 1024 * 1024 * 1024 if cap_gib else None)
     w = _weight(shape)
@@ -255,13 +256,13 @@ def test_n5_big_weight_dispatch(monkeypatch, shape, cap_gib, expect_skinny):
 @pytest.mark.parametrize(
     "shape,n,expect_skinny",
     [
-        (BIG_SHAPE, 6, False),  # n=6 never matches the skinny branch
+        (BIG_SHAPE, 7, False),  # n=7 is outside the skinny branch
         (SMALL_SHAPE, 5, True),  # small weight: bytes-gated only
     ],
 )
 def test_guard_no_op_where_it_must_be(monkeypatch, shape, n, expect_skinny):
     """The guard must not touch dispatch outside its window, under the
-    default cap AND a raised one: n=6 (above the skinny branch) and small
+    default cap AND a raised one: n=7 (above the skinny branch) and small
     weights (below the byte cap)."""
     w = _weight(shape)
     x = _x(n, shape[1])
