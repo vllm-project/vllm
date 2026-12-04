@@ -420,4 +420,5 @@ def enable_trace_function_call(log_file_path: str, root_dir: str | None = None):
         root_dir = os.path.dirname(os.path.dirname(__file__))
     sys.settrace(partial(_trace_calls, log_file_path, root_dir))
 
+
 # Throwaway staging measurement comment for Build 2
