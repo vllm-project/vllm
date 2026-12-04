@@ -3,7 +3,7 @@
 
 use super::types::ChatCompletionRequest;
 use crate::error::{ApiError, bail_invalid_request};
-use crate::routes::openai::utils::types::ToolChoice;
+use crate::routes::openai::utils::types::{ToolChoice, ToolChoiceObject};
 
 /// Validate OpenAI chat-completions protocol invariants and reject
 /// unimplemented request fields.
@@ -41,14 +41,19 @@ pub(super) fn validate_request(request: &ChatCompletionRequest) -> Result<(), Ap
         );
     }
 
-    // Like Python, a `json`, `regex` or `choice` constraint only goes with a
-    // `tool_choice` of none, auto or required.
+    // Like Python, a `json`, `regex` or `choice` constraint can't be combined
+    // with a named function `tool_choice`.
     let has_constraint = request.structured_outputs.as_ref().is_some_and(|params| {
         ["json", "regex", "choice"]
             .iter()
             .any(|key| params.get(key).is_some_and(|value| !value.is_null()))
     });
-    if has_constraint && matches!(request.tool_choice, Some(ToolChoice::Object(_))) {
+    if has_constraint
+        && matches!(
+            request.tool_choice,
+            Some(ToolChoice::Object(ToolChoiceObject::Function { .. }))
+        )
+    {
         bail_invalid_request!(
             "You can only either use constraints for structured outputs or tools, not both."
         );
@@ -350,8 +355,22 @@ mod tests {
                 ),
                 "{constraint}: {error:?}"
             );
-            for tool_choice in ["none", "auto", "required"] {
-                validate_request(&request(constraint.clone(), json!(tool_choice)))
+            // `allowed_tools` has no Python counterpart, and with mode auto
+            // Rust still applies the constraint.
+            let allowed_tools = |mode| {
+                json!({
+                    "type": "allowed_tools",
+                    "allowed_tools": {"mode": mode, "tools": [{"type": "function", "function": {"name": "f"}}]}
+                })
+            };
+            for tool_choice in [
+                json!("none"),
+                json!("auto"),
+                json!("required"),
+                allowed_tools("auto"),
+                allowed_tools("required"),
+            ] {
+                validate_request(&request(constraint.clone(), tool_choice.clone()))
                     .unwrap_or_else(|error| panic!("{constraint} with {tool_choice}: {error:?}"));
             }
         }
