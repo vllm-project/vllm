@@ -2395,6 +2395,61 @@ def _flat_sigmoid_bias_topk_is_profitable(
     )
 
 
+@functools.cache
+def _capturable_gdn_flydsl_metadata_types() -> tuple[type, type]:
+    """AITER's GDN prefill metadata types, re-validated outside graph capture.
+
+    AITER's `PrefillBatchLayout.validate` and `GatedDeltaRulePrefillMetadata.validate`
+    raise whenever `torch.cuda.is_current_stream_capturing()`, on the theory that
+    typed prefill metadata is derived from host-side values and therefore cannot
+    be used under capture. The checks themselves are host-only identity, version
+    and count assertions over tensors that are already resident; the launch
+    geometry they secure is baked into the captured graph at capture time and
+    replay reads the same device buffers, so nothing about them is
+    capture-hostile. What is capture-hostile is *building* the metadata there,
+    which is exactly what vLLM avoids by building it in the attention metadata
+    builder. Re-running the checks inside the captured region is therefore
+    redundant, and it is the redundant check that aborts capture.
+
+    Subclassing keeps `isinstance` and `dataclasses.replace` working for AITER's
+    own kernels; only the redundant repeat is dropped. The eager callers (no
+    capture in progress) still go through AITER's checks unchanged.
+    """
+    from aiter.ops.prefill_batch_metadata import (
+        GatedDeltaRulePrefillMetadata,
+        PrefillBatchLayout,
+    )
+
+    class _CapturableGDNLayout(PrefillBatchLayout):
+        def validate(self, *args: Any, **kwargs: Any) -> None:
+            if torch.cuda.is_current_stream_capturing():
+                return
+            super().validate(*args, **kwargs)
+
+    class _CapturableGDNMetadata(GatedDeltaRulePrefillMetadata):
+        def validate(self, *args: Any, **kwargs: Any) -> None:
+            if torch.cuda.is_current_stream_capturing():
+                return
+            super().validate(*args, **kwargs)
+
+    return _CapturableGDNLayout, _CapturableGDNMetadata
+
+
+def _capturable_gdn_flydsl_metadata(metadata: Any) -> Any:
+    """Rebuild `metadata` with the capture-tolerant types above."""
+    layout_type, metadata_type = _capturable_gdn_flydsl_metadata_types()
+    layout = metadata.layout
+    return metadata_type(
+        layout=layout_type(
+            seq_lens_cpu=layout.seq_lens_cpu,
+            cu_seqlens=layout.cu_seqlens,
+            cu_seqlens_version=layout.cu_seqlens_version,
+            kernel_cu_seqlens=layout.kernel_cu_seqlens,
+        ),
+        schedule=metadata.schedule,
+    )
+
+
 class rocm_aiter_ops:
     """ROCm AITER operations wrapper for AMD GPU acceleration in vLLM.
 
@@ -3212,23 +3267,35 @@ class rocm_aiter_ops:
         except RuntimeError:
             # Inference tensors do not track a version counter.
             cu_seqlens_version = None
-        return dataclasses.replace(
-            metadata,
-            layout=dataclasses.replace(
-                layout,
-                cu_seqlens=cu_seqlens,
-                cu_seqlens_version=cu_seqlens_version,
-                kernel_cu_seqlens=layout_cu,
-            ),
-            schedule=dataclasses.replace(
-                schedule,
-                grid=dataclasses.replace(
-                    schedule.grid, sequence_ids=sequence_ids, chunk_ids=chunk_ids
+        metadata = _capturable_gdn_flydsl_metadata(
+            dataclasses.replace(
+                metadata,
+                layout=dataclasses.replace(
+                    layout,
+                    cu_seqlens=cu_seqlens,
+                    cu_seqlens_version=cu_seqlens_version,
+                    kernel_cu_seqlens=layout_cu,
                 ),
-                chunk_offsets=chunk_offsets,
-                kernel_cu_seqlens=kernel_cu_seqlens,
-            ),
+                schedule=dataclasses.replace(
+                    schedule,
+                    grid=dataclasses.replace(
+                        schedule.grid, sequence_ids=sequence_ids, chunk_ids=chunk_ids
+                    ),
+                    chunk_offsets=chunk_offsets,
+                    kernel_cu_seqlens=kernel_cu_seqlens,
+                ),
+            )
         )
+        # AITER's validate() only has to run once, and this is the one moment it
+        # can: the metadata is complete here and no capture is in progress. Doing
+        # it now is what lets the forward skip the same checks under capture.
+        metadata.validate(
+            cu_seqlens=cu_seqlens,
+            chunk_size=cls.GDN_FLYDSL_CHUNK_SIZE,
+            num_decodes=0,
+            num_decode_tokens=0,
+        )
+        return metadata
 
     @classmethod
     def gdn_flydsl_prefill(
