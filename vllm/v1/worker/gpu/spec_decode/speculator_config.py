@@ -254,6 +254,8 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
             spec_target_max_model_len=target.max_model_len,
             quantization=spec.quantization,
             enforce_eager=target.enforce_eager,
+            # Drafts may re-validate a VllmConfig built around this config.
+            enable_cumem_allocator=target.enable_cumem_allocator,
             max_logprobs=target.max_logprobs,
             hf_overrides=draft_hf_overrides,
             config_format=target.config_format,
