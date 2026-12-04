@@ -486,6 +486,9 @@ class ModelArchConfigConvertorBase:
 
 
 class CohereAsrModelArchConfigConvertor(ModelArchConfigConvertorBase):
+    def get_vocab_size(self) -> int:
+        return self.hf_text_config.head["num_classes"]
+
     def get_total_num_attention_heads(self) -> int:
         return self.hf_text_config.transf_decoder["config_dict"]["num_attention_heads"]
 
