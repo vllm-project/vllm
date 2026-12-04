@@ -1,2 +1,0 @@
-# GFX1201 (Radeon AI PRO R9700) model configurations for GPQA evaluation
-gpt-oss-20b-gfx1201.yaml
