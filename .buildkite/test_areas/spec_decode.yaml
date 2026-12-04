@@ -621,6 +621,7 @@ steps:
   commands:
     - >-
       pytest -v -s
+      tests/models/nemotron_h/test_solospec_attention.py
       tests/models/nemotron_h/test_solospec_mamba.py
 
 - label: ":nvidia: (H100) [Nightly] Spec Decode AL XPress"
