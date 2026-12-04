@@ -1,9 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 from unittest.mock import patch
 
 import pytest
+from openai.types.responses import (
+    CustomTool,
+    FunctionTool,
+    ResponseCustomToolCall,
+    ResponseToolSearchCall,
+    ToolSearchTool,
+)
 from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
 from openai.types.responses.response_function_tool_call_output_item import (
     ResponseFunctionToolCallOutputItem,
@@ -16,13 +24,20 @@ from openai.types.responses.response_reasoning_item import (
     Summary,
 )
 
+from vllm.entrypoints.generate.base.protocol import FunctionCall
 from vllm.entrypoints.openai.responses.utils import (
     _construct_message_from_response_item,
+    build_response_output_items,
     construct_chat_messages_with_tool_call,
     construct_input_messages,
-    convert_tool_responses_to_completions_format,
+    construct_tool_dicts,
+    decode_custom_tool_input,
+    decode_custom_tool_input_prefix,
     should_continue_final_message,
 )
+from vllm.exceptions import VLLMValidationError
+
+pytestmark = pytest.mark.skip_global_cleanup
 
 
 def _single_chat_message(item):
@@ -116,27 +131,7 @@ def make_function_call_output(
 
 
 class TestResponsesUtils:
-    """Tests for convert_tool_responses_to_completions_format function."""
-
-    def test_convert_tool_responses_to_completions_format(self):
-        """Test basic conversion of a flat tool schema to nested format."""
-        input_tool = {
-            "type": "function",
-            "name": "get_weather",
-            "description": "Get the current weather in a given location",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "location": {"type": "string"},
-                    "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]},
-                },
-                "required": ["location", "unit"],
-            },
-        }
-
-        result = convert_tool_responses_to_completions_format(input_tool)
-
-        assert result == {"type": "function", "function": input_tool}
+    """Tests for Responses API utils."""
 
     def test_construct_chat_messages_with_tool_call(self):
         """Test construction of chat messages with tool calls."""
@@ -168,6 +163,7 @@ class TestResponsesUtils:
         message = messages[0]
         assert message["role"] == "assistant"
         assert message["reasoning"] == "Leroy Jenkins"
+        assert message["tool_calls"] is not None
         assert message["tool_calls"][0]["id"] == "call_123"
         assert message["tool_calls"][0]["function"]["name"] == "python"
         assert (
@@ -244,8 +240,9 @@ class TestResponsesUtils:
             encrypted_content="TOP_SECRET_MESSAGE",
             status=None,
         )
-        with pytest.raises(ValueError):
+        with pytest.raises(VLLMValidationError) as exc_info:
             construct_chat_messages_with_tool_call([item])
+        assert exc_info.value.parameter == "input"
 
         output_item = ResponseOutputMessage(
             id="msg_bf585bbbe3d500e0",
@@ -265,6 +262,118 @@ class TestResponsesUtils:
         formatted_item = _single_chat_message(output_item)
         assert formatted_item["role"] == "assistant"
         assert formatted_item["content"] == "dongyi"
+
+        # Assistant messages with empty content (e.g. tool-only turns) should
+        # not crash; they map to empty string content.
+        empty_output_item = ResponseOutputMessage(
+            id="msg_empty_content",
+            content=[],
+            role="assistant",
+            status="completed",
+            type="message",
+        )
+        formatted_item = _single_chat_message(empty_output_item)
+        assert formatted_item["role"] == "assistant"
+        assert formatted_item["content"] == ""
+
+    def test_build_output_items_keeps_empty_reasoning(self):
+        """An empty reasoning block ("") is kept as a reasoning item so clients
+        can replay it; None still means the model produced no reasoning."""
+        items = build_response_output_items(
+            reasoning="", content="Hello", tool_calls=None
+        )
+        assert isinstance(items[0], ResponseReasoningItem)
+        assert items[0].content[0].text == ""
+        assert isinstance(items[1], ResponseOutputMessage)
+
+        items = build_response_output_items(
+            reasoning=None, content="Hello", tool_calls=None
+        )
+        assert len(items) == 1
+        assert isinstance(items[0], ResponseOutputMessage)
+
+
+class TestCustomTools:
+    def test_custom_tool_call_output_item(self):
+        tools = [
+            CustomTool(type="custom", name="emit_command", format={"type": "text"}),
+            FunctionTool(
+                type="function", name="get_weather", parameters={}, strict=None
+            ),
+        ]
+        custom, function = build_response_output_items(
+            reasoning=None,
+            content=None,
+            tool_calls=[
+                FunctionCall(
+                    id="call_1", name="emit_command", arguments='{"input": "pwd"}'
+                ),
+                FunctionCall(
+                    id="call_2", name="get_weather", arguments='{"city": "Paris"}'
+                ),
+            ],
+            tools=tools,
+        )
+        assert isinstance(custom, ResponseCustomToolCall)
+        assert (custom.call_id, custom.input) == ("call_1", "pwd")
+        assert custom.id.startswith("ctc_")
+        assert isinstance(function, ResponseFunctionToolCall)
+        assert function.arguments == '{"city": "Paris"}'
+
+    def test_custom_tool_history_replays_through_function_shim(self):
+        messages = construct_chat_messages_with_tool_call(
+            [
+                make_reasoning_item(content_text="Run pwd."),
+                ResponseCustomToolCall(
+                    type="custom_tool_call",
+                    id="ctc_1",
+                    call_id="call_exec",
+                    name="emit_command",
+                    input='echo "hi"',
+                ),
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_exec",
+                    "output": "hi",
+                },
+                {"role": "user", "content": "Continue"},
+            ]
+        )
+        assert messages == [
+            {
+                "role": "assistant",
+                "reasoning": "Run pwd.",
+                "tool_calls": [
+                    {
+                        "id": "call_exec",
+                        "type": "function",
+                        "function": {
+                            "name": "emit_command",
+                            "arguments": '{"input": "echo \\"hi\\""}',
+                        },
+                    }
+                ],
+            },
+            {"role": "tool", "content": "hi", "tool_call_id": "call_exec"},
+            {"role": "user", "content": "Continue"},
+        ]
+
+    def test_decode_custom_tool_input(self):
+        assert decode_custom_tool_input('{"input": "pwd"}') == "pwd"
+        assert decode_custom_tool_input('{"cmd": "pwd"}') == '{"cmd": "pwd"}'
+        assert decode_custom_tool_input('{"file": "a.py"}') == '{"file": "a.py"}'
+        assert decode_custom_tool_input('{"input": 7}') == '{"input": 7}'
+        assert decode_custom_tool_input("pwd") == "pwd"
+
+    def test_decode_custom_tool_input_prefix(self):
+        assert decode_custom_tool_input_prefix('{"inp') == ""
+        assert decode_custom_tool_input_prefix('{"input": "ls \\"dir') == 'ls "dir'
+        assert decode_custom_tool_input_prefix('{"input": "a\\') == "a"
+        assert decode_custom_tool_input_prefix('{"input": "\\ud83d') == ""
+        assert (
+            decode_custom_tool_input_prefix('{"input": "\\ud83d\\ude00!"}')
+            == "\U0001f600!"
+        )
 
 
 class TestReasoningItemContentPriority:
@@ -371,7 +480,7 @@ class TestReasoningItemContentPriority:
         assert formatted["reasoning"] == ""
 
     def test_encrypted_content_raises(self):
-        """Encrypted content should still raise ValueError."""
+        """Encrypted content should raise VLLMValidationError."""
         item = ResponseReasoningItem(
             id="reasoning_6",
             summary=[
@@ -390,8 +499,9 @@ class TestReasoningItemContentPriority:
             encrypted_content="ENCRYPTED",
             status=None,
         )
-        with pytest.raises(ValueError):
+        with pytest.raises(VLLMValidationError) as exc_info:
             construct_chat_messages_with_tool_call([item])
+        assert exc_info.value.parameter == "input"
 
     @patch("vllm.entrypoints.openai.responses.utils.logger")
     def test_summary_with_multiple_entries_uses_first(self, mock_logger):
@@ -816,6 +926,7 @@ class TestConstructChatMessagesCombinePolicy:
         if expected_tool_call_ids is None:
             assert "tool_calls" not in messages[0]
         else:
+            assert messages[0]["tool_calls"] is not None
             assert [tool_call["id"] for tool_call in messages[0]["tool_calls"]] == (
                 expected_tool_call_ids
             )
@@ -921,3 +1032,200 @@ class TestConstructInputMessagesInstructionsLeak:
         assert len(msgs) == 2
         assert msgs[0] == {"role": "system", "content": "be helpful"}
         assert msgs[1] == {"role": "user", "content": "hello"}
+
+
+class TestBuildResponseOutputItemsStatus:
+    """Item `status` must follow the finish reason of the generation
+    (#57998): a `length` cut marks the item that was cut `incomplete`."""
+
+    _CALLS = [
+        FunctionCall(name="get_weather", arguments='{"city": "Paris"}'),
+        FunctionCall(name="get_weather", arguments='{"city": "Tok'),
+    ]
+
+    def test_length_marks_truncated_message_incomplete(self):
+        (item,) = build_response_output_items(
+            reasoning=None, content="cut mid sen", tool_calls=[], finish_reason="length"
+        )
+        assert item.type == "message"
+        assert item.status == "incomplete"
+
+    def test_length_marks_only_last_tool_call_incomplete(self):
+        message, first, last = build_response_output_items(
+            reasoning=None, content="hi", tool_calls=self._CALLS, finish_reason="length"
+        )
+        assert message.status == "completed"
+        assert first.status == "completed"
+        assert last.status == "incomplete"
+
+
+class TestToolSearch:
+    JIRA = {
+        "type": "function",
+        "name": "jira_search",
+        "description": "Search Jira",
+        "defer_loading": True,
+        "parameters": {"type": "object", "properties": {"jql": {"type": "string"}}},
+    }
+
+    def test_client_tool_search_is_shown_as_a_function(self):
+        tools = [
+            ToolSearchTool(type="tool_search", execution="client"),
+            FunctionTool.model_validate(self.JIRA),
+        ]
+        tool_dicts = construct_tool_dicts(tools, "auto") or []
+        names = [t["function"]["name"] for t in tool_dicts]
+        assert names == ["tool_search", "jira_search"]
+
+    def test_client_tool_search_keeps_its_own_schema(self):
+        parameters = {"type": "object", "properties": {"q": {"type": "string"}}}
+        tool = ToolSearchTool(
+            type="tool_search",
+            execution="client",
+            description="Find tools",
+            parameters=parameters,
+        )
+        [shown] = construct_tool_dicts([tool], "auto") or []
+        assert shown["function"]["description"] == "Find tools"
+        assert shown["function"]["parameters"] == parameters
+
+    def test_hosted_tool_search_is_not_shown(self):
+        tools = [
+            ToolSearchTool(type="tool_search"),
+            FunctionTool.model_validate(self.JIRA),
+        ]
+        tool_dicts = construct_tool_dicts(tools, "auto") or []
+        names = [t["function"]["name"] for t in tool_dicts]
+        assert names == ["jira_search"]
+
+    def test_tool_search_call_output_item(self):
+        tools = [ToolSearchTool(type="tool_search", execution="client")]
+        [item] = build_response_output_items(
+            reasoning=None,
+            content=None,
+            tool_calls=[
+                FunctionCall(
+                    id="call_1", name="tool_search", arguments='{"query": "jira"}'
+                )
+            ],
+            tools=tools,
+        )
+        assert isinstance(item, ResponseToolSearchCall)
+        assert item.id.startswith("tsc_")
+        assert (item.call_id, item.execution, item.status) == (
+            "call_1",
+            "client",
+            "completed",
+        )
+        assert item.arguments == {"query": "jira"}
+
+    def test_tool_search_history_replays_as_tool_call_and_result(self):
+        messages = construct_chat_messages_with_tool_call(
+            [
+                {"role": "user", "content": "Find my open bugs"},
+                {
+                    "type": "tool_search_call",
+                    "id": "tsc_1",
+                    "call_id": "call_1",
+                    "execution": "client",
+                    "status": "completed",
+                    "arguments": {"query": "jira"},
+                },
+                {
+                    "type": "tool_search_output",
+                    "id": "tso_1",
+                    "call_id": "call_1",
+                    "execution": "client",
+                    "status": "completed",
+                    "tools": [
+                        self.JIRA,
+                        {
+                            "type": "namespace",
+                            "name": "github",
+                            "description": "GitHub",
+                            "tools": [
+                                {
+                                    "type": "function",
+                                    "name": "open_pr",
+                                    "description": "Open a PR",
+                                    "parameters": {"type": "object"},
+                                }
+                            ],
+                        },
+                    ],
+                },
+            ]
+        )
+        assert messages[1] == {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "tool_search",
+                        "arguments": '{"query": "jira"}',
+                    },
+                }
+            ],
+        }
+        assert messages[2]["role"] == "tool"
+        assert messages[2]["tool_call_id"] == "call_1"
+        content = messages[2]["content"]
+        assert isinstance(content, str)
+        loaded = [json.loads(line) for line in content.splitlines()]
+        assert [tool["name"] for tool in loaded] == ["jira_search", "github__open_pr"]
+        assert loaded[0]["parameters"] == self.JIRA["parameters"]
+        assert "defer_loading" not in loaded[0]
+
+    GITHUB = {
+        "type": "namespace",
+        "name": "github",
+        "description": "GitHub",
+        "tools": [
+            {
+                "type": "function",
+                "name": "open_pr",
+                "description": "Open a PR",
+                "parameters": {"type": "object"},
+            }
+        ],
+    }
+
+    def _search_result(self, tool_reference_names):
+        messages = construct_chat_messages_with_tool_call(
+            [
+                {
+                    "type": "tool_search_call",
+                    "call_id": "call_1",
+                    "arguments": {"query": "jira"},
+                },
+                {
+                    "type": "tool_search_output",
+                    "call_id": "call_1",
+                    "tools": [self.JIRA, self.GITHUB],
+                },
+            ],
+            tool_reference_names=tool_reference_names,
+        )
+        return messages[-1]["content"]
+
+    def test_declared_tools_are_sent_as_tool_reference(self):
+        # Template renders tool_reference and is given both functions.
+        content = self._search_result(frozenset({"jira_search", "github__open_pr"}))
+        assert content == [
+            {"type": "tool_reference", "name": "jira_search"},
+            {"type": "tool_reference", "name": "github__open_pr"},
+        ]
+
+    @pytest.mark.parametrize(
+        "tool_reference_names",
+        [None, frozenset(), frozenset({"jira_search"})],
+        ids=["template_lacks_it", "no_declared_tools", "one_undeclared"],
+    )
+    def test_schema_lines_otherwise(self, tool_reference_names):
+        # References and schema lines are never mixed in one result.
+        content = self._search_result(tool_reference_names)
+        assert isinstance(content, str)
+        names = [json.loads(line)["name"] for line in content.splitlines()]
+        assert names == ["jira_search", "github__open_pr"]

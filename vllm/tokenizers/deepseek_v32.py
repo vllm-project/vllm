@@ -5,7 +5,7 @@ from typing import Any
 
 from transformers import TokenizersBackend
 
-from vllm.entrypoints.chat_utils import ChatCompletionMessageParam
+from vllm.renderers.chat_utils import ChatCompletionMessageParam
 
 from .deepseek_v32_encoding import encode_messages
 from .hf import HfTokenizer, get_cached_tokenizer
@@ -13,14 +13,10 @@ from .protocol import TokenizerLike
 
 
 def get_deepseek_v32_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
-    """
-    Wraps a tokenizer to use the custom DeepSeek V3.2 chat template encoding.
-    """
+    """Wraps a tokenizer to use the custom DeepSeek V3.2 chat template encoding."""
     dsv32_tokenizer = copy.copy(tokenizer)
 
     added_vocab = tokenizer.get_added_vocab()
-    added_vocab_size = len(added_vocab)
-    tokenizer_vocab_size = tokenizer.vocab_size
 
     class _DeepseekV32Tokenizer(tokenizer.__class__):  # type: ignore
         def apply_chat_template(
@@ -43,10 +39,15 @@ def get_deepseek_v32_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
 
             # Historical reasoning content is dropped when a new user message
             # is introduced
-            drop_thinking = messages[-1]["role"] == "user"
+            add_generation_prompt = kwargs.get("add_generation_prompt", True)
+            continue_final_message = kwargs.get("continue_final_message", False)
+            drop_thinking = bool(messages and messages[-1]["role"] == "user")
 
             encode_config = dict(
-                thinking_mode=thinking_mode, drop_thinking=drop_thinking
+                thinking_mode=thinking_mode,
+                drop_thinking=drop_thinking,
+                add_generation_prompt=add_generation_prompt,
+                continue_final_message=continue_final_message,
             )
 
             prompt_str = encode_messages(messages, **encode_config)  # type: ignore
@@ -65,10 +66,6 @@ def get_deepseek_v32_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
 
         def num_special_tokens_to_add(self) -> int:
             return len(self.encode(""))
-
-        def __len__(self) -> int:
-            # </think> is an added token in DeepseekV32 tokenizer
-            return tokenizer_vocab_size + added_vocab_size
 
         def get_added_vocab(self) -> dict[str, int]:
             return added_vocab.copy()

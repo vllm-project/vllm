@@ -5,6 +5,14 @@ from dataclasses import dataclass
 import torch
 
 from vllm.config import CompilationConfig, VllmConfig
+from vllm.model_executor.layers.mamba.abstract import (
+    get_kv_cache_checkpoint_alignment,
+    get_mamba_num_speculative_blocks,
+)
+from vllm.model_executor.layers.mamba.checkpoint import (
+    MambaPrefillCheckpointBuilder,
+    MambaPrefillCheckpointMetadata,
+)
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -16,7 +24,7 @@ from vllm.v1.attention.backends.utils import (
     mamba_get_block_table_tensor,
     split_decodes_and_prefills,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
 
 class LinearAttentionBackend(AttentionBackend):
@@ -46,19 +54,20 @@ class LinearAttentionMetadata:
 
 
 class LinearAttentionMetadataBuilder(AttentionMetadataBuilder[LinearAttentionMetadata]):
+    kv_cache_spec: MambaSpec
     reorder_batch_threshold: int = 1
 
     _cudagraph_support = AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
 
     def __init__(
         self,
-        kv_cache_spec: AttentionSpec,
+        kv_cache_spec: MambaSpec,
         layer_names: list[str],
         vllm_config: VllmConfig,
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        assert isinstance(kv_cache_spec, MambaSpec)
+        self.num_speculative_blocks = get_mamba_num_speculative_blocks(vllm_config)
 
     def build(
         self,
@@ -73,7 +82,8 @@ class LinearAttentionMetadataBuilder(AttentionMetadataBuilder[LinearAttentionMet
             common_attn_metadata.block_table_tensor,
             common_attn_metadata.seq_lens,
             self.kv_cache_spec,
-            self.vllm_config.cache_config.mamba_cache_mode,
+            self.vllm_config.cache_config.enable_prefix_caching,
+            self.num_speculative_blocks,
         )[:, 0]
 
         num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
@@ -110,6 +120,7 @@ class BailingLinearAttentionMetadata(LinearAttentionMetadata):
     state_indices_tensor_p: torch.Tensor | None = None
     num_accepted_tokens: torch.Tensor | None = None
     query_start_loc_d: torch.Tensor | None = None
+    checkpoint: MambaPrefillCheckpointMetadata | None = None
 
 
 class BailingLinearAttentionMetadataBuilder(LinearAttentionMetadataBuilder):
@@ -120,13 +131,13 @@ class BailingLinearAttentionMetadataBuilder(LinearAttentionMetadataBuilder):
     def get_cudagraph_support(
         cls,
         vllm_config: VllmConfig,
-        kv_cache_spec: AttentionSpec,
+        kv_cache_spec: KVCacheSpec,
     ) -> AttentionCGSupport:
         return AttentionCGSupport.UNIFORM_BATCH
 
     def __init__(
         self,
-        kv_cache_spec: AttentionSpec,
+        kv_cache_spec: MambaSpec,
         layer_names: list[str],
         vllm_config: VllmConfig,
         device: torch.device,
@@ -162,6 +173,11 @@ class BailingLinearAttentionMetadataBuilder(LinearAttentionMetadataBuilder):
             device=device,
         )
         self._init_reorder_batch_threshold(1, self.use_spec_decode)
+        self.checkpoint_builder = MambaPrefillCheckpointBuilder(
+            vllm_config,
+            kv_cache_spec,
+            get_kv_cache_checkpoint_alignment(vllm_config),
+        )
 
     def build_for_cudagraph_capture(
         self,
@@ -198,7 +214,8 @@ class BailingLinearAttentionMetadataBuilder(LinearAttentionMetadataBuilder):
             common_attn_metadata.block_table_tensor,
             common_attn_metadata.seq_lens,
             self.kv_cache_spec,
-            self.vllm_config.cache_config.mamba_cache_mode,
+            self.vllm_config.cache_config.enable_prefix_caching,
+            self.num_speculative_blocks,
         )
         if state_indices_tensor.dim() == 1:
             state_indices_tensor = state_indices_tensor.unsqueeze(-1)
@@ -216,6 +233,11 @@ class BailingLinearAttentionMetadataBuilder(LinearAttentionMetadataBuilder):
             dim=0,
         )
         state_indices_tensor_p = state_indices_tensor_p[:, 0]
+        checkpoint = None
+        if num_prefills > 0:
+            checkpoint = self.checkpoint_builder.build(
+                common_attn_metadata, list(range(num_decodes, num_reqs))
+            )
 
         query_start_loc_d = None
         if use_spec_decode:
@@ -301,4 +323,5 @@ class BailingLinearAttentionMetadataBuilder(LinearAttentionMetadataBuilder):
             state_indices_tensor_p=state_indices_tensor_p,
             num_accepted_tokens=num_accepted_tokens,
             query_start_loc_d=query_start_loc_d,
+            checkpoint=checkpoint,
         )

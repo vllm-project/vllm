@@ -6,8 +6,7 @@ from typing import Any
 
 from tqdm.auto import tqdm
 
-from vllm.entrypoints.chat_utils import ChatTemplateConfig
-from vllm.entrypoints.offline_utils import OfflineInferenceMixin
+from vllm.entrypoints.common.offline import OfflineInferenceMixin
 from vllm.inputs import DataPrompt, PromptType
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
@@ -18,18 +17,30 @@ from vllm.outputs import (
     ScoringRequestOutput,
 )
 from vllm.pooling_params import PoolingParams
+from vllm.renderers.chat_utils import (
+    ChatTemplateConfig,
+    ChatTemplateContentFormatOption,
+)
 from vllm.tasks import SCORE_TYPE_MAP, PoolingTask, SupportedTask
 
+from .base.io_processor import PoolingIOProcessor
 from .factories import init_pooling_io_processors
 from .scoring.io_processor import ScoringIOProcessor
-from .scoring.typing import ScoreInput
-from .typing import OfflineInputsContext, OfflineOutputsContext
+from .scoring.types import ScoreInput
+from .types import (
+    AnyOfflineInputsContext,
+    OfflineEncodeInputsContext,
+    OfflineOutputsContext,
+    OfflinePluginInputsContext,
+    OfflineScoringInputsContext,
+    RequestFactory,
+)
 
 logger = init_logger(__name__)
 
 
 class PoolingOfflineMixin(OfflineInferenceMixin):
-    """Offline inference for pooling models"""
+    """Offline inference for pooling models."""
 
     runner_type: str
     chat_template: str | None
@@ -48,6 +59,9 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
             chat_template_config=self.chat_template_config,
         )
 
+        # Use thread pool executor to accelerate preprocessing.
+        self._executor = self.renderer._executor
+
     def encode(
         self,
         prompts: PromptType | Sequence[PromptType] | DataPrompt,
@@ -57,6 +71,9 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
         lora_request: list[LoRARequest] | LoRARequest | None = None,
         pooling_task: PoolingTask | None = None,
         tokenization_kwargs: dict[str, Any] | None = None,
+        cache_salt: str | None = None,
+        media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+        mm_processor_kwargs: dict[str, Any] | None = None,
     ) -> list[PoolingRequestOutput]:
         """Apply pooling to the hidden states corresponding to the input
         prompts.
@@ -78,12 +95,18 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
             lora_request: LoRA request to use for generation, if any.
             pooling_task: Override the pooling task to use.
             tokenization_kwargs: Overrides for `tokenizer.encode`.
+            cache_salt: If set, the prefix cache is salted with this string to
+                prevent prompt guessing in multi-user environments.
+            media_io_kwargs: Extra kwargs forwarded to media IO connectors,
+                keyed by modality.
+            mm_processor_kwargs: Additional kwargs forwarded to the HF
+                multi-modal processor.
 
         Returns:
             A list of `PoolingRequestOutput` objects containing the
             pooled hidden states in the same order as the input prompts.
-        """
 
+        """
         if isinstance(prompts, dict) and "data" in prompts and pooling_task != "plugin":
             raise ValueError(
                 "The 'data' field is only supported for the 'plugin' pooling task."
@@ -93,45 +116,38 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
 
         io_processor = self.pooling_io_processors[pooling_task]
 
-        if pooling_params is None:
-            pooling_params = PoolingParams()
+        ctx: AnyOfflineInputsContext
+        if isinstance(prompts, dict) and "data" in prompts:
+            ctx = OfflinePluginInputsContext(
+                pooling_task=pooling_task,
+                prompts=prompts,  # type: ignore[arg-type]
+                tokenization_kwargs=tokenization_kwargs,
+                pooling_params=pooling_params,
+                lora_request=lora_request,
+                priorities=None,
+                cache_salt=cache_salt,
+                media_io_kwargs=media_io_kwargs,
+                mm_processor_kwargs=mm_processor_kwargs,
+            )
+        else:
+            ctx = OfflineEncodeInputsContext(
+                pooling_task=pooling_task,
+                prompts=prompts,
+                tokenization_kwargs=tokenization_kwargs,
+                pooling_params=pooling_params,
+                lora_request=lora_request,
+                priorities=None,
+                cache_salt=cache_salt,
+                media_io_kwargs=media_io_kwargs,
+                mm_processor_kwargs=mm_processor_kwargs,
+            )
 
-        ctx = OfflineInputsContext(
-            prompts=prompts,
-            pooling_params=pooling_params,
-            tokenization_kwargs=tokenization_kwargs,
+        request_factory, num_requests = io_processor.get_request_factory_offline(ctx)
+        outputs = self._run_tiling_engine(
+            io_processor, request_factory, num_requests, use_tqdm=use_tqdm
         )
-
-        engine_inputs = io_processor.pre_process_offline(ctx)
-        n_inputs = len(engine_inputs)
-        assert ctx.pooling_params is not None
-
-        params_seq = self._params_to_seq(ctx.pooling_params, n_inputs)
-
-        for param in params_seq:
-            if param.task is None:
-                param.task = pooling_task
-            elif pooling_task == "plugin":
-                # `plugin` task uses io_processor.parse_request to verify inputs.
-                # We actually allow plugin to overwrite pooling_task.
-                pass
-            elif param.task != pooling_task:
-                msg = f"You cannot overwrite {param.task=!r} with {pooling_task=!r}!"
-                raise ValueError(msg)
-
-        seq_lora_requests = self._lora_request_to_seq(lora_request, n_inputs)
-        seq_priority = self._priority_to_seq(None, n_inputs)
-
-        self._render_and_add_requests(
-            prompts=engine_inputs,
-            params=params_seq,
-            lora_requests=seq_lora_requests,
-            priorities=seq_priority,
-        )
-
-        outputs = self._run_engine(use_tqdm=use_tqdm, output_type=PoolingRequestOutput)
         outputs = io_processor.post_process_offline(
-            ctx=OfflineOutputsContext(outputs=outputs)
+            ctx=OfflineOutputsContext(outputs=outputs, late_chunking=ctx.late_chunking)
         )
         return outputs
 
@@ -175,7 +191,7 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
                 "Try converting the model using `--convert classify`."
             )
 
-        # plugin task uses io_processor.parse_request to verify inputs
+        # plugin task uses io_processor.parse_data to verify inputs
         if pooling_task != "plugin" and pooling_task != self.pooling_task:
             if pooling_task not in self.supported_tasks:
                 raise ValueError(
@@ -204,9 +220,11 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
         pooling_params: PoolingParams | Sequence[PoolingParams] | None = None,
         lora_request: list[LoRARequest] | LoRARequest | None = None,
         tokenization_kwargs: dict[str, Any] | None = None,
-    ) -> list[EmbeddingRequestOutput]:
-        """
-        Generate an embedding vector for each prompt.
+        cache_salt: str | None = None,
+        media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+        mm_processor_kwargs: dict[str, Any] | None = None,
+    ) -> list[EmbeddingRequestOutput] | list[PoolingRequestOutput]:
+        """Generate embeddings using the model's configured pooling task.
 
         This class automatically batches the given prompts, considering
         the memory constraint. For the best performance, put all of your prompts
@@ -224,21 +242,37 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
                 If `False`, no progress bar is created.
             lora_request: LoRA request to use for generation, if any.
             tokenization_kwargs: Overrides for `tokenizer.encode`.
+            cache_salt: If set, the prefix cache is salted with this string to
+                prevent prompt guessing in multi-user environments.
+            media_io_kwargs: Extra kwargs forwarded to media IO connectors,
+                keyed by modality.
+            mm_processor_kwargs: Additional kwargs forwarded to the HF
+                multi-modal processor.
 
         Returns:
-            A list of `EmbeddingRequestOutput` objects containing the
-            embedding vectors in the same order as the input prompts.
-        """
+            For `embed`, `EmbeddingRequestOutput` objects with one vector per
+            prompt in `outputs.embedding`. For `token_embed`,
+            `PoolingRequestOutput` objects with a matrix in `outputs.data`.
+            Rows are token vectors, or chunk vectors when late chunking is
+            enabled. Results follow input order and preserve chunk metadata.
 
+        """
         items = self.encode(
             prompts,
             use_tqdm=use_tqdm,
             pooling_params=pooling_params,
             lora_request=lora_request,
-            pooling_task="embed",
+            pooling_task="token_embed"
+            if self.pooling_task == "token_embed"
+            else "embed",
             tokenization_kwargs=tokenization_kwargs,
+            cache_salt=cache_salt,
+            media_io_kwargs=media_io_kwargs,
+            mm_processor_kwargs=mm_processor_kwargs,
         )
 
+        if self.pooling_task == "token_embed":
+            return items
         return [EmbeddingRequestOutput.from_base(item) for item in items]
 
     def classify(
@@ -249,9 +283,11 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
         use_tqdm: bool | Callable[..., tqdm] = True,
         lora_request: list[LoRARequest] | LoRARequest | None = None,
         tokenization_kwargs: dict[str, Any] | None = None,
+        cache_salt: str | None = None,
+        media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+        mm_processor_kwargs: dict[str, Any] | None = None,
     ) -> list[ClassificationRequestOutput]:
-        """
-        Generate class logits for each prompt.
+        """Generate class logits for each prompt.
 
         This class automatically batches the given prompts, considering
         the memory constraint. For the best performance, put all of your prompts
@@ -269,12 +305,18 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
                 If `False`, no progress bar is created.
             lora_request: LoRA request to use for generation, if any.
             tokenization_kwargs: Overrides for `tokenizer.encode`.
+            cache_salt: If set, the prefix cache is salted with this string to
+                prevent prompt guessing in multi-user environments.
+            media_io_kwargs: Extra kwargs forwarded to media IO connectors,
+                keyed by modality.
+            mm_processor_kwargs: Additional kwargs forwarded to the HF
+                multi-modal processor.
 
         Returns:
             A list of `ClassificationRequestOutput` objects containing the
             embedding vectors in the same order as the input prompts.
-        """
 
+        """
         items = self.encode(
             prompts,
             use_tqdm=use_tqdm,
@@ -282,6 +324,9 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
             lora_request=lora_request,
             pooling_task="classify",
             tokenization_kwargs=tokenization_kwargs,
+            cache_salt=cache_salt,
+            media_io_kwargs=media_io_kwargs,
+            mm_processor_kwargs=mm_processor_kwargs,
         )
 
         return [ClassificationRequestOutput.from_base(item) for item in items]
@@ -297,6 +342,10 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
         lora_request: list[LoRARequest] | LoRARequest | None = None,
         tokenization_kwargs: dict[str, Any] | None = None,
         chat_template: str | None = None,
+        chat_template_content_format: ChatTemplateContentFormatOption = "auto",
+        cache_salt: str | None = None,
+        media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+        mm_processor_kwargs: dict[str, Any] | None = None,
     ) -> list[ScoringRequestOutput]:
         """Generate similarity scores for all pairs `<text,text_pair>` or
           `<multi-modal data, multi-modal data pair>`.
@@ -329,19 +378,35 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
                 it is used to create the progress bar.
                 If `False`, no progress bar is created.
             lora_request: LoRA request to use for generation, if any.
-            chat_template: The chat template to use for the scoring. If None, we
-                use the model's default chat template.
+            chat_template: The chat template to use for scoring. If None, use
+                the chat template passed to the LLM constructor.
+            chat_template_content_format: The format of message content passed
+                to the scoring template: "string" for plain text, "openai" for
+                structured content blocks, or "auto" to detect from the
+                template. Defaults to "auto".
             tokenization_kwargs: Overrides for `tokenizer.encode`.
+            cache_salt: If set, the prefix cache is salted with this string to
+                prevent prompt guessing in multi-user environments.
+            media_io_kwargs: Extra kwargs forwarded to media IO connectors,
+                keyed by modality.
+            mm_processor_kwargs: Additional kwargs forwarded to the HF
+                multi-modal processor.
+
         Returns:
             A list of `ScoringRequestOutput` objects containing the
             generated scores in the same order as the input prompts.
-        """
 
+        """
         if self.runner_type != "pooling":
             raise ValueError(
                 "LLM.score() is only supported for pooling models. "
                 "Try passing `--runner pooling` to use the model as a "
                 "pooling model."
+            )
+
+        if chat_template_content_format not in ("auto", "string", "openai"):
+            raise ValueError(
+                "chat_template_content_format must be 'auto', 'string', or 'openai'."
             )
 
         score_type: str | None = SCORE_TYPE_MAP.get(self.pooling_task, None)  # type: ignore[arg-type]
@@ -357,46 +422,130 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
         io_processor = self.pooling_io_processors[score_type]
         assert isinstance(io_processor, ScoringIOProcessor)
 
-        pooling_task = io_processor.pooling_task
         scoring_data = io_processor.valid_inputs(data_1, data_2)
         n_queries = len(scoring_data.data_1)
 
         if pooling_params is None:
             pooling_params = PoolingParams()
 
-        ctx = OfflineInputsContext(
-            prompts=scoring_data,
+        assert isinstance(pooling_params, PoolingParams)
+        pooling_task = io_processor.pooling_task
+        # Clone to avoid modifying the caller's pooling parameters.
+        pooling_params = pooling_params.clone()
+        if pooling_params.task is None:
+            pooling_params.task = pooling_task
+        elif pooling_params.task != pooling_task:
+            msg = (
+                f"You cannot overwrite {pooling_params.task=!r} with {pooling_task=!r}!"
+            )
+            raise ValueError(msg)
+
+        ctx = OfflineScoringInputsContext(
+            pooling_task=pooling_task,
+            scoring_data=scoring_data,
             pooling_params=pooling_params,
             tokenization_kwargs=tokenization_kwargs,
+            lora_request=lora_request,
             chat_template=chat_template,
-            n_queries=n_queries,
+            chat_template_content_format=chat_template_content_format,
+            priorities=None,
+            cache_salt=cache_salt,
+            media_io_kwargs=media_io_kwargs,
+            mm_processor_kwargs=mm_processor_kwargs,
         )
 
-        engine_inputs = io_processor.pre_process_offline(ctx)
-        n_inputs = len(engine_inputs)
-
-        seq_lora_requests = self._lora_request_to_seq(lora_request, n_inputs)
-        params_seq = self._params_to_seq(ctx.pooling_params, n_inputs)
-
-        for param in params_seq:
-            if param.task is None:
-                param.task = pooling_task
-            elif param.task != pooling_task:
-                msg = f"You cannot overwrite {param.task=!r} with {pooling_task=!r}!"
-                raise ValueError(msg)
-
-        seq_priority = self._priority_to_seq(None, n_inputs)
-
-        self._render_and_add_requests(
-            prompts=engine_inputs,
-            params=params_seq,
-            lora_requests=seq_lora_requests,
-            priorities=seq_priority,
+        request_factory, num_requests = io_processor.get_request_factory_offline(ctx)
+        outputs = self._run_tiling_engine(
+            io_processor, request_factory, num_requests, use_tqdm=use_tqdm
         )
 
-        outputs = self._run_engine(use_tqdm=use_tqdm, output_type=PoolingRequestOutput)
         outputs = io_processor.post_process_offline(
             ctx=OfflineOutputsContext(outputs=outputs, n_queries=n_queries),
         )
 
         return [ScoringRequestOutput.from_base(item) for item in outputs]
+
+    def _run_tiling_engine(
+        self,
+        io_processor: PoolingIOProcessor,
+        request_factory: RequestFactory,
+        num_requests: int,
+        use_tqdm: bool | Callable[..., tqdm] = True,
+    ):
+        if num_requests == 0:
+            raise ValueError("You must pass at least one prompt")
+
+        # Keeping max_num_seqs * 2 requests in the core can already saturate the core.
+        # Therefore, keep most requests waiting outside the core.
+        max_requests_in_core = (
+            self.llm_engine.vllm_config.scheduler_config.max_num_seqs * 2
+        )
+        num_requests_in_core = 0
+        num_waited_requests = num_requests
+
+        if use_tqdm:
+            tqdm_func = use_tqdm if callable(use_tqdm) else tqdm
+            pbar = tqdm_func(
+                total=num_requests,
+                desc="Processed prompts",
+                dynamic_ncols=True,
+                postfix=f"est. speed input: {0:.2f} toks/s, output: {0:.2f} toks/s",
+            )
+
+        outputs: list[PoolingRequestOutput] = []
+        added_request_ids: set[str] = set()
+
+        it = self._executor.map(io_processor.render, request_factory())
+
+        try:
+            while num_waited_requests or self.llm_engine.has_unfinished_requests():
+                requests = []
+                for _ in range(max_requests_in_core - num_requests_in_core):
+                    if num_waited_requests == 0:
+                        break
+                    try:
+                        request = next(it)
+                        requests.append(request)
+                    except StopIteration:
+                        num_waited_requests = 0
+                        break
+
+                    num_waited_requests -= 1
+                    num_requests_in_core += 1
+
+                if requests:
+                    request_ids = self._render_and_add_requests(
+                        prompts=[x["prompts"] for x in requests],
+                        params=[x["params"] for x in requests],
+                        lora_requests=[x["lora_requests"] for x in requests],
+                        priorities=[x["priorities"] for x in requests],
+                    )
+
+                    for request_id in request_ids:
+                        # undo assign_request_id
+                        request_id = request_id.split("-", 1)[0]
+                        added_request_ids.add(request_id)
+
+                step_outputs = self.llm_engine.step()
+                for output in step_outputs:
+                    assert isinstance(output, PoolingRequestOutput)
+                    assert output.finished
+                    outputs.append(output)
+                    added_request_ids.discard(output.request_id)
+                    num_requests_in_core -= 1
+
+                    if use_tqdm:
+                        pbar.update(1)
+                        if pbar.n == num_requests:
+                            pbar.refresh()
+
+        except Exception:
+            if added_request_ids:
+                self.llm_engine.abort_request(list(added_request_ids))
+            raise
+
+        finally:
+            if use_tqdm:
+                pbar.close()
+
+        return sorted(outputs, key=lambda x: int(x.request_id))
