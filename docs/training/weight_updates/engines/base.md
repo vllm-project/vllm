@@ -136,8 +136,9 @@ inference engines in their own abstractions, and each reaches vLLM its own way.
 weight sync engines remain control plane agnostic.
 
 The contract is only this: **however the wrapper is shaped, it must bottom out in
-the same seven calls** — `init_weight_transfer_engine` once at setup (inside a
-pause when the backend's init runs a collective on the workers), then
+the same eight calls** — `init_weight_transfer_engine` once at setup (inside a
+pause when the backend's init runs a collective on the workers, unless
+`is_paused` says the caller already paused), then
 `pause_generation` → `start_weight_update` → one or more `update_weights` →
 `finish_weight_update` → `resume_generation` per round, plus
 [`stage_weights`](staging.md) before the pause for backends that stage. Everything
@@ -152,11 +153,12 @@ class VLLMWeightSyncClient(Protocol):
     def finish_weight_update(self, weight_version: str | None = None) -> None: ...
     def pause_generation(self, mode: PauseMode = "keep", clear_cache: bool = True) -> None: ...
     def resume_generation(self) -> None: ...
+    def is_paused(self) -> bool: ...
 ```
 
 It is a `@runtime_checkable` structural `Protocol` (PEP 544), which is what makes
-adapting cheap: **any object with those seven methods already satisfies it**. An existing
-wrapper in your framework can usually become a client by gaining seven forwarding
+adapting cheap: **any object with those eight methods already satisfies it**. An existing
+wrapper in your framework can usually become a client by gaining eight forwarding
 methods.
 
 Two implementations ship with vLLM:
@@ -198,6 +200,9 @@ class MyFrameworkWeightSyncClient:
 
     def resume_generation(self):
         self.pool.broadcast_rpc("resume_generation")
+
+    def is_paused(self):
+        return any(self.pool.broadcast_rpc("is_paused"))
 ```
 
 Two things to get right in any adapter:
@@ -237,7 +242,8 @@ success. Keep trainer-side work that does not touch the live weights outside it.
 If the worker side of your `init_transfer_engine` runs a collective (for example
 creating an NCCL group), wrap the sender's `init_weight_transfer_engine` call in
 `self._pause_for_init()`: a collective running alongside live traffic can
-deadlock. It pauses with `mode="keep"` and no cache clear, and always resumes.
+deadlock. It pauses with `mode="keep"` and no cache clear, and resumes after
+unless generation was already paused, so a caller's pause outlasts the init.
 
 Both `trainer_init` and `send_weights` are called on **every** trainer rank.
 `is_sender` is resolved once, at `trainer_init`, from `init_info.rank`. Each

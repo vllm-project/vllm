@@ -1134,6 +1134,9 @@ def trainer_send_from_source(
         def resume_generation(self):
             pass
 
+        def is_paused(self):
+            return False
+
     engine = WeightTransferTrainerFactory.trainer_init(
         NCCLTrainerInitInfo(
             master_address=master_address,
@@ -1230,6 +1233,9 @@ def test_sparse_nccl_checkpoint_chunks_to_ep_local_experts_cpu(monkeypatch):
 
         def resume_generation(self):
             pass
+
+        def is_paused(self):
+            return False
 
     monkeypatch.setattr(torch.cuda, "current_stream", lambda *_, **__: None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
@@ -2303,6 +2309,9 @@ class RecordingClient:
     def resume_generation(self) -> None:
         self.paused = False
 
+    def is_paused(self) -> bool:
+        return self.paused
+
     def stage_weights(self, update_info: dict) -> None:
         self.order.append("stage")
 
@@ -2878,6 +2887,16 @@ def test_nccl_trainer_init_ships_worker_init_info(monkeypatch, packed, use_load_
         "use_load_plan": use_load_plan,
         **({"metadata": [("w", "float32", [4])]} if use_load_plan else {}),
     }
+    # A pause the caller made before init outlasts it.
+    client.paused = True
+    WeightTransferTrainerFactory.trainer_init(
+        init_info=NCCLTrainerInitInfo(
+            master_address="127.0.0.1", master_port=29500, world_size=3, rank=0
+        ),
+        client=client,
+        source=ModuleSource(_module_with(("w", torch.zeros(4)))),
+    )
+    assert client.paused
 
 
 @pytest.mark.parametrize("rank", [0, 1])

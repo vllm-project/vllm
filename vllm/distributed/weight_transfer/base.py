@@ -646,6 +646,8 @@ class VLLMWeightSyncClient(Protocol):
 
     def resume_generation(self) -> None: ...
 
+    def is_paused(self) -> bool: ...
+
 
 class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
     """Trainer-side weight transfer engine.
@@ -746,11 +748,12 @@ class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
     @contextmanager
     def _pause_for_init(self) -> Iterator[None]:
         """Pause generation on the sender around an init RPC that runs a collective
-        on the workers, which could deadlock with live traffic; always resume.
+        on the workers, which could deadlock with live traffic; resume unless the
+        caller had already paused it.
 
         Weights don't change, so in-flight requests are kept with their cache.
         """
-        if not self.is_sender:
+        if not self.is_sender or self.client.is_paused():
             yield
             return
         self.client.pause_generation(mode="keep", clear_cache=False)

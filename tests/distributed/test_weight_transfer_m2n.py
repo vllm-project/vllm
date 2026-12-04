@@ -1065,6 +1065,9 @@ class _NoopClient:
     def resume_generation(self):
         pass
 
+    def is_paused(self):
+        return False
+
 
 @ray.remote(num_gpus=1)
 def _m2n_trainer_send(

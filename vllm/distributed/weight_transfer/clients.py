@@ -66,7 +66,7 @@ class HTTPVLLMWeightSyncClient:
     Mirrors `vllm/entrypoints/rl/online/api_router.py`:
     `/init_weight_transfer_engine`, `/stage_weights`, `/start_weight_update`,
     `/update_weights`, `/finish_weight_update`,
-    `/shutdown_weight_transfer_engine`, `/pause`, `/resume`.
+    `/shutdown_weight_transfer_engine`, `/pause`, `/resume`, `/is_paused`.
     """
 
     def __init__(self, base_url: str, timeout: float = 300) -> None:
@@ -103,6 +103,13 @@ class HTTPVLLMWeightSyncClient:
 
     def resume_generation(self) -> None:
         self._post("resume")
+
+    def is_paused(self) -> bool:
+        import requests
+
+        response = requests.get(f"{self.base_url}/is_paused", timeout=self.timeout)
+        response.raise_for_status()
+        return response.json()["is_paused"]
 
     def init_weight_transfer_engine(self, init_info: dict[str, Any]) -> None:
         self._post("init_weight_transfer_engine", {"init_info": init_info})
@@ -182,6 +189,12 @@ class RayVLLMWeightSyncClient:
         import ray
 
         ray.get([h.resume_generation.remote() for h in self._pausable()])
+
+    def is_paused(self) -> bool:
+        """Whether any actor is paused."""
+        import ray
+
+        return any(ray.get([h.is_paused.remote() for h in self._pausable()]))
 
     def init_weight_transfer_engine(self, init_info: dict[str, Any]) -> None:
         import ray

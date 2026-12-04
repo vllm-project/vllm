@@ -212,7 +212,7 @@ and start from `tools/state_transition_verifier/README.md`.
 
 ## API Endpoints
 
-When running vLLM as an HTTP server, the following endpoints are available for weight transfer. `HTTPVLLMWeightSyncClient` speaks the first six, plus `/pause` and `/resume`, for you, or a trainer can drive them directly without importing vLLM (see [Trainer Without Importing vLLM](#trainer-without-importing-vllm-http-only)).
+When running vLLM as an HTTP server, the following endpoints are available for weight transfer. `HTTPVLLMWeightSyncClient` speaks the first six, plus `/pause`, `/resume` and `/is_paused`, for you, or a trainer can drive them directly without importing vLLM (see [Trainer Without Importing vLLM](#trainer-without-importing-vllm-http-only)).
 
 | Endpoint | Method | Description |
 | -------- | ------ | ----------- |
@@ -226,6 +226,7 @@ When running vLLM as an HTTP server, the following endpoints are available for w
 | `/weight_info` | GET | Get the latest committed weight version |
 | `/pause` | POST | Pause generation before weight sync to handle inflight requests |
 | `/resume` | POST | Resume generation after weight sync |
+| `/is_paused` | GET | Whether generation is paused |
 | `/get_world_size` | GET | Get the number of inference workers (useful for NCCL world size calculation) |
 
 !!! note
