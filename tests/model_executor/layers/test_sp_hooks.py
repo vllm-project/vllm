@@ -14,10 +14,12 @@ from vllm.model_executor.layers.sp_hooks import (
     PlainSPHook,
     SPProjectionHook,
 )
+from vllm.models.common.ops import model_sp_adapter
 from vllm.models.common.ops.model_sp_adapter import (
     MODEL_SP_ADAPTERS,
     ModelSPAdapter,
     SPRuntime,
+    TemplateSPAdapter,
     register_model_sp_adapter,
 )
 from vllm.models.common.ops.sp_linear import AGMM, MMRS
@@ -190,6 +192,87 @@ def test_sp_inactive_uses_original_linear_path(dist_init, monkeypatch):
         layer = _linear(column)
         runtime.register_projection(layer, PlainSPHook())
         torch.testing.assert_close(layer(x), _gemm(layer, x))
+
+
+def test_plain_sp_hook_respects_parent_activation(dist_init, monkeypatch):
+    """A row layer must reduce-scatter full-size input when an enclosing
+    hook already activated SP, instead of recomputing the shape
+    heuristic and dropping the collective."""
+
+    class Parent(nn.Module):
+        def __init__(self, layer):
+            super().__init__()
+            self.layer = layer
+
+        def forward(self, x):
+            return self.layer(x)
+
+    def activate(module, context, args, kwargs):
+        context.sp_active = True
+
+    monkeypatch.setattr(sp_hooks, "sp_reduce_scatter", lambda output: output + 1)
+    layer = _linear(False)
+    parent = Parent(layer)
+    runtime = SPRuntime(lambda: 4)
+    runtime.register_module(parent, pre_hook=activate)
+    runtime.register_projection(layer, PlainSPHook())
+
+    x = torch.arange(16, dtype=torch.float32).reshape(4, 4) / 16
+    torch.testing.assert_close(parent(x), _gemm(layer, x) + 1)
+
+
+class _Attention(nn.Module):
+    def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor):
+        return hidden_states
+
+
+class _TemplateModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.self_attn = _Attention()
+        self.o_proj = _linear(False)
+        self.gate_up_proj = _linear(True)
+        self.down_proj = _linear(False)
+
+
+def test_template_adapter_registers_plain_sp_and_attention_gather(
+    dist_init, monkeypatch
+):
+    gathered = torch.arange(16, dtype=torch.float32).reshape(4, 4) / 16
+    monkeypatch.setattr(model_sp_adapter, "sp_all_gather", lambda _: gathered)
+
+    monkeypatch.dict(MODEL_SP_ADAPTERS, {}, clear=True)
+
+    @register_model_sp_adapter("TemplateForCausalLM")
+    class Adapter(TemplateSPAdapter):
+        pass
+
+    model = _TemplateModel()
+    SPRuntime(lambda: 4).register_model(model, "TemplateForCausalLM")
+
+    assert not model.o_proj.reduce_results
+    assert not model.down_proj.reduce_results
+
+    # Sharded input (2 of 4 tokens) is gathered back to full tokens.
+    positions = torch.arange(4)
+    torch.testing.assert_close(model.self_attn(positions, _input()), gathered)
+
+
+def test_template_adapter_reselection_skips_unselected_modules(dist_init):
+    class Adapter(TemplateSPAdapter):
+        projection_names = ("down_proj",)
+        attention_names = ()
+
+    model = _TemplateModel()
+    Adapter().apply(model, SPRuntime(lambda: None))
+
+    assert not model.down_proj.reduce_results
+    assert model.o_proj.reduce_results
+
+    # No attention hook: sharded input passes through untouched.
+    positions = torch.arange(4)
+    x = _input()
+    torch.testing.assert_close(model.self_attn(positions, x), x)
 
 
 class _ReentrantModule(nn.Module):

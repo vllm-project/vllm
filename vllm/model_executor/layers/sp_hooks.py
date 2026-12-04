@@ -96,7 +96,9 @@ class PlainSPHook(SPProjectionHook):
 
     Binding statically disables the row layer's all-reduce
     (`reduce_results = False`). When SP is active this hook gathers the
-    column input and reduce-scatters the row output.
+    column input and reduce-scatters the row output. SP activates from
+    an enclosing hook's context or, when inactive, from the input being
+    sharded along the token dimension.
     """
 
     requires_unquantized_input = True
@@ -109,9 +111,10 @@ class PlainSPHook(SPProjectionHook):
         kwargs: dict[str, Any],
     ) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
         x = _get_forward_input(args, kwargs)
-        context.sp_active = context.num_tokens is not None and (
-            x.shape[0] < context.num_tokens
-        )
+        if not context.sp_active:
+            context.sp_active = context.num_tokens is not None and (
+                x.shape[0] < context.num_tokens
+            )
         if not context.sp_active or not self._is_column:
             return args, kwargs
 
