@@ -68,6 +68,23 @@ vllm serve Qwen/Qwen3.6-35B-A3B --quantization lut_b_moe
 | `mxfp4_hadamard32` | `mxfp4`, with the weight rotated along its input dimension by a 32-wide block Hadamard matrix before quantization | `mxfp4`, with activations rotated by the same matrix before quantization | Linear only. The rotation is orthogonal, so the GEMM is unchanged up to quantization error, which it shrinks by spreading outliers across each 32-element block. The activation rotation runs in PyTorch before the selected MXFP4 linear backend. |
 | `nvfp4_weight_only` | fp4_e2m1 data, fp8_e4m3 per-1x16-block scale, fp32 per-tensor global scale | None (activations stay in the model dtype) | Linear only; MoE stays unquantized. The W4A16 linear backend is auto-selected per platform (e.g. FlashInfer CuTe-DSL on SM 10.0/10.3, Marlin on SM 12.x); pin one with `--kernel-config '{"linear_backend_per_quant":{"nvfp4_w4a16":"marlin"}}'`. Also accepted as `quantization` in `--speculative-config` to quantize a BF16 drafter at load time. |
 
+## HPC-Ops MXFP4 MoE on Hopper
+
+With an SM90 build of [HPC-Ops](https://github.com/Tencent/hpc-ops) that includes
+`fuse_moe_w4a8`, select `--moe-backend hpc` with MXFP4 weights and dynamic
+group-128 FP8 activations:
+
+```bash
+vllm serve <bf16-moe-checkpoint> --dtype bfloat16 \
+    --quantization online --moe-backend hpc \
+    --quantization-config '{"moe":{"weight":"mxfp4","activation":"fp8_per_block_dynamic"}}'
+```
+
+The backend accepts bias-free SwiGLU experts, including models with a SwiGLU
+limit. Hidden and per-rank intermediate widths must be multiples of 256,
+with up to 512 local experts and top-k up to 16. It supports tensor parallelism
+and expert parallelism with replicated input tokens and data parallel size 1.
+
 ## RL Weight Updates with Direct Reload
 
 Online-quantized models accept in-place weight updates (`reload_weights`, RL

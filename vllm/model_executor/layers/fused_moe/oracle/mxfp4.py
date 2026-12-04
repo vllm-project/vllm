@@ -155,6 +155,7 @@ class Mxfp4MoeBackend(Enum):
     B12X_MXFP4_BF16 = "B12X_MXFP4_BF16"
     # DeepGEMM FP8xFP4 backend (SM100+)
     DEEPGEMM_MXFP4 = "DEEPGEMM_MXFP4"
+    HPC_SM90 = "HPC_SM90"
     # FlashInfer TRTLLM backends
     FLASHINFER_TRTLLM_MXFP4_MXFP8 = "FLASHINFER_TRTLLM_MXFP4_MXFP8"
     FLASHINFER_TRTLLM_MXFP4_BF16 = "FLASHINFER_TRTLLM_MXFP4_BF16"
@@ -283,6 +284,13 @@ def backend_to_kernel_cls(
         )
 
         return [UnfusedOAITritonExperts]
+
+    elif backend == Mxfp4MoeBackend.HPC_SM90:
+        from vllm.model_executor.layers.fused_moe.experts.hpc_w4a8_moe import (
+            HPCW4A8Experts,
+        )
+
+        return [HPCW4A8Experts]
 
     elif backend == Mxfp4MoeBackend.HUMMING:
         from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
@@ -493,7 +501,7 @@ def _get_priority_backends() -> list[Mxfp4MoeBackend]:
 
 def _backend_activation_key(backend: Mxfp4MoeBackend) -> QuantKey | None:
     """Map backend to its activation key (FP8, MXFP8, or None for BF16)."""
-    if backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4:
+    if backend in (Mxfp4MoeBackend.DEEPGEMM_MXFP4, Mxfp4MoeBackend.HPC_SM90):
         return kFp8Dynamic128Sym
     if backend == Mxfp4MoeBackend.B12X_MXFP4_MXFP8:
         return kMxfp8Dynamic
@@ -741,6 +749,8 @@ def _get_requested_backends(
 def select_mxfp4_moe_backend(
     config: FusedMoEConfig,
     activation_key: QuantKey | None = None,
+    *,
+    online_quantization: bool = False,
 ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts] | None]:
     """Select the primary MXFP4 MoE backend.
 
@@ -750,6 +760,7 @@ def select_mxfp4_moe_backend(
             the checkpoint. Backends that match it are preferred, with BF16
             activation backends as a fallback.
             Use kFp8StaticTensorSym for W4A8 scheme.
+        online_quantization: Whether the method quantizes the weights at load time.
 
     Note: Shape-specific fallbacks may still occur at runtime.
     Returns `NONE` and a placeholder experts class for requantization sources.
@@ -762,6 +773,16 @@ def select_mxfp4_moe_backend(
 
     runner_backend = config.moe_backend
     requested_activation_key = _resolve_activation_key(activation_key)
+
+    if runner_backend == "hpc" and online_quantization:
+        if requested_activation_key != kFp8Dynamic128Sym:
+            raise ValueError(
+                "Hopper HPC MXFP4 MoE requires "
+                "quantization_config.moe.activation=fp8_per_block_dynamic"
+            )
+        return Mxfp4MoEKernelOracle(
+            config, kMxfp4Static, requested_activation_key
+        ).return_or_raise(Mxfp4MoeBackend.HPC_SM90)
 
     activation_format = config.activation_format
 
@@ -1678,6 +1699,18 @@ def convert_weight_to_mxfp4_moe_kernel_format(
     Supports CUTLASS, DeepGEMM, FlashInfer, TRTLLM MXFP8, Triton and Marlin
     backends.
     """
+    if mxfp4_backend == Mxfp4MoeBackend.HPC_SM90:
+        from vllm.model_executor.layers.fused_moe.experts.hpc_w4a8_moe import (
+            prepare_hpc_w4a8_weights,
+        )
+
+        if layer.apply_router_weight_on_input:
+            raise ValueError("HPC W4A8 requires router weights on the expert output.")
+        packed = prepare_hpc_w4a8_weights(
+            layer, w13_weight, w2_weight, w13_weight_scale, w2_weight_scale
+        )
+        return (*packed, w13_bias, w2_bias)
+
     is_gfx1250 = False
     if current_platform.is_rocm():
         from vllm.platforms.rocm import on_gfx1250
@@ -2208,6 +2241,18 @@ def make_mxfp4_moe_quant_config(
     Pass `moe_config` and the `activation_key` given to backend selection to set
     the `deferred_activation_key` of AITER_MXFP4_BF16 experts; the user override
     applies to `activation_key` here as it does there."""
+    if mxfp4_backend == Mxfp4MoeBackend.HPC_SM90:
+        assert layer is not None
+        return FusedMoEQuantConfig.make(
+            quant_dtype=torch.float8_e4m3fn,
+            weight_dtype="mxfp4",
+            block_shape=[1, 128],
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            g1_alphas=layer.w13_hpc_common_scale,
+            g2_alphas=layer.w2_hpc_common_scale,
+            gemm1_clamp_limit=swiglu_limit,
+        )
     if mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
         # The megakernel quantizes activations itself and owns its scales.
         return FusedMoEQuantConfig.make("nvfp4", weight_dtype="mxfp4")

@@ -8,6 +8,7 @@ Users of vLLM should always import **only** these wrappers.
 import functools
 import importlib
 import importlib.util
+from collections.abc import Callable
 
 import torch
 
@@ -28,6 +29,26 @@ def has_hpc() -> bool:
         )
         return False
     return True
+
+
+@functools.cache
+def get_hpc_w4a8_ops() -> (
+    tuple[
+        Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+        Callable[..., torch.Tensor],
+    ]
+    | None
+):
+    if not has_hpc():
+        return None
+    try:
+        from hpc.fuse_moe import fuse_moe_w4a8
+        from hpc.w4a8 import prepare_w4a8_weights
+    except (ImportError, OSError):
+        return None
+    if not hasattr(getattr(torch.ops.hpc, "fuse_moe_w4a8", None), "out"):
+        return None
+    return prepare_w4a8_weights, fuse_moe_w4a8
 
 
 # Remove 'torch._library.custom_ops':
