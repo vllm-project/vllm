@@ -488,14 +488,14 @@ class FlexAttentionMetadata:
             assert self.page_owner_bits is not None
             logical_block_idx = self.page_to_logical[physical_kv_block]
             # Pick the owner word for q_req with a fixed select chain, so every
-            # lookup is indexed by page only.
+            # lookup is indexed by page only. Split with unbind: int indices in
+            # a traced mask_mod become device tensors (a GPU<->CPU sync).
             word_idx = q_req // PAGE_OWNER_BITS
-            owner_word = self.page_owner_bits[0][physical_kv_block]
-            for w in range(1, self.page_owner_bits.shape[0]):
+            owner_words = self.page_owner_bits.unbind(0)
+            owner_word = owner_words[0][physical_kv_block]
+            for w in range(1, len(owner_words)):
                 owner_word = torch.where(
-                    word_idx == w,
-                    self.page_owner_bits[w][physical_kv_block],
-                    owner_word,
+                    word_idx == w, owner_words[w][physical_kv_block], owner_word
                 )
             owner_bit = torch.ones_like(q_req, dtype=torch.int64) << (
                 q_req % PAGE_OWNER_BITS
