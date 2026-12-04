@@ -710,64 +710,74 @@ presets:
         draft_sample_method: probabilistic
         rejection_sample_method: block
     runbook: |
-      Select a point, then run one generated P/D command per eight-GPU node. Keep each role at Nodes=1, TP=8; the table gives the number of independent replicas, not a cross-node TP group. P uses EP8/DCP8. All GPU KV pools are auto-sized.
+      Select a point and keep each role at Nodes=1, TP=8. Each command starts one independent eight-GPU worker; repeat it on the P/D node counts below. P uses EP8/DCP8; GPU KV pools are auto-sized.
 
-      | Point | P × D nodes | K | P/D max seqs | P/D token budget | P/D GMU | D DCP | Router policy | UMBP |
-      | --- | --- | ---: | --- | --- | --- | ---: | --- | --- |
-      | c8 | 1 × 1 | 7 | 32 / 1 | 16384 / 512 | .94 / .94 | 1 | consistent_hash | No |
-      | c16 | 1 × 2 | 7 | 32 / 2 | 16384 / 512 | .94 / .95 | 1 | cache_aware D | No |
-      | c48 | 1 × 3 | 4 | 48 / 5 | 18432 / 30 | .95 / .95 | 8 | kv_aware | Yes |
-      | c64 | 1 × 2 | 4 | 48 / 16 | 18432 / 80 | .95 / .95 | 8 | kv_aware | Yes |
-      | c264 | 2 × 3 | 4 | 48 / 96 | 18432 / 480 | .95 / .95 | 8 | kv_aware | Yes |
+      | Point | P × D nodes | K | P/D max seqs | P/D token budget | P/D GMU | D DCP | UMBP |
+      | --- | --- | ---: | --- | --- | --- | ---: | --- |
+      | c8 | 1 × 1 | 7 | 32 / 1 | 16384 / 512 | .94 / .94 | 1 | No |
+      | c16 | 1 × 2 | 7 | 32 / 2 | 16384 / 512 | .94 / .95 | 1 | No |
+      | c48 | 1 × 3 | 4 | 48 / 5 | 18432 / 30 | .95 / .95 | 8 | Yes |
+      | c64 | 1 × 2 | 4 | 48 / 16 | 18432 / 80 | .95 / .95 | 8 | Yes |
+      | c264 | 2 × 3 | 4 | 48 / 96 | 18432 / 480 | .95 / .95 | 8 | Yes |
 
-      ### 1. Prepare the nodes
+      ### 1. Prepare each worker node
 
-      Use the preset's pinned image on all nodes and identical target/draft checkpoints. Use the generated **Docker** worker commands, which include the model environment and memlock setting. Provide the same Hugging Face cache on each node. Set these values in the shell from which you launch containers:
+      Choose the same `POINT` as the builder and a unique deployment name. Fill in the local addresses, NICs and fabric traffic class. This creates the runtime container; no edits to the generated P/D command are needed. Use identical target/draft checkpoints in each node's Hugging Face cache.
 
       ```bash
+      export POINT=c8 DEPLOYMENT_ID=k31-run1
+      export IMAGE=vllm/vllm-openai-rocm:kimi-k31-278c367@sha256:b600bb42f82e3ce0102eb10a8deb80d83b7f4f300da19e65271b828e1925b6d2
       export ROUTER_HOST='<router-ip>' PD_WORKER_HOST='<this-worker-ip>'
       export NCCL_SOCKET_IFNAME='<network-interface>'
       export GLOO_SOCKET_IFNAME="$NCCL_SOCKET_IFNAME"
       export NCCL_IB_HCA='<rdma-device-list>' IBDEVICES='<mori-rdma-device-list>'
       export MORI_RDMA_TC='<fabric-traffic-class>'
-      ```
-
-      Add the following options **before the image name** in each generated worker Docker command; host exports alone do not reach a container:
-
-      ```bash
-      --device=/dev/infiniband \
-      -e NCCL_SOCKET_IFNAME -e GLOO_SOCKET_IFNAME -e NCCL_IB_HCA \
-      -e IBDEVICES -e MORI_RDMA_TC
-      ```
-
-      Use the host's RDMA device names/provider and traffic class. Allow router ports 8000/36367, worker ports 8001/8002 and MoRIIO ports 26000–26007/27000–27007 between nodes. Run one deployment per port set.
-
-      For UMBP points only, choose a unique deployment name and create a directory on every worker host:
-
-      ```bash
-      export DEPLOYMENT_ID=k31-run1
       mkdir -p "/dev/shm/$DEPLOYMENT_ID"
+      docker run -d --name "$DEPLOYMENT_ID" --network host --ipc=host \
+        --device=/dev/kfd --device=/dev/dri --device=/dev/infiniband \
+        --group-add video --security-opt seccomp=unconfined --ulimit memlock=-1 \
+        -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
+        -v "/dev/shm/$DEPLOYMENT_ID:/logs/umbp" \
+        -e POINT -e ROUTER_HOST -e PD_WORKER_HOST \
+        -e NCCL_SOCKET_IFNAME -e GLOO_SOCKET_IFNAME -e NCCL_IB_HCA \
+        -e IBDEVICES -e MORI_RDMA_TC --entrypoint sleep "$IMAGE" infinity
       ```
 
-      Add `-v "/dev/shm/$DEPLOYMENT_ID:/logs/umbp"` to both worker and pool containers. Use the same UID, all eight GPUs, host networking/IPC and unlimited memlock for both. Do not enable the builder's single-node UMBP option.
+      Use a verbs provider compatible with the host NIC. Allow router ports 8000/36367, worker ports 8001/8002 and MoRIIO ports 26000–26007/27000–27007 between nodes. Use one deployment per port set. The socket directory is used only by UMBP points; their pool and worker run in the same container in separate processes.
 
       ### 2. Start the router
 
-      Install `vllm-router==0.1.17` in the router environment. Use this command instead of the builder's generic Router command:
+      On the router host, set `POINT`, `DEPLOYMENT_ID`, `IMAGE` and `ROUTER_HOST` to the same values as above. Start this router instead of the builder's generic Router command. The point selects the policy automatically:
 
       ```bash
-      vllm-router --vllm-pd-disaggregation --kv-connector moriio \
+      case "$POINT" in
+        c8) policy=(--policy consistent_hash --prefill-policy consistent_hash --decode-policy consistent_hash) ;;
+        c16) policy=(--policy consistent_hash --prefill-policy consistent_hash --decode-policy cache_aware --balance-abs-threshold 4) ;;
+        c48|c64|c264) policy=(--policy kv_aware --prefill-policy kv_aware --decode-policy kv_aware --kv-aware-session-affinity-ttl-secs 1) ;;
+        *) echo 'Choose c8, c16, c48, c64 or c264'; exit 1 ;;
+      esac
+      docker run --rm --name "$DEPLOYMENT_ID-router" --network host \
+        --entrypoint bash "$IMAGE" -c \
+        'pip install vllm-router==0.1.17 && exec vllm-router "$@"' -- \
+        --vllm-pd-disaggregation --kv-connector moriio \
         --vllm-discovery-address 0.0.0.0:36367 --host "$ROUTER_HOST" --port 8000 \
-        --worker-startup-timeout-secs 7200 \
-        --policy kv_aware --prefill-policy kv_aware --decode-policy kv_aware \
-        --kv-aware-session-affinity-ttl-secs 1
+        --worker-startup-timeout-secs 7200 "${policy[@]}"
       ```
 
-      For **c8**, replace the final two lines with `--policy consistent_hash --prefill-policy consistent_hash --decode-policy consistent_hash`. For **c16**, use `--policy consistent_hash --prefill-policy consistent_hash --decode-policy cache_aware --balance-abs-threshold 4`. Replicas register through MoRI discovery; no static worker list is needed.
+      Leave this running in its terminal. Workers register through MoRI discovery; no static worker list is needed.
 
-      ### 3. Start UMBP, if selected
+      ### 3. Start UMBP (c48/c64/c264 only)
 
-      Skip this step for c8/c16. Start one master on the router host and one pool on every P/D host; keep them running while serving. Allow ports 25190/25191 to the master and 25200/25300 between pools. Before allocating pools, prepare THP on the allocated hosts:
+      Skip this section for c8/c16. Start one master on the router host, and one pool in each worker container. Allow ports 25190/25191 to the master and 25200/25300 between pools. In another router-host terminal with the same `IMAGE` and `DEPLOYMENT_ID`:
+
+      ```bash
+      docker run --rm --name "$DEPLOYMENT_ID-master" --network host \
+        -e MORI_UMBP_LOG_LEVEL=info -e UMBP_ROUTE_PUT_SELECT_ALGO=random \
+        -e UMBP_ROUTE_PUT_NODE_AFFINITY=none --entrypoint umbp_master \
+        "$IMAGE" 0.0.0.0:25190 25191
+      ```
+
+      Before allocating pools, prepare THP on each allocated worker host:
 
       ```bash
       echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
@@ -776,18 +786,17 @@ presets:
       echo 1 | sudo tee /proc/sys/vm/compact_memory
       ```
 
-      In the pinned image on the router host:
+      On each worker host, enter its container:
 
       ```bash
-      MORI_UMBP_LOG_LEVEL=info UMBP_ROUTE_PUT_SELECT_ALGO=random \
-        UMBP_ROUTE_PUT_NODE_AFFINITY=none umbp_master 0.0.0.0:25190 25191
+      docker exec -it "$DEPLOYMENT_ID" bash
       ```
 
-      Open a shell in each pool container with the devices, network environment and socket mount from step 1. Set `ROUTER_HOST`, `PD_WORKER_HOST`, a unique `NODE_ID`, and export `UMBP_DRAM_CAPACITY` in bytes. Choose capacity to fit free host RAM, allowing for model loading and 2 GiB scratch; SA used 1,799,000,000,000 bytes per node, which is not required here.
+      Run the following inside it. Set `UMBP_DRAM_CAPACITY` to bytes that fit available host RAM, allowing for model loading and 2 GiB scratch. The example is 128 GiB; SA used 1,799,000,000,000 bytes per node. `PD_WORKER_HOST` uniquely identifies this node.
 
       ```bash
-      : "${UMBP_DRAM_CAPACITY:?Set pool capacity in bytes}"
-      export UMBP_MASTER_ADDRESS="$ROUTER_HOST:25190" UMBP_NODE_ID="$NODE_ID"
+      export UMBP_DRAM_CAPACITY=137438953472
+      export UMBP_MASTER_ADDRESS="$ROUTER_HOST:25190" UMBP_NODE_ID="$PD_WORKER_HOST"
       export UMBP_NODE_ADDRESS="$PD_WORKER_HOST" UMBP_IO_ENGINE_HOST="$PD_WORKER_HOST"
       export UMBP_DISTRIBUTED_MEDIUM='DRAM' UMBP_DISTRIBUTED_DRAM_PAGE_SIZE='2097152' UMBP_DISTRIBUTED_LOCAL_FIRST='1'
       export UMBP_DISTRIBUTED_CACHE_REMOTE_FETCHES='0' UMBP_DISTRIBUTED_RANGED_LOCALITY_PREFETCH='0' UMBP_DISTRIBUTED_RANGED_WHOLE_OBJECT_CACHE='0'
@@ -806,14 +815,21 @@ presets:
       umbp_standalone_server
       ```
 
-      Wait for `[StandaloneServer] running on ... backend=configured`, the socket, and the THP coverage log before starting workers. No hugetlb reservation is needed. NUMA placement follows the host default; tune it separately if necessary.
+      Leave this running. Wait for `[StandaloneServer] running on ... backend=configured`, the socket, and the THP coverage log. No hugetlb reservation is needed. NUMA placement follows the host default. Do not enable the builder's single-node UMBP option.
 
-      ### 4. Start P/D and check a request
+      ### 4. Start P/D
 
-      Run the generated Docker P command on each P node and D command on each D node, with the local `PD_WORKER_HOST` and the additions from step 1. Check worker `/health`, router `/v1/models`, then send a request through port 8000. For UMBP, reuse `X-Session-ID` across a conversation and check lookup/store activity; health alone does not test KV transfer.
+      In a separate terminal on each worker host, enter the same container:
 
-      This adaptation uses native worker ports and automatic packed-KV block sizing. Host pool capacity and NUMA placement are deployment choices. The key model settings follow #5313; these standalone commands have not been re-benchmarked.
+      ```bash
+      docker exec -it "$DEPLOYMENT_ID" bash
+      ```
 
+      In the builder, select **pip / uv (ROCm)** to display the native commands. **Skip its installation command**: the container already has the pinned runtime. Copy the complete **Prefill** or **Decode** block, including its generated environment exports, into this shell. Do not copy the Docker variant or generic Router block. Repeat on the replica counts in the table.
+
+      Check worker `/health`, router `/v1/models`, then send a request through port 8000. For UMBP, reuse `X-Session-ID` across a conversation and check lookup/store activity; health alone does not test KV transfer. Keep the router, master and pools running while serving.
+
+      Native ports, automatic packed-KV block sizing, host pool capacity and default NUMA placement differ from the SA deployment. Key model settings follow #5313; these standalone commands have not been re-benchmarked.
 
   # MI355X: the single-node vLLM AgentX lane kimik3.1-fp4-mi355x-vllm-agentic-dspark
   # of SemiAnalysisAI/InferenceX#5196, one point per benchmark concurrency. Every
