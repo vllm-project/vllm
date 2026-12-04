@@ -622,3 +622,34 @@ PYTHONHASHSEED=<shared-value> vllm serve ...
 Set `kv_load_failure_policy="recompute"` in the KV transfer configuration to
 recompute failed remote loads locally. The existing `"fail"` policy terminates
 affected requests. Transfer completion is reported after synchronous SDK return.
+
+### Replicated-Layer Deduplication and NVLink Broadcast
+
+When a KV cache group contains TP-replicated layers (such as MLA or sparse-attention
+indexer layers) alongside TP-sharded layers (such as MHA draft layers), or when
+replicated layers span a subset of TP ranks under decode context parallelism
+(`DCP > 1`), `MooncakeStoreConnector` automatically splits the group into
+per-replication-factor sub-shards via `MixedRankLocalStoreLayout`. Replicated
+sub-shards are stored once per replica set instead of once per TP rank.
+
+On remote loads, replica ranks within a single host can optionally stripe
+Mooncake store reads across the replica group and broadcast each rank's fetched
+blocks to its peers over NVLink via CUDA IPC Copy Engine DMA (`cudaMemcpyAsync`)
+with a POSIX shared-memory barrier, avoiding NCCL contention with the model
+execution thread. Two optional `kv_connector_extra_config` fields control this
+behavior:
+
+- `nvlink_broadcast_replicated_loads` (bool, default `false`): opt in to striped
+  remote reads with intra-node CUDA-IPC P2P broadcast (NVLink or PCIe P2P when
+  supported, verified with a startup DMA probe) for replicated shards. When
+  disabled (or when replica peers span multiple hosts or lack CUDA IPC / P2P
+  DMA / shared `/dev/shm` access), each rank reads its own blocks directly from
+  Mooncake.
+- `nvlink_broadcast_staging_mb` (int, default `128`): total per-rank CUDA-IPC
+  staging budget in MiB across all replicated shard partitions, pre-allocated
+  via `cudaMalloc` after KV cache allocation (outside `gpu_memory_utilization`,
+  PyTorch's caching allocator, and sleep-mode memory pools; leave headroom in
+  `gpu_memory_utilization` alongside CUDA graphs and activations) and split
+  into `1/factor` send and `(factor - 1)/factor` receive staging per partition
+  (automatically raised if a single block exceeds its partition send budget).
+
