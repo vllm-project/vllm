@@ -431,13 +431,28 @@ def test_tiering_spec_create_worker_uses_single_slot_for_replicated_layout(monke
     region._unlink.assert_not_called()
 
 
-def test_tiering_spec_create_worker_uses_logical_rank_for_sharded_layout(monkeypatch):
+@pytest.mark.parametrize(
+    "rank,per_rank_engine,unlink_owner",
+    [
+        (0, False, False),
+        (1, False, False),
+        (2, False, True),
+        (3, False, False),
+        (2, True, False),
+    ],
+)
+def test_tiering_spec_create_sharded_worker(
+    monkeypatch, rank, per_rank_engine, unlink_owner
+):
     import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
 
     spec = _create_spec(
         spec_name="TieringOffloadingSpec",
         worker_kv_bytes_per_block=4096,
+        rank=rank,
         world_size=4,
+        local_world_size=2,
+        per_rank_engine=per_rank_engine,
     )
     assert isinstance(spec, TieringOffloadingSpec)
 
@@ -449,11 +464,13 @@ def test_tiering_spec_create_worker_uses_logical_rank_for_sharded_layout(monkeyp
 
     monkeypatch.setattr(tiering_spec_module, "SharedOffloadRegion", fake_region_ctor)
     monkeypatch.setattr(tiering_spec_module, "CPUOffloadingWorker", MagicMock())
-    _patch_local_rank(monkeypatch, 1)
+    local_rank = rank % 2
+    _patch_local_rank(monkeypatch, local_rank)
 
     spec.create_worker(MagicMock())
 
-    assert region_calls[0]["rank"] == 1
+    assert region_calls[0]["rank"] == local_rank
+    assert region_calls[0]["unlink_owner"] is unlink_owner
     assert region_calls[0]["populate_shard"] is None
 
 
