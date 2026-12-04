@@ -26,9 +26,6 @@ from vllm.model_executor.layers.fused_moe import (
 )
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
-from vllm.model_executor.layers.fused_moe.oracle.base import (
-    resolve_moe_activation_key,
-)
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
     convert_to_fp8_moe_kernel_format,
     make_fp8_moe_kernel,
@@ -538,10 +535,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             else:
                 activation_key = kFp8DynamicTensorSym
         self.weight_quant_key = weight_key
-        # `quantization_config.moe.activation` may replace the activation the
-        # checkpoint declares, so the oracle and the quant config both use the
-        # resolved key.
-        self.activation_quant_key = resolve_moe_activation_key(activation_key)
+        # `quantization_config.moe.activation` is applied where the key is used
+        # (backend selection and the quant config), so keep the checkpoint's
+        # key here.
+        self.activation_quant_key = activation_key
 
         # Select Fp8 MoE backend
         self.fp8_backend, self.experts_cls = select_fp8_moe_backend(
