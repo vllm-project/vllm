@@ -402,7 +402,6 @@ presets:
           - '10'
           - '--moe-backend'
           - auto
-        env: {}
     points:
       c8:
         label: '8'
@@ -711,29 +710,64 @@ presets:
         draft_sample_method: probabilistic
         rejection_sample_method: block
     runbook: |
-      The rendered P/D commands are for **one independent eight-GPU worker per role**, not a TP group spanning the deployment. Keep Nodes at 1 and TP at 8; run the same command on each replica below, with its own `PD_WORKER_HOST`. MoRI discovery registers replicas automatically.
+      Select a point, then run one generated P/D command per eight-GPU node. Keep each role at Nodes=1, TP=8; the table gives the number of independent replicas, not a cross-node TP group. P uses EP8/DCP8. All GPU KV pools are auto-sized.
 
-      | Point | P × D nodes | K | P/D max seqs | P/D token budget | P/D GMU | D DCP | D graph captures | CPU KV tier |
+      | Point | P × D nodes | K | P/D max seqs | P/D token budget | P/D GMU | D DCP | Router policy | UMBP |
       | --- | --- | ---: | --- | --- | --- | ---: | --- | --- |
-      | c8 | 1 × 1 | 7 | 32 / 1 | 16384 / 512 | .94 / .94 | 1 | 2,4,…,16 | None |
-      | c16 | 1 × 2 | 7 | 32 / 2 | 16384 / 512 | .94 / .95 | 1 | 8,16 | None |
-      | c48 | 1 × 3 | 4 | 48 / 5 | 18432 / 30 | .95 / .95 | 8 | 1–30 | Distributed UMBP |
-      | c64 | 1 × 2 | 4 | 48 / 16 | 18432 / 80 | .95 / .95 | 8 | 1–80 | Distributed UMBP |
-      | c264 | 2 × 3 | 4 | 48 / 96 | 18432 / 480 | .95 / .95 | 8 | 5,10,…,480 | Distributed UMBP |
+      | c8 | 1 × 1 | 7 | 32 / 1 | 16384 / 512 | .94 / .94 | 1 | consistent_hash | No |
+      | c16 | 1 × 2 | 7 | 32 / 2 | 16384 / 512 | .94 / .95 | 1 | cache_aware D | No |
+      | c48 | 1 × 3 | 4 | 48 / 5 | 18432 / 30 | .95 / .95 | 8 | kv_aware | Yes |
+      | c64 | 1 × 2 | 4 | 48 / 16 | 18432 / 80 | .95 / .95 | 8 | kv_aware | Yes |
+      | c264 | 2 × 3 | 4 | 48 / 96 | 18432 / 480 | .95 / .95 | 8 | kv_aware | Yes |
 
-      c8/c16 use eager prefill, specialized decode and 8 GiB allocator headroom on P. The throughput points use ShardQ/576B KV, 5 GiB allocator headroom on both roles, ReplaySSM and multistream decode; they do not enable monokernel. P captures 256/512/768/1024/1536/2048/3072/4096 with no decode request captures. All KV pools are auto-sized. These are workload-specific settings; the point name is client concurrency, not a per-worker batch size.
+      ### 1. Prepare the nodes
 
-      ### Runtime and networking
+      Use the preset's pinned image on all nodes and identical target/draft checkpoints. Use the generated **Docker** worker commands, which include the model environment and memlock setting. Provide the same Hugging Face cache on each node. Set these values in the shell from which you launch containers:
 
-      Use `vllm/vllm-openai-rocm:kimi-k31-278c367` on every node and `vllm-router==0.1.17` for the router. Mount identical target/draft checkpoint revisions or a shared Hugging Face cache. Worker and pool containers need all eight GPUs, `/dev/kfd`, `/dev/dri`, `/dev/infiniband`, host networking, sufficient shared memory, unlimited memlock and a verbs provider compatible with the host NIC. The hipBLASLt workspace is 96 MiB (`98304` KiB).
+      ```bash
+      export ROUTER_HOST='<router-ip>' PD_WORKER_HOST='<this-worker-ip>'
+      export NCCL_SOCKET_IFNAME='<network-interface>'
+      export GLOO_SOCKET_IFNAME="$NCCL_SOCKET_IFNAME"
+      export NCCL_IB_HCA='<rdma-device-list>' IBDEVICES='<mori-rdma-device-list>'
+      export MORI_RDMA_TC='<fabric-traffic-class>'
+      ```
 
-      Set `ROUTER_HOST`, each node's `PD_WORKER_HOST`, `SOCKET_IFNAME` and `RDMA_DEVICES`; set `MORI_RDMA_TC` for your fabric. Allow router ports 8000/36367, generated worker ports 8001 (P) / 8002 (D) and MoRIIO ports 26000–26007/27000–27007, plus RDMA traffic. UMBP additionally uses master ports 25190/25191 and pool ports 25200/25300. Run one deployment per port set; worker ports can be reused on separate hosts.
+      Add the following options **before the image name** in each generated worker Docker command; host exports alone do not reach a container:
 
-      ### UMBP setup (c48/c64/c264)
+      ```bash
+      --device=/dev/infiniband \
+      -e NCCL_SOCKET_IFNAME -e GLOO_SOCKET_IFNAME -e NCCL_IB_HCA \
+      -e IBDEVICES -e MORI_RDMA_TC
+      ```
 
-      Run one master on the router host and one standalone pool on **every P and D node**. Each pool reserves 1,799,000,000,000 bytes of DRAM per node, plus 2 GiB ranged scratch and runtime overhead. Reduce `UMBP_DRAM_CAPACITY` on smaller hosts, leaving room for model loading; that changes cache capacity from the measured configuration. The pools share a distributed DRAM tier with local-first access; remote-fetch recaching and ranged prefetch/whole-object caching are disabled.
+      Use the host's RDMA device names/provider and traffic class. Allow router ports 8000/36367, worker ports 8001/8002 and MoRIIO ports 26000–26007/27000–27007 between nodes. Run one deployment per port set.
 
-      Before allocating pools, have the host administrator enable madvise THP and prepare free memory on the allocated nodes:
+      For UMBP points only, choose a unique deployment name and create a directory on every worker host:
+
+      ```bash
+      export DEPLOYMENT_ID=k31-run1
+      mkdir -p "/dev/shm/$DEPLOYMENT_ID"
+      ```
+
+      Add `-v "/dev/shm/$DEPLOYMENT_ID:/logs/umbp"` to both worker and pool containers. Use the same UID, all eight GPUs, host networking/IPC and unlimited memlock for both. Do not enable the builder's single-node UMBP option.
+
+      ### 2. Start the router
+
+      Install `vllm-router==0.1.17` in the router environment. Use this command instead of the builder's generic Router command:
+
+      ```bash
+      vllm-router --vllm-pd-disaggregation --kv-connector moriio \
+        --vllm-discovery-address 0.0.0.0:36367 --host "$ROUTER_HOST" --port 8000 \
+        --worker-startup-timeout-secs 7200 \
+        --policy kv_aware --prefill-policy kv_aware --decode-policy kv_aware \
+        --kv-aware-session-affinity-ttl-secs 1
+      ```
+
+      For **c8**, replace the final two lines with `--policy consistent_hash --prefill-policy consistent_hash --decode-policy consistent_hash`. For **c16**, use `--policy consistent_hash --prefill-policy consistent_hash --decode-policy cache_aware --balance-abs-threshold 4`. Replicas register through MoRI discovery; no static worker list is needed.
+
+      ### 3. Start UMBP, if selected
+
+      Skip this step for c8/c16. Start one master on the router host and one pool on every P/D host; keep them running while serving. Allow ports 25190/25191 to the master and 25200/25300 between pools. Before allocating pools, prepare THP on the allocated hosts:
 
       ```bash
       echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
@@ -742,49 +776,25 @@ presets:
       echo 1 | sudo tee /proc/sys/vm/compact_memory
       ```
 
-      No `vm.nr_hugepages` reservation is needed. THP must be enabled in the **pool process**, which owns the DRAM; the pool command below sets `UMBP_HOST_USE_THP=1`, prefaulting and `UMBP_DRAM_USE_HUGEPAGES=0`. Check for `THP buffer size=... fully backed by 2 MiB pages`; partial coverage is not equivalent to the measured setup. The source uses NUMA nodes `0,1` and scratch on node `1`; adjust those settings if the host topology differs.
-
-      On each worker host, create a private socket directory for this deployment, for example `/dev/shm/k31-$DEPLOYMENT_ID`, and bind-mount it at `/logs/umbp` in **both** the pool and worker containers. Run both with the same UID, expose the same eight GPUs and use host IPC (`--ipc=host`); keep the pool container alive while serving. Each node needs its own directory and unique `NODE_ID`; deployments must not share a pool socket. The router and master do not need this mount.
-
-      ### Router policies
-
-      The builder does not expose per-point router policies. Replace its Router command with the following, using `vllm-router==0.1.17`; choose the final policy arguments from the table. Set `ROUTER_PORT=8000`.
-
-      | Points | Policy arguments |
-      | --- | --- |
-      | c8 | `--policy consistent_hash --prefill-policy consistent_hash --decode-policy consistent_hash` |
-      | c16 | `--policy consistent_hash --prefill-policy consistent_hash --decode-policy cache_aware --balance-abs-threshold 4` |
-      | c48/c64/c264 | `--policy kv_aware --prefill-policy kv_aware --decode-policy kv_aware --kv-aware-session-affinity-ttl-secs 1` |
-
-      ```bash
-      vllm-router --vllm-pd-disaggregation --kv-connector moriio \
-        --vllm-discovery-address 0.0.0.0:36367 --host "$ROUTER_HOST" --port "$ROUTER_PORT" \
-        --worker-startup-timeout-secs 7200 \
-        --policy kv_aware --prefill-policy kv_aware --decode-policy kv_aware \
-        --kv-aware-session-affinity-ttl-secs 1
-      ```
-
-      ### Distributed UMBP services
-
-      For c48/c64/c264, start one master on the router host:
+      In the pinned image on the router host:
 
       ```bash
       MORI_UMBP_LOG_LEVEL=info UMBP_ROUTE_PUT_SELECT_ALGO=random \
         UMBP_ROUTE_PUT_NODE_AFFINITY=none umbp_master 0.0.0.0:25190 25191
       ```
 
-      Start a pool on every P/D node, in the pinned image with the GPU/RDMA devices and shared socket mount described above. Set a unique `NODE_ID` and the local `PD_WORKER_HOST`:
+      Open a shell in each pool container with the devices, network environment and socket mount from step 1. Set `ROUTER_HOST`, `PD_WORKER_HOST`, a unique `NODE_ID`, and export `UMBP_DRAM_CAPACITY` in bytes. Choose capacity to fit free host RAM, allowing for model loading and 2 GiB scratch; SA used 1,799,000,000,000 bytes per node, which is not required here.
 
       ```bash
-      export IBDEVICES="$RDMA_DEVICES" UMBP_MASTER_ADDRESS="$ROUTER_HOST:25190"
-      export UMBP_NODE_ID="$NODE_ID" UMBP_NODE_ADDRESS="$PD_WORKER_HOST" UMBP_IO_ENGINE_HOST="$PD_WORKER_HOST"
-      export UMBP_DRAM_CAPACITY=${UMBP_DRAM_CAPACITY:-1799000000000}
+      : "${UMBP_DRAM_CAPACITY:?Set pool capacity in bytes}"
+      export UMBP_MASTER_ADDRESS="$ROUTER_HOST:25190" UMBP_NODE_ID="$NODE_ID"
+      export UMBP_NODE_ADDRESS="$PD_WORKER_HOST" UMBP_IO_ENGINE_HOST="$PD_WORKER_HOST"
       export UMBP_DISTRIBUTED_MEDIUM='DRAM' UMBP_DISTRIBUTED_DRAM_PAGE_SIZE='2097152' UMBP_DISTRIBUTED_LOCAL_FIRST='1'
       export UMBP_DISTRIBUTED_CACHE_REMOTE_FETCHES='0' UMBP_DISTRIBUTED_RANGED_LOCALITY_PREFETCH='0' UMBP_DISTRIBUTED_RANGED_WHOLE_OBJECT_CACHE='0'
-      export UMBP_DISTRIBUTED_RANGED_SCRATCH_BYTES='2147483648' UMBP_DISTRIBUTED_RANGED_SCRATCH_USE_HUGEPAGES='0' UMBP_DISTRIBUTED_RANGED_SCRATCH_NUMA='1'
+      export UMBP_DISTRIBUTED_RANGED_SCRATCH_BYTES='2147483648' UMBP_DISTRIBUTED_RANGED_SCRATCH_USE_HUGEPAGES='0'
       export UMBP_DRAM_HIGH_WM='.99' UMBP_DRAM_LOW_WM='.97' UMBP_SSD_ENABLED='0'
       export UMBP_DRAM_USE_HUGEPAGES='0' UMBP_DRAM_PREFAULT='1' UMBP_HOST_USE_THP='1'
-      export UMBP_DRAM_NUMA_NODE='0,1' UMBP_DRAM_MAX_MR_BYTES='549755813888' MORI_IO_QP_MAX_RD_ATOMIC='1'
+      export UMBP_DRAM_MAX_MR_BYTES='549755813888' MORI_IO_QP_MAX_RD_ATOMIC='1'
       export MORI_IO_RDMA_NIC_IDX='0' MORI_IO_NUM_NICS_PER_TRANSFER='1' HSA_NO_SCRATCH_RECLAIM='0'
       export THP_MEM_ALLOC_ENABLE='1' MORI_DISABLE_AUTO_XGMI='1' OMP_NUM_THREADS='8'
       export MORI_SHMEM_HEAP_SIZE='3G' MORI_IO_SQ_BACKOFF_TIMEOUT_US='500000' MORI_IO_QP_MAX_SEND_WR='8192'
@@ -796,11 +806,13 @@ presets:
       umbp_standalone_server
       ```
 
-      Wait for each pool's `[StandaloneServer] running on ... backend=configured` message and `/logs/umbp/pool.sock`, then start the rendered P/D commands on the replica counts in the table. Keep master/pool processes running. c8/c16 need neither service. The throughput connector composes MoRIIO and UMBP on both roles; only P's outer MultiConnector uses `recompute`, while D and all children retain `fail`. Do not turn on the builder's single-node UMBP option for this preset.
+      Wait for `[StandaloneServer] running on ... backend=configured`, the socket, and the THP coverage log before starting workers. No hugetlb reservation is needed. NUMA placement follows the host default; tune it separately if necessary.
 
-      Check worker `/health`, router `/v1/models`, and a request through the router. A health response alone does not exercise RDMA. Reuse `X-Session-ID` across a conversation; replay it to verify UMBP lookup/store activity.
+      ### 4. Start P/D and check a request
 
-      **Recipe adaptation.** The native builder uses ports 8001/8002, explicit GPU visibility and its fast-weight-loading helper. Packed KV block sizing is left to the pinned model implementation instead of copying the harness block-size flag. Worker replication and per-point router policies follow the instructions above. These commands preserve the key serving settings but have not been re-benchmarked as a standalone deployment.
+      Run the generated Docker P command on each P node and D command on each D node, with the local `PD_WORKER_HOST` and the additions from step 1. Check worker `/health`, router `/v1/models`, then send a request through port 8000. For UMBP, reuse `X-Session-ID` across a conversation and check lookup/store activity; health alone does not test KV transfer.
+
+      This adaptation uses native worker ports and automatic packed-KV block sizing. Host pool capacity and NUMA placement are deployment choices. The key model settings follow #5313; these standalone commands have not been re-benchmarked.
 
 
   # MI355X: the single-node vLLM AgentX lane kimik3.1-fp4-mi355x-vllm-agentic-dspark
