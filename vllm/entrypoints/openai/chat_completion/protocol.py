@@ -52,7 +52,6 @@ from vllm.renderers import (
     ChatParams,
     ReasoningEffort,
     TokenizeParams,
-    map_reasoning_effort,
     merge_kwargs,
 )
 from vllm.renderers.chat_utils import (
@@ -677,31 +676,16 @@ class ChatCompletionRequest(OpenAIBaseModel):
         default_template_content_format: ChatTemplateContentFormatOption,
         reasoning_effort_map: dict[str, str] | None = None,
     ) -> ChatParams:
-        reasoning_effort = map_reasoning_effort(
-            self.reasoning_effort, reasoning_effort_map
-        )
-
-        extra_kwargs: dict[str, Any] = dict(
-            add_generation_prompt=self.add_generation_prompt,
-            continue_final_message=self.continue_final_message,
-            documents=self.documents,
-            reasoning_effort=reasoning_effort,
-        )
-
-        # When reasoning is requested, activate thinking for models whose
-        # chat templates require explicit opt-in (e.g., Gemma4 defaults
-        # enable_thinking to false). For templates that don't declare the
-        # variable, resolve_chat_template_kwargs filters it out harmlessly.
-        user_kwargs = self.chat_template_kwargs or {}
-        if reasoning_effort is not None and "enable_thinking" not in user_kwargs:
-            extra_kwargs["enable_thinking"] = reasoning_effort != "none"
-
         return ChatParams(
             chat_template=self.chat_template or default_template,
             chat_template_content_format=default_template_content_format,
             chat_template_kwargs=merge_kwargs(
                 self.chat_template_kwargs,
-                extra_kwargs,
+                dict(
+                    add_generation_prompt=self.add_generation_prompt,
+                    continue_final_message=self.continue_final_message,
+                    documents=self.documents,
+                ),
             ),
             media_io_kwargs=self.media_io_kwargs,
             # No-tools requests default to tool_choice="none" at the API
@@ -711,7 +695,8 @@ class ChatCompletionRequest(OpenAIBaseModel):
             tool_choice=self.tool_choice if self.tools else None,
             parallel_tool_calls=self.parallel_tool_calls is not False,
             response_format=self.response_format,
-        )
+            reasoning_effort=self.reasoning_effort,
+        ).resolve_reasoning_effort(reasoning_effort_map)
 
     def build_tok_params(self, model_config: ModelConfig) -> TokenizeParams:
         if self.max_completion_tokens is not None:

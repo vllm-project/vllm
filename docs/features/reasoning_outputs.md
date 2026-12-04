@@ -352,7 +352,7 @@ When you set `reasoning_effort` in a Chat Completions request (or `reasoning.eff
 This means you no longer need to manually pass `chat_template_kwargs: {"enable_thinking": true}` when using `reasoning_effort` — it is handled automatically.
 
 !!! note
-    If you explicitly set `enable_thinking` in `chat_template_kwargs`, your value takes priority over the automatic injection. This allows you to override the behavior if needed.
+    An explicit `enable_thinking` value of `true` or `false` in `chat_template_kwargs` takes priority over the value derived from reasoning effort. `null` and `"auto"` leave `enable_thinking` unset, so vLLM derives it from the request's reasoning effort when supplied.
 
     For models whose templates don't declare `enable_thinking` (e.g., DeepSeek R1), the injected kwarg is harmlessly filtered out by `resolve_chat_template_kwargs`.
 

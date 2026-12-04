@@ -535,13 +535,14 @@ impl ChatOptions {
     }
 
     /// Bring the request's `chat_template_kwargs` to their canonical form
-    /// before any renderer or parser reads them: a `null` value leaves its key
-    /// unset, so server defaults and values derived from typed fields apply,
-    /// and a `chat_template` key is the request's chat template, as in Python's
-    /// `merge_kwargs`. Python also unsets `"auto"`; here it is an ordinary
-    /// value, since the template owns what its kwargs mean.
+    /// before any renderer or parser reads them. A `null` value leaves its key
+    /// unset, as does `"auto"` for `thinking` and `enable_thinking`.
+    /// A `chat_template` key supplies the template if the top-level field is unset.
     pub(crate) fn normalize_template_kwargs(&mut self) -> Result<()> {
-        self.template_kwargs.retain(|_, value| !value.is_null());
+        self.template_kwargs.retain(|key, value| {
+            let is_thinking_toggle = matches!(key.as_str(), "thinking" | "enable_thinking");
+            !(value.is_null() || (is_thinking_toggle && value.as_str() == Some("auto")))
+        });
         match self.template_kwargs.remove("chat_template") {
             // The top-level `chat_template` wins, whatever the kwarg holds.
             None => {}

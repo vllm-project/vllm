@@ -7,8 +7,39 @@ import pytest
 
 
 @pytest.mark.asyncio
-async def test_simple_input(client: openai.AsyncOpenAI):
-    response = await client.responses.create(input="What is 13 * 24?")
+@pytest.mark.parametrize(
+    ("request_options", "expect_reasoning"),
+    [
+        pytest.param({}, True, id="default"),
+        pytest.param(
+            {"extra_body": {"chat_template_kwargs": {"enable_thinking": None}}},
+            True,
+            id="null-thinking",
+        ),
+        pytest.param(
+            {
+                "extra_body": {"chat_template_kwargs": {"enable_thinking": None}},
+                "reasoning": {"effort": "none"},
+            },
+            False,
+            id="null-thinking-with-effort-none",
+        ),
+        pytest.param(
+            {
+                "extra_body": {"chat_template_kwargs": {"enable_thinking": "auto"}},
+                "reasoning": {"effort": "none"},
+            },
+            False,
+            id="auto-thinking-with-effort-none",
+        ),
+    ],
+)
+async def test_simple_input(
+    client: openai.AsyncOpenAI, request_options, expect_reasoning
+):
+    response = await client.responses.create(
+        input="What is 13 * 24?", temperature=0.0, **request_options
+    )
     print(response)
 
     outputs = response.output
@@ -17,8 +48,11 @@ async def test_simple_input(client: openai.AsyncOpenAI):
     assert "312" in outputs[-1].content[0].text
 
     # Whether the output contains the reasoning.
-    assert outputs[0].type == "reasoning"
-    assert outputs[0].content[0].text != ""
+    if expect_reasoning:
+        assert outputs[0].type == "reasoning"
+        assert outputs[0].content[0].text != ""
+    else:
+        assert all(item.type != "reasoning" for item in outputs)
 
 
 @pytest.mark.asyncio

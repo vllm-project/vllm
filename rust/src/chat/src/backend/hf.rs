@@ -579,11 +579,11 @@ mod tests {
 
     #[tokio::test]
     async fn unset_template_kwargs_leave_defaults_in_place() {
-        // `null` leaves a key unset, like Python's `merge_kwargs`; `"auto"` is
-        // an ordinary value (Python unsets it too).
+        // Both thinking toggle spellings treat "auto" as unset.
         let unset_kwargs = || {
             HashMap::from([
-                ("enable_thinking".to_string(), serde_json::Value::Null),
+                ("thinking".to_string(), serde_json::json!("auto")),
+                ("enable_thinking".to_string(), serde_json::json!("auto")),
                 ("mode".to_string(), serde_json::json!("auto")),
                 ("extra".to_string(), serde_json::Value::Null),
             ])
