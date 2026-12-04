@@ -47,6 +47,7 @@ from vllm.config import (
     EngramConfig,
     EPLBConfig,
     FaultToleranceConfig,
+    HybridMoEOffloadConfig,
     KernelConfig,
     KVEventsConfig,
     KVTransferConfig,
@@ -590,6 +591,8 @@ class EngineArgs:
     offload_num_in_group: int = PrefetchOffloadConfig.offload_num_in_group
     offload_prefetch_step: int = PrefetchOffloadConfig.offload_prefetch_step
     offload_params: set[str] = get_field(PrefetchOffloadConfig, "offload_params")
+    cpu_moe_gpu_experts: int = HybridMoEOffloadConfig.cpu_moe_gpu_experts
+    cpu_moe_mem_utilization: float = HybridMoEOffloadConfig.cpu_moe_mem_utilization
     gpu_memory_utilization: float | None = CacheConfig.gpu_memory_utilization
     kv_cache_memory_bytes: int | None = CacheConfig.kv_cache_memory_bytes
     enable_extensible_kv_cache: bool | None = CacheConfig.enable_extensible_kv_cache
@@ -1469,6 +1472,7 @@ class EngineArgs:
         offload_kwargs = get_kwargs(OffloadConfig)
         uva_kwargs = get_kwargs(UVAOffloadConfig)
         prefetch_kwargs = get_kwargs(PrefetchOffloadConfig)
+        hybrid_moe_kwargs = get_kwargs(HybridMoEOffloadConfig)
         offload_group = parser.add_argument_group(
             title="OffloadConfig",
             description=OffloadConfig.__doc__,
@@ -1491,6 +1495,14 @@ class EngineArgs:
         offload_group.add_argument(
             "--offload-prefetch-step",
             **prefetch_kwargs["offload_prefetch_step"],
+        )
+        offload_group.add_argument(
+            "--cpu-moe-gpu-experts",
+            **hybrid_moe_kwargs["cpu_moe_gpu_experts"],
+        )
+        offload_group.add_argument(
+            "--cpu-moe-mem-utilization",
+            **hybrid_moe_kwargs["cpu_moe_mem_utilization"],
         )
         offload_group.add_argument(
             "--offload-params", **prefetch_kwargs["offload_params"]
@@ -2924,6 +2936,10 @@ class EngineArgs:
                 offload_num_in_group=self.offload_num_in_group,
                 offload_prefetch_step=self.offload_prefetch_step,
                 offload_params=self.offload_params,
+            ),
+            hybrid_moe=HybridMoEOffloadConfig(
+                cpu_moe_gpu_experts=self.cpu_moe_gpu_experts,
+                cpu_moe_mem_utilization=self.cpu_moe_mem_utilization,
             ),
         )
 

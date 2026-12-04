@@ -175,6 +175,24 @@ class RoutedExperts(PluggableLayer):
             self.moe_config,
         )
 
+        from vllm.config import get_current_vllm_config
+
+        vcfg = get_current_vllm_config()
+        offload_cfg = vcfg.offload_config
+        is_draft_layer = vcfg.speculative_config is not None and any(
+            k in self.layer_name.lower() for k in ("mtp", "drafter")
+        )
+        if offload_cfg.offload_backend == "hybrid_moe" and not is_draft_layer:
+            from vllm.model_executor.layers.fused_moe.hybrid_moe import (
+                HybridMoEMethod,
+            )
+
+            self.quant_method = HybridMoEMethod(
+                self.quant_method,
+                offload_cfg.hybrid_moe,
+                self.layer_name,
+            )
+
         # Only set when FSE go through online quantization, with pre-quantized routed.
         self.shared_expert_online_loader = None
         online_config = getattr(self.quant_config, "online_quantization_config", None)
@@ -709,6 +727,40 @@ class RoutedExperts(PluggableLayer):
     ) -> bool: ...
 
     def weight_loader(
+        self,
+        param: torch.nn.Parameter,
+        loaded_weight: torch.Tensor,
+        weight_name: str,
+        shard_id: str,
+        expert_id: int | None,
+        return_success: bool = False,
+    ) -> bool | None:
+        from vllm.model_executor.layers.fused_moe.hybrid_moe import (
+            HybridMoEMethod,
+        )
+
+        if isinstance(self.quant_method, HybridMoEMethod):
+            return self.quant_method.load_expert_weight(
+                self,
+                param,
+                loaded_weight,
+                weight_name,
+                shard_id,
+                expert_id,
+                self._weight_loader_impl,
+                return_success=return_success,
+            )
+        assert expert_id is not None
+        return self._weight_loader_impl(
+            param,
+            loaded_weight,
+            weight_name,
+            shard_id,
+            expert_id,
+            return_success=return_success,
+        )
+
+    def _weight_loader_impl(
         self,
         param: torch.nn.Parameter,
         loaded_weight: torch.Tensor,

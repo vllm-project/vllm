@@ -161,6 +161,9 @@ def create_offloader(offload_config: "OffloadConfig") -> BaseOffloader:
         else:
             return NoopOffloader()
 
+    if backend == "hybrid_moe":
+        return NoopOffloader()
+
     if backend == "prefetch":
         return PrefetchOffloader(
             group_size=prefetch.offload_group_size,
