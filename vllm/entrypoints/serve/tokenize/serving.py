@@ -27,8 +27,6 @@ from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import apply_max_tokenize_tokens, resolve_max_tokenize_tokens
 from vllm.tokenizers import TokenizerLike
 
-logger = init_logger(__name__)
-
 
 class ServingTokenization(BaseServing):
     def __init__(

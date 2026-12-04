@@ -904,6 +904,9 @@ steps:
   - tests/tools/test_check_agent_files.py
   - tools/pre_commit/check_trust_remote_code.py
   - tests/tools/test_check_trust_remote_code.py
+  - tools/pre_commit/check_dead_code.py
+  - tools/pre_commit/dead_code_allowlist.txt
+  - tests/tools/test_check_dead_code.py
   - tools/pre_commit/check_github_actions_pins.py
   - tools/use_existing_torch.py
   - tests/tools/test_dependency_pins.py
@@ -928,6 +931,7 @@ steps:
   - pytest -v -s tests/tools/test_check_test_tethering.py
   - pytest -v -s tests/tools/test_check_agent_files.py
   - pytest -v -s tests/tools/test_check_trust_remote_code.py
+  - pytest -v -s tests/tools/test_check_dead_code.py
   - pytest -v -s tests/tools/test_dependency_pins.py
 
 - label: ":computer: (CPU) Reasoning + Renderers"
