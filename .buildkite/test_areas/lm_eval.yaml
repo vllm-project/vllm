@@ -1601,9 +1601,11 @@ steps:
       - vllm/distributed/kv_transfer/kv_connector/v1/umbp/
       - tests/v1/kv_connector/umbp_test_utils.py
       - vllm/models/qwen4_exp/
+      - vllm/models/deepseek_v32/
+      - vllm/models/glm5next/
       - vllm/platforms/rocm.py
       commands:
-      - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gsm8k/test_gsm8k_offloading.py -k "deepseek-v4-flash or umbp-qwen3.8"
+      - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gsm8k/test_gsm8k_offloading.py -k "deepseek-v4-flash or umbp-qwen3.8 or umbp-glm-5.3"
 
 - label: ":nvidia: (H200 MIG 35GB) MRCR Eval Small Models"
   key: mrcr-eval-small-models

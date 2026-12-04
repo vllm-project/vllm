@@ -215,3 +215,24 @@ blocks: 832 tokens in the validated configuration (see the
 `Setting attention block size` startup log). With default options, a prompt
 shorter than one block is not restored, and the tokens after a prompt's last
 full block are recomputed.
+
+### GLM-5.3
+
+`zai-org/GLM-5.3` (FP8) is validated with `UMBPStoreConnector` on ROCm
+(4x MI350X, TP4) in embedded and standalone modes, with
+`--kv-cache-dtype fp8_e4m3` and MTP speculative decoding (5 draft tokens).
+TP8 and the other checkpoint formats are not validated.
+
+The model always reasons before it answers, so an accuracy check after a
+restore needs an output budget large enough for the reasoning and the answer.
+
+### GLM-5.3-Flash
+
+`zai-org/GLM-5.3-Flash` (FP8) is validated with `UMBPStoreConnector` on ROCm
+(4x MI350X, TP4) in embedded and standalone modes, with MTP speculative
+decoding (5 draft tokens). The BF16 checkpoint and image or video input are
+not validated.
+
+It is a hybrid model, so the block rule described for Qwen3.8-Flash-Next
+applies: a prefix is reused in whole blocks of 1,152 tokens in the validated
+configuration. Like GLM-5.3, it always reasons before it answers.
