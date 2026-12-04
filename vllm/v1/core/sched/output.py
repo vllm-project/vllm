@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from vllm.multimodal.utils import strip_covered_mm_data
 from vllm.utils.gc_utils import untrack_long_lists
 from vllm.v1.metrics.iteration_workload import ScheduledWorkload
+from vllm.v1.ple.types import PLEResult
 
 if TYPE_CHECKING:
     import numpy as np
@@ -341,6 +342,9 @@ class SchedulerOutput:
     # when the step schedules no tokens but frees encoder cache entries.
     encoder_cache_events: "list[ECCacheEvent] | None" = None
     encoder_cache_epoch: int = 0
+
+    ple_results: dict[str, PLEResult] = field(default_factory=dict)
+    ple_retire_ids: set[str] = field(default_factory=set)
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

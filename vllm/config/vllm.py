@@ -1618,6 +1618,42 @@ class VllmConfig:
                 raise ValueError(
                     "Qwen4Exp Engram pool does not support weight transfer"
                 )
+        if self.engram_config.prefill_ple_enabled:
+            assert model_config is not None
+            kv_transfer = self.kv_transfer_config
+            if kv_transfer is not None and not kv_transfer.is_kv_producer:
+                raise ValueError("Scheduler-side PLE supports only prefill producers")
+            prefill_mtp = (
+                speculative_config is not None
+                and speculative_config.method == "mtp"
+                and speculative_config.draft_model_config is not None
+                and speculative_config.draft_model_config.architecture == "Qwen4ExpMTP"
+                and kv_transfer is not None
+                and kv_transfer.is_kv_producer
+            )
+            if (
+                self.is_mm_encoder_only
+                or (speculative_config is not None and not prefill_mtp)
+                or self.parallel_config.use_ubatching
+                or self.weight_transfer_config is not None
+                or self.cache_config.kv_sharing_fast_prefill
+                or model_config.runner_type != "generate"
+            ):
+                raise ValueError(
+                    "Scheduler-side PLE requires MRV2 generation without "
+                    "microbatching, fast prefill, or live weight updates. "
+                    "Only MTP on a prefill producer is supported."
+                )
+            if self.load_config.load_format not in ("auto", "hf", "safetensors"):
+                raise ValueError("Scheduler-side PLE requires a safetensors checkpoint")
+            extra_config = self.load_config.model_loader_extra_config
+            if (
+                self.load_config.safetensors_load_strategy not in (None, "lazy")
+                or not isinstance(extra_config, dict)
+                or extra_config.get("enable_multithread_load")
+            ):
+                raise ValueError("Scheduler-side PLE requires lazy safetensors loading")
+            self.load_config.safetensors_load_strategy = "lazy"
         logger.info_once("Resolved Engram configuration: %s", str(self.engram_config))
 
     def _reject_mismatched_float_kv_cache(self) -> None:

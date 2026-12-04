@@ -147,6 +147,58 @@ Costs and limits:
   `instanttensor`, or `--safetensors-load-strategy eager`);
   `--load-format dummy` serves zeros.
 
+## Scheduler-side prefill
+
+Set `prefill_ple_provider` to `"local"` on the prefill instance to enable
+scheduler-side PLE with a local DRAM table. The compatibility option
+`prefill_ple_pool_bytes` also enables LocalProvider.
+
+```bash
+vllm serve <compatible-checkpoint> \
+  --distributed-executor-backend mp \
+  --engram-config '{"prefill_ple_provider": "local", "prefill_ple_provider_options": {"pool_bytes": 268435456}, "prefill_ple_timeout": 30}'
+```
+
+Each EngineCore loads one local table. Its workers map the shared result pool
+and copy the current batch's rows to their GPUs. The PLE layer waits for the
+copy when it consumes the rows.
+
+A native asynchronous KV hit starts PLE lookup for the expected prompt suffix
+before KV block allocation. Local hits can also start preparation while token
+budget or running slots are exhausted. Compute waits for both the usable KV
+and the PLE rows. If fewer KV tokens arrive than predicted, the scheduler
+prepares the larger suffix with a fresh timeout. A full hit prepares the one
+token needed for replay. Synchronous external KV hits return a request error.
+
+This mode requires a compatible PLE adapter, Linux CUDA, ModelRunner V2,
+and single-node `mp` or `uni` workers with PP=1. Each DP
+engine owns its provider and table. TP and context-parallel workers use the
+token segments supplied by the model runner, subject to its supported
+topologies. Prefill requests must set `max_tokens=1` on this instance, including KV producers.
+The decode instance uses its configured decode backend.
+
+LocalProvider owns the result pool; Connector does not maintain a byte budget.
+The local pool defaults to 512 MiB. Size it for prompt suffixes that can run at the
+same time. The bytes per prepared token depend on the row layout declared by
+the model adapter. The pool uses `/dev/shm` and is registered for CUDA DMA
+once per worker. A custom pool directory must support CUDA host registration.
+Configure a non-zero `--shutdown-timeout` (for example `--shutdown-timeout 30`)
+for online serving so `EngineCore` can close and unlink the `/dev/shm` pool
+cleanly on exit.
+A suffix larger than the pool fails immediately. The
+`prefill_ple_timeout` value bounds the wait for rows or pool space in
+seconds and defaults to 30. `prefill_ple_max_preparations` (default 16) bounds
+the number of retained preparations, including pending, ready and retiring results.
+
+External backends use an importable factory in `prefill_ple_provider` and
+backend-specific `prefill_ple_provider_options`. They own allocation and
+capacity while reusing the common hashing, lifecycle and Reader. See the
+[provider integration guide](../design/ple_provider_integration.md) and the
+[per-engine transport metrics](../usage/metrics.md#ple-transport).
+
+See the [scheduler-side PLE design](../design/ple_connector.md) for the
+model adapter, provider contract and buffer lifecycle.
+
 ## Data-parallel topologies (DeepSeek V4.1)
 
 By default (`embedding_across_dp: false`), each DP replica keeps its own
