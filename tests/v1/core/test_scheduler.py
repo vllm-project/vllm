@@ -2179,6 +2179,53 @@ def test_long_prefill_threshold_ignored_when_alone():
     assert output.num_scheduled_tokens[request.request_id] == 1024
 
 
+def _park_streaming_sessions(scheduler: Scheduler, req_ids: list[str]) -> None:
+    for session in create_requests(num_requests=len(req_ids), req_ids=req_ids):
+        session.resumable = True
+        scheduler.add_request(session)
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(
+            req_ids=req_ids, sampled_token_ids=[[EOS_TOKEN_ID] for _ in req_ids]
+        ),
+    )
+    assert scheduler.num_waiting_for_streaming_input == len(req_ids)
+
+
+def test_long_prefill_threshold_ignores_session_until_next_input():
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024,
+        long_prefill_token_threshold=400,
+    )
+    _park_streaming_sessions(scheduler, ["session"])
+
+    (long_req,) = create_requests(num_requests=1, num_tokens=2000, req_ids=["long"])
+    scheduler.add_request(long_req)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"long": 1024}
+
+    scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=["long"], sampled_token_ids=[[]])
+    )
+    (update,) = create_requests(num_requests=1, num_tokens=10, req_ids=["session"])
+    update.resumable = True
+    scheduler.add_request(update)
+    assert scheduler.schedule().num_scheduled_tokens == {"long": 400, "session": 10}
+
+
+def test_long_prefill_threshold_fair_share_excludes_parked_sessions():
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024,
+        long_prefill_token_threshold=100,
+        long_prefill_token_threshold_adaptive=True,
+    )
+    _park_streaming_sessions(scheduler, ["session1", "session2"])
+    for req in create_requests(num_requests=2, num_tokens=2000, req_ids=["a", "b"]):
+        scheduler.add_request(req)
+    assert scheduler.schedule().num_scheduled_tokens == {"a": 512, "b": 512}
+
+
 def test_long_prefill_threshold_applies_with_other_requests():
     """The threshold caps the prefill as soon as another request is queued."""
     scheduler = create_scheduler(

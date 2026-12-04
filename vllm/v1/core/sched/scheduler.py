@@ -791,7 +791,10 @@ class Scheduler(SchedulerInterface):
         # starving other requests of the token budget. When it is the only
         # request there is nobody to starve, so let it use the whole budget.
         num_running, num_waiting = self.get_request_counts()
-        num_eligible_reqs = num_running + num_waiting
+        # Sessions awaiting client input retain a worker slot, not a token share.
+        num_eligible_reqs = (
+            num_running + num_waiting - self.num_waiting_for_streaming_input
+        )
         long_prefill_token_threshold = (
             self.scheduler_config.long_prefill_token_threshold
             if self.scheduler_config.enable_chunked_prefill and num_eligible_reqs > 1
