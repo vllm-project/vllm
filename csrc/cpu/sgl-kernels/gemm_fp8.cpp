@@ -282,7 +282,9 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, float, has_bias, BLOC
     // block quant scale
     __m512 vscale;
 
-    const __m512 vexp = _mm512_castsi512_ps(_mm512_set1_epi32(kFP8_BIAS));
+    // CVT_FP8_TO_BF16_EXT returns the exact E4M3 value scaled by 2^-8,
+    // so the scale vector carries 2^8.
+    const __m512 vexp = _mm512_set1_ps(256.0f);
 
     auto loadc = [&](auto i) {
       constexpr int col = i % COLS;
