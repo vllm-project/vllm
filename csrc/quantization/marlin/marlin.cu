@@ -309,14 +309,14 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
   const bool bolt_input = prob_n == 18560 && prob_k == 4096;
   const bool bolt_output = prob_n == 4096 && prob_k == 8192;
   // Input projection with a separately projected gate.
-  const bool remaining_input =
-      major_capability == 12 && minor_capability == 1 &&
-      prob_n == 10368 && prob_k == 4096;
+  const bool remaining_input = major_capability == 12 &&
+                               minor_capability == 1 && prob_n == 10368 &&
+                               prob_k == 4096;
   #ifdef VLLM_MARLIN_GROUPED_NVFP4
   const int remaining_n_tiles = prob_n / 128;
   // Require 80% row fill when N tiles exceed a two-CTA-per-SM wave.
-  if (use_sm12x_nvfp4_profile && remaining_input && prob_m > 0 && prob_m <= 64 &&
-      workspace_size >= 2 * sms && max_shared_mem >= 43520 &&
+  if (use_sm12x_nvfp4_profile && remaining_input && prob_m > 0 &&
+      prob_m <= 64 && workspace_size >= 2 * sms && max_shared_mem >= 43520 &&
       (prob_m <= 32 || remaining_n_tiles <= 2 * sms || 5 * prob_m >= 4 * 64)) {
     MarlinFuncPtr kernel = nullptr;
     int tile_m;
@@ -326,9 +326,9 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
       bool small = prob_m <= 8;
       tile_m = small ? 8 : 16 * m_blocks;
       shared_mem = small ? 22528 : 18432 + 8192 * m_blocks;
-      kernel = get_marlin_kernel(
-          a_type, b_type, c_type, s_type, m_blocks, 8, 4, small, has_zp,
-          group_blocks, 128, is_zp_float, stages);
+      kernel = get_marlin_kernel(a_type, b_type, c_type, s_type, m_blocks, 8, 4,
+                                 small, has_zp, group_blocks, 128, is_zp_float,
+                                 stages);
     } else if (prob_m <= 32 || remaining_n_tiles > 2 * sms) {
       tile_m = 32;
       shared_mem = 34816;
@@ -339,9 +339,10 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
       kernel = get_grouped_nvfp4_marlin_kernel(GroupedNvfp4Kernel::M64WholeG16);
     }
     if (kernel != nullptr && kernel != MarlinDefault) {
-      int blocks = prob_m <= 16
-                       ? remaining_n_tiles
-                       : min(2 * sms, div_ceil(prob_m, tile_m) * remaining_n_tiles);
+      int blocks =
+          prob_m <= 16
+              ? remaining_n_tiles
+              : min(2 * sms, div_ceil(prob_m, tile_m) * remaining_n_tiles);
       cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                            max_shared_mem);
       // clang-format off
@@ -371,17 +372,17 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
     return;
   }
   #endif
-  const bool small_input_profile =
-      use_sm12x_nvfp4_profile && (bolt_input || remaining_input) &&
-      prob_m <= 8192 && max_shared_mem >= 22528;
+  const bool small_input_profile = use_sm12x_nvfp4_profile &&
+                                   (bolt_input || remaining_input) &&
+                                   prob_m <= 8192 && max_shared_mem >= 22528;
   bool use_input_profile = false;
   bool use_output_profile = false;
   bool use_grouped_output = false;
   #ifdef VLLM_MARLIN_GROUPED_NVFP4
   const bool grouped_capacity =
       use_sm12x_nvfp4_profile && workspace_size >= 2 * sms && prob_m <= 8192;
-  use_input_profile = grouped_capacity &&
-                      (bolt_input || (remaining_input && prob_m > 64));
+  use_input_profile =
+      grouped_capacity && (bolt_input || (remaining_input && prob_m > 64));
   use_output_profile =
       grouped_capacity && bolt_output &&
       (minor_capability == 1 || (prob_m >= 81 && prob_m <= 96));
@@ -415,11 +416,15 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
                            : rest_m;
         int tiles32 = div_ceil(profile_rows, 32);
         int tiles64 = div_ceil(profile_rows, 64);
-        // Use narrower tiles for short inputs or padding savings.
+        int waves32 = div_ceil(tiles32 * (prob_n / 128), 2 * sms);
+        int waves64 = div_ceil(tiles64 * (prob_n / 128), 2 * sms);
+        int tail64 = (tiles64 * (prob_n / 128)) % (2 * sms);
+        // Limit extra waves unless the wide-tile tail is mostly idle.
         bool narrow_tile =
             split_single_input_tile ||
-            (tiles32 * 32 < tiles64 * 64 &&
-             div_ceil(tiles32 * (prob_n / 128), 2 * sms) <= m_tile_group);
+            (tiles32 * 32 < tiles64 * 64 && waves32 <= m_tile_group &&
+             (!remaining_input || rest_m != prob_m || waves32 <= waves64 + 1 ||
+              (waves32 == waves64 + 2 && tail64 > 0 && 4 * tail64 < 2 * sms)));
         if (narrow_tile) profile_m_blocks = 2;
       }
       // SM120 measurements favor stock dispatch for narrower input tiles.
