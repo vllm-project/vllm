@@ -280,6 +280,12 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
             "layer_types": ["sliding_attention", "mlp"] * 3 + ["full_attention", "mlp"],
         },
     ),
+    "ErgoForCausalLM": _HfExamplesInfo(
+        "Amazon-FMR/Ergo",
+        use_original_num_layers=True,
+        # Keep the first dense layer and the first MoE layer.
+        hf_overrides={"num_hidden_layers": 2},
+    ),
     "Ernie4_5ForCausalLM": _HfExamplesInfo("baidu/ERNIE-4.5-0.3B-PT"),
     "Ernie4_5_MoeForCausalLM": _HfExamplesInfo("baidu/ERNIE-4.5-21B-A3B-PT"),
     "ExaoneForCausalLM": _HfExamplesInfo(
@@ -811,6 +817,7 @@ _AUTOMATIC_CONVERTED_MODELS = {
 
 _MULTIMODAL_EXAMPLE_MODELS = {
     # [Decoder-only]
+    "Alpamayo2Edge": _HfExamplesInfo("nvidia/Alpamayo2-Edge", max_model_len=8192),
     "Alpamayo2Super": _HfExamplesInfo("nvidia/Alpamayo2-Super", max_model_len=8192),
     "AriaForConditionalGeneration": _HfExamplesInfo(
         "rhymes-ai/Aria",
