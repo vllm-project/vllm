@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization import QuantizationConfig
     from vllm.v1.worker.gpu_worker import Worker
 
+    from .expert_replicas import LayerExpertReplicas
     from .model import TokenShard
 
 logger = init_logger(__name__)
@@ -201,13 +202,21 @@ def warmup(worker: "Worker") -> None:
 _PREQUANT_ATTR = "_muse_ulysses_prequant"
 
 
-def attach_prequant(x: torch.Tensor, a1: torch.Tensor, scale: torch.Tensor) -> None:
+def attach_prequant(
+    x: torch.Tensor,
+    a1: torch.Tensor,
+    scale: torch.Tensor,
+    replicas: "LayerExpertReplicas | None" = None,
+) -> None:
     """Attach one pre-quantized MXFP4 row per row of `x` (FP4 `a1`, E8M0 `scale`)
-    for the experts, which take it instead of quantizing `x` (`take_prequant`)."""
-    setattr(x, _PREQUANT_ATTR, (a1, scale))
+    for the experts, which take it instead of quantizing `x` (`take_prequant`),
+    and the expert replicas its routes were split over (if any)."""
+    setattr(x, _PREQUANT_ATTR, (a1, scale, replicas))
 
 
-def take_prequant(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
+def take_prequant(
+    x: torch.Tensor,
+) -> "tuple[torch.Tensor, torch.Tensor, LayerExpertReplicas | None] | None":
     """Detach the pre-quantized rows attached to `x` (None when there are none)."""
     prequant = x.__dict__.pop(_PREQUANT_ATTR, None)
     if prequant is not None and prequant[0].shape[0] != x.shape[0]:
