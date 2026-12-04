@@ -188,13 +188,25 @@ for the `standalone-store` setup.
 
 #### Releasing CUDA graph memory
 
-By default, CUDA graph memory stays on the GPU while asleep. With
+A captured CUDA graph uses GPU memory in two places:
+
+- Its memory pool: the buffers that the captured kernels read and write, such
+  as activations and workspaces. PyTorch allocates them during capture. This
+  is usually most of the graph memory.
+- Its executable: the instantiated graph, with its kernel nodes and their
+  parameters. The CUDA driver allocates it outside any PyTorch pool.
+
+By default, both stay on the GPU while asleep. With
 `sleep_mode_offload_cudagraph=True` (off by default), CUDA graphs are captured
-into a cuMem pool that sleep releases at both levels and any wake maps back at
-the same addresses, so graphs are replayed, not recaptured. The pool holds only
-scratch that every replay rewrites, so it is not backed up; a tensor still
-alive in it would be. It needs the default `cumem` backend, CUDA or ROCm, and
-CUDA graphs; otherwise it has no effect.
+into a cuMem pool, and sleep releases the pool's buffers at both levels. Any
+wake maps them back at the same addresses, so graphs are replayed, not
+recaptured. The buffers are not copied to CPU memory: between replays they
+hold only scratch that every replay writes before it reads. An allocation that
+still holds a live tensor is backed up and restored. The executables stay on
+the GPU; freeing them would need a recapture on wake.
+
+It needs the default `cumem` backend, CUDA or ROCm, and CUDA graphs; otherwise
+it has no effect.
 
 ```python
 llm = LLM("Qwen/Qwen3-8B", enable_sleep_mode=True, sleep_mode_offload_cudagraph=True)
@@ -204,8 +216,8 @@ or `vllm serve <model> --enable-sleep-mode --sleep-mode-offload-cudagraph`.
 
 The cost is one extra copy per captured custom allreduce (about 3% decode
 latency at batch size 1). `NCCL_GRAPH_REGISTER` defaults to `0`, since NCCL
-graph registration would pin the pool; an explicit value is kept with a warning. Graph executables
-outside PyTorch pools stay resident.
+graph registration would pin the pool; an explicit value is kept with a
+warning.
 
 #### Releasing NCCL communicator memory
 
