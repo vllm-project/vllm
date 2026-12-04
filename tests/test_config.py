@@ -138,6 +138,184 @@ def test_layered_prefill_keeps_async_scheduling(
 
 
 @pytest.mark.cpu_test
+def test_layer_injection_depth_covers_every_declared_shape():
+    """The gate keys on where a special layer sits, not on model names."""
+    from types import SimpleNamespace
+
+    from vllm.config.vllm import _layer_injection_depth
+
+    def depth(**kwargs) -> int:
+        hf = SimpleNamespace(**kwargs)
+        return _layer_injection_depth(SimpleNamespace(hf_config=hf, hf_text_config=hf))
+
+    # Deepstack: index list on the vision tower.
+    assert depth(vision_config=SimpleNamespace(deepstack_visual_indexes=[5, 11])) == 2
+    # Moss audio: different spelling, on the top-level config.
+    assert depth(deepstack_encoder_layer_indexes=[8, 16]) == 2
+    # Declared as a count with no index list.
+    assert depth(deepstack_num_inject_layers=3) == 3
+    # Per-layer embedding layers need the layer index, not the count.
+    assert depth(ple_layer_ids=[2]) == 3
+    assert depth(engram_layer_ids=[1, 14]) == 15
+    # Nothing declared means layered is safe at any group width.
+    assert depth(vision_config=SimpleNamespace(deepstack_visual_indexes=[])) == 0
+    assert depth(vision_config=None) == 0
+
+
+@pytest.mark.cpu_test
+def test_layered_prefill_rejects_group_narrower_than_special_layer(
+    monkeypatch, tmp_path
+):
+    """Mirror PP's `start_layer >= len(deepstack_visual_indexes)` for layer groups."""
+    from transformers import LlamaConfig
+
+    LlamaConfig(
+        architectures=["LlamaForCausalLM"], num_hidden_layers=8
+    ).save_pretrained(tmp_path)
+    model = ModelConfig(model=str(tmp_path), max_model_len=256)
+    monkeypatch.setattr(
+        type(model), "is_multimodal_model", property(lambda self: True), raising=False
+    )
+    # Injects into the first 4 decoder layers; 8 layers over 4 groups is a
+    # 2-layer first group, so the injection would cross the boundary.
+    monkeypatch.setattr("vllm.config.vllm._layer_injection_depth", lambda cfg: 4)
+    with pytest.raises(ValueError, match="must run inside the first group"):
+        VllmConfig(
+            model_config=model,
+            device_config=DeviceConfig(device="cpu"),
+            scheduler_config=SchedulerConfig(
+                max_model_len=256, is_encoder_decoder=False, num_layer_groups=4
+            ),
+        )
+    # Two groups give a 4-layer first group, which covers the injection.
+    config = VllmConfig(
+        model_config=model,
+        device_config=DeviceConfig(device="cpu"),
+        scheduler_config=SchedulerConfig(
+            max_model_len=256, is_encoder_decoder=False, num_layer_groups=2
+        ),
+    )
+    assert config.max_concurrent_batches >= 1
+
+
+def test_layered_prefill_accepts_hybrid_model(tmp_path):
+    """Hybrid (linear-attention) models are admitted, not refused."""
+    from transformers import Lfm2Config
+
+    from vllm.v1.core.sched.layered_prefill import LayeredPrefillScheduler
+
+    hf_config = Lfm2Config(
+        architectures=["Lfm2ForCausalLM"],
+        num_hidden_layers=8,
+        full_attn_idxs=[1],
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        vocab_size=128,
+        max_position_embeddings=512,
+    )
+    hf_config.save_pretrained(tmp_path)
+    model = ModelConfig(model=str(tmp_path), max_model_len=256)
+    assert model.is_hybrid
+
+    config = VllmConfig(
+        model_config=model,
+        device_config=DeviceConfig(device="cpu"),
+        scheduler_config=SchedulerConfig(
+            max_model_len=256, is_encoder_decoder=False, num_layer_groups=2
+        ),
+    )
+    assert config.scheduler_config.get_scheduler_cls() is LayeredPrefillScheduler
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "feature,overrides",
+    [
+        ("speculative decoding", {"speculative_config": "SPEC"}),
+        (
+            "KV transfer",
+            {
+                "kv_transfer_config": {
+                    "kv_connector": "NixlConnector",
+                    "kv_role": "kv_both",
+                }
+            },
+        ),
+        (
+            "encoder transfer",
+            {
+                "ec_transfer_config": {
+                    "ec_connector": "ECExampleConnector",
+                    "ec_role": "ec_producer",
+                }
+            },
+        ),
+        ("data parallelism", {"parallel": {"data_parallel_size": 2}}),
+        (
+            "context parallelism",
+            {
+                "parallel": {
+                    "tensor_parallel_size": 2,
+                    "decode_context_parallel_size": 2,
+                }
+            },
+        ),
+        ("DBO", {"parallel": {"enable_dbo": True}}),
+        ("EPLB", {"parallel": {"enable_eplb": True}}),
+    ],
+)
+def test_layered_prefill_refuses_unsupported_features(feature, overrides):
+    """Each unsupported feature stays refused, so widening the gates cannot leak."""
+    from vllm.config.kv_transfer import KVTransferConfig
+    from vllm.config.speculative import SpeculativeConfig
+
+    kwargs = {}
+    parallel_kwargs = overrides.get("parallel", {})
+    for key, value in overrides.items():
+        if key == "parallel":
+            continue
+        if value == "SPEC":
+            # A draft-free n-gram speculator: the gate reads only that it is set.
+            kwargs[key] = SpeculativeConfig(
+                method="ngram", num_speculative_tokens=1, model=None
+            )
+        elif key == "kv_transfer_config":
+            kwargs[key] = KVTransferConfig(**value)
+        else:
+            from vllm.config.ec_transfer import ECTransferConfig
+
+            kwargs[key] = ECTransferConfig(**value)
+
+    model = ModelConfig(model="Qwen/Qwen3-0.6B", max_model_len=256)
+    with pytest.raises(ValueError, match=feature):
+        VllmConfig(
+            model_config=model,
+            device_config=DeviceConfig(device="cpu"),
+            parallel_config=ParallelConfig(pipeline_parallel_size=2, **parallel_kwargs),
+            scheduler_config=SchedulerConfig(
+                max_model_len=256, is_encoder_decoder=False, num_layer_groups=2
+            ),
+            **kwargs,
+        )
+
+
+@pytest.mark.cpu_test
+def test_layered_prefill_refuses_encoder_decoder_model():
+    """Encoder-decoder configs disable the layered chunked prefill accounting."""
+    model = ModelConfig(model="Qwen/Qwen3-0.6B", max_model_len=256)
+    object.__setattr__(model, "is_encoder_decoder", True)
+    with pytest.raises(ValueError, match="encoder-decoder"):
+        VllmConfig(
+            model_config=model,
+            device_config=DeviceConfig(device="cpu"),
+            scheduler_config=SchedulerConfig(
+                max_model_len=256, is_encoder_decoder=False, num_layer_groups=2
+            ),
+        )
+
+
 def test_layered_prefill_rejects_more_groups_than_local_layers():
     model = ModelConfig(model="Qwen/Qwen3-0.6B", max_model_len=256)
     with pytest.raises(ValueError, match="layer count on any PP rank"):

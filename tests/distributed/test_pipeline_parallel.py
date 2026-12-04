@@ -57,6 +57,9 @@ def _layered_captured_groups(worker):
         ("unsloth/gpt-oss-20b-BF16", 1, 2, False, False),
         ("Qwen/Qwen3-30B-A3B", 2, 1, True, False),
         ("Qwen/Qwen3-30B-A3B", 2, 2, True, False),
+        # One hybrid (linear-attention) representative: the mechanism is shared,
+        # so this covers the class rather than certifying a family.
+        ("Qwen/Qwen3.5-0.8B", 1, 2, False, False),
     ],
 )
 def test_layered_prefill_matches_full_depth(
