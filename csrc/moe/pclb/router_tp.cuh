@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-// PCLB (Predict-and-Correct MoE expert load balancing): device code of the
+// PCLB (Predict-and-Correct MoE expert load balancing): TP router device code.
 
 #pragma once
 
@@ -14,14 +14,7 @@ namespace vllm {
 namespace pclb {
 
 __device__ __forceinline__ int32_t wsum_i(int32_t v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   return __reduce_add_sync(0xffffffffu, v);
-#else
-  #pragma unroll
-  for (int off = 16; off > 0; off >>= 1)
-    v += __shfl_xor_sync(0xffffffffu, v, off);
-  return v;
-#endif
 }
 
 // At most this many CTAs, all co-resident: they spin on an in-kernel barrier.
@@ -29,8 +22,7 @@ constexpr uint32_t kTpRouteMaxGrid = 64;
 
 struct TpRouteParams {
   void* __restrict__ ids;  // [n_ids] int32_t or int64_t, rewritten in place
-  const int32_t* __restrict__ local_cur_all;  // [kNRep] replica residents of
-                                              // all ranks (this layer's
+  const int32_t* __restrict__ local_cur_all;  // [kNRep] layer replica residents
   int32_t* __restrict__ replica_table;  // [kNRep] (threshold << 10) | slot per
                                         // replica slot; 0 = no move
   int32_t* __restrict__ hist_scratch;   // [kE] zero on entry; reset by the last
@@ -79,7 +71,7 @@ __device__ __forceinline__ int32_t atom_add_acq_rel_gpu_s32(int32_t* ptr,
   return old;
 }
 
-// Routes one layer for tensor-parallel EP. Pass 1 counts the layer's ids; the
+// Routes one layer for tensor-parallel EP: count, water-fill, and rewrite ids.
 template <int kR, int kE, int kK, typename IndexT>
 __global__ void __launch_bounds__(kBlock, 1)
     pclb_route_tp_kernel(const TpRouteParams __grid_constant__ p) {
@@ -115,7 +107,7 @@ __global__ void __launch_bounds__(kBlock, 1)
   const int64_t hi_raw = lo + p.chunk_elems;
   const int64_t hi = hi_raw < p.n_ids ? hi_raw : p.n_ids;
 
-  auto to_home_pid = [](int32_t raw) __attribute__((always_inline))->int32_t {
+  auto to_home_pid = [](int32_t raw) __attribute__((always_inline)) -> int32_t {
     const uint32_t eu = static_cast<uint32_t>(raw);
     if (eu >= static_cast<uint32_t>(kE)) return raw;
     return static_cast<int32_t>((eu / static_cast<uint32_t>(kEH)) *
@@ -208,6 +200,7 @@ __global__ void __launch_bounds__(kBlock, 1)
   }
 
   // Pass 1: count the ids, keeping up to 3 int4 (int32) or 4 longlong2 (int64)
+  // vectors per thread in registers.
   int4 r4_0{0, 0, 0, 0}, r4_1{0, 0, 0, 0}, r4_2{0, 0, 0, 0};
   longlong2 r8_0{0, 0}, r8_1{0, 0}, r8_2{0, 0}, r8_3{0, 0};
   bool reg_cached = false;
@@ -421,7 +414,7 @@ __global__ void __launch_bounds__(kBlock, 1)
             (__ballot_sync(0xffffffffu, my_g >= 4096) == 0u) && (kR <= 16);
         const int max_it = p.iters < 8 ? p.iters : 8;
         if (can_pack) {
-          // Packed water-fill: (home:4, dest:4, g:12, x:12) per lane in one
+          // Packed water-fill: (home:4, dest:4, g:12, x:12) per lane.
           uint32_t my_pack = (my_ok && my_g > 0)
                                  ? (static_cast<uint32_t>(my_hi & 15) |
                                     (static_cast<uint32_t>(my_di & 15) << 4) |
@@ -616,8 +609,8 @@ __global__ void __launch_bounds__(kBlock, 1)
   }
   __syncthreads();
 
-  auto map_weyl = [&](int32_t raw, uint32_t pos) __attribute__((always_inline))
-                      ->int32_t {
+  auto map_weyl = [&](int32_t raw, uint32_t pos)
+                      __attribute__((always_inline)) -> int32_t {
     const uint32_t eu = static_cast<uint32_t>(raw);
     if (eu >= static_cast<uint32_t>(kE)) return raw;
     const uint32_t sp = static_cast<uint32_t>(sH2[1][eu]);
@@ -704,7 +697,7 @@ __global__ void __launch_bounds__(kBlock, 1)
   }
 }
 
-// Rewrites ids in place through phys_map, a kE-entry table of home slots;
+// Rewrites ids in place through phys_map (home slots), preserving padding ids.
 template <int kE, typename IndexT>
 __global__ void __launch_bounds__(kBlock)
     pclb_route_home_kernel(void* __restrict__ ids_void,
@@ -717,7 +710,7 @@ __global__ void __launch_bounds__(kBlock)
   }
   __syncthreads();
 
-  auto map_id = [&](int32_t raw) __attribute__((always_inline))->int32_t {
+  auto map_id = [&](int32_t raw) __attribute__((always_inline)) -> int32_t {
     const uint32_t eu = static_cast<uint32_t>(raw);
     return (eu < static_cast<uint32_t>(kE)) ? sMap[eu] : raw;
   };

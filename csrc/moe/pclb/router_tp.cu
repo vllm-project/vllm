@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-// PCLB per-layer routing ops for tensor-parallel EP, where every rank sees the
+// PCLB per-layer routing ops for tensor-parallel EP.
 
 #include <torch/csrc/stable/library.h>
 
@@ -27,7 +27,8 @@ constexpr int kTpNumExperts = 256;
 // The home route runs at most this many CTAs.
 constexpr int64_t kHomeRouteMaxGrid = 192;
 
-// Generation tag of the TP router's in-kernel barrier. The CTAs of a launch
+// Generation tag of the TP router's in-kernel barrier. Consecutive launches
+// need distinct tags; [1, 2^29 - 1] wraps while keeping published words > 0.
 int32_t next_sync_gen() {
   static std::atomic<uint32_t> counter{0u};
   const uint32_t raw = counter.fetch_add(1u, std::memory_order_relaxed);
@@ -100,7 +101,8 @@ void pclb_route_tp(torch::stable::Tensor& topk_ids,
     return;
   }
 
-  // About 1024 ids per CTA in chunks of a multiple of 4 ids. The CTA count is
+  // About 1024 ids per CTA in chunks of 4; capped at kTpRouteMaxGrid because
+  // all CTAs must be co-resident for the in-kernel barrier.
   const uint32_t grid = static_cast<uint32_t>(
       std::clamp<int64_t>((n_ids + 1023) / 1024, 1, kTpRouteMaxGrid));
   TpRouteParams params{};

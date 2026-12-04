@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-// PCLB (Predict-and-Correct MoE expert load balancing): constants and device
+// PCLB (Predict-and-Correct MoE expert load balancing): common helpers.
 
 #pragma once
 
@@ -18,7 +18,7 @@ namespace pclb {
 
 constexpr int kHdr = 16;
 
-// Indices of the int32 [8] counters of the planners; the other slots stay 0.
+// Indices of the int32 [8] counters of the planner; the other slots stay 0.
 enum : int {
   kStPlans = 0,
   kStKept = 1,
@@ -97,6 +97,8 @@ __device__ __forceinline__ int32_t floor_to_tile(int32_t a, int32_t block_m) {
 namespace device {
 
 // Waits until the preceding grid on the stream has completed and its memory
+// operations are visible; every thread reading that grid's output calls it
+// before the first such load.
 template <bool kUsePDL>
 __forceinline__ __device__ void PDLWaitPrimary() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -106,7 +108,9 @@ __forceinline__ __device__ void PDLWaitPrimary() {
 #endif
 }
 
-// Lets the next grid on the stream launch before this one exits. It carries no
+// Allows the next grid on the stream to launch before this grid exits.
+// Carries no memory ordering; the next grid's PDLWaitPrimary waits for the
+// whole grid to finish.
 template <bool kUsePDL>
 __forceinline__ __device__ void PDLTriggerSecondary() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -122,7 +126,7 @@ namespace host {
 
 using ScalarType = torch::headeronly::ScalarType;
 
-// Whether the planner and the data-parallel router are built for ep_size ranks
+// Whether the planner and data-parallel router support (ep_size, num_experts).
 inline bool is_supported_topology(int64_t ep_size, int64_t num_experts) {
   return ep_size == 8 && (num_experts == 256 || num_experts == 384);
 }
@@ -132,7 +136,7 @@ inline bool is_supported_slots_per_rank(int64_t slots_per_rank) {
   return slots_per_rank == 1 || slots_per_rank == 2;
 }
 
-// Calls fn.template operator()<kR, kE>() with kR = ep_size and
+// Dispatches fn.template operator()<kR, kE>() for supported (ep_size, E).
 template <class Fn>
 void dispatch_topology(int64_t ep_size, int64_t num_experts, const char* op,
                        Fn&& fn) {
@@ -146,7 +150,7 @@ void dispatch_topology(int64_t ep_size, int64_t num_experts, const char* op,
   }
 }
 
-// Calls fn.template operator()<kR, kE, kK>() with kR = ep_size,
+// Dispatches fn.template operator()<kR, kE, kK>() for supported (R, E, K).
 template <class Fn>
 void dispatch_topology_k(int64_t ep_size, int64_t num_experts,
                          int64_t slots_per_rank, const char* op, Fn&& fn) {
@@ -164,12 +168,14 @@ void dispatch_topology_k(int64_t ep_size, int64_t num_experts,
   }
 }
 
-// int32 words of the router workspace: split_exact [E], whose first K * R
+// Int32 length of the zero-initialized router workspace: split_exact [E]
+// (whose first K * R words also hold the TP replica table), hist_scratch [E],
+// barrier [4], blk_hist [32 * E], and blk_quota [32 * K * R] (sized for K = 2).
 inline int64_t router_workspace_numel(int64_t num_experts, int64_t ep_size) {
   return 34 * num_experts + 4 + 64 * ep_size;
 }
 
-// Checks that topk_ids is a contiguous int32 or int64 [num_tokens, top_k]
+// Checks that topk_ids is a contiguous int32/int64 [num_tokens, top_k] tensor.
 inline int32_t check_topk_ids(const torch::stable::Tensor& topk_ids,
                               const char* op) {
   const ScalarType dtype = topk_ids.scalar_type();
@@ -191,7 +197,7 @@ inline void check_buffer(const torch::stable::Tensor& t, const char* name,
                   " elements on cuda:", device);
 }
 
-// Checks that t is a contiguous dtype tensor of the given shape on
+// Checks that t is a contiguous dtype tensor of the given shape on device.
 inline void check_tensor(const torch::stable::Tensor& t, const char* name,
                          ScalarType dtype, std::initializer_list<int64_t> shape,
                          int32_t device) {
@@ -211,7 +217,8 @@ inline void check_tensor(const torch::stable::Tensor& t, const char* name,
   }
 }
 
-// Raises if stream is being captured. The balancing ops take per-launch host
+// Raises if stream is being captured: balancing ops take per-launch host
+// values (barrier generation or step epochs) that a replayed graph would reuse.
 inline void check_not_capturing(cudaStream_t stream, const char* op) {
   cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
   const cudaError_t err = cudaStreamIsCapturing(stream, &status);
@@ -220,7 +227,8 @@ inline void check_not_capturing(cudaStream_t stream, const char* op) {
                   " cannot be captured in a CUDA graph");
 }
 
-// Launches kernel on stream. With pdl, the launch may start before the
+// Launches kernel on stream; with pdl, launch may start before the preceding
+// kernel completes and the kernel calls device::PDLWaitPrimary before reading.
 template <class Kernel, class... Args>
 void launch(Kernel kernel, dim3 grid, dim3 block, cudaStream_t stream, bool pdl,
             Args... args) {

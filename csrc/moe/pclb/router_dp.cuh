@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-// PCLB (Predict-and-Correct MoE expert load balancing): device code of the
+// PCLB (Predict-and-Correct MoE expert load balancing): DP router device code.
 
 #pragma once
 
@@ -61,8 +61,6 @@ struct ExactRouteParams {
   uint32_t num_local;
   uint32_t n_rep;
   FastDivU32 home_div;
-  // Optional [1], null in every caller: 0 = route by quota, 1 = already
-  const int32_t* __restrict__ route_mode = nullptr;
 };
 
 template <typename IndexT, bool kUsePDL>
@@ -80,76 +78,6 @@ __global__ void __launch_bounds__(kBlock)
   const int lane = tid & 31;
 
   device::PDLWaitPrimary<kUsePDL>();
-
-  const int32_t rmode = (p.route_mode != nullptr) ? __ldg(p.route_mode) : 0;
-  if (rmode == 1)
-    return;  // Zero-replica layer: the ids are already routed home.
-
-  if (rmode == 2) {
-    // Replicas exist but no token moves: route home.
-    const int64_t lo = static_cast<int64_t>(bid) * p.chunk_elems;
-    const int64_t hi_raw = lo + p.chunk_elems;
-    const int64_t hi = hi_raw < p.n_ids ? hi_raw : p.n_ids;
-    if (lo >= hi) return;
-    const uint32_t n_log = p.num_logical;
-    const uint32_t n_loc = p.num_local;
-    const FastDivU32 hd = p.home_div;
-    auto map_home = [&](int32_t raw) __attribute__((always_inline))->int32_t {
-      const uint32_t eu = static_cast<uint32_t>(raw);
-      if (eu >= n_log) return raw;
-      uint32_t rem;
-      const uint32_t r = fast_divmod_u32(eu, hd, rem);
-      return static_cast<int32_t>(r * n_loc + rem);
-    };
-    if constexpr (sizeof(IndexT) == 4) {
-      auto* ids = static_cast<int32_t*>(p.ids);
-      const bool aligned4 = ((reinterpret_cast<uintptr_t>(ids) & 15u) == 0u) &&
-                            ((lo & 3LL) == 0LL);
-      if (aligned4) {
-        const int64_t lo4 = lo >> 2;
-        const int64_t hi4 = hi >> 2;
-        auto* ids4 = reinterpret_cast<int4*>(ids);
-        for (int64_t i = lo4 + tid; i < hi4; i += kBlock) {
-          int4 v = ids4[i];
-          v.x = map_home(v.x);
-          v.y = map_home(v.y);
-          v.z = map_home(v.z);
-          v.w = map_home(v.w);
-          ids4[i] = v;
-        }
-        const int64_t tail0 = hi4 << 2;
-        for (int64_t i = tail0 + tid; i < hi; i += kBlock)
-          ids[i] = map_home(ids[i]);
-      } else {
-        for (int64_t i = lo + tid; i < hi; i += kBlock)
-          ids[i] = map_home(ids[i]);
-      }
-    } else {
-      auto* ids = static_cast<int64_t*>(p.ids);
-      const bool aligned2 = ((reinterpret_cast<uintptr_t>(ids) & 15u) == 0u) &&
-                            ((lo & 1LL) == 0LL);
-      if (aligned2) {
-        const int64_t lo2 = lo >> 1;
-        const int64_t hi2 = hi >> 1;
-        auto* ids2 = reinterpret_cast<longlong2*>(ids);
-        for (int64_t i = lo2 + tid; i < hi2; i += kBlock) {
-          longlong2 v = ids2[i];
-          v.x = static_cast<int64_t>(map_home(static_cast<int32_t>(v.x)));
-          v.y = static_cast<int64_t>(map_home(static_cast<int32_t>(v.y)));
-          ids2[i] = v;
-        }
-        const int64_t tail0 = hi2 << 1;
-        for (int64_t i = tail0 + tid; i < hi; i += kBlock) {
-          ids[i] = static_cast<int64_t>(map_home(static_cast<int32_t>(ids[i])));
-        }
-      } else {
-        for (int64_t i = lo + tid; i < hi; i += kBlock) {
-          ids[i] = static_cast<int64_t>(map_home(static_cast<int32_t>(ids[i])));
-        }
-      }
-    }
-    return;
-  }
 
   for (uint32_t e = static_cast<uint32_t>(tid); e < p.num_logical;
        e += kBlock) {
@@ -183,7 +111,7 @@ __global__ void __launch_bounds__(kBlock)
   const uint32_t n_loc = p.num_local;
   const FastDivU32 hd = p.home_div;
 
-  auto map_fast = [&](int32_t raw) __attribute__((always_inline))->int32_t {
+  auto map_fast = [&](int32_t raw) __attribute__((always_inline)) -> int32_t {
     const uint32_t eu = static_cast<uint32_t>(raw);
     if (eu >= n_log) return raw;
     uint32_t rem;
@@ -196,7 +124,7 @@ __global__ void __launch_bounds__(kBlock)
   };
 
   if (bnd_mask == 0u) {
-    // No quota boundary in this CTA: vectorized rewrite without barriers or
+    // No quota boundary in this CTA: vectorized rewrite without barriers.
     if constexpr (sizeof(IndexT) == 4) {
       auto* ids = static_cast<int32_t*>(p.ids);
       const bool aligned4 = ((reinterpret_cast<uintptr_t>(ids) & 15u) == 0u) &&
@@ -249,7 +177,7 @@ __global__ void __launch_bounds__(kBlock)
     return;
   }
 
-  // A quota boundary falls in this CTA: scan tiles in thread order so that
+  // Quota boundary in this CTA: scan tiles in thread order to hit exact quotas.
   auto* ids = static_cast<IndexT*>(p.ids);
   uint32_t live_bnd = bnd_mask;
   int tile_p = 0;
@@ -454,7 +382,7 @@ __global__ void __launch_bounds__(kBlock)
   __syncthreads();
   if (!sLast) return;
 
-  // Last CTA: publish this rank's histogram on its board, gather the peers'
+  // Last CTA: publish histogram, gather peer boards, and solve exact quotas.
   alignas(16) __shared__ int32_t sPeerH[kR][kE];
   __shared__ int32_t sGlobH[kE];
   __shared__ int32_t sPrefBefore[kE];
@@ -495,7 +423,7 @@ __global__ void __launch_bounds__(kBlock)
     st_rel_sys(own_b + off_dp_ep + p.layer, p.board_epoch);
   }
 
-  // Wait for every peer's histogram. A peer stamps its epoch only after its
+  // Wait for every peer's histogram epoch before gathering peer boards.
   if (warp < kR) {
     const auto* pb = reinterpret_cast<const int32_t*>(p.boards[warp]);
     if (lane == 0) {
@@ -521,7 +449,7 @@ __global__ void __launch_bounds__(kBlock)
   __syncthreads();
 
   if (!sAllOk) {
-    // Peer timeout: route home (split_exact is already zero). Zero the
+    // Peer timeout: route home (split_exact is zero) and clear counts/quotas.
     for (int e = tid; e < kE; e += kBlock) {
       const int home_slot = (e / kEH) * kLP + (e % kEH);
       p.cnt_out[home_slot] = 0;
@@ -607,7 +535,7 @@ __global__ void __launch_bounds__(kBlock)
         }
       }
     }
-    // Sweep until no quota moves by half a block or more: the quotas are
+    // Sweep until no quota moves by half a block or more.
     const int64_t stop_tol = (p.block_m > 1) ? (p.block_m >> 1) : 1;
     for (int it = 0; it < p.iters && nv > 0; ++it) {
       int64_t max_abs_dl = 0;

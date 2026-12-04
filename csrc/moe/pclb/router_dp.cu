@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-// PCLB per-layer routing op for data-parallel EP, where every rank routes its
+// PCLB per-layer routing op for data-parallel EP.
 
 #include <torch/csrc/stable/library.h>
 
@@ -15,17 +15,12 @@ namespace {
 
 using host::ScalarType;
 
-// Water-fill sweeps of the data-parallel quota step. Each sweep moves every
+// Water-fill sweeps of the data-parallel quota step.
 constexpr int32_t kWaterFillIters = 4;
 
-// Divisor parameter of fast_divmod_u32 for division by d.
+// Divisor parameter of fast_divmod_u32 for division by d (d >= 2).
 inline FastDivU32 make_fast_div(uint32_t d) {
-  FastDivU32 fd{d > 0u ? d : 1u, 0u, 0u, 0xFFFFFFFFu};
-  if (fd.d == 1u) {
-    fd.shift = 0u;
-    fd.mask = 0u;
-    return fd;
-  }
+  FastDivU32 fd{d, 0u, 0u, 0xFFFFFFFFu};
   if ((fd.d & (fd.d - 1u)) == 0u) {
     uint32_t s = 0u;
     while ((1u << s) < fd.d) ++s;
@@ -81,7 +76,8 @@ void pclb_route_dp(torch::stable::Tensor& topk_ids,
   const int64_t num_tokens = topk_ids.size(0);
   const int64_t top_k = topk_ids.size(1);
   const int64_t n_ids = num_tokens * top_k;
-  // About 1024 ids per CTA in chunks of a multiple of 4 ids. An empty batch
+  // About 1024 ids per CTA in chunks of 4; an empty batch still launches 1 CTA
+  // so peers waiting on this rank's histogram epoch stamp never time out.
   const uint32_t grid = n_ids > 0
                             ? static_cast<uint32_t>(std::clamp<int64_t>(
                                   (n_ids + 1023) / 1024, 1, kDpRouteMaxGrid))
@@ -131,7 +127,8 @@ void pclb_route_dp(torch::stable::Tensor& topk_ids,
         };
         VLLM_STABLE_DISPATCH_IDX_TYPES(
             topk_ids.scalar_type(), "pclb_route_dp", [&] {
-              // The quota kernel runs without programmatic dependent launch:
+              // The quota kernel runs with pdl=false (it does not wait on the
+              // prior kernel writing topk_ids); exact route waits via PDL.
               host::launch(
                   pclb_assign_dp_quotas_kernel<kR, kE, kK, idx_t, true>,
                   dim3(grid), dim3(kBlock), stream,
