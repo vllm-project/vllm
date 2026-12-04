@@ -17,6 +17,7 @@ use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::structured_outputs::{
     StructuredOutputConstraint, StructuredOutputsParams,
 };
+use vllm_llm::PromptCacheUsage;
 use vllm_text::{
     DecodedLogprobs, DecodedPromptLogprobs, FinishReason, Finished, Prompt, PromptTruncation,
     PromptTruncationLimit, SamplingParams, TextDecodeOptions, TextRequest, TruncationSide,
@@ -359,6 +360,7 @@ pub(super) fn structured_output_to_proto(params: &StructuredOutputsParams) -> pb
 pub fn to_prompt_info(
     prompt_token_ids: &[u32],
     prompt_logprobs: Option<&DecodedPromptLogprobs>,
+    cache_usage: PromptCacheUsage,
     opts: &ResponseOpts,
 ) -> pb::PromptInfo {
     let token_ids = if opts.prompt_token_ids {
@@ -378,6 +380,8 @@ pub fn to_prompt_info(
         logprobs,
         ranks,
         candidate_tokens,
+        num_cached_tokens: Some(cache_usage.cached_token_count as u32),
+        num_cache_creation_tokens: Some(cache_usage.cache_creation_token_count as u32),
     }
 }
 
