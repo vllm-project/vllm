@@ -519,6 +519,9 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     Currently, the ROCm version of vLLM supports Mistral and Mixtral only for context lengths up to 4096.
 
 !!! note
+    On AMD Instinct gfx950, Ergo uses the rank-local FlyDSL expert kernel when available for compatible calls with up to 1,024 input rows per rank. The kernel quantizes BF16 inputs to MXFP8 and fuses per-expert output RMSNorm with the expert computation. Other calls use the staged AITER experts.
+
+!!! note
     Nemotron Labs Diffusion runs masked block diffusion by default. `--diffusion-config` sets `canvas_length` (default: the checkpoint's `block_size`) and `model_options` such as `selection_policy` and `confidence_threshold`; request temperatures are applied as usual. Pass `--hf-overrides '{"ar_mode": true}'` (or select `NemotronLabsDiffusionForCausalLM`) for ordinary autoregressive generation with the same checkpoint.
 
 !!! note
