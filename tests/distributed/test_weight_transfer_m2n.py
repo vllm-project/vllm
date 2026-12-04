@@ -1681,9 +1681,10 @@ class _PlanModel(torch.nn.Module):
     """Fused writes, casts, a column shard, a non-square transpose, two-target
     copies and a value fallback."""
 
-    def __init__(self, workers, rank, device, all_direct=False):
+    def __init__(self, workers, rank, device, all_direct=False, fallbacks=()):
         super().__init__()
         self.workers, self.rank = workers, rank
+        self.fallbacks = {"fallback", *fallbacks}
         self.fused = torch.nn.Parameter(
             torch.zeros(16 // workers, 4, device=device), requires_grad=False
         )
@@ -1724,11 +1725,9 @@ class _PlanModel(torch.nn.Module):
                 self.get_parameter("mirror_b").copy_(tensor.t())
                 loaded.update(("mirror_a", "mirror_b"))
             else:
-                value = (
-                    tensor.t()
-                    if name == "transposed"
-                    else (tensor + 1 if name == "fallback" else tensor)
-                )
+                value = tensor.t() if name == "transposed" else tensor
+                if name in self.fallbacks:
+                    value = value + 1
                 getattr(self, name).copy_(value)
                 loaded.add(name)
         return loaded
@@ -1753,7 +1752,8 @@ class _PlanSource(WeightSource):
                 name,
                 value.dtype,
                 tuple(value.shape),
-                owners=(index % self.trainers,)
+                # Pipeline stages: contiguous halves of the manifest.
+                owners=(index * self.trainers // len(weights),)
                 if self.partitioned
                 else tuple(range(self.trainers)),
                 mesh_shape=(1, 1)
@@ -1763,9 +1763,8 @@ class _PlanSource(WeightSource):
                 if index % 2 and value.ndim == 2
                 else (Shard(0), Replicate()),
             )
-            for index, (name, value) in enumerate(
-                _plan_weights(0, self.device, self.all_direct).items()
-            )
+            for weights in [_plan_weights(0, self.device, self.all_direct)]
+            for index, (name, value) in enumerate(weights.items())
         ]
 
     def iter_local(self):
@@ -1834,7 +1833,9 @@ def _plan_worker(master_port, trainers, workers, rank, all_direct, partitioned):
         model_config=ModelConfig(model="facebook/opt-125m", dtype="float16"),
         parallel_config=ParallelConfig(tensor_parallel_size=workers, rank=rank),
     )
-    model = _PlanModel(workers, rank, device, all_direct)
+    # Workers differ in their fallbacks; worker 1's is stage 0's last parameter.
+    fallbacks = ({"cast"} if rank == 0 else {"transposed"}) if partitioned else ()
+    model = _PlanModel(workers, rank, device, all_direct, fallbacks)
     _record_model(model, _plan_weights(0, device, all_direct).items())
     value = torch.arange(4, device=device, dtype=torch.float32).view(4, 1)
     stream = torch.cuda.Stream()
@@ -1881,7 +1882,7 @@ def _plan_worker(master_port, trainers, workers, rank, all_direct, partitioned):
             engine.start_weight_update()
             engine.update_weights({"names": names})
             engine.finish_weight_update()
-            reference = _PlanModel(workers, rank, device, all_direct)
+            reference = _PlanModel(workers, rank, device, all_direct, fallbacks)
             reference.load_weights(_plan_weights(version, device, all_direct).items())
             for got, expected in zip(model.parameters(), reference.parameters()):
                 assert torch.equal(got, expected)
@@ -1903,7 +1904,9 @@ def _plan_worker(master_port, trainers, workers, rank, all_direct, partitioned):
     )
     if not all_direct:
         assert kinds["column"] == "direct"
-        assert kinds["transposed"] == "staged"
+        assert kinds["transposed"] == (
+            "fallback" if "transposed" in fallbacks else "staged"
+        )
     assert len(set(observed)) == 4
     return observed
 
