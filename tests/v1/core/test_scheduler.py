@@ -6,6 +6,7 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import msgspec
 import numpy as np
 import pytest
 import torch
@@ -86,6 +87,8 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
+from vllm.v1.kv_hints.dispatch import KvHintResult
+from vllm.v1.kv_hints.fields import ApplyAt, Location
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.metrics.iteration_workload import (
     QueuedWorkload,
@@ -772,19 +775,20 @@ def test_finish_request():
         scheduler.aux_output_connector.request_finished.assert_called_with(request)
 
 
-def _set_priority(action_id: str, apply_at: str, blocks: dict) -> KvHintAction:
-    return KvHintAction(
-        action_id,
-        "vllm.set_priority",
-        "1.0",
-        {
-            "apply_at": apply_at,
-            "blocks": blocks,
-            "location": "GPU",
-            "ttl_unit": "sec",
-            "ttl_value": 600,
-        },
-    )
+class _NamedHint(msgspec.Struct, frozen=True):  # type: ignore[call-arg]
+    apply_at: ApplyAt
+    name: str
+
+
+class _RecordingExecutor:
+    locations: frozenset[Location] = frozenset({"GPU"})
+
+    def __init__(self) -> None:
+        self.applied: list[str] = []
+
+    def apply(self, hints, request) -> list[KvHintResult]:
+        self.applied += [hint.name for hint in hints]
+        return [KvHintResult("applied")] * len(hints)
 
 
 @pytest.mark.parametrize(
@@ -795,25 +799,12 @@ def _set_priority(action_id: str, apply_at: str, blocks: dict) -> KvHintAction:
         (RequestStatus.FINISHED_ABORTED, False),
     ],
 )
-def test_set_priority_hooks_follow_apply_at(final_status, runs, monkeypatch):
+def test_kv_hint_hooks_follow_apply_at(final_status, runs):
     """An admission hint runs in add_request. A completion hint runs only on a
     stop or length-capped finish, and every finish releases it."""
     scheduler = create_scheduler(enable_prefix_caching=True, num_blocks=5)
-    dispatcher = scheduler.kv_hint_dispatcher
-    finish = dispatcher.finish
-    statuses: dict[str, list[tuple[str, str]]] = {"dispatch": [], "finish": []}
-
-    def record(hook_name, hook):
-        def recorded(*args, **kwargs):
-            results = hook(*args, **kwargs)
-            statuses[hook_name] += [(a.action_id, r.status) for a, r in results]
-            return results
-
-        return recorded
-
-    monkeypatch.setattr(dispatcher, "dispatch", record("dispatch", dispatcher.dispatch))
-    monkeypatch.setattr(dispatcher, "finish", record("finish", finish))
-
+    executor = _RecordingExecutor()
+    scheduler.kv_hint_dispatcher.register("vllm.test_hint", "1.0", _NamedHint, executor)
     length_capped = final_status == RequestStatus.FINISHED_LENGTH_CAPPED
     (request,) = create_requests(
         num_requests=1,
@@ -825,25 +816,18 @@ def test_set_priority_hooks_follow_apply_at(final_status, runs, monkeypatch):
         protocol_version="0.1",
         message_id="router/message",
         actions=[
-            _set_priority(
-                "other-session",
-                "admission",
-                {"type": "block_hashes", "block_hashes": [7]},
-            ),
-            _set_priority(
-                "system-prompt",
-                "completion",
-                {"type": "token_range", "start": 0, "end": 16},
-            ),
+            KvHintAction(
+                f"at-{apply_at}",
+                "vllm.test_hint",
+                "1.0",
+                {"apply_at": apply_at, "name": apply_at},
+            )
+            for apply_at in ("admission", "completion")
         ],
     )
     scheduler.add_request(request)
 
-    # The placeholder G1 executor reports each hint it runs as unsupported.
-    assert statuses["dispatch"] == [
-        ("other-session", "unsupported"),
-        ("system-prompt", "deferred"),
-    ]
+    assert executor.applied == ["admission"]
 
     scheduled = scheduler.schedule()
     if final_status == RequestStatus.FINISHED_ABORTED:
@@ -854,9 +838,9 @@ def test_set_priority_hooks_follow_apply_at(final_status, runs, monkeypatch):
     )
 
     assert request.status == final_status
-    assert statuses["finish"] == ([("system-prompt", "unsupported")] if runs else [])
+    assert executor.applied == (["admission", "completion"] if runs else ["admission"])
     # The finish released the completion hint, so it cannot run again.
-    assert finish(request, successful=True) == []
+    assert scheduler.kv_hint_dispatcher.finish(request, successful=True) == []
 
 
 def test_get_num_unfinished_requests():

@@ -76,10 +76,6 @@ class _Hint:
     payload: Any
 
 
-def _has_apply_at_field(payload_type: type) -> bool:
-    return "apply_at" in getattr(payload_type, "__struct_fields__", ())
-
-
 class KvHintDispatcher:
     """Decode native actions at admission and run them at their hook."""
 
@@ -100,7 +96,8 @@ class KvHintDispatcher:
         its hook per hint; any other type passes one fixed `apply_at` here."""
         if not action_type.startswith("vllm."):
             raise ValueError(f"Native KV hint types start with 'vllm.': {action_type}")
-        if _has_apply_at_field(payload_type) == (apply_at is not None):
+        has_field = "apply_at" in getattr(payload_type, "__struct_fields__", ())
+        if has_field == (apply_at is not None):
             raise ValueError(
                 "Set apply_at either as a payload field or at registration, "
                 f"not both or neither: {action_type}"
