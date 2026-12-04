@@ -28,9 +28,10 @@ def local_chat_model(tmp_path):
         "<think>": THINK_START_ID,
         "</think>": THINK_END_ID,
     }
-    LlamaConfig(max_position_embeddings=32, vocab_size=len(vocab)).save_pretrained(
-        tmp_path
-    )
+    LlamaConfig(
+        max_position_embeddings=1024,
+        vocab_size=len(vocab),
+    ).save_pretrained(tmp_path)
     backend = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
     backend.add_special_tokens(["<think>", "</think>"])
     tokenizer = TokenizersBackend(
@@ -124,8 +125,7 @@ def test_responses_render_preserves_explicit_custom_values(
 
 def test_responses_render_deepseek_v4_distinguishes_null_from_omitted(local_chat_model):
     with RemoteLaunchRenderServer(
-        local_chat_model,
-        ["--tokenizer-mode", "deepseek_v4", "--max-model-len", "1024"],
+        local_chat_model, ["--tokenizer-mode", "deepseek_v4"]
     ) as server:
         url = server.url_for("v1/responses/render")
         for kwargs, expected in (
