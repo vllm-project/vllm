@@ -205,6 +205,92 @@ def test_reload_weights_tracks_and_clears_incomplete_state():
     assert not worker.has_incomplete_weight_update()
 
 
+def test_reload_draft_weights_uses_draft_load_config_when_target_dummy(tmp_path):
+    """When target uses load_format='dummy' and draft uses draft_load_config
+    (e.g. load_format='auto'), reload_draft_weights must pass draft_load_config
+    so _get_reload_loader reuses the draft's DefaultModelLoader instead of
+    instantiating DummyModelLoader."""
+    import json
+    from contextlib import nullcontext
+
+    from vllm.config import (
+        LoadConfig,
+        ModelConfig,
+        ParallelConfig,
+        SpeculativeConfig,
+        VllmConfig,
+    )
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    hf_cfg = {
+        "architectures": ["Qwen2ForCausalLM"],
+        "model_type": "qwen2",
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "num_hidden_layers": 2,
+        "vocab_size": 256,
+        "max_position_embeddings": 256,
+    }
+    target_dir = tmp_path / "target"
+    draft_dir = tmp_path / "draft"
+    target_dir.mkdir()
+    draft_dir.mkdir()
+    (target_dir / "config.json").write_text(json.dumps(hf_cfg))
+    (draft_dir / "config.json").write_text(json.dumps(hf_cfg))
+
+    target_model_cfg = ModelConfig(model=str(target_dir), skip_tokenizer_init=True)
+    draft_model_cfg = ModelConfig(model=str(draft_dir), skip_tokenizer_init=True)
+    draft_load_cfg = LoadConfig(load_format="auto")
+    parallel_cfg = ParallelConfig()
+    spec_cfg = SpeculativeConfig(
+        model=str(draft_dir),
+        num_speculative_tokens=1,
+        draft_load_config=draft_load_cfg,
+        target_model_config=target_model_cfg,
+        target_parallel_config=parallel_cfg,
+    )
+    spec_cfg.draft_model_config = draft_model_cfg
+    target_vllm_cfg = VllmConfig(
+        model_config=target_model_cfg,
+        load_config=LoadConfig(load_format="dummy"),
+        parallel_config=parallel_cfg,
+        speculative_config=spec_cfg,
+    )
+
+    draft_model = nn.Module()
+    runner = object.__new__(GPUModelRunner)
+    runner.vllm_config = target_vllm_cfg
+    runner.speculative_config = spec_cfg
+    runner.get_draft_model = lambda: draft_model  # type: ignore[method-assign]
+    runner.draft_context = nullcontext  # type: ignore[method-assign]
+
+    captured_load_configs: list[LoadConfig] = []
+
+    def _capture_reload(
+        vllm_cfg,
+        model,
+        weights_iterator,
+        weights_path,
+        is_checkpoint_format,
+        model_config=None,
+    ):
+        captured_load_configs.append(vllm_cfg.load_config)
+
+    import vllm.v1.worker.gpu.model_runner as mr_mod
+
+    orig_reload = mr_mod.reload_weights
+    mr_mod.reload_weights = _capture_reload
+    try:
+        runner.reload_draft_weights()
+    finally:
+        mr_mod.reload_weights = orig_reload
+
+    assert captured_load_configs == [draft_load_cfg]
+    assert captured_load_configs[0].load_format == "auto"
+
+
 @pytest.mark.parametrize(
     "enabled,active", [(True, False), (True, True), (False, False)]
 )

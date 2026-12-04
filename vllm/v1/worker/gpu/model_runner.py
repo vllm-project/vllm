@@ -41,6 +41,7 @@ from vllm.compilation.wrapper import (
     remove_bytecode_hooks,
 )
 from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import replace as replace_config
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
@@ -703,9 +704,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 else self.vllm_config
             )
         if isinstance(draft_vllm_config, VllmConfig):
-            draft_load_config = get_draft_load_config(draft_vllm_config)
+            draft_load_config = get_draft_load_config(self.vllm_config)
             if draft_load_config is not draft_vllm_config.load_config:
-                draft_vllm_config = replace(
+                draft_vllm_config = replace_config(
                     draft_vllm_config, load_config=draft_load_config
                 )
 
