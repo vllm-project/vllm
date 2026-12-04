@@ -41,10 +41,11 @@ else()
   # FP8 x FP4 Mega MoE kernel (vllm-project/DeepGEMM#44) and the MegaMoE
   # combine-readiness fix under CUDA graph replay (vllm-project/DeepGEMM#59),
   # plus the SM90 paged-MQA metadata kernel compiled once for every batch size
-  # (vllm-project/DeepGEMM#63) and the SM90 mHC prenorm GEMM WGMMA register
-  # reuse fix (vllm-project/DeepGEMM#64).
+  # (vllm-project/DeepGEMM#63), the SM90 mHC prenorm GEMM WGMMA register
+  # reuse fix (vllm-project/DeepGEMM#64), and the SM90 FP8 Mega MoE kernel
+  # with 128x128 block scales (vllm-project/DeepGEMM#57).
   # Targets the PyTorch 2.11 stable ABI (requires PyTorch 2.14+ headers at build time) and CPython 3.10 limited API.
-  set(_DEEPGEMM_UPSTREAM_TAG "e84cd4fb47361bd2cc4e296d1e1871126f030dab")
+  set(_DEEPGEMM_UPSTREAM_TAG "44cba7d28066182852005c59052f035ebc18e211")
 
   set(_deepgemm_fc_root "${FETCHCONTENT_BASE_DIR}")
   if(NOT _deepgemm_fc_root)
@@ -75,28 +76,13 @@ endif()
 # DeepGEMM requires CUDA 12.3+ for SM90, 12.9+ for SM100 (official upstream),
 # and 12.8+ for SM120 / SM12x. CUDA 13+ can use the family-specific SM12x
 # arch; CUDA 12.x builds the arch-specific SM120/SM121 variants.
-set(DEEPGEMM_SUPPORT_ARCHS)
-if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.3)
-  list(APPEND DEEPGEMM_SUPPORT_ARCHS "9.0a")
-endif()
-if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8)
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.9)
-    list(APPEND DEEPGEMM_SUPPORT_ARCHS "10.0f")
-    if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.4)
-      list(APPEND DEEPGEMM_SUPPORT_ARCHS "10.7f")
-    endif()
-  else()
-    list(APPEND DEEPGEMM_SUPPORT_ARCHS "10.0a")
-  endif()
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
-    list(APPEND DEEPGEMM_SUPPORT_ARCHS "12.0f")
-  else()
-    list(APPEND DEEPGEMM_SUPPORT_ARCHS "12.0a" "12.1a")
-  endif()
-endif()
-
-cuda_archs_loose_intersection(DEEPGEMM_ARCHS
-  "${DEEPGEMM_SUPPORT_ARCHS}" "${CUDA_ARCHS}")
+cuda_archs_for_compiler(DEEPGEMM_ARCHS "${CUDA_ARCHS}"
+  12.3: 9.0a
+  12.8: 10.0a 12.0a 12.1a
+  12.9: 10.0f # overrides 10.0a
+  13.0: 12.0f # overrides 12.0a 12.1a
+  13.4: 10.7f
+)
 
 if(DEEPGEMM_ARCHS)
   message(STATUS "DeepGEMM CUDA architectures: ${DEEPGEMM_ARCHS}")
