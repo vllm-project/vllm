@@ -3,7 +3,7 @@
 import itertools
 import time
 from collections import defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import replace
 from math import lcm
 from typing import Any
@@ -262,6 +262,10 @@ class Scheduler(SchedulerInterface):
         # With either async-load limit, keep requests that may load KV async
         # separate so throttling their loads doesn't block local requests.
         self.async_kv_waiting = create_request_queue(self.policy, tally)
+        # Waiting requests whose async external KV promotion completed; kept
+        # separate so they drain ahead of equal/lower-priority unpromoted
+        # requests under both FCFS and PRIORITY policies.
+        self.promoted_waiting = create_request_queue(self.policy, tally)
         # Waiting requests that are deferred, i.e. were skipped by the scheduling
         # scan or enqueued in a blocked status.
         self.deferred_waiting: set[Request] = set()
@@ -1067,10 +1071,17 @@ class Scheduler(SchedulerInterface):
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
             if self.cache_aware_window and not defer_prefills:
                 self._reorder_waiting_by_cached_prefix()
+            if self.connector is not None:
+                promoted_req_ids = self.connector.pop_newly_promoted_req_ids()
+                if promoted_req_ids and isinstance(
+                    promoted_req_ids, (set, list, tuple)
+                ):
+                    self._promote_waiting_requests(promoted_req_ids)
 
             step_skipped_waiting: deque[Request] = deque()
             step_skipped_kv_holding: deque[Request] = deque()
             step_skipped_async_kv: deque[Request] = deque()
+            step_skipped_promoted: deque[Request] = deque()
             # Async loads started this step: newer than any block-holder.
             step_started_kv_loads: list[Request] = []
 
@@ -1082,6 +1093,8 @@ class Scheduler(SchedulerInterface):
                     step_started_kv_loads.append(request_to_skip)
                 elif holds_blocks:
                     step_skipped_kv_holding.appendleft(request_to_skip)
+                elif from_queue is self.promoted_waiting:
+                    step_skipped_promoted.appendleft(request_to_skip)
                 elif from_queue is self.async_kv_waiting:
                     step_skipped_async_kv.appendleft(request_to_skip)
                 else:
@@ -1091,8 +1104,9 @@ class Scheduler(SchedulerInterface):
             max_async_kv_loads = (
                 self.scheduler_config.max_async_kv_loads_per_step or float("inf")
             )
-            # Cleared once self.async_kv_waiting's head can't start a load.
+            # Cleared once the corresponding queue's head can't start a load.
             take_async_kv = True
+            take_promoted = True
             while True:
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
@@ -1105,11 +1119,21 @@ class Scheduler(SchedulerInterface):
                     # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
                     request_queue = self.kv_holding_waiting
                     if not request_queue and self._pause_state == PauseState.UNPAUSED:
-                        request_queue = self._next_waiting_queue(take_async_kv)
+                        request_queue = self._next_waiting_queue(
+                            take_async_kv, take_promoted
+                        )
+                elif (
+                    take_promoted
+                    and self._pause_state == PauseState.UNPAUSED
+                    and self.promoted_waiting
+                ):
+                    # No running slot or token budget left: kick off promoted
+                    # CPU->GPU async KV loads first without waiting for budget.
+                    request_queue = self.promoted_waiting
                 elif (
                     take_async_kv
-                    and self.scheduler_config.max_num_inflight_kv_loads
                     and self._pause_state == PauseState.UNPAUSED
+                    and self.scheduler_config.max_num_inflight_kv_loads
                 ):
                     # No running slot or token budget left: start async KV loads
                     # only, which take neither until their KV has arrived.
@@ -1335,6 +1359,16 @@ class Scheduler(SchedulerInterface):
                 num_replay_tokens = 0
 
                 if (
+                    loads_only
+                    and not load_kv_async
+                    and request_queue is self.promoted_waiting
+                    and num_external_computed_tokens == 0
+                ):
+                    self.promoted_waiting.pop_request()
+                    self._enqueue_waiting_request(request)
+                    continue
+
+                if (
                     load_kv_async
                     and (
                         num_async_kv_loads >= max_async_kv_loads
@@ -1343,10 +1377,13 @@ class Scheduler(SchedulerInterface):
                 ) or (loads_only and not load_kv_async):
                     # Past an async KV load limit, or needs a running slot while none
                     # is free. It waits at the head of its queue; others may admit.
-                    if request_queue is not self.async_kv_waiting:
-                        break
-                    take_async_kv = False
-                    continue
+                    if request_queue is self.promoted_waiting:
+                        take_promoted = False
+                        continue
+                    if request_queue is self.async_kv_waiting:
+                        take_async_kv = False
+                        continue
+                    break
 
                 if load_kv_async:
                     # KVTransfer: loading remote KV, do not allocate for new work.
@@ -1689,6 +1726,8 @@ class Scheduler(SchedulerInterface):
                 self.waiting.prepend_requests(step_skipped_waiting)
             if step_skipped_async_kv:
                 self.async_kv_waiting.prepend_requests(step_skipped_async_kv)
+            if step_skipped_promoted:
+                self.promoted_waiting.prepend_requests(step_skipped_promoted)
 
             # DP prefill balancing: on a step that admitted prefills (release),
             # record whether it was capacity-bound.
@@ -2743,6 +2782,7 @@ class Scheduler(SchedulerInterface):
             self.waiting.remove_requests(stopped_preempted_reqs)
             self.kv_holding_waiting.remove_requests(stopped_preempted_reqs)
             self.async_kv_waiting.remove_requests(stopped_preempted_reqs)
+            self.promoted_waiting.remove_requests(stopped_preempted_reqs)
             self.deferred_waiting.difference_update(stopped_preempted_reqs)
         for request in continuing_reqs:
             self._enqueue_waiting_request(request)
@@ -2995,17 +3035,75 @@ class Scheduler(SchedulerInterface):
         for request in reversed(reordered):
             self.waiting.prepend_request(request)
 
-    def _next_waiting_queue(self, take_async_kv: bool) -> RequestQueue:
-        """self.waiting or self.async_kv_waiting, whichever head goes first."""
-        async_kv = self.async_kv_waiting
-        if not take_async_kv or not async_kv:
-            return self.waiting
-        if not self.waiting:
-            return async_kv
-        async_head, head = async_kv.peek_request(), self.waiting.peek_request()
-        if self.policy == SchedulingPolicy.PRIORITY:
-            return async_kv if async_head < head else self.waiting
-        return async_kv if async_head.arrival_time < head.arrival_time else self.waiting
+    def _promote_waiting_requests(self, promoted_req_ids: Collection[str]) -> None:
+        """Move newly promoted WAITING requests into promoted_waiting so they
+        drain ahead of equal/lower-priority unpromoted waiting requests.
+        """
+        ids = (
+            promoted_req_ids
+            if isinstance(promoted_req_ids, set)
+            else set(promoted_req_ids)
+        )
+        if not ids:
+            return
+
+        from_waiting = [
+            req
+            for req in self.waiting
+            if req.request_id in ids and req.status == RequestStatus.WAITING
+        ]
+        if from_waiting:
+            self.waiting.remove_requests(from_waiting)
+
+        from_async = [
+            req
+            for req in self.async_kv_waiting
+            if req.request_id in ids and req.status == RequestStatus.WAITING
+        ]
+        if from_async:
+            self.async_kv_waiting.remove_requests(from_async)
+
+        for req in (*from_async, *from_waiting):
+            self.promoted_waiting.add_request(req)
+            self.deferred_waiting.discard(req)
+
+    def _next_waiting_queue(
+        self, take_async_kv: bool, take_promoted: bool = True
+    ) -> RequestQueue:
+        """Next non-block-holding waiting queue whose head goes first."""
+        async_kv = self.async_kv_waiting if take_async_kv else None
+        if not async_kv:
+            base_queue = self.waiting
+        elif not self.waiting:
+            base_queue = async_kv
+        else:
+            async_head, head = async_kv.peek_request(), self.waiting.peek_request()
+            if self.policy == SchedulingPolicy.PRIORITY:
+                base_queue = async_kv if async_head < head else self.waiting
+            else:
+                base_queue = (
+                    async_kv
+                    if async_head.arrival_time < head.arrival_time
+                    else self.waiting
+                )
+
+        promoted = self.promoted_waiting if take_promoted else None
+        if not promoted:
+            return base_queue
+        if not base_queue:
+            return promoted
+        if (
+            self.waiting
+            and self.waiting.peek_request().status == RequestStatus.PREEMPTED
+        ):
+            return base_queue
+        prom_head, base_head = promoted.peek_request(), base_queue.peek_request()
+        if (
+            self.policy == SchedulingPolicy.PRIORITY
+            and base_head.priority < prom_head.priority
+        ):
+            return base_queue
+        return promoted
 
     def _admits_inflight_kv_load(self) -> bool:
         """Whether a new async KV load stays within --max-num-inflight-kv-loads."""
@@ -3215,6 +3313,7 @@ class Scheduler(SchedulerInterface):
             len(self.waiting)
             + len(self.kv_holding_waiting)
             + len(self.async_kv_waiting)
+            + len(self.promoted_waiting)
         )
 
     def get_kv_cache_usage(self) -> float:
@@ -3312,6 +3411,7 @@ class Scheduler(SchedulerInterface):
             self.waiting.remove_requests(waiting_requests_to_remove)
             self.kv_holding_waiting.remove_requests(waiting_requests_to_remove)
             self.async_kv_waiting.remove_requests(waiting_requests_to_remove)
+            self.promoted_waiting.remove_requests(waiting_requests_to_remove)
             self.deferred_waiting.difference_update(waiting_requests_to_remove)
 
         # Second pass: set status and free requests
@@ -3570,6 +3670,8 @@ class Scheduler(SchedulerInterface):
         if self.connector.reset_cache() is False:
             return False
 
+        while self.promoted_waiting:
+            self._enqueue_waiting_request(self.promoted_waiting.pop_request())
         if self.collect_stats:
             assert self.connector_prefix_cache_stats is not None
             self.connector_prefix_cache_stats.reset = True

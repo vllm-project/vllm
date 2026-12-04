@@ -1383,6 +1383,7 @@ class TestHasPendingWork:
             scheduler.waiting = []
             scheduler.kv_holding_waiting = []
             scheduler.async_kv_waiting = []
+            scheduler.promoted_waiting = []
             scheduler.num_waiting_for_streaming_input = 0
             scheduler.dropped_streaming_updates = []
             scheduler.finished_req_ids = set()
@@ -1448,6 +1449,7 @@ class TestHasPendingWork:
             scheduler.waiting = []
             scheduler.kv_holding_waiting = []
             scheduler.async_kv_waiting = []
+            scheduler.promoted_waiting = []
             scheduler.num_waiting_for_streaming_input = 0
             scheduler.dropped_streaming_updates = []
             scheduler.finished_req_ids = set()

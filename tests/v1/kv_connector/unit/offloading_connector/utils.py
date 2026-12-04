@@ -247,6 +247,7 @@ class MockOffloadingSpec(OffloadingSpec):
         self.manager.on_step_end.side_effect = partial(record_transfers, self.manager)
         self.manager.config_info.return_value = [{}]
         self.manager.on_new_request.return_value = RequestOffloadingContext()
+        self.manager.pop_newly_promoted_req_ids.return_value = set()
 
         self._gpu_spec_map: dict[int, GPULoadStoreSpec] = {}
         self.handler = MockOffloadingWorker(self._gpu_spec_map)

@@ -43,6 +43,7 @@ class PPMicrobatchCap:
             scheduler.kv_holding_waiting,
             scheduler.waiting,
             scheduler.async_kv_waiting,
+            scheduler.promoted_waiting,
         )
         # Parked async KV loads are counted with the waiting requests.
         prefill = sum(
