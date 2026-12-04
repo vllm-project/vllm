@@ -427,8 +427,10 @@ their CUDA state or requiring free GPU memory for the model.
 Repeated level-1 sleep is idempotent. A first partial wake, such as
 `wake_up(tags=["weights"])`, restores the **whole CUDA process** before restoring
 the selected allocator tags. It cannot selectively restore graph or driver
-state. Ordinary worker RPCs are rejected while checkpointed. A checkpointed
-worker cannot execute another model until restored.
+state. Ordinary worker RPCs are rejected while checkpointed, except that the
+release of a finished request's worker state, for example after a client
+disconnects, is held and delivered on wake. A checkpointed worker cannot
+execute another model until restored.
 
 Serialize sleep, wake, pause, and resume calls across all clients, including
 while level-1 sleep is draining requests. Wait for each call to complete before
