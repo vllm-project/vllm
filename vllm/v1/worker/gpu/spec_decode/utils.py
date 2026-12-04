@@ -53,11 +53,20 @@ class _PendingCopy:
 
 
 @dataclass(slots=True)
+class _HostRows:
+    # One host row per request of the slot's current generation. Cleared once
+    # the rows are materialized as lists; replaced by a snapshot when the slot
+    # is recycled before the scheduler fetched them.
+    rows: np.ndarray | None
+    as_lists: list[list[int]] | None = None
+
+
+@dataclass(slots=True)
 class _UvaDraftSlot:
     buf: UvaBuffer
     event: torch.Event
     copy: _PendingCopy
-    req_ids: tuple[str, ...] = ()
+    rows: _HostRows | None = None
 
 
 class DraftTokensHandler:
@@ -71,12 +80,11 @@ class DraftTokensHandler:
         self._uva_slots: list[_UvaDraftSlot] = []
         self._uva_idx = 0
 
-        # Latest drafts per live request: a row view into an async-copied
-        # pinned array with its copy's event (synced in get_draft_tokens), a
-        # materialized list once detached from a recycled slot, or just the
-        # draft width when the scheduler doesn't need the token ids.
+        # Latest drafts per live request: a row of a host buffer with its
+        # copy's event (synced in get_draft_tokens), a materialized list, or
+        # just the draft width when the scheduler doesn't need the token ids.
         self._draft_tokens_by_req: dict[
-            str, tuple[np.ndarray, _PendingCopy] | list[int] | int
+            str, tuple[_HostRows, int, _PendingCopy] | list[int] | int
         ] = {}
         # Requests whose drafts the scheduler will fetch for the latest step's
         # structured-output grammar bitmask; None means all requests.
@@ -84,7 +92,9 @@ class DraftTokensHandler:
 
     def _next_uva_slot(self, num_reqs: int, num_cols: int) -> _UvaDraftSlot:
         cap_reqs = 1 << (num_reqs - 1).bit_length()
-        cap_cols = 1 << (num_cols - 1).bit_length()
+        # Keep the row width exact: power-of-two padding would make every
+        # [:, :num_cols] slice non-contiguous and prevent a vectorized copy.
+        cap_cols = num_cols
         if not self._uva_slots:
             self._uva_slots = [
                 _UvaDraftSlot(
@@ -98,13 +108,12 @@ class DraftTokensHandler:
         slot = self._uva_slots[self._uva_idx]
         self._uva_idx = (self._uva_idx + 1) % len(self._uva_slots)
         slot.copy.wait()
-        # Materialize any paused requests (e.g. under PP) still referencing
-        # this slot before overwriting or replacing its host buffer.
-        for rid in slot.req_ids:
-            entry = self._draft_tokens_by_req.get(rid)
-            if isinstance(entry, tuple) and entry[1] is slot.copy:
-                self._draft_tokens_by_req[rid] = entry[0].tolist()
-        slot.req_ids = ()
+        # Detach rows the scheduler never fetched (e.g. PP-paused) from the
+        # host buffer that is about to be overwritten. In the common case
+        # get_draft_tokens() already materialized them.
+        if slot.rows is not None and slot.rows.rows is not None:
+            slot.rows.rows = slot.rows.rows.copy()
+        slot.rows = None
 
         cur_reqs, cur_cols = slot.buf.cpu.shape
         if num_reqs > cur_reqs or num_cols > cur_cols:
@@ -147,11 +156,10 @@ class DraftTokensHandler:
             slot.buf.uva()[:num_reqs, :num_cols].copy_(draft_tokens)
             slot.event.record(torch.accelerator.current_stream(self.device))
             slot.copy = _PendingCopy(slot.event)
-            slot.req_ids = tuple(input_batch.req_ids)
-            for req_id, row in zip(
-                input_batch.req_ids, slot.buf.np[:num_reqs, :num_cols]
-            ):
-                self._draft_tokens_by_req[req_id] = (row, slot.copy)
+            rows = _HostRows(slot.buf.np[:num_reqs, :num_cols])
+            slot.rows = rows
+            for idx, req_id in enumerate(input_batch.req_ids):
+                self._draft_tokens_by_req[req_id] = (rows, idx, slot.copy)
             return
 
         # For spec decoding + structured outputs, we must transfer the
@@ -171,8 +179,9 @@ class DraftTokensHandler:
             copy_event.record()
 
         copy = _PendingCopy(copy_event)
-        for req_id, row in zip(input_batch.req_ids, draft_tokens_np):
-            self._draft_tokens_by_req[req_id] = (row, copy)
+        rows = _HostRows(draft_tokens_np)
+        for idx, req_id in enumerate(input_batch.req_ids):
+            self._draft_tokens_by_req[req_id] = (rows, idx, copy)
 
     def discard(self, req_id: str) -> None:
         self._draft_tokens_by_req.pop(req_id, None)
@@ -199,10 +208,16 @@ class DraftTokensHandler:
                 # corrupt retained drafts.
                 draft_token_ids.append(drafts.copy())
             else:
-                ids, copy = drafts
+                rows, idx, copy = drafts
                 copy.wait()
-                # Convert numpy view to a fresh list.
-                draft_token_ids.append(ids.tolist())
+                if rows.as_lists is None:
+                    assert rows.rows is not None
+                    # Convert the whole batch in one C-level call, then drop
+                    # the reference to the live host buffer.
+                    rows.as_lists = rows.rows.tolist()
+                    rows.rows = None
+                # The scheduler mutates returned lists in place.
+                draft_token_ids.append(rows.as_lists[idx].copy())
 
         return DraftTokenIds(out_req_ids, draft_token_ids)
 
