@@ -1066,7 +1066,7 @@ class CompressorShardPlan:
         )
         self.c_idx_np = c_idx
         self.sp_aligned = sp_aligned
-        self.n_send = self.n_recv = self.kmax = self.n_need_rows = 0
+        self.n_send = self.n_recv = self.kmax = 0
         extra = []
         if sp_aligned:
             # Rows some rank reads but doesn't own: R and each slice's window halo.
@@ -1098,7 +1098,6 @@ class CompressorShardPlan:
             recv_src = np.concatenate(src) if src else np.zeros(0, dtype=np.int64)
             recv_dst = np.concatenate(dst) if dst else np.zeros(0, dtype=np.int64)
             self.n_send, self.n_recv, self.kmax = len(send_idx), len(recv_src), kmax
-            self.n_need_rows = int(u.sum())
             extra = [send_idx, recv_src, recv_dst]
         host = torch.from_numpy(
             np.concatenate([r_idx, c_idx, tok_tab.reshape(-1)] + extra)

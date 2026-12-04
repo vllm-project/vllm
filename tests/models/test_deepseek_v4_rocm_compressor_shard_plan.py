@@ -58,7 +58,9 @@ def _check(qsl, ub, reqs, m, ratio, align, sp_aligned):
         for r in range(WS)
     ]
     s = _sp(0, m).s
-    exp_bnd, must_rep, seg_of, short = [], set(), {}, set()
+    exp_bnd, seg_of = [], {}
+    must_rep: set[int] = set()
+    short: set[int] = set()
     for i, (ln, _start) in enumerate(reqs):
         t0, t1 = int(qsl[i]), min(int(qsl[i + 1]), m)
         if t1 <= t0:

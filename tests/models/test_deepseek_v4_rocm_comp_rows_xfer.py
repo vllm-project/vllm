@@ -108,7 +108,7 @@ def test_exchange_roundtrip(has_i, seed):
         base_m, base_i = dst_m.clone(), dst_i.clone()
         cm, ci = seam.CacheRows(dst_m, dm, sm), seam.CacheRows(dst_i, di, si)
         seam._comp_rows_xfer[(WS * nmax,)](gat, *args(cm, ci, r), PACK=False, **kw)
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
         exp_m, exp_i = base_m.clone(), base_i.clone()
         for j in range(WS):
             if j == r:
