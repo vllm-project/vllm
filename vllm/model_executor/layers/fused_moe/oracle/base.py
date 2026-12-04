@@ -322,20 +322,6 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
             f"deployment configuration{since}."
         )
 
-    @classmethod
-    def resolve_activation_key(
-        cls, checkpoint_key: "QuantKey | None", *, is_default: bool = False
-    ) -> "QuantKey | None":
-        """The activation quantization this selection has to run.
-
-        Applies `--quantization-config.moe.activation` to the key the
-        integration passes in (a checkpoint's declared activation, or the
-        online method's default), so every oracle selection sees one requested
-        key. Integrations call this too when they derive runtime state from it
-        (e.g. FP8's `per_act_token_quant`); the call is idempotent.
-        """
-        return resolve_moe_activation_key(checkpoint_key, is_default=is_default)
-
     def backend_activation_key(self, backend: BackendT) -> "QuantKey | None":
         """The activation quantization `backend` runs, None for fp16/bf16.
 

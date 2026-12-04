@@ -16,6 +16,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.oracle.base import (
     MoEKernelOracle,
     make_moe_kernel,
+    resolve_moe_activation_key,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
@@ -107,7 +108,7 @@ def select_w4a8_int8_moe_backend(
     if source is not None:
         return source
 
-    activation_key = W4A8Int8MoEKernelOracle.resolve_activation_key(activation_key)
+    activation_key = resolve_moe_activation_key(activation_key)
     AVAILABLE_BACKENDS = _get_priority_backends(config)
 
     if not AVAILABLE_BACKENDS:

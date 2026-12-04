@@ -19,6 +19,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.oracle.base import (
     MoEKernelOracle,
     make_moe_kernel,
+    resolve_moe_activation_key,
 )
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.quantization.utils.b12x_moe import (
@@ -249,7 +250,7 @@ def select_nvfp4_moe_backend(
     if source is not None:
         return source
 
-    activation_key = NvFp4MoEKernelOracle.resolve_activation_key(activation_key)
+    activation_key = resolve_moe_activation_key(activation_key)
 
     # NOTE: the kernels are selected in the following order.
     # FLASHINFER_B12X is intentionally excluded from auto-selection until

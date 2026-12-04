@@ -20,6 +20,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.oracle.base import (
     MoEKernelOracle,
     make_moe_kernel,
+    resolve_moe_activation_key,
 )
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
@@ -465,7 +466,7 @@ def select_fp8_moe_backend(
     if source is not None:
         return source
 
-    activation_key = Fp8MoEKernelOracle.resolve_activation_key(activation_key)
+    activation_key = resolve_moe_activation_key(activation_key)
 
     # NOTE: the kernels are selected in the following order.
     AVAILABLE_BACKENDS = _get_priority_backends(config, weight_key, activation_key)

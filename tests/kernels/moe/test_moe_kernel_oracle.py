@@ -51,7 +51,10 @@ from vllm.model_executor.layers.fused_moe.oracle import fp8 as fp8_oracle
 from vllm.model_executor.layers.fused_moe.oracle import int_wna16 as int_wna16_oracle
 from vllm.model_executor.layers.fused_moe.oracle import mxfp4 as mxfp4_oracle
 from vllm.model_executor.layers.fused_moe.oracle import nvfp4 as nvfp4_oracle
-from vllm.model_executor.layers.fused_moe.oracle.base import make_moe_kernel
+from vllm.model_executor.layers.fused_moe.oracle.base import (
+    make_moe_kernel,
+    resolve_moe_activation_key,
+)
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
     Fp8MoeBackend,
     Fp8MoEKernelOracle,
@@ -831,38 +834,42 @@ def test_make_kernel_delegates() -> None:
     assert built_kernel is sentinel_kernel
 
 
-@pytest.mark.parametrize(("oracle_class", "backend"), TRY_BACKEND_CASES)
-def test_activation_override_is_resolved_by_every_oracle(oracle_class, backend):
-    """Every oracle applies `quantization_config.moe.activation` (and a layer's
-    `targets` spec) through the one shared resolver: it wins over the key the
-    checkpoint declares, `activation: null` requests unquantized activations,
-    and a static key is rejected since only a checkpoint can calibrate one."""
-    resolve = oracle_class.resolve_activation_key
+def test_activation_override_is_resolved():
+    """`quantization_config.moe.activation` (and a layer's `targets` spec) wins
+    over the key the checkpoint declares, `activation: null` requests unquantized
+    activations, and a static key is rejected since only a checkpoint can
+    calibrate one."""
     request = QuantSpec(activation=kFp8DynamicTokenSym)
+    checkpoint_key = kMxfp4Dynamic
 
-    assert resolve(kMxfp4Dynamic) is kMxfp4Dynamic
+    assert resolve_moe_activation_key(checkpoint_key) is checkpoint_key
     with layer_target_spec_scope(request):
-        assert resolve(kMxfp4Dynamic) is kFp8DynamicTokenSym
+        assert resolve_moe_activation_key(checkpoint_key) is kFp8DynamicTokenSym
     with layer_target_spec_scope(QuantSpec(activation=None)):
-        assert resolve(kMxfp4Dynamic) is None
+        assert resolve_moe_activation_key(checkpoint_key) is None
     with (
         layer_target_spec_scope(QuantSpec(activation=kFp8StaticTensorSym)),
         pytest.raises(NotImplementedError, match="static activation"),
     ):
-        resolve(kMxfp4Dynamic)
+        resolve_moe_activation_key(checkpoint_key)
 
-    # Whatever the oracle, a requested activation is never traded for another
-    # one; only a key a checkpoint or the model declares may fall back.
+
+@pytest.mark.parametrize(("oracle_class", "backend"), TRY_BACKEND_CASES)
+def test_requested_activation_is_never_traded(oracle_class, backend):
+    """Whatever the oracle, a requested activation is never traded for another
+    one, while a key a checkpoint or the model declares may fall back."""
     oracle = oracle_class(make_dummy_moe_config())
-    with layer_target_spec_scope(request):
-        assert oracle.check_activation_fallback(backend, kFp8DynamicTokenSym, None)
-    assert oracle.check_activation_fallback(backend, kFp8DynamicTokenSym, None) is None
+    checkpoint_key = kFp8DynamicTokenSym
+
+    with layer_target_spec_scope(QuantSpec(activation=checkpoint_key)):
+        assert oracle.check_activation_fallback(backend, checkpoint_key, None)
+    assert oracle.check_activation_fallback(backend, checkpoint_key, None) is None
 
     if oracle_class is UnquantizedMoEKernelOracle:
         # A request needs weight-quantized layers, so this one raises instead of
         # running the unquantized backends it knows.
         with (
-            layer_target_spec_scope(request),
+            layer_target_spec_scope(QuantSpec(activation=checkpoint_key)),
             pytest.raises(NotImplementedError, match="weight-quantized MoE layers"),
         ):
             select_unquantized_moe_backend(make_dummy_moe_config())

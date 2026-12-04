@@ -37,6 +37,7 @@ from vllm.model_executor.layers.fused_moe.experts.trtllm_mxint4_moe import (
 from vllm.model_executor.layers.fused_moe.oracle.base import (
     MoEKernelOracle,
     make_moe_kernel,
+    resolve_moe_activation_key,
 )
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
@@ -421,7 +422,7 @@ def select_wna16_moe_backend(
     # Most backends run fp16/bf16 activations; each is probed with its own key.
     # WNA16 checkpoints are weight-only, so the only requested activation is
     # the user's `--quantization-config.moe.activation`.
-    requested_activation_key = WNA16MoEKernelOracle.resolve_activation_key(None)
+    requested_activation_key = resolve_moe_activation_key(None)
     oracle = WNA16MoEKernelOracle(config, weight_key, requested_activation_key)
 
     # Handle explicit moe_backend from user.

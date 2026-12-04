@@ -3,7 +3,10 @@
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
-from vllm.model_executor.layers.fused_moe.oracle.base import MoEKernelOracle
+from vllm.model_executor.layers.fused_moe.oracle.base import (
+    MoEKernelOracle,
+    resolve_moe_activation_key,
+)
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
     Fp8MoeBackend,
     backend_to_kernel_cls,
@@ -140,7 +143,7 @@ def select_mxfp8_moe_backend(
     if source is not None:
         return source
 
-    activation_key = Mxfp8MoEKernelOracle.resolve_activation_key(activation_key)
+    activation_key = resolve_moe_activation_key(activation_key)
 
     runner_backend = config.moe_backend
     if runner_backend != "auto":
