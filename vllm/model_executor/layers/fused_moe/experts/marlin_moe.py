@@ -825,6 +825,9 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
             )
             lora_state["cache2"] = act_output
 
+        # Preserve the w2 activation layout while deferring router weights.
+        lora_topk_weights = torch.ones_like(topk_weights) if hooked else topk_weights
+
         def moe_sum_with_lora(
             moe_out: torch.Tensor,
             out: torch.Tensor,
@@ -836,7 +839,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 ctx,
                 y=moe_out,
                 x=lora_state["cache2"],
-                topk_weights=topk_weights,
+                topk_weights=lora_topk_weights,
                 sorted_token_ids_lora=lora_state["sorted"],
                 expert_ids_lora=lora_state["eids"],
                 num_tokens_post_padded_lora=lora_state["npad"],
@@ -845,7 +848,6 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 w1=w1,
                 w2=w2,
                 top_k_num=top_k_num,
-                mul_routed_weight=not hooked,
             )
             finalize_expert_output(moe_out, out, topk_ids, expert_map)
 
