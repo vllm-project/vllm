@@ -595,6 +595,8 @@ def test_cpu_spec_replicated_disabled_without_shared_region(
     monkeypatch.setattr(cpu_spec_module.current_platform, "is_xpu", lambda: False)
     monkeypatch.setattr(cpu_spec_module.current_platform, "is_cuda_alike", lambda: rocm)
     monkeypatch.setattr(cpu_spec_module.current_platform, "is_rocm", lambda: rocm)
+    # On ROCm, the shared region is off when it exceeds the amdkfd limit.
+    monkeypatch.setattr(cpu_spec_module, "_rocm_kfd_system_mem_limit", lambda: 0)
     worker_kv_bytes_per_block = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     spec = _create_spec(
         cpu_bytes_to_use=worker_kv_bytes_per_block * world_size * 2,
@@ -612,14 +614,27 @@ def test_cpu_spec_replicated_disabled_without_shared_region(
 
 @pytest.mark.parametrize("config_replicated", [True, False])
 @pytest.mark.parametrize(
-    ("cuda_alike", "rocm", "shared_region"),
-    [(True, False, True), (True, True, False), (False, False, False)],
-    ids=["cuda", "rocm", "non-cuda-alike"],
+    ("cuda_alike", "rocm", "kfd_limit", "shared_region"),
+    [
+        (True, False, 0, True),
+        (True, True, 0, False),
+        (True, True, 1 << 40, True),
+        (True, True, None, True),
+        (False, False, None, False),
+    ],
+    ids=[
+        "cuda",
+        "rocm-over-kfd-limit",
+        "rocm-within-kfd-limit",
+        "rocm-no-kfd-limit",
+        "non-cuda-alike",
+    ],
 )
 def test_cpu_spec_replicated_layout_truth_matrix(
     monkeypatch,
     cuda_alike: bool,
     rocm: bool,
+    kfd_limit: int | None,
     shared_region: bool,
     config_replicated: bool,
 ):
@@ -632,6 +647,9 @@ def test_cpu_spec_replicated_layout_truth_matrix(
         cpu_spec_module.current_platform, "is_cuda_alike", lambda: cuda_alike
     )
     monkeypatch.setattr(cpu_spec_module.current_platform, "is_rocm", lambda: rocm)
+    monkeypatch.setattr(
+        cpu_spec_module, "_rocm_kfd_system_mem_limit", lambda: kfd_limit
+    )
     worker_kv_bytes_per_block = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     spec = _create_spec(
         cpu_bytes_to_use=worker_kv_bytes_per_block * 8,
@@ -642,6 +660,430 @@ def test_cpu_spec_replicated_layout_truth_matrix(
 
     assert isinstance(spec, CPUOffloadingSpec)
     assert spec.replicated_layout is (shared_region and config_replicated)
+
+
+_PAGE = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+
+
+@pytest.mark.parametrize("over_limit", [False, True], ids=["fits", "one-byte-over"])
+@pytest.mark.parametrize(
+    (
+        "world_size",
+        "local_world_size",
+        "dp_size",
+        "replicated",
+        "worker_block_bytes",
+    ),
+    [
+        # Replicated: every local worker registers that host's whole region.
+        (8, 8, 1, True, _PAGE),
+        (4, 4, 2, True, _PAGE),
+        (16, 8, 1, True, _PAGE),
+        # Not replicated: each local rank registers only its own region.
+        (8, 8, 1, False, 1 << 20),
+        (4, 4, 2, False, _PAGE),
+        (16, 8, 1, False, 1 << 20),
+    ],
+    ids=[
+        "replicated-tp8",
+        "replicated-tp4-dp2",
+        "replicated-tp16-2nodes",
+        "per-rank-tp8",
+        "per-rank-tp4-dp2",
+        "per-rank-tp16-2nodes",
+    ],
+)
+def test_cpu_spec_rocm_shared_region_kfd_budget(
+    monkeypatch,
+    world_size: int,
+    local_world_size: int,
+    dp_size: int,
+    replicated: bool,
+    worker_block_bytes: int,
+    over_limit: bool,
+):
+    # amdkfd charges every host registration of every local worker of every DP
+    # engine against one node-wide limit, so the shared region is used iff that
+    # per-host total fits.
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
+
+    monkeypatch.setattr(cpu_spec_module.current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(cpu_spec_module.current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(cpu_spec_module.current_platform, "is_rocm", lambda: True)
+    if replicated:
+        region_copies = world_size // local_world_size
+        host_region_bytes = worker_block_bytes * 16
+        cpu_bytes_to_use = host_region_bytes * region_copies
+        charged = host_region_bytes * local_world_size * dp_size
+    else:
+        cpu_bytes_to_use = worker_block_bytes * world_size * 16
+        charged = worker_block_bytes * local_world_size * 16 * dp_size
+    headroom = cpu_spec_module._KFD_WORKER_HEADROOM * local_world_size * dp_size
+    limit = charged + headroom - (1 if over_limit else 0)
+    monkeypatch.setattr(cpu_spec_module, "_rocm_kfd_system_mem_limit", lambda: limit)
+    spec = _create_spec(
+        cpu_bytes_to_use=cpu_bytes_to_use,
+        worker_kv_bytes_per_block=worker_block_bytes,
+        world_size=world_size,
+        local_world_size=local_world_size,
+        data_parallel_size=dp_size,
+        replicated_layout=replicated,
+    )
+
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec._uses_shared_region() is not over_limit
+    assert spec.replicated_layout is (replicated and not over_limit)
+
+
+@pytest.mark.parametrize(
+    ("canonical_layout", "worker_block_bytes", "dp_size", "limit_regions", "raises"),
+    [
+        (False, 1 << 20, 1, 1, False),
+        (False, 1 << 20, 1, 0, True),
+        (False, _PAGE, 1, 7, True),
+        (False, _PAGE, 1, 8, False),
+        (True, 1 << 20, 1, 7, True),
+        (True, 1 << 20, 1, 8, False),
+        (True, 1 << 20, 2, 8, False),
+    ],
+    ids=[
+        "slots-fit",
+        "slots-over",
+        "small-rows-over",
+        "small-rows-fit",
+        "canonical-over",
+        "canonical-fit",
+        "canonical-fit-dp2",
+    ],
+)
+def test_tiering_spec_rocm_rejects_region_over_kfd_limit(
+    monkeypatch,
+    canonical_layout: bool,
+    worker_block_bytes: int,
+    dp_size: int,
+    limit_regions: int,
+    raises: bool,
+):
+    # Tiering always uses the shared region, so instead of a fallback it fails
+    # at construction. Each worker registers its own slots, or the whole region
+    # with the canonical layout or when slot-only registration saves too little.
+    # Only this engine counts: other DP engines may run on other nodes.
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
+
+    monkeypatch.setattr(cpu_spec_module.current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(cpu_spec_module.current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(cpu_spec_module.current_platform, "is_rocm", lambda: True)
+    region_bytes = worker_block_bytes * 8 * 16
+    headroom = cpu_spec_module._KFD_WORKER_HEADROOM * 8
+    monkeypatch.setattr(
+        cpu_spec_module,
+        "_rocm_kfd_system_mem_limit",
+        lambda: region_bytes * limit_regions + headroom,
+    )
+
+    def create():
+        return _create_spec(
+            spec_name="TieringOffloadingSpec",
+            cpu_bytes_to_use=region_bytes,
+            worker_kv_bytes_per_block=worker_block_bytes,
+            world_size=8,
+            data_parallel_size=dp_size,
+            canonical_layout=canonical_layout,
+        )
+
+    if raises:
+        with pytest.raises(ValueError, match="amdgpu.no_system_mem_limit=1"):
+            create()
+    else:
+        assert isinstance(create(), TieringOffloadingSpec)
+
+
+@pytest.mark.parametrize("over_limit", [False, True], ids=["fits", "one-byte-over"])
+@pytest.mark.parametrize(
+    ("world_size", "local_world_size", "replicated", "slot_bytes", "row_charge"),
+    [
+        # 2-node replicated TP16: each host holds cpu_bytes_to_use / 2, pinned by
+        # its 8 local workers.
+        (16, 8, True, _PAGE, 8 * _PAGE),
+        # 2-node non-replicated slot-only with non-page-aligned slot: node 1
+        # (ranks 2, 3) straddles an extra page vs node 0 (ranks 0, 1).
+        (
+            4,
+            2,
+            False,
+            (1 << 20) + 1904,
+            ((1 << 20) + 2 * _PAGE) + ((1 << 20) + _PAGE),
+        ),
+    ],
+    ids=["replicated-tp16-2nodes", "slots-tp4-2nodes-unaligned"],
+)
+def test_tiering_spec_rocm_multinode_kfd_limit(
+    monkeypatch,
+    world_size: int,
+    local_world_size: int,
+    replicated: bool,
+    slot_bytes: int,
+    row_charge: int,
+    over_limit: bool,
+):
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
+
+    monkeypatch.setattr(cpu_spec_module.current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(cpu_spec_module.current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(cpu_spec_module.current_platform, "is_rocm", lambda: True)
+    num_rows = 16
+    if replicated:
+        region_copies = world_size // local_world_size
+        row = ((slot_bytes + _PAGE - 1) // _PAGE) * _PAGE
+        cpu_bytes_to_use = row * num_rows * region_copies
+    else:
+        row = ((slot_bytes * world_size + _PAGE - 1) // _PAGE) * _PAGE
+        cpu_bytes_to_use = row * num_rows
+    charged = num_rows * row_charge
+    headroom = cpu_spec_module._KFD_WORKER_HEADROOM * local_world_size
+    limit = charged + headroom - (1 if over_limit else 0)
+    monkeypatch.setattr(cpu_spec_module, "_rocm_kfd_system_mem_limit", lambda: limit)
+
+    def create():
+        return _create_spec(
+            spec_name="TieringOffloadingSpec",
+            cpu_bytes_to_use=cpu_bytes_to_use,
+            worker_kv_bytes_per_block=slot_bytes,
+            world_size=world_size,
+            local_world_size=local_world_size,
+            replicated_layout=replicated,
+        )
+
+    if over_limit:
+        with pytest.raises(ValueError, match="amdgpu.no_system_mem_limit=1"):
+            create()
+    else:
+        spec = create()
+        assert isinstance(spec, TieringOffloadingSpec)
+        assert spec.num_chunks == num_rows
+
+
+@pytest.mark.parametrize(
+    ("world_size", "local_world_size", "region_gib", "shared"),
+    [
+        (8, 8, 110, True),
+        (8, 8, 120, False),
+        (16, 8, 220, True),
+        (16, 8, 240, False),
+    ],
+    ids=[
+        "tp8-110gib-fits",
+        "tp8-120gib-over",
+        "tp16-2nodes-220gib-fits",
+        "tp16-2nodes-240gib-over",
+    ],
+)
+def test_cpu_spec_rocm_kfd_headroom_on_1tib_tp8(
+    monkeypatch,
+    world_size: int,
+    local_world_size: int,
+    region_gib: int,
+    shared: bool,
+):
+    # Measured on a 1 TiB MI308X node (990.2 GiB amdkfd limit), GLM-5.3 FP8 TP8:
+    # 8 x 110 GiB registered with 48 GiB of the limit left; at 8 x 120 GiB one
+    # worker's registration failed although 960 GiB is under the limit. With
+    # 2-node TP16 (8 local workers per host), 220 GiB total puts 110 GiB on
+    # each host and fits, while 240 GiB total puts 120 GiB on each host.
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
+
+    monkeypatch.setattr(cpu_spec_module.current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(cpu_spec_module.current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(cpu_spec_module.current_platform, "is_rocm", lambda: True)
+    mem = int(1007.5 * (1 << 30))
+    limit = mem - (mem >> 6) - (3 << 29)
+    monkeypatch.setattr(cpu_spec_module, "_rocm_kfd_system_mem_limit", lambda: limit)
+    spec = _create_spec(
+        cpu_bytes_to_use=region_gib << 30,
+        worker_kv_bytes_per_block=3098112,
+        world_size=world_size,
+        local_world_size=local_world_size,
+        replicated_layout=True,
+    )
+
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.replicated_layout is shared
+
+
+@pytest.mark.parametrize(
+    (
+        "world_size",
+        "local_world_size",
+        "cpu_gib",
+        "budget_gib",
+        "expected_charged",
+        "expected_limit",
+        "expected_fits",
+    ),
+    [
+        # Single-node: 6 workers x 24 GiB against 132 GiB less 6 x 10 GiB -> 12 GiB.
+        (6, 6, 24, 72, "144.0", "132.0", "12.0"),
+        # 2-node TP16: 20 GiB/host x 8 local workers = 160 GiB/host against 160 GiB
+        # less 8 x 10 GiB -> 10 GiB/host = 20 GiB total cpu_bytes_to_use fits.
+        (16, 8, 40, 80, "160.0", "160.0", "20.0"),
+    ],
+    ids=["single-node", "two-nodes"],
+)
+def test_cpu_spec_rocm_shared_region_over_kfd_limit_warns(
+    caplog_vllm,
+    monkeypatch,
+    world_size: int,
+    local_world_size: int,
+    cpu_gib: int,
+    budget_gib: int,
+    expected_charged: str,
+    expected_limit: str,
+    expected_fits: str,
+):
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
+
+    monkeypatch.setattr(cpu_spec_module.current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(cpu_spec_module.current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(cpu_spec_module.current_platform, "is_rocm", lambda: True)
+    # GiB-sized, so each case's message is unique and warning_once does not drop it.
+    monkeypatch.setattr(
+        cpu_spec_module,
+        "_rocm_kfd_system_mem_limit",
+        lambda: (budget_gib << 30) + local_world_size * (10 << 30),
+    )
+    spec = _create_spec(
+        cpu_bytes_to_use=cpu_gib << 30,
+        worker_kv_bytes_per_block=1 << 30,
+        world_size=world_size,
+        local_world_size=local_world_size,
+        replicated_layout=True,
+    )
+
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.replicated_layout is False
+    warnings = [
+        record
+        for record in caplog_vllm.records
+        if record.name == cpu_spec_module.__name__ and record.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert f"charges {expected_charged} GiB per host" in message
+    assert (
+        f"limit of {expected_limit} GiB, {budget_gib:.1f} GiB after 10 GiB per worker"
+        in message
+    )
+    assert f"up to about {expected_fits} GiB fits" in message
+    assert "amdgpu.no_system_mem_limit=1" in message
+
+
+@pytest.mark.parametrize(
+    ("mem_total", "no_system_mem_limit", "expected"),
+    [
+        # 1.5 TiB node: mem - mem/64 - 1.5 GiB.
+        (1536 << 30, "N\n", (1536 << 30) - (24 << 30) - (3 << 29)),
+        # Small node: below twice the reserve the limit is halved instead.
+        (2 << 30, "N\n", ((2 << 30) - (32 << 20)) >> 1),
+        (1536 << 30, "Y\n", None),
+        (1536 << 30, None, (1536 << 30) - (24 << 30) - (3 << 29)),
+    ],
+    ids=["large-node", "small-node", "limit-disabled", "no-amdgpu-module"],
+)
+def test_rocm_kfd_system_mem_limit(
+    monkeypatch, tmp_path, mem_total, no_system_mem_limit, expected
+):
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
+
+    param = tmp_path / "no_system_mem_limit"
+    if no_system_mem_limit is not None:
+        param.write_text(no_system_mem_limit)
+    monkeypatch.setattr(cpu_spec_module, "_KFD_NO_SYSTEM_MEM_LIMIT", str(param))
+    monkeypatch.setattr(
+        cpu_spec_module.psutil,
+        "virtual_memory",
+        lambda: MagicMock(total=mem_total),
+    )
+
+    assert cpu_spec_module._rocm_kfd_system_mem_limit() == expected
+
+
+def test_rocm_kfd_check_with_no_rows_or_no_budget(monkeypatch):
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
+
+    monkeypatch.setattr(cpu_spec_module.current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(cpu_spec_module.current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(cpu_spec_module.current_platform, "is_rocm", lambda: True)
+    # A limit below the per-worker headroom leaves no budget.
+    monkeypatch.setattr(cpu_spec_module, "_rocm_kfd_system_mem_limit", lambda: 1 << 30)
+
+    # cpu_bytes_to_use below one row: nothing is registered, so nothing to check.
+    spec = _create_spec(
+        cpu_bytes_to_use=1 << 19,
+        worker_kv_bytes_per_block=1 << 20,
+        world_size=8,
+        replicated_layout=True,
+    )
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.num_chunks == 0
+    assert spec.replicated_layout is True
+
+    with pytest.raises(ValueError, match="no cpu_bytes_to_use fits; boot with"):
+        _create_spec(
+            spec_name="TieringOffloadingSpec",
+            cpu_bytes_to_use=1 << 30,
+            worker_kv_bytes_per_block=1 << 20,
+            world_size=8,
+        )
+
+
+@pytest.mark.parametrize(
+    ("local_world_size", "chunks_on_nodes", "raises"),
+    [
+        (8, None, False),
+        (4, (8, 8), False),
+        (4, (2, 8), True),
+    ],
+    ids=["single-node", "nodes-agree", "nodes-disagree"],
+)
+def test_cpu_spec_rocm_create_worker_checks_nodes_agree(
+    monkeypatch, local_world_size, chunks_on_nodes, raises
+):
+    # Each node checks its own amdkfd limit; the scheduler sized the CPU tier on
+    # the first node, so a node that sized it differently must not start.
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
+
+    monkeypatch.setattr(cpu_spec_module.current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(cpu_spec_module.current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(cpu_spec_module.current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(cpu_spec_module, "_rocm_kfd_system_mem_limit", lambda: None)
+    spec = _create_spec(
+        cpu_bytes_to_use=SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT * 64,
+        worker_kv_bytes_per_block=SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+        world_size=8,
+        local_world_size=local_world_size,
+    )
+    assert isinstance(spec, CPUOffloadingSpec)
+
+    reduced: list[int] = []
+
+    def fake_min_max(value: int) -> tuple[int, int]:
+        reduced.append(value)
+        assert chunks_on_nodes is not None
+        return chunks_on_nodes
+
+    worker = MagicMock()
+    monkeypatch.setattr(cpu_spec_module, "_all_workers_min_max", fake_min_max)
+    monkeypatch.setattr(cpu_spec_module, "SharedOffloadRegion", MagicMock())
+    monkeypatch.setattr(cpu_spec_module, "CPUOffloadingWorker", lambda **_: worker)
+    monkeypatch.setattr(cpu_spec_module, "check_shm_free_space", MagicMock())
+    monkeypatch.setattr(cpu_spec_module, "_all_workers_barrier", MagicMock())
+
+    if raises:
+        with pytest.raises(RuntimeError, match="from 2 to 8 chunks"):
+            spec.create_worker(MagicMock())
+    else:
+        assert spec.create_worker(MagicMock()) is worker
+    assert reduced == ([] if chunks_on_nodes is None else [spec.num_chunks])
 
 
 def test_cpu_spec_create_worker_uses_mmap_on_cuda(monkeypatch):
@@ -709,12 +1151,14 @@ def test_cpu_spec_create_worker_uses_tensor_path_without_shared_region(
     monkeypatch.setattr(cpu_spec_module.current_platform, "is_xpu", lambda: False)
     monkeypatch.setattr(cpu_spec_module.current_platform, "is_cuda_alike", lambda: rocm)
     monkeypatch.setattr(cpu_spec_module.current_platform, "is_rocm", lambda: rocm)
+    monkeypatch.setattr(cpu_spec_module, "_rocm_kfd_system_mem_limit", lambda: 0)
     monkeypatch.setattr(cpu_spec_module, "SharedOffloadRegion", fake_region_ctor)
     monkeypatch.setattr(cpu_spec_module, "CPUOffloadingWorker", fake_worker_ctor)
 
     spec.create_worker(MagicMock())
 
-    # ROCm and non-CUDA-alike platforms use the per-rank pinned-tensor path.
+    # ROCm over the amdkfd limit and non-CUDA-alike platforms use the per-rank
+    # pinned-tensor path.
     assert region_calls == []
     assert worker_calls[0]["mmap_region"] is None
 
