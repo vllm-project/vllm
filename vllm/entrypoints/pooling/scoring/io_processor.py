@@ -759,6 +759,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
             max_tokens_per_doc=render_params["max_tokens_per_doc"],
             chat_template_kwargs=prompt_extras.get("chat_template_kwargs"),
             media_io_kwargs=merged_media_io_kwargs,
+            decode_prompt=False,
         )
 
         tok_params.apply_post_tokenization(self.tokenizer, engine_prompt)
@@ -809,6 +810,8 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         chat_template_kwargs: dict[str, Any] | None = None,
         chat_template_content_format: ChatTemplateContentFormatOption | None = None,
         media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+        *,
+        decode_prompt: bool = True,
     ):
         model_config = self.model_config
         tokenizer = self.tokenizer
@@ -893,7 +896,11 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                     prompt_inputs = tokenizer(
                         text=prompt_1, text_pair=prompt_2, **local_kwargs
                     )
-                    full_prompt = tokenizer.decode(prompt_inputs["input_ids"])
+                    full_prompt = (
+                        tokenizer.decode(prompt_inputs["input_ids"])
+                        if decode_prompt
+                        else None
+                    )
                 else:
                     # `llm as reranker` defaults to not using separating token.
                     full_prompt = prompt_1 + prompt_2
