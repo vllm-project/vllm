@@ -205,6 +205,7 @@ class Mixer2RMSNormGated(CustomOp):
             eps=self.variance_epsilon,
             group_size=self.group_size,
             norm_before_gate=False,
+            cast_before_weight=self.n_groups > 1,
         )
 
     def forward_xpu(

@@ -301,6 +301,7 @@ def test_mixer2_gated_norm_cuda_correctness_and_routing(
     spy_triton.assert_called_once()
     _, kwargs = spy_triton.call_args
     assert kwargs["group_size"] == full_hidden_size // n_groups
+    assert kwargs["cast_before_weight"] == (n_groups > 1)
     assert kwargs["norm_before_gate"] is False
     spy_native.assert_not_called()
 
@@ -349,7 +350,44 @@ def test_mixer2_gated_norm_cuda_correctness_and_routing(
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA required for Triton kernel test"
 )
-def test_grouped_rms_norm_gated_matches_eager_under_torch_compile():
+@pytest.mark.parametrize(
+    "dtype,value,scale",
+    [(torch.bfloat16, 2**-7, 1.75), (torch.float16, 2**-5, 1.5)],
+)
+def test_grouped_rms_norm_gated_cast_before_weight(dtype, value, scale):
+    eps = 1e-6
+    group_size = 1024
+    x = torch.full((1, 2 * group_size), value, dtype=dtype, device="cuda")
+    x[:, group_size:].neg_()
+    gate = torch.ones_like(x)
+    weight = torch.full_like(x[0], scale)
+
+    gated = (x * torch.nn.functional.silu(gate.float())).view(1, 2, group_size)
+    normalized = (
+        gated * (gated.square().mean(-1, keepdim=True) + eps).rsqrt()
+    ).view_as(x)
+    expected = normalized.to(dtype) * weight
+    # These inputs distinguish rounding before and after the weight multiply.
+    assert not torch.equal(expected, (normalized * weight.float()).to(dtype))
+
+    actual = rms_norm_gated(
+        x,
+        weight,
+        bias=None,
+        z=gate,
+        eps=eps,
+        group_size=group_size,
+        norm_before_gate=False,
+        cast_before_weight=True,
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required for Triton kernel test"
+)
+@pytest.mark.parametrize("cast_before_weight", [False, True])
+def test_grouped_rms_norm_gated_matches_eager_under_torch_compile(cast_before_weight):
     # Small activations make the mean square comparable to eps.
     torch.manual_seed(0)
     x = (0.005 * torch.randn(578, 8192, device="cuda")).to(torch.bfloat16)
@@ -365,6 +403,7 @@ def test_grouped_rms_norm_gated_matches_eager_under_torch_compile():
             eps=1e-5,
             group_size=1024,
             norm_before_gate=False,
+            cast_before_weight=cast_before_weight,
         )
 
     eager = norm(x, weight, gate)

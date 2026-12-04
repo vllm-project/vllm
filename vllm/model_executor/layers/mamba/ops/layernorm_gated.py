@@ -25,6 +25,7 @@ def _rms_norm_gated_fwd_1pass_kernel(
     N: tl.constexpr,
     BLOCK_N: tl.constexpr,
     EVEN_N: tl.constexpr,
+    CAST_BEFORE_WEIGHT: tl.constexpr,
 ):
     # 1D grid (M * NGROUPS,) with group fastest-varying for contiguous row
     # locality and to support M > 65535 without hitting gridDim.y limits.
@@ -54,7 +55,11 @@ def _rms_norm_gated_fwd_1pass_kernel(
     # Inductor may pass eps as fp64; keep the normalization in fp32.
     mean_sq = tl.sum(x * x, axis=0) * (1.0 / N)
     rstd = tl.rsqrt(mean_sq + eps.to(tl.float32))
-    y = (x * rstd) * w
+    x_hat = x * rstd
+    if CAST_BEFORE_WEIGHT:
+        # Match Mixer2's native cast before multiplying by the weight.
+        x_hat = x_hat.to(Y.dtype.element_ty).to(tl.float32)
+    y = x_hat * w
     if EVEN_N:
         tl.store(Y + cols, y)
     else:
@@ -196,7 +201,15 @@ def _layer_norm_fwd(
 
 
 def rms_norm_gated(
-    x, weight, bias, z=None, eps=1e-6, group_size=None, norm_before_gate=True
+    x,
+    weight,
+    bias,
+    z=None,
+    eps=1e-6,
+    group_size=None,
+    norm_before_gate=True,
+    *,
+    cast_before_weight=False,
 ):
     x_shape_og = x.shape
     is_2d = x.ndim == 2
@@ -244,6 +257,7 @@ def rms_norm_gated(
                 N=gs,
                 BLOCK_N=block_n,
                 EVEN_N=gs == block_n,
+                CAST_BEFORE_WEIGHT=cast_before_weight,
                 num_warps=min(max(block_n // 256, 1), 8),
             )
         return out if is_2d else out.reshape(x_shape_og)
