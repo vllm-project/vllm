@@ -132,11 +132,18 @@ from .ops.mhc import (
 )
 from .pipeline import PipelineBoundary, PipelineRelay, get_pipeline_boundaries
 from .quantization import DeferringMarlinExperts
-from .specialized_decode import records_decode_metadata, specialized_decode_config
+from .specialized_decode import (
+    decode_backend,
+    records_decode_metadata,
+    specialized_decode_config,
+)
 from .specialized_decode.ampere import is_ampere
 from .specialized_decode.hopper import is_hopper
 
 if typing.TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+        DeepGemmMegaMoEExperts,
+    )
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 
     from .specialized_decode.runtime.decode import DecodeStep, SpecializedDecode
@@ -172,6 +179,21 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             reduce_results=reduce_results,
             image_sentinel_lo=IMAGE_SENTINEL_BASE_ID,
         )
+
+    def _mega_moe_experts_class(
+        self, vllm_config: VllmConfig, prefix: str
+    ) -> type["DeepGemmMegaMoEExperts"]:
+        if decode_backend(vllm_config) != "joint":
+            return super()._mega_moe_experts_class(vllm_config, prefix)
+
+        from .joint import JointDSparkMegaMoEExperts, JointMegaMoEExperts
+
+        if (
+            extract_layer_index(prefix)
+            >= vllm_config.model_config.hf_config.num_hidden_layers
+        ):
+            return JointDSparkMegaMoEExperts
+        return JointMegaMoEExperts
 
     def defer_finalize(self) -> None:
         """Leave the routed top-k reduction to the next fused all-reduce + mHC.
