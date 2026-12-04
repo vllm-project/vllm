@@ -254,16 +254,28 @@ def _copy_linear_at_load(linear) -> None:
     after vLLM has processed its weights at load. By default
     (VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD) vLLM dequantizes them to bf16
     there, and the copy re-encodes them as the gfx942 kernels read them.
-    Weights that stay e4m3 are copied as they are."""
+    Weights that stay e4m3 are copied as they are. An online method that
+    requantizes the checkpoint (`--quantization-config`) replaces its
+    weights, so those are copied before it runs."""
     qm = linear.quant_method
     original = qm.process_weights_after_loading
 
     def process_weights_after_loading(layer):
-        out = original(layer)
-        if layer is linear:
-            from vllm.models.deepseek_v41.amd.mono.weights942 import linear_copy
+        if layer is not linear:
+            return original(layer)
+        from vllm.models.deepseek_v41.amd.mono.weights942 import linear_copy
 
+        if getattr(qm, "requantization_source", None) is None:
+            out = original(layer)
             _keep_copies(layer, linear_copy(layer.weight, layer.weight_scale))
+            return out
+        # The layerwise loader requantizes each layer as it loads, and the
+        # model loader calls this again at the end; the first copies stay.
+        if getattr(layer, "_already_called_process_weights_after_loading", False):
+            return original(layer)
+        copies = linear_copy(layer.weight, layer.weight_scale)
+        out = original(layer)
+        _keep_copies(layer, copies)
         return out
 
     qm.process_weights_after_loading = process_weights_after_loading
@@ -296,6 +308,26 @@ def _keep_row_major_at_load(layer: "DeepseekV4DecoderLayer", ffn_only: bool) -> 
     attn = [] if ffn_only else [getattr(layer.attn, n) for n in ATTN_LINEARS_942]
     for linear in [sh.gate_up_proj, sh.down_proj, *attn]:
         linear.keep_row_major_weight = True
+
+
+def _requantized_on_cdna4(layer: "DeepseekV4DecoderLayer") -> str | None:
+    """Why the CDNA4 kernels cannot take the layer: they read the dense
+    linears' MXFP8 weights, which online quantization replaces."""
+    from vllm.platforms.rocm import get_cdna_version
+
+    if get_cdna_version() != 4:
+        return None
+    sh = layer.ffn.shared_experts
+    linears = [] if sh is None else [sh.gate_up_proj, sh.down_proj]
+    linears += [getattr(layer.attn, n) for n in ATTN_LINEARS_942]
+    for linear in linears:
+        if getattr(linear.quant_method, "requantization_source", None) is not None:
+            return (
+                f"needs the checkpoint's MXFP8 {linear.prefix} on CDNA4, where "
+                "online quantization is slower. Drop --quantization-config or "
+                "--monokernel"
+            )
+    return None
 
 
 def _compute_units() -> int:
@@ -465,7 +497,7 @@ class MonoDecodeLayer:
         elif get_tensor_model_parallel_world_size() not in (2, 4, 8):
             why = "needs tensor parallel size 2, 4 or 8"
         else:
-            why = _unsupported_moe(layer, vllm_config)
+            why = _unsupported_moe(layer, vllm_config) or _requantized_on_cdna4(layer)
         if why is None:
             try:
                 from vllm.models.deepseek_v41.amd.mono.runner import BLOCKS
