@@ -19,8 +19,8 @@ steps:
     mem: 24+
   automatic_shard: true
   _raw_old_commands:
-  - VLLM_USE_FLASHINFER_SAMPLER=0 pytest -v -s samplers -k "not test_beam_search_passes_multimodal_data"
-  - VLLM_USE_FLASHINFER_SAMPLER=1 pytest -v -s samplers -k "not test_beam_search_passes_multimodal_data"
+  - VLLM_USE_FLASHINFER_SAMPLER=0 pytest -v -s tests/samplers -k "not test_beam_search_passes_multimodal_data"
+  - VLLM_USE_FLASHINFER_SAMPLER=1 pytest -v -s tests/samplers -k "not test_beam_search_passes_multimodal_data"
   source_file_dependencies:
   - vllm/model_executor/layers
   - vllm/sampling_metadata.py
@@ -30,9 +30,8 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    VLLM_USE_FLASHINFER_SAMPLER=0 pytest --continue-on-collection-errors -v -s samplers -k not test_beam_search_passes_multimodal_data || true &&
-    VLLM_USE_FLASHINFER_SAMPLER=1 pytest --continue-on-collection-errors -v -s samplers -k not test_beam_search_passes_multimodal_data || true'
+    'VLLM_USE_FLASHINFER_SAMPLER=0 pytest --continue-on-collection-errors -v -s tests/samplers -k not test_beam_search_passes_multimodal_data || true &&
+    VLLM_USE_FLASHINFER_SAMPLER=1 pytest --continue-on-collection-errors -v -s tests/samplers -k not test_beam_search_passes_multimodal_data || true'
 - label: ':nvidia: (H200 MIG 35GB) Samplers Multimodal Beam Search'
   key: samplers-multimodal-beam-search
   device: intel_gpu
@@ -50,8 +49,8 @@ steps:
     mem: 24+
   automatic_shard: true
   _raw_old_commands:
-  - VLLM_USE_FLASHINFER_SAMPLER=0 pytest -v -s samplers/test_beam_search.py::test_beam_search_passes_multimodal_data
-  - VLLM_USE_FLASHINFER_SAMPLER=1 pytest -v -s samplers/test_beam_search.py::test_beam_search_passes_multimodal_data
+  - VLLM_USE_FLASHINFER_SAMPLER=0 pytest -v -s tests/samplers/test_beam_search.py::test_beam_search_passes_multimodal_data
+  - VLLM_USE_FLASHINFER_SAMPLER=1 pytest -v -s tests/samplers/test_beam_search.py::test_beam_search_passes_multimodal_data
   source_file_dependencies:
   - vllm/model_executor/layers
   - tests/samplers
@@ -60,6 +59,5 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    VLLM_USE_FLASHINFER_SAMPLER=0 pytest --continue-on-collection-errors -v -s samplers/test_beam_search.py::test_beam_search_passes_multimodal_data || true &&
-    VLLM_USE_FLASHINFER_SAMPLER=1 pytest --continue-on-collection-errors -v -s samplers/test_beam_search.py::test_beam_search_passes_multimodal_data || true'
+    'VLLM_USE_FLASHINFER_SAMPLER=0 pytest --continue-on-collection-errors -v -s tests/samplers/test_beam_search.py::test_beam_search_passes_multimodal_data || true &&
+    VLLM_USE_FLASHINFER_SAMPLER=1 pytest --continue-on-collection-errors -v -s tests/samplers/test_beam_search.py::test_beam_search_passes_multimodal_data || true'

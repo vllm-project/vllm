@@ -19,9 +19,9 @@ steps:
     mem: 16+
   automatic_shard: true
   _raw_old_commands:
-  - pytest -v -s cuda/test_cuda_context.py
-  - pytest -v -s cuda/test_platform_no_cuda_init.py
-  - pytest -v -s cuda/test_cuda_compatibility_path.py
+  - pytest -v -s tests/cuda/test_cuda_context.py
+  - pytest -v -s tests/cuda/test_platform_no_cuda_init.py
+  - pytest -v -s tests/cuda/test_cuda_compatibility_path.py
   source_file_dependencies:
   - vllm/envs.py
   - vllm/logger.py
@@ -32,10 +32,9 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s cuda/test_cuda_context.py || true &&
-    pytest --continue-on-collection-errors -v -s cuda/test_platform_no_cuda_init.py || true &&
-    pytest --continue-on-collection-errors -v -s cuda/test_cuda_compatibility_path.py || true'
+    'pytest --continue-on-collection-errors -v -s tests/cuda/test_cuda_context.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/cuda/test_platform_no_cuda_init.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/cuda/test_cuda_compatibility_path.py || true'
 - label: ':nvidia: (H200 MIG 18GB) CUDAGraph'
   key: cudagraph
   device: intel_gpu
@@ -53,11 +52,11 @@ steps:
     mem: 16+
   automatic_shard: true
   _raw_old_commands:
-  - pytest -v -s v1/cudagraph/test_cudagraph_dispatch.py
-  - pytest -v -s v1/cudagraph/test_cudagraph_mode.py
-  - pytest -v -s v1/cudagraph/test_breakable_cudagraph.py
-  - pytest -v -s v1/cudagraph/test_encoder_cudagraph.py
-  - pytest -v -s v1/cudagraph/test_encoder_only_full_cudagraph.py
+  - pytest -v -s tests/v1/cudagraph/test_cudagraph_dispatch.py
+  - pytest -v -s tests/v1/cudagraph/test_cudagraph_mode.py
+  - pytest -v -s tests/v1/cudagraph/test_breakable_cudagraph.py
+  - pytest -v -s tests/v1/cudagraph/test_encoder_cudagraph.py
+  - pytest -v -s tests/v1/cudagraph/test_encoder_only_full_cudagraph.py
   source_file_dependencies:
   - tests/v1/cudagraph
   - vllm/config/compilation.py
@@ -73,9 +72,8 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s v1/cudagraph/test_cudagraph_dispatch.py || true &&
-    pytest --continue-on-collection-errors -v -s v1/cudagraph/test_cudagraph_mode.py || true &&
-    pytest --continue-on-collection-errors -v -s v1/cudagraph/test_breakable_cudagraph.py || true &&
-    pytest --continue-on-collection-errors -v -s v1/cudagraph/test_encoder_cudagraph.py || true &&
-    pytest --continue-on-collection-errors -v -s v1/cudagraph/test_encoder_only_full_cudagraph.py || true'
+    'pytest --continue-on-collection-errors -v -s tests/v1/cudagraph/test_cudagraph_dispatch.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/v1/cudagraph/test_cudagraph_mode.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/v1/cudagraph/test_breakable_cudagraph.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/v1/cudagraph/test_encoder_cudagraph.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/v1/cudagraph/test_encoder_only_full_cudagraph.py || true'

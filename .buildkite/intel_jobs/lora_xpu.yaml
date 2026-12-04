@@ -20,15 +20,16 @@ steps:
     mem: 24+
   automatic_shard: true
   _raw_old_commands:
-  - pytest -v -s lora --shard-id=$$BUILDKITE_PARALLEL_JOB --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --ignore=lora/test_chatglm3_tp.py --ignore=lora/test_llama_tp.py --ignore=lora/test_qwen3_with_multi_loras.py --ignore=lora/test_olmoe_tp.py --ignore=lora/test_deepseekv2_tp.py --ignore=lora/test_gptoss_tp.py --ignore=lora/test_qwen3moe_tp.py --ignore=lora/test_qwen35_densemodel_lora.py
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+  - pytest -v -s tests/lora --ignore=tests/lora/test_chatglm3_tp.py --ignore=tests/lora/test_llama_tp.py --ignore=tests/lora/test_qwen3_with_multi_loras.py --ignore=tests/lora/test_olmoe_tp.py --ignore=tests/lora/test_deepseekv2_tp.py --ignore=tests/lora/test_gptoss_tp.py --ignore=tests/lora/test_qwen3moe_tp.py --ignore=tests/lora/test_qwen35_densemodel_lora.py
   source_file_dependencies:
   - vllm/lora
   - tests/lora
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    pytest --continue-on-collection-errors -v -s lora --shard-id=$$BUILDKITE_PARALLEL_JOB --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --ignore=lora/test_chatglm3_tp.py --ignore=lora/test_llama_tp.py --ignore=lora/test_qwen3_with_multi_loras.py --ignore=lora/test_olmoe_tp.py --ignore=lora/test_deepseekv2_tp.py --ignore=lora/test_gptoss_tp.py --ignore=lora/test_qwen3moe_tp.py --ignore=lora/test_qwen35_densemodel_lora.py --deselect="tests/lora/test_qwenvl.py::test_qwen2vl_multiple_lora_types" --deselect="tests/lora/test_mixtral.py::test_mixtral_lora[4]"|| true'
+    'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
+    pytest --continue-on-collection-errors -v -s tests/lora --ignore=tests/lora/test_chatglm3_tp.py --ignore=tests/lora/test_llama_tp.py --ignore=tests/lora/test_qwen3_with_multi_loras.py --ignore=tests/lora/test_olmoe_tp.py --ignore=tests/lora/test_deepseekv2_tp.py --ignore=tests/lora/test_gptoss_tp.py --ignore=tests/lora/test_qwen3moe_tp.py --ignore=tests/lora/test_qwen35_densemodel_lora.py --deselect="tests/lora/test_qwenvl.py::test_qwen2vl_multiple_lora_types" --deselect="tests/lora/test_mixtral.py::test_mixtral_lora[4]" || true'
 - label: ':nvidia: (L4) [Nightly] LoRA TP (Distributed)'
   key: lora-tp-distributed
   device: intel_gpu
@@ -50,14 +51,14 @@ steps:
   _raw_old_commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-  - pytest -v -s -x lora/test_chatglm3_tp.py
-  - pytest -v -s -x lora/test_llama_tp.py
-  - pytest -v -s -x lora/test_qwen3_with_multi_loras.py
-  - pytest -v -s -x lora/test_olmoe_tp.py
-  - pytest -v -s -x lora/test_gptoss_tp.py
-  - pytest -v -s -x lora/test_qwen35_densemodel_lora.py
-  - pytest -v -s -x lora/test_gemma4_tp.py
-  - pytest -v -s -x lora/test_sequence_classification.py::test_batched_loras_tp
+  - pytest -v -s -x tests/lora/test_chatglm3_tp.py
+  - pytest -v -s -x tests/lora/test_llama_tp.py
+  - pytest -v -s -x tests/lora/test_qwen3_with_multi_loras.py
+  - pytest -v -s -x tests/lora/test_olmoe_tp.py
+  - pytest -v -s -x tests/lora/test_gptoss_tp.py
+  - pytest -v -s -x tests/lora/test_qwen35_densemodel_lora.py
+  - pytest -v -s -x tests/lora/test_gemma4_tp.py
+  - pytest -v -s -x tests/lora/test_sequence_classification.py::test_batched_loras_tp
   source_file_dependencies:
   - vllm/lora
   - vllm/model_executor/layers/fused_moe/
