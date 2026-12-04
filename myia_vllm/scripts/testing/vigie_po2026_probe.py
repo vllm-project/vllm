@@ -23,7 +23,8 @@ What it measures
 Verdict (also the exit code)
   0 VERT   services answer, cadence >= --min-cadence (default 100 pts/h) when a
            previous point exists, no ws_total collapse.
-  1 JAUNE  one route down while the other serves; median LAN latency > --max-latency-ms;
+  1 JAUNE  one route down while the other serves; warm LAN latency (median of calls
+           3-5) > --max-latency-ms;
            cadence below floor; counter decreased; vector search slow (cold HTTP 500
            or > --max-search-s cold, warm OK); Mellum unreachable or wrong answer.
   2 ROUGE  both embeddings routes down; Qdrant healthz down on BOTH routes;
@@ -99,7 +100,8 @@ def main():
     ap.add_argument('--skip-ws', action='store_true')
     ap.add_argument('--skip-search', action='store_true')
     ap.add_argument('--min-cadence', type=float, default=100.0, help='pts/h below which the verdict is JAUNE')
-    ap.add_argument('--max-latency-ms', type=float, default=300.0, help='median warm LAN latency ceiling')
+    ap.add_argument('--max-latency-ms', type=float, default=300.0,
+                    help='warm LAN latency ceiling: median of calls 3-5 (calls 1-2 are warm-up)')
     ap.add_argument('--max-search-s', type=float, default=20.0, help='bounded vector-search ceiling (cold)')
     args = ap.parse_args()
 
@@ -117,12 +119,14 @@ def main():
                            'model': 'qwen3-4b-awq-embedding'}).encode()
 
     # --- embeddings chain -------------------------------------------------
-    lat = {}
-    status = {}
+    # 5 calls per route: the first is cold by construction (~600 ms) and the second is
+    # still warming up (measured 04/12 after 30 min idle: 550 / 306 / 78 ms). "warm" is
+    # the median of calls 3-5; the whole series is printed.
+    first, warm, status = {}, {}, {}
     for name, url, direct in (('public', PUB_EMB + '/v1/embeddings', False),
                               ('lan', LAN_EMB + '/v1/embeddings', True)):
         ok, ms = 0, []
-        for i in range(3):
+        for i in range(5):
             s, b, dt = req('POST', url, {'Authorization': f'Bearer {vkey}', 'Content-Type': 'application/json'},
                            emb_payload(f'{name}{i}'), direct=direct)
             dims = None
@@ -136,8 +140,12 @@ def main():
                 print(f'emb {name} {i}: HTTP 200 {dt * 1000:.0f} ms dims={dims}')
             else:
                 print(f'emb {name} {i}: HTTP {s} {dt * 1000:.0f} ms body={b[:160]!r}')
-        status[name] = ok == 3
-        lat[name] = statistics.median(ms) if ms else None
+        status[name] = ok == 5
+        first[name] = ms[0] if ms else None
+        warm[name] = statistics.median(ms[2:]) if len(ms) >= 3 else None
+        print(f'emb {name} summary: first={round(first[name]) if ms else None} ms '
+              f'warm={round(warm[name]) if warm[name] is not None else None} ms '
+              f'series={[round(x) for x in ms]}')
         s, _, _ = req('POST', url, {'Content-Type': 'application/json'}, emb_payload('nokey'), direct=direct)
         print(f'emb {name} no-key control: HTTP {s}')
         if s != 401:
@@ -147,8 +155,8 @@ def main():
         hard.append('embeddings-both-routes-down')
     elif not status.get('public') or not status.get('lan'):
         issues.append(('JAUNE', 'embeddings-one-route-down'))
-    if lat.get('lan') is not None and lat['lan'] > args.max_latency_ms:
-        issues.append(('JAUNE', f'lan-latency-{lat["lan"]:.0f}ms'))
+    if warm.get('lan') is not None and warm['lan'] > args.max_latency_ms:
+        issues.append(('JAUNE', f'lan-warm-latency-{warm["lan"]:.0f}ms'))
 
     # --- Qdrant -------------------------------------------------------------
     qh = {'api-key': qkey}
@@ -304,7 +312,7 @@ def main():
         os.makedirs(os.path.dirname(os.path.abspath(args.state)), exist_ok=True)
         with open(args.state, 'w', encoding='utf-8') as fh:
             json.dump({'ts_utc': tss, 'roo_tasks': roo_tasks, 'ws_total': ws_total,
-                       'latency_ms': lat}, fh, indent=1)
+                       'first_ms': first, 'warm_ms': warm}, fh, indent=1)
         print(f'state written: {os.path.abspath(args.state)}')
     except OSError as exc:
         print(f'state NOT written: {exc}')
