@@ -960,8 +960,7 @@ mod tests {
 
     #[tokio::test]
     async fn offline_resolution_uses_hub_cache_and_reports_cache_misses() {
-        const CHILD: &str = "VLLM_TEST_HF_OFFLINE_CHILD";
-        if std::env::var_os(CHILD).is_some() {
+        if is_child() {
             let files = ResolvedModelFiles::new("test/model", Some("release")).await.unwrap();
             let cache = PathBuf::from(std::env::var_os("HF_HUB_CACHE").unwrap());
             assert_eq!(
@@ -1001,7 +1000,6 @@ mod tests {
             return;
         }
 
-        // Isolate environment variables from other tests and Tokio worker threads.
         let dir = tempdir().unwrap();
         let cache = dir.path().join("hub-cache");
         for (repo, file) in [
@@ -1016,26 +1014,18 @@ mod tests {
             fs::write(repo.join("snapshots/commit").join(file), "{}").unwrap();
         }
         for value in ["1", "ON", "yes", "True"] {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "backend::hf::model_files::tests::offline_resolution_uses_hub_cache_and_reports_cache_misses", "--nocapture"])
-                .env(CHILD, "1")
-                .env("HF_HOME", dir.path().join("hf-home"))
-                .env("HF_HUB_CACHE", &cache)
-                .env("HF_HUB_OFFLINE", value)
-                .env("HF_ENDPOINT", "http://127.0.0.1:1")
-                .output().unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
+            run_child(
+                "offline_resolution_uses_hub_cache_and_reports_cache_misses",
+                dir.path(),
+                "http://127.0.0.1:1",
+                &[("HF_HUB_OFFLINE", value)],
             );
         }
     }
 
     /// The commit the mock Hub serves `test/model` at.
     const COMMIT: &str = "cccccccccccccccccccccccccccccccccccccccc";
-    const HUB_CHILD: &str = "VLLM_TEST_HUB_CHILD";
+    const CHILD: &str = "VLLM_TEST_HUB_CHILD";
 
     /// Write a snapshot of `test/model` at [`COMMIT`] holding `files` to the HF cache
     /// under `dir`, referenced by `refs/main`, and return the repo's cache directory.
@@ -1072,10 +1062,11 @@ mod tests {
         Stall,
     }
 
-    /// A Hub serving `test/model` at `main` and [`COMMIT`] that counts each request.
+    /// A Hub serving `test/model` at `main` and [`COMMIT`] that records each request.
     struct MockHub {
         endpoint: String,
         requests: Arc<Mutex<BTreeMap<String, usize>>>,
+        authorizations: Arc<Mutex<Vec<Option<String>>>>,
     }
 
     impl MockHub {
@@ -1090,8 +1081,10 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let endpoint = format!("http://{}", listener.local_addr().unwrap());
             let requests = Arc::<Mutex<BTreeMap<String, usize>>>::default();
+            let authorizations = Arc::<Mutex<Vec<Option<String>>>>::default();
             std::thread::spawn({
                 let requests = requests.clone();
+                let authorizations = authorizations.clone();
                 move || {
                     let mut stalled = Vec::new();
                     for stream in listener.incoming() {
@@ -1099,13 +1092,21 @@ mod tests {
                         let mut reader = BufReader::new(&stream);
                         let mut request_line = String::new();
                         reader.read_line(&mut request_line).unwrap();
+                        let mut authorization = None;
                         loop {
                             let mut line = String::new();
                             reader.read_line(&mut line).unwrap();
-                            if line.trim_end().is_empty() {
+                            let line = line.trim_end();
+                            if line.is_empty() {
                                 break;
                             }
+                            if let Some((name, value)) = line.split_once(':')
+                                && name.eq_ignore_ascii_case("authorization")
+                            {
+                                authorization = Some(value.trim().to_string());
+                            }
                         }
+                        authorizations.lock().unwrap().push(authorization);
                         let path =
                             request_line.split(' ').nth(1).unwrap().replace(COMMIT, "<commit>");
                         *requests.lock().unwrap().entry(path.clone()).or_default() += 1;
@@ -1153,7 +1154,11 @@ mod tests {
                     }
                 }
             });
-            Self { endpoint, requests }
+            Self {
+                endpoint,
+                requests,
+                authorizations,
+            }
         }
 
         /// Take the requests counted so far, by path with the commit as `<commit>`.
@@ -1162,10 +1167,15 @@ mod tests {
         }
     }
 
-    /// Resolve `test/model` once in a child process of test `test`, which must start
-    /// with [`hub_child`], with the HF cache under `dir` and the Hub at `endpoint`.
-    /// Return the files the child resolved.
-    fn resolve_in_child(test: &str, dir: &Path, endpoint: &str, envs: &[(&str, &str)]) -> String {
+    /// Whether this process is a child that [`run_child`] started.
+    fn is_child() -> bool {
+        std::env::var_os(CHILD).is_some()
+    }
+
+    /// Run test `test` in a child process, with the HF cache under `dir`, the Hub at
+    /// `endpoint`, and `envs` set, and return the lines it printed after `resolved: `.
+    /// The test must hand a child to [`is_child`] or [`hub_child`] first.
+    fn run_child(test: &str, dir: &Path, endpoint: &str, envs: &[(&str, &str)]) -> String {
         // Isolate environment variables from other tests and Tokio worker threads.
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -1173,7 +1183,7 @@ mod tests {
                 &format!("backend::hf::model_files::tests::{test}"),
                 "--nocapture",
             ])
-            .env(HUB_CHILD, "1")
+            .env(CHILD, "1")
             .env("HF_HOME", dir.join("hf-home"))
             .env("HF_HUB_CACHE", dir.join("hub-cache"))
             .env("HF_ENDPOINT", endpoint)
@@ -1198,11 +1208,11 @@ mod tests {
             .collect()
     }
 
-    /// In a child process of [`resolve_in_child`], resolve `test/model` and print the
-    /// files found, relative to the snapshot at [`COMMIT`], or the error. Return whether
-    /// this is one.
+    /// In a child process of [`run_child`], resolve `test/model` and print the files
+    /// found, relative to the snapshot at [`COMMIT`], or the error. Return whether this
+    /// is one.
     async fn hub_child() -> bool {
-        if std::env::var_os(HUB_CHILD).is_none() {
+        if !is_child() {
             return false;
         }
         // Fail rather than hang on a Hub that never answers.
@@ -1275,7 +1285,7 @@ mod tests {
             &[],
         );
         let resolve = || {
-            resolve_in_child(
+            run_child(
                 "partial_hub_cache_fetches_missing_files_at_the_cached_commit",
                 dir.path(),
                 &hub.endpoint,
@@ -1319,194 +1329,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hub_tiktoken_file_resolves_from_the_cache() {
+    async fn hub_name_patterns_select_root_files_from_the_listing_and_the_snapshot() {
         if hub_child().await {
             return;
         }
-        let dir = tempdir().unwrap();
-        let hub = MockHub::serve(&["config.json", "model.tiktoken"], &[]);
-        let resolve = || {
-            resolve_in_child(
-                "hub_tiktoken_file_resolves_from_the_cache",
-                dir.path(),
-                &hub.endpoint,
-                &[],
-            )
-        };
-
-        // A cold load finds the tiktoken file through the listing, and the cached load
-        // finds it in the snapshot.
-        let resolved = resolve();
-        expect![[r#"
-            tokenizer: model.tiktoken
-            config: config.json
-        "#]]
-        .assert_eq(&resolved);
-        expect![[r#"
-            {
-                "/api/models/test/model/revision/main": 1,
-                "/test/model/resolve/main/config.json": 2,
-                "/test/model/resolve/main/model.tiktoken": 2,
-            }
-        "#]]
-        .assert_debug_eq(&hub.take_requests());
-        assert_eq!(resolve(), resolved);
-        assert_eq!(hub.take_requests(), BTreeMap::new());
-    }
-
-    #[tokio::test]
-    async fn hub_listing_selects_a_cached_file_without_downloading_it() {
-        if hub_child().await {
-            return;
-        }
+        // A tiktoken `tokenizer_class` loads a BPE file beside `tokenizer.json`, and a
+        // chat template file sits at the root; the files in `aux/` are neither. All are
+        // cached.
         let dir = tempdir().unwrap();
         let files = &[
+            "aux/model.tiktoken",
+            "aux/template.jinja",
             "config.json",
+            "model.tiktoken",
             "template.jinja",
             "tokenizer.json",
             "tokenizer_config.json",
-        ];
-        hub_cache(dir.path(), files);
-        let hub = MockHub::serve(files, &[]);
-
-        // The missing `chat_template.json` makes the load list the repo, and the listing
-        // then selects `template.jinja`, which the snapshot already holds. No download
-        // precedes it, so hf-hub has no `refs/<commit>` that would find it in the cache.
-        expect![[r#"
-            tokenizer: tokenizer.json
-            tokenizer_config: tokenizer_config.json
-            chat_template: template.jinja
-            config: config.json
-        "#]]
-        .assert_eq(&resolve_in_child(
-            "hub_listing_selects_a_cached_file_without_downloading_it",
-            dir.path(),
-            &hub.endpoint,
-            &[],
-        ));
-        expect![[r#"
-            {
-                "/api/models/test/model/revision/<commit>": 1,
-            }
-        "#]]
-        .assert_debug_eq(&hub.take_requests());
-    }
-
-    #[tokio::test]
-    async fn partial_hub_cache_treats_a_failed_optional_download_as_absent() {
-        if hub_child().await {
-            return;
-        }
-        let dir = tempdir().unwrap();
-        let repo_cache = hub_cache(dir.path(), &["tokenizer.json", "config.json"]);
-        let hub = MockHub::serve(
-            &["config.json", "generation_config.json", "tokenizer.json"],
-            &[("generation_config.json", Fault::Unavailable)],
-        );
-
-        expect![[r#"
-            tokenizer: tokenizer.json
-            config: config.json
-        "#]]
-        .assert_eq(&resolve_in_child(
-            "partial_hub_cache_treats_a_failed_optional_download_as_absent",
-            dir.path(),
-            &hub.endpoint,
-            &[],
-        ));
-        expect![[r#"
-            {
-                "/api/models/test/model/revision/<commit>": 1,
-                "/test/model/resolve/<commit>/generation_config.json": 1,
-            }
-        "#]]
-        .assert_debug_eq(&hub.take_requests());
-        // Nothing proved `generation_config.json` absent, so it gets no marker.
-        expect![[r#"
-            [
-                "chat_template.jinja",
-                "chat_template.json",
-                "preprocessor_config.json",
-                "processor_config.json",
-                "tokenizer_config.json",
-                "video_preprocessor_config.json",
-            ]
-        "#]]
-        .assert_debug_eq(&markers(&repo_cache));
-    }
-
-    #[tokio::test]
-    async fn partial_hub_cache_treats_a_stalled_optional_file_as_absent() {
-        if hub_child().await {
-            return;
-        }
-        let dir = tempdir().unwrap();
-        let repo_cache = hub_cache(dir.path(), &["tokenizer.json", "config.json"]);
-        // The Hub answers the listing but never answers for `generation_config.json`.
-        let hub = MockHub::serve(
-            &["config.json", "generation_config.json", "tokenizer.json"],
-            &[("generation_config.json", Fault::Stall)],
-        );
-
-        expect![[r#"
-            tokenizer: tokenizer.json
-            config: config.json
-        "#]]
-        .assert_eq(&resolve_in_child(
-            "partial_hub_cache_treats_a_stalled_optional_file_as_absent",
-            dir.path(),
-            &hub.endpoint,
-            &[("HF_HUB_ETAG_TIMEOUT", "1")],
-        ));
-        expect![[r#"
-            {
-                "/api/models/test/model/revision/<commit>": 1,
-                "/test/model/resolve/<commit>/generation_config.json": 1,
-            }
-        "#]]
-        .assert_debug_eq(&hub.take_requests());
-        assert!(!markers(&repo_cache).contains(&"generation_config.json".to_string()));
-    }
-
-    #[tokio::test]
-    async fn partial_hub_cache_fails_when_the_listed_tokenizer_fails_to_download() {
-        if hub_child().await {
-            return;
-        }
-        // Without the failure the load would select `tokenizer.json`, so it must not fall
-        // back to the cached `tekken.json`.
-        let dir = tempdir().unwrap();
-        hub_cache(dir.path(), &["tekken.json", "config.json"]);
-        let hub = MockHub::serve(
-            &["config.json", "tekken.json", "tokenizer.json"],
-            &[("tokenizer.json", Fault::Unavailable)],
-        );
-
-        let resolved = resolve_in_child(
-            "partial_hub_cache_fails_when_the_listed_tokenizer_fails_to_download",
-            dir.path(),
-            &hub.endpoint,
-            &[],
-        );
-        assert!(
-            resolved.contains("failed to download 'tokenizer.json' for model 'test/model'"),
-            "{resolved}"
-        );
-    }
-
-    #[tokio::test]
-    async fn hub_tiktoken_tokenizer_class_ignores_a_nested_bpe_file() {
-        if hub_child().await {
-            return;
-        }
-        // A tiktoken `tokenizer_class` loads a BPE file beside `tokenizer.json`, not one
-        // in a subdirectory.
-        let dir = tempdir().unwrap();
-        let files = &[
-            "config.json",
-            "tokenizer.json",
-            "tokenizer_config.json",
-            "vocab/model.tiktoken",
         ];
         let repo_cache = hub_cache(dir.path(), files);
         fs::write(
@@ -1516,20 +1354,23 @@ mod tests {
         .unwrap();
         let hub = MockHub::serve(files, &[]);
         let resolve = || {
-            resolve_in_child(
-                "hub_tiktoken_tokenizer_class_ignores_a_nested_bpe_file",
+            run_child(
+                "hub_name_patterns_select_root_files_from_the_listing_and_the_snapshot",
                 dir.path(),
                 &hub.endpoint,
                 &[],
             )
         };
 
-        // The first load finds no root BPE file in the listing, and the second, answered
-        // by the cache alone, finds none in the snapshot.
+        // The missing `tiktoken.model` makes the first load list the repo, and the
+        // listing then selects the cached root files. No download precedes them, so
+        // hf-hub has no `refs/<commit>` that would find them in the cache. The second
+        // load, answered by the cache alone, scans the snapshot instead.
         let resolved = resolve();
         expect![[r#"
-            tokenizer: tokenizer.json
+            tokenizer: model.tiktoken
             tokenizer_config: tokenizer_config.json
+            chat_template: template.jinja
             config: config.json
         "#]]
         .assert_eq(&resolved);
@@ -1541,6 +1382,80 @@ mod tests {
         .assert_debug_eq(&hub.take_requests());
         assert_eq!(resolve(), resolved);
         assert_eq!(hub.take_requests(), BTreeMap::new());
+    }
+
+    #[tokio::test]
+    async fn partial_hub_cache_handles_files_the_hub_fails_to_serve() {
+        if hub_child().await {
+            return;
+        }
+        struct Case {
+            name: &'static str,
+            cached: &'static [&'static str],
+            siblings: &'static [&'static str],
+            faults: &'static [(&'static str, Fault)],
+        }
+        let cases = [
+            // An optional file is treated as absent, without a `.no_exist` marker since
+            // nothing proved it absent.
+            Case {
+                name: "optional file answers 503",
+                cached: &["tokenizer.json", "config.json"],
+                siblings: &["config.json", "generation_config.json", "tokenizer.json"],
+                faults: &[("generation_config.json", Fault::Unavailable)],
+            },
+            Case {
+                name: "optional file never answers",
+                cached: &["tokenizer.json", "config.json"],
+                siblings: &["config.json", "generation_config.json", "tokenizer.json"],
+                faults: &[("generation_config.json", Fault::Stall)],
+            },
+            // Without the failure the load would select `tokenizer.json`, so it must not
+            // fall back to the cached `tekken.json`.
+            Case {
+                name: "listed tokenizer answers 503",
+                cached: &["tekken.json", "config.json"],
+                siblings: &["config.json", "tekken.json", "tokenizer.json"],
+                faults: &[("tokenizer.json", Fault::Unavailable)],
+            },
+        ];
+        let mut report = String::new();
+        for case in cases {
+            let dir = tempdir().unwrap();
+            let repo_cache = hub_cache(dir.path(), case.cached);
+            let hub = MockHub::serve(case.siblings, case.faults);
+            let resolved = run_child(
+                "partial_hub_cache_handles_files_the_hub_fails_to_serve",
+                dir.path(),
+                &hub.endpoint,
+                &[("HF_HUB_ETAG_TIMEOUT", "1")],
+            );
+            report += &format!("== {}\n", case.name);
+            report += &resolved.replace(&hub.endpoint, "<hub>").replace(COMMIT, "<commit>");
+            for (path, count) in hub.take_requests() {
+                report += &format!("request {path}: {count}\n");
+            }
+            report += &format!("no_exist: {}\n", markers(&repo_cache).join(", "));
+        }
+        expect![[r#"
+            == optional file answers 503
+            tokenizer: tokenizer.json
+            config: config.json
+            request /api/models/test/model/revision/<commit>: 1
+            request /test/model/resolve/<commit>/generation_config.json: 1
+            no_exist: chat_template.jinja, chat_template.json, preprocessor_config.json, processor_config.json, tokenizer_config.json, video_preprocessor_config.json
+            == optional file never answers
+            tokenizer: tokenizer.json
+            config: config.json
+            request /api/models/test/model/revision/<commit>: 1
+            request /test/model/resolve/<commit>/generation_config.json: 1
+            no_exist: chat_template.jinja, chat_template.json, preprocessor_config.json, processor_config.json, tokenizer_config.json, video_preprocessor_config.json
+            == listed tokenizer answers 503
+            error: tokenizer error: failed to download 'tokenizer.json' for model 'test/model': request error: HTTP status server error (503 Service Unavailable) for url (<hub>/test/model/resolve/<commit>/tokenizer.json)
+            request /api/models/test/model/revision/<commit>: 1
+            request /test/model/resolve/<commit>/tokenizer.json: 1
+            no_exist: tokenizer_config.json
+        "#]].assert_eq(&report);
     }
 
     #[tokio::test]
@@ -1557,7 +1472,7 @@ mod tests {
             "http://127.0.0.1:1".to_string(),
             format!("http://{}", silent.local_addr().unwrap()),
         ] {
-            let resolved = resolve_in_child(
+            let resolved = run_child(
                 "partial_hub_cache_loads_when_the_hub_is_unreachable",
                 dir.path(),
                 &endpoint,
@@ -1571,10 +1486,9 @@ mod tests {
 
     #[tokio::test]
     async fn hub_requests_send_hf_token_over_the_environment_token() {
-        const CHILD: &str = "VLLM_TEST_HF_TOKEN_CHILD";
-        if std::env::var_os(CHILD).is_some() {
+        if is_child() {
             for hf_token in [Some(HfToken("flag-token".to_string())), None] {
-                // The mock Hub answers 404, so resolution fails after the request.
+                // The Hub lists no tokenizer, so resolution fails after the listing.
                 let result = ResolvedModelFiles::from_sources(&ModelFileSources {
                     model: source("test/model", None),
                     tokenizer: None,
@@ -1587,61 +1501,16 @@ mod tests {
             }
             return;
         }
-
-        // Record the `Authorization` header of each Hub request.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let hub = std::thread::spawn(move || {
-            (0..2)
-                .map(|_| {
-                    let (stream, _) = listener.accept().unwrap();
-                    let mut reader = std::io::BufReader::new(&stream);
-                    let mut authorization = None;
-                    loop {
-                        let mut line = String::new();
-                        std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
-                        let line = line.trim_end();
-                        if line.is_empty() {
-                            break;
-                        }
-                        if let Some((name, value)) = line.split_once(':')
-                            && name.eq_ignore_ascii_case("authorization")
-                        {
-                            authorization = Some(value.trim().to_string());
-                        }
-                    }
-                    std::io::Write::write_all(
-                        &mut &stream,
-                        b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-                    )
-                    .unwrap();
-                    authorization
-                })
-                .collect::<Vec<_>>()
-        });
-
-        // Isolate environment variables from other tests and Tokio worker threads.
         let dir = tempdir().unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "backend::hf::model_files::tests::hub_requests_send_hf_token_over_the_environment_token", "--nocapture"])
-            .env(CHILD, "1")
-            .env("HF_HOME", dir.path())
-            .env("HF_ENDPOINT", &endpoint)
-            .env("HF_TOKEN", "env-token")
-            .env_remove("HF_HUB_CACHE")
-            .env_remove("HF_HUB_OFFLINE")
-            .env("NO_PROXY", "127.0.0.1,localhost")
-            .env("no_proxy", "127.0.0.1,localhost")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+        let hub = MockHub::serve(&[], &[]);
+        run_child(
+            "hub_requests_send_hf_token_over_the_environment_token",
+            dir.path(),
+            &hub.endpoint,
+            &[("HF_TOKEN", "env-token")],
         );
         assert_eq!(
-            hub.join().unwrap(),
+            *hub.authorizations.lock().unwrap(),
             [
                 Some("Bearer flag-token".to_string()),
                 Some("Bearer env-token".to_string())
