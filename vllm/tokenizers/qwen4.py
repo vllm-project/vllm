@@ -21,13 +21,28 @@ from transformers import PythonBackend
 from transformers.convert_slow_tokenizer import bytes_to_unicode
 from transformers.models.auto.tokenization_auto import REGISTERED_TOKENIZER_CLASSES
 
-from vllm.transformers_utils.repo_utils import hf_api
+from vllm.transformers_utils.repo_utils import hf_api, resolve_revision
 
+from .hf import HfTokenizer, get_cached_tokenizer
 from .qwen4_encoding import Qwen4ChatEncoder
 
 logger = logging.getLogger(__name__)
 
 VOCAB_FILES_NAMES = {"vocab_file": "tiktoken.model"}
+
+# Consumed by the loader, not meaningful for the tokenizer constructor.
+_DOWNLOAD_ONLY_KWARGS = frozenset(
+    {"token", "revision", "download_dir", "code_revision", "config", "tokenizer"}
+)
+
+
+def _as_added_token(value: Any) -> Any:
+    """tokenizer_config.json ships token specs as plain dicts or strings."""
+    if isinstance(value, dict):
+        return AddedToken(**value)
+    if isinstance(value, str):
+        return AddedToken(value)
+    return value
 
 
 class Qwen4Tokenizer(PythonBackend):
@@ -38,6 +53,11 @@ class Qwen4Tokenizer(PythonBackend):
     # 248044 base tokens + 276 special/reserved slots = config vocab_size.
     num_reserved_special_tokens = 276
 
+    @property
+    def is_fast(self) -> bool:
+        # Encoding runs through tiktoken's Rust BPE, not a Python loop.
+        return True
+
     @classmethod
     def from_pretrained(
         cls,
@@ -47,61 +67,72 @@ class Qwen4Tokenizer(PythonBackend):
         revision: str | None = None,
         download_dir: str | None = None,
         **kwargs,
-    ) -> Qwen4Tokenizer:
+    ) -> HfTokenizer:
         """Load only the tokenizer's data files; checkpoint code is never run.
 
         Reads `tiktoken.model` and `tokenizer_config.json` from a local
-        path or the hub. The config's `added_tokens_decoder` ships plain
-        dicts; newer `transformers` requires `AddedToken` objects, so the
+        path or the hub and forwards the config's token fields to the
+        constructor: `added_tokens_decoder` ships plain dicts or strings
+        while newer `transformers` requires `AddedToken` objects, so the
         conversion happens here rather than in `PreTrainedTokenizer`.
+        Caller kwargs override the config values.
         """
+        if args:
+            raise TypeError(
+                "Qwen4Tokenizer.from_pretrained takes no positional arguments; "
+                "load a local directory containing tiktoken.model instead"
+            )
         path = Path(path_or_repo_id)
         token = kwargs.pop("token", None)
         if path.is_dir():
             vocab_file = str(path / VOCAB_FILES_NAMES["vocab_file"])
             config_path = path / "tokenizer_config.json"
-            config = json.loads(config_path.read_text()) if config_path.exists() else {}
+            if not config_path.exists():
+                raise ValueError(
+                    f"Qwen4Tokenizer requires tokenizer_config.json: "
+                    f"{config_path} not found"
+                )
+            config = json.loads(config_path.read_text())
         else:
+            repo_id = str(path_or_repo_id)
+            # Pin both files to one commit so a moving branch cannot mix
+            # revisions between the two downloads.
+            revision = resolve_revision(repo_id, revision, token=token) or revision
             vocab_file = hf_api().hf_hub_download(
-                repo_id=str(path_or_repo_id),
+                repo_id=repo_id,
                 filename=VOCAB_FILES_NAMES["vocab_file"],
                 revision=revision,
                 cache_dir=download_dir,
                 token=token,
             )
-            try:
-                config_file = hf_api().hf_hub_download(
-                    repo_id=str(path_or_repo_id),
-                    filename="tokenizer_config.json",
-                    revision=revision,
-                    cache_dir=download_dir,
-                    token=token,
-                )
-            except FileNotFoundError:
-                # No config: fall back to the class defaults below.
-                config = {}
-            else:
-                config = json.loads(Path(config_file).read_text())
+            config_file = hf_api().hf_hub_download(
+                repo_id=repo_id,
+                filename="tokenizer_config.json",
+                revision=revision,
+                cache_dir=download_dir,
+                token=token,
+            )
+            config = json.loads(Path(config_file).read_text())
 
-        added = config.get("added_tokens_decoder") or {}
-        return cls(
-            vocab_file=vocab_file,
-            eos_token=config.get("eos_token", "<|im_end|>"),
-            pad_token=config.get("pad_token", "<|pad|>"),
-            added_tokens_decoder={
-                int(token_id): (
-                    AddedToken(**token_spec)
-                    if isinstance(token_spec, dict)
-                    else token_spec
-                )
+        init_kwargs: dict[str, Any] = {}
+        if (added := config.get("added_tokens_decoder")) is not None:
+            init_kwargs["added_tokens_decoder"] = {
+                int(token_id): _as_added_token(token_spec)
                 for token_id, token_spec in added.items()
-            },
-            **{
-                key: value
-                for key, value in kwargs.items()
-                if key not in ("token", "revision", "download_dir", "code_revision")
-            },
+            }
+        for key in ("bos_token", "eos_token", "unk_token", "pad_token"):
+            if (value := config.get(key)) is not None:
+                init_kwargs[key] = _as_added_token(value)
+        if (value := config.get("additional_special_tokens")) is not None:
+            init_kwargs["additional_special_tokens"] = [
+                _as_added_token(v) for v in value
+            ]
+        if (value := config.get("extra_special_tokens")) is not None:
+            init_kwargs["model_specific_special_tokens"] = value
+        init_kwargs.update(
+            {k: v for k, v in kwargs.items() if k not in _DOWNLOAD_ONLY_KWARGS}
         )
+        return get_cached_tokenizer(cls(vocab_file=vocab_file, **init_kwargs))
 
     pat_str = (
         r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"

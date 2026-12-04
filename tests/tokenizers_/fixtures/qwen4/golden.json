@@ -10951,6 +10951,97 @@
    }
   }
  },
+ "special_tokens": {
+  "all_special_tokens": [
+   "</think>",
+   "</tool_call>",
+   "</tool_response>",
+   "<think>",
+   "<tool_call>",
+   "<tool_response>",
+   "<|audio_end|>",
+   "<|audio_pad|>",
+   "<|audio_start|>",
+   "<|box_end|>",
+   "<|box_start|>",
+   "<|endoftext|>",
+   "<|im_end|>",
+   "<|im_start|>",
+   "<|image_pad|>",
+   "<|object_ref_end|>",
+   "<|object_ref_start|>",
+   "<|quad_end|>",
+   "<|quad_start|>",
+   "<|video_pad|>",
+   "<|vision_end|>",
+   "<|vision_pad|>",
+   "<|vision_start|>"
+  ],
+  "all_special_ids": [
+   248044,
+   248045,
+   248046,
+   248047,
+   248048,
+   248049,
+   248050,
+   248051,
+   248052,
+   248053,
+   248054,
+   248055,
+   248056,
+   248057,
+   248058,
+   248059,
+   248066,
+   248067,
+   248068,
+   248069,
+   248070,
+   248071,
+   248076
+  ],
+  "special_tokens_map": {
+   "eos_token": "<|im_end|>",
+   "pad_token": "<|endoftext|>",
+   "audio_bos_token": "<|audio_start|>",
+   "audio_eos_token": "<|audio_end|>",
+   "audio_token": "<|audio_pad|>",
+   "image_token": "<|image_pad|>",
+   "video_token": "<|video_pad|>",
+   "vision_bos_token": "<|vision_start|>",
+   "vision_eos_token": "<|vision_end|>"
+  }
+ },
+ "skip_special_decode": {
+  "no_specials": {
+   "ids": [
+    9419,
+    1017
+   ],
+   "text": "Hello there"
+  },
+  "reasoning_markers": {
+   "ids": [
+    248068,
+    9419,
+    1017,
+    248069,
+    248046
+   ],
+   "text": "Hello there"
+  },
+  "tool_markers": {
+   "ids": [
+    248058,
+    9419,
+    1017,
+    248059
+   ],
+   "text": "Hello there"
+  }
+ },
  "vocab": {
   "vocab_size": 248320,
   "eos_token_id": 248046,
