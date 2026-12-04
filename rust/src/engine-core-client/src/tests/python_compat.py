@@ -140,6 +140,7 @@ class EngineCoreOutput(
     prompt_token_id_logprobs: object | None = None
     error: RequestError | None = None
     watermarking: bool | None = None
+    aux_objects: list[tuple[str, int, int]] | None = None
 
 
 class ExtendedEngineCoreOutput(EngineCoreOutput):
@@ -275,6 +276,7 @@ multimodal_features = [
             "is_embed": None,
         },
         "mm_hash": "processor-hash",
+        "is_metadata_only": False,
     }
 ]
 multimodal_request_wire = [
@@ -298,6 +300,7 @@ outputs = EngineCoreOutputs(
             finish_reason=FinishReason.ERROR,
             error=RequestError("engine_paused", "Generation is paused.", True),
             watermarking=True,
+            aux_objects=[("job/@none/ab", 0, 16)],
             routed_experts=[
                 np.arange(4, dtype=np.uint8).reshape(2, 1, 2).dtype.str,
                 [2, 1, 2],
@@ -553,6 +556,7 @@ class EngineCoreReadyResponse:
     enable_expert_parallel: bool = False
     supports_prompt_logprobs: bool = True
     allow_missing_mm_embeddings: bool = False
+    is_kv_consumer: bool = False
     max_mm_embeds_per_request: int | None = None
     device_type: str | None = None
 
@@ -606,6 +610,7 @@ ready_response = EngineCoreReadyResponse(
     enable_expert_parallel=True,
     supports_prompt_logprobs=False,
     allow_missing_mm_embeddings=True,
+    is_kv_consumer=True,
     max_mm_embeds_per_request=16384,
     device_type="cpu",
 )
