@@ -5894,6 +5894,69 @@ def test_offload_prompt_only(request_runner, async_scheduling: bool):
     assert len(offered_keys) == num_prompt_blocks
 
 
+class _IndexCountingList(list):
+    def __init__(self, items):
+        super().__init__(items)
+        self.num_index_reads = 0
+
+    def __getitem__(self, idx):
+        if isinstance(idx, int):
+            self.num_index_reads += 1
+        return super().__getitem__(idx)
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_stale_block_scan_stops_at_offload_token_limit(
+    request_runner, async_scheduling: bool
+):
+    """With offload_prompt_only, no decode block is ever stored, so the stale
+    sliding-window block scan must not re-read a decoding request's decode
+    blocks on every step, which costs reads quadratic in its decode length.
+    """
+    block_size = 4
+    num_prompt_blocks = 3
+    num_decode_blocks = 64
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=200,
+        async_scheduling=async_scheduling,
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["layer0"],
+                sliding_window_layer(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                    sliding_window=2 * block_size,
+                ),
+            ),
+        ],
+        extra_config_overrides={"offload_prompt_only": True},
+    )
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger: (
+        generate_store_output(keys)
+    )
+    block_ids: list[_IndexCountingList] = []
+
+    def count_block_id_reads() -> None:
+        if block_ids:
+            return
+        (req_status,) = runner.connector_scheduler._req_status.values()
+        (group_state,) = req_status.group_states
+        group_state.block_ids = _IndexCountingList(group_state.block_ids)
+        block_ids.append(group_state.block_ids)
+
+    runner.new_request(token_ids=[0] * block_size * num_prompt_blocks)
+    runner.run(
+        decoded_tokens=[0] * block_size * num_decode_blocks,
+        expected_stored=(0, 1, 2),
+        post_step_fn=count_block_id_reads,
+    )
+
+    assert block_ids[0].num_index_reads < num_decode_blocks
+
+
 def _make_access_mode_scheduler(
     access_mode: str,
 ) -> tuple[OffloadingConnectorScheduler, MockOffloadingSpec]:
