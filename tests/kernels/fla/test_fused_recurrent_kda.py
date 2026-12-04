@@ -96,8 +96,8 @@ def test_fused_recurrent_kda_output_has_value_shape(
 @pytest.mark.parametrize("bad_out", ["key_shape", "value_dtype"])
 def test_glm5next_fused_recurrent_kda_rejects_mismatched_out(bad_out):
     """A caller-provided buffer must have v's shape and k's dtype.
-    A key-shaped buffer is smaller than what the kernel writes when V < K.
-    A buffer in v's dtype has the wrong element size when it differs from k's."""
+    The kernel writes value-shaped rows, so a key-shaped buffer has the wrong layout.
+    A buffer in v's dtype breaks the output dtype contract when the dtypes differ."""
     device = "cuda"
     num_tokens = 4
     q = torch.zeros(1, num_tokens, 1, 64, dtype=torch.float16, device=device)
