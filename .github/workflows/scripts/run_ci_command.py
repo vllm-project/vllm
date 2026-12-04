@@ -104,7 +104,13 @@ CANCELABLE_BUILD_STATES = ("scheduled", "running", "failing")
 # ensure-ci-base-amd: the old ROCm build chain, which ci-infra still renders
 # for branches that predate .buildkite/scripts/rocm/build.sh.
 ROCM_REFRESH_STEP_KEY = "refresh-rocm-base-amd"
-SETUP_STEP_KEYS = {"ensure-ci-base-amd", ROCM_REFRESH_STEP_KEY, "pre-commit"}
+SETUP_STEP_KEYS = {
+    "aiter-nightly-amd",
+    "ensure-ci-base-amd",
+    "pre-commit",
+    ROCM_REFRESH_STEP_KEY,
+    "verify-native-ci-base-amd",
+}
 # ci-infra adds it for the sharded steps a build runs; it is not selectable.
 SHARD_COVERAGE_STEP_KEY = "runtime-shard-coverage-check"
 # A PR to main that changes these builds a new ROCm base image. Its
@@ -982,8 +988,7 @@ def notify_authorized(
             "PR head. If the current head has no CI build, it starts a new CI "
             "build for the current head containing only jobs that failed in "
             "the latest earlier CI build for this PR.\n"
-            "- `/amd-ci retry` retries failed jobs in AMD CI for the current PR "
-            "head. Use `/amd-ci run` when the current head has no AMD CI build.\n"
+            "- `/amd-ci retry` does the same for AMD CI.\n"
             "- `/intel-ci retry` retries failed jobs in Intel CI for the current "
             "PR head. Use `/intel-ci run` when the current head has no Intel CI "
             "build.\n"
@@ -1233,12 +1238,6 @@ def handle_retry_failed(
             f"[Buildkite {ci_name} #{build['number']}]({build['web_url']})."
         )
 
-    if command == COMMAND_RETRY_AMD_FAILED:
-        return (
-            "No AMD CI build exists for the current PR head. "
-            f"Use `{run_command}` first."
-        )
-
     previous_builds = buildkite.list_builds(
         None,
         metadata=("github-pr-number", str(pr["number"])),
@@ -1302,7 +1301,8 @@ def handle_retry_failed(
     # Branches from before the check existed fail on an unknown step key.
     try:
         if (
-            pr["base"]["ref"] == "main"
+            command == COMMAND_RETRY_FAILED
+            and pr["base"]["ref"] == "main"
             and set(ROCM_STACK_INPUTS) & set(github.list_pr_files(pr["number"]))
             and defines_step_key(
                 github.get_file_text(ROCM_CACHE_YAML, pr["head"]["sha"]),
