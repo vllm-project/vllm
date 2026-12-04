@@ -34,7 +34,8 @@ class MambaBase(AttentionLayerBase):
         """Unpack a raw `[B, 1, 1, C]` int8 page view into per-state views.
 
         Each block's `C` bytes hold the layer's states (e.g. conv, ssm)
-        packed back to back by dtype/shape.
+        packed back to back by dtype/shape. Then registers the layer's kernel
+        warmups (`register_warmups`).
         """
         pages = kv_cache.squeeze(dim=(1, 2))
         states: list[torch.Tensor] = []
@@ -45,6 +46,12 @@ class MambaBase(AttentionLayerBase):
             states.append(state.view(-1, *shape))
             offset += nbytes
         self.kv_cache = tuple(states)
+        if pages.numel() > 0:
+            self.register_warmups()
+
+    def register_warmups(self) -> None:
+        """Register the JIT warmups of the kernels this layer selected. Runs once
+        its KV cache is bound, so they compile for the cache's strides."""
 
     # ReplaySSM keeps each slot's ring trackers (ring_start, num_committed) in
     # the last page state, after the conv and SSM states and the three rings. These

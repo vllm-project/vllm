@@ -184,6 +184,7 @@ def test_replayssm_materializes_only_accepted_boundary_with_compacted_rows(
         layer = SimpleNamespace(
             get_state_shape=lambda: spec.shapes,
             get_state_dtype=lambda: spec.dtypes,
+            register_warmups=lambda: None,
         )
         MambaBase.bind_kv_cache(layer, page)
         caches[name] = layer.kv_cache

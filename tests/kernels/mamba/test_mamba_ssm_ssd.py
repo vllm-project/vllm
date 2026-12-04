@@ -1,11 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from contextlib import contextmanager
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn.functional as F
 from einops import rearrange, repeat
 
+from tests.kernels.mamba.utils import selective_state_update_ref
+from tests.utils import create_new_process_for_each_test
+from vllm.model_executor.layers.linear_attention.mamba2.prefill.flashinfer import (
+    FlashInferSSDKernel,
+)
+from vllm.model_executor.layers.linear_attention.mamba2.prefill.triton import (
+    TritonSSDKernel,
+)
 from vllm.model_executor.layers.mamba.ops import (
     ssd_bmm,
     ssd_chunk_scan,
@@ -20,10 +31,12 @@ from vllm.model_executor.layers.mamba.ops.ssd_combined import (
     mamba_chunk_scan_combined_varlen,
 )
 from vllm.model_executor.layers.mamba.ops.triton_helpers import _autotuned_configs
+from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backends.mamba2_attn import compute_varlen_chunk_metadata
+from vllm.v1.kv_cache_interface import MambaSpec
 
 # All kernels exercised here are pure Triton, so they run on any backend
 # that the vLLM platform layer treats as a CUDA-alike device or as XPU.
@@ -1013,3 +1026,216 @@ def test_chunk_scan_fwd_every_config_matches(monkeypatch):
                 rtol=2e-2,
                 msg=lambda m, config=config: f"{config}: {m}",
             )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100),
+    reason="FlashInfer SSD needs SM10x",
+)
+@pytest.mark.parametrize("initial_flags", [None, (True, True), (True, False)])
+def test_flashinfer_ssd_exports_a_checkpoint_mid_prefill(initial_flags):
+    """FlashInfer's SSD kernel writes the state at a checkpoint token inside a
+    prefill (off its 128-token grid), alongside each sequence's cached final
+    state, so prefix caching can store checkpoints from FlashInfer prefills."""
+    set_random_seed(0)
+    lengths, checkpoint_offset = (224, 3), 96
+    heads, groups, dim, dstate = 8, 2, 64, 128
+    tokens = sum(lengths)
+    x = torch.randn(tokens, heads, dim, device=DEVICE, dtype=torch.bfloat16)
+    dt = torch.randn(tokens, heads, device=DEVICE, dtype=torch.bfloat16) - 4
+    B = torch.randn(tokens, groups, dstate, device=DEVICE, dtype=torch.bfloat16)
+    C = torch.randn_like(B)
+    A = -torch.exp(torch.rand(heads, device=DEVICE))
+    D = torch.randn(heads, device=DEVICE, dtype=torch.bfloat16)
+    dt_bias = torch.randn_like(D)
+    # As in the KV cache: each block's state row is followed by other state
+    # (strided rows), and slots are a block-table column.
+    row = heads * dim * dstate
+    blocks = torch.randn(5, row + 1024, device=DEVICE)
+    ssm_state = blocks[:, :row].view(5, heads, dim, dstate)
+    block_table = torch.tensor([[3, 0], [1, 0]], dtype=torch.int32, device=DEVICE)
+    slots = block_table[:, 0]
+    untouched = ssm_state[[0, 2, 4]].clone()
+    flags = None
+    initial = torch.zeros_like(ssm_state[slots])
+    if initial_flags is not None:
+        flags = torch.tensor(initial_flags, device=DEVICE)
+        initial[flags] = ssm_state[slots][flags]
+    cu_seqlens_cpu = torch.tensor([0, lengths[0], tokens], dtype=torch.int32)
+    cu_seqlens = cu_seqlens_cpu.to(DEVICE)
+    out = torch.empty_like(x)
+    checkpoint_offsets = [checkpoint_offset, 0]
+    metadata = FlashInferSSDKernel.prepare_metadata(
+        MambaSpec(
+            block_size=128,
+            shapes=((1, 1), (heads, dim, dstate)),
+            dtypes=(torch.bfloat16, torch.float32),
+        ),
+        128,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        torch.full((2,), int(flags is not None), dtype=torch.int32),
+        slots,
+        flags,
+        torch.tensor(checkpoint_offsets, dtype=torch.int32, device=DEVICE),
+        checkpoint_offsets,
+    )
+    layer = SimpleNamespace(A=A, D=D, dt_bias=dt_bias)
+
+    checkpoint_states = FlashInferSSDKernel.forward(
+        layer, x, dt, B, C, out, ssm_state, metadata
+    )
+
+    # FP64 recurrence, token by token.
+    state = initial.double()
+    A_ref = A.double()[:, None, None].expand(-1, dim, dstate)
+    D_ref = D.double()[:, None].expand(-1, dim)
+    bias_ref = dt_bias.double()[:, None].expand(-1, dim)
+    expected_out = torch.empty_like(x, dtype=torch.float64)
+    expected_checkpoint = None
+    for row, (start, end) in enumerate(zip(cu_seqlens[:-1], cu_seqlens[1:])):
+        for token in range(start, end):
+            if row == 0 and token == checkpoint_offset:
+                expected_checkpoint = state[0].clone()
+            expected_out[token] = selective_state_update_ref(
+                state[row : row + 1],
+                x[token : token + 1].double(),
+                dt[token : token + 1].double().unsqueeze(-1).expand(-1, -1, dim),
+                A_ref,
+                B[token : token + 1].double(),
+                C[token : token + 1].double(),
+                D=D_ref,
+                dt_bias=bias_ref,
+                dt_softplus=True,
+            )[0]
+
+    torch.testing.assert_close(out.double(), expected_out, atol=0.1, rtol=0.06)
+    torch.testing.assert_close(ssm_state[slots].double(), state, atol=0.05, rtol=0.05)
+    torch.testing.assert_close(ssm_state[[0, 2, 4]], untouched, atol=0, rtol=0)
+    assert checkpoint_states is not None
+    torch.testing.assert_close(
+        checkpoint_states[0].double(),
+        expected_checkpoint,
+        atol=0.05,
+        rtol=0.05,
+    )
+
+
+@contextmanager
+def _record_triton_compiles():
+    from triton import knobs
+
+    previous = knobs.runtime.jit_post_compile_hook
+    compiled: list[str] = []
+
+    def hook(**kwargs):
+        compiled.append(getattr(kwargs.get("fn"), "name", "<unknown>"))
+        if previous is not None:
+            return previous(**kwargs)
+        return None
+
+    knobs.runtime.jit_post_compile_hook = hook
+    try:
+        yield compiled
+    finally:
+        knobs.runtime.jit_post_compile_hook = previous
+
+
+@create_new_process_for_each_test("spawn")
+def test_registered_ssd_warmup_leaves_nothing_to_compile_at_first_prefill():
+    """After the registry's warmup, the first cold, cached-state and
+    checkpointed prefills compile and autotune no Triton kernel: the scan, the
+    state gather and the scatter. The inputs are laid out as the mixer passes
+    them (views into its projection and conv outputs after a decode token, a
+    padded state cache, block-table state indices with a speculative block),
+    since Triton specializes on strides and alignment. A fresh process keeps
+    other tests' compiles out of the JIT caches."""
+    set_random_seed(0)
+    heads, groups, dim, dstate, chunk_size = 8, 2, 64, 128, 256
+    dtype, state_dtype = torch.bfloat16, torch.float32
+    # One speculative block per request: state indices are every other
+    # block-table entry.
+    indices_stride = 2
+    registry = JitWarmupRegistry(None)
+    with registry.activate():
+        TritonSSDKernel.register_warmup(
+            num_heads=heads,
+            head_dim=dim,
+            state_size=dstate,
+            num_groups=groups,
+            chunk_size=chunk_size,
+            dtype=dtype,
+            state_dtype=state_dtype,
+            state_indices_stride=indices_stride,
+            max_num_seqs=4,
+            max_num_batched_tokens=4 * chunk_size,
+            exports_checkpoints=True,
+        )
+    registry.warmup()
+
+    layer = SimpleNamespace(
+        A=-torch.exp(torch.rand(heads, device=DEVICE)),
+        D=torch.randn(heads, device=DEVICE, dtype=dtype),
+        dt_bias=torch.randn(heads, device=DEVICE, dtype=dtype),
+    )
+    payload = heads * dim * dstate
+    pages = torch.randn(5, payload + 32, device=DEVICE, dtype=state_dtype)
+    cache = pages[:, :payload].view(5, heads, dim, dstate)
+    conv_dim = heads * dim + 2 * groups * dstate
+    proj_dim = heads * dim + conv_dim + heads
+    spec = MambaSpec(
+        block_size=chunk_size,
+        shapes=((3, conv_dim), (heads, dim, dstate)),
+        dtypes=(dtype, state_dtype),
+    )
+
+    def prefill(lengths, slots, has_states, computed, checkpoint_offsets=None):
+        tokens = sum(lengths)
+        starts = torch.tensor((0, *lengths), dtype=torch.int32).cumsum(0).int()
+        metadata = TritonSSDKernel.prepare_metadata(
+            spec,
+            chunk_size,
+            starts.to(DEVICE),
+            starts,
+            torch.tensor(computed),
+            torch.tensor(
+                [[slot, 0] for slot in slots], dtype=torch.int32, device=DEVICE
+            )[:, 0],
+            torch.tensor(has_states, device=DEVICE) if any(computed) else None,
+            None
+            if checkpoint_offsets is None
+            else torch.tensor(checkpoint_offsets, dtype=torch.int32, device=DEVICE),
+            checkpoint_offsets,
+        )
+        # A decode token precedes the prefills in the projection and output.
+        projected = torch.randn(1 + tokens, proj_dim, device=DEVICE, dtype=dtype)
+        dt = projected[1:, heads * dim + conv_dim :]
+        conv_out = torch.randn(tokens, conv_dim, device=DEVICE, dtype=dtype)
+        x, B, C = torch.split(
+            conv_out, [heads * dim, groups * dstate, groups * dstate], dim=-1
+        )
+        output = torch.empty(1 + tokens, heads * dim, device=DEVICE, dtype=dtype)
+        TritonSSDKernel.forward(
+            layer,
+            x.view(tokens, heads, dim),
+            dt,
+            B.view(tokens, groups, dstate),
+            C.view(tokens, groups, dstate),
+            output[1:].view(tokens, heads, dim),
+            cache,
+            metadata,
+        )
+
+    with _record_triton_compiles() as compiled:
+        prefill((90, 5), [3, 4], [False, False], [0, 0])
+        prefill((127, 126, 3), [0, 1, 2], [False, True, False], [0, 5, 0])
+        prefill(
+            (224, 129, 3),
+            [0, 1, 2],
+            [False, True, False],
+            [0, 5, 0],
+            [96, 0, 0],
+        )
+        torch.accelerator.synchronize()
+
+    assert not compiled, f"Triton compiled after warmup: {compiled}"
