@@ -2064,6 +2064,7 @@ def test_mori_fp4_dispatch_for_dsv4_a4w4(
         is_per_act_token=False,
         is_block_quantized=False,
         is_per_tensor=False,
+        deferred_activation_key=None,
     )
 
     all2all_utils.maybe_make_prepare_finalize(
