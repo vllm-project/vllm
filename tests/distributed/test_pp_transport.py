@@ -135,7 +135,11 @@ class PPTransportWorker:
                 )
             )
             # The NCCL and ROCm's SDMA transports carry no broadcasts.
-            broadcast = transport.broadcasts.get("tokens")
+            broadcast = (
+                transport.broadcasts.get("tokens")
+                if isinstance(transport, CopyEngineTransport)
+                else None
+            )
 
             lag = torch.randn(4096, 4096, device="cuda")
             for step in range(STEPS):
@@ -212,10 +216,10 @@ class PPTransportWorker:
 
             os.environ["VLLM_PP_TRANSPORT"] = "copy_engine"
             with pytest.raises(CopyEngineUnavailable, match="injected open failure"):
-                create_pp_transport(_config(tp_size), persistent, BROADCASTS)
+                create_pp_transport(_config(tp_size), persistent)
             # Under "auto", NCCL: on ROCm always, elsewhere by the failure.
             os.environ["VLLM_PP_TRANSPORT"] = "auto"
-            transport = create_pp_transport(_config(tp_size), persistent, BROADCASTS)
+            transport = create_pp_transport(_config(tp_size), persistent)
             assert isinstance(transport, NcclTransport)
 
             # Every rank's buffers and peer mappings were released.

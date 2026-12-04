@@ -470,7 +470,7 @@ class CopyEngineTransport(PPTransport):
 
         prev_ptr, send_ptr, self.copier = setup.step(connect)[rank]
         # With SDMA engines (ROCm) the broadcasts stay on NCCL.
-        self.broadcasts = {}
+        self.broadcasts: dict[str, PPBroadcast] = {}
         if engines is _CudaCopyEngines:
             self.broadcasts = {
                 name: CopyEngineBroadcast(setup, specs)
@@ -622,6 +622,7 @@ class CopyEngineBroadcast(PPBroadcast):
         stream = torch.cuda.current_stream()
         self.seq += 1
         numel = {k: t.numel() for k, t in tensors.items()}
+        assert all(n <= self.layout[k].max_rows for k, n in numel.items()), numel
         # Packing is stream-ordered after the previous step's peer copies.
         for key, dst in _views(self.send_buf, self.layout, numel).items():
             dst.copy_(tensors[key].reshape(-1))

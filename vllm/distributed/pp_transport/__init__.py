@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.distributed.parallel_state import GroupCoordinator, Handle
     from vllm.sequence import IntermediateTensors
+    from vllm.v1.worker.gpu.pp_utils import PPHandler
 
 logger = init_logger(__name__)
 
@@ -46,13 +47,10 @@ def check_intermediate_tensors(
 
 
 class PPTransport(ABC):
-    """One rank's side of its PP stage boundaries. `broadcasts` holds, by name,
-    the last stage's per-step broadcasts this transport carries; the others use
-    NCCL."""
+    """One rank's side of its PP stage boundaries."""
 
     # Its `VLLM_PP_TRANSPORT` value.
     name: ClassVar[str]
-    broadcasts: dict[str, "PPBroadcast"]
 
     @abstractmethod
     def send(self, tensors: dict, pp_group: "GroupCoordinator") -> None:
@@ -77,7 +75,6 @@ class NcclTransport(PPTransport):
     name = "nccl"
 
     def __init__(self, persistent: Mapping[str, torch.Tensor] | None) -> None:
-        self.broadcasts = {}
         # What a non-first rank receives into; checked on every receive.
         self.recv_specs = {} if persistent is None else row_specs(persistent)
         # Device handles of the last send. The GroupCoordinator reaps its
@@ -160,7 +157,7 @@ class NcclBroadcast(PPBroadcast):
 def create_pp_transport(
     vllm_config: "VllmConfig",
     persistent: "IntermediateTensors | None",
-    broadcast_specs: dict[str, dict[str, BroadcastSpec]] | None = None,
+    pp_handler: "PPHandler | None" = None,
 ) -> PPTransport | None:
     """Collective over the PP group. Returns None without PP, and NCCL under
     "nccl", under "auto" on ROCm, or under "auto" when copy engines are not
@@ -170,8 +167,8 @@ def create_pp_transport(
         vllm_config: The engine config.
         persistent: The model runner's persistent intermediate tensors (non-first
             ranks), which received tensors are copied into.
-        broadcast_specs: The last stage's broadcasts, by name, for the transport
-            to carry along with the intermediate tensors.
+        pp_handler: The model runner's PP handler, whose broadcasts are moved to
+            the transport where it can carry them.
 
     """
     from vllm.distributed.parallel_state import get_pp_group
@@ -199,13 +196,19 @@ def create_pp_transport(
 
     try:
         transport = CopyEngineTransport(
-            vllm_config, pp_group, tensors, broadcast_specs or {}
+            vllm_config,
+            pp_group,
+            tensors,
+            # The standalone CPU runner's PP handler has no broadcasts.
+            getattr(pp_handler, "broadcast_specs", {}),
         )
     except CopyEngineUnavailable as e:
         if mode == "copy_engine":
             raise
         logger.info_once("PP transport: NCCL (%s)", e)
         return NcclTransport(tensors)
+    if pp_handler is not None:
+        pp_handler.broadcasts.update(transport.broadcasts)
     logger.info_once(
         "PP transport: copy engines (broadcasts: %s)",
         ", ".join(transport.broadcasts) or "none",
