@@ -98,7 +98,7 @@ def _indices(case: str, num_tokens: int, num_slots: int, gen: torch.Generator):
     return indptr.cuda(), indices.cuda(), False
 
 
-def _run(ops, q, kv, indptr, indices, has_invalid, return_lse, scale):
+def _run(ops, q, kv, indptr, indices, has_invalid, return_lse, scale, **kwargs):
     out = torch.empty(
         (q.shape[0], q.shape[1], KV_LORA_RANK), dtype=torch.bfloat16, device=q.device
     )
@@ -113,6 +113,7 @@ def _run(ops, q, kv, indptr, indices, has_invalid, return_lse, scale):
         qk_rope_head_dim=ROPE_DIM,
         has_invalid=has_invalid,
         return_lse=return_lse,
+        **kwargs,
     )
     return out, lse
 
@@ -713,3 +714,73 @@ def test_flydsl_96h_warmup_compiles_ahead(flydsl_ops, monkeypatch) -> None:
         ops._FLYDSL_SPARSE_MLA = True
         _assert_matches(out, lse, ref_out, ref_lse)
     assert launches == [(MH, False, True)] * 2
+
+
+def _fp8_cache(num_slots: int, gen: torch.Generator) -> torch.Tensor:
+    """Per-tensor fp8 records (kv_cache_dtype fp8_e4m3): fp8 latent | fp8 rope."""
+    latent = (torch.randn(num_slots, KV_LORA_RANK, generator=gen) * 0.3).to(
+        torch.float8_e4m3fn
+    )
+    rope = (torch.randn(num_slots, ROPE_DIM, generator=gen) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    return torch.cat([latent.view(torch.uint8), rope.view(torch.uint8)], dim=1).cuda()
+
+
+@pytest.mark.parametrize("num_heads,num_tokens", [(12, 300), (96, 37)])
+@torch.inference_mode()
+def test_flydsl_plain_fp8_matches_triton(
+    flydsl_ops, num_heads: int, num_tokens: int
+) -> None:
+    ops, launches = flydsl_ops
+    gen = torch.Generator().manual_seed(num_heads * 1000 + num_tokens)
+    num_slots = 3 * TOPK
+    kv = _fp8_cache(num_slots, gen).view(-1, 1, 1, KV_LORA_RANK + ROPE_DIM)
+    indptr, indices, _ = _indices("ragged", num_tokens, num_slots, gen)
+    q = _q(num_tokens, num_heads, gen)
+    scale = (KV_LORA_RANK + ROPE_DIM) ** -0.5
+    one = torch.ones(1, device="cuda")
+
+    out, lse = _run(ops, q, kv, indptr, indices, False, True, scale, kv_scale=one)
+    assert launches == [(num_heads, False, True)]
+    # A scale other than 1.0 is not the FlyDSL kernels' to read.
+    ref_out, ref_lse = _run(
+        ops,
+        q,
+        kv,
+        indptr,
+        indices,
+        False,
+        True,
+        scale,
+        kv_scale=one,
+        kv_scale_is_one=False,
+    )
+    assert len(launches) == 1
+    _assert_matches(out, lse, ref_out, ref_lse)
+
+
+@torch.inference_mode()
+def test_flydsl_split_query_matches_concat(flydsl_ops) -> None:
+    ops, launches = flydsl_ops
+    gen = torch.Generator().manual_seed(7)
+    num_slots, num_tokens = 3 * TOPK, 64
+    kv = _fp8_ds_mla_cache(num_slots, gen).unsqueeze(1)
+    indptr, indices, has_invalid = _indices("fixed", num_tokens, num_slots, gen)
+    q = _q(num_tokens, 12, gen)
+    scale = (KV_LORA_RANK + ROPE_DIM) ** -0.5
+
+    out, _ = _run(ops, q, kv, indptr, indices, has_invalid, False, scale)
+    split_out, _ = _run(
+        ops,
+        q[..., :KV_LORA_RANK].contiguous(),
+        kv,
+        indptr,
+        indices,
+        has_invalid,
+        False,
+        scale,
+        q_pe=q[..., KV_LORA_RANK:].contiguous(),
+    )
+    assert launches == [(12, has_invalid, False)] * 2
+    assert torch.equal(out, split_out)

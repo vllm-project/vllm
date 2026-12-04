@@ -43,6 +43,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
+from vllm.v1.attention.ops import rocm_sp_shardq as sp_shardq
 
 if TYPE_CHECKING:
     from vllm.models.kimi_k3.amd.linear import KimiLinearModel
@@ -457,8 +458,15 @@ def _layer(
     else:
         x_all, override_in = _first_rows(sp.ag(x), T), contextlib.nullcontext()
     result: list[torch.Tensor] = []
-    with override_in, _Override(attn.o_proj, _o_proj_rs(sp, attn.o_proj, rows, result)):
-        layer._run_self_attn(positions, x_all[:T] if in_proj is not None else x_all)
+    shardq = sp_shardq.begin(sp, rows, T) if in_proj is None else None
+    o_fwd = sp_shardq.o_proj_forward(
+        shardq, _o_proj_rs(sp, attn.o_proj, rows, result), attn.o_proj, result
+    )
+    try:
+        with override_in, _Override(attn.o_proj, o_fwd):
+            layer._run_self_attn(positions, x_all[:T] if in_proj is not None else x_all)
+    finally:
+        sp_shardq.end()
     (hidden,) = result
     del x_all
     if prefix_sum is None:

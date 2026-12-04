@@ -619,6 +619,9 @@ class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
             if cache_config.cache_dtype == "auto":
                 cache_config.cache_dtype = "fp8_e4m3"
                 logger.info("Using per-tensor fp8 kv-cache for Kimi K3 DSA")
+        elif current_platform.is_rocm() and cache_config.cache_dtype == "fp8_e4m3":
+            # Opt-in: ROCm also reads per-tensor fp8 rows (576 B instead of 656 B).
+            logger.info("Using per-tensor fp8 kv-cache for Kimi K3 DSA")
         elif cache_config.cache_dtype == "auto" or cache_config.cache_dtype.startswith(
             "fp8"
         ):

@@ -3825,7 +3825,7 @@ class rocm_aiter_ops:
         return getattr(flydsl, "flydsl_sparse_mla_fp8ds_warmup", None)
 
     @classmethod
-    def flydsl_sparse_mla_warmup(cls, num_heads: int) -> None:
+    def flydsl_sparse_mla_warmup(cls, num_heads: int, plain_fp8: bool = False) -> None:
         """Compile the FlyDSL sparse MLA for ``num_heads`` ahead of any request.
 
         The ROCm sparse MLA impl calls this from process_weights_after_loading,
@@ -3851,7 +3851,9 @@ class rocm_aiter_ops:
             return
         start = time.perf_counter()
         try:
-            built = warmup(heads=(num_heads,))
+            built = warmup(
+                heads=(num_heads,), **({"plain_fp8": True} if plain_fp8 else {})
+            )
         except Exception as e:
             cls._FLYDSL_SPARSE_MLA_FAILED.add(num_heads)
             logger.warning(
@@ -3943,6 +3945,7 @@ class rocm_aiter_ops:
                 has_invalid=has_invalid,
                 out=o,
                 return_lse=return_lse,
+                q_pe=support_kwargs.get("q_pe"),
             )[1]
 
         key = (q.shape[1], has_invalid, return_lse)
@@ -3991,8 +3994,14 @@ class rocm_aiter_ops:
         inv_rope_cos_sin_cache: torch.Tensor | None = None,
         out_mxfp8: tuple[torch.Tensor, torch.Tensor] | None = None,
         return_lse: bool = False,
+        q_pe: torch.Tensor | None = None,
+        kv_scale_is_one: bool = True,
     ) -> torch.Tensor | None:
         """Sparse MLA read straight from the KV cache, for prefill and decode.
+
+        With q_pe, q is the latent part of the query and q_pe its rope part:
+        the FlyDSL kernel reads them as two tensors; any other kernel gets
+        their concatenation.
 
         kv_indices are ragged global slot ids. With has_invalid they may hold
         -1, which the kernel masks; a caller whose stream never holds a
@@ -4013,8 +4022,11 @@ class rocm_aiter_ops:
         # The FlyDSL supports() check knows nothing of the inverse-RoPE
         # store or the MXFP8 output, so it would accept a call whose result it
         # then writes in the wrong form. Keep those on the Triton kernel.
+        # The FlyDSL kernels read a per-tensor fp8 cache as is: they only take
+        # one whose scale is 1.0 (kv_scale_is_one, the caller's host-side check).
         flydsl_eligible = (
             o is not None
+            and (kv_scale is None or kv_scale_is_one)
             and out_mxfp8 is None
             and inv_rope_positions is None
             and inv_rope_cos_sin_cache is None
@@ -4038,9 +4050,12 @@ class rocm_aiter_ops:
                 extra_indptr=extra_kv_indptr,
                 extra_indices=extra_kv_indices,
                 dot_precision="fp8" if fp8_q else "bf16",
+                **({} if q_pe is None else {"q_pe": q_pe}),
             )
             if handled:
                 return lse
+        if q_pe is not None:
+            q = torch.cat((q, q_pe), dim=-1)
 
         from aiter.ops.triton.attention.sparse_mla import sparse_mla_fwd
 

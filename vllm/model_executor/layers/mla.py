@@ -323,11 +323,24 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         # Add head dim of 1 to k_pe
         k_pe = k_pe.unsqueeze(1)
 
-        q = q_proj_layer(q_proj_input)[0]
-        heads = self.num_heads
-        if self.dcp_q_replicate:
-            heads *= q_proj_layer.group_size
-        q = q.view(-1, heads, self.qk_head_dim)
+        # ROCm SP ShardQ (None unless the attention impl enables it): the
+        # attention op then builds the query and the o_proj rows.
+        q = None
+        sp_shardq = getattr(self.mla_attn.impl, "sp_shardq", None)
+        if (
+            sp_shardq is not None
+            and q_c is not None
+            and not skip_o_proj
+            and llama_4_scaling is None
+        ):
+            q = sp_shardq.capture(self, hidden_states, q_c)
+        shardq = q is not None
+        if q is None:
+            q = q_proj_layer(q_proj_input)[0]
+            heads = self.num_heads
+            if self.dcp_q_replicate:
+                heads *= q_proj_layer.group_size
+            q = q.view(-1, heads, self.qk_head_dim)
 
         if self.rotary_emb is not None:
             q[..., self.qk_nope_head_dim :], k_pe = self.rotary_emb(
@@ -353,6 +366,8 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
             output_shape=(hidden_states.shape[0], self.num_heads * self.v_head_dim),
             q_dcp_replicated=q_dcp_replicated,
         )
+        if shardq:
+            return self.o_proj(attn_out)[0]
 
         if self.g_proj is not None:
             attn_out = mla_output_gate(
