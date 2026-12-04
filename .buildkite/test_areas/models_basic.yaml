@@ -151,6 +151,7 @@ steps:
       - tests/models/test_deepseek_v41_replay_batch.py
       - tests/models/test_deepseek_v41_pcp.py
       - tests/models/test_deepseek_v41_amd_replay_forward.py
+      - tests/models/test_deepseek_v41_amd_wo_b_gather.py
       - tests/models/test_deepseek_v4_dspark_rocm.py
       - tests/models/test_deepseek_dspark_packed_mapping.py
       - tests/models/test_deepseek_v4_rocm_wo_a.py
@@ -211,6 +212,7 @@ steps:
         tests/models/test_deepseek_v41_replay_batch.py
         tests/models/test_deepseek_v41_pcp.py
         tests/models/test_deepseek_v41_amd_replay_forward.py
+        tests/models/test_deepseek_v41_amd_wo_b_gather.py
         tests/models/test_deepseek_v4_dspark_rocm.py
         tests/models/test_deepseek_dspark_packed_mapping.py
         tests/models/test_deepseek_v4_rocm_wo_a.py
