@@ -398,7 +398,10 @@ class DeepseekV4DecoderLayer(nn.Module):
 
     def process_weights_after_loading(self) -> None:
         if self.mono is not None:
+            from vllm.models.deepseek_v41.amd.largestep import gate
+
             self.mono.build_runner(self.attn_norm.weight.device, self)
+            gate.report_coverage(self)
         if not self.use_mega_mhc or not self.hc_attn_fn.is_cuda:
             return
         # Reloads and in-place updates end here too; refilled in place, so

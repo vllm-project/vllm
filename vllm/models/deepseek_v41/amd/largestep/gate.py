@@ -16,6 +16,9 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
+# Layers that took the block in this process, for the startup line.
+_built = 0
+
 
 def build(layer):
     import torch
@@ -61,9 +64,35 @@ def build(layer):
     if getattr(experts, "mono942", None) is None:
         return None
     hook = lsmoe.LargeStepHook(layer, ffn, tp, layer.attn_norm.weight.device)
+    # Count the layers that take the block, so the startup line answers "which
+    # layers run it" and not only "the deployment qualifies". A layer can be
+    # declined here for its shapes, for its attention metadata or for its
+    # weights, and without the count a serving run cannot be read for whether
+    # the block covered the whole model.
+    global _built
+    _built += 1
     logger.info_once(
         "DSv4.1 gfx942 large-step MoE on (decode steps of %d to %d rows)",
         lsmoe.MIN_ROWS,
         lsmoe.MAX_ROWS,
     )
     return hook
+
+
+def report_coverage(model) -> None:
+    """One line with how many of the model's decoder layers took the block.
+
+    Called once after the weights are loaded. The startup line above says the
+    deployment qualifies, which is a different question: a layer can be
+    declined for its shapes, its attention metadata or its weights, and a
+    serving run then has some layers on the block and some on vLLM's MoE. A log
+    that gives only the first answer cannot be read for the second, and that
+    cost a measurement round on 3 Dec.
+    """
+    if _built:
+        layers = getattr(model.config, "num_hidden_layers", 0)
+        logger.info(
+            "DSv4.1 gfx942 large-step MoE covers %d of %d decoder layers",
+            _built,
+            layers,
+        )
