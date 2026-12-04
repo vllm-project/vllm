@@ -15,12 +15,14 @@ mod deepseek;
 pub mod deepseek_v32;
 pub mod deepseek_v4;
 pub mod deepseek_v41;
+mod ergo;
 mod glm5_next;
 pub mod harmony;
 pub mod hf;
 mod inkling;
 mod kimi_k3;
 mod prompt_writer;
+mod qwen4;
 mod selection;
 #[cfg(test)]
 mod test_utils;
@@ -28,10 +30,12 @@ mod test_utils;
 pub use deepseek_v4::DeepSeekV4ChatRenderer;
 pub use deepseek_v32::DeepSeekV32ChatRenderer;
 pub use deepseek_v41::DeepSeekV41ChatRenderer;
+pub use ergo::ErgoChatRenderer;
 pub use glm5_next::Glm5NextChatRenderer;
 pub use harmony::HarmonyChatRenderer;
 pub use inkling::InklingChatRenderer;
 pub use kimi_k3::{KimiK3ChatRenderer, KimiK3Variant};
+pub use qwen4::Qwen4ChatRenderer;
 pub use selection::RendererSelection;
 
 /// Location of one multimodal content part in the source chat request.
