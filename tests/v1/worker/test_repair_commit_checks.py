@@ -1644,12 +1644,12 @@ def test_repair_dispatch_stays_eager_and_unsplit():
     assert calls == [1]
 
 
-def test_scheduler_refuses_async_scheduling_under_repair_policy():
-    """kv_load_failure_policy='repair' + async_scheduling must fail at init:
-    the batch-queue step calls sample_tokens unconditionally, but a
-    repair-only step returns verdicts without execute_model_state, so
-    sample_tokens returns None and the engine raises at the batch-queue
-    None check."""
+def test_scheduler_admits_async_scheduling_under_repair_policy():
+    """kv_load_failure_policy='repair' + async_scheduling constructs the
+    production AsyncScheduler: the batch-queue step takes the repair-only
+    no-sampling branch (repair_only_step), so the startup refusal is gone.
+    The unsupported layouts keep their own refusals (see
+    tests/v1/engine/test_async_repair_enablement.py)."""
     from tests.v1.kv_connector.unit.utils import (
         create_scheduler,
         create_vllm_config,
@@ -1661,13 +1661,15 @@ def test_scheduler_refuses_async_scheduling_under_repair_policy():
         kv_load_failure_policy="repair",
     )
     vllm_config.scheduler_config.async_scheduling = True
-    with pytest.raises(RuntimeError, match="not supported with async scheduling"):
-        create_scheduler(vllm_config)
+    scheduler = create_scheduler(vllm_config)
+    assert type(scheduler).__name__ == "AsyncScheduler"
+    assert scheduler.repair_kv_load_failures is True
+    assert scheduler.scheduler_config.async_scheduling is True
 
 
 def test_repair_policy_allows_sync_scheduling():
-    """The async guard is repair-specific: the same config with synchronous
-    scheduling constructs a scheduler that carries the repair policy."""
+    """The same config with synchronous scheduling still constructs a scheduler
+    that carries the repair policy."""
     from tests.v1.kv_connector.unit.utils import (
         create_scheduler,
         create_vllm_config,

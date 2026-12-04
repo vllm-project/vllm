@@ -338,12 +338,13 @@ class Scheduler(SchedulerInterface):
         layouts, encoder inputs -- is refused here and takes the
         published exclusive step unchanged.
 
-        Asynchronous scheduling is no refusal: the step's kind is one
+        Asynchronous scheduling is admitted: the step's kind is one
         predicate for the engine and the model runner
         (vllm.v1.core.sched.output.repair_only_step), so a mixed step is
-        sampled and carries its verdicts like any ordinary step, and the
-        repair policy itself is admitted under async scheduling by the
-        production Scheduler (no harness permission gate).
+        sampled and carries its verdicts like any ordinary step, and a
+        repair-only step rides the batch-queue step's no-sampling branch.
+        The unsupported parallel layouts and multi-group KV caches keep
+        their init refusals below.
 
         The owner must be RUNNING: the waiting-queue admission publishes
         the request's blocks before the repair runs, which the exclusive
@@ -378,9 +379,7 @@ class Scheduler(SchedulerInterface):
         # kv_cache_spec attribute): the mixed path needs the single
         # full-attention group, i.e. every layer spec is an AttentionSpec.
         specs = list(groups[0].kv_cache_specs.values())
-        return bool(specs) and all(
-            isinstance(spec, AttentionSpec) for spec in specs
-        )
+        return bool(specs) and all(isinstance(spec, AttentionSpec) for spec in specs)
 
     def _pending_mixed_repair_reservation(self) -> RecoveryPlan | None:
         """The DETECTED, mixed-eligible plan that holds this step's repair
@@ -437,12 +436,6 @@ class Scheduler(SchedulerInterface):
                         - other.num_computed_tokens,
                     )
         return need if room >= need else 0
-
-    # Experiment-only gate: a test-harness subclass may opt in to validating the
-    # async-scheduling repair combination while the engine-side batch-queue shape
-    # lands in the follow-up series. Production leaves it False and the init guard
-    # below stays in force.
-    REPAIR_ASYNC_SCHEDULING_PERMISSION: bool = False
 
     def __init__(
         self,
@@ -708,24 +701,6 @@ class Scheduler(SchedulerInterface):
                     "context parallelism in v1 (repair spans are expressed "
                     "in absolute positions)"
                 )
-            if (
-                self.repair_kv_load_failures
-                and self.scheduler_config.async_scheduling
-                and not self.REPAIR_ASYNC_SCHEDULING_PERMISSION
-            ):
-                # Repair-only steps return their verdicts from execute_model
-                # without setting execute_model_state; the publication base batch-
-                # queue step calls sample_tokens unconditionally, so the verdicts
-                # would be discarded. The async-aware repair step shape lands with
-                # the follow-up engine series; harness subclasses may opt in for
-                # scheduler-side validation only.
-                raise RuntimeError(
-                    "kv_load_failure_policy='repair' is not supported with "
-                    "async scheduling in v1 (the batch-queue step would "
-                    "discard the repair verdicts)"
-                )
-
-
             # With overlapping batches (async scheduling or PP), a step may
             # still be writing a freed request's KV blocks. A consumer KV
             # Connector can reallocate and fill those blocks via a load that

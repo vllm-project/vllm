@@ -9,9 +9,10 @@ KVCacheManager and prefix cache, and real Request objects; only the connector
 (the external KV store) is a Mock, as in
 ``tests/v1/core/test_scheduler_repair_budget.py``.
 
-The production guard refuses the repair policy together with async scheduling.
-The tests build a harness subclass that carries the explicit permission; the
-production class never sets it.
+The production AsyncScheduler admits the repair policy together with async
+scheduling: the engine's batch-queue step takes the no-sampling branch for a
+repair-only step (``repair_only_step``) and delivers its verdict. The tests
+therefore drive the production class directly -- no permission subclass.
 """
 
 import pytest
@@ -29,14 +30,13 @@ from tests.v1.core.test_scheduler_repair_budget import (
     fail_and_truncate,
     install_plan,
 )
+from tests.v1.core.utils import new_kv_cache_group
 from tests.v1.kv_connector.unit.utils import (
     create_model_runner_output,
     create_request,
-    create_scheduler,
     create_vllm_config,
 )
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
-from tests.v1.core.utils import new_kv_cache_group
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -181,12 +181,6 @@ def _repair_admitted_over_an_in_flight_healthy_step(scheduler):
     return damaged, healthy, in_flight, repair_step, plan
 
 
-class _PermittedAsyncScheduler(AsyncScheduler):
-    """Test-harness opt-in: the production class leaves the permission False."""
-
-    REPAIR_ASYNC_SCHEDULING_PERMISSION = True
-
-
 def _vllm_config(policy: str):
     config = create_vllm_config(
         model="facebook/opt-125m",
@@ -204,7 +198,8 @@ def _kv_cache_config(block_size: int) -> KVCacheConfig:
         kv_cache_tensors=[],
         kv_cache_groups=[
             new_kv_cache_group(
-                ["layer"], AttentionSpec(
+                ["layer"],
+                AttentionSpec(
                     block_size=block_size,
                     num_kv_heads=1,
                     head_size=1,
@@ -216,14 +211,11 @@ def _kv_cache_config(block_size: int) -> KVCacheConfig:
 
 
 def make_async_scheduler(*, policy: str = "repair") -> AsyncScheduler:
-    """``create_scheduler`` pinned to the real AsyncScheduler. With
-    policy="repair" the harness subclass carries the explicit permission that
-    production code never passes."""
+    """The plain production AsyncScheduler with async scheduling pinned on."""
     config = _vllm_config(policy)
     block_size = config.cache_config.block_size
     config.cache_config.num_gpu_blocks = 10000
-    scheduler_cls = _PermittedAsyncScheduler if policy == "repair" else AsyncScheduler
-    return scheduler_cls(
+    return AsyncScheduler(
         vllm_config=config,
         kv_cache_config=_kv_cache_config(block_size),
         collect_stats=True,
@@ -309,16 +301,18 @@ def drive_to_admitted_repair(scheduler: AsyncScheduler):
 
 
 # ---------------------------------------------------------------------------
-# The production guard stays
+# Production admission: repair + async scheduling
 # ---------------------------------------------------------------------------
 
 
 def test_repair_with_async_scheduling_is_admitted_in_production():
-    """The production scheduler admits the repair policy under async scheduling
-    (the experiment-only permission refusal was removed)."""
+    """The plain production AsyncScheduler admits the repair policy under async
+    scheduling; no harness permission subclass exists any more."""
     scheduler = make_async_scheduler(policy="repair")
+    assert type(scheduler) is AsyncScheduler
     assert scheduler.repair_kv_load_failures is True
     assert scheduler.scheduler_config.async_scheduling is True
+    assert not hasattr(AsyncScheduler, "REPAIR_ASYNC_SCHEDULING_PERMISSION")
 
 
 def test_repair_step_adds_no_output_placeholder_for_a_non_prefill_row():

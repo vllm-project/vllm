@@ -4,14 +4,13 @@
 
 Async scheduling runs the next ``schedule()`` BEFORE ``update_from_output()``
 of the previous step (queue depth 2; ``EngineCore.step_with_batch_queue``).
-Every test drives the real ``AsyncScheduler`` as a harness combines the two
-experimental switches: ``REPAIR_ASYNC_SCHEDULING_PERMISSION`` (the production
-guard of the repair policy under async scheduling stays closed -- the
-production class never sets it) and ``REPAIR_MIXED_FORWARD``. The KV cache
-manager, the prefix cache and the Request objects are real; the connector
-(the external KV store) is a Mock and the runner output a fake, exactly as in
-``tests/v1/core/test_scheduler_repair_mixed.py``, whose scenarios these tests
-reuse on the async scheduler.
+Every test drives the production ``AsyncScheduler`` with both production
+switches on -- repair under async scheduling is admitted at init (no
+permission subclass) and ``REPAIR_MIXED_FORWARD`` is the class default. The KV
+cache manager, the prefix cache and the Request objects are real; the
+connector (the external KV store) is a Mock and the runner output a fake,
+exactly as in ``tests/v1/core/test_scheduler_repair_mixed.py``, whose
+scenarios these tests reuse on the async scheduler.
 """
 
 from dataclasses import replace
@@ -52,24 +51,12 @@ from vllm.v1.request import RequestStatus
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
 
 
-class MixedAsyncScheduler(AsyncScheduler):
-    """The harness shape: both experimental switches on the async scheduler."""
-
-    REPAIR_ASYNC_SCHEDULING_PERMISSION = True
-    REPAIR_MIXED_FORWARD = True
+def make_mixed_async_scheduler(**kwargs) -> AsyncScheduler:
+    """The production AsyncScheduler with async scheduling pinned on."""
+    return build_mixed_scheduler(AsyncScheduler, async_scheduling=True, **kwargs)
 
 
-class UnpermittedMixedAsyncScheduler(AsyncScheduler):
-    """The mixed switch WITHOUT the async permission."""
-
-    REPAIR_MIXED_FORWARD = True
-
-
-def make_mixed_async_scheduler(**kwargs) -> MixedAsyncScheduler:
-    return build_mixed_scheduler(MixedAsyncScheduler, async_scheduling=True, **kwargs)
-
-
-def running_owner(scheduler: MixedAsyncScheduler):
+def running_owner(scheduler: AsyncScheduler):
     """A and B decoding; X RUNNING with a DETECTED full-depth plan (a sync
     external hit whose failure report arrived); C waiting behind them. X's
     prompt shares its first EXTENT tokens with the requests the later
@@ -78,20 +65,20 @@ def running_owner(scheduler: MixedAsyncScheduler):
 
 
 # ---------------------------------------------------------------------------
-# The production guard stays closed
+# Production admission: both switches on the plain AsyncScheduler
 # ---------------------------------------------------------------------------
 
 
-def test_guard_refuses_mixed_async_scheduling_without_permission():
-    """Lifting the mixed step's async refusal opens nothing by itself: a
-    class that carries the mixed switch but not the explicit permission is
-    still refused at init, exactly like the production AsyncScheduler."""
-    assert AsyncScheduler.REPAIR_ASYNC_SCHEDULING_PERMISSION is False
-    assert AsyncScheduler.REPAIR_MIXED_FORWARD is False
-    with pytest.raises(RuntimeError, match="not supported with async scheduling"):
-        build_mixed_scheduler(UnpermittedMixedAsyncScheduler, async_scheduling=True)
-    with pytest.raises(RuntimeError, match="not supported with async scheduling"):
-        build_mixed_scheduler(AsyncScheduler, async_scheduling=True)
+def test_production_async_scheduler_admits_the_mixed_repair_step():
+    """The production AsyncScheduler carries both switches: repair + async
+    scheduling is admitted at init (no permission subclass) and the mixed
+    full-forward repair is the class default."""
+    assert AsyncScheduler.REPAIR_MIXED_FORWARD is True
+    assert not hasattr(AsyncScheduler, "REPAIR_ASYNC_SCHEDULING_PERMISSION")
+    scheduler = build_mixed_scheduler(AsyncScheduler, async_scheduling=True)
+    assert type(scheduler) is AsyncScheduler
+    assert scheduler.repair_kv_load_failures is True
+    assert scheduler.scheduler_config.async_scheduling is True
 
 
 # ---------------------------------------------------------------------------
