@@ -83,6 +83,39 @@ couvrent les cas du pack réel (`classify` → `enum`, champs numériques →
 `type`, formats fermés → `pattern`). Absent ⇒ comportement inchangé (le test
 `test_sans_spec_rien_ne_change` le pin).
 
+#### Mesure du 04/12 — ce que `spec` change, et ce qu'il ne change pas
+
+A/B sur le pack réel, **7 des 12** tâches `fail-extract` où une spec est
+**déclarable sans connaître la réponse** (enum = candidats lus dans les
+données, `boolean` imposé par la question, extension `.py`) ; même moteur
+(`voltron-1.1-mini`), `temperature 0`, duo hub désactivé, réparation 2 tours :
+
+| Bras | justes | `ok` mais faux | refus explicites | temps |
+|---|---:|---:|---:|---:|
+| A — sans `spec` | 6/7 | 1 | 0 | 2,9 s |
+| B — avec `spec` | 6/7 | 1 | 0 | 2,9 s |
+
+**Aucun gain sur ce sous-ensemble, et la raison est instructive** : la seule
+erreur (tâche 7, `arith` 0,2667 au lieu de `count` 0,1333) est un **choix
+plausible à l'intérieur de l'ensemble des candidats** — `enum` ne voit pas
+« faux mais permis », seul un juge sémantique le voit. `spec` attrape ce que le
+gate ne voit pas : valeur **hors** ensemble, type faux (`"42"` au lieu de 42,
+`"true"` au lieu de `true`). Sur ces 7 tâches, le modèle n'a produit aucune
+erreur de ce genre.
+
+**Effet de bord mesuré et corrigé** : la première version ajoutait la
+contrainte au **prompt**. Sur la tâche 11 (trois booléens), cette ligne a fait
+basculer `lfm3-coder` de `false` à `true` — réponse **déterministe par prompt**
+à `temperature 0` (A/A identique ×2, B/B identique ×2), donc l'écart vient du
+prompt, pas du hasard. **Le `spec` est un gate, pas un prompt** : la contrainte
+part désormais dans le **feedback de réparation** (`valeurs hors spec … :
+{"champ": {...}}`), et le premier prompt est identique avec ou sans spec
+(pinné par `test_le_prompt_ne_change_pas_la_contrainte_va_au_feedback`).
+Après correctif, B retrouve 6/7 et la tâche 11 redevient juste.
+
+Outils de mesure (hors dépôt) : `bench_spec_effect.py` + `fx_map.json` dans
+`D:\vllm-data\bench\seat-po2028\work\adoption_20261203_2330\`.
+
 ### classify — classification avec preuve citée
 
 ```json

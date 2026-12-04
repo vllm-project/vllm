@@ -527,14 +527,17 @@ def build_contract(t):
             if contract["spec"]:
                 bad = [f for f in fields if not _spec_ok(contract["spec"].get(f), obj[f])]
                 if bad:
-                    return False, f"valeurs hors spec (type/enum/pattern): {bad}"
+                    # la contrainte part dans le FEEDBACK, jamais dans le premier
+                    # prompt : mesuré 04/12, une ligne de contraintes ajoutée au
+                    # prompt a fait basculer un booléen juste en faux (tâche 11
+                    # du pack fail-extract, temp 0, A/A stable) — le gate ne doit
+                    # pas changer la question, seulement corriger la réponse.
+                    return False, ("valeurs hors spec (type/enum/pattern): "
+                                   + json.dumps({f: t["spec"][f] for f in bad},
+                                                ensure_ascii=False))
             return True, ""
 
-        spec_note = ""
-        if contract["spec"]:
-            spec_note = ("\nContraintes de VALEUR par champ, vérifiées mécaniquement : "
-                         + json.dumps(t.get("spec"), ensure_ascii=False) + ".")
-        prompt = (f"Données :\n{data}\n\n{instruction}{spec_note}\nRenvoie UNIQUEMENT un objet JSON avec "
+        prompt = (f"Données :\n{data}\n\n{instruction}\nRenvoie UNIQUEMENT un objet JSON avec "
                   f"exactement ces clés : {fields}. Les valeurs sont recopiées mot pour mot "
                   f"depuis les Données, sans reformulation. Les éventuels placeholders entre "
                   f"< > ou \"...\" dans l'instruction sont des indications de FORMAT, pas des "

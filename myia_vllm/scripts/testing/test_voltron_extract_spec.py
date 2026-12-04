@@ -17,7 +17,9 @@ Couvre :
   3. `enum` refuse hors liste ; `pattern` exige une correspondance TOTALE ;
   4. les spec invalides sont des contrats invalides (champ hors `fields`,
      objet vide, type inconnu, regex cassée, enum vide, clé inconnue) ;
-  5. le prompt porte les contraintes (le petit modèle peut les respecter) ;
+  5. le prompt est IDENTIQUE avec et sans spec — la contrainte part au
+     feedback de réparation (mesuré 04/12 : l'ajouter au prompt a basculé un
+     booléen juste en faux) ;
   6. HTTP : spec invalide → 200 `stage: reject`, hors compteur en sonde ;
   7. /openapi.json publie `spec` dans le schéma de /v1/task.
 
@@ -140,11 +142,17 @@ def test_spec_invalide_est_un_contrat_invalide():
         assert "spec" in built[1], (nom, built)
 
 
-def test_le_prompt_porte_les_contraintes():
+def test_le_prompt_ne_change_pas_la_contrainte_va_au_feedback():
     scratch = tempfile.mkdtemp(prefix="vhs_")
     mod = load_module(scratch)
-    _c, _g, prompt = gate_of(mod, spec={"statut": {"enum": ["ok", "warn"]}})
-    assert "Contraintes de VALEUR" in prompt and "warn" in prompt, prompt
+    _c0, _g0, prompt_sans = gate_of(mod)
+    _c1, gate, prompt_avec = gate_of(mod, spec={"statut": {"enum": ["ok", "warn"]}})
+    # Mesuré 04/12 : une ligne de contraintes AJOUTÉE au prompt a fait basculer
+    # un booléen juste en faux (pack fail-extract, temp 0, A/A stable). Le gate
+    # ne doit pas changer la question.
+    assert prompt_avec == prompt_sans, "le spec ne doit pas modifier le prompt"
+    ok, why = gate('{"temp": 42, "statut": "critique", "id": "A1B2C3D4"}')
+    assert ok is False and "statut" in why and "warn" in why, why
 
 
 def test_http_spec_invalide_reject_avant_le_moteur_et_hors_compteur():
