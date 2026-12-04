@@ -86,34 +86,6 @@ async fn remote_completion_forwards_repetition_detection_and_finish_reason() -> 
     Ok(())
 }
 
-#[tokio::test]
-async fn remote_repetition_preserves_the_explicit_stop_token() -> Result<()> {
-    let completion = remote_completion(
-        [vec![31], vec![31]],
-        EngineCoreFinishReason::Repetition,
-        Some(StopReason::TokenId(31)),
-        Some(json!({"max_pattern_size": 1, "min_pattern_size": 1, "min_count": 2})),
-    )
-    .await?;
-    assert_eq!(completion["choices"][0]["finish_reason"], "repetition");
-    assert_eq!(completion["choices"][0]["stop_reason"], 31);
-    Ok(())
-}
-
-#[tokio::test]
-async fn remote_eos_stop_has_no_explicit_stop_reason_with_detection_enabled() -> Result<()> {
-    let completion = remote_completion(
-        [vec![17], vec![42]],
-        EngineCoreFinishReason::Stop,
-        None,
-        Some(json!({"max_pattern_size": 4, "min_pattern_size": 2, "min_count": 3})),
-    )
-    .await?;
-    assert_eq!(completion["choices"][0]["finish_reason"], "stop");
-    assert!(completion["choices"][0]["stop_reason"].is_null());
-    Ok(())
-}
-
 async fn remote_completion(
     [first_chunk, last_chunk]: [Vec<u32>; 2],
     finish_reason: EngineCoreFinishReason,

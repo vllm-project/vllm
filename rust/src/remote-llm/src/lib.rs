@@ -306,6 +306,32 @@ fn status_to_llm_error(status: Status) -> Error {
 mod tests {
     use super::*;
 
+    #[test]
+    fn stop_finish_preserves_explicit_stop_details_and_omits_eos() {
+        use pb::finish_info::StopReason as PbStopReason;
+
+        let cases = [
+            (PbStopReason::EosTokenId(42), None),
+            (PbStopReason::StopTokenId(42), Some(StopReason::TokenId(42))),
+            (
+                PbStopReason::StopString("</stop>".into()),
+                Some(StopReason::Text("</stop>".into())),
+            ),
+        ];
+
+        for (wire_detail, expected) in cases {
+            let info = pb::FinishInfo {
+                finish_reason: pb::finish_info::FinishReason::Stop as i32,
+                stop_reason: Some(wire_detail),
+                ..Default::default()
+            };
+            assert_eq!(
+                finish_reason_from_proto(&info).unwrap(),
+                FinishReason::Stop(expected)
+            );
+        }
+    }
+
     fn terminal_frames(num_output_tokens: u32) -> [Result<pb::GenerateResponse>; 2] {
         [
             Ok(pb::GenerateResponse {

@@ -43,7 +43,7 @@ use vllm_engine_core_client::protocol::multimodal::{
     MmBatchedField, MmField, MmFieldElem, MmKwargValue,
 };
 use vllm_engine_core_client::protocol::output::{
-    EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+    EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs, StopReason,
     UtilityCallOutput,
 };
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
@@ -137,6 +137,8 @@ fn request_output(
     EngineCoreOutput {
         request_id: request_id.to_string(),
         new_token_ids,
+        stop_reason: (finish_reason == Some(EngineCoreFinishReason::Repetition))
+            .then(|| StopReason::Text("repetition_detected".into())),
         finish_reason,
         ..Default::default()
     }
@@ -883,7 +885,12 @@ async fn unary_generate_validates_repetition_detection_and_returns_repetition() 
         finish.finish_reason(),
         pb::finish_info::FinishReason::Repetition
     );
-    assert_eq!(finish.stop_reason, None);
+    assert_eq!(
+        finish.stop_reason,
+        Some(pb::finish_info::StopReason::StopString(
+            "repetition_detected".into()
+        ))
+    );
     engine_task.await.unwrap();
     server_task.abort();
 }
