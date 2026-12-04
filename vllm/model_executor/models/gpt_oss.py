@@ -251,7 +251,7 @@ class GptOssRoutedExperts(RoutedExperts):
             loaded_weight = torch.zeros_like(loaded_weight)
         self._copy_to_expert(expert_data, loaded_weight)
 
-    def _load_expert_weight(
+    def _load_gpt_oss_expert_weight(
         self,
         expert_data: torch.Tensor,
         loaded_weight: torch.Tensor,
@@ -323,7 +323,9 @@ class GptOssRoutedExperts(RoutedExperts):
         if weight_name.endswith("_bias"):
             self._load_expert_bias(expert_data, loaded_weight, shard_id)
         else:
-            self._load_expert_weight(expert_data, loaded_weight, weight_name, shard_id)
+            self._load_gpt_oss_expert_weight(
+                expert_data, loaded_weight, weight_name, shard_id
+            )
         return True if return_success else None
 
     def _checkpoint_is_transposed(self) -> bool:
