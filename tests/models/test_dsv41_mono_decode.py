@@ -17,6 +17,7 @@ import torch
 from vllm.config import CUDAGraphMode
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.models.deepseek_v41.amd import mono_decode as md
+from vllm.platforms import current_platform
 
 M = 6
 
@@ -202,6 +203,49 @@ def test_index_source_selects_between_the_kernels(run):
     between K1 and K2."""
     out, calls = run(layer=_layer(indexer=object()))
     assert out == ("mono outputs",) and callable(calls[0][1]["select"])
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="needs a GPU")
+def test_index_source_compressor_writes_its_main_cache_rows():
+    calls = []
+    rotary, indexer_rotary = object(), object()
+
+    class Compressor:
+        fused_wkv_wgate = SimpleNamespace(
+            weight=torch.randn(4, 16, dtype=torch.bfloat16, device="cuda")
+        )
+
+        def __call__(self, kv_score, positions, *args):
+            calls.append(("compress", kv_score.dtype, args))
+            return "latent"
+
+        def insert_cache(self, *args):
+            calls.append(("insert_cache",))
+
+    indexer = SimpleNamespace(
+        _produce_k=lambda latent, positions, rope: calls.append(
+            ("produce_k", latent, rope)
+        ),
+        weights_proj=lambda normed: ("weights", None),
+        forward_q=lambda qr, qr_scale, weights, positions, rope: ("q", None, weights),
+        indexer_op=lambda *args: calls.append(("indexer_op",)),
+    )
+    attn = SimpleNamespace(
+        compressor=Compressor(),
+        indexer=indexer,
+        rotary_emb=rotary,
+        indexer_rotary_emb=indexer_rotary,
+    )
+    normed = torch.randn(7, 16, dtype=torch.bfloat16, device="cuda")
+    md._select(
+        SimpleNamespace(attn=attn), torch.arange(7, device="cuda"), normed, normed
+    )
+
+    assert calls == [
+        ("compress", torch.float32, (rotary,)),
+        ("produce_k", "latent", indexer_rotary),
+        ("indexer_op",),
+    ]
 
 
 def test_padded_decode_step_runs_mono(run):
@@ -456,7 +500,10 @@ def _decoder_layer(engram=None, routing=TARGET_ROUTING, **attn):
     backend = Mxfp4MoeBackend.AITER_MXFP4_BF16
     # On gfx942, create wraps process_weights_after_loading to copy the experts.
     quant_method = SimpleNamespace(
-        mxfp4_backend=backend, process_weights_after_loading=lambda layer: None
+        mxfp4_backend=backend,
+        weight_dtype="mxfp4",
+        activation_key=None,
+        process_weights_after_loading=lambda layer: None,
     )
     ffn = SimpleNamespace(
         experts=SimpleNamespace(
@@ -644,6 +691,26 @@ def _other_backend():
     return layer
 
 
+def _fp8_experts():
+    """A Quark FP8 checkpoint, as `weight_dtype` names it on its MoE method."""
+    layer = _decoder_layer()
+    qm = layer.ffn.experts.routed_experts.quant_method
+    qm.weight_dtype = "fp8"
+    return layer
+
+
+def _mxfp4_activation_experts():
+    """An MXFP4 checkpoint that asks for MXFP4 activations."""
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp4Dynamic,
+    )
+
+    layer = _decoder_layer()
+    qm = layer.ffn.experts.routed_experts.quant_method
+    qm.activation_key = kMxfp4Dynamic
+    return layer
+
+
 @pytest.mark.parametrize(
     "case, match",
     [
@@ -653,13 +720,30 @@ def _other_backend():
         (dict(a4w4=True), "A8W4"),
         (dict(layer=_other_backend), "AITER_MXFP4_BF16"),
         (dict(cus=128), "256 compute units"),
+        (
+            dict(cdna=3, layer=_fp8_experts),
+            "MXFP4 routed experts, not 'fp8'",
+        ),
+        (
+            dict(cdna=3, layer=_mxfp4_activation_experts),
+            "needs an MXFP8 MoE activation",
+        ),
     ],
-    ids=["expert-parallel", "data-parallel", "eplb", "a4w4", "moe-backend", "cus"],
+    ids=[
+        "expert-parallel",
+        "data-parallel",
+        "eplb",
+        "a4w4",
+        "moe-backend",
+        "cus",
+        "fp8-experts",
+        "mxfp4-activation",
+    ],
 )
 def test_opt_in_outside_the_kernels_moe_raises(monkeypatch, case, match):
     """The kernels read all 384 experts on each rank in AITER's A8W4 layout, with
     all 256 CTAs resident: any other deployment is an error, not garbage."""
-    _deployment(monkeypatch, cus=case.get("cus", 256))
+    _deployment(monkeypatch, cdna=case.get("cdna", 4), cus=case.get("cus", 256))
     if case.get("a4w4"):
         monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4", "1")
     layer = case.get("layer", _decoder_layer)()

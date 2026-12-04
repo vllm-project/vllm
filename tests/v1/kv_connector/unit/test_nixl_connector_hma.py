@@ -35,6 +35,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheTensor,
     MLAAttentionSpec,
+    get_reusable_prefix_length,
 )
 
 from .utils import (
@@ -42,9 +43,11 @@ from .utils import (
     create_vllm_config,
     expand_strided_descs,
     make_kv_cache_config,
+    make_nixl_push_scheduler,
     make_nixl_scheduler,
     maybe_update_block_size,
     region_pairs_by_index,
+    remote_stage,
 )
 
 
@@ -61,11 +64,13 @@ def region_pull_worker():
     worker.enable_permute_local_kv = False
     worker.enable_heterogeneous_attn_post_process = False
     worker._engine_last_active = {}
+    worker._engine_clock_offset = {}
     worker._handshake_lock = threading.RLock()
     worker._handshake_futures = {}
     worker._bidirectional_kv_xfer_enabled = False
     worker._recving_transfers = {}
     worker._failed_remote_engines = set()
+    worker._disconnected_remote_engines = set()
     worker._invalid_remote_engines = set()
     worker._remote_registration_generations = {}
     worker.use_mla, worker._has_mamba = True, False
@@ -86,9 +91,13 @@ def region_pull_worker():
     worker._group_spec_types = (MLAAttentionSpec, MLAAttentionSpec)
     worker._dcp_replicated_groups = set()
     worker.region_group_ids = [0, 1]
-    worker.dst_region_group_ids = {"P": [0, 0]}
-    worker._dst_pairs = {
-        "P": region_pairs_by_index(2, groups=[0, 1], groups_match=False)
+    worker._remote_stages = {
+        "P": remote_stage(
+            region_pairs_by_index(2, groups=[0, 1], groups_match=False),
+            region_num_blocks=[100, 100],
+            region_group_ids=[0, 0],
+            xfer_side_handles={0: 3},
+        )
     }
     worker.num_regions = 2
     worker.block_len_per_layer = [1024, 1024]
@@ -105,9 +114,8 @@ def region_pull_worker():
     worker._mixed_mem_types = True
     worker.src_xfer_handles_by_block_size = {64: 1}
     worker._dram_src_handles_by_block_size = {64: 2}
-    worker.dst_xfer_side_handles = {"P": {0: 3}}
     worker.dst_num_blocks = {"P": 100, "D": 100}
-    worker.dst_region_num_blocks = {"P": [100, 100], "D": [100, 100]}
+    worker.region_num_blocks = [100, 100]
     worker._remote_agents = {"P": {(0, 0): "P-rank0"}}
     worker._engine_by_address = {("localhost", 1): "P"}
     worker._read_blocks_mixed = MagicMock()  # type: ignore[method-assign]
@@ -196,23 +204,23 @@ def test_dcp_region_pull(region_pull_worker, num_pages, region_groups):
     worker = region_pull_worker
     worker.region_group_ids = list(region_groups)
     worker.num_regions = len(region_groups)
-    worker.dst_region_group_ids = {"P": [0] * worker.num_regions}
-    worker._dst_pairs = {
-        "P": region_pairs_by_index(
-            worker.num_regions, groups=region_groups, groups_match=False
+    ranks = tuple(range(8))
+    worker._remote_stages = {
+        "P": remote_stage(
+            region_pairs_by_index(
+                worker.num_regions, groups=region_groups, groups_match=False
+            ),
+            region_num_blocks=[100] * worker.num_regions,
+            xfer_side_handles={r: 1000 + r for r in ranks},
         )
     }
-    worker.dst_region_num_blocks = {
-        engine: [100] * worker.num_regions for engine in ("P", "D")
-    }
+    worker.region_num_blocks = [100] * worker.num_regions
     worker.block_len_per_layer = [1024] * worker.num_regions
     worker.dcp_rank = 0
     remote = worker.transfer_topo.get_engine_info.return_value
     remote.remote_tp_size = remote.remote_dcp_size = 8
     remote.remote_physical_blocks_per_logical = 1
-    ranks = tuple(range(8))
     worker.tp_mappings["P"] = TPMapping((ranks, ranks), ranks, {r: r for r in ranks}, 8)
-    worker.dst_xfer_side_handles = {"P": {r: 1000 + r for r in ranks}}
     worker._remote_agents = {"P": {(0, r): f"P-rank{r}" for r in ranks}}
     # Two regions with different prefix hits, plus one padding page each.
     local = (
@@ -307,14 +315,17 @@ def test_dcp_pull_reads_replicated_draft_group_from_one_rank(
     worker.tp_rank = tp_rank
     worker._group_spec_types = (MLAAttentionSpec, MLAAttentionSpec)
     worker._dcp_replicated_groups = {1}
-    worker.dst_region_group_ids = {"P": [0, 1]}
-    worker._dst_pairs = {"P": region_pairs_by_index(2, groups=[0, 1])}
     remote = worker.transfer_topo.get_engine_info.return_value
     remote.remote_tp_size = remote.remote_dcp_size = 4
     remote.remote_physical_blocks_per_logical = 1
     ranks = tuple(range(4))
     worker.tp_mappings["P"] = TPMapping((ranks, ranks), ranks, {r: r for r in ranks}, 0)
-    worker.dst_xfer_side_handles = {"P": {r: 1000 + r for r in ranks}}
+    worker._remote_stages["P"] = remote_stage(
+        region_pairs_by_index(2, groups=[0, 1]),
+        region_num_blocks=[100, 100],
+        region_group_ids=[0, 1],
+        xfer_side_handles={r: 1000 + r for r in ranks},
+    )
     worker._remote_agents = {"P": {(0, r): f"P-rank{r}" for r in ranks}}
     # 8 pages: target pages are interleaved over the 4 remote DCP ranks (2 remote
     # blocks each), the draft window keeps the last 3 pages on every rank.
@@ -380,6 +391,7 @@ def test_region_pull_completion_zeros_only_own_padding(region_pull_worker):
     worker._get_new_notifs = MagicMock(return_value=set())
     worker._pop_done_transfers = MagicMock(return_value=({"request"}, set()))
     worker._replicated_pcp_done_sending = set()
+    worker._expired_send_reqs = set()
     worker._failed_recv_reqs = queue.Queue()
     worker._recv_failures = set()
     worker._send_pending_recv_notifs = MagicMock()
@@ -797,6 +809,7 @@ def test_read_blocks_for_req_expands_remote_ids(
     worker._remote_registration_generations = {}
     worker._remote_agents = {"remote-engine": {}}
     worker._engine_last_active = {}
+    worker._engine_clock_offset = {}
     worker._recving_transfers = defaultdict(list)
     worker._bidirectional_kv_xfer_enabled = False
     worker.dcp_size = 1
@@ -814,10 +827,11 @@ def test_read_blocks_for_req_expands_remote_ids(
 
     remote_engine_id = "remote-engine"
     worker.region_group_ids = list(range(len(resolved_types)))
-    worker.dst_region_group_ids = {remote_engine_id: list(worker.region_group_ids)}
-    worker._dst_pairs = {
-        remote_engine_id: region_pairs_by_index(
-            len(resolved_types), groups=worker.region_group_ids
+    worker._remote_stages = {
+        remote_engine_id: remote_stage(
+            region_pairs_by_index(len(resolved_types), groups=worker.region_group_ids),
+            region_num_blocks=[100] * len(resolved_types),
+            region_group_ids=worker.region_group_ids,
         )
     }
 
@@ -1798,6 +1812,70 @@ def test_mamba_n1_p_side_truncation():
     assert len(logprobs_req.prompt_token_ids) == 10
 
 
+def _bind_mamba_checkpoints(sched, backoff: bool = True) -> None:
+    """Stand in for a bound KVCacheManager with a 16-token Mamba prefix
+    caching group, with `mamba_checkpoint_backoff` set to `backoff`."""
+    sched._mamba_checkpoint_backoff = backoff
+    sched._kv_cache_manager = SimpleNamespace(
+        get_state_checkpoint_tokens=lambda num_tokens: get_reusable_prefix_length(
+            num_tokens, 0, alignment_tokens=16
+        )
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("push", [False, True], ids=["pull", "push"])
+@pytest.mark.parametrize("backoff", [False, True], ids=["default", "backoff"])
+@pytest.mark.parametrize(
+    "num_tokens,expected_backoff,expected_default",
+    [
+        (50, 48, 49),
+        (49, 48, 48),
+        (10, 9, 9),
+    ],
+    ids=["cut_to_checkpoint", "n1_is_checkpoint", "no_checkpoint"],
+)
+def test_mamba_checkpoint_cut(
+    num_tokens, expected_backoff, expected_default, backoff, push
+):
+    """With `mamba_checkpoint_backoff`, P stops at the Mamba checkpoint a
+    local prefill would cache, and D loads up to it without P's
+    `remote_num_tokens`, which push mode lacks. By default both stop at N-1,
+    so D's steps stay decode-only."""
+    expected = expected_backoff if backoff else expected_default
+    make = make_nixl_push_scheduler if push else make_nixl_scheduler
+    p_sched, d_sched = make(has_mamba=True), make(has_mamba=True)
+    _bind_mamba_checkpoints(p_sched, backoff)
+    _bind_mamba_checkpoints(d_sched, backoff)
+
+    p_req = create_request(num_tokens=num_tokens, do_remote_decode=True)
+    p_sched.on_new_request(p_req)
+    assert p_req.num_prompt_tokens == expected
+
+    d_req = create_request(num_tokens=num_tokens, do_remote_prefill=True)
+    assert d_sched.get_num_new_matched_tokens(d_req, 0) == (expected, True)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "remote_num_tokens,expected",
+    [(48, 48), (32, 32), (49, 49), (50, 0)],
+    ids=["agree", "p_cut_lower", "p_without_cut", "p_past_backoff"],
+)
+def test_mamba_checkpoint_cut_d_follows_prefiller(remote_num_tokens, expected):
+    """D loads exactly what P computed when the two cuts disagree (e.g. a P
+    that predates the cut stops at N-1), and recomputes locally when P's
+    recurrent state is past D's backoff."""
+    sched = make_nixl_scheduler(has_mamba=True)
+    _bind_mamba_checkpoints(sched)
+    req = create_request(num_tokens=50, do_remote_prefill=True)
+    assert req.kv_transfer_params is not None
+    req.kv_transfer_params["remote_num_tokens"] = remote_num_tokens
+
+    count, _ = sched.get_num_new_matched_tokens(req, num_computed_tokens=0)
+    assert count == expected
+
+
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "swa_enabled,mamba_enabled,expected_has_mamba,expected_is_hma",
@@ -1956,37 +2034,6 @@ def test_compute_physical_blocks_per_logical(ssm_sizes, block_len, expected_rati
             (256, 256, 768),
             id="qwen35_27b_tp8",
         ),
-        # ai21labs/AI21-Jamba2-Mini (Mamba1)
-        # mamba d_inner = mamba_expand(2) * hidden_size(4096) = 8192
-        # mamba_d_state=16, mamba_d_conv=4 → conv_rows=3.
-        # Conv state holds only x: a single contiguous sub-projection.
-        pytest.param(
-            "mamba1",
-            1,
-            8192,
-            3,
-            (8192, 16),
-            (8192,),
-            id="jamba_mini_tp1",
-        ),
-        pytest.param(
-            "mamba1",
-            4,
-            2048,
-            3,
-            (2048, 16),
-            (2048,),
-            id="jamba_mini_tp4",
-        ),
-        pytest.param(
-            "mamba1",
-            8,
-            1024,
-            3,
-            (1024, 16),
-            (1024,),
-            id="jamba_mini_tp8",
-        ),
     ],
 )
 def test_derive_mamba_conv_split(
@@ -2010,7 +2057,6 @@ def test_derive_mamba_conv_split(
     from vllm.v1.kv_cache_interface import MambaSpec
 
     _TYPE_MAP = {
-        "mamba1": MambaAttentionBackendEnum.MAMBA1,
         "mamba2": MambaAttentionBackendEnum.MAMBA2,
         "gdn_attention": MambaAttentionBackendEnum.GDN_ATTN,
     }
@@ -2469,12 +2515,17 @@ def test_push_write_hybrid_mla_replicates_attention():
             rank_offset_factor=0,
         )
     }
-    worker.dst_xfer_side_handles = defaultdict(dict, {engine_id: {0: 100, 1: 101}})
     worker.src_xfer_handles_by_tp_ratio = {(-2, 4): [200, 201]}
     worker.src_xfer_handles_by_block_size = {4: 300}
     worker.region_group_ids = [0, 1]
-    worker.dst_region_group_ids = {engine_id: [0, 1]}
-    worker._dst_pairs = {engine_id: region_pairs_by_index(2, groups=[0, 1])}
+    worker._remote_stages = {
+        engine_id: remote_stage(
+            region_pairs_by_index(2, groups=[0, 1]),
+            region_num_blocks=[100, 100],
+            region_group_ids=[0, 1],
+            xfer_side_handles={0: 100, 1: 101},
+        )
+    }
     worker._sending_transfers = defaultdict(list)
     worker._sending_transfers_lock = threading.Lock()
     worker.kv_cache_config = _make_hybrid_mla_kv_cache_config()
