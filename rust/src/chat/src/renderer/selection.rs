@@ -32,6 +32,8 @@ pub enum RendererSelection {
     KimiK3,
     /// Force the native GLM-5.3 / GLM-5.3-Flash renderer.
     Glm5Next,
+    /// Force the Ergo native token renderer.
+    Ergo,
 }
 
 impl RendererSelection {
@@ -44,9 +46,12 @@ impl RendererSelection {
     pub const HF_LITERAL: &str = "hf";
     pub const INKLING_LITERAL: &str = "inkling";
     pub const INKLING_MODEL_TYPE: &str = "inkling_mm_model";
+    pub const INKLING2_MODEL_TYPE: &str = "inkling2";
+    pub const INKLING2_LOOP_MODEL_TYPE: &str = "inkling2_loop";
     pub const KIMI_K3_LITERAL: &str = "kimi_k3";
     pub const KIMI_K31_MODEL_TYPE: &str = "kimi_k31";
     pub const GLM5_NEXT_LITERAL: &str = "glm5_next";
+    pub const ERGO_LITERAL: &str = "ergo";
 
     /// Resolve the renderer selection using the given model type string, if
     /// it's `Auto`.
@@ -57,9 +62,12 @@ impl RendererSelection {
                 Self::DEEPSEEK_V4_LITERAL => Self::DeepSeekV4,
                 Self::DEEPSEEK_V41_LITERAL => Self::DeepSeekV41,
                 Self::GPT_OSS_MODEL_TYPE => Self::Harmony,
-                Self::INKLING_MODEL_TYPE => Self::Inkling,
+                Self::INKLING_MODEL_TYPE
+                | Self::INKLING2_MODEL_TYPE
+                | Self::INKLING2_LOOP_MODEL_TYPE => Self::Inkling,
                 Self::KIMI_K3_LITERAL | Self::KIMI_K31_MODEL_TYPE => Self::KimiK3,
                 Self::GLM5_NEXT_LITERAL => Self::Glm5Next,
+                Self::ERGO_LITERAL => Self::Ergo,
                 _ => Self::Hf,
             },
             selection => selection,
@@ -89,6 +97,8 @@ impl FromStr for RendererSelection {
             Ok(Self::KimiK3)
         } else if value.eq_ignore_ascii_case(Self::GLM5_NEXT_LITERAL) {
             Ok(Self::Glm5Next)
+        } else if value.eq_ignore_ascii_case(Self::ERGO_LITERAL) {
+            Ok(Self::Ergo)
         } else {
             Err(format!(
                 "unknown renderer `{value}` (expected one of: {})",
@@ -110,6 +120,7 @@ impl fmt::Display for RendererSelection {
             Self::Inkling => f.write_str(Self::INKLING_LITERAL),
             Self::KimiK3 => f.write_str(Self::KIMI_K3_LITERAL),
             Self::Glm5Next => f.write_str(Self::GLM5_NEXT_LITERAL),
+            Self::Ergo => f.write_str(Self::ERGO_LITERAL),
         }
     }
 }
@@ -147,10 +158,26 @@ mod tests {
     }
 
     #[test]
+    fn auto_resolves_looped_inkling2_to_inkling() {
+        assert_eq!(
+            RendererSelection::Auto.resolve("inkling2_loop"),
+            RendererSelection::Inkling
+        );
+    }
+
+    #[test]
+    fn auto_resolves_ergo_from_model_type() {
+        assert_eq!(
+            RendererSelection::Auto.resolve("ergo"),
+            RendererSelection::Ergo
+        );
+    }
+
+    #[test]
     fn renderer_selection_expected_error_message() {
         let err = RendererSelection::from_str("unknown").unwrap_err();
         expect_test::expect![
-            "unknown renderer `unknown` (expected one of: auto, hf, deepseek_v32, deepseek_v4, deepseek_v41, harmony, inkling, kimi_k3, glm5_next)"
+            "unknown renderer `unknown` (expected one of: auto, hf, deepseek_v32, deepseek_v4, deepseek_v41, harmony, inkling, kimi_k3, glm5_next, ergo)"
         ]
         .assert_eq(&err);
     }
