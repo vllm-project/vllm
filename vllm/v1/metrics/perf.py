@@ -1317,7 +1317,7 @@ class FfnMetrics(ComponentMetrics):
                     2 * T * MI * S * self.activation_byte_size * Lm
                 )
                 read_bytes["shared_down_input"] = int(
-                    T * MI * self.activation_byte_size * Lm
+                    T * MI * S * self.activation_byte_size * Lm
                 )
                 read_bytes["shared_down_weights"] = int(
                     D * MI * S * self.weight_byte_size * Lm
@@ -1663,6 +1663,8 @@ class PerfMetricsDebugLogging:
                     "duration": f"{delta_time:.1f}s",
                     "mfu_calc_overhead": (
                         f"{self.total_calc_duration / delta_time:.1%}"
+                        if delta_time > 0.0
+                        else "0.0%"
                     ),
                 },
                 indent=2,
