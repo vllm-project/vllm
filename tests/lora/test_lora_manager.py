@@ -19,7 +19,7 @@ from vllm.lora.layers import (
     RowParallelLinearWithLoRA,
 )
 from vllm.lora.layers.fused_moe import FusedMoE3DWithLoRA, FusedMoEWithLoRA
-from vllm.lora.lora_model import LoRAModel
+from vllm.lora.lora_model import LoRAModel, MoEEPLoadSpec
 from vllm.lora.lora_weights import LoRALayerWeights, PackedLoRALayerWeights
 from vllm.lora.model_manager import (
     DEFAULT_LANGUAGE_WRAPPER_KEY,
@@ -538,6 +538,58 @@ def test_pin_memory_for_packed_lora(count_pins, v_only):
     _bare_manager()._create_merged_loras_inplace(lora_model)
 
     assert len(count_pins) == 2 * sum(t is not None for t in subloras)
+
+
+def test_pin_memory_for_modules_to_save_only_adapter(count_pins):
+    peft_helper = PEFTHelper(
+        r=4,
+        lora_alpha=4,
+        target_modules=["q_proj"],
+        modules_to_save=["classifier"],
+    )
+    tensors = {
+        "base_model.model.classifier.weight": torch.zeros(2, 8),
+        "base_model.model.classifier.bias": torch.zeros(2),
+    }
+    lora_model = LoRAModel.from_lora_tensors(
+        1,
+        tensors,
+        peft_helper=peft_helper,
+        device="cpu",
+        expected_lora_modules={"q_proj"},
+    )
+    assert not lora_model.loras
+
+    _bare_manager()._create_merged_loras_inplace(lora_model)
+
+    assert len(count_pins) == 2
+
+
+def test_pin_memory_for_empty_lora_model(count_pins):
+    peft_helper = PEFTHelper(r=4, lora_alpha=4, target_modules=["gate_proj"])
+    tensors = {
+        "base_model.model.model.layers.0.mlp.experts.0.gate_proj.lora_A.weight": (
+            torch.zeros(4, 8)
+        ),
+        "base_model.model.model.layers.0.mlp.experts.0.gate_proj.lora_B.weight": (
+            torch.zeros(8, 4)
+        ),
+    }
+    lora_model = LoRAModel.from_lora_tensors(
+        1,
+        tensors,
+        peft_helper=peft_helper,
+        device="cpu",
+        expected_lora_modules={"experts.0.gate_proj"},
+        moe_ep_spec=MoEEPLoadSpec(
+            ep_rank=1, local_num_experts=2, global_num_experts=4
+        ),
+    )
+    assert not lora_model.loras
+
+    _bare_manager()._create_merged_loras_inplace(lora_model)
+
+    assert len(count_pins) == 0
 
 
 def test_3d_moe_lora_pinned_once(count_pins):

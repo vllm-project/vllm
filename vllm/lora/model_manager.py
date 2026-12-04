@@ -979,12 +979,18 @@ class LoRAModelManager:
                         f"{slot_rank} (max_expert_lora_rank)."
                     )
 
-        first_lora: LoRALayerWeights = next(iter(lora_model.loras.values()))
-        assert first_lora.lora_a is not None
-        if isinstance(first_lora.lora_a, list):
-            lora_device = next(t for t in first_lora.lora_a if t is not None).device
+        if lora_model.loras:
+            first_lora: LoRALayerWeights = next(iter(lora_model.loras.values()))
+            assert first_lora.lora_a is not None
+            if isinstance(first_lora.lora_a, list):
+                lora_device = next(t for t in first_lora.lora_a if t is not None).device
+            else:
+                lora_device = first_lora.lora_a.device
+        elif lora_model.modules_to_save:
+            first_full_module = next(iter(lora_model.modules_to_save.values()))
+            lora_device = first_full_module.weight.device
         else:
-            lora_device = first_lora.lora_a.device
+            return
         # Execute pin_memory after LoRA weight merging, mainly because:
         # 1. Some MoE models have a large number of LoRA weights. If we
         # perform # pin_memory immediately after loading weights, the
