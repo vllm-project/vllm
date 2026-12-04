@@ -4916,6 +4916,35 @@ def test_transfer_mode_changes_compatibility_hash():
 
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("mode", ["pull", "push"])
+def test_mamba_checkpoint_backoff_compatibility_hash(mode):
+    # Push mode registers D's blocks at the cut D mirrors before P computes, so
+    # the handshake must reject a P and D that disagree on the Mamba checkpoint
+    # backoff. Pull mode follows P's count, and the default leaves the hash as
+    # it was.
+    default_hash = compute_nixl_compatibility_hash(
+        create_vllm_config(), "FLASH_ATTN", transfer_mode=mode
+    )
+    off_hash = compute_nixl_compatibility_hash(
+        create_vllm_config(
+            kv_connector_extra_config={"mamba_checkpoint_backoff": False}
+        ),
+        "FLASH_ATTN",
+        transfer_mode=mode,
+    )
+    on_hash = compute_nixl_compatibility_hash(
+        create_vllm_config(
+            kv_connector_extra_config={"mamba_checkpoint_backoff": True}
+        ),
+        "FLASH_ATTN",
+        transfer_mode=mode,
+    )
+
+    assert off_hash == default_hash
+    assert (on_hash == default_hash) is (mode == "pull")
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("mode", ["pull", "push"])
 @pytest.mark.parametrize(
     "tp_size,pcp_size,dcp_size,transfer_tp_size",
     [(1, 1, 1, 1), (4, 1, 1, 4), (4, 1, 4, 4), (1, 4, 1, 1), (1, 4, 4, 4)],
@@ -5449,16 +5478,36 @@ def test_pp_rejects_receiving_roles(
         )
 
 
+def _mamba_group(block_size: int):
+    return make_kv_cache_group(
+        ["mamba0"],
+        MambaSpec(
+            block_size=block_size,
+            shapes=((16, 3), (2, 4, 4)),
+            dtypes=(torch.float16, torch.float32),
+            mamba_type=MambaAttentionBackendEnum.MAMBA2,
+        ),
+    )
+
+
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("connector_cls", [NixlConnector, NixlPushConnector])
+@pytest.mark.parametrize(
+    "connector_cls, ssm_only, match",
+    [
+        (NixlConnector, False, "NixlConnector.*Mamba/SSM"),
+        (NixlPushConnector, True, "NixlPushConnector.*attention layer"),
+        (NixlPushConnector, False, None),
+    ],
+)
 @patch(
     "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
     FakeNixlWrapper,
 )
-def test_pp_rejects_mamba_with_shared_error(
-    default_vllm_config, dist_init, connector_cls, monkeypatch
+def test_pp_mamba_is_push_only_and_needs_attention(
+    default_vllm_config, dist_init, connector_cls, ssm_only, match, monkeypatch
 ):
-    """Both transfer modes explain the shared Mamba PP restriction."""
+    """Under PP, Mamba/SSM hybrids are push-only, and a push stage must hold an
+    attention layer besides its SSM layers."""
     monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
     block_size = maybe_update_block_size(16)
     config = create_vllm_config(kv_role="kv_producer", block_size=block_size)
@@ -5468,25 +5517,16 @@ def test_pp_rejects_mamba_with_shared_error(
         num_blocks=cache.num_blocks,
         kv_cache_tensors=cache.kv_cache_tensors,
         kv_cache_groups=[
-            *cache.kv_cache_groups,
-            make_kv_cache_group(
-                ["mamba0"],
-                MambaSpec(
-                    block_size=block_size,
-                    shapes=((16, 3), (2, 4, 4)),
-                    dtypes=(torch.float16, torch.float32),
-                    mamba_type=MambaAttentionBackendEnum.MAMBA2,
-                ),
-            ),
+            *([] if ssm_only else cache.kv_cache_groups),
+            _mamba_group(block_size),
         ],
     )
 
-    with pytest.raises(NotImplementedError, match="NIXL connectors.*Mamba/SSM"):
-        connector_cls(
-            config,
-            KVConnectorRole.WORKER,
-            cache,
-        )
+    if match is None:
+        connector_cls(config, KVConnectorRole.WORKER, cache)
+        return
+    with pytest.raises(NotImplementedError, match=match):
+        connector_cls(config, KVConnectorRole.WORKER, cache)
 
 
 class _BackendRecordingNixlWrapper(FakeNixlWrapper):
