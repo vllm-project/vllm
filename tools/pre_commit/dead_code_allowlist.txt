@@ -264,9 +264,6 @@ vllm/model_executor/models/deepencoder.py:unused-attribute:ImageEncoderViT.img_s
 vllm/model_executor/models/deepseek_eagle3.py:unused-variable:Eagle3DeepseekV3ForCausalLM
 vllm/model_executor/models/dots_ocr.py:unused-attribute:DotsViTPreprocessor.patch_h
 vllm/model_executor/models/dots_ocr.py:unused-attribute:DotsViTPreprocessor.patch_w
-vllm/model_executor/models/exaone4_5_mtp.py:unused-variable:KVCache
-vllm/model_executor/models/exaone_moe.py:unused-attribute:ExaoneMoeForCausalLM.embedding_padding_modules
-vllm/model_executor/models/exaone_moe_mtp.py:unused-variable:KVCache
 vllm/model_executor/models/extract_hidden_states.py:unused-attribute:CacheOnlyAttentionImpl.num_queries_per_kv
 vllm/model_executor/models/funasr.py:unused-attribute:EncoderLayerSANM.normalize_before
 vllm/model_executor/models/funasr.py:unused-attribute:SenseVoiceEncoderSmall.normalize_before
