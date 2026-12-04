@@ -5,7 +5,12 @@ import json
 
 import pytest
 
-from tests.parser.engine.replay_harness import MockTokenizer, _test_request
+from tests.parser.engine.replay_harness import (
+    MockTokenizer,
+    _test_request,
+    collect_output,
+)
+from vllm.parser.ling3 import Ling3Parser
 from vllm.reasoning import ReasoningParserManager
 from vllm.tool_parsers import ToolParserManager
 
@@ -104,3 +109,23 @@ def test_ling3_tool_call_without_args():
     assert result.content is None
     assert result.tool_calls[0].function.name == "ping"
     assert json.loads(result.tool_calls[0].function.arguments) == {}
+
+
+@pytest.mark.parametrize(("value", "expected"), [("[1,2]", [1, 2]), ("[1,2", "[1,2")])
+def test_ling3_buffers_array_until_arg_value_closes(value, expected):
+    schema = {"type": "object", "properties": {"rows": {"type": "array"}}}
+    request = _test_request(
+        tools=[{"type": "function", "function": {"name": "f", "parameters": schema}}]
+    )
+    parser = Ling3Parser(_tokenizer(), request.tools)
+    first = parser.parse_delta(
+        f"<tool_call>f<arg_key>rows</arg_key><arg_value>{value}",
+        [],
+        request,
+        finished=False,
+    )
+    assert collect_output([first]).tool_calls[0]["arguments"].rstrip() == '{"rows":'
+
+    last = parser.parse_delta("</arg_value></tool_call>", [], request, finished=True)
+    args = collect_output([first, last]).tool_calls[0]["arguments"]
+    assert json.loads(args) == {"rows": expected}
