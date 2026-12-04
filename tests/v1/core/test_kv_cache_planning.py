@@ -289,6 +289,74 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
     )
 
 
+def test_hisparse_pp_stages_share_one_host_pool_size(monkeypatch):
+    """host_pool_gib budgets the whole replica: PP stages with different numbers
+    of sparse layers must agree on the host block count, sized from all layers."""
+    from vllm.v1.hisparse.binding import resolve_hisparse_specs
+
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+
+    def stage(layer_ids):
+        layer_configs: dict[str, KVCacheLayerConfig] = {}
+        for i in layer_ids:
+            layer_configs[f"model.layers.{i}.self_attn"] = full_layer(
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=1,
+                    head_size=32,
+                    dtype=torch.bfloat16,
+                    cache_role=SparseCacheRole.SPARSE,
+                    topk_buffer_width=35,
+                    is_index_group_leader=True,
+                )
+            )
+            layer_configs[f"model.layers.{i}.self_attn.indexer"] = full_layer(
+                MLAAttentionSpec(
+                    block_size=16,
+                    num_kv_heads=1,
+                    head_size=16,
+                    dtype=torch.bfloat16,
+                    tokens_per_state=4,
+                    cache_role=SparseCacheRole.INDEXER,
+                )
+            )
+        backend = SimpleNamespace(get_supported_kernel_block_sizes=lambda _: [16])
+        layers = {
+            name: SimpleNamespace(get_attn_backend=lambda: backend)
+            for name in layer_configs
+        }
+        return resolve_hisparse_specs(config, layer_configs, layers)
+
+    config = VllmConfig(model_config=ModelConfig(max_model_len=128))
+    config.attention_config.hisparse_config = HiSparseConfig()
+    config.parallel_config.pipeline_parallel_size = 2
+    config.cache_config.kv_cache_layout = KVCacheLayout.BLNHC.name
+    config.cache_config.prefix_cache_retention_interval = None
+    host_budget = 2**20
+    monkeypatch.setattr(
+        kv_cache_planning, "get_hisparse_host_pool_bytes", lambda _: host_budget
+    )
+    # Stage 0 holds two sparse layers, stage 1 one.
+    layer_configs = [stage([0, 1]), stage([2])]
+
+    scheduler_config, worker_configs = plan_kv_cache(
+        config, layer_configs, [2**30, 2**30]
+    )
+
+    host_spec = layer_configs[1]["model.layers.2.self_attn"].spec
+    total_kv_heads = config.model_config.get_total_num_kv_heads()
+    layer_bytes = (
+        host_spec.num_states * total_kv_heads * host_spec.state_content_size_bytes
+    )
+    expected = host_budget // (3 * layer_bytes)
+    assert [cfg.hisparse_host_num_blocks for cfg in worker_configs] == [expected] * 2
+    assert scheduler_config.hisparse_host_num_blocks == expected
+
+
 @pytest.mark.parametrize(
     "max_model_len,num_gpu_blocks,ok",
     [
