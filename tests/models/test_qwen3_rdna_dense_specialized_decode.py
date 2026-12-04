@@ -538,7 +538,9 @@ def test_row_major_bf16_rejects_wrong_shape():
         _row_major_bf16("weight", tensor, (4, 8), keep)
 
 
-def _make_kv_model(*kvs, interleaved_v_cache: bool = False, backend_name: str = "ROCM_ATTN"):
+def _make_kv_model(
+    *kvs, interleaved_v_cache: bool = False, backend_name: str = "ROCM_ATTN"
+):
     return SimpleNamespace(
         layers=[
             SimpleNamespace(
