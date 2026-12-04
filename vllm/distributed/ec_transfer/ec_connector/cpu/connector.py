@@ -21,7 +21,6 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUConnectorMetadata,
 )
-from vllm.logger import init_logger
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -29,8 +28,6 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import ECConnectorOutput
     from vllm.v1.request import Request
-
-logger = init_logger(__name__)
 
 
 class ECCPUConnector(ECConnectorBase):
@@ -174,6 +171,12 @@ class ECCPUConnector(ECConnectorBase):
         return ()
 
     # Shared.
+    def reset(self) -> None:
+        # The scheduler delegate owns the region's bookkeeping; the worker
+        # keeps no residency state of its own.
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.reset()
+
     def shutdown(self) -> None:
         if self.connector_scheduler is not None:
             self.connector_scheduler.shutdown()
