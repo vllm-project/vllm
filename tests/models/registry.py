@@ -1504,7 +1504,7 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         "CohereLabs/cohere-transcribe-03-2026"
     ),
     "HybridAsrForConditionalGeneration": _HfExamplesInfo(
-        "AI71ai/Sirocco-ASR-v1", revision="9a34ecf21fbd3ca9bf699a338d03189c7eb1f5c2"
+        "AI71ai/Sirocco-ASR-v1",
     ),
     "NemotronParseForConditionalGeneration": _HfExamplesInfo(
         "nvidia/NVIDIA-Nemotron-Parse-v1.2",
