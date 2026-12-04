@@ -246,7 +246,7 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             a1q, a1q_scale_orig = quantize_mxfp4_for_dispatch(a1)
             mxfp4_dtypes = (a1q.dtype, a1q_scale_orig.dtype)
             a1q = a1q.view(torch.bfloat16)
-            scales = [a1q_scale_orig.view(torch.bfloat16)]
+            scales: list[torch.Tensor] | None = [a1q_scale_orig.view(torch.bfloat16)]
         else:
             a1q, scales, a1q_scale_orig = _quantize_and_setup_dispatch(
                 a1, quant_config, defer_input_quant
