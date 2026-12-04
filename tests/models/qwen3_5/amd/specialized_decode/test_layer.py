@@ -33,9 +33,9 @@ import torch
 from vllm.platforms import current_platform
 
 TP = 8
-# layout.SPLIT_MAX + 1, the capture sizes 32 and 64 (layout.MAX_TOKENS), and
-# their neighbours 33 and 63
-WIDTHS = [17, 32, 33, 63, 64]
+# layout.SPLIT_MAX + 1, the capture sizes 24 and 32 (layout.MAX_TOKENS), and
+# 31, one row short of a full 16-row tile
+WIDTHS = [17, 24, 31, 32]
 # GDN projection formats: "mxfp4t" the MXFP4 weights unshuffled (AITER's
 # Triton GEMM layout)
 VARIANTS = ["bf16", "mxfp4", "mxfp4t", "h32"]

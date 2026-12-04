@@ -41,7 +41,7 @@ def test_widths_are_the_capture_sizes_up_to_max_tokens():
 
 
 def test_widths_are_sorted_and_unique():
-    assert decode_widths(_config([64, 8, 8, 1, 300])) == (1, 8, 64)
+    assert decode_widths(_config([32, 8, 8, 1, 300])) == (1, 8, 32)
 
 
 def test_no_capture_size_in_range_builds_nothing():
