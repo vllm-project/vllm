@@ -44,13 +44,27 @@
 #   VLLM_SPEC_CONFIG_QWEN4    null — the recipe proposes MTP k=3; the spec-dec
 #                              family is 0/5 here, so it stays OFF by default
 #
-# FLAGS TO VALIDATE IN THE PULLED IMAGE before the window
-# (`vllm serve --help` in the pinned digest; see NOTES §7):
-#   --attention-config.indexer_kv_dtype fp8   (required for the QSA indexer)
-#   --language-model-only, --tool-call-parser qwen4, --reasoning-parser qwen4,
-#   --disable-extensible-kv-cache
-# An unknown flag is a hard `vllm serve` failure, so this is a pre-window gate,
-# not a discovery to make during the window.
+# FLAGS PROBED IN THE PINNED DIGEST on 2026-12-04 (NOTES §7) — measured, not
+# assumed. `vllm serve --help` cannot run on a CPU-only container (the parser
+# construction itself calls device inference, `config/device.py:46`), so the
+# fields were read from `EngineArgs`/`FrontendArgs` and the flag literals from
+# the source:
+#   ✓ --attention-config            (EngineArgs.attention_config)
+#     `--attention-config.indexer_kv_dtype fp8` uses the dotted-override form,
+#     the one flag whose *syntax* is still to confirm on the first boot
+#   ✓ --language-model-only         (EngineArgs.language_model_only)
+#   ✓ --tool-call-parser qwen4 / --reasoning-parser qwen4 — both names are
+#     registered in this image (tool_parsers/__init__.py "qwen4" ->
+#     qwen4_engine_tool_parser, reasoning/__init__.py "qwen4" -> ..._reasoning_parser)
+#   ✓ --enable-prompt-tokens-details, --enable-auto-tool-choice, --middleware:
+#     declared on FrontendArgs (entrypoints/common/cli_args.py) and generated
+#     from the dataclass, so they have no literal in the source
+#   ✗ --disable-extensible-kv-cache does NOT exist here: the field is the
+#     positive `enable_extensible_kv_cache`, and every bool gets
+#     argparse.BooleanOptionalAction (arg_utils.py:383-385), hence
+#     `--no-enable-extensible-kv-cache` below
+# An unknown flag is a hard `vllm serve` failure, so this stays a pre-window
+# gate, not a discovery to make during the window.
 #
 # ⚠ Operator traps: --env-file myia_vllm/.env on EVERY compose command · NO '#'
 # inside the backslash-continued command block (it joins the comment into the
@@ -111,7 +125,7 @@ services:
           --max-model-len ${MAXLEN_QWEN4:-131072} \
           --kv-cache-dtype ${KV_DTYPE_QWEN4:-nvfp4} \
           --attention-config.indexer_kv_dtype fp8 \
-          --disable-extensible-kv-cache \
+          --no-enable-extensible-kv-cache \
           --no-enable-flashinfer-autotune \
           --max-num-batched-tokens 8192 \
           --max-num-seqs 32 \
