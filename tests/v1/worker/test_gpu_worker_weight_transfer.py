@@ -7,7 +7,7 @@ delegates to the configured weight transfer engine and tracks whether an update
 session is active. These tests verify that delegation and the session guard.
 """
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, nullcontext
 
 import pytest
 import torch
@@ -78,12 +78,18 @@ class _RecordingModelRunner:
         return None
 
 
+def _run_full_update(worker: Worker) -> None:
+    Worker.start_weight_update(worker)
+    Worker.update_weights(worker, {"names": ["w"]})
+    Worker.finish_weight_update(worker)
+
+
 def _make_worker(engine: _RecordingEngine | None) -> Worker:
     worker = object.__new__(Worker)
     worker.vllm_config = VllmConfig()
     worker.weight_transfer_engine = engine
     worker._weight_update_active = False
-    worker._incomplete_weight_updates = set()
+    worker._weight_update_states = {}
     worker._weight_update_is_draft = False
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
@@ -236,7 +242,7 @@ def test_refused_draft_start_keeps_weights_complete(monkeypatch):
     assert not Worker.has_incomplete_weight_update(worker)
 
 
-def test_draft_update_keeps_failed_base_load_incomplete(monkeypatch):
+def test_draft_update_keeps_failed_base_load_poisoned(monkeypatch):
     engine = _RecordingEngine(raise_on_update=True)
     engine.supports_draft_weight_update = True
     worker = _make_worker(engine)
@@ -249,6 +255,7 @@ def test_draft_update_keeps_failed_base_load_incomplete(monkeypatch):
     Worker.finish_weight_update(worker)
 
     assert Worker.has_incomplete_weight_update(worker)
+    assert Worker.get_weight_update_state(worker) == "poisoned"
 
 
 def test_failed_draft_finish_keeps_weights_incomplete(monkeypatch):
@@ -321,3 +328,124 @@ def test_missing_engine_raises():
     worker = _make_worker(None)
     with pytest.raises(RuntimeError, match="Weight transfer not configured"):
         Worker.start_weight_update(worker)
+
+
+def test_weight_update_state_follows_the_session():
+    worker = _make_worker(_RecordingEngine())
+    assert Worker.get_weight_update_state(worker) == "committed"
+
+    Worker.start_weight_update(worker)
+    Worker.update_weights(worker, {"names": ["w"]})
+    assert Worker.get_weight_update_state(worker) == "incomplete"
+
+    Worker.finish_weight_update(worker)
+    assert Worker.get_weight_update_state(worker) == "committed"
+
+
+@pytest.mark.parametrize("fail_on", ["update", "finish"])
+def test_failed_update_poisons_the_worker_until_an_update_finishes(fail_on):
+    """Until failures a full update can repair are told apart, any failed
+    update poisons the worker. A new full update may still run, and finishing
+    it commits again."""
+    engine = _RecordingEngine(
+        raise_on_update=fail_on == "update", raise_on_finish=fail_on == "finish"
+    )
+    worker = _make_worker(engine)
+    Worker.start_weight_update(worker)
+    with pytest.raises(ValueError, match="boom"):
+        Worker.update_weights(worker, {"names": ["w"]})
+        Worker.finish_weight_update(worker)
+
+    assert worker._weight_update_active is False
+    assert Worker.get_weight_update_state(worker) == "poisoned"
+
+    engine.raise_on_update = engine.raise_on_finish = False
+    Worker.start_weight_update(worker)
+    assert Worker.get_weight_update_state(worker) == "incomplete"
+    Worker.update_weights(worker, {"names": ["w"]})
+    Worker.finish_weight_update(worker)
+    assert Worker.get_weight_update_state(worker) == "committed"
+
+
+def test_failed_target_refresh_poisons_the_worker(monkeypatch):
+    worker = _make_worker(_RecordingEngine())
+
+    def fail() -> None:
+        raise RuntimeError("refresh failed")
+
+    monkeypatch.setattr(worker.model_runner, "on_target_weights_replaced", fail)
+    Worker.start_weight_update(worker)
+    with pytest.raises(RuntimeError, match="refresh failed"):
+        Worker.finish_weight_update(worker)
+
+    assert Worker.get_weight_update_state(worker) == "poisoned"
+
+
+class _FakeKVCache:
+    def __init__(self) -> None:
+        self.weight_update_restore_failed = False
+
+
+def _lend_kv_cache_for_free(monkeypatch) -> None:
+    monkeypatch.setattr(
+        gpu_worker, "kv_cache_lent_for_weight_update", lambda *a, **k: nullcontext()
+    )
+
+
+@pytest.mark.parametrize("restore_failed", [False, True])
+def test_failed_kv_cache_loan_poisons_the_worker(monkeypatch, restore_failed):
+    engine = _RecordingEngine()
+    worker = _make_worker(engine)
+    kv_cache = _FakeKVCache()
+    worker.model_runner.extensible_kv_cache = kv_cache
+
+    @contextmanager
+    def fail(*args, **kwargs):
+        kv_cache.weight_update_restore_failed = restore_failed
+        raise RuntimeError("no room")
+        yield
+
+    monkeypatch.setattr(gpu_worker, "kv_cache_lent_for_weight_update", fail)
+    with pytest.raises(RuntimeError, match="no room"):
+        Worker.start_weight_update(worker)
+
+    assert worker._weight_update_active is False
+    assert engine.reset_count == 1
+    assert Worker.get_weight_update_state(worker) == "poisoned"
+
+    # a full update repairs a failure that left the KV cache restored
+    _lend_kv_cache_for_free(monkeypatch)
+    _run_full_update(worker)
+    assert Worker.has_incomplete_weight_update(worker) is restore_failed
+    assert Worker.get_weight_update_state(worker) == (
+        "poisoned" if restore_failed else "committed"
+    )
+
+
+@pytest.mark.parametrize("restore_failed", [False, True])
+def test_failed_kv_cache_return_poisons_the_worker(monkeypatch, restore_failed):
+    engine = _RecordingEngine()
+    worker = _make_worker(engine)
+    kv_cache = _FakeKVCache()
+    worker.model_runner.extensible_kv_cache = kv_cache
+    _lend_kv_cache_for_free(monkeypatch)
+    Worker.start_weight_update(worker)
+
+    def fail() -> None:
+        kv_cache.weight_update_restore_failed = restore_failed
+        raise RuntimeError("recommit failed")
+
+    worker._weight_update_kv_cache_loan.callback(fail)
+    with pytest.raises(RuntimeError, match="recommit failed"):
+        Worker.finish_weight_update(worker)
+
+    assert worker._weight_update_active is False
+    assert engine.reset_count == 1
+    assert Worker.get_weight_update_state(worker) == "poisoned"
+
+    # a new update may start, but does not restore the KV cache
+    _run_full_update(worker)
+    assert Worker.has_incomplete_weight_update(worker) is restore_failed
+    assert Worker.get_weight_update_state(worker) == (
+        "poisoned" if restore_failed else "committed"
+    )

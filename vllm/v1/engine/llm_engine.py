@@ -18,6 +18,7 @@ from vllm.config.profiler import (
 )
 from vllm.distributed import stateless_destroy_torch_distributed_process_group
 from vllm.distributed.parallel_state import get_dp_group
+from vllm.distributed.weight_transfer.state import WeightUpdateState
 from vllm.engine.arg_utils import EngineArgs
 from vllm.exceptions import ProfilerAlreadyActiveError, VLLMValidationError
 from vllm.inputs import EngineInput, PromptType
@@ -555,6 +556,10 @@ class LLMEngine:
     def get_weight_version(self) -> str:
         """Return the latest committed weight version."""
         return self.engine_core.get_weight_version()
+
+    def get_weight_update_state(self) -> WeightUpdateState:
+        """Return the state weight updates left the model in."""
+        return self.engine_core.get_weight_info()[1]
 
     def apply_model(self, func: Callable[[nn.Module], _R]) -> list[_R]:
         return self.collective_rpc("apply_model", args=(func,))
