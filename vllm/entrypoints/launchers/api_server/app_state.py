@@ -157,10 +157,11 @@ async def init_app_state(
                 compute_render_fingerprint,
             )
 
-            state.render_fingerprint = compute_render_fingerprint(
+            state.render_fingerprint = await compute_render_fingerprint(
                 engine_client.model_config,
                 args,
                 engine_client.renderer,
+                state.online_renderer,
                 chat_template=resolved_chat_template,
                 default_chat_template_kwargs=default_chat_template_kwargs,
             )

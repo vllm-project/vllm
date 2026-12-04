@@ -6,7 +6,7 @@ from argparse import Namespace
 from dataclasses import dataclass
 from importlib.metadata import version as package_version
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import huggingface_hub
 
@@ -28,6 +28,9 @@ from vllm.transformers_utils.chat_templates import (
 from vllm.transformers_utils.repo_utils import get_non_weight_snapshot_path
 from vllm.utils.mistral import is_mistral_tokenizer
 from vllm.version import __version__ as VLLM_VERSION
+
+if TYPE_CHECKING:
+    from vllm.renderers.online_renderer import OnlineRenderer
 
 logger = init_logger(__name__)
 
@@ -132,6 +135,7 @@ def _flags(
     renderer: BaseRenderer,
     chat_template: str | None,
     default_chat_template_kwargs: dict[str, Any] | None,
+    disabled_thinking_effort: str,
 ) -> dict[str, Any]:
     mm_config = model_config.multimodal_config
     language_model_only = bool(mm_config and mm_config.language_model_only)
@@ -152,6 +156,7 @@ def _flags(
         "default_chat_template_kwargs": default_chat_template_kwargs or None,
         "reasoning_parser": _configured_reasoning_parser(args),
         "reasoning_effort_map": args.reasoning_effort_map or None,
+        "anthropic_disabled_thinking_effort": disabled_thinking_effort,
         "exclude_tools_when_tool_choice_none": args.exclude_tools_when_tool_choice_none,
         "hf_overrides": args.hf_overrides or None,
         "mm_processor_kwargs": args.mm_processor_kwargs or None,
@@ -167,10 +172,11 @@ def _flags(
     }
 
 
-def compute_render_fingerprint(
+async def compute_render_fingerprint(
     model_config: ModelConfig,
     args: Namespace,
     renderer: BaseRenderer,
+    online_renderer: "OnlineRenderer",
     *,
     chat_template: str | None,
     default_chat_template_kwargs: dict[str, Any] | None,
@@ -181,6 +187,8 @@ def compute_render_fingerprint(
         model_config: The server's model config.
         args: Parsed CLI arguments; flags are recorded as configured.
         renderer: The renderer that produces prompts.
+        online_renderer: Renders the probe prompts that show what
+            `--anthropic-disabled-thinking-effort` does to a prompt.
         chat_template: Text of `--chat-template`, if given.
         default_chat_template_kwargs: The server's default template kwargs.
 
@@ -198,6 +206,11 @@ def compute_render_fingerprint(
         logger.info("render_fingerprint is not computed without a tokenizer.")
         return None
 
+    from vllm.entrypoints.anthropic.serving import DisabledThinkingEffortResolver
+
+    disabled_thinking_effort = await DisabledThinkingEffortResolver(
+        online_renderer, args.anthropic_disabled_thinking_effort
+    ).rendered_effort()
     try:
         return _compute(
             model_config,
@@ -205,6 +218,7 @@ def compute_render_fingerprint(
             renderer,
             chat_template=chat_template,
             default_chat_template_kwargs=default_chat_template_kwargs,
+            disabled_thinking_effort=disabled_thinking_effort,
         )
     except (OSError, ValueError, TypeError) as e:
         logger.warning("render_fingerprint is not available: %s", e)
@@ -218,6 +232,7 @@ def _compute(
     *,
     chat_template: str | None,
     default_chat_template_kwargs: dict[str, Any] | None,
+    disabled_thinking_effort: str,
 ) -> RenderFingerprint:
     token = model_config.hf_token
     tokenizer_dir, tokenizer_presence = _resolve_snapshot(
@@ -235,7 +250,12 @@ def _compute(
     manifest = build_manifest(
         collect_files(tokenizer_dir, config_dir, model_dir),
         _flags(
-            model_config, args, renderer, chat_template, default_chat_template_kwargs
+            model_config,
+            args,
+            renderer,
+            chat_template,
+            default_chat_template_kwargs,
+            disabled_thinking_effort,
         ),
     )
     tag = renderer_tag(

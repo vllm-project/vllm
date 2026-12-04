@@ -101,10 +101,11 @@ async def init_render_app_state(
         return_tokens_as_token_ids=args.return_tokens_as_token_ids,
     )
 
-    state.render_fingerprint = compute_render_fingerprint(
+    state.render_fingerprint = await compute_render_fingerprint(
         vllm_config.model_config,
         args,
         renderer,
+        state.online_renderer,
         chat_template=resolved_chat_template,
         default_chat_template_kwargs=default_chat_template_kwargs,
     )

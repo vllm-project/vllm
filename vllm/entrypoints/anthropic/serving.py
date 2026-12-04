@@ -204,6 +204,9 @@ class DisabledThinkingEffortResolver:
             "between_tools",
         ):
             return "none"
+        return await self._resolve()
+
+    async def _resolve(self) -> AnthropicDisabledThinkingEffort:
         if self._effort is None:
             self._effort = await self._probe()
             logger.info(
@@ -212,6 +215,19 @@ class DisabledThinkingEffortResolver:
                 self._effort,
             )
         return self._effort
+
+    async def rendered_effort(self) -> AnthropicDisabledThinkingEffort:
+        """The effort in use, as far as the prompt shows it.
+
+        `none` when the effort renders the probe prompt as `none` does, so two
+        servers that render alike report the same value whichever effort each
+        picked. The render fingerprint records it.
+        """
+        effort = await self._resolve()
+        if effort == "none":
+            return "none"
+        rendered = await self._render_probe_prompt(effort)
+        return "none" if rendered == await self._render_probe_prompt("none") else effort
 
     async def _probe(self) -> AnthropicDisabledThinkingEffort:
         """Use `low` if the renderer rejects or ignores `none`.
