@@ -37,6 +37,8 @@ def test_deepseek_v41_prefix_hit_reuses_one_full_window(vllm_runner):
         ),
         load_format="dummy",
         attention_backend="FLASHMLA_SPARSE_DSV41",
+        block_size=128,
+        enable_flashinfer_autotune=False,
         enable_prefix_caching=True,
         enforce_eager=True,
         max_model_len=512,
