@@ -121,25 +121,6 @@ python-version = "3.11"
 # Minimize noise from optional/extra dependencies not installed in pre-commit environment
 import-not-found = "ignore"
 missing-attribute = "ignore"
-# TODO: Fix the existing errors and re-enable these rules one at a time
-invalid-argument-type = "ignore"
-missing-union-attribute = "ignore"
-not-subscriptable = "ignore"
-lost-keyword-for-regular-parameter = "ignore"
-not-callable = "ignore"
-unsupported-operator = "ignore"
-incompatible-mutable-override = "ignore"
-invalid-explicit-return = "ignore"
-invalid-assignment = "ignore"
-invalid-typed-dict-key = "ignore"
-not-iterable = "ignore"
-unknown-argument = "ignore"
-abstract-class-instantiation = "ignore"
-incompatible-method-override = "ignore"
-possibly-missing-submodule = "ignore"
-deprecated = "ignore"
-redundant-condition = "ignore"
-redundant-cast = "ignore"
 
 [[tool.ty.overrides]]
 # Tests deliberately pass mocks and stand-ins where real types are expected,
@@ -151,7 +132,7 @@ invalid-argument-type = "ignore"
 invalid-assignment = "ignore"
 missing-union-attribute = "ignore"
 
-# Not run in CI, mirrors the ty config above (minus the TODO list) for mypy users
+# Not run in CI, mirrors the ty config above for mypy users
 [tool.mypy]
 python_version = "3.11"
 files = ["vllm", "tests"]
