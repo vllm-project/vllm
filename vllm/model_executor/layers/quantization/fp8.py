@@ -539,10 +539,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 activation_key = kFp8DynamicTensorSym
         self.weight_quant_key = weight_key
         # `quantization_config.moe.activation` may replace the activation the
-        # checkpoint declares, so derive the runtime state from the resolved
-        # key, which the oracle also uses to pick a backend.
+        # checkpoint declares, so the oracle and the quant config both use the
+        # resolved key.
         self.activation_quant_key = resolve_moe_activation_key(activation_key)
-        self.per_act_token_quant = self.activation_quant_key == kFp8DynamicTokenSym
 
         # Select Fp8 MoE backend
         self.fp8_backend, self.experts_cls = select_fp8_moe_backend(
