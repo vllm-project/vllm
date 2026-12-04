@@ -61,6 +61,7 @@ PRUNED_METADATA_FIELDS = {
     "uniform_spec_sequence_length",
     "flashinfer_prefill_query_start_loc",
     "flashinfer_prefill_seq_order",
+    "non_spec_query_lens_cpu",
 }
 
 _BuilderT = TypeVar("_BuilderT", bound=GDNAttentionMetadataBuilder)
