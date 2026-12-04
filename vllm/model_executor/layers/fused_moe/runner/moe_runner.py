@@ -692,6 +692,9 @@ class MoERunner(MoERunnerInterface):
                 shared_experts=self._shared_experts,
                 shared_experts_input=shared_experts_input,
             )
+            eplb_state = self.router.eplb_state
+            if eplb_state is not None and (pclb := eplb_state.pclb) is not None:
+                pclb.after_experts()
 
         if shared_experts_overlapping:
             assert self._shared_experts is not None
