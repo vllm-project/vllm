@@ -5579,14 +5579,18 @@ def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(
     q_head_size = 576
     device = torch.device("cuda")
 
-    impl = object.__new__(HYV4FlashMLASparseImpl if hy_v4_sinks else FlashMLASparseImpl)
+    impl: FlashMLASparseImpl
+    if hy_v4_sinks:
+        hy_v4_impl = object.__new__(HYV4FlashMLASparseImpl)
+        hy_v4_impl.sinks = torch.linspace(-1, 1, local_heads, device=device)
+        hy_v4_impl._sinks_full = None
+        hy_v4_impl._decode_rows = 0
+        impl = hy_v4_impl
+    else:
+        impl = object.__new__(FlashMLASparseImpl)
     impl.prefill_padding = 64
     impl.softmax_scale = 0.1
     impl._sm_count = 128  # 16 tokens <= 128 forces the padding branch
-    if hy_v4_sinks:
-        impl.sinks = torch.linspace(-1, 1, local_heads, device=device)
-        impl._sinks_full = None
-        impl._decode_rows = 0
 
     gen = torch.Generator(device=device).manual_seed(0)
     q = torch.randn(
