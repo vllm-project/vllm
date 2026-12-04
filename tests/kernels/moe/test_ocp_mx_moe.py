@@ -4195,6 +4195,70 @@ def test_aiter_w4a16_moe_expert_parallel_matches_full(
     torch.testing.assert_close(summed, full, atol=2e-2 * full.abs().max(), rtol=0)
 
 
+@pytest.mark.skipif(not ROCM_GFX1250, reason="AITER Triton W4A4 MoE is gfx1250-only")
+@pytest.mark.skipif(not is_aiter_found_and_supported(), reason="aiter is not installed")
+@pytest.mark.skipif(torch.accelerator.device_count() == 0, reason="no gpu available")
+@pytest.mark.parametrize("routing", list(AITER_ROUTING_CASES))
+@pytest.mark.parametrize("ep_size", [2, 4])
+def test_aiter_w4a4_moe_expert_parallel_matches_full(
+    ep_size: int,
+    routing: str,
+    monkeypatch: pytest.MonkeyPatch,
+    dist_init,
+) -> None:
+    """W4A4 counterpart of `test_aiter_w4a16_moe_expert_parallel_matches_full`:
+    gates routed to other ranks must be skipped by GEMM2's top-k reduce."""
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    rocm_aiter_ops.refresh_env_variables()
+
+    set_random_seed(0)
+    device = torch.device("cuda")
+    num_tokens, hidden_size, intermediate_size = 64, 2048, 512
+    num_experts, topk = 32, 4
+    local_experts = num_experts // ep_size
+
+    layer = _random_mxfp4_moe_layer(num_experts, hidden_size, intermediate_size, device)
+    hidden_states = torch.randn(
+        (num_tokens, hidden_size), dtype=torch.bfloat16, device=device
+    )
+    gating_output = torch.randn(
+        (num_tokens, num_experts), dtype=torch.bfloat16, device=device
+    )
+    routing_kwargs = _aiter_routing_kwargs(
+        routing, num_tokens, num_experts, topk, device
+    )
+
+    def forward(experts: slice | None, expert_map: torch.Tensor | None) -> torch.Tensor:
+        w13, w2, quant_config = _mxfp4_moe_kernel_weights(
+            Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4, False, layer, experts
+        )
+        return aiter_mxfp4_w4a4_moe.aiter_triton_kernel_w4a4_moe_forward(
+            hidden_states=hidden_states,
+            w1=w13,
+            w2=w2,
+            gating_output=gating_output,
+            topk=topk,
+            quant_config=quant_config,
+            global_num_experts=num_experts,
+            expert_map=expert_map,
+            unpadded_N_w1=2 * intermediate_size,
+            **routing_kwargs,
+        )
+
+    full = forward(None, None).float()
+    summed = torch.zeros_like(full)
+    for rank in range(ep_size):
+        start = rank * local_experts
+        expert_map = torch.full((num_experts,), -1, dtype=torch.int32, device=device)
+        expert_map[start : start + local_experts] = torch.arange(
+            local_experts, dtype=torch.int32, device=device
+        )
+        summed += forward(slice(start, start + local_experts), expert_map).float()
+
+    # Per-rank partials are rounded to bf16 before the sum.
+    torch.testing.assert_close(summed, full, atol=2e-2 * full.abs().max(), rtol=0)
+
+
 def _aiter_gate_experts(
     hist: torch.Tensor, gather_idx: torch.Tensor, gate_scal: torch.Tensor, n_gates: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
