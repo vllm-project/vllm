@@ -33,6 +33,20 @@ requires_hopper_or_blackwell = pytest.mark.skipif(
     reason="Inkling2 requires Hopper, Blackwell, gfx942 or gfx950",
 )
 
+
+def _supports_batch_invariance() -> bool:
+    if not current_platform.is_cuda():
+        return False
+    from vllm.models.inkling2.nvidia.sconv import supports_batch_invariance
+
+    return supports_batch_invariance()
+
+
+requires_batch_invariance = pytest.mark.skipif(
+    not _supports_batch_invariance(),
+    reason="Inkling2 batch invariance is validated on A100, SM86, SM89, H100, B200",
+)
+
 NUM_LAYERS = 2
 TINY_CONFIG: dict[str, Any] = {
     "architectures": ["Inkling2ForConditionalGeneration"],
@@ -299,7 +313,7 @@ def _redraw_attention(model: torch.nn.Module) -> None:
 @pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
 @pytest.mark.parametrize("tensor_parallel_size", [1, 2])
 @pytest.mark.parametrize("prefix_caching", [False, True])
-@requires_hopper_or_blackwell
+@requires_batch_invariance
 def test_tiny_looped_model_batch_invariant(
     tmp_path, monkeypatch, enable_pickle, prefix_caching, tensor_parallel_size
 ):
@@ -311,10 +325,6 @@ def test_tiny_looped_model_batch_invariant(
     cached prefills only its last few tokens, and its attention must still
     sum the keys in the order of a full prefill. At TP=2 the fused all-reduce
     + conv + mix kernels would pick their path by the step's token count."""
-    from vllm.models.inkling2.nvidia.sconv import supports_batch_invariance
-
-    if not supports_batch_invariance():
-        pytest.skip("Inkling2 batch invariance is validated on A100, SM86, H100, B200")
     if torch.accelerator.device_count() < tensor_parallel_size:
         pytest.skip(f"needs {tensor_parallel_size} GPUs")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
@@ -397,7 +407,7 @@ def test_batch_invariant_rejects_verify_wider_than_decode_kernel(tmp_path, monke
 
 
 @pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
-@requires_hopper_or_blackwell
+@requires_batch_invariance
 def test_batch_invariant_rejects_shared_loop_cache(tmp_path, monkeypatch):
     """With one KV cache shared by the loop passes, tokens cached in earlier
     steps keep the last pass's K/V, so a request's outputs follow chunked
@@ -416,17 +426,17 @@ def test_batch_invariant_rejects_shared_loop_cache(tmp_path, monkeypatch):
     [
         ((8, 0), True),
         ((8, 6), True),
-        ((8, 9), False),
+        ((8, 7), False),
+        ((8, 9), True),
         ((9, 0), True),
         ((10, 0), True),
         ((10, 3), False),
         ((12, 0), False),
     ],
 )
-@requires_hopper_or_blackwell
 def test_batch_invariance_capabilities(monkeypatch, capability, supported):
-    """The batch-invariant GPUs: SM80 and SM86 (the SM80 kernels and K tiles),
-    SM90 and SM100; SM89, B300 (SM103) and SM120 are not validated."""
+    """The batch-invariant GPUs: SM80, SM86, SM89, SM90 and SM100; Jetson Orin
+    (SM87), B300 (SM103) and SM120 are not validated."""
     from vllm.models.inkling2.nvidia.sconv import supports_batch_invariance
     from vllm.platforms.interface import DeviceCapability
 
