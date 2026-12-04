@@ -1191,6 +1191,9 @@ fn generative_scoring_script(
                 received.push(decode_add_request(&recv_engine_message(dealer).await));
             }
             received.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+            // Like the engine, every row in the step has the step's widest
+            // width, padded with token 0 at -inf.
+            let width = label_logprobs.iter().map(Vec::len).max().unwrap_or(0);
             let outputs = received
                 .iter()
                 .zip(&label_logprobs)
@@ -1203,6 +1206,10 @@ fn generative_scoring_script(
                     // The sampled token first, then the requested ones.
                     let entries = std::iter::once((labels[0], logprobs[0]))
                         .chain(labels.iter().copied().zip(logprobs.iter().copied()))
+                        .chain(std::iter::repeat_n(
+                            (0, f32::NEG_INFINITY),
+                            width - logprobs.len(),
+                        ))
                         .map(|(token_id, logprob)| TokenLogprob {
                             token_id,
                             logprob,
@@ -3974,6 +3981,7 @@ async fn kv_event_sources_reports_each_ready_engine() {
                 hwm: 100_000,
                 max_queue_size: 100_000,
                 topic: "kv".to_string(),
+                frontend_endpoint: Some("ipc:///tmp/vllm-rs-i-kv0".to_string()),
             },
         ),
         ..default_ready_response()
@@ -4004,6 +4012,7 @@ async fn kv_event_sources_reports_each_ready_engine() {
                 "hwm": 100000,
                 "max_queue_size": 100000,
                 "topic": "kv",
+                "_frontend_endpoint": null,
             }
         })
     );

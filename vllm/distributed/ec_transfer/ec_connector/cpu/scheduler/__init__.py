@@ -716,12 +716,6 @@ class ECCPUScheduler:
             logger.debug("EC consumer: mm_hash=%s unpinned after load", mm_hash)
 
     def take_events(self) -> list["ECCacheEvent"]:
-        # TODO: CPU events have no reset epoch, unlike GPU events. Because
-        # `reset()` does not clear the CPU region yet, `reset_encoder_cache`
-        # publishes events queued before the reset after `AllECCleared`, and a
-        # save in flight across the reset still reports `ECStored` when it
-        # lands. Both advertise a pre-reset embedding as live; fix with the
-        # reset follow-up.
         return self._cache.take_events()
 
     def has_pending_push_work(self) -> bool:
@@ -750,15 +744,12 @@ class ECCPUScheduler:
         for feature in request.mm_features:
             mm_hash = feature.identifier
             entry = self._cache.get(mm_hash)
-            if entry is None:
-                # Never saved, or evicted since. Publishing placeholder
-                # metadata without an address invites an orchestrator to
-                # rewrite the media into a reference to an encoding no
-                # consumer can fetch, leaving the decoder nothing to embed.
-                # Publish neither, so the media stays on the request.
+            if entry is None or entry.stale:
+                # Keep the original media when the consumer cannot fetch
+                # the encoding, including if a reset invalidated it.
                 items[mm_hash]["metadata"] = {}
                 logger.debug(
-                    "EC producer: mm_hash=%s absent at request_finished; "
+                    "EC producer: mm_hash=%s unavailable at request_finished; "
                     "announcing no metadata so the media is not rewritten away",
                     mm_hash,
                 )
@@ -783,6 +774,14 @@ class ECCPUScheduler:
             items,
         )
         return False, items
+
+    def reset(self) -> None:
+        """Stop serving encodings computed before a model weight update.
+
+        Entries a load, save or remote read still holds stay allocated until
+        released, but are never served again (see `EmbeddingCache.reset`).
+        """
+        self._cache.reset()
 
     def shutdown(self) -> None:
         self._pending_saves.clear()
