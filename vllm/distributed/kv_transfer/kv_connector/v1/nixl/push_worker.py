@@ -190,6 +190,12 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             nixl_agent_meta, remote_tp_size, remote_dcp_size, local_region_ids
         )
         assert self.transfer_topo is not None
+        if self.dcp_size != remote_dcp_size:
+            # Equal shards pair rank to rank and block to block, like no DCP.
+            raise NotImplementedError(
+                "NIXL push mode requires the same DCP size on both sides: "
+                f"local={self.dcp_size}, remote={remote_dcp_size}."
+            )
         if (
             self._head_sharded_draft_regions
             and self.transfer_topo.tp_size != remote_tp_size
@@ -220,6 +226,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
     def start_load_kv(self, metadata: NixlConnectorMetadata):
         """Pre-process metadata; defer NIXL ops to the writer thread."""
         if self.pcp_rank > 0 and not self.pcp_dcp_sharded:
+            self._step_housekeeping()
             return
 
         # D-side: track reqs waiting for P to push.
@@ -277,6 +284,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             for req_id, block_ids in metadata.push_finished_blocks.items():
                 self._finished_blocks_inbox.put((req_id, block_ids))
             self._push_writer_wake.set()
+
+        self._step_housekeeping()
 
     # --- Writer thread ------------------------------------------------- #
 
