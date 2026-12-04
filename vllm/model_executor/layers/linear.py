@@ -670,7 +670,7 @@ class ColumnParallelLinear(LinearBase):
         bias = self.bias if not self.skip_bias_add else None
         output_parallel = self.execute_gemm(input_, bias, _sp_execution_context)
 
-        if _sp_execution_context is None and self.gather_output and self.tp_size > 1:
+        if self.gather_output and self.tp_size > 1:
             output = tensor_model_parallel_all_gather(output_parallel)
         else:
             output = output_parallel
@@ -1922,7 +1922,7 @@ class RowParallelLinear(LinearBase):
             input_parallel, bias_, _sp_execution_context
         )
 
-        if _sp_execution_context is None and self.reduce_results and self.tp_size > 1:
+        if self.reduce_results and self.tp_size > 1:
             output = tensor_model_parallel_all_reduce(output_parallel)
         else:
             output = output_parallel

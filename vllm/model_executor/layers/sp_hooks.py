@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Communication policies for sequence-parallel projection layers."""
+"""SP communication policies layered on top of a linear's own TP collectives."""
 
 from __future__ import annotations
 
@@ -10,10 +10,6 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from vllm.distributed import (
-    tensor_model_parallel_all_gather,
-    tensor_model_parallel_all_reduce,
-)
 from vllm.model_executor.layers.comm_hook import SPExecutionContext
 from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
 
@@ -67,6 +63,9 @@ class SPProjectionHook(ABC):
             raise TypeError("SP projections must be column- or row-parallel linears")
         self.layer = layer
         self._is_column = isinstance(layer, ColumnParallelLinear)
+        if not self._is_column:
+            # The hook's reduce-scatter replaces the layer's own all-reduce.
+            layer.reduce_results = False
         self.boundary = self.create_boundary(layer)
 
     def create_boundary(self, layer: LinearBase) -> SPLinearBoundary | None:
@@ -92,37 +91,13 @@ class SPProjectionHook(ABC):
         pass
 
 
-class TPOnlyHook(SPProjectionHook):
-    """Keep regular TP communication regardless of SP availability."""
+class PlainSPHook(SPProjectionHook):
+    """Run SP collectives when active, replacing the layer's TP comm.
 
-    def pre(
-        self,
-        layer: LinearBase,
-        context: SPExecutionContext,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
-        return args, kwargs
-
-    def post(
-        self,
-        layer: LinearBase,
-        context: SPExecutionContext,
-        output: Any,
-    ) -> Any:
-        if getattr(layer, "gather_output", False) and layer.tp_size > 1:
-            return _map_output(output, tensor_model_parallel_all_gather)
-        if (
-            not context.skip_tp_reduce
-            and getattr(layer, "reduce_results", False)
-            and layer.tp_size > 1
-        ):
-            return _map_output(output, tensor_model_parallel_all_reduce)
-        return output
-
-
-class PlainSPHook(TPOnlyHook):
-    """Run regular SP collectives when active, otherwise regular TP."""
+    Binding statically disables the row layer's all-reduce
+    (`reduce_results = False`). When SP is active this hook gathers the
+    column input and reduce-scatters the row output.
+    """
 
     requires_unquantized_input = True
 
@@ -137,15 +112,12 @@ class PlainSPHook(TPOnlyHook):
         context.sp_active = context.num_tokens is not None and (
             x.shape[0] < context.num_tokens
         )
-        if not context.sp_active:
+        if not context.sp_active or not self._is_column:
             return args, kwargs
 
         assert context.num_tokens is not None
-        if self._is_column:
-            gathered = sp_all_gather(x)[: context.num_tokens]
-            return _replace_forward_input(args, kwargs, gathered)
-        context.skip_tp_reduce = True
-        return args, kwargs
+        gathered = sp_all_gather(x)[: context.num_tokens]
+        return _replace_forward_input(args, kwargs, gathered)
 
     def post(
         self,
@@ -153,7 +125,6 @@ class PlainSPHook(TPOnlyHook):
         context: SPExecutionContext,
         output: Any,
     ) -> Any:
-        output = super().post(layer, context, output)
         if (
             not self._is_column
             and context.sp_active
@@ -164,7 +135,11 @@ class PlainSPHook(TPOnlyHook):
 
 
 class FusedSPHook(PlainSPHook):
-    """Run AGMM before a column GEMM or MMRS after a row GEMM."""
+    """Run AGMM before a column GEMM or MMRS after a row GEMM.
+
+    Falls back to the plain SP collectives when the layer or the input
+    cannot be fused.
+    """
 
     def create_boundary(self, layer: LinearBase) -> SPLinearBoundary:
         from vllm.models.common.ops.sp_linear import _create_sp_linear_boundary
@@ -200,7 +175,6 @@ class FusedSPHook(PlainSPHook):
         else:
             assert isinstance(boundary, MMRS)
             context.skip_gemm = True
-            context.skip_tp_reduce = True
             context.skip_reduce_scatter = True
         return args, kwargs
 

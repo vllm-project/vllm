@@ -18,7 +18,6 @@ class SPExecutionContext:
     num_tokens: int | None = None
     sp_active: bool = False
     skip_gemm: bool = False
-    skip_tp_reduce: bool = False
     skip_reduce_scatter: bool = False
     fused_input: torch.Tensor | None = None
     fused_output: torch.Tensor | None = None

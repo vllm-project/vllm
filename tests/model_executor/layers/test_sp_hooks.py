@@ -13,7 +13,6 @@ from vllm.model_executor.layers.sp_hooks import (
     FusedSPHook,
     PlainSPHook,
     SPProjectionHook,
-    TPOnlyHook,
 )
 from vllm.models.common.ops.model_sp_adapter import (
     MODEL_SP_ADAPTERS,
@@ -65,17 +64,12 @@ class _Capture:
         self.flags = (
             context.sp_active,
             context.skip_gemm,
-            context.skip_tp_reduce,
             context.skip_reduce_scatter,
         )
         return super().post(layer, context, output)
 
 
 class _PlainHook(_Capture, PlainSPHook):
-    pass
-
-
-class _TPOnlyHook(_Capture, TPOnlyHook):
     pass
 
 
@@ -119,10 +113,10 @@ def test_registered_adapter_applies_after_model_construction(dist_init, monkeypa
         def configure(self, model: nn.Module, runtime: SPRuntime) -> None:
             configured_models.append(model)
             for projection in (model.qkv, model.o, model.gate_up, model.down):
-                runtime.register_projection(projection, TPOnlyHook())
+                runtime.register_projection(projection, PlainSPHook())
 
     def unexpected_collective(x):
-        raise AssertionError("TPOnlyHook must not run SP collectives")
+        raise AssertionError("inactive SP must not run SP collectives")
 
     monkeypatch.setattr(sp_hooks, "sp_all_gather", unexpected_collective)
     monkeypatch.setattr(sp_hooks, "sp_reduce_scatter", unexpected_collective)
@@ -131,8 +125,10 @@ def test_registered_adapter_applies_after_model_construction(dist_init, monkeypa
 
     adapter_cls = MODEL_SP_ADAPTERS.get("TestForCausalLM")
     assert adapter_cls is Adapter
-    SPRuntime(lambda: 4).register_model(model, "TestForCausalLM")
+    SPRuntime(lambda: None).register_model(model, "TestForCausalLM")
     assert configured_models == [model]
+    assert not model.o.reduce_results
+    assert not model.down.reduce_results
 
     for projection in (model.qkv, model.o, model.gate_up, model.down):
         x = _input()
@@ -165,19 +161,18 @@ def test_column_sp_hook_selects_plain_fallback_or_fused(
     torch.testing.assert_close(layer(x), expected)
 
 
-def test_row_hooks_set_independent_reduction_and_scatter_controls(
-    dist_init, monkeypatch
-):
+def test_row_hooks_set_independent_gemm_and_scatter_controls(dist_init, monkeypatch):
     monkeypatch.setattr(sp_hooks, "sp_reduce_scatter", lambda output: output + 1)
     x = _input()
     cases = (
-        (_PlainHook(), 1, (True, False, True, False)),
-        (_FusedHook(), 5, (True, True, True, True)),
-        (_TPOnlyHook(), 0, (False, False, False, False)),
+        (_PlainHook(), 1, (True, False, False)),
+        (_FusedHook(), 5, (True, True, True)),
     )
     for hook, offset, expected_flags in cases:
         layer = _linear(False)
+        assert layer.reduce_results
         SPRuntime(lambda: 4).register_projection(layer, hook)
+        assert not layer.reduce_results
         torch.testing.assert_close(layer(x), _gemm(layer, x) + offset)
         assert hook.flags == expected_flags
 
