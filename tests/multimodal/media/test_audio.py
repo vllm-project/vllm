@@ -400,20 +400,25 @@ def test_pyav_audio_decoder_forbids_secondary_io(tmp_path):
     path = tmp_path / "audio.wav"
     sf.write(path, np.zeros(800, dtype=np.float32), 8000)
 
-    with patch.object(
-        audio_module.av, "open", wraps=audio_module.av.open
-    ) as open_audio:
-        samples, sample_rate = load_audio_pyav(path, sr=None)
+    def open_with_secondary_io(source, *, container_options, io_open):
+        assert isinstance(source, BufferedReader)
+        assert container_options["protocol_whitelist"] == ""
+        io_open("secondary", 0, {})
 
-    assert samples.size == 800
-    assert sample_rate == 8000
+    with (
+        patch.object(
+            audio_module.av, "open", side_effect=open_with_secondary_io
+        ) as open_audio,
+        pytest.raises(ValueError, match="Audio must be self-contained"),
+    ):
+        load_audio_pyav(path, sr=None)
+
     source = open_audio.call_args.args[0]
-    assert isinstance(source, BufferedReader)
     assert source.closed
-    options = open_audio.call_args.kwargs
-    assert options["container_options"]["protocol_whitelist"] == ""
-    with pytest.raises(ValueError, match="Audio must be self-contained"):
-        options["io_open"]("secondary", 0, {})
+
+    samples, sample_rate = load_audio_pyav(path, sr=None)
+    np.testing.assert_array_equal(samples, np.zeros(800, dtype=np.float32))
+    assert sample_rate == 8000
 
 
 def test_torchcodec_audio_uses_isolated_file_like_input(tmp_path):

@@ -897,7 +897,9 @@ reference-format checks above before invoking a backend, including when a
 model-specific video loader selects it. TorchCodec 0.17 or newer also applies
 a decoder-level restriction on secondary file and network opens. OpenCV
 (the default), PyNvVideoCodec, and DeepStream rely on the pre-decode format
-checks.
+checks. Select the TorchCodec backend when you need the decoder itself to
+deny secondary I/O. On ROCm images that bundle TorchCodec older than 0.17,
+this requires a compatible TorchCodec source build.
 
 Select the backend by passing the `backend` parameter via `--media-io-kwargs`:
 
@@ -1321,9 +1323,9 @@ vllm serve mistralai/Voxtral-Mini-3B-2507 \
 !!! note
     The TorchCodec audio backend requires TorchCodec 0.17 or newer and a
     system FFmpeg installation. CUDA, CPU and XPU builds include TorchCodec.
-    On other platforms (e.g. ROCm, TPU), install it separately to use this
-    backend. If the required dependencies are unavailable, `auto` falls
-    back to soundfile and then PyAV.
+    On other platforms, install a compatible build that meets the minimum
+    version before selecting this backend. If the required dependencies are
+    unavailable, `auto` falls back to soundfile and then PyAV.
 
     Audio inputs must be self-contained. The FFmpeg-backed audio decoders
     reject secondary network and file opens through FFmpeg's I/O layer.
