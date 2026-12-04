@@ -1136,7 +1136,7 @@ def unified_attention(
     # sliding layers) are under-tiled by the decode defaults. BLOCK_M=32 is
     # ~2x faster on B200 (128 KV tile, 8 warps) and ~1.6x on B70 (4 warps:
     # XPU warps are 16 lanes). XPU keeps short spec-decode verify batches on
-    # the 3D split-K path, which is faster for them. SM120 uses the 4-warp launch
+    # the 3D split-K path, which is faster for them. SM12x uses the 4-warp launch
     # for full attention over a quantized KV cache; shorter queries and
     # unquantized caches can be slower with it.
     is_xpu = current_platform.is_xpu()
@@ -1151,7 +1151,7 @@ def unified_attention(
             (is_xpu and max_seqlen_q > MAX_3D_QUERY_LEN)
             or is_sm100
             or (
-                current_platform.is_device_capability(120)
+                current_platform.is_device_capability_family(120)
                 and kv_quant_mode != KVQuantMode.NONE
                 and max_seqlen_q >= 512
                 and window_size[0] < 0
