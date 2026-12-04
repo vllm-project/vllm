@@ -14,6 +14,7 @@ from pathlib import Path
 
 import huggingface_hub
 import pytest
+from transformers import AutoTokenizer
 
 from vllm.tokenizers.qwen4 import Qwen4Tokenizer
 from vllm.tokenizers.qwen4_encoding import parse_assistant_response_ids
@@ -50,6 +51,44 @@ def local_tokenizer(tmp_path_factory) -> Qwen4Tokenizer:
 
 def test_registry_resolves_qwen4():
     assert TokenizerRegistry.load_tokenizer_cls("qwen4") is Qwen4Tokenizer
+
+
+def test_auto_tokenizer_resolves_native_class():
+    """AutoTokenizer must find Qwen4Tokenizer by name, no trust_remote_code.
+
+    Checkpoints declare `tokenizer_class: Qwen4Tokenizer` with an auto_map to
+    their remote code. The registration in vllm.tokenizers.qwen4 must make the
+    name resolve to the native class so that any AutoTokenizer caller — most
+    importantly multimodal processors, which always load their tokenizer
+    through AutoTokenizer — works without executing checkpoint code.
+    """
+    tok = AutoTokenizer.from_pretrained(
+        REPO_ID, revision=REVISION, trust_remote_code=False
+    )
+    assert isinstance(tok, Qwen4Tokenizer)
+
+
+def test_multimodal_processor_builds_without_remote_code(tokenizer):
+    """The serving path's processor construction must not need remote code.
+
+    Mirrors what the multimodal registry does at engine startup for
+    Qwen4MoeForConditionalGeneration (which maps to the Qwen3-VL processor):
+    transformers ignores a passed-in tokenizer and re-loads it via
+    AutoTokenizer, so this only passes if that resolution is native.
+    """
+    pytest.importorskip("torchvision")  # native video processor needs it
+    from transformers import Qwen3VLProcessor
+
+    from vllm.transformers_utils.processor import get_processor
+
+    proc = get_processor(
+        REPO_ID,
+        processor_cls=Qwen3VLProcessor,
+        tokenizer=tokenizer,
+        revision=REVISION,
+        trust_remote_code=False,
+    )
+    assert isinstance(proc.tokenizer, Qwen4Tokenizer)
 
 
 def test_local_dir_matches_hub(tokenizer, local_tokenizer):

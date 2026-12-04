@@ -19,6 +19,7 @@ from tiktoken.load import load_tiktoken_bpe
 from tokenizers import AddedToken
 from transformers import PythonBackend
 from transformers.convert_slow_tokenizer import bytes_to_unicode
+from transformers.models.auto.tokenization_auto import REGISTERED_TOKENIZER_CLASSES
 
 from vllm.transformers_utils.repo_utils import hf_api
 
@@ -454,3 +455,13 @@ class Qwen4Tokenizer(PythonBackend):
             return_tensors=return_tensors,
             return_dict=return_dict,
         )
+
+
+# Checkpoints declare `tokenizer_class: Qwen4Tokenizer` in tokenizer_config.json
+# with an auto_map pointing at their remote tokenization_qwen4.py. Registering
+# this class under that name makes AutoTokenizer resolve it locally instead:
+# transformers treats a locally-available non-transformers class as explicit
+# local code and skips both the remote-code path and the trust_remote_code
+# prompt. This is what lets multimodal processors (which always load their
+# tokenizer via AutoTokenizer) build without --trust-remote-code.
+REGISTERED_TOKENIZER_CLASSES.setdefault("Qwen4Tokenizer", Qwen4Tokenizer)
