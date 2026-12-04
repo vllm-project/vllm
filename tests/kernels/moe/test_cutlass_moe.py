@@ -373,7 +373,13 @@ def test_cutlass_fp4_moe_EP(
     torch.testing.assert_close(sharded, reference, atol=1e-2, rtol=1e-2)
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.skipif(
+    not (
+        CutlassExpertsFp8._supports_current_device()
+        or CutlassExpertsFp4._supports_current_device()
+    ),
+    reason="CUTLASS grouped MoE is not supported on this GPU type.",
+)
 @pytest.mark.parametrize(
     "case,m,topk,num_experts",
     [
@@ -392,7 +398,7 @@ def test_cutlass_fp4_moe_EP(
 )
 @torch.inference_mode()
 def test_cutlass_moe_blockscale_offsets_preserve_routing(case, m, topk, num_experts):
-    """Check padded prefixes and permutation segments through the public op."""
+    """Check scan dispatch, padded prefixes and routing through the public op."""
     ids = (torch.arange(m * topk, dtype=torch.int32) * 73) % num_experts
     if case == "rounding":
         ids.fill_(num_experts - 1)
@@ -475,6 +481,17 @@ def test_cutlass_moe_blockscale_offsets_preserve_routing(case, m, topk, num_expe
         assert (in_map[valid_count:] == -1).all()
 
     run()
+    torch.accelerator.synchronize()
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CUDA]
+    ) as prof:
+        run()
+        torch.accelerator.synchronize()
+    scan = "compute_expert_blockscale_offsets"
+    names = {event.name for event in prof.events() if scan in event.name}
+    expect_parallel = 16 <= num_experts <= 512
+    assert any(f"{scan}_parallel(" in name for name in names) == expect_parallel, names
+    assert any(f"{scan}(" in name for name in names) == (not expect_parallel), names
     check()
     if case == "decode" and m == 4:
         graph = torch.cuda.CUDAGraph()
