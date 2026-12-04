@@ -106,7 +106,7 @@ For pipeline-parallel trainers, every trainer supplies the same global metadata,
 - Parameters in one group can use different `mesh_shape` and `placements` over that group's ordered ranks. Noncontiguous rank groups are supported.
 - `iter_local()` yields exactly `owned_names(rank)`, in metadata order. It may run collectives among those owners. A rank holding another copy of a tied weight must omit it when a different group is the declared canonical source.
 - `owners=None` retains the single group containing every trainer rank. All trainer ranks, including idle ranks, call `trainer_init()` and `send_weights()` together.
-- The default bootstrap generates one NCCL unique ID per route. For pre-shared IDs, use `nccl_unique_ids_b64` in first-occurrence source-group order; the singular `nccl_unique_id_b64` remains valid for one route.
+- The default bootstrap generates one NCCL unique ID per route. For pre-shared IDs, pass `nccl_unique_ids_b64` with one ID per route, in first-occurrence source-group order.
 
 See [`examples/rl/rlhf_m2n.py`](../../../../examples/rl/rlhf_m2n.py) for a runnable FSDP → TP example.
 

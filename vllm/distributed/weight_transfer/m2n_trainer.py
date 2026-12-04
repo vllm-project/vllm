@@ -36,7 +36,6 @@ from vllm.distributed.weight_transfer.m2n_common import (
     agree_destination_placements,
     build_m2n_transfer_routes,
     candidate_placements,
-    check_communicator_init_agreement,
     check_complete_plan_agreement,
     check_data_plane_agreement,
     check_multi_communicator_launch_order,
@@ -44,6 +43,7 @@ from vllm.distributed.weight_transfer.m2n_common import (
     check_source_plan_agreement,
     check_transferable,
     create_m2n_communicator,
+    decode_route_unique_ids,
     expected_local_shape,
     import_m2n,
     m2n_param_meta,
@@ -54,7 +54,6 @@ from vllm.distributed.weight_transfer.m2n_common import (
     to_placements,
 )
 from vllm.distributed.weight_transfer.nccl_common import (
-    decode_nccl_unique_id,
     stateless_init_metadata_group,
 )
 from vllm.logger import init_logger
@@ -86,10 +85,9 @@ class M2NTrainerInitInfo(TrainerInitInfo):
     dst_mesh_dims: tuple[int, int] | None = None
     """Inference mesh (axis 0 replicates, axis 1 shards), common to every
     parameter; defaults to `(num_workers, 1)`."""
-    nccl_unique_id_b64: str | None = field(default=None, repr=False)
-    """Optional UID for the NCCL data plane; TCP remains the metadata plane."""
     nccl_unique_ids_b64: list[str] | None = field(default=None, repr=False)
-    """Optional UIDs in canonical transfer-route order."""
+    """Optional pre-shared NCCL UIDs, one per transfer route in first-occurrence
+    order of the source groups; TCP remains the metadata plane."""
     max_cta: int | None = None
     listen_socket: socket.socket | None = field(default=None, repr=False, compare=False)
     """Optional rank-zero TCPStore reservation; never sent to workers."""
@@ -140,67 +138,6 @@ class M2NTrainerInitInfo(TrainerInitInfo):
                 raise TypeError("listen_socket must be a socket.socket")
             if self.listen_socket.fileno() < 0:
                 raise ValueError("listen_socket is already closed")
-        if self.nccl_unique_id_b64 is not None and self.nccl_unique_ids_b64 is not None:
-            raise ValueError(
-                "pass `nccl_unique_id_b64` or `nccl_unique_ids_b64`, not both"
-            )
-        if self.nccl_unique_ids_b64 is not None:
-            if (
-                not isinstance(self.nccl_unique_ids_b64, list)
-                or not self.nccl_unique_ids_b64
-            ):
-                raise ValueError("`nccl_unique_ids_b64` must be a non-empty list")
-            if any(
-                not isinstance(value, str) or not value
-                for value in self.nccl_unique_ids_b64
-            ):
-                raise ValueError(
-                    "every entry in `nccl_unique_ids_b64` must be a non-empty string"
-                )
-
-    @property
-    def nccl_unique_id_bytes(self) -> bytes | None:
-        if self.nccl_unique_id_b64 is None:
-            return None
-        return decode_nccl_unique_id(
-            master_address=None,
-            master_port=None,
-            nccl_unique_id_b64=self.nccl_unique_id_b64,
-            ctx="M2NTrainerInitInfo data plane",
-        )
-
-    def data_plane_unique_ids(self, num_routes: int) -> tuple[bytes | None, ...]:
-        """Decode one optional pre-shared NCCL UID per canonical route."""
-        if (
-            not isinstance(num_routes, int)
-            or isinstance(num_routes, bool)
-            or num_routes <= 0
-        ):
-            raise ValueError("nccl_m2n needs at least one transfer route")
-        if self.nccl_unique_ids_b64 is not None:
-            if len(self.nccl_unique_ids_b64) != num_routes:
-                raise ValueError(
-                    f"`nccl_unique_ids_b64` has {len(self.nccl_unique_ids_b64)} "
-                    f"entries, expected {num_routes} transfer routes"
-                )
-            return tuple(
-                decode_nccl_unique_id(
-                    master_address=None,
-                    master_port=None,
-                    nccl_unique_id_b64=value,
-                    ctx=f"M2NTrainerInitInfo data plane route {route_index}",
-                )
-                for route_index, value in enumerate(self.nccl_unique_ids_b64)
-            )
-        unique_id = self.nccl_unique_id_bytes
-        if unique_id is not None:
-            if num_routes != 1:
-                raise ValueError(
-                    "singular `nccl_unique_id_b64` is valid only for one transfer "
-                    "route; pass `nccl_unique_ids_b64` for pipeline groups"
-                )
-            return (unique_id,)
-        return (None,) * num_routes
 
 
 class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitInfo]):
@@ -228,7 +165,6 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         self._route_communicators: dict[int, Any] = {}
         self._route_streams: dict[int, torch.cuda.Stream] = {}
         self._trainer_rank = rank
-        self.group: Any = None
         self._m2n: Any = None
         self._handle: Any = None
         self._metas: list[M2NParamMeta] = []
@@ -341,7 +277,9 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
             unique_ids: tuple[bytes | None, ...] = (None,) * len(self._routes)
             data_plane_error: str | None = None
             try:
-                unique_ids = init_info.data_plane_unique_ids(len(self._routes))
+                unique_ids = decode_route_unique_ids(
+                    init_info.nccl_unique_ids_b64, len(self._routes)
+                )
                 check_multi_communicator_launch_order(len(self._routes))
             except Exception as exc:
                 data_plane_error = f"{type(exc).__name__}: {exc}"
@@ -369,38 +307,23 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
             if participates:
                 assert nccl is not None and device is not None and handle is not None
 
-            # Every metadata rank bootstraps the fixed communicator list in
-            # canonical order. Members initialize each communicator, then all
-            # ranks report the complete ordered result once below.
-            communicator_errors: list[str | None] = []
+            communicator_error: str | None = None
             for route_index, (route, unique_id) in enumerate(
                 zip(self._routes, unique_ids, strict=True)
             ):
-                route_error: str | None = None
-                communicator = None
                 try:
                     communicator = create_m2n_communicator(
-                        nccl,
-                        metadata_group,
-                        unique_id,
-                        members=route.members,
+                        nccl, metadata_group, unique_id, route.members
                     )
-                    participates = metadata_group.rank in route.members
-                    if participates != (communicator is not None):
-                        raise RuntimeError(
-                            f"transfer route {route_index} communicator membership "
-                            "does not match its agreed rank list"
-                        )
                     if communicator is not None:
-                        assert device is not None
                         route_communicators[route_index] = communicator
                         route_streams[route_index] = torch.cuda.Stream(device=device)
                 except Exception as exc:
-                    route_error = f"{type(exc).__name__}: {exc}"
-                communicator_errors.append(route_error)
-            check_communicator_init_agreement(
-                metadata_group,
-                communicator_errors,
+                    communicator_error = communicator_error or (
+                        f"route {route_index}: {type(exc).__name__}: {exc}"
+                    )
+            check_runtime_ready_agreement(
+                metadata_group, communicator_error, "communicator_init"
             )
 
             self._sync_trainer_init_outcome(metadata_group, init_future)
@@ -444,8 +367,6 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         self._handle = handle
         self._route_communicators = route_communicators
         self._route_streams = route_streams
-        # Compatibility alias for the legacy single-communicator surface.
-        self.group = next(iter(route_communicators.values()), None)
 
     def _sync_trainer_init_outcome(
         self,
@@ -476,7 +397,6 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
             "schema_version": M2N_WIRE_SCHEMA_VERSION,
             "master_address": init_info.master_address,
             "master_port": init_info.master_port,
-            "nccl_unique_id_b64": init_info.nccl_unique_id_b64,
             "nccl_unique_ids_b64": init_info.nccl_unique_ids_b64,
             "rank_offset": init_info.num_trainer_ranks,
             "world_size": init_info.world_size,
@@ -741,12 +661,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
     def _abort_data_plane(self) -> None:
         """Abort every local communicator without waiting on CUDA streams."""
         handle, self._handle = self._handle, None
-        legacy_group, self.group = self.group, None
         communicators = list(self._route_communicators.values())
-        if legacy_group is not None and all(
-            legacy_group is not communicator for communicator in communicators
-        ):
-            communicators.append(legacy_group)
         self._route_communicators = {}
         streams, self._route_streams = self._route_streams, {}
         self._routes = ()
@@ -771,12 +686,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
     def shutdown(self) -> None:
         """Finish pending GPU work and release M2N communication state."""
         handle, self._handle = self._handle, None
-        legacy_group, self.group = self.group, None
         communicators = list(self._route_communicators.values())
-        if legacy_group is not None and all(
-            legacy_group is not communicator for communicator in communicators
-        ):
-            communicators.append(legacy_group)
         self._route_communicators = {}
         streams, self._route_streams = self._route_streams, {}
         self._routes = ()

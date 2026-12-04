@@ -45,7 +45,6 @@ from vllm.distributed.weight_transfer.m2n_common import (
     build_m2n_param_routes,
     build_m2n_transfer_routes,
     candidate_placements,
-    check_communicator_init_agreement,
     check_complete_plan_agreement,
     check_data_plane_agreement,
     check_multi_communicator_launch_order,
@@ -53,6 +52,7 @@ from vllm.distributed.weight_transfer.m2n_common import (
     check_source_plan_agreement,
     check_transferable,
     create_m2n_communicator,
+    decode_route_unique_ids,
     expected_local_shape,
     import_m2n,
     m2n_issue_order,
@@ -69,7 +69,6 @@ from vllm.distributed.weight_transfer.m2n_layout import (
 )
 from vllm.distributed.weight_transfer.nccl_common import (
     NCCLWeightTransferInitInfo,
-    decode_nccl_unique_id,
     worker_init_metadata_group,
 )
 from vllm.logger import init_logger
@@ -115,18 +114,8 @@ class M2NWeightTransferInitInfo(WeightTransferInitInfo):
     """SHA-256 of the ordered, versioned source parameter plan."""
     params: list[dict[str, Any]]
     """Ordered per-parameter source metadata and layouts."""
-    worker_rank_offset: int | None = None
-    """Deployment-local worker-rank offset.
-
-    `rank_offset` remains the common start rank of the complete destination
-    mesh. Multi-deployment inference sets this field to the start rank of one
-    deployment so vLLM's deployment-local DP ranks remain globally unique. A
-    single deployment may leave it unset.
-    """
-    nccl_unique_id_b64: str | None = field(default=None, repr=False)
-    """Optional single-communicator UID retained for compatibility."""
     nccl_unique_ids_b64: list[str] | None = field(default=None, repr=False)
-    """Optional UIDs in canonical transfer-route order."""
+    """Optional pre-shared NCCL UIDs, one per transfer route."""
     max_cta: int | None = None
 
     def __post_init__(self) -> None:
@@ -150,16 +139,6 @@ class M2NWeightTransferInitInfo(WeightTransferInitInfo):
                 f"`rank_offset` ({self.rank_offset}) must leave at least one "
                 f"trainer rank and one worker in world_size {self.world_size}"
             )
-        if self.worker_rank_offset is not None and (
-            not isinstance(self.worker_rank_offset, int)
-            or isinstance(self.worker_rank_offset, bool)
-            or not self.rank_offset <= self.worker_rank_offset < self.world_size
-        ):
-            raise ValueError(
-                "`worker_rank_offset` must lie inside the common destination "
-                f"rank interval [{self.rank_offset}, {self.world_size}); got "
-                f"{self.worker_rank_offset}"
-            )
         dst = tuple(self.dst_mesh_dims)
         try:
             dst_mesh = M2NMesh(cast(tuple[int, int], dst), self.rank_offset)
@@ -171,58 +150,6 @@ class M2NWeightTransferInitInfo(WeightTransferInitInfo):
                 f"`dst_mesh_dims` {dst} must be {MESH_NDIMS} dims covering the "
                 f"{num_workers} inference workers"
             )
-
-    @property
-    def nccl_unique_id_bytes(self) -> bytes | None:
-        if self.nccl_unique_id_b64 is None:
-            return None
-        return decode_nccl_unique_id(
-            master_address=None,
-            master_port=None,
-            nccl_unique_id_b64=self.nccl_unique_id_b64,
-            ctx="M2NWeightTransferInitInfo data plane",
-        )
-
-    def nccl_unique_id_bytes_by_route(
-        self, num_routes: int
-    ) -> tuple[bytes | None, ...]:
-        """Decode the optional pre-shared UID table for canonical routes."""
-        if (
-            not isinstance(num_routes, int)
-            or isinstance(num_routes, bool)
-            or num_routes <= 0
-        ):
-            raise ValueError("num_routes must be a positive integer")
-        if self.nccl_unique_id_b64 is not None and self.nccl_unique_ids_b64 is not None:
-            raise ValueError(
-                "set only one of `nccl_unique_id_b64` and `nccl_unique_ids_b64`"
-            )
-        if self.nccl_unique_ids_b64 is not None:
-            if (
-                not isinstance(self.nccl_unique_ids_b64, list)
-                or len(self.nccl_unique_ids_b64) != num_routes
-            ):
-                raise ValueError(
-                    "`nccl_unique_ids_b64` must contain exactly one UID per "
-                    f"transfer route ({num_routes})"
-                )
-            return tuple(
-                decode_nccl_unique_id(
-                    master_address=None,
-                    master_port=None,
-                    nccl_unique_id_b64=value,
-                    ctx=f"M2NWeightTransferInitInfo route {route_index} data plane",
-                )
-                for route_index, value in enumerate(self.nccl_unique_ids_b64)
-            )
-        if self.nccl_unique_id_b64 is not None:
-            if num_routes != 1:
-                raise ValueError(
-                    "`nccl_unique_id_b64` is valid only for a single transfer route; "
-                    "use `nccl_unique_ids_b64` for pipeline groups"
-                )
-            return (self.nccl_unique_id_bytes,)
-        return (None,) * num_routes
 
     def parse_wire_params(self) -> tuple[M2NWireParam, ...]:
         """Parse and authenticate the ordered source plan."""
@@ -307,7 +234,6 @@ class M2NWeightTransferEngine(
         self._staging_bytes: dict[int, int] = {}
         self._param_routes: tuple[int, ...] = ()
         self._next_parameter_index = 0
-        self.model_update_group: Any = None
         self._m2n: Any = None
         self._handle: Any = None
         self._metas: list[M2NParamMeta] = []
@@ -326,7 +252,7 @@ class M2NWeightTransferEngine(
         """
         from vllm.model_executor.model_loader.reload import check_plannable
 
-        if self._handle is not None or self.model_update_group is not None:
+        if self._handle is not None or self._model_update_groups:
             raise RuntimeError(
                 "nccl_m2n weight transfer is already initialized; call "
                 "shutdown_weight_transfer_engine() before initializing again"
@@ -334,9 +260,7 @@ class M2NWeightTransferEngine(
         rendezvous_info = NCCLWeightTransferInitInfo(
             master_address=init_info.master_address,
             master_port=init_info.master_port,
-            rank_offset=init_info.worker_rank_offset
-            if init_info.worker_rank_offset is not None
-            else init_info.rank_offset,
+            rank_offset=init_info.rank_offset,
             world_size=init_info.world_size,
         )
         metadata_group = worker_init_metadata_group(
@@ -352,7 +276,7 @@ class M2NWeightTransferEngine(
             try:
                 self._m2n = import_m2n()
                 wire_params = init_info.parse_wire_params()
-                self._prepare_source_plan(wire_params, init_info.rank_offset)
+                self._prepare_source_plan(wire_params)
                 self._routes = build_m2n_transfer_routes(
                     wire_params,
                     num_trainer_ranks=init_info.rank_offset,
@@ -394,8 +318,8 @@ class M2NWeightTransferEngine(
             unique_id_bytes: tuple[bytes | None, ...] = ()
             data_plane_error: str | None = None
             try:
-                unique_id_bytes = init_info.nccl_unique_id_bytes_by_route(
-                    len(self._routes)
+                unique_id_bytes = decode_route_unique_ids(
+                    init_info.nccl_unique_ids_b64, len(self._routes)
                 )
                 check_multi_communicator_launch_order(len(self._routes))
             except Exception as exc:
@@ -418,31 +342,21 @@ class M2NWeightTransferEngine(
                 runtime_error = f"{type(exc).__name__}: {exc}"
             check_runtime_ready_agreement(metadata_group, runtime_error)
             assert nccl is not None and device is not None and handle is not None
-            communicator_errors: list[str | None] = []
+            communicator_error: str | None = None
             for route_index, (route, route_uid) in enumerate(
                 zip(self._routes, unique_id_bytes, strict=True)
             ):
-                route_error: str | None = None
                 try:
-                    group = create_m2n_communicator(
-                        nccl,
-                        metadata_group,
-                        route_uid,
-                        members=route.members,
+                    groups[route_index] = create_m2n_communicator(
+                        nccl, metadata_group, route_uid, route.members
                     )
-                    if group is None:
-                        raise RuntimeError(
-                            "inference worker is missing from transfer route "
-                            f"{route_index}"
-                        )
-                    groups[route_index] = group
                     route_streams[route_index] = torch.cuda.Stream(device=device)
                 except Exception as exc:
-                    route_error = f"{type(exc).__name__}: {exc}"
-                communicator_errors.append(route_error)
-            check_communicator_init_agreement(
-                metadata_group,
-                communicator_errors,
+                    communicator_error = communicator_error or (
+                        f"route {route_index}: {type(exc).__name__}: {exc}"
+                    )
+            check_runtime_ready_agreement(
+                metadata_group, communicator_error, "communicator_init"
             )
         except BaseException:
             self._metas = []
@@ -474,13 +388,8 @@ class M2NWeightTransferEngine(
         self._handle = handle
         self._model_update_groups = groups
         self._route_streams = route_streams
-        self.model_update_group = groups.get(0)
 
-    def _prepare_source_plan(
-        self,
-        wire_params: tuple[M2NWireParam, ...],
-        num_trainer_ranks: int,
-    ) -> None:
+    def _prepare_source_plan(self, wire_params: tuple[M2NWireParam, ...]) -> None:
         """Validate worker-visible source metadata without constructing NCCL."""
         self._metas = []
         for param in wire_params:
@@ -492,17 +401,6 @@ class M2NWeightTransferEngine(
                 )
             check_transferable(param.name, dtype, param.shape)
             layout = M2NLayout(M2NMesh(param.src_mesh_dims, 0), param.src_placements)
-            owners = (
-                param.owners
-                if param.owners is not None
-                else tuple(range(num_trainer_ranks))
-            )
-            if layout.mesh.size != len(owners):
-                raise ValueError(
-                    f"parameter '{param.name}' source mesh covers "
-                    f"{layout.mesh.size} ranks, but there are "
-                    f"{len(owners)} owning trainer ranks"
-                )
             meta = M2NParamMeta(param.name, dtype, param.shape, layout)
             expected_local_shape(meta)
             self._metas.append(meta)
@@ -607,7 +505,7 @@ class M2NWeightTransferEngine(
 
     def receive_weights(self, update_info: M2NWeightTransferUpdateInfo) -> None:
         """Stream the agreed destinations, yielding only fallbacks to the loader."""
-        if self._handle is None or self.model_update_group is None:
+        if self._handle is None or not self._model_update_groups:
             raise RuntimeError(
                 "nccl_m2n weight transfer not initialized. "
                 "Call init_transfer_engine() first."
@@ -782,7 +680,6 @@ class M2NWeightTransferEngine(
         """Finish pending GPU work and release M2N communication state."""
         handle, self._handle = self._handle, None
         groups, self._model_update_groups = self._model_update_groups, {}
-        self.model_update_group = None
         streams, self._route_streams = self._route_streams, {}
         self._routes = ()
         self._param_routes = ()
@@ -829,7 +726,6 @@ class M2NWeightTransferEngine(
         groups, self._model_update_groups = self._model_update_groups, {}
         handle, self._handle = self._handle, None
         streams, self._route_streams = self._route_streams, {}
-        self.model_update_group = None
 
         for group_index, group in groups.items():
             try:

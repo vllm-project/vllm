@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 
 from vllm.distributed.weight_transfer.base import ParamMeta, Shard
+from vllm.distributed.weight_transfer.nccl_common import decode_nccl_unique_id
 from vllm.utils.nccl import unpinned_nccl_env
 
 if TYPE_CHECKING:
@@ -95,37 +96,14 @@ def create_m2n_communicator(
     nccl: Any,
     group: "StatelessProcessGroup",
     unique_id_bytes: bytes | None,
-    *,
-    members: Sequence[int] | None = None,
+    members: Sequence[int],
 ) -> Any | None:
-    """Create one M2N data-plane communicator through NCCL4Py.
-
-    `members` uses metadata-group ranks in communicator-local order. Every
-    metadata rank must call this helper for each route, including nonmembers, so
-    automatic UID bootstrap advances the shared control plane identically.
-    Nonmembers return `None` after that bootstrap.
-    """
-    ordered_members = (
-        tuple(range(group.world_size)) if members is None else tuple(members)
-    )
-    if not ordered_members:
-        raise ValueError("M2N communicator members must not be empty")
-    if any(
-        not isinstance(rank, int)
-        or isinstance(rank, bool)
-        or not 0 <= rank < group.world_size
-        for rank in ordered_members
-    ):
-        raise ValueError(
-            "M2N communicator members must be metadata ranks in "
-            f"[0, {group.world_size})"
-        )
-    if len(set(ordered_members)) != len(ordered_members):
-        raise ValueError("M2N communicator members must be unique")
-
+    """Create one route's communicator over `members` (metadata ranks, in
+    communicator order). Every metadata rank calls this for every route so the
+    UID bootstrap stays aligned; nonmembers get `None`."""
     if unique_id_bytes is None:
         envelope: dict[str, bytes | str | None] | None = None
-        uid_root = ordered_members[0]
+        uid_root = members[0]
         if group.rank == uid_root:
             try:
                 envelope = {
@@ -149,17 +127,14 @@ def create_m2n_communicator(
         if not isinstance(received_unique_id, bytes):
             raise RuntimeError("NCCL4Py unique-id broadcast did not return bytes")
         unique_id_bytes = received_unique_id
-    elif not isinstance(unique_id_bytes, bytes):
-        raise TypeError("NCCL unique id must be bytes or None")
-
-    if group.rank not in ordered_members:
+    if group.rank not in members:
         return None
 
     unique_id = nccl.UniqueId.from_bytes(unique_id_bytes)
     with unpinned_nccl_env():
         return nccl.Communicator.init(
-            nranks=len(ordered_members),
-            rank=ordered_members.index(group.rank),
+            nranks=len(members),
+            rank=list(members).index(group.rank),
             unique_id=unique_id,
         )
 
@@ -441,11 +416,7 @@ def m2n_param_meta(meta: ParamMeta, num_trainer_ranks: int) -> M2NParamMeta:
     `REPLICATED`. Placements m2n cannot express (both axes sharded, more than
     two axes) are left for `validate_transfer_plan` to reject.
     """
-    owners = meta.owners if meta.owners is not None else tuple(range(num_trainer_ranks))
-    if any(rank >= num_trainer_ranks for rank in owners):
-        raise ValueError(
-            f"parameter {meta.name!r} has owners outside the trainer ranks"
-        )
+    owners = meta.owners or range(num_trainer_ranks)
     mesh_shape = meta.mesh_shape or (len(owners),)
     if len(mesh_shape) > MESH_NDIMS:
         raise ValueError(
@@ -479,17 +450,7 @@ class M2NWireParam:
 
     def __post_init__(self) -> None:
         if self.owners is not None:
-            owners = tuple(self.owners)
-            if (
-                not owners
-                or any(
-                    not isinstance(rank, int) or isinstance(rank, bool) or rank < 0
-                    for rank in owners
-                )
-                or len(set(owners)) != len(owners)
-            ):
-                raise ValueError("source owners must be distinct non-negative ranks")
-            object.__setattr__(self, "owners", owners)
+            object.__setattr__(self, "owners", tuple(self.owners))
         shape = tuple(self.shape)
         dims = tuple(self.src_mesh_dims)
         placements = None if self.src_placements is None else tuple(self.src_placements)
@@ -749,15 +710,17 @@ def check_complete_plan_agreement(
 
 
 def check_runtime_ready_agreement(
-    group: "StatelessProcessGroup", local_error: str | None
+    group: "StatelessProcessGroup",
+    local_error: str | None,
+    phase: str = "runtime_ready",
 ) -> None:
-    """Require every rank to prepare local resources before NCCL init."""
+    """Require every rank to finish a local `phase` without error."""
     prepared_error = local_error
     if prepared_error is not None and (
         not isinstance(prepared_error, str) or not prepared_error
     ):
         prepared_error = "TypeError: local runtime error must be a non-empty string"
-    gathered = group.all_gather_obj({"phase": "runtime_ready", "error": prepared_error})
+    gathered = group.all_gather_obj({"phase": phase, "error": prepared_error})
     errors: list[str] = []
     if len(gathered) != group.world_size:
         errors.append(
@@ -768,26 +731,23 @@ def check_runtime_ready_agreement(
         if (
             not isinstance(item, Mapping)
             or set(item) != {"phase", "error"}
-            or item.get("phase") != "runtime_ready"
+            or item.get("phase") != phase
         ):
-            errors.append(f"rank {rank}: invalid runtime readiness envelope")
+            errors.append(f"rank {rank}: invalid {phase} envelope")
             continue
         error = item.get("error")
         if error is not None:
             if not isinstance(error, str) or not error:
-                errors.append(f"rank {rank}: invalid runtime readiness error")
+                errors.append(f"rank {rank}: invalid {phase} error")
             else:
                 errors.append(f"rank {rank}: {error}")
     if errors:
-        raise RuntimeError(
-            "nccl_m2n local runtime preflight failed before NCCL init: "
-            + "; ".join(errors)
-        )
+        raise RuntimeError(f"nccl_m2n {phase} failed: " + "; ".join(errors))
 
 
 def check_data_plane_agreement(
     group: "StatelessProcessGroup",
-    unique_id_bytes: bytes | Sequence[bytes | None] | None,
+    unique_ids: Sequence[bytes | None],
     local_error: str | None = None,
     *,
     routes: Sequence["M2NTransferRoute"],
@@ -797,48 +757,13 @@ def check_data_plane_agreement(
     members = tuple(route.members for route in routes)
     identities: list[dict[str, str | None]] | None = None
     if prepared_error is None:
-        try:
-            unique_ids: tuple[bytes | None, ...]
-            if unique_id_bytes is None or isinstance(unique_id_bytes, bytes):
-                unique_ids = (unique_id_bytes,)
-            elif isinstance(unique_id_bytes, Sequence) and not isinstance(
-                unique_id_bytes, (str, bytearray)
-            ):
-                unique_ids = cast(tuple[bytes | None, ...], tuple(unique_id_bytes))
-            else:
-                raise TypeError(
-                    "NCCL unique ids must be bytes, None, or a sequence of them"
-                )
-            if not members or len(unique_ids) != len(members):
-                raise ValueError(
-                    "NCCL data plane needs one identity per transfer route"
-                )
-            explicit_unique_ids = tuple(
-                unique_id for unique_id in unique_ids if unique_id is not None
-            )
-            if len(set(explicit_unique_ids)) != len(explicit_unique_ids):
-                raise ValueError(
-                    "each nccl_m2n transfer communicator needs a distinct "
-                    "pre-shared NCCL unique id"
-                )
-            identities = []
-            for route_index, unique_id in enumerate(unique_ids):
-                if unique_id is not None and not isinstance(unique_id, bytes):
-                    raise TypeError(
-                        f"NCCL unique id for route {route_index} must decode to bytes"
-                    )
-                identities.append(
-                    {
-                        "mode": "uid" if unique_id is not None else "tcp",
-                        "uid_digest": (
-                            None
-                            if unique_id is None
-                            else hashlib.sha256(unique_id).hexdigest()
-                        ),
-                    }
-                )
-        except Exception as exc:
-            prepared_error = f"{type(exc).__name__}: {exc}"
+        identities = [
+            {
+                "mode": "tcp" if uid is None else "uid",
+                "uid_digest": None if uid is None else hashlib.sha256(uid).hexdigest(),
+            }
+            for uid in unique_ids
+        ]
     elif not isinstance(prepared_error, str) or not prepared_error:
         prepared_error = "TypeError: local data-plane error must be non-empty"
 
@@ -850,73 +775,51 @@ def check_data_plane_agreement(
             "error": prepared_error,
         }
     )
-    expected_fields = {
-        "phase",
-        "routes",
-        "members",
-        "error",
-    }
     errors: list[str] = []
-    valid: list[tuple[int, tuple[tuple[str, str | None], ...]]] = []
     if len(gathered) != group.world_size:
         errors.append(
             "control-plane all-gather returned "
             f"{len(gathered)} records for world size {group.world_size}"
         )
     for rank, item in enumerate(gathered):
-        if (
-            not isinstance(item, Mapping)
-            or set(item) != expected_fields
-            or item.get("phase") != "data_plane"
-        ):
+        if not isinstance(item, Mapping) or item.get("phase") != "data_plane":
             errors.append(f"rank {rank}: invalid data-plane preflight envelope")
-            continue
-        error = item["error"]
-        if error is not None:
-            if not isinstance(error, str) or not error:
-                errors.append(f"rank {rank}: invalid data-plane preflight error")
-            else:
-                errors.append(f"rank {rank}: {error}")
-            continue
-        if item["members"] != members:
+        elif item["error"] is not None:
+            errors.append(f"rank {rank}: {item['error']}")
+        elif item["members"] != members:
             errors.append(f"rank {rank}: ordered NCCL route membership disagrees")
-        route_identities = item["routes"]
-        if not isinstance(route_identities, list) or not route_identities:
-            errors.append(f"rank {rank}: invalid data-plane route identities")
-            continue
-        parsed_identities: list[tuple[str, str | None]] = []
-        malformed = False
-        for route_index, identity in enumerate(route_identities):
-            if not isinstance(identity, Mapping) or set(identity) != {
-                "mode",
-                "uid_digest",
-            }:
-                errors.append(
-                    f"rank {rank}: invalid data-plane identity for route {route_index}"
-                )
-                malformed = True
-                break
-            mode = identity["mode"]
-            uid = identity["uid_digest"]
-            if mode not in {"tcp", "uid"} or (mode == "uid") != isinstance(uid, str):
-                errors.append(
-                    f"rank {rank}: invalid data-plane identity for route {route_index}"
-                )
-                malformed = True
-                break
-            parsed_identities.append((mode, uid))
-        if not malformed:
-            valid.append((rank, tuple(parsed_identities)))
-    if not errors:
-        _, canonical_identities = valid[0]
-        for rank, other_identities in valid[1:]:
-            if other_identities != canonical_identities:
-                errors.append(f"rank {rank}: NCCL data-plane identity disagrees")
+        elif item["routes"] != identities:
+            errors.append(f"rank {rank}: NCCL data-plane identity disagrees")
     if errors:
         raise RuntimeError(
             "nccl_m2n data-plane preflight rejected before NCCL init: "
             + "; ".join(errors)
         )
+
+
+def decode_route_unique_ids(
+    values: Sequence[str] | None, num_routes: int
+) -> tuple[bytes | None, ...]:
+    """Decode the optional pre-shared NCCL UIDs, one distinct UID per route."""
+    if values is None:
+        return (None,) * num_routes
+    if len(values) != num_routes:
+        raise ValueError(
+            f"`nccl_unique_ids_b64` has {len(values)} entries, expected one per "
+            f"transfer route ({num_routes})"
+        )
+    decoded = tuple(
+        decode_nccl_unique_id(
+            master_address=None,
+            master_port=None,
+            nccl_unique_id_b64=value,
+            ctx=f"nccl_m2n route {index} data plane",
+        )
+        for index, value in enumerate(values)
+    )
+    if len(set(decoded)) != len(decoded):
+        raise ValueError("each nccl_m2n transfer route needs a distinct NCCL UID")
+    return decoded
 
 
 def to_mesh(m2n: Any, mesh: M2NMesh) -> Any:
@@ -1021,108 +924,13 @@ def agree_destination_placements(
 
 
 def check_multi_communicator_launch_order(num_routes: int) -> None:
-    """Require NCCL's ordered multi-communicator launch mode when needed.
-
-    Pipeline transfers use one NCCL communicator and CUDA stream per route.
-    NCCL requires implicit launch ordering for overlapping
-    operations on independent communicators. This is process-global NCCL
-    configuration, so callers must set it before starting the process rather
-    than mutating the environment after NCCL may already have initialized.
-    """
-    if (
-        not isinstance(num_routes, int)
-        or isinstance(num_routes, bool)
-        or num_routes <= 0
-    ):
-        raise ValueError("nccl_m2n needs at least one transfer route")
+    """Overlapping routes need NCCL's ordered multi-communicator launches, a
+    process-global setting that must be set before NCCL initializes."""
     if num_routes > 1 and os.environ.get(_MULTI_COMM_LAUNCH_ENV) != "1":
-        value = os.environ.get(_MULTI_COMM_LAUNCH_ENV)
         raise RuntimeError(
             f"{num_routes} nccl_m2n transfer routes use independent NCCL "
             "communicators and streams; set NCCL_LAUNCH_ORDER_IMPLICIT=1 "
-            f"before starting every process (current value: {value!r})"
-        )
-
-
-def check_communicator_init_agreement(
-    group: "StatelessProcessGroup",
-    local_errors: Sequence[str | None],
-) -> None:
-    """Agree once on the complete ordered communicator-init result."""
-    prepared_errors: tuple[str | None, ...] | None = None
-    prepared_error: str | None = None
-    try:
-        prepared_errors = tuple(local_errors)
-        if not prepared_errors:
-            raise ValueError("communicator initialization needs at least one group")
-        if any(
-            error is not None and (not isinstance(error, str) or not error)
-            for error in prepared_errors
-        ):
-            raise TypeError(
-                "communicator initialization errors must be null or non-empty strings"
-            )
-    except Exception as exc:
-        prepared_error = f"{type(exc).__name__}: {exc}"
-
-    gathered = group.all_gather_obj(
-        {
-            "phase": "communicator_init",
-            "errors": (None if prepared_errors is None else list(prepared_errors)),
-            "error": prepared_error,
-        }
-    )
-    errors: list[str] = []
-    valid: list[tuple[int, tuple[str | None, ...]]] = []
-    expected_fields = {"phase", "errors", "error"}
-    if len(gathered) != group.world_size:
-        errors.append(
-            "control-plane all-gather returned "
-            f"{len(gathered)} records for world size {group.world_size}"
-        )
-    for rank, item in enumerate(gathered):
-        if (
-            not isinstance(item, Mapping)
-            or set(item) != expected_fields
-            or item.get("phase") != "communicator_init"
-        ):
-            errors.append(f"rank {rank}: invalid communicator-init envelope")
-            continue
-        error = item["error"]
-        if error is not None:
-            if not isinstance(error, str) or not error:
-                errors.append(f"rank {rank}: invalid communicator-init error")
-            else:
-                errors.append(f"rank {rank}: {error}")
-            continue
-        rank_errors = item["errors"]
-        if not isinstance(rank_errors, list) or not rank_errors:
-            errors.append(f"rank {rank}: invalid communicator-init results")
-            continue
-        if any(
-            value is not None and (not isinstance(value, str) or not value)
-            for value in rank_errors
-        ):
-            errors.append(f"rank {rank}: invalid communicator-init result")
-            continue
-        valid.append((rank, tuple(rank_errors)))
-    if not errors:
-        expected_count = len(valid[0][1])
-        for rank, rank_errors in valid:
-            if len(rank_errors) != expected_count:
-                errors.append(
-                    f"rank {rank}: reported {len(rank_errors)} communicator "
-                    f"results, expected {expected_count}"
-                )
-                continue
-            for communicator_index, error in enumerate(rank_errors):
-                if error is not None:
-                    errors.append(
-                        f"rank {rank}, communicator {communicator_index}: {error}"
-                    )
-    if errors:
-        raise RuntimeError(
-            "nccl_m2n communicator initialization failed: " + "; ".join(errors)
+            "before starting every process"
         )
 
 
@@ -1130,87 +938,24 @@ def check_communicator_init_agreement(
 class M2NTransferRoute:
     """One source and destination group in route-local communicator order."""
 
-    source_group_index: int
     members: tuple[int, ...]
     param_indices: tuple[int, ...]
     dst_mesh: M2NMesh
 
-    def __post_init__(self) -> None:
-        members = tuple(self.members)
-        param_indices = tuple(self.param_indices)
-        object.__setattr__(self, "members", members)
-        object.__setattr__(self, "param_indices", param_indices)
-        if (
-            not isinstance(self.source_group_index, int)
-            or isinstance(self.source_group_index, bool)
-            or self.source_group_index < 0
-        ):
-            raise ValueError("transfer route source_group_index must be non-negative")
-        if not members or any(
-            not isinstance(rank, int) or isinstance(rank, bool) or rank < 0
-            for rank in members
-        ):
-            raise ValueError(
-                "transfer route members must be non-empty non-negative integers"
-            )
-        if len(set(members)) != len(members):
-            raise ValueError("transfer route contains duplicate members")
-        if any(
-            not isinstance(index, int) or isinstance(index, bool) or index < 0
-            for index in param_indices
-        ):
-            raise ValueError(
-                "transfer route param_indices must be non-negative integers"
-            )
-        if tuple(sorted(set(param_indices))) != param_indices:
-            raise ValueError(
-                "transfer route param_indices must be unique and increasing"
-            )
-        if not isinstance(self.dst_mesh, M2NMesh):
-            raise TypeError("transfer route dst_mesh must be an M2NMesh")
-        if not 0 < self.dst_mesh.start_rank < len(members):
-            raise ValueError(
-                "transfer route destination must follow at least one source rank"
-            )
-        if self.dst_mesh.start_rank + self.dst_mesh.size != len(members):
-            raise ValueError(
-                "transfer route destination mesh must cover the communicator tail"
-            )
-
     @property
     def source_ranks(self) -> tuple[int, ...]:
-        """Global metadata ranks forming the ordered source mesh."""
         return self.members[: self.dst_mesh.start_rank]
 
 
 def build_m2n_param_routes(
     routes: Sequence[M2NTransferRoute], num_params: int
 ) -> tuple[int, ...]:
-    """Map each manifest parameter to its canonical transfer-route index."""
-    if (
-        not isinstance(num_params, int)
-        or isinstance(num_params, bool)
-        or num_params < 0
-    ):
-        raise ValueError("num_params must be a non-negative integer")
-    param_routes = [-1] * num_params
+    """Map each manifest parameter to its transfer-route index."""
+    param_routes = [0] * num_params
     for route_index, route in enumerate(routes):
         for param_index in route.param_indices:
-            if param_index >= num_params:
-                raise ValueError(
-                    f"transfer route {route_index} parameter {param_index} is outside "
-                    f"the {num_params}-parameter manifest"
-                )
-            if param_routes[param_index] != -1:
-                raise ValueError(
-                    f"parameter {param_index} belongs to multiple transfer routes"
-                )
             param_routes[param_index] = route_index
-    try:
-        missing = param_routes.index(-1)
-    except ValueError:
-        return tuple(param_routes)
-    raise ValueError(f"parameter {missing} has no transfer route")
+    return tuple(param_routes)
 
 
 def m2n_issue_order(
@@ -1250,21 +995,6 @@ def build_m2n_transfer_routes(
     dst_mesh_dims: tuple[int, int],
 ) -> tuple[M2NTransferRoute, ...]:
     """Group the manifest by disjoint ordered owners, preserving first occurrence."""
-    if (
-        not isinstance(num_trainer_ranks, int)
-        or isinstance(num_trainer_ranks, bool)
-        or num_trainer_ranks <= 0
-    ):
-        raise ValueError("num_trainer_ranks must be a positive integer")
-    if (
-        not isinstance(world_size, int)
-        or isinstance(world_size, bool)
-        or world_size <= num_trainer_ranks
-    ):
-        raise ValueError("trainer ranks must leave at least one inference worker")
-    worker_mesh = M2NMesh(dst_mesh_dims, 0)
-    if worker_mesh.size != world_size - num_trainer_ranks:
-        raise ValueError("destination mesh must cover every inference worker")
     workers = tuple(range(num_trainer_ranks, world_size))
     groups: dict[tuple[int, ...], list[int]] = {}
     seen: set[int] = set()
@@ -1293,9 +1023,8 @@ def build_m2n_transfer_routes(
     return tuple(
         M2NTransferRoute(
             members=owners + workers,
-            source_group_index=index,
             param_indices=tuple(indices),
             dst_mesh=M2NMesh(dst_mesh_dims, len(owners)),
         )
-        for index, (owners, indices) in enumerate(groups.items())
+        for owners, indices in groups.items()
     )

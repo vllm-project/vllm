@@ -55,6 +55,7 @@ from vllm.distributed.weight_transfer.m2n_common import (
     check_runtime_ready_agreement,
     check_source_plan_agreement,
     create_m2n_communicator,
+    decode_route_unique_ids,
     expected_local_shape,
     m2n_issue_order,
     m2n_param_meta,
@@ -94,8 +95,8 @@ from vllm.utils.network_utils import get_open_port
 @pytest.mark.parametrize(
     "engine_type,group_attribute",
     [
-        (M2NWeightTransferEngine, "model_update_group"),
-        (M2NTrainerWeightTransferEngine, "group"),
+        (M2NWeightTransferEngine, "_model_update_groups"),
+        (M2NTrainerWeightTransferEngine, "_route_communicators"),
     ],
 )
 def test_shutdown_releases_resources_once(monkeypatch, engine_type, group_attribute):
@@ -103,7 +104,6 @@ def test_shutdown_releases_resources_once(monkeypatch, engine_type, group_attrib
     handle = Mock()
     engine._handle = handle
     group = Mock()
-    setattr(engine, group_attribute, group)
     engine._route_streams = {}
     engine._model_update_groups = {0: group}
     engine._route_communicators = {0: group}
@@ -124,7 +124,7 @@ def test_shutdown_releases_resources_once(monkeypatch, engine_type, group_attrib
     group.abort.assert_called_once_with()
     group.destroy.assert_not_called()
     assert engine._handle is None
-    assert getattr(engine, group_attribute) is None
+    assert getattr(engine, group_attribute) == {}
     assert engine._metadata_group is None
     if engine_type is M2NWeightTransferEngine:
         assert engine._parameter_destinations == []
@@ -135,8 +135,8 @@ def test_shutdown_releases_resources_once(monkeypatch, engine_type, group_attrib
 @pytest.mark.parametrize(
     "engine_type,group_attribute",
     [
-        (M2NWeightTransferEngine, "model_update_group"),
-        (M2NTrainerWeightTransferEngine, "group"),
+        (M2NWeightTransferEngine, "_model_update_groups"),
+        (M2NTrainerWeightTransferEngine, "_route_communicators"),
     ],
 )
 @pytest.mark.parametrize("failure", ["synchronize", "handle"])
@@ -147,7 +147,6 @@ def test_shutdown_attempts_all_cleanup_after_failure(
     handle = Mock()
     group = Mock()
     engine._handle = handle
-    setattr(engine, group_attribute, group)
     engine._route_streams = {}
     engine._model_update_groups = {0: group}
     engine._route_communicators = {0: group}
@@ -167,7 +166,7 @@ def test_shutdown_attempts_all_cleanup_after_failure(
     handle.destroy.assert_called_once_with()
     group.abort.assert_called_once_with()
     assert engine._handle is None
-    assert getattr(engine, group_attribute) is None
+    assert getattr(engine, group_attribute) == {}
     assert engine._metadata_group is None
 
     engine.shutdown()
@@ -368,11 +367,6 @@ class TestSourceRoutes:
                 dst_mesh_dims=(1, 2),
             )
 
-    @pytest.mark.parametrize("owners", [(), (0, 0), (-1,), (True,)])
-    def test_malformed_wire_owners_are_rejected(self, owners):
-        with pytest.raises(ValueError, match="owners"):
-            M2NWireParam("w", "float32", (4,), (1, 1), None, owners=owners)
-
     def test_group_mesh_must_cover_its_owners(self):
         params = self._params()
         with pytest.raises(ValueError, match="cover its owners"):
@@ -434,7 +428,7 @@ class TestPreflightAgreement:
 
         group.all_gather_obj.side_effect = gather
         with pytest.raises(RuntimeError, match="data-plane identity disagrees"):
-            check_data_plane_agreement(group, None, routes=routes)
+            check_data_plane_agreement(group, [None], routes=routes)
 
     def test_mismatched_route_membership_is_rejected_on_all_ranks(self):
         store = torch.distributed.HashStore()
@@ -548,29 +542,15 @@ class TestWireTypes:
     def test_accepts_a_consistent_plan(self):
         assert [param.name for param in self._init_info().parse_wire_params()] == ["w"]
 
-    def test_route_unique_ids_match_and_require_one_id_per_route(self):
+    def test_route_unique_ids_need_one_distinct_id_per_route(self):
         ids = (bytes(128), bytes([1]) * 128)
         encoded = [base64.b64encode(value).decode() for value in ids]
-        trainer = M2NTrainerInitInfo(
-            rank=0,
-            master_address="127.0.0.1",
-            master_port=1234,
-            num_trainer_ranks=2,
-            world_size=3,
-            nccl_unique_ids_b64=encoded,
-        )
-        worker = self._init_info(nccl_unique_ids_b64=encoded)
-        assert trainer.data_plane_unique_ids(2) == ids
-        assert worker.nccl_unique_id_bytes_by_route(2) == ids
-        with pytest.raises(ValueError, match="expected 1"):
-            trainer.data_plane_unique_ids(1)
-        with pytest.raises(ValueError, match="exactly one UID"):
-            worker.nccl_unique_id_bytes_by_route(1)
-        trainer = replace(
-            trainer, nccl_unique_ids_b64=None, nccl_unique_id_b64=encoded[0]
-        )
-        with pytest.raises(ValueError, match="only for one transfer"):
-            trainer.data_plane_unique_ids(2)
+        assert decode_route_unique_ids(encoded, 2) == ids
+        assert decode_route_unique_ids(None, 2) == (None, None)
+        with pytest.raises(ValueError, match="one per transfer route"):
+            decode_route_unique_ids(encoded, 1)
+        with pytest.raises(ValueError, match="distinct"):
+            decode_route_unique_ids([encoded[0]] * 2, 2)
 
     def test_m2n_communicator_uses_nccl4py_uid_under_unpinned_env(self, monkeypatch):
         nccl = Mock()
@@ -600,7 +580,7 @@ class TestWireTypes:
             unpinned,
         )
 
-        result = create_m2n_communicator(nccl, group, b"shared-id")
+        result = create_m2n_communicator(nccl, group, b"shared-id", range(3))
 
         assert result is communicator
         nccl.UniqueId.from_bytes.assert_called_once_with(b"shared-id")
@@ -697,7 +677,7 @@ class TestWireTypes:
         old_handle = Mock()
         old_group = Mock()
         engine._handle = old_handle
-        engine.model_update_group = old_group
+        engine._model_update_groups = {0: old_group}
 
         with pytest.raises(RuntimeError, match="already initialized"):
             engine.init_transfer_engine(self._init_info(params=[]))
@@ -709,7 +689,7 @@ class TestWireTypes:
         engine.init_transfer_engine(self._init_info())
 
         assert engine._handle is worker_init_env.handle
-        assert engine.model_update_group is worker_init_env.communicator
+        assert engine._model_update_groups == {0: worker_init_env.communicator}
 
     def test_partial_worker_initialization_releases_transport_resources(
         self, worker_init_env
@@ -789,7 +769,7 @@ class TestWireTypes:
         param = self._param(dtype_name=dtype_name)
 
         with pytest.raises(ValueError, match=r"parameter 'w'.*dtype"):
-            engine._prepare_source_plan((param,), num_trainer_ranks=1)
+            engine._prepare_source_plan((param,))
 
     @pytest.mark.parametrize("placement", [(REPLICATE, 1), REPLICATED])
     def test_fan_in_over_capacity_is_rejected(self, placement):
@@ -801,7 +781,7 @@ class TestWireTypes:
     def test_update_preflights_all_names_before_reshard(self, monkeypatch):
         engine = object.__new__(M2NWeightTransferEngine)
         engine._handle = Mock()
-        engine.model_update_group = object()
+        engine._model_update_groups = {0: object()}
         engine._index = {"valid": 0}
         engine._plan = object()  # later updates reject locally
         engine._metas = [
@@ -838,7 +818,6 @@ class TestWireTypes:
         direct = torch.zeros(1)
         engine = object.__new__(M2NWeightTransferEngine)
         engine._handle = object()
-        engine.model_update_group = object()
         engine.device = torch.device("cpu")
         engine.model = model
         engine._index = {"pair.weight": 0, "direct": 1, "pair.scale": 2}
@@ -886,7 +865,7 @@ class TestWireTypes:
         event = Mock()
         monkeypatch.setattr(torch.cuda, "Event", lambda: event)
         engine._route_streams = {0: stream}
-        engine._model_update_groups = {0: engine.model_update_group}
+        engine._model_update_groups = {0: object()}
 
         engine.receive_weights(
             M2NWeightTransferUpdateInfo(names=["pair.weight", "direct", "pair.scale"])
@@ -979,7 +958,6 @@ class TestTrainerSourceContract:
         engine._prepare_source_plan(source, num_trainer_ranks=trainers)
         engine._dst_mesh = M2NMesh((1, 1), trainers)
         engine._dst_placements = [REPLICATED] * len(engine._metas)
-        engine.group = Mock(comm=1)
         engine._routes = build_m2n_transfer_routes(
             engine._wire_params,
             num_trainer_ranks=trainers,
@@ -991,11 +969,10 @@ class TestTrainerSourceContract:
             for index, route in enumerate(engine._routes)
             if rank in route.source_ranks
         ]
-        engine._route_communicators = {index: engine.group for index in joined}
+        engine._route_communicators = {index: Mock(comm=1) for index in joined}
         engine._route_streams = {index: Mock() for index in joined}
         if not joined:
             engine._handle = None
-            engine.group = None
         return engine
 
     def test_partial_trainer_initialization_releases_transport_resources(
@@ -1044,7 +1021,7 @@ class TestTrainerSourceContract:
         communicator.abort.assert_called_once_with()
         communicator.destroy.assert_not_called()
         handle.destroy.assert_called_once_with()
-        assert engine.group is None
+        assert engine._route_communicators == {}
         assert engine._handle is None
 
     @pytest.mark.parametrize(
@@ -1307,7 +1284,7 @@ def _m2n_trainer_send(
         init_info=M2NTrainerInitInfo(
             master_address=master_address,
             master_port=master_port,
-            nccl_unique_id_b64=nccl_unique_id_b64,
+            nccl_unique_ids_b64=nccl_unique_id_b64 and [nccl_unique_id_b64],
             world_size=world_size,
             num_trainer_ranks=num_trainer_ranks,
             dst_mesh_dims=None if default_mesh else dst_mesh_dims,
@@ -1374,7 +1351,7 @@ def _m2n_worker_receive(
                 schema_version=M2N_WIRE_SCHEMA_VERSION,
                 master_address=master_address,
                 master_port=master_port,
-                nccl_unique_id_b64=nccl_unique_id_b64,
+                nccl_unique_ids_b64=nccl_unique_id_b64 and [nccl_unique_id_b64],
                 rank_offset=num_trainer_ranks,
                 world_size=world_size,
                 dst_mesh_dims=dst_mesh_dims,
@@ -2031,7 +2008,7 @@ class _LLMTrainer:
                     # A valid but mismatched UID fails data-plane agreement.
                     init_info = dict(
                         init_info,
-                        nccl_unique_id_b64=base64.b64encode(bytes(128)).decode(),
+                        nccl_unique_ids_b64=[base64.b64encode(bytes(128)).decode()],
                     )
                 super().init_weight_transfer_engine(init_info)
 
