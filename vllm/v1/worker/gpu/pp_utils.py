@@ -11,10 +11,6 @@ import torch
 
 import vllm.envs as envs
 from vllm.distributed.parallel_state import get_pp_group, get_tp_group
-from vllm.distributed.pp_transport import (
-    IntermediateTensorSpec,
-    intermediate_tensor_specs,
-)
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
@@ -162,34 +158,29 @@ class PPHandler:
         max_num_tokens: int,
         num_position_dims: int,
     ) -> IntermediateTensors:
-        """Allocate what a non-first stage receives: the intermediate tensors
-        its model declares, the positions the first stage relays, and the aux
-        hidden states earlier stages take."""
-        specs = intermediate_tensor_specs(
-            model.make_empty_intermediate_tensors(1, dtype, self.device)
+        """What a non-first stage receives: the intermediate tensors its model
+        declares, as it allocates them, plus the positions the first stage
+        relays and the aux hidden states earlier stages take."""
+        tensors = model.make_empty_intermediate_tensors(
+            max_num_tokens, dtype, self.device
         )
         if self.relay_positions:
-            specs[PP_POSITIONS_KEY] = IntermediateTensorSpec(
-                torch.int64, (num_position_dims,)
+            tensors[PP_POSITIONS_KEY] = torch.zeros(
+                (max_num_tokens, num_position_dims),
+                dtype=torch.int64,
+                device=self.device,
             )
         if self.upstream_aux_keys:
             from vllm.model_executor.models.interfaces import get_eagle_decoder
 
             decoder = cast(torch.nn.Module, get_eagle_decoder(model))
-            aux = IntermediateTensorSpec(dtype, (decoder.config.hidden_size,))
-            specs |= dict.fromkeys(self.upstream_aux_keys, aux)
-        sp_rows = cdiv(max_num_tokens, self.tp_size)
-        return IntermediateTensors(
-            {
-                k: torch.zeros(
-                    (sp_rows if s.sequence_parallel else max_num_tokens, *s.shape),
-                    dtype=s.dtype,
+            for key in self.upstream_aux_keys:
+                tensors[key] = torch.zeros(
+                    (max_num_tokens, decoder.config.hidden_size),
+                    dtype=dtype,
                     device=self.device,
                 )
-                for k, s in specs.items()
-            },
-            frozenset(k for k, s in specs.items() if s.sequence_parallel),
-        )
+        return tensors
 
     def send_positions(
         self, output_intermediate_tensors: IntermediateTensors, positions: torch.Tensor
