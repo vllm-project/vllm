@@ -69,11 +69,32 @@ def test_streamed_expert_resolves_wrapped_parameter(base_layer_prefix: str) -> N
     )
 
 
-def test_streamed_expert_skips_non_local_expert() -> None:
-    experts = _TestExperts("w2_bias", (2, 3))
+@pytest.mark.parametrize("case", ["online-quantizing", "fused-bf16-nvfp4-online"])
+def test_wrapped_loader_gets_out_in_and_only_local_experts(case: str) -> None:
+    """Online quantization wraps the loader, so it must see (out, in) weights,
+    and never a non-local expert; fused BF16 checkpoints transpose for any method."""
+    name = "Nvfp4OnlineMoEMethod" if case.startswith("fused") else "TestQuantMethod"
+    experts = _TestExperts("w2_weight", (2, 3, 2), quant_method_name=name)
+    experts.quantizes_on_load = case == "online-quantizing"
+    seen = []
+    loader = experts.w2_weight.weight_loader
 
-    assert not _load(experts, "w2_bias", torch.ones(3), "gpt_oss_w2", expert_id=6)
-    assert torch.count_nonzero(experts.w2_bias) == 0
+    def recording_loader(param, loaded_weight, **kwargs):
+        seen.append(loaded_weight)
+        return loader(param, loaded_weight, **kwargs)
+
+    experts.w2_weight.weight_loader = recording_loader
+    transposed = True if case.startswith("fused") else None
+    loaded_weight = torch.arange(6, dtype=torch.float32).reshape(2, 3)  # (in, out)
+
+    assert not experts.load_expert(
+        "w2_weight", loaded_weight, "gpt_oss_w2", 6, transposed=transposed
+    )
+    assert not seen
+    assert experts.load_expert(
+        "w2_weight", loaded_weight, "gpt_oss_w2", 3, transposed=transposed
+    )
+    assert len(seen) == 1 and torch.equal(seen[0], loaded_weight.t())
 
 
 @pytest.mark.parametrize("param_name", ["w13_weight", "w2_weight"])

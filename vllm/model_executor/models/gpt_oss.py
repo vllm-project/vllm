@@ -34,7 +34,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.quantization.fp8 import Fp8MoEMethod
+from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_BLOCK_SIZE
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.utils import rocm_unquantized_gemm
@@ -224,7 +224,7 @@ class GptOssRoutedExperts(RoutedExperts):
 
     @staticmethod
     def _copy_to_expert(expert_data: torch.Tensor, loaded_weight: torch.Tensor) -> None:
-        if loaded_weight.numel() == 1:  # e.g. one FP8 scale for both w1 and w3
+        if expert_data.numel() == loaded_weight.numel() == 1:
             expert_data.copy_(loaded_weight.reshape(()))
             return
         while loaded_weight.ndim > expert_data.ndim and loaded_weight.shape[-1] == 1:
@@ -340,12 +340,18 @@ class GptOssRoutedExperts(RoutedExperts):
         loaded_weight: torch.Tensor,
         shard_id: str,
         expert_id: int,
+        transposed: bool | None = None,
     ) -> bool:
-        """Load one checkpoint expert tensor through its parameter's loader."""
+        """Load one checkpoint expert tensor through its parameter's loader.
+
+        `transposed` says the weight is (in, out); None decides by quant method.
+        """
         if self._map_global_expert_id_to_local_expert_id(expert_id) == -1:
             return False  # before online quantization does any work
         param = getattr(self, param_name)
-        if not param_name.endswith("_bias") and self._checkpoint_is_transposed():
+        if transposed is None:
+            transposed = self._checkpoint_is_transposed()
+        if not param_name.endswith("_bias") and transposed:
             # before the loader, as online quantization wraps it
             loaded_weight = loaded_weight.t()
         return param.weight_loader(
@@ -506,18 +512,17 @@ class GptOssModel(nn.Module, EagleModelMixin):
             self.norm = RMSNorm(self.config.hidden_size, eps=1e-5)
         else:
             self.norm = PPMissingLayer()
-        # FP8 blocks: the loader skips the 128 -> 64 scale-grid refinement.
-        # FP8 per-tensor: logprobs drift after reload, cause not yet known.
+        # Only MXFP4 is validated; FP8 blocks skip the 128 -> 64 scale-grid
+        # refinement and FP8 per-tensor drifts after reload (cause unknown).
         if any(
             isinstance(m, GptOssRoutedExperts)
             and getattr(m, "quantizes_on_load", False)
-            and isinstance(m.quant_method, Fp8MoEMethod)  # direct-mode FP8 method
+            and not isinstance(m.quant_method, Mxfp4MoEMethod)
             for m in self.modules()
         ):
             raise NotImplementedError(
-                "gpt-oss does not support online FP8 (per-block or per-tensor) "
-                "expert quantization with VLLM_RELOAD_MODE=direct; online "
-                "mxfp4 is supported"
+                "gpt-oss supports only online mxfp4 expert quantization with "
+                "VLLM_RELOAD_MODE=direct"
             )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"], self.config.hidden_size
@@ -1194,8 +1199,11 @@ class GptOssModel(nn.Module, EagleModelMixin):
 
             if (expert := self._fused_expert_param(name)) is not None:
                 experts, param_name, shard_id = expert
+                # fused BF16 checkpoint experts are always (in, out)
                 for expert_id, expert_weight in enumerate(weight):
-                    experts.load_expert(param_name, expert_weight, shard_id, expert_id)
+                    experts.load_expert(
+                        param_name, expert_weight, shard_id, expert_id, transposed=True
+                    )
                 loaded_params.add(name)
                 continue
             for param_name, weight_name, shard_id in stacked_params_mapping:

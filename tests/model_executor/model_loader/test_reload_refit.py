@@ -7,7 +7,8 @@ reloads B and then A through the worker's weight-update session, in
 device-tensor chunks, optionally inside a level-2 sleep. After each reload,
 on every rank:
 - every tensor and scalar reachable from the model equals the reference
-  (B: a fresh engine started in layerwise mode; A: its own cold start);
+  (B: a fresh engine started in layerwise mode, or the case's explicit mode;
+  A: its own cold start);
 - no tensor moved; cold-start storages are kept alive, so a free and
   reallocation shows as a move;
 - no allocator block appeared or disappeared, and the peak stays bounded;
@@ -408,7 +409,8 @@ class RefitCase:
     @property
     def reference_key(self) -> tuple:
         """Cases that differ only in sleep share a fresh-B reference."""
-        return (self.model, self.model_b, repr(self.parallel), repr(self.engine))
+        p, e = repr(self.parallel), repr(self.engine)
+        return (self.model, self.model_b, p, e, self.mode)
 
     @property
     def id(self) -> str:
@@ -534,7 +536,7 @@ async def test_refit_equals_fresh(
     fresh_b, fresh_b_tokens = references[case.reference_key]
 
     result: dict[str, object] = {"unchanged_in_b": unchanged}
-    # the default mode: direct with weight updates
+    # auto (the default) is direct with weight updates
     async with _engine(folder_a, case, case.mode, monkeypatch) as engine:
         cold_a_tokens = await _generate(engine, case)
         cold_a, ptrs, walked = zip(*await _rpc(engine, _inspect, True))
