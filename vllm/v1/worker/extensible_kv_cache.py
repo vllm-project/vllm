@@ -121,6 +121,8 @@ class ExtensibleKVCache:
         # Bytes torch's caching allocator may reserve, set once the cache is
         # sized; None leaves it unlimited.
         self.torch_memory_limit: int | None = None
+        # Saved cap while physical pages are released (sleep / discard / borrow).
+        self._released_torch_memory_limit: int | None = None
         self.buffer = ExtensibleTensor(
             self.size,
             device=device,
@@ -365,14 +367,24 @@ class ExtensibleKVCache:
         return committed
 
     def release_physical(self) -> None:
-        """Drop physical pages for sleep; addresses and views stay valid."""
+        """Drop physical pages and lift the allocator cap; addresses and views
+        stay valid."""
         self.buffer.release_physical()
+        if self.torch_memory_limit is not None:
+            self._released_torch_memory_limit = self.torch_memory_limit
+            self.set_torch_memory_limit(None)
 
     def recommit(self) -> None:
-        """Map fresh zeroed pages for the blocks committed before release."""
+        """Map fresh zeroed pages for the blocks committed before release and
+        restore any allocator cap lifted by `release_physical`."""
         num_blocks = self.num_committed_blocks
         self.num_committed_blocks = 0
         self.commit(num_blocks)
+        saved_limit = getattr(self, "_released_torch_memory_limit", None)
+        if saved_limit is not None:
+            self._released_torch_memory_limit = None
+            if self.torch_memory_limit is None:
+                self.set_torch_memory_limit(saved_limit)
 
     def set_torch_memory_limit(self, num_bytes: int | None) -> None:
         """Cap what torch's caching allocator reserves on this device, or lift
@@ -386,6 +398,7 @@ class ExtensibleKVCache:
 
     def free(self) -> None:
         # The process may start another engine, which must not inherit the cap.
+        self._released_torch_memory_limit = None
         if self.torch_memory_limit is not None:
             self.set_torch_memory_limit(None)
         self.buffer.free()
