@@ -1787,10 +1787,8 @@ presets:
           MC_MAX_MR_SIZE: "268435456"
           MORI_SHMEM_HEAP_SIZE: "16G"
           VLLM_RPC_TIMEOUT: "600000"
-          # vLLM's default; the dummy-batch sync below was validated with it.
+          # vLLM's default, validated on the decode DEP8 layout over 3600 s runs.
           VLLM_RANDOMIZE_DP_DUMMY_INPUTS: "0"
-          # Device sync after each DP dummy batch (vllm-project/vllm#71878).
-          VLLM_DP_DUMMY_BATCH_SYNC: "1"
         # One graph per running-request count: each decode row is 1 + 5 draft
         # tokens. The lane keeps vLLM's default cudagraph mode.
         json_args:
@@ -1841,7 +1839,7 @@ presets:
       results are not published yet, so this preset makes no performance claim.
 
       **Required vLLM changes.** The preset needs two vLLM pull requests that the
-      pinned image does not carry yet, and one optional one:
+      pinned image does not carry yet:
       - [vllm-project/vllm#71196](https://github.com/vllm-project/vllm/pull/71196) adds the
         opt-in `canonical_kv` to `MooncakeConnector`. Without it, vLLM rejects the
         per-tensor `fp8_e4m3` KV cache with sparse MLA behind a KV connector. Both roles.
@@ -1849,14 +1847,12 @@ presets:
         same opt-in to `SimpleCPUOffloadConnector`, so the prefill's
         `MultiConnector[Mooncake, SimpleCPUOffload]` still counts as canonical. Prefill only,
         and only with the host KV tier on.
-      - Optional: [vllm-project/vllm#71878](https://github.com/vllm-project/vllm/pull/71878)
-        (issue [#71863](https://github.com/vllm-project/vllm/issues/71863)) adds the opt-in
-        `VLLM_DP_DUMMY_BATCH_SYNC=1`, which synchronizes the device after each DP dummy batch.
-        Without it, decode DEP ranks that idle on dummy batches can hang. Decode only;
-        without the PR the variable has no effect.
 
-      `canonical_kv: true` and `VLLM_DP_DUMMY_BATCH_SYNC=1` change nothing until these PRs
-      are in your vLLM. Use the pinned image only with these PRs applied to its vLLM, or an
+      Not required: [vllm-project/vllm#71878](https://github.com/vllm-project/vllm/pull/71878)
+      (opt-in device sync after DP dummy batches). Paired 3600 s runs with and without it
+      matched within run-to-run noise, with no decode hang, so the preset does not use it.
+
+      `canonical_kv: true` changes nothing until these PRs are in your vLLM. Use the pinned image only with these PRs applied to its vLLM, or an
       image built with them. [vllm-project/vllm#71195](https://github.com/vllm-project/vllm/pull/71195)
       (Mooncake packed rows on padded ROCm KV storage) is also required and is already in
       the pinned image.
@@ -1937,8 +1933,7 @@ presets:
         count: one graph per multiple of 6 (1 + 5 draft tokens) up to 432, and a coarser grid up
         to 768 at 2048.
       - **Decode environment.** `MORI_SHMEM_HEAP_SIZE=16G`, `VLLM_RPC_TIMEOUT=600000` and
-        vLLM's default `VLLM_RANDOMIZE_DP_DUMMY_INPUTS=0` (the single-node DEP8 preset sets 1);
-        the dummy-batch sync was validated with 0.
+        vLLM's default `VLLM_RANDOMIZE_DP_DUMMY_INPUTS=0` (the single-node DEP8 preset sets 1).
       - **Precision.** BF16 all-reduce (`VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=NONE`) and a
         per-tensor `fp8_e4m3` KV cache, shared by the DSpark draft layers, with an MXFP4
         indexer cache, on both roles.
