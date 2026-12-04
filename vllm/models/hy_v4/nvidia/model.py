@@ -37,7 +37,6 @@ from vllm.distributed import (
     get_pp_group,
     tensor_model_parallel_all_reduce,
 )
-from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -48,11 +47,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.models.interfaces import (
-    MixtureOfExperts,
-    SupportsLoRA,
-    SupportsPP,
-)
+from vllm.model_executor.models.interfaces import SupportsLoRA, SupportsPP
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     PPMissingLayer,
@@ -131,7 +126,6 @@ class HYV4DecoderLayer(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         topk_indices_buffer: torch.Tensor | None = None,
-        enable_eplb: bool = False,
         ihc_sequence_parallel: bool = False,
         kv_sharing_target_layer_name: str | None = None,
     ) -> None:
@@ -335,7 +329,6 @@ class HYV4Model(nn.Module):
         parallel_config = vllm_config.parallel_config
         eplb_config = parallel_config.eplb_config
         self.num_redundant_experts = eplb_config.num_redundant_experts
-        self.eplb_mode = eplb_config.mode
         self.device = current_platform.device_type
         self.vocab_size = config.vocab_size
         self.dfly_enabled = (
@@ -379,8 +372,6 @@ class HYV4Model(nn.Module):
                 quant_config=quant_config,
                 prefix=prefix,
                 topk_indices_buffer=self.topk_indices_buffer,
-                # Only the backbone registers with EPLB, not the MTP draft blocks.
-                enable_eplb=parallel_config.enable_eplb,
                 ihc_sequence_parallel=self.ihc_sequence_parallel,
             ),
             prefix=f"{prefix}.layers",
@@ -581,19 +572,15 @@ class HYV4Model(nn.Module):
     ) -> bool:
         param = params_dict[name]
         weight_loader = typing.cast(Callable[..., bool], param.weight_loader)
-        # The weight loader takes physical expert ids, which follow the initial
-        # EPLB layout when there are redundant experts.
-        physical_to_logical = EplbState.build_initial_global_physical_to_logical_map(
-            num_experts, self.num_redundant_experts, self.eplb_mode
-        )
         loaded_local_expert = False
-        for physical_id, logical_id in enumerate(physical_to_logical):
+        for expert_id in range(num_experts):
+            curr_expert_weight = loaded_weight[expert_id]
             success = weight_loader(
                 param,
-                loaded_weight[logical_id],
+                curr_expert_weight,
                 name,
                 shard_id,
-                physical_id,
+                expert_id,
                 return_success=True,
             )
             if success:
@@ -691,7 +678,7 @@ class HYV4Model(nn.Module):
         return loaded_params
 
 
-class HYV4ForCausalLM(nn.Module, SupportsPP, SupportsLoRA, MixtureOfExperts):
+class HYV4ForCausalLM(nn.Module, SupportsPP, SupportsLoRA):
     model_cls = HYV4Model
 
     hf_to_vllm_mapper = HYV4_MLP_MAPPER | WeightsMapper(
@@ -782,15 +769,3 @@ class HYV4ForCausalLM(nn.Module, SupportsPP, SupportsLoRA, MixtureOfExperts):
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.model.get_expert_mapping()
-
-    def update_physical_experts_metadata(
-        self,
-        num_physical_experts: int,
-        num_local_physical_experts: int,
-    ) -> None:
-        self.model.update_physical_experts_metadata(
-            num_physical_experts, num_local_physical_experts
-        )
-        self.num_physical_experts = self.model.num_physical_experts
-        self.num_local_physical_experts = self.model.num_local_physical_experts
-        self.num_redundant_experts = self.model.num_redundant_experts
