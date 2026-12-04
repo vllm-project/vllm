@@ -4207,7 +4207,8 @@ def test_aiter_w4a4_moe_expert_parallel_matches_full(
     dist_init,
 ) -> None:
     """W4A4 counterpart of `test_aiter_w4a16_moe_expert_parallel_matches_full`:
-    gates routed to other ranks must be skipped by GEMM2's top-k reduce."""
+    gates routed to other ranks must be skipped by GEMM2's top-k reduce, and
+    every rank must capture the same global routed expert ids."""
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     rocm_aiter_ops.refresh_env_variables()
 
@@ -4228,11 +4229,12 @@ def test_aiter_w4a4_moe_expert_parallel_matches_full(
         routing, num_tokens, num_experts, topk, device
     )
 
-    def forward(experts: slice | None, expert_map: torch.Tensor | None) -> torch.Tensor:
+    def forward(experts: slice | None, expert_map: torch.Tensor | None):
         w13, w2, quant_config = _mxfp4_moe_kernel_weights(
             Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4, False, layer, experts
         )
-        return aiter_mxfp4_w4a4_moe.aiter_triton_kernel_w4a4_moe_forward(
+        routed = torch.full((num_tokens, topk), -1, dtype=torch.int16, device=device)
+        out = aiter_mxfp4_w4a4_moe.aiter_triton_kernel_w4a4_moe_forward(
             hidden_states=hidden_states,
             w1=w13,
             w2=w2,
@@ -4242,10 +4244,13 @@ def test_aiter_w4a4_moe_expert_parallel_matches_full(
             global_num_experts=num_experts,
             expert_map=expert_map,
             unpadded_N_w1=2 * intermediate_size,
+            routing_replay_out=routed,
             **routing_kwargs,
         )
+        return out.float(), routed
 
-    full = forward(None, None).float()
+    full, full_routed = forward(None, None)
+    assert full_routed.min() >= 0 and full_routed.max() < num_experts
     summed = torch.zeros_like(full)
     for rank in range(ep_size):
         start = rank * local_experts
@@ -4253,7 +4258,9 @@ def test_aiter_w4a4_moe_expert_parallel_matches_full(
         expert_map[start : start + local_experts] = torch.arange(
             local_experts, dtype=torch.int32, device=device
         )
-        summed += forward(slice(start, start + local_experts), expert_map).float()
+        out, routed = forward(slice(start, start + local_experts), expert_map)
+        summed += out
+        assert torch.equal(routed, full_routed)
 
     # Per-rank partials are rounded to bf16 before the sum.
     torch.testing.assert_close(summed, full, atol=2e-2 * full.abs().max(), rtol=0)

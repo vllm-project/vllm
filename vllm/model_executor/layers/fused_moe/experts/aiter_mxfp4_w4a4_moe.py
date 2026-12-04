@@ -120,7 +120,7 @@ def _aiter_ep_local_routing(
     hist = hist[:num_local_experts]
     expt_data = ExptData(hist, *expt_data_bufs[:3])
     routing_data = RoutingData(
-        block_m, gate_scal, hist, num_local_experts, topk, expt_data
+        block_m, gate_scal, hist, num_local_experts, topk, expt_data, topk_ids=expt_indx
     )
     return routing_data, gather_idx, scatter_idx, gate_valid
 
@@ -149,6 +149,7 @@ def aiter_triton_kernel_w4a4_moe_forward(
     input_ids: torch.Tensor | None = None,
     hash_indices_table: torch.Tensor | None = None,
     preshuffle_weights: bool = False,
+    routing_replay_out: torch.Tensor | None = None,
 ):
     assert quant_config is not None and rocm_aiter_ops.is_enabled()
 
@@ -225,6 +226,11 @@ def aiter_triton_kernel_w4a4_moe_forward(
         routing_data, gather_idx, scatter_idx = aiter_routing(
             gating_output, topk, sm_first=not renormalize
         )
+
+    if routing_replay_out is not None:
+        topk_ids = routing_data.topk_ids
+        assert topk_ids is not None, "aiter routing must expose topk_ids"
+        routing_replay_out[: topk_ids.shape[0]].copy_(topk_ids)
 
     x_q, x_scale = mxfp4_quant(hidden_states.to(torch.bfloat16))
     return _aiter_w4a4_gemms(
@@ -525,6 +531,9 @@ class AiterW4A4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
     ) -> bool:
         return True
 
+    def supports_routing_replay_capture(self) -> bool:
+        return True
+
     @property
     def expects_unquantized_inputs(self) -> bool:
         return True
@@ -588,6 +597,7 @@ class AiterW4A4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             input_ids=input_ids,
             hash_indices_table=hash_indices_table,
             preshuffle_weights=self.preshuffle_weights,
+            routing_replay_out=routing_replay_out,
         )
 
 
