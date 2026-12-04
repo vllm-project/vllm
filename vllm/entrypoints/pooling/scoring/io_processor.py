@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from functools import cached_property
 from typing import Any, TypeAlias, cast
 
+import torch
 import torch.nn.functional as F
 
 from vllm import PoolingParams, PoolingRequestOutput, TokensPrompt
@@ -30,6 +31,7 @@ from vllm.tasks import PoolingTask
 from vllm.transformers_utils.config import (
     get_sentence_transformers_chat_template_kwargs,
 )
+from vllm.utils.collection_utils import chunk_list
 from vllm.utils.mistral import is_mistral_tokenizer
 
 from ..base.io_processor import PoolingIOProcessor
@@ -386,11 +388,24 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
     #######################################
     # helpers
 
+    @staticmethod
+    def _score_documents(
+        query: torch.Tensor, documents: list[PoolingRequestOutput]
+    ) -> Iterator[torch.Tensor]:
+        query = query.float()
+        # Bound the temporary embedding matrix for large offline requests.
+        for chunk in chunk_list(documents, 64):
+            embeddings = torch.stack([doc.outputs.data for doc in chunk])
+            yield from F.cosine_similarity(query, embeddings.float(), dim=-1).unbind()
+
     def _post_process(self, outputs: list[PoolingRequestOutput], n_queries: int):
         emb_data_1 = outputs[:n_queries]
         emb_data_2 = outputs[n_queries:]
 
+        scores = None
         if len(emb_data_1) == 1:
+            if len(emb_data_2) > 1 and all(out.error is None for out in outputs):
+                scores = self._score_documents(emb_data_1[0].outputs.data, emb_data_2)
             emb_data_1 = emb_data_1 * len(emb_data_2)
 
         final_res_batch: list[PoolingRequestOutput] = []
@@ -399,9 +414,12 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
                 final_res_batch.append(error_output)
                 continue
 
-            pair_score = F.cosine_similarity(
-                emb_1.outputs.data.float(), emb_2.outputs.data.float(), dim=0
-            )
+            if scores is None:
+                pair_score = F.cosine_similarity(
+                    emb_1.outputs.data.float(), emb_2.outputs.data.float(), dim=0
+                )
+            else:
+                pair_score = next(scores)
 
             padding: list[int] = []
             if self.pad_token_id is not None:
