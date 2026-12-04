@@ -106,6 +106,11 @@ propriétaire a nommé le prérequis (écoute LAN **avec** garde de clé), livr�
   **La façade n'est pas un chat libre** : le service n'a jamais livré de texte non
   gaté, et un message sans tâche reconnaissable reçoit la carte d'emploi. Un routeur
   qui lui enverrait du dialogue général n'obtiendra pas de conversation.
+- **`spec` sur `extract` (04/12)** : `{"champ": {"type"|"enum"|"pattern"}}` impose la
+  **valeur**, pas seulement la clé — types exacts (`true` n'est pas un nombre, `"42"`
+  pas un nombre), appartenance à `enum`, `pattern` en `fullmatch`. C'est un gate
+  déterministe (aucun modèle en plus) ; une spec mal formée est un contrat invalide,
+  rejeté avant tout appel moteur. Sans `spec`, comportement inchangé.
 - **Qui répond** (`stage` du résultat) : `a` = modèle local ; `b` = second lecteur
   `frognano-4b` du hub, appelé seulement si le gate de `a` échoue ; `c` =
   coordinateur du hub, seulement si `b` échoue aussi. Les étages `b` et `c` passent

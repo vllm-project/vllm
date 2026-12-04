@@ -56,6 +56,66 @@ Gate : réponse = JSON avec **exactement** ces clés ; chaque valeur chaîne est
 mécaniquement). `verbatim:false` pour les valeurs reconstruites (nombres,
 booléens).
 
+#### Spec par champ — `spec` (04/12)
+
+```json
+{"type": "extract", "data": "…", "fields": ["score", "langue"],
+ "verbatim": false,
+ "spec": {"score": {"type": "number", "enum": [1, 2, 3]},
+          "langue": {"type": "string", "pattern": "fr|en|de"}}}
+```
+
+Contrainte de **valeur**, vérifiée **mécaniquement** après le gate de forme :
+`type` (`string|number|integer|boolean`, **types exacts** — `true` n'est pas un
+nombre, `"42"` pas un nombre, `42.5` pas un entier), `enum` (appartenance) et
+`pattern` (`fullmatch`, pas `search`). Un champ hors spec ⇒ même chemin qu'un
+échec de gate : le moteur est corrigé avec le détail (`valeurs hors spec
+(type/enum/pattern): [...]`), et un épuisement des tours rend `ok:false`.
+La spec elle-même est validée avant toute exécution (spec non-objet, champ
+inconnu, clé inconnue, `type` hors liste, `enum` vide, `pattern` non compilable
+⇒ contrat invalide, `stage:"reject"` sans appeler le moteur).
+
+**Ce que ça ferme** (mesuré le 28/11, §« Limite mesurée » ci-dessous) :
+`extract` sans `verbatim` ne vérifiait que les **clés** — 6 erreurs de valeur
+sur 12 ont traversé toute la chaîne. `spec` rend la justesse vérifiable sans
+troisième modèle : c'est un gate déterministe, pas un juge. Les trois formes
+couvrent les cas du pack réel (`classify` → `enum`, champs numériques →
+`type`, formats fermés → `pattern`). Absent ⇒ comportement inchangé (le test
+`test_sans_spec_rien_ne_change` le pin).
+
+#### Mesure du 04/12 — ce que `spec` change, et ce qu'il ne change pas
+
+A/B sur le pack réel, **7 des 12** tâches `fail-extract` où une spec est
+**déclarable sans connaître la réponse** (enum = candidats lus dans les
+données, `boolean` imposé par la question, extension `.py`) ; même moteur
+(`voltron-1.1-mini`), `temperature 0`, duo hub désactivé, réparation 2 tours :
+
+| Bras | justes | `ok` mais faux | refus explicites | temps |
+|---|---:|---:|---:|---:|
+| A — sans `spec` | 6/7 | 1 | 0 | 2,9 s |
+| B — avec `spec` | 6/7 | 1 | 0 | 2,9 s |
+
+**Aucun gain sur ce sous-ensemble, et la raison est instructive** : la seule
+erreur (tâche 7, `arith` 0,2667 au lieu de `count` 0,1333) est un **choix
+plausible à l'intérieur de l'ensemble des candidats** — `enum` ne voit pas
+« faux mais permis », seul un juge sémantique le voit. `spec` attrape ce que le
+gate ne voit pas : valeur **hors** ensemble, type faux (`"42"` au lieu de 42,
+`"true"` au lieu de `true`). Sur ces 7 tâches, le modèle n'a produit aucune
+erreur de ce genre.
+
+**Effet de bord mesuré et corrigé** : la première version ajoutait la
+contrainte au **prompt**. Sur la tâche 11 (trois booléens), cette ligne a fait
+basculer `lfm3-coder` de `false` à `true` — réponse **déterministe par prompt**
+à `temperature 0` (A/A identique ×2, B/B identique ×2), donc l'écart vient du
+prompt, pas du hasard. **Le `spec` est un gate, pas un prompt** : la contrainte
+part désormais dans le **feedback de réparation** (`valeurs hors spec … :
+{"champ": {...}}`), et le premier prompt est identique avec ou sans spec
+(pinné par `test_le_prompt_ne_change_pas_la_contrainte_va_au_feedback`).
+Après correctif, B retrouve 6/7 et la tâche 11 redevient juste.
+
+Outils de mesure (hors dépôt) : `bench_spec_effect.py` + `fx_map.json` dans
+`D:\vllm-data\bench\seat-po2028\work\adoption_20261203_2330\`.
+
 ### classify — classification avec preuve citée
 
 ```json
@@ -349,6 +409,12 @@ invérifiable, numbers, diff) et reste muet ailleurs. Le levier suivant n'est pa
 un troisième modèle mais un **gate plus fort** : type attendu par champ,
 `verbatim: true` quand l'appelant peut le déclarer, énumérations. Chaque point
 de gate gagné est un point que la chaîne sait ensuite réparer.
+
+**Suivi 04/12** : les deux premiers points sont livrés — `spec` (type exact /
+`enum` / `pattern` par champ, §2) et `verbatim` (déjà là). L'effet de `spec` sur
+le pack `fail-extract` n'est **pas** encore re-mesuré : la fiche dit la capacité,
+pas un gain de justesse. À rejouer sur les 12 tâches le jour où un créneau de
+banc est ouvert.
 
 ## 4ter. Écoute LAN et clé entrante (28/11) — la garde passe avant l'écoute
 

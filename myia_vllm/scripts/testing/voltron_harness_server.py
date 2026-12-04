@@ -425,6 +425,83 @@ def top_diff(a, b):
     return {k: [a.get(k), b.get(k)] for k in set(a) | set(b) if a.get(k) != b.get(k)}
 
 
+_SPEC_TYPES = {"string", "number", "integer", "boolean"}
+
+
+def extract_spec(raw, fields):
+    """Contrat de vérification PAR CHAMP (`spec`, optionnel) :
+    {champ: {type|enum|pattern}} → (spec normalisé, erreur).
+
+    Pourquoi (mesuré 28/11, session duo) : `extract` sans `verbatim` ne vérifie
+    que les CLÉS — 6 erreurs de valeur sur 12 traversaient toute la chaîne, et
+    un 3ᵉ modèle ne les voyait pas davantage. Ce qui les voit est un gate plus
+    fort et déterministe : type, énumération, motif. Rien d'inféré."""
+    if raw is None:
+        return {}, None
+    if not isinstance(raw, dict):
+        return None, "'spec' = objet {champ: {type|enum|pattern}}"
+    out = {}
+    for k, v in raw.items():
+        if k not in fields:
+            return None, f"spec: champ {k!r} absent de 'fields'"
+        if not isinstance(v, dict) or not v:
+            return None, f"spec[{k!r}] = objet non vide {{type|enum|pattern}} requis"
+        extra = set(v) - {"type", "enum", "pattern"}
+        if extra:
+            return None, f"spec[{k!r}]: clés inconnues {sorted(extra)}"
+        s = {}
+        if "type" in v:
+            if v["type"] not in _SPEC_TYPES:
+                return None, f"spec[{k!r}].type doit être {sorted(_SPEC_TYPES)}"
+            s["type"] = v["type"]
+        if "enum" in v:
+            if not isinstance(v["enum"], list) or not v["enum"]:
+                return None, f"spec[{k!r}].enum = liste non vide"
+            s["enum"] = v["enum"]
+        if "pattern" in v:
+            if not isinstance(v["pattern"], str) or not v["pattern"]:
+                return None, f"spec[{k!r}].pattern = chaîne non vide"
+            try:
+                s["pattern"] = re.compile(v["pattern"])
+            except re.error as exc:
+                return None, f"spec[{k!r}].pattern invalide: {exc}"
+        out[k] = s
+    return out, None
+
+
+def _json_eq(a, b):
+    """Égalité JSON : `true` n'est PAS `1` ; `1` et `1.0` sont le même nombre
+    (Python les compare égaux, `bool` est une sous-classe de `int` — d'où ceci)."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a == b
+    return a == b
+
+
+def _spec_ok(s, val):
+    """Un champ est conforme à son spec : type EXACT (bool n'est pas un
+    nombre), valeur dans `enum`, `pattern` en correspondance TOTALE."""
+    if not s:
+        return True
+    t = s.get("type")
+    if t == "integer":
+        if isinstance(val, bool) or not isinstance(val, int):
+            return False
+    elif t == "number":
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return False
+    elif t == "boolean":
+        if not isinstance(val, bool):
+            return False
+    elif t == "string":
+        if not isinstance(val, str):
+            return False
+    if "enum" in s and not any(_json_eq(val, e) for e in s["enum"]):
+        return False
+    if "pattern" in s and not (isinstance(val, str) and s["pattern"].fullmatch(val)):
+        return False
+    return True
+
+
 def build_contract(t):
     """Valide la tâche entrante → (contract, prompt, gate_fn, feedback_fn, max_tokens)."""
     ty = t.get("type")
@@ -434,9 +511,13 @@ def build_contract(t):
             return None, "extract: 'fields' = liste non vide de chaînes requis"
         if len(data) > MAX_DATA_CHARS:
             return None, f"extract: data > {MAX_DATA_CHARS} caractères"
+        spec, spec_err = extract_spec(t.get("spec"), fields)
+        if spec_err:
+            return None, f"extract: {spec_err}"
         instruction = t.get("instruction") or (
             f"Extrais les champs suivants des Données : {fields}")
-        contract = {"data": data, "fields": fields, "verbatim": bool(t.get("verbatim", True))}
+        contract = {"data": data, "fields": fields, "verbatim": bool(t.get("verbatim", True)),
+                    "spec": spec}
 
         def gate(out):
             objs = rb.extract_json_objs(out)
@@ -453,6 +534,17 @@ def build_contract(t):
                        if isinstance(v, str) and str(v) not in data]
                 if bad:
                     return False, f"valeurs non verbatim (reformulées): {bad}"
+            if contract["spec"]:
+                bad = [f for f in fields if not _spec_ok(contract["spec"].get(f), obj[f])]
+                if bad:
+                    # la contrainte part dans le FEEDBACK, jamais dans le premier
+                    # prompt : mesuré 04/12, une ligne de contraintes ajoutée au
+                    # prompt a fait basculer un booléen juste en faux (tâche 11
+                    # du pack fail-extract, temp 0, A/A stable) — le gate ne doit
+                    # pas changer la question, seulement corriger la réponse.
+                    return False, ("valeurs hors spec (type/enum/pattern): "
+                                   + json.dumps({f: t["spec"][f] for f in bad},
+                                                ensure_ascii=False))
             return True, ""
 
         prompt = (f"Données :\n{data}\n\n{instruction}\nRenvoie UNIQUEMENT un objet JSON avec "
@@ -1390,6 +1482,12 @@ _TASK_SCHEMA = {
                                     "sous-chaîne de data (false pour les nombres, booléens)."},
         "instruction": {"type": "string",
                         "description": "extract : ce qu'il faut extraire (la sémantique)."},
+        "spec": {"type": "object", "additionalProperties": {"type": "object"},
+                 "description": "extract, optionnel : {champ: {type|enum|pattern}} — vérification "
+                                "DÉTERMINISTE de la valeur (type exact string|number|integer|"
+                                "boolean, enum = valeurs permises, pattern = regex en "
+                                "correspondance totale). Sans spec ni verbatim, seules les clés "
+                                "sont vérifiées."},
         "classes": {"type": "array", "items": {"type": "string"},
                     "description": "classify : taxonomie fermée."},
         "class_definitions": {"type": "object", "additionalProperties": {"type": "string"},
