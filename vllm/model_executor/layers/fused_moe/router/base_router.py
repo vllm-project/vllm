@@ -189,11 +189,7 @@ class BaseRouter(FusedMoERouter):
                 raise ValueError("EPLB requires num_unpadded_tokens_tensors != None")
 
     def _apply_eplb_mapping(self, topk_ids: torch.Tensor) -> torch.Tensor:
-        """Apply EPLB mapping to convert logical expert IDs to physical expert IDs.
-
-        PCLB may keep the logical IDs on decode steps, and then points the
-        routed experts' expert_map at a map indexed by them.
-        """
+        """Apply EPLB mapping to convert logical expert IDs to physical expert IDs."""
         if self.eplb_state is not None:
             eplb_state = self.eplb_state
             pclb = eplb_state.pclb
