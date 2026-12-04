@@ -107,6 +107,26 @@ def test_parse_result_keeps_the_stage_of_a_refusal():
     assert (classe, stage, detail) == ("", "engine-down", "503")
 
 
+def test_parse_result_reads_detail_from_an_error_body():
+    """Le service rend `{"error": …}` sur un refus HTTP, jamais `detail`.
+
+    Relevé par la revue du 04/12 : sans ce repli, `detail` restait vide et le
+    journal ne disait pas pourquoi le lot avait été brûlé.
+    """
+    _, _, stage, detail = M.parse_result({"error": {"message": "invalid api key"}})
+    assert stage == "failed"
+    assert "invalid api key" in detail
+
+
+def test_is_transport_failure_covers_http_and_engine_and_nothing_else():
+    assert M.is_transport_failure("http-401")
+    assert M.is_transport_failure("engine-down")
+    assert M.is_transport_failure("engine-error")
+    assert M.is_transport_failure("failed")
+    assert not M.is_transport_failure("a")
+    assert not M.is_transport_failure("")
+
+
 # --- rendu ----------------------------------------------------------------
 
 def _rec(number, classe, ligne="preuve"):
@@ -218,7 +238,7 @@ def test_strict_retry_is_kept_when_the_proof_moves_to_the_body():
     with tempfile.TemporaryDirectory() as d:
         io.open(os.path.join(d, "state.json"), "w", encoding="utf-8").write(
             json.dumps({"last_number": 10}))
-        M.gh_items = lambda limit=100: [item(11, title="Crash on AWQ load", body=BODY)]
+        M.gh_items = lambda *a, **k: [item(11, title="Crash on AWQ load", body=BODY)]
         M.http_json = fake_http
         rc = M.main(["--out-dir", d, "--env-file", os.path.join(d, "absent.env")])
         assert rc == 0
@@ -248,7 +268,7 @@ def test_strict_retry_is_dropped_when_it_still_echoes_the_title():
     with tempfile.TemporaryDirectory() as d:
         io.open(os.path.join(d, "state.json"), "w", encoding="utf-8").write(
             json.dumps({"last_number": 10}))
-        M.gh_items = lambda limit=100: [item(11, title="Crash on AWQ load", body=BODY)]
+        M.gh_items = lambda *a, **k: [item(11, title="Crash on AWQ load", body=BODY)]
         M.http_json = fake_http
         rc = M.main(["--out-dir", d, "--env-file", os.path.join(d, "absent.env")])
         assert rc == 0
@@ -273,7 +293,7 @@ def test_no_retry_when_the_body_is_empty():
     with tempfile.TemporaryDirectory() as d:
         io.open(os.path.join(d, "state.json"), "w", encoding="utf-8").write(
             json.dumps({"last_number": 10}))
-        M.gh_items = lambda limit=100: [item(11, title="Crash on AWQ load", body="")]
+        M.gh_items = lambda *a, **k: [item(11, title="Crash on AWQ load", body="")]
         M.http_json = fake_http
         rc = M.main(["--out-dir", d, "--env-file", os.path.join(d, "absent.env")])
         assert rc == 0
@@ -307,7 +327,7 @@ def test_write_atomic_leaves_no_tmp_behind():
 
 def test_bootstrap_returns_2_and_does_not_classify():
     with tempfile.TemporaryDirectory() as d:
-        M.gh_items = lambda limit=100: [item(40), item(41)]
+        M.gh_items = lambda *a, **k: [item(40), item(41)]
         M.http_json = lambda *a, **k: (_ for _ in ()).throw(AssertionError("appel moteur !"))
         rc = M.main(["--out-dir", d, "--env-file", os.path.join(d, "absent.env")])
         assert rc == 2
@@ -317,7 +337,7 @@ def test_bootstrap_returns_2_and_does_not_classify():
 
 def test_bootstrap_window_lowers_the_cursor_so_the_first_pass_does_real_work():
     with tempfile.TemporaryDirectory() as d:
-        M.gh_items = lambda limit=100: [item(40), item(41)]
+        M.gh_items = lambda *a, **k: [item(40), item(41)]
         M.http_json = lambda *a, **k: (_ for _ in ()).throw(AssertionError("appel moteur !"))
         rc = M.main(["--out-dir", d, "--env-file", os.path.join(d, "absent.env"),
                      "--bootstrap-window", "1"])
@@ -330,7 +350,7 @@ def test_dry_run_classifies_nothing_and_writes_nothing():
     with tempfile.TemporaryDirectory() as d:
         io.open(os.path.join(d, "state.json"), "w", encoding="utf-8").write(
             json.dumps({"last_number": 10}))
-        M.gh_items = lambda limit=100: [item(11), item(12)]
+        M.gh_items = lambda *a, **k: [item(11), item(12)]
         M.http_json = lambda *a, **k: (_ for _ in ()).throw(AssertionError("appel moteur !"))
         rc = M.main(["--out-dir", d, "--env-file", os.path.join(d, "absent.env"), "--dry-run"])
         assert rc == 0
@@ -351,7 +371,7 @@ def test_a_real_pass_counts_work_and_advances_the_cursor():
     with tempfile.TemporaryDirectory() as d:
         io.open(os.path.join(d, "state.json"), "w", encoding="utf-8").write(
             json.dumps({"last_number": 10}))
-        M.gh_items = lambda limit=100: [item(11, title="WSL2 UVA"), item(12, title="AWQ")]
+        M.gh_items = lambda *a, **k: [item(11, title="WSL2 UVA"), item(12, title="AWQ")]
         M.http_json = fake_http
         rc = M.main(["--out-dir", d, "--env-file", os.path.join(d, "absent.env")])
         assert rc == 0
@@ -378,7 +398,7 @@ def test_probe_flag_marks_validation_calls_out_of_the_counter():
     with tempfile.TemporaryDirectory() as d:
         io.open(os.path.join(d, "state.json"), "w", encoding="utf-8").write(
             json.dumps({"last_number": 10}))
-        M.gh_items = lambda limit=100: [item(11, title="WSL2 UVA")]
+        M.gh_items = lambda *a, **k: [item(11, title="WSL2 UVA")]
         M.http_json = fake_http
         rc = M.main(["--out-dir", d, "--env-file", os.path.join(d, "absent.env"),
                      "--probe"])
@@ -399,19 +419,134 @@ def test_engine_down_stops_without_advancing_past_the_failure():
     with tempfile.TemporaryDirectory() as d:
         io.open(os.path.join(d, "state.json"), "w", encoding="utf-8").write(
             json.dumps({"last_number": 10}))
-        M.gh_items = lambda limit=100: [item(11), item(12)]
+        M.gh_items = lambda *a, **k: [item(11), item(12)]
         M.http_json = fake_http
         rc = M.main(["--out-dir", d, "--env-file", os.path.join(d, "absent.env")])
-        assert rc == 0
+        assert rc == 1
         # le curseur reste sur 10 : les deux items seront repris au prochain passage
         assert json.load(io.open(os.path.join(d, "state.json"), encoding="utf-8"))["last_number"] == 10
 
 
-# --- lecture gh : le décodage et l'échec bruyant --------------------------
+def test_http_refusal_is_a_failure_not_a_burned_batch():
+    """Revue du 04/12 (A) : un 401 rendait `{"error": …}` sans `ok`/`stage`.
+
+    L'ancien code le lisait « non classé », continuait, avançait le curseur et
+    rendait `rc=0` : trois items brûlés en silence par un refus d'authentification.
+    """
+    calls = []
+
+    def fake_http(method, url, body=None, headers=None, timeout=120, key=""):
+        if url.endswith("/v1/usage"):
+            return 200, json.dumps({"tasks_total": 5}), 0.0
+        calls.append(1)
+        return 401, json.dumps({"error": {"message": "invalid api key"}}), 0.0
+
+    with tempfile.TemporaryDirectory() as d:
+        io.open(os.path.join(d, "state.json"), "w", encoding="utf-8").write(
+            json.dumps({"last_number": 10}))
+        M.gh_items = lambda *a, **k: [item(11), item(12), item(13)]
+        M.http_json = fake_http
+        rc = M.main(["--out-dir", d, "--env-file", os.path.join(d, "absent.env")])
+        assert rc == 1                          # une panne, pas un passage
+        assert len(calls) == 1                  # on s'arrête au premier refus
+        assert json.load(io.open(os.path.join(d, "state.json"), encoding="utf-8"))[
+            "last_number"] == 10                # curseur intact : rien n'est brûlé
+        assert not os.path.exists(os.path.join(d, "digest.jsonl"))
+
+
+def test_transport_failure_during_the_retry_keeps_the_first_classification():
+    BODY = "the runtime compresses activations before the KV write each step"
+    calls = []
+
+    def fake_http(method, url, body=None, headers=None, timeout=120, key=""):
+        if url.endswith("/v1/usage"):
+            return 200, json.dumps({"tasks_total": 5}), 0.0
+        calls.append(1)
+        if len(calls) == 1:
+            return 200, json.dumps({"ok": True, "stage": "a",
+                                    "answer": json.dumps(
+                                        {"classe": "wsl2",
+                                         "ligne_cle": "issue #11 : Crash on AWQ load"})}), 0.1
+        return 500, json.dumps({"error": {"message": "boom"}}), 0.1
+
+    with tempfile.TemporaryDirectory() as d:
+        io.open(os.path.join(d, "state.json"), "w", encoding="utf-8").write(
+            json.dumps({"last_number": 10}))
+        M.gh_items = lambda *a, **k: [item(11, title="Crash on AWQ load", body=BODY)]
+        M.http_json = fake_http
+        rc = M.main(["--out-dir", d, "--env-file", os.path.join(d, "absent.env")])
+        assert rc == 1
+        # le classement initial est acquis : il est écrit, et le curseur avance jusque là
+        assert json.load(io.open(os.path.join(d, "state.json"), encoding="utf-8"))[
+            "last_number"] == 11
+        rec = json.loads(io.open(os.path.join(d, "digest.jsonl"), encoding="utf-8")
+                         .read().strip())
+        assert rec["classe"] == "wsl2" and rec["preuve"] == "titre"
+        assert "reprise impossible" in rec["detail"]
+
+
+# --- lecture gh : le décodage et l'échec bruyant -------------------------
 
 class _Run:
     def __init__(self, stdout="", stderr="", returncode=0):
         self.stdout, self.stderr, self.returncode = stdout, stderr, returncode
+
+
+def _gh_item(number):
+    return {"number": number, "title": "t%d" % number, "created_at": "t",
+            "html_url": "u", "is_pr": False, "body": ""}
+
+
+def _install_pages(pages):
+    """`subprocess.run` factice : rend les pages dans l'ordre, note chaque appel."""
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        return _Run(stdout=json.dumps(pages[min(len(calls) - 1, len(pages) - 1)]))
+
+    M.subprocess = type("S", (), {"run": staticmethod(run)})
+    return calls
+
+
+def test_gh_items_paginates_until_the_cursor_is_covered():
+    """Revue du 04/12 (B) : une seule page de 100 sautait les non lus au-delà.
+
+    Curseur #60, deux pages pleines : il faut descendre jusqu'à la page qui le
+    couvre, sinon les items 51..60 ne seraient jamais classés.
+    """
+    pages = [[_gh_item(n) for n in range(200, 100, -1)],     # 200..101
+             [_gh_item(n) for n in range(100, 50, -1)]]      # 100..51
+    calls = _install_pages(pages)
+    items = M.gh_items(last_number=60)
+    assert len(calls) == 2
+    assert min(int(it["number"]) for it in items) == 51
+    assert len(items) == 150
+
+
+def test_gh_items_stops_at_the_first_page_when_the_cursor_is_inside_it():
+    calls = _install_pages([[_gh_item(n) for n in range(200, 100, -1)]])
+    items = M.gh_items(last_number=150)
+    assert len(calls) == 1                   # le curseur est couvert dès la page 1
+    assert len(items) == 100
+
+
+def test_gh_items_first_pass_reads_only_the_top_page():
+    calls = _install_pages([[_gh_item(n) for n in range(200, 100, -1)]])
+    assert len(M.gh_items(last_number=None)) == 100
+    assert len(calls) == 1                   # bootstrap : le sommet suffit
+
+
+def test_gh_items_page_cap_without_reaching_the_cursor_is_loud():
+    pages = [[_gh_item(n) for n in range(200, 100, -1)],
+             [_gh_item(n) for n in range(180, 80, -1)]]      # jamais <= 10
+    _install_pages(pages)
+    try:
+        M.gh_items(last_number=10, max_pages=2)
+    except RuntimeError as exc:
+        assert "sans atteindre le curseur" in str(exc)
+    else:
+        raise AssertionError("un plafond de pages atteint sans le curseur doit lever")
 
 
 def test_gh_items_decodes_utf8_whatever_the_host_codepage():

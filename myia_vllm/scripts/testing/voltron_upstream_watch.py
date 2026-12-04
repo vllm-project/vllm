@@ -45,9 +45,10 @@ Sorties (jamais dans un dépôt) : `--out-dir` (défaut
 (une ligne par ticket traité) et `latest.md` (le résumé à publier).
 
 Codes de sortie : 0 = passage fait (même sans nouveauté, `nouveaux=0`),
-1 = panne (gh, moteur, écriture) — l'état n'avance pas au-delà du dernier item
-traité, donc rien n'est perdu ; 2 = premier passage (curseur initialisé, aucun
-appel).
+1 = panne (gh, moteur, écriture, refus HTTP) — l'état n'avance pas au-delà du
+dernier item traité, donc rien n'est perdu ; un refus systématique du service
+(brûler le lot à `rc=0`) est une panne, pas un passage ; 2 = premier passage
+(curseur initialisé, aucun appel).
 """
 import argparse
 import hashlib
@@ -116,12 +117,13 @@ def http_json(method, url, body=None, headers=None, timeout=120, key=""):
         return exc.code, exc.read().decode("utf-8", "replace"), time.time() - t0
 
 
-def gh_items(limit=100):
-    """Nouveaux items amont, du plus récent au plus ancien (REST via `gh api`)."""
+def _gh_page(page, limit):
+    """Une page REST de `vllm-project/vllm` (issues + PR), du plus récent au plus ancien."""
     jq = ('[.[] | {number, title, created_at, html_url, is_pr: has("pull_request"), '
           'body: (.body // "")}]')
     cmd = ["gh", "api",
-           "repos/%s/issues?state=all&sort=created&direction=desc&per_page=%d" % (REPO, limit),
+           "repos/%s/issues?state=all&sort=created&direction=desc&per_page=%d&page=%d"
+           % (REPO, limit, page),
            "--jq", jq]
     out = subprocess.run(cmd, capture_output=True, timeout=120,
                          encoding="utf-8", errors="replace")   # jamais cp1252 : titres amont en UTF-8
@@ -137,6 +139,35 @@ def gh_items(limit=100):
         return json.loads(raw)
     except ValueError as exc:
         raise RuntimeError("réponse gh illisible : %s" % exc)
+
+
+def gh_items(last_number=None, limit=100, max_pages=10):
+    """Nouveaux items amont, du plus récent au plus ancien, paginés jusqu'au curseur.
+
+    Une seule page de 100 laissait un trou **permanent** dès que plus de 100
+    items arrivaient entre deux passages (relevé par la revue du 04/12) : le
+    curseur sautait par-dessus les non lus, qui n'étaient jamais classés. On
+    descend donc les pages jusqu'à couvrir `last_number`. Si le plafond de
+    pages est atteint sans l'atteindre, c'est une panne bruyante (rc=1, curseur
+    inchangé) — jamais un saut silencieux.
+    """
+    items, seen = [], set()
+    for page in range(1, max_pages + 1):
+        batch = _gh_page(page, limit)
+        for it in batch:
+            n = int(it.get("number", 0))
+            if n not in seen:
+                seen.add(n)
+                items.append(it)
+        if len(batch) < limit:
+            return items            # fin du flux
+        if last_number is None:
+            return items            # premier passage : le sommet suffit
+        if batch and min(int(it.get("number", 0)) for it in batch) <= int(last_number):
+            return items            # le curseur est couvert : rien de plus ancien ne compte
+    raise RuntimeError("gh api : %d pages de %d sans atteindre le curseur #%s — "
+                       "trou potentiel, rien n'est avancé" % (max_pages, limit, last_number))
+
 
 
 def select_new(items, last_number, max_items):
@@ -181,10 +212,27 @@ def payload_for(item, strict=False):
     }
 
 
+TRANSPORT_STAGES = ("engine-down", "engine-error", "failed")
+
+
+def is_transport_failure(stage):
+    """Un refus de transport n'est pas une classification ratée.
+
+    Relevé par la revue du 04/12 : un 401/500 rendu par le service porte
+    `{"error": …}` — ni `ok` ni `stage` — donc l'ancien code le lisait
+    `stage="failed"`, continuait, avançait le curseur et rendait `rc=0` : le
+    lot entier était brûlé en silence. Toute panne de transport interrompt le
+    passage sans avancer l'état.
+    """
+    return bool(stage) and (stage.startswith("http-") or stage in TRANSPORT_STAGES)
+
+
 def parse_result(resp):
     """Rend (classe, ligne_cle, stage, detail) — sans jamais lever."""
     stage = resp.get("stage", "")
-    detail = str(resp.get("detail") or "")[:200]
+    # le service rend `detail` sur un verdict, `error` sur un refus HTTP
+    detail = str(resp.get("detail") or resp.get("error") or "")[:200]
+
     if not resp.get("ok"):
         return "", "", stage or "failed", detail
     answer = resp.get("answer") or ""
@@ -340,7 +388,8 @@ def main(argv=None):
         return 0
 
     try:
-        items = gh_items()
+        # on descend jusqu'au curseur : une page de 100 sautait les non lus au-delà
+        items = gh_items(state.get("last_number"))
     except Exception as exc:
         print("PANNE gh : %s" % exc)
         return 1
@@ -389,11 +438,22 @@ def main(argv=None):
         try:
             resp = json.loads(raw)
         except Exception:
-            resp = {"ok": False, "stage": "http-%d" % status, "detail": raw[:200]}
+            resp = {"ok": False, "detail": raw[:200]}
+        if status != 200:
+            # un refus HTTP n'est pas une réponse de modèle : son corps `{"error": …}`
+            # n'a ni `ok` ni `stage` — lu comme « non classé », il brûlait le lot à rc=0.
+            resp = {"ok": False, "stage": "http-%d" % status,
+                    "detail": str(resp.get("error") or resp.get("detail") or raw)[:200]}
         return parse_result(resp) + (round(dt, 2),)
 
+    transport_failed = False
     for it in selected:
         classe, ligne, stage, detail, dt_s = attempt(it)
+        if is_transport_failure(stage):
+            print("PANNE de transport (%s) : %s — état laissé à #%d, le reste sera repris au "
+                  "passage suivant" % (stage, detail[:120], done_number))
+            transport_failed = True
+            break
         rec = {"number": int(it.get("number", 0)), "title": (it.get("title") or "")[:160],
                "is_pr": bool(it.get("is_pr")), "url": it.get("html_url", ""),
                "created_at": it.get("created_at", ""), "classe": classe,
@@ -402,27 +462,29 @@ def main(argv=None):
         # reprise ciblée : la première réponse n'a recopié que la ligne de titre, alors
         # qu'un corps existe. Un seul essai, consigne en tête (mesuré +6/7 le 04/12).
         if (classe and rec["preuve"] == "titre"
-                and len(body_text(it)) >= MIN_BODY_FOR_PROOF
-                and stage not in ("engine-down", "engine-error")):
+                and len(body_text(it)) >= MIN_BODY_FOR_PROOF):
             c2, l2, s2, d2, dt2 = attempt(it, strict=True)
-            if c2 and proof_quality(l2, it) == "corps":
+            if is_transport_failure(s2):
+                # la première classification est gardée ; on s'arrête après l'avoir écrite
+                rec["detail"] = "reprise impossible : %s" % s2
+                transport_failed = True
+            elif c2 and proof_quality(l2, it) == "corps":
                 rec.update({"classe": c2, "ligne": l2, "stage": s2, "detail": d2,
                             "preuve": "corps", "reprise": True, "dt_reprise": dt2,
                             "classe_avant_reprise": classe})
                 line = "  ↳ reprise #%d : %s → preuve du corps (%.2fs)" % (
                     rec["number"], c2, dt2)
                 print(line)
-            elif s2 in ("engine-down", "engine-error"):
-                rec["detail"] = "reprise impossible : %s" % s2
         records.append(rec)
         print("  %s#%-7d %-12s %5.2fs  %s" % ("PR" if rec["is_pr"] else "issue",
                                               rec["number"], rec["classe"] or "non-classé",
                                               rec["dt_s"], rec["title"][:70]))
-        if rec["stage"] in ("engine-down", "engine-error"):
-            print("PANNE moteur (%s) — état laissé à #%d, le reste sera repris"
-                  % (rec["stage"], done_number))
-            break
         done_number = rec["number"]
+        if transport_failed:
+            print("PANNE de transport pendant la reprise de #%d (%s) — classement initial "
+                  "conservé, état à #%d, le reste sera repris au passage suivant"
+                  % (rec["number"], rec["detail"], done_number))
+            break
 
     run_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     usage1 = usage_total(args.base, key)
@@ -446,7 +508,7 @@ def main(argv=None):
           % (len(records), ok, len(records) - ok,
              sum(1 for r in records if r.get("reprise")), meta["tasks_delta"]))
     print("latest=%s" % os.path.join(args.out_dir, "latest.md"))
-    return 0
+    return 1 if transport_failed else 0
 
 
 def usage_total(base, key):
