@@ -65,6 +65,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     AttentionStoreLayout,
     KeyMetadata,
     MambaStoreLayout,
+    MixedRankLocalStoreLayout,
     PoolKey,
     RankLocalStoreLayout,
     StoreLayout,
@@ -733,16 +734,28 @@ class KVCacheStoreSendingThread(KVTransferThread):
             block_size = db.store_layout.block_size
             block_start = (cdiv(num_tokens, block_size) - 1) * block_size
             for start in range(block_start, num_tokens, db.chunk_size):
-                if start // db.chunk_size % put_step != put_step_rank:
+                chunk_id = start // db.chunk_size
+                if chunk_id % put_step != put_step_rank:
+                    continue
+                active_shard_ids = [
+                    shard_id
+                    for shard_id in shard_ids
+                    if db.store_layout.should_put_shard(
+                        shard_id, chunk_id, self.tp_rank, group_id
+                    )
+                ]
+                if not active_shard_ids:
                     continue
                 end = min(start + db.chunk_size, num_tokens)
                 key_hash = req_meta.block_hashes[end // hash_block_size - 1]
                 addrs, sizes, _ = db.store_layout.prepare_values(
-                    [(start - block_start, end - block_start)] * len(shard_ids),
+                    [(start - block_start, end - block_start)] * len(active_shard_ids),
                     [block_id],
-                    shard_ids,
+                    active_shard_ids,
                 )
-                for shard_id, addr, size in zip(shard_ids, addrs, sizes, strict=True):
+                for shard_id, addr, size in zip(
+                    active_shard_ids, addrs, sizes, strict=True
+                ):
                     puts.append(
                         (
                             db.store_layout.key_for(shard_id, key_hash),
@@ -992,7 +1005,12 @@ class KVCacheStoreSendingThread(KVTransferThread):
                             block_idx,
                         )
                         continue
+                    chunk_id = start // db.chunk_size
                     for store_shard_id in db.store_layout.local_shard_ids:
+                        if not db.store_layout.should_put_shard(
+                            store_shard_id, chunk_id, self.tp_rank, g_idx
+                        ):
+                            continue
                         starts.append(start)
                         ends.append(end)
                         keys.append(db.store_layout.key_for(store_shard_id, block_hash))
@@ -1630,7 +1648,7 @@ class MooncakeStoreWorker:
         )
         self.num_layers = model_config.get_num_layers(parallel_config)
 
-        self.num_kv_head = model_config.get_total_num_kv_heads()
+        self.num_kv_head = self._resolve_num_kv_head(vllm_config)
 
         # Initialize MooncakeDistributedStore. reuse_pd_transfer_engine attaches
         # this client to the MooncakeConnector TransferEngine in this process
@@ -1911,24 +1929,109 @@ class MooncakeStoreWorker:
     ) -> list[ChunkedTokenDatabase]:
         """Construct token databases and their Store layouts."""
         token_dbs: list[ChunkedTokenDatabase] = []
+        use_group_regions = (
+            getattr(self._kv_cache_config, "hisparse_host_num_blocks", None) is not None
+        )
         for group_idx, group in enumerate(self._kv_cache_groups):
             hash_block_size = (
                 self.hash_block_size if group.prefix_cacheable else group.block_size
             )
             plan = plans[group_idx] if plans is not None else None
             if plan is None:
+                group_factor = self._group_tp_replication_factors[group_idx]
+                group_metadata = dataclasses.replace(
+                    metadata,
+                    group_id=group_idx,
+                    tp_rank=self.tp_rank // group_factor,
+                )
+                mixed_layout: StoreLayout | None = None
+                pcp_size = getattr(self, "pcp_size", 1)
+                if (
+                    not use_group_regions
+                    and self.tp_size > 1
+                    and self.dcp_size < self.tp_size
+                    and (self.dcp_size == 1 or pcp_size == 1)
+                    and group.kv_cache_specs
+                ):
+                    layer_factors = {
+                        name: self._layer_tp_replication_factor(spec)
+                        for name, spec in group.kv_cache_specs.items()
+                    }
+                    distinct_factors = set(layer_factors.values())
+                    min_local_factor = min(distinct_factors)
+                    unprojected_factors = {
+                        self._layer_tp_replication_factor(spec)
+                        for spec in group.distinct_specs
+                    }
+                    min_unprojected_factor = min(unprojected_factors, default=1)
+                    # When KV events are enabled, KVOutputAggregator requires
+                    # every PP stage to report the same effective event quorum
+                    # (tp_size // F), which holds only when every global shard
+                    # factor is a multiple of min_unprojected_factor and matches
+                    # min_local_factor. Under PP > 1 with DCP > 1, an empty PP
+                    # stage (no local layers in this group) falls back to
+                    # RankLocalStoreLayout with group_factor == 1, so also
+                    # require min_unprojected_factor == group_factor.
+                    kv_events_uniform = not getattr(
+                        self, "enable_kv_events", False
+                    ) or (
+                        min_local_factor == min_unprojected_factor
+                        and (
+                            getattr(self, "pp_size", 1) == 1
+                            or min_unprojected_factor == group_factor
+                        )
+                        and all(
+                            factor % min_unprojected_factor == 0
+                            for factor in unprojected_factors
+                        )
+                    )
+                    has_mixed_dedup = len(distinct_factors) > 1 or any(
+                        factor > group_factor for factor in distinct_factors
+                    )
+                    if (
+                        has_mixed_dedup
+                        and kv_events_uniform
+                        and all(
+                            factor % group_factor == 0 and self.tp_size % factor == 0
+                            for factor in distinct_factors
+                        )
+                    ):
+                        mixed_layout = MixedRankLocalStoreLayout(
+                            group_metadata,
+                            group.block_size,
+                            hash_block_size,
+                            tp_rank=self.tp_rank,
+                            group_put_step=group_factor,
+                            layer_replication_factors=layer_factors,
+                            dcp_size=self.dcp_size,
+                        )
+                        shard_summary = {
+                            sid: (
+                                f"factor={f},layers="
+                                f"{sum(1 for x in layer_factors.values() if x == f)}"
+                            )
+                            for sid, f in enumerate(mixed_layout.shard_factors)
+                        }
+                        logger.info(
+                            "Mooncake store group %d uses MixedRankLocalStoreLayout: "
+                            "shards=%s (tp_rank=%d, tp_size=%d, dcp_size=%d)",
+                            group_idx,
+                            shard_summary,
+                            self.tp_rank,
+                            self.tp_size,
+                            self.dcp_size,
+                        )
+                store_layout: StoreLayout = mixed_layout or RankLocalStoreLayout(
+                    group_metadata,
+                    group.block_size,
+                    hash_block_size,
+                )
                 token_dbs.append(
                     ChunkedTokenDatabase(
-                        dataclasses.replace(
-                            metadata,
-                            group_id=group_idx,
-                            tp_rank=(
-                                self.tp_rank
-                                // self._group_tp_replication_factors[group_idx]
-                            ),
-                        ),
+                        group_metadata,
                         group.block_size,
                         hash_block_size=hash_block_size,
+                        store_layout=store_layout,
                     )
                 )
                 continue
@@ -1946,7 +2049,7 @@ class MooncakeStoreWorker:
             )
             if issubclass(plan.layout_cls, AttentionStoreLayout):
                 attention_layout_cls = cast(type[AttentionStoreLayout], plan.layout_cls)
-                store_layout: StoreLayout = attention_layout_cls(
+                store_layout = attention_layout_cls(
                     group_metadata,
                     plan.local_block_size,
                     hash_block_size,
@@ -2045,21 +2148,72 @@ class MooncakeStoreWorker:
             return None
         return torch.cuda.use_mem_pool(self._mem_pool)
 
+    @staticmethod
+    def _resolve_num_kv_head(vllm_config: VllmConfig) -> int:
+        num_kv_head = vllm_config.model_config.get_total_num_kv_heads()
+        spec_config = getattr(vllm_config, "speculative_config", None)
+        draft_model_config = (
+            getattr(spec_config, "draft_model_config", None)
+            if spec_config is not None
+            else None
+        )
+        if draft_model_config is not None:
+            draft_kv_heads = draft_model_config.get_total_num_kv_heads()
+            if num_kv_head > 0 and draft_kv_heads > 0:
+                num_kv_head = math.lcm(num_kv_head, draft_kv_heads)
+        return num_kv_head
+
+    def _layer_tp_replication_factor(self, spec: KVCacheSpec) -> int:
+        if isinstance(spec, MambaSpec):
+            return 1
+        pcp_size = getattr(self, "pcp_size", 1)
+        if (
+            isinstance(spec, AttentionSpec)
+            and spec.max_tp_shards is not None
+            and spec.max_tp_shards > 0
+        ):
+            if self.dcp_size > 1:
+                if (
+                    pcp_size > 1
+                    or spec.max_tp_shards != 1
+                    or self.tp_size % self.dcp_size != 0
+                ):
+                    return 1
+                return self.tp_size // self.dcp_size
+            if (
+                spec.max_tp_shards >= self.tp_size
+                or self.tp_size % spec.max_tp_shards != 0
+            ):
+                return 1
+            return self.tp_size // spec.max_tp_shards
+        if isinstance(spec, MLAAttentionSpec):
+            if self.dcp_size > 1:
+                if pcp_size > 1 or self.tp_size % self.dcp_size != 0:
+                    return 1
+                return self.tp_size // self.dcp_size
+            return self.tp_size
+        if self.dcp_size > 1:
+            return 1
+        if not isinstance(spec, AttentionSpec) or spec.num_kv_heads > 1:
+            return 1
+        if (
+            self.num_kv_head <= 0
+            or self.num_kv_head >= self.tp_size
+            or self.tp_size % self.num_kv_head != 0
+        ):
+            return 1
+        return self.tp_size // self.num_kv_head
+
     def _group_tp_replication_factor(self, group: KVCacheGroup) -> int:
         if self.dcp_size > 1:
             return 1
         inner_specs = group.distinct_specs
         if any(isinstance(inner, MambaSpec) for inner in inner_specs):
             return 1
-        factors = [
-            (
-                self.tp_size
-                if isinstance(inner, MLAAttentionSpec)
-                else max(1, self.tp_size // self.num_kv_head)
-            )
-            for inner in inner_specs
-        ]
-        return min(factors, default=1)
+        factors = [self._layer_tp_replication_factor(inner) for inner in inner_specs]
+        if not factors:
+            return 1
+        return math.gcd(*factors)
 
     def _compute_group_tp_replication_factors(self) -> tuple[int, ...]:
         return tuple(
@@ -2164,6 +2318,20 @@ class MooncakeStoreWorker:
             for group_id, (group, db) in enumerate(
                 zip(self._kv_cache_groups, self.token_dbs, strict=True)
             ):
+                if isinstance(db.store_layout, MixedRankLocalStoreLayout):
+                    missing_layers = [
+                        name for name in group.layer_names if name not in cache_by_layer
+                    ]
+                    if missing_layers:
+                        raise ValueError(
+                            "Missing KV cache tensors for mixed cache group "
+                            f"{group_id}: {missing_layers}"
+                        )
+                    db.store_layout.register_kv_caches_by_layer(
+                        {name: cache_by_layer[name] for name in group.layer_names},
+                        self.num_blocks,
+                    )
+                    continue
                 group_views = [
                     cache_by_layer[name]
                     for name in group.layer_names
@@ -2732,7 +2900,19 @@ class MooncakeStoreWorker:
 
     @property
     def group_tp_replication_factors(self) -> tuple[int, ...]:
-        return self._group_tp_replication_factors
+        token_dbs = getattr(self, "token_dbs", ())
+        if len(token_dbs) != len(self._group_tp_replication_factors):
+            return self._group_tp_replication_factors
+        return tuple(
+            min(db.store_layout.shard_factors)
+            if isinstance(db.store_layout, MixedRankLocalStoreLayout)
+            else factor
+            for db, factor in zip(
+                token_dbs,
+                self._group_tp_replication_factors,
+                strict=True,
+            )
+        )
 
     def close(self) -> None:
         """Release the MooncakeDistributedStore handle on teardown.

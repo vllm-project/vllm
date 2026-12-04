@@ -4909,11 +4909,15 @@ def test_lookup_key_prefixes_cover_store_tp_shards():
 
 
 def test_lookup_key_prefixes_cover_pcp_rank_namespaces():
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
     worker = _make_bare_worker()
     worker.tp_size = 4
     worker.num_kv_head = 1
     worker.pcp_size = 2
     worker.dcp_size = 1
+    mqa = AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=None)
+    worker._kv_cache_groups = [make_kv_cache_group(["layer0"], mqa)]
     _refresh_group_tp_replication_factors(worker)
 
     assert worker._lookup_key_prefixes[0] == (
@@ -4931,7 +4935,7 @@ def test_lookup_key_prefixes_expand_tp_sharded_groups_per_rank():
     worker = _make_bare_worker(block_size=16)
     worker.tp_size = 2
     worker.num_kv_head = 1
-    fa = AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
+    fa = AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=None)
     mamba = mamba_layer(
         block_size=16,
         shapes=((1, 1),),
@@ -4971,7 +4975,7 @@ def test_group_tp_replication_factors_mixed_mla_gqa_mamba():
     worker.tp_size = 4
     worker.num_kv_head = 2
     mla = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=None)
-    gqa = AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
+    gqa = AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=None)
     mamba = mamba_layer(
         block_size=16,
         shapes=((1, 1),),
