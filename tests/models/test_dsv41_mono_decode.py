@@ -17,6 +17,7 @@ import torch
 from vllm.config import CUDAGraphMode
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.models.deepseek_v41.amd import mono_decode as md
+from vllm.platforms import current_platform
 
 M = 6
 
@@ -204,6 +205,49 @@ def test_index_source_selects_between_the_kernels(run):
     assert out == ("mono outputs",) and callable(calls[0][1]["select"])
 
 
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="needs a GPU")
+def test_index_source_compressor_writes_its_main_cache_rows():
+    calls = []
+    rotary, indexer_rotary = object(), object()
+
+    class Compressor:
+        fused_wkv_wgate = SimpleNamespace(
+            weight=torch.randn(4, 16, dtype=torch.bfloat16, device="cuda")
+        )
+
+        def __call__(self, kv_score, positions, *args):
+            calls.append(("compress", kv_score.dtype, args))
+            return "latent"
+
+        def insert_cache(self, *args):
+            calls.append(("insert_cache",))
+
+    indexer = SimpleNamespace(
+        _produce_k=lambda latent, positions, rope: calls.append(
+            ("produce_k", latent, rope)
+        ),
+        weights_proj=lambda normed: ("weights", None),
+        forward_q=lambda qr, qr_scale, weights, positions, rope: ("q", None, weights),
+        indexer_op=lambda *args: calls.append(("indexer_op",)),
+    )
+    attn = SimpleNamespace(
+        compressor=Compressor(),
+        indexer=indexer,
+        rotary_emb=rotary,
+        indexer_rotary_emb=indexer_rotary,
+    )
+    normed = torch.randn(7, 16, dtype=torch.bfloat16, device="cuda")
+    md._select(
+        SimpleNamespace(attn=attn), torch.arange(7, device="cuda"), normed, normed
+    )
+
+    assert calls == [
+        ("compress", torch.float32, (rotary,)),
+        ("produce_k", "latent", indexer_rotary),
+        ("indexer_op",),
+    ]
+
+
 def test_padded_decode_step_runs_mono(run):
     """A FULL graph pads the step to its capture size: the kernels take it and
     skip the pad rows (their slot is -1)."""
@@ -367,12 +411,13 @@ def _target_replay_layers(monkeypatch, run, events):
 def _draft_forward(monkeypatch, run, events):
     from vllm.models.deepseek_v41.amd import dspark
 
-    monkeypatch.setattr(dspark, "mhc_post_torch", _logged(events, "mhc_post"))
     monkeypatch.setattr(
         dspark.DeepseekV4DecoderLayer, "_hc_collapse", lambda x, pre_mix: x
     )
+    layers = _layers(events, 1)
+    layers[-1].mhc_post = _logged(events, "mhc_post")
     model = SimpleNamespace(
-        layers=_layers(events, 1),
+        layers=layers,
         use_sequence_parallel=False,
         hc_mult=4,
         _mono_linked=True,
@@ -456,7 +501,10 @@ def _decoder_layer(engram=None, routing=TARGET_ROUTING, **attn):
     backend = Mxfp4MoeBackend.AITER_MXFP4_BF16
     # On gfx942, create wraps process_weights_after_loading to copy the experts.
     quant_method = SimpleNamespace(
-        mxfp4_backend=backend, process_weights_after_loading=lambda layer: None
+        mxfp4_backend=backend,
+        weight_dtype="mxfp4",
+        activation_key=None,
+        process_weights_after_loading=lambda layer: None,
     )
     ffn = SimpleNamespace(
         experts=SimpleNamespace(
@@ -644,6 +692,26 @@ def _other_backend():
     return layer
 
 
+def _fp8_experts():
+    """A Quark FP8 checkpoint, as `weight_dtype` names it on its MoE method."""
+    layer = _decoder_layer()
+    qm = layer.ffn.experts.routed_experts.quant_method
+    qm.weight_dtype = "fp8"
+    return layer
+
+
+def _mxfp4_activation_experts():
+    """An MXFP4 checkpoint that asks for MXFP4 activations."""
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp4Dynamic,
+    )
+
+    layer = _decoder_layer()
+    qm = layer.ffn.experts.routed_experts.quant_method
+    qm.activation_key = kMxfp4Dynamic
+    return layer
+
+
 @pytest.mark.parametrize(
     "case, match",
     [
@@ -653,13 +721,30 @@ def _other_backend():
         (dict(a4w4=True), "A8W4"),
         (dict(layer=_other_backend), "AITER_MXFP4_BF16"),
         (dict(cus=128), "256 compute units"),
+        (
+            dict(cdna=3, layer=_fp8_experts),
+            "MXFP4 routed experts, not 'fp8'",
+        ),
+        (
+            dict(cdna=3, layer=_mxfp4_activation_experts),
+            "needs an MXFP8 MoE activation",
+        ),
     ],
-    ids=["expert-parallel", "data-parallel", "eplb", "a4w4", "moe-backend", "cus"],
+    ids=[
+        "expert-parallel",
+        "data-parallel",
+        "eplb",
+        "a4w4",
+        "moe-backend",
+        "cus",
+        "fp8-experts",
+        "mxfp4-activation",
+    ],
 )
 def test_opt_in_outside_the_kernels_moe_raises(monkeypatch, case, match):
     """The kernels read all 384 experts on each rank in AITER's A8W4 layout, with
     all 256 CTAs resident: any other deployment is an error, not garbage."""
-    _deployment(monkeypatch, cus=case.get("cus", 256))
+    _deployment(monkeypatch, cdna=case.get("cdna", 4), cus=case.get("cus", 256))
     if case.get("a4w4"):
         monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4", "1")
     layer = case.get("layer", _decoder_layer)()
@@ -778,6 +863,36 @@ def test_gfx942_copies_dense_linears_at_load(monkeypatch, make, copied):
     for name in copied:
         linear = linears[name]
         assert linear.mono942 == ("copy", linear.weight, linear.weight_scale)
+
+
+def test_gfx942_copies_the_checkpoint_before_online_requantization(monkeypatch):
+    """With `--quantization-config`, an online method requantizes the MXFP8
+    checkpoint at load and replaces its weights. The kernels read the MXFP8
+    weights, so the copy is made from the checkpoint before the method runs.
+    The layerwise loader runs the method as each layer loads and the model
+    loader calls it again at the end, which keeps the first copies."""
+    _deployment(monkeypatch, cdna=3, tp=4)
+    weights942 = ModuleType("vllm.models.deepseek_v41.amd.mono.weights942")
+    weights942.linear_copy = lambda w, s: ("copy", w, s)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, weights942.__name__, weights942)
+
+    def requantize(layer):
+        if getattr(layer, "_already_called_process_weights_after_loading", False):
+            return
+        layer.weight, layer.weight_scale = object(), object()
+        layer._already_called_process_weights_after_loading = True
+
+    layer = _decoder_layer()
+    linear = layer.attn.wq_b
+    linear.quant_method = SimpleNamespace(
+        requantization_source=object(), process_weights_after_loading=requantize
+    )
+    assert md.MonoDecodeLayer.create(layer, _config()) is not None
+    checkpoint = (linear.weight, linear.weight_scale)
+    for _ in range(2):
+        linear.quant_method.process_weights_after_loading(linear)
+        assert linear.weight is not checkpoint[0]
+        assert linear.mono942 == ("copy", *checkpoint)
 
 
 def test_gfx942_reload_writes_the_copies_in_place(monkeypatch):
@@ -908,18 +1023,102 @@ def test_rocm_attention_takes_the_gfx942_indexer_with_the_flag(
     assert rocm.DeepseekV41Gfx942Indexer.attn_cls is Gfx942SparseAttnIndexer
 
 
-@pytest.mark.parametrize("monokernel", [True, False])
-@pytest.mark.parametrize("cdna", [3, 4])
-def test_swa_decode_meta_runs_on_cdna3_and_cdna4_with_the_flag(
-    monkeypatch, cdna, monokernel
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm attention")
+@pytest.mark.parametrize("cdna_version", [3, 4])
+def test_rocm_attention_wo_a_with_online_quant(
+    default_vllm_config, dist_init, monkeypatch, cdna_version
 ):
-    """swa_decode_meta's kernel is plain Triton, so with --monokernel a decode
-    batch gets its SWA metadata from the one launch on CDNA4 (gfx950) as on
-    CDNA3 (gfx942). Without the flag, the builder keeps vLLM's build."""
+    """With online quantization (`--quantization-config`) of the MXFP8
+    checkpoint, CDNA3 builds wo_a on the checkpoint's method, since its
+    einsum path reads the MXFP8 weight itself; the other layers keep the
+    online quantization. The other CDNA versions read the MXFP8 block scales
+    too, so a requantized wo_a is refused."""
+    import vllm.platforms.rocm as rocm_platform
+    from vllm.config.model import ModelConfig
+    from vllm.config.quantization import _ONLINE_SHORTHANDS
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+    from vllm.models.deepseek_v4.common.grouped_wo_a import DeepseekV4GroupedWoA
+    from vllm.models.deepseek_v41.amd import rocm
+    from vllm.models.deepseek_v41.attention import DeepseekV4Attention
+    from vllm.models.deepseek_v41.quant_config import (
+        DeepseekV4FP8Config,
+        _mxfp8_linear_method_cls,
+    )
+
+    monkeypatch.setattr(rocm_platform, "get_cdna_version", lambda: cdna_version)
+    default_vllm_config.model_config = ModelConfig(dtype="bfloat16")
+    quant_config = DeepseekV4FP8Config.from_config(
+        {
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [32, 32],
+            "scale_fmt": "ue8m0",
+            "expert_dtype": "fp4",
+        }
+    )
+    online_config = OnlineQuantizationConfig(_ONLINE_SHORTHANDS["fp8_per_channel"])
+    quant_config.online_quantization_config = online_config
+    attn_cls = rocm.DeepseekV41ROCMAiterMLAAttention
+
+    wo_a = DeepseekV4GroupedWoA(
+        512,
+        512,
+        n_groups=2,
+        bias=False,
+        quant_config=attn_cls._wo_a_quant_config(quant_config),
+        return_bias=False,
+        prefix="model.layers.0.attn.wo_a",
+    )
+
+    assert quant_config.online_quantization_config is online_config
+    if cdna_version == 3:
+        assert type(wo_a.quant_method) is _mxfp8_linear_method_cls()
+    else:
+
+        def build_wo_a(self, *args, **kwargs):
+            torch.nn.Module.__init__(self)
+            self.wo_a = wo_a
+
+        monkeypatch.setattr(DeepseekV4Attention, "__init__", build_wo_a)
+        with pytest.raises(ValueError, match="only supported on CDNA3"):
+            attn_cls(default_vllm_config)
+
+
+def test_cdna4_monokernel_refuses_requantized_linears(monkeypatch):
+    """With wo_a in the online config's `ignore`, the other linears the CDNA4
+    kernels read as MXFP8 are still requantized, so --monokernel refuses."""
+    _deployment(monkeypatch)
+    layer = _decoder_layer()
+    linear = layer.ffn.shared_experts.gate_up_proj
+    linear.prefix = "model.layers.0.ffn.shared_experts.gate_up_proj"
+    linear.quant_method.requantization_source = object()
+    with pytest.raises(ValueError, match="gate_up_proj on CDNA4"):
+        md.MonoDecodeLayer.create(layer, _config())
+
+
+@pytest.mark.parametrize(
+    "cdna, monokernel, taken",
+    [
+        (4, False, True),
+        (4, True, True),
+        (3, True, True),
+        (3, False, False),
+        (2, True, False),
+    ],
+)
+def test_swa_decode_meta_runs_on_gfx950_and_gfx942_with_the_flag(
+    monkeypatch, cdna, monokernel, taken
+):
+    """swa_decode_meta builds a decode batch's SWA metadata on CDNA4 (gfx950),
+    and on CDNA3 (gfx942) with --monokernel. Otherwise the builder keeps
+    vLLM's build."""
     import vllm.platforms.rocm as rocm_platform
     from vllm.models.deepseek_v41.amd import ops, rocm
     from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
 
+    monkeypatch.setattr(swa_decode_meta, "_ON_GFX950", cdna == 4)
     monkeypatch.setattr(ops, "current_platform", SimpleNamespace(is_rocm=lambda: True))
     monkeypatch.setattr(rocm_platform, "get_cdna_version", lambda: cdna)
     monkeypatch.setattr(ops, "_monokernel", ops._monokernel)
@@ -940,6 +1139,7 @@ def test_swa_decode_meta_runs_on_cdna3_and_cdna4_with_the_flag(
         no_replay_start=ints(2),
         decode_swa_ragged_indices_buffer=ints(64 * md.SWA_WIDTH),
         decode_swa_ragged_indptr_buffer=ints(65),
+        decode_swa_ragged_counts_buffer=ints(64),
         build_tile_scheduler=lambda rows: defaultdict(lambda: None),
         _build_deepseek_v4_metadata=lambda *args: {},
     )
@@ -962,8 +1162,8 @@ def test_swa_decode_meta_runs_on_cdna3_and_cdna4_with_the_flag(
     )
     # No later test may see this test's cached gate.
     ops.record_monokernel(_config(monokernel=False))
-    assert launches == ([False] if monokernel else [])
-    assert (out is not None) is monokernel
+    assert launches == ([False] if taken else [])
+    assert (out is not None) is taken
 
 
 def test_dspark_speculator_asks_the_draft_model_first():
