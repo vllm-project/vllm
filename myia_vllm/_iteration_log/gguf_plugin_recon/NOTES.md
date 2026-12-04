@@ -123,13 +123,17 @@ path; Qwen4 (256 experts) just fits, a 384-expert model would not. No measured v
 
 ## 5. What is done with this
 
-One **draft** PR for S1 is prepared by a sub-agent (user-requested, Opus): kernel guard + test,
-with measured evidence (red without the fix, green with it, a CUDA-graph capture case) built
-inside a container from our v0.34.0 image (`nvcc` present) on **GPU 2 only**, with the #148
-import guard applied locally and **excluded from the PR diff**. Hard gate: **no PR if the test
-does not run** — the plugin's CI is lint-only, so an unproven kernel patch would be noise.
-Publication is a draft, disclosed as AI-assisted, because upstream contribution policy demands
-a human submitter who can defend the change end to end.
+**Draft PR upstream: [vllm-project/vllm-gguf-plugin#168](https://github.com/vllm-project/vllm-gguf-plugin/pull/168)** (opened 2026-12-04T10:00:53Z, 1 commit `34bf8c1`, 2 files, +117/−0: 7 kernel lines in `moe_vec.cuh` + 110 lines of tests in `tests/test_kernels.py`). It contains **only** S1 — the #148 import guard was applied locally to run the tests at all on vLLM 0.34.0 and is excluded from the PR (verified: the tested tree differs from the pushed head by exactly that one file, +6/−2). Prepared by the user-requested Opus sub-agent, executed on GPU 2 only (`pci_bus=0x72`).
+
+**Verification, done by the lane itself (producer is never its own verifier):**
+- diff read line by line over REST: kernel guard matches SGLang's reference form (`expert < 0` → thread 0 writes zero, return), tests are deterministic (seeded) and internally consistent (408 op-level + 136 end-to-end = 544; the 32 cases that pass *without* the fix are exactly the 128-token tile-path cases);
+- the producer's red/green logs corroborate: without the fix **512 failed / 32 passed** (deterministic non-zero skipped rows; `CUDA_ERROR_ILLEGAL_ADDRESS` in a standalone repro, eager and under CUDA-graph capture), with it **544 passed** (272 s);
+- the "valid ids unchanged" claim re-proven independently: the two equivalence artifacts have **identical sha256** (`9e0346aa49c2a50c`) over 408 cases;
+- the green run **re-executed by the lane in a fresh container** on the pushed-head tree: 544 passed, rc=0, 363 s, peak 0.094 GiB, `pci_bus=0x72`.
+
+**Two honesty corrections applied by the lane.** The agent's PR body claimed the human submitter "has reviewed every changed line" — false at that moment; the body now carries a banner and a closing paragraph stating the account owner's line-by-line review is **pending** and that the PR will not be marked ready before it (edited 10:05:46Z). The commit carries `Signed-off-by: jsboige` (the plugin enforces DCO; it passed) — a certification made in the user's name, submitted to the user as closed-form question Q88 in the local registry: review and say go / close the PR / ask for changes. The repo itself has neither AGENTS.md nor CONTRIBUTING.md (404 on both), and DCO was the only check that ran.
+
+The fork `jsboige/vllm-gguf-plugin` carries `main` + `fix/moe-vec-negative-expert-id`; evidence and worktrees stay in `D:/vllm/.tmp/gguf/` (logs `work/logs/`, runner `work/run_pytest.py`, repro `work/repro_fault.py`, equivalence `work/equiv_*.py` + JSON artifacts).
 
 ## 6. Wake-up criteria (no polling)
 
