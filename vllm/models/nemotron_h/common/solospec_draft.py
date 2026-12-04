@@ -18,14 +18,19 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from vllm.config import VllmConfig
 from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.utils import parse_fine_tuned_lora_name
+from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import _encode_layer_name
 
 from .solospec_moe import SharedRoutingMoE, shared_routing_moe
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.solospec.routing import SharedRouting
+
+    from ..nvidia.solospec_fused_moe import FusedMoEDraft
 
 # The linear layers that an adapter can update, by decoder layer type
 # (the letters of `hybrid_override_pattern`): Mamba and attention.
@@ -194,10 +199,16 @@ def _pre_norm(
 
 class _MambaDraftLayer(nn.Module):
     """The draft forward of a Mamba decoder layer: `MambaMixer2.forward` with
-    the adapter's update on `in_proj` and `out_proj`."""
+    the adapter's update on `in_proj` and `out_proj`. With `fused_core` (the
+    name of a `FusedMambaCore`), one kernel runs the conv, the SSM and the
+    gated norm."""
 
     def __init__(
-        self, layer: nn.Module, factors: dict[str, list[LoRAFactors]], prefix: str
+        self,
+        layer: nn.Module,
+        factors: dict[str, list[LoRAFactors]],
+        prefix: str,
+        fused_core: str | None = None,
     ) -> None:
         super().__init__()
         mixer = layer.mixer
@@ -208,6 +219,7 @@ class _MambaDraftLayer(nn.Module):
             mixer.out_proj, factors.get(f"{prefix}.out_proj", [])
         )
         self.layer_name = mixer.prefix
+        self.fused_core = fused_core
         self.gate_size = mixer.tped_intermediate_size
         self.ssm_size = mixer.num_heads // mixer.tp_size * mixer.head_dim
 
@@ -218,7 +230,7 @@ class _MambaDraftLayer(nn.Module):
         residual: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The layer's output and residual over the draft block. The conv and
-        SSM step is the mixer's own `conv_ssm_forward`."""
+        SSM step is the mixer's own `conv_ssm_forward`, or the fused core."""
         hidden_states, residual = _pre_norm(self.norm, hidden_states, residual)
         projected_states = self.in_proj(hidden_states)
         output = torch.empty(
@@ -227,6 +239,11 @@ class _MambaDraftLayer(nn.Module):
             dtype=hidden_states.dtype,
             device=hidden_states.device,
         )
+        if self.fused_core is not None:
+            torch.ops.vllm.solospec_nemotron_h_fused_mamba(
+                projected_states, output, self.fused_core
+            )
+            return self.out_proj(output), residual
         torch.ops.vllm.mamba_mixer2(
             projected_states, output, _encode_layer_name(self.layer_name)
         )
@@ -302,16 +319,37 @@ class _MoEDraftLayer(nn.Module):
         return shared + routed, residual
 
 
-_DRAFT_LAYERS = {"M": _MambaDraftLayer, "*": _AttentionDraftLayer}
+def _fused_mamba_core(mixer: MambaMixer2, vllm_config: VllmConfig) -> str | None:
+    """The name of the fused draft kernel of this mixer on an NVIDIA GPU, or
+    None if it has none (`nvidia/solospec_fused_mamba.py`)."""
+    if not current_platform.is_cuda():
+        return None
+    from ..nvidia.solospec_fused_mamba import fused_mamba_core
+
+    return fused_mamba_core(mixer, vllm_config)
+
+
+def _fused_moe_draft(vllm_config: VllmConfig) -> "FusedMoEDraft | None":
+    """The fused draft kernels of MoE layers with shared routing on an NVIDIA
+    GPU (`nvidia/solospec_fused_moe.py`)."""
+    if not current_platform.is_cuda():
+        return None
+    from ..nvidia.solospec_fused_moe import FusedMoEDraft
+
+    return FusedMoEDraft(
+        1 + vllm_config.num_speculative_tokens,
+        vllm_config.scheduler_config.max_num_seqs,
+    )
 
 
 class NemotronHDraftModel(nn.Module):
     """The target's decoder over a draft block, without the skipped layers,
     with the adapter's update on the linear layers that it targets. Mamba and
     attention layers run their draft forward. With shared routing (`routing`),
-    MoE layers run theirs; otherwise MoE and MLP layers run as they are. The
-    adapter's factors are non-persistent buffers of this module; the target's
-    modules are submodules of it, unchanged."""
+    MoE layers run theirs; otherwise MoE and MLP layers run as they are. Where
+    the GPU and the layer allow, Mamba and MoE layers run fused draft kernels.
+    The adapter's factors are non-persistent buffers of this module; the
+    target's modules are submodules of it, unchanged."""
 
     def __init__(
         self,
@@ -323,15 +361,19 @@ class NemotronHDraftModel(nn.Module):
         super().__init__()
         model = language_model.model
         pattern = language_model.config.hybrid_override_pattern
+        vllm_config = language_model.vllm_config
+        fused_moe = None if routing is None else _fused_moe_draft(vllm_config)
         layers = []
         for i in kept_layers:
-            draft_layer = _DRAFT_LAYERS.get(pattern[i])
             layer = model.layers[i]
-            if draft_layer is not None:
-                layer = draft_layer(layer, lora.factors, f"model.layers.{i}.mixer")
+            prefix = f"model.layers.{i}.mixer"
+            if pattern[i] == "M":
+                fused_core = _fused_mamba_core(layer.mixer, vllm_config)
+                layer = _MambaDraftLayer(layer, lora.factors, prefix, fused_core)
+            elif pattern[i] == "*":
+                layer = _AttentionDraftLayer(layer, lora.factors, prefix)
             elif pattern[i] == "E" and routing is not None:
-                vllm_config = language_model.vllm_config
-                moe = shared_routing_moe(layer.mixer, routing, vllm_config)
+                moe = shared_routing_moe(layer.mixer, routing, vllm_config, fused_moe)
                 if moe is not None:
                     layer = _MoEDraftLayer(layer, moe)
             layers.append(layer)

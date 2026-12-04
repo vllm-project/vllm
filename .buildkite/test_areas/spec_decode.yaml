@@ -630,6 +630,7 @@ steps:
       pytest -v -s
       tests/models/nemotron_h/test_solospec_attention.py
       tests/models/nemotron_h/test_solospec_draft.py
+      tests/models/nemotron_h/test_solospec_fused_kernels.py
       tests/models/nemotron_h/test_solospec_mamba.py
       tests/models/nemotron_h/test_solospec_moe.py
 

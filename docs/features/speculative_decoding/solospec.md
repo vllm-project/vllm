@@ -123,6 +123,18 @@ must capture the draft block in a FULL graph.
   take 2048 × 8192 × 4 bytes, about 67 MB.
 - Draft weight updates (`start_draft_weight_update`) are refused: SoloSpec
   has no draft weights apart from the adapter.
+- Fused draft kernels (CuTe DSL, SM100 GPUs with `nvidia-cutlass-dsl`): a
+  Mamba2 layer with the shape of Nemotron-3.5-Lightning or -Super runs the
+  convolution, the scan and the gated norm of its read-only pass in one
+  kernel, for draft blocks of 8, 12 or 16 rows. With shared routing, an NVFP4
+  MoE layer with the shape of Nemotron-3.5-Lightning on the Marlin expert
+  kernel runs its routed experts and shared expert in two kernels, for sets
+  of 6 experts and blocks of up to 16 rows. Other layers run the stock
+  kernels. The fused MoE kernels hold a copy of the shared expert's weights
+  in the Marlin layout (0.26 GB for Nemotron-3.5-Lightning) and a scratch of
+  10 MB (blocks of up to 8 rows) or 22 MB (9 to 16 rows) for each draft block
+  that they run at once, up to `max_num_seqs` blocks and at most 27 on a
+  GB200. Larger batches run the stock kernels.
 - Shared routing needs an expert kernel that takes the selected experts, so
   with it the MoE layers of the target use such a kernel in all passes. A
   layer whose kernel pads the hidden size, takes a fixed number of experts

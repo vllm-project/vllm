@@ -1688,6 +1688,12 @@ class NemotronH_Nano_VL_V2(
     ) -> torch.Tensor | None:
         return self.language_model.compute_logits(hidden_states)
 
+    def refresh_derived_weights(self) -> None:
+        """The language model's: the SoloSpec draft pass's copies of its
+        weights follow a weight reload."""
+        if refresh := getattr(self.language_model, "refresh_derived_weights", None):
+            refresh()
+
     def build_solospec_draft(
         self, adapter_dir: str, settings: "SoloSpecSettings"
     ) -> "SoloSpecDraft":

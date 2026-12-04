@@ -892,6 +892,15 @@ class NemotronHForCausalLM(
 
         return NemotronHModelState
 
+    def refresh_derived_weights(self) -> None:
+        """Re-derives in place the SoloSpec draft pass's copies of this
+        model's weights after they are replaced. The model runner calls this
+        on its draft model, which for SoloSpec is the target itself."""
+        if _uses_solospec(self.vllm_config):
+            from .solospec_moe import refresh_draft_moe
+
+            refresh_draft_moe(self.vllm_config)
+
     def build_solospec_draft(
         self, adapter_dir: str, settings: "SoloSpecSettings"
     ) -> "SoloSpecDraft":

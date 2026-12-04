@@ -8,7 +8,9 @@ router logits (`routing.py` in the SoloSpec method folder). The draft model
 runs such a layer itself (`_MoEDraftLayer` in `solospec_draft.py`): the
 layer's norm and gate, then `SharedRoutingMoE`, which selects the set and runs
 the layer's routed experts on it (`RoutedExperts.forward_modular`) and the
-layer's shared expert. The target's layers and its passes are unchanged.
+layer's shared expert, or both in the fused kernels of
+`nvidia/solospec_fused_moe.py`. The target's layers and its passes are
+unchanged.
 
 `forward_modular` needs an expert kernel that takes the selected experts, so
 with shared routing Nemotron-H builds its MoE layers with
@@ -36,6 +38,7 @@ from vllm.v1.worker.gpu.spec_decode.solospec.routing import (
 )
 
 if TYPE_CHECKING:
+    from ..nvidia.solospec_fused_moe import FusedMoEDraft, FusedMoEKernels
     from .model import NemotronHMoE
 
 logger = init_logger(__name__)
@@ -86,7 +89,8 @@ def _num_slots(mixer: "NemotronHMoE", top_k: int) -> int | str:
 class SharedRoutingMoE:
     """The experts of a MoE layer in the draft pass: selects each draft
     block's set of experts from the router logits and runs the layer's routed
-    experts on it, then the layer's shared expert. The custom op
+    experts on it, then the layer's shared expert, or both in `fused` kernels
+    while their scratch holds the blocks. The custom op
     `solospec_nemotron_h_draft_moe` finds this object by `name` in the
     forward context."""
 
@@ -97,6 +101,7 @@ class SharedRoutingMoE:
         top_k: int,
         slots: int,
         vllm_config: VllmConfig,
+        fused: "FusedMoEKernels | None" = None,
     ) -> None:
         runner = mixer.experts
         self.routed_experts = runner.routed_experts
@@ -104,6 +109,7 @@ class SharedRoutingMoE:
         self.routing = routing
         self.top_k = top_k
         self.num_slots = slots
+        self.fused = fused
         self.bias = mixer.gate.e_score_correction_bias.data
         if routing.max_count > 0:
             check_score_bias(self.bias, runner.layer_name)
@@ -120,14 +126,20 @@ class SharedRoutingMoE:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The shared expert's output and the routed experts' output before
         the routed scale, as `MoERunner._forward_impl` gives them."""
+        num_rows = router_logits.shape[0]
+        fused = self.fused is not None and self.fused.fits(num_rows)
         topk_weights, topk_ids = self.routing.select(
             router_logits,
             self.bias,
             self.top_k,
             self.num_slots,
-            self.indices_dtype,
-            get_moe_padding_mask(router_logits.shape[0]),
+            torch.int32 if fused else self.indices_dtype,
+            # The fused kernels read the experts of padding blocks too.
+            None if fused else get_moe_padding_mask(num_rows),
         )
+        if fused:
+            assert self.fused is not None
+            return self.fused(hidden_states, topk_weights, topk_ids)
         routed = self.routed_experts.forward_modular(
             routed_input, topk_weights, topk_ids
         )
@@ -135,6 +147,22 @@ class SharedRoutingMoE:
         if self.shared_experts is None:
             return torch.zeros_like(hidden_states), routed
         return self.shared_experts(hidden_states), routed
+
+    def refresh(self) -> None:
+        """Re-derives the fused kernels' copies of the layer's weights after
+        the target's weights are replaced, and checks the new score bias."""
+        if self.routing.max_count > 0:
+            check_score_bias(self.bias, self.name)
+        if self.fused is not None:
+            self.fused.refresh()
+
+
+def refresh_draft_moe(vllm_config: VllmConfig) -> None:
+    """Re-derives the copies of target weights of every MoE layer's draft
+    experts (`SharedRoutingMoE.refresh`)."""
+    for layer in vllm_config.compilation_config.static_forward_context.values():
+        if isinstance(layer, SharedRoutingMoE):
+            layer.refresh()
 
 
 def _draft_moe(
@@ -164,11 +192,15 @@ direct_register_custom_op(
 
 
 def shared_routing_moe(
-    mixer: "NemotronHMoE", routing: SharedRouting, vllm_config: VllmConfig
+    mixer: "NemotronHMoE",
+    routing: SharedRouting,
+    vllm_config: VllmConfig,
+    fused: "FusedMoEDraft | None" = None,
 ) -> SharedRoutingMoE | None:
     """The draft pass's experts of this MoE layer with shared routing, or
     None (with a warning) if the layer cannot run them; the draft pass then
-    routes the layer as the target does."""
+    routes the layer as the target does. With `fused`, the layer runs the
+    fused kernels where they hold it."""
     # The layer makes its kernel's quantization settings before its first
     # pass, which may come after the first draft pass.
     mixer.experts.routed_experts._ensure_moe_quant_config_init()
@@ -186,4 +218,7 @@ def shared_routing_moe(
             f"SoloSpec moe_shared_reserved reserves {routing.max_count} places "
             f"of a set of {top_k} experts."
         )
-    return SharedRoutingMoE(mixer, routing, top_k, slots, vllm_config)
+    kernels = None
+    if fused is not None and slots == top_k:
+        kernels = fused.kernels(mixer, top_k)
+    return SharedRoutingMoE(mixer, routing, top_k, slots, vllm_config, kernels)
