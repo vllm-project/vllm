@@ -2108,6 +2108,31 @@ def test_modelopt_block_quant_loads_expert_blocks_with_aligned_tp_slices(
                 },
             },
         ),
+        (
+            ModelOptMixedPrecisionConfig,
+            {
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    "model.layers.0.mlp.gate_proj": {"quant_algo": "FP8"},
+                    "model.layers.0.mlp.down_proj": {"quant_algo": "FP8_WO"},
+                },
+            },
+        ),
+        (
+            ModelOptMixedPrecisionConfig,
+            {
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    "model.layers.0.mlp.experts.0.gate_proj": {
+                        "quant_algo": "Q8_0",
+                        "group_size": 32,
+                        "block_payload_bytes": 34,
+                        "packing": "ggml",
+                    },
+                    "model.layers.0.mlp.experts.0.down_proj": {"quant_algo": "FP8_WO"},
+                },
+            },
+        ),
     ],
 )
 def test_modelopt_fp8_wo_rejects_moe(config_cls, quantization):

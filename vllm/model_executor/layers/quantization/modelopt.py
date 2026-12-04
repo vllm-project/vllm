@@ -2416,12 +2416,22 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         )
 
     def _routed_expert_algos(self, prefix: str) -> set[str]:
-        """The quant_algo of every quantized_layers entry under a MoE layer."""
+        """The quant_algo of every expert projection of a MoE layer: entries
+        under the prefix, and for "...experts" the "*_proj" entries directly
+        under its parent ("...moe.gate_proj")."""
+        under = tuple(c + "." for c in self._quantized_layer_prefix_candidates(prefix))
+        parent = prefix.removesuffix("experts") if prefix.endswith(".experts") else None
+
+        def is_expert_proj(key: str) -> bool:
+            if key.startswith(under):
+                return True
+            rest = key.removeprefix(parent) if parent else key
+            return rest != key and "." not in rest and rest.endswith("_proj")
+
         return {
             str(info.get("quant_algo")).upper()
-            for candidate in self._quantized_layer_prefix_candidates(prefix)
             for key, info in self.quantized_layers.items()
-            if key.startswith(candidate + ".")
+            if is_expert_proj(key)
         }
 
     @staticmethod
@@ -2459,6 +2469,9 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             return None
 
         quant_algo = self._resolve_quant_algo(prefix)
+        if isinstance(layer, RoutedExperts):
+            # Any FP8_WO expert projection, not only the first resolved one.
+            _reject_fp8_wo_moe({quant_algo} | self._routed_expert_algos(prefix), prefix)
 
         if quant_algo is not None and quant_algo.lower() in B12X_BLOCK_CODECS:
             from .modelopt_block_quant import (
@@ -2506,8 +2519,6 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             group_size = self._int8_pb_wo_experts_group_size(prefix, quant_algo)
             if group_size is not None:
                 return ModelOptInt8PbWoMoEMethod(group_size, layer.moe_config)
-            # Any FP8_WO expert projection, not only the first resolved one.
-            _reject_fp8_wo_moe({quant_algo} | self._routed_expert_algos(prefix), prefix)
             if quant_algo in _BLOCK_FP8_MOE_ALGOS:
                 return Fp8MoEMethod(self.fp8_block_config, layer)
             if quant_algo == "FP8":
