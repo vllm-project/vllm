@@ -7,7 +7,6 @@ import numpy as np
 import torch
 
 from vllm.platforms import current_platform
-from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import is_uva_available
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import DraftTokenIds
@@ -53,118 +52,66 @@ class _PendingCopy:
             self.event = None
 
 
-@triton.jit
-def _write_draft_tokens_uva_kernel(
-    src_ptr,
-    src_stride,
-    dst_ptr,
-    dst_stride,
-    num_cols,
-    BLOCK_COLS: tl.constexpr,
-):
-    row = tl.program_id(0)
-    offs = tl.arange(0, BLOCK_COLS)
-    mask = offs < num_cols
-    vals = tl.load(src_ptr + row * src_stride + offs, mask=mask)
-    tl.store(dst_ptr + row * dst_stride + offs, vals.to(tl.int32), mask=mask)
-
-
+@dataclass(slots=True)
 class _UvaDraftSlot:
-    """One reusable UVA-mapped pinned host buffer slot for draft token writeback."""
-
-    def __init__(
-        self,
-        max_reqs: int,
-        max_cols: int,
-        device: torch.device | None,
-    ):
-        self.max_reqs = max_reqs
-        self.max_cols = max_cols
-        self.buf = UvaBuffer((max_reqs, max_cols), dtype=torch.int32)
-        self.event = torch.Event(blocking=True, device=device)
-        self.copy = _PendingCopy(None)
-        self.live_reqs: set[str] = set()
+    buf: UvaBuffer
+    event: torch.Event
+    copy: _PendingCopy
+    req_ids: tuple[str, ...] = ()
 
 
 class DraftTokensHandler:
-    def __init__(self, device: torch.device | None = None):
+    def __init__(self, device: torch.device | None = None, num_uva_slots: int = 3):
         self.device = device
-        self.copy_stream = new_d2h_stream(device)
         self._use_uva = is_uva_available() and current_platform.is_cuda_alike()
+        self.copy_stream: torch.Stream | None = (
+            None if self._use_uva else new_d2h_stream(device)
+        )
+        self._num_uva_slots = max(2, num_uva_slots)
         self._uva_slots: list[_UvaDraftSlot] = []
-        self._uva_next_idx = 0
-        self._req_to_uva_slot: dict[str, _UvaDraftSlot] = {}
+        self._uva_idx = 0
 
         # Latest drafts per live request: a row view into an async-copied
-        # pinned array with its copy's event (synced in get_draft_tokens), or
+        # pinned array with its copy's event (synced in get_draft_tokens), a
+        # materialized list once consumed or detached from a recycled slot, or
         # just the draft width when the scheduler doesn't need the token ids.
-        self._draft_tokens_by_req: dict[str, tuple[np.ndarray, _PendingCopy] | int] = {}
+        self._draft_tokens_by_req: dict[
+            str, tuple[np.ndarray, _PendingCopy] | list[int] | int
+        ] = {}
         # Requests whose drafts the scheduler will fetch for the latest step's
         # structured-output grammar bitmask; None means all requests.
         self._spec_decode_req_ids: Iterable[str] | None = None
 
-    def _detach_req(self, req_id: str) -> None:
-        slot = self._req_to_uva_slot.pop(req_id, None)
-        if slot is not None:
-            slot.live_reqs.discard(req_id)
+    def _next_uva_slot(self, num_reqs: int, num_cols: int) -> _UvaDraftSlot:
+        cap_reqs = 1 << (num_reqs - 1).bit_length()
+        cap_cols = 1 << (num_cols - 1).bit_length()
+        if not self._uva_slots:
+            self._uva_slots = [
+                _UvaDraftSlot(
+                    buf=UvaBuffer((cap_reqs, cap_cols), dtype=torch.int32),
+                    event=torch.Event(blocking=True, device=self.device),
+                    copy=_PendingCopy(None),
+                )
+                for _ in range(self._num_uva_slots)
+            ]
 
-    def _acquire_uva_slot(self, num_reqs: int, num_cols: int) -> _UvaDraftSlot:
-        num_slots = len(self._uva_slots)
-        # Pass 1: reuse a free slot whose previous GPU write has already retired.
-        for offset in range(num_slots):
-            idx = (self._uva_next_idx + offset) % num_slots
-            slot = self._uva_slots[idx]
-            if (
-                not slot.live_reqs
-                and slot.max_reqs >= num_reqs
-                and slot.max_cols >= num_cols
-                and slot.event.query()
-            ):
-                self._uva_next_idx = (idx + 1) % num_slots
-                return slot
+        slot = self._uva_slots[self._uva_idx]
+        self._uva_idx = (self._uva_idx + 1) % len(self._uva_slots)
+        slot.copy.wait()
+        # Materialize any paused requests (e.g. under PP) still referencing
+        # this slot before overwriting or replacing its host buffer.
+        for rid in slot.req_ids:
+            entry = self._draft_tokens_by_req.get(rid)
+            if isinstance(entry, tuple) and entry[1] is slot.copy:
+                self._draft_tokens_by_req[rid] = entry[0].tolist()
+        slot.req_ids = ()
 
-        # Pass 2: reclaim a completed slot whose remaining live requests were
-        # paused across steps (e.g., under PP) by snapshotting their tiny rows.
-        for offset in range(num_slots):
-            idx = (self._uva_next_idx + offset) % num_slots
-            slot = self._uva_slots[idx]
-            if (
-                slot.max_reqs >= num_reqs
-                and slot.max_cols >= num_cols
-                and slot.event.query()
-            ):
-                for rid in list(slot.live_reqs):
-                    entry = self._draft_tokens_by_req.get(rid)
-                    if isinstance(entry, tuple):
-                        self._draft_tokens_by_req[rid] = (
-                            entry[0].copy(),
-                            _PendingCopy(None),
-                        )
-                    self._req_to_uva_slot.pop(rid, None)
-                slot.live_reqs.clear()
-                self._uva_next_idx = (idx + 1) % num_slots
-                return slot
-
-        # Allow lazy ring growth up to 3 slots so pipelined async decode steps
-        # do not stall waiting on a single slot's in-flight GPU write.
-        if num_slots >= 3:
-            for offset in range(num_slots):
-                idx = (self._uva_next_idx + offset) % num_slots
-                slot = self._uva_slots[idx]
-                if (
-                    not slot.live_reqs
-                    and slot.max_reqs >= num_reqs
-                    and slot.max_cols >= num_cols
-                ):
-                    slot.event.synchronize()
-                    self._uva_next_idx = (idx + 1) % num_slots
-                    return slot
-
-        cap_reqs = max(num_reqs, *(s.max_reqs for s in self._uva_slots), 0)
-        cap_cols = max(num_cols, *(s.max_cols for s in self._uva_slots), 0)
-        slot = _UvaDraftSlot(cap_reqs, cap_cols, self.device)
-        self._uva_slots.append(slot)
-        self._uva_next_idx = 0
+        cur_reqs, cur_cols = slot.buf.cpu.shape
+        if num_reqs > cur_reqs or num_cols > cur_cols:
+            slot.buf = UvaBuffer(
+                (max(cur_reqs, cap_reqs), max(cur_cols, cap_cols)),
+                dtype=torch.int32,
+            )
         return slot
 
     def begin_step(self, scheduler_output: SchedulerOutput) -> None:
@@ -184,49 +131,34 @@ class DraftTokensHandler:
             # the scheduler for this batch. Record draft token widths only.
             num_draft_tokens = draft_tokens.shape[1]
             for req_id in input_batch.req_ids:
-                self._detach_req(req_id)
                 self._draft_tokens_by_req[req_id] = num_draft_tokens
             return
-
-        for req_id in input_batch.req_ids:
-            self._detach_req(req_id)
 
         if self._use_uva and draft_tokens.device.type != "cpu":
             num_reqs, num_cols = draft_tokens.shape
             if num_reqs == 0 or num_cols == 0:
-                empty = np.empty(0, dtype=np.int32)
-                done = _PendingCopy(None)
                 for req_id in input_batch.req_ids:
-                    self._draft_tokens_by_req[req_id] = (empty, done)
+                    self._draft_tokens_by_req[req_id] = []
                 return
 
-            if draft_tokens.stride(1) != 1:
-                draft_tokens = draft_tokens.contiguous()
-            slot = self._acquire_uva_slot(num_reqs, num_cols)
-            uva_dst = slot.buf.uva()
-            _write_draft_tokens_uva_kernel[(num_reqs,)](
-                draft_tokens,
-                draft_tokens.stride(0),
-                uva_dst,
-                uva_dst.stride(0),
-                num_cols,
-                BLOCK_COLS=max(16, triton.next_power_of_2(num_cols)),
-                num_warps=1,
-            )
-            current_stream = torch.accelerator.current_stream(self.device)
-            slot.event.record(current_stream)
+            slot = self._next_uva_slot(num_reqs, num_cols)
+            # Copy directly into the UVA-mapped pinned host buffer on the
+            # current stream, avoiding copy_stream and cross-stream waits.
+            slot.buf.uva()[:num_reqs, :num_cols].copy_(draft_tokens)
+            slot.event.record(torch.accelerator.current_stream(self.device))
             slot.copy = _PendingCopy(slot.event)
+            slot.req_ids = tuple(input_batch.req_ids)
             for req_id, row in zip(
                 input_batch.req_ids, slot.buf.np[:num_reqs, :num_cols]
             ):
                 self._draft_tokens_by_req[req_id] = (row, slot.copy)
-                slot.live_reqs.add(req_id)
-                self._req_to_uva_slot[req_id] = slot
             return
 
         # For spec decoding + structured outputs, we must transfer the
         # draft tokens back to the scheduler for grammar validation.
         # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
+        if self.copy_stream is None:
+            self.copy_stream = new_d2h_stream(self.device)
         copy_event = torch.Event(blocking=True)
         current_stream = torch.accelerator.current_stream(self.device)
         self.copy_stream.wait_stream(current_stream)
@@ -243,7 +175,6 @@ class DraftTokensHandler:
             self._draft_tokens_by_req[req_id] = (row, copy)
 
     def discard(self, req_id: str) -> None:
-        self._detach_req(req_id)
         self._draft_tokens_by_req.pop(req_id, None)
 
     def get_draft_tokens(self) -> DraftTokenIds | None:
@@ -262,11 +193,15 @@ class DraftTokensHandler:
             if isinstance(drafts, int):
                 # Construct placeholders from draft token width.
                 draft_token_ids.append([-1] * drafts)
+            elif isinstance(drafts, list):
+                draft_token_ids.append(drafts)
             else:
                 ids, copy = drafts
                 copy.wait()
-                # Convert numpy view to list.
-                draft_token_ids.append(ids.tolist())
+                # Cache materialized list so this request no longer pins a UVA slot.
+                ids_list = ids.tolist()
+                drafts_by_req[req_id] = ids_list
+                draft_token_ids.append(ids_list)
 
         return DraftTokenIds(out_req_ids, draft_token_ids)
 
