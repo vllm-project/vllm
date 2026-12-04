@@ -95,6 +95,7 @@ impl DelimitedReasoningParserBuilder {
             framed_end,
             start_token_id,
             end_token_id,
+            before_start: self.before_start,
             after_start: self.after_start,
             after_end: self.after_end,
             current_in_reasoning: false,
@@ -129,6 +130,7 @@ pub(crate) struct DelimitedReasoningParser {
     framed_end: Marker,
     start_token_id: u32,
     end_token_id: u32,
+    before_start: &'static str,
     after_start: &'static str,
     after_end: &'static str,
 
@@ -193,20 +195,36 @@ impl DelimitedReasoningParser {
             ]);
         }
 
-        let begin = if self.current_in_reasoning {
-            "".to_string()
-        } else {
-            self.framed_start.as_str().to_string()
-        };
-        let mut reasoning = Format::tag(begin, Format::any_text(), self.end.as_str());
-        if !self.after_end.is_empty() {
-            reasoning = Format::sequence(vec![reasoning, Format::const_string(self.after_end)]);
-        }
+        Format::sequence(vec![self.reasoning_format(), visible.clone()])
+    }
+
+    /// The reasoning block before visible output, matched by marker tokens as
+    /// the parser matches it.
+    ///
+    /// The parser opens reasoning only on the start token and leaves it only on
+    /// the end token, so a delimiter spelled by ordinary tokens never opens or
+    /// closes reasoning. The body excludes the end token, which is therefore
+    /// the only way out of reasoning.
+    fn reasoning_format(&self) -> Format {
+        let mut elements = Vec::new();
         if !self.current_in_reasoning {
-            reasoning = Format::optional(reasoning);
+            if !self.before_start.is_empty() {
+                elements.push(Format::const_string(self.before_start));
+            }
+            elements.push(Format::token(self.start.as_str()));
+        }
+        elements.push(Format::any_tokens_excluding(&[self.end.as_str()]));
+        elements.push(Format::token(self.end.as_str()));
+        if !self.after_end.is_empty() {
+            elements.push(Format::const_string(self.after_end));
         }
 
-        Format::sequence(vec![reasoning, visible.clone()])
+        let reasoning = Format::sequence(elements);
+        if self.current_in_reasoning {
+            reasoning
+        } else {
+            Format::optional(reasoning)
+        }
     }
 
     /// Parse one decoded text delta and return its reasoning/content split.
