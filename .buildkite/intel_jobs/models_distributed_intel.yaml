@@ -36,7 +36,6 @@ steps:
     VLLM_TEST_DEVICE: "xpu"
   source_file_dependencies:
   - vllm/models/common/ops/sequence_parallel.py
-  - vllm/models/common/ops/sequence_parallel_linear.py
   - vllm/models/qwen3_5/__init__.py
   - vllm/models/qwen3_5/xpu/
   - tests/models/qwen3_5/test_sequence_parallel.py

@@ -13,9 +13,9 @@ MODEL_ID = "vllm-project/Qwen3.5-0.8B-text-only"
 
 
 def _count_fused_all_gathers(model):
-    from vllm.models.common.ops import sequence_parallel_linear as sp_linear
+    from vllm.models.qwen3_5.xpu import ag_gemm
 
-    fused = sp_linear.sp_all_gather_matmul
+    fused = ag_gemm.sp_all_gather_matmul
     calls: list[int] = []
 
     def counted(*args, **kwargs):
@@ -23,13 +23,13 @@ def _count_fused_all_gathers(model):
         return fused(*args, **kwargs)
 
     counted.calls = calls  # type: ignore[attr-defined]
-    sp_linear.sp_all_gather_matmul = counted
+    ag_gemm.sp_all_gather_matmul = counted
 
 
 def _fused_all_gather_calls(model):
-    from vllm.models.common.ops import sequence_parallel_linear as sp_linear
+    from vllm.models.qwen3_5.xpu import ag_gemm
 
-    return len(sp_linear.sp_all_gather_matmul.calls)  # type: ignore[attr-defined]
+    return len(ag_gemm.sp_all_gather_matmul.calls)  # type: ignore[attr-defined]
 
 
 @pytest.mark.skipif(

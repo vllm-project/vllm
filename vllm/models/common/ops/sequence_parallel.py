@@ -57,15 +57,10 @@ def _has_fused_all_gather_matmul() -> bool:
     return hasattr(torch.ops.symm_mem, "fused_all_gather_matmul")
 
 
-def can_sp_all_gather_matmul(
-    x: torch.Tensor, weight: torch.Tensor, min_tokens: int | None = None
-) -> bool:
-    """Whether `sp_all_gather_matmul` applies to this shard and weight.
-    `min_tokens` overrides the default minimum tokens per rank."""
-    if min_tokens is None:
-        min_tokens = _FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK
+def can_sp_all_gather_matmul(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Whether `sp_all_gather_matmul` applies to this shard and weight."""
     return (
-        x.shape[0] >= min_tokens
+        x.shape[0] >= _FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK
         and x.dtype == weight.dtype == torch.bfloat16
         and weight.ndim == 2
         and not torch.cuda.is_current_stream_capturing()
