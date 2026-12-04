@@ -3,8 +3,8 @@ set -euo pipefail
 
 # Utility to run Mooncake P/D integration tests sequentially with varying TP
 # configurations.
-SCRIPT="v1/kv_connector/mooncake_integration/run_accuracy_test.sh"
-IMPORT_CANARY="v1/kv_connector/mooncake_integration/test_mooncake_imports.py"
+SCRIPT="tests/v1/kv_connector/mooncake_integration/run_accuracy_test.sh"
+IMPORT_CANARY="tests/v1/kv_connector/mooncake_integration/test_mooncake_imports.py"
 
 echo "=== Running Mooncake import canary ==="
 python3 -m pytest -s -x "${IMPORT_CANARY}"
@@ -13,6 +13,7 @@ python3 -m pytest -s -x "${IMPORT_CANARY}"
 tp_configs=(
   "GPU_MEMORY_UTILIZATION=0.6 PREFILLER_TP_SIZE=1 DECODER_TP_SIZE=1"
   "GPU_MEMORY_UTILIZATION=0.6 PREFILLER_TP_SIZE=2 DECODER_TP_SIZE=2"
+  "GPU_MEMORY_UTILIZATION=0.6 PREFILLER_TP_SIZE=1 DECODER_TP_SIZE=1 SLEEP_WAKE=1"
 )
 
 configs=("${tp_configs[@]}")

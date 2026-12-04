@@ -5,17 +5,19 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 asynk-strim-attr.workspace = true
+chrono.workspace = true
 easy-ext.workspace = true
 futures.workspace = true
 half.workspace = true
+image.workspace = true
+indexmap.workspace = true
 itertools.workspace = true
 llm-multimodal.workspace = true
+memchr.workspace = true
 minijinja.workspace = true
 minijinja-contrib.workspace = true
 ndarray.workspace = true
-openai-harmony.workspace = true
 reqwest-0-13.workspace = true
 serde.workspace = true
 serde-json-fmt.workspace = true
@@ -31,8 +33,11 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 trait-set.workspace = true
 uuid.workspace = true
+vllm-build-info.workspace = true
 vllm-engine-core-client.workspace = true
 vllm-llm.workspace = true
+vllm-metrics.workspace = true
+vllm-mm-cache.workspace = true
 vllm-parser.workspace = true
 vllm-text.workspace = true
 vllm-tokenizer.workspace = true
@@ -46,11 +51,13 @@ clap.workspace = true
 expect-test.workspace = true
 paste.workspace = true
 rmp-serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 serial_test.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 vllm-engine-core-client = { workspace = true, features = ["test-util"] }
+vllm-parser = { workspace = true, features = ["test-util"] }
 vllm-tokenizer = { workspace = true, features = ["test-utils"] }
 zeromq.workspace = true
 
