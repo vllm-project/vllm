@@ -15,7 +15,7 @@ from tests.kernels.quant_utils import (
 )
 from tests.kernels.utils import fp8_ulp_distance
 from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.kernels.linear.scaled_mm.b12x import (
     B12xFp8BlockScaledMMKernel,
     _run_b12x_fp8_block_scaled_mm,
@@ -624,3 +624,20 @@ def test_trtllm_fp8_block_dynamic_can_implement(N, K, out_dtype, ok):
     )
     can, reason = FlashInferTrtllmFp8BlockScaledDynamicKernel.can_implement(config)
     assert can == ok, reason
+
+
+def test_trtllm_fp8_block_dynamic_input_quant_key():
+    """The dynamic kernel accepts the same producer-quantized activations as
+    the CUTLASS kernel, so the act-quant fusions keep working when it is
+    selected."""
+    config = FP8ScaledMMLinearLayerConfig(
+        weight_quant_key=kFp8Static128BlockSym,
+        activation_quant_key=kFp8Dynamic128Sym,
+        input_dtype=torch.bfloat16,
+        out_dtype=torch.bfloat16,
+        weight_shape=(2048, 2048),
+    )
+    with set_current_vllm_config(VllmConfig()):
+        kernel = FlashInferTrtllmFp8BlockScaledDynamicKernel(config)
+    assert kernel.input_quant_key() == kFp8Dynamic128Sym
+    assert kernel.input_quant_key() == kernel.fallback.input_quant_key()

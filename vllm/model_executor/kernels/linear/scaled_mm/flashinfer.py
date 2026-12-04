@@ -15,6 +15,7 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     QuantKey,
+    kFp8Dynamic128Sym,
     kFp8StaticTensorSym,
 )
 from vllm.platforms import current_platform
@@ -443,6 +444,15 @@ class FlashInferTrtllmFp8BlockScaledDynamicKernel(Fp8BlockScaledDynamicMMLinearK
         self.fallback: CutlassFp8BlockScaledMMKernel
         # Both branches take column-major group-128 activation scales.
         self.quant_fp8 = self.fallback.quant_fp8
+
+    def input_quant_key(self) -> QuantKey | None:
+        """Same rule as `CutlassFp8BlockScaledMMKernel.input_quant_key`: both
+        branches accept producer-quantized dynamic group-128 activations with
+        column-major `(M, K // 128)` scales when no token padding is needed."""
+        key = self.config.activation_quant_key
+        if key == kFp8Dynamic128Sym and self.get_output_padding() is None:
+            return key
+        return None
 
     def apply_block_scaled_mm(
         self,
