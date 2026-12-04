@@ -1139,6 +1139,10 @@ def test_multi_connector_overrides_all_base_methods():
         "role",
         "has_connector_metadata",
         "get_kv_connector_kv_cache_events",
+        # MultiConnector does not support process checkpoints yet.
+        "supports_checkpoint",
+        "checkpoint_prepare",
+        "checkpoint_restore",
     }
 
     base_members = {
