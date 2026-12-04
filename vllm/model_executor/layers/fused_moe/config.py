@@ -1073,6 +1073,7 @@ class FusedMoEQuantConfig:
         - w2_bias: Optional biases for w1 (GPT OSS Triton).
         - w1_zp: Optional w1 zero points for int4/int8 quantization.
         - w2_zp: Optional w2 zero points for int4/int8 quantization.
+        - weight_dtype: Optional weight dtype or prepacked checkpoint codec.
         - is_scale_swizzled: Whether the activation scale-factor layout is
           swizzled. Pass through to the underlying quantization kernel for
           dtypes that distinguish layouts (nvfp4, mxfp8). Defaults to True.
@@ -1092,14 +1093,17 @@ class FusedMoEQuantConfig:
             "mxfp6_e2m3",
             "mxfp8",
         }
-        assert not isinstance(weight_dtype, str) or weight_dtype in {
+        if isinstance(weight_dtype, str) and weight_dtype not in {
             "nvfp4",
             "mxfp4",
             "mxfp6_e3m2",
             "mxfp6_e2m3",
             "int4",
             "mxfp8",
-        }
+        }:
+            from vllm.utils.b12x import B12X_BLOCK_CODECS
+
+            assert weight_dtype in B12X_BLOCK_CODECS
 
         if weight_dtype is None:
             weight_dtype = quant_dtype
@@ -1308,13 +1312,20 @@ def mxfp4_w4a8_moe_quant_config(
     w2_bias: torch.Tensor | None = None,
     block_shape: list[int] | None = None,
     gemm1_clamp_limit: float | None = None,
+    *,
+    activation_dtype: torch.dtype | str = "fp8",
+    gemm1_alpha: float | None = None,
+    gemm1_beta: float | None = None,
 ) -> FusedMoEQuantConfig:
     """Construct a quant config for fp8 activations and mxfp4 weights."""
+    activation_shape = GroupShape(*block_shape) if block_shape is not None else None
     return FusedMoEQuantConfig(
-        _a1=FusedMoEQuantDesc("fp8", None, a1_scale, None, None, None),
-        _a2=FusedMoEQuantDesc("fp8", None, a2_scale, None, None, None),
+        _a1=FusedMoEQuantDesc(activation_dtype, activation_shape, a1_scale),
+        _a2=FusedMoEQuantDesc(activation_dtype, activation_shape, a2_scale),
         _w1=FusedMoEQuantDesc("mxfp4", None, w1_scale, None, None, w1_bias),
         _w2=FusedMoEQuantDesc("mxfp4", None, w2_scale, None, None, w2_bias),
+        gemm1_alpha=gemm1_alpha,
+        gemm1_beta=gemm1_beta,
         gemm1_clamp_limit=gemm1_clamp_limit,
     )
 

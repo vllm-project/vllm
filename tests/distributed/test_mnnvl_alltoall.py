@@ -1103,10 +1103,7 @@ def _two_sided_data_worker(rank, world_size, *, empty_rank):
     )
     from vllm.distributed.parallel_state import get_dp_group
     from vllm.forward_context import get_forward_context
-    from vllm.model_executor.layers.fused_moe.config import (
-        FusedMoEQuantConfig,
-        FusedMoEQuantDesc,
-    )
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
     from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_nvlink_two_sided import (  # noqa: E501
         flashinfer_alltoall_combine,
         flashinfer_alltoall_dispatch,
@@ -1160,13 +1157,7 @@ def _two_sided_data_worker(rank, world_size, *, empty_rank):
     )
 
     # Unquantized config: quant_dtype=None means moe_kernel_quantize_input is a no-op
-    no_quant = FusedMoEQuantDesc()
-    quant_config = FusedMoEQuantConfig(
-        _a1=no_quant,
-        _a2=no_quant,
-        _w1=no_quant,
-        _w2=no_quant,
-    )
+    quant_config = FusedMoEQuantConfig.make()
     assert quant_config.quant_dtype is None  # sanity: no quantization
 
     with _make_forward_context(

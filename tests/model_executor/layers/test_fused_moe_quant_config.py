@@ -10,7 +10,6 @@ import torch
 from tests.kernels.moe.utils import make_dummy_moe_config
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
-    FusedMoEQuantDesc,
     FusedMoEQuantSchema,
     FusedMoEStaticQuantDesc,
     biased_moe_quant_config,
@@ -35,6 +34,9 @@ from vllm.model_executor.layers.fused_moe.experts.int4_emulation_moe import (
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
     make_mxfp4_moe_quant_config,
+)
+from vllm.model_executor.layers.fused_moe.oracle.w4a8_int8 import (
+    make_w4a8_int8_moe_quant_config,
 )
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_Scheme
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -317,6 +319,9 @@ def test_deepgemm_mxfp4_config_uses_native_fp8_activations() -> None:
     assert config.quant_dtype == current_platform.fp8_dtype()
     assert config.use_fp8_w8a8
     assert not config.use_mxfp4_w4a8
+    assert config.block_shape == [128, 128]
+    assert config.quant_schema.w1.legacy_group_shape is None
+    assert config.quant_schema.w2.legacy_group_shape is None
 
 
 def test_int4_emulation_uses_bf16_tuning_config() -> None:
@@ -375,32 +380,23 @@ def test_common_role_keys_require_uniform_roles() -> None:
         _ = mismatched.activation_key
 
 
-def test_opaque_legacy_weight_dtype_is_not_dropped() -> None:
-    config = FusedMoEQuantConfig(
-        _a1=FusedMoEQuantDesc(),
-        _a2=FusedMoEQuantDesc(),
-        _w1=FusedMoEQuantDesc(dtype="iq2_xs"),
-        _w2=FusedMoEQuantDesc(dtype="iq2_xs"),
-    )
+@pytest.mark.parametrize("codec", ["iq2_xs", "iq2_xxs", "q8_0"])
+def test_opaque_legacy_weight_dtype_is_not_dropped(codec: str) -> None:
+    config = FusedMoEQuantConfig.make(weight_dtype=codec)
 
     assert config.quant_schema.weight_key is None
-    assert config.weight_quant_dtype == "iq2_xs"
+    assert config.weight_quant_dtype == codec
 
 
-def test_prepacked_weight_shape_remains_static_metadata() -> None:
-    group_shape = GroupShape(1, 128)
-    config = FusedMoEQuantConfig(
-        _a1=FusedMoEQuantDesc(shape=group_shape),
-        _a2=FusedMoEQuantDesc(shape=group_shape),
-        _w1=FusedMoEQuantDesc(shape=group_shape),
-        _w2=FusedMoEQuantDesc(shape=group_shape),
-    )
+@pytest.mark.parametrize("group_shape", [GroupShape.PER_CHANNEL, GroupShape(1, 128)])
+def test_prepacked_weight_shape_is_static_metadata(group_shape: GroupShape) -> None:
+    config = make_w4a8_int8_moe_quant_config(block_shape=group_shape)
 
     assert config.quant_schema.a1.key is None
     assert config.quant_schema.w1.key is None
     assert config.quant_schema.a1.group_shape == group_shape
     assert config.quant_schema.w1.group_shape == group_shape
-    assert config.block_shape == [1, 128]
+    assert config.block_shape == list(group_shape)
     assert config.is_quantized is False
 
 
