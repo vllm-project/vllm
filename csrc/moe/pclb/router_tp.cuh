@@ -1,22 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-//
 // PCLB (Predict-and-Correct MoE expert load balancing): device code of the
-// tensor-parallel router and the home route.
-//
-// - pclb_route_tp_kernel<kR, kE, kK, IndexT>, block = kBlock, at most
-//   kTpRouteMaxGrid CTAs, each owning a chunk_elems slice of the flattened
-//   topk ids. Pass 1 counts the layer's ids; the last CTA to arrive adds the
-//   counts to cnt_out at the home slots, water-fills the replicas' (tile)
-//   loads in warp 0 and publishes the replica table under a release flag
-//   tagged with sync_gen. Pass 2 rewrites the ids in place into physical
-//   slots: an id goes to its replica iff its Weyl hash is below the replica's
-//   threshold, otherwise to its home slot.
-// - pclb_route_home_kernel<kE, IndexT>: rewrites the ids in place through a
-//   kE-entry table of home slots; graph-safe.
-// - pclb_route_tp_decode_kernel<kR, kE, kK, IndexT>, one CTA: tensor-parallel
-//   decode router that moves whole experts to their resident replicas;
-//   graph-safe.
 
 #pragma once
 
@@ -47,7 +31,6 @@ struct TpRouteParams {
   void* __restrict__ ids;  // [n_ids] int32_t or int64_t, rewritten in place
   const int32_t* __restrict__ local_cur_all;  // [kNRep] replica residents of
                                               // all ranks (this layer's
-                                              // cur_all row)
   int32_t* __restrict__ replica_table;  // [kNRep] (threshold << 10) | slot per
                                         // replica slot; 0 = no move
   int32_t* __restrict__ hist_scratch;   // [kE] zero on entry; reset by the last
@@ -97,11 +80,6 @@ __device__ __forceinline__ int32_t atom_add_acq_rel_gpu_s32(int32_t* ptr,
 }
 
 // Routes one layer for tensor-parallel EP. Pass 1 counts the layer's ids; the
-// last CTA water-fills the replica loads in warp 0 and publishes the replica
-// table; pass 2 sends an id to its replica iff its Weyl hash
-// ((pos * 0x9E3779B1 + e * 0x85EBCA6B) >> 15) is below the replica's
-// threshold, else to its home slot. At most kTpRouteMaxGrid CTAs run, one
-// per SM, so the launch bounds ask for no more occupancy than that.
 template <int kR, int kE, int kK, typename IndexT>
 __global__ void __launch_bounds__(kBlock, 1)
     pclb_route_tp_kernel(const TpRouteParams __grid_constant__ p) {
@@ -137,7 +115,7 @@ __global__ void __launch_bounds__(kBlock, 1)
   const int64_t hi_raw = lo + p.chunk_elems;
   const int64_t hi = hi_raw < p.n_ids ? hi_raw : p.n_ids;
 
-  auto to_home_pid = [](int32_t raw) __attribute__((always_inline)) -> int32_t {
+  auto to_home_pid = [](int32_t raw) __attribute__((always_inline))->int32_t {
     const uint32_t eu = static_cast<uint32_t>(raw);
     if (eu >= static_cast<uint32_t>(kE)) return raw;
     return static_cast<int32_t>((eu / static_cast<uint32_t>(kEH)) *
@@ -230,7 +208,6 @@ __global__ void __launch_bounds__(kBlock, 1)
   }
 
   // Pass 1: count the ids, keeping up to 3 int4 (int32) or 4 longlong2 (int64)
-  // vectors per thread in registers.
   int4 r4_0{0, 0, 0, 0}, r4_1{0, 0, 0, 0}, r4_2{0, 0, 0, 0};
   longlong2 r8_0{0, 0}, r8_1{0, 0}, r8_2{0, 0}, r8_3{0, 0};
   bool reg_cached = false;
@@ -445,7 +422,6 @@ __global__ void __launch_bounds__(kBlock, 1)
         const int max_it = p.iters < 8 ? p.iters : 8;
         if (can_pack) {
           // Packed water-fill: (home:4, dest:4, g:12, x:12) per lane in one
-          // uint32.
           uint32_t my_pack = (my_ok && my_g > 0)
                                  ? (static_cast<uint32_t>(my_hi & 15) |
                                     (static_cast<uint32_t>(my_di & 15) << 4) |
@@ -640,8 +616,8 @@ __global__ void __launch_bounds__(kBlock, 1)
   }
   __syncthreads();
 
-  auto map_weyl = [&](int32_t raw, uint32_t pos)
-                      __attribute__((always_inline)) -> int32_t {
+  auto map_weyl = [&](int32_t raw, uint32_t pos) __attribute__((always_inline))
+                      ->int32_t {
     const uint32_t eu = static_cast<uint32_t>(raw);
     if (eu >= static_cast<uint32_t>(kE)) return raw;
     const uint32_t sp = static_cast<uint32_t>(sH2[1][eu]);
@@ -729,7 +705,6 @@ __global__ void __launch_bounds__(kBlock, 1)
 }
 
 // Rewrites ids in place through phys_map, a kE-entry table of home slots;
-// graph-safe.
 template <int kE, typename IndexT>
 __global__ void __launch_bounds__(kBlock)
     pclb_route_home_kernel(void* __restrict__ ids_void,
@@ -742,7 +717,7 @@ __global__ void __launch_bounds__(kBlock)
   }
   __syncthreads();
 
-  auto map_id = [&](int32_t raw) __attribute__((always_inline)) -> int32_t {
+  auto map_id = [&](int32_t raw) __attribute__((always_inline))->int32_t {
     const uint32_t eu = static_cast<uint32_t>(raw);
     return (eu < static_cast<uint32_t>(kE)) ? sMap[eu] : raw;
   };
@@ -791,151 +766,6 @@ __global__ void __launch_bounds__(kBlock)
       for (int64_t i = gtid; i < n_ids; i += gstride) {
         ids[i] = static_cast<int64_t>(map_id(static_cast<int32_t>(ids[i])));
       }
-    }
-  }
-}
-
-// Single-CTA, graph-safe decode router for tensor-parallel EP. Every rank sees
-// the same batch, so each one counts it, moves whole experts to their resident
-// replicas while that relieves the more loaded of the two ranks (an active
-// expert costs its tokens plus active_weight), and remaps the ids, with no
-// cross-rank traffic. Also adds the counts to cnt_row at the home slots.
-template <int kR, int kE, int kK, typename IndexT>
-__global__ void __launch_bounds__(kBlock)
-    pclb_route_tp_decode_kernel(void* __restrict__ ids_void,
-                                const int32_t* __restrict__ cur_all_row,
-                                int32_t* __restrict__ cnt_row, int64_t n_ids,
-                                int32_t active_weight) {
-  constexpr int kEH = kE / kR;
-  constexpr int kLP = kEH + kK;
-  constexpr int kNRep = kR * kK;
-  __shared__ int32_t sH[kE];
-  __shared__ int32_t sMap[kE];
-  __shared__ int32_t sCur[kNRep];
-  __shared__ int64_t sLoad[kR];
-  __shared__ int32_t sEdgeE[kNRep];
-  __shared__ int32_t sEdgeHi[kNRep];
-  __shared__ int32_t sEdgeDi[kNRep];
-  __shared__ int32_t sEdgeAlt[kNRep];
-  __shared__ int64_t sEdgeC[kNRep];
-
-  const int tid = static_cast<int>(threadIdx.x);
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-
-  for (int e = tid; e < kE; e += kBlock) {
-    sH[e] = 0;
-    sMap[e] = (e / kEH) * kLP + (e % kEH);
-  }
-  if (tid < kNRep) {
-    sCur[tid] = __ldg(cur_all_row + tid);
-  }
-  __syncthreads();
-
-  auto* ids = static_cast<IndexT*>(ids_void);
-  for (int64_t i = tid; i < n_ids; i += kBlock) {
-    const int32_t raw = static_cast<int32_t>(ids[i]);
-    const uint32_t eu = static_cast<uint32_t>(raw);
-    if (eu < static_cast<uint32_t>(kE)) {
-      atomicAdd(&sH[eu], 1);
-    }
-  }
-  __syncthreads();
-
-  for (int e = tid; e < kE; e += kBlock) {
-    const int32_t c = sH[e];
-    if (c != 0) {
-      const int hs = (e / kEH) * kLP + (e % kEH);
-      atomicAdd(cnt_row + hs, c);
-    }
-  }
-
-  const int64_t w_act =
-      static_cast<int64_t>(active_weight > 0 ? active_weight : 0);
-  if (warp < kR) {
-    const int base = warp * kEH;
-    int64_t part = 0;
-#pragma unroll
-    for (int o = lane; o < kEH; o += 32) {
-      const int32_t h = sH[base + o];
-      if (h > 0) part += static_cast<int64_t>(h) + w_act;
-    }
-    const int64_t rsum = wsum_i64(part);
-    if (lane == 0) sLoad[warp] = rsum;
-  }
-  __syncthreads();
-
-  if (tid == 0) {
-    int nv = 0;
-    for (int q = 0; q < kNRep; ++q) {
-      const int32_t e = sCur[q];
-      const int di = q / kK;
-      if (e < 0 || e >= kE) continue;
-      const int hi = e / kEH;
-      if (hi == di) continue;
-      const int32_t h = sH[e];
-      if (h <= 0) continue;
-      bool dup = false;
-      for (int j = 0; j < nv; ++j) {
-        if (sEdgeE[j] == e) {
-          dup = true;
-          break;
-        }
-      }
-      if (dup) continue;
-      sEdgeE[nv] = e;
-      sEdgeHi[nv] = hi;
-      sEdgeDi[nv] = di;
-      sEdgeAlt[nv] = di * kLP + kEH + (q % kK);
-      sEdgeC[nv] = static_cast<int64_t>(h) + w_act;
-      ++nv;
-    }
-    uint32_t mv_mask = 0u;
-    const int max_it = nv < 16 ? nv : 16;
-    for (int it = 0; it < max_it; ++it) {
-      int best_i = -1;
-      int64_t best_gain = 0;
-      for (int i = 0; i < nv; ++i) {
-        const int64_t ce = sEdgeC[i];
-        const bool is_mv = ((mv_mask >> i) & 1u) != 0u;
-        const int src = is_mv ? sEdgeDi[i] : sEdgeHi[i];
-        const int dst = is_mv ? sEdgeHi[i] : sEdgeDi[i];
-        const int64_t diff = sLoad[src] - sLoad[dst];
-        if (diff > ce) {
-          const int64_t rem = diff - ce;
-          const int64_t gain = ce < rem ? ce : rem;
-          if (gain > best_gain) {
-            best_gain = gain;
-            best_i = i;
-          }
-        }
-      }
-      if (best_i < 0) break;
-      const int64_t ce = sEdgeC[best_i];
-      const bool is_mv = ((mv_mask >> best_i) & 1u) != 0u;
-      if (!is_mv) {
-        sLoad[sEdgeHi[best_i]] -= ce;
-        sLoad[sEdgeDi[best_i]] += ce;
-        mv_mask |= (1u << best_i);
-      } else {
-        sLoad[sEdgeDi[best_i]] -= ce;
-        sLoad[sEdgeHi[best_i]] += ce;
-        mv_mask &= ~(1u << best_i);
-      }
-    }
-    for (int i = 0; i < nv; ++i) {
-      if ((mv_mask >> i) & 1u) {
-        sMap[sEdgeE[i]] = sEdgeAlt[i];
-      }
-    }
-  }
-  __syncthreads();
-
-  for (int64_t i = tid; i < n_ids; i += kBlock) {
-    const int32_t raw = static_cast<int32_t>(ids[i]);
-    const uint32_t eu = static_cast<uint32_t>(raw);
-    if (eu < static_cast<uint32_t>(kE)) {
-      ids[i] = static_cast<IndexT>(sMap[eu]);
     }
   }
 }

@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-//
 // PCLB (Predict-and-Correct MoE expert load balancing): constants and device
-// helpers used by more than one of planner.cuh, router_tp.cuh and
-// router_dp.cuh, and the host helpers of their ops. A helper that only one
-// of them uses stays in that header.
 
 #pragma once
 
@@ -101,8 +97,6 @@ __device__ __forceinline__ int32_t floor_to_tile(int32_t a, int32_t block_m) {
 namespace device {
 
 // Waits until the preceding grid on the stream has completed and its memory
-// operations are visible. It acts per thread: every thread that reads that
-// grid's output must call it before the first such load.
 template <bool kUsePDL>
 __forceinline__ __device__ void PDLWaitPrimary() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -113,9 +107,6 @@ __forceinline__ __device__ void PDLWaitPrimary() {
 }
 
 // Lets the next grid on the stream launch before this one exits. It carries no
-// memory ordering: the next grid's PDLWaitPrimary waits for this whole grid,
-// stores after the trigger included. The "memory" clobber only keeps the
-// compiler from moving memory operations across the trigger.
 template <bool kUsePDL>
 __forceinline__ __device__ void PDLTriggerSecondary() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -132,7 +123,6 @@ namespace host {
 using ScalarType = torch::headeronly::ScalarType;
 
 // Whether the planner and the data-parallel router are built for ep_size ranks
-// and num_experts routed experts. Keep in sync with dispatch_topology.
 inline bool is_supported_topology(int64_t ep_size, int64_t num_experts) {
   return ep_size == 8 && (num_experts == 256 || num_experts == 384);
 }
@@ -143,7 +133,6 @@ inline bool is_supported_slots_per_rank(int64_t slots_per_rank) {
 }
 
 // Calls fn.template operator()<kR, kE>() with kR = ep_size and
-// kE = num_experts.
 template <class Fn>
 void dispatch_topology(int64_t ep_size, int64_t num_experts, const char* op,
                        Fn&& fn) {
@@ -158,7 +147,6 @@ void dispatch_topology(int64_t ep_size, int64_t num_experts, const char* op,
 }
 
 // Calls fn.template operator()<kR, kE, kK>() with kR = ep_size,
-// kE = num_experts and kK = slots_per_rank (1 or 2).
 template <class Fn>
 void dispatch_topology_k(int64_t ep_size, int64_t num_experts,
                          int64_t slots_per_rank, const char* op, Fn&& fn) {
@@ -177,14 +165,11 @@ void dispatch_topology_k(int64_t ep_size, int64_t num_experts,
 }
 
 // int32 words of the router workspace: split_exact [E], whose first K * R
-// words also hold the TP router's replica table, hist_scratch [E], the barrier
-// [4], blk_hist [32 * E] and blk_quota [32 * K * R], sized for K = 2.
 inline int64_t router_workspace_numel(int64_t num_experts, int64_t ep_size) {
   return 34 * num_experts + 4 + 64 * ep_size;
 }
 
 // Checks that topk_ids is a contiguous int32 or int64 [num_tokens, top_k]
-// CUDA tensor and returns its device index.
 inline int32_t check_topk_ids(const torch::stable::Tensor& topk_ids,
                               const char* op) {
   const ScalarType dtype = topk_ids.scalar_type();
@@ -207,7 +192,6 @@ inline void check_buffer(const torch::stable::Tensor& t, const char* name,
 }
 
 // Checks that t is a contiguous dtype tensor of the given shape on
-// cuda:device.
 inline void check_tensor(const torch::stable::Tensor& t, const char* name,
                          ScalarType dtype, std::initializer_list<int64_t> shape,
                          int32_t device) {
@@ -228,8 +212,6 @@ inline void check_tensor(const torch::stable::Tensor& t, const char* name,
 }
 
 // Raises if stream is being captured. The balancing ops take per-launch host
-// values (a barrier generation or step epochs) that a replayed graph would
-// repeat.
 inline void check_not_capturing(cudaStream_t stream, const char* op) {
   cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
   const cudaError_t err = cudaStreamIsCapturing(stream, &status);
@@ -239,8 +221,6 @@ inline void check_not_capturing(cudaStream_t stream, const char* op) {
 }
 
 // Launches kernel on stream. With pdl, the launch may start before the
-// preceding kernel on the stream completes; kernels launched this way call
-// device::PDLWaitPrimary before reading memory that kernel writes.
 template <class Kernel, class... Args>
 void launch(Kernel kernel, dim3 grid, dim3 block, cudaStream_t stream, bool pdl,
             Args... args) {

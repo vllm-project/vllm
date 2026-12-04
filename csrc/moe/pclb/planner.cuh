@@ -1,22 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-//
 // PCLB (Predict-and-Correct MoE expert load balancing): device code of the
-// end-of-step replica planner and the replica weight pull.
-//
-// - pclb_plan_replicas_kernel<kR, kE, kK>, grid = balanced layers,
-//   block = kBlock: one CTA per layer. Reads and zeroes the layer's counts,
-//   updates its forecast, makes at most max_swaps replica swaps that relieve
-//   the most loaded rank and commits cur_all, own_cur, the plan and
-//   (optionally) this rank's directory entries.
-// - pclb_pull_replica_weights_kernel<kR, kK>, block = kBlock: copies the
-//   weights of the replicas the plan marks need_copy from the owners' home rows
-//   (peer addresses in mirror_ptrs) into this rank's replica slots (dst_ptrs).
-//
-// kR is the EP size, kE the number of routed experts and kK the number of
-// replica slots per rank (1 or 2).
-//
-// Some runtime branches are not taken by the supported configurations.
 
 #pragma once
 
@@ -32,35 +16,25 @@ constexpr int kPullMaxTasks = 256;
 
 struct PlanParams {
   int32_t* __restrict__ cnt;  // [NL, kP] counts per home slot; read and zeroed
-  int32_t* __restrict__ split;    // [NL, kP] split rows; written unless
-                                  // skip_split
-  float* __restrict__ ema;        // [NL, kE] forecast
+  float* __restrict__ ema;    // [NL, kE] forecast
   int32_t* __restrict__ own_cur;  // [NL, kK] this rank's replica residents
   int32_t* __restrict__ cur_all;  // [NL, kNRep] replica residents of all ranks
-  int32_t* __restrict__ plan;     // [NL, 8] want, need_copy, owner, row per
-                                  // replica slot
-  int32_t* __restrict__ scratch;  // [NL] zeroed per planned layer; not read
+  int32_t* __restrict__ plan;  // [NL, 8] want, need_copy, owner, row per slot
+  int32_t* __restrict__ scratch;  // [NL] zeroed per planned layer
   int32_t* __restrict__ stats;    // [8] counters indexed by kSt*
-  int64_t* __restrict__ own_dir;  // optional [2, NL, kK] this rank's directory
-                                  // on its board
+  int64_t* __restrict__ own_dir;  // optional [2, NL, kK] directory on board
   int32_t me;
-  int32_t layer;
   int32_t num_layers;
-  int32_t next_dir_epoch;  // epoch stamped on this rank's directory entries
-  int32_t allow_copy;  // 1 = may swap replicas, 0 = only rewrite the split row
-  int32_t mtile_mode;  // bit 0 loads in block_m tiles, bit 1 skip the split
-                       // row, bit 2 whole-expert model, bits 8-15
-                       // margin_tiles, bits 16-22 min_tiles
+  int32_t next_dir_epoch;
+  int32_t mtile_mode;  // bit 0: block_m tiles, bit 2: whole-expert model
   int32_t block_m;
-  int32_t min_quota;  // smallest move, in forecast tokens
+  int32_t min_quota;
   int32_t iters;
   int32_t max_swaps;
   int32_t max_fanout;
-  int32_t swap_cost;  // swap cost at cosine similarity 1, in forecast tokens
-  int32_t swap_cost_floor;      // lower bound of the swap cost
-  int32_t decode_window_steps;  // decode steps per re-plan (decode planner)
+  int32_t swap_cost;
+  int32_t swap_cost_floor;
   float ema_decay;
-  float decode_active_weight;  // token cost per active expert, 0 = off
 };
 
 struct PullParams {
@@ -104,7 +78,6 @@ __device__ __forceinline__ int64_t tiled_load(int64_t a, int32_t bm,
 }
 
 // Peak rank load of the residents in slots when replicas take fractional
-// shares (water-fill).
 template <int kR, int kE, int kK>
 __device__ __forceinline__ int64_t water_fill_max_load(
     const int32_t* __restrict__ sG, const int64_t* __restrict__ sHL,
@@ -162,7 +135,7 @@ __device__ __forceinline__ int64_t water_fill_max_load(
       }
     } else {
       const int64_t fl = static_cast<int64_t>(min_tiles) * bm;
-      auto rf_t = [&](int64_t v) __attribute__((always_inline)) -> int64_t {
+      auto rf_t = [&](int64_t v) __attribute__((always_inline))->int64_t {
         return (v <= 0) ? 0 : (v < fl ? fl : v);
       };
       for (int it = 0; it < max_it; ++it) {
@@ -224,7 +197,6 @@ __device__ __forceinline__ int64_t water_fill_max_load(
 }
 
 // Peak rank load of the residents in slots when replicas take whole experts
-// (greedy); also returns the moved mask and the number of replicated experts.
 template <int kR, int kE, int kK>
 __device__ __forceinline__ int64_t whole_expert_max_load(
     const int32_t* __restrict__ sG, const int64_t* __restrict__ sHL,
@@ -305,8 +277,6 @@ __device__ __forceinline__ int64_t whole_expert_max_load(
 }
 
 // Plans the replica slots of one layer per CTA: updates the layer's forecast,
-// then relieves the most loaded rank with at most max_swaps swaps and keeps the
-// prefix of swaps with the largest gain net of the swap cost.
 template <int kR, int kE, int kK>
 __global__ void __launch_bounds__(kBlock, 1)
     pclb_plan_replicas_kernel(const PlanParams __grid_constant__ p) {
@@ -314,14 +284,11 @@ __global__ void __launch_bounds__(kBlock, 1)
   constexpr int kLP = kEH + kK;
   constexpr int kP = kR * kLP;
   constexpr int kNRep = kR * kK;
-  constexpr int kAltBits = 10;
-  constexpr int kThrOne = 1 << 17;
 
   const int32_t layer = static_cast<int32_t>(blockIdx.x);
   if (layer >= p.num_layers) return;
 
   int32_t* const cnt_row = p.cnt + static_cast<int64_t>(layer) * kP;
-  int32_t* const split_row = p.split + static_cast<int64_t>(layer) * kP;
   float* const ema = p.ema + static_cast<int64_t>(layer) * kE;
 
   __shared__ int32_t sCurH[kE];
@@ -343,7 +310,6 @@ __global__ void __launch_bounds__(kBlock, 1)
   __shared__ int64_t sWF_GE[kNRep];
   __shared__ int64_t sWF_X[kNRep];
   __shared__ uint8_t sWF_OK[kNRep];
-  __shared__ int32_t sWF_NV;
   __shared__ int32_t sSlotFlow[kNRep];
   __shared__ int32_t sMoveQ[kNRep];
   __shared__ int32_t sMoveE[kNRep];
@@ -372,15 +338,10 @@ __global__ void __launch_bounds__(kBlock, 1)
 
   // 2. Cosine-gated forecast update, rescaled to this step's token count -> sG.
   const bool mtile = ((p.mtile_mode & 1) != 0) && (p.block_m > 1);
-  const bool skip_split = (p.mtile_mode & 2) != 0;
   const bool whole_expert = (p.mtile_mode & 4) != 0;
   const int32_t bm = p.block_m > 1 ? p.block_m : 1;
-  const int32_t margin_tiles = (p.mtile_mode >> 8) & 0xFF;
-  const int32_t min_tiles = mtile ? ((p.mtile_mode >> 16) & 0x7F) : 0;
-  const int64_t whole_margin =
-      (margin_tiles == 255)
-          ? (1LL << 40)
-          : static_cast<int64_t>(margin_tiles > 0 ? margin_tiles : 1) * bm;
+  const int32_t min_tiles = 0;
+  const int64_t whole_margin = static_cast<int64_t>(bm);
 
   {
     float p_dot = 0.0f, p_n1 = 0.0f, p_n2 = 0.0f, p_sc = 0.0f, p_se = 0.0f;
@@ -440,24 +401,6 @@ __global__ void __launch_bounds__(kBlock, 1)
           static_cast<int32_t>(gi > 0 ? (gi < INT32_MAX ? gi : INT32_MAX) : 0);
     }
     __syncthreads();
-    // Decode re-plans add the weight-read cost of each active expert: an
-    // expert with g tokens over K steps is active in 1 - exp(-g / K) of them.
-    if (p.decode_active_weight > 0.0f && p.decode_window_steps > 0) {
-      const float inv_k = 1.0f / static_cast<float>(p.decode_window_steps);
-      const float w_scale =
-          p.decode_active_weight * static_cast<float>(p.decode_window_steps);
-      for (int e = tid; e < kE; e += kBlock) {
-        const int32_t g = sG[e];
-        if (g > 0) {
-          const float p_act = 1.0f - __expf(-static_cast<float>(g) * inv_k);
-          // Saturating: the forecast plus the active cost stays an int32.
-          const float w_add = fminf(w_scale * p_act, 2.0e9f);
-          const int64_t gw = static_cast<int64_t>(g) + lrintf(w_add);
-          sG[e] = static_cast<int32_t>(gw < INT32_MAX ? gw : INT32_MAX);
-        }
-      }
-      __syncthreads();
-    }
   }
 
   // 3. Per-rank home loads
@@ -479,12 +422,11 @@ __global__ void __launch_bounds__(kBlock, 1)
   // 4. Straggler relief: at most max_swaps swaps; keep the best prefix.
   const bool is_empty = (sNonEmpty == 0);
   int32_t best_k = 0;
-  if (!is_empty && p.allow_copy != 0) {
+  if (!is_empty) {
     int64_t eff_cost = static_cast<int64_t>(p.swap_cost_floor);
     if (p.swap_cost > p.swap_cost_floor) {
       const float cm = fminf(fmaxf(sCosMatch, 0.0f), 1.0f);
       // Scale the swap cost by cos^2: stable traffic rarely swaps, a shift
-      // swaps freely.
       const int64_t scaled = static_cast<int64_t>(
           lrintf(static_cast<float>(p.swap_cost) * cm * cm));
       if (scaled > eff_cost) eff_cost = scaled;
@@ -589,7 +531,6 @@ __global__ void __launch_bounds__(kBlock, 1)
           }
         }
         // Evict slot q on another rank minimizing sLoad[r] + 2 * sSlotFlow[q],
-        // which prefers idle slots on cold ranks.
         int rx = -1;
         int evict_q = -1;
         int64_t best_sc = INT64_MAX;
@@ -639,7 +580,6 @@ __global__ void __launch_bounds__(kBlock, 1)
       const int base = tx * kEH;
 
       // The lanes scan tx's home experts for the best whole-fit and
-      // fractional candidates.
       int64_t best_kw = -1;
       int64_t best_kp = -1;
 #pragma unroll
@@ -749,111 +689,10 @@ __global__ void __launch_bounds__(kBlock, 1)
   const bool keep_w = (__shfl_sync(0xffffffffu, best_k, 0) == 0);
 
   // 5. Commit the new residents to cur_all.
-  if (lane < kNRep && !keep_w && p.allow_copy != 0) {
+  if (lane < kNRep && !keep_w) {
     p.cur_all[layer * kNRep + lane] = sAcc[lane];
   }
   __syncwarp();
-
-  // 6. Write split_row unless skip_split is set.
-  if (!is_empty && !skip_split) {
-    for (int s = lane; s < kP; s += 32) split_row[s] = 0;
-    __syncwarp();
-    if (whole_expert) {
-      uint32_t mv_mask = 0u;
-      int32_t nv_w = 0;
-      if (lane == 0) {
-        const int64_t mx_w = whole_expert_max_load<kR, kE, kK>(
-            sG, sHL, sAcc, p.iters, mtile, bm, min_tiles, sLoad, sWF_QI, sWF_HH,
-            sWF_DD, sWF_GE, sWF_OK, &mv_mask, &nv_w);
-        const int64_t mx_p = water_fill_max_load<kR, kE, kK>(
-            sG, sHL, sAcc, p.iters, mtile, bm, min_tiles, sLoad, sWF_HH, sWF_DD,
-            sWF_GE, sWF_X, sWF_OK);
-        if (mx_w <= mx_p + whole_margin) {
-          for (int i = 0; i < nv_w; ++i) {
-            if ((mv_mask >> i) & 1u) {
-              const int q = sWF_QI[i];
-              const int32_t e = sAcc[q];
-              if (e >= 0 && e < kE && sG[e] >= p.min_quota) {
-                const int home_slot = (e / kEH) * kLP + (e % kEH);
-                const int alt = (q / kK) * kLP + kEH + (q % kK);
-                split_row[home_slot] = static_cast<int32_t>(
-                    (static_cast<uint32_t>(kThrOne) << kAltBits) |
-                    static_cast<uint32_t>(alt));
-              }
-            }
-          }
-        } else {
-          for (int i = 0; i < nv_w; ++i) {
-            const int q = sWF_QI[i];
-            const int32_t e = sAcc[q];
-            const int32_t h = sG[e];
-            int64_t mv =
-                mtile ? ((sWF_X[i] >= sWF_GE[i]) ? static_cast<int64_t>(h)
-                                                 : sWF_X[i])
-                      : floor_to_tile_i64(sWF_X[i], bm);
-            if (mv > static_cast<int64_t>(h)) mv = static_cast<int64_t>(h);
-            if (mv >= static_cast<int64_t>(p.min_quota) && h > 0) {
-              uint32_t tc = (mv >= static_cast<int64_t>(h))
-                                ? static_cast<uint32_t>(kThrOne)
-                                : static_cast<uint32_t>(__fdividef(
-                                      static_cast<float>(mv) *
-                                          static_cast<float>(kThrOne),
-                                      static_cast<float>(h)));
-              if (tc > static_cast<uint32_t>(kThrOne))
-                tc = static_cast<uint32_t>(kThrOne);
-              const int home_slot = (e / kEH) * kLP + (e % kEH);
-              const int alt = (q / kK) * kLP + kEH + (q % kK);
-              split_row[home_slot] = static_cast<int32_t>(
-                  (tc << kAltBits) | static_cast<uint32_t>(alt));
-            }
-          }
-        }
-      }
-      __syncwarp();
-    } else {
-      if (lane == 0) {
-        water_fill_max_load<kR, kE, kK>(sG, sHL, sAcc, p.iters, mtile, bm,
-                                        min_tiles, sLoad, sWF_HH, sWF_DD,
-                                        sWF_GE, sWF_X, sWF_OK);
-        int nv = 0;
-        for (int q = 0; q < kNRep; ++q) {
-          if (!sWF_OK[q]) continue;
-          const int32_t eq = sAcc[q];
-          bool dup = false;
-          for (int q2 = 0; q2 < q; ++q2)
-            dup |= (sWF_OK[q2] != 0u) && (sAcc[q2] == eq);
-          if (!dup) sWF_QI[nv++] = q;
-        }
-        sWF_NV = nv;
-      }
-      __syncwarp();
-      if (lane < sWF_NV) {
-        const int q = sWF_QI[lane];
-        const int32_t e = sAcc[q];
-        const int32_t h = sG[e];
-        int64_t mv =
-            mtile ? ((sWF_X[lane] >= sWF_GE[lane]) ? static_cast<int64_t>(h)
-                                                   : sWF_X[lane])
-                  : floor_to_tile_i64(sWF_X[lane], bm);
-        if (mv > static_cast<int64_t>(h)) mv = static_cast<int64_t>(h);
-        if (mv >= static_cast<int64_t>(p.min_quota) && h > 0) {
-          uint32_t tc =
-              (mv >= static_cast<int64_t>(h))
-                  ? static_cast<uint32_t>(kThrOne)
-                  : static_cast<uint32_t>(__fdividef(
-                        static_cast<float>(mv) * static_cast<float>(kThrOne),
-                        static_cast<float>(h)));
-          if (tc > static_cast<uint32_t>(kThrOne))
-            tc = static_cast<uint32_t>(kThrOne);
-          const int home_slot = (e / kEH) * kLP + (e % kEH);
-          const int alt = (q / kK) * kLP + kEH + (q % kK);
-          split_row[home_slot] = static_cast<int32_t>(
-              (tc << kAltBits) | static_cast<uint32_t>(alt));
-        }
-      }
-      __syncwarp();
-    }
-  }
 
   if (lane != 0) return;
 
@@ -861,23 +700,6 @@ __global__ void __launch_bounds__(kBlock, 1)
       (p.own_dir != nullptr)
           ? (p.own_dir + ((p.next_dir_epoch & 1) * p.num_layers + layer) * kK)
           : nullptr;
-  if (p.allow_copy == 0) {
-    if (dir_slot != nullptr) {
-      for (int k = 0; k < kK; ++k) {
-        const int32_t cur_k = sCur[p.me * kK + k];
-        const uint32_t dir_e = (cur_k >= 0 && cur_k < kE)
-                                   ? static_cast<uint32_t>(cur_k)
-                                   : 0xFFFFFFFFu;
-        const uint64_t entry =
-            (static_cast<uint64_t>(p.next_dir_epoch & 0x7FFFFFFF) << 32) |
-            dir_e;
-        atomicExch(reinterpret_cast<unsigned long long*>(dir_slot + k),
-                   static_cast<unsigned long long>(entry));
-      }
-      __threadfence_system();
-    }
-    return;
-  }
 
   int32_t* out = p.plan + layer * 8;
   int32_t copied = 0, skipped = 0;
@@ -914,7 +736,6 @@ __global__ void __launch_bounds__(kBlock, 1)
 }
 
 // Copies the weights of every replica the plan marks need_copy (all balanced
-// layers), spreading the CTAs evenly over the copy tasks.
 template <int kR, int kK>
 __global__ void __launch_bounds__(kBlock)
     pclb_pull_replica_weights_kernel(const PullParams __grid_constant__ p) {
@@ -977,14 +798,14 @@ __global__ void __launch_bounds__(kBlock)
   const int64_t gstride = eff_grid * kBlock;
   const int64_t stride4 = gstride * 4;
 
-  auto ld_cs4 = [](const uint4* ptr) __attribute__((always_inline)) -> uint4 {
+  auto ld_cs4 = [](const uint4* ptr) __attribute__((always_inline))->uint4 {
     uint4 v;
     asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(ptr));
     return v;
   };
-  auto st_cs4 = [](uint4* ptr, const uint4& v) __attribute__((always_inline)) {
+  auto st_cs4 = [](uint4 * ptr, const uint4& v) __attribute__((always_inline)) {
     asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};" ::"l"(ptr),
                  "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
   };

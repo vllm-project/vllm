@@ -1,22 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-//
 // PCLB (Predict-and-Correct MoE expert load balancing): device code of the
-// data-parallel (DP) router.
-//
-// - pclb_assign_dp_quotas_kernel<kR, kE, kK, IndexT, kUsePDL>, block = kBlock,
-//   grid = min(kDpRouteMaxGrid, ceil(n_ids / 1024)) and at least one CTA even
-//   for an empty batch (peers wait for its stamp). It counts this rank's
-//   expert histogram, publishes it on the rank's board, gathers every peer's
-//   histogram and epoch-tagged replica directory, water-fills the global
-//   loads, assigns each rank its prefix-conserved share of every replica's
-//   move quota and writes the per-CTA quotas for pclb_route_exact_kernel and
-//   the (threshold << 10) | slot split row.
-// - pclb_route_exact_kernel<IndexT, kUsePDL>, same grid, launched right after
-//   the kernel above: rewrites topk_ids in place to physical slots, moving
-//   exactly the per-CTA quota of tokens.
-//
-// make_fast_div (router_dp.cu) builds the FastDivU32 parameters.
 
 #pragma once
 
@@ -78,7 +62,6 @@ struct ExactRouteParams {
   uint32_t n_rep;
   FastDivU32 home_div;
   // Optional [1], null in every caller: 0 = route by quota, 1 = already
-  // routed, 2 = route home.
   const int32_t* __restrict__ route_mode = nullptr;
 };
 
@@ -111,7 +94,7 @@ __global__ void __launch_bounds__(kBlock)
     const uint32_t n_log = p.num_logical;
     const uint32_t n_loc = p.num_local;
     const FastDivU32 hd = p.home_div;
-    auto map_home = [&](int32_t raw) __attribute__((always_inline)) -> int32_t {
+    auto map_home = [&](int32_t raw) __attribute__((always_inline))->int32_t {
       const uint32_t eu = static_cast<uint32_t>(raw);
       if (eu >= n_log) return raw;
       uint32_t rem;
@@ -200,7 +183,7 @@ __global__ void __launch_bounds__(kBlock)
   const uint32_t n_loc = p.num_local;
   const FastDivU32 hd = p.home_div;
 
-  auto map_fast = [&](int32_t raw) __attribute__((always_inline)) -> int32_t {
+  auto map_fast = [&](int32_t raw) __attribute__((always_inline))->int32_t {
     const uint32_t eu = static_cast<uint32_t>(raw);
     if (eu >= n_log) return raw;
     uint32_t rem;
@@ -214,7 +197,6 @@ __global__ void __launch_bounds__(kBlock)
 
   if (bnd_mask == 0u) {
     // No quota boundary in this CTA: vectorized rewrite without barriers or
-    // atomics.
     if constexpr (sizeof(IndexT) == 4) {
       auto* ids = static_cast<int32_t*>(p.ids);
       const bool aligned4 = ((reinterpret_cast<uintptr_t>(ids) & 15u) == 0u) &&
@@ -268,8 +250,6 @@ __global__ void __launch_bounds__(kBlock)
   }
 
   // A quota boundary falls in this CTA: scan tiles in thread order so that
-  // exactly the quota moves, identically on every rank; double-buffered
-  // counters need one barrier per live boundary expert and tile.
   auto* ids = static_cast<IndexT*>(p.ids);
   uint32_t live_bnd = bnd_mask;
   int tile_p = 0;
@@ -343,11 +323,10 @@ __global__ void __launch_bounds__(kBlock)
 struct DpQuotaParams {
   const void* __restrict__ ids;        // [n_ids] int32_t or int64_t ([N, topk])
   const int64_t* __restrict__ boards;  // [kR] peer board addresses
-  int32_t* __restrict__ split;         // [kP] split row
-  int32_t* __restrict__ split_exact;   // [kE] ((q + 1) << 10) | replica slot,
-                                       // or 0
-  int32_t* __restrict__ blk_hist;      // [kDpRouteMaxGrid * kE]
-  int32_t* __restrict__ blk_quota;     // [kDpRouteMaxGrid * kNRep]
+  int32_t* __restrict__ split_exact;  // [kE] ((q + 1) << 10) | replica slot, or
+                                      // 0
+  int32_t* __restrict__ blk_hist;     // [kDpRouteMaxGrid * kE]
+  int32_t* __restrict__ blk_quota;    // [kDpRouteMaxGrid * kNRep]
   int32_t* __restrict__ hist_scratch;  // [kE] zero on entry; reset by the last
                                        // CTA
   int32_t* __restrict__ bar_dev;  // [1] zero on entry; reset by the last CTA
@@ -370,7 +349,6 @@ __global__ void __launch_bounds__(kBlock)
     pclb_assign_dp_quotas_kernel(const DpQuotaParams __grid_constant__ p) {
   constexpr int kEH = kE / kR;
   constexpr int kLP = kEH + kK;
-  constexpr int kP = kR * kLP;
   constexpr int kNRep = kR * kK;
   constexpr int kSeenWords = (kE + 63) / 64;
 
@@ -477,7 +455,6 @@ __global__ void __launch_bounds__(kBlock)
   if (!sLast) return;
 
   // Last CTA: publish this rank's histogram on its board, gather the peers'
-  // and water-fill the global loads.
   alignas(16) __shared__ int32_t sPeerH[kR][kE];
   __shared__ int32_t sGlobH[kE];
   __shared__ int32_t sPrefBefore[kE];
@@ -512,7 +489,6 @@ __global__ void __launch_bounds__(kBlock)
     p.split_exact[e] = 0;
     own_b[layer_dp_h_off + e] = h;
   }
-  for (int s = tid; s < kP; s += kBlock) p.split[s] = 0;
   __syncthreads();
   __threadfence_system();
   if (tid == 0) {
@@ -520,8 +496,6 @@ __global__ void __launch_bounds__(kBlock)
   }
 
   // Wait for every peer's histogram. A peer stamps its epoch only after its
-  // main stream waited for its plan_and_pull, so a matching epoch also makes
-  // its directory entries visible.
   if (warp < kR) {
     const auto* pb = reinterpret_cast<const int32_t*>(p.boards[warp]);
     if (lane == 0) {
@@ -548,7 +522,6 @@ __global__ void __launch_bounds__(kBlock)
 
   if (!sAllOk) {
     // Peer timeout: route home (split_exact is already zero). Zero the
-    // per-CTA quotas too, so that pclb_route_exact_kernel keeps its fast path.
     for (int e = tid; e < kE; e += kBlock) {
       const int home_slot = (e / kEH) * kLP + (e % kEH);
       p.cnt_out[home_slot] = 0;
@@ -635,7 +608,6 @@ __global__ void __launch_bounds__(kBlock)
       }
     }
     // Sweep until no quota moves by half a block or more: the quotas are
-    // floored to blocks below, so smaller moves rarely change the split.
     const int64_t stop_tol = (p.block_m > 1) ? (p.block_m >> 1) : 1;
     for (int it = 0; it < p.iters && nv > 0; ++it) {
       int64_t max_abs_dl = 0;
@@ -675,26 +647,12 @@ __global__ void __launch_bounds__(kBlock)
       if (mv_loc > 0) {
         p.split_exact[e] = ((tid + 1) << kAltBits) | alt;
       }
-      uint32_t tc =
-          (mv_glob >= h_tot)
-              ? static_cast<uint32_t>(kThrOne)
-              : static_cast<uint32_t>(__fdividef(
-                    static_cast<float>(mv_glob) * static_cast<float>(kThrOne),
-                    static_cast<float>(h_tot)));
-      if (tc > static_cast<uint32_t>(kThrOne))
-        tc = static_cast<uint32_t>(kThrOne);
-      const int home_slot = sQH[tid] * kLP + (e - sQH[tid] * kEH);
-      p.split[home_slot] =
-          static_cast<int32_t>((tc << kAltBits) | static_cast<uint32_t>(alt));
     }
     sMVLoc[tid] = mv_loc;
   }
   __syncthreads();
 
   // Per-CTA prefix quotas over blk_hist, consumed by pclb_route_exact_kernel.
-  // Every row is written, zero past the nv_total valid replicas: all layers
-  // share the workspace, and pclb_route_exact_kernel reads all kNRep quotas,
-  // so a stale partial quota would send a CTA down its slow path.
   const int ngrid = static_cast<int>(gridDim.x);
   const int nv_total = sNV;
   for (int q = warp; q < kNRep; q += 8) {

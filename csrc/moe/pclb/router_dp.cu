@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-//
 // PCLB per-layer routing op for data-parallel EP, where every rank routes its
-// own tokens. pclb_route_dp exchanges the layer's expert histogram with the
-// peers over the symmetric boards, splits each replica's global move quota
-// exactly across the ranks and rewrites the expert ids to physical slots.
 
 #include <torch/csrc/stable/library.h>
 
@@ -20,8 +16,6 @@ namespace {
 using host::ScalarType;
 
 // Water-fill sweeps of the data-parallel quota step. Each sweep moves every
-// replica's quota halfway towards balancing its home and replica ranks; the
-// sweeps stop early once no quota moves by half a block (block_m / 2) or more.
 constexpr int32_t kWaterFillIters = 4;
 
 // Divisor parameter of fast_divmod_u32 for division by d.
@@ -51,7 +45,6 @@ inline FastDivU32 make_fast_div(uint32_t d) {
 
 void pclb_route_dp(torch::stable::Tensor& topk_ids,
                    const torch::stable::Tensor& board_ptrs,
-                   torch::stable::Tensor& split_row,
                    torch::stable::Tensor& cnt_row,
                    torch::stable::Tensor& workspace, int64_t rank,
                    int64_t layer, int64_t num_layers, int64_t board_epoch,
@@ -59,7 +52,7 @@ void pclb_route_dp(torch::stable::Tensor& topk_ids,
                    int64_t timeout_us) {
   const int32_t device = host::check_topk_ids(topk_ids, "pclb_route_dp");
   const int64_t ep_size = board_ptrs.numel();
-  const int64_t num_phys = split_row.numel();
+  const int64_t num_phys = cnt_row.numel();
   int64_t slots_per_rank = 0;
   int64_t num_experts = -1;
   for (const int64_t cand_k : {int64_t{2}, int64_t{1}}) {
@@ -77,7 +70,6 @@ void pclb_route_dp(torch::stable::Tensor& topk_ids,
       "pclb_route_dp: rank ", rank, " or layer ", layer, " out of range");
   host::check_buffer(board_ptrs, "board_ptrs", ScalarType::Long, ep_size,
                      device);
-  host::check_buffer(split_row, "split_row", ScalarType::Int, num_phys, device);
   host::check_buffer(cnt_row, "cnt_row", ScalarType::Int, num_phys, device);
   host::check_buffer(workspace, "workspace", ScalarType::Int,
                      host::router_workspace_numel(num_experts, ep_size),
@@ -90,7 +82,6 @@ void pclb_route_dp(torch::stable::Tensor& topk_ids,
   const int64_t top_k = topk_ids.size(1);
   const int64_t n_ids = num_tokens * top_k;
   // About 1024 ids per CTA in chunks of a multiple of 4 ids. An empty batch
-  // still runs one CTA: the peers wait for this rank's histogram stamp.
   const uint32_t grid = n_ids > 0
                             ? static_cast<uint32_t>(std::clamp<int64_t>(
                                   (n_ids + 1023) / 1024, 1, kDpRouteMaxGrid))
@@ -103,7 +94,6 @@ void pclb_route_dp(torch::stable::Tensor& topk_ids,
   DpQuotaParams params{};
   params.ids = ids;
   params.boards = static_cast<const int64_t*>(board_ptrs.data_ptr());
-  params.split = static_cast<int32_t*>(split_row.data_ptr());
   params.split_exact = ws;
   params.blk_hist = ws + 2 * num_experts + 4;
   params.blk_quota = ws + 34 * num_experts + 4;
@@ -142,8 +132,6 @@ void pclb_route_dp(torch::stable::Tensor& topk_ids,
         VLLM_STABLE_DISPATCH_IDX_TYPES(
             topk_ids.scalar_type(), "pclb_route_dp", [&] {
               // The quota kernel runs without programmatic dependent launch:
-              // it never waits on the kernel before it, which writes topk_ids.
-              // The exact route waits for it before reading the quotas.
               host::launch(
                   pclb_assign_dp_quotas_kernel<kR, kE, kK, idx_t, true>,
                   dim3(grid), dim3(kBlock), stream,
@@ -162,10 +150,10 @@ void pclb_route_dp(torch::stable::Tensor& topk_ids,
 
 STABLE_TORCH_LIBRARY_FRAGMENT(_moe_C, pclb_router_dp_ops) {
   pclb_router_dp_ops.def(
-      "pclb_route_dp(Tensor! topk_ids, Tensor board_ptrs, Tensor! split_row, "
-      "Tensor! cnt_row, Tensor! workspace, int rank, int layer, int "
-      "num_layers, int board_epoch, int dir_epoch, int block_m, int min_quota, "
-      "int timeout_us) -> ()");
+      "pclb_route_dp(Tensor! topk_ids, Tensor board_ptrs, Tensor! cnt_row, "
+      "Tensor! workspace, int rank, int layer, int num_layers, int "
+      "board_epoch, int dir_epoch, int block_m, int min_quota, int "
+      "timeout_us) -> ()");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_moe_C, CUDA, pclb_router_dp_ops) {
