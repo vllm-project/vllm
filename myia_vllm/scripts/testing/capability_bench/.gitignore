@@ -1,0 +1,7 @@
+# Untrusted downloads, frozen dataset content and per-window outputs stay out of git.
+data/
+items/lcb.jsonl
+items/ifeval.jsonl
+items/mmlu_pro.jsonl
+results/
+__pycache__/

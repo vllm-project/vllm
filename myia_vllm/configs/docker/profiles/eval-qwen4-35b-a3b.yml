@@ -1,0 +1,176 @@
+# Docker Compose profile — Qwen4-35B-A3B 4-bit (EVAL ONLY, never promoted)
+# ============================================================================
+# Purpose: give the lane a ready-to-run window for the first Qwen4 generation
+# (record: myia_vllm/_iteration_log/qwen4_35b_a3b_prep/NOTES.md). NOTHING here
+# is deployed; the profile is written so that a future GO costs a review, not a
+# design session.
+#
+# WHY THIS SHAPE (measured 2026-12-04, NOTES §1-§3):
+#   - official FP8 is 39.7 GB of GPU weights + 20.5 GB of host N-gram table; the
+#     recipe's own minimum is 48 GB of VRAM and 2x4090 offers ~45 GB usable
+#     (2 x 24.56 GiB - 2 x 2.02 GiB DXG tax). BF16 is 113.65 GB. Both cannot boot.
+#   - TP=3 is impossible (16 attention heads / 2 kv heads), so TP=2 is the only
+#     multi-GPU shape and the model must be 4-bit to leave any KV room.
+#   - the 4-bit candidates put the PLE table on the host: W4A16 + FP8 PLE is
+#     25.24 GB on the GPUs and 20.48 GB in host RAM.
+#   - the architecture Qwen4MoeForConditionalGeneration is carried by the
+#     dedicated image vllm/vllm-openai:qwen4 (built 2026-12-04T02:02:47Z) and by
+#     vLLM PR #71659 "[Model] Add Qwen4 MoE" (open, two APPROVED reviews on
+#     2026-12-04, merge blocked, 95 files +5437/-836). It is NOT in v0.34.0.
+#     => once a release > v0.34.0 carries #71659, point VLLM_IMAGE_QWEN4 at that
+#        release's digest and drop the pinned qwen4 build.
+#
+# RUNBOOK — the prod stack must be DOWN first (same GPUs 0/1):
+#   1. announce the window on `global` (standing rule: any engine restart)
+#   2. docker compose -f medium-swift15-27b-fstier.yml --env-file myia_vllm/.env down
+#   3. purge the prod tier region, which SURVIVES its process under ipc: host
+#      (this profile refuses to start while it exists — see the entrypoint):
+#        wsl -d Ubuntu -u root -- bash -lc 'rm -f /dev/shm/vllm_offload_*'
+#      NEVER run this while prod is up: it is prod's live 32 GiB offload tier.
+#   4. docker compose -f eval-qwen4-35b-a3b.yml --env-file myia_vllm/.env up -d
+#      (engine service only by construction: this profile has no sidecar)
+#   5. gates, in this order: health 200 -> one real decode (a /health alone does
+#      not prove liveness) -> tool call -> read KV from the boot log -> capability
+#      bench (myia_vllm/scripts/testing/capability_bench, --base-url
+#      http://127.0.0.1:5023/v1 --model qwen4-35b-a3b)
+#   6. restore: down this profile, up medium-swift15-27b-fstier.yml, verify
+#      health + KV + decode, report on workspace-vllm
+#
+# FIRST-BOOT KNOBS (env only, no file edit needed):
+#   GPU_UTIL_QWEN4      0.90  — 12.6 GB of weights per GPU at TP=2; if the
+#                              startup free-memory check refuses, lower to 0.85
+#   MAXLEN_QWEN4       131072 — raise only once KV is read from the boot log
+#   KV_DTYPE_QWEN4      nvfp4 — 'auto' or 'fp8' if the QSA KV path rejects it
+#   VLLM_SPEC_CONFIG_QWEN4    null — the recipe proposes MTP k=3; the spec-dec
+#                              family is 0/5 here, so it stays OFF by default
+#
+# FLAGS TO VALIDATE IN THE PULLED IMAGE before the window
+# (`vllm serve --help` in the pinned digest; see NOTES §7):
+#   --attention-config.indexer_kv_dtype fp8   (required for the QSA indexer)
+#   --language-model-only, --tool-call-parser qwen4, --reasoning-parser qwen4,
+#   --disable-extensible-kv-cache
+# An unknown flag is a hard `vllm serve` failure, so this is a pre-window gate,
+# not a discovery to make during the window.
+#
+# ⚠ Operator traps: --env-file myia_vllm/.env on EVERY compose command · NO '#'
+# inside the backslash-continued command block (it joins the comment into the
+# command and swallows every following flag) · cold compile-cache boot 10-25 min
+# is normal · the port is published on 127.0.0.1 only (keyless eval engine, must
+# not be reachable from the LAN) — poll it by 127.0.0.1, never `localhost`
+# (the IPv6 branch of a published port fails by episodes on this host).
+# ============================================================================
+
+services:
+  vllm-eval-qwen4-35b-a3b:
+    # Pinned BY DIGEST: the tag `qwen4` may be rebuilt in place. Probe the digest
+    # before use (NOTES §9: a new digest means re-probing).
+    image: ${VLLM_IMAGE_QWEN4:-vllm/vllm-openai@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286}
+    container_name: myia_vllm-eval-qwen4-35b-a3b
+    # 25.24 GB of weights + activations on the GPUs, 20.48 GB of PLE table in
+    # host RAM: the ceiling only has to stop runaway allocation, not size the
+    # table. Host commit must stay under the user's 90 % threshold.
+    mem_limit: 40g
+    memswap_limit: 40g
+    pids_limit: 512
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        # Fail closed while the prod engine's offload region is present: under
+        # `ipc: host` that region survives the prod process, and a second
+        # ipc:host consumer that purges or shares /dev/shm is how a prod tier
+        # gets corrupted. Prod down + the explicit purge are runbook steps 2-3.
+        orphans=$$(ls -d /dev/shm/vllm_offload_* 2>/dev/null | wc -l)
+        if [ "$$orphans" -gt 0 ]; then
+          echo "PROD-TIER-PRESENT: $$orphans /dev/shm/vllm_offload_* region(s) found. Refusing to start (the prod engine is up, or its tier was not purged). Runbook: compose down the prod profile, then 'wsl -d Ubuntu -u root -- bash -lc \"rm -f /dev/shm/vllm_offload_*\"', then up this profile."
+          exit 1
+        fi
+        echo "[shm-check] no vllm_offload_* region: $$(df -h /dev/shm | tail -1)"
+        ok=0; big=0
+        for i in $$(seq 1 36); do
+          big=$$(find /root/.cache/huggingface -type f -size +1G -printf '%s\n' 2>/dev/null | sort -rn | head -1); big=$${big:-0}
+          if [ "$$big" -gt 1000000000 ]; then ok=1; break; fi
+          echo "[hf-mount-guard] largest blob $$big bytes (<1G), waiting for WSL HF bind ($$i/36)..."; sleep 5
+        done
+        if [ "$$ok" != 1 ]; then
+          echo "HF-CACHE-PHANTOM-MOUNT: no >1G blob after 3 min (largest=$$big). Refusing to start. Fix: 'wsl -l -v' (Ubuntu must be Running), then: docker compose down && up -d"
+          exit 1
+        fi
+        echo "[hf-mount-guard] ok, largest blob $$big bytes"
+        exec vllm serve \
+          --host 0.0.0.0 \
+          --port 5023 \
+          --model ${VLLM_MODEL_QWEN4:-Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE} \
+          --revision ${VLLM_REVISION_QWEN4:-ee8dacf40c7a45f43a4ede1843499e99cbfb09b1} \
+          --served-model-name qwen4-35b-a3b \
+          --tensor-parallel-size 2 \
+          --trust-remote-code \
+          --language-model-only \
+          --dtype auto \
+          --gpu-memory-utilization ${GPU_UTIL_QWEN4:-0.90} \
+          --max-model-len ${MAXLEN_QWEN4:-131072} \
+          --kv-cache-dtype ${KV_DTYPE_QWEN4:-nvfp4} \
+          --attention-config.indexer_kv_dtype fp8 \
+          --disable-extensible-kv-cache \
+          --no-enable-flashinfer-autotune \
+          --max-num-batched-tokens 8192 \
+          --max-num-seqs 32 \
+          --enable-chunked-prefill \
+          --enable-prefix-caching \
+          --enable-prompt-tokens-details \
+          --prefix-caching-hash-algo sha256 \
+          --prefix-match-unit 16 \
+          --enable-auto-tool-choice \
+          --tool-call-parser qwen4 \
+          --reasoning-parser qwen4 \
+          --speculative-config '${VLLM_SPEC_CONFIG_QWEN4:-null}' \
+          --distributed-executor-backend mp \
+          --middleware error_source_capture.ErrorSourceCapture
+    labels:
+      - "autoheal=False"
+    ipc: host
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ['0', '1']
+              capabilities: [gpu]
+    environment:
+      - HUGGING_FACE_HUB_TOKEN=${HUGGING_FACE_HUB_TOKEN}
+      - NVIDIA_VISIBLE_DEVICES=0,1
+      - CUDA_VISIBLE_DEVICES=0,1
+      - CUDA_DEVICE_ORDER=PCI_BUS_ID
+      - VLLM_WORKER_MULTIPROC_METHOD=spawn
+      - OMP_NUM_THREADS=1
+      - VLLM_LOG_DIR=/logs
+      - PYTHONPATH=/middleware
+      - VLLM_MAX_REQUEST_BODY_BYTES=0
+      - VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0
+      - VLLM_FLOAT32_MATMUL_PRECISION=high
+      - VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
+      - VLLM_USE_FLASHINFER_SAMPLER=0
+      - VLLM_WSL2_ENABLE_PIN_MEMORY=0
+    volumes:
+      - ${VLLM_MODELS_PATH:-./models}:/models:ro
+      - type: bind
+        source: ${HF_CACHE_PATH:-~/.cache/huggingface}
+        target: /root/.cache/huggingface
+        bind:
+          create_host_path: false
+      - vllm-compile-cache-qwen4-35b-a3b:/root/.cache/vllm
+      - ${VLLM_LOG_PATH:-./../../../logs}:/logs
+      - ./../../../middleware:/middleware:ro
+    ports:
+      # Loopback only: a keyless eval engine must not be reachable from the LAN.
+      - "127.0.0.1:5023:5023"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5023/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 1800s
+    restart: unless-stopped
+
+volumes:
+  vllm-compile-cache-qwen4-35b-a3b:
