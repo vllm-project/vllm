@@ -54,6 +54,7 @@ class TokenIDScanner:
         self._deferred_prefix_token_counts: list[int] = []
         self._deferred_trailing_token_count = 0
         self._deferred_post_text: str = ""
+        self._held_back_text: str = ""
 
     def reset(self) -> None:
         """Clear mutable state for reuse. Preserves the token text cache."""
@@ -61,6 +62,7 @@ class TokenIDScanner:
         self._deferred_prefix_token_counts.clear()
         self._deferred_trailing_token_count = 0
         self._deferred_post_text = ""
+        self._held_back_text = ""
 
     def _decode_token(self, token_id: int) -> str:
         if token_id not in self._token_text_cache:
@@ -112,10 +114,14 @@ class TokenIDScanner:
 
         if not has_special:
             if effective_text:
-                if not prefix_items:
-                    token_texts = self._decode_tokens(delta_token_ids)
-                    return [TextChunk(effective_text, token_texts, len(token_texts))]
                 token_texts = self._decode_tokens(delta_token_ids)
+                expected = self._held_back_text + "".join(token_texts)
+                if expected.startswith(effective_text):
+                    self._held_back_text = expected[len(effective_text) :]
+                else:
+                    self._held_back_text = ""
+                if not prefix_items:
+                    return [TextChunk(effective_text, token_texts, len(token_texts))]
                 prefix_items.append(
                     TextChunk(
                         effective_text,
@@ -123,6 +129,8 @@ class TokenIDScanner:
                         deferred_trailing_count + len(token_texts),
                     )
                 )
+            elif delta_token_ids:
+                self._held_back_text += "".join(self._decode_tokens(delta_token_ids))
             return prefix_items or self._EMPTY
 
         decoded_token_texts = [self._decode_token(tid) for tid in delta_token_ids]
@@ -162,6 +170,18 @@ class TokenIDScanner:
 
         if deferred_trailing_count:
             results.insert(0, TextChunk("", token_count=deferred_trailing_count))
+
+        if effective_text and self._held_back_text:
+            if effective_text.startswith(self._held_back_text):
+                prefix_items.append(TextChunk(self._held_back_text))
+                effective_text = effective_text[len(self._held_back_text) :]
+                self._held_back_text = ""
+            elif self._held_back_text.startswith(effective_text):
+                prefix_items.append(TextChunk(effective_text))
+                self._held_back_text = self._held_back_text[len(effective_text) :]
+                effective_text = ""
+            else:
+                self._held_back_text = ""
 
         if effective_text:
             results = self._recover_holdback_text(effective_text, results)
@@ -207,6 +227,7 @@ class TokenIDScanner:
         self._deferred_terminals.clear()
         self._deferred_prefix_token_counts.clear()
         self._deferred_trailing_token_count = 0
+        self._held_back_text = ""
         return results
 
     def _resolve_deferred(
@@ -291,10 +312,13 @@ class TokenIDScanner:
         if not reconstructed:
             return [TextChunk(delta_text)] + results
 
-        pos = delta_text.find(reconstructed)
-        if pos > 0:
-            return [TextChunk(delta_text[:pos])] + results
-        if pos == 0:
+        pos = delta_text.rfind(reconstructed)
+        if pos >= 0:
+            end = pos + len(reconstructed)
+            if pos > 0:
+                results = [TextChunk(delta_text[:pos])] + results
+            if end < len(delta_text):
+                results = results + [TextChunk(delta_text[end:])]
             return results
 
         # Fallback: SentencePiece context-dependent decoding mismatch.

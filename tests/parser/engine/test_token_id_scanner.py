@@ -125,6 +125,203 @@ class TestHoldbackTextRecovery:
         assert isinstance(result[0], PreLexedTerminal)
         assert result[0].terminal == "THINK_END"
 
+    def test_trailing_text_after_special_token_is_preserved(self, tokenizer):
+        """Trailing delta_text after a matched special token is not dropped."""
+        empty_tok_id = 205
+        tokenizer.decode.side_effect = lambda ids: {
+            CHANNEL_END_ID: CHANNEL_END,
+            empty_tok_id: "",
+        }.get(ids[0], "")
+        scanner = TokenIDScanner(
+            token_id_to_terminal={CHANNEL_END_ID: "THINK_END"},
+            tokenizer=tokenizer,
+        )
+
+        result = scanner.scan(
+            delta_text="<channel|> Hello",
+            delta_token_ids=[CHANNEL_END_ID, empty_tok_id],
+        )
+        assert len(result) == 2
+        assert isinstance(result[0], PreLexedTerminal)
+        assert result[0].terminal == "THINK_END"
+        assert isinstance(result[1], TextChunk)
+        assert result[1].text == " Hello"
+
+        result_with_prefix = scanner.scan(
+            delta_text="prefix<channel|> suffix",
+            delta_token_ids=[CHANNEL_END_ID, empty_tok_id],
+        )
+        assert len(result_with_prefix) == 3
+        assert isinstance(result_with_prefix[0], TextChunk)
+        assert result_with_prefix[0].text == "prefix"
+        assert isinstance(result_with_prefix[1], PreLexedTerminal)
+        assert result_with_prefix[1].terminal == "THINK_END"
+        assert isinstance(result_with_prefix[2], TextChunk)
+        assert result_with_prefix[2].text == " suffix"
+
+    def test_trailing_text_preserves_token_id_boundary_with_literal_marker(
+        self, tokenizer
+    ):
+        """Trailing text recovery must not re-anchor onto a literal marker."""
+        answer_tok_id = 206
+        literal_marker_tok_id = 207
+        tokenizer.decode.side_effect = lambda ids: {
+            CHANNEL_END_ID: CHANNEL_END,
+            answer_tok_id: "Answer:",
+            literal_marker_tok_id: CHANNEL_END,
+        }.get(ids[0], "")
+        scanner = TokenIDScanner(
+            token_id_to_terminal={CHANNEL_END_ID: "THINK_END"},
+            tokenizer=tokenizer,
+        )
+
+        result = scanner.scan(
+            delta_text="<channel|>Answer:<channel|> ",
+            delta_token_ids=[CHANNEL_END_ID, answer_tok_id, literal_marker_tok_id],
+        )
+        assert isinstance(result[0], PreLexedTerminal)
+        assert result[0].terminal == "THINK_END"
+        trailing = "".join(r.text for r in result[1:] if isinstance(r, TextChunk))
+        assert trailing == "Answer:<channel|> "
+        assert not any(isinstance(r, PreLexedTerminal) for r in result[1:])
+
+    def test_holdback_literal_marker_before_real_special_token(self, tokenizer):
+        """Held-back literal marker before a real token stays before the terminal."""
+        literal_tok_id = 208
+        thinking_tok_id = 209
+        tokenizer.decode.side_effect = lambda ids: {
+            CHANNEL_END_ID: CHANNEL_END,
+            literal_tok_id: CHANNEL_END,
+            thinking_tok_id: "Thinking",
+        }.get(ids[0], "")
+        scanner = TokenIDScanner(
+            token_id_to_terminal={CHANNEL_END_ID: "THINK_END"},
+            tokenizer=tokenizer,
+        )
+
+        # Batch 1: detokenizer stop-string buffer holds back ordinary text.
+        batch1 = scanner.scan(
+            delta_text="",
+            delta_token_ids=[literal_tok_id, thinking_tok_id],
+        )
+        assert not batch1
+
+        # Batch 2: real closing token flushes held-back text + real terminal.
+        result = scanner.scan(
+            delta_text="<channel|>Thinking<channel|>",
+            delta_token_ids=[CHANNEL_END_ID],
+        )
+        assert len(result) == 2
+        assert isinstance(result[0], TextChunk)
+        assert result[0].text == "<channel|>Thinking"
+        assert isinstance(result[1], PreLexedTerminal)
+        assert result[1].terminal == "THINK_END"
+
+    def test_unfinished_stream_held_back_literal_defers_buffered_terminal(
+        self, tokenizer
+    ):
+        """When only held-back literal text flushes, keep the real terminal deferred."""
+        literal_tok_id = 208
+        x_tok_id = 210
+        tokenizer.decode.side_effect = lambda ids: {
+            CHANNEL_END_ID: CHANNEL_END,
+            literal_tok_id: CHANNEL_END,
+            x_tok_id: "X",
+        }.get(ids[0], "")
+        scanner = TokenIDScanner(
+            token_id_to_terminal={CHANNEL_END_ID: "THINK_END"},
+            tokenizer=tokenizer,
+        )
+
+        # Batch 1: stop-string buffer holds back ordinary tokens "<channel|>X".
+        assert not scanner.scan(
+            delta_text="",
+            delta_token_ids=[literal_tok_id, x_tok_id],
+        )
+
+        # Batch 2: genuine CHANNEL_END_ID arrives but stays in stop buffer;
+        # only held-back "<channel|>X" is released.
+        batch2 = scanner.scan(
+            delta_text="<channel|>X",
+            delta_token_ids=[CHANNEL_END_ID],
+        )
+        assert len(batch2) == 1
+        assert isinstance(batch2[0], TextChunk)
+        assert batch2[0].text == "<channel|>X"
+
+        # Batch 3: real "<channel|>" flushes and resolves the deferred terminal.
+        batch3 = scanner.scan(
+            delta_text="<channel|>",
+            delta_token_ids=[],
+        )
+        assert len(batch3) == 1
+        assert isinstance(batch3[0], PreLexedTerminal)
+        assert batch3[0].terminal == "THINK_END"
+
+    def test_partial_buffer_release_preserves_batch_boundary_invariance(
+        self, tokenizer
+    ):
+        """Partial stop-buffer release preserves reasoning/answer across batches."""
+        prefix_tok_id = 207
+        literal_tok_id = 208
+        x_tok_id = 210
+        answer_tok_id = 211
+        tokenizer.decode.side_effect = lambda ids: {
+            CHANNEL_END_ID: CHANNEL_END,
+            prefix_tok_id: "Prefix",
+            literal_tok_id: CHANNEL_END,
+            x_tok_id: "X",
+            answer_tok_id: "Answer",
+        }.get(ids[0], "")
+
+        def run_batches(batches):
+            scanner = TokenIDScanner(
+                token_id_to_terminal={CHANNEL_END_ID: "THINK_END"},
+                tokenizer=tokenizer,
+            )
+            before, after = [], []
+            seen_end = False
+            for text, tids in batches:
+                for item in scanner.scan(text, tids):
+                    if isinstance(item, PreLexedTerminal):
+                        seen_end = True
+                    elif isinstance(item, TextChunk):
+                        (after if seen_end else before).append(item.text)
+            for item in scanner.flush_pending():
+                if isinstance(item, PreLexedTerminal):
+                    seen_end = True
+                elif isinstance(item, TextChunk):
+                    (after if seen_end else before).append(item.text)
+            assert seen_end
+            return "".join(before), "".join(after)
+
+        single_batch = run_batches(
+            [
+                (
+                    "Prefix<channel|>X<channel|>Answer",
+                    [
+                        prefix_tok_id,
+                        literal_tok_id,
+                        x_tok_id,
+                        CHANNEL_END_ID,
+                        answer_tok_id,
+                    ],
+                )
+            ]
+        )
+        # Batch 1 emits "Prefix" and holds back "<channel|>X";
+        # Batch 2 releases "<channel|>X" while CHANNEL_END_ID stays buffered;
+        # Batch 3 flushes "<channel|>Answer".
+        partial_release = run_batches(
+            [
+                ("Prefix", [prefix_tok_id, literal_tok_id, x_tok_id]),
+                ("<channel|>X", [CHANNEL_END_ID]),
+                ("<channel|>Answer", [answer_tok_id]),
+            ]
+        )
+        assert single_batch == ("Prefix<channel|>X", "Answer")
+        assert partial_release == single_batch
+
     def test_empty_delta_text(self, scanner):
         """Empty delta_text defers the terminal until text arrives."""
         result = scanner.scan(
