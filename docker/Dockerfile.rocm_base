@@ -15,6 +15,8 @@ ARG MORI_BRANCH="v1.2.4"
 ARG MORI_REPO="https://github.com/ROCm/mori.git"
 ARG ROCM_SYSTEMS_REPO="https://github.com/ROCm/rocm-systems.git"
 ARG ROCM_RUNTIME_COMMIT="4baa0670543683461635633d59c1f665c82a9fd8" # users/rasmith/10.1/hsa_gpu_edge_signal: the therock-10.1 tag plus the hsa_gpu_edge_signal series
+# source: ROCr and CLR built from ROCM_RUNTIME_COMMIT; sdk: the SDK's own (ROCm tip-of-tree)
+ARG ROCM_RUNTIME=source
 
 # TheRock configuration
 ARG SITE_PACKAGES=/usr/local/lib/python${PYTHON_VERSION}/dist-packages
@@ -226,7 +228,9 @@ FROM base AS build_amdsmi
 COPY tools/vllm-rocm/amdsmi/amdsmi_wrapper.patch tools/vllm-rocm/amdsmi/pyproject.toml /app/amdsmi/
 RUN --mount=type=cache,target=/root/.cache/pip cd /app/amdsmi \
     && cp -r "${SDK_CORE}/share/amd_smi/amdsmi" . \
-    && patch --batch --forward -p1 --input=amdsmi_wrapper.patch \
+    && if grep -q _rocm_sdk_core amdsmi/amdsmi_wrapper.py; then \
+        echo "amdsmi already finds rocm-sdk-core's library: not patching"; \
+    else patch --batch --forward -p1 --input=amdsmi_wrapper.patch; fi \
     && pip wheel --no-deps --wheel-dir /app/install .
 
 
@@ -284,6 +288,11 @@ RUN mkdir -p /staging/lib \
     && cp -P /clr-install/lib/libamdhip64.so* /staging/lib/ \
     && ls -l /staging/lib
 
+FROM build_rocm_runtime AS rocm_runtime_source
+FROM base AS rocm_runtime_sdk
+RUN mkdir -p /staging/lib
+FROM rocm_runtime_${ROCM_RUNTIME} AS rocm_runtime
+
 
 ###
 ### Final Build
@@ -320,13 +329,15 @@ LABEL ai.vllm.rocm.variant=rocm101
 ENV ROCPROFILER_QUEUE_INTERPOSITION=0
 ENV DEBUG_CLR_DEVICE_ORDERING_EDGE=2
 
-COPY --from=build_rocm_runtime /staging/lib/ ${SDK_DEV}/lib/
+COPY --from=rocm_runtime /staging/lib/ ${SDK_DEV}/lib/
 # Hard link the patched library onto every stock file name, in both SDK trees, so that the
 # SONAME lookup and the hard coded paths all resolve to it. Hard links rather than symlinks
 # because ldconfig rewrites SONAME symlinks but cannot re-point an inode. $SDK_CORE keeps its
 # own libhsa-runtime64 copy, which is on LD_LIBRARY_PATH and in ld.so.conf; relinking it is
 # belt and braces rather than strictly required, but it leaves no stock ROCr in the image.
+ARG ROCM_RUNTIME
 RUN set -eux; \
+    [ "$ROCM_RUNTIME" = source ] || exit 0; \
     cd "$SDK_DEV/lib"; \
     ours_hsa="$(readlink -f libhsa-runtime64.so.1)"; \
     ours_hip="$(readlink -f libamdhip64.so.7)"; \

@@ -10,6 +10,7 @@ run_all_patterns:
   - ".buildkite/ci_config_rocm.yaml"
   - ".buildkite/scripts/rocm/build.sh"
   - ".buildkite/scripts/rocm/select_aiter_nightly_wheel.py"
+  - ".buildkite/scripts/rocm/select_rocm_nightly.py"
   - ".buildkite/scripts/hardware_ci/run-amd-test.sh"
   - ".buildkite/scripts/hardware_ci/amd_ci_fast_exit.py"
   - ".buildkite/scripts/hardware_ci/amd_ci_fault_trap.c"
