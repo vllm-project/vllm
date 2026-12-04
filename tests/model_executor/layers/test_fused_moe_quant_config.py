@@ -285,7 +285,7 @@ def test_canonical_quant_keys() -> None:
 
     mxfp4_w4a16 = mxfp4_w4a16_moe_quant_config(_scale(), _scale())
     assert mxfp4_w4a16.quant_schema.activation_key is None
-    assert mxfp4_w4a16.quant_schema.deferred_activation_key is None
+    assert mxfp4_w4a16.deferred_activation_key is None
     assert mxfp4_w4a16.quant_schema.weight_key == kMxfp4Static
 
     mxfp4_mxfp8 = mxfp4_mxfp8_moe_quant_config(_scale(), _scale())
@@ -303,7 +303,7 @@ def test_schema_keeps_deferred_activation_when_layout_changes() -> None:
     assert schema.is_scale_swizzled is False
     assert schema.activation_key is None
     assert schema.deferred_activation_key == kMxfp8Dynamic
-    assert not hasattr(config, "deferred_activation_key")
+    assert config.deferred_activation_key == schema.deferred_activation_key
     assert config.use_mxfp4_w4a16
 
 

@@ -819,6 +819,10 @@ class FusedMoEQuantConfig:
         return self._schema
 
     @property
+    def deferred_activation_key(self) -> QuantKey | None:
+        return self.quant_schema.deferred_activation_key
+
+    @property
     def is_quantized(self) -> bool:
         return self.quant_dtype is not None
 

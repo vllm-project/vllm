@@ -274,7 +274,7 @@ def test_dsv41_flash_no_prequantized_input_without_mori_epv1(
     assert not moe.use_mori_epv1_kernels
     quant_config = _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, moe=moe)
 
-    assert quant_config.quant_schema.deferred_activation_key is None
+    assert quant_config.deferred_activation_key is None
     assert "q_dtype_a" not in mxfp4_w4a16_extra_kwargs(quant_config, moe)
 
 
@@ -295,7 +295,7 @@ def test_dsv41_flash_a4w4_dispatch_stays_bf16(aiter_moe_env, monkeypatch, moe_sp
     quant_config = _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, a4w4=True)
     prepare_finalize, args = _make_mori_dispatch(quant_config)
 
-    assert quant_config.quant_schema.deferred_activation_key is None
+    assert quant_config.deferred_activation_key is None
     assert args["quant_dtype"] == torch.bfloat16
     assert not prepare_finalize.use_mxfp8_dispatch
 
