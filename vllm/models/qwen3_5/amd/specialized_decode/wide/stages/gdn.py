@@ -93,9 +93,6 @@ BA_SPLITS = 32  # [b | a] units: one 64-row group (32 rows) x 32 slices of 2 chu
 OUT_SPLITS = 2  # 128 column groups x 2 = 256 units
 HEADS_PER_K = NV // NK  # value heads a key head serves
 L2_EPS = 1e-6  # the in-kernel q / k L2 norm's
-# widths past tiled.RESIDENT_MAX up to which a projection group's conv loads
-# are issued by its last arriver alone
-CONV_LATE_ROWS = 48
 
 
 def proj_plan():
@@ -229,38 +226,23 @@ def _ba_units(g, gemm, w, b, tag):
 def _proj_streamed(g, gemm, w, b, rows: int, fold0: int, pending):
     """`proj` past `tiled.RESIDENT_MAX`. The conv's inputs do not depend on
     the projection, so they leave the group's fold chain: the slots load
-    before the GEMM. Up to `CONV_LATE_ROWS` the last arriver issues the taps
-    and states with its partial loads (`tiled.fold`'s `begin`), so their
-    round trips overlap; above, every unit issues them after its partials,
-    before the fold arrival, which then drains them."""
+    before the GEMM, and the last arriver issues the taps and states with its
+    partial loads (`tiled.fold`'s `begin`), so their round trips overlap."""
     plan = proj_plan()
     tokens, _ = _conv_tokens(rows, gemm.lane, gemm.tiles)
     slots = [ld(b.st_idx, tk, fx.Int32, cm=CM_DEV) for tk in tokens]
-    late = rows <= CONV_LATE_ROWS
     staged: list = []
 
-    def stage(first, lane):
+    def begin(group, first, lane):
         # a z row reads the last conv rows' and uses nothing
         row = fx.min(first + lane // 16 * 4, i32(CONV_DIM - 4))
         staged[:] = [conv_loads(w, b, row, tokens, slots)]
-
-    def begin(group, first, lane):
-        stage(first, lane)
 
     def finish(group, first, lane, acc):
         row = first + lane // 16 * 4
         conv_rows(w, b, rows, row, lane, acc, gemm.tiles, loads=staged[0])
 
-    epilogue, after = tiled.fold(
-        g, gemm, plan, b.part, fold0, finish, begin=begin if late else None
-    )
-
-    def staging_epilogue(unit, split, first_row, lane, acc):
-        epilogue(unit, split, first_row, lane, acc)
-        stage(first_row, lane)
-
-    # the staged loads are the CTA's one unit's
-    assert late or plan.units <= BLOCKS, plan.units
+    epilogue, after = tiled.fold(g, gemm, plan, b.part, fold0, finish, begin=begin)
     tiled.gemm_units(
         g.bid,
         BLOCKS,
@@ -268,7 +250,7 @@ def _proj_streamed(g, gemm, w, b, rows: int, fold0: int, pending):
         proj_source(w, b),
         proj_weights(w),
         plan,
-        epilogue if late else staging_epilogue,
+        epilogue,
         after,
         pending,
     )

@@ -1,8 +1,8 @@
 # Qwen3.8-2.4T specialized decode
 
-`--monokernel` on MI355X/gfx950 runs each pure decode step of 1 to 64 rows
+`--monokernel` on MI355X/gfx950 runs each pure decode step of 1 to 32 rows
 of Qwen3.8-2.4T (`amd/Qwen3.8-2.4T-A95B-Quark-MXFP4`) at TP8 on persistent
-FlyDSL launches (`runtime/decode.py`). Steps of 17 to 64 rows run one launch
+FlyDSL launches (`runtime/decode.py`). Steps of 17 to 32 rows run one launch
 per decoder layer (`wide/layer.py`):
 
 | layer | launches | phases |
@@ -18,18 +18,18 @@ layer whose in_proj_qkvz is plain MXFP4 (out_proj not Hadamard-rotated) runs
 `mono.blocks.gdn_block` instead of its split launch.
 
 The embedding, the head and sampling stay vLLM's. Prefill and mixed steps,
-and decode steps wider than 64 rows, run vLLM's forward: from 65 rows up
-stock's MoE streams the experts near the HBM floor, and the wide kernels
-measure no faster there. The kernels are built for each of the deployment's
-CUDA graph capture sizes in 1-64; a decode step runs the smallest captured
-width that holds it (vLLM's graph padding).
+and decode steps wider than 32 rows, run vLLM's forward: there the wide
+kernels measure no faster than vLLM's decode (at 64 rows, 3-4% slower, as
+the MoE's expert stream starts to bound both). The kernels are built for each
+of the deployment's CUDA graph capture sizes in 1-32; a decode step runs the
+smallest captured width that holds it (vLLM's graph padding).
 
 ## Supported
 
 - TP8 on dedicated, unpartitioned GPUs (256 CUs, one CTA per CU), FULL CUDA
   graphs for decode (the AMD Qwen3.5 model's default `FULL_AND_PIECEWISE`
   with breakable graphs; PIECEWISE steps run vLLM's forward);
-- pure decode of 1-64 rows (graph padding rows are inert: their GDN state
+- pure decode of 1-32 rows (graph padding rows are inert: their GDN state
   slot is the null block);
 - the checkpoint's shapes (`layout.py`, `SHAPES`); GDN projections
   (`linear_attn.in_proj_qkv`, `in_proj_z`, `out_proj`) bf16, online MXFP4
@@ -48,7 +48,7 @@ PP, DP, EP, EPLB, MoE sequence parallelism, LoRA, KV connectors,
 routed-expert capture, speculative decoding, sleep mode, CPU weight offload,
 weight updates, GDN prefix caching, other GDN cache dtypes, ReplaySSM, an
 unfused shared expert, `STOCK_TORCH_COMPILE`, other model shapes, layer scales,
-a scaled GDN beta, no capture size in 1-64, a platform other than unpartitioned
+a scaled GDN beta, no capture size in 1-32, a platform other than unpartitioned
 gfx950); the loaded model (every layer's
 modules, quantization methods, weight layouts and shapes); the GDN caches at
 every bind. The TP ranks agree on every stage.

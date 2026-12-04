@@ -68,8 +68,8 @@ THREADS = 256
 WAVES = THREADS // 64
 
 # rows a step: the CUDA graph capture sizes in this range get a build; wider
-# steps run vLLM's decode, whose MoE is at the HBM floor there
+# steps run vLLM's decode, which is as fast or faster there
 MIN_TOKENS = 1
-MAX_TOKENS = 64
+MAX_TOKENS = 32
 # rows up to which a layer's MLP half is ``mono.blocks.layer_block``
 SPLIT_MAX = 16
