@@ -4,7 +4,7 @@
 import enum
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 import msgspec
@@ -184,6 +184,11 @@ class EngineCoreReadyResponse:
     # `DeviceConfig.device_type` of this engine (e.g. `cuda`, `cpu`), which the
     # stat loggers of frontends without a VllmConfig (the Rust frontend) print.
     device_type: str | None = None
+    # The configured KV connectors (`KVTransferConfig.connector_names()`) and
+    # `--kv-cache-metrics`, which decide the metric series a frontend without
+    # a VllmConfig (the Rust frontend) creates at startup, as Python does.
+    kv_connectors: list[str] = field(default_factory=list)
+    kv_cache_metrics: bool = False
 
 
 class EngineCoreRequest(

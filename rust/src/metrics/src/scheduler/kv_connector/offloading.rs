@@ -592,6 +592,19 @@ impl OffloadingMetrics {
         self.record_deprecated(engine, name, sample);
     }
 
+    /// Create the deprecated `transfer_type` series, which Python's
+    /// `OffloadPromMetrics` creates for every engine at startup.
+    pub(super) fn create_series(&self, engine: &EngineLabels) {
+        for transfer_type in ["CPU_to_GPU", "GPU_to_CPU"] {
+            let labels = engine_labels(engine)
+                .chain([("transfer_type".to_string(), transfer_type.to_string())])
+                .collect();
+            self.total_bytes.get_or_create(&labels);
+            self.total_time.get_or_create(&labels);
+            self.size.get_or_create(&labels);
+        }
+    }
+
     /// Feed the deprecated `transfer_type` families from the flat transfer
     /// families, as Python does for `CPUOffloadingSpec` and its subclasses,
     /// which cover every built-in spec.
@@ -668,7 +681,7 @@ mod tests {
     #[test]
     fn offloading_stats_are_recorded_into_kv_offload_metrics() {
         let metrics = Metrics::new();
-        let handles = metrics.scheduler.resolve_handles("model", 0);
+        let handles = metrics.scheduler.resolve_handles("model", 0, Default::default());
         // Series of one family render in hash order, so sort them.
         let kv_offload_series = || {
             metrics
@@ -680,7 +693,7 @@ mod tests {
                 .join("\n")
         };
 
-        // Like Python, no series before the connector reports.
+        // Without the connector configured, no series before it reports.
         expect![[""]].assert_eq(&kv_offload_series());
 
         let value = |value| BTreeMap::from([(vec![], OffloadingSample::Value(value))]);
@@ -775,7 +788,7 @@ mod tests {
     #[test]
     fn kvcr_stats_are_recorded_into_kvcr_metrics() {
         let metrics = Metrics::new();
-        let handles = metrics.scheduler.resolve_handles("model", 0);
+        let handles = metrics.scheduler.resolve_handles("model", 0, Default::default());
         let kvcr_series = || {
             metrics
                 .render()

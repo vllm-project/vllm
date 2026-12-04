@@ -51,7 +51,6 @@ vllm/compilation/passes/fusion/rms_quant_fusion.py:unused-variable:RMS_ADD_OP
 vllm/compilation/passes/vllm_inductor_pass.py:unused-method:VllmPatternReplacement.empty_fp16
 vllm/compilation/piecewise_backend.py:unused-attribute:PiecewiseBackend.is_full_graph
 vllm/config/compilation.py:unused-method:CompilationConfig.is_attention_compiled_piecewise
-vllm/config/kv_transfer.py:unused-method:KVTransferConfig._connector_children
 vllm/config/lora.py:unused-variable:CacheConfig
 vllm/config/model.py:unused-method:ModelConfig.is_multimodal_raw_input_only_model
 vllm/config/model.py:unused-method:ModelConfig.is_pp_supported

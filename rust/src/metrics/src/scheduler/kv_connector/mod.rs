@@ -3,9 +3,9 @@
 
 //! KV connector telemetry carried by `SchedulerStats`: one module per
 //! connector, each holding its payload decoder, its Prometheus families and
-//! their recording. Connector series appear once the connector first reports;
-//! Python builds only the configured connector's metrics, and creates their
-//! per-engine series at startup.
+//! their recording. Like Python, the configured connectors whose Python
+//! metrics create their per-engine series at startup get them at startup;
+//! the other series appear once their connector first reports.
 
 use std::collections::BTreeMap;
 
@@ -13,7 +13,7 @@ use prometheus_client::registry::Registry;
 use rmpv::Value as OpaqueValue;
 use serde::{Deserialize, Serialize};
 
-use crate::EngineLabels;
+use crate::{EngineLabels, SchedulerSeriesConfig};
 
 mod mooncake;
 mod mooncake_store;
@@ -95,8 +95,8 @@ pub(super) struct KvConnectorMetrics {
     offloading: OffloadingMetrics,
 }
 
-/// One engine's KV connector recording. The families stay unresolved, so a
-/// connector's series appear once it first reports.
+/// One engine's KV connector recording. The families stay unresolved, since
+/// most connectors' series appear once they first report.
 pub struct KvConnectorHandles {
     pub(super) metrics: KvConnectorMetrics,
     pub(super) labels: EngineLabels,
@@ -117,6 +117,24 @@ impl KvConnectorMetrics {
             umbp: UmbpMetrics::register(registry),
             simple_cpu_offload: SimpleCpuOffloadMetrics::register(registry),
             offloading: OffloadingMetrics::register(registry),
+        }
+    }
+
+    /// Create the per-engine series that Python's metrics of the configured
+    /// connectors create at startup. Recording an empty payload creates every
+    /// series of these connectors at zero.
+    pub(super) fn create_series(&self, labels: &EngineLabels, config: SchedulerSeriesConfig<'_>) {
+        for connector in config.kv_connectors {
+            match connector.as_str() {
+                "NixlConnector" | "NixlPullConnector" | "NixlPushConnector" => {
+                    self.nixl.record(labels, &NixlStats::default())
+                }
+                "MooncakeConnector" => {
+                    self.mooncake_transfer.record(labels, &MooncakeTransferStats::default())
+                }
+                "OffloadingConnector" => self.offloading.create_series(labels),
+                _ => {}
+            }
         }
     }
 
@@ -173,7 +191,7 @@ mod tests {
         KvConnectorStats, MooncakeRecord, MooncakeStats, MooncakeTransferStats,
         MultiConnectorStats, NixlStats,
     };
-    use crate::Metrics;
+    use crate::{Metrics, SchedulerSeriesConfig};
 
     #[test]
     fn mooncake_stats_keep_unknown_operations_and_statuses() {
@@ -288,14 +306,13 @@ mod tests {
         )]))
     }
 
-    /// No NIXL or Mooncake series appear before the connector first reports,
-    /// and then only the reporting connector's. Python builds only the
-    /// configured connector's metrics, and creates its per-engine series at
-    /// startup.
+    /// Without a configured connector, no NIXL or Mooncake series appear
+    /// before a connector first reports, and then only the reporting
+    /// connector's.
     #[test]
     fn kv_connector_series_appear_on_first_report() {
         let metrics = Metrics::new();
-        let handles = metrics.scheduler.resolve_handles("model", 0);
+        let handles = metrics.scheduler.resolve_handles("model", 0, Default::default());
         let connector_series = || {
             metrics
                 .render()
@@ -331,11 +348,80 @@ mod tests {
         .assert_eq(&connector_series());
     }
 
+    /// The configured connectors' series that Python creates at construction
+    /// exist at zero from startup: every NIXL and Mooncake transfer series and
+    /// the deprecated `transfer_type` offload series. Series Python creates on
+    /// first report (Mooncake store, the other offload families) do not.
+    #[test]
+    fn configured_kv_connector_series_are_created_at_startup() {
+        let metrics = Metrics::new();
+        let kv_connectors = [
+            "NixlConnector",
+            "MooncakeConnector",
+            "MooncakeStoreConnector",
+            "OffloadingConnector",
+        ]
+        .map(str::to_owned);
+        metrics.scheduler.resolve_handles(
+            "model",
+            0,
+            SchedulerSeriesConfig {
+                kv_connectors: &kv_connectors,
+                kv_cache_metrics: false,
+            },
+        );
+        let connector_series = metrics
+            .render()
+            .unwrap()
+            .lines()
+            .filter(|line| {
+                ["vllm:nixl_", "vllm:mooncake_", "vllm:kv_offload_"]
+                    .iter()
+                    .any(|prefix| line.starts_with(prefix))
+                    && !line.contains("_bucket{")
+            })
+            .sorted()
+            .join("\n");
+
+        expect![[r#"
+            vllm:kv_offload_size_count{model_name="model",engine="0",transfer_type="CPU_to_GPU"} 0
+            vllm:kv_offload_size_count{model_name="model",engine="0",transfer_type="GPU_to_CPU"} 0
+            vllm:kv_offload_size_sum{model_name="model",engine="0",transfer_type="CPU_to_GPU"} 0.0
+            vllm:kv_offload_size_sum{model_name="model",engine="0",transfer_type="GPU_to_CPU"} 0.0
+            vllm:kv_offload_total_bytes_total{model_name="model",engine="0",transfer_type="CPU_to_GPU"} 0.0
+            vllm:kv_offload_total_bytes_total{model_name="model",engine="0",transfer_type="GPU_to_CPU"} 0.0
+            vllm:kv_offload_total_time_total{model_name="model",engine="0",transfer_type="CPU_to_GPU"} 0.0
+            vllm:kv_offload_total_time_total{model_name="model",engine="0",transfer_type="GPU_to_CPU"} 0.0
+            vllm:mooncake_bytes_transferred_count{model_name="model",engine="0"} 0
+            vllm:mooncake_bytes_transferred_sum{model_name="model",engine="0"} 0.0
+            vllm:mooncake_num_descriptors_count{model_name="model",engine="0"} 0
+            vllm:mooncake_num_descriptors_sum{model_name="model",engine="0"} 0.0
+            vllm:mooncake_num_failed_recvs_total{model_name="model",engine="0"} 0
+            vllm:mooncake_num_failed_transfers_total{model_name="model",engine="0"} 0
+            vllm:mooncake_num_kv_expired_reqs_total{model_name="model",engine="0"} 0
+            vllm:mooncake_xfer_time_seconds_count{model_name="model",engine="0"} 0
+            vllm:mooncake_xfer_time_seconds_sum{model_name="model",engine="0"} 0.0
+            vllm:nixl_bytes_transferred_count{model_name="model",engine="0"} 0
+            vllm:nixl_bytes_transferred_sum{model_name="model",engine="0"} 0.0
+            vllm:nixl_num_declined_expired_reads_total{model_name="model",engine="0"} 0
+            vllm:nixl_num_descriptors_count{model_name="model",engine="0"} 0
+            vllm:nixl_num_descriptors_sum{model_name="model",engine="0"} 0.0
+            vllm:nixl_num_failed_notifications_total{model_name="model",engine="0"} 0
+            vllm:nixl_num_failed_transfers_total{model_name="model",engine="0"} 0
+            vllm:nixl_num_kv_expired_reqs_total{model_name="model",engine="0"} 0
+            vllm:nixl_num_notifications_after_expiry_total{model_name="model",engine="0"} 0
+            vllm:nixl_post_time_seconds_count{model_name="model",engine="0"} 0
+            vllm:nixl_post_time_seconds_sum{model_name="model",engine="0"} 0.0
+            vllm:nixl_xfer_time_seconds_count{model_name="model",engine="0"} 0
+            vllm:nixl_xfer_time_seconds_sum{model_name="model",engine="0"} 0.0"#]]
+        .assert_eq(&connector_series);
+    }
+
     /// Records one MultiConnector payload into Mooncake and NIXL metrics.
     #[test]
     fn kv_connector_stats_are_recorded_into_mooncake_and_nixl_metrics() {
         let metrics = Metrics::new();
-        let handles = metrics.scheduler.resolve_handles("model", 0);
+        let handles = metrics.scheduler.resolve_handles("model", 0, Default::default());
 
         let stats = KvConnectorStats::Multi(Box::new(MultiConnectorStats {
             nixl: Some(nixl_stats()),

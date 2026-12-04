@@ -2261,6 +2261,12 @@ class EngineCoreProc(EngineCore):
                 self.scheduler, "max_mm_embeds_per_request", None
             ),
             device_type=self.vllm_config.device_config.device_type,
+            kv_connectors=(
+                self.vllm_config.kv_transfer_config.connector_names()
+                if self.vllm_config.kv_transfer_config is not None
+                else []
+            ),
+            kv_cache_metrics=self.vllm_config.observability_config.kv_cache_metrics,
         )
 
     def process_input_sockets(
