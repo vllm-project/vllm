@@ -107,7 +107,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
-    group_kernel_blocks,
 )
 
 from .metrics import MooncakeStoreConnectorStats
@@ -2394,12 +2393,6 @@ class MooncakeStoreWorker:
                 if not group.host_resident:
                     self._device_regions[addr] = length
             num_blocks = self._kv_cache_config.pool_num_blocks(int(group.host_resident))
-            # Kernel-block views: RankLocalStoreLayout groups them itself,
-            # after checking that each manager block is one gapless byte run.
-            if not isinstance(db.store_layout, RankLocalStoreLayout):
-                group_tensors = [
-                    group_kernel_blocks(cache, num_blocks) for cache in group_tensors
-                ]
             db.store_layout.register_kv_caches(
                 group_tensors,
                 num_blocks,

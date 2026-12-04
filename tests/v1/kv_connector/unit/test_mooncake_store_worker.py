@@ -28,6 +28,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     mamba_layer,
     sliding_window_layer,
 )
+from tests.v1.kv_connector.unit.test_mooncake_store_layout import _rank_local_layout
 from tests.v1.kv_connector.unit.utils import create_model_runner_output
 from vllm.distributed import mooncake_store
 from vllm.distributed.kv_events import KVEventAggregator
@@ -55,7 +56,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (  # noqa: E501
     HeadMajorStoreLayout,
     KeyMetadata,
-    LayerRangeObjects,
     MambaStoreLayout,
     PoolKey,
     RankLocalStoreLayout,
@@ -225,15 +225,14 @@ def _rank_local_db(
 ) -> ChunkedTokenDatabase:
     """A rank-local database whose layer `i` stores `block_len`-byte rows of
     `_BLOCK_BUFFERS[buffers[i]]` as its blocks."""
-    names = [f"model.layers.{i}.self_attn.attn" for i in range(len(buffers))]
-    layout = RankLocalStoreLayout(
-        metadata,
-        chunk_size,
-        hash_block_size or chunk_size,
-        LayerRangeObjects((metadata,), {name: (0, i) for i, name in enumerate(names)}),
-    )
     caches = [_BLOCK_BUFFERS[buffer].view(-1, block_len) for buffer in buffers]
-    layout.register_kv_caches(caches, caches[0].shape[0], layer_names=names)
+    layout = _rank_local_layout(
+        caches,
+        caches[0].shape[0],
+        metadata=metadata,
+        block_size=chunk_size,
+        hash_block_size=hash_block_size,
+    )
     return ChunkedTokenDatabase(
         metadata, chunk_size, hash_block_size, store_layout=layout
     )
@@ -4799,6 +4798,18 @@ def _refresh_group_tp_replication_factors(
     worker._init_lookup_key_prefixes()
 
 
+def _rebuild_token_dbs(worker: mooncake_store_worker.MooncakeStoreWorker) -> None:
+    """Rebuild the worker's rank-local token databases and lookup prefixes for
+    its current KV cache groups."""
+    worker._group_tp_replication_factors = (
+        worker._compute_group_tp_replication_factors()
+    )
+    worker.token_dbs = worker._build_token_databases(
+        KeyMetadata("test-model", 0, 0, 0, (0, 2)), None
+    )
+    worker._init_lookup_key_prefixes()
+
+
 def _make_bare_worker(
     *,
     num_gpu_blocks: int = 10,
@@ -4875,18 +4886,14 @@ def _make_bare_worker(
     worker.pcp_size = 1
     worker.dcp_size = 1
     worker.hash_block_size = block_size
-    # Pre-build a single-group token_dbs so lookup-only tests don't have to
-    # call register_kv_caches.
-    worker._group_tp_replication_factors = (1,)
-    worker.token_dbs = worker._build_token_databases(
-        KeyMetadata("test-model", 0, 0, 0, (0, 2)), None
-    )
     worker.coord = mooncake_store_worker.MooncakeStoreCoordinator(
         worker._kv_cache_groups,
         scheduler_block_size=block_size,
         hash_block_size=block_size,
     )
-    _refresh_group_tp_replication_factors(worker)
+    # Pre-build a single-group token_dbs so lookup-only tests don't have to
+    # call register_kv_caches.
+    _rebuild_token_dbs(worker)
     return worker
 
 
@@ -6149,12 +6156,7 @@ def _registered_worker(kind: str = "dense"):
         )
         worker._kv_cache_config = config
         worker._kv_cache_groups = list(config.transfer_groups)
-        worker._group_tp_replication_factors = (
-            worker._compute_group_tp_replication_factors()
-        )
-        worker.token_dbs = worker._build_token_databases(
-            KeyMetadata("test-model", 0, 0, 0, (0, 2)), None
-        )
+        _rebuild_token_dbs(worker)
         caches = {
             "source": torch.zeros(4, 32, dtype=torch.uint8),
             "layer0": torch.zeros(2, 32, dtype=torch.uint8),
@@ -6211,12 +6213,7 @@ def test_reused_engine_registers_host_kv_only():
     )
     store_worker._kv_cache_config = config
     store_worker._kv_cache_groups = list(config.transfer_groups)
-    store_worker._group_tp_replication_factors = (
-        store_worker._compute_group_tp_replication_factors()
-    )
-    store_worker.token_dbs = store_worker._build_token_databases(
-        KeyMetadata("test-model", 0, 0, 0, (0, 2)), None
-    )
+    _rebuild_token_dbs(store_worker)
     _enable_reuse(store_worker)
     caches = {
         "source": torch.zeros(4, 32, dtype=torch.uint8),

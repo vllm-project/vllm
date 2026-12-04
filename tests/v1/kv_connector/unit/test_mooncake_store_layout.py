@@ -5,7 +5,7 @@
 import ctypes
 import os
 import random
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
 
 import pytest
@@ -256,37 +256,41 @@ def _range_objects(
     )
 
 
-def _one_object_layout(
-    num_layers: int, block_size: int = BLOCK_SIZE
+def _rank_local_layout(
+    caches: Sequence[torch.Tensor],
+    num_blocks: int,
+    *,
+    metadata: KeyMetadata | None = None,
+    block_size: int = BLOCK_SIZE,
+    hash_block_size: int | None = None,
+    layer_ranges: tuple[tuple[int, int], ...] | None = None,
 ) -> RankLocalStoreLayout:
-    """A rank-local layout keeping layers 0..num_layers-1 in one object."""
-    metadata = KeyMetadata("test-model", 0, 0, 0, (0, num_layers))
-    names = _layer_names(range(num_layers))
-    return RankLocalStoreLayout(
+    """A rank-local layout with `caches[i]` registered as layer `i`: one object
+    per range of `layer_ranges`, by default one object keyed by `metadata`."""
+    metadata = metadata or KeyMetadata("test-model", 0, 0, 0, (0, len(caches)))
+    ranges = layer_ranges or (metadata.layer_range,)
+    names = _layer_names(range(len(caches)))
+    range_of = {
+        name: next(r for r, (start, end) in enumerate(ranges) if start <= layer < end)
+        for layer, name in enumerate(names)
+    }
+    layout = RankLocalStoreLayout(
         metadata,
         block_size,
-        block_size,
-        _range_objects(metadata, ((0, num_layers),), dict.fromkeys(names, 0)),
+        hash_block_size or block_size,
+        _range_objects(metadata, ranges, range_of),
     )
+    layout.register_kv_caches(caches, num_blocks, layer_names=names)
+    return layout
 
 
 def test_rank_local_descriptors_match_reference():
-    num_blocks, range_of_layer = 64, [0, 0, 1, 2, 2, 2]
-    num_layers = len(range_of_layer)
+    num_blocks, layer_ranges = 64, ((0, 2), (2, 3), (3, 6))
     caches = [
         torch.zeros(num_blocks, 1, BLOCK_SIZE, 8 + layer, dtype=torch.uint8)
-        for layer in range(num_layers)
+        for layer in range(6)
     ]
-    metadata = KeyMetadata("test-model", 0, 0, 0, (0, num_layers))
-    names = _layer_names(range(num_layers))
-    layer_ranges = ((0, 2), (2, 3), (3, 6))
-    layout = RankLocalStoreLayout(
-        metadata,
-        BLOCK_SIZE,
-        BLOCK_SIZE,
-        _range_objects(metadata, layer_ranges, dict(zip(names, range_of_layer))),
-    )
-    layout.register_kv_caches(caches, num_blocks, layer_names=names)
+    layout = _rank_local_layout(caches, num_blocks, layer_ranges=layer_ranges)
     rng = random.Random(0)
     block_ids = [rng.randrange(num_blocks) for _ in range(300)]
     chunks = [(i * BLOCK_SIZE, (i + 1) * BLOCK_SIZE) for i in range(len(block_ids))]
@@ -295,7 +299,7 @@ def test_rank_local_descriptors_match_reference():
     addrs, sizes, selected_blocks = layout.prepare_values(chunks, block_ids, shard_ids)
 
     for row, (shard_id, block_id) in enumerate(zip(shard_ids, block_ids)):
-        layers = [c for c, r in zip(caches, range_of_layer) if r == shard_id]
+        layers = caches[slice(*layer_ranges[shard_id])]
         assert addrs[row] == [cache[block_id].data_ptr() for cache in layers]
         assert sizes[row] == [cache[block_id].nbytes for cache in layers]
         assert all(type(addr) is int for addr in addrs[row])
@@ -303,7 +307,8 @@ def test_rank_local_descriptors_match_reference():
 
 
 def test_rank_local_descriptors_handle_empty_and_invalid_chunks():
-    layout = _one_object_layout(1)
+    cache = torch.zeros(4, 1, BLOCK_SIZE, 8, dtype=torch.uint8)
+    layout = _rank_local_layout([cache], 4)
     assert layout.prepare_values([], [1, 2, 3], []) == ([], [], [])
     with pytest.raises(AssertionError):
         layout.prepare_values([(0, BLOCK_SIZE + 1)], [0, 1], [0])
@@ -315,9 +320,7 @@ def test_rank_local_registers_padded_kernel_blocks_as_one_segment():
     num_blocks, ratio, unit, padded = 4, 17, 64 * 788, 50_512
     raw = torch.zeros(num_blocks * ratio * padded, dtype=torch.uint8)
     cache = raw.as_strided((num_blocks * ratio, 1, 64, 788), (padded, unit, 788, 1))
-    layout = _one_object_layout(1, block_size=1088)
-
-    layout.register_kv_caches([cache], num_blocks, layer_names=_layer_names([0]))
+    layout = _rank_local_layout([cache], num_blocks, block_size=1088)
 
     # One segment of whole manager blocks, stored up to the last kernel
     # block's data, so a block's put never spills into the next block.
@@ -330,11 +333,7 @@ def test_rank_local_splits_interleaved_blocks_per_head():
     # K and V of all blocks in separate planes: a block is not stride-compact.
     num_blocks = 4
     kv = torch.zeros(2, num_blocks, BLOCK_SIZE, 64, dtype=torch.uint8)
-    layout = _one_object_layout(1)
-
-    layout.register_kv_caches(
-        [kv.permute(1, 0, 2, 3)], num_blocks, layer_names=_layer_names([0])
-    )
+    layout = _rank_local_layout([kv.permute(1, 0, 2, 3)], num_blocks)
 
     addrs, sizes, _ = layout.prepare_values([(0, BLOCK_SIZE)], [1], [0])
     assert addrs == [[kv[0, 1].data_ptr(), kv[1, 1].data_ptr()]]
@@ -357,10 +356,7 @@ def test_rank_local_layout_skips_block_padding():
         )
         for layer in range(num_layers)
     ]
-    layout = _one_object_layout(num_layers)
-    layout.register_kv_caches(
-        views, num_blocks, layer_names=_layer_names(range(num_layers))
-    )
+    layout = _rank_local_layout(views, num_blocks)
 
     addrs, sizes, _ = layout.prepare_values(
         [(0, BLOCK_SIZE), (BLOCK_SIZE, 2 * BLOCK_SIZE)], [2, 0], [0, 0]

@@ -25,22 +25,6 @@ from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, group_kernel_bl
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 
-def group_compact_kernel_blocks(
-    cache: torch.Tensor, num_blocks: int
-) -> tuple[torch.Tensor, bool]:
-    """Group a layer cache to `num_blocks` manager blocks and report whether
-    each manager block is one gapless byte run (moves as one region).
-
-    Decided on the kernel-block view, before grouping: a manager block is a run
-    of consecutive kernel blocks, so it is compact whenever each kernel block
-    is. The grouped `cache[0]` alone cannot tell: tail padding in every
-    kernel block makes it non-dense although no other block's data sits in the
-    gaps.
-    """
-    compact = is_non_overlapping_and_dense(cache[0])
-    return group_kernel_blocks(cache, num_blocks), compact
-
-
 def _schema_fingerprint(parts: tuple[object, ...]) -> str:
     return hashlib.sha256(repr(parts).encode()).hexdigest()[:16]
 
@@ -160,8 +144,9 @@ class StoreLayout:
         num_blocks: int,
         layer_names: Sequence[str] | None = None,
     ) -> None:
-        """Build descriptors from the local KV cache tensors. `layer_names`
-        names each tensor's layer; layouts with layer ranges need it."""
+        """Build descriptors from the local KV cache tensors, which may hold
+        several kernel blocks per manager block. `layer_names` names each
+        tensor's layer; layouts with layer ranges need it."""
         raise NotImplementedError
 
     def prepare_values(
@@ -205,10 +190,17 @@ def _object_order(
 
 def _layer_block_segments(
     cache: torch.Tensor, num_blocks: int
-) -> tuple[list[tuple[int, int, int]], bool]:
+) -> list[tuple[int, int, int]]:
     """Gapless byte runs of one layer's block, as (address in block 0, block
-    stride, length), and whether the block is one such run."""
-    cache, block_compact = group_compact_kernel_blocks(cache, num_blocks)
+    stride, length).
+
+    A manager block is a run of consecutive kernel blocks, so it is one run
+    whenever each kernel block is. This is decided before grouping: tail
+    padding in every kernel block makes the grouped block non-dense although
+    no other block's data sits in the gaps.
+    """
+    block_compact = is_non_overlapping_and_dense(cache[0])
+    cache = group_kernel_blocks(cache, num_blocks)
     element_size = cache.element_size()
     if not block_compact:
         # One run per head, copying only that head's block (in a
@@ -224,14 +216,14 @@ def _layer_block_segments(
                     head_cache[0].numel() * element_size,
                 )
             )
-        return segments, False
+        return segments
     # Up to the last byte of this layer's block: a grouped manager block can
     # be compact yet gapped by kernel-block tail padding.
     block = cache[0]
     block_bytes = (
         sum((n - 1) * s for n, s in zip(block.shape, block.stride())) + 1
     ) * element_size
-    return [(cache.data_ptr(), cache.stride(0) * element_size, block_bytes)], True
+    return [(cache.data_ptr(), cache.stride(0) * element_size, block_bytes)]
 
 
 class RankLocalStoreLayout(StoreLayout):
@@ -289,8 +281,7 @@ class RankLocalStoreLayout(StoreLayout):
             cache = kv_caches[cache_index]
             buffer = cache.untyped_storage().data_ptr()
             segments = ranges[range_index]
-            layer_segments, _ = _layer_block_segments(cache, num_blocks)
-            for addr, block_stride, length in layer_segments:
+            for addr, block_stride, length in _layer_block_segments(cache, num_blocks):
                 last = segments[-1] if segments else None
                 if (
                     last is not None
@@ -640,6 +631,7 @@ class AttentionStoreLayout(TPShardedStoreLayout):
     def _cache_strides(
         cache: torch.Tensor, spec: AttentionSpec, num_blocks: int
     ) -> _AttentionCache:
+        cache = group_kernel_blocks(cache, num_blocks)
         if cache.ndim == 4:
             cache = cache.unsqueeze(1)
         if cache.ndim != 5 or cache.shape[0] != num_blocks:
@@ -918,6 +910,7 @@ class MambaStoreLayout(TPShardedStoreLayout):
         for cache, spec, segments in zip(
             kv_caches, self.layer_specs, self._segments, strict=True
         ):
+            cache = group_kernel_blocks(cache, num_blocks)
             if cache.ndim != 4 or tuple(cache.shape[:3]) != (num_blocks, 1, 1):
                 raise ValueError(
                     "TP-shared MambaSpec store requires logical cache shape "
