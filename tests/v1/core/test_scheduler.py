@@ -1896,6 +1896,268 @@ def test_throttle_capacity_bound_guard_admits():
     assert "b" in output.num_scheduled_tokens
 
 
+@pytest.mark.parametrize(
+    ("max_num_seqs", "max_num_active_seqs"),
+    [(2, None), (4, 2)],
+)
+def test_throttle_active_request_limit_keeps_cadence(
+    max_num_seqs: int, max_num_active_seqs: int | None
+):
+    """Active-request slot saturation with spare token/input budgets must not
+    latch prefill_capacity_bound=True and disable prefill throttling."""
+    scheduler = create_scheduler(
+        max_num_seqs=max_num_seqs,
+        max_num_active_seqs=max_num_active_seqs,
+        max_num_batched_tokens=8192,
+        enable_chunked_prefill=True,
+    )
+    a, b, c = create_requests(num_requests=3, num_tokens=8, req_ids=["a", "b", "c"])
+    for req in (a, b, c):
+        scheduler.add_request(req)
+
+    # Release step: fills max_num_active_reqs=2 with plenty of budget left; `c`
+    # waits only for an active slot, not for prefill token capacity.
+    out = scheduler.schedule(throttle_prefills=False)
+    assert set(out.num_scheduled_tokens) == {"a", "b"}
+    assert not scheduler.prefill_capacity_bound
+
+    # Transition `a` and `b` to decode, then finish `a` so one slot opens while
+    # `b` remains a real decode to protect.
+    scheduler.update_from_output(
+        out,
+        ModelRunnerOutput(
+            req_ids=["a", "b"],
+            sampled_token_ids=[[1], [2]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    assert not a.is_prefill_chunk and not b.is_prefill_chunk
+    scheduler.finish_requests(["a"], RequestStatus.FINISHED_ABORTED)
+
+    # Throttled step: cadence stays active -> `b` decodes alone, `c` waits.
+    out = scheduler.schedule(throttle_prefills=True)
+    assert out.num_scheduled_tokens == {"b": 1}
+    assert "c" not in out.num_scheduled_tokens
+    scheduler.update_from_output(
+        out,
+        ModelRunnerOutput(
+            req_ids=["b"],
+            sampled_token_ids=[[3]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+
+    # Next release step: `c` is admitted cleanly.
+    out = scheduler.schedule(throttle_prefills=False)
+    assert "c" in out.num_scheduled_tokens
+
+
+@pytest.mark.parametrize("has_extra_waiting", [False, True])
+def test_throttle_chunked_prefill_budget_exhaustion(has_extra_waiting: bool):
+    """Exhausting token_budget on an in-flight chunk sets prefill_capacity_bound
+    only when another waiting request remains behind it."""
+    scheduler = create_scheduler(
+        max_num_seqs=8, max_num_batched_tokens=50, enable_chunked_prefill=True
+    )
+    (dec,) = create_requests(num_requests=1, num_tokens=4, req_ids=["dec"])
+    scheduler.add_request(dec)
+    out = scheduler.schedule(throttle_prefills=False)
+    scheduler.update_from_output(
+        out,
+        ModelRunnerOutput(
+            req_ids=["dec"],
+            sampled_token_ids=[[1]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    (chk,) = create_requests(num_requests=1, num_tokens=80, req_ids=["chk"])
+    scheduler.add_request(chk)
+    if has_extra_waiting:
+        (extra,) = create_requests(num_requests=1, num_tokens=16, req_ids=["extra"])
+        scheduler.add_request(extra)
+
+    out = scheduler.schedule(throttle_prefills=False)
+    assert out.num_scheduled_tokens == {"dec": 1, "chk": 49}
+    assert scheduler.prefill_capacity_bound is has_extra_waiting
+    scheduler.update_from_output(
+        out,
+        ModelRunnerOutput(
+            req_ids=["dec", "chk"],
+            sampled_token_ids=[[2], []],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+
+    out = scheduler.schedule(throttle_prefills=True)
+    assert ("chk" in out.num_scheduled_tokens) is has_extra_waiting
+
+
+def test_throttle_independent_token_and_input_budget_guards(monkeypatch):
+    """Either token_budget == 0 OR input_budget <= draft_slots independently
+    keeps prefill_capacity_bound=True even when active slots are also full."""
+    # Case 1: token_budget exhausted while input_budget still has ample room.
+    sched_tok = create_scheduler(
+        max_num_seqs=2, max_num_batched_tokens=32, enable_chunked_prefill=True
+    )
+    sched_tok.max_num_scheduled_tokens = 16
+    a, b, c = create_requests(num_requests=3, num_tokens=8, req_ids=["a", "b", "c"])
+    for req in (a, b, c):
+        sched_tok.add_request(req)
+    out = sched_tok.schedule(throttle_prefills=False)
+    assert out.num_scheduled_tokens == {"a": 8, "b": 8}
+    assert sched_tok.prefill_capacity_bound
+
+    # Case 2: input_budget == draft_slots while token_budget > 0.
+    sched_inp = create_scheduler(
+        max_num_seqs=2,
+        max_num_batched_tokens=19,
+        enable_chunked_prefill=True,
+        num_speculative_tokens=1,
+    )
+    assert sched_inp.vllm_config.speculative_config is not None
+    monkeypatch.setattr(
+        type(sched_inp.vllm_config.speculative_config),
+        "max_num_new_slots_for_drafting",
+        property(lambda _self: 1),
+    )
+    assert sched_inp.vllm_config.speculative_config.max_num_new_slots_for_drafting == 1
+    x, y, z = create_requests(num_requests=3, num_tokens=8, req_ids=["x", "y", "z"])
+    for req in (x, y, z):
+        sched_inp.add_request(req)
+    out = sched_inp.schedule(throttle_prefills=False)
+    assert out.num_scheduled_tokens == {"x": 8, "y": 8}
+    assert sched_inp.prefill_capacity_bound
+
+
+def test_throttle_non_chunked_fit_preserves_guard():
+    """Non-chunked budget fit failure with spare slots keeps the guard set."""
+    sched_nc = create_scheduler(
+        max_num_seqs=4, max_num_batched_tokens=32, enable_chunked_prefill=False
+    )
+    d1, d2 = create_requests(num_requests=2, num_tokens=4, req_ids=["d1", "d2"])
+    sched_nc.add_request(d1)
+    sched_nc.add_request(d2)
+    out = sched_nc.schedule(throttle_prefills=False)
+    sched_nc.update_from_output(
+        out,
+        ModelRunnerOutput(
+            req_ids=["d1", "d2"],
+            sampled_token_ids=[[1], [2]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    (big,) = create_requests(num_requests=1, num_tokens=31, req_ids=["big"])
+    sched_nc.add_request(big)
+    out = sched_nc.schedule(throttle_prefills=False)
+    assert out.num_scheduled_tokens == {"d1": 1, "d2": 1}
+    assert sched_nc.prefill_capacity_bound
+
+
+def test_throttle_waiting_kv_pool_exhausted_preserves_guard():
+    """Real KV pool exhaustion during WAITING admission keeps the guard set."""
+    # block_size=16, num_blocks=3: 1 null block + 1 block for running decode `d`
+    # + 1 free block, which is insufficient for 32-token waiting request `w`.
+    sched_kv = create_scheduler(
+        max_num_seqs=4,
+        max_num_batched_tokens=256,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=False,
+        block_size=16,
+        num_blocks=3,
+    )
+    (d,) = create_requests(num_requests=1, num_tokens=4, req_ids=["d"])
+    sched_kv.add_request(d)
+    out = sched_kv.schedule(throttle_prefills=False)
+    sched_kv.update_from_output(
+        out,
+        ModelRunnerOutput(
+            req_ids=["d"],
+            sampled_token_ids=[[1]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    (w,) = create_requests(num_requests=1, num_tokens=32, req_ids=["w"])
+    sched_kv.add_request(w)
+    out = sched_kv.schedule(throttle_prefills=False)
+    assert out.num_scheduled_tokens == {"d": 1}
+    assert w in sched_kv.waiting
+    assert sched_kv.prefill_capacity_bound
+
+
+@pytest.mark.parametrize("prior_guard", [False, True])
+def test_throttle_pause_and_preemption_preserve_guard(prior_guard: bool):
+    """PAUSED_NEW keeps existing backlog behavior; PAUSED_ALL and preemption
+    skip the WAITING pass and preserve the prior guard value."""
+    # PAUSED_NEW leaves ordinary waiting requests unexamined -> guard True.
+    sched_pn = create_scheduler(max_num_seqs=2, max_num_batched_tokens=256)
+    a, b, c = create_requests(num_requests=3, num_tokens=8, req_ids=["a", "b", "c"])
+    sched_pn.add_request(a)
+    sched_pn.add_request(b)
+    out = sched_pn.schedule(throttle_prefills=False)
+    sched_pn.update_from_output(
+        out,
+        ModelRunnerOutput(
+            req_ids=["a", "b"],
+            sampled_token_ids=[[1], [2]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    sched_pn.add_request(c)
+    sched_pn.set_pause_state(PauseState.PAUSED_NEW)
+    sched_pn.schedule(throttle_prefills=False)
+    assert sched_pn.prefill_capacity_bound
+
+    # PAUSED_ALL skips WAITING and keeps prior guard unchanged.
+    sched_pa = create_scheduler(max_num_seqs=2, max_num_batched_tokens=256)
+    sched_pa.prefill_capacity_bound = prior_guard
+    sched_pa.set_pause_state(PauseState.PAUSED_ALL)
+    sched_pa.schedule(throttle_prefills=False)
+    assert sched_pa.prefill_capacity_bound is prior_guard
+
+    # Real RUNNING preemption skips WAITING and preserves prior guard.
+    # block_size=16, num_blocks=3 -> 2 usable blocks; two 16-token reqs take
+    # both blocks so growing to token 17 forces preemption of the newer req.
+    sched_pr = create_scheduler(
+        max_num_seqs=2,
+        max_num_batched_tokens=256,
+        enable_prefix_caching=False,
+        block_size=16,
+        num_blocks=3,
+    )
+    r1, r2 = create_requests(num_requests=2, num_tokens=16, req_ids=["r1", "r2"])
+    sched_pr.add_request(r1)
+    sched_pr.add_request(r2)
+    out = sched_pr.schedule(throttle_prefills=False)
+    sched_pr.update_from_output(
+        out,
+        ModelRunnerOutput(
+            req_ids=["r1", "r2"],
+            sampled_token_ids=[[1], [2]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    sched_pr.prefill_capacity_bound = prior_guard
+    out = sched_pr.schedule(throttle_prefills=False)
+    assert r2.num_preemptions == 1
+    assert sched_pr.prefill_capacity_bound is prior_guard
+
+
 def test_same_step_duplicate_encoder_input_stays_cached():
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",
