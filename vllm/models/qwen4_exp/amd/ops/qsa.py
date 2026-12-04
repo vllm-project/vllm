@@ -58,7 +58,7 @@ def _qsa_mqa_paged_kernel(
     COMPRESS_RATIO: tl.constexpr,
     UPCAST_FP8: tl.constexpr,
 ) -> None:
-    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    rows = (tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
     row_valid = rows < num_rows
     requests = tl.load(token_to_req_ptr + rows, mask=row_valid, other=-1)
     request_valid = row_valid & (requests >= 0) & (requests < num_requests)
@@ -184,7 +184,7 @@ def _qsa_mqa_paged_rows_kernel(
     BLOCK_D: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
 ) -> None:
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     columns = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
     dims = tl.arange(0, BLOCK_D)
     request = tl.load(token_to_req_ptr + row)
@@ -269,7 +269,7 @@ def _expand_qsa_indices_kernel(
     OUTPUT_WIDTH: tl.constexpr,
     COLUMN_BLOCK: tl.constexpr,
 ) -> None:
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     columns = tl.program_id(1) * COLUMN_BLOCK + tl.arange(0, COLUMN_BLOCK)
     query_position = tl.load(query_positions_ptr + row)
     request = tl.load(token_to_req_ptr + row)
@@ -359,7 +359,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     BLOCK_N: tl.constexpr,
     IS_FP8: tl.constexpr,
 ) -> None:
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     kv_head = tl.program_id(1)
     split_id = tl.program_id(2)
     request = tl.load(token_to_req_ptr + row)
@@ -477,23 +477,17 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             max_value + tl.math.log2(tl.maximum(normalizer, 1.0e-20)),
             -float("inf"),
         )
+        partial_row = split_id.to(tl.int64) * num_rows + row
         tl.store(
             partial_output_ptr
-            + (
-                (split_id * num_rows + row) * NUM_QUERY_HEADS
-                + first_head
-                + head_offsets[:, None]
-            )
+            + (partial_row * NUM_QUERY_HEADS + first_head + head_offsets[:, None])
             * HEAD_DIM
             + dim_offsets[None, :],
             normalized_output,
             mask=output_mask,
         )
         tl.store(
-            partial_lse_ptr
-            + (split_id * num_rows + row) * NUM_QUERY_HEADS
-            + first_head
-            + head_offsets,
+            partial_lse_ptr + partial_row * NUM_QUERY_HEADS + first_head + head_offsets,
             partial_lse,
             mask=head_offsets < GROUP_SIZE,
         )
@@ -512,13 +506,14 @@ def _qsa_merge_splitk_kernel(
     NUM_SPLITS: tl.constexpr,
     BLOCK_SPLITS: tl.constexpr,
 ) -> None:
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1)
     split_offsets = tl.arange(0, BLOCK_SPLITS)
     dim_offsets = tl.arange(0, HEAD_DIM)
     split_mask = split_offsets < NUM_SPLITS
+    split_rows = split_offsets.to(tl.int64) * num_rows + row
     lse = tl.load(
-        partial_lse_ptr + (split_offsets * num_rows + row) * NUM_QUERY_HEADS + head,
+        partial_lse_ptr + split_rows * NUM_QUERY_HEADS + head,
         mask=split_mask,
         other=-float("inf"),
     )
@@ -529,8 +524,7 @@ def _qsa_merge_splitk_kernel(
     denominator = tl.sum(weights, axis=0)
     partial_output = tl.load(
         partial_output_ptr
-        + ((split_offsets[:, None] * num_rows + row) * NUM_QUERY_HEADS + head)
-        * HEAD_DIM
+        + (split_rows[:, None] * NUM_QUERY_HEADS + head) * HEAD_DIM
         + dim_offsets[None, :],
         mask=split_mask[:, None],
         other=0.0,
@@ -559,9 +553,9 @@ def _store_qsa_rows_kernel(
     WIDTH: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ) -> None:
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     dims = tl.arange(0, BLOCK_D)
-    slot = tl.load(slots_ptr + row)
+    slot = tl.load(slots_ptr + row).to(tl.int64)
     valid = (row < num_rows) & (slot >= 0) & (slot < num_blocks * PAGE_SIZE)
     block = tl.maximum(slot, 0) // PAGE_SIZE
     token = tl.maximum(slot, 0) % PAGE_SIZE
@@ -617,7 +611,7 @@ def _compress_qsa_groups_kernel(
     BLOCK_D: tl.constexpr,
     LOAD_ROPE_POSITIONS: tl.constexpr,
 ) -> None:
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     dims = tl.arange(0, BLOCK_D)
     request = tl.load(token_to_req_ptr + row)
     end_position = tl.load(logical_positions_ptr + row)

@@ -59,7 +59,7 @@ def _qsa_physical_slots_kernel(
     """Translate a row's selected tokens through the page table once, into
     page << OFFSET_BITS | page_offset slots shared by every KV head. An entry
     the split-K kernel masks, and the padding past the selection, becomes -1."""
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     columns = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
@@ -203,7 +203,7 @@ def _qsa_sparse_paged_decode_kernel(
     """
     HALF: tl.constexpr = HEAD_DIM // 2
     TOPK: tl.constexpr = BLOCK_TOPK * COMPRESS_RATIO + COMPRESS_RATIO - 1
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     kv_head = tl.program_id(1)
     split_id = tl.program_id(2)
 

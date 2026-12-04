@@ -51,7 +51,7 @@ def _expand_qsa_indices_kernel(
     launch_pdl: tl.constexpr = False,
 ) -> None:
     OUTPUT_WIDTH: tl.constexpr = BLOCK_TOPK * COMPRESS_RATIO + COMPRESS_RATIO - 1
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     columns = tl.program_id(1) * COLUMN_BLOCK + tl.arange(0, COLUMN_BLOCK)
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
