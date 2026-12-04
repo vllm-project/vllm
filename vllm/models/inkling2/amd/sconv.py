@@ -73,12 +73,8 @@ class Inkling2ConvStateManager(DFlashSlidingWindowManager):
                 + self.tail_margin
             )
 
-    find_longest_cache_hit = classmethod(
-        SlidingWindowManager.find_longest_cache_hit.__func__
-    )
-    reachable_block_mask = classmethod(
-        SlidingWindowManager.reachable_block_mask.__func__
-    )
+    find_longest_cache_hit = SlidingWindowManager.__dict__["find_longest_cache_hit"]
+    reachable_block_mask = SlidingWindowManager.__dict__["reachable_block_mask"]
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)

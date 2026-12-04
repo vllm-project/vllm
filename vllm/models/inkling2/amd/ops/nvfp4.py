@@ -158,7 +158,9 @@ def _candidate(x, inverse, scale, outer_scale):
 
 
 @triton.jit
-def _quantize_columns(x, encoder_scale, decoder_scale, outer_scale):
+def _quantize_columns(  # unref: ignore[unused-function]
+    x, encoder_scale, decoder_scale, outer_scale
+):
     """`_quantize_block` of blocks given as a tuple `x` of their 16 fp32
     columns, for each thread to hold whole blocks: packed values (uint64) and
     e4m3 scales."""

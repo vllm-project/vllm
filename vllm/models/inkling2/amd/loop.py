@@ -20,6 +20,7 @@ import torch
 from torch import nn
 
 from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.logger import init_logger
 
 from ..configs import Inkling2ModelConfig
 from ..quant_config import Inkling2QuantConfig
@@ -31,6 +32,8 @@ from .model import (
 from .ops.attn_res import attn_res
 from .ops.linear import linear_k_groups
 from .ops.loop import blend_rms_norm, pair_rms_norm
+
+logger = init_logger(__name__)
 
 LOOP_STREAMS = ("attn", "k", "v", "mlp")
 
@@ -138,6 +141,13 @@ class Inkling2LoopModel(Inkling2Model):
     ) -> None:
         # Serving options set through --hf-overrides skip the constructor.
         config.check_loop_options()
+        if config.loop_share_cache and config.num_loop_passes > 1:
+            logger.warning_once(
+                "Inkling2 loop_share_cache=True with multiple loop passes can "
+                "make logprobs depend on prefill chunk boundaries and prefix-cache "
+                "hits. Set loop_share_cache=False to use separate KV caches for "
+                "each pass.",
+            )
         super().__init__(config, quant_config, prefix)
         self.loop_core = config.loop_core_layers
         self.hidden_size = config.hidden_size
