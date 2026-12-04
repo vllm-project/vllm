@@ -73,7 +73,9 @@ class QuarkW4A8_MXFP4_FP8(QuarkScheme):
             and Rdna4Mxfp4LinearKernel.__name__ not in envs.VLLM_DISABLED_KERNELS
             and Rdna4Mxfp4LinearKernel.is_supported()[0]
         ):
-            self.kernel = init_mxfp4_linear_kernel(activation_quant_key)
+            self.kernel = init_mxfp4_linear_kernel(
+                activation_quant_key, has_static_input_scale=True
+            )
             return
 
         kernel_supported_gpu = False

@@ -272,6 +272,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     check_activation_quant_fallback,
     kFp8DynamicTokenSym,
+    kFp8StaticTensorSym,
     kInt8DynamicTokenAsym,
     kInt8DynamicTokenSym,
     kInt8StaticTensorAsym,
@@ -1204,16 +1205,24 @@ def _resolve_linear_activation_key(
 
 def init_mxfp4_linear_kernel(
     activation_quant_key: QuantKey | None = None,
+    *,
+    has_static_input_scale: bool = False,
 ) -> MxFp4LinearKernel:
     """Select and instantiate the best MXFP4 linear kernel for the
     current platform.
 
+    Static FP8 requires a scheme that loads the checkpoint input scale.
     Returns a placeholder for requantization sources, which have no kernel."""
     # TODO: migrate to oracle base method.
     if LinearKernelOracle.maybe_skip_for_requantization_source():
         return FakeMxFp4LinearKernel()
 
     activation_quant_key = _resolve_linear_activation_key(activation_quant_key)
+    if activation_quant_key == kFp8StaticTensorSym and not has_static_input_scale:
+        raise ValueError(
+            "The fp8_per_tensor_static activation for an MXFP4 linear layer "
+            "requires a checkpoint input_scale."
+        )
 
     platform = current_platform._enum
     possible = list(_POSSIBLE_MXFP4_KERNELS.get(platform, []))
