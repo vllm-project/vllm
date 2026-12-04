@@ -4,12 +4,7 @@
 
 from fastapi import APIRouter, WebSocket
 
-from vllm.logger import init_logger
-
 from .connection import RealtimeConnection
-
-logger = init_logger(__name__)
-
 
 router = APIRouter()
 
