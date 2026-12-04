@@ -603,9 +603,7 @@ class _Fp8OnlineMoEBase(OnlineMoEMethodBase):
             weight_key = (
                 kFp8Static128BlockSym if self.block_quant else kFp8StaticTensorSym
             )
-        # `activation_quant_key` is the key resolved for this layer; an explicit
-        # `None` requests weight-only (W8A16) execution.
-        self.per_act_token_quant = self.activation_quant_key == kFp8DynamicTokenSym
+        self.weight_quant_key = weight_key
 
         # Select Fp8 MoE backend
         self.fp8_backend, self.experts_cls = select_fp8_moe_backend(
@@ -682,9 +680,8 @@ class _Fp8OnlineMoEBase(OnlineMoEMethodBase):
             a2_scale=a2_scale,
             w1_bias=getattr(layer, "w13_bias", None),
             w2_bias=getattr(layer, "w2_bias", None),
-            block_shape=self.weight_block_size,
-            per_act_token_quant=self.per_act_token_quant,
-            per_out_ch_quant=self.per_out_ch_quant,
+            activation_quant_key=self.activation_quant_key,
+            weight_quant_key=self.weight_quant_key,
             swiglu_limit=getattr(layer, "swiglu_limit", None),
             gemm1_alpha=getattr(layer, "swiglu_alpha", None),
             gemm1_beta=getattr(layer, "swiglu_beta", None),

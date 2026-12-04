@@ -2137,8 +2137,9 @@ def make_mxfp4_moe_quant_config(
     """Create a FusedMoEQuantConfig for the given MXFP4 backend.
 
     Pass `moe_config` and the `activation_key` given to backend selection to set
-    the `deferred_activation_key` of AITER_MXFP4_BF16 experts; the user override
-    applies to `activation_key` here as it does there."""
+    the `activation_quant_key` of AITER_MXFP4_BF16 experts, which quantize their
+    BF16 input themselves; the user override applies to `activation_key` here as
+    it does there."""
     if mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
         # The megakernel quantizes activations itself and owns its scales.
         return FusedMoEQuantConfig.make("nvfp4", weight_dtype="mxfp4")
@@ -2248,7 +2249,10 @@ def make_mxfp4_moe_quant_config(
             # vLLM config, so there is no user override to apply.
             if get_current_vllm_config_or_none() is not None:
                 activation_key = resolve_moe_activation_key(activation_key)
-            quant_config.deferred_activation_key = _aiter_deferred_activation_key(
+            # The experts quantize their BF16 input themselves; record it as the
+            # activation quantization the layer runs so an all-to-all can apply
+            # it before dispatch instead.
+            quant_config.activation_quant_key = _aiter_deferred_activation_key(
                 moe_config, activation_key
             )
         return quant_config

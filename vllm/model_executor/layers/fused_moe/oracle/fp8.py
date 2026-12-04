@@ -14,12 +14,14 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEQuantConfig,
+    block_shape_of,
     fp8_w8a8_moe_quant_config,
     fp8_w8a16_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.oracle.base import (
     MoEKernelOracle,
     make_moe_kernel,
+    resolve_moe_activation_key,
 )
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
@@ -589,9 +591,8 @@ def make_fp8_moe_quant_config(
     a2_scale: torch.Tensor | None,
     w1_bias: torch.Tensor | None = None,
     w2_bias: torch.Tensor | None = None,
-    block_shape: list[int] | None = None,
-    per_act_token_quant: bool = False,
-    per_out_ch_quant: bool = False,
+    activation_quant_key: QuantKey | None = None,
+    weight_quant_key: QuantKey | None = None,
     swiglu_limit: float | None = None,
     gemm1_alpha: float | None = None,
     gemm1_beta: float | None = None,
@@ -601,6 +602,10 @@ def make_fp8_moe_quant_config(
     The FusedMoEQuantConfig holds the scales that are used
     at runtime by the Modular Kernel abstraction.
 
+    The block size, per-token and per-output-channel layouts are all read from
+    `activation_quant_key` / `weight_quant_key`, so callers pass the schemes the
+    layer runs rather than describing them with flags.
+
     Note that certain kernels (e.g. Flashinfer CUTLASS) need
     special Quant configs to handle non-standard inputs to
     their kernel interfaces.
@@ -608,12 +613,18 @@ def make_fp8_moe_quant_config(
     In a future PR, we will have this function should be
     a method of the modular kernel itself.
     """
+    # The config describes the activation the layer actually runs, which
+    # `quantization_config.moe.activation` (or the layer's `targets` spec) may
+    # override at selection time.
+    activation_quant_key = resolve_moe_activation_key(activation_quant_key)
+    block_shape = block_shape_of(activation_quant_key, weight_quant_key)
     if fp8_backend == Fp8MoeBackend.CPU_W8A8:
         return fp8_w8a8_moe_quant_config(
             w1_scale=w1_scale,
             w2_scale=w2_scale,
             a1_scale=a1_scale,
-            block_shape=block_shape,
+            activation_quant_key=activation_quant_key,
+            weight_quant_key=weight_quant_key,
         )
 
     # MARLIN and CPU (W8A16) are mixed precision W8A16 configs.
@@ -685,7 +696,8 @@ def make_fp8_moe_quant_config(
             w2_bias=w2_bias,
             a1_scale=a1_scale,
             a2_scale=a2_scale,
-            block_shape=block_shape,
+            activation_quant_key=activation_quant_key,
+            weight_quant_key=weight_quant_key,
             is_scale_swizzled=False,
             gemm1_alpha=gemm1_alpha,
             gemm1_beta=gemm1_beta,
@@ -700,9 +712,8 @@ def make_fp8_moe_quant_config(
         w2_bias=w2_bias,
         a1_scale=a1_scale,
         a2_scale=a2_scale,
-        block_shape=block_shape,
-        per_act_token_quant=per_act_token_quant,
-        per_out_ch_quant=per_out_ch_quant,
+        activation_quant_key=activation_quant_key,
+        weight_quant_key=weight_quant_key,
         # TRTLLM fp8-block consumes activation scales as [K/128, M]; emit them
         # transposed from the quant kernel instead of copying afterwards.
         is_scale_transposed=(

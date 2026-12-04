@@ -18,6 +18,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.oracle.base import (
     MoEKernelOracle,
     make_moe_kernel,
+    resolve_moe_activation_key,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
@@ -165,8 +166,8 @@ def make_int8_moe_quant_config(
     a2_scale: torch.Tensor | None = None,
     w1_bias: torch.Tensor | None = None,
     w2_bias: torch.Tensor | None = None,
-    per_act_token_quant: bool = False,
-    per_out_ch_quant: bool = False,
+    activation_quant_key: QuantKey | None = None,
+    weight_quant_key: QuantKey | None = None,
     layer: torch.nn.Module | None = None,
 ) -> FusedMoEQuantConfig:
     if (a1_scale is None) != (a2_scale is None):
@@ -188,9 +189,9 @@ def make_int8_moe_quant_config(
             gemm1_clamp_limit=getattr(layer, "swiglu_limit", None),
         )
 
-    if scales_absent and not per_act_token_quant:
-        # The W8A16 kernels always index weight scales per output channel and
-        # ignore per_out_ch_quant, so it is not forwarded here.
+    if scales_absent and activation_quant_key is None:
+        # The W8A16 kernels always index weight scales per output channel, so
+        # the weight scheme is all this config describes.
         return int8_w8a16_moe_quant_config(
             w1_scale=w1_scale,
             w2_scale=w2_scale,
@@ -207,8 +208,8 @@ def make_int8_moe_quant_config(
         a2_scale=a2_scale,
         w1_bias=w1_bias,
         w2_bias=w2_bias,
-        per_act_token_quant=per_act_token_quant,
-        per_out_ch_quant=per_out_ch_quant,
+        activation_quant_key=resolve_moe_activation_key(activation_quant_key),
+        weight_quant_key=weight_quant_key,
     )
 
 

@@ -21,6 +21,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8DynamicTokenSym,
     kInt4Static,
+    kInt4W4A8StaticChannelSym,
 )
 
 if TYPE_CHECKING:
@@ -228,8 +229,8 @@ def make_w4a8_moe_quant_config(
         w2_scale=w2_scale,
         g1_alphas=g1_alphas,
         g2_alphas=g2_alphas,
-        per_act_token_quant=True,
-        per_out_ch_quant=True,
+        activation_quant_key=kFp8DynamicTokenSym,
+        weight_quant_key=kInt4W4A8StaticChannelSym,
     )
 
 

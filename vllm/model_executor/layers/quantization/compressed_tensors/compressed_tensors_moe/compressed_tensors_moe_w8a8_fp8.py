@@ -102,6 +102,7 @@ class CompressedTensorsW8A8Fp8MoEMethod(CompressedTensorsMoEMethod):
             activation_key = kFp8Dynamic128Sym
         else:
             activation_key = ct2vllm_act[self.input_quant.strategy]
+        self.activation_quant_key = activation_key
 
         # Select Fp8 MoE backend
         self.fp8_backend, self.experts_cls = select_fp8_moe_backend(
@@ -348,16 +349,14 @@ class CompressedTensorsW8A8Fp8MoEMethod(CompressedTensorsMoEMethod):
             self.moe_kernel.fused_experts.keep_constants(layer)
 
     def get_fused_moe_quant_config(self, layer: torch.nn.Module) -> FusedMoEQuantConfig:
-        is_per_token = self.input_quant.strategy == QuantizationStrategy.TOKEN
         return make_fp8_moe_quant_config(
             fp8_backend=self.fp8_backend,
             w1_scale=layer.w13_weight_scale,
             w2_scale=layer.w2_weight_scale,
             a1_scale=getattr(layer, "w13_input_scale", None),
             a2_scale=getattr(layer, "w2_input_scale", None),
-            per_act_token_quant=is_per_token,
-            per_out_ch_quant=is_per_token,
-            block_shape=self.weight_block_size,
+            activation_quant_key=self.activation_quant_key,
+            weight_quant_key=self.weight_quant_key,
             gemm1_alpha=getattr(layer, "swiglu_alpha", None),
             gemm1_beta=getattr(layer, "swiglu_beta", None),
             swiglu_limit=getattr(layer, "swiglu_limit", None),
