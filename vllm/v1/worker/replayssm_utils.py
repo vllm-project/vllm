@@ -9,7 +9,15 @@ from typing import Any, NamedTuple
 
 import torch
 
-from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.model_executor.layers.linear_attention.mamba2.decode.replayssm_base import (
+    MambaReplaySSMLayerState,
+)
+from vllm.model_executor.layers.linear_attention.mamba2.decode.replayssm_flashinfer import (  # noqa: E501
+    FlashInferReplaySSMKernel,
+)
+from vllm.model_executor.layers.linear_attention.replayssm.state import (
+    ReplaySSMLayerState,
+)
 from vllm.model_executor.layers.mamba.ops.selective_state_update_replayssm_spec import (  # noqa: E501
     replayssm_materialize,
 )
@@ -19,61 +27,61 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 
 
-def assign_replayssm_decode_planners(
+def uses_replayssm(layer: Any) -> bool:
+    """Whether `layer` decodes with a ReplaySSM kernel."""
+    return isinstance(getattr(layer, "ssu_state", None), ReplaySSMLayerState)
+
+
+def uses_ring_trackers(layer: Any) -> bool:
+    """Whether the runner commits `layer`'s ReplaySSM ring trackers. Gated
+    DeltaNet's ReplaySSM runs without an SSU kernel and commits none."""
+    return (
+        uses_replayssm(layer)
+        and layer.ssu_kernel is not None
+        and layer.ssu_kernel.uses_ring_trackers
+    )
+
+
+def replayssm_state(layer: Any) -> ReplaySSMLayerState:
+    """The runtime state of a layer that decodes with a ReplaySSM kernel."""
+    state = layer.ssu_state
+    assert isinstance(state, ReplaySSMLayerState)
+    return state
+
+
+def bind_replayssm_rand_seeds(
     kv_cache_config: KVCacheConfig,
     forward_context: Mapping[str, Any],
 ) -> None:
-    """Pick, per cache group, the layer that plans each Triton decode step, and
-    bind the stochastic-rounding seed slots of the FlashInfer ReplaySSM layers.
-
-    The ring trackers live in each layer's Mamba page (the last state), so block copies,
-    the align pre-copy and KV cache accounting handle them like the rings.
-    """
-    seeded: list[str] = []
-    for group in kv_cache_config.kv_cache_groups:
-        names = [
-            name
-            for name in group.layer_names
-            if isinstance(layer := forward_context.get(name), MambaBase)
-            and layer.use_replayssm
-        ]
-        if not names:
-            continue
-        layers = [forward_context[name] for name in names]
-        for layer in layers:
-            layer._plans_replayssm_decode = False
-        # Triton plans each decode step in the group's first executed layer.
-        planner = min(names, key=extract_layer_index)
-        forward_context[planner]._plans_replayssm_decode = True
-        seeded.extend(
-            name
-            for name, layer in zip(names, layers)
-            if layer.use_flashinfer_replayssm
-            and layer.mamba_config.enable_stochastic_rounding
-        )
-    _bind_replayssm_rand_seeds(forward_context, seeded)
-
-
-def _bind_replayssm_rand_seeds(
-    forward_context: Mapping[str, Any], names: list[str]
-) -> None:
-    """Give each layer one slot of a shared Philox seed buffer.
+    """Give each FlashInfer ReplaySSM layer that rounds stochastically one slot
+    of a shared Philox seed buffer.
 
     The first executed layer refreshes the whole buffer with one launch per
     step instead of every layer drawing its own seed.
     """
+    names = [
+        name
+        for group in kv_cache_config.kv_cache_groups
+        for name in group.layer_names
+        if (layer := forward_context.get(name)) is not None
+        and uses_replayssm(layer)
+        and layer.ssu_kernel is not None
+        and layer.ssu_kernel.uses_rand_seed_slot(layer.mamba_config)
+    ]
     if not names:
         return
     layers = [forward_context[name] for name in sorted(names, key=extract_layer_index)]
+    states = [layer.ssu_state for layer in layers]
+    assert all(isinstance(state, MambaReplaySSMLayerState) for state in states)
     device = layers[0].kv_cache[1].device
-    seeds = layers[0]._replayssm_rand_seeds
+    seeds = states[0].rand_seeds
     # Extensible caches rebind after capture. Keep the captured address.
     if seeds is None or seeds.numel() != len(layers) or seeds.device != device:
         seeds = torch.zeros(len(layers), dtype=torch.int64, device=device)
-    for slot, layer in enumerate(layers):
-        layer._replayssm_rand_seed = seeds[slot : slot + 1]
-        layer._replayssm_rand_seeds = None
-    layers[0]._replayssm_rand_seeds = seeds
+    for slot, state in enumerate(states):
+        state.rand_seed = seeds[slot : slot + 1]
+        state.rand_seeds = None
+    states[0].rand_seeds = seeds
 
 
 def _reinterpret_u64_as_i64(value: int) -> int:
@@ -467,14 +475,14 @@ class ReplaySSMModelContext:
         assert all(
             [(state.shape[1:], state.dtype) for state in mixer.kv_cache[1:]] == geometry
             and mixer.A.dtype == first.A.dtype
-            and mixer.replayssm_buffer_len == first.replayssm_buffer_len
+            and replayssm_state(mixer).buffer_len == replayssm_state(first).buffer_len
             for mixer in mixers
         ), "ReplaySSM trackers require equal materialization geometry"
         # FlashInfer reads the SSM state and the x and B rings with 16-byte
         # copies. The page layout makes them aligned for supported models;
         # fail clearly instead of faulting inside the kernel otherwise.
         for mixer in mixers:
-            if not mixer.use_flashinfer_replayssm:
+            if mixer.ssu_kernel is not FlashInferReplaySSMKernel:
                 continue
             for name, state in zip(
                 ("ssm state", "x ring", "B ring"), mixer.kv_cache[1:4]
@@ -558,7 +566,7 @@ class ReplaySSMModelContext:
             ),
             max_num_reqs=max_num_reqs,
             mamba_block_size=first_spec.block_size,
-            logical_window=int(first.replayssm_buffer_len),
+            logical_window=int(replayssm_state(first).buffer_len),
             ring_buffer_len=first.kv_cache[2].size(2),
             materialize_prefixes=materialize_prefixes,
         )
@@ -567,7 +575,7 @@ class ReplaySSMModelContext:
         """Publish all canonical prefix snapshots in one kernel launch."""
         first = self.mixers[0]
         mamba_config = first.mamba_config
-        if not first.use_flashinfer_replayssm:
+        if first.ssu_kernel is not FlashInferReplaySSMKernel:
             replayssm_materialize(
                 *self.materialize_tables[:9],
                 self.src_slots,
