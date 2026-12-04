@@ -8,14 +8,16 @@ import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from vllm.model_executor.determinism.four_leaf import (
+from vllm.model_executor.determinism.tp_invariant import (
+    _fold_leaves,
+    _leaf_matmul,
     _matmul,
     _rank_fold,
-    four_leaf_unsupported_reason,
 )
+from vllm.triton_utils import triton
 
 _DTYPE = torch.bfloat16
-_TP_SIZES = (1, 2, 4)
+_TP_SIZES = (1, 2, 4, 8)
 
 
 def _assert_bits(actual, expected):
@@ -24,57 +26,83 @@ def _assert_bits(actual, expected):
     )
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize(
-    ("override", "reason"),
+    ("global_k", "kwargs", "reason"),
     [
-        ({}, None),
-        ({"unquantized": False}, "unquantized"),
-        ({"reduce_results": False}, "reduce_results"),
-        ({"tp_size": 3}, "TP size"),
-        ({"global_k": 0}, "global K"),
-        ({"global_k": 128}, "global K"),
-        ({"local_k": 512}, "dimensions"),
+        (512, {"quant_config": object()}, "unquantized"),
+        (512, {"reduce_results": False}, "reduce_results"),
+        (512, {"params_dtype": torch.float32}, "BF16 weights"),
+        (0, {}, "global K"),
+        (256, {}, "global K"),
     ],
 )
-def test_admission(override, reason):
-    with FakeTensorMode():
-        x = torch.empty((2, 128), device="cuda", dtype=_DTYPE)
-        weight = torch.empty((7, 128), device="cuda", dtype=_DTYPE)
-    kwargs = dict(
-        unquantized=True, reduce_results=True, tp_size=2, global_k=256, local_k=128
-    )
-    result = four_leaf_unsupported_reason(x, weight, **(kwargs | override))
-    if reason is None:
-        assert result is None
-    else:
-        assert result is not None and reason in result
+def test_constructor_rejects_unsupported(device, global_k, kwargs, reason, monkeypatch):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.linear import RowParallelLinear
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    monkeypatch.setenv("VLLM_TP_INVARIANT", "1")
+    kwargs = {"params_dtype": _DTYPE} | kwargs
+    with (
+        set_current_vllm_config(VllmConfig()),
+        torch.device(device),
+        pytest.raises(ValueError, match=f"VLLM_TP_INVARIANT: .*{reason}"),
+    ):
+        RowParallelLinear(global_k, 7, disable_tp=True, **kwargs)
 
 
-@pytest.mark.parametrize(
-    ("dtype", "reason"), [(torch.float32, "BF16"), (_DTYPE, "CUDA")]
-)
-def test_admission_cpu(dtype, reason):
-    x = torch.empty((2, 256), dtype=dtype)
-    weight = torch.empty((7, 256), dtype=_DTYPE)
-    result = four_leaf_unsupported_reason(
-        x,
-        weight,
-        unquantized=True,
-        reduce_results=True,
-        tp_size=1,
-        global_k=256,
-        local_k=256,
-    )
-    assert result is not None and reason in result
+@pytest.mark.parametrize("tp_size", [3, 8])
+def test_constructor_tp_size(tp_size, monkeypatch):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor import parameter
+    from vllm.model_executor.layers import linear
+
+    monkeypatch.setenv("VLLM_TP_INVARIANT", "1")
+    for module in (linear, parameter):
+        monkeypatch.setattr(
+            module, "get_tensor_model_parallel_world_size", lambda: tp_size
+        )
+        monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 0)
+    with set_current_vllm_config(VllmConfig()):
+        if tp_size == 3:
+            with pytest.raises(ValueError, match="VLLM_TP_INVARIANT: .*TP size"):
+                linear.RowParallelLinear(512, 7, params_dtype=_DTYPE)
+        else:
+            layer = linear.RowParallelLinear(512, 7, params_dtype=_DTYPE)
+            assert layer.weight.shape == (7, 64)
+
+
+def test_disabled_fullgraph(monkeypatch):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor import parameter
+    from vllm.model_executor.layers.linear import RowParallelLinear
+
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    monkeypatch.setenv("VLLM_TP_INVARIANT", "0")
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_rank", lambda: 0)
+    with set_current_vllm_config(VllmConfig()), torch.inference_mode():
+        with torch.device("cuda"):
+            layer = RowParallelLinear(256, 7, disable_tp=True, return_bias=False)
+            x = torch.ones((2, 256))
+        layer.weight.fill_(0.25)
+        layer.bias.zero_()
+        expected = layer(x)
+        actual = torch.compile(layer, backend="inductor", fullgraph=True)(x)
+        torch.testing.assert_close(actual, expected)
 
 
 def test_fake():
     with FakeTensorMode():
-        x = torch.empty((5, 128), device="cuda", dtype=_DTYPE)
-        w = torch.empty((129, 128), device="cuda", dtype=_DTYPE)
-        partial = _matmul(x, w, 2)
-        gathered = torch.cat([partial, partial])
-        result = _rank_fold(gathered, 2)
+        x = torch.empty((5, 64), device="cuda", dtype=_DTYPE)
+        w = torch.empty((129, 64), device="cuda", dtype=_DTYPE)
+        partial = _matmul(x, w, 8)
+        assert partial.dtype == torch.float32
+        gathered = torch.cat([partial] * 8)
+        result = _rank_fold(gathered, 8)
     assert result.shape == (5, 129)
     assert result.dtype == _DTYPE and result.device == x.device
 
@@ -85,6 +113,7 @@ def test_meta():
     result = _rank_fold(_matmul(x, w, 2), 2)
     assert result.shape == (0, 129)
     assert result.dtype == _DTYPE and result.is_meta
+    assert _matmul(x, w, 1).dtype == _DTYPE
 
 
 def _inputs(device):
@@ -96,9 +125,9 @@ def _inputs(device):
     x[1].fill_(-0.0)
     x[2].fill_(torch.finfo(_DTYPE).tiny / 2)
     x[3].zero_()
-    x[3, ::128] = torch.tensor([256, 1, -256, 1], dtype=_DTYPE, device="cpu")
+    x[3, :256:64] = torch.tensor([2**24, 1, 1, -(2**24)], dtype=_DTYPE, device="cpu")
     w[0].zero_()
-    w[0, ::128] = 1
+    w[0, ::64] = 1
     return x.to(device), w.to(device), bias.to(device)
 
 
@@ -116,13 +145,33 @@ def test_simulated_tp_and_batch():
     if torch.version.cuda is None or not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     x, weight, _ = _inputs("cuda")
-    expected = _simulated(x, weight, 1)
+    x = x.repeat(15, 1)[:1024]
+    partials = x.new_empty((8, len(x), weight.shape[0]), dtype=torch.float32)
+    _leaf_matmul[(triton.cdiv(len(x), 16), triton.cdiv(weight.shape[0], 64), 8)](
+        x,
+        weight,
+        partials,
+        len(x),
+        weight.shape[0],
+        64,
+        *x.stride(),
+        *weight.stride(),
+        16,
+        64,
+        64,
+        num_warps=4,
+        num_stages=3,
+    )
+    expected = _fold_leaves(partials, final=True)
     assert expected[3, 0].item() == 1
-    assert x[3, ::128].float().sum().item() == 2
+    sequential = 0.0
+    for leaf in partials[:, 3, 0]:
+        sequential = sequential + leaf
+    assert sequential.item() == 0
     perm = torch.arange(len(x) - 1, -1, -1, device=x.device)
     for tp_size in _TP_SIZES:
         _assert_bits(_simulated(x[perm], weight, tp_size), expected[perm])
-        for m in (1, 4, 16, 17, 64, 65):
+        for m in (1, 10, 63, 64, 255, 256, 1024):
             _assert_bits(_simulated(x[:m], weight, tp_size), expected[:m])
 
 
@@ -200,7 +249,7 @@ def _distributed_worker(rank, tp_size, rendezvous):
         destroy_distributed_environment()
 
 
-@pytest.mark.parametrize("tp_size", _TP_SIZES)
+@pytest.mark.parametrize("tp_size", (1, 2, 4))
 @pytest.mark.distributed
 def test_real_tp_inductor_and_cuda_graph(tp_size, tmp_path):
     if (
