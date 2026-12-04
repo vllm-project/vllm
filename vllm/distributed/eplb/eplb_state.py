@@ -1385,10 +1385,8 @@ class EplbState:
         model_config: ModelConfig,
         communicator: EplbCommunicator,
     ) -> None:
-        model_state = self.model_states[hash_config_cached(model_config)]
-        previous = model_state.communicator
-        model_state.communicator = communicator
-        communicator.on_activated(previous)
+        self.model_states[hash_config_cached(model_config)].communicator = communicator
+        communicator.on_activated()
 
 
 @dataclass(slots=True)

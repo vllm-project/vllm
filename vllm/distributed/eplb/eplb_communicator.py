@@ -95,8 +95,8 @@ class EplbCommunicator(ABC):
 
         """
 
-    def on_activated(self, previous: "EplbCommunicator") -> None:  # noqa: B027
-        """Called once this communicator has taken over from `previous`.
+    def on_activated(self) -> None:  # noqa: B027
+        """Called once this communicator has replaced the previous one.
 
         A backend that holds per peer state can use this to let go of the
         ranks this reconfiguration removed. Default is a no-op.
@@ -342,7 +342,7 @@ class NixlEplbCommunicator(EplbCommunicator):
         cpu_group: ProcessGroup,
         all_expert_weights: Sequence[Sequence[torch.Tensor]],
         expert_buffer: Sequence[torch.Tensor],
-        nixl_wrapper: object | None = None,
+        prev_communicator: "NixlEplbCommunicator | None" = None,
     ) -> None:
         """Create a NIXL-backed EPLB communicator.
 
@@ -350,8 +350,9 @@ class NixlEplbCommunicator(EplbCommunicator):
             cpu_group: CPU process group for metadata exchange.
             all_expert_weights: Expert weight tensors for all MoE layers.
             expert_buffer: Pre-allocated receive buffer tensors.
-            nixl_wrapper: Agent of a previous communicator that already has
-                these tensors registered, reused on reconfiguration.
+            prev_communicator: Communicator this one replaces on
+                reconfiguration. Its agent, which already has these tensors
+                registered, is reused.
 
         """
         assert all_expert_weights, (
@@ -405,7 +406,7 @@ class NixlEplbCommunicator(EplbCommunicator):
         # reconfigurations, so the agent (and its registrations) is shared by
         # all communicators of this worker instead of registering the same
         # memory again with a new agent.
-        if nixl_wrapper is None:
+        if prev_communicator is None:
             # A replacement communicator adds its peers to an agent the outgoing
             # one may still be running transfers on, which the NIXL default of
             # NIXL_THREAD_SYNC_NONE leaves unguarded.
@@ -424,8 +425,17 @@ class NixlEplbCommunicator(EplbCommunicator):
             self._nixl_wrapper = nixl_wrapper_cls(self._make_agent_name(), config)
             self._init_step("buffers", self._init_registered_buffers)
         else:
-            self._nixl_wrapper = nixl_wrapper
+            self._nixl_wrapper = prev_communicator._nixl_wrapper
         self._init_remote_state()
+        # Peers the previous communicator reached but this one does not. They
+        # are released on activation, not here, because the previous
+        # communicator may still be reading from them until it is replaced.
+        self._departed_agents: set[str] = (
+            set(prev_communicator._remote_agents.values())
+            - set(self._remote_agents.values())
+            if prev_communicator is not None
+            else set()
+        )
         self._log_initialized()
 
     def _init_remote_state(self) -> None:
@@ -698,17 +708,8 @@ class NixlEplbCommunicator(EplbCommunicator):
             self._expert_to_src_row = None
             self._layer_idx = None
 
-    def on_activated(self, previous: EplbCommunicator) -> None:
-        assert isinstance(previous, NixlEplbCommunicator)
-        if previous._nixl_wrapper is not self._nixl_wrapper:
-            # A separate agent holds those connections and drops them with
-            # itself, so there is nothing for this one to release.
-            return
-        # Agent names are what `remove_remote_agent` takes, so the departed
-        # set is built from them rather than from the rank keys.
-        departed = set(previous._remote_agents.values()) - set(
-            self._remote_agents.values()
-        )
+    def on_activated(self) -> None:
+        departed, self._departed_agents = self._departed_agents, set()
         for agent_name in departed:
             try:
                 self._nixl_wrapper.remove_remote_agent(agent_name)
@@ -1010,8 +1011,8 @@ def create_eplb_communicator(
                 cpu_group=group_coordinator.cpu_group,
                 all_expert_weights=expert_weights,
                 expert_buffer=expert_buffer,
-                nixl_wrapper=(
-                    prev_communicator._nixl_wrapper
+                prev_communicator=(
+                    prev_communicator
                     if isinstance(prev_communicator, NixlEplbCommunicator)
                     else None
                 ),
