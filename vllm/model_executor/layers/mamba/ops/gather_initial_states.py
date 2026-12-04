@@ -7,7 +7,19 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 
-@triton.jit(do_not_specialize_on_alignment=["indices_ptr"])
+# Batch slices, strides and the state pool size (> 2 GiB on ROCm) vary in
+# serving; one variant covers them all.
+@triton.jit(
+    do_not_specialize=[
+        "state_ptr",
+        "indices_ptr",
+        "has_initial_state_ptr",
+        "output_ptr",
+        "stride_state_batch",
+        "stride_indices",
+        "stride_has_initial_state",
+    ]
+)
 def _gather_initial_states_kernel(
     state_ptr,
     indices_ptr,

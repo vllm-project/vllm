@@ -16,7 +16,17 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 
-@triton.jit(do_not_specialize_on_alignment=["indices_ptr"])
+# See _gather_initial_states_kernel.
+@triton.jit(
+    do_not_specialize=[
+        "state_ptr",
+        "src_ptr",
+        "indices_ptr",
+        "stride_state_batch",
+        "stride_src_batch",
+        "stride_indices",
+    ]
+)
 def _scatter_states_kernel(
     state_ptr,
     src_ptr,
