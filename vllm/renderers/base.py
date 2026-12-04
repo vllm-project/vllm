@@ -653,7 +653,7 @@ class BaseRenderer(ABC, Generic[_T]):
         passthrough = {
             key: value
             for key, value in chat_params.chat_template_kwargs.items()
-            if key != "enable_thinking" and value in (None, "auto")
+            if value in (None, "auto")
         }
         return replace(
             params, chat_template_kwargs=passthrough | params.chat_template_kwargs

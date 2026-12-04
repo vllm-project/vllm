@@ -721,7 +721,7 @@ class ResponsesRequest(OpenAIBaseModel):
             "Additional keyword args to pass to the chat template renderer. "
             "Explicit null and 'auto' values defer to server template defaults "
             "when configured. Without server defaults, those values reach the "
-            "template for all keys except enable_thinking."
+            "template."
         ),
     )
     # --8<-- [end:responses-extra-params]

@@ -204,6 +204,7 @@ class TestIsReasoningEndDerivedFromGrammar:
             ([_THINK_START_ID, 1, _TOOL_CALL_ID], True, True),
             # Still inside the block.
             ([_THINK_START_ID, 1], True, False),
+            ([_THINK_START_ID, 1], None, False),
             ([_THINK_END_ID, _THINK_START_ID, 1], True, False),
             # Uncommitted: a bare turn, an empty sequence. Thinking on starts
             # in REASONING, so reasoning is expected.

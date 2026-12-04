@@ -78,10 +78,17 @@ def test_chat_render_reserves_hf_tokenizer_output_options(local_chat_model, key,
         assert key in error["message"]
 
 
-def test_responses_render_preserves_explicit_custom_values(local_chat_model):
+@pytest.mark.parametrize(
+    ("enable_thinking", "thinking_condition"),
+    [(None, "enable_thinking is none"), ("auto", "enable_thinking == 'auto'")],
+)
+def test_responses_render_preserves_explicit_custom_values(
+    local_chat_model, enable_thinking, thinking_condition
+):
     template = (
         "{{ 'rendered' if reasoning_strength == 'auto' and custom_value is none "
-        "and enable_thinking is undefined else 'missing' }}"
+        f"and reasoning_effort == 'high' and {thinking_condition} "
+        "else 'missing' }}"
     )
     with RemoteLaunchRenderServer(
         local_chat_model, ["--tokenizer-mode", "hf", "--chat-template", template]
@@ -90,10 +97,11 @@ def test_responses_render_preserves_explicit_custom_values(local_chat_model):
             server.url_for("v1/responses/render"),
             json={
                 "input": "Hello",
+                "reasoning": {"effort": "high"},
                 "chat_template_kwargs": {
                     "reasoning_strength": "auto",
                     "custom_value": None,
-                    "enable_thinking": None,
+                    "enable_thinking": enable_thinking,
                 },
             },
             timeout=10,

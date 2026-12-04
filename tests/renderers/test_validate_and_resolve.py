@@ -407,7 +407,10 @@ class TestResolveResponsesChatParamsTemplateKwargs:
             )
         )
 
-        assert resolved.chat_template_kwargs == {"mode": value}
+        assert resolved.chat_template_kwargs == {
+            "mode": value,
+            "enable_thinking": value,
+        }
 
     def test_explicit_values_defer_to_server_defaults(self, make_renderer) -> None:
         renderer = make_renderer(
