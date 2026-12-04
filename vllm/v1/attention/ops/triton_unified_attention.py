@@ -1337,7 +1337,7 @@ def unified_attention(
             launch_num_stages = gemma_cfg.num_stages
             tuned_prefill_tile = gemma_cfg.tile_size_prefill
             tuned_large_head = True
-    # SM120 uses the 4-warp BLOCK_M=32 launch for full attention over a quantized
+    # SM12x uses the 4-warp BLOCK_M=32 launch for full attention over a quantized
     # KV cache; shorter queries and unquantized caches can be slower with it.
     if (
         not tuned_large_head
@@ -1350,7 +1350,7 @@ def unified_attention(
             (is_xpu and max_seqlen_q > MAX_3D_QUERY_LEN)
             or is_sm100
             or (
-                current_platform.is_device_capability(120)
+                current_platform.is_device_capability_family(120)
                 and kv_quant_mode != KVQuantMode.NONE
                 and max_seqlen_q >= 512
                 and window_size[0] < 0
