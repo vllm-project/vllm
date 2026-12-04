@@ -413,6 +413,10 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 "Deferred finalize needs unweighted GEMM2 rows; it does not "
                 "support router weights on the input."
             )
+        if defer and not hooked and self._lora_context is not None:
+            raise NotImplementedError(
+                "LoRA requires post_gemm2_hook when finalization is deferred."
+            )
 
         # Under EP, drop the top-k slots routed to remote experts at alignment
         # time instead of launching `off_experts == -1` GEMM blocks that only
@@ -761,6 +765,12 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 A_is_sorted=use_sorted_a,
             )
 
+        # w2 consumes one activation row per (token, expert) pair.
+        lora_topk_weights = (
+            torch.ones_like(topk_weights)
+            if defer and lora_context is not None
+            else topk_weights
+        )
         if lora_context is not None and lora_context.aux_stream is not None:
             lora_delta_w2 = torch.zeros_like(intermediate_cache3)
 
@@ -769,7 +779,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                     lora_context,
                     y=lora_delta_w2,
                     x=intermediate_cache2,
-                    topk_weights=topk_weights,
+                    topk_weights=lora_topk_weights,
                     sorted_token_ids_lora=sorted_token_ids_lora,
                     expert_ids_lora=expert_ids_lora,
                     num_tokens_post_padded_lora=num_tokens_post_padded_lora,
@@ -779,7 +789,6 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                     w2=w2,
                     top_k_num=top_k_num,
                     add_inputs=False,
-                    mul_routed_weight=not defer,
                 )
 
             assert lora_context.events is not None
@@ -798,7 +807,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                     lora_context,
                     y=intermediate_cache3,
                     x=intermediate_cache2,
-                    topk_weights=topk_weights,
+                    topk_weights=lora_topk_weights,
                     sorted_token_ids_lora=sorted_token_ids_lora,
                     expert_ids_lora=expert_ids_lora,
                     num_tokens_post_padded_lora=num_tokens_post_padded_lora,
@@ -807,7 +816,6 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                     w1=w1,
                     w2=w2,
                     top_k_num=top_k_num,
-                    mul_routed_weight=not defer,
                 )
 
         if defer:
