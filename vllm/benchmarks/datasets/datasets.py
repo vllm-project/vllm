@@ -13,6 +13,7 @@ generation. Supported dataset types include:
 import argparse
 import ast
 import io
+import itertools
 import json
 import logging
 import math
@@ -1340,6 +1341,10 @@ class RandomMultiModalDataset(RandomDataset):
 # -----------------------------------------------------------------------------
 
 
+_SHAREGPT_USER_ROLES = frozenset({"human", "user"})
+_SHAREGPT_ASSISTANT_ROLES = frozenset({"gpt", "chatgpt", "bing", "bard", "assistant"})
+
+
 class ShareGPTDataset(BenchmarkDataset):
     """Implements the ShareGPT dataset.  Loads data from a JSON file and generates
     sample requests based on conversation turns.
@@ -1384,10 +1389,20 @@ class ShareGPTDataset(BenchmarkDataset):
         for entry in self.data:
             if len(samples) >= num_requests:
                 break
-            prompt, completion = (
-                entry["conversations"][0]["value"],
-                entry["conversations"][1]["value"],
+            # A ShareGPT conversation can open with an assistant or system turn,
+            # so use the first user turn that an assistant turn answers.
+            pair = next(
+                (
+                    (turn["value"], reply["value"])
+                    for turn, reply in itertools.pairwise(entry["conversations"])
+                    if turn.get("from") in _SHAREGPT_USER_ROLES
+                    and reply.get("from") in _SHAREGPT_ASSISTANT_ROLES
+                ),
+                None,
             )
+            if pair is None:
+                continue
+            prompt, completion = pair
 
             lora_request = self.get_lora_request(
                 index=ind,
