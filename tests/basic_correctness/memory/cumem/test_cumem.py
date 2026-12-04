@@ -691,7 +691,8 @@ def test_cumem_with_cudagraph():
 )
 def test_cudagraph_pool_sleep(level):
     """Routing; sleep backs up only graph pool allocations holding a live tensor
-    and releases the rest; any wake maps the pool back in place for replay."""
+    and releases the rest, while freed runtime allocations stay backed up; any
+    wake maps the pool back in place for replay."""
     from contextlib import nullcontext
     from types import SimpleNamespace
 
@@ -711,6 +712,10 @@ def test_cudagraph_pool_sleep(level):
     with allocator.use_memory_pool("weights"):
         # 16 MiB: each tensor gets its own allocation.
         weight = torch.full((4 << 20,), 2.0, device=DEVICE_TYPE)
+    with allocator.use_memory_pool("runtime"):
+        freed = torch.empty_like(weight)
+    freed_ptr = freed.data_ptr()
+    del freed  # Freed after the pool context: its allocation stays mapped.
     x = torch.ones_like(weight)
 
     def capture() -> list:
@@ -741,6 +746,7 @@ def test_cudagraph_pool_sleep(level):
     }
     assert {p: d.cpu_backup_tensor is not None for p, d in data.items()} == holds_live
     assert not all(holds_live.values())  # x * weight was scratch: released.
+    assert allocator.pointer_to_data[freed_ptr].cpu_backup_tensor is not None
     backend.resume(tags=["kv_cache"])
     assert graph_pool() == mapped
     backend.resume(tags=["weights"])
