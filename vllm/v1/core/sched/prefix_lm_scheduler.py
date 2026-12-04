@@ -9,6 +9,7 @@ one step."""
 import copy
 import hashlib
 from collections.abc import Sequence
+from typing import ClassVar
 
 import numpy as np
 
@@ -57,18 +58,23 @@ def _request_prefix_lm_len(request: Request) -> int | None:
 
 
 class PrefixLMScheduler(Scheduler):
+    keeps_media_prefix: ClassVar[bool] = False
+    """Whether requests with multimodal inputs keep their prefix length. Only
+    for models that read such prompts both ways; with chunked prefill off, the
+    base scheduler never splits them."""
+
     def __new__(cls, *args, **kwargs):
         # Model hooks pick this class before async scheduling is decided, so
         # build the async twin here when the engine runs async.
         vllm_config = kwargs["vllm_config"] if "vllm_config" in kwargs else args[0]
-        if cls is PrefixLMScheduler and vllm_config.scheduler_config.async_scheduling:
-            cls = PrefixLMAsyncScheduler
+        if vllm_config.scheduler_config.async_scheduling:
+            cls = _ASYNC_TWINS.get(cls, cls)
         return super().__new__(cls)
 
     def add_request(self, request: Request) -> None:
         params = request.sampling_params
         if (
-            (request.resumable or request.mm_features)
+            (request.resumable or (request.mm_features and not self.keeps_media_prefix))
             and params is not None
             and PREFIX_LM_LEN in (params.extra_args or {})
         ):
@@ -123,3 +129,16 @@ class PrefixLMScheduler(Scheduler):
 
 
 class PrefixLMAsyncScheduler(PrefixLMScheduler, AsyncScheduler): ...
+
+
+class PrefixLMMediaScheduler(PrefixLMScheduler):
+    keeps_media_prefix = True
+
+
+class PrefixLMMediaAsyncScheduler(PrefixLMMediaScheduler, AsyncScheduler): ...
+
+
+_ASYNC_TWINS: dict[type[PrefixLMScheduler], type[PrefixLMScheduler]] = {
+    PrefixLMScheduler: PrefixLMAsyncScheduler,
+    PrefixLMMediaScheduler: PrefixLMMediaAsyncScheduler,
+}
