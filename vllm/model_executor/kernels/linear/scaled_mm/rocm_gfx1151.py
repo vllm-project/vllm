@@ -8,13 +8,26 @@ from vllm._aiter_ops import rocm_aiter_ops
 from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
 from vllm.platforms import current_platform
 
+from .BlockScaledMMLinearKernel import Fp8BlockScaledMMLinearKernel
 from .aiter import AiterFp8BlockScaledMMKernel
 from .ScaledMMLinearKernel import FP8ScaledMMLinearLayerConfig
 
-_MAX_VALIDATED_M = 5
-_VALIDATED_N_RANGE = (512, 16384)
-_VALIDATED_K_RANGE = (1024, 8192)
+_MAX_NATIVE_M = 8
+_MAX_PRODUCTION_M = 5
+_VALIDATED_N_VALUES = frozenset(
+    {512, 1024, 1536, 2048, 2176, 3072, 4096, 6144, 8192, 12288, 16384}
+)
+_VALIDATED_K_VALUES = frozenset(
+    {1024, 2048, 4096, 6144, 8192, 12288, 16384}
+)
 _BF16_PRECONVERT_BYTES = 2
+_PRODUCTION_RUNTIME_FALLBACK_SHAPES = frozenset(
+    {
+        # The generic matrix shows this is the only losing M<=5 runtime row
+        # across the currently validated N/K region.
+        (5, 4096, 12288),
+    }
+)
 
 
 def _activation_lds_bytes(staging: str, m: int, k: int) -> int:
@@ -47,6 +60,160 @@ def _total_lds_bytes(
     )
 
 
+def _bf16_staging_fits(
+    *,
+    waves: int,
+    k_waves: int,
+    m: int,
+    k: int,
+    y_tile: int,
+    lds_capacity: int,
+) -> bool:
+    return (
+        _total_lds_bytes(
+            "preconverted-bf16",
+            waves=waves,
+            k_waves=k_waves,
+            m=m,
+            k=k,
+            y_tile=y_tile,
+        )
+        <= lds_capacity
+    )
+
+
+def _prefer_default_nonsplit_family(
+    *,
+    m: int,
+    n: int,
+    k: int,
+    lds_capacity: int,
+) -> bool:
+    t4_bf16 = _bf16_staging_fits(
+        waves=16,
+        k_waves=1,
+        m=m,
+        k=k,
+        y_tile=2,
+        lds_capacity=lds_capacity,
+    )
+    s3_bf16 = _bf16_staging_fits(
+        waves=16,
+        k_waves=2,
+        m=m,
+        k=k,
+        y_tile=2,
+        lds_capacity=lds_capacity,
+    )
+
+    if m <= _MAX_PRODUCTION_M:
+        if k == 1024:
+            return n != 1536
+
+        if k == 2048:
+            if n == 1536:
+                return False
+            if n in (2048, 2176):
+                return m == 5
+            return True
+
+        if k == 4096:
+            if n in (1536, 2048, 2176):
+                return False
+            if n == 4096:
+                return m >= 3
+            return True
+
+        if k == 6144:
+            if n <= 1024 or n == 3072 or n >= 6144:
+                return True
+            if n in (1536, 2048, 2176):
+                return False
+            if n == 4096:
+                return m in (3, 5)
+            return t4_bf16
+
+        if k == 8192:
+            if n <= 1024:
+                return m < 5
+            if n in (1536, 2048, 2176):
+                return m == 4
+            if n == 3072:
+                return m < 5
+            if n == 4096:
+                return m == 4
+            if n >= 6144:
+                return m < 5
+            return t4_bf16
+
+        if k == 12288:
+            if n <= 1024:
+                return t4_bf16
+            if n in (1536, 2048, 2176):
+                return False
+            if n == 3072:
+                return t4_bf16
+            if n == 4096:
+                return m == 1
+            return t4_bf16
+
+        if k >= 16384:
+            if n <= 1024:
+                return t4_bf16
+            if n in (1536, 2048, 2176):
+                return m == 2
+            if n == 3072:
+                return t4_bf16
+            if n == 4096:
+                return m == 2
+            return t4_bf16
+
+    if k == 1024:
+        return not (n == 1536 and m <= 5)
+
+    if k == 2048:
+        if n == 1536:
+            return False
+        if n in (2048, 2176):
+            return m >= 5
+        return True
+
+    if k == 4096:
+        if n in (1536, 2048, 2176):
+            return m == 8
+        if n == 4096:
+            return m >= 3
+        return True
+
+    if n <= 1024:
+        return t4_bf16
+
+    if n in (1536, 2048, 2176):
+        if s3_bf16:
+            return False
+        if t4_bf16:
+            return True
+        return False
+
+    if n == 3072:
+        return t4_bf16
+
+    if n == 4096:
+        if k == 6144:
+            return m in (3, 5)
+        if k == 8192:
+            return m == 4
+        if k == 12288:
+            return m == 1
+        if k >= 16384:
+            return m == 2
+
+    if k == 6144 and m == 7 and n >= 12288:
+        return True
+
+    return t4_bf16
+
+
 def _select_native_launch_config(
     *,
     m: int,
@@ -55,20 +222,26 @@ def _select_native_launch_config(
     launch_budget: int,
     lds_capacity: int,
 ) -> dict[str, int | str]:
+    if not (1 <= m <= _MAX_NATIVE_M):
+        raise ValueError(
+            "gfx1151 skinny native launch supports only 1 <= M <= "
+            f"{_MAX_NATIVE_M}; got M={m}"
+        )
+
+    use_default_nonsplit = _prefer_default_nonsplit_family(
+        m=m,
+        n=n,
+        k=k,
+        lds_capacity=lds_capacity,
+    )
     config: dict[str, int | str] = {
-        "waves": 8 if m >= 4 else 16,
+        "waves": 16,
         "y_tile": 2,
-        "k_waves": 1,
+        "k_waves": 1 if use_default_nonsplit else 2,
         "grid_size": launch_budget,
         "staging": "direct",
         "pipeline": 0,
     }
-
-    # Use the validated split-K configuration for the dominant M=5, K=4096
-    # decode case and keep the conservative single-K-wave path elsewhere.
-    if m == 5 and k == 4096:
-        config["waves"] = 16
-        config["k_waves"] = 2
 
     if n % int(config["y_tile"]) != 0:
         raise ValueError(
@@ -111,12 +284,22 @@ def _supports_blockscale_shape(n: int, k: int) -> bool:
     return n > 0 and k > 0 and n % 128 == 0 and k % 128 == 0
 
 
-def _is_validated_shape_family(m: int, n: int, k: int) -> bool:
+def _supports_native_shape_family(n: int, k: int) -> bool:
     return (
-        1 <= m <= _MAX_VALIDATED_M
-        and _supports_blockscale_shape(n, k)
-        and _VALIDATED_N_RANGE[0] <= n <= _VALIDATED_N_RANGE[1]
-        and _VALIDATED_K_RANGE[0] <= k <= _VALIDATED_K_RANGE[1]
+        _supports_blockscale_shape(n, k)
+        and n in _VALIDATED_N_VALUES
+        and k in _VALIDATED_K_VALUES
+    )
+
+
+def _is_validated_shape_family(m: int, n: int, k: int) -> bool:
+    # Keep the native kernel validated more broadly for isolated benchmarking,
+    # but restrict the production provider to the reviewer-approved M<=5 scope
+    # and to the measured winning runtime shapes inside that scope.
+    return (
+        1 <= m <= _MAX_PRODUCTION_M
+        and _supports_native_shape_family(n, k)
+        and (m, n, k) not in _PRODUCTION_RUNTIME_FALLBACK_SHAPES
     )
 
 
@@ -143,16 +326,22 @@ class RocmGfx1151SkinnyFp8BlockScaledMMKernel(AiterFp8BlockScaledMMKernel):
     def can_implement(
         cls, config: FP8ScaledMMLinearLayerConfig
     ) -> tuple[bool, str | None]:
-        supported, reason = super().can_implement(config)
+        supported, reason = Fp8BlockScaledMMLinearKernel.can_implement(config)
         if not supported:
             return False, reason
+        act_quant_desc = config.activation_quant_key.scale
+        if act_quant_desc.group_shape != GroupShape(1, 128):
+            return (
+                False,
+                (
+                    "Supports only dynamic per token group activation "
+                    "quantization with group_shape=(1,128)."
+                ),
+            )
         n, k = config.weight_shape
         if not _supports_blockscale_shape(n, k):
             return False, "requires N and K to be positive multiples of 128."
-        if not (
-            _VALIDATED_N_RANGE[0] <= n <= _VALIDATED_N_RANGE[1]
-            and _VALIDATED_K_RANGE[0] <= k <= _VALIDATED_K_RANGE[1]
-        ):
+        if not _supports_native_shape_family(n, k):
             return False, "requires a validated gfx1151 skinny N/K region."
         if config.out_dtype != torch.bfloat16:
             return False, "requires bfloat16 output."
@@ -200,8 +389,26 @@ class RocmGfx1151SkinnyFp8BlockScaledMMKernel(AiterFp8BlockScaledMMKernel):
         Bs: torch.Tensor,
     ) -> torch.Tensor:
         if self._can_use_skinny_inputs(A, B, As, Bs):
-            launch_budget = torch.cuda.get_device_properties(
-                A.device
-            ).multi_processor_count
-            return ops.wvSplitKQBlockScale(B, A, As, Bs, launch_budget)
+            props = torch.cuda.get_device_properties(A.device)
+            launch_budget = props.multi_processor_count
+            launch = _select_native_launch_config(
+                m=int(A.shape[0]),
+                n=int(B.shape[0]),
+                k=int(A.shape[1]),
+                launch_budget=launch_budget,
+                lds_capacity=props.shared_memory_per_block,
+            )
+            return ops.wvSplitKQBlockScaleConfigured(
+                B,
+                A,
+                As,
+                Bs,
+                launch_budget,
+                waves=int(launch["waves"]),
+                y_tile=int(launch["y_tile"]),
+                k_waves=int(launch["k_waves"]),
+                grid_size=int(launch["grid_size"]),
+                staging=str(launch["staging"]),
+                pipeline=bool(launch["pipeline"]),
+            )
         return super().apply_block_scaled_mm(A, B, As, Bs)

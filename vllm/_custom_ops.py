@@ -2151,9 +2151,10 @@ def wvSplitKQBlockScaleConfigured(
 ) -> torch.Tensor:
     """gfx1151 W8A8 skinny GEMM with an explicit launch configuration.
 
-    This is intended for focused benchmark and test coverage. The production
-    dispatch path uses `wvSplitKQBlockScale()` and chooses its own validated
-    launch configuration.
+    This is intended for focused benchmark, test, and selector-driven provider
+    coverage. The plain `wvSplitKQBlockScale()` path still owns the native
+    kernel's internal auto-launch policy, while the provider path may call this
+    entrypoint after choosing a validated shape-aware launch configuration.
     """
     staging_code = {
         "direct": 0,

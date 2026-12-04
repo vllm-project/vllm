@@ -315,6 +315,110 @@ def test_select_native_launch_config_uses_splitk_on_dominant_m5_k4096_case():
     assert config["pipeline"] == 0
 
 
+def test_select_native_launch_config_keeps_splitk_for_target_attention_like_m6():
+    props = torch.cuda.get_device_properties("cuda")
+    config = _select_native_launch_config(
+        m=6,
+        n=1536,
+        k=4096,
+        launch_budget=props.multi_processor_count,
+        lds_capacity=props.shared_memory_per_block,
+    )
+
+    assert config["waves"] == 16
+    assert config["y_tile"] == 2
+    assert config["k_waves"] == 2
+    assert config["pipeline"] == 0
+
+
+def test_select_native_launch_config_prefers_nonsplit_for_wob_like_m6():
+    props = torch.cuda.get_device_properties("cuda")
+    config = _select_native_launch_config(
+        m=6,
+        n=4096,
+        k=4096,
+        launch_budget=props.multi_processor_count,
+        lds_capacity=props.shared_memory_per_block,
+    )
+
+    assert config["waves"] == 16
+    assert config["y_tile"] == 2
+    assert config["k_waves"] == 1
+    assert config["pipeline"] == 0
+
+
+def test_select_native_launch_config_rescues_large_n_m7_k6144_with_nonsplit():
+    props = torch.cuda.get_device_properties("cuda")
+    config = _select_native_launch_config(
+        m=7,
+        n=12288,
+        k=6144,
+        launch_budget=props.multi_processor_count,
+        lds_capacity=props.shared_memory_per_block,
+    )
+
+    assert config["waves"] == 16
+    assert config["y_tile"] == 2
+    assert config["k_waves"] == 1
+    assert config["pipeline"] == 0
+
+
+@pytest.mark.parametrize(
+    "m,expected_k_waves",
+    [
+        (1, 2),
+        (2, 2),
+        (3, 1),
+        (4, 2),
+        (5, 1),
+    ],
+)
+def test_select_native_launch_config_tracks_mixed_k6144_n4096_rules(
+    m: int, expected_k_waves: int
+):
+    props = torch.cuda.get_device_properties("cuda")
+    config = _select_native_launch_config(
+        m=m,
+        n=4096,
+        k=6144,
+        launch_budget=props.multi_processor_count,
+        lds_capacity=props.shared_memory_per_block,
+    )
+
+    assert config["waves"] == 16
+    assert config["y_tile"] == 2
+    assert config["k_waves"] == expected_k_waves
+    assert config["pipeline"] == 0
+
+
+@pytest.mark.parametrize(
+    "m,expected_k_waves",
+    [
+        (1, 2),
+        (2, 1),
+        (3, 2),
+        (4, 2),
+        (5, 2),
+    ],
+)
+def test_select_native_launch_config_tracks_longk_n4096_rules(
+    m: int, expected_k_waves: int
+):
+    props = torch.cuda.get_device_properties("cuda")
+    config = _select_native_launch_config(
+        m=m,
+        n=4096,
+        k=16384,
+        launch_budget=props.multi_processor_count,
+        lds_capacity=props.shared_memory_per_block,
+    )
+
+    assert config["waves"] == 16
+    assert config["y_tile"] == 2
+    assert config["k_waves"] == expected_k_waves
+    assert config["pipeline"] == 0
+
+
 def test_select_native_launch_config_rejects_nonuniform_y_tile_loop():
     props = torch.cuda.get_device_properties("cuda")
     with pytest.raises(ValueError, match="uniform Y tile loop"):
@@ -357,7 +461,8 @@ def test_wvsplitk_blockscale_native_graph_replay_changes_inputs_on_production_sh
 
 
 @pytest.mark.parametrize(
-    "m,expects_native", [(1, True), (4, True), (5, True), (6, False)]
+    "m,expects_native",
+    [(1, True), (4, True), (5, True), (6, False), (7, False), (9, False)],
 )
 @pytest.mark.parametrize("n", [1536, 4096])
 def test_gfx1151_skinny_provider_graph_replay_preserves_dispatch_and_math(
@@ -375,11 +480,11 @@ def test_gfx1151_skinny_provider_graph_replay_preserves_dispatch_and_math(
     skinny_calls = []
     parent_calls = []
 
-    original_skinny = ops.wvSplitKQBlockScale
+    original_skinny = ops.wvSplitKQBlockScaleConfigured
 
-    def traced_skinny(B, A, As, Bs, cu_count):
+    def traced_skinny(B, A, As, Bs, cu_count, **kwargs):
         skinny_calls.append((A.shape[0], B.shape[0]))
-        return original_skinny(B, A, As, Bs, cu_count)
+        return original_skinny(B, A, As, Bs, cu_count, **kwargs)
 
     original_parent = AiterFp8BlockScaledMMKernel.apply_block_scaled_mm
 
@@ -387,7 +492,7 @@ def test_gfx1151_skinny_provider_graph_replay_preserves_dispatch_and_math(
         parent_calls.append((A.shape[0], B.shape[0]))
         return original_parent(self, A, B, As, Bs)
 
-    monkeypatch.setattr(ops, "wvSplitKQBlockScale", traced_skinny)
+    monkeypatch.setattr(ops, "wvSplitKQBlockScaleConfigured", traced_skinny)
     monkeypatch.setattr(
         AiterFp8BlockScaledMMKernel, "apply_block_scaled_mm", traced_parent
     )
@@ -468,13 +573,21 @@ def test_supports_blockscale_shape_matches_alignment_contract(
         (1, 512, 1024, True),
         (5, 16384, 8192, True),
         (6, 1536, 4096, False),
+        (6, 4096, 12288, False),
+        (7, 1536, 4096, False),
         (8, 1536, 4096, False),
         (1, 384, 4096, False),
         (1, 16512, 4096, False),
         (1, 500, 4096, False),
         (1, 512, 896, False),
-        (1, 512, 1024, True),
-        (1, 512, 8320, False),
+        (1, 1536, 4096, True),
+        (1, 1536, 8192, True),
+        (1, 4096, 12288, True),
+        (1, 4096, 1536, False),
+        (4, 4096, 12288, True),
+        (5, 4096, 12288, False),
+        (5, 16384, 16384, True),
+        (1, 512, 16512, False),
         (1, 512, 1000, False),
     ],
 )
@@ -484,7 +597,19 @@ def test_validated_shape_family_covers_public_m_n_k_boundaries(
     assert _is_validated_shape_family(m, n, k) is expected
 
 
-@pytest.mark.parametrize("n,k", [(1536, 4096), (4096, 4096)])
+@pytest.mark.parametrize(
+    "n,k",
+    [
+        (512, 1024),
+        (1536, 4096),
+        (1536, 8192),
+        (2048, 4096),
+        (4096, 4096),
+        (4096, 1024),
+        (4096, 12288),
+        (16384, 16384),
+    ],
+)
 def test_gfx1151_skinny_can_implement_supported_runtime_shapes(
     monkeypatch: pytest.MonkeyPatch,
     n: int,
@@ -514,20 +639,18 @@ def test_gfx1151_skinny_can_implement_preserves_parent_fallback_rejections():
 @pytest.mark.parametrize(
     "config,match",
     [
-        (_make_block_config(n=384), "tuned list"),
-        (_make_block_config(n=500), "tuned list"),
-        (_make_block_config(n=16512), "tuned list"),
-        (_make_block_config(k=896), "tuned list"),
-        (_make_block_config(k=1000), "tuned list"),
-        (_make_block_config(k=8320), "tuned list"),
+        (_make_block_config(n=384), "positive multiples of 128"),
+        (_make_block_config(n=500), "positive multiples of 128"),
+        (_make_block_config(n=16512), "validated gfx1151 skinny N/K region"),
+        (_make_block_config(k=896), "validated gfx1151 skinny N/K region"),
+        (_make_block_config(k=1000), "positive multiples of 128"),
+        (_make_block_config(k=16512), "validated gfx1151 skinny N/K region"),
+        (_make_block_config(k=1536), "validated gfx1151 skinny N/K region"),
         (_make_block_config(out_dtype=torch.float16), "bfloat16 output"),
         (
             _make_block_config(weight_group_shape=GroupShape(64, 128)),
             "128x128 weight blocks",
         ),
-        (_make_block_config(n=1536, k=4224), "tuned list"),
-        (_make_block_config(n=1536, k=8192), "tuned list"),
-        (_make_block_config(n=512, k=1024), "tuned list"),
         (
             _make_block_config(activation_group_shape=GroupShape(1, 64)),
             "group_shape=(1,128)",
@@ -553,10 +676,19 @@ def test_gfx1151_skinny_can_implement_rejects_unsupported_configs(
 @pytest.mark.parametrize(
     "weight_shape,expect_skinny",
     [
+        ((512, 1024), True),
         ((1536, 4096), True),
+        ((1536, 8192), True),
+        ((2048, 4096), True),
         ((4096, 4096), True),
+        ((4096, 1024), True),
+        ((4096, 12288), True),
+        ((16384, 16384), True),
+        ((4096, 1536), False),
         ((1536, 4224), False),
         ((3072, 4224), False),
+        ((500, 4096), False),
+        ((16512, 4096), False),
     ],
 )
 def test_init_fp8_block_kernel_selects_generic_gfx1151_skinny(
@@ -589,10 +721,21 @@ def test_init_fp8_block_kernel_selects_generic_gfx1151_skinny(
 @pytest.mark.parametrize(
     "m,n,k,should_use_native",
     [
+        (1, 512, 1024, True),
         (1, 1536, 4096, True),
         (5, 1536, 4096, True),
+        (5, 1536, 8192, True),
+        (6, 1536, 4096, False),
+        (7, 1536, 4096, False),
         (5, 4096, 4096, True),
         (6, 4096, 4096, False),
+        (7, 4096, 4096, False),
+        (2, 4096, 12288, True),
+        (4, 4096, 12288, True),
+        (5, 4096, 12288, False),
+        (6, 4096, 12288, False),
+        (5, 16384, 16384, True),
+        (6, 16384, 16384, False),
         (8, 3072, 4224, False),
         (6, 512, 896, False),
         (9, 1536, 4096, False),
@@ -611,7 +754,7 @@ def test_gfx1151_skinny_dispatches_only_inside_validated_m_region(
     calls = []
     parent_calls = []
 
-    def traced_skinny(B, A, As, Bs, cu_count):
+    def traced_skinny(B, A, As, Bs, cu_count, **kwargs):
         calls.append((A.shape[0], B.shape[0]))
         return torch.empty(
             (A.shape[0], B.shape[0]), dtype=torch.bfloat16, device=A.device
@@ -623,7 +766,7 @@ def test_gfx1151_skinny_dispatches_only_inside_validated_m_region(
             (A.shape[0], B.shape[0]), dtype=torch.bfloat16, device=A.device
         )
 
-    monkeypatch.setattr(ops, "wvSplitKQBlockScale", traced_skinny)
+    monkeypatch.setattr(ops, "wvSplitKQBlockScaleConfigured", traced_skinny)
     monkeypatch.setattr(
         AiterFp8BlockScaledMMKernel, "apply_block_scaled_mm", traced_parent
     )
@@ -642,14 +785,22 @@ def test_gfx1151_skinny_dispatches_only_inside_validated_m_region(
 
 
 @pytest.mark.parametrize("pad_cols", [0, 256])
-@pytest.mark.parametrize("n", [1536, 4096])
-def test_gfx1151_skinny_provider_fallback_matches_aiter_on_high_m(
+@pytest.mark.parametrize(
+    "m,n,k",
+    [
+        (5, 4096, 12288),
+        (6, 1536, 4096),
+        (6, 4096, 4096),
+        (9, 1536, 4096),
+    ],
+)
+def test_gfx1151_skinny_provider_fallback_matches_aiter_on_runtime_fallback_shapes(
     default_vllm_config,  # noqa: ARG001
+    m: int,
     n: int,
+    k: int,
     pad_cols: int,
 ):
-    m = 6
-    k = 4096
     a, w, a_scale, w_scale = _make_case(m, n, k=k, pad_cols=pad_cols)
 
     skinny_provider = RocmGfx1151SkinnyFp8BlockScaledMMKernel(
