@@ -57,7 +57,7 @@ fn factory_distinguishes_qwen_model_families() {
         None
     );
     assert_eq!(
-        factory.resolve_name_for_model("Qwen/Qwen4-MoE"),
+        factory.resolve_name_for_model("Qwen/Qwen4-35B-A3B"),
         Some(names::QWEN4)
     );
 }
@@ -151,7 +151,7 @@ fn tight_delimiters_preserve_reasoning_and_content_whitespace_across_chunks() {
         "step5",
         // Qwen4 must not apply Qwen3's newline framing.
         names::QWEN4,
-        "Qwen/Qwen4-MoE",
+        "Qwen/Qwen4-35B-A3B",
     ] {
         for split in wire.char_indices().map(|(index, _)| index).chain(std::iter::once(wire.len()))
         {

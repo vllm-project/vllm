@@ -535,10 +535,10 @@ Flags: `--tool-call-parser qwen3_xml`
 
 Supported models:
 
-* Qwen4 MoE models
+* `Qwen/Qwen4-35B-A3B`
+* `Qwen/Qwen4-35B-A3B-FP8`
 
-Qwen4 uses the Qwen3-Coder XML format. Pair it with `--reasoning-parser qwen4`,
-which also follows Qwen4's `thinking` and `reasoning_effort="off"` controls.
+Qwen4 uses the Qwen3-Coder XML format. Pair it with `--reasoning-parser qwen4`.
 
 Flags: `--enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4`
 

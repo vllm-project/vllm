@@ -626,7 +626,7 @@ mod tests {
         let mut request = ChatRequest::for_test();
         new_processor_with_template(
             &mut request,
-            "Qwen/Qwen4-MoE",
+            "Qwen/Qwen4-35B-A3B",
             Arc::new(
                 TestTokenizer::new()
                     .with_special_token("<think>", 256)
@@ -644,13 +644,16 @@ mod tests {
     #[test]
     fn auto_selects_qwen4_parsers() {
         let auto = ParserSelection::Auto;
-        assert_eq!(auto.resolve_tool_name("Qwen/Qwen4-MoE"), Some("qwen4"));
-        assert_eq!(auto.resolve_reasoning_name("Qwen/Qwen4-MoE"), Some("qwen4"));
+        assert_eq!(auto.resolve_tool_name("Qwen/Qwen4-35B-A3B"), Some("qwen4"));
+        assert_eq!(
+            auto.resolve_reasoning_name("Qwen/Qwen4-35B-A3B"),
+            Some("qwen4")
+        );
 
         let mut request = ChatRequest::for_test();
         new_processor_with_template(
             &mut request,
-            "Qwen/Qwen4-MoE",
+            "Qwen/Qwen4-35B-A3B",
             Arc::new(
                 TestTokenizer::new()
                     .with_special_token("<think>", 256)
