@@ -4,7 +4,7 @@
 import asyncio
 import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, aclosing
 from dataclasses import replace
 from http import HTTPStatus
 from typing import Any, cast
@@ -30,7 +30,7 @@ from vllm.exceptions import (
     VLLMValidationError,
 )
 from vllm.inputs import PromptType
-from vllm.outputs import RequestOutput
+from vllm.outputs import PoolingRequestOutput, RequestOutput
 from vllm.platforms import current_platform
 from vllm.profiler.wrapper import (
     _DEFAULT_TORCH_PROFILER_ACTIVITIES,
@@ -167,6 +167,47 @@ def test_retryable_request_error_reaches_caller(
 
     with pytest.raises(RetryableRequestError):
         asyncio.run(run())
+
+
+@pytest.mark.parametrize("trigger", ["close", "cancel"])
+def test_encode_aborts_on_early_close_or_cancel(
+    monkeypatch: pytest.MonkeyPatch, trigger: str
+):
+    vllm_config = _mock_vllm_config()
+    vllm_config.profiler_config.should_profile_frontend = False
+    engine_core = _mock_async_llm_dependencies(monkeypatch)
+    engine_core.abort_requests_async = AsyncMock()
+    engine = AsyncLLM(vllm_config, MagicMock(), log_stats=False)
+    engine.output_processor.abort_requests.return_value = ["r"]
+    collector = MagicMock(request_id="r")
+    collector.get_nowait.return_value = (
+        MagicMock(spec=PoolingRequestOutput, finished=False)
+        if trigger == "close"
+        else None
+    )
+
+    async def hang():
+        await asyncio.Future()
+
+    collector.get = hang
+    monkeypatch.setattr(engine, "add_request", AsyncMock(return_value=collector))
+
+    async def run():
+        stream = engine.encode(TEXT_PROMPT, PoolingParams(task="embed"), "r")
+        if trigger == "close":
+            async with aclosing(stream):
+                async for _ in stream:
+                    break
+            return
+        task = asyncio.create_task(anext(stream))
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    engine.output_processor.abort_requests.assert_called_once_with(("r",), True)
+    engine_core.abort_requests_async.assert_awaited_once_with(["r"])
 
 
 def test_cuda_profiler_requests_reach_engine_core(monkeypatch: pytest.MonkeyPatch):
