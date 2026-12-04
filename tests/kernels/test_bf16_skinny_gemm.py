@@ -1222,7 +1222,7 @@ def test_qwen4_exp_sm120_lm_head_padding(
         ref = torch.nn.functional.linear(x, weight)
 
         pad_shapes.clear()
-        monkeypatch.setattr(qwen4_exp_gemm.envs, "VLLM_BATCH_INVARIANT", False)
+        monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
         out = qwen4_exp_gemm._qwen4_exp_low_latency_gemm(x, weight)
         assert out.shape == ref.shape
         assert pad_shapes == ([(m, pad_to)] if pad_to else [])
@@ -1230,7 +1230,7 @@ def test_qwen4_exp_sm120_lm_head_padding(
 
         # Batch-invariant mode must bypass padding and match unpadded F.linear.
         pad_shapes.clear()
-        monkeypatch.setattr(qwen4_exp_gemm.envs, "VLLM_BATCH_INVARIANT", True)
+        monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
         out_bi = qwen4_exp_gemm._qwen4_exp_low_latency_gemm(x, weight)
         assert pad_shapes == []
         assert torch.equal(out_bi, ref)
