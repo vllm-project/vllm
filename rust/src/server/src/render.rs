@@ -228,8 +228,7 @@ async fn build_state(config: &RenderConfig) -> Result<Arc<RenderState>> {
             "multimodal preprocessing enabled"
         );
     }
-    let max_model_len = config.max_model_len.unwrap_or(u32::MAX);
-    let text = TextRequestProcessor::new(loaded.text_backend, max_model_len)
+    let text = TextRequestProcessor::new(loaded.text_backend, config.max_model_len)
         .with_max_logprobs(config.max_logprobs);
     let chat = ChatRequestProcessor::new(loaded.chat_backend, model_dtype, config.max_model_len)
         .with_tool_strict_level(config.tool_strict_level)
@@ -456,8 +455,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn build_state_rejects_parser_the_tokenizer_cannot_support() {
+    /// A model directory with a two-token WordLevel tokenizer and no weights.
+    fn tiny_model_dir() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let files = [
             (
@@ -479,6 +478,12 @@ mod tests {
         for (name, contents) in files {
             std::fs::write(dir.path().join(name), contents.to_string()).unwrap();
         }
+        dir
+    }
+
+    #[tokio::test]
+    async fn build_state_rejects_parser_the_tokenizer_cannot_support() {
+        let dir = tiny_model_dir();
         let model = dir.path().to_str().unwrap();
 
         // `auto` builds no parser for this model.
@@ -492,5 +497,34 @@ mod tests {
         .unwrap();
 
         expect_test::expect!["failed to load renderer/tokenizer backends: failed to initialize reasoning parser `qwen3`: tokenizer is missing reasoning delimiter token `<think>`"].assert_eq(&format!("{error:#}"));
+    }
+
+    /// Without `--max-model-len`, the state has no context length to keep
+    /// `truncate_prompt_tokens=-1` within.
+    #[tokio::test]
+    async fn build_state_leaves_max_model_len_unknown() {
+        use thiserror_ext::AsReport as _;
+        use vllm_text::{
+            Prompt, PromptTruncation, PromptTruncationLimit, TextRequest, TruncationSide,
+        };
+
+        let dir = tiny_model_dir();
+        let config = RenderConfig {
+            max_model_len: None,
+            ..render_config(dir.path().to_str().unwrap())
+        };
+        let state = build_state(&config).await.unwrap();
+        let error = state
+            .text
+            .tokenize(TextRequest {
+                prompt: Prompt::TokenIds(vec![1, 1, 1]),
+                prompt_truncation: Some(PromptTruncation {
+                    limit: PromptTruncationLimit::InputBudget,
+                    side: TruncationSide::Left,
+                }),
+                ..TextRequest::for_test()
+            })
+            .unwrap_err();
+        expect_test::expect!["truncate_prompt_tokens=-1 needs max_model_len, which is unknown when `--max-model-len` is not set"].assert_eq(&error.to_report_string());
     }
 }

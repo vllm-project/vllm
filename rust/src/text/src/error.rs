@@ -67,6 +67,11 @@ pub enum Error {
          {max_model_len}. Please request a smaller truncation size."
     )]
     TruncatePromptTokensExceedsMaxModelLen { value: u64, max_model_len: u32 },
+    #[error(
+        "truncate_prompt_tokens=-1 needs max_model_len, which is unknown when `--max-model-len` \
+         is not set"
+    )]
+    InputBudgetWithoutMaxModelLen,
     #[error("invalid truncate_prompt_tokens={value}; must be >= -1")]
     InvalidTruncatePromptTokens { value: i64 },
     #[error("truncate_prompt_tokens is not supported for multimodal requests")]
@@ -139,6 +144,7 @@ impl Error {
             Self::SamplingParams(error) => ErrorKind::invalid_param(error.param()),
             Self::InvalidThinkingTokenBudget => ErrorKind::invalid_param("thinking_token_budget"),
             Self::TruncatePromptTokensExceedsMaxModelLen { .. }
+            | Self::InputBudgetWithoutMaxModelLen
             | Self::InvalidTruncatePromptTokens { .. }
             | Self::TruncateUnsupportedWithMultimodal => {
                 ErrorKind::invalid_param("truncate_prompt_tokens")

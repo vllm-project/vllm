@@ -410,7 +410,7 @@ mod tests {
             model: "Qwen/Qwen1.5-0.5B-Chat".to_string(),
             served_model_names: ServedModelNames::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()]),
             max_model_len: Some(64),
-            text: TextRequestProcessor::new(Arc::new(TestTextBackend), 64),
+            text: TextRequestProcessor::new(Arc::new(TestTextBackend), Some(64)),
             chat: ChatRequestProcessor::new(Arc::new(TestTextBackend), None, None),
             lora_modules: Vec::new(),
         }
