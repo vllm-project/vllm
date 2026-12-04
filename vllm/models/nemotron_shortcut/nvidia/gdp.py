@@ -196,9 +196,13 @@ def _spec_window_rows(
     """Each spec-decode token's row in the rectangular [batch, width] block."""
     starts = query_start_loc[:batch].long()
     lens = query_start_loc[1 : batch + 1].long() - starts
-    rows = torch.repeat_interleave(torch.arange(batch, device=lens.device), lens)
+    # Without output_size, repeat_interleave reads lens.sum() back from the GPU,
+    # which syncs and fails under graph capture; the windows hold n_rows tokens.
+    rows = torch.repeat_interleave(
+        torch.arange(batch, device=lens.device), lens, output_size=n_rows
+    )
     offsets = torch.arange(n_rows, device=lens.device) - torch.repeat_interleave(
-        starts, lens
+        starts, lens, output_size=n_rows
     )
     return rows * width + offsets
 
@@ -1146,7 +1150,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 # Padded steps must neither snapshot nor write the end state; -1
                 # also lands in slots[:, -1] for short rows, skipping that write.
                 padded = torch.ones(batch * width, dtype=torch.bool, device=dst.device)
-                padded[dst] = False
+                # index_fill_ takes the value as a kernel argument; assigning
+                # through padded[dst] copies it from host memory and syncs.
+                padded.index_fill_(0, dst, False)
                 slots = slots.masked_fill(padded.view(batch, width), -1)
             spec_slots = (cache_key, (dst, slots, read))
             attn_metadata._gdp_spec_slots = spec_slots  # type: ignore[attr-defined]
