@@ -19,7 +19,7 @@ from vllm.lora.layers import (
     FusedMoEWithLoRA,
     LoRAMapping,
     LoRAMappingType,
-    SequenceClassifierLinearWithLoRA,
+    ReplicatedLinearWithLoRA,
     TokenClassificationHeadWithLoRA,
 )
 from vllm.lora.lora_model import LoRAModel, MoEEPLoadSpec
@@ -498,6 +498,15 @@ class LoRAModelManager:
                     getattr(module, "embedding_modules", None) or ()
                 )
 
+        # Linears in the classify pooler's classifier, such as RoBERTa's
+        # classifier.dense, see one row per request.
+        request_level_ids: set[int] = set()
+        if self._pooling_task == "classify":
+            pooler = self.model.pooler
+            pooler = getattr(pooler, "poolers_by_task", {}).get("classify", pooler)
+            classifier = getattr(getattr(pooler, "head", None), "classifier", None)
+            if isinstance(classifier, nn.Module):
+                request_level_ids = {id(m) for m in classifier.modules()}
         named_modules = list(self.model.named_modules(remove_duplicate=False))
         runners = [f"{n}." for n, m in named_modules if isinstance(m, MoERunner)]
         # MoERunner aliases block modules. Visit them last so that the block path,
@@ -582,19 +591,6 @@ class LoRAModelManager:
                     self.model.config,
                     is_token_level=isinstance(self.model.pooler, TokenPooler),
                 )
-            elif (
-                _parent_module(module_name) in self.supported_modules_to_save
-                and not isinstance(self.model.pooler, TokenPooler)
-                and SequenceClassifierLinearWithLoRA.can_replace_layer(
-                    module, self.lora_config, packed_moduled_lst, self.model.config
-                )
-            ):
-                # A linear inside a sequence classification head, such as
-                # RoBERTa's classifier.dense, sees one row per request.
-                new_module = SequenceClassifierLinearWithLoRA(module)
-                new_module.create_lora_weights(
-                    self.lora_slots, self.lora_config, self.model.config
-                )
             else:
                 new_module = from_layer(
                     module,
@@ -603,6 +599,10 @@ class LoRAModelManager:
                     packed_moduled_lst,
                     self.model.config,
                 )
+                if id(module) in request_level_ids and isinstance(
+                    new_module, ReplicatedLinearWithLoRA
+                ):
+                    new_module.request_level = True
             new_module = replace_submodule(self.model, module_name, new_module)
 
             if is_classifier_head and isinstance(

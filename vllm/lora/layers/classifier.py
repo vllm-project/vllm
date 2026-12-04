@@ -6,38 +6,9 @@ import torch
 from transformers import PreTrainedConfig
 
 from vllm.config.lora import LoRAConfig
-from vllm.platforms import current_platform
+from vllm.model_executor.layers.linear import ReplicatedLinear
 
 from .replicated_linear import ReplicatedLinearWithLoRA
-
-
-class SequenceClassifierLinearWithLoRA(ReplicatedLinearWithLoRA):
-    """A linear layer inside a sequence classification head, such as RoBERTa's
-    classifier.dense. It sees one row per request, not per token."""
-
-    def _apply_lora_to_output(
-        self, x: torch.Tensor, output: torch.Tensor
-    ) -> torch.Tensor:
-        original_shape = output.shape if output.ndim == 3 else None
-        if x.ndim == 3 and output.ndim == 3:
-            output = output.flatten(0, 1)
-            x = x.flatten(0, 1)
-
-        # Classification outputs are request-level, so use prompt-based LoRA routing.
-        lora_output: torch.Tensor | None = self.punica_wrapper.add_lora_logits(
-            output,
-            x.to(self.lora_a_stacked[0].dtype),
-            self.lora_a_stacked[0],
-            self.lora_b_stacked[0],
-            1.0,
-        )
-        if not current_platform.can_update_inplace():
-            output = lora_output
-
-        if original_shape is not None:
-            output = output.reshape(original_shape)
-
-        return output
 
 
 class BaseClassificationHeadWithLoRA(ReplicatedLinearWithLoRA):
@@ -97,9 +68,10 @@ class BaseClassificationHeadWithLoRA(ReplicatedLinearWithLoRA):
         self.full_module_enabled[index] = True
 
 
-class ClassificationHeadWithLoRA(
-    BaseClassificationHeadWithLoRA, SequenceClassifierLinearWithLoRA
-):
+class ClassificationHeadWithLoRA(BaseClassificationHeadWithLoRA):
+    def __init__(self, base_layer: ReplicatedLinear) -> None:
+        super().__init__(base_layer, request_level=True)
+
     def forward(self, input_: torch.Tensor) -> torch.Tensor | list[torch.Tensor]:
         # TODO base_result maybe don't need compute truly.
         base_result = super().forward(input_)
