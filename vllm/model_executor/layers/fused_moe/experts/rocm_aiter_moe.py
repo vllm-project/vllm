@@ -360,6 +360,7 @@ def mxfp4_w4a16_extra_kwargs(
         "bias2": quant_config.w2_bias,
     }
     if use_mxfp8 and moe_config.activation != MoEActivation.SITU:
+        # Also matches the dtype when MoRI EPv1 quantizes before dispatch.
         kwargs["q_dtype_a"] = kMxfp8Dynamic.dtype
     return kwargs
 
@@ -841,7 +842,7 @@ class AiterMxfp4Experts(AiterExperts):
 
 
 class AiterMxfp4Mxfp8Experts(AiterMxfp4Experts):
-    """Interleaved MXFP4 weights with MXFP8 activations quantized by AITER."""
+    """Interleaved MXFP4 weights with MXFP8 activations from AITER or MoRI."""
 
     @staticmethod
     def executed_activation_key(
