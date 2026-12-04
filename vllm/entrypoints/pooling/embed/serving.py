@@ -16,8 +16,6 @@ from ..utils import (
     BytesEncodingFormat,
     JsonEncodingFormat,
     build_pooling_bytes_streaming_response,
-    encode_pooling_output_base64,
-    encode_pooling_output_float,
     encode_pooling_output_float_or_ndarray,
     get_pooling_output_encoder,
     get_pooling_usage,
@@ -25,7 +23,6 @@ from ..utils import (
 from .io_processor import EmbedIOProcessor
 from .protocol import (
     CohereBilledUnits,
-    CohereEmbedByTypeEmbeddings,
     CohereEmbedRequest,
     CohereEmbedResponse,
     CohereMeta,
@@ -191,25 +188,12 @@ class ServingEmbedding(PoolingServing):
         image_tokens = total_tokens if has_image_input else 0
         texts_echo = request.texts
 
-        embedding_types = request.embedding_types or ["float"]
-        if embedding_types == ["base64"]:
-            embeddings_obj = CohereEmbedByTypeEmbeddings(
-                base64=[
-                    encode_pooling_output_base64(out, "float32", "little")
-                    for out in ctx.final_res_batch
-                ]
-            )
-        else:
-            all_floats = [
-                cast(list[float], encode_pooling_output_float(out))
-                for out in ctx.final_res_batch
-            ]
-            embeddings_obj = build_typed_embeddings(all_floats, embedding_types)
-
         input_tokens = total_tokens - image_tokens
         response = CohereEmbedResponse(
             id=ctx.request_id,
-            embeddings=embeddings_obj,
+            embeddings=build_typed_embeddings(
+                ctx.final_res_batch, request.embedding_types or ["float"]
+            ),
             texts=texts_echo,
             meta=CohereMeta(
                 billed_units=CohereBilledUnits(
