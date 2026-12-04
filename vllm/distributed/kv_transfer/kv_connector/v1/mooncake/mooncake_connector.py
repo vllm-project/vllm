@@ -1071,6 +1071,15 @@ class MooncakeConnectorScheduler:
         self._bounded_replay = any(
             g.prefix_replay_tokens > 0 for g in kv_cache_config.kv_cache_groups
         )
+        # Opt-in: widen the backoff down to the last Mamba prefix-cache
+        # checkpoint, see `_num_prefill_backoff_tokens`. Off by default because
+        # the decoder then prefills the tail inside its decode steps. P and D
+        # must agree on it.
+        self._mamba_checkpoint_backoff = bool(
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "mamba_checkpoint_backoff", False
+            )
+        )
 
         # Requests that need to start recv/send.
         # New requests are added by update_state_after_alloc in
@@ -1133,11 +1142,15 @@ class MooncakeConnectorScheduler:
 
     def _num_prefill_backoff_tokens(self, num_prompt_tokens: int) -> int:
         """Trailing prompt tokens the prefiller skips and the decoder
-        recomputes: `_prefill_backoff()`, widened for a prefix-cached Mamba
-        model down to the last checkpoint a local prefill would cache."""
+        recomputes: `_prefill_backoff()`. With `mamba_checkpoint_backoff`, it
+        is widened for a prefix-cached Mamba model down to the last checkpoint
+        a local prefill would cache. Without it, D holds no prefix-cached
+        state for the prompt, but its steps stay decode-only."""
         backoff = self._prefill_backoff()
         if backoff and num_prompt_tokens <= backoff:
             return 0
+        if not self._mamba_checkpoint_backoff:
+            return backoff
         if self._kv_cache_manager is not None:
             checkpoint = self._kv_cache_manager.get_state_checkpoint_tokens(
                 num_prompt_tokens - backoff + 1
