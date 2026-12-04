@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+mod common;
+
 use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
-use hf_hub::{HFClient, split_id};
 use tokio::runtime::Runtime;
 use vllm_tokenizer::{TiktokenTokenizer, Tokenizer};
 
@@ -57,8 +58,7 @@ impl BenchFixture {
 
 fn tiktoken_model() -> std::path::PathBuf {
     Runtime::new().expect("build tokio runtime").block_on(async {
-        let (owner, name) = split_id(MODEL_ID);
-        let repo = HFClient::new().expect("build hf-hub api").model(owner, name);
+        let repo = common::hub_model(MODEL_ID);
         repo.download_file()
             .filename("config.json")
             .send()
