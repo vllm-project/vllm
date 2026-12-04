@@ -8,6 +8,7 @@ spatial merger, in front of the Nemotron Shortcut language model.
 """
 
 import bisect
+import contextlib
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from functools import cached_property, partial
@@ -705,14 +706,29 @@ class NemotronShortcutDummyInputsBuilder(Mistral3DummyInputsBuilder):
         data = dict(super().get_dummy_mm_data(seq_len, mm_counts, mm_options))
         num_videos = mm_counts.get("video", 0)
         if num_videos:
-            width, height = self.info.get_video_frame_size()
+            size = self.info.get_video_frame_size()
+            width, height = size
             processor = self.info.get_hf_processor()
             multiple = processor.patch_size * processor.spatial_merge_size
-            tokens_per_frame = (width // multiple + 1) * (height // multiple)
-            if pruning_rate := self.info.ctx.get_mm_config().video_pruning_rate:
-                tokens_per_frame -= int(
-                    (width // multiple) * (height // multiple) * pruning_rate
+            pruning_rate = self.info.ctx.get_mm_config().video_pruning_rate or 0.0
+
+            def frame_tokens(frame: ImageSize) -> int:
+                rows, cols = frame.height // multiple, frame.width // multiple
+                return (cols + 1) * rows - int(cols * rows * pruning_rate)
+
+            config = self.info.get_hf_config()
+            if pruning_rate and getattr(config, "video_maintain_aspect_ratio", False):
+                # With EVS row ends are embedded, so a tall frame can need more
+                # positions than the square one. Profile with the source frame
+                # whose accepted resize needs the most.
+                resized = {size: size}
+                for h in range(2, width * height // processor.patch_size**2):
+                    with contextlib.suppress(ValueError):
+                        resized[ImageSize(1, h)] = self.info.get_video_frame_size(1, h)
+                (width, height), size = max(
+                    resized.items(), key=lambda item: frame_tokens(item[1])
                 )
+            tokens_per_frame = frame_tokens(size)
             temporal_patch_size = self.info.get_video_temporal_patch_size()
             if temporal_patch_size == 1:
                 num_frames = min(
@@ -1114,10 +1130,6 @@ class NemotronShortcutForConditionalGeneration(
         if self.video_pruning_rate:
             if model_config.multimodal_config.mm_encoder_only:
                 raise ValueError("Nemotron Shortcut EVS needs the language model")
-            if getattr(config, "video_maintain_aspect_ratio", False):
-                # Row ends are embeddings with EVS, and the profiled square
-                # frames would undercount those of other aspect ratios.
-                raise ValueError("Nemotron Shortcut EVS needs square video frames")
             self._evs_processor = cached_processor_from_config(
                 model_config, tokenizer=cached_tokenizer_from_config(model_config)
             )

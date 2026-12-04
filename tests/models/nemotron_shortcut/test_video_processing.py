@@ -323,3 +323,37 @@ def test_evs_embeds_each_tubelet_after_its_timestamp(tmp_path, temporal_patch_si
     assert len(expected) == out["mm_placeholders"]["video"][0].length
     torch.testing.assert_close(pruned[is_image], embeds[[0, 1, 2, 3, 8, 9, 10, 11]])
     assert pruned[~is_image, 0].tolist() == torch.tensor(expected)[~is_image].tolist()
+
+
+@pytest.mark.parametrize("temporal_patch_size", [1, 2])
+@pytest.mark.parametrize("target", [512, 1000, 1024])
+def test_evs_profiled_video_bounds_every_frame_shape(
+    tmp_path, temporal_patch_size, target
+):
+    """With EVS row ends are embedded, so the profiled video must bound the
+    placeholder of every frame shape the aspect-preserving resize accepts."""
+    mm_processor = processor(
+        tmp_path,
+        temporal_patch_size,
+        video_target_num_patches=target,
+        video_maintain_aspect_ratio=True,
+        video_pruning_rate=0.5,
+    )
+    builder = NemotronShortcutDummyInputsBuilder(mm_processor.info)
+    [(video, metadata)] = cast(
+        list, builder.get_dummy_mm_data(2048, {"video": 1}, {})["video"]
+    )
+
+    def placeholder_length(frames):
+        items = mm_processor.info.parse_mm_data({"video": [(frames, metadata)]})
+        out = mm_processor("<video>", mm_items=items)
+        return out["mm_placeholders"]["video"][0].length
+
+    profiled = placeholder_length(video)
+    for height, width in [(64, 64), (1080, 1920), (1920, 1080), (513, 2), (525, 2)]:
+        try:
+            mm_processor.info.get_video_frame_size(width, height)
+        except ValueError:
+            continue  # The resize rejects this aspect ratio.
+        frames = np.zeros((len(video), height, width, 3), dtype=np.uint8)
+        assert placeholder_length(frames) <= profiled
