@@ -1022,15 +1022,15 @@ steps:
       - pytest -v -s tests/kernels/quantization/test_nvfp4_emulation.py -k test_nvfp4_dense_emulation
 
 # Initial Blackwell Ultra (SM103) bring-up on standalone b300-8 queue (dgxB300-01).
-# Kept optional + soft_fail while proving green on main/nightly runs.
+# Nightly-only (optional + soft_fail) while proving green on the single-agent queue.
 - label: ":nvidia: (B300) [Nightly] Blackwell Ultra FP4 + Attention Smoke"
   key: kernels-b300-fp4-attention-smoke
-  timeout_in_minutes: 30
+  automatic_shard: false
+  timeout_in_minutes: 45
   working_dir: "/vllm-workspace/"
   device: b300
   optional: true
   soft_fail: true
-  autorun_on_main: true
   source_file_dependencies:
   - csrc/quantization/fp4/
   - csrc/nvfp4_kv_cache_kernels.cu
@@ -1047,6 +1047,7 @@ steps:
   - tests/kernels/attention/test_flashinfer_trtllm_attention.py
   - tests/kernels/attention/test_flashinfer_mla_decode.py
   - tests/kernels/attention/test_cutlass_mla_decode.py
+  - tests/kernels/quantization/nvfp4_utils.py
   - tests/kernels/quantization/test_nvfp4_quant.py
   - tests/kernels/quantization/test_nvfp4_scaled_mm.py
   - tests/kernels/quantization/test_flashinfer_nvfp4_scaled_mm.py
