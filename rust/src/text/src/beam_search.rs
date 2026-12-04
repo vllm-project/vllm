@@ -10,12 +10,18 @@
 //! The hypotheses share one append-only tree of generated tokens, so extending
 //! a beam costs one node rather than a copy of its history.
 
+use std::collections::HashMap;
 use std::num::NonZeroU32;
+use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use futures::future::try_join_all;
+use futures::future::{self, Either, try_join_all};
 use futures::stream;
+use parking_lot::Mutex;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::{
     CollectedGenerateOutput, FinishReason, GenerateOutput, GenerateOutputStreamExt as _,
@@ -124,6 +130,51 @@ struct FinishedBeam {
     /// One position per returned token, when the request asked for logprobs.
     logprobs: Option<Logprobs>,
     finish_reason: FinishReason,
+}
+
+/// The searches in progress, by external request ID. A search spans many step
+/// requests, so an abort by that ID can arrive between two steps, when no step
+/// request is in flight; it then cancels the search itself.
+#[derive(Default)]
+pub(crate) struct BeamSearches {
+    next_key: AtomicU64,
+    searches: Mutex<HashMap<u64, (String, CancellationToken)>>,
+}
+
+impl BeamSearches {
+    /// Cancel the searches with these external IDs, or every search if none
+    /// are given.
+    pub(crate) fn abort(&self, external_ids: &[String]) {
+        for (external_id, cancel) in self.searches.lock().values() {
+            if external_ids.is_empty() || external_ids.contains(external_id) {
+                cancel.cancel();
+            }
+        }
+    }
+
+    /// Register a search until the returned guard drops.
+    fn register(&self, external_id: String) -> RegisteredBeamSearch<'_> {
+        let key = self.next_key.fetch_add(1, Ordering::Relaxed);
+        let cancel = CancellationToken::new();
+        self.searches.lock().insert(key, (external_id, cancel.clone()));
+        RegisteredBeamSearch {
+            searches: self,
+            key,
+            cancel,
+        }
+    }
+}
+
+struct RegisteredBeamSearch<'a> {
+    searches: &'a BeamSearches,
+    key: u64,
+    cancel: CancellationToken,
+}
+
+impl Drop for RegisteredBeamSearch<'_> {
+    fn drop(&mut self) {
+        self.searches.searches.lock().remove(&self.key);
+    }
 }
 
 /// The state of one search: live beams, the best finished hypotheses, and the
@@ -543,8 +594,18 @@ impl TextLlm {
             requested_logprobs.map(|n| usize::try_from(n).map_or(usize::MAX, |n| n + 1)),
         );
 
+        let registered = self.beam_searches.register(step_template.request_id.clone());
         for _ in 0..max_tokens {
-            let step_outputs = self.run_step(&step_template, &search).await?;
+            // Cancellation wins a tie, so no step is submitted after it, and
+            // drops the step requests in flight, which aborts them.
+            let step = self.run_step(&step_template, &search);
+            let Either::Right((step_outputs, _)) =
+                future::select(pin!(registered.cancel.cancelled()), pin!(step)).await
+            else {
+                search.aborted = true;
+                break;
+            };
+            let step_outputs = step_outputs?;
 
             if let Some(error) = (step_outputs.iter())
                 .find(|output| output.finish_reason.is_error())
@@ -589,30 +650,25 @@ impl TextLlm {
         template: &GenerateRequest,
         search: &BeamSearch,
     ) -> Result<Vec<CollectedGenerateOutput>> {
-        let prompts = (search.live.iter())
-            .map(|beam| {
-                let mut prompt =
-                    Vec::with_capacity(template.prompt_token_ids.len() + beam.len as usize);
-                prompt.extend_from_slice(&template.prompt_token_ids);
-                search.extend_with_path(beam.leaf, &mut prompt);
-                prompt
-            })
-            .collect();
-        // The steps keep the request's external ID, so an abort by that ID
-        // reaches every in-flight step.
-        let request = GenerateRequest {
-            // Stamped at submission, like Python.
-            arrival_time: None,
-            // Like Python, steps keep the request's `data_parallel_rank`, so
-            // a routed request stays on its rank and reuses its prefix cache.
-            ..template.clone()
-        };
-        let streams = self.llm.generate_prompts(request, prompts).await?;
-        try_join_all(
-            streams
-                .into_iter()
-                .map(|stream| async move { Ok(stream.collect_output().await?) }),
-        )
+        // Like Python, each step request has its own ID; an abort by the
+        // request's ID reaches the search through `BeamSearches` instead.
+        let step_id = format!("{}-{}", template.request_id, Uuid::new_v4().simple());
+        try_join_all(search.live.iter().enumerate().map(|(index, beam)| {
+            let mut prompt_token_ids =
+                Vec::with_capacity(template.prompt_token_ids.len() + beam.len as usize);
+            prompt_token_ids.extend_from_slice(&template.prompt_token_ids);
+            search.extend_with_path(beam.leaf, &mut prompt_token_ids);
+            let request = GenerateRequest {
+                request_id: format!("{step_id}-beam-{index}"),
+                prompt_token_ids,
+                // Stamped at submission, like Python.
+                arrival_time: None,
+                // Like Python, steps keep the request's `data_parallel_rank`, so
+                // a routed request stays on its rank and reuses its prefix cache.
+                ..template.clone()
+            };
+            async move { Ok(self.llm.generate(request).await?.collect_output().await?) }
+        }))
         .await
     }
 

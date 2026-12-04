@@ -17037,7 +17037,9 @@ async fn request_validation_reports_canonical_param_across_routes() {
 }
 
 mod beam_search {
-    use tokio::sync::mpsc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::sync::{Notify, Semaphore, mpsc};
 
     use super::*;
 
@@ -17099,13 +17101,14 @@ mod beam_search {
         MockEngineTask,
         mpsc::UnboundedReceiver<EngineEvent>,
     ) {
-        beam_test_app_with_backend(FakeChatBackend::new(), None, script).await
+        beam_test_app_with_backend(FakeChatBackend::new(), None, script, |llm| llm).await
     }
 
-    async fn beam_test_app_with_backend(
+    async fn beam_test_app_with_backend<L: Llm>(
         mut backend: FakeChatBackend,
         mm_processor_cache: Option<Arc<vllm_chat::multimodal::MmProcessorCache>>,
         script: fn(&str) -> Step,
+        wrap_llm: impl FnOnce(EngineCoreLlm) -> L,
     ) -> (
         axum::Router,
         MockEngineTask,
@@ -17176,16 +17179,16 @@ mod beam_search {
         .await
         .expect("connect client");
         backend.sampling_hints.primary_eos_token_id = Some(EOS);
-        let chat = ChatLlm::from_shared_backend(test_llm(client), Arc::new(backend))
+        let chat = ChatLlm::from_shared_backend(wrap_llm(test_llm(client)), Arc::new(backend))
             .with_mm_processor_cache(mm_processor_cache);
-        // Dev mode serves `/abort_requests`.
+        // Scale-out serves `/inference/v1/abort_requests`.
         let app = build_router_with_gates(
-            Arc::new(
-                AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
-                    .with_engine_core_client(),
-            ),
+            Arc::new(AppState::new(
+                vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+                chat,
+            )),
             RouteGates {
-                dev_mode: true,
+                scale_out: true,
                 ..RouteGates::default()
             },
         );
@@ -17211,7 +17214,8 @@ mod beam_search {
                     prompt[prompt_len..].iter().map(|&id| id as u8 as char).collect::<String>(),
                     params.max_tokens,
                     params.logprobs,
-                    request.request_id.split_once('_').expect("beam request ID").0.to_string(),
+                    (request.request_id.rsplit_once("-beam-").expect("beam request ID").1)
+                        .to_string(),
                 )
             })
             .collect();
@@ -17375,7 +17379,7 @@ mod beam_search {
     async fn chat_beam_search_rejects_before_preparing_media() {
         let backend = FakeChatBackend::with_multimodal_model_info(qwen_multimodal_model_info());
         let (mut app, engine_task, mut events) =
-            beam_test_app_with_backend(backend, None, two_step_script).await;
+            beam_test_app_with_backend(backend, None, two_step_script, |llm| llm).await;
         let (status, body) = post_json(
             &mut app,
             "/v1/chat/completions",
@@ -17409,7 +17413,8 @@ mod beam_search {
         cache.set_n_readers(1);
         let backend = FakeChatBackend::with_multimodal_model_info(qwen_multimodal_model_info());
         let (mut app, engine_task, mut events) =
-            beam_test_app_with_backend(backend, Some(cache.clone()), two_step_script).await;
+            beam_test_app_with_backend(backend, Some(cache.clone()), two_step_script, |llm| llm)
+                .await;
         let (status, body) = post_json(
             &mut app,
             "/v1/chat/completions",
@@ -17641,7 +17646,7 @@ mod beam_search {
             }
         }
         // The first step finished; both second-step requests are aborted.
-        assert!(aborted.iter().all(|id| id.starts_with("0_") || id.starts_with("1_")));
+        assert!(aborted.iter().all(|id| id.ends_with("-beam-0") || id.ends_with("-beam-1")));
         assert!(
             aborted.is_subset(&in_flight),
             "{aborted:?} not in {in_flight:?}"
@@ -17649,9 +17654,8 @@ mod beam_search {
         engine_task.abort_and_join().await;
     }
 
-    /// Every step keeps the request's external ID, so the dev-mode
-    /// `/abort_requests` by that ID cancels each in-flight step, as it cancels
-    /// each sample of a parallel request.
+    /// `/inference/v1/abort_requests` by the request ID cancels the search,
+    /// which aborts each in-flight step.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn abort_by_request_id_cancels_in_flight_beam_steps() {
@@ -17667,22 +17671,17 @@ mod beam_search {
             .await
         });
 
-        let mut external_ids = BTreeSet::new();
         let mut in_flight = BTreeSet::new();
         while in_flight.len() < 3 {
             match events.recv().await.expect("engine event") {
-                EngineEvent::Add(request) => {
-                    external_ids.insert(request.external_req_id.expect("external request ID"));
-                    in_flight.insert(request.request_id);
-                }
+                EngineEvent::Add(request) => in_flight.insert(request.request_id),
                 EngineEvent::Abort(_) => panic!("aborted before the abort request"),
-            }
+            };
         }
         let request_id = "cmpl-beam-1";
-        assert_eq!(external_ids, BTreeSet::from([request_id.to_string()]));
         let (status, body) = post_json(
             &mut app.clone(),
-            "/abort_requests",
+            "/inference/v1/abort_requests",
             json!({"request_ids": [request_id]}),
         )
         .await;
@@ -17704,14 +17703,113 @@ mod beam_search {
             aborted.is_subset(&in_flight),
             "{aborted:?} not in {in_flight:?}"
         );
-        assert!(aborted.iter().any(|id| id.starts_with(&format!("0_{request_id}-"))));
-        assert!(aborted.iter().any(|id| id.starts_with(&format!("1_{request_id}-"))));
+        assert!(aborted.iter().all(|id| id.starts_with(&format!("{request_id}-"))));
         let (status, body) = request.await.expect("request task");
         assert_eq!(status, StatusCode::OK, "{body}");
         let finish_reasons = (body["choices"].as_array().unwrap().iter())
             .map(|choice| choice["finish_reason"].clone())
             .collect::<Vec<_>>();
         assert_eq!(finish_reasons, [json!("abort"), json!("abort")], "{body}");
+        engine_task.abort_and_join().await;
+    }
+
+    /// Holds the requests after the first, the second step's, before they
+    /// submit, when no step request is in flight.
+    struct SecondStepGate {
+        llm: EngineCoreLlm,
+        requests: AtomicUsize,
+        entered: Arc<Notify>,
+        release: Arc<Semaphore>,
+    }
+
+    #[async_trait::async_trait]
+    impl Llm for SecondStepGate {
+        fn info(&self) -> &LlmInfo {
+            Llm::info(&self.llm)
+        }
+
+        fn subscribe_health(&self) -> tokio::sync::watch::Receiver<bool> {
+            self.llm.subscribe_health()
+        }
+
+        fn subscribe_readiness(&self) -> tokio::sync::watch::Receiver<bool> {
+            self.llm.subscribe_readiness()
+        }
+
+        async fn check_health_generate(&self, timeout: Duration) -> Result<(), vllm_llm::NotReady> {
+            self.llm.check_health_generate(timeout).await
+        }
+
+        async fn generate_n(
+            &self,
+            request: GenerateRequest,
+            n: NonZeroU32,
+        ) -> vllm_llm::Result<Vec<BoxGenerateOutputStream>> {
+            if self.requests.fetch_add(1, Ordering::SeqCst) >= 1 {
+                self.entered.notify_one();
+                // Passed on to the next held request when dropped.
+                let _permit = self.release.acquire().await;
+            }
+            Llm::generate_n(&self.llm, request, n).await
+        }
+
+        async fn abort(&self, external_ids: &[String]) -> vllm_llm::Result<()> {
+            self.llm.abort(external_ids).await
+        }
+
+        async fn shutdown(self: Box<Self>) -> vllm_llm::Result<()> {
+            self.llm.shutdown().await
+        }
+    }
+
+    /// An abort by the request ID that arrives between two steps, when no step
+    /// request is in flight, still ends the search.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn abort_by_request_id_between_beam_steps_ends_the_search() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Semaphore::new(0));
+        let gate = |llm| SecondStepGate {
+            llm,
+            requests: AtomicUsize::new(0),
+            entered: entered.clone(),
+            release: release.clone(),
+        };
+        let (app, engine_task, mut events) =
+            beam_test_app_with_backend(FakeChatBackend::new(), None, two_step_script, gate).await;
+        let mut request_app = app.clone();
+        let request = tokio::spawn(async move {
+            post_json(
+                &mut request_app,
+                "/v1/completions",
+                json!({"prompt": "hi", "max_tokens": 2, "n": 2, "use_beam_search": true,
+                    "request_id": "beam-1"}),
+            )
+            .await
+        });
+
+        entered.notified().await;
+        let (status, body) = post_json(
+            &mut app.clone(),
+            "/inference/v1/abort_requests",
+            json!({"request_ids": ["cmpl-beam-1"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        release.add_permits(1);
+
+        let (status, body) = request.await.expect("request task");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let finish_reasons = (body["choices"].as_array().unwrap().iter())
+            .map(|choice| choice["finish_reason"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(finish_reasons, [json!("abort"), json!("abort")], "{body}");
+        // Only the first step reached the engine.
+        let mut steps = 0;
+        while let Ok(event) = events.try_recv() {
+            steps += matches!(event, EngineEvent::Add(_)) as usize;
+        }
+        assert_eq!(steps, 1);
         engine_task.abort_and_join().await;
     }
 
@@ -17823,6 +17921,7 @@ mod beam_search {
                 FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B"),
                 None,
                 two_step_script,
+                |llm| llm,
             )
             .await;
             let (status, body) = post_json(
