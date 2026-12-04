@@ -598,25 +598,25 @@ def _undo_hf_vision_rope(
     weight: torch.Tensor,
     num_heads: int,
 ) -> torch.Tensor:
-    """Invert HF rotate-half rows on a vision ``q_proj``/``k_proj`` weight.
+    """Invert HF rotate-half rows on a vision `q_proj`/`k_proj` weight.
 
-    ``num_heads`` is the full head count. The QKV loader shards the result.
-    Non-weight tensors (bias, scales, packed weights) are returned unchanged.
-    A 2D ``.weight`` that cannot be split into that many even-sized heads
-    is rejected instead of loaded in the HF layout.
+    `num_heads` is the full head count. The QKV loader shards the result.
+    Bias and scale tensors are not layout-bearing and are returned unchanged.
+    A `.weight` whose shape cannot be inverted is rejected.
     """
-    if weight_name not in (".q_proj", ".k_proj"):
+    if weight_name not in (".q_proj", ".k_proj") or not name.endswith(
+        f"{weight_name}.weight"
+    ):
         return weight
-    if not name.endswith(f"{weight_name}.weight") or weight.ndim != 2:
-        return weight
-    rows, cols = weight.shape
-    head_dim = rows // num_heads if num_heads > 0 else 0
-    if num_heads <= 0 or rows % num_heads != 0 or head_dim < 2 or head_dim % 2 != 0:
+    rows = weight.shape[0] if weight.ndim == 2 else 0
+    head_dim = rows // num_heads if num_heads > 0 and rows % num_heads == 0 else 0
+    if weight.ndim != 2 or head_dim < 2 or head_dim % 2 != 0:
         raise ValueError(
             f"Cannot invert HF RoPE layout for {name!r}: shape "
             f"{tuple(weight.shape)} does not split into {num_heads} heads "
             "with an even head dim."
         )
+    rows, cols = weight.shape
     return (
         weight.view(num_heads, 2, head_dim // 2, cols)
         .transpose(1, 2)
@@ -860,7 +860,7 @@ class PixtralForConditionalGeneration(
                 "multi_modal_projector.patch_merger.": "patch_merger.",
             }
         ).apply(weights)
-        _vision_encoder_stacked_params = [
+        _vision_encoder_stacked_params: list[tuple[str, str, str | int]] = [
             # (param_name, shard_name, shard_id)
             # HF format
             (".qkv_proj", ".q_proj", "q"),
