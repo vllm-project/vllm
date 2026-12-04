@@ -581,8 +581,8 @@ def _aiter_deferred_activation_key(
     Elsewhere they get BF16 and still compute with MXFP8 at every batch size,
     using the explicit activation dtype.
 
-    A user request that disagrees with a fixed activation dtype raises,
-    an explicit `null` (BF16) included.
+    A user request raises if the experts cannot guarantee the requested
+    activation dtype, an explicit `null` (BF16) included.
     """
     user_requested = _user_moe_activation_override_is_set()
     if activation_key is None and not user_requested:
@@ -606,6 +606,12 @@ def _aiter_deferred_activation_key(
             return kMxfp8Dynamic
     else:
         # AITER chooses BF16 or MXFP8 by token count; don't pre-quantize.
+        if user_requested:
+            requested = "null (BF16)" if activation_key is None else activation_key
+            raise ValueError(
+                f"quantization_config.moe.activation={requested} cannot run on "
+                f"{backend.value} experts, which choose BF16 or MXFP8 by token count."
+            )
         return None
     if activation_key != computed_key and user_requested:
         requested = "null (BF16)" if activation_key is None else activation_key
