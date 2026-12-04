@@ -742,9 +742,17 @@ steps:
       - vllm/model_executor/layers/quantization/utils/quant_utils.py
       depends_on:
       - image-build-amd
+      # AITER experts only join the modular kernel combinations when AITER MoE
+      # is enabled at collection time.
       commands:
-      - pytest -v -s tests/kernels/moe --ignore=tests/kernels/moe/test_modular_oai_triton_moe.py
+      - >-
+        pytest -v -s tests/kernels/moe
+        --ignore=tests/kernels/moe/test_modular_oai_triton_moe.py
+        --ignore=tests/kernels/moe/test_modular_kernel_combinations.py
       - pytest -v -s tests/kernels/moe/test_modular_oai_triton_moe.py
+      - >-
+        VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1
+        pytest -v -s tests/kernels/moe/test_modular_kernel_combinations.py -k "not multigpu"
 
 - label: ":nvidia: (H200 MIG 35GB) Mamba Kernels"
   device: h200_35gb
