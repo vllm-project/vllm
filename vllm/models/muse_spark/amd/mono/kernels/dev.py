@@ -165,6 +165,42 @@ def wave_sum(v):
     return butterfly(v, (32, 16, 8, 4, 2, 1))
 
 
+def reduce_scatter_all(vals, n, lane):
+    """S = n per-lane partials (n a power of two) -> the n wave sums, in `wave_sum`'s
+    pairing order per value (bitwise). Each split stage swaps one value pair per token
+    pair (`permlane_swap` at off >= 16, else 2 selects + one `xshfl`); the offsets below
+    64 / n finish as a butterfly. Returns (the sum, this lane's token, whether this lane
+    is its token's lowest lane)."""
+    m = n
+    off = 32
+    while m > 1:
+        half = m // 2
+        if off >= 16:
+            for j in range(half):
+                # the lo lane gets (own x, hi partner's x), the hi lane (lo partner's
+                # y, own y): every lane sums (lo-lane value, hi-lane value)
+                a, b = permlane_swap(
+                    off, vals[j].bitcast(fx.Int32), vals[j + half].bitcast(fx.Int32)
+                )
+                vals[j] = a.bitcast(fx.Float32) + b.bitcast(fx.Float32)
+        else:
+            bit = (lane & off) != 0
+            for j in range(half):
+                send = bit.select(vals[j], vals[j + half])
+                keep = bit.select(vals[j + half], vals[j])
+                vals[j] = keep + xshfl(send, off)
+        vals = vals[:half]
+        m = half
+        off //= 2
+    v = vals[0]
+    grp = 64 // n
+    for o in (4, 2, 1):
+        if o < grp:
+            v = xred(v, o, _add)
+    sh = grp.bit_length() - 1
+    return v, (lane >> sh) & (n - 1), (lane & (grp - 1)) == 0
+
+
 def ballot(pred):
     return fx.Int64(rocdl.ballot(T.i64, as_ir_value(pred)))
 
