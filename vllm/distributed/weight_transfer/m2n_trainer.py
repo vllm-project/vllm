@@ -32,12 +32,10 @@ from vllm.distributed.weight_transfer.m2n_common import (
     M2NMesh,
     M2NParamMeta,
     M2NTransferRoute,
-    M2NTransferWave,
     M2NWireParam,
     Placements,
     agree_destination_placements,
     agree_m2n_transfer_waves,
-    build_m2n_param_routes,
     build_m2n_transfer_routes,
     candidate_placements,
     check_communicator_init_agreement,
@@ -231,8 +229,6 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         """Hold the client and source; `trainer_init` fills in the group."""
         super().__init__(client=client, source=source, is_sender=is_sender, rank=rank)
         self._routes: tuple[M2NTransferRoute, ...] = ()
-        self._param_routes: tuple[int, ...] = ()
-        self._transfer_waves: tuple[M2NTransferWave, ...] = ()
         self._route_communicators: dict[int, Any] = {}
         self._route_streams: dict[int, torch.cuda.Stream] = {}
         self._trainer_rank = rank
@@ -347,7 +343,6 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
                 world_size=init_info.world_size,
                 dst_mesh_dims=init_info.destination_mesh_dims,
             )
-            self._param_routes = build_m2n_param_routes(self._routes, len(self._metas))
             unique_ids: tuple[bytes | None, ...] = (None,) * len(self._routes)
             data_plane_error: str | None = None
             try:
@@ -429,8 +424,6 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
             self._dst_placements = None
             self._dst_mesh = None
             self._routes = ()
-            self._param_routes = ()
-            self._transfer_waves = ()
             self._route_streams = {}
             for communicator in reversed(tuple(route_communicators.values())):
                 try:
@@ -858,9 +851,8 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         check_complete_plan_agreement(
             self._metadata_group, self._source_digest, self._dst_mesh, placements
         )
-        self._transfer_waves = agree_m2n_transfer_waves(
-            self._metadata_group, self._routes, self._dst_mesh
-        )
+        # Trainers join the workers' schedule gather; each sends in route order.
+        agree_m2n_transfer_waves(self._metadata_group, self._routes, self._dst_mesh)
         return placements
 
     def _send(self) -> None:
@@ -887,51 +879,44 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
             torch.accelerator.synchronize(torch.accelerator.current_device_index())
             with torch.cuda.stream(stream):
                 iterator = iter(self.source.iter_local())
-                for wave in self._transfer_waves:
-                    for index in wave.issue_indices:
-                        if self._param_routes[index] != route_index:
-                            continue
-                        meta = self._metas[index]
-                        try:
-                            name, shard = next(iterator)
-                        except StopIteration as exc:
-                            raise RuntimeError(
-                                "weight source yielded too few parameters: "
-                                f"parameter {meta.name!r} is missing"
-                            ) from exc
-                        if name != meta.name:
-                            raise RuntimeError(
-                                f"weight source yielded {name!r}, "
-                                f"expected {meta.name!r}"
-                            )
-                        local_shape = expected_local_shape(meta)
-                        if (
-                            shard.dtype != meta.dtype
-                            or tuple(shard.shape) != local_shape
-                        ):
-                            raise ValueError(
-                                f"parameter {name!r} source returned {shard.dtype} "
-                                f"{tuple(shard.shape)}, expected "
-                                f"{meta.dtype} {local_shape}"
-                            )
-                        src_mesh, src_placements = resolve_layout(
-                            meta.source_layout.mesh, meta.source_layout.placements
+                for index in route.param_indices:
+                    meta = self._metas[index]
+                    try:
+                        name, shard = next(iterator)
+                    except StopIteration as exc:
+                        raise RuntimeError(
+                            "weight source yielded too few parameters: "
+                            f"parameter {meta.name!r} is missing"
+                        ) from exc
+                    if name != meta.name:
+                        raise RuntimeError(
+                            f"weight source yielded {name!r}, expected {meta.name!r}"
                         )
-                        dst_mesh, dst_placements = resolve_layout(
-                            route.dst_mesh, self._dst_placements[index]
+                    local_shape = expected_local_shape(meta)
+                    if shard.dtype != meta.dtype or tuple(shard.shape) != local_shape:
+                        raise ValueError(
+                            f"parameter {name!r} source returned {shard.dtype} "
+                            f"{tuple(shard.shape)}, expected "
+                            f"{meta.dtype} {local_shape}"
                         )
-                        m2n.reshard(
-                            shard,
-                            None,
-                            communicator,
-                            stream,
-                            src_mesh=to_mesh(m2n, src_mesh),
-                            src_placements=to_placements(m2n, src_placements),
-                            dst_mesh=to_mesh(m2n, dst_mesh),
-                            dst_placements=to_placements(m2n, dst_placements),
-                            handle=self._handle,
-                        )
-                        shard.record_stream(stream)
+                    src_mesh, src_placements = resolve_layout(
+                        meta.source_layout.mesh, meta.source_layout.placements
+                    )
+                    dst_mesh, dst_placements = resolve_layout(
+                        route.dst_mesh, self._dst_placements[index]
+                    )
+                    m2n.reshard(
+                        shard,
+                        None,
+                        communicator,
+                        stream,
+                        src_mesh=to_mesh(m2n, src_mesh),
+                        src_placements=to_placements(m2n, src_placements),
+                        dst_mesh=to_mesh(m2n, dst_mesh),
+                        dst_placements=to_placements(m2n, dst_placements),
+                        handle=self._handle,
+                    )
+                    shard.record_stream(stream)
                 try:
                     name, _ = next(iterator)
                 except StopIteration:
@@ -955,8 +940,6 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         self._route_communicators = {}
         streams, self._route_streams = self._route_streams, {}
         self._routes = ()
-        self._param_routes = ()
-        self._transfer_waves = ()
 
         for communicator in reversed(communicators):
             try:
@@ -987,8 +970,6 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         self._route_communicators = {}
         streams, self._route_streams = self._route_streams, {}
         self._routes = ()
-        self._param_routes = ()
-        self._transfer_waves = ()
         self._metadata_group = None
         self._dst_placements = None
         self._dst_mesh = None

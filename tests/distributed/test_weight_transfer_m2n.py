@@ -1014,12 +1014,6 @@ class TestTrainerSourceContract:
             world_size=trainers + 1,
             dst_mesh_dims=(1, 1),
         )
-        engine._param_routes = build_m2n_param_routes(
-            engine._routes, len(engine._metas)
-        )
-        engine._transfer_waves = build_m2n_transfer_waves(
-            engine._routes, [None] * len(engine._metas)
-        )
         joined = [
             index
             for index, route in enumerate(engine._routes)
