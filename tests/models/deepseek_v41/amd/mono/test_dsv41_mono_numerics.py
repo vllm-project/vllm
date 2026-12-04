@@ -1027,8 +1027,8 @@ def _check_largestep_hook(rank: int, tp: int, device, rows: int, image: bool) ->
     load (the gfx942 copies of the routed experts, `mono942`, then the hook).
     Three implementations of the same layer on the same input:
 
-    - ref: `tests/models/deepseek_v41/amd/mono/dsv41_largestep_reference.py`, torch only,
-      float64, no activation quantization, the exact weight values;
+    - ref: `tests/models/deepseek_v41/amd/mono/dsv41_largestep_reference.py`,
+      torch only, float64, no activation quantization, the exact weight values;
     - stock: `DeepseekV4MoE.forward`, vLLM's a16w4 MoE (the layer has no hook);
     - block: this PR's `LargeStepHook.forward`.
 
