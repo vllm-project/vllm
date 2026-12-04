@@ -75,9 +75,9 @@ For an optimized workflow when iterating on C++/CUDA kernels, see the [Increment
 For JIT kernel warmup conventions, see [JIT Kernel Warmup](./jit_kernel_warmup.md).
 
 !!! tip
-    vLLM is compatible with Python versions 3.11 to 3.14. However, vLLM's default [Dockerfile](../../docker/Dockerfile) ships with Python 3.12 and tests in CI (except `mypy`) are run with Python 3.12.
+    vLLM is compatible with Python versions 3.11 to 3.14. However, vLLM's default [Dockerfile](../../docker/Dockerfile) ships with Python 3.14 and tests in CI (except `mypy`) are run with Python 3.14.
 
-    Therefore, we recommend developing with Python 3.12 to minimise the chance of your local environment clashing with our CI environment.
+    Therefore, we recommend developing with Python 3.14 to minimise the chance of your local environment clashing with our CI environment.
 
 ### Linting
 
@@ -169,7 +169,7 @@ pytest -s -v tests/test_logger.py
     `python3-dev` with `sudo apt install python3-dev`.
 
 !!! warning "Warnings"
-    Currently, the repository is not fully checked by `mypy`.
+    Currently, only `vllm/` and `tests/` are checked by `mypy`.
 
     ---
 
@@ -266,8 +266,8 @@ The PR needs to meet the following code quality standards:
 
 - We adhere to [Google Python style guide](https://google.github.io/styleguide/pyguide.html) and [Google C++ style guide](https://google.github.io/styleguide/cppguide.html).
 - Pass all linter checks.
-- The code needs to be well-documented to ensure future contributors can easily
-  understand the code.
+- Code should be clear and self-explanatory. Use comments and docstrings
+  sparingly, to explain non-obvious reasoning, not to restate the code.
 - Include sufficient tests to ensure the project stays correct and robust. This
   includes both unit tests and integration tests.
 - Document user-visible changes in the same PR; see
@@ -276,13 +276,19 @@ The PR needs to meet the following code quality standards:
 ### Documenting User-Visible Changes
 
 If a PR changes what users can run, configure, or observe, update the rendered
-docs in the same PR; code comments, tests, and PR descriptions alone are not
-found by users or their agents. CLI arguments, config fields, and environment
-variables are documented in their docstring, `help=` text, or
-`environment_variables` comment, which generate the reference pages. Everything
-else goes on its page under `docs/` (feature, model, hardware, deprecation),
-linked from its index. Lead with what it is, how to enable it, and the default,
-using the names users search for.
+docs in the same PR; code comments, tests and PR descriptions alone might not be found by users or their agents.
+
+For popular features, make sure to update the rendered documentation:
+
+- CLI arguments, config/model fields, and environment variables are documented in
+their docstring, `help=` text, or `environment_variables` comment, which generate the reference pages.
+- Everything else goes on its page under `docs/` (feature, model, hardware, deprecation etc.),
+linked from its index.
+
+Lead with what it is, how to enable it, and the default, using the names users search for.
+No need to include implementation details in user-facing documentation.
+
+If the change is niche, you only need to update relevant docstrings or add code comments.
 
 To check, ask a fresh agent a user question (e.g. "What does `VLLM_FOO` do?")
 three times, limited in turn to web search, GitHub, and a local checkout (before
