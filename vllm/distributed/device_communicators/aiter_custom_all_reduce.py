@@ -11,10 +11,6 @@ the fused allreduce+RMSNorm path share a single AITER instance with its IPC buff
 import torch
 from torch.distributed import ProcessGroup
 
-from vllm.logger import init_logger
-
-logger = init_logger(__name__)
-
 
 class AiterCustomAllreduce:
     # Default IPC buffer size for AITER's CustomAllreduce.
