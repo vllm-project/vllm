@@ -20,6 +20,7 @@ trainer is the trainer engine's job.
 
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
+from math import prod
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -302,6 +303,8 @@ class M2NWeightTransferEngine(
         self._route_streams: dict[int, torch.cuda.Stream] = {}
         self._routes: tuple[M2NTransferRoute, ...] = ()
         self._ordered: frozenset[int] = frozenset()
+        self._staging: dict[int, torch.Tensor] = {}
+        self._staging_bytes: dict[int, int] = {}
         self._param_routes: tuple[int, ...] = ()
         self._next_parameter_index = 0
         self.model_update_group: Any = None
@@ -572,6 +575,14 @@ class M2NWeightTransferEngine(
             error,
             [i for i, dst in enumerate(destinations) if dst.kind == "fallback"],
         )
+        self._staging_bytes = {}
+        for index, (meta, dst) in enumerate(zip(self._metas, destinations)):
+            if dst.kind == "staged":
+                route = self._param_routes[index]
+                nbytes = prod(dst.shape) * meta.dtype.itemsize
+                self._staging_bytes[route] = max(
+                    self._staging_bytes.get(route, 0), nbytes
+                )
         self._plan = plan
         self._parameter_destinations = destinations
         self._metadata_group = None
@@ -587,9 +598,12 @@ class M2NWeightTransferEngine(
         """Finalize only after every parameter and route has completed."""
         from vllm.model_executor.model_loader.reload import finish_reload
 
-        if self._next_parameter_index != len(self._metas):
-            raise RuntimeError("did not load the complete nccl_m2n update")
-        finish_reload(self.model, self.model_config, self.device)
+        try:
+            if self._next_parameter_index != len(self._metas):
+                raise RuntimeError("did not load the complete nccl_m2n update")
+            finish_reload(self.model, self.model_config, self.device)
+        finally:
+            self._staging = {}
 
     def receive_weights(self, update_info: M2NWeightTransferUpdateInfo) -> None:
         """Stream the agreed destinations, yielding only fallbacks to the loader."""
@@ -647,6 +661,11 @@ class M2NWeightTransferEngine(
         consume = iter(sorted(self._ordered.intersection(indices)))
         next_consume = next(consume, None)
         caller_stream = torch.cuda.current_stream()
+        for route_index, nbytes in self._staging_bytes.items():
+            if route_index not in self._staging:
+                self._staging[route_index] = torch.empty(
+                    nbytes, dtype=torch.uint8, device=self.device
+                )
         for stream in self._route_streams.values():
             stream.wait_stream(caller_stream)
 
@@ -660,9 +679,17 @@ class M2NWeightTransferEngine(
                 destination = self._parameter_destinations[index]
                 buffer = destination.tensor
                 with torch.cuda.stream(stream):
-                    if destination.kind != "direct":
+                    if destination.kind == "staged":
+                        # The route stream orders reuse after earlier copies.
+                        nbytes = prod(destination.shape) * meta.dtype.itemsize
+                        buffer = (
+                            self._staging[route_index][:nbytes]
+                            .view(meta.dtype)
+                            .view(destination.shape)
+                        )
+                    elif destination.kind == "fallback":
                         buffer = torch.empty(
-                            destination.shape, dtype=meta.dtype, device=self.device
+                            meta.shape, dtype=meta.dtype, device=self.device
                         )
                     assert buffer is not None
                     transfer_started = True
@@ -760,6 +787,8 @@ class M2NWeightTransferEngine(
         self._routes = ()
         self._param_routes = ()
         self._ordered = frozenset()
+        self._staging = {}
+        self._staging_bytes = {}
         self._m2n = None
         self._metas = []
         self._dst_mesh = None
@@ -820,6 +849,7 @@ class M2NWeightTransferEngine(
         self._m2n = None
         self._plan = None
         self._parameter_destinations = []
+        self._staging = {}
         # Keep the stream wrappers alive until communicator abort and handle
         # destruction have completed.
         del streams

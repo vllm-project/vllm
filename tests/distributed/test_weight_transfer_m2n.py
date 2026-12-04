@@ -868,6 +868,7 @@ class TestWireTypes:
         )
         engine._param_routes = (0, 0, 0)
         engine._ordered = frozenset({0, 2})
+        engine._staging, engine._staging_bytes = {}, {}
         for destination in engine._parameter_destinations:
             destination.shape = (1,)
         reshard_order = []

@@ -34,12 +34,12 @@ The backend imports the runtime lazily, so vLLM is unaffected unless you select 
 The shared plan determines where checkpoint bytes belong, including fused parameters:
 
 - **Direct:** receive into one contiguous destination in the wire dtype.
-- **Staged:** receive a supported box into a route-owned temporary tensor, then copy into the planned views. Copies preserve loader casts and strides.
+- **Staged:** receive a supported box into one reusable buffer per route, then copy into the planned views. Copies preserve loader casts and strides.
 - **Fallback:** receive a full tensor and yield it to a single lazy `model.load_weights(...)` call.
 
 All declared names keep their place in the collective sequence. A worker that needs nothing of a name receives into scratch storage without copying it into the model. Trainers consume all of `iter_local()`, including any owner-side collectives.
 
-The bounded route schedule allows independent source groups to transfer together. Fallbacks retain global declaration order within one lazy loader call; each route owns its pending temporary tensor until its transfer and copies complete.
+Routes transfer concurrently, each on its own stream, in one round-robin order shared by every worker. Only fallbacks wait for their transfer; they keep global declaration order within one lazy loader call.
 
 The destination mesh is common to every parameter. `M2NTrainerInitInfo.dst_mesh_dims` declares it, with axis 0 replicating and axis 1 sharding; omitted, it is `(num_workers, 1)`. Parameters can use different placements on that mesh or replicated receives. Per-parameter destination meshes and automatic mesh factorization are not supported.
 
