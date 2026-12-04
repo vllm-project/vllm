@@ -12,7 +12,13 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+from vllm.platforms import current_platform
+
+pytestmark = pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="the fused all-reduce and sequence parallelism run on NVLink "
+    "multicast (ROCm all-reduces over the TP group)",
+)
 
 BLOCK, HEADS, OFFSET = 16, 2, 256
 

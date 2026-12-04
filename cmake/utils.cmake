@@ -531,13 +531,124 @@ function(cuda_archs_loose_intersection OUT_CUDA_ARCHS SRC_CUDA_ARCHS TGT_CUDA_AR
 endfunction()
 
 
-function(cuda_archs_sm90plus OUT_CUDA_ARCHS TGT_CUDA_ARCHS)
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
-    cuda_archs_loose_intersection(_archs "9.0a;10.0f;10.7f;11.0f;12.0f" "${TGT_CUDA_ARCHS}")
-  else()
-    cuda_archs_loose_intersection(_archs "9.0a;10.0a;10.1a;10.3a;12.0a;12.1a" "${TGT_CUDA_ARCHS}")
-  endif()
+#
+# Select the architectures a kernel supports with the current CUDA compiler and
+# take their loose intersection with `TGT_CUDA_ARCHS`.
+#
+# The supported architectures (ARGN) are listed after the minimum CUDA version
+# that can build them, written as a `<version>:` marker; architectures before
+# the first marker need no minimum version. A family target (x.yf) overrides
+# the arch-specific targets (x.za, z >= y) it covers. Lists can be concatenated.
+#
+# Example:
+#   cuda_archs_for_compiler(OUT "9.0;10.0"
+#     12.0: 9.0a
+#     12.8: 10.0a 10.1a 10.3a
+#     13.0: 10.0f 10.7f)
+#   OUT is "9.0a;10.0a" with CUDA 12.9 and "9.0a;10.0f" with CUDA 13.0.
+#
+function(cuda_archs_for_compiler OUT_CUDA_ARCHS TGT_CUDA_ARCHS)
+  set(_min 0)
+  set(_supported)
+  foreach(_tok ${ARGN})
+    if(_tok MATCHES "^(.+):$")
+      set(_min ${CMAKE_MATCH_1})
+    elseif(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL _min)
+      list(APPEND _supported ${_tok})
+    endif()
+  endforeach()
+  foreach(_family ${_supported})
+    if(_family MATCHES "^(([0-9]+)[.][0-9]+)f$")
+      set(_family_ver ${CMAKE_MATCH_1})
+      set(_major ${CMAKE_MATCH_2})
+      foreach(_arch ${_supported})
+        if(_arch MATCHES "^(${_major}[.][0-9]+)a$")
+          if(NOT CMAKE_MATCH_1 VERSION_LESS _family_ver)
+            list(REMOVE_ITEM _supported ${_arch})
+          endif()
+        endif()
+      endforeach()
+    endif()
+  endforeach()
+  cuda_archs_loose_intersection(_archs "${_supported}" "${TGT_CUDA_ARCHS}")
   set(${OUT_CUDA_ARCHS} ${_archs} PARENT_SCOPE)
+endfunction()
+
+#
+# Add CUDA sources to an extension when the compiler and target architectures
+# support them.
+#
+# optional_cuda_sources(<name>
+#   ARCHS <archs>                  - supported archs, see cuda_archs_for_compiler;
+#                                    x.yaf (or x.y*) is x.yf from CUDA 13.0 and
+#                                    x.ya before
+#   SRCS <src>...                  - built for the selected archs
+#   [EXT <prefix>]                 - extension to add to (default
+#                                    VLLM_STABLE_EXT): SRCS go to <prefix>_SRC,
+#                                    DEFINES to <prefix>_DEFINES
+#   [DEFINES <def>...]             - extension compile definitions
+#   [COMPILE_OPTIONS <opt>...]     - extra CUDA compile options for SRCS
+#   [INCLUDE_DIRECTORIES <dir>...] - extra include directories for SRCS
+# )
+#
+function(optional_cuda_sources NAME)
+  cmake_parse_arguments(ocs "" "EXT"
+    "ARCHS;SRCS;DEFINES;COMPILE_OPTIONS;INCLUDE_DIRECTORIES" ${ARGN})
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+    list(TRANSFORM ocs_ARCHS REPLACE "^([0-9.]+)(af|[*])$" "\\1f")
+  else()
+    list(TRANSFORM ocs_ARCHS REPLACE "^([0-9.]+)(af|[*])$" "\\1a")
+  endif()
+  if(NOT ocs_EXT)
+    set(ocs_EXT VLLM_STABLE_EXT)
+  endif()
+  cuda_archs_for_compiler(_archs "${CUDA_ARCHS}" ${ocs_ARCHS})
+  if(NOT _archs)
+    message(STATUS "Not building ${NAME}: no supported archs for CUDA "
+                   "${CMAKE_CUDA_COMPILER_VERSION} in ${CUDA_ARCHS}")
+    return()
+  endif()
+  set_gencode_flags_for_srcs(SRCS "${ocs_SRCS}" CUDA_ARCHS "${_archs}")
+  if(ocs_COMPILE_OPTIONS)
+    set_property(SOURCE ${ocs_SRCS} APPEND PROPERTY COMPILE_OPTIONS
+      "$<$<COMPILE_LANGUAGE:CUDA>:${ocs_COMPILE_OPTIONS}>")
+  endif()
+  if(ocs_INCLUDE_DIRECTORIES)
+    set_property(SOURCE ${ocs_SRCS} APPEND PROPERTY INCLUDE_DIRECTORIES
+      ${ocs_INCLUDE_DIRECTORIES})
+  endif()
+  set(${ocs_EXT}_SRC ${${ocs_EXT}_SRC} ${ocs_SRCS} PARENT_SCOPE)
+  set(${ocs_EXT}_DEFINES ${${ocs_EXT}_DEFINES} ${ocs_DEFINES} PARENT_SCOPE)
+  message(STATUS "Building ${NAME} for archs: ${_archs}")
+endfunction()
+
+#
+# Run a Python kernel generator at configure time. It reruns only when the
+# script or its ARGS change; its output goes to <binary dir>/<name>_generation.log.
+#
+function(generate_cuda_sources NAME SCRIPT)
+  cmake_parse_arguments(gen "" "" "ARGS;PYTHONPATH" ${ARGN})
+  file(MD5 "${SCRIPT}" _hash)
+  set(_key "${_hash};${gen_ARGS}")
+  string(TOUPPER "${NAME}_GEN_KEY" _cache_var)
+  if("$CACHE{${_cache_var}}" STREQUAL "${_key}")
+    message(STATUS "${NAME} generation script has not changed, skipping generation.")
+    return()
+  endif()
+  set(_log "${CMAKE_CURRENT_BINARY_DIR}/${NAME}_generation.log")
+  list(APPEND gen_PYTHONPATH "$ENV{PYTHONPATH}")
+  list(JOIN gen_PYTHONPATH ":" _pythonpath)
+  execute_process(
+    COMMAND ${CMAKE_COMMAND} -E env "PYTHONPATH=${_pythonpath}"
+      ${Python_EXECUTABLE} "${SCRIPT}" ${gen_ARGS}
+    RESULT_VARIABLE _result
+    OUTPUT_FILE "${_log}"
+    ERROR_FILE "${_log}")
+  if(NOT _result EQUAL 0)
+    message(FATAL_ERROR "${NAME} generation failed (${_result}), see ${_log}")
+  endif()
+  set(${_cache_var} "${_key}" CACHE INTERNAL "")
+  message(STATUS "${NAME} generation completed successfully.")
 endfunction()
 
 #
