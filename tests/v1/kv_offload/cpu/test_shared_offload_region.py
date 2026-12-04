@@ -1015,40 +1015,26 @@ def test_single_chunk_segments_preserve_shared_canonical_views(
 # ---------------------------------------------------------------------------
 
 
-def test_multi_worker_race_constructs_one_shared_region(iid):
-    """Concurrent initialization must construct one usable shared region."""
+def test_multi_worker_race_shared_memory_visible(iid):
+    """After a concurrent construction race, MAP_SHARED is intact across all workers."""
     num_workers = 8
     regions, errors = _race_construct(iid, num_workers=num_workers)
     try:
         assert not errors, f"Workers raised: {errors}"
         assert len(regions) == num_workers, "Some workers failed to construct"
 
-        for r in regions:
-            assert r.mmap_obj is not None
-            assert not r.mmap_obj.closed
-            assert r.total_size_bytes == 4 * num_workers * PAGE_SIZE
-    finally:
-        for r in regions:
-            r.cleanup()
-        _cleanup_file(regions[0].mmap_path)
-
-
-def test_multi_worker_race_shared_memory_visible(iid):
-    """After a concurrent construction race, MAP_SHARED is intact across all workers."""
-    num_workers = 4
-    regions, errors = _race_construct(iid, num_workers=num_workers)
-    assert not errors
-    try:
         writer_mmap = regions[0].mmap_obj
         assert writer_mmap is not None
-        writer_mmap[0:1] = b"\xab"
-        for r in regions[1:]:
+        writer_mmap[0] = 0xAB
+        for r in regions:
+            assert r.total_size_bytes == 4 * num_workers * PAGE_SIZE
             assert r.mmap_obj is not None
-            assert memoryview(r.mmap_obj)[0:1] == b"\xab"
+            assert r.mmap_obj[0] == 0xAB
     finally:
         for r in regions:
             r.cleanup()
-        _cleanup_file(regions[0].mmap_path)
+        if regions:
+            _cleanup_file(regions[0].mmap_path)
 
 
 def test_multiprocess_race_construct_and_write(iid):

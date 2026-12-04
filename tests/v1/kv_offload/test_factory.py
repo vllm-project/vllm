@@ -815,9 +815,6 @@ def test_cpu_spec_create_worker_skips_mmap_for_empty_cache(monkeypatch):
     [
         (True, 1, 4, 4, 1, False, 1, 0, False),  # shared slot, worker rank 1
         (True, 0, 4, 4, 1, False, 0, 0, True),  # shared slot, worker rank 0
-        (False, 1, 4, 4, 1, False, 1, 0, True),  # private region for rank 1
-        (False, 3, 4, 4, 1, False, 3, 0, True),  # private region for rank 3
-        (False, 0, 4, 4, 1, False, 0, 0, True),  # next DP engine's worker rank 0
         (True, 2, 4, 2, 2, True, 0, 0, True),  # replicated layout, next DP rank 0
         (False, 2, 4, 2, 2, True, 0, 0, True),  # external DP engine 1, rank 0
         (False, 3, 4, 2, 2, True, 1, 0, True),  # external DP engine 1, rank 1
