@@ -850,15 +850,18 @@ def test_dspark_noncausal_draft_decode_update_matches_build(rocm):
     """A DSpark draft graph refreshes its non-causal SWA metadata in place
     instead of rebuilding it, so the refresh must match a fresh build. The ROCm
     builder also refreshes the ragged form its decode kernel reads."""
-    from vllm.platforms.rocm import on_gfx950
     from vllm.v1.attention.backends.mla.compressor_utils import (
         get_dspark_swa_index_width,
     )
 
-    if rocm and not (current_platform.is_rocm() and on_gfx950()):
-        pytest.skip("the ROCm builder updates draft metadata in place on gfx950")
     builder_cls = DeepseekSparseSWAMetadataBuilder
     if rocm:
+        if not current_platform.is_rocm():
+            pytest.skip("the ROCm builder requires a ROCm platform")
+        from vllm.platforms.rocm import on_gfx950
+
+        if not on_gfx950():
+            pytest.skip("the ROCm builder updates draft metadata in place on gfx950")
         from vllm.models.deepseek_v41.amd.rocm import (
             DeepseekV41ROCMAiterSparseSWAMetadataBuilder,
         )
