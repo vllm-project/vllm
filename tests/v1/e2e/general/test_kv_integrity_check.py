@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""The KV integrity check stays silent on normal serving (prefix-cache hits,
+chunked prefill, decode) and detects KV bytes changed outside the forward."""
+
+import torch
+
+from vllm import LLM, SamplingParams
+
+PREFIX = "Repeat after me: " + " ".join(f"word{i}" for i in range(150))
+PROMPTS = [PREFIX + f" and then story number {i}." for i in range(5)]
+
+
+def _num_mismatches(worker) -> int:
+    return worker.model_runner.kv_integrity.num_mismatches()
+
+
+def _corrupt_kv_cache(worker) -> None:
+    # Flip low bits of every block but the null block, as a stray write would.
+    for cache in worker.model_runner.kv_caches:
+        cache[1:].view(torch.uint8).add_(1)
+
+
+def test_detects_only_corrupted_kv(monkeypatch):
+    monkeypatch.setenv("VLLM_KV_INTEGRITY_CHECK_SAMPLES", "4")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    llm = LLM(
+        "Qwen/Qwen3-0.6B",
+        enable_prefix_caching=True,
+        # Chunk the prefills so later chunks read KV written by earlier steps.
+        max_num_batched_tokens=64,
+        max_model_len=512,
+        gpu_memory_utilization=0.3,
+    )
+    params = SamplingParams(temperature=0, max_tokens=32)
+    llm.generate(PROMPTS[:1], params)
+    # Prefix-cache hits on the first request's blocks.
+    llm.generate(PROMPTS[1:4], params)
+    assert llm.llm_engine.collective_rpc(_num_mismatches) == [0]
+
+    llm.llm_engine.collective_rpc(_corrupt_kv_cache)
+    # Reads the corrupted blocks through a prefix-cache hit.
+    llm.generate(PROMPTS[4:], params)
+    assert llm.llm_engine.collective_rpc(_num_mismatches)[0] > 0

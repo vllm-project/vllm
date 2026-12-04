@@ -1,0 +1,493 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Debug check for KV cache contents changing after they were written.
+
+A downsampled mirror holds, per KV cache group and token slot, `K` 4-byte
+samples of the slot's KV. After each forward, the slots the step wrote are
+recorded, then the KV every request of the step attended to (its context before
+the step) is compared with the mirror. A mismatch means bytes changed outside the
+forward's own writes, e.g. a stray RDMA write or a block reused while still
+referenced.
+
+Sample positions depend only on a slot's offset within its block, so copying a
+block (copy-on-write) is mirrored by copying its mirror rows. The `K` samples of
+the block's slots rotate over the group's layers, so a block with
+`block_size * K >= num_layers` samples every layer.
+
+Covers append-only attention groups (full, sink and sliding-window attention).
+Groups whose state is updated in place (Mamba, ring buffers), HiSparse groups
+and drafter layers are not checked. With a KV connector, a new request's
+pre-computed tokens may have been loaded externally, so they are recorded on
+its first step instead of verified.
+"""
+
+from collections import deque
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+import numpy as np
+import torch
+
+import vllm.envs as envs
+from vllm.logger import init_logger
+from vllm.triton_utils import tl, triton
+from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SinkFullAttentionManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
+from vllm.v1.worker.gpu.input_batch import InputBatch
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+logger = init_logger(__name__)
+
+_SUPPORTED_MANAGERS = (
+    FullAttentionManager,
+    SinkFullAttentionManager,
+    SlidingWindowManager,
+)
+_MAX_RECORDS = 16
+# row, group, block, token in block, sample, expected, actual
+_RECORD_WIDTH = 7
+_NUM_RESULT_BUFFERS = 4
+
+
+@dataclass
+class _GroupMirror:
+    group_id: int
+    block_size: int
+    # [num_blocks, block_size * K] samples.
+    mirror: torch.Tensor
+    # Per (token in block, sample), flattened: where the sample is read from.
+    # Byte address of slot s: off + (s // n) * sb + (s % n) * sn.
+    off: torch.Tensor
+    sb: torch.Tensor
+    sn: torch.Tensor
+    n: torch.Tensor
+    # Whether every sample address is 4-byte aligned (one 32-bit load).
+    aligned: bool
+
+
+class KVIntegrityChecker:
+    def __init__(
+        self,
+        base: torch.Tensor,
+        groups: list[_GroupMirror],
+        num_samples: int,
+        adopt_new_requests: bool,
+    ):
+        self.base = base
+        self.groups = groups
+        self.num_samples = num_samples
+        self.adopt_new_requests = adopt_new_requests
+        device = base.device
+        # [mismatches in the current step, mismatches in total]. The total is
+        # never reset, so dropping a step's readback loses only its details.
+        self.counts = torch.zeros(2, dtype=torch.int64, device=device)
+        self.step_count = self.counts[:1]
+        self.records = torch.zeros(
+            _MAX_RECORDS, _RECORD_WIDTH, dtype=torch.int64, device=device
+        )
+        self._host_counts = [
+            torch.zeros_like(self.counts, device="cpu", pin_memory=True)
+            for _ in range(_NUM_RESULT_BUFFERS)
+        ]
+        self._host_records = [
+            torch.zeros_like(self.records, device="cpu", pin_memory=True)
+            for _ in range(_NUM_RESULT_BUFFERS)
+        ]
+        self._pending: deque[tuple[int, torch.cuda.Event, list[str]]] = deque()
+        self._step = 0
+        self.total_mismatches = 0
+
+    def warmup(self) -> None:
+        """Compile the kernels with empty inputs: the checker is created after
+        model warmup, whose steps read context they never wrote."""
+        i32 = torch.zeros(2, dtype=torch.int32, device=self.base.device)
+        slots = torch.zeros(1, dtype=torch.int64, device=self.base.device)
+        for g in self.groups:
+            for has_adopt in {False, self.adopt_new_requests}:
+                self._verify(g, i32.view(1, 2), i32, i32, i32 if has_adopt else None, 1)
+            self._record(g, slots, 0)
+        torch.accelerator.synchronize()
+
+    def check(
+        self,
+        scheduler_output: SchedulerOutput,
+        input_batch: InputBatch,
+        block_tables: tuple[torch.Tensor, ...] | None,
+        slot_mappings: torch.Tensor | None,
+    ) -> None:
+        """Record the step's writes and verify its context reads. Call after
+        the forward, on the forward's stream."""
+        assert block_tables is not None and slot_mappings is not None
+        self._poll(block=False)
+
+        if copies := scheduler_output.kv_cache_block_copies:
+            src, dst = async_tensor_h2d(
+                np.ascontiguousarray(np.array(copies, dtype=np.int64).T),
+                device=self.base.device,
+            )
+            for g in self.groups:
+                g.mirror.index_copy_(0, dst, g.mirror.index_select(0, src))
+
+        num_reqs = input_batch.num_reqs
+        adopt = None
+        if self.adopt_new_requests and scheduler_output.scheduled_new_reqs:
+            row_of = {req_id: i for i, req_id in enumerate(input_batch.req_ids)}
+            adopt_np = np.zeros(num_reqs, dtype=np.int32)
+            for new_req in scheduler_output.scheduled_new_reqs:
+                if (row := row_of.get(new_req.req_id)) is not None:
+                    adopt_np[row] = 1
+            adopt = async_tensor_h2d(adopt_np, device=self.base.device)
+
+        self.step_count.zero_()
+        num_tokens = input_batch.num_tokens_after_padding
+        for g in self.groups:
+            # Record first: a request's context can include slots another
+            # request wrote in this step (blocks are cached when scheduled).
+            self._record(g, slot_mappings[g.group_id], num_tokens)
+            self._verify(
+                g,
+                block_tables[g.group_id],
+                input_batch.seq_lens,
+                input_batch.query_start_loc,
+                adopt,
+                num_reqs,
+            )
+
+        if len(self._pending) == _NUM_RESULT_BUFFERS:
+            # Reuse the oldest buffer rather than wait for it.
+            self._pending.popleft()
+        buf = self._step % _NUM_RESULT_BUFFERS
+        self._step += 1
+        self._host_counts[buf].copy_(self.counts, non_blocking=True)
+        self._host_records[buf].copy_(self.records, non_blocking=True)
+        event = torch.cuda.Event()
+        event.record()
+        self._pending.append((buf, event, list(input_batch.req_ids)))
+
+    def _verify(
+        self,
+        g: _GroupMirror,
+        block_table: torch.Tensor,
+        seq_lens: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        adopt: torch.Tensor | None,
+        num_reqs: int,
+    ) -> None:
+        _verify_kernel[(num_reqs, 16)](
+            block_table,
+            block_table.stride(0),
+            seq_lens,
+            query_start_loc,
+            adopt if adopt is not None else self.counts,
+            self.base,
+            g.mirror,
+            g.off,
+            g.sb,
+            g.sn,
+            g.n,
+            g.block_size,
+            g.group_id,
+            self.counts,
+            self.records,
+            MAX_RECORDS=_MAX_RECORDS,
+            HAS_ADOPT=adopt is not None,
+            K=self.num_samples,
+            ALIGNED=g.aligned,
+            BLOCK=256,
+        )
+
+    def _record(
+        self, g: _GroupMirror, slot_mapping: torch.Tensor, num_tokens: int
+    ) -> None:
+        _record_kernel[(max(triton.cdiv(num_tokens, 256), 1),)](
+            slot_mapping,
+            num_tokens,
+            self.base,
+            g.mirror,
+            g.off,
+            g.sb,
+            g.sn,
+            g.n,
+            g.block_size,
+            K=self.num_samples,
+            ALIGNED=g.aligned,
+            BLOCK=256,
+        )
+
+    def num_mismatches(self) -> int:
+        """Mismatches found so far, waiting for in-flight checks."""
+        self._poll(block=True)
+        return self.total_mismatches
+
+    def _poll(self, block: bool) -> None:
+        while self._pending:
+            buf, event, req_ids = self._pending[0]
+            if block:
+                event.synchronize()
+            elif not event.query():
+                return
+            self._pending.popleft()
+            step_count, total = self._host_counts[buf].tolist()
+            if total > self.total_mismatches:
+                records = self._host_records[buf].numpy()
+                self._report(total, step_count, records, req_ids)
+
+    def _report(
+        self, total: int, step_count: int, records: np.ndarray, req_ids: list[str]
+    ) -> None:
+        count = total - self.total_mismatches
+        self.total_mismatches = total
+        details = [
+            f"req={req_ids[row]} group={group} block={block} token={token} "
+            f"sample={k} expected={expected & 0xFFFFFFFF:#010x} "
+            f"actual={actual & 0xFFFFFFFF:#010x}"
+            for row, group, block, token, k, expected, actual in records[
+                : min(step_count, _MAX_RECORDS)
+            ].tolist()
+        ]
+        logger.error(
+            "KV cache integrity check: %d sampled KV value(s) changed since "
+            "they were written (%d in total so far). First mismatches of the "
+            "latest step:\n  %s",
+            count,
+            total,
+            "\n  ".join(details),
+        )
+
+
+def maybe_create_kv_integrity_checker(
+    model_runner: "GPUModelRunner",
+) -> KVIntegrityChecker | None:
+    """Create and warm up the checker if enabled; call after model warmup."""
+    num_samples = envs.VLLM_KV_INTEGRITY_CHECK_SAMPLES
+    if num_samples <= 0:
+        return None
+    vllm_config = model_runner.vllm_config
+    parallel_config = vllm_config.parallel_config
+    if (
+        parallel_config.decode_context_parallel_size > 1
+        or parallel_config.prefill_context_parallel_size > 1
+    ):
+        logger.warning("KV integrity check does not support context parallelism.")
+        return None
+    kv_cache_config = model_runner.kv_cache_config
+    kv_caches = model_runner.kv_caches_by_layer
+    forward_context = vllm_config.compilation_config.static_forward_context
+
+    shared_layers = get_shared_kv_cache_layers(vllm_config)
+    storage: torch.UntypedStorage | None = None
+    groups: list[_GroupMirror] = []
+    skipped: list[int] = []
+    rng = np.random.default_rng(0)
+    for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
+        layers = [
+            kv_caches[name]
+            for name, spec in group.kv_cache_specs.items()
+            if isinstance(spec, AttentionSpec)
+            and spec.has_layer_views
+            and spec.tokens_per_state == 1
+            and name in kv_caches
+            and name in forward_context
+            and name not in shared_layers
+            and not getattr(forward_context[name], "is_draft_layer", False)
+        ]
+        # Exact classes: subclasses (R-SWA, HiSparse, DFlash) free or move
+        # blocks the gathered block tables still reference.
+        if (
+            not layers
+            or group.host_resident
+            or group.manager_cls not in _SUPPORTED_MANAGERS
+        ):
+            skipped.append(group_id)
+            continue
+        if storage is None:
+            storage = layers[0].untyped_storage()
+        bs = group.block_size
+        num_entries = bs * num_samples
+        off = np.empty(num_entries, dtype=np.int64)
+        sb = np.empty(num_entries, dtype=np.int64)
+        sn = np.empty(num_entries, dtype=np.int64)
+        n = np.empty(num_entries, dtype=np.int64)
+        for i in range(num_entries):
+            view = layers[i % len(layers)]
+            assert view.untyped_storage().data_ptr() == storage.data_ptr()
+            assert view.dim() == 4 and view.stride(3) == 1
+            es = view.element_size()
+            num_heads, content_bytes = view.shape[1], view.shape[3] * es
+            assert content_bytes >= 4
+            head = int(rng.integers(num_heads))
+            byte = 4 * int(rng.integers(content_bytes // 4))
+            off[i] = (
+                view.data_ptr() - storage.data_ptr() + head * view.stride(1) * es + byte
+            )
+            sb[i] = view.stride(0) * es
+            sn[i] = view.stride(2) * es
+            n[i] = view.shape[2]
+        device = layers[0].device
+        aligned = not (np.any(off % 4) or np.any(sb % 4) or np.any(sn % 4))
+        groups.append(
+            _GroupMirror(
+                group_id=group_id,
+                block_size=bs,
+                mirror=torch.zeros(
+                    kv_cache_config.num_blocks,
+                    num_entries,
+                    dtype=torch.int32,
+                    device=device,
+                ),
+                off=torch.from_numpy(off).to(device),
+                sb=torch.from_numpy(sb).to(device),
+                sn=torch.from_numpy(sn).to(device),
+                n=torch.from_numpy(n).to(device),
+                aligned=aligned,
+            )
+        )
+    if storage is None:
+        logger.warning("KV integrity check: no supported KV cache groups.")
+        return None
+
+    base = torch.empty(0, dtype=torch.uint8, device=groups[0].mirror.device)
+    base.set_(storage)
+    mirror_bytes = sum(g.mirror.nbytes for g in groups)
+    logger.info(
+        "KV integrity check enabled: %d samples per token, groups %s checked, "
+        "groups %s skipped, %.1f MiB of mirrors.",
+        num_samples,
+        [g.group_id for g in groups],
+        skipped,
+        mirror_bytes / 2**20,
+    )
+    checker = KVIntegrityChecker(
+        base,
+        groups,
+        num_samples,
+        adopt_new_requests=vllm_config.kv_transfer_config is not None,
+    )
+    checker.warmup()
+    return checker
+
+
+@triton.jit
+def _sample(
+    base_ptr, slot, idx, off_ptr, sb_ptr, sn_ptr, n_ptr, mask, ALIGNED: tl.constexpr
+):
+    """Load the 4 sampled bytes at sample index `idx` of `slot` as an int32."""
+    off = tl.load(off_ptr + idx, mask=mask, other=0)
+    sb = tl.load(sb_ptr + idx, mask=mask, other=0)
+    sn = tl.load(sn_ptr + idx, mask=mask, other=0)
+    n = tl.load(n_ptr + idx, mask=mask, other=1)
+    ptr = base_ptr + off + (slot // n) * sb + (slot % n) * sn
+    if ALIGNED:
+        value = tl.load(ptr.to(tl.pointer_type(tl.int32)), mask=mask, other=0)
+    else:
+        b0 = tl.load(ptr, mask=mask, other=0).to(tl.int32)
+        b1 = tl.load(ptr + 1, mask=mask, other=0).to(tl.int32)
+        b2 = tl.load(ptr + 2, mask=mask, other=0).to(tl.int32)
+        b3 = tl.load(ptr + 3, mask=mask, other=0).to(tl.int32)
+        value = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    return value
+
+
+@triton.jit(do_not_specialize=["num_tokens", "block_size"])
+def _record_kernel(
+    slot_mapping_ptr,  # [num_tokens], int64
+    num_tokens,
+    base_ptr,
+    mirror_ptr,  # [num_blocks, block_size * K]
+    off_ptr,
+    sb_ptr,
+    sn_ptr,
+    n_ptr,
+    block_size,
+    K: tl.constexpr,
+    ALIGNED: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    slot = tl.load(slot_mapping_ptr + i, mask=i < num_tokens, other=-1)
+    # Skips padding (negative) and the null block.
+    mask = slot >= block_size
+    for k in tl.static_range(K):
+        idx = (slot % block_size) * K + k
+        value = _sample(
+            base_ptr, slot, idx, off_ptr, sb_ptr, sn_ptr, n_ptr, mask, ALIGNED
+        )
+        tl.store(mirror_ptr + slot * K + k, value, mask=mask)
+
+
+@triton.jit(do_not_specialize=["block_table_stride", "block_size", "group_id"])
+def _verify_kernel(
+    block_table_ptr,  # [num_reqs_padded, max_num_blocks], int32
+    block_table_stride,
+    seq_lens_ptr,  # [num_reqs]
+    query_start_loc_ptr,  # [num_reqs + 1]
+    adopt_ptr,  # [num_reqs]; record instead of verify where set
+    base_ptr,
+    mirror_ptr,  # [num_blocks, block_size * K]
+    off_ptr,
+    sb_ptr,
+    sn_ptr,
+    n_ptr,
+    block_size,
+    group_id,
+    counts_ptr,  # [2]: step, total
+    records_ptr,  # [MAX_RECORDS, 7]
+    MAX_RECORDS: tl.constexpr,
+    HAS_ADOPT: tl.constexpr,
+    K: tl.constexpr,
+    ALIGNED: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    split = tl.program_id(1)
+    num_splits = tl.num_programs(1)
+    query_len = tl.load(query_start_loc_ptr + row + 1) - tl.load(
+        query_start_loc_ptr + row
+    )
+    # Tokens computed before this step: what the step's attention read.
+    context_len = tl.load(seq_lens_ptr + row) - query_len
+    adopt = 0
+    if HAS_ADOPT:
+        adopt = tl.load(adopt_ptr + row)
+    row_ptr = block_table_ptr + row * block_table_stride
+    for start in range(split * BLOCK, context_len, num_splits * BLOCK):
+        pos = start + tl.arange(0, BLOCK)
+        in_range = pos < context_len
+        block = tl.load(row_ptr + pos // block_size, mask=in_range, other=0)
+        # Null entries: sliding-window blocks out of reach, or never allocated.
+        mask = in_range & (block != 0)
+        token = pos % block_size
+        slot = block.to(tl.int64) * block_size + token
+        for k in tl.static_range(K):
+            idx = token * K + k
+            actual = _sample(
+                base_ptr, slot, idx, off_ptr, sb_ptr, sn_ptr, n_ptr, mask, ALIGNED
+            )
+            mirror = mirror_ptr + slot * K + k
+            if adopt != 0:
+                tl.store(mirror, actual, mask=mask)
+            else:
+                expected = tl.load(mirror, mask=mask, other=0)
+                bad = mask & (actual != expected)
+                num_bad = tl.sum(bad.to(tl.int64))
+                if num_bad > 0:
+                    tl.atomic_add(counts_ptr + 1, num_bad)
+                    rec = tl.atomic_add(counts_ptr + 0 * pos, 1, mask=bad)
+                    rec_mask = bad & (rec < MAX_RECORDS)
+                    rec_ptr = records_ptr + rec * 7
+                    tl.store(rec_ptr, row + 0 * pos, mask=rec_mask)
+                    tl.store(rec_ptr + 1, group_id + 0 * pos, mask=rec_mask)
+                    tl.store(rec_ptr + 2, block, mask=rec_mask)
+                    tl.store(rec_ptr + 3, token, mask=rec_mask)
+                    tl.store(rec_ptr + 4, k + 0 * pos, mask=rec_mask)
+                    tl.store(rec_ptr + 5, expected, mask=rec_mask)
+                    tl.store(rec_ptr + 6, actual, mask=rec_mask)
