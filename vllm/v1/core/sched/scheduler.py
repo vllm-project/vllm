@@ -1861,6 +1861,12 @@ class Scheduler(SchedulerInterface):
 
         # Build the connector meta for ECConnector
         if self.ec_connector is not None:
+            # Local encodes can be removed by same-step priority preemption.
+            # Reserve their connector saves only after the batch is final.
+            for req_id, input_ids in scheduled_encoder_inputs.items():
+                request = self.requests[req_id]
+                for input_id in input_ids:
+                    self.ec_connector.commit_local_encode(request, input_id)
             ec_meta: ECConnectorMetadata = self.ec_connector.build_connector_meta(
                 scheduler_output
             )
@@ -2173,11 +2179,16 @@ class Scheduler(SchedulerInterface):
         pending_evictions: list[tuple[str, int]],
     ) -> None:
         self.encoder_cache_manager.commit_evictions(pending_evictions)
-        # Pin selected loads before a local save can evict their cache entries.
-        for input_id in external_load_ids + local_input_ids:
-            self.encoder_cache_manager.allocate(request, input_id)
-            if self.ec_connector is not None:
-                self.ec_connector.update_state_after_alloc(request, input_id)
+        for input_ids, external_load in (
+            (external_load_ids, True),
+            (local_input_ids, False),
+        ):
+            for input_id in input_ids:
+                self.encoder_cache_manager.allocate(request, input_id)
+                if self.ec_connector is not None:
+                    self.ec_connector.on_encoder_cache_allocated(
+                        request, input_id, external_load=external_load
+                    )
 
         for input_id in duplicate_input_ids:
             self.encoder_cache_manager.check_and_update_cache(request, input_id)

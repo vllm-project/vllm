@@ -7199,6 +7199,81 @@ def test_same_step_preemption_preserves_needed_encoder_loads(tmp_path, case):
         scheduler.shutdown()
 
 
+def test_ec_cpu_saves_wait_for_final_priority_batch():
+    ec_config = ECTransferConfig(
+        ec_connector="ECCPUConnector",
+        ec_role="ec_both",
+        ec_connector_extra_config={"ec_cpu_bytes": 2 * 4096 * 2},
+    )
+    ec_config.mm_encoder_output_widths = {"image": 4096}
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_model_len=64,
+        max_num_batched_tokens=64,
+        long_prefill_token_threshold=20,
+        num_blocks=9,
+        block_size=16,
+        scheduling_policy="priority",
+        use_ec_connector=ec_config,
+    )
+    try:
+        scheduler.max_num_encoder_input_tokens = 1
+        (victim,) = create_requests(
+            1,
+            num_tokens=56,
+            req_ids=["victim"],
+            mm_hashes_list=[["cold", "hit"]],
+            mm_positions=[[PlaceholderRange(41, 1), PlaceholderRange(48, 1)]],
+        )
+        victim.priority = 10
+        (anchor,) = create_requests(1, num_tokens=20, req_ids=["anchor"])
+        (urgent,) = create_requests(1, num_tokens=36, req_ids=["urgent"])
+        connector = scheduler.get_ec_connector()
+        assert connector is not None
+        connector.update_state_after_alloc(victim, 1)
+        prime = scheduler.schedule().ec_connector_metadata
+        assert isinstance(prime, ECCPUConnectorMetadata)
+        assert "hit" in prime.saves
+        connector.update_connector_output(
+            ECConnectorOutput(
+                ec_connector_worker_meta=ECCPUWorkerMetadata(completed_saves=["hit"])
+            )
+        )
+
+        scheduler.add_request(anchor)
+        scheduler.add_request(victim)
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens == {"anchor": 20, "victim": 20}
+        _model_output(scheduler, output, [[100], []])
+        scheduler.add_request(urgent)
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens == {"anchor": 1, "victim": 20, "urgent": 20}
+        _model_output(scheduler, output, [[100], [], []])
+
+        output = scheduler.schedule()
+
+        assert output.preempted_req_ids == {"victim"}
+        assert output.num_scheduled_tokens == {"anchor": 1, "urgent": 16}
+        assert not output.scheduled_encoder_inputs
+        meta = output.ec_connector_metadata
+        assert isinstance(meta, ECCPUConnectorMetadata)
+        assert not meta.saves
+        assert not meta.loads
+        assert not connector.has_pending_push_work()
+
+        _model_output(scheduler, output, [[100], [100]])
+        scheduler.finish_requests(("anchor", "urgent"), RequestStatus.FINISHED_ABORTED)
+        output = scheduler.schedule()
+
+        assert output.scheduled_encoder_inputs == {"victim": [0]}
+        meta = output.ec_connector_metadata
+        assert isinstance(meta, ECCPUConnectorMetadata)
+        assert set(meta.saves) == {"cold"}
+        assert meta.loads["hit"][1] == prime.saves["hit"]
+    finally:
+        scheduler.shutdown()
+
+
 # ==============================================================================
 # EPD (Encoder-Prefill-Decode) Encoder-cache-specific tests end
 # ==============================================================================
