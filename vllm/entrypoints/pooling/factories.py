@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING
 from fastapi import FastAPI
 
 from vllm.config import ModelConfig, VllmConfig
-from vllm.logger import init_logger
 from vllm.plugins.io_processors import has_io_processor
 from vllm.renderers import BaseRenderer
 from vllm.renderers.chat_utils import ChatTemplateConfig
@@ -30,9 +29,6 @@ if TYPE_CHECKING:
 
 else:
     RequestLogger = object
-
-
-logger = init_logger(__name__)
 
 
 def init_pooling_io_processors(
@@ -155,6 +151,7 @@ def init_pooling_state(
     if model_config is None:
         return
 
+    from vllm.entrypoints.common.cli_args import resolve_default_chat_template_kwargs
     from vllm.renderers.chat_utils import load_chat_template
     from vllm.tasks import POOLING_TASKS
 
@@ -172,6 +169,7 @@ def init_pooling_state(
         chat_template_content_format=args.chat_template_content_format,
         trust_request_chat_template=args.trust_request_chat_template,
         trust_request_mm_kwargs=args.trust_request_mm_kwargs,
+        default_chat_template_kwargs=resolve_default_chat_template_kwargs(args),
     )
 
     state.serving_pooling = (
