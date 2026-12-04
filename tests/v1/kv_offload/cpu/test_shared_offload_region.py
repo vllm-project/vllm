@@ -51,6 +51,7 @@ def _make_region(
     barrier=None,
     unlink_owner: bool | None = None,
     populate_shard: tuple[int, int] | None = None,
+    num_segments: int = 1,
     populate: bool = True,
     mmap_path: str | None = None,
 ) -> SharedOffloadRegion:
@@ -66,6 +67,7 @@ def _make_region(
         barrier=barrier,
         unlink_owner=unlink_owner,
         populate_shard=populate_shard,
+        num_segments=num_segments,
         populate=populate,
         mmap_path=mmap_path,
     )
@@ -593,6 +595,27 @@ def test_mmap_path_places_every_segment_file(iid, region_dir, monkeypatch):
         region._unlink()
         region.cleanup()
     assert not any(os.path.exists(p) for p, _, _ in segments)
+
+
+@pytest.mark.parametrize(
+    "custom_path", [False, True], ids=["engine-path", "custom-path"]
+)
+def test_restart_with_orphaned_segment(iid, tmp_path, monkeypatch, custom_path):
+    monkeypatch.setattr(region_module, "_MIN_SEGMENT_BYTES", PAGE_SIZE)
+    monkeypatch.setattr(region_module, "SHM_PATH", str(tmp_path))
+    path = str(tmp_path / "caller.mmap") if custom_path else None
+    with _region(iid, mmap_path=path, num_segments=2, unlink_owner=False) as old:
+        old.mmap_obj[-1] = 42
+        os.unlink(old.mmap_path)  # Interrupted cleanup left the suffix linked.
+        if custom_path:
+            with pytest.raises(FileExistsError):
+                _make_region(iid, mmap_path=path, num_segments=2)
+            assert (tmp_path / "caller.mmap.1").read_bytes()[-1] == 42
+        else:
+            with _region(iid, num_segments=2) as fresh:
+                assert fresh.mmap_obj[-1] == 0
+                fresh.mmap_obj[-1] = 7
+            assert old.mmap_obj[-1] == 42
 
 
 @pytest.mark.parametrize("relative", [False, True])

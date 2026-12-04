@@ -235,6 +235,12 @@ class SharedOffloadRegion:
                 created_path = True
                 stat = os.fstat(self.fd)
                 self._mmap_identities[self.mmap_path] = (stat.st_dev, stat.st_ino)
+                if not mmap_path:
+                    # Reclaim orphaned engine files before checking capacity.
+                    # Unlinking keeps any surviving workers' mappings intact.
+                    for path, _, _ in self._segments[1:]:
+                        with contextlib.suppress(FileNotFoundError):
+                            os.unlink(path)
                 if creator_memory_check is not None:
                     creator_memory_check(self.total_size_bytes)
                 region_dir = os.path.dirname(os.path.abspath(self.mmap_path))
@@ -324,6 +330,7 @@ class SharedOffloadRegion:
                 self._unlink_for_abort()
             raise
 
+        self._created_for_peers = created_path and not mmap_path and not unlink_owner
         try:
             self._mmap_view = memoryview(self.mmap_obj)
             self._base = torch.frombuffer(self._mmap_view, dtype=torch.int8)
@@ -603,6 +610,11 @@ class SharedOffloadRegion:
             self._unlink()
         except Exception:
             logger.warning("Failed to unlink path %s", self.mmap_path, exc_info=True)
+
+    def unlink_if_creator(self) -> None:
+        """Remove our files if the scheduler never got to unlink them."""
+        if self._created_for_peers and self.fd is not None:
+            self._unlink_for_abort()
 
     def cleanup(self) -> None:
         """Release resources owned by this process during normal shutdown."""

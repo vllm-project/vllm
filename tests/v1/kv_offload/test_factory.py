@@ -3,18 +3,19 @@
 """Unit tests for native offloading specs and their factory."""
 
 import logging
-import uuid
 from dataclasses import replace
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+import torch
 
 from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.v1.kv_offload.base import (
+    CanonicalKVCacheRef,
     CanonicalKVCaches,
+    CanonicalKVCacheTensor,
     OffloadingHistogramMetadata,
     OffloadingManager,
     OffloadingSpec,
@@ -502,41 +503,42 @@ def test_tiering_spec_warns_when_secondary_tiers_are_topology_bound(
     assert len(warnings) == int(warns)
 
 
-def test_tiering_spec_aborts_real_region_before_scheduler_mapping(monkeypatch):
-    import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
-
-    engine_id = f"test-tier-abort-{uuid.uuid4().hex}"
-    spec = _create_spec(
+@pytest.mark.parametrize(
+    "page_size", [16, 8], ids=["worker-init-fails", "worker-shutdown"]
+)
+def test_tiering_spec_cleanup_before_scheduler_mapping(
+    monkeypatch, tmp_path, page_size
+):
+    monkeypatch.setattr(
+        "vllm.v1.kv_offload.cpu.shared_offload_region.SHM_PATH", str(tmp_path)
+    )
+    monkeypatch.setattr("vllm.v1.kv_offload.cpu.gpu_worker.PIN_MEMORY", False)
+    monkeypatch.setattr(
+        "vllm.v1.kv_offload.tiering.spec._shared_region_barrier", lambda: None
+    )
+    config = make_offloading_config(
         spec_name="TieringOffloadingSpec",
-        engine_id=engine_id,
-        worker_kv_bytes_per_block=4096,
+        worker_kv_bytes_per_block=8,
         extra_config={"secondary_tiers": [{"type": "example"}]},
     )
-    assert isinstance(spec, TieringOffloadingSpec)
-
-    mmap_path = Path(f"/dev/shm/vllm_offload_{engine_id}.mmap")
-    _patch_local_rank(monkeypatch, 0)
-    monkeypatch.setattr(tiering_spec_module, "_shared_region_barrier", lambda: None)
-
-    def fail_worker(**kwargs):
-        assert mmap_path.exists()
-        raise RuntimeError("worker setup failed")
-
-    monkeypatch.setattr(
-        tiering_spec_module,
-        "CPUOffloadingWorker",
-        fail_worker,
+    spec = TieringOffloadingSpec(config)
+    tensor = torch.empty((1, page_size), dtype=torch.int8)
+    caches = CanonicalKVCaches(
+        tensors=[CanonicalKVCacheTensor(tensor, page_size)],
+        group_data_refs=[[CanonicalKVCacheRef(0, page_size)]],
     )
-
-    try:
-        with pytest.raises(RuntimeError, match="worker setup failed"):
-            spec.create_worker(MagicMock())
-
-        # get_manager() has not mapped a scheduler region yet. The failed
-        # worker region must remove its real shared-memory pathname.
-        assert not mmap_path.exists()
-    finally:
-        mmap_path.unlink(missing_ok=True)
+    path = tmp_path / f"vllm_offload_{config.engine_id}.mmap"
+    if page_size > config.worker_kv_bytes_per_block:
+        with pytest.raises(AssertionError, match="exceeds worker area"):
+            spec.create_worker(caches)
+    else:
+        creator = spec.create_worker(caches)
+        try:
+            spec.create_worker(caches).shutdown()  # A joiner leaves the name available.
+            assert path.exists()
+        finally:
+            creator.shutdown()
+    assert not path.exists()
 
 
 def test_tiering_spec_scheduler_region_uses_startup_barrier(monkeypatch):

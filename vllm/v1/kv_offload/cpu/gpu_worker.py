@@ -1017,5 +1017,6 @@ class CPUOffloadingWorker(OffloadingWorker):
                         "proceeding with cleanup anyway",
                         exc_info=True,
                     )
+            self._mmap_region.unlink_if_creator()
             self._mmap_region.cleanup()
             self._mmap_region = None
