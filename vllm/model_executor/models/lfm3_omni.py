@@ -44,8 +44,8 @@ from .lfm3_audio import (
     suppress_speech_mode,
 )
 from .lfm3_vl import (
-    Lfm3VlBase,
     Lfm3VlDummyInputsBuilder,
+    Lfm3VlForConditionalGeneration,
     Lfm3VlProcessingInfo,
 )
 from .qwen2_5_omni_thinker import (
@@ -389,9 +389,9 @@ class Lfm3OmniMultiModalProcessor(Qwen3VLMultiModalProcessor):
     info=Lfm3OmniProcessingInfo,
     dummy_inputs=Lfm3OmniDummyInputsBuilder,
 )
-class Lfm3OmniForConditionalGeneration(Lfm3VlBase):
+class Lfm3OmniForConditionalGeneration(Lfm3VlForConditionalGeneration):
     hf_to_vllm_mapper = (
-        Lfm3VlBase.hf_to_vllm_mapper
+        Lfm3VlForConditionalGeneration.hf_to_vllm_mapper
         | Lfm3AudioForConditionalGeneration.hf_to_vllm_mapper
     )
 

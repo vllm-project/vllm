@@ -834,21 +834,37 @@ class Lfm3VlDummyInputsBuilder(Qwen3VLDummyInputsBuilder):
         return image * mm_counts.get("image", 0) + video * mm_counts.get("video", 0)
 
 
-class Lfm3VlBase(
+@MULTIMODAL_REGISTRY.register_processor(
+    Qwen3VLMultiModalProcessor,
+    info=Lfm3VlProcessingInfo,
+    dummy_inputs=Lfm3VlDummyInputsBuilder,
+)
+class Lfm3VlForConditionalGeneration(
     nn.Module,
     HasInnerState,
     IsHybrid,
+    SupportsLoRA,
     SupportsMultiModal,
     SupportsEncoderCudaGraph,
     SupportsPP,
 ):
+    packed_modules_mapping = Lfm3ForCausalLM.packed_modules_mapping
+    embedding_modules = Lfm3ForCausalLM.embedding_modules
+
     hf_to_vllm_mapper = WeightsMapper(
+        # Only language projections use short_conv in vLLM.
+        orig_to_new_regex={
+            re.compile(
+                r"^((?:model\.language_model|lfm\.model)\.layers\.\d+)\.conv\."
+                r"(?=(?:in|out)_proj\.)"
+            ): r"\g<1>.short_conv.",
+        },
         orig_to_new_prefix={
             "model.language_model.": "language_model.model.",
             "model.vision_tower.": "vision_tower.",
             "model.multi_modal_projector.": "multi_modal_projector.",
             "lm_head.": "language_model.lm_head.",
-        }
+        },
     )
 
     @classmethod
@@ -1187,28 +1203,5 @@ class Lfm3VlBase(
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
-
-@MULTIMODAL_REGISTRY.register_processor(
-    Qwen3VLMultiModalProcessor,
-    info=Lfm3VlProcessingInfo,
-    dummy_inputs=Lfm3VlDummyInputsBuilder,
-)
-class Lfm3VlForConditionalGeneration(Lfm3VlBase, SupportsLoRA):
-    packed_modules_mapping = Lfm3ForCausalLM.packed_modules_mapping
-    embedding_modules = Lfm3ForCausalLM.embedding_modules
-
-    # The vision tower uses `conv` for its own projections.
-    hf_to_vllm_mapper = Lfm3VlBase.hf_to_vllm_mapper | WeightsMapper(
-        orig_to_new_regex={
-            re.compile(
-                r"^(model\.language_model\.layers\.\d+)\.conv\.(?=(?:in|out)_proj\.)"
-            ): r"\g<1>.short_conv.",
-        },
-    )
-
     def get_mm_mapping(self) -> MultiModelKeys:
-        return MultiModelKeys.from_string_field(
-            language_model="language_model",
-            connector="multi_modal_projector",
-            tower_model="vision_tower",
-        )
+        return MultiModelKeys.from_string_field(language_model="language_model")
