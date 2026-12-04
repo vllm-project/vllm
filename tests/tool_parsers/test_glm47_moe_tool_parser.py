@@ -18,6 +18,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
 )
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.entrypoints.openai.responses.utils import build_response_output_items
+from vllm.exceptions import GenerationError
 from vllm.parser.glm47_moe import Glm47MoeParser, glm47_moe_config
 from vllm.tokenizers import get_tokenizer
 from vllm.tool_parsers.glm47_moe_tool_parser import Glm47MoeModelToolParser
@@ -316,10 +317,7 @@ def _stream_tool_args(parser, request, text: str, size: int) -> str:
 
 
 def _json_request() -> ChatCompletionRequest:
-    request = Mock(spec=ChatCompletionRequest)
-    request.tools = [JSON_TOOL]
-    request.tool_choice = "auto"
-    return request
+    return ChatCompletionRequest(messages=[], tools=[JSON_TOOL], tool_choice="auto")
 
 
 class TestGlm47StreamingJsonArguments:
@@ -391,51 +389,41 @@ class TestGlm47StreamingJsonArguments:
         )
         assert json.loads(streamed)["items"] == [{"title": "b"}]
 
-    @pytest.mark.parametrize("size", [1, 3, 64])
-    @pytest.mark.parametrize("first", [False, True], ids=["middle", "first"])
-    @pytest.mark.parametrize(
-        "value",
-        [
-            "[{'title': 'a'}]",
-            "[True, 1]",
-            '[{"title": "a"},]',
-            '[{"title": "a\nb"}]',
-            "[1, 2.0, NaN]",
-            "[1, 2",
-            "[1] x",
-        ],
-        ids=[
-            "single_quotes",
-            "python_literal",
-            "trailing_comma",
-            "raw_newline",
-            "nan",
-            "cut",
-            "trailing_text",
-        ],
-    )
-    def test_invalid_json_streams_rest_unchanged(
-        self, glm47_tokenizer, value, first, size
-    ):
-        """Streamed text cannot be retracted, so once an argument turns out
-        not to be valid JSON, the rest of its raw text streams unchanged.
-        The arguments then fail to parse rather than silently lose part of
-        the value."""
+    @pytest.mark.parametrize("size", [1, 128])
+    @pytest.mark.parametrize("value", ["[1] trailing", "[1, 2", "[NaN]"])
+    def test_invalid_container_aborts_stream(self, glm47_tokenizer, value, size):
         request = _json_request()
-        text = "".join(_xml_call("items", value, first))
+        text = "".join(_xml_call("items", value))
+        parser = Glm47MoeParser(glm47_tokenizer, [JSON_TOOL])
+        with pytest.raises(GenerationError, match="Invalid JSON"):
+            _stream_tool_args(parser, request, text, size)
+        result = parser.extract_tool_calls(text, request)
+        assert json.loads(result.tool_calls[0].function.arguments)["items"] == value
 
-        streamed = _stream_tool_args(
-            Glm47MoeModelToolParser(glm47_tokenizer, tools=[JSON_TOOL]),
-            request,
-            text,
-            size,
-        )
+    def test_truncated_streamed_container(self, glm47_tokenizer):
+        request = _json_request()
+        head, _ = _xml_call("items", "[1")
+        parser = Glm47MoeParser(glm47_tokenizer, [JSON_TOOL])
+        assert _stream_tool_args(parser, request, head, size=3).endswith("[")
+        with pytest.raises(GenerationError, match="Incomplete"):
+            parser.finish_streaming()
 
-        items = f'"items": {value}'
-        if first:
-            assert streamed == f'{{{items}, "limit": 5, "context": "daily"}}'
+    @pytest.mark.parametrize("second", ["[2]", "[true]", "[1]"])
+    def test_repeated_container_argument(self, glm47_tokenizer, second):
+        request = _json_request()
+        head, tail = _xml_call("items", "[1]")
+        repeat = f"</arg_value><arg_key>items</arg_key><arg_value>{second}"
+        text = head + repeat + tail
+        parser = Glm47MoeParser(glm47_tokenizer, [JSON_TOOL])
+        if second == "[1]":
+            streamed = _stream_tool_args(parser, request, text, size=3)
+            assert json.loads(streamed)["items"] == [1]
         else:
-            assert streamed == f'{{"context": "daily", {items}, "limit": 5}}'
+            with pytest.raises(GenerationError, match="changed"):
+                _stream_tool_args(parser, request, text, size=3)
+        result = parser.extract_tool_calls(text, request)
+        final = json.loads(result.tool_calls[0].function.arguments)
+        assert json.dumps(final["items"]) == second
 
     def test_value_that_may_stay_a_string_waits_for_close(self, glm47_tokenizer):
         """`["array", "string"]` keeps a value that is not JSON as a string,

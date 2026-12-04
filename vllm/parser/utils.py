@@ -13,6 +13,7 @@ from vllm.entrypoints.openai.responses.protocol import (
     ResponseInputOutputItem,
     ResponsesRequest,
 )
+from vllm.exceptions import GenerationError
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 
 
@@ -160,7 +161,9 @@ _JSON_STRING_STOP_RE = re.compile(r'["\\]')
 _JSON_LOW_SURROGATE_RE = re.compile(r"\\u[dD][c-fC-F][0-9a-fA-F]{2}")
 
 # JsonContainerStreamer states.
-_VALUE, _AFTER_VALUE, _KEY, _COLON, _STRING, _KEY_STRING, _SCALAR, _DONE = range(8)
+_VALUE, _AFTER_VALUE, _KEY, _COLON, _STRING, _KEY_STRING, _SCALAR, _DONE, _SKIP = range(
+    9
+)
 
 
 def _json_escape_end(text: str, start: int) -> int | None:
@@ -193,24 +196,15 @@ def _reencode_json_string(raw: str) -> str:
 class JsonContainerStreamer:
     """Re-serialise a JSON array or object while its text is generated.
 
-    While the text fed so far can still become such a value, the output is
-    a prefix of `json.dumps(json.loads(text), ensure_ascii=False)` for every
-    valid completion of it. String contents stream as they arrive; a
-    separator or key waits for the value after it to start, and a number or
-    literal for the character after it. Duplicate keys stream as they are,
-    so `json.loads` keeps the last one as it does for the raw text.
+    For unique keys, each delta extends the canonical JSON prefix.
+    Strings stream as they arrive. Separators and keys wait for the next
+    value, and scalars wait for a delimiter. Duplicate keys are preserved.
 
-    `failed` becomes true once the text cannot be such a value: invalid JSON
-    as `json.loads` judges it, a non-finite number, a value that is not an
-    array or object, text after the value, or, at `close`, a value that is
-    not complete. Output cannot be taken back, so from then on the raw text
-    the output does not cover yet streams unchanged, unless nothing was
-    output. The output then fails to parse just as the raw text does.
+    Once a container starts, malformed or incomplete input aborts the stream.
+    Other top-level values are left to the converter.
     """
 
     def __init__(self) -> None:
-        self.failed = False
-        self._output: list[str] = []
         self._state = _VALUE
         # Whether each open container is an object.
         self._stack: list[bool] = []
@@ -221,82 +215,61 @@ class JsonContainerStreamer:
         # Scalar token, or the unfinished escape of a string.
         self._buf = ""
         self._key_parts: list[str] = []
-        # Raw text fed, and how much of it the output covers.
-        self._raw: list[str] = []
-        self._raw_len = 0
-        self._covered = 0
-
-    @property
-    def text(self) -> str:
-        """All output so far."""
-        return "".join(self._output)
 
     def feed(self, text: str) -> str:
         """Feed raw text and return the output it adds."""
-        if self.failed:
-            return self._emit(text if self._output else "")
-        self._raw.append(text)
-        self._raw_len += len(text)
+        if self._state == _SKIP:
+            return ""
         out: list[str] = []
         try:
             self._feed(text, out)
         except ValueError:
-            self.failed = True
-            if self._output or out:
-                out.append("".join(self._raw)[self._covered :])
-        return self._emit("".join(out))
+            raise GenerationError("Invalid JSON in streamed tool argument") from None
+        return "".join(out)
 
-    def close(self) -> str:
-        """End the value and return the output this adds, if any."""
-        if self.failed or self._state == _DONE:
-            return ""
-        self.failed = True
-        return self._emit("".join(self._raw)[self._covered :] if self._output else "")
-
-    def _emit(self, text: str) -> str:
-        if text:
-            self._output.append(text)
-        return text
+    def close(self) -> None:
+        if self._stack:
+            raise GenerationError("Invalid JSON in streamed tool argument")
 
     def _feed(self, text: str, out: list[str]) -> None:
-        base = self._raw_len - len(text)
         i, n = 0, len(text)
         while i < n:
             state = self._state
             if state in (_STRING, _KEY_STRING):
-                i = self._feed_string(text, i, base, out)
+                i = self._feed_string(text, i, out)
                 continue
             if state == _SCALAR:
                 end = _JSON_SCALAR_RE.match(text, i).end()
                 self._buf += text[i:end]
                 i = end
                 if i < n:
-                    self._end_scalar(base + i, out)
+                    self._end_scalar(out)
                 continue
             c = text[i]
             i += 1
             if c in _JSON_WHITESPACE:
                 continue
             if state == _VALUE:
-                self._start_value(c, base + i, out)
+                if not self._stack and c not in "[{":
+                    self._state = _SKIP
+                    return
+                self._start_value(c, out)
             elif state == _AFTER_VALUE:
-                self._after_value(c, base + i, out)
+                self._after_value(c, out)
             elif state == _KEY and c == '"':
                 self._empty = False
                 self._state = _KEY_STRING
             elif state == _KEY and c == "}" and self._empty:
-                self._close(c, base + i, out)
+                self._close(c, out)
             elif state == _COLON and c == ":":
                 self._state = _VALUE
             else:
                 raise ValueError(c)
 
-    def _start_value(self, c: str, covered: int, out: list[str]) -> None:
+    def _start_value(self, c: str, out: list[str]) -> None:
         if c == "]" and self._empty and not self._stack[-1]:
-            self._close(c, covered, out)
+            self._close(c, out)
             return
-        if not self._stack and c not in "[{":
-            raise ValueError(c)
         self._empty = False
         if c in "[{":
             out.append(self._pending + c)
@@ -313,26 +286,24 @@ class JsonContainerStreamer:
         else:
             raise ValueError(c)
         self._pending = ""
-        self._covered = covered
 
-    def _after_value(self, c: str, covered: int, out: list[str]) -> None:
+    def _after_value(self, c: str, out: list[str]) -> None:
         in_object = self._stack[-1]
         if c == ",":
             self._pending = ", "
             self._state = _KEY if in_object else _VALUE
         elif c == ("}" if in_object else "]"):
-            self._close(c, covered, out)
+            self._close(c, out)
         else:
             raise ValueError(c)
 
-    def _close(self, c: str, covered: int, out: list[str]) -> None:
+    def _close(self, c: str, out: list[str]) -> None:
         out.append(c)
-        self._covered = covered
         self._stack.pop()
         self._empty = False
         self._state = _AFTER_VALUE if self._stack else _DONE
 
-    def _end_scalar(self, covered: int, out: list[str]) -> None:
+    def _end_scalar(self, out: list[str]) -> None:
         token = self._buf
         if token in ("true", "false", "null"):
             text = token
@@ -344,15 +315,12 @@ class JsonContainerStreamer:
         else:
             raise ValueError(token)
         out.append(self._pending + text)
-        self._covered = covered
         self._pending = self._buf = ""
         self._state = _AFTER_VALUE
 
-    def _feed_string(self, text: str, i: int, base: int, out: list[str]) -> int:
+    def _feed_string(self, text: str, i: int, out: list[str]) -> int:
         held = len(self._buf)
         buf = self._buf + text[i:]
-        # Raw offset of buf[0].
-        offset = base + i - held
         pos = 0
         close = -1
         while (m := _JSON_STRING_STOP_RE.search(buf, pos)) is not None:
@@ -372,7 +340,6 @@ class JsonContainerStreamer:
         if self._state == _STRING:
             if pos:
                 out.append(_reencode_json_string(buf[:pos]))
-                self._covered = offset + pos
         else:
             self._key_parts.append(buf[:pos])
         self._buf = buf[pos:] if close < 0 else ""
@@ -381,7 +348,6 @@ class JsonContainerStreamer:
 
         if self._state == _STRING:
             out.append('"')
-            self._covered = offset + close + 1
             self._state = _AFTER_VALUE
         else:
             key = json.loads('"' + "".join(self._key_parts) + '"')

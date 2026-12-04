@@ -21,6 +21,7 @@ from vllm.entrypoints.generate.base.protocol import (
     FunctionCall,
     ToolCall,
 )
+from vllm.exceptions import GenerationError
 from vllm.logger import init_logger
 from vllm.parser.abstract_parser import Parser, StreamState
 from vllm.parser.engine.events import EventType, SemanticEvent
@@ -72,6 +73,7 @@ class ToolCallSlot:
         "open_value_streams",
         "json_keys",
         "json_values",
+        "streamed_container",
         "_name_window",
         "_name_parts_seen",
         "_json_name",
@@ -89,9 +91,9 @@ class ToolCallSlot:
         self.extend_open_value: ArgValueExtender | None = None
         self.open_value_streams: bool = False
         self.json_keys: frozenset[str] = frozenset()
-        # Text streamed for values streamed as JSON, which later
-        # conversions must keep.
+        # Wire text can preserve repeated members inside a JSON container.
         self.json_values: dict[str, str] = {}
+        self.streamed_container: bool = False
         self._name_window = ""
         self._name_parts_seen = 0
         self._json_name: str | None = None
@@ -689,16 +691,21 @@ class ParserEngine(Parser):
             )
         self._reset()
         self._streaming_initialized = True
-        result = self.extract_tool_calls_streaming(
-            previous_text="",
-            current_text=model_output,
-            delta_text=model_output,
-            previous_token_ids=[],
-            current_token_ids=[],
-            delta_token_ids=[],
-            request=request,
-        )
-        finish_delta = self.finish_streaming()
+        emit_arg_deltas = self._emit_arg_deltas
+        self._emit_arg_deltas = emit_arg_deltas and not self._stream_json_arg_values
+        try:
+            result = self.extract_tool_calls_streaming(
+                previous_text="",
+                current_text=model_output,
+                delta_text=model_output,
+                previous_token_ids=[],
+                current_token_ids=[],
+                delta_token_ids=[],
+                request=request,
+            )
+            finish_delta = self.finish_streaming()
+        finally:
+            self._emit_arg_deltas = emit_arg_deltas
         return self._build_extracted_result(result, finish_delta)
 
     def extract_tool_calls_from_content(
@@ -1235,16 +1242,7 @@ class ParserEngine(Parser):
     def _json_value_extender(
         slot: ToolCallSlot, extend: ArgValueExtender, converted_json: str
     ) -> tuple[ArgValueExtender, str] | None:
-        """Wrap *extend* to stream its open value as the JSON it decodes to.
-
-        The open value is the last one in *converted_json*, still a raw
-        string. Returns the wrapper and the JSON for the value so far. Once
-        the value closes, the slot keeps the text streamed for it. For a
-        value that turns out not to be valid JSON, that text ends in the raw
-        text, so it fails to parse instead of silently losing part of the
-        value; the raw string that non-streaming falls back to is no longer
-        reachable.
-        """
+        """Wrap *extend* to stream the open trailing value as JSON."""
         args = json.loads(converted_json)
         if not isinstance(args, dict) or not args:
             return None
@@ -1257,19 +1255,22 @@ class ParserEngine(Parser):
             return None
         streamer = JsonContainerStreamer()
         head = streamer.feed(raw)
-        if streamer.failed and not head:
-            return None
+        parts = [head] if head else []
+        if head:
+            slot.streamed_container = True
 
         def extend_json(delta: str) -> str | None:
             diff = extend(delta)
             if diff is None:
                 streamer.close()
-                if streamer.text:
-                    slot.json_values[key] = streamer.text
-                    if streamer.failed:
-                        logger.debug("streamed invalid JSON argument %r", key)
+                if parts:
+                    slot.json_values[key] = "".join(parts)
                 return None
-            return streamer.feed(json.loads(f'"{diff}"'))
+            chunk = streamer.feed(json.loads(f'"{diff}"'))
+            if chunk:
+                slot.streamed_container = True
+                parts.append(chunk)
+            return chunk
 
         return extend_json, head
 
@@ -1280,8 +1281,7 @@ class ParserEngine(Parser):
         """Replace values streamed as JSON in *args_json* with marks.
 
         Each mark is a JSON string found nowhere else in the result. Returns
-        the result and the streamed text for each mark. The text may be
-        invalid JSON, so it replaces its mark only after scanning.
+        the result and the streamed text for each mark.
         """
         if not slot.json_values:
             return args_json, {}
@@ -1320,11 +1320,22 @@ class ParserEngine(Parser):
 
         if final_json:
             final_json = self._fix_arg_types(final_json, slot.name)
+            if slot.json_values:
+                args = json.loads(final_json)
+                for key, streamed in slot.json_values.items():
+                    # Compare canonical JSON so true, 1 and 1.0 stay distinct.
+                    original = json.dumps(json.loads(streamed))
+                    if original != json.dumps(args.get(key)):
+                        raise GenerationError("A streamed tool argument changed")
             final_json = self._unmark_json_values(
                 *self._mark_json_values(final_json, slot)
             )
 
         prev = slot.streamed_json
+        if slot.streamed_container and (
+            not final_json or not final_json.startswith(prev)
+        ):
+            raise GenerationError("Incomplete or changed streamed tool arguments")
         if final_json and len(final_json) > len(prev):
             if prev and not final_json.startswith(prev):
                 return None

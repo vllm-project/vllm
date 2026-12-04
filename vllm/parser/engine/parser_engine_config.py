@@ -121,8 +121,7 @@ class ParserEngineConfig:
 
     # Stream an open value whose schema allows only objects and arrays (and
     # null) as the JSON it decodes to, instead of holding it until it closes.
-    # Once such a value turns out not to be valid JSON, the rest of its raw
-    # text streams unchanged. Requires ``arg_value_extender``, and a
+    # Invalid containers abort the stream. Requires ``arg_value_extender`` and a
     # converter that keeps the open value as a raw string, which the
     # extender's text JSON-escapes.
     stream_json_arg_values: bool = False
