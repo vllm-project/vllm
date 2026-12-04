@@ -109,6 +109,17 @@ def create_humming_locks(device: torch.device | str) -> torch.Tensor:
     )
 
 
+def keep_humming_locks(owner: object, device: torch.device | str) -> torch.Tensor:
+    """Set `owner.locks`, zeroing a held one in place: a post-load rerun
+    (direct reload) must keep the address captured CUDA graphs read."""
+    locks = getattr(owner, "locks", None)
+    if isinstance(locks, torch.Tensor):
+        return locks.zero_()  # level-2 sleep does not keep its contents
+    locks = create_humming_locks(device)
+    owner.locks = locks  # type: ignore[attr-defined]
+    return locks
+
+
 def __getattr__(name: str) -> Any:
     spec = _EXPORTS.get(name)
     if spec is None:

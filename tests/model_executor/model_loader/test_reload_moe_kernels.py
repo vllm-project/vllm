@@ -53,18 +53,22 @@ def _model_tensor_ptrs(worker) -> dict[str, int]:
     reason="TRT-LLM and CuteDSL MoE kernels need SM100 (Humming is checked there too)",
 )
 @pytest.mark.parametrize(
-    "model,moe_backend",
+    "model,backends",
     [
         # gpt-oss (TRT-LLM) is covered by test_reload_refit.py. NVFP4 CuteDSL
         # greedy outputs differ between two generations on one server, reload
         # or not, so only the addresses are checked
-        ("RedHatAI/Qwen3-30B-A3B-NVFP4", "flashinfer_cutedsl"),
+        ("RedHatAI/Qwen3-30B-A3B-NVFP4", {"moe_backend": "flashinfer_cutedsl"}),
         # block FP8: post-load processing renames the loaded `_inv` scales
-        ("Qwen/Qwen3-30B-A3B-FP8", "humming"),
+        (
+            "Qwen/Qwen3-30B-A3B-FP8",
+            {"moe_backend": "humming", "linear_backend": "humming"},
+        ),
     ],
+    ids=["cutedsl", "humming"],
 )
 def test_reload_keeps_moe_output(
-    model: str, moe_backend: str, vllm_runner, monkeypatch
+    model: str, backends: dict, vllm_runner, monkeypatch
 ) -> None:
     monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
@@ -73,7 +77,7 @@ def test_reload_keeps_moe_output(
         max_model_len=1024,
         max_num_seqs=4,
         enable_prefix_caching=False,
-        kernel_config={"enable_jit_warmup": False, "moe_backend": moe_backend},
+        kernel_config={"enable_jit_warmup": False, **backends},
     ) as llm:
         ptrs = llm.collective_rpc(_model_tensor_ptrs)
         llm.collective_rpc("reload_weights")  # the served checkpoint
@@ -84,6 +88,8 @@ def test_reload_keeps_moe_output(
         for old, new in zip(ptrs, after_ptrs)
     ]
     assert all(ptrs) and moved == [[]] * len(ptrs)
+    if "linear_backend" in backends:  # a fallback would only warn
+        assert any("self_attn" in n and n.endswith(".locks") for n in ptrs[0])
 
 
 def test_fused_gate_weight_refilled_after_reload():
