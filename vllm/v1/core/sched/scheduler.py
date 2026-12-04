@@ -3229,7 +3229,18 @@ class Scheduler(SchedulerInterface):
                 existing.streaming_queue.append(update)
             elif update is not None:
                 # Commence next input chunk.
-                self._update_request_as_session(existing, update)
+                updated = self._update_request_as_session(existing, update)
+                if updated and self.policy == SchedulingPolicy.PRIORITY:
+                    # Replace the heap entry keyed by the previous turn's arrival.
+                    for queue in (
+                        self.kv_holding_waiting,
+                        self.waiting,
+                        self.async_kv_waiting,
+                    ):
+                        if existing in queue:
+                            queue.remove_request(existing)
+                            queue.add_request(existing)
+                            break
             else:
                 # Streaming-input session finished.
                 self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)

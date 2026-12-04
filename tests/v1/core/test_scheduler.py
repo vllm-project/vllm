@@ -5609,6 +5609,43 @@ def test_priority_scheduling_anti_starvation_aging(
     assert admitted_order.index("lo") == expected_lo_rank
 
 
+@pytest.mark.parametrize("aging_time", [None, 2.0])
+def test_priority_scheduling_resumed_sessions_use_new_arrival_time(
+    aging_time: float | None,
+):
+    scheduler = create_scheduler_with_priority(
+        max_num_seqs=2,
+        max_num_batched_tokens=2,
+        max_model_len=16,
+        priority_aging_time=aging_time,
+    )
+
+    def add_input(request_id: str, arrival_time: float) -> None:
+        scheduler.add_request(
+            Request(
+                request_id=request_id,
+                prompt_token_ids=[1, 2],
+                sampling_params=SamplingParams(max_tokens=1),
+                pooling_params=None,
+                arrival_time=arrival_time,
+                priority=1,
+                resumable=True,
+            )
+        )
+
+    for request_id, arrival_time in [("a", 1.0), ("b", 5.0)]:
+        add_input(request_id, arrival_time)
+        scheduler.update_from_output(
+            scheduler.schedule(),
+            ModelRunnerOutput(req_ids=[request_id], sampled_token_ids=[[3]]),
+        )
+    assert scheduler.num_waiting_for_streaming_input == 2
+
+    add_input("b", 20.0)
+    add_input("a", 28.0)
+    assert scheduler.schedule().num_scheduled_tokens == {"b": 2}
+
+
 def test_priority_scheduling_aging_protects_against_preemption():
     """Test that a low-priority request whose effective priority has aged past
     a newer high-priority request is protected from preemption on KV pressure."""
