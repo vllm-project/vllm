@@ -693,7 +693,8 @@ def test_fused_gdn_decode_post_conv_mtp_deferred_state_cross_kernel(
             )
         num_tokens = mixed_qkv.shape[0]
         q, k, v = torch.split(mixed_qkv, [H * K, H * K, HV * V], dim=-1)
-        raw, _ = fused_sigmoid_gating_delta_rule_update(
+        # defer_spec_state comes with #61434; the test is skipped without it.
+        raw, _ = fused_sigmoid_gating_delta_rule_update(  # type: ignore[call-arg]
             A_log=A_log,
             a=a,
             b=b,
