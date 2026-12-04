@@ -772,8 +772,6 @@ class TestCorrectDecodedToken:
             logprobs=[],
             prompt_logprobs=None,
             cumulative_logprob=0.0,
-            num_logprobs=1,
-            num_prompt_logprobs=None,
         )
         return processor
 
@@ -967,8 +965,6 @@ class TestCorrectDecodedToken:
             logprobs=[],
             prompt_logprobs=None,
             cumulative_logprob=0.0,
-            num_logprobs=1,
-            num_prompt_logprobs=None,
         )
 
         # Simulating: byte tokens 3, 4 form left curly quote "\u201c"
@@ -1036,8 +1032,6 @@ class TestCorrectDecodedToken:
             logprobs=[],
             prompt_logprobs=None,
             cumulative_logprob=0.0,
-            num_logprobs=1,
-            num_prompt_logprobs=None,
         )
 
         def mock_decode(ids):

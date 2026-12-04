@@ -19,22 +19,18 @@ from vllm.v1.engine.logprobs import LogprobsProcessor
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors
 
 
-def _make_processor(
-    num_logprobs: int, flat_logprobs: bool = False
-) -> LogprobsProcessor:
+def _make_processor(flat_logprobs: bool = False) -> LogprobsProcessor:
     return LogprobsProcessor(
         tokenizer=None,
         logprobs=create_sample_logprobs(flat_logprobs=flat_logprobs),
         prompt_logprobs=None,
         cumulative_logprob=0.0,
-        num_logprobs=num_logprobs,
-        num_prompt_logprobs=None,
     )
 
 
 def test_accepts_exactly_sized_row():
     """EngineCore sends rows of the request's width; every entry is kept."""
-    processor = _make_processor(num_logprobs=2)
+    processor = _make_processor()
 
     token_ids = np.array([[7, 11, 13]], dtype=np.int32)
     logprobs = np.array([[-0.5, -1.5, -2.5]], dtype=np.float32)
@@ -49,7 +45,7 @@ def test_accepts_exactly_sized_row():
 
 def test_prompt_token_id_logprobs_are_popped_once():
     """DELTA outputs carry fixed-ID prompt scores exactly once."""
-    processor = _make_processor(num_logprobs=1)
+    processor = _make_processor()
     assert processor.pop_prompt_token_id_logprobs() is None
 
     processor.update_from_output(
@@ -83,13 +79,13 @@ def _engine_steps(seed: int, width: int, num_steps: int) -> list[LogprobsLists]:
     return steps
 
 
-@pytest.mark.parametrize("num_logprobs,width", [(0, 1), (3, 4), (3, 6), (-1, 5)])
-def test_flat_rows_match_list_logprobs(num_logprobs, width):
+@pytest.mark.parametrize("width", [1, 4])
+def test_flat_rows_match_list_logprobs(width):
     """FlatLogprobs keeps the engine rows but reads like the list path:
     same positions (first-occurrence keys, last-occurrence values, ranks),
     same cumulative logprob."""
-    expected = _make_processor(num_logprobs)
-    actual = _make_processor(num_logprobs, flat_logprobs=True)
+    expected = _make_processor()
+    actual = _make_processor(flat_logprobs=True)
     steps = _engine_steps(0, width, 40)
     for step in steps:
         expected._update_sample_logprobs(step)
@@ -121,8 +117,8 @@ def test_flat_irregular_rows_have_no_engine_rows():
     """A row narrower than the stored ones (a co-batched request replaced the
     batch's logprob tensors) still reads like the list path, but rows() is
     None."""
-    expected = _make_processor(3)
-    actual = _make_processor(3, flat_logprobs=True)
+    expected = _make_processor()
+    actual = _make_processor(flat_logprobs=True)
     steps = _engine_steps(1, 4, 3) + _engine_steps(2, 2, 2) + _engine_steps(3, 4, 2)
     for step in steps:
         expected._update_sample_logprobs(step)
@@ -207,8 +203,6 @@ def test_byte_fallback_context_spans_rows_and_batches(prompt, flat_logprobs, spl
         logprobs=None if prompt else create_sample_logprobs(flat_logprobs),
         prompt_logprobs=create_prompt_logprobs(flat_logprobs) if prompt else None,
         cumulative_logprob=None if prompt else 0.0,
-        num_logprobs=None if prompt else 2,
-        num_prompt_logprobs=2 if prompt else None,
     )
     start = 0
     for size in splits:

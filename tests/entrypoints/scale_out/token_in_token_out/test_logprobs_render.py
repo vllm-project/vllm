@@ -53,15 +53,13 @@ def _rows(n, slots, seed=0, vocab=50_000):
     return ids.astype(np.int32), lps, rng.integers(0, 100, n)
 
 
-def _stored(k, *steps, flat):
+def _stored(*steps, flat):
     """The rows of `steps` as the LogprobsProcessor stores them."""
     processor = LogprobsProcessor(
         tokenizer=None,
         logprobs=create_sample_logprobs(flat),
         prompt_logprobs=None,
         cumulative_logprob=0.0,
-        num_logprobs=k,
-        num_prompt_logprobs=None,
     )
     for step in steps:
         processor._update_sample_logprobs(LogprobsLists(*step))
@@ -129,7 +127,7 @@ def _outcome(serving, k, choices, finish_reason="length"):
     error each raises."""
     results = []
     for flat in (False, True):
-        outputs = [(tokens, _stored(k, *steps, flat=flat)) for tokens, steps in choices]
+        outputs = [(tokens, _stored(*steps, flat=flat)) for tokens, steps in choices]
         try:
             results.append(_parsed(_body(serving, k, outputs, finish_reason)[0]))
         except ValueError as e:
@@ -144,8 +142,8 @@ def test_rendered_json_equals_the_per_entry_path(monkeypatch, k, n):
     serving = _build_serving_tokens(_mock_engine())
     rows = _rows(n, k + 1, seed=k * 7 + n)
     token_ids = rows[0][:, 0].tolist()
-    legacy, _ = _body(serving, k, [(token_ids, _stored(k, rows, flat=False))])
-    fast, rendered = _body(serving, k, [(token_ids, _stored(k, rows, flat=True))])
+    legacy, _ = _body(serving, k, [(token_ids, _stored(rows, flat=False))])
+    fast, rendered = _body(serving, k, [(token_ids, _stored(rows, flat=True))])
     assert rendered and _parsed(fast) == _parsed(legacy)
 
 
@@ -316,7 +314,7 @@ async def _serve_full(serving, rows):
     """serve_tokens_full_generator for one choice of `rows` (k=3)."""
 
     async def results():
-        yield _final([(rows[0][:, 0].tolist(), _stored(3, rows, flat=True))])
+        yield _final([(rows[0][:, 0].tolist(), _stored(rows, flat=True))])
 
     return await serving.serve_tokens_full_generator(
         _full_request(len(rows[2])), results(), "r", MODEL_NAME, MagicMock()

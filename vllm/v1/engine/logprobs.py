@@ -37,8 +37,6 @@ class LogprobsProcessor:
     logprobs: SampleLogprobs | None
     prompt_logprobs: PromptLogprobs | None
     cumulative_logprob: float | None
-    num_logprobs: int | None
-    num_prompt_logprobs: int | None
     # [num_scored_rows, num_token_ids], set once on the final prefill chunk.
     prompt_token_id_logprobs: np.ndarray | None = None
     # False keeps sample logprobs without decoded token strings.
@@ -69,8 +67,6 @@ class LogprobsProcessor:
                 else create_sample_logprobs(sampling_params.flat_logprobs)
             ),
             prompt_logprobs=prompt_logprobs,
-            num_prompt_logprobs=num_prompt_logprobs,
-            num_logprobs=num_logprobs,
             detokenize_sample_logprobs=sampling_params._detokenize_logprobs,
         )
 
@@ -84,7 +80,6 @@ class LogprobsProcessor:
           logprobs_lists: the lists of logprob tokens, logprobs, and ranks.
 
         """
-        assert self.num_logprobs is not None
         assert self.logprobs is not None
         assert self.cumulative_logprob is not None
 
@@ -112,7 +107,6 @@ class LogprobsProcessor:
 
         """
         # Prompt logprobs are enabled.
-        assert self.num_prompt_logprobs is not None
         assert self.prompt_logprobs is not None
 
         token_ids, logprobs, ranks, *_ = prompt_logprobs_tensors

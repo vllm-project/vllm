@@ -245,8 +245,6 @@ def test_completion_top_logprobs_keeps_highest_entry_on_string_collision(
         logprobs=create_sample_logprobs(flat_logprobs=False),
         prompt_logprobs=None,
         cumulative_logprob=0.0,
-        num_logprobs=k,
-        num_prompt_logprobs=None,
     )
     processor._update_sample_logprobs(
         LogprobsLists(

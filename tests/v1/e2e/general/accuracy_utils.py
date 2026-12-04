@@ -283,8 +283,6 @@ def check_request_accuracy(
         logprobs=None,
         prompt_logprobs=None,
         cumulative_logprob=None,
-        num_logprobs=None,
-        num_prompt_logprobs=None,
     )
     # Prompt token i is predicted by the causal logits at position i - 1.
     if params.prompt_logprobs is None:
