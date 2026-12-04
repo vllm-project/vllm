@@ -136,7 +136,7 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
     def __init__(
         self,
         num_chunks: int,
-        mmap_region: SharedOffloadRegion,
+        mmap_region: SharedOffloadRegion | None,
         cache_policy: str = "lru",
         cache_policy_module_path: str | None = None,
         enable_events: bool = False,
@@ -158,7 +158,9 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         # release to the free pool is deferred until release_deferred_write().
         self._deferred_release_chunk_ids: set[int] = set()
 
-        self._kv_memoryview = mmap_region.create_kv_memoryview()
+        self._kv_memoryview = (
+            mmap_region.create_kv_memoryview() if mmap_region is not None else None
+        )
 
     def prepare_write(
         self, keys: Collection[OffloadKey], req_context: ReqContext
@@ -240,13 +242,15 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         SharedOffloadRegion mmap.  Secondary tiers address chunk *c* as
         `view[c]`.
         """
+        assert self._kv_memoryview is not None
         return self._kv_memoryview
 
     @override
     def shutdown(self) -> None:
         super().shutdown()
-        self._kv_memoryview.release()
-        self._mmap_region.cleanup()
+        if self._mmap_region is not None:
+            self.get_kv_memoryview().release()
+            self._mmap_region.cleanup()
 
 
 class _SecondaryTierFacingParent(ParentManager):
@@ -334,12 +338,15 @@ class TieringOffloadingManager(OffloadingManager):
         self._deferred_releases: dict[JobId, _DeferredRelease] = {}
         # Set by reset_cache() until on_reset_flushed(); see lookup().
         self._promotions_held = False
-        primary_view = self.primary_tier.get_kv_memoryview()
-        assert primary_view.strides is not None
+        primary_chunk_size = 0
+        if self.secondary_tiers:
+            primary_view = self.primary_tier.get_kv_memoryview()
+            assert primary_view.strides is not None
+            primary_chunk_size = primary_view.strides[0]
         self._metrics = TieringMetricsTracker(
             tier_types=[tier.tier_type for tier in self.secondary_tiers],
             num_primary_chunks=self.primary_tier._num_chunks,
-            primary_chunk_size=primary_view.strides[0],
+            primary_chunk_size=primary_chunk_size,
         )
 
         # Pending promotion requests accumulated during lookup() calls; flushed
