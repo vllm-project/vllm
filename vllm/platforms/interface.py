@@ -1345,8 +1345,6 @@ class Platform:
         Out-of-tree overrides validate their own policy and communicator names.
         """
         eplb_config = parallel_config.eplb_config
-        if eplb_config.mode == "pclb":
-            return
         from vllm.config.parallel import EPLBCommunicatorBackend, EPLBPolicyOption
 
         if eplb_config.policy is None:
