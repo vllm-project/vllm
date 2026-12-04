@@ -213,6 +213,9 @@ class FusedMoEQuantDesc:
     either activations or weights.
     """
 
+    # TODO: add FusedMoEQuantDesc.key: QuantKey | None and remove
+    # FusedMoEQuantDesc.dtype, shape.
+
     # The quantized type of this parameters.  None means unquantized or
     # already quantized.
     # TODO (bnell): use scalar_type instead of Union.
