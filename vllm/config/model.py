@@ -2246,6 +2246,11 @@ class ModelConfig:
         return mrope_num_dims(self.hf_config)
 
     @property
+    def hf_config_revision(self) -> str | None:
+        """Revision of the repo the HF config is loaded from."""
+        return self._hf_config_revision or self.revision
+
+    @property
     def is_multimodal_model(self) -> bool:
         return self.multimodal_config is not None
 

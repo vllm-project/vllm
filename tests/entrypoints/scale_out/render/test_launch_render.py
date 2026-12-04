@@ -2,6 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """E2E tests for render endpoints via `vllm launch` (GPU-less serving)."""
 
+import hashlib
+import json
+from pathlib import Path
+
 import httpx
 import numpy as np
 import pytest
@@ -14,6 +18,9 @@ from tests.utils import RemoteLaunchRenderServer
 from vllm.multimodal.utils import encode_video_url
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
+FINGERPRINT_FIXTURE = (
+    Path(__file__).parents[3] / "renderers" / "render_fingerprint_fixture"
+)
 
 
 @pytest.fixture
@@ -486,3 +493,119 @@ async def test_models_endpoint(client):
     assert "data" in data
     model_ids = [m["id"] for m in data["data"]]
     assert MODEL_NAME in model_ids
+
+
+# -- Render fingerprint --
+
+
+@pytest.mark.asyncio
+async def test_render_fingerprint_matches_its_manifest(client):
+    """The digest must be recomputable from the manifest the server exposes,
+    so a mismatch can be diagnosed by diffing two manifests."""
+    from vllm.renderers.fingerprint import canonical_json
+
+    response = await client.get("/inference/v1/render_fingerprint")
+
+    assert response.status_code == 200
+    data = response.json()
+    layout, digest, tag = data["render_fingerprint"].split(":")
+    assert layout == "rf1"
+    assert digest == hashlib.sha256(canonical_json(data["manifest"])).hexdigest()
+    assert tag.startswith("vllm-py/") and ";renderer=hf;tokenizer=" in tag
+    assert data["manifest"]["files"]["tokenizer.json"] is not None
+    assert data["manifest"]["flags"]["max_model_len"] is None
+    assert data["manifest"]["flags"]["video_pruning_method"] is None
+    # Server-side defaults the operator did not pass must stay out, or a
+    # frontend without that flag could never produce the same manifest.
+    assert data["manifest"]["flags"]["default_chat_template_kwargs"] is None
+
+
+def test_render_fingerprint_keeps_a_long_inline_chat_template():
+    """An inline `--chat-template` longer than a file name must not be probed
+    as a path: the server would fail to start."""
+    template = (
+        "{# " + "x" * 300 + " #}{% for m in messages %}{{ m.content }}{% endfor %}"
+    )
+    args = ["--chat-template", template]
+
+    with RemoteLaunchRenderServer(MODEL_NAME, args, max_wait_seconds=120) as srv:
+        response = httpx.get(srv.url_for("inference/v1/render_fingerprint"))
+
+    assert response.json()["manifest"]["flags"]["chat_template"] == template
+
+
+def test_render_fingerprint_flags_match_the_shared_fixture(tmp_path):
+    """The shared fixture pins the `flags` each frontend must report for one
+    set of command-line flags. The server must map those flags to the same
+    manifest keys, or two frontends with equal flags would never match."""
+    expected = json.loads(
+        (FINGERPRINT_FIXTURE / "expected.json").read_text(encoding="utf-8")
+    )["manifest"]["flags"]
+    template = tmp_path / "template.jinja"
+    template.write_bytes(expected["chat_template"].encode())
+    args = [
+        "--chat-template",
+        str(template),
+        "--chat-template-content-format",
+        expected["chat_template_content_format"],
+        "--default-chat-template-kwargs",
+        json.dumps(expected["default_chat_template_kwargs"]),
+        "--reasoning-parser",
+        expected["reasoning_parser"],
+        "--trust-request-chat-template",
+    ]
+
+    with RemoteLaunchRenderServer(MODEL_NAME, args, max_wait_seconds=120) as srv:
+        response = httpx.get(srv.url_for("inference/v1/render_fingerprint"))
+
+    assert response.json()["manifest"]["flags"] == expected
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(
+            ["--default-chat-template-kwargs", json.dumps({"n": 2**53 + 1})],
+            id="flag value with no canonical encoding",
+        ),
+        pytest.param(["--skip-tokenizer-init"], id="no tokenizer"),
+    ],
+)
+def test_render_server_starts_without_a_fingerprint_it_cannot_compute(args):
+    """A fingerprint that cannot be computed must not stop the server: it
+    starts and reports that it has none."""
+    with RemoteLaunchRenderServer(MODEL_NAME, args, max_wait_seconds=120) as srv:
+        response = httpx.get(srv.url_for("inference/v1/render_fingerprint"))
+
+    assert response.status_code == 501
+
+
+def test_render_fingerprint_records_a_parser_from_structured_outputs_config():
+    """`--structured-outputs-config` sets the reasoning parser as
+    `--reasoning-parser` does, so the manifest must record it too."""
+    args = ["--structured-outputs-config", json.dumps({"reasoning_parser": "qwen3"})]
+
+    with RemoteLaunchRenderServer(MODEL_NAME, args, max_wait_seconds=120) as srv:
+        response = httpx.get(srv.url_for("inference/v1/render_fingerprint"))
+
+    assert response.json()["manifest"]["flags"]["reasoning_parser"] == "qwen3"
+
+
+def test_render_fingerprint_leaves_out_a_model_default_parser():
+    """A model can resolve its own default parser into the parsed arguments
+    (gpt-oss does). The manifest records what the operator configured, so a
+    frontend that derives the default differently still matches."""
+    from vllm.entrypoints.common.cli_args import (
+        make_arg_parser,
+        validate_parsed_serve_args,
+    )
+    from vllm.entrypoints.scale_out.render.fingerprint import (
+        _configured_reasoning_parser,
+    )
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    args = make_arg_parser(FlexibleArgumentParser()).parse_args([])
+    validate_parsed_serve_args(args)
+    args.structured_outputs_config.reasoning_parser = "openai_gptoss"
+
+    assert _configured_reasoning_parser(args) is None
