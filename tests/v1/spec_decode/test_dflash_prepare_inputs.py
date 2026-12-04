@@ -125,8 +125,6 @@ def _run_prepare(
         ),
         dcp_size=cp_size if draft_dcp_size is None else draft_dcp_size,
         parallel_drafting_token_id=123,
-        narrow_draft_block=False,
-        num_draft_steps=num_speculative_steps,
         num_query_per_req=num_speculative_steps,
         num_speculative_steps=num_speculative_steps,
         max_num_reqs=max_num_reqs,

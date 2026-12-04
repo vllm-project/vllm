@@ -27,13 +27,12 @@ across TP ranks: each rank runs the Markov loop only for the requests it owns
 (the same owners as verification), see `_sample_sequential_sharded`.
 """
 
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
-from vllm.config.speculative import _QWEN3_OMNI_DSPARK_ARCHITECTURE
 from vllm.distributed.device_communicators.base_device_communicator import (
     DeviceCommunicatorBase,
 )
@@ -54,6 +53,7 @@ logger = init_logger(__name__)
 
 class DSparkSpeculator(DFlashSpeculator):
     _speculator_name = "DSpark"
+    supports_scheduled_width: ClassVar[bool] = True
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
@@ -71,8 +71,13 @@ class DSparkSpeculator(DFlashSpeculator):
             self.num_speculative_steps, dtype=torch.int32, device=device
         )
 
-        self._anchor_idx: torch.Tensor
-        self._anchor_idx_by_width: dict[int, torch.Tensor] = {}
+        self._anchor_idx = (
+            torch.arange(self.max_num_reqs, dtype=torch.int64, device=device)
+            * self.num_query_per_req
+        )
+        self._anchor_idx_by_width: dict[int, torch.Tensor] = {
+            self.num_speculative_steps: self._anchor_idx
+        }
 
         # Reduced-vocab probabilistic drafting only; set in load_draft_model.
         self._d2t_scatter_index: torch.Tensor | None = None
@@ -89,18 +94,12 @@ class DSparkSpeculator(DFlashSpeculator):
         # Whether the markov bias is fused into the Gumbel sample kernel.
         self._fuse_markov_bias: bool = False
 
-    def _set_num_draft_steps(self, num_steps: int) -> None:
-        super()._set_num_draft_steps(num_steps)
-        query_len = num_steps + int(not self.sample_from_anchor)
-        self._anchor_idx = self._anchor_idx_by_width[query_len]
-
     def _get_decode_query_lens(self) -> dict[int, int]:
         """Maximum batch size for each physical draft query length."""
-        # A DSpark subclass may require a fixed block size.
         if (
             not self.speculative_config.uses_dynamic_speculative_decoding()
-            or type(self) is not DSparkSpeculator
-            or _QWEN3_OMNI_DSPARK_ARCHITECTURE in self.draft_model_config.architectures
+            or not self.supports_scheduled_width
+            or not getattr(self.model, "supports_scheduled_width", True)
             or self.vllm_config.kernel_config.monokernel
             or callable(getattr(self.model, "sample_sequential", None))
             or callable(getattr(self.model, "sample_markov_chain", None))
@@ -120,15 +119,12 @@ class DSparkSpeculator(DFlashSpeculator):
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
         self.decode_query_lens = self._get_decode_query_lens()
-        self.narrow_draft_block = any(
-            q != self.num_query_per_req for q in self.decode_query_lens
-        )
         # A graph retains the anchor buffer address for its query stride.
         reqs = torch.arange(self.max_num_reqs, dtype=torch.int64, device=self.device)
-        self._anchor_idx_by_width = {
-            q: reqs * q for q in {self.num_query_per_req, *self.decode_query_lens}
-        }
-        self._set_num_draft_steps(self.num_speculative_steps)
+        for q in self.decode_query_lens:
+            k = q - int(not self.sample_from_anchor)
+            if k > 0:
+                self._anchor_idx_by_width.setdefault(k, reqs * q)
         tp_size = get_tp_group().world_size
         if tp_size > 1 and batch_sharded_sampling_enabled(
             self.vllm_config, target_model
@@ -284,9 +280,14 @@ class DSparkSpeculator(DFlashSpeculator):
             return self.model.markov_step(prev, draft_hidden, state)
         return self.model.markov_embed(prev), None
 
-    def _sample_sequential(self, num_reqs: int, head_hidden: torch.Tensor) -> None:
+    def _sample_sequential(
+        self,
+        num_reqs: int,
+        head_hidden: torch.Tensor,
+        num_draft_steps: int | None = None,
+    ) -> None:
         if self._draft_topk is not None:
-            self._sample_sequential_topk(num_reqs, head_hidden)
+            self._sample_sequential_topk(num_reqs, head_hidden, num_draft_steps)
             return
         # A draft model can run the Markov steps below with its own kernels.
         # It returns False, having done nothing, for a step that the loop
@@ -298,7 +299,9 @@ class DSparkSpeculator(DFlashSpeculator):
             return
 
         # Sequential Markov sampling over the backbone's output hidden states.
-        n_spec = self.num_draft_steps
+        n_spec = (
+            self.num_speculative_steps if num_draft_steps is None else num_draft_steps
+        )
         num_sample = num_reqs * n_spec
         # Per-(req, position) head hidden, ordered (req, step).
         sample_hidden = head_hidden[self.sample_indices[:num_sample]]
@@ -309,6 +312,11 @@ class DSparkSpeculator(DFlashSpeculator):
 
         # Anchor (bonus) token per request = the input id at query offset 0,
         # read via the precomputed persistent index (fixed buffer for capture).
+        anchor_idx = (
+            self._anchor_idx
+            if n_spec == self.num_speculative_steps
+            else self._anchor_idx_by_width[n_spec]
+        )
         confidence = self._sample_markov_chain(
             base_logits,
             sample_hidden,
@@ -316,7 +324,7 @@ class DSparkSpeculator(DFlashSpeculator):
             self.sample_idx_mapping[:num_sample].view(num_reqs, n_spec),
             self.sample_pos[:num_sample].view(num_reqs, n_spec),
             self.draft_tokens[:num_reqs, :n_spec],
-            prev_indices=self._anchor_idx[:num_reqs],
+            prev_indices=anchor_idx[:num_reqs],
         )
         if confidence is not None:
             self.draft_token_confidence_probs[:num_reqs, :n_spec] = confidence
@@ -359,7 +367,7 @@ class DSparkSpeculator(DFlashSpeculator):
         markov_embeds = []
         hidden_by_step = hidden.view(*out_tokens.shape, -1)
         state: torch.Tensor | None = None
-        for i in range(self.num_draft_steps):
+        for i in range(out_tokens.shape[1]):
             # Sequential stage: Markov bias from the previously sampled token.
             markov_embed, state = self._markov_step(prev, hidden_by_step[:, i], state)
             if self.use_confidence_head:
@@ -399,7 +407,10 @@ class DSparkSpeculator(DFlashSpeculator):
         return confidence.view(shape)
 
     def _sample_sequential_sharded(
-        self, num_reqs: int, head_hidden: torch.Tensor
+        self,
+        num_reqs: int,
+        head_hidden: torch.Tensor,
+        num_draft_steps: int | None = None,
     ) -> None:
         """_sample_sequential with each TP rank sampling only its own requests.
 
@@ -414,7 +425,9 @@ class DSparkSpeculator(DFlashSpeculator):
         assert self._sharded_sequential_comm is not None
         tp_group = get_tp_group()
         tp_size, tp_rank = tp_group.world_size, tp_group.rank_in_group
-        n_spec = self.num_draft_steps
+        n_spec = (
+            self.num_speculative_steps if num_draft_steps is None else num_draft_steps
+        )
         capacity = cdiv(num_reqs, tp_size)
         # Rank r owns requests r, r + tp_size, r + 2 * tp_size, ...
         send_reqs = torch.arange(capacity, device=self.device) * tp_size + torch.arange(
@@ -445,10 +458,15 @@ class DSparkSpeculator(DFlashSpeculator):
         local_rows = send_rows[tp_rank]
         local_tokens = self.draft_tokens.new_empty(capacity, n_spec)
         local_hidden = send_hidden.view(tp_size, capacity * n_spec, -1)[tp_rank]
+        anchor_idx = (
+            self._anchor_idx
+            if n_spec == self.num_speculative_steps
+            else self._anchor_idx_by_width[n_spec]
+        )
         confidence = self._sample_markov_chain(
             base_logits,
             local_hidden,
-            self.input_buffers.input_ids[self._anchor_idx[local_reqs.clamp(min=0)]],
+            self.input_buffers.input_ids[anchor_idx[local_reqs.clamp(min=0)]],
             # Empty slots are inert: no draft logits cache writes.
             torch.where(
                 local_reqs.view(-1, 1) >= 0, self.sample_idx_mapping[local_rows], -1
@@ -473,7 +491,12 @@ class DSparkSpeculator(DFlashSpeculator):
                 packed[:, n_spec:].int().view(torch.float32)
             )
 
-    def _sample_sequential_topk(self, num_reqs: int, head_hidden: torch.Tensor) -> None:
+    def _sample_sequential_topk(
+        self,
+        num_reqs: int,
+        head_hidden: torch.Tensor,
+        num_draft_steps: int | None = None,
+    ) -> None:
         """Apply the sequential Markov head only to top-k base-logit candidates.
 
         Candidate selection is done once for all draft positions. At each
@@ -482,7 +505,9 @@ class DSparkSpeculator(DFlashSpeculator):
         paths then consume that truncated distribution unchanged.
         """
         assert self._draft_topk is not None
-        n_spec = self.num_draft_steps
+        n_spec = (
+            self.num_speculative_steps if num_draft_steps is None else num_draft_steps
+        )
         num_sample = num_reqs * n_spec
         sample_hidden = head_hidden[self.sample_indices[:num_sample]]
         base_logits = self.model.compute_draft_logits(sample_hidden)
@@ -495,7 +520,12 @@ class DSparkSpeculator(DFlashSpeculator):
         idx_map = self.sample_idx_mapping[:num_sample].view(num_reqs, n_spec)
         sample_pos = self.sample_pos[:num_sample].view(num_reqs, n_spec)
         confidence_markov_embeds = []
-        prev = self.input_buffers.input_ids[self._anchor_idx[:num_reqs]]
+        anchor_idx = (
+            self._anchor_idx
+            if n_spec == self.num_speculative_steps
+            else self._anchor_idx_by_width[n_spec]
+        )
+        prev = self.input_buffers.input_ids[anchor_idx[:num_reqs]]
         hidden_by_step = sample_hidden.view(num_reqs, n_spec, -1)
         state: torch.Tensor | None = None
 
@@ -532,6 +562,7 @@ class DSparkSpeculator(DFlashSpeculator):
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+        query_len: int | None = None,
     ) -> None:
         # Full draft step (captured under CUDA graph): parallel backbone forward
         # then sequential Markov sampling over its hidden state outputs.
@@ -542,7 +573,8 @@ class DSparkSpeculator(DFlashSpeculator):
             num_tokens_across_dp,
             cudagraph_runtime_mode,
         )
+        num_draft_steps = self._draft_steps_for_query_len(query_len)
         if self._sharded_sequential_comm is not None:
-            self._sample_sequential_sharded(num_reqs, head_hidden)
+            self._sample_sequential_sharded(num_reqs, head_hidden, num_draft_steps)
         else:
-            self._sample_sequential(num_reqs, head_hidden)
+            self._sample_sequential(num_reqs, head_hidden, num_draft_steps)

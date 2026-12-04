@@ -219,6 +219,7 @@ class DFlash2Speculator(DFlashSpeculator):
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+        query_len: int | None = None,
     ) -> None:
         model_output = self._run_model(
             num_tokens_padded,

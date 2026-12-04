@@ -147,7 +147,6 @@ def _speculator(temp, seed, greedy=False, fp64=False, exact=False):
     s.input_buffers = SimpleNamespace(
         input_ids=torch.randint(0, VOCAB, (MAX_REQS * N_SPEC,), generator=g, device=dev)
     )
-    s.num_draft_steps = N_SPEC
     s._anchor_idx = torch.arange(MAX_REQS, dtype=torch.int64, device=dev) * N_SPEC
     s.draft_tokens = torch.zeros(MAX_REQS, N_SPEC, dtype=torch.int64, device=dev)
     return s
