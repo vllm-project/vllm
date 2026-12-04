@@ -12,6 +12,7 @@ args as one line of JSON.
 
 import argparse
 import datetime
+import http.client
 import io
 import json
 import sys
@@ -282,7 +283,7 @@ def main(argv=None) -> int:
     except NoNightly as error:
         print(error, file=sys.stderr)
         return EXIT_NO_NIGHTLY
-    except OSError as error:
+    except (OSError, http.client.HTTPException) as error:
         print(f"Reading the nightly index failed: {error}", file=sys.stderr)
         return EXIT_FETCH_FAILED
     note = annotation(stack, tried)

@@ -239,6 +239,7 @@ keys=$(keys_at HEAD) || { echo "cannot compute the image keys of HEAD" >&2; exit
 read -r Ks Kr <<<"$keys"
 # ROCm tip-of-tree: the nightly's build args, and keys that are never main's, so the build neither
 # reuses nor waits for main's images (MAIN_TAGS keeps main's keys).
+export ROCM_STACK_ARGS='{}'
 if [[ ${ROCM_TOT:-0} == 1 && ( $MODE == base || $MODE == keys ) ]]; then
   tot_note=$(mktemp)
   ROCM_STACK_ARGS=$(python3 -I .buildkite/scripts/rocm/select_rocm_nightly.py \
@@ -247,7 +248,6 @@ if [[ ${ROCM_TOT:-0} == 1 && ( $MODE == base || $MODE == keys ) ]]; then
   [[ $ROCM_STACK_ARGS =~ \"ROCM_SDK_VERSION\":\ \"[0-9.]+a([0-9]{8})\" ]] \
     || { echo "no nightly ROCM_SDK_VERSION in '$ROCM_STACK_ARGS'" >&2; rm -f "$tot_note"; exit 1; }
   Ks+=-tot${BASH_REMATCH[1]} Kr+=-tot${BASH_REMATCH[1]}
-  export ROCM_STACK_ARGS
   [[ $MODE != base ]] \
     || buildkite-agent annotate --style info --context rocm-tot <"$tot_note" || true
   rm -f "$tot_note"
