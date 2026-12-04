@@ -12,6 +12,7 @@ and worker classes; the connector classes here only forward calls.
 * `NixlConnector` – backward-compatible alias for `NixlPullConnector`.
 """
 
+import os
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -87,6 +88,14 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         if kv_transfer_config.kv_buffer_device == "cpu":
             return KVCacheAccess.IN_PROCESS
         # Peers within a host map it through UCX cuda_ipc.
+        from vllm.utils import vmm_driver
+
+        fd_exchange = any(
+            os.environ.get(f"{prefix}UCX_CUDA_IPC_FD_EXCHANGE_DIR")
+            for prefix in ("NIXL_", "")
+        )
+        if fd_exchange and not vmm_driver.imex_channel_available():
+            return KVCacheAccess.REGISTERS | KVCacheAccess.EXPORTS_FD_OPTIONAL
         return KVCacheAccess.REGISTERS | KVCacheAccess.EXPORTS_FABRIC
 
     @property

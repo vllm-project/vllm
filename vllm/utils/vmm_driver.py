@@ -370,7 +370,8 @@ class CudaVmmDriver(VmmDriver):
         prop.allocFlags.gpuDirectRDMACapable = int(
             self.supports_gpudirect_rdma_with_vmm(device_index)
         )
-        # UCX's cuda_ipc can only map driver-mapped memory through a FABRIC handle.
+        # Without the UCX FD exchange, UCX's cuda_ipc maps driver-mapped memory
+        # only through a FABRIC handle.
         if (fabric := self._fabric_capable.get(device_index)) is None:
             fabric = (
                 self._device_attribute(
