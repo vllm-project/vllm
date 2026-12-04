@@ -7,7 +7,8 @@ shard of the base logits and of markov_w2, exchanging the per-block keys
 through the TP all-gather. vLLM's `DSparkSpeculator._sample_sequential` runs
 on the full vocabulary on every rank. With a bias that does not depend on the
 order of its sum (weights k / 16), both give the same draft tokens and, for
-probabilistic drafts, the same draft logits cache bits.
+probabilistic drafts, the same draft logits cache bits. A NaN logit samples as
+-inf on every rank.
 """
 
 import functools
@@ -17,6 +18,7 @@ import pytest
 import torch
 
 from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.distributed.parallel_state import (
     ensure_model_parallel_initialized,
     get_tensor_model_parallel_rank,
@@ -55,6 +57,7 @@ def _sharded(spec, rank: int, world_size: int, greedy: bool):
     model.config = SimpleNamespace(draft_vocab_size=VOCAB)
     model.lm_head = SimpleNamespace(
         weight=model.lm_head.weight,
+        params_dtype=model.lm_head.weight.dtype,
         shard_indices=SimpleNamespace(
             org_vocab_start_index=start, org_vocab_end_index=end
         ),
@@ -73,6 +76,11 @@ def _hand_back(handed: list[int], spec, num_reqs: int, head_hidden) -> bool:
     return True
 
 
+def _same_on_all_ranks(t: torch.Tensor) -> bool:
+    gathered = tensor_model_parallel_all_gather(t.contiguous(), 0).view(-1, *t.shape)
+    return bool((gathered == gathered[:1]).all())
+
+
 def vocab_shard_matches_vllm_loop(env: dict[str, str], world_size: int) -> None:
     set_env_vars_and_device(env)
     with set_current_vllm_config(VllmConfig()):
@@ -80,6 +88,7 @@ def vocab_shard_matches_vllm_loop(env: dict[str, str], world_size: int) -> None:
     from tests.kernels.models.amd.test_muse_spark_fused_markov import (
         MAX_REQS,
         N_SPEC,
+        VOCAB,
         _speculator,
     )
     from vllm.models.muse_spark.amd.ops.markov_vocab_shard import MarkovVocabShard
@@ -87,16 +96,28 @@ def vocab_shard_matches_vllm_loop(env: dict[str, str], world_size: int) -> None:
 
     rank = get_tensor_model_parallel_rank()
     hidden = torch.zeros(MAX_REQS * N_SPEC, 8, device="cuda")
+    # (greedy, fp64, num_reqs, NaN rows)
     cases = [
-        (True, False, 1),
-        (True, False, 8),
-        (False, False, 1),
-        (False, False, 16),
-        (False, True, 3),
+        (True, False, 1, False),
+        (True, False, 8, False),
+        (False, False, 1, False),
+        (False, False, 16, False),
+        (False, True, 3, False),
+        (True, False, 8, True),
+        (False, False, 8, True),
     ]
-    for greedy, fp64, num_reqs in cases:
+    for greedy, fp64, num_reqs, with_nan in cases:
         s = _speculator(1.0, seed=40 + num_reqs, greedy=greedy, fp64=fp64, exact=True)
         s.max_num_reqs, s.device = MAX_REQS, torch.device("cuda")
+        nan_rows = torch.zeros(num_reqs, dtype=torch.bool, device="cuda")
+        if with_nan:
+            # NaNs on both sides of the shard boundary, in every step of
+            # rows 0 and 3 (the base logits rows are ordered (req, step)).
+            base = s.model.base.view(MAX_REQS, N_SPEC, VOCAB)
+            for col in (5, VOCAB // 2 - 1, VOCAB // 2 + 7):
+                base[0, :, col] = float("nan")
+                base[3, :, col] = float("nan")
+            nan_rows[[0, 3]] = True
         DSparkSpeculator._sample_sequential(s, num_reqs, hidden)
         ref_tok = s.draft_tokens.clone()
         ref_cache = None if greedy else s.draft_logits.values.clone()
@@ -107,14 +128,40 @@ def vocab_shard_matches_vllm_loop(env: dict[str, str], world_size: int) -> None:
         shard = MarkovVocabShard(_sharded(s, rank, world_size, greedy), None)
         assert shard.sample_sequential(s, num_reqs, hidden)
         torch.accelerator.synchronize()
-        case = f"greedy={greedy} fp64={fp64} num_reqs={num_reqs} rank={rank}"
-        assert torch.equal(s.draft_tokens, ref_tok), case
+        case = (
+            f"greedy={greedy} fp64={fp64} num_reqs={num_reqs} nan={with_nan} "
+            f"rank={rank}"
+        )
+        assert _same_on_all_ranks(s.draft_tokens), case
+        if greedy:
+            # greedy_argmax also reads NaN as -inf.
+            assert torch.equal(s.draft_tokens, ref_tok), case
+        else:
+            # The loop's Gumbel combine lets a NaN block win; rows without one
+            # draw the same tokens.
+            ok = ~nan_rows
+            assert torch.equal(s.draft_tokens[:num_reqs][ok], ref_tok[:num_reqs][ok]), (
+                case
+            )
         if ref_cache is not None:
             got = s.draft_logits.values.view(torch.int16)
             assert torch.equal(got, ref_cache.view(torch.int16)), case
+            # The same draws through a cache row mapping land in the mapped rows.
+            rows = torch.randperm(MAX_REQS, device="cuda").int()
+            s.draft_logits.values.zero_()
+            s.draft_logits.row_mapping = rows
+            assert shard.sample_sequential(s, num_reqs, hidden)
+            s.draft_logits.row_mapping = None
+            torch.testing.assert_close(
+                s.draft_logits.values[rows.long()],
+                ref_cache,
+                rtol=0,
+                atol=0,
+                equal_nan=True,
+            )
 
         # A step it declines writes nothing and goes to the hook it was
-        # installed ahead of (the --monokernel rounds), else to vLLM's loop.
+        # installed ahead of (the fused Markov rounds), else to vLLM's loop.
         s.draft_tokens.zero_()
         s.draft_watermarker = object()
         assert not shard.sample_sequential(s, num_reqs, hidden)

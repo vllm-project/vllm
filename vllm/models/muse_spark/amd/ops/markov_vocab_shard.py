@@ -11,14 +11,17 @@ vocabulary shard `[k V / tp, (k + 1) V / tp)`:
     position i    bias = embed @ markov_w2[shard].T            (1/tp of the bytes)
                   per 1024-block (max, index) of the shard     (`_shard_sample_kernel`)
                   all-gather of the (index, value) keys        (R x 2 x blocks fp64)
-                  first NaN block, else first maximum          (`_shard_combine_kernel`)
+                  first maximum over the blocks                (`_shard_combine_kernel`)
     probabilistic one all-gather of the cached shards, then a copy into the
                   draft logits cache rows                      (`_cache_scatter_kernel`)
 
-The draws equal vLLM's loop: the Gumbel noise is keyed by the global token id,
-the logits are the same elements, and the winner is the lowest-index maximum
-in either block partition. Only a NaN logit can choose differently, because the
-block boundaries move.
+A block's logits and its Gumbel-max are `fused_markov_sampling`'s
+(`markov_block_logits`, `markov_block_argmax`), with the noise keyed by the
+global token id, so the draws equal that path's and vLLM's loop's: the logits
+are the same elements and the winner is the lowest-index maximum in either
+block partition. As there, a NaN logit is cached as is but samples as -inf, so
+every rank draws the same token whatever the block boundaries; the rejection
+sampler rejects any draft from such a row.
 
 The model installs `sample_sequential` from `attach`. Every check that sends a
 step back is the same on all ranks, so the ranks always enter the all-gathers
@@ -28,7 +31,6 @@ together.
 from collections.abc import Callable
 
 import torch
-from torch._inductor.runtime.triton_helpers import libdevice
 
 from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
 from vllm.logger import init_logger
@@ -36,8 +38,14 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     UnquantizedEmbeddingMethod,
 )
+from vllm.models.muse_spark.amd.ops.fused_markov_sampling import (
+    markov_block_argmax,
+    markov_block_logits,
+    markov_hook_refusal,
+    output_transform,
+)
 from vllm.triton_utils import tl, triton
-from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
+from vllm.v1.worker.gpu.sample.gumbel import spec_step_seed
 from vllm.v1.worker.gpu.spec_decode.draft_logits import draft_logits_row
 
 logger = init_logger(__name__)
@@ -65,13 +73,14 @@ def _shard_sample_kernel(
     pos_stride,
     seeds_ptr,
     temp_ptr,
-    multiplier,
-    inv_soft_cap,
-    soft_cap,
+    mult,
+    inv_cap,
+    cap,
     shard_size,
     vocab_start,
     BLOCK_SIZE: tl.constexpr,
-    HAS_SOFT_CAP: tl.constexpr,
+    HAS_TRANSFORM: tl.constexpr,
+    HAS_CAP: tl.constexpr,
     USE_FP64: tl.constexpr,
     GREEDY: tl.constexpr,
 ):
@@ -79,24 +88,22 @@ def _shard_sample_kernel(
     block_idx = tl.program_id(1)
     block = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = block < shard_size
-
-    base = tl.load(
-        base_ptr + token_idx * base_stride + block, mask=mask, other=float("-inf")
+    logits = markov_block_logits(
+        base_ptr + token_idx * base_stride,
+        bias_ptr + token_idx * bias_stride,
+        block,
+        mask,
+        mult,
+        inv_cap,
+        cap,
+        HAS_TRANSFORM=HAS_TRANSFORM,
+        HAS_CAP=HAS_CAP,
     )
-    bias = tl.load(bias_ptr + token_idx * bias_stride + block, mask=mask, other=0.0)
-    # `base_logits[:, i] + bias` rounds the sum to the logits dtype.
-    logits = (base.to(tl.float32) + bias.to(tl.float32)).to(base.dtype)
-    logits = logits.to(tl.float32) * multiplier
-    if HAS_SOFT_CAP:
-        # torch divides by a scalar as a multiply by its fp32 reciprocal.
-        logits = soft_cap * libdevice.tanh(logits * inv_soft_cap)
-
     if GREEDY:
-        # greedy_argmax: NaN is -inf, ties resolve to the first index.
-        values = tl.where(mask, logits, float("-inf"))
-        values = tl.where(values != values, float("-inf"), values)
-        idx = tl.argmax(values, axis=0)
-        value = tl.max(values, axis=0)
+        # The loop's greedy_argmax of the step's logits.
+        temp = 0.0
+        seed = 0
+        pos = 0
     else:
         # Cached and sampled in the cache dtype, as vLLM's loop casts first.
         logits = logits.to(stage_ptr.dtype.element_ty)
@@ -105,7 +112,6 @@ def _shard_sample_kernel(
             logits,
             mask=mask,
         )
-        keys = vocab_start + block
         req_state_idx = tl.load(idx_map_ptr + token_idx * idx_map_stride).to(tl.int64)
         is_valid_req = req_state_idx >= 0
         temp = tl.load(temp_ptr + req_state_idx, mask=is_valid_req, other=0.0).to(
@@ -115,17 +121,9 @@ def _shard_sample_kernel(
         seed = spec_step_seed(seed, cache_col)
         # Draws are keyed by the position before the sampled token.
         pos = tl.load(pos_ptr + token_idx * pos_stride) - 1
-        value, idx = gumbel_noised_argmax(
-            logits.to(tl.float32),
-            keys,
-            mask,
-            seed,
-            pos,
-            temp,
-            IS_DRAFTING=True,
-            USE_FP64=USE_FP64,
-            APPLY_TEMPERATURE=True,
-        )
+    value, idx = markov_block_argmax(
+        logits, vocab_start + block, mask, seed, pos, temp, USE_FP64=USE_FP64
+    )
     # fp64 holds both exactly: the global token id and an fp32/fp64 score.
     gidx = vocab_start + block_idx * BLOCK_SIZE + idx
     tl.store(keys_ptr + token_idx * keys_stride + block_idx, gidx.to(tl.float64))
@@ -148,6 +146,7 @@ def _shard_combine_kernel(
     embed_ptr,
     embed_stride,
     markov_rank,
+    vocab_size,
     PADDED_TOTAL: tl.constexpr,
     RANK_BLOCK: tl.constexpr,
 ):
@@ -159,16 +158,18 @@ def _shard_combine_kernel(
     b = g - rank * num_blocks
     base = gathered_ptr + row * gathered_stride + rank * (2 * num_blocks)
     values = tl.load(base + num_blocks + b, mask=gmask, other=float("-inf"))
-    # torch.argmax: the first NaN wins, otherwise the first maximum.
-    nan_block = tl.min(tl.where(values != values, g, PADDED_TOTAL), axis=0)
+    # The block values are never NaN (`markov_block_argmax`): the first maximum.
     maximum = tl.max(values, axis=0)
-    first_max = tl.min(tl.where(gmask & (values == maximum), g, PADDED_TOTAL), axis=0)
-    winner = tl.where(nan_block < PADDED_TOTAL, nan_block, first_max)
+    winner = tl.min(tl.where(gmask & (values == maximum), g, PADDED_TOTAL), axis=0)
+    winner = tl.minimum(winner, total_blocks - 1)
     w_rank = winner // num_blocks
     w_b = winner - w_rank * num_blocks
     token = tl.load(
         gathered_ptr + row * gathered_stride + w_rank * (2 * num_blocks) + w_b
     ).to(tl.int64)
+    # Keep the token in the vocabulary for the store and the gather, whatever
+    # the scores.
+    token = tl.minimum(tl.maximum(token, 0), vocab_size - 1)
     tl.store(out_ptr + row * out_stride, token)
 
     r = tl.arange(0, RANK_BLOCK)
@@ -276,31 +277,38 @@ class MarkovVocabShard:
         self.vocab_size = model.config.draft_vocab_size
         self.vocab_start = idx.org_vocab_start_index
         self.shard_size = idx.org_vocab_end_index - idx.org_vocab_start_index
-        head = model.model.markov_head
-        self.w1 = head.markov_w1.weight
-        self.w2_shard = _HeadShard(head.markov_w2, self.vocab_start, self.shard_size)
+        self.w1: torch.Tensor
+        self.w2_shard: _HeadShard
+        self.refresh(model)
         self.num_blocks = triton.cdiv(self.shard_size, BLOCK_SIZE)
         self.greedy = (
             model.vllm_config.speculative_config.draft_sample_method != "probabilistic"
         )
-        # The step to hand back to: the --monokernel Markov rounds or vLLM's loop.
+        # The step to hand back to: the model's previous hook (the fused Markov
+        # rounds, with or without --monokernel), or vLLM's loop when None.
         self.fallback = fallback
         self.keys: torch.Tensor | None = None
         self.stage: torch.Tensor | None = None
         self.embeds: torch.Tensor | None = None
 
+    def refresh(self, model: torch.nn.Module) -> None:
+        """Rebind the Markov weights, after the first load or a reload."""
+        head = model.model.markov_head
+        self.w1 = head.markov_w1.weight
+        self.w2_shard = _HeadShard(head.markov_w2, self.vocab_start, self.shard_size)
+
     def _refusal(self, spec, num_reqs: int) -> str | None:
-        if spec.draft_watermarker is not None:
-            return "a draft watermarker"
+        why = markov_hook_refusal(spec, spec.model)
+        if why is not None:
+            return why
         if spec.acceptance_estimator is not None:
             return "the acceptance estimator"
         if (spec.draft_logits is None) != self.greedy:
             return "the draft logits cache does not match the draft sample method"
+        # A cache row mapping is fine: `_cache_scatter_kernel` follows it.
         cache = spec.draft_logits
-        if cache is not None and (
-            cache.row_mapping is not None or cache.values.shape[-1] != self.vocab_size
-        ):
-            return "the draft logits cache layout"
+        if cache is not None and cache.values.shape[-1] != self.vocab_size:
+            return "the draft logits cache width"
         if num_reqs > spec.max_num_reqs:
             return f"{num_reqs} requests"
         return None
@@ -346,7 +354,7 @@ class MarkovVocabShard:
         # compute_draft_logits without the all-gather.
         base = model.logits_processor(
             model.lm_head,
-            sample_hidden.to(model.lm_head.weight.dtype),
+            sample_hidden.to(model.lm_head.params_dtype),
             skip_gather=True,
         ).view(num_reqs, n_spec, self.shard_size)
         prev = spec.input_buffers.input_ids[spec._anchor_idx[:num_reqs]]
@@ -356,7 +364,7 @@ class MarkovVocabShard:
         embeds = self.embeds[:, :num_reqs]
         keys = self.keys[:num_reqs]
         stage = None if self.stage is None else self.stage[:num_reqs]
-        soft_cap = model.output_soft_cap_temp
+        has_transform, has_cap, mult, cap, inv_cap = output_transform(model)
         markov_embed = model.markov_embed(prev)
         if spec.use_confidence_head:
             embeds[0].copy_(markov_embed)
@@ -381,14 +389,15 @@ class MarkovVocabShard:
                 sample_pos.stride(0),
                 spec.seeds,
                 spec.temperature,
-                float(model.output_multiplier),
-                0.0 if soft_cap is None else 1.0 / float(soft_cap),
-                0.0 if soft_cap is None else float(soft_cap),
+                mult,
+                inv_cap,
+                cap,
                 self.shard_size,
                 self.vocab_start,
                 BLOCK_SIZE=BLOCK_SIZE,
-                HAS_SOFT_CAP=soft_cap is not None,
-                USE_FP64=bool(spec.use_fp64_gumbel),
+                HAS_TRANSFORM=has_transform,
+                HAS_CAP=has_cap,
+                USE_FP64=stage is not None and bool(spec.use_fp64_gumbel),
                 GREEDY=stage is None,
             )
             gathered = _all_gather_last(keys)
@@ -405,6 +414,7 @@ class MarkovVocabShard:
                 embeds[i + 1],
                 embeds.stride(1),
                 self.w1.shape[1],
+                self.vocab_size,
                 PADDED_TOTAL=triton.next_power_of_2(total_blocks),
                 RANK_BLOCK=triton.next_power_of_2(self.w1.shape[1]),
             )
@@ -437,11 +447,13 @@ class MarkovVocabShard:
 
 def attach(model: torch.nn.Module) -> None:
     """Install the sharded chain as the draft model's `sample_sequential`,
-    ahead of a `sample_sequential` already there (the --monokernel Markov
-    rounds), which then runs only the steps the sharded chain sends back."""
+    ahead of the hook already there (the fused Markov rounds), which then runs
+    only the steps the sharded chain sends back."""
     fallback = getattr(model, "sample_sequential", None)
-    if isinstance(getattr(fallback, "__self__", None), MarkovVocabShard):
-        return  # a weight reload
+    installed = getattr(fallback, "__self__", None)
+    if isinstance(installed, MarkovVocabShard):
+        installed.refresh(model)  # a weight reload
+        return
     reason = static_refusal(model)
     if reason is not None:
         logger.warning(
@@ -452,11 +464,14 @@ def attach(model: torch.nn.Module) -> None:
     shard = MarkovVocabShard(model, fallback)
     model.sample_sequential = shard.sample_sequential
     logger.info(
-        "DSpark Markov chain vocab-sharded: shard [%d, %d) of %d, %d blocks, %s%s.",
+        "DSpark Markov chain vocab-sharded: shard [%d, %d) of %d, %d blocks, %s; "
+        "declined steps go to %s.",
         shard.vocab_start,
         shard.vocab_start + shard.shard_size,
         shard.vocab_size,
         shard.num_blocks,
         "greedy" if shard.greedy else "probabilistic",
-        ", ahead of the --monokernel Markov rounds" if fallback is not None else "",
+        "vLLM's loop"
+        if fallback is None
+        else f"{fallback.__module__.rsplit('.', 1)[-1]}.{fallback.__qualname__}",
     )
