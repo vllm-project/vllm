@@ -448,7 +448,6 @@ class FlashEngram(nn.Module):
         parameter.copy_(value)
         return target, index
 
-    @eager_break_during_capture
     def prepare_lookup(self, hashes: torch.Tensor, dtype: torch.dtype) -> None:
         """Prefetch lookup rows on a side stream for CPU-offloaded tables."""
         if self._prefetch_stream is None:
@@ -465,9 +464,7 @@ class FlashEngram(nn.Module):
             return
         local = self.multi_head_embedding
         table, scales = local.tables()
-        current = torch.cuda.current_stream(hashes.device)
         stream = self._prefetch_stream
-        stream.wait_stream(current)
         hashes.record_stream(stream)
         with torch.cuda.stream(stream):
             lookup_norm(

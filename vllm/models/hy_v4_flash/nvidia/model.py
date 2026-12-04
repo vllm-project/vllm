@@ -149,7 +149,8 @@ class HYV4FlashModel(HYV4FlashModelMixin, HYV4Model):
             self.engram_metadata_layer,
             hashes,
         )
-        self.prepare_engram_lookups(hashes, hidden.dtype)
+        if self.engram_prefetch_stream is not None:
+            self.prepare_engram_lookups(hashes, hidden.dtype)
         hash_indices = {
             layer_id - 1: index
             for index, layer_id in enumerate(self.config.engram_layer_ids)

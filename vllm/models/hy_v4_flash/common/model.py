@@ -10,6 +10,7 @@ import regex as re
 import torch
 from torch import nn
 
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -70,14 +71,19 @@ class HYV4FlashModelMixin(nn.Module):
                     prefetch_stream=self.engram_prefetch_stream,
                 )
         self.token_lookback_depth = (
-            self.config.engram_max_ngram_size - 1 if self.config.engram_layer_ids is not None else 0
+            self.config.engram_max_ngram_size - 1
+            if self.config.engram_layer_ids is not None
+            else 0
         )
-        
+
+    @eager_break_during_capture
     def prepare_engram_lookups(self, hashes: torch.Tensor, dtype: torch.dtype) -> None:
-        if self.engram_prefetch_stream is None:
-            return
-        assert self.engram_hash is not None
+        stream = self.engram_prefetch_stream
+        assert stream is not None
+        stream.wait_stream(torch.cuda.current_stream(hashes.device))
         for hash_index, layer_id in enumerate(self.config.engram_layer_ids):
+            if layer_id not in self.local_engram_layer_ids:
+                continue
             self.layers[layer_id - 1].engram_layer.prepare_lookup(
                 hashes[hash_index], dtype
             )
