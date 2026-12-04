@@ -116,6 +116,6 @@ def warn_ft_config_conflicts(parallel_config: "ParallelConfig") -> None:
         logger.warning(
             "Fault tolerance: EPLB communicator '%s' uses a torch NCCL process "
             "group, and the NCCL watchdog aborts the process when a collective "
-            "fails. Use the 'nixl' communicator.",
+            "fails. Use the 'nixl' or 'torch_gloo' communicator.",
             communicator,
         )

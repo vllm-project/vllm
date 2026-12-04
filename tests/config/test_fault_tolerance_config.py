@@ -52,7 +52,7 @@ def test_ft_timeout_warnings(monkeypatch, caplog_vllm, overrides, rpc, expected)
 
 @pytest.mark.parametrize(
     ("communicator", "warned"),
-    [("torch_nccl", True), ("pynccl", False), ("nixl", False)],
+    [("torch_nccl", True), ("pynccl", False), ("nixl", False), ("torch_gloo", False)],
 )
 def test_nccl_eplb_communicator_warns(monkeypatch, caplog_vllm, communicator, warned):
     monkeypatch.setenv(RPC, "60")
@@ -65,7 +65,7 @@ def test_nccl_eplb_communicator_warns(monkeypatch, caplog_vllm, communicator, wa
     )
     assert any("NCCL watchdog" in m for m in messages) is warned
     if warned:
-        assert all("torch_gloo" not in m for m in messages)
+        assert any("'nixl' or 'torch_gloo'" in m for m in messages)
 
 
 def test_elastic_ep_promotes_torch_nccl(monkeypatch, caplog_vllm):
