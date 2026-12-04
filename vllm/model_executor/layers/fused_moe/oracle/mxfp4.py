@@ -603,19 +603,11 @@ class Mxfp4MoEKernelOracle(MoEKernelOracle[Mxfp4MoeBackend]):
         return backend_to_kernel_cls(backend)
 
     def backend_activation_key(self, backend: Mxfp4MoeBackend) -> QuantKey | None:
+        # EMULATION and Humming quantize activations themselves, the latter to the
+        # user's override; other backends run the key their variant names.
+        if backend in (Mxfp4MoeBackend.EMULATION, Mxfp4MoeBackend.HUMMING):
+            return self.activation_key
         return _backend_activation_key(backend)
-
-    def applies_requested_activation(
-        self, backend: Mxfp4MoeBackend, activation_key: QuantKey | None
-    ) -> bool:
-        # EMULATION and Humming quantize activations themselves, the latter to
-        # the user's override; other backends run the key their variant names.
-        override_key, _ = moe_activation_override()
-        return (
-            super().applies_requested_activation(backend, activation_key)
-            or backend == Mxfp4MoeBackend.EMULATION
-            or (backend == Mxfp4MoeBackend.HUMMING and activation_key == override_key)
-        )
 
 
 def _requested_kernel_cls(
@@ -712,17 +704,10 @@ def select_mxfp4_moe_backend(
             )
         last_error: Exception | None = None
         for requested_backend in requested_backends:
-            act_key = (
-                requested_activation_key
-                if requested_backend
-                in (Mxfp4MoeBackend.EMULATION, Mxfp4MoeBackend.HUMMING)
-                else _backend_activation_key(requested_backend)
-            )
             try:
                 return oracle.return_or_raise(
                     requested_backend,
                     kernel_classes=_requested_kernel_cls(requested_backend, config),
-                    activation_key=act_key,
                 )
             except ValueError as e:
                 last_error = e
@@ -736,13 +721,7 @@ def select_mxfp4_moe_backend(
 
     unsupported_reasons: list[tuple[Mxfp4MoeBackend, str | None]] = []
     for backend in AVAILABLE_BACKENDS:
-        # EMULATION takes the requested key, other backends use their own
-        act_key = (
-            requested_activation_key
-            if backend in (Mxfp4MoeBackend.EMULATION, Mxfp4MoeBackend.HUMMING)
-            else _backend_activation_key(backend)
-        )
-        kernel_cls, rejected = oracle.try_backend(backend, activation_key=act_key)
+        kernel_cls, rejected = oracle.try_backend(backend)
         if kernel_cls is not None:
             logger.debug_once(oracle.make_log_backend(backend))
             return backend, kernel_cls
@@ -754,7 +733,6 @@ def select_mxfp4_moe_backend(
         return oracle.return_or_raise(
             Mxfp4MoeBackend.XPU,
             kernel_classes=_requested_kernel_cls(Mxfp4MoeBackend.XPU, config),
-            activation_key=None,
         )
 
     unsupported_log = "; ".join(
@@ -822,7 +800,6 @@ def select_deepseek_v4_mxfp4_moe_backend(
                 return oracle.return_or_raise(
                     requested_backend,
                     kernel_classes=_requested_kernel_cls(requested_backend, config),
-                    activation_key=_backend_activation_key(requested_backend),
                 )
             except ValueError as e:
                 last_error = e
@@ -844,9 +821,7 @@ def select_deepseek_v4_mxfp4_moe_backend(
 
     # Iterate priority backends: TRTLLM MXFP8, then Triton.
     for backend in priority_backends:
-        kernel_cls, _ = oracle.try_backend(
-            backend, activation_key=_backend_activation_key(backend)
-        )
+        kernel_cls, _ = oracle.try_backend(backend)
         if kernel_cls is not None:
             logger.debug_once(oracle.make_log_backend(backend))
             return backend, kernel_cls

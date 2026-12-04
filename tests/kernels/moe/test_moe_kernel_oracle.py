@@ -122,6 +122,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8Dynamic32Sym,
     kInt8DynamicTokenSym,
     kMxfp4Dynamic,
+    kMxfp8Dynamic,
     kNvfp4Dynamic,
     kNvfp4Static,
 )
@@ -917,40 +918,43 @@ def test_deepseek_v4_mxfp4_selection_resolves_the_activation_request(monkeypatch
         def is_supported_config(*args, **kwargs):
             return True, None
 
-        @staticmethod
-        def executed_activation_key(weight_key, activation_key):
-            return kFp8Dynamic128Sym
-
     monkeypatch.setattr(
         mxfp4_oracle, "backend_to_kernel_cls", lambda backend: [Mxfp8Experts]
     )
     monkeypatch.setattr(
         mxfp4_oracle,
         "_get_priority_backends",
-        lambda: [Mxfp4MoeBackend.AITER_MXFP4_FP8],
+        lambda: [Mxfp4MoeBackend.B12X_MXFP4_MXFP8],
     )
     config = make_dummy_moe_config(hidden_dim=256, intermediate_size=256)
-    config.qat_activation_key = kFp8Dynamic128Sym
+    config.qat_activation_key = kMxfp8Dynamic
 
-    with layer_target_spec_scope(QuantSpec(activation=kFp8Dynamic128Sym)):
+    with layer_target_spec_scope(QuantSpec(activation=kMxfp8Dynamic)):
         backend, experts_cls = mxfp4_oracle.select_deepseek_v4_mxfp4_moe_backend(config)
 
-    assert backend is Mxfp4MoeBackend.AITER_MXFP4_FP8
+    assert backend is Mxfp4MoeBackend.B12X_MXFP4_MXFP8
     assert experts_cls is Mxfp8Experts
 
 
 @pytest.mark.parametrize(
-    ("strict", "expected"),
-    [(False, NvFp4MoeBackend.MARLIN), (True, NvFp4MoeBackend.EMULATION)],
+    ("emulation_available", "strict", "expected"),
+    [
+        pytest.param(True, False, NvFp4MoeBackend.EMULATION, id="emulation"),
+        pytest.param(True, True, NvFp4MoeBackend.EMULATION, id="emulation-strict"),
+        pytest.param(False, False, NvFp4MoeBackend.MARLIN, id="marlin-fallback"),
+        pytest.param(False, True, NotImplementedError, id="marlin-forbidden"),
+    ],
 )
-def test_strict_quant_scheme_skips_activation_fallbacks(monkeypatch, strict, expected):
-    """Marlin runs NVFP4 W4A4 layers as W4A16. VLLM_STRICT_QUANT_SCHEME keeps the
-    backend priority order but skips such fallbacks; emulation honors W4A4."""
+def test_nvfp4_runs_w4a4_or_falls_back_to_marlin(
+    monkeypatch, emulation_available, strict, expected
+):
+    """Emulation runs the checkpoint's W4A4 activations while Marlin would run them
+    as W4A16, so emulation wins wherever it exists; the fallback only remains
+    without it, which VLLM_STRICT_QUANT_SCHEME forbids."""
     monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
-    kernels = {
-        NvFp4MoeBackend.MARLIN: MarlinExperts,
-        NvFp4MoeBackend.EMULATION: Nvfp4QuantizationEmulationTritonExperts,
-    }
+    kernels = {NvFp4MoeBackend.MARLIN: MarlinExperts}
+    if emulation_available:
+        kernels[NvFp4MoeBackend.EMULATION] = Nvfp4QuantizationEmulationTritonExperts
     for k_cls in kernels.values():
         monkeypatch.setattr(
             k_cls, "_supports_current_device", staticmethod(lambda: True)
@@ -960,12 +964,17 @@ def test_strict_quant_scheme_skips_activation_fallbacks(monkeypatch, strict, exp
         "backend_to_kernel_cls",
         lambda backend: [kernels[backend]] if backend in kernels else [],
     )
-
-    backend, experts_cls = select_nvfp4_moe_backend(
-        make_dummy_moe_config(hidden_dim=256, intermediate_size=256),
-        weight_key=kNvfp4Static,
-        activation_key=kNvfp4Dynamic,
+    config = make_dummy_moe_config(hidden_dim=256, intermediate_size=256)
+    select = lambda: select_nvfp4_moe_backend(  # noqa: E731
+        config, weight_key=kNvfp4Static, activation_key=kNvfp4Dynamic
     )
+
+    if expected is NotImplementedError:
+        with pytest.raises(NotImplementedError, match="VLLM_STRICT_QUANT_SCHEME"):
+            select()
+        return
+
+    backend, experts_cls = select()
     assert (backend, experts_cls) == (expected, kernels[expected])
 
 

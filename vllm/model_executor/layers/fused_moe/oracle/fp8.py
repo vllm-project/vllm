@@ -476,6 +476,7 @@ def select_fp8_moe_backend(
     # if not ideal. Once we unify TP + DP/EP, we can select P/F first.
     activation_format = config.activation_format
     oracle = Fp8MoEKernelOracle(config, weight_key, activation_key)
+    AVAILABLE_BACKENDS = oracle.filter_by_activation(AVAILABLE_BACKENDS, activation_key)
 
     oot_selection = oracle.select_oot_backend()
     if oot_selection is not None:
@@ -547,17 +548,24 @@ def select_fp8_moe_backend(
         AVAILABLE_BACKENDS.remove(Fp8MoeBackend.BATCHED_VLLM_CUTLASS)
 
     # Select kernels in order of backend.
+    rejected_reasons: list[str] = []
     for backend in AVAILABLE_BACKENDS:
-        kernel_cls, _ = oracle.try_backend(backend)
+        kernel_cls, rejected = oracle.try_backend(backend)
         if kernel_cls is not None:
             logger.debug_once(oracle.make_log_backend(backend, AVAILABLE_BACKENDS))
             return backend, kernel_cls
+        rejected_reasons.extend(
+            f"backend: {backend.value}, reason: {reason}"
+            for _, reason in rejected
+            if reason
+        )
 
     # Out-of-tree platforms without a supported backend (see
     # `Platform.get_moe_backends`) still get `NONE`.
     if current_platform.is_cuda() or current_platform.is_rocm():
         raise NotImplementedError(
-            "No FP8 MoE backend supports the deployment configuration."
+            "No FP8 MoE backend supports the deployment configuration. "
+            f"Unsupported reasons: {'; '.join(rejected_reasons)}"
         )
 
     return Fp8MoeBackend.NONE, None

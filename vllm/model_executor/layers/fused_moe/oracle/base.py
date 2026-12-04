@@ -5,11 +5,10 @@
 
 from abc import ABC
 from enum import Enum
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast, get_args
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, get_args
 
 import torch
 
-import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.config.kernel import InTreeMoEBackend, MoEBackend
 from vllm.logger import init_logger
@@ -26,11 +25,6 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 
 logger = init_logger(__name__)
-
-# Sentinel for the per-call `activation_key` override: `None` is a legitimate
-# key (BF16 activations), so absence needs its own value. Same idiom as
-# `vllm.config.quantization._UNSET`.
-_UNSET = cast("QuantKey | None", object())
 
 
 def moe_activation_override() -> tuple["QuantKey | None", bool]:
@@ -325,44 +319,49 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
     def backend_activation_key(self, backend: BackendT) -> "QuantKey | None":
         """The activation quantization `backend` runs, None for fp16/bf16.
 
-        Oracles whose backend enum encodes the activation variant implement
-        this, so the shared fallback helpers below know which candidate runs
-        which key.
+        The kernels answer this themselves, so the oracle asks the first class it
+        would use for the requested key. An oracle whose backends differ only in
+        the activation they run, while sharing a kernel class, overrides this with
+        the per-backend variant (e.g. MXFP4's BF16 and MXFP8 backends).
         """
-        raise NotImplementedError
-
-    def applies_requested_activation(
-        self, backend: BackendT, activation_key: "QuantKey | None"
-    ) -> bool:
-        """Whether `backend` runs `activation_key`, rather than quantizing
-        activations to a key of its own."""
-        return self.backend_activation_key(backend) == activation_key
+        if backend is self.placeholder_backend:
+            return self.activation_key
+        kernel_classes = self.backend_to_kernel_cls(backend)
+        if not kernel_classes:
+            return self.activation_key
+        executed = {
+            kernel_cls.executed_activation_key(self.weight_key, self.activation_key)
+            for kernel_cls in kernel_classes
+        }
+        # TODO: derive this from the class that is actually selected. A backend
+        # may map to several expert classes (fused/unfused, monolithic/modular
+        # variants), and this assumes they all run the same activation.
+        assert len(executed) == 1, (
+            f"{self.name} backend '{backend.value}' maps to kernel classes that "
+            f"run different activations: {executed}; override "
+            "`backend_activation_key` for it"
+        )
+        return executed.pop()
 
     def filter_by_activation(
         self, backends: list[BackendT], activation_key: "QuantKey | None"
     ) -> list[BackendT]:
         """Order `backends` for a deployment requesting `activation_key`.
 
-        Only backends computing the requested activation are offered: an
-        explicit request is never traded for another one. A key the checkpoint
-        or the model declares may fall back to the fp16/bf16 backends, which
-        `check_activation_fallback` warns about or, under
-        `VLLM_STRICT_QUANT_SCHEME`, forbids. Without a request, the fp16/bf16
-        variants are preferred when the list has any; otherwise it is kept
-        as-is, so an explicit non-BF16 pick still lands.
+        Backends running the requested activation come first, followed by the
+        fp16/bf16 ones, which `check_activation_fallback` warns about or forbids
+        under `VLLM_STRICT_QUANT_SCHEME`. A backend running another quantization is
+        not a fallback and is left out. Without a request, the fp16/bf16 variants
+        are preferred when the list has any; otherwise it is kept as-is, so an
+        explicit non-BF16 pick still lands.
         """
         bf16 = [b for b in backends if self.backend_activation_key(b) is None]
-        if activation_key is not None:
-            matching = [
-                b
-                for b in backends
-                if self.applies_requested_activation(b, activation_key)
-            ]
-            _, override_set = moe_activation_override()
-            if not override_set and not envs.VLLM_STRICT_QUANT_SCHEME:
-                matching += [b for b in bf16 if b not in matching]
-            return matching
-        return bf16 if bf16 else backends
+        if activation_key is None:
+            return bf16 if bf16 else backends
+        matching = [
+            b for b in backends if self.backend_activation_key(b) == activation_key
+        ]
+        return matching + [b for b in bf16 if b not in matching]
 
     def check_activation_fallback(
         self,
@@ -403,15 +402,13 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
         self,
         backend: BackendT,
         kernel_classes: list[type[mk.FusedMoEExperts]] | None = None,
-        activation_key: "QuantKey | None" = _UNSET,
         *,
         backend_name: str | None = None,
     ) -> tuple[type[mk.FusedMoEExperts] | None, list[Rejection]]:
         """Probe `backend`'s candidate kernel classes, first supported wins.
 
         A miss logs a DEBUG line and yields to the next candidate; whether that
-        is fatal stays with the caller. `activation_key` overrides this oracle's
-        own key for oracles whose activation key varies per backend.
+        is fatal stays with the caller.
 
         Returns:
             `(kernel_cls, rejected)`: the winning class, or `None`, plus every
@@ -421,29 +418,22 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
 
         """
         rejected: list[Rejection] = []
-        probe_activation_key = (
-            self.activation_key if activation_key is _UNSET else activation_key
-        )
         if kernel_classes is None:
             kernel_classes = self.backend_to_kernel_cls(backend)
+        executed_activation_key = self.backend_activation_key(backend)
         for kernel_cls in kernel_classes:
             supported, reason = kernel_cls.is_supported_config(
                 kernel_cls,
                 self.moe_config,
                 self.weight_key,
-                probe_activation_key,
+                executed_activation_key,
                 self.moe_config.activation_format,
             )
             if supported:
                 # The single place deciding whether this backend may run instead
-                # of the requested activation: kernels report what they execute,
-                # which is not what a per-backend variant was probed with.
+                # of the requested activation.
                 reason = self.check_activation_fallback(
-                    backend,
-                    self.activation_key,
-                    kernel_cls.executed_activation_key(
-                        self.weight_key, probe_activation_key
-                    ),
+                    backend, self.activation_key, executed_activation_key
                 )
                 if reason is None:
                     return kernel_cls, rejected
@@ -458,7 +448,6 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
         backend: BackendT,
         available_backends: list[BackendT] | None = None,
         kernel_classes: list[type[mk.FusedMoEExperts]] | None = None,
-        activation_key: "QuantKey | None" = _UNSET,
         is_lora: bool = False,
         *,
         backend_name: str | None = None,
@@ -471,7 +460,7 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
 
         """
         kernel_cls, rejected = self.try_backend(
-            backend, kernel_classes, activation_key, backend_name=backend_name
+            backend, kernel_classes, backend_name=backend_name
         )
         if kernel_cls is None:
             reason = rejected[-1][1] if rejected else None

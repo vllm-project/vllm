@@ -115,6 +115,7 @@ def select_w4a8_int8_moe_backend(
         raise NotImplementedError("W4A8 Int8 MoE is only supported on CPU platforms")
 
     oracle = W4A8Int8MoEKernelOracle(config, weight_key, activation_key)
+    AVAILABLE_BACKENDS = oracle.filter_by_activation(AVAILABLE_BACKENDS, activation_key)
 
     # Handle explicit moe_backend from user.
     runner_backend = config.moe_backend
@@ -123,14 +124,21 @@ def select_w4a8_int8_moe_backend(
         return oracle.return_or_raise(requested_backend, AVAILABLE_BACKENDS)
 
     # Select kernels in order of backend.
+    rejected_reasons: list[str] = []
     for backend in AVAILABLE_BACKENDS:
-        kernel_cls, _ = oracle.try_backend(backend)
+        kernel_cls, rejected = oracle.try_backend(backend)
         if kernel_cls is not None:
             logger.debug_once(oracle.make_log_backend(backend, AVAILABLE_BACKENDS))
             return backend, kernel_cls
+        rejected_reasons.extend(
+            f"backend: {backend.value}, reason: {reason}"
+            for _, reason in rejected
+            if reason
+        )
 
     raise NotImplementedError(
-        "No W4A8 Int8 MoE backend supports the deployment configuration."
+        "No W4A8 Int8 MoE backend supports the deployment configuration. "
+        f"Unsupported reasons: {'; '.join(rejected_reasons)}"
     )
 
 

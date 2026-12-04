@@ -45,6 +45,7 @@ from vllm.model_executor.layers.fused_moe.oracle.fp8 import (  # noqa: E402
 from vllm.model_executor.layers.fused_moe.oracle.mxfp8 import (  # noqa: E402
     _BACKEND_NAME_MAP,
     _SUPPORTED_BACKENDS,
+    Mxfp8MoEKernelOracle,
     _mxfp8_backend_to_kernel_cls,
     _select_kernel_cls,
     select_mxfp8_moe_backend,
@@ -141,24 +142,24 @@ def test_is_supported_config(present, ep_size, supported, reason_substr):
         assert reason_substr in reason
 
 
+def _kernel_cls(backend: Fp8MoeBackend, config) -> type:
+    """The expert class MXFP8 would pick for an explicitly requested backend."""
+    oracle = Mxfp8MoEKernelOracle(config, kMxfp8Static, kMxfp8Dynamic)
+    return _select_kernel_cls(oracle, backend)
+
+
 def test_explicit_moe_backend_aiter():
     """--moe-backend aiter: returns FlyDSL when usable (TP or EP), else a clear
     ValueError when the aiter MoE runtime is disabled."""
     with _gfx950(), _aiter_moe_enabled(True):
-        assert (
-            _select_kernel_cls(Fp8MoeBackend.AITER_MXFP8, _config(1))
-            is AiterMxfp8Experts
-        )
-        assert (
-            _select_kernel_cls(Fp8MoeBackend.AITER_MXFP8, _config(2))
-            is AiterMxfp8Experts
-        )
+        assert _kernel_cls(Fp8MoeBackend.AITER_MXFP8, _config(1)) is AiterMxfp8Experts
+        assert _kernel_cls(Fp8MoeBackend.AITER_MXFP8, _config(2)) is AiterMxfp8Experts
     with (
         _gfx950(),
         _aiter_moe_enabled(False),
         pytest.raises(ValueError, match="does not support current device"),
     ):
-        _select_kernel_cls(Fp8MoeBackend.AITER_MXFP8, _config(1))
+        _kernel_cls(Fp8MoeBackend.AITER_MXFP8, _config(1))
 
 
 def test_gfx950_picks_aiter():

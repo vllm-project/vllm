@@ -439,10 +439,7 @@ def select_wna16_moe_backend(
         )
         if reason is not None:
             raise ValueError(oracle.make_log_unsupported(requested_backend, reason))
-        return oracle.return_or_raise(
-            requested_backend,
-            activation_key=_backend_activation_key(requested_backend),
-        )
+        return oracle.return_or_raise(requested_backend)
 
     # Select kernels in order of backend, those running the requested
     # activation first.
@@ -462,9 +459,7 @@ def select_wna16_moe_backend(
         if reason is not None:
             logger.debug_once(oracle.make_log_unsupported(backend, reason))
             continue
-        kernel_cls, _ = oracle.try_backend(
-            backend, activation_key=_backend_activation_key(backend)
-        )
+        kernel_cls, _ = oracle.try_backend(backend)
         if kernel_cls is None:
             continue
         logger.debug_once(oracle.make_log_backend(backend))
