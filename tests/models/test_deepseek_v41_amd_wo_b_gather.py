@@ -300,9 +300,9 @@ def test_a_call_may_carry_only_some_of_wo_b_s_tensors():
 
 
 def test_thresholds():
-    assert rocm._wo_b_gather_min_rows(2) == 256
-    assert rocm._wo_b_gather_min_rows(4) == 1024
-    assert rocm._wo_b_gather_min_rows(8) == 1024
+    assert rocm._wo_b_gather_threshold(2) == 256
+    assert rocm._wo_b_gather_threshold(4) == 1024
+    assert rocm._wo_b_gather_threshold(8) == 1024
 
 
 @pytest.mark.parametrize("tp_size", [2, 4, 8])

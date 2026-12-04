@@ -728,7 +728,7 @@ class DeepseekV41ROCMAiterSparseSWABackend(DeepseekSparseSWABackend):
         return DeepseekV41ROCMAiterSparseSWAMetadataBuilder
 
 
-def _wo_b_gather_min_rows(tp_size: int) -> int:
+def _wo_b_gather_threshold(tp_size: int) -> int:
     """The row count from which a step all-gathers wo_b's MXFP8 input and runs
     the whole wo_b on every rank, instead of all-reducing its bf16 output.
 
@@ -836,7 +836,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
 
     def _make_wo_b_full(self, vllm_config: VllmConfig) -> ReplicatedLinear | None:
         tp_size = get_tensor_model_parallel_world_size()
-        self._wo_b_gather_min_rows = _wo_b_gather_min_rows(tp_size)
+        self._wo_b_gather_min_rows = _wo_b_gather_threshold(tp_size)
         input_size = self.n_groups * self.o_lora_rank
         if not (
             tp_size in (2, 4)
