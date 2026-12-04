@@ -186,7 +186,10 @@ class XPUHiSparseBackend(HiSparseBackend):
     ) -> None:
         from vllm import _custom_ops as ops
 
-        ops.swap_blocks_batch(src, dst, sizes)
+        # Same bits: descriptors hold int64_address() values.
+        ops.swap_blocks_batch(
+            src.view(torch.uint64), dst.view(torch.uint64), sizes.view(torch.uint64)
+        )
 
 
 def get_hisparse_backend() -> HiSparseBackend:

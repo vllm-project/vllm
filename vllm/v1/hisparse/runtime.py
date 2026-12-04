@@ -230,6 +230,12 @@ def pin_tensor(tensor: torch.Tensor) -> None:
     get_hisparse_backend().pin_tensor(tensor)
 
 
+def int64_address(tensor: torch.Tensor) -> int:
+    """The tensor's address as int64 bits (XPU USM addresses exceed 2**63)."""
+    address = tensor.data_ptr()
+    return address - (1 << 64) if address >= 1 << 63 else address
+
+
 class HiSparseHostPool:
     """Keep the single host backing and its exact registration range."""
 
@@ -1092,7 +1098,7 @@ class HiSparseSlotInvalidator:
         if num_tokens == 0 or not leaders:
             return
         tables = [leader.index_group.device_global_indices for leader in leaders]
-        key = tuple(table.data_ptr() for table in tables)
+        key = tuple(int64_address(table) for table in tables)
         group_table = self._group_tables.get(key)
         if group_table is None:
             if any(table.shape != tables[0].shape for table in tables):
