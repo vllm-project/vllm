@@ -31,6 +31,13 @@ import torch.distributed._symmetric_memory as symm_mem
 from vllm.triton_utils import tl, triton
 
 BR = 8
+# Workgroups that sum the previous chunk beside rs_chunk's push.
+_SUM_CTAS = 64
+# rs_chunk pushes its last chunk as Cr - Cr/_TAIL_DIV own rows, then the rest
+# beside the first part's sum, when Cr >= _TAIL_MIN_CR. Below that the extra
+# barrier costs what the hidden sum saves.
+_TAIL_DIV = 4
+_TAIL_MIN_CR = 768
 
 
 @triton.jit
@@ -77,6 +84,162 @@ def _push_rs_rows(
             + c[None, :],
             v,
         )
+
+
+@triton.jit
+def _push_loop(
+    src_ptr,
+    src_stride,
+    src_rows,
+    pb,
+    o,
+    dst_base,
+    R,
+    N,
+    n_tiles,
+    pid,
+    nprog,
+    WORLD: tl.constexpr,
+    BR: tl.constexpr,
+    BC: tl.constexpr,
+):
+    """Tiles pid, pid + nprog, .. of one owner o: load the local rows, store
+    them 16 bytes a lane, write-through, into o's buffer at pb. The next
+    tile's load is issued before the current tile's store."""
+    n_ct = N // BC
+    rb = tl.arange(0, BR)
+    cb = tl.arange(0, BC)
+    tt = pid // WORLD
+    rr = (tt // n_ct) * BR + rb
+    c = (tt % n_ct) * BC + cb
+    g = o * R + rr
+    v = tl.load(
+        src_ptr + g[:, None].to(tl.int64) * src_stride + c[None, :],
+        mask=((g < src_rows) & (pid < n_tiles))[:, None],
+        other=0.0,
+    )
+    for t in range(pid, n_tiles, nprog):
+        tn = t + nprog
+        ttn = tn // WORLD
+        rn = (ttn // n_ct) * BR + rb
+        cn = (ttn % n_ct) * BC + cb
+        gn = o * R + rn
+        vn = tl.load(
+            src_ptr + gn[:, None].to(tl.int64) * src_stride + cn[None, :],
+            mask=((gn < src_rows) & (tn < n_tiles))[:, None],
+            other=0.0,
+        )
+        dst = pb + (dst_base + rr)[:, None].to(tl.int64) * N + c[None, :]
+        dst = tl.max_contiguous(tl.multiple_of(dst, [1, 16]), [1, BC])
+        tl.store(dst, v, cache_modifier=".wt")
+        v = vn
+        rr = rn
+        c = cn
+
+
+@triton.jit
+def _push_rs_rows_fast(
+    src_ptr,
+    src_stride,
+    src_rows,
+    dst_a32,
+    dst_base,
+    R,
+    N,
+    n_tiles,
+    rank,
+    WORLD: tl.constexpr,
+    BR: tl.constexpr,
+    BC: tl.constexpr,
+):
+    """_push_rs_rows (same tiles, same bytes) for a grid that is a multiple of
+    WORLD, so each workgroup's tiles all go to one owner and its peer pointer
+    is loaded once. dst_a32[p] is peer p's buffer address / 32: the hints below
+    restore the 16-byte alignment an integer-to-pointer cast loses, so the
+    remote stores are 16 bytes a lane, write-through."""
+    pid = tl.program_id(0)
+    o = (rank + 1 + pid) % WORLD
+    pb = (tl.load(dst_a32 + o) * 32).to(tl.pointer_type(tl.bfloat16))
+    _push_loop(
+        src_ptr,
+        src_stride,
+        src_rows,
+        pb,
+        o,
+        dst_base,
+        R,
+        N,
+        n_tiles,
+        pid,
+        tl.num_programs(0),
+        WORLD,
+        BR,
+        BC,
+    )
+
+
+@triton.jit
+def _push_sum_rs_fast(
+    src_ptr,
+    src_stride,
+    src_rows,
+    dst_a32,
+    dst_base,
+    R,
+    N,
+    n_tiles,
+    rank,
+    ctas,
+    sum_buf,
+    sum_out,
+    Cr,
+    slot_stride,
+    n_sum_tiles,
+    n_sum_progs,
+    WORLD: tl.constexpr,
+    BR: tl.constexpr,
+    BC: tl.constexpr,
+    BN: tl.constexpr,
+):
+    """Programs [0, ctas) run _push_rs_rows_fast (this chunk's push); the rest
+    run _sum_slots over the previous chunk's slots (Cr rows at sum_buf, every
+    slot already complete), which no peer touches while this chunk is pushed,
+    so the local sum hides under the remote stores."""
+    pid = tl.program_id(0)
+    if pid < ctas:
+        o = (rank + 1 + pid) % WORLD
+        pb = (tl.load(dst_a32 + o) * 32).to(tl.pointer_type(tl.bfloat16))
+        _push_loop(
+            src_ptr,
+            src_stride,
+            src_rows,
+            pb,
+            o,
+            dst_base,
+            R,
+            N,
+            n_tiles,
+            pid,
+            ctas,
+            WORLD,
+            BR,
+            BC,
+        )
+    else:
+        n_cn = tl.cdiv(N, BN)
+        sr = tl.arange(0, BR)
+        sc = tl.arange(0, BN)
+        for u in range(pid - ctas, n_sum_tiles, n_sum_progs):
+            r2 = (u // n_cn) * BR + sr
+            c2 = (u % n_cn) * BN + sc
+            m = (r2[:, None] < Cr) & (c2[None, :] < N)
+            off = r2[:, None].to(tl.int64) * N + c2[None, :]
+            acc = tl.zeros([BR, BN], tl.float32)
+            for s in tl.static_range(WORLD):
+                acc += tl.load(sum_buf + s * slot_stride + off, mask=m, other=0.0).to(
+                    tl.float32
+                )
+            tl.store(sum_out + off, acc.to(tl.bfloat16), mask=m)
 
 
 @triton.jit
@@ -221,6 +384,14 @@ class _Buf:
         self.t = symm_mem.empty((numel,), device=dev, dtype=dtype)
         self.h = symm_mem.rendezvous(self.t, group_name)
         self.ptrs = torch.tensor(self.h.buffer_ptrs, device=dev, dtype=torch.int64)
+        # Peer buffer addresses in 32-byte units for _push_rs_rows_fast (None
+        # unless every one is 32-byte aligned, which its alignment hint needs).
+        bp = list(self.h.buffer_ptrs)
+        self.a32 = (
+            torch.tensor([x // 32 for x in bp], device=dev, dtype=torch.int64)
+            if all(x % 32 == 0 for x in bp)
+            else None
+        )
 
 
 class SPCollectives:
@@ -231,6 +402,9 @@ class SPCollectives:
         self.group_name, self.rank, self.world, self.dev = group_name, rank, world, dev
         self.max_rows, self.max_width = max_rows, max_width
         self.bufs = {}
+        # Per buffer name: the (R, k, N) of a completed rs_chunk sequence when
+        # it was the buffer's last user (see rs_chunk); any other use clears it.
+        self._last = {}
 
     def _buf(self, name, numel, dtype=torch.bfloat16):
         b = self.bufs.get(name)
@@ -252,6 +426,7 @@ class SPCollectives:
         rows = x.shape[0] if rows is None else rows
         R = rows // self.world
         assert rows % (self.world * BR) == 0 and x.stride(1) == 1 and x.shape[0] <= rows
+        self._last.pop(name, None)
         b = self._buf(name, rows * N)
         bc = _bc(N)
         self._barrier(b)
@@ -297,6 +472,7 @@ class SPCollectives:
         T, N = x.shape
         CW = N // self.world
         assert T % BR == 0 and x.stride(1) == 1 and CW <= 1024
+        self._last.pop(name, None)
         b = self._buf(name, T * N)
         self._barrier(b)
         _push_rs_cols[(ctas,)](
@@ -342,6 +518,7 @@ class SPCollectives:
         R, N = x_own.shape
         assert R % BR == 0 and x_own.stride(1) == 1
         T = R * self.world
+        self._last.pop(name, None)
         b = self._buf(name, T * N)
         full = b.t[: T * N].view(T, N)
         bc = _bc(N)
@@ -385,14 +562,114 @@ class SPCollectives:
     def rs_chunk(self, x, name, ctas, j, k, R, out):
         """x: chunk j's [<= C, N] partial in token order -> out[j Cr:(j+1) Cr]
         (own rows of the sum). Chunk 0 also waits until every peer is done with
-        the buffer's previous contents."""
+        the buffer's previous contents, unless they came from a same-shape
+        rs_chunk sequence. On the fast path chunk j's local sum
+        runs inside chunk j+1's push launch (the last chunk sums its own), so
+        `out` is complete only after the call for chunk k-1."""
         N = x.shape[1]
         Cr = R // k
         assert x.stride(1) == 1 and Cr % BR == 0
         b = self._buf(name, R * self.world * N)
         bc = _bc(N)
-        if j == 0:
+        key = (R, k, N)
+        if j == 0 and self._last.pop(name, None) != key:
+            # Skipped right after a complete rs_chunk sequence of the same key
+            # (R fixes the slot base): every peer summed its chunk-0 rows before
+            # that sequence's final barrier, and the chunk >= 1 rows it may
+            # still be summing are written only after the next barrier. Every
+            # rank runs the same host sequence, so all skip or none does.
+            # Needs k >= 2.
             self._barrier(b)
+        if b.a32 is not None and ctas % self.world == 0:
+            n_cs = triton.cdiv(N, 512)
+            t = 0
+            if j == k - 1 and j >= 1 and Cr >= _TAIL_MIN_CR:
+                t = (Cr // _TAIL_DIV) // BR * BR
+                t = t if BR <= t <= Cr - BR else 0
+            H = Cr - t
+            args = (
+                x,
+                x.stride(0),
+                x.shape[0],
+                b.a32,
+                self.rank * R + j * Cr,
+                Cr,
+                N,
+                (H // BR) * (N // bc) * self.world,
+                self.rank,
+            )
+            if j == 0:
+                _push_rs_rows_fast[(ctas,)](
+                    *args, WORLD=self.world, BR=BR, BC=bc, num_warps=4
+                )
+            else:
+                n_sum = (Cr // BR) * n_cs
+                S = min(_SUM_CTAS, n_sum)
+                _push_sum_rs_fast[(ctas + S,)](
+                    *args,
+                    ctas,
+                    b.t[(j - 1) * Cr * N :],
+                    out[(j - 1) * Cr : j * Cr],
+                    Cr,
+                    R * N,
+                    n_sum,
+                    S,
+                    WORLD=self.world,
+                    BR=BR,
+                    BC=bc,
+                    BN=512,
+                    num_warps=4,
+                )
+            self._barrier(b)
+            if t:
+                # Tail rows [H, Cr) of every owner: the source view starts H
+                # rows in, so owner o's row rr is x[o Cr + H + rr]. The peers'
+                # sums of rows [0, H) read rows this push does not write.
+                tx, tr = (x[H:], x.shape[0] - H) if x.shape[0] > H else (x, 0)
+                n_sum = (H // BR) * n_cs
+                S = min(_SUM_CTAS, n_sum)
+                _push_sum_rs_fast[(ctas + S,)](
+                    tx,
+                    x.stride(0),
+                    tr,
+                    b.a32,
+                    self.rank * R + j * Cr + H,
+                    Cr,
+                    N,
+                    (t // BR) * (N // bc) * self.world,
+                    self.rank,
+                    ctas,
+                    b.t[j * Cr * N :],
+                    out[j * Cr : j * Cr + H],
+                    H,
+                    R * N,
+                    n_sum,
+                    S,
+                    WORLD=self.world,
+                    BR=BR,
+                    BC=bc,
+                    BN=512,
+                    num_warps=4,
+                )
+                self._barrier(b)
+            if j == k - 1:
+                rows = t if t else Cr
+                _sum_slots[(rows // BR, n_cs)](
+                    b.t[(j * Cr + H) * N :] if t else b.t[j * Cr * N :],
+                    out[j * Cr + H : (j + 1) * Cr] if t else out[j * Cr : (j + 1) * Cr],
+                    out,
+                    rows,
+                    N,
+                    R * N,
+                    WORLD=self.world,
+                    BR=BR,
+                    BN=512,
+                    SUMSQ=False,
+                    num_warps=4,
+                )
+                if k >= 2:
+                    self._last[name] = key
+            return
         _push_rs_rows[(ctas,)](
             x,
             x.stride(0),
@@ -422,10 +699,13 @@ class SPCollectives:
             SUMSQ=False,
             num_warps=4,
         )
+        if j == k - 1 and k >= 2:
+            self._last[name] = key
 
     def ag_stage(self, x_own, name):
         """Own rows [R, N] into the local buffer for ag_pull (one barrier each side)."""
         R, N = x_own.shape
+        self._last.pop(name, None)
         b = self._buf(name, R * self.world * N)
         self._barrier(b)
         self._stage(x_own, b.t[self.rank * R * N : (self.rank + 1) * R * N].view(R, N))
@@ -436,6 +716,7 @@ class SPCollectives:
         [j Cr, (j+1) Cr) staged by ag_stage."""
         N = out.shape[1]
         Cr, C = R // k, R // k * self.world
+        self._last.pop(name, None)
         b = self._buf(name, R * self.world * N)
         bc = _bc(N)
         _pull_ag_rows[(ctas,)](
@@ -457,6 +738,7 @@ class SPCollectives:
 
     def allreduce_vec(self, v, name, out=None):
         T = v.numel()
+        self._last.pop(name, None)
         b = self._buf(name, T * self.world, torch.float32)
         self._barrier(b)
         _push_vec[(triton.cdiv(T, 1024),)](
