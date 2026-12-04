@@ -2098,6 +2098,16 @@ def test_modelopt_block_quant_loads_expert_blocks_with_aligned_tp_slices(
                 },
             },
         ),
+        (
+            ModelOptMixedPrecisionConfig,
+            {
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    "model.layers.0.mlp.experts.0.gate_proj": {"quant_algo": "FP8"},
+                    "model.layers.0.mlp.experts.0.down_proj": {"quant_algo": "FP8_WO"},
+                },
+            },
+        ),
     ],
 )
 def test_modelopt_fp8_wo_rejects_moe(config_cls, quantization):
@@ -2195,6 +2205,14 @@ def test_modelopt_fp8_wo_selects_the_marlin_weight_only_kernel(
     monkeypatch.setattr(m.envs, "VLLM_BATCH_INVARIANT", True)
     with pytest.raises(ValueError, match="VLLM_BATCH_INVARIANT"):
         m.select_linear_kernel(spec, MagicMock(), rt, weight_shape=(256, 512))
+    # An explicit --linear-backend leaves batch invariance to its kernel.
+    monkeypatch.setattr(
+        "vllm.model_executor.kernels.linear._get_linear_backend",
+        lambda quantization: "humming",
+    )
+    monkeypatch.setattr(m, "init_wfp8_a16_linear_kernel", lambda **kwargs: kwargs)
+    chosen = m.select_linear_kernel(spec, MagicMock(), rt, weight_shape=(256, 512))
+    assert chosen["force_kernel"] is None
     monkeypatch.setattr(m.envs, "VLLM_BATCH_INVARIANT", False)
 
     calls = []

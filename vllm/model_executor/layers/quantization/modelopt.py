@@ -215,8 +215,8 @@ def _pack_int8_pb_wo(weight: torch.Tensor) -> torch.Tensor:
 
 
 # FP8_WO is weight-only and has no MoE method.
-def _reject_fp8_wo_moe(algo: str | None, prefix: str) -> None:
-    if algo == "FP8_WO":
+def _reject_fp8_wo_moe(algos: set[str | None], prefix: str) -> None:
+    if "FP8_WO" in algos:
         raise NotImplementedError(
             f"ModelOpt FP8_WO supports linear layers only; {prefix} is a "
             "FusedMoE layer."
@@ -501,7 +501,7 @@ class ModelOptFp8Config(ModelOptQuantConfigBase):
         self, layer: torch.nn.Module, prefix: str
     ) -> "QuantizeMethodBase | None":
         if isinstance(layer, RoutedExperts) and not self.is_layer_excluded(prefix):
-            _reject_fp8_wo_moe(self.quant_method, prefix)
+            _reject_fp8_wo_moe({self.quant_method}, prefix)
         return super().get_quant_method(layer, prefix)
 
     def get_supported_act_dtypes(self) -> list[torch.dtype]:
@@ -2415,6 +2415,15 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             f"{sorted(entries, key=str)}."
         )
 
+    def _routed_expert_algos(self, prefix: str) -> set[str]:
+        """The quant_algo of every quantized_layers entry under a MoE layer."""
+        return {
+            str(info.get("quant_algo")).upper()
+            for candidate in self._quantized_layer_prefix_candidates(prefix)
+            for key, info in self.quantized_layers.items()
+            if key.startswith(candidate + ".")
+        }
+
     @staticmethod
     def _quantized_layer_prefix_candidates(prefix: str) -> tuple[str, ...]:
         candidates = [prefix]
@@ -2497,7 +2506,8 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             group_size = self._int8_pb_wo_experts_group_size(prefix, quant_algo)
             if group_size is not None:
                 return ModelOptInt8PbWoMoEMethod(group_size, layer.moe_config)
-            _reject_fp8_wo_moe(quant_algo, prefix)
+            # Any FP8_WO expert projection, not only the first resolved one.
+            _reject_fp8_wo_moe({quant_algo} | self._routed_expert_algos(prefix), prefix)
             if quant_algo in _BLOCK_FP8_MOE_ALGOS:
                 return Fp8MoEMethod(self.fp8_block_config, layer)
             if quant_algo == "FP8":
@@ -3148,9 +3158,13 @@ def select_linear_kernel(
         # W8A16 kernel. FP8 Marlin has no batch-invariant mode.
         from vllm.model_executor.kernels.linear import _get_linear_backend
 
-        if envs.VLLM_BATCH_INVARIANT:
-            raise ValueError("ModelOpt FP8_WO does not support VLLM_BATCH_INVARIANT")
         auto = _get_linear_backend(quantization="w8a16_fp8") == "auto"
+        if auto and envs.VLLM_BATCH_INVARIANT:
+            raise ValueError(
+                "ModelOpt FP8_WO uses FP8 Marlin, which does not support "
+                "VLLM_BATCH_INVARIANT; select a batch-invariant W8A16 kernel "
+                "with --linear-backend."
+            )
         return init_wfp8_a16_linear_kernel(
             weight_quant_key=w,
             # The FP8 kernel base class needs an activation key; Marlin does not
