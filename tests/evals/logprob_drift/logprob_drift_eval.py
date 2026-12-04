@@ -359,11 +359,12 @@ def check_noise_sample(
     )
     needed = noisy_gates * NOISY_BAR_FALSE_ALARM_ONE_IN
     if noise["num_runs"] < needed:
+        chance = min(1.0, noisy_gates / max(noise["num_runs"], 1))
         raise ValueError(
             f"the reference's {noise['num_runs']} passes differ from each other, "
             f"and {noisy_gates} gate(s) would take their bar from the worst of "
             "their drifts; a candidate identical to the reference would fail "
-            f"with chance up to {noisy_gates}/{noise['num_runs']}. Record with "
+            f"with chance up to {chance:.1%}. Record with "
             f"--num-runs {needed} or more, or give each such gate a looser "
             "tolerance than the measured noise: above it for the NLL change and "
             "KL estimate, below it for top-1 agreement"

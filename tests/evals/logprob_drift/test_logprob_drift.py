@@ -351,7 +351,7 @@ def _noise(identical: bool, num_runs: int, nll: float = 0.01, kl: float = 0.0) -
 def test_noisy_bar_needs_enough_runs():
     one_in = NOISY_BAR_FALSE_ALARM_ONE_IN
     check_noise_sample(_noise(identical=True, num_runs=2))
-    with pytest.raises(ValueError, match="up to 1/2"):
+    with pytest.raises(ValueError, match=r"up to 50\.0%\."):
         check_noise_sample(_noise(identical=False, num_runs=2))
     check_noise_sample(_noise(identical=False, num_runs=one_in))
     # A nonzero `kl` makes the KL gate noisy too, so two gates need 40 passes.
@@ -359,11 +359,16 @@ def test_noisy_bar_needs_enough_runs():
     with pytest.raises(ValueError, match=f"--num-runs {2 * one_in} "):
         check_noise_sample(two_gates)
     check_noise_sample(_noise(identical=False, num_runs=2 * one_in, kl=1e-6))
+    # Three noisy gates on 2 passes: the error reports the chance capped at 100%.
+    three_gates = _noise(identical=False, num_runs=2, kl=1e-6)
+    three_gates["min_top1_agreement"] = 0.99
+    with pytest.raises(ValueError, match=r"up to 100\.0%\."):
+        check_noise_sample(three_gates)
     # With a tolerance above the noise, the bar does not come from the sampled
     # maximum, so 2 passes are enough. A tolerance equal to the noise still
     # takes its bar from the noise, so 2 passes are refused.
     check_noise_sample(_noise(identical=False, num_runs=2), max_nll_rel_change=0.02)
-    with pytest.raises(ValueError, match="up to 1/2"):
+    with pytest.raises(ValueError, match=r"up to 50\.0%\."):
         check_noise_sample(_noise(identical=False, num_runs=2), max_nll_rel_change=0.01)
     nan_noise = _noise(False, one_in, nll=math.nan)
     with pytest.raises(ValueError, match="non-finite"):
