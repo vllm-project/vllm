@@ -137,9 +137,11 @@ steps:
   - tests/tools/test_kernel_symbol_map.py
   - tools/ci/kernel_symbol_map.py
   - tools/ci/rocm_kernel_symbol_map.py
+  - .buildkite/scripts/hardware_ci/check-rocm-kernel-recorder.sh
   commands:
   - pytest -v -s tests/tools/test_docker_build_metadata_args.py tests/tools/test_rocm_build.py tests/tools/test_amd_ci_fast_exit.py
   - pytest -v -s tests/tools/test_kernel_symbol_map.py
+  - bash .buildkite/scripts/hardware_ci/check-rocm-kernel-recorder.sh
 
 - label: ":amd: (MI300 DPX) Torch Stable ABI Audit" # TBD
   timeout_in_minutes: 10
@@ -2817,14 +2819,16 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/distributed/weight_transfer/
-  - tests/distributed/test_sharded_rdt_plan.py
+  - tests/distributed/test_sharded_rdt_engine.py
+  - vllm/model_executor/model_loader/reload/
+  - tests/model_executor/model_loader/test_load_plan.py
   - tests/distributed/test_sharded_rdt_producer.py
   - tests/distributed/test_sharded_rdt_trainer.py
   - vllm/platforms/rocm.py
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - uv pip install --system --no-deps 'ray==2.56.1'
-  - pytest -v -s tests/distributed/test_sharded_rdt_plan.py
+  - pytest -v -s tests/distributed/test_sharded_rdt_engine.py
   - pytest -v -s tests/distributed/test_sharded_rdt_producer.py
   - pytest -v -s tests/distributed/test_sharded_rdt_trainer.py
 
