@@ -38,6 +38,7 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 120
   source_file_dependencies:
+  - tests/kernels/test_hierarchical_lm_head.py
   - csrc/
   - tests/kernels/core
   - vllm/kernels/triton/
@@ -52,6 +53,7 @@ steps:
       --ignore=tests/kernels/core/test_minimax_reduce_rms.py
       tests/kernels/test_concat_mla_q.py
       tests/kernels/test_fused_qk_norm_rope_gate.py
+      tests/kernels/test_hierarchical_lm_head.py
   mirror:
     amd:
       label: ":amd: (MI300) Core Operation Kernels"
@@ -78,6 +80,7 @@ steps:
       - vllm/platforms/rocm.py
       - tests/kernels/test_fused_qk_norm_rope_gate.py
       - vllm/model_executor/layers/fused_qk_norm_rope.py
+      - tests/kernels/test_hierarchical_lm_head.py
       commands:
       - >-
         pytest -v -s
@@ -87,6 +90,7 @@ steps:
         tests/kernels/test_concat_mla_q.py
         tests/kernels/test_top_k_per_row.py
         tests/kernels/test_rocm_fp32_router_gemm.py
+        tests/kernels/test_hierarchical_lm_head.py
 
 - label: ":nvidia: (H100) MiniMax Reduce RMS Kernels"
   key: kernels-minimax-reduce-rms-test-2-gpus
@@ -1317,6 +1321,7 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - tests/kernels/moe/test_mori_moe.py
+      - tests/kernels/moe/test_mori_mxfp8_dispatch.py
       - tests/kernels/moe/utils.py
       - tests/kernels/moe/modular_kernel_tools/parallel_utils.py
       - tests/kernels/utils.py
@@ -1325,6 +1330,7 @@ steps:
       - vllm/utils/torch_utils.py
       - vllm/model_executor/layers/fused_moe/
       - vllm/model_executor/layers/quantization/
+      - vllm/models/deepseek_v41/quant_config.py
       - vllm/distributed/
       - vllm/config/
       - vllm/forward_context.py
@@ -1332,11 +1338,13 @@ steps:
       - vllm/platforms/
       - vllm/_aiter_ops.py
       - requirements/test/rocm.txt
-      # Same-node MoRI/AITER BF16 and per-token/channel FP8. TODO: the
+      # Same-node MoRI/AITER BF16 and per-token/channel FP8, plus the MXFP8
+      # dispatch selection for AITER's gfx950-only MXFP4 experts. TODO: the
       # DeepEP v2 FlashInfer backend matrix has no direct AMD implementation.
       commands:
       - amd-smi
       - VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1 VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=0 pytest -v -s tests/kernels/moe/test_mori_moe.py
+      - pytest -v -s tests/kernels/moe/test_mori_mxfp8_dispatch.py
 
 - label: ":amd: (MI355 DPX) Native Quantization Kernels"
   key: amd-native-quantization-kernels-mi355

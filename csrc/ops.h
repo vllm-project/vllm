@@ -257,14 +257,13 @@ void rotary_embedding_out(torch::stable::Tensor& positions,
                           int64_t head_size,
                           torch::stable::Tensor& cos_sin_cache, bool is_neox);
 
-void fused_qk_norm_rope(torch::stable::Tensor& qkv, int64_t num_heads_q,
-                        int64_t num_heads_k, int64_t num_heads_v,
-                        int64_t head_dim, double eps,
-                        torch::stable::Tensor& q_weight,
-                        torch::stable::Tensor& k_weight,
-                        torch::stable::Tensor& cos_sin_cache, bool is_neox,
-                        torch::stable::Tensor& position_ids,
-                        int64_t forced_token_heads_per_warp);
+void fused_qk_norm_rope(
+    torch::stable::Tensor& qkv, int64_t num_heads_q, int64_t num_heads_k,
+    int64_t num_heads_v, int64_t head_dim, double eps,
+    torch::stable::Tensor& q_weight, torch::stable::Tensor& k_weight,
+    std::optional<torch::stable::Tensor> const& cos_sin_cache, bool is_neox,
+    std::optional<torch::stable::Tensor> const& position_ids,
+    int64_t forced_token_heads_per_warp);
 
 void fused_deepseek_v4_kv_rope_insert(
     torch::stable::Tensor const& kv, torch::stable::Tensor& k_cache,
@@ -797,8 +796,6 @@ void concat_and_cache_mla_grouped(
     std::optional<torch::stable::Tensor> kv_scales,
     const std::string& kv_cache_dtype);
 
-#ifndef USE_ROCM
-// HiSparse kernels use raw PTX in zero_row_warp; CUDA-only.
 void hisparse_resolve_residency(
     torch::stable::Tensor const& host_cache, torch::stable::Tensor& hot_cache,
     torch::stable::Tensor const& hot_block_table,
@@ -840,8 +837,6 @@ void hisparse_gather_compact(torch::stable::Tensor const& host_cache,
                              torch::stable::Tensor const& miss_global_indices,
                              torch::stable::Tensor const& miss_hot_indices,
                              torch::stable::Tensor const& miss_counts);
-
-#endif  // !USE_ROCM
 
 // NOTE: k_pe and kv_c order is flipped compared to concat_and_cache_mla
 void concat_and_cache_mla_rope_fused(
