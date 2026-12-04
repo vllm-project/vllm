@@ -64,7 +64,6 @@ def sync() -> None:
     engine.send_weights()
     llm.wake_up(tags=["kv_cache"])
     llm.reset_prefix_cache()
-    llm.reset_encoder_cache()
 
 
 cold_start = generate()

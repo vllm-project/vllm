@@ -42,10 +42,9 @@ for step in range(num_steps):
     engine.send_weights()
     llm.wake_up(tags=["kv_cache"])
     llm.reset_prefix_cache()
-    llm.reset_encoder_cache()  # multimodal models
     outputs = llm.generate(prompts, sampling_params)
 ```
 
-As with every backend, caches computed with the old weights are reset by the caller: `reset_prefix_cache`, plus `reset_encoder_cache` for a multimodal model.
+As with every backend, caches computed with the old weights are reset by the caller (e.g. `reset_prefix_cache`).
 
 A layerwise reload (when direct reload does not apply, e.g. online quantization) may hold a yielded tensor until its layer is complete. A custom `WeightSource` must not reuse a tensor's buffer before `finish_weight_update`; `ModuleSource` never does.
