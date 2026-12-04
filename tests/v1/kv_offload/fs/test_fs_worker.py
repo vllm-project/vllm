@@ -50,7 +50,7 @@ class RecordingFSWorker(FSOffloadingWorker):
         return [_DoneCompletion() for _ in file_ops]
 
 
-def test_store_preserves_layers_with_different_page_sizes(tmp_path, monkeypatch):
+def test_store_preserves_layers_with_different_page_sizes(monkeypatch):
     import torch
 
     monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
@@ -59,17 +59,8 @@ def test_store_preserves_layers_with_different_page_sizes(tmp_path, monkeypatch)
     ptrs.sizes[2:] = 4096
     worker.submit_store(1, ptrs, FSLoadStoreSpec(_keys(1)))
 
-    # Replay the worker's writes against a real file. Each page has its own
-    # pattern so that a later page overwriting any previous one is observable.
     [(_, ops)] = worker.recorded
-    file_path = tmp_path / "chunk.bin"
-    with file_path.open("wb") as out:
-        for index, op in enumerate(ops, start=1):
-            out.seek(op.file_offset)
-            out.write(bytes([index]) * op.size_bytes)
-    assert file_path.read_bytes() == b"".join(
-        bytes([index]) * size for index, size in enumerate(ptrs.sizes, start=1)
-    )
+    assert [op.file_offset for op in ops] == [0, 8192, 16384, 20480]
 
 
 def _make_device_ptrs(

@@ -3,7 +3,6 @@
 
 import hashlib
 import json
-from typing import Literal
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     canonical_format_id,
@@ -48,7 +47,6 @@ class FileMapper:
         if parallel_agnostic:
             tp_size = pp_size = pcp_size = dcp_size = 1
             rank = 0
-        self._group_suffixes: dict[int, str] = {}
         self.rank: int = rank
         self.fields: dict = {
             "model_name": model_name,
@@ -82,7 +80,6 @@ class FileMapper:
         offloading_spec: OffloadingSpec,
         blocks_per_file: int = 1,
         parallel_agnostic: bool = False,
-        fs_layout: Literal["direct", "cpu"] | None = None,
     ) -> "FileMapper":
         """Build a FileMapper from an OffloadingSpec."""
         config = offloading_spec.config
@@ -98,7 +95,7 @@ class FileMapper:
         if config.canonical_layout:
             assert config.kv_cache_layout is not None
             canonical_format = canonical_format_id(config.kv_cache_layout)
-        mapper = cls(
+        return cls(
             root_dir=root_dir,
             model_name=config.model.name,
             tokens_per_hash=config.cache.tokens_per_hash,
@@ -118,32 +115,14 @@ class FileMapper:
             canonical_format=canonical_format,
         )
 
-        # Canonical files already have a separate namespace, and direct FS cannot
-        # write them. Their existing CPU tier files remain valid across topologies.
-        if fs_layout is not None and canonical_format is None:
-            for group in config.groups:
-                if group.mixed_page_layout:
-                    # The CPU tier writes a padded row; direct FS writes raw regions.
-                    layout = (
-                        fs_layout,
-                        config.kv_cache_layout,
-                        group.mixed_page_layout,
-                    )
-                    digest = hashlib.sha256(json.dumps(layout).encode()).hexdigest()
-                    mapper._group_suffixes[group.group_id] = (
-                        f"_{digest[:_BASE_PATH_HASH_LEN]}"
-                    )
-        return mapper
-
     def get_file_name(self, key: OffloadKey) -> str:
         """Map an OffloadKey to <base>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash>.bin."""
         hash_hex = get_offload_block_hash(key).hex()
         group_idx = get_offload_group_idx(key)
-        suffix = self._group_suffixes.get(group_idx, "")
         subfolder1, subfolder2 = hash_hex[:3], hash_hex[3:5]
         return (
             f"{self.base_path}_r{self.rank}"
-            f"/{subfolder1}/{subfolder2}_g{group_idx}{suffix}/{hash_hex}.bin"
+            f"/{subfolder1}/{subfolder2}_g{group_idx}/{hash_hex}.bin"
         )
 
     def get_run_config(self) -> dict:
