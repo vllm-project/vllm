@@ -265,6 +265,7 @@ async fn connect_engine_core(
         model_name: metrics_model_name,
         client_index: 0,
         engine_stats_enabled: !engine_core.disable_log_stats,
+        assign_kv_event_addresses: config.grpc_listener_mode.is_some(),
     })
     .await
     .context("failed to connect to engine core")?;
@@ -419,6 +420,12 @@ async fn serve(
         .context("failed to bind listener for OpenAI server")?;
     let bind_address = listener.local_addr_display()?;
 
+    // Run HTTP and gRPC concurrently under a child token of the caller's shutdown
+    // token. Caller cancellation propagates into both protocols; if either
+    // protocol exits first, we cancel this child token so its sibling also
+    // begins a graceful drain.
+    let server_shutdown = shutdown.child_token();
+
     // Optionally bind the gRPC Inference server on a separate port. Bind
     // synchronously here so bind errors (port in use, permission denied, ...)
     // surface before serving rather than being deferred until shutdown.
@@ -436,22 +443,25 @@ async fn serve(
             .context("invalid gRPC TLS configuration")?;
         let message_limit = state.api_server_options.request_body_limit_bytes.unwrap_or(usize::MAX);
         let (health_reporter, health_service) = health_reporter();
-        // Control drives the engine-core client directly, so it is only served
-        // over an `EngineCoreLlm`.
-        let control_service = state.has_engine_core_client().then(|| {
+        // Control and KvEvents drive the engine-core client directly, so they
+        // are only served over an `EngineCoreLlm`.
+        let has_engine_core = state.has_engine_core_client();
+        let control_service = has_engine_core.then(|| {
             grpc::ControlGrpcService::new(
                 grpc::ControlServiceImpl::new(state.clone())
                     .with_engine_shutdown(manages_engine.then(|| shutdown.clone())),
             )
             .max_decoding_message_size(message_limit)
         });
+        let kv_events_service = has_engine_core.then(|| {
+            grpc::KvEventsGrpcService::new(grpc::KvEventsServiceImpl::new(
+                state.clone(),
+                server_shutdown.clone(),
+            ))
+        });
         let engine_health = grpc::EngineHealth::subscribe(state.llm());
-        let health_monitor = grpc::HealthMonitor::register(
-            health_reporter,
-            engine_health,
-            control_service.is_some(),
-        )
-        .await;
+        let health_monitor =
+            grpc::HealthMonitor::register(health_reporter, engine_health, has_engine_core).await;
         let inference_service =
             grpc::InferenceGrpcService::new(grpc::InferenceServiceImpl::new(state.clone()))
                 .max_decoding_message_size(message_limit);
@@ -465,6 +475,7 @@ async fn serve(
             .add_service(health_service)
             .add_optional_service(control_service)
             .add_service(inference_service)
+            .add_optional_service(kv_events_service)
             .add_service(render_service);
         Some((addr, grpc_listener, svc, grpc_tls, health_monitor))
     } else {
@@ -478,11 +489,6 @@ async fn serve(
     };
     let model = model.as_str();
 
-    // Run HTTP and gRPC concurrently under a child token of the caller's shutdown
-    // token. Caller cancellation propagates into both protocols; if either
-    // protocol exits first, we cancel this child token so its sibling also
-    // begins a graceful drain.
-    let server_shutdown = shutdown.child_token();
     let force_shutdown = CancellationToken::new();
     let shutdown_deadline = Arc::new(OnceLock::new());
     let health_fut = monitor_llm_health(

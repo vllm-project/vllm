@@ -2,9 +2,12 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use vllm_tokenizer::{DecodedText, DynTokenizer};
+use xgrammar_structural_tag::Model;
+use xgrammar_structural_tag::format::Format;
 
 use super::qwen_coder::{Qwen3CoderToolParser, QwenCoderConfig};
-use super::{Result, StructuralTagBuilder, Tool, ToolParser, ToolParserOutput};
+use super::{Result, Tool, ToolParser, ToolParserOutput};
+use crate::output_grammar::{self, OutputGrammarContext};
 
 const MIMO_CONFIG: QwenCoderConfig = QwenCoderConfig {
     parser_name: "MiMo",
@@ -13,6 +16,8 @@ const MIMO_CONFIG: QwenCoderConfig = QwenCoderConfig {
     next_tool_call_framing: "",
     tool_call_end: "</tool_call>",
     trim_parameter_newlines: false,
+    // MiMo's template emits compact tags without the newlines Qwen3-Coder uses.
+    structural_tag_builder: Some(&Model::Mimo),
 };
 
 /// MiMo V2 uses Qwen Coder's XML grammar with unframed content and parameter values.
@@ -27,9 +32,11 @@ impl ToolParser for MiMoToolParser {
         }))
     }
 
-    fn structural_tag_builder(&self) -> Option<&dyn StructuralTagBuilder> {
-        // MiMo's template emits compact tags without the newlines Qwen3-Coder uses.
-        Some(xgrammar_structural_tag::Model::Mimo.builder())
+    fn build_call_format(
+        &self,
+        ctx: &OutputGrammarContext<'_>,
+    ) -> output_grammar::Result<Option<Format>> {
+        self.inner.build_call_format(ctx)
     }
 
     fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
@@ -97,30 +104,35 @@ mod tests {
     }
 
     #[test]
-    fn structural_tag_uses_compact_mimo_tags() {
-        use xgrammar_structural_tag::builders::StructuralTagOptions;
-        use xgrammar_structural_tag::{
-            FunctionDefinition, FunctionToolParam, ToolChoice, ToolParam, build_structural_tag,
-        };
+    fn grammar_uses_compact_mimo_tags() {
+        use xgrammar_structural_tag::ToolChoice;
 
-        let parser = MiMoToolParser::create(&[], test_tokenizer()).unwrap();
-        let builder = parser.structural_tag_builder().expect("MiMo exposes a builder");
-        let tools = [ToolParam::Function(FunctionToolParam::new(
-            FunctionDefinition::new("get_weather"),
-        ))];
-        let tag = build_structural_tag(
-            builder,
-            &tools,
-            ToolChoice::required(),
-            StructuralTagOptions::default().with_reasoning(false),
-        )
-        .unwrap();
-        let value = serde_json::to_value(tag).unwrap();
-        assert_eq!(value["format"]["triggers"], json!(["<tool_call>"]));
+        use crate::output_grammar::ToolStrictLevel;
+
+        let tools = [Tool {
+            name: "get_weather".into(),
+            description: None,
+            strict: None,
+            defer_loading: None,
+            parameters: json!({"type": "object", "properties": {}}),
+        }];
+        let format = MiMoToolParser::create(&tools, test_tokenizer())
+            .unwrap()
+            .build_call_format(&OutputGrammarContext {
+                tools: &tools,
+                tool_choice: &ToolChoice::required(),
+                tool_strict_level: ToolStrictLevel::Auto,
+                parallel_tool_calls: true,
+                answer: None,
+            })
+            .unwrap()
+            .unwrap();
+        let value = serde_json::to_value(format).unwrap();
+        assert_eq!(value["triggers"], json!(["<tool_call>"]));
         assert_eq!(
-            value["format"]["tags"][0]["begin"],
+            value["tags"][0]["begin"],
             "<tool_call><function=get_weather>"
         );
-        assert_eq!(value["format"]["tags"][0]["end"], "</function></tool_call>");
+        assert_eq!(value["tags"][0]["end"], "</function></tool_call>");
     }
 }
