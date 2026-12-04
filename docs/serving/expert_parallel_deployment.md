@@ -116,6 +116,25 @@ vllm serve deepseek-ai/DeepSeek-V3-0324 \
     --enable-expert-parallel         # Enable expert parallelism
 ```
 
+### Fused EP for Ergo on ROCm
+
+To opt in to fused dispatch, expert computation, and combine for
+`Amazon-FMR/Ergo` MXFP4, use a ROCm build with the Ergo fused EP kernel in
+`amd-kernels`. The supported layout is eight gfx950 GPUs on one node with
+TP=1, DP=8, EP=8, and linear expert placement.
+
+```bash
+VLLM_ROCM_USE_AITER=1 VLLM_ROCM_ERGO_FUSED_EP=1 \
+  vllm serve Amazon-FMR/Ergo \
+  --tensor-parallel-size 1 --data-parallel-size 8 --enable-expert-parallel \
+  --moe-backend aiter --all2all-backend allgather_reducescatter \
+  --attention-backend ROCM_AITER_UNIFIED_ATTN --max-model-len 65536
+```
+
+All ranks use the all-gather/reduce-scatter path whenever any rank has more
+than 1,024 token rows in a step. Fused EP is off by default and requires
+fixed EP membership. Leave EPLB, microbatching, and fault tolerance disabled.
+
 ### MoRI EP (ROCm)
 
 `--all2all-backend mori` moves MoE tokens with MoRI. It runs MoRI EPv2 (`mori.ops.dispatch_combine_v2`, which reads and writes peer GPU memory directly through a MoRI CCO symmetric-memory window) where EPv2 is supported, and MoRI EPv1 otherwise.
