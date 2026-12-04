@@ -1026,6 +1026,45 @@ def test_mid_block_resume_running_past_block_end_does_not_cache_it(case):
     assert num_hit == {"local": 96, "local_junction": 128, "external": 0}[case]
 
 
+@pytest.mark.parametrize("retention_interval", [None, 0])
+@pytest.mark.parametrize("num_prefill_checkpoint_blocks", [0, 1])
+def test_mid_block_run_past_does_not_publish_full_block_via_partial_tail(
+    retention_interval, num_prefill_checkpoint_blocks
+):
+    """When a chunk starts mid-block and crosses the block boundary without an
+    internal checkpoint, `_cache_partial_tail_block` must not publish the
+    resumed block under the full-block hash that `cache_full_blocks` skipped."""
+    block_size = 64
+    manager = make_full_mamba_manager(
+        dcp_world_size=1,
+        hash_block_size=block_size,
+        full_block_size=block_size,
+        mamba_block_size=block_size,
+        num_blocks=64,
+        num_prefill_checkpoint_blocks=num_prefill_checkpoint_blocks,
+    )
+    manager.coordinator.retention_interval = retention_interval
+    tokens = list(range(100, 100 + 2 * block_size - 1))
+    producer = make_request("producer", tokens, block_size, sha256)
+
+    assert manager.allocate_slots(producer, 10) is not None
+    producer.num_computed_tokens = 10
+    manager.new_step_starts()
+
+    # Crosses block 0 without updating it from state@10 to state@64.
+    assert manager.allocate_slots(producer, len(tokens) - 10) is not None
+    resumed_block = manager.get_blocks("producer").blocks[1][0]
+    assert resumed_block.block_hash is None
+    assert manager.block_pool.get_cached_block(producer.block_hashes[0], [1]) is None
+    assert drain_boundary_state_offloads(manager).get("producer", []) == []
+
+    manager.free(producer)
+    manager.new_step_starts()
+    probe = make_request("probe", tokens[: block_size + 6], block_size, sha256)
+    _, num_hit, _ = manager.get_computed_blocks(probe)
+    assert num_hit == 0
+
+
 def test_external_mamba_hit_same_block_uses_running_cow_on_continue():
     """An external mid-block hit must become a running request even when its
     first continuation does not need another Mamba block."""

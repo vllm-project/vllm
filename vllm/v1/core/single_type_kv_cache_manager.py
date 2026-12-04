@@ -2760,7 +2760,11 @@ class MambaManager(SingleTypeKVCacheManager):
             if partial_hash is not None:
                 self._record_tip(request.request_id, checkpoint_block)
             return partial_hash
-        if num_tokens <= 0 or num_tokens % hash_block_size != 0:
+        if (
+            num_tokens <= 0
+            or num_tokens % hash_block_size != 0
+            or num_tokens % self.block_size == 0
+        ):
             return None
         latest_prompt_hash_boundary = get_reusable_prefix_length(
             request.num_prompt_tokens,
@@ -2779,7 +2783,7 @@ class MambaManager(SingleTypeKVCacheManager):
         ):
             return None
 
-        block_idx = cdiv(num_tokens, self.block_size) - 1
+        block_idx = num_tokens // self.block_size
         blocks = self.req_to_blocks[request.request_id]
         if block_idx >= len(blocks):
             return None
@@ -2800,7 +2804,6 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         if partial_hash is not None:
             self._record_tip(request.request_id, source_block)
-        if partial_hash is not None and num_tokens % self.block_size:
             self._partial_hit_reqs[request.request_id] = (block_idx, source_block)
             self.num_cached_block[request.request_id] = block_idx
             # Producer of this partial tail: the boundary state currently lives
