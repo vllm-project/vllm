@@ -435,10 +435,6 @@ def test_qsa_selection_uses_portable_topk_on_rocm(
 
 
 @requires_qsa_kernels
-@pytest.mark.skipif(
-    not hasattr(torch.ops._rocm_C, "qsa_index_scores_rdna3"),
-    reason="Requires the gfx1100 QSA index kernel",
-)
 @pytest.mark.parametrize(
     ("num_rows", "num_requests", "interleave"),
     [
@@ -454,11 +450,13 @@ def test_qsa_index_scores_hip_matches_triton(
     num_requests: int,
     interleave: bool,
 ) -> None:
-    """The gfx1100 WMMA scorer keeps the Triton kernel's logits contract."""
-    from vllm.platforms.rocm import on_gfx1100
+    """The gfx1100 WMMA and gfx942 MFMA scorers keep the Triton logits contract."""
+    from vllm.platforms.rocm import on_gfx942, on_gfx1100
 
-    if not on_gfx1100():
-        pytest.skip("gfx1100 only")
+    if not (
+        on_gfx1100() and hasattr(torch.ops._rocm_C, "qsa_index_scores_rdna3")
+    ) and not (on_gfx942() and qsa_ops._CDNA_SCORES_SRC.exists()):
+        pytest.skip("Requires the gfx1100 or gfx942 QSA index kernel")
     torch.manual_seed(3)
     page_size = 400 if num_rows == 128 else 1600
     compress_ratio, pages = 4, 4
@@ -486,9 +484,9 @@ def test_qsa_index_scores_hip_matches_triton(
     ).contiguous()
     args = (q, k_cache, page_table, token_to_req, query_positions, sequence_lengths)
 
-    assert qsa_ops._use_hip_scores(*args)
+    assert qsa_ops._hip_scores_op(*args) is not None
     logits, visible = qsa_ops.qsa_mqa_paged(*args, compress_ratio)
-    monkeypatch.setattr(qsa_ops, "_use_hip_scores", lambda *a: False)
+    monkeypatch.setattr(qsa_ops, "_hip_scores_op", lambda *a: None)
     ref_logits, ref_visible = qsa_ops.qsa_mqa_paged(*args, compress_ratio)
 
     assert torch.equal(visible, ref_visible)
@@ -509,6 +507,9 @@ def test_qsa_index_scores_hip_matches_triton(
         pytest.param(32, 6, 1, 1024, id="tp4_split8"),
         pytest.param(257, 6, 1, 1024, id="tp4_split4"),
         pytest.param(513, 6, 1, 1024, id="tp4_split1"),
+        # gfx942 pair kernel (fp16): an odd row count, and a pair that
+        # straddles the two requests.
+        pytest.param(301, 16, 2, 1024, id="tp1_pairs"),
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -587,6 +588,7 @@ def test_qsa_sparse_paged_attention_matches_reference(
         logical_indices,
         block_table,
         token_to_req,
+        compress_ratio=indexer_compress_ratio,
     )
     expected = _qsa_sparse_paged_attention_reference(
         q,

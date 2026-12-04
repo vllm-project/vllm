@@ -432,6 +432,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             attn_metadata.block_table,
             token_to_req,
             output[:num_tokens],
+            compress_ratio=layer.indexer.compress_ratio,
         )
         if (
             envs.VLLM_QSA_DENSE_PREFILL
