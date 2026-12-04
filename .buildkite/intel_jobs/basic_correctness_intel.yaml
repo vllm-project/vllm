@@ -28,7 +28,6 @@ steps:
       'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
       pytest -v -s
       tests/basic_correctness/memory
-      --deselect="tests/basic_correctness/memory/cumem/test_cumem.py::test_basic_cumem"
       --deselect="tests/basic_correctness/memory/sleep_mode/test_sleep_mode.py::test_deep_sleep[vllm/mamba2-codestral-v0.1-tiny-random]"'
 
 - label: ":intel: (BMG) CPU Offload"
