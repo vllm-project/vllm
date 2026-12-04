@@ -23,5 +23,4 @@ steps:
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'cd tests &&
-      pytest -v -s model_executor/model_loader/test_sharded_state_loader.py -m "not slow_test"'
+      'pytest -v -s tests/model_executor/model_loader/test_sharded_state_loader.py -m "not slow_test"'
