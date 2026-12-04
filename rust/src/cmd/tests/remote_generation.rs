@@ -11,6 +11,9 @@ use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 use vllm_engine_core_client::EngineId;
 use vllm_engine_core_client::protocol::encode_msgpack;
+use vllm_engine_core_client::protocol::logprobs::{
+    Logprobs, MaybeWireLogprobs, PositionLogprobs, TokenLogprob,
+};
 use vllm_engine_core_client::protocol::output::{
     EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs, StopReason,
 };
@@ -55,6 +58,23 @@ async fn wait_for_server(child: &mut Child, socket: &Path) -> Result<Client> {
     .context("server did not become healthy")?
 }
 
+/// Logprobs of `token_ids`, each ranked 3rd behind token 99.
+fn logprobs(token_ids: &[u32]) -> MaybeWireLogprobs {
+    let entry = |token_id, logprob, rank| TokenLogprob {
+        token_id,
+        logprob,
+        rank,
+    };
+    MaybeWireLogprobs::Direct(Logprobs {
+        positions: token_ids
+            .iter()
+            .map(|&id| PositionLogprobs {
+                entries: vec![entry(id, -1.5, 3), entry(99, -0.25, 1)],
+            })
+            .collect(),
+    })
+}
+
 #[tokio::test]
 async fn remote_completion_uses_worker_default_for_frontend_alias() -> Result<()> {
     let completion = remote_completion(
@@ -66,6 +86,24 @@ async fn remote_completion_uses_worker_default_for_frontend_alias() -> Result<()
     .await?;
     assert_eq!(completion["choices"][0]["token_ids"], json!([17, 31, 42]));
     assert_eq!(completion["choices"][0]["finish_reason"], "length");
+    assert_eq!(
+        completion["choices"][0]["logprobs"]["top_logprobs"],
+        json!([
+            {"token_id:17": -1.5, "token_id:99": -0.25},
+            {"token_id:31": -1.5, "token_id:99": -0.25},
+            {"token_id:42": -1.5, "token_id:99": -0.25},
+        ])
+    );
+    assert_eq!(
+        completion["choices"][0]["prompt_logprobs"],
+        json!([
+            null,
+            {
+                "43": {"logprob": -1.5, "rank": 3, "decoded_token": ""},
+                "99": {"logprob": -0.25, "rank": 1, "decoded_token": ""},
+            },
+        ])
+    );
     Ok(())
 }
 
@@ -141,19 +179,30 @@ async fn remote_completion(
                     sampling.repetition_detection.map(|params| json!(params)),
                     expected_detection
                 );
+                assert_eq!(sampling.logprobs, Some(1));
+                assert_eq!(sampling.prompt_logprobs, Some(1));
                 let outputs: EngineCoreOutputs = RequestBatchOutputs {
                     outputs: [
-                        (first_chunk, None, None),
-                        (last_chunk, Some(finish_reason), stop_reason),
+                        (first_chunk, None, None, Some(logprobs(&[43]))),
+                        (last_chunk, Some(finish_reason), stop_reason, None),
                     ]
                     .into_iter()
                     .map(
-                        |(new_token_ids, finish_reason, stop_reason)| EngineCoreOutput {
-                            request_id: request.request_id.clone(),
+                        |(
                             new_token_ids,
                             finish_reason,
                             stop_reason,
-                            ..Default::default()
+                            new_prompt_logprobs_tensors,
+                        )| {
+                            EngineCoreOutput {
+                                request_id: request.request_id.clone(),
+                                new_logprobs: Some(logprobs(&new_token_ids)),
+                                new_prompt_logprobs_tensors,
+                                new_token_ids,
+                                finish_reason,
+                                stop_reason,
+                                ..Default::default()
+                            }
                         },
                     )
                     .collect(),
@@ -185,7 +234,10 @@ async fn remote_completion(
         "seed": 9_007_199_254_740_993_i64,
         "presence_penalty": 0,
         "frequency_penalty": 0,
-        "return_token_ids": true
+        "logprobs": 1,
+        "prompt_logprobs": 1,
+        "return_token_ids": true,
+        "return_tokens_as_token_ids": true
     });
     if let Some(detection) = repetition_detection {
         body["repetition_detection"] = detection;
