@@ -10,6 +10,7 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from tests.kernels.moe.utils import make_dummy_moe_config, make_test_quant_config
+from tests.utils import large_gpu_mark
 from vllm import _custom_ops as ops
 from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import (
@@ -1007,7 +1008,7 @@ def test_cutlass_moe_8_bit_EP(
 
 
 LARGE_MNK_FACTORS = [
-    (1, 8192, 5120, 31),
+    pytest.param(1, 8192, 5120, 31, marks=large_gpu_mark(min_gb=40)),
     (32768, 1024, 1024, 16),
     (65536, 512, 1024, 16),
 ]
@@ -1050,7 +1051,9 @@ def test_cutlass_moe_8_bit_EP_large(
     )
 
 
-@pytest.mark.parametrize("m,n,k,topk", [(1, 8192, 5120, 31)])
+@pytest.mark.parametrize(
+    "m,n,k,topk", [pytest.param(1, 8192, 5120, 31, marks=large_gpu_mark(min_gb=40))]
+)
 @pytest.mark.parametrize("e", [128])
 @pytest.mark.parametrize("per_act_token", [False])
 @pytest.mark.parametrize("per_out_channel", [True])
