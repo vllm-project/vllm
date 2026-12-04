@@ -7,20 +7,23 @@ import pytest
 import torch
 from torch import nn
 
-from vllm.model_executor.layers import sp_hooks
+from vllm.model_executor.layers import sp_hooks, sp_model_hooks
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.sp_hooks import (
     FusedSPHook,
     PlainSPHook,
     SPProjectionHook,
 )
+from vllm.model_executor.layers.sp_model_hooks import (
+    PPSPModelHook,
+    SPModelHook,
+    StandardSPModelHook,
+)
 from vllm.models.common.ops import model_sp_adapter
 from vllm.models.common.ops.model_sp_adapter import (
     MODEL_SP_ADAPTERS,
     ModelSPAdapter,
-    PPSPTemplate,
     SPRuntime,
-    StandardSPTemplate,
     TemplateSPAdapter,
     register_model_sp_adapter,
 )
@@ -359,18 +362,22 @@ def _full_inputs_embeds() -> torch.Tensor:
 
 def _mock_sp_collectives(monkeypatch):
     # Half of a 4-token sequence on this rank, doubled back by the gather.
-    monkeypatch.setattr(model_sp_adapter, "sp_shard", lambda x: x[:2])
-    monkeypatch.setattr(model_sp_adapter, "sp_all_gather", lambda x: torch.cat((x, x)))
+    monkeypatch.setattr(sp_model_hooks, "sp_shard", lambda x: x[:2])
+    monkeypatch.setattr(sp_model_hooks, "sp_all_gather", lambda x: torch.cat((x, x)))
 
 
 def _expected_restored(sharded: torch.Tensor) -> torch.Tensor:
     return torch.cat((sharded, sharded))
 
 
-def test_standard_template_shards_and_restores_model_io(dist_init, monkeypatch):
+def _register_model_hook(model: nn.Module, hook: SPModelHook) -> None:
+    SPRuntime(lambda: 4).register_model(model, pre_hook=hook.pre, post_hook=hook.post)
+
+
+def test_standard_model_hook_shards_and_restores_model_io(dist_init, monkeypatch):
     _mock_sp_collectives(monkeypatch)
     model = _EmbedModel()
-    StandardSPTemplate().apply(model, SPRuntime(lambda: 4))
+    _register_model_hook(model, StandardSPModelHook())
 
     full = _full_inputs_embeds()
     output = model(torch.arange(4), torch.arange(4))
@@ -381,10 +388,10 @@ def test_standard_template_shards_and_restores_model_io(dist_init, monkeypatch):
     torch.testing.assert_close(output, _expected_restored(full[:2] + 1))
 
 
-def test_standard_template_restores_aux_hidden_states(dist_init, monkeypatch):
+def test_standard_model_hook_restores_aux_hidden_states(dist_init, monkeypatch):
     _mock_sp_collectives(monkeypatch)
     model = _EmbedModel(with_aux=True)
-    StandardSPTemplate().apply(model, SPRuntime(lambda: 4))
+    _register_model_hook(model, StandardSPModelHook())
 
     full = _full_inputs_embeds()
     hidden_states, aux_hidden_states = model(torch.arange(4), torch.arange(4))
@@ -396,13 +403,13 @@ def test_standard_template_restores_aux_hidden_states(dist_init, monkeypatch):
     torch.testing.assert_close(aux_hidden_states[0], _expected_restored(full[:2] * 3))
 
 
-def test_pp_template_reads_inputs_from_intermediate_tensors(dist_init, monkeypatch):
+def test_pp_model_hook_reads_inputs_from_intermediate_tensors(dist_init, monkeypatch):
     _mock_sp_collectives(monkeypatch)
-    adapter = PPSPTemplate()
-    adapter.is_first_rank = lambda: False
-    adapter.is_last_rank = lambda: True
+    hook = PPSPModelHook()
+    hook.is_first_rank = lambda: False
+    hook.is_last_rank = lambda: True
     model = _EmbedModel()
-    adapter.apply(model, SPRuntime(lambda: 4))
+    _register_model_hook(model, hook)
 
     full = _full_inputs_embeds()
     output = model(
@@ -418,13 +425,13 @@ def test_pp_template_reads_inputs_from_intermediate_tensors(dist_init, monkeypat
     torch.testing.assert_close(output, _expected_restored(full[:2] + 1))
 
 
-def test_pp_template_wraps_intermediate_output_for_next_stage(dist_init, monkeypatch):
+def test_pp_model_hook_wraps_intermediate_output_for_next_stage(dist_init, monkeypatch):
     _mock_sp_collectives(monkeypatch)
-    adapter = PPSPTemplate()
-    adapter.is_first_rank = lambda: True
-    adapter.is_last_rank = lambda: False
+    hook = PPSPModelHook()
+    hook.is_first_rank = lambda: True
+    hook.is_last_rank = lambda: False
     model = _EmbedModel()
-    adapter.apply(model, SPRuntime(lambda: 4))
+    _register_model_hook(model, hook)
 
     full = _full_inputs_embeds()
     output = model(torch.arange(4), torch.arange(4))
@@ -435,3 +442,43 @@ def test_pp_template_wraps_intermediate_output_for_next_stage(dist_init, monkeyp
     torch.testing.assert_close(
         output["hidden_states"], _expected_restored(full[:2] + 1)
     )
+
+
+def test_template_adapter_registers_default_model_hook(dist_init, monkeypatch):
+    _mock_sp_collectives(monkeypatch)
+
+    class Adapter(TemplateSPAdapter):
+        projection_names = ()
+        attention_names = ()
+
+    model = _EmbedModel()
+    Adapter().apply(model, SPRuntime(lambda: 4))
+
+    full = _full_inputs_embeds()
+    output = model(torch.arange(4), torch.arange(4))
+
+    torch.testing.assert_close(model.seen_inputs_embeds, full[:2])
+    torch.testing.assert_close(output, _expected_restored(full[:2] + 1))
+
+
+def test_template_adapter_reselects_model_hook(dist_init, monkeypatch):
+    def unexpected_collective(x):
+        raise AssertionError("model_hook=None must not run SP collectives")
+
+    monkeypatch.setattr(sp_model_hooks, "sp_shard", unexpected_collective)
+    monkeypatch.setattr(sp_model_hooks, "sp_all_gather", unexpected_collective)
+
+    class Adapter(TemplateSPAdapter):
+        model_hook = None
+        projection_names = ()
+        attention_names = ()
+
+    model = _EmbedModel()
+    Adapter().apply(model, SPRuntime(lambda: 4))
+
+    full = _full_inputs_embeds()
+    output = model(torch.arange(4), torch.arange(4))
+
+    # No model hook: the model embeds and runs on full tokens itself.
+    torch.testing.assert_close(model.seen_inputs_embeds, full)
+    torch.testing.assert_close(output, full + 1)
