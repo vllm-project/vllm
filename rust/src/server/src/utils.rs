@@ -20,11 +20,43 @@ use serde_json::Value;
 use thiserror_ext::AsReport;
 use tracing::trace;
 use uuid::Uuid;
+use vllm_chat::{ChatContent, ChatContentPart};
 
 use crate::error::{ApiError, bail_invalid_request};
 
 mod npy;
 pub(crate) use npy::npy_base64;
+
+/// Drop the `x-anthropic-billing-header` line Claude Code puts at the start of
+/// system text, and return whether any text remains.
+///
+/// Its `cch` value changes on every request, so a prompt that keeps it misses
+/// the prefix cache from the header on.
+pub(crate) fn strip_billing_header_line(text: &mut String) -> bool {
+    if text.starts_with("x-anthropic-billing-header:") {
+        if let Some(header_line_end) = text.find('\n') {
+            text.replace_range(..=header_line_end, "");
+        } else {
+            text.clear();
+        }
+    }
+    !text.is_empty()
+}
+
+/// Drop the billing header line from each text part of a system message, and
+/// the parts left empty. Gateways that translate Anthropic requests to OpenAI
+/// routes keep the header that `/v1/messages` strips.
+pub(crate) fn strip_system_billing_headers(content: &mut ChatContent) {
+    match content {
+        ChatContent::Text(text) => {
+            strip_billing_header_line(text);
+        }
+        ChatContent::Parts(parts) => parts.retain_mut(|part| match part {
+            ChatContentPart::Text { text } => strip_billing_header_line(text),
+            _ => true,
+        }),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ResolvedRequestContext {
