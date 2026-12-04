@@ -2,11 +2,18 @@
 
 vLLM is widely used as the high-throughput rollout and teacher-scoring engine for post-training workflows including RLHF, GRPO, Online DPO, and on-policy distillation.
 
+## Required: `VLLM_SERVER_DEV_MODE=1` for the HTTP Server
+
+`vllm serve` registers its RL control endpoints only when `VLLM_SERVER_DEV_MODE=1` is set. These include `/pause`, `/resume`, `/init_weight_transfer_engine`, `/start_weight_update`, `/update_weights`, `/finish_weight_update`, `/sleep`, `/wake_up`, and `/reset_prefix_cache`. Without it, these endpoints do not exist and return 404. RL training against a vLLM HTTP server therefore requires `VLLM_SERVER_DEV_MODE=1`. Using the `LLM` class in-process does not go through these endpoints and does not need it.
+
+These endpoints have no authentication, and `--api-key` does not protect them. Keep the server reachable only from the trainer and other trusted hosts on a private network. See [Minimize Exposed Endpoints](../usage/security.md#1-minimize-exposed-endpoints).
+
 ## Quick Routing Guide (Task → Doc)
 
 | What you want to do | Document | Key Flags / APIs |
 | --- | --- | --- |
 | Synchronize updated trainer weights into a running vLLM engine (IPC, NCCL, M2N, Sharded RDT, ModelExpress) | [Weight Updates](weight_updates/README.md) | `--weight-transfer-config`, `VLLM_RELOAD_MODE` |
+| Sync weights over HTTP without installing or importing vLLM in the trainer process | [Trainer Without Importing vLLM (HTTP-Only)](weight_updates/README.md#trainer-without-importing-vllm-http-only) | `VLLM_SERVER_DEV_MODE=1`, `/init_weight_transfer_engine`, `/update_weights` |
 | Understand in-place weight reload vs. layerwise reload & online quantization (QeRL) | [Direct Weight Reload](weight_updates/direct_reload.md) / [Layerwise (Re)loading](weight_updates/layerwise.md) | `VLLM_RELOAD_MODE=auto\|direct\|layerwise` |
 | Verify that a weight update landed identically on every rank | [Weight Checker](weight_updates/weight_checker.md) | SHA-256 parameter digest check |
 | Export rollout artifacts to the trainer (MoE routing, sampling masks, teacher top-K logprobs) | [Rollout Artifacts](rollout_artifacts/README.md) | `--enable-return-routed-experts`, `prompt_logprob_token_ids` |

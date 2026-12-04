@@ -5,7 +5,7 @@ import gc
 import json
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -339,7 +339,7 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
     warnings = []
 
     def profile_cudagraph_memory():
-        calls.append(1)
+        calls.append("profile_cudagraph_memory")
         return estimate
 
     worker = SimpleNamespace(
@@ -358,7 +358,7 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
         model_config=SimpleNamespace(multimodal_config=None),
         parallel_config=SimpleNamespace(),
         model_runner=SimpleNamespace(
-            profile_run=lambda **kwargs: None,
+            profile_run=lambda **kwargs: calls.append("profile_run"),
             model_memory_usage=0,
             profile_cudagraph_memory=profile_cudagraph_memory,
         ),
@@ -367,6 +367,7 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
         ),
         requested_memory=72 * GiB_bytes,
         _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
+        _reserve_dbo_workspaces=lambda: calls.append("reserve_dbo_workspaces"),
     )
     profile_result = SimpleNamespace(
         after_profile=SimpleNamespace(free_memory=60 * GiB_bytes),
@@ -390,7 +391,10 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
 
     available = gpu_worker.Worker.determine_available_memory(worker)
 
-    assert calls == ([1] if estimate_enabled else [])
+    expected_calls = ["profile_run", "reserve_dbo_workspaces"]
+    if estimate_enabled:
+        expected_calls.append("profile_cudagraph_memory")
+    assert calls == expected_calls
     expected = 52 * GiB_bytes - (estimate if estimate_enabled else 0)
     assert available == expected
     disabled_warnings = [
@@ -1110,6 +1114,34 @@ def test_discarding_the_kv_cache_releases_an_extensible_one(
     assert log == ["release", "pool", "pool"]
 
 
+def test_shutdown_frees_a_model_whose_loader_references_it():
+    """A loader such as ModelExpress keeps a reference to the model it loaded.
+    Shutdown must drop the model-to-loader binding, or that model and its
+    memory outlive an engine that ran in-process."""
+    import weakref
+
+    from torch import nn
+
+    from vllm.model_executor.model_loader.base_loader import bind_model_loader
+    from vllm.v1.worker.gpu_worker import Worker
+
+    model = nn.Module()
+    bind_model_loader(model, SimpleNamespace(model=model))
+    worker = object.__new__(Worker)
+    worker.profiler = None
+    worker.elastic_ep_executor = SimpleNamespace(shutdown=lambda: None)
+    worker.model_runner = SimpleNamespace(
+        model=model, eplb_state=None, shutdown=lambda: None
+    )
+
+    worker.shutdown()
+    model_ref = weakref.ref(model)
+    del model, worker
+    gc.collect()
+
+    assert model_ref() is None
+
+
 @create_new_process_for_each_test("spawn")
 def test_startup_heap_frozen_before_weight_loading(monkeypatch):
     """Ensure objects alive before startup are frozen by the time weights
@@ -1127,3 +1159,30 @@ def test_startup_heap_frozen_before_weight_loading(monkeypatch):
     monkeypatch.setattr(DefaultModelLoader, "load_weights", spy_load_weights)
     LLM("facebook/opt-125m", enforce_eager=True)
     assert frozen_at_load > frozen_before
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["passes", "fails"])
+def test_probe_forward_leaves_serving_state(fails):
+    """The engine keeps serving after a probe, so the probe leaves the KV
+    connector enabled and the iteration records to the engine's own dummy
+    batches."""
+    connector = SimpleNamespace(disabled=False)
+    connector.set_disabled = lambda disabled: setattr(connector, "disabled", disabled)
+
+    def dummy_run(*args, **kwargs):
+        connector.set_disabled(True)
+        if fails:
+            raise RuntimeError("injected")
+        connector.set_disabled(False)
+
+    worker = object.__new__(gpu_worker.Worker)
+    worker.model_runner = SimpleNamespace(
+        decode_query_len=1, kv_connector=connector, _dummy_run=dummy_run
+    )
+    worker.iteration_timer = Mock()
+
+    error = worker.probe_forward()
+
+    assert (error is not None and "injected" in error) == fails
+    assert not connector.disabled
+    assert not worker.iteration_timer.method_calls
