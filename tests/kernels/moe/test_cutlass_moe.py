@@ -197,9 +197,10 @@ def test_cutlass_moe_permutation_maps_padding_to_zero():
 )
 @pytest.mark.parametrize("extra_rows", [0, 1])
 def test_cutlass_moe_swap_ab_threshold_matches_kernel(extra_rows: int):
-    """run_cutlass_moe_fp8() picks swap_ab in Python; it must agree with the
-    swap-AB layout that get_cutlass_moe_mm_data() writes, or the grouped GEMM
-    reads transposed problem sizes."""
+    """run_cutlass_moe_fp8() lays out problem sizes using the Python
+    threshold, while cutlass_moe_mm() picks the swapped kernel from the C++
+    one; if they differ, the kernel reads transposed sizes.
+    get_cutlass_moe_mm_data() uses the C++ threshold, so it exposes it here."""
     num_experts, n, k = 4, 128, 256
     num_routes = _swap_ab_threshold() + extra_rows
     topk_ids = (
