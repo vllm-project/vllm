@@ -2,11 +2,11 @@ group: Attention
 depends_on: 
   - image-build
 steps:
-- label: ":nvidia: (H100) V1 Attention"
+- label: ":nvidia: (H200 MIG 35GB) V1 Attention"
   key: v1-attention-h100-mi300
   automatic_shard: true
   timeout_in_minutes: 85
-  device: h100
+  device: h200_35gb
   source_file_dependencies:
     - vllm/config/attention.py
     - vllm/model_executor/layers/dash_attention.py

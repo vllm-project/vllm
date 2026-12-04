@@ -2,4 +2,3 @@
 # Tests different environment variable combinations
 gpt-oss-20b-baseline.yaml
 gpt-oss-20b-flashinfer-mxfp4-bf16-cutlass.yaml
-gpt-oss-20b-marlin.yaml

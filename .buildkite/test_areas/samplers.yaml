@@ -46,10 +46,10 @@ steps:
       commands:
       - pytest -v -s tests/samplers -k "not test_beam_search_passes_multimodal_data"
 
-# Qwen2-Audio-7B needs >18 GiB VRAM, and FlashInfer 0.7+ top-k masking needs
-# >16 SMs (H200 MIG 35GB only exposes 16 SMs).
-- label: ":nvidia: (H100) Samplers Multimodal Beam Search"
-  device: h100
+# FlashInfer 0.7+ top-k masking needs >16 SMs (excludes 16-SM H200 MIG);
+# Qwen2-Audio-7B with max_model_len=2048 fits on L4 (58 SMs, 24 GiB).
+- label: ":nvidia: (L4) Samplers Multimodal Beam Search"
+  device: l4
   num_devices: 1
   key: samplers-multimodal-beam-search
   automatic_shard: true

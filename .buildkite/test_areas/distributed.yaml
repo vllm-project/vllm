@@ -448,13 +448,13 @@ steps:
       - pytest -v -s tests/distributed/test_symm_mem_allreduce.py
       - pytest -v -s tests/distributed/test_multiproc_executor.py::test_multiproc_executor_multi_node
 
-# Copy-engine PP transport and symmetric-memory allreduce require NVLink GPUs
-# and skip on L4.
+# Copy-engine PP transport and symmetric-memory comm/EPLB require NVLink GPUs
+# (max 4 GPUs) and skip on L4.
 - label: ":nvidia: (H100) [Nightly] Distributed NVLink Comm"
   key: distributed-nvlink-comm-4xh100
   automatic_shard: true
   optional: true
-  timeout_in_minutes: 20
+  timeout_in_minutes: 25
   working_dir: "/vllm-workspace/"
   device: h100
   num_devices: 4
@@ -463,14 +463,17 @@ steps:
   - "!vllm/distributed/kv_transfer/"
   - tests/distributed/test_pp_transport.py
   - tests/distributed/test_symm_mem_allreduce.py
+  - tests/distributed/test_eplb_execute.py
   commands:
   - export NCCL_CUMEM_HOST_ENABLE=0
   - pytest -v -s tests/distributed/test_pp_transport.py
   - pytest -v -s tests/distributed/test_symm_mem_allreduce.py
+  # The L4 EPLB Execution job has no NVLink, so it skips symm_mem (uses 2 & 4 GPUs).
+  - pytest -v -s tests/distributed/test_eplb_execute.py -k symm_mem
 
 - label: ":nvidia: (H100) [Nightly] Distributed DP + EP"
   key: distributed-tests-8xh100
-  automatic_shard: true
+  automatic_shard: false
   timeout_in_minutes: 20
   optional: true
   device: h100
@@ -484,16 +487,12 @@ steps:
   - vllm/v1/engine/llm_engine.py
   - vllm/v1/executor/uniproc_executor.py
   - vllm/v1/worker/gpu_worker.py
-  - tests/distributed/test_mnnvl_alltoall.py
-  - tests/distributed/test_eplb_execute.py
 
   commands:
   # https://github.com/NVIDIA/nccl/issues/1838
   - export NCCL_CUMEM_HOST_ENABLE=0
   # test with torchrun tp=2 and dp=4 with ep
   - torchrun --nproc-per-node=8 examples/features/torchrun/torchrun_dp_example_offline.py --tp-size=2 --pp-size=1 --dp-size=4 --enable-ep
-  # The L4 EPLB Execution job has no NVLink, so it skips symm_mem.
-  - pytest -v -s tests/distributed/test_eplb_execute.py -k symm_mem
   mirror:
     amd:
       automatic_shard: true
@@ -673,11 +672,7 @@ steps:
     - pytest -v -s tests/distributed/test_context_parallel.py
     - pytest -v -s tests/distributed/test_dcp_direct_a2a_lse_reduce.py -k direct_a2a_matches_reference
     - pytest -v -s tests/v1/attention/test_shardq.py
-    - pytest -v -s tests/distributed/test_dcp_a2a.py -k v_up_proj
     - pytest -v -s tests/v1/distributed/test_dbo.py
-    - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest -v -s tests/distributed/test_weight_transfer.py
-    - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest -v -s tests/distributed/test_weight_transfer_m2n.py
-    - pytest -v -s tests/distributed/test_packed_tensor.py
   mirror:
     amd:
       automatic_shard: true
@@ -739,6 +734,32 @@ steps:
       - pytest -v -s tests/distributed/test_muse_spark_token_shard.py
       - pytest -v -s tests/distributed/test_muse_spark_decode_moe.py
       - pytest -v -s tests/models/test_muse_spark_rocm_ulysses_sp.py -m 'distributed(num_gpus=2)'
+
+# Plain NCCL 2-GPU tests requiring no SM90/NVLink run on 2x L4 instead of 2x H100.
+- label: ":nvidia: (L4) [Nightly] Distributed Features"
+  key: distributed-tests-2xl4
+  automatic_shard: true
+  timeout_in_minutes: 30
+  device: l4
+  optional: true
+  working_dir: "/vllm-workspace/"
+  num_devices: 2
+  commands:
+    - export NCCL_CUMEM_HOST_ENABLE=0
+    - pytest -v -s tests/distributed/test_dcp_a2a.py -k v_up_proj
+    - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest -v -s tests/distributed/test_weight_transfer.py
+    - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest -v -s tests/distributed/test_weight_transfer_m2n.py
+
+# test_packed_tensor.py only uses cuda:0 / same-GPU IPC (<64 MiB).
+- label: ":nvidia: (H200 MIG 18GB) [Nightly] Packed Tensor"
+  key: distributed-packed-tensor-h200-18gb
+  automatic_shard: true
+  timeout_in_minutes: 15
+  device: h200_18gb
+  optional: true
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/distributed/test_packed_tensor.py
 
 - label: ":nvidia: (B200) [Nightly] Distributed"
   key: distributed-tests-2xb200

@@ -613,11 +613,11 @@ steps:
       - vllm/model_executor/kernels/linear/
       - vllm/platforms/rocm.py
 
-- label: ":nvidia: (H100) [Nightly] Spec Decode AL XPress"
+- label: ":nvidia: (H200 MIG 35GB) [Nightly] Spec Decode AL XPress"
   key: spec-decode-xpress-nightly
   automatic_shard: true
-  timeout_in_minutes: 30
-  device: h100
+  timeout_in_minutes: 45
+  device: h200_35gb
   optional: true
   source_file_dependencies:
     - vllm/v1/spec_decode/

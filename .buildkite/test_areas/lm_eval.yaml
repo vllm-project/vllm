@@ -137,6 +137,22 @@ steps:
       - export VLLM_USE_DEEP_GEMM=0
       - pytest -s -v test_lm_eval_correctness.py --config-list-file=configs/models-large-rocm-tp4.txt --tp-size=4
 
+# 30B FP8 Hopper models fit on 1x H100 (80GB) instead of reserving 4x H100.
+- label: ":nvidia: (H100) [Nightly] LM Eval Medium Models"
+  key: lm-eval-medium-models-1xh100
+  automatic_shard: true
+  device: h100
+  optional: true
+  num_devices: 1
+  timeout_in_minutes: 45
+  working_dir: "/vllm-workspace/.buildkite/lm-eval-harness"
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  commands:
+    - export VLLM_USE_DEEP_GEMM=0  # We found Triton is faster than DeepGEMM for H100
+    - pytest -s -v test_lm_eval_correctness.py --config-list-file=configs/models-medium-hopper.txt --tp-size=1
+
 - label: ":nvidia: (B200) [Nightly] LM Eval Small Models"
   key: lm-eval-small-models-1xb200
   automatic_shard: true
@@ -309,20 +325,19 @@ steps:
       commands:
       - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-pcp-rocm.txt
 
-- label: ":nvidia: (H100) LM Eval Watermark Feature Combination"
+- label: ":nvidia: (L4) LM Eval Watermark Feature Combination"
   key: lm-eval-dspark-watermark-2xh100
   automatic_shard: true
-  device: h100
+  device: l4
   num_devices: 2
-  # Local TP2 runs took 84–379 seconds, including startup.
-  timeout_in_minutes: 15
+  # Qwen3-4B-FP8 + DSpark uses ~4-6 GiB/GPU at TP=2 and requires no SM90/NVLink.
+  timeout_in_minutes: 30
   source_file_dependencies:
   - .buildkite/test_areas/lm_eval.yaml
   - tests/evals/gsm8k/
   - tests/watermarking/test_compatibility.py
   - tests/watermarking/test_engine_compatibility.py
   - tests/watermarking/test_parallel_compatibility.py
-  - tests/watermarking/test_watermarking_e2e.py
   - vllm/config/speculative.py
   - vllm/config/vllm.py
   - vllm/config/watermarking.py
@@ -336,12 +351,12 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
   - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-watermark-dspark-tp2.txt
+  # test_watermarking_e2e.py already runs in lm-eval-watermarking on h200_35gb.
   - >-
     pytest -s -v
     tests/watermarking/test_compatibility.py
     tests/watermarking/test_engine_compatibility.py
     tests/watermarking/test_parallel_compatibility.py
-    tests/watermarking/test_watermarking_e2e.py
   mirror:
     amd:
       automatic_shard: true
@@ -896,6 +911,18 @@ steps:
       commands:
       - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/moe-refactor/config-rocm.txt
 
+# SM89-compatible marlin/triton FP8 MoE configs (~16 GiB/GPU at TP=2) run on 2x L4.
+- label: ":nvidia: (L4) [Nightly] MoE Refactor Integration TEMPORARY"
+  key: moe-refactor-integration-test-l4-temporary
+  automatic_shard: true
+  device: l4
+  optional: true
+  num_devices: 2
+  timeout_in_minutes: 90
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/moe-refactor/config-l4.txt
+
 - label: ":nvidia: (B200) [Nightly] MoE Refactor Integration TEMPORARY"
   key: moe-refactor-integration-test-b200-temporary
   automatic_shard: true
@@ -1033,6 +1060,23 @@ steps:
   commands:
   - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/humming/config-h100.txt
 
+- label: ":nvidia: (H200 MIG 35GB) [Nightly] LM Eval Humming Default TEMPORARY"
+  key: lm-eval-humming-h200-35gb-default
+  automatic_shard: true
+  optional: true
+  timeout_in_minutes: 70
+  device: h200_35gb
+  num_devices: 1
+  source_file_dependencies:
+  - vllm/model_executor/layers/quantization/humming.py
+  - vllm/model_executor/layers/quantization/utils/humming/
+  - vllm/model_executor/layers/fused_moe/experts/fused_humming_moe.py
+  - vllm/model_executor/layers/fused_moe/oracle/
+  - vllm/model_executor/kernels/linear/
+  working_dir: "/vllm-workspace/"
+  commands:
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/humming/config-h200-35gb.txt
+
 - label: ":nvidia: (H100) [Nightly] LM Eval Humming Activation FP8/INT8 TEMPORARY"
   key: lm-eval-humming-h100-act
   automatic_shard: true
@@ -1048,8 +1092,24 @@ steps:
   - vllm/model_executor/kernels/linear/
   working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/humming/config-act-fp8.txt
-  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/humming/config-act-int8.txt
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/humming/config-act-h100.txt
+
+- label: ":nvidia: (H200 MIG 35GB) [Nightly] LM Eval Humming Activation FP8/INT8 TEMPORARY"
+  key: lm-eval-humming-h200-35gb-act
+  automatic_shard: true
+  optional: true
+  timeout_in_minutes: 90
+  device: h200_35gb
+  num_devices: 1
+  source_file_dependencies:
+  - vllm/model_executor/layers/quantization/humming.py
+  - vllm/model_executor/layers/quantization/utils/humming/
+  - vllm/model_executor/layers/fused_moe/experts/fused_humming_moe.py
+  - vllm/model_executor/layers/fused_moe/oracle/
+  - vllm/model_executor/kernels/linear/
+  working_dir: "/vllm-workspace/"
+  commands:
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/humming/config-act-h200-35gb.txt
 
 - label: ":nvidia: (H100) [Nightly] LM Eval Humming DeepEP TEMPORARY"
   key: lm-eval-humming-h100-deepep
@@ -1340,6 +1400,21 @@ steps:
       - vllm/platforms/rocm.py
       commands:
       - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-gfx942.txt
+
+- label: ":nvidia: (L4) [Nightly] GPQA Eval (GPT-OSS Marlin)"
+  key: gpqa-eval-gpt-oss-2xl4
+  automatic_shard: true
+  timeout_in_minutes: 60
+  device: l4
+  optional: true
+  num_devices: 2
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  - tests/evals/gpt_oss/
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-l4.txt
 
 - label: ":nvidia: (B200) [Nightly] GPQA Eval (GPT-OSS)"
   key: gpqa-eval-gpt-oss-2xb200
