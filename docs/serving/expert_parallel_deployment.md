@@ -512,9 +512,10 @@ than `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS`. Set
 `--cpu-distributed-timeout-seconds` explicitly; the gloo default is 1800 s.
 With a non-elastic group, the `torch_nccl` EPLB communicator uses a torch NCCL
 process group; the NCCL watchdog aborts the process on a failed collective, so
-it cannot be used with fault tolerance. Use `nixl` instead. `pynccl` uses a raw
-NCCL communicator and is not subject to that watchdog. Elastic EP rejects
-`torch_gloo` and promotes `torch_nccl` to `pynccl`.
+it cannot be used with fault tolerance. Use `nixl` or, with a non-elastic group,
+`torch_gloo` instead. `pynccl` uses a raw NCCL communicator and is not subject
+to that watchdog. Elastic EP rejects `torch_gloo` and promotes `torch_nccl` to
+`pynccl`.
 
 ### Coordinating recovery
 
