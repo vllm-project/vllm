@@ -500,10 +500,12 @@ def test_release_and_recommit_lifts_and_restores_torch_memory_cap(monkeypatch):
         free=lambda: None,
     )
     kv_cache.num_committed_blocks = 4
-    kv_cache.commit = lambda n: (
-        committed.append(n),
-        setattr(kv_cache, "num_committed_blocks", n),
-    )
+
+    def _commit_and_record(n: int) -> None:
+        committed.append(n)
+        kv_cache.num_committed_blocks = n
+
+    monkeypatch.setattr(kv_cache, "commit", _commit_and_record)
     kv_cache.set_torch_memory_limit(25 << 30)
 
     # First release lifts the cap; a second release before recommit is
@@ -532,10 +534,14 @@ def test_release_and_recommit_without_cap_is_noop(monkeypatch):
     """When no allocator cap was set, release_physical and recommit do not
     call set_per_process_memory_fraction."""
     fractions: list[float] = []
+
+    def _record_fraction(fraction: float, device: object) -> None:
+        fractions.append(fraction)
+
     monkeypatch.setattr(
         torch.cuda,
         "set_per_process_memory_fraction",
-        lambda fraction, device: fractions.append(fraction),
+        _record_fraction,
     )
 
     kv_cache = object.__new__(ExtensibleKVCache)
@@ -545,7 +551,11 @@ def test_release_and_recommit_without_cap_is_noop(monkeypatch):
     )
     kv_cache.num_committed_blocks = 2
     kv_cache.torch_memory_limit = None
-    kv_cache.commit = lambda n: setattr(kv_cache, "num_committed_blocks", n)
+
+    def _commit_only(n: int) -> None:
+        kv_cache.num_committed_blocks = n
+
+    monkeypatch.setattr(kv_cache, "commit", _commit_only)
 
     kv_cache.release_physical()
     kv_cache.recommit()
@@ -750,7 +760,7 @@ def test_release_and_recommit_allows_colocated_allocation_on_gpu(vmm):
         cap_bytes = 64 << 20  # 64 MiB
         over_cap_bytes = 256 << 20  # 256 MiB
         kv_cache.set_torch_memory_limit(cap_bytes)
-        torch.cuda.empty_cache()
+        torch.accelerator.empty_cache()
 
         with pytest.raises(torch.OutOfMemoryError):
             torch.empty(over_cap_bytes, dtype=torch.uint8, device=device)
@@ -758,7 +768,7 @@ def test_release_and_recommit_allows_colocated_allocation_on_gpu(vmm):
         kv_cache.release_physical()
         buf = torch.empty(over_cap_bytes, dtype=torch.uint8, device=device)
         del buf
-        torch.cuda.empty_cache()
+        torch.accelerator.empty_cache()
 
         kv_cache.recommit()
         with pytest.raises(torch.OutOfMemoryError):
