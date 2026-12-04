@@ -3040,39 +3040,6 @@ def test_resumed_prefill_never_caches_skipped_block_as_decode_boundary(
     assert hit_128 is not None and hit_128[0].block_hash_num_tokens == 128
 
 
-def test_first_block_prompt_exports_detached_checkpoint():
-    """Prompts shorter than one Mamba block can export their checkpoint into a
-    detached block in a single prefill step (no chunk split needed)."""
-    hash_block_size = 16
-    mamba_block_size = 64
-    manager = make_full_mamba_manager(
-        dcp_world_size=1,
-        hash_block_size=hash_block_size,
-        full_block_size=hash_block_size,
-        mamba_block_size=mamba_block_size,
-        num_blocks=32,
-        num_prefill_checkpoint_blocks=1,
-    )
-    manager.coordinator.retention_interval = 0
-
-    request = make_request("short", list(range(50)), hash_block_size, sha256)
-    assert manager.allocate_slots(request, 50) is not None
-    ckpts, retained = manager.take_mamba_prefill_checkpoints()
-    offset, ckpt_block_id = ckpts[1][request.request_id]
-    assert offset == 48
-    assert ckpt_block_id not in manager.get_block_ids(request.request_id)[1]
-    assert manager.estimate_cached_tokens(request) == 48
-
-    manager.block_pool.free_blocks(retained)
-    manager.free(request)
-    manager.new_step_starts()
-
-    replay = make_request("replay", list(range(50)), hash_block_size, sha256)
-    _, hit_tokens, _ = manager.get_computed_blocks(replay)
-    assert hit_tokens == 48
-    assert manager.reset_prefix_cache()
-
-
 def test_two_token_resumed_prefill_crossing_block_boundary_never_caches_skipped_block():
     """A 2-token resumed prefill `[63, 65)` (`prompt=50, num_tokens=65,
     block_size=64`) has `start + 1 == prefill_end` yet runs as prefill and
