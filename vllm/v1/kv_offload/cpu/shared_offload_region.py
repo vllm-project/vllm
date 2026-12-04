@@ -513,6 +513,7 @@ class SharedOffloadRegion:
         Each worker_chunk cell is cpu_page_size bytes and holds all canonical
         tensors for that worker and chunk concatenated:
             [ tensor0_data | tensor1_data | ... | tensor{L-1}_data ]
+        Direct FS files (fs/worker.py) use the same cell layout.
 
         Consecutive rows are separated by row_stride = cpu_page_size * M.
 

@@ -69,8 +69,8 @@ class FSOffloadingSpec(OffloadingSpec):
         self.enable_kv_events = get_bool_option(
             self.extra_config, "enable_kv_events", False
         )
-        # Same naming as the FS secondary tier, so either can read the other's
-        # files.
+        # Same naming as the FS secondary tier, so direct FS can read its files
+        # (with one rank, or KV replicated across ranks).
         self.file_mapper = FileMapper.from_offloading_spec(
             root_dir=root_dir,
             offloading_spec=self,
