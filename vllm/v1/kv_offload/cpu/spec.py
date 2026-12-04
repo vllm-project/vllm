@@ -57,13 +57,10 @@ def _all_workers_barrier() -> None:
     group.barrier()
 
 
-# Tiering worker startup uses the same cross-rank mmap coordination.
-_shared_region_barrier = _all_workers_barrier
-
-
 class CPUOffloadingSpec(OffloadingSpec):
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     SHARED_REGION_PER_RANK = True
+    _shared_region_barrier = staticmethod(_all_workers_barrier)
 
     @classmethod
     def build_metric_definitions(
@@ -337,7 +334,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                         allocation_name="CPU KV offload regions in /dev/shm",
                     )
                 finally:
-                    _shared_region_barrier()
+                    self._shared_region_barrier()
 
             mmap_region = SharedOffloadRegion(
                 engine_id=engine_id,
@@ -345,7 +342,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                 rank=0,
                 kv_bytes_per_chunk=row_bytes,
                 cpu_page_size=self.cpu_page_size_per_worker,
-                barrier=_shared_region_barrier if self.replicated_layout else None,
+                barrier=self._shared_region_barrier if self.replicated_layout else None,
                 num_segments=REGION_SEGMENTS,
                 private=not self.replicated_layout,
                 unlink_owner=prefault_shard is None or prefault_shard[0] == 0,

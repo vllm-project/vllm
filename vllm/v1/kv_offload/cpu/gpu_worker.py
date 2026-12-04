@@ -1008,6 +1008,7 @@ class CPUOffloadingWorker(OffloadingWorker):
                 handler_failed = True
 
         if self._mmap_region is not None:
+            self._mmap_region.unlink_if_creator()
             if handler_failed:
                 try:
                     torch.accelerator.synchronize()
@@ -1017,6 +1018,5 @@ class CPUOffloadingWorker(OffloadingWorker):
                         "proceeding with cleanup anyway",
                         exc_info=True,
                     )
-            self._mmap_region.unlink_if_creator()
             self._mmap_region.cleanup()
             self._mmap_region = None

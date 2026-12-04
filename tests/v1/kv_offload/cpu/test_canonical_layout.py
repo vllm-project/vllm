@@ -246,9 +246,9 @@ def test_cross_topology_roundtrip(writer_tp: int, reader_tp: int):
             engine_id=engine_id,
             num_chunks=num_blocks,
             rank=rank,
+            unlink_owner=len(regions) == writer_tp + reader_tp - 1,
             kv_bytes_per_chunk=row_stride,
             cpu_page_size=row_stride // world_size,
-            unlink_owner=len(regions) == writer_tp + reader_tp - 1,
         )
         regions.append(region)
         # The Triton load path dereferences CPU pointers on the GPU, which is

@@ -2341,7 +2341,7 @@ def test_tiering_spec_segments_region_and_skips_scheduler_prefault(
     monkeypatch, request, secondary_tiers
 ):
     """A secondary tier can still read the worker's bytes after unlink."""
-    monkeypatch.setattr(tiering_spec_module, "_shared_region_barrier", lambda: None)
+    monkeypatch.setattr(TieringOffloadingSpec, "_shared_region_barrier", MagicMock())
     page = region_module.mmap.PAGESIZE
     monkeypatch.setattr(region_module, "_MIN_SEGMENT_BYTES", page)
     populated: list[int] = []

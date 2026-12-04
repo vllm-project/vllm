@@ -71,7 +71,7 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
 )
-from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec, _shared_region_barrier
+from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.tiering.base import (
     TIER_LABEL,
     SecondaryTierManager,
@@ -443,7 +443,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                         kv_bytes_per_chunk=self.kv_bytes_per_chunk,
                         cpu_page_size=self.cpu_page_size_per_worker,
                         barrier=(
-                            _shared_region_barrier
+                            self._shared_region_barrier
                             if self.config.parallel.per_rank_engine
                             else None
                         ),
@@ -592,25 +592,24 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     def create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:
         if self.secondary_tier_configs and self.config.parallel.world_size > 1:
             _reject_workers_across_nodes()
-        engine_rank = self.config.parallel.rank % self._workers_per_engine
-        rank = (
-            0
-            if self.replicated_layout
-            else engine_rank // self.config.canonical_kv_replicas
+        worker_index = self.config.parallel.rank
+        if self.replicated_layout:
+            rank = 0
+        else:
+            engine_rank = worker_index % self._workers_per_engine
+            rank = engine_rank // self.config.canonical_kv_replicas
+        worker_mmap = SharedOffloadRegion(
+            engine_id=self._engine_id,
+            num_chunks=self.num_chunks,
+            rank=rank,
+            kv_bytes_per_chunk=self.kv_bytes_per_chunk,
+            cpu_page_size=self.cpu_page_size_per_worker,
+            barrier=self._shared_region_barrier,
+            unlink_owner=not self._scheduler_maps_region and self.worker_rank == 0,
+            num_segments=REGION_SEGMENTS,
+            populate_shard=self._replicated_prefault_shard,
         )
-        worker_mmap: SharedOffloadRegion | None = None
         try:
-            worker_mmap = SharedOffloadRegion(
-                engine_id=self._engine_id,
-                num_chunks=self.num_chunks,
-                rank=rank,
-                kv_bytes_per_chunk=self.kv_bytes_per_chunk,
-                cpu_page_size=self.cpu_page_size_per_worker,
-                barrier=_shared_region_barrier,
-                unlink_owner=not self._scheduler_maps_region and self.worker_rank == 0,
-                num_segments=REGION_SEGMENTS,
-                populate_shard=self._replicated_prefault_shard,
-            )
             if self.config.canonical_layout:
                 self._validate_canonical_refs(kv_caches)
             return CPUOffloadingWorker(
@@ -621,8 +620,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 canonical_layout=self.config.canonical_layout,
             )
         except Exception:
-            if worker_mmap is not None:
-                worker_mmap.abort_startup_cleanup()
+            worker_mmap.abort_startup_cleanup()
             raise
 
     @property
