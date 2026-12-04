@@ -258,8 +258,8 @@ class EplbModelState:
     indexes this list with `dbo_current_ubatch_id()`.
     """
     pclb: "PclbRuntime | None" = None
-    """Predict-and-correct runtime of the model when ``eplb_config.mode`` is
-    ``"pclb"``."""
+    """Predict-and-correct runtime of the model when `eplb_config.mode` is
+    `"pclb"`."""
 
     def _commit_eplb_maps_for_layer(
         self,
@@ -374,7 +374,7 @@ class EplbState:
         self.model_states: dict[str, EplbModelState] = {}
         self._pclb_runtimes: list[PclbRuntime] = []
         """PCLB runtimes of the registered models; empty unless the EPLB mode is
-        ``"pclb"``."""
+        `"pclb"`."""
         self.policy: AbstractEplbPolicy = self.create_policy()
         """
         Selected EPLB algorithm
@@ -464,16 +464,14 @@ class EplbState:
         """Build an initial expert arrangement using the following structure:
         [original routed experts, redundant experts]
 
-        In ``"pclb"`` mode each EP rank instead holds its own experts followed
-        by copies of its first one or two (one per replica slot). Both layouts
-        are the identity without redundant experts.
+        With `mode="pclb"` and redundancy, delegates to
+        `pclb_initial_physical_to_logical_map`.
 
         Args:
             num_routed_experts: Number of logical routed experts.
             num_redundant_experts: Number of redundant physical experts.
             mode: EPLB mode the layout is built for.
-            ep_size: EP size of the ``"pclb"`` layout; inferred from the EP
-                group or the current vLLM config when omitted.
+            ep_size: Optional EP size for `"pclb"` layout; inferred when omitted.
 
         Returns:
             physical_to_logical_map (Sequence[int]): A list of integers,
@@ -698,8 +696,7 @@ class EplbState:
                 expert_buffer=expert_buffer,
             )
             expert_buffer = communicator.owned_expert_buffer or expert_buffer
-            assert expert_buffer is not None
-            # Compile the copy-back kernels now rather than mid-serving.
+            # Compile the copy-back kernels now rather than mid-serving (no-op copy).
             copy_rows(model.expert_weights[0], [0], model.expert_weights[0], [0])
         assert expert_buffer is not None
 
@@ -780,7 +777,7 @@ class EplbState:
         """Make the current stream wait for in-flight PCLB expert copies.
 
         Call before synchronizing the device or freeing cached memory outside
-        a forward pass. A no-op unless the EPLB mode is ``"pclb"``.
+        a forward pass. A no-op unless the EPLB mode is `"pclb"`.
         """
         for pclb in self._pclb_runtimes:
             pclb.quiesce()
