@@ -231,6 +231,15 @@ class GatedResidual(nn.Module):
             if self._use_hc_up_gate_mix_triton and num_tokens >= 512:
                 return hc_up_gate_mix_triton(lowrank, xn, w_up)
 
+        # On SM8x it beats cuBLAS + hc_gate_mix from 32 tokens.
+        if (
+            not lora
+            and current_platform.is_device_capability_family(80)
+            and self._use_hc_up_gate_mix_triton
+            and num_tokens >= 32
+        ):
+            return hc_up_gate_mix_triton(lowrank, xn, w_up)
+
         gate = self.input_mix_weight_up(lowrank)  # [M, D]
         return hc_gate_mix(xn, gate, self.hc_count)
 
