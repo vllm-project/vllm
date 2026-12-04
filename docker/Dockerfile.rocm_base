@@ -14,7 +14,7 @@ ARG AITER_REPO="https://github.com/ROCm/aiter.git"
 ARG MORI_BRANCH="v1.2.4"
 ARG MORI_REPO="https://github.com/ROCm/mori.git"
 ARG ROCM_SYSTEMS_REPO="https://github.com/ROCm/rocm-systems.git"
-ARG ROCM_RUNTIME_COMMIT="4baa0670543683461635633d59c1f665c82a9fd8" # users/rasmith/10.1/hsa_gpu_edge_signal: the therock-10.1 tag plus the hsa_gpu_edge_signal series
+ARG ROCM_RUNTIME_COMMIT="fe3e3f1213960d3f9cc1df8b6ba532da51cf1eeb" # users/ahsan-ca/10.1/aqlqueue-teardown-retry: users/rasmith/10.1/hsa_gpu_edge_signal plus the queue destroy hang fix
 
 # TheRock configuration
 ARG SITE_PACKAGES=/usr/local/lib/python${PYTHON_VERSION}/dist-packages
@@ -233,7 +233,8 @@ RUN --mount=type=cache,target=/root/.cache/pip cd /app/amdsmi \
 ###
 ### ROCr + CLR build
 ###
-# Brings in multi-stream perf improvements; drop after these arrive in an official release
+# Brings in multi-stream perf improvements and a queue destroy hang fix; drop after these arrive
+# in an official release
 FROM base AS build_rocm_runtime
 ARG ROCM_SYSTEMS_REPO
 ARG ROCM_RUNTIME_COMMIT
