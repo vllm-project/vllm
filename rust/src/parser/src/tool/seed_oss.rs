@@ -13,6 +13,7 @@ const SEED_OSS_CONFIG: QwenCoderConfig = QwenCoderConfig {
     next_tool_call_framing: "\n",
     tool_call_end: "</seed:tool_call>",
     trim_parameter_newlines: true,
+    structural_tag_builder: None,
 };
 
 /// Tool parser for Seed-OSS XML-style tool calls.
