@@ -3385,7 +3385,12 @@ async def test_chat_kv_transfer_prompt_token_ids_opt_in_without_kv_connector():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "connector",
-    ["OffloadingConnector", "LMCacheMPConnector", "SimpleCPUOffloadConnector"],
+    [
+        "HiSparseConnector",
+        "LMCacheMPConnector",
+        "OffloadingConnector",
+        "SimpleCPUOffloadConnector",
+    ],
 )
 async def test_chat_offload_only_connector_does_not_trust_forwarded_ids(connector):
     """Local KV offload is not proof that a caller rendered the prompt."""

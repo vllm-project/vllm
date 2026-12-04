@@ -119,7 +119,12 @@ def _extract_allowed_tools_from_mcp_requests(
 
 
 _OFFLOAD_ONLY_CONNECTORS = frozenset(
-    {"OffloadingConnector", "LMCacheMPConnector", "SimpleCPUOffloadConnector"}
+    {
+        "HiSparseConnector",
+        "LMCacheMPConnector",
+        "OffloadingConnector",
+        "SimpleCPUOffloadConnector",
+    }
 )
 
 
