@@ -109,9 +109,14 @@ steps:
   - vllm/model_executor/parameter.py
   - vllm/v1/worker/extensible_kv_cache.py
   - vllm/v1/worker/gpu_worker.py
+  - vllm/compilation/caching.py
+  - vllm/compilation/passes/ir/lowering_pass.py
+  - vllm/ir/
+  - vllm/model_executor/kernel_packages.py
   - tests/model_executor/model_loader/test_direct_reload.py
   - tests/model_executor/model_loader/test_load_plan.py
   - tests/model_executor/model_loader/test_reload_refit.py
+  - tests/model_executor/test_kernel_packages.py
   working_dir: "/vllm-workspace/"
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -120,6 +125,7 @@ steps:
     pytest -v -s
     tests/model_executor/model_loader/test_direct_reload.py
     tests/model_executor/model_loader/test_load_plan.py
+    tests/model_executor/test_kernel_packages.py
   - >-
     pytest -v -s tests/model_executor/model_loader/test_reload_refit.py
     -m "not distributed and not slow_test" --timeout=900 --timeout-method=thread

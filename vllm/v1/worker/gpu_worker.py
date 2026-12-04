@@ -458,6 +458,7 @@ class Worker(WorkerBase):
         return {prefix + name: digest for name, digest in digests.items()}
 
     def reset_weights(self) -> None:
+        kernel_packages.refuse_weight_rewrites("reset_weights")
         zero_weights(self.model_runner.get_model())
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:

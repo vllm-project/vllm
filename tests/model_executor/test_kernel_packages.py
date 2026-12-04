@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import hashlib
 import json
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -9,6 +10,7 @@ from torch.fx.experimental.proxy_tensor import make_fx
 
 from tests.compile.backend import TestBackend
 from vllm import LLM, SamplingParams, ir
+from vllm.compilation.caching import compute_env_and_config_hashes
 from vllm.compilation.passes.ir.lowering_pass import VllmIRLoweringPass
 from vllm.config import get_current_vllm_config
 from vllm.distributed import cleanup_dist_env_and_memory
@@ -45,7 +47,7 @@ MAMBA2 = {
 }
 
 
-def seal(root, kernel=KERNEL, chunks=1):
+def package(root, kernel=KERNEL, chunks=1):
     definition = {
         "name": "chunk_scan",
         "op_type": "mamba",
@@ -95,9 +97,9 @@ def test_site_fit_rules(monkeypatch):
     pinned = {"inputs": inputs, "axes": {"T": {"type": "const", "value": 2}}}
     absent = {"inputs": {**inputs, "ghost": {"optional": True}}}  # not a parameter
     routes = [
-        (absent, lambda **kwargs: None),  # never fits, so the next package is tried
-        (pinned, lambda x, k, scale: x + 1),
-        ({"inputs": inputs}, lambda x, k, scale: x - 1),
+        (absent, lambda **kwargs: None, "a"),  # never fits: the next package is tried
+        (pinned, lambda x, k, scale: x + 1, "b"),
+        ({"inputs": inputs}, lambda x, k, scale: x - 1, "c"),
     ]
     monkeypatch.setitem(kernel_packages._routes, site, routes)
     forward = Doubler().forward
@@ -116,22 +118,41 @@ def test_site_fit_rules(monkeypatch):
     assert "sub" in traced.code and "add" not in traced.code
     assert stats()[site] == counts
 
+    # The other rules that send a call back to the stock function.
+    x, t = torch.zeros(2), {"shape": ["T"]}
+    misfits = {
+        "": ({"x": {**t, "dtype": "float32"}}, {"x": x}),
+        "dtype_x": ({"x": {**t, "dtype": "float16"}}, {"x": x}),
+        "axis_T": ({"x": t, "y": t}, {"x": x, "y": x[:1]}),
+        "axis_4": ({"x": {"shape": [4]}}, {"x": x}),
+        "missing_x": ({"x": {}}, {"x": None}),
+        "extra_k": ({"x": {}}, {"x": x, "k": 1}),
+    }
+    for reason, (inputs, arguments) in misfits.items():
+        assert kernel_packages._misfit({"inputs": inputs}, arguments) == reason
+
 
 def test_package_is_compiled_into_a_lowered_norm(monkeypatch, default_vllm_config):
     stats = pytest.importorskip("flashinfer.trace_apply").stats
     site = "vllm.ir.ops.layernorm.rms_norm"
     inputs = {"x": {"shape": ["T", "H"]}, "weight": {"shape": ["H"]}, "epsilon": {}}
-    routes = [({"inputs": inputs}, lambda x, weight, epsilon: x + 1)]
-    monkeypatch.setitem(kernel_packages._routes, site, routes)
-    torch.set_default_device(current_platform.device_type)
-    x, weight = torch.randn(8, 16), torch.ones(16)
+    route = ({"inputs": inputs}, Mock(side_effect=lambda x, weight, epsilon: x + 1))
+    config = get_current_vllm_config()
+    lowering = VllmIRLoweringPass(config)
+    keys = lambda: (lowering.uuid(), compute_env_and_config_hashes(config)[0])
+    monkeypatch.setitem(kernel_packages._routes, site, [(*route, "d")])
+    other = keys()
+    monkeypatch.setitem(kernel_packages._routes, site, [(*route, "e")])
+    assert all(a != b for a, b in zip(keys(), other))  # both compile cache keys
+    device = current_platform.device_type
+    x, weight = torch.randn(8, 16, device=device), torch.ones(16, device=device)
 
-    backend = TestBackend(VllmIRLoweringPass(get_current_vllm_config()))
-    with ir.ops.rms_norm.set_priority(["native"]), ir.enable_torch_wrap(True):
-        norm = torch.compile(
-            lambda x: ir.ops.rms_norm(x, weight, 1e-5), backend=backend, fullgraph=True
-        )
-        assert torch.equal(norm(x), x + 1)
+    fn = lambda x: ir.ops.rms_norm(x, weight, 1e-5)
+    for wrap in (True, False):  # not wrapped, Dynamo inlines the site: vLLM's norm
+        with ir.ops.rms_norm.set_priority(["native"]), ir.enable_torch_wrap(wrap):
+            norm = torch.compile(fn, backend=TestBackend(lowering), fullgraph=True)
+            assert torch.equal(norm(x), x + 1) == wrap
+    assert route[1].call_count == 1  # traced once, when the node is lowered
     assert site not in stats()  # chosen at compile time: no request is counted
 
 
@@ -139,14 +160,14 @@ def test_package_serves_mamba2_chunk_scan(tmp_path, monkeypatch):
     # Skipped here, not at import: a run of this file alone then exits 0.
     packages = pytest.importorskip("flashinfer.trace_apply.packages")
     if not hasattr(packages, "installed_packages"):
-        pytest.skip("needs FlashInfer's installed_packages()")
+        pytest.skip("needs FlashInfer 0.7.7+")
     from flashinfer.trace_apply import stats
 
     (tmp_path / "config.json").write_text(json.dumps(MAMBA2))
     root = tmp_path / "packages"
     # A package that fails to import, selected first under the same names: its
     # Definition (K == 3) must not be routed to the next package's kernel.
-    digests = [seal(root, "raise RuntimeError\n", 3), seal(root)]
+    digests = [package(root, "raise RuntimeError\n", 3), package(root)]
     monkeypatch.setenv("FLASHINFER_KERNEL_PACKAGE_ROOT", str(root))
     monkeypatch.setenv("FLASHINFER_KERNEL_PACKAGES", ",".join(digests))
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
@@ -160,15 +181,20 @@ def test_package_serves_mamba2_chunk_scan(tmp_path, monkeypatch):
         max_model_len=1024,
         gpu_memory_utilization=0.3,
     )
+    count = lambda status: stats().get(SITE, {}).get(status, 0)
     try:
         llm = LLM(**args)
         sampling = SamplingParams(max_tokens=1)
-        llm.generate([{"prompt_token_ids": list(range(300))}], sampling)  # two chunks
+        hits = count("hit")  # start-up warm-up calls are served and counted too
         llm.generate([{"prompt_token_ids": list(range(500, 508))}], sampling)
-        assert stats()[SITE]["hit"] >= 1
-        assert stats()[SITE]["fallback_axis_K"] >= 1
-        with pytest.raises(ValueError, match="reload_weights would rewrite"):
-            llm.collective_rpc("reload_weights")
+        assert count("hit") == hits + 1  # one chunk: the package
+        fallbacks = count("fallback_axis_K")
+        llm.generate([{"prompt_token_ids": list(range(600))}], sampling)
+        # Three chunks: the stock function, not the first package's Definition.
+        assert (count("hit"), count("fallback_axis_K")) == (hits + 1, fallbacks + 1)
+        for rpc in ("reload_weights", "reset_weights"):
+            with pytest.raises(ValueError, match=f"{rpc} would rewrite"):
+                llm.collective_rpc(rpc)
         del llm
         cleanup_dist_env_and_memory()
 
