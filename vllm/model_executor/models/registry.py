@@ -99,6 +99,7 @@ _TEXT_GENERATION_MODELS = {
     "DeepseekV4ForCausalLM": ("vllm.models.deepseek_v4", "DeepseekV4ForCausalLM"),
     "DomynEdgeForCausalLM": ("domyn_edge", "DomynEdgeForCausalLM"),
     "DoryForCausalLM": ("dory", "DoryForCausalLM"),
+    "ErgoForCausalLM": ("vllm.models.ergo", "ErgoForCausalLM"),
     "Ernie4_5_MoeForCausalLM": ("ernie45_moe", "Ernie4_5_MoeForCausalLM"),
     "Exaone4ForCausalLM": ("exaone4", "Exaone4ForCausalLM"),
     "ExaoneMoeForCausalLM": ("exaone_moe", "ExaoneMoeForCausalLM"),
@@ -153,6 +154,10 @@ _TEXT_GENERATION_MODELS = {
         "LongcatFlashNgramForCausalLM",
     ),
     "Mamba2ForCausalLM": ("mamba2", "Mamba2ForCausalLM"),
+    "MiniCPM5MoEForCausalLM": (
+        "vllm.models.minicpm5_moe",
+        "MiniCPM5MoEForCausalLM",
+    ),
     "MiniCPMForCausalLM": ("minicpm", "MiniCPMForCausalLM"),
     "MiniCPM3ForCausalLM": ("minicpm3", "MiniCPM3ForCausalLM"),
     "MiniMaxM2ForCausalLM": ("minimax_m2", "MiniMaxM2ForCausalLM"),
@@ -224,7 +229,6 @@ _EMBEDDING_MODELS = {
     "Gemma3TextModel": ("gemma3", "Gemma3Model"),
     "GteModel": ("bert_with_rope", "SnowflakeGteNewModel"),
     "GteNewModel": ("bert_with_rope", "GteNewModel"),
-    "JinaEmbeddingsV5Model": ("jina", "JinaEmbeddingsV5Model"),
     "Lfm2BidirectionalModel": ("lfm2", "Lfm2BidirectionalModel"),
     "LlamaBidirectionalModel": ("llama", "LlamaBidirectionalModel"),
     "ModernBertModel": ("modernbert", "ModernBertModel"),
@@ -340,6 +344,7 @@ _SEQUENCE_CLASSIFICATION_MODELS = {
 
 _MULTIMODAL_MODELS = {
     # [Decoder-only]
+    "Alpamayo2Edge": ("alpamayo2_edge", "Alpamayo2EdgeForConditionalGeneration"),
     "Alpamayo2Super": ("alpamayo2_super", "Alpamayo2SuperForConditionalGeneration"),
     "AudioFlamingo3ForConditionalGeneration": (
         "audioflamingo3",
@@ -413,6 +418,7 @@ _MULTIMODAL_MODELS = {
         "DiffusionGemmaForConditionalGeneration",
     ),
     "Gemma4ForConditionalGeneration": ("gemma4_mm", "Gemma4ForConditionalGeneration"),
+    "Gemma4ForSlotDecision": ("gemma4_slot", "Gemma4ForSlotDecision"),
     "Gemma4UnifiedForConditionalGeneration": (
         "gemma4_unified",
         "Gemma4UnifiedForConditionalGeneration",
@@ -806,6 +812,7 @@ _TRANSFORMERS_SUPPORTED_MODELS = {
     "Kolibri1ForCausalLM": ("transformers", "TransformersMoEForCausalLM"),
     "LlamaForCausalLM": ("transformers", "TransformersForCausalLM"),
     "MellumForCausalLM": ("transformers", "TransformersMoEForCausalLM"),
+    "ModernBertDecoderForCausalLM": ("transformers", "TransformersForCausalLM"),
     "NanbeigeForCausalLM": ("transformers", "TransformersForCausalLM"),
     "OlmoForCausalLM": ("transformers", "TransformersForCausalLM"),
     "Olmo2ForCausalLM": ("transformers", "TransformersForCausalLM"),
@@ -1453,7 +1460,13 @@ class _ModelRegistry:
                     "'auto_map' (relevant if the model is custom)."
                 )
 
-        assert issubclass(model_module, transformers.PreTrainedModel)
+        if not issubclass(model_module, transformers.PreTrainedModel):
+            if model_config.model_impl != "transformers":
+                return None
+
+            msg = f"{model_module.__name__!r} is not a Transformers `PreTrainedModel`."
+            raise ValueError(msg)
+
         transformers_model_cls: type[transformers.PreTrainedModel] = model_module
         if not (
             transformers_model_cls.is_backend_compatible()
