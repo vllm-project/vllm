@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Awaitable
+from http import HTTPStatus
+
+from starlette._utils import get_route_path
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from vllm.entrypoints.serve.engine.protocol import ErrorInfo, ErrorResponse
+
+_DRAINING_AVAILABLE_PATHS = frozenset(
+    {"/health", "/ping", "/metrics", "/load", "/version"}
+)
+
+
+class DrainingMiddleware:
+    """Reject new HTTP requests with 503 once the server starts shutting down.
+
+    Requests already being handled are not affected, and liveness and metrics
+    routes stay available. `Connection: close` makes pooled clients drop the
+    connection, so their retry reaches another replica.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    def __call__(self, scope: Scope, receive: Receive, send: Send) -> Awaitable[None]:
+        if (
+            scope["type"] != "http"
+            or not getattr(scope["app"].state, "draining", False)
+            or get_route_path(scope) in _DRAINING_AVAILABLE_PATHS
+        ):
+            return self.app(scope, receive, send)
+
+        return self._reject(scope, receive, send)
+
+    async def _reject(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # Closing a connection with unread request data resets it, and the
+        # client may then never see the response.
+        message = await receive()
+        while message["type"] == "http.request" and message.get("more_body"):
+            message = await receive()
+
+        status = HTTPStatus.SERVICE_UNAVAILABLE
+        error = ErrorInfo(
+            message="The server is shutting down.",
+            type="ServiceUnavailableError",
+            code=status.value,
+        )
+        response = JSONResponse(
+            ErrorResponse(error=error).model_dump(),
+            status_code=status.value,
+            headers={"Connection": "close"},
+        )
+        await response(scope, receive, send)
