@@ -11,7 +11,7 @@ from tests.v1.core.utils import create_requests
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_hints.actions import SetPriority
 from vllm.v1.kv_hints.dispatch import KvHintDispatcher, KvHintResult
-from vllm.v1.kv_hints.primitives import BlockHashes, Location, TokenRange
+from vllm.v1.kv_hints.fields import BlockHashes, Location, TokenRange
 
 pytestmark = pytest.mark.cpu_test
 

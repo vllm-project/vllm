@@ -4,7 +4,7 @@ A `KvHintsEnvelope` attaches to an inference request through the existing `kv_hi
 
 ## Building blocks
 
-`primitives.py` defines the parts that every native payload uses:
+`fields.py` defines the parts that every native payload uses:
 
 - `ApplyAt`: the time at which a hint applies. `admission` is the entry of the carrying request into the scheduler. `completion` is the successful end of the carrying request.
 - `Location`: the medium, one of `GPU`, `CPU`, or `STORAGE`. A valid medium that has no executor in this engine is `unsupported`, not `rejected`.
@@ -71,12 +71,11 @@ Eviction order:
 2. Copies with a priority are evicted after them, lowest priority first.
 3. Among copies with equal priority, the normal order of the policy decides.
 
-A priority never pins memory, reduces capacity, or changes request order.
-
 Payload fields:
 
 - `apply_at`: `token_range` and `output_tokens` need `completion`, because the carrying request creates those blocks.
 - `priority` is from 1 to 100. It is optional, and the default is 1, the lowest priority. Multiple hints can share the same priority.
 - `ttl_unit` (`sec`, `ms`, or `us`) and `ttl_value` (1 or more) set how long the priority lasts. A priority ends only when its TTL ends. The TTL starts at the moment that the executor applies the hint. When it ends, the copy keeps its original position in the eviction queue.
+- `extra_args` is optional. It carries options for the executor, such as a hard pin, and the executor decides what they mean.
 
 A G1 executor implements `KvHintExecutor[SetPriority]` in `dispatch.py` for the `GPU` location. Until one is registered, the scheduler registers an `UnsupportedExecutor`, which reports each valid hint as `unsupported` at its hook.

@@ -65,11 +65,3 @@ class BlockHashes(  # type: ignore[call-arg]
 
 
 Blocks: TypeAlias = TokenRange | OutputTokens | BlockHashes
-
-
-def names_existing_blocks(blocks: Blocks) -> bool:
-    """Whether `blocks` can name blocks before the carrying request creates any.
-
-    Token ranges and output tokens are relative to the carrying request, so they
-    resolve only once its blocks exist, at completion."""
-    return isinstance(blocks, BlockHashes)

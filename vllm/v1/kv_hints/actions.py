@@ -2,18 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Payload schemas of native `vllm.*` KV hint actions."""
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import msgspec
 
-from vllm.v1.kv_hints.primitives import (
-    ApplyAt,
-    Blocks,
-    Location,
-    names_existing_blocks,
-)
-
-_SECONDS_PER_TTL_UNIT = {"sec": 1.0, "ms": 1e-3, "us": 1e-6}
+from vllm.v1.kv_hints.fields import ApplyAt, BlockHashes, Blocks, Location
 
 
 class SetPriority(  # type: ignore[call-arg]
@@ -35,14 +28,13 @@ class SetPriority(  # type: ignore[call-arg]
     ttl_value: Annotated[int, msgspec.Meta(ge=1)]
     # 1..100; a higher priority is evicted later.
     priority: Annotated[int, msgspec.Meta(ge=1, le=100)] = 1
+    # Options for the executor, such as a hard pin. The executor decides what
+    # they mean.
+    extra_args: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
-        if self.apply_at == "admission" and not names_existing_blocks(self.blocks):
+        if self.apply_at == "admission" and not isinstance(self.blocks, BlockHashes):
             raise ValueError(
                 "token_range and output_tokens name blocks that the request "
                 "creates, so they need apply_at: completion"
             )
-
-    @property
-    def ttl_seconds(self) -> float:
-        return self.ttl_value * _SECONDS_PER_TTL_UNIT[self.ttl_unit]

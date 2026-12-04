@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar
 import msgspec
 
 from vllm.logger import init_logger
-from vllm.v1.kv_hints.primitives import ApplyAt, Location
+from vllm.v1.kv_hints.fields import ApplyAt, Location
 from vllm.v1.kv_hints.protocol import KvHintAction, KvHintsEnvelope
 
 if TYPE_CHECKING:
@@ -60,7 +60,7 @@ class UnsupportedExecutor:
 
 
 @dataclass(frozen=True)
-class _Consumer(Generic[Payload]):
+class _Registration(Generic[Payload]):
     payload_type: type[Payload]
     executor: KvHintExecutor[Payload]
     # None: the payload's own `apply_at` field decides.
@@ -72,7 +72,7 @@ class _Hint:
     index: int
     message_id: str
     action: KvHintAction
-    consumer: _Consumer[Any]
+    registration: _Registration[Any]
     payload: Any
 
 
@@ -84,7 +84,7 @@ class KvHintDispatcher:
     """Decode native actions at admission and run them at their hook."""
 
     def __init__(self) -> None:
-        self._consumers: dict[tuple[str, str], _Consumer[Any]] = {}
+        self._registrations: dict[tuple[str, str], _Registration[Any]] = {}
         self._pending: dict[str, list[_Hint]] = {}
 
     def register(
@@ -108,9 +108,9 @@ class KvHintDispatcher:
         # TODO: Allow one executor per location of the same action type (for
         # example vllm.set_priority on GPU and on CPU) once a second one exists.
         key = (action_type, action_version)
-        if key in self._consumers:
-            raise ValueError(f"KV hint consumer already registered: {key}")
-        self._consumers[key] = _Consumer(payload_type, executor, apply_at)
+        if key in self._registrations:
+            raise ValueError(f"KV hint executor already registered: {key}")
+        self._registrations[key] = _Registration(payload_type, executor, apply_at)
 
     def dispatch(self, request: "Request") -> list[tuple[KvHintAction, KvHintResult]]:
         """Run admission hints and defer completion hints. Backend-owned
@@ -128,7 +128,7 @@ class KvHintDispatcher:
                 results[index] = (action, hint_or_result)
                 continue
             hint = hint_or_result
-            when = hint.consumer.apply_at or hint.payload.apply_at
+            when = hint.registration.apply_at or hint.payload.apply_at
             if when == "admission":
                 admitted.append(hint)
             else:
@@ -151,12 +151,14 @@ class KvHintDispatcher:
     def _decode(
         self, index: int, envelope: KvHintsEnvelope, action: KvHintAction
     ) -> "_Hint | KvHintResult":
-        consumer = self._consumers.get((action.action_type, action.action_version))
-        if envelope.protocol_version != "0.1" or consumer is None:
+        registration = self._registrations.get(
+            (action.action_type, action.action_version)
+        )
+        if envelope.protocol_version != "0.1" or registration is None:
             return KvHintResult("unsupported")
         try:
             payload = msgspec.convert(
-                action.payload, type=consumer.payload_type, strict=True
+                action.payload, type=registration.payload_type, strict=True
             )
         except (msgspec.ValidationError, ValueError) as exc:
             result = KvHintResult("rejected", reason=str(exc))
@@ -164,11 +166,11 @@ class KvHintDispatcher:
             return result
         # TODO: Choose the executor by location here once a type has several.
         location = getattr(payload, "location", None)
-        if location is not None and location not in consumer.executor.locations:
+        if location is not None and location not in registration.executor.locations:
             return KvHintResult(
                 "unsupported", reason=f"No executor for location {location}"
             )
-        return _Hint(index, envelope.message_id, action, consumer, payload)
+        return _Hint(index, envelope.message_id, action, registration, payload)
 
     @staticmethod
     def _run(
@@ -177,10 +179,10 @@ class KvHintDispatcher:
         """Call each executor once with all of its hints."""
         groups: dict[int, list[_Hint]] = {}
         for hint in hints:
-            groups.setdefault(id(hint.consumer), []).append(hint)
+            groups.setdefault(id(hint.registration), []).append(hint)
         results = {}
         for group in groups.values():
-            executor = group[0].consumer.executor
+            executor = group[0].registration.executor
             outcomes = executor.apply([hint.payload for hint in group], request)
             if len(outcomes) != len(group):
                 raise RuntimeError(
