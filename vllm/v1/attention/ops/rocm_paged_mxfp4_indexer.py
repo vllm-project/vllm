@@ -620,7 +620,7 @@ def _layer(
     )
 
 
-def _fill_topk_rows(layer: _Layer, num_tokens: int, skip_decode: bool) -> None:
+def _fill_topk_rows(layer: _Layer, num_tokens: int, skip_decode: bool = False) -> None:
     lengths = layer.metadata.decode_row_lens
     start = 0
     if layer.metadata.decode is not None and lengths is not None:
