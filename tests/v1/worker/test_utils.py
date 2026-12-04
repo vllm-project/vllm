@@ -505,7 +505,7 @@ def test_shared_host_pool_tracks_successful_registrations(
         assert cudart.cudaHostUnregister.call_args_list == [
             call(ptr) for ptr in reversed(pinned_ptrs)
         ]
-        region.cleanup.assert_called_once_with()
+        region.abort_startup_cleanup.assert_called_once_with()
 
 
 def test_shared_host_pool_registers_layer_spans_in_one_backing(monkeypatch):
