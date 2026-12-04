@@ -521,6 +521,7 @@ def compile_flash_attn_varlen_func_from_specs(
     k_shape: tuple[int, ...],
     v_shape: tuple[int, ...],
     q_dtype: torch.dtype,
+    kv_dtype: torch.dtype | None = None,
     v_stride: tuple[int, ...] | None = None,
     k_stride: tuple[int, ...] | None = None,
     cu_seqlens_q_shape: tuple[int, ...] | None = None,
@@ -546,6 +547,40 @@ def compile_flash_attn_varlen_func_from_specs(
     if dropout_p != 0.0:
         raise NotImplementedError("FA4 compile-only wrapper does not support dropout")
     del deterministic
+
+    if kv_dtype is not None and kv_dtype != q_dtype:
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        # Match the serving ABI: FA4 consumes FP8 values through a uint8 view.
+        # CuTe's compile-only FP8 specs instead expect FP8 arguments at launch.
+        with FakeTensorMode():
+
+            def tensor(shape, dtype, stride=None):
+                if shape is None:
+                    return None
+                if stride is None:
+                    return torch.empty(shape, dtype=dtype, device="cuda")
+                return torch.empty_strided(shape, stride, dtype=dtype, device="cuda")
+
+            flash_attn_varlen_func(
+                q=tensor(q_shape, q_dtype),
+                k=tensor(k_shape, kv_dtype, k_stride),
+                v=tensor(v_shape, kv_dtype, v_stride),
+                cu_seqlens_q=tensor(cu_seqlens_q_shape, torch.int32),
+                cu_seqlens_k=tensor(cu_seqlens_k_shape, torch.int32),
+                seqused_k=tensor(seqused_k_shape, torch.int32),
+                block_table=tensor(page_table_shape, torch.int32),
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlen_k,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                window_size=window_size,
+                softcap=softcap,
+                num_splits=num_splits,
+                return_softmax_lse=return_softmax_lse,
+                fa_version=fa_version,
+            )
+        return
 
     from vllm.vllm_flash_attn.cute.interface import (
         _flash_attn_fwd,

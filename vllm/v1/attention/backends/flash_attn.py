@@ -103,6 +103,7 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
     class CompileKey:
         q_stage: int
         dtype: torch.dtype
+        kv_dtype: torch.dtype | None
         qhead_per_kvhead: int
         # The SplitKV combine kernel keys on the layer's query heads.
         num_qo_heads: int
@@ -134,6 +135,7 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         page_size: int,
         window_size: tuple[int, int],
         softcap: float,
+        kv_dtype: torch.dtype | None = None,
         seqlen_k_capacity: int = FA4_DENSE_MAX_SEQLEN_K,
         is_single_batch: bool = True,
         num_splits: int = 1,
@@ -144,6 +146,7 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         return self.CompileKey(
             q_stage=q_stage,
             dtype=dtype,
+            kv_dtype=kv_dtype,
             qhead_per_kvhead=num_qo_heads // num_kv_heads,
             num_qo_heads=num_qo_heads,
             head_dim=head_dim,
@@ -177,13 +180,26 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         if (
             vllm_config.parallel_config.decode_context_parallel_size != 1
             or vllm_config.model_config.rswa_window is not None
-            or kv_cache_spec.kv_quant_mode != KVQuantMode.NONE
-            or kv_cache_spec.dtype not in FA4_DENSE_FLOAT_DTYPES
             or kv_cache_spec.head_size_v not in (None, kv_cache_spec.head_size)
         ):
             return []
         head_dim = kv_cache_spec.head_size
         page_size = kv_cache_spec.block_size
+        kv_dtype = None
+        if kv_cache_spec.kv_quant_mode == KVQuantMode.NONE:
+            if kv_cache_spec.dtype not in FA4_DENSE_FLOAT_DTYPES:
+                return []
+        elif (
+            major == 9
+            and head_dim == 512
+            and page_size == 64
+            and kv_cache_spec.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
+            and vllm_config.model_config.dtype in FA4_DENSE_FLOAT_DTYPES
+        ):
+            # The cache stores bytes, but FA4 consumes an E4M3 view.
+            kv_dtype = torch.float8_e4m3fn
+        else:
+            return []
         softcap = float(
             getattr(
                 vllm_config.model_config.hf_text_config, "attn_logit_softcapping", 0
@@ -261,6 +277,7 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
                 )
             ),
             dtype=vllm_config.model_config.dtype,
+            kv_dtype=kv_dtype,
             num_qo_heads=num_qo_heads,
             num_kv_heads=kv_cache_spec.num_kv_heads,
             head_dim=head_dim,
@@ -334,6 +351,7 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             k_stride=kv_stride,
             v_stride=kv_stride,
             q_dtype=compile_key.dtype,
+            kv_dtype=compile_key.kv_dtype,
             cu_seqlens_q_shape=(batch_size + 1,),
             seqused_k_shape=(batch_size,),
             page_table_shape=(
