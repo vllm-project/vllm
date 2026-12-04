@@ -37,7 +37,7 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
-    from vllm.config import CompilationConfig, VllmConfig
+    from vllm.config import CompilationConfig, ParallelConfig, VllmConfig
     from vllm.model_executor.layers.attention.sparse_mla_attention import (
         SparseMLACommonMetadata,
     )
@@ -337,14 +337,26 @@ def _all_to_all(
     )
 
 
-def shard_q(
-    q: torch.Tensor | tuple[torch.Tensor, torch.Tensor], metadata: ShardQMetadata
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """[T, H, D] head shards -> the decode tokens, still head-sharded, and
-    this rank's token shard with every rank's heads, [T_rank, world * H, D]."""
-    if isinstance(q, tuple):
-        q = torch.cat(q, dim=-1)
-    decode_q, q = q[: metadata.num_decode_tokens], q[metadata.num_decode_tokens :]
+def remap_parallelism(
+    x: torch.Tensor,
+    src: "ParallelConfig",
+    dst: "ParallelConfig",
+    split: ShardQMetadata,
+) -> torch.Tensor:
+    """Move `x` [T, H, D] from the layout of `src` to that of `dst`, which
+    split the heads over their TP size and the tokens after
+    `split.num_decode_tokens` over their PCP size, as `split` assigns them.
+    Split by token, the result holds this rank's tokens; split by head, every
+    token, with the leading decode tokens left for the caller."""
+    if dst.prefill_context_parallel_size > src.prefill_context_parallel_size:
+        return _split_by_token(x[split.num_decode_tokens :], split)
+    assert dst.prefill_context_parallel_size < src.prefill_context_parallel_size
+    return _split_by_head(x, split)
+
+
+def _split_by_token(q: torch.Tensor, metadata: ShardQMetadata) -> torch.Tensor:
+    """[T, H, D] head shards -> this rank's tokens with every rank's heads,
+    [T_rank, world * H, D]."""
     _, heads, dim = q.shape
     assert q[0].is_contiguous()
     group = get_pcp_group(ParallelGroup.ATTENTION)
@@ -359,7 +371,7 @@ def shard_q(
             metadata.num_tokens_per_rank,
             None,
         )
-        return decode_q, torch.cat(list(recv), dim=1)
+        return torch.cat(list(recv), dim=1)
     storage, peer_ptrs = _workspace.q
     assert storage.shape[2:] == (world * heads, dim)
     ubatch = dbo_current_ubatch_id()
@@ -380,14 +392,12 @@ def shard_q(
     )
     _workspace.handle.barrier(channel=ubatch)
     # Views the buffer, which the next exchange reuses.
-    return decode_q, storage[ubatch, :num_local]
+    return storage[ubatch, :num_local]
 
 
-def unshard_out(
-    out: torch.Tensor, metadata: ShardQMetadata, decode_out: torch.Tensor | None
-) -> torch.Tensor:
-    """This rank's token shard of the attention output [T_rank, world * H, D]
-    -> [T, H, D] head shards, after the head-sharded `decode_out`."""
+def _split_by_head(out: torch.Tensor, metadata: ShardQMetadata) -> torch.Tensor:
+    """This rank's tokens [T_rank, world * H, D] -> [T, H, D] head shards,
+    after `num_decode_tokens` unwritten ones."""
     assert out[0].is_contiguous()
     world = get_pcp_group(ParallelGroup.ATTENTION).world_size
     num_local, heads, dim = out.shape[0], out.shape[1] // world, out.shape[2]
@@ -419,6 +429,4 @@ def unshard_out(
         _workspace.handle.barrier(channel=ubatch)
         # Views the buffer, which the next exchange reuses.
         restored = storage[ubatch, :num_tokens]
-    if decode_out is not None:
-        restored[: metadata.num_decode_tokens] = decode_out
     return restored

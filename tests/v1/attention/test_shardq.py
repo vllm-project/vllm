@@ -36,9 +36,8 @@ from vllm.v1.attention.ops.shardq import (
     allocate_shardq_buffers,
     build_shardq_split,
     can_use_sequence_parallel_shardq,
+    remap_parallelism,
     sequence_parallel_split,
-    shard_q,
-    unshard_out,
     zigzag_split,
 )
 
@@ -120,6 +119,8 @@ def _sp_projection_round_trip(rank, world, port, model_path):
             distributed_init_method=f"tcp://127.0.0.1:{port}",
         )
         ensure_model_parallel_initialized(world, 1)
+        q_proj = config.parallel_config.for_group(ParallelGroup.Q_PROJ)
+        attention = config.parallel_config.for_group(ParallelGroup.ATTENTION)
         try:
             with torch.device("cuda"):
                 full_proj = ColumnParallelLinear(
@@ -151,7 +152,7 @@ def _sp_projection_round_trip(rank, world, port, model_path):
                 )
                 local_q = full_proj(local)[0].view(-1, 8, 4)
                 local_q = local_q[: split.num_tokens_per_rank[rank]]
-                restored = unshard_out(local_q, metadata, None)
+                restored = remap_parallelism(local_q, attention, q_proj, metadata)
                 expected = head_proj(hidden)[0].view(tokens, 8 // world, 4)
                 torch.testing.assert_close(restored, expected, rtol=0, atol=0)
 
@@ -236,8 +237,8 @@ def _sp_projection_round_trip(rank, world, port, model_path):
                 else:
                     gathered = sp_all_gather(local)[:tokens]
                     q = head_proj(gathered)[0].view(tokens, 8 // world, 4)
-                    _, q = shard_q(q, metadata)
-                restored = unshard_out(q, metadata, None)
+                    q = remap_parallelism(q, q_proj, attention, metadata)
+                restored = remap_parallelism(q, attention, q_proj, metadata)
                 expected = full_proj(hidden[:tokens])[0].view(tokens, 8, 4)
                 torch.testing.assert_close(
                     q, expected[metadata.local_token_ids], rtol=0, atol=0
@@ -351,6 +352,8 @@ def _round_trip(rank, world, port, use_sm, q_dtype, num_decode_tokens):
             backend=current_platform.dist_backend,
         )
         ensure_model_parallel_initialized(world, 1)
+        q_proj = vllm_config.parallel_config.for_group(ParallelGroup.Q_PROJ)
+        attention = vllm_config.parallel_config.for_group(ParallelGroup.ATTENTION)
         torch.manual_seed(0)
         lens = [700, 64, 3001]
         heads, dim = 4, 576
@@ -373,13 +376,9 @@ def _round_trip(rank, world, port, use_sm, q_dtype, num_decode_tokens):
         )
         local_heads = full[:, rank * heads : (rank + 1) * heads].contiguous()
         for _ in range(2):  # The second pass reuses the symmetric buffers.
-            decode_q, sharded = shard_q(local_heads, shardq)
+            sharded = remap_parallelism(local_heads, q_proj, attention, shardq)
             # Bitwise, as the exchanges only move bytes (and fp8 lacks
             # torch.equal).
-            assert torch.equal(
-                decode_q.view(torch.uint8),
-                local_heads[:num_decode_tokens].view(torch.uint8),
-            )
             expected = full[num_decode_tokens:][shardq.local_token_ids]
             assert torch.equal(sharded.view(torch.uint8), expected.view(torch.uint8))
             # Attention outputs are a head-padded slice; unshard reads its
@@ -387,8 +386,11 @@ def _round_trip(rank, world, port, use_sm, q_dtype, num_decode_tokens):
             padded = torch.zeros(sharded.shape[0], all_heads + 8, 512, device=device)
             padded[:, :all_heads] = sharded[..., :512].float()
             out = padded.bfloat16()[:, :all_heads]
-            restored = unshard_out(out, shardq, decode_q[..., :512].bfloat16())
-            assert torch.equal(restored, local_heads[..., :512].bfloat16())
+            restored = remap_parallelism(out, attention, q_proj, shardq)
+            assert torch.equal(
+                restored[num_decode_tokens:],
+                local_heads[num_decode_tokens:, :, :512].bfloat16(),
+            )
         destroy_model_parallel()
         destroy_distributed_environment()
 
@@ -397,8 +399,8 @@ def _round_trip(rank, world, port, use_sm, q_dtype, num_decode_tokens):
 @pytest.mark.parametrize("use_sm", [False, True])
 @pytest.mark.parametrize("num_decode_tokens", [0, 33])
 def test_shard_q_round_trip(use_sm, q_dtype, num_decode_tokens):
-    """The exchanges move each rank's tokens to it with all heads and back,
-    through symmetric memory or NCCL, leaving the decode tokens head-sharded."""
+    """The remaps move each rank's tokens to it with all heads and back,
+    through symmetric memory or NCCL, after the decode tokens."""
     world = 2
     if torch.accelerator.device_count() < world:
         pytest.skip(f"needs {world} GPUs")
