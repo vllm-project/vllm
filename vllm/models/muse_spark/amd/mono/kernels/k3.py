@@ -68,6 +68,7 @@ from .dev import (
     CM_DEV,
     CM_NT,
     CM_SYS,
+    OOB_BOUND,
     THREADS,
     WAVES,
     ballot,
@@ -85,7 +86,6 @@ from .dev import (
     hw_exp2,
     hw_rsq,
     hw_sqrt,
-    inv_kv_scale,
     ld_f32,
     ld_i32,
     ld_i32_if,
@@ -419,7 +419,7 @@ def task_ring(load, compute, q, task, it, end, unr, *args):
 
 
 REGION_IDS.update({"orr": 24, "mrr": 25, "ssa4p": 26})
-REGION_IDS.update({"op": 13, "xf": 16, "xnf": 17, "qx": 18, "qkv": 19, "ssg4": 21})
+REGION_IDS.update({"op": 13, "xf": 16, "xnf": 17, "qx": 18, "ssg4": 21})
 
 
 @dataclass(frozen=True, slots=True)
@@ -472,8 +472,6 @@ def scratch_layout(S, world=W):
             ("ssg4", (4 * S * BLOCKS + 2 * S) * 8),
             # qkvg K-eighth partials [group][src][tile row][t]
             ("qx", 32 * 8 * NQT * 16 * S * 8),
-            # q / k / v rows (tagged bf16 pairs)
-            ("qkv", S * (QKV_ROWS // 2) * 8),
             ("xn2", S * HID * 2),
         ]
     )
@@ -2114,10 +2112,39 @@ def build(key: Build):
                 out.append(bf_tile_load_mma(w_qkvg, row16, HID, k, lane))
         return out
 
+    def fin_pre_s(slots, pos, k_scale, v_scale, bid, wave):
+        """The owner wave's token (wave j < S / 8 owns t = k8 + 8 j; other waves clamped):
+        its position and slot (int64 low words) and its head kind's kv_fp8 scale word, as
+        scalar loads ahead of the qx poll."""
+        tt = bid % 8 + 8 * fx.min(uniform(wave), S // 8 - 1)
+
+        def ld_s(ptr, i):
+            return fx.Int32(
+                bo.buffer_load(
+                    rsrc(ptr), i, vec_width=1, cache_modifier=0, is_scalar=True
+                )
+            )
+
+        pre = {"slot": ld_s(slots, tt * 2)}
+        if const_expr(key.next_rope):
+            pre["ps"] = ld_s(pos, tt * 2)
+        if const_expr(key.kv_fp8):
+            pre["sc"] = ld_s(((bid // 8) >= HQ + HKV).select(v_scale, k_scale), 0)
+        return pre
+
+    def fin_pre_v(pre, cos_sin, bid, tid, lane):
+        """The cos / sin of the owner lane's pair (head-group owner lanes; zeros elsewhere)."""
+        if const_expr(key.next_rope):
+            ok = ((bid // 8) < NH) & (tid < 64 * (S // 8)) & (lane < 32)
+            cb = pre["ps"] * HD + lane
+            pre["c"] = ld_i32_if(ok, cos_sin, cb, OOB_BOUND).bitcast(fx.Float32)
+            pre["sn"] = ld_i32_if(ok, cos_sin, cb + HD // 2, OOB_BOUND).bitcast(
+                fx.Float32
+            )
+        return pre
+
     @traced
-    def vllm_finish(
-        w2, hh, tt, p, q_out, k_cache, v_cache, slots, cos_sin, pos, k_scale, v_scale
-    ):
+    def vllm_finish(w2, hh, tt, p, q_out, k_cache, v_cache, pre):
         """The owner's head finish: head hh (uniform), token tt (uniform in the wave), lane p = pair
         (2p, 2p + 1) of the head; w2 = the bf16 pair of the qkv GEMV.
         q / k as vLLM's fused_muse_spark_qknorm_rope_kv_insert: weightless qk-norm, then GPT-J RoPE in
@@ -2136,9 +2163,8 @@ def build(key: Build):
         n0 = x0 * rs
         n1 = x1 * rs
         if const_expr(key.next_rope):
-            ps = ld_i32(pos, tt * 2)  # int64 positions: low word
-            c = ld_f32(cos_sin, ps * HD + p)
-            sn = ld_f32(cos_sin, ps * HD + HD // 2 + p)
+            c = pre["c"]
+            sn = pre["sn"]
             r0 = n0 * c - n1 * sn
             r1 = n0 * sn + n1 * c
             n0 = r0
@@ -2151,9 +2177,10 @@ def build(key: Build):
         else:
             kv = hh - HQ - isv.select(fx.Int32(HKV), fx.Int32(0))
             # int64 slot_mapping: low word (-1 = padding)
-            slot = uniform(ld_i32(slots, tt * 2))
+            slot = pre["slot"]
             if const_expr(key.kv_fp8):
-                w8 = e4m3_dword(o0, o1, inv_kv_scale(isv.select(v_scale, k_scale)))
+                # = inv_kv_scale's divide
+                w8 = e4m3_dword(o0, o1, fx.Float32(1.0) / pre["sc"].bitcast(fx.Float32))
             if slot >= 0:
                 eoff = fx.Int64(slot >> 4) * v_cache + fx.Int64(
                     (kv * 16 + (slot & 15)) * 128
@@ -2237,6 +2264,7 @@ def build(key: Build):
         lane = fresh(lane)
         k8 = bid % 8
         gq = bid // 8
+        pre = fin_pre_s(slots, pos, k_scale, v_scale, bid, wave)
         tq = fx.min(lane % 16, S - 1)
         r1 = fx.ptr_load(rsl + tq)
         r2 = fx.ptr_load(rsl + (S + tq))
@@ -2245,6 +2273,7 @@ def build(key: Build):
                 [r2 * (accp[n][i] + r1 * accq[n][i]) for i in range(4)], fx.Float32
             )
             fx.ptr_store(acc, red + ((wave * NQT + n) * 64 + lane) * 4)
+        pre = fin_pre_v(pre, cos_sin, bid, tid, lane)
         gpu.barrier()
         SO = S // 8  # tokens an owner (t = k8 + 8 j)
         for it_ in range_constexpr((NQT * 8 * S + THREADS - 1) // THREADS):
@@ -2312,30 +2341,14 @@ def build(key: Build):
             tl = (head & (n == 4)).select(NQKVT + gq, tl)
             row = tl * 16 + 2 * rp
             w2 = bf16_pair(tot[0], tot[1])
-            if row < QKV_ROWS:
-                mb_put(
-                    tag,
-                    scratch + fx.Int64(lay["qkv"][0]),
-                    tt * (QKV_ROWS // 2) + row // 2,
-                    w2,
-                )
-            else:
-                st_if(row < QKVG_ROWS, w2, g_out, (tt * QROWS + row - QKV_ROWS) // 2)
+            st_if(
+                (row >= QKV_ROWS) & (row < QKVG_ROWS),
+                w2,
+                g_out,
+                (tt * QROWS + row - QKV_ROWS) // 2,
+            )
             if head & (p < 32):
-                vllm_finish(
-                    w2,
-                    gq,
-                    tt,
-                    p,
-                    q_out,
-                    k_cache,
-                    v_cache,
-                    slots,
-                    cos_sin,
-                    pos,
-                    k_scale,
-                    v_scale,
-                )
+                vllm_finish(w2, gq, tt, p, q_out, k_cache, v_cache, pre)
 
     # ------------------------------------------------------------ kernel
     @traced
