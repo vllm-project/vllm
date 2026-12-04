@@ -9,15 +9,20 @@
           "type": "sequence",
           "elements": [
             {
-              "type": "tag",
-              "begin": "",
-              "content": {
-                "type": "any_text",
-                "excludes": [],
-                "max_tokens": null,
-                "max_chars": null
-              },
-              "end": "</think:opensource>"
+              "type": "sequence",
+              "elements": [
+                {
+                  "type": "any_tokens",
+                  "exclude_tokens": [
+                    "</think:opensource>"
+                  ],
+                  "max_tokens": null
+                },
+                {
+                  "type": "token",
+                  "token": "</think:opensource>"
+                }
+              ]
             },
             {
               "type": "triggered_tags",
@@ -276,15 +281,20 @@
           "type": "sequence",
           "elements": [
             {
-              "type": "tag",
-              "begin": "",
-              "content": {
-                "type": "any_text",
-                "excludes": [],
-                "max_tokens": null,
-                "max_chars": null
-              },
-              "end": "</think:opensource>"
+              "type": "sequence",
+              "elements": [
+                {
+                  "type": "any_tokens",
+                  "exclude_tokens": [
+                    "</think:opensource>"
+                  ],
+                  "max_tokens": null
+                },
+                {
+                  "type": "token",
+                  "token": "</think:opensource>"
+                }
+              ]
             },
             {
               "type": "sequence",
@@ -540,15 +550,20 @@
           "type": "sequence",
           "elements": [
             {
-              "type": "tag",
-              "begin": "",
-              "content": {
-                "type": "any_text",
-                "excludes": [],
-                "max_tokens": null,
-                "max_chars": null
-              },
-              "end": "</think:opensource>"
+              "type": "sequence",
+              "elements": [
+                {
+                  "type": "any_tokens",
+                  "exclude_tokens": [
+                    "</think:opensource>"
+                  ],
+                  "max_tokens": null
+                },
+                {
+                  "type": "token",
+                  "token": "</think:opensource>"
+                }
+              ]
             },
             {
               "type": "sequence",
@@ -639,15 +654,20 @@
           "type": "sequence",
           "elements": [
             {
-              "type": "tag",
-              "begin": "",
-              "content": {
-                "type": "any_text",
-                "excludes": [],
-                "max_tokens": null,
-                "max_chars": null
-              },
-              "end": "</think:opensource>"
+              "type": "sequence",
+              "elements": [
+                {
+                  "type": "any_tokens",
+                  "exclude_tokens": [
+                    "</think:opensource>"
+                  ],
+                  "max_tokens": null
+                },
+                {
+                  "type": "token",
+                  "token": "</think:opensource>"
+                }
+              ]
             },
             {
               "type": "or",
