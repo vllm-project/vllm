@@ -630,7 +630,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 "decodes only on SM100."
             )
 
-        swa_bounded_replay = cache_config.swa_bounded_replay
+        swa_bounded_replay = bool(cache_config.swa_bounded_replay)
         if (
             swa_bounded_replay
             and vllm_config.parallel_config.prefill_context_parallel_size > 1

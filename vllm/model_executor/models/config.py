@@ -974,6 +974,26 @@ class NemotronLabsDiffusionForBlockDiffusionConfig(VerifyAndUpdateConfig):
 class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        cache_config = vllm_config.cache_config
+        if cache_config.swa_bounded_replay is None:
+            replay = (
+                not cache_config.enable_prefix_caching
+                or vllm_config.parallel_config.prefill_context_parallel_size > 1
+            )
+            kv_transfer = vllm_config.kv_transfer_config
+            if (
+                not replay
+                and kv_transfer is not None
+                and kv_transfer.is_kv_transfer_instance
+            ):
+                from vllm.distributed.kv_transfer.kv_connector.factory import (
+                    KVConnectorFactory,
+                )
+
+                connector = KVConnectorFactory.get_connector_class(kv_transfer)
+                replay = connector.requests_sliding_window_replay(kv_transfer)
+            cache_config.swa_bounded_replay = replay
+
         # indexer_sparse_logits=None (default): enable the sparse-logits
         # indexer wherever it is supported; True / False are kept as given.
         attention_config = vllm_config.attention_config

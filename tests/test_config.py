@@ -3259,6 +3259,44 @@ def _write_deepseek_v41_config(path: Path) -> ModelConfig:
     return ModelConfig(model=str(path), tokenizer_mode="skip", max_model_len=2048)
 
 
+@pytest.mark.parametrize(
+    ("flag", "apc", "pcp", "connector_replay", "expected"),
+    [
+        (None, True, 1, None, False),
+        (True, True, 1, None, True),
+        (None, False, 1, None, True),
+        (None, True, 2, None, True),
+        (None, True, 1, False, False),
+        (None, True, 1, True, True),
+        (False, True, 1, True, False),
+    ],
+)
+def test_deepseek_swa_prefix_replay_policy(
+    tmp_path, flag, apc, pcp, connector_replay, expected
+):
+    cache = CacheConfig(enable_prefix_caching=apc)
+    if flag is not None:
+        cache.swa_bounded_replay = flag
+    transfer = (
+        KVTransferConfig(
+            kv_connector="UMBPStoreConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"rebuild_sliding_window": connector_replay},
+        )
+        if connector_replay is not None
+        else None
+    )
+    config = VllmConfig(
+        model_config=_write_deepseek_v41_config(tmp_path),
+        cache_config=cache,
+        parallel_config=ParallelConfig(
+            prefill_context_parallel_size=pcp, distributed_executor_backend="mp"
+        ),
+        kv_transfer_config=transfer,
+    )
+    assert config.cache_config.swa_bounded_replay is expected
+
+
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize(
     ("draft_redundant", "expected_draft_redundant"),
