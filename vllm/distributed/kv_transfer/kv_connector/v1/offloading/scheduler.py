@@ -1440,7 +1440,8 @@ class OffloadingConnectorScheduler:
         # pending chunk is the lowest over the handlers and end is the
         # pre-extend length: earlier positions were already offloaded, later
         # ones are fresh allocations from this step. Positions past the
-        # request's offload token limit are never stored.
+        # request's offload token limit are never stored, unless a streaming
+        # update raises the limit of a resumable request.
         if (
             self._sliding_window_groups
             and self._current_batch_write_candidate_block_ids
@@ -1448,7 +1449,9 @@ class OffloadingConnectorScheduler:
             blocks_per_chunk = self.config.blocks_per_chunk
             for req_id, req_status in self._req_status.items():
                 ends = new_block_ids_end.get(req_id)
-                limit = req_status.offload_token_limit
+                limit = (
+                    None if req_status.req.resumable else req_status.offload_token_limit
+                )
                 for i, config_group_idx in enumerate(self._sliding_window_groups):
                     group_state = req_status.group_states[config_group_idx]
                     first_live_idxs = (
