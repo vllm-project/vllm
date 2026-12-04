@@ -124,6 +124,12 @@ QWEN4_EXP_SM100_CASES = [
     for num_tokens, config in plans.items()
 ]
 
+QWEN4_EXP_SM120_CASES = [
+    (n, k, num_tokens, config)
+    for (n, k), plans in qwen4_exp_gemm.QWEN4_EXP_SM120_GEMM_PLANS.items()
+    for num_tokens, config in plans.items()
+]
+
 QWEN4_EXP_SM121_CASES = [
     (n, k, num_tokens, config)
     for (n, k), plans in qwen4_exp_gemm.QWEN4_EXP_SM121_GEMM_PLANS.items()
@@ -1104,6 +1110,106 @@ def test_qwen4_exp_sm100_selected_shapes(
         output.float().flatten(), reference.float().flatten(), dim=0
     ).item()
     assert cosine > 0.999
+
+
+@pytest.mark.parametrize("n,k,num_tokens,config", QWEN4_EXP_SM120_CASES)
+def test_qwen4_exp_sm120_plans_are_valid(
+    n: int,
+    k: int,
+    num_tokens: int,
+    config: SkinnyGemmConfig,
+) -> None:
+    """Every SM120 Qwen4Exp plan must satisfy skinny GEMM kernel constraints."""
+    assert config.num_rows == num_tokens
+    assert config.block_size % 32 == 0
+    assert n % config.outputs_per_block == 0
+    k_tile = config.block_size * config.vector_width
+    assert k % k_tile == 0
+    assert config.static_k in (None, k)
+    if config.static_k is not None:
+        assert config.static_k >= 2 * k_tile
+
+
+@pytest.mark.parametrize("n,k,num_tokens,config", QWEN4_EXP_SM120_CASES)
+def test_qwen4_exp_sm120_selected_shapes(
+    n: int,
+    k: int,
+    num_tokens: int,
+    config: SkinnyGemmConfig,
+) -> None:
+    _require_capability_and_cute((12, 0))
+    torch.manual_seed(42 + num_tokens)
+    x = torch.randn(num_tokens, k, dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn(n, k, dtype=torch.bfloat16, device="cuda")
+
+    selected = qwen4_exp_gemm.QWEN4_EXP_SM120_GEMM_PLANS[(n, k)][num_tokens]
+    assert selected == config
+    output = qwen4_exp_gemm._qwen4_exp_low_latency_gemm(x, weight)
+
+    reference = torch.nn.functional.linear(x, weight)
+    cosine = torch.nn.functional.cosine_similarity(
+        output.float().flatten(), reference.float().flatten(), dim=0
+    ).item()
+    assert cosine > 0.999
+
+
+@pytest.mark.parametrize(
+    "m,expected_padded_m",
+    [
+        (17, 32),
+        (24, 32),
+        (31, 32),
+        (32, 32),
+        (48, 48),
+        (64, 128),
+        (96, 128),
+        (127, 128),
+        (128, 128),
+    ],
+)
+def test_qwen4_exp_sm120_lm_head_padding(
+    monkeypatch: pytest.MonkeyPatch,
+    m: int,
+    expected_padded_m: int,
+) -> None:
+    """SM120 lm_head fallback pads cliff M ranges and slices back to M."""
+    seen_m: list[int] = []
+
+    class _FakeTensor:
+        def __init__(self, shape: tuple[int, int], dtype: torch.dtype = torch.bfloat16):
+            self.shape = shape
+            self.dtype = dtype
+            self.is_cuda = True
+
+        def dim(self) -> int:
+            return len(self.shape)
+
+    def _fake_pad(t: _FakeTensor, pad: tuple[int, int, int, int]) -> _FakeTensor:
+        assert pad[:3] == (0, 0, 0)
+        return _FakeTensor((t.shape[0] + pad[3], t.shape[1]), t.dtype)
+
+    def _fake_linear(x: _FakeTensor, w: _FakeTensor) -> torch.Tensor:
+        seen_m.append(x.shape[0])
+        return torch.arange(x.shape[0] * 4, dtype=torch.bfloat16).view(x.shape[0], 4)
+
+    monkeypatch.setattr(current_platform, "get_device_capability", lambda: (12, 0))
+    monkeypatch.setattr(qwen4_exp_gemm.envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(torch.nn.functional, "pad", _fake_pad)
+    monkeypatch.setattr(torch.nn.functional, "linear", _fake_linear)
+
+    x = _FakeTensor((m, 2048))
+    w = _FakeTensor((248320, 2048))
+    out = qwen4_exp_gemm._qwen4_exp_low_latency_gemm(x, w)  # type: ignore[arg-type]
+
+    assert seen_m == [expected_padded_m]
+    assert out.shape == (m, 4)
+
+    # Batch-invariant mode must bypass padding.
+    seen_m.clear()
+    monkeypatch.setattr(qwen4_exp_gemm.envs, "VLLM_BATCH_INVARIANT", True)
+    out_bi = qwen4_exp_gemm._qwen4_exp_low_latency_gemm(x, w)  # type: ignore[arg-type]
+    assert seen_m == [m]
+    assert out_bi.shape == (m, 4)
 
 
 @pytest.mark.parametrize("n,k,num_tokens,config", QWEN4_EXP_SM121_CASES)
