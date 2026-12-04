@@ -13,7 +13,7 @@ use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 use vllm_engine_core_client::mock_engine::default_ready_response;
 use vllm_engine_core_client::protocol::dtype::TensorDtype;
-use vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse;
+use vllm_engine_core_client::protocol::handshake::{EngineCoreReadyResponse, PrefixHashConfig};
 use vllm_engine_core_client::protocol::logprobs::{
     Logprobs, MaybeWireLogprobs, PositionLogprobs, TokenLogprob,
 };
@@ -23,7 +23,7 @@ use vllm_engine_core_client::protocol::output::{
     EngineCoreEvent, EngineCoreEventType, EngineCoreFinishReason, EngineCoreOutput,
     EngineCoreOutputs, RequestBatchOutputs,
 };
-use vllm_engine_core_client::protocol::request::EngineCoreRequest;
+use vllm_engine_core_client::protocol::request::{BlockHash, EngineCoreRequest};
 use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
 use vllm_engine_core_client::protocol::sampling_mask::{MaybeWireSamplingMask, SamplingMask};
 use vllm_engine_core_client::protocol::stats::{PrefillStats, SchedulerStats};
@@ -34,7 +34,7 @@ use vllm_engine_core_client::test_utils::{
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, EngineId};
 use vllm_llm::{
     AdmissionLimits, EngineCoreLlm, Error, FinishReason, GenerateOutputStreamExt as _,
-    GeneratePromptInfo, GenerateRequest, WeightVersionSpan, WeightVersions,
+    GeneratePromptInfo, GenerateRequest, Llm, WeightVersionSpan, WeightVersions,
 };
 use vllm_metrics::METRICS;
 use zeromq::prelude::{SocketRecv, SocketSend};
@@ -174,6 +174,7 @@ fn sample_generate_request(request_id: &str, max_tokens: u32) -> GenerateRequest
         mm_features: None,
         arrival_time: Some(42.5),
         cache_salt: None,
+        block_hashes: None,
         trace_headers: None,
         priority: 0,
         data_parallel_rank: None,
@@ -308,6 +309,80 @@ async fn generate_streams_outputs() {
     assert_eq!(second.finish_reason, Some(FinishReason::Length));
     assert!(stream.next().await.is_none());
 
+    let _ = shutdown_tx.send(());
+    engine_task.await.unwrap();
+    llm.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generate_forwards_compatible_prompt_hashes_and_recomputes_after_salt_change() {
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+    let (hashes_tx, hashes_rx) = oneshot::channel();
+    let (shutdown_tx, engine_task) = spawn_mock_engine_task_with_ready(
+        handshake_address.clone(),
+        b"engine-prompt-hash".to_vec(),
+        EngineCoreReadyResponse {
+            prefix_hash_config: Some(PrefixHashConfig {
+                hash_algo: "sha256_cbor".to_owned(),
+                hash_block_size: 2,
+                none_hash: BlockHash(vec![0; 32]),
+                num_lookahead_tokens: 1,
+            }),
+            ..default_ready_response()
+        },
+        move |dealer, push| {
+            Box::pin(async move {
+                let mut submitted_hashes = Vec::new();
+                for _ in 0..2 {
+                    let add = recv_engine_message(dealer).await;
+                    assert_eq!(add[0].as_ref(), &[0x00]);
+                    let request: EngineCoreRequest = rmp_serde::from_slice(&add[1]).unwrap();
+                    submitted_hashes.push(request.block_hashes.unwrap());
+                    send_outputs(
+                        push,
+                        RequestBatchOutputs {
+                            outputs: vec![request_output(
+                                &request.request_id,
+                                vec![1],
+                                Some(EngineCoreFinishReason::Length),
+                            )],
+                            finished_requests: Some(BTreeSet::from([request.request_id])),
+                            ..Default::default()
+                        }
+                        .into(),
+                    )
+                    .await;
+                }
+                hashes_tx.send(submitted_hashes).unwrap();
+            })
+        },
+    );
+
+    let llm = connect_async_llm_with_ipc(handshake_address, 7, "test-model", &ipc).await;
+    let mut request = sample_generate_request("precomputed", 1);
+    request.prompt_token_ids = vec![11, 22, 33, 44];
+    request.cache_salt = Some("before-routing".to_owned());
+    let precomputed = llm.hash_prompt(&request).unwrap();
+    let expected = precomputed.as_slice().to_vec();
+    assert_eq!(expected.len(), 1, "the last block lacks lookahead");
+    request.block_hashes = Some(precomputed);
+
+    let mut changed = request.clone();
+    changed.request_id = "recompute".to_owned();
+    changed.cache_salt = Some("after-routing".to_owned());
+    let recomputed = llm.hash_prompt(&changed).unwrap().as_slice().to_vec();
+    assert_ne!(recomputed, expected);
+
+    for request in [request, changed] {
+        let mut stream = llm.generate(request).await.unwrap();
+        assert_eq!(
+            stream.next().await.unwrap().unwrap().finish_reason,
+            Some(FinishReason::Length)
+        );
+        assert!(stream.next().await.is_none());
+    }
+    assert_eq!(hashes_rx.await.unwrap(), vec![expected, recomputed]);
     let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
     llm.shutdown().await.unwrap();

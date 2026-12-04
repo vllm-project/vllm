@@ -37,7 +37,7 @@ pub use output::{
     CollectedGenerateOutput, FinishReason, GenerateOutput, GenerateOutputStream,
     GenerateOutputStreamExt, GeneratePromptInfo, PromptCacheUsage, TokenUsage,
 };
-pub use request::GenerateRequest;
+pub use request::{GenerateRequest, PromptBlockHashes};
 pub use request_metrics::{RequestTimestamps, current_unix_timestamp_secs};
 pub use vllm_engine_core_client::NotReady;
 pub use vllm_engine_core_client::protocol::logprobs::{Logprobs, PositionLogprobs, TokenLogprob};
@@ -90,6 +90,12 @@ pub struct LlmInfo {
 pub trait Llm: Any + Send + Sync {
     /// Facts fixed when this `Llm` was created.
     fn info(&self) -> &LlmInfo;
+
+    /// Precompute prompt hashes for an in-process router, if supported.
+    /// Store the result on the request to reuse it during generation.
+    fn hash_prompt(&self, _request: &GenerateRequest) -> Option<PromptBlockHashes> {
+        None
+    }
 
     /// Subscribe to health. It changes permanently to `false` once this `Llm`
     /// fails and can never serve again; restarting the process is the remedy.
@@ -320,7 +326,7 @@ impl EngineCoreLlm {
         req.sampling_params.stream_interval =
             (stream_interval > NonZeroU32::MIN).then_some(stream_interval);
 
-        let prepared = req.prepare(self.randomize_request_id)?;
+        let prepared = req.prepare(self.randomize_request_id, self.client.prefix_hash_config())?;
         let remote_prefill_cached_tokens = prepared.remote_prefill_cached_tokens();
         let prompt_token_ids = prepared.prompt_token_ids;
         let engine_request = prepared.engine_request;
@@ -448,6 +454,10 @@ impl EngineCoreLlm {
 impl Llm for EngineCoreLlm {
     fn info(&self) -> &LlmInfo {
         &self.info
+    }
+
+    fn hash_prompt(&self, request: &GenerateRequest) -> Option<PromptBlockHashes> {
+        PromptBlockHashes::compute(&self.client, request)
     }
 
     fn subscribe_health(&self) -> watch::Receiver<bool> {
