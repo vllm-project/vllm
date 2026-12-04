@@ -4,6 +4,7 @@ from typing import Any
 
 from typing_extensions import override
 
+from vllm import envs
 from vllm.distributed.device_communicators.shm_broadcast import check_shm_free_space
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -33,14 +34,21 @@ _CHUNK_AGE_BUCKETS = (1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 14400, 86400)
 
 
 def _all_workers_barrier() -> None:
-    """Block until every worker rank has reached this point (gloo cpu group).
-
-    A superset of the node-local mmap openers suffices: once the barrier
-    releases, every worker sharing the region file has mapped it."""
+    """Wait for the workers sharing an offload region during startup."""
     from vllm.distributed.parallel_state import (
         get_inner_dp_world_group,
+        get_pcp_group,
+        get_tp_group,
         get_world_group,
     )
+
+    if envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
+        # Serving replicas never enter this barrier. With PP=1, TP x PCP
+        # covers every worker in the joining replica.
+        for group in (get_tp_group(), get_pcp_group()):
+            if group.world_size > 1:
+                group.barrier()
+        return
 
     try:
         group = get_inner_dp_world_group()
