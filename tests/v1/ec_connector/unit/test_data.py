@@ -71,8 +71,14 @@ def _make_transport(nixl_mock=None, base_ptr=0, num_blocks=4, block_size=64):
 
 def _make_recording_nixl_mock() -> MagicMock:
     """A NIXL mock whose prepped dlists are the descriptor lists behind them."""
+
+    def _rows(descs):
+        # descs may be the Nx3 array form or a tuple list; rows make both
+        # comparable with ==
+        return [tuple(r) for r in descs]
+
     nixl = _make_nixl_mock()
-    nixl.get_xfer_descs.side_effect = lambda descs, mem_type: list(descs)
+    nixl.get_xfer_descs.side_effect = lambda descs, mem_type: _rows(descs)
     nixl.prep_xfer_dlist.side_effect = lambda agent, descs: (agent, descs)
     return nixl
 
@@ -173,6 +179,23 @@ def test_nixl_mem_descriptor_size_does_not_grow_with_the_region():
     small = _make_transport(num_blocks=1, block_size=4096)
     large = _make_transport(num_blocks=100_000, block_size=4096)
     assert len(large.get_mem_descriptor()) <= len(small.get_mem_descriptor()) + 4
+
+
+def test_nixl_transport_builds_dlists_from_the_array_form():
+    """Both dlists must come from the vectorized Nx3 form, not the per-block
+    tuple list, which stalls the scheduler thread at large EC regions."""
+    import numpy as np
+
+    nixl = _make_nixl_mock()
+    t = _make_transport(nixl, num_blocks=7, block_size=4096)
+    local_descs = nixl.get_xfer_descs.call_args[0][0]
+    assert isinstance(local_descs, np.ndarray)
+    assert local_descs.shape == (7, 3)
+
+    t.add_remote_peer(b"meta", serialize_region_layout((0x7F00, 5, 4096, 0)))
+    remote_descs = nixl.get_xfer_descs.call_args[0][0]
+    assert isinstance(remote_descs, np.ndarray)
+    assert remote_descs.shape == (5, 3)
 
 
 # ── add_remote_peer ───────────────────────────────────────────────────────────
