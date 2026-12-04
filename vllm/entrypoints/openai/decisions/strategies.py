@@ -836,7 +836,7 @@ class LiquidStrategy(NextTokenStrategy):
             ask = f"{q.instructions}{sides}\n\nReply with yes or no only."
         elif q.type.name == "score":
             legend = "\n".join(
-                f"{label} {o.name}" for label, o in zip(q.labels, q.options)
+                f"{label} {o.text}" for label, o in zip(q.labels, q.options)
             )
             ask = (
                 f"{q.instructions}\n\n{legend}\n\n"
@@ -1111,7 +1111,11 @@ class JointSchemaStrategy(ReadStrategy):
         result = None
         async for result in self.context.engine_client.encode(  # noqa: B007
             engine_input,
-            PoolingParams(task="token_classify", extra_kwargs={"joint_schema": schema}),
+            PoolingParams(
+                task="token_classify",
+                use_activation=True,
+                extra_kwargs={"joint_schema": schema},
+            ),
             f"{request_id}-0",
             lora_request=lora_request,
             trace_headers=trace_headers,
@@ -1475,9 +1479,13 @@ class SlotLMStrategy(NextTokenStrategy):
         # read() renders no media, though the base model takes images.
         self.modalities = frozenset()
         self.max_model_len = model_config.max_model_len
-        n_slots = model_config.hf_config.modeling_overrides.get(
-            "n_slots", len(slot_prompt.SLOT_LABELS)
+        hf_config = model_config.hf_config
+        overrides = (
+            hf_config.baseten_modeling_overrides
+            if model_config.architecture == "Gemma4ForSlotDecision"
+            else hf_config.modeling_overrides
         )
+        n_slots = overrides.get("n_slots", len(slot_prompt.SLOT_LABELS))
         # Each slot label's own token must also be the reply's first token.
         labels = slot_prompt.SLOT_LABELS[:n_slots]
         _, self.slot_ids = reply_label_ids(
@@ -1545,15 +1553,15 @@ class SlotLMStrategy(NextTokenStrategy):
         if q.raw is not None:
             instructions, criteria = q.raw
         else:
-            # Decisions API questions have no raw criteria; options key them
-            # by name.
-            names = [o.name for o in q.options]
-            if len(set(names)) != len(names):
-                raise StructuredDecisionError(
-                    f"question {q.id!r}: option labels must be distinct for this model"
-                )
             instructions = q.instructions
-            criteria = {o.name: o.description for o in q.options}
+            if q.type.name == "score":
+                criteria = [o.text for o in q.options]
+            else:
+                criteria = {o.name: o.description for o in q.options}
+            if len(set(criteria)) != len(q.options):
+                raise StructuredDecisionError(
+                    f"question {q.id!r}: options must be distinct for this model"
+                )
         return slot_prompt.render_suffix(q.type.name, instructions, criteria)
 
     async def read(
@@ -1638,6 +1646,7 @@ READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
     "D3ForSequenceClassification": D3Strategy,
     "Gemma4ForCausalLM": NextTokenStrategy,
     "Gemma4ForConditionalGeneration": NextTokenStrategy,
+    "Gemma4ForSlotDecision": SlotLMStrategy,
     "Gemma4UnifiedForConditionalGeneration": NextTokenStrategy,
     "Lfm2VlForConditionalGeneration": LiquidStrategy,
     "Qwen3ForCausalLM": NextTokenStrategy,

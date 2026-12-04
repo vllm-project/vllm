@@ -85,6 +85,14 @@ def test_dp_step_runs_dummy_batch_when_no_forward(model_executed: bool):
     )
 
 
+def test_checkpoint_prepare_on_startup_requires_engine_core_process():
+    """An in-process engine core never prepares, so the flag is refused."""
+    vllm_config = MagicMock()
+    vllm_config.model_config.checkpoint_prepare_on_startup = True
+    with pytest.raises(ValueError, match="VLLM_ENABLE_V1_MULTIPROCESSING"):
+        LLMEngine(vllm_config, MagicMock(), log_stats=False)
+
+
 def test_duplicate_profile_start_rejected_before_engine_core_dispatch():
     engine = object.__new__(LLMEngine)
     engine.engine_core = MagicMock()
@@ -267,6 +275,7 @@ def test_parallel_sampling_num_cached_tokens(vllm_runner) -> None:
         [warm] = llm.generate(prompt, params)
         [warm_n1] = llm.generate(prompt, SamplingParams(max_tokens=1))
 
+    assert warm_n1.num_cached_tokens is not None
     assert warm_n1.num_cached_tokens > 0
     assert cold.num_cached_tokens == 0
     assert cold.num_cache_creation_tokens == warm_n1.num_cached_tokens

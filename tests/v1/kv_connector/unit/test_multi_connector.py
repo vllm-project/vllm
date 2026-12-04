@@ -5,7 +5,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -42,6 +42,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlKVConnectorStats,
 )
+from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.engine.core_client import InprocClient
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, KVConnectorWorkerMetadata
@@ -75,6 +77,7 @@ class MockConnector(KVConnectorBase_V1):
         mock.supports_divergent_local_hybrid_hits = (
             cls._supports_divergent_local_hybrid_hits
         )
+        mock.supports_transfer_polling = False
         # Override just build_kv_connector_stats
         mock.build_kv_connector_stats = cls.build_kv_connector_stats
         mock.get_kv_connector_stats.return_value = None
@@ -119,6 +122,7 @@ class MockHMAConnector(KVConnectorBase_V1, SupportsHMA):
         mock.supports_divergent_local_hybrid_hits = (
             cls._supports_divergent_local_hybrid_hits
         )
+        mock.supports_transfer_polling = False
         mock.get_kv_connector_stats.return_value = None
         return mock
 
@@ -322,10 +326,12 @@ def test_cache_hit_sources_delegate_to_selected_connector(mc: MultiConnector):
     request = MagicMock(request_id="request")
     mc._requests_to_connector[request.request_id] = 1
     sources = {CacheHitSource.DISK: 32}
-    mc._connectors[1].get_external_cache_hit_sources.return_value = sources
+    selected_connector = mc._connectors[1]
+    assert isinstance(selected_connector, MagicMock)
+    selected_connector.get_external_cache_hit_sources.return_value = sources
 
     assert mc.get_external_cache_hit_sources(request, 32) is sources
-    mc._connectors[1].get_external_cache_hit_sources.assert_called_once_with(
+    selected_connector.get_external_cache_hit_sources.assert_called_once_with(
         request, 32
     )
 
@@ -366,6 +372,7 @@ def test_multi_example_connector_consistency():
                 {
                     "kv_connector": "TestExampleConnector",
                     "kv_role": "kv_both",
+                    "engine_id": "storage1-engine",
                     "kv_connector_extra_config": {
                         "shared_storage_path": str(storage_1_path),
                         "name": "storage1",
@@ -587,6 +594,31 @@ def get_connector_events() -> dict[str, list[str]]:
     return connector_events
 
 
+@pytest.mark.cpu_test
+def test_multi_connector_child_engine_ids():
+    connectors = [
+        {
+            "kv_connector": "ExampleConnector",
+            "kv_role": "kv_both",
+            "engine_id": "child-engine",
+        },
+        {"kv_connector": "ExampleConnector", "kv_role": "kv_both"},
+    ]
+    config = create_vllm_config(
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={"connectors": connectors},
+    )
+    child_configs = MultiConnector._get_connector_classes_and_configs(config)
+
+    assert config.kv_transfer_config is not None
+    expected_ids = ("child-engine", config.kv_transfer_config.engine_id)
+    for (_, child), expected_id in zip(child_configs, expected_ids, strict=True):
+        assert child.kv_transfer_config is not None
+        assert child.kv_transfer_config.engine_id == expected_id
+    assert connectors[0]["engine_id"] == "child-engine"
+    assert "engine_id" not in connectors[1]
+
+
 def test_engine_id_conflict():
     configs = [KVTransferConfig() for _ in range(2)]
     ids = [config.engine_id for config in configs]
@@ -715,6 +747,7 @@ class TestMultiConnectorStats:
 
         stats = MultiConnector.build_kv_connector_stats(data=serialized_data)
 
+        assert stats is not None
         assert "NixlConnector" in stats.data
         nixl_stats = stats.data["NixlConnector"]
         assert isinstance(nixl_stats, NixlKVConnectorStats)
@@ -1106,6 +1139,10 @@ def test_multi_connector_overrides_all_base_methods():
         "role",
         "has_connector_metadata",
         "get_kv_connector_kv_cache_events",
+        # MultiConnector does not support process checkpoints yet.
+        "supports_checkpoint",
+        "checkpoint_prepare",
+        "checkpoint_restore",
     }
 
     base_members = {
@@ -1297,6 +1334,7 @@ def test_multi_connector_worker_metadata(mc):
 
     def assert_update_connector_output_called(mc: MultiConnector):
         for c in mc._connectors:
+            assert isinstance(c.update_connector_output, MagicMock)
             c.update_connector_output.assert_called_once()
             c.update_connector_output.reset_mock()
 
@@ -1348,9 +1386,11 @@ def test_handshake_metadata_reaches_only_its_connector():
     )
     assert isinstance(scheduler, MultiConnector)
 
+    worker_metadata = worker.get_handshake_metadata()
+    assert worker_metadata is not None
     # What the engine core merges from the workers of two PP stages.
     scheduler.set_xfer_handshake_metadata_pp_aware(
-        {(pp_rank, 0): worker.get_handshake_metadata() for pp_rank in range(2)}
+        {(pp_rank, 0): worker_metadata for pp_rank in range(2)}
     )
 
     for index, agent in ((0, "first"), (2, "third")):
@@ -1385,9 +1425,9 @@ def test_handshake_metadata_of_subclass_reaches_every_connector():
         vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
     )
 
-    scheduler.set_xfer_handshake_metadata_pp_aware(
-        {(0, 0): worker.get_handshake_metadata()}
-    )
+    worker_metadata = worker.get_handshake_metadata()
+    assert worker_metadata is not None
+    scheduler.set_xfer_handshake_metadata_pp_aware({(0, 0): worker_metadata})
 
     for connector in scheduler.sub_connectors:
         assert isinstance(connector, HandshakeTestConnector)
@@ -1462,6 +1502,16 @@ def test_divergent_local_hybrid_hit_capability_is_conservative():
 
     mixed = _make_multi_connector(["MockDivergentHMAConnector", "MockHMAConnector"])
     assert mixed.supports_divergent_local_hybrid_hits is False
+
+
+def test_transfer_polling_needs_every_child():
+    multi = _make_multi_connector(["MockConnector", "MockConnector"])
+    assert multi.supports_transfer_polling is False
+    first, second = cast(list[MagicMock], multi._connectors)
+    first.supports_transfer_polling = True
+    assert multi.supports_transfer_polling is False
+    second.supports_transfer_polling = True
+    assert multi.supports_transfer_polling is True
 
 
 @pytest.mark.cpu_test
@@ -1551,7 +1601,10 @@ def test_multi_connector_mixed_hma_disables_hybrid_kv_cache(monkeypatch):
             )
             # The scheduler-side MultiConnector should detect the mixed
             # HMA support among its sub-connectors.
-            scheduler = llm.llm_engine.engine_core.engine_core.scheduler
+            engine_core_client = llm.llm_engine.engine_core
+            assert isinstance(engine_core_client, InprocClient)
+            scheduler = engine_core_client.engine_core.scheduler
+            assert isinstance(scheduler, Scheduler)
             mc = scheduler.connector
             assert isinstance(mc, MultiConnector)
             assert mc._all_support_hma is False
