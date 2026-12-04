@@ -17,11 +17,18 @@ from tests.v1.attention.utils import (
     MockMambaBuilder,
     create_common_attn_metadata,
     create_vllm_config,
+    register_mamba_layers,
 )
 from vllm.config import SpeculativeConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.mamba import MambaBackendEnum
-from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
+from vllm.model_executor.layers.linear_attention.mamba2.decode.replayssm_triton import (
+    TritonReplaySSMBuffers,
+    TritonReplaySSMDecodeMetadata,
+)
+from vllm.model_executor.layers.linear_attention.mamba2.decode.selector import (
+    select_mamba_ssu_kernel,
+)
 from vllm.v1.kv_cache_interface import MambaSpec
 
 BLOCK_SIZE = 16
@@ -35,19 +42,10 @@ class ReplaySSMBuildCase:
     is_prefilling: list[bool]
 
 
-def _make_mamba_spec(
-    buffer_len: int,
-    mamba_backend: MambaBackendEnum,
-    num_speculative_tokens: int = 0,
-) -> MambaSpec:
-    shapes = MambaStateShapeCalculator.append_replayssm_ring(
-        ((1, 1), (1, 1, 1)),
-        n_groups=1,
-        tp_world_size=1,
-        logical_window=buffer_len,
-        backend=mamba_backend,
-        num_speculative_tokens=num_speculative_tokens,
-    )
+def _make_mamba_spec(vllm_config) -> MambaSpec:
+    base_shapes = ((1, 1), (1, 1, 1))
+    kernel = select_mamba_ssu_kernel(vllm_config, None)
+    shapes = (*base_shapes, *kernel.extra_state_shapes(vllm_config, base_shapes, 1))
     return MambaSpec(
         block_size=BLOCK_SIZE,
         shapes=shapes,
@@ -77,11 +75,25 @@ def _create_replayssm_builder(
             method="ngram",
             num_speculative_tokens=num_speculative_tokens,
         )
+    spec = _make_mamba_spec(vllm_config)
+    register_mamba_layers(
+        vllm_config,
+        ["layer0"],
+        None,
+        ssu_kernel=select_mamba_ssu_kernel(vllm_config, spec),
+    )
     return MockMambaBuilder(
-        _make_mamba_spec(buffer_len, mamba_backend, num_speculative_tokens),
+        spec,
         ["layer0"],
         vllm_config,
         DEVICE,
+    )
+
+
+def _common(case: ReplaySSMBuildCase):
+    batch = BatchSpec(seq_lens=case.seq_lens, query_lens=case.query_lens)
+    return create_common_attn_metadata(batch, BLOCK_SIZE, DEVICE).replace(
+        is_prefilling=torch.tensor(case.is_prefilling, dtype=torch.bool),
     )
 
 
@@ -90,11 +102,7 @@ def _build(
     case: ReplaySSMBuildCase,
     num_accepted_tokens: torch.Tensor | None = None,
 ):
-    batch = BatchSpec(seq_lens=case.seq_lens, query_lens=case.query_lens)
-    common = create_common_attn_metadata(batch, BLOCK_SIZE, DEVICE).replace(
-        is_prefilling=torch.tensor(case.is_prefilling, dtype=torch.bool),
-    )
-    return builder.build(0, common, num_accepted_tokens=num_accepted_tokens)
+    return builder.build(0, _common(case), num_accepted_tokens=num_accepted_tokens)
 
 
 @pytest.mark.parametrize(
@@ -111,21 +119,59 @@ def test_triton_replayssm_planning_buffers(enable_prefix_caching):
     second = _build(builder, case)
 
     assert first.num_decodes == 2
+    plans = []
     for meta in (first, second):
-        assert meta.write_pos_d is not None and meta.is_flush_d is not None
-        assert meta.write_pos_d.shape == (2,) and meta.is_flush_d.shape == (2,)
-        assert meta.bc_pre_scratch is not None
+        decode = meta.ssu_decode
+        assert isinstance(decode, TritonReplaySSMDecodeMetadata)
+        plan = decode.ring_plan
+        assert plan.write_pos.shape == (2,) and plan.is_flush.shape == (2,)
+        plans.append(plan)
+    first_plan, second_plan = plans
     # Persistent buffers: the planning kernel writes them in place.
-    assert second.write_pos_d.data_ptr() == first.write_pos_d.data_ptr()
-    assert second.is_flush_d.data_ptr() == first.is_flush_d.data_ptr()
+    assert second_plan.write_pos.data_ptr() == first_plan.write_pos.data_ptr()
+    assert second_plan.is_flush.data_ptr() == first_plan.is_flush.data_ptr()
 
     if enable_prefix_caching:
-        assert first.replayssm_align_block_size == BLOCK_SIZE
-        assert first.replayssm_seq_lens_d is not None
-        assert first.replayssm_seq_lens_d.tolist() == case.seq_lens
+        assert first_plan.align_block_size == BLOCK_SIZE
+        assert first_plan.seq_lens is not None
+        assert first_plan.seq_lens.tolist() == case.seq_lens[:2]
     else:
-        assert first.replayssm_align_block_size == 0
-        assert first.replayssm_seq_lens_d is None
+        assert first_plan.align_block_size == 0
+        assert first_plan.seq_lens is None
+
+
+def test_update_block_table_plans_triton_replayssm_in_own_buffers():
+    """Under full CUDA graphs each KV cache group's graph reads its own ring
+    plan and B·C scratch: a group reusing another group's metadata plans its
+    own slots into its own buffers and leaves the other group's alone."""
+    src, dst = (_create_replayssm_builder(16) for _ in range(2))
+    for builder in (src, dst):
+        builder.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
+    common = _common(
+        ReplaySSMBuildCase(
+            seq_lens=[106, 113], query_lens=[1, 1], is_prefilling=[False, False]
+        )
+    )
+    source = src.build(0, common)
+    other_table = common.block_table_tensor + 100
+
+    meta = dst.update_block_table(source, other_table, common.slot_mapping)
+
+    src_decode, dst_decode = source.ssu_decode, meta.ssu_decode
+    assert isinstance(src_decode, TritonReplaySSMDecodeMetadata)
+    assert isinstance(dst_decode, TritonReplaySSMDecodeMetadata)
+    src_buffers, dst_buffers = src.ssu_buffers, dst.ssu_buffers
+    assert isinstance(src_buffers, TritonReplaySSMBuffers)
+    assert isinstance(dst_buffers, TritonReplaySSMBuffers)
+    assert dst_decode.state_indices[:, 0].tolist() == other_table[:, 0].tolist()
+    assert dst_decode.ring_plan.slots is dst_decode.state_indices
+    assert dst_decode.ring_plan.write_pos.data_ptr() == dst_buffers.write_pos.data_ptr()
+    assert dst_decode.ring_plan.is_flush.data_ptr() == dst_buffers.is_flush.data_ptr()
+    assert dst_decode.bc_pre.data_ptr() == dst_buffers.bc_pre.data_ptr()
+    assert src_decode.ring_plan.write_pos.data_ptr() == src_buffers.write_pos.data_ptr()
+    assert src_decode.state_indices[:, 0].tolist() == (
+        common.block_table_tensor[:, 0].tolist()
+    )
 
 
 def test_spec_decode_single_token_chunk_synthesizes_acceptance_metadata():
@@ -167,8 +213,8 @@ def test_replayssm_tracker_state_indices_are_stable_for_full_cudagraph(
             is_prefilling=[False, False],
         ),
     )
-    first_indices = first.replayssm_state_indices_d
-    assert first_indices is not None
+    assert first.ssu_decode is not None
+    first_indices = first.ssu_decode.state_indices
     assert first_indices.is_contiguous()
     first_ptr = first_indices.data_ptr()
 
@@ -180,8 +226,8 @@ def test_replayssm_tracker_state_indices_are_stable_for_full_cudagraph(
             is_prefilling=[False, False],
         ),
     )
-    second_indices = second.replayssm_state_indices_d
-    assert second_indices is not None
+    assert second.ssu_decode is not None
+    second_indices = second.ssu_decode.state_indices
     assert second_indices.data_ptr() == first_ptr
     assert torch.equal(second_indices, second.state_indices_tensor_d[:, 0])
-    assert second.write_pos_d is None and second.bc_pre_scratch is None
+    assert not isinstance(second.ssu_decode, TritonReplaySSMDecodeMetadata)

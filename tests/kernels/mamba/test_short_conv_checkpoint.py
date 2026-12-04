@@ -16,7 +16,6 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 from vllm.model_executor.layers.mamba.short_conv import ShortConv
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionMetadata
-from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
 
 if not current_platform.is_cuda_alike():
     pytest.skip("ShortConv checkpoints need the Triton path", allow_module_level=True)
@@ -50,36 +49,35 @@ def mock_dist():
 def _forward(layer, vllm_config, hidden, num_decodes, prefill_lens, slots, ckpt):
     """Run one step: `num_decodes` decode tokens, then the prefills."""
     device = hidden.device
-    qsl_p = torch.tensor([0, *prefill_lens], dtype=torch.int32).cumsum(0)
-    nums_dict, batch_ptr, offset_ptr = compute_causal_conv1d_metadata(
-        qsl_p.to(torch.int32), device=device
-    )
+    qsl_p = torch.tensor([0, *prefill_lens], dtype=torch.int32).cumsum(0).int()
     num_prefills = len(prefill_lens)
+    slots_p = torch.tensor(slots[num_decodes:], dtype=torch.int32, device=device)
+    has_initial_states_p = torch.zeros(num_prefills, dtype=torch.bool, device=device)
+    slots_d = torch.tensor(slots[:num_decodes], dtype=torch.int32, device=device)
     metadata = ShortConvAttentionMetadata(
         num_prefills=num_prefills,
         num_prefill_tokens=sum(prefill_lens),
         num_decodes=num_decodes,
         num_decode_tokens=num_decodes,
         num_reqs=num_decodes + num_prefills,
-        has_initial_states_p=torch.zeros(num_prefills, dtype=torch.bool, device=device),
-        query_start_loc_p=qsl_p.to(torch.int32).to(device),
-        state_indices_tensor_p=torch.tensor(
-            slots[num_decodes:], dtype=torch.int32, device=device
-        ),
-        state_indices_tensor_d=torch.tensor(
-            slots[:num_decodes], dtype=torch.int32, device=device
-        ).view(-1, 1),
+        has_initial_states_p=has_initial_states_p,
+        query_start_loc_p=qsl_p.to(device),
+        state_indices_tensor_p=slots_p,
+        state_indices_tensor_d=slots_d.view(-1, 1),
         query_start_loc_d=None,
         num_accepted_tokens=None,
         seq_lens=torch.tensor([1] * num_decodes + list(prefill_lens), device=device),
-        nums_dict=nums_dict,
-        batch_ptr=batch_ptr,
-        token_chunk_offset_ptr=offset_ptr,
+        conv1d_prefill=layer.conv_prefill_kernel.prepare_metadata(
+            qsl_p.to(device), qsl_p, slots_p, has_initial_states_p
+        ),
+        conv1d_decode=layer.conv_decode_kernel.prepare_metadata(
+            None, slots_d, None, None, False
+        ),
         checkpoint=ckpt,
     )
     output = torch.empty_like(hidden)
     with set_forward_context({PREFIX: metadata}, vllm_config):
-        layer.forward_cuda(hidden, output)
+        layer.forward_impl(hidden, output)
 
 
 @pytest.fixture(params=["SD", "DS"])
