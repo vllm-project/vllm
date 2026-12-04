@@ -35,6 +35,7 @@ from vllm.model_executor.kernels.linear.fp8.triton import (
 )
 from vllm.model_executor.kernels.linear.fp8.xpu import (
     XPUFp8BlockLinearKernel,
+    XPUFp8W8A16BlockLinearKernel,
 )
 
 __all__ = [
@@ -53,4 +54,5 @@ __all__ = [
     "RowWiseTorchFp8LinearKernel",
     "TritonFp8LinearKernel",
     "XPUFp8BlockLinearKernel",
+    "XPUFp8W8A16BlockLinearKernel",
 ]

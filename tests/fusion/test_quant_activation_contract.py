@@ -20,7 +20,11 @@ from vllm.model_executor.kernels.linear.fp8.aiter import (
 from vllm.model_executor.kernels.linear.fp8.base import (
     Fp8LinearLayerConfig,
 )
+from vllm.model_executor.kernels.linear.fp8.block_base import (
+    Fp8BlockLinearKernel,
+)
 from vllm.model_executor.kernels.linear.fp8.cutlass import (
+    CutlassFp8BlockLinearKernel,
     CutlassFp8LinearKernel,
 )
 from vllm.model_executor.kernels.linear.fp8.flashinfer import (
@@ -33,8 +37,9 @@ from vllm.model_executor.kernels.linear.int8.base import (
     Int8LinearKernel,
     Int8LinearLayerConfig,
 )
-from vllm.model_executor.kernels.linear.mxfp8.aiter_flydsl import (
+from vllm.model_executor.kernels.linear.mxfp8.aiter import (
     AiterFlyDSLMxfp8LinearKernel,
+    AiterTritonMxfp8LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
     FlashInferCutedslMxfp8LinearKernel,
@@ -64,6 +69,8 @@ from vllm.model_executor.layers.fusion.quant_activation import (
     get_input_quant_key,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8Dynamic128Sym,
+    kFp8Static128BlockSym,
     kFp8StaticTensorSym,
     kNvfp4Dynamic,
 )
@@ -72,6 +79,7 @@ from vllm.platforms import current_platform
 # The only backends that consume a pre-quantized activation.
 SUPPORTING = {
     CutlassFp8LinearKernel,
+    CutlassFp8BlockLinearKernel,
     FlashInferFp8LinearKernel,
     FlashInferCuteDslNvFp4LinearKernel,
     FlashInferCutlassNvFp4LinearKernel,
@@ -87,6 +95,7 @@ SUPPORTING = {
     FlashInferCudnnNvFp4LinearKernel,
     FlashInferB12xNvFp4LinearKernel,
     AiterFlyDSLMxfp8LinearKernel,
+    AiterTritonMxfp8LinearKernel,
 }
 if current_platform.is_cuda():
     SUPPORTING.add(TorchMxFp8LinearKernel)
@@ -116,6 +125,14 @@ def _probe(cls: type):
     elif issubclass(cls, Int8LinearKernel):
         obj.config = Int8LinearLayerConfig(
             is_static_input_scheme=True, is_channelwise=False, input_symmetric=True
+        )
+    elif issubclass(cls, Fp8BlockLinearKernel):
+        obj.config = Fp8LinearLayerConfig(
+            weight_quant_key=kFp8Static128BlockSym,
+            activation_quant_key=kFp8Dynamic128Sym,
+            weight_shape=(128, 128),
+            input_dtype=torch.bfloat16,
+            out_dtype=torch.bfloat16,
         )
     else:
         obj.config = Fp8LinearLayerConfig(

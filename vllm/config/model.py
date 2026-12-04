@@ -104,6 +104,7 @@ TokenizerMode = Literal[
     "mistral",
     "deepseek_v32",
     "deepseek_v4",
+    "ergo",
     "inkling",
     "kimi_k3",
     "cohere",
@@ -195,8 +196,11 @@ class ModelConfig:
     - "deepseek_v32" will always use the tokenizer from `deepseek_v32`.
     - "deepseek_v4" will always use the tokenizer from `deepseek_v4`.
     - "deepseek_v41" will use the DeepSeek V4.1 prompt encoder.
+    - "ergo" uses the SentencePiece Ergo tokenizer and its native chat
+      encoder; selected automatically for `ErgoForCausalLM`.
     - "kimi_k3" requires a tokenizer with native Kimi K3 XTML chat encoding.
       It rejects the generic Hugging Face Jinja fallback.
+    - "qwen4" uses the checkpoint's native Qwen4 segment-based chat encoder.
     - "glm5_next" uses the "hf" tokenizer and renderer on the Python frontend;
       the Rust frontend renders GLM-5.3 and GLM-5.3-Flash prompts natively,
       and selects this under "auto" for the `glm5_next` model type
@@ -414,7 +418,7 @@ class ModelConfig:
     checkpoint_prepare_on_startup: bool = False
     """Prepare each engine for a process checkpoint once it starts, as
     `/checkpoint/prepare` does. It serves only after `/checkpoint/restore`.
-    Requires sleep mode."""
+    Requires sleep mode and an engine core in its own process."""
     enable_cumem_allocator: bool = False
     """Enable the custom cumem allocator to leverage advanced GPU memory
     allocation features such as multi-node NVLink support.
@@ -787,6 +791,11 @@ class ModelConfig:
         self._architecture = arch
         logger.info("Resolved architecture: %s", arch)
 
+        self._transformers_backend = self.using_transformers_backend()
+        if self._transformers_backend:
+            # MLA detection depends on the model implementation
+            self.model_arch_config = self.get_model_arch_config()
+
         # Backend pooling classes wrap encoders and decoders, so default per model
         if (
             model_info.is_pooling_model
@@ -815,6 +824,8 @@ class ModelConfig:
                 "KimiK31ForConditionalGeneration",
             ):
                 self.tokenizer_mode = "kimi_k3"
+            elif arch == "Qwen4MoeForConditionalGeneration":
+                self.tokenizer_mode = "qwen4"
             elif arch == "HYV4VLForConditionalGeneration":
                 self.tokenizer_mode = "hy_v4"
             elif arch == "DeepseekV32ForCausalLM":
@@ -826,6 +837,8 @@ class ModelConfig:
                 self.tokenizer_mode = "deepseek_v4"
             elif arch == "DeepseekV41ForCausalLM":
                 self.tokenizer_mode = "deepseek_v41"
+            elif arch == "ErgoForCausalLM":
+                self.tokenizer_mode = "ergo"
             elif arch in (
                 "InklingForCausalLM",
                 "InklingForConditionalGeneration",
@@ -1106,6 +1119,7 @@ class ModelConfig:
             self.hf_text_config,
             revision=getattr(self, "revision", None),
         )
+        convertor.transformers_backend = getattr(self, "_transformers_backend", False)
         return convertor.convert(
             supports_multimodal=self._supports_multimodal_for_mm_prefix()
         )
@@ -1699,36 +1713,66 @@ class ModelConfig:
                 "Supported models implement the `SupportsPP` interface."
             )
 
+        prefill_context_parallel_size = parallel_config.prefill_context_parallel_size
         decode_context_parallel_size = parallel_config.decode_context_parallel_size
-        if decode_context_parallel_size > 1 and not self.use_mla:
+        if (
+            decode_context_parallel_size > prefill_context_parallel_size
+            and not self.use_mla
+        ):
+            if decode_context_parallel_size % prefill_context_parallel_size != 0:
+                raise ValueError(
+                    f"dcp_size={decode_context_parallel_size} must be divisible by "
+                    f"pcp_size={prefill_context_parallel_size} when "
+                    "dcp_size > pcp_size."
+                )
+
             total_num_kv_heads = self.get_total_num_kv_heads()
-            if tensor_parallel_size <= total_num_kv_heads:
-                raise ValueError(
-                    "Decode context parallelism for GQA/MQA requires "
-                    f"`--tensor-parallel-size` ({tensor_parallel_size}) to be "
-                    "greater than the model's total number of KV heads "
-                    f"({total_num_kv_heads}). Increase `--tensor-parallel-size` "
-                    "or set `--decode-context-parallel-size 1`."
+            if total_num_kv_heads > 0:
+                dcp_over_tp = (
+                    decode_context_parallel_size // prefill_context_parallel_size
                 )
+                if tensor_parallel_size <= total_num_kv_heads:
+                    raise ValueError(
+                        "Decode context parallelism for GQA/MQA requires "
+                        f"`--tensor-parallel-size` ({tensor_parallel_size}) to be "
+                        "greater than the model's total number of KV heads "
+                        f"({total_num_kv_heads}) when "
+                        "`--decode-context-parallel-size` "
+                        f"({decode_context_parallel_size}) > "
+                        "`--prefill-context-parallel-size` "
+                        f"({prefill_context_parallel_size}). Increase "
+                        "`--tensor-parallel-size` or reduce "
+                        "`--decode-context-parallel-size`."
+                    )
 
-            max_dcp_size = tensor_parallel_size // total_num_kv_heads
-            if decode_context_parallel_size > max_dcp_size:
-                raise ValueError(
-                    "`--decode-context-parallel-size` "
-                    f"({decode_context_parallel_size}) exceeds the maximum "
-                    f"supported value ({max_dcp_size}) for "
-                    f"`--tensor-parallel-size` ({tensor_parallel_size}) and "
-                    f"{total_num_kv_heads} model KV heads."
-                )
+                max_dcp_size = (
+                    tensor_parallel_size // total_num_kv_heads
+                ) * prefill_context_parallel_size
+                if decode_context_parallel_size > max_dcp_size:
+                    raise ValueError(
+                        "`--decode-context-parallel-size` "
+                        f"({decode_context_parallel_size}) exceeds the maximum "
+                        f"supported value ({max_dcp_size}) for "
+                        f"`--tensor-parallel-size` ({tensor_parallel_size}), "
+                        "`--prefill-context-parallel-size` "
+                        f"({prefill_context_parallel_size}), and "
+                        f"{total_num_kv_heads} model KV heads."
+                    )
 
-            num_q_per_kv = total_num_attention_heads // total_num_kv_heads
-            if num_q_per_kv % decode_context_parallel_size != 0:
-                raise ValueError(
-                    "The model's number of query heads per KV head "
-                    f"({num_q_per_kv}) must be divisible by "
-                    "`--decode-context-parallel-size` "
-                    f"({decode_context_parallel_size}) for GQA/MQA."
-                )
+                num_q_per_kv = total_num_attention_heads // total_num_kv_heads
+                if num_q_per_kv % dcp_over_tp != 0:
+                    if prefill_context_parallel_size == 1:
+                        raise ValueError(
+                            "The model's number of query heads per KV head "
+                            f"({num_q_per_kv}) must be divisible by "
+                            "`--decode-context-parallel-size` "
+                            f"({decode_context_parallel_size}) for GQA/MQA."
+                        )
+                    raise ValueError(
+                        "The model's number of query heads per KV head "
+                        f"({num_q_per_kv}) must be divisible by "
+                        f"dcp_size // pcp_size ({dcp_over_tp}) for GQA/MQA."
+                    )
 
         # torch_shm uses a single IPC queue to rank 0; DP>1 is
         # incompatible because API servers can't know which
@@ -1963,7 +2007,7 @@ class ModelConfig:
             block_configs = self.hf_config.block_configs
             return sum(not bc.attention.no_op for bc in block_configs[start:end])
         else:
-            # Hybrid model Jamba
+            # Hybrid models with `layers_block_type`, e.g. Zamba2
             layers_block_type_value = getattr(
                 self.hf_text_config, "layers_block_type", None
             )
@@ -2017,8 +2061,7 @@ class ModelConfig:
             # used by e.g. Mamba2, NemotronH, Zamba
             chunk_size = getattr(self.hf_text_config, "chunk_size", None)
 
-        # Since Mamba1 does not have a chunk notion
-        # we use a default chunk size of 2048.
+        # Models without a chunk notion use a default chunk size of 2048.
         if chunk_size is None:
             chunk_size = 2048
 
@@ -2294,11 +2337,6 @@ class ModelConfig:
     def use_mla(self) -> bool:
         if envs.VLLM_MLA_DISABLE:
             return False
-        if self.using_transformers_backend():
-            # kv_lora_rank indicates that a Transformers model implementation uses MLA
-            return getattr(self.hf_text_config, "kv_lora_rank", None) is not None
-        # Manually maintained list of model types for vLLM model implementations
-
         # Bidirectional DeepSeek variants (is_causal=False, used by some
         # embedding models) must use the non-MLA attention path, since the
         # MLA kernels only support causal attention.
