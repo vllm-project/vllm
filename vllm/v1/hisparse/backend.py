@@ -96,16 +96,14 @@ class CUDAHiSparseBackend(HiSparseBackend):
             )
 
     def pin_tensor(self, tensor: torch.Tensor) -> None:
-        from vllm.v1.simple_kv_offload.cuda_mem_ops import pin_tensor
+        from vllm.utils.host_memory import pin_tensor
 
         pin_tensor(tensor)
 
     def unpin_tensor(self, tensor: torch.Tensor) -> None:
-        cudart = torch.cuda.cudart()
-        error = cudart.cudaHostUnregister(tensor.data_ptr())
-        if error.value != 0:
-            cudart.cudaGetLastError()
-            raise RuntimeError(f"cudaHostUnregister failed (code={error.value}).")
+        from vllm.utils.host_memory import unpin_tensor
+
+        unpin_tensor(tensor)
 
     def create_cache_ops(self, runtime: HiSparseRuntime) -> Any:
         return torch.ops._C_cache_ops
@@ -128,6 +126,18 @@ class CUDAHiSparseBackend(HiSparseBackend):
         from vllm import _custom_ops as ops
 
         ops.swap_blocks_batch(src, dst, sizes)
+
+
+class ROCmHiSparseBackend(CUDAHiSparseBackend):  # unref: ignore[unused-class]
+    """The CUDA backend through HIP, with one private host pool per rank.
+
+    Local TP ranks do not share one host pool: on ROCm 10 (HIP 7.15) a wait
+    on an interprocess event returns before an earlier async device-to-host
+    copy on the recording stream completes, so readers could see partial
+    mirror writes. Each rank registers its own contiguous pool instead.
+    """
+
+    supports_shared_host_pool = False
 
 
 def get_hisparse_backend() -> HiSparseBackend:

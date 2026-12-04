@@ -19,7 +19,7 @@ use vllm_chat::{
     load_model_backends,
 };
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, TransportMode};
-use vllm_llm::Llm;
+use vllm_llm::EngineCoreLlm;
 use vllm_managed_engine::cli::ManagedEngineArgs;
 use vllm_managed_engine::{ManagedEngineConfig, ManagedEngineHandle};
 use vllm_text::TextLlm;
@@ -236,12 +236,13 @@ async fn run_mm_processor_with_engine(
         model_name: args.model.clone(),
         client_index: 0,
         engine_stats_enabled: true,
+        assign_kv_event_addresses: false,
     })
     .await
     .context("failed to connect to engine core")?;
 
     let chat = ChatLlm::new(
-        TextLlm::new(Llm::new(client), backends.text_backend),
+        TextLlm::new(EngineCoreLlm::new(client), backends.text_backend),
         backends.chat_backend,
     );
 

@@ -40,6 +40,14 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _uses_global_input_scale(
+    quant_method: FusedMoEMethodBase, weight_name: str
+) -> bool:
+    return (
+        getattr(quant_method, "use_global_sf", False) and "input_scale" in weight_name
+    )
+
+
 def _index_expert_mapping(
     mapping: list[tuple[str, str, int, str]],
 ) -> dict[str, list[tuple[str, str, int, str]]]:
@@ -236,6 +244,24 @@ class RoutedExperts(PluggableLayer):
             loader.create_staging(self, params_dtype, weight_loader=self.weight_loader)
 
         self.lora_base_layer_prefix = ""
+        self._flag_padding_for_reload()
+
+    def _flag_padding_for_reload(self) -> None:
+        """Flag the params a direct reload zero-fills whole at begin; decided
+        from the sizes at construction, before post-load processing."""
+        c = self.moe_config
+        inter = c.intermediate_size_per_partition
+        if not (
+            c.hidden_dim > (c.hidden_dim_unpadded or c.hidden_dim)
+            or inter > (c.intermediate_size_per_partition_unpadded or inter)
+            # The loader refills this padding too, but a load plan skips loader fills.
+            or c.tp_shard_with_padding
+        ):
+            return
+        # Per-expert scalars ((E,), (E, <=2)) aren't padded.
+        for p in self._parameters.values():
+            if p is not None and p.ndim > 1 and p.numel() > 2 * p.shape[0]:
+                p.fill_on_reload = True
 
     # TODO(bnell): Temporary hack. Get rid of this.
     def _replace_quant_method(self, quant_method: FusedMoEMethodBase):
@@ -487,7 +513,7 @@ class RoutedExperts(PluggableLayer):
         dimension and tensor rank.
 
         For 2D weight tensors the two data dims are (0, 1). For 3D tensors
-        with an expert dimension at dim 0, they are (1, 2). ``shard_dim``
+        with an expert dimension at dim 0, they are (1, 2). `shard_dim`
         occupies one of these; the hidden dimension is the other.
         For 1D tensors (e.g. per-channel scales) returns 0.
         """
@@ -743,10 +769,7 @@ class RoutedExperts(PluggableLayer):
         )
         expert_id = self._map_global_expert_id_to_local_expert_id(global_expert_id)
 
-        use_global_sf = (
-            getattr(base_quant_method, "use_global_sf", False)
-            and "input_scale" in weight_name
-        )
+        use_global_sf = _uses_global_input_scale(base_quant_method, weight_name)
 
         if expert_id == -1 and not use_global_sf:
             # Failed to load this param since it's not local to this rank
@@ -812,6 +835,10 @@ class RoutedExperts(PluggableLayer):
                     loaded_weight,
                     hidden_dim=0,
                 )
+                # w2 is row-parallel: its bias is added before the TP
+                # all-reduce, so only one rank may hold it.
+                if self.moe_config.tp_rank != 0:
+                    loaded_weight = torch.zeros_like(loaded_weight)
                 copy_weight_(expert_data, loaded_weight)
             else:
                 self._load_w13(
@@ -828,11 +855,15 @@ class RoutedExperts(PluggableLayer):
             # this is needed for compressed-tensors only
             loaded_weight = loaded_weight.to(param.data.device)
 
-            # ModelOpt NVFP4 stores w13 input scales as two logical shards.
-            # The generic assignment below would broadcast w1/w3 into the
-            # whole expert row, so the second shard would overwrite the first.
+            # ModelOpt and Quark NVFP4 store w13 input scales as two logical
+            # shards. The generic assignment below would broadcast w1/w3 into
+            # the whole expert row, so the second shard would overwrite the
+            # first, and the layerwise loader would count each scalar twice.
             if (
-                "ModelOpt" in quant_method_name
+                (
+                    "ModelOpt" in quant_method_name
+                    or quant_method_name == "QuarkNvfp4MoEMethod"
+                )
                 and param.data.ndim == 2
                 and shard_id in ("w1", "w3")
             ):
@@ -1004,11 +1035,20 @@ class RoutedExperts(PluggableLayer):
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterable[str]:
-        expert_mapping = self.get_expert_mapping(include_fused=True)
+        # Checkpoint names do not depend on LoRA wrapping: match plain names
+        # and drop PEFT's `base_layer` segment from incoming ones.
+        expert_mapping = [
+            (param, weight.replace(".base_layer.", "."), expert, shard)
+            for param, weight, expert, shard in self.get_expert_mapping(
+                include_fused=True
+            )
+        ]
         mapping_by_expert = _index_expert_mapping(expert_mapping)
+        quant_method = getattr(self, "quant_method", None)
+        source_method = getattr(quant_method, "requantization_source", None)
 
         for expert_name, loaded_weight in weights:
-            qual_name = f"{self.layer_name}.{expert_name}"
+            qual_name = f"{self.layer_name}.{expert_name.replace('.base_layer.', '.')}"
             expert_key = qual_name.partition("experts.")[2].partition(".")[0]
             named_expert = (
                 mapping_by_expert.get(expert_key)
@@ -1041,6 +1081,13 @@ class RoutedExperts(PluggableLayer):
                     )
                 )
                 weight_name = qual_name.replace(weight_name, param_name)
+                if (
+                    named_expert is not None
+                    and source_method is not None
+                    and self._map_global_expert_id_to_local_expert_id(expert_id) == -1
+                    and not _uses_global_input_scale(source_method, weight_name)
+                ):
+                    continue
                 param_name = weight_name.removeprefix(f"{self.layer_name}.")
                 if self.shared_expert_online_loader is not None:
                     param_name = self.shared_expert_online_loader.redirect_param_name(
@@ -1089,6 +1136,16 @@ class RoutedExperts(PluggableLayer):
 
                 # Unified loading logic for fused and non-fused experts
                 loaded_experts = experts_shard.unbind()
+                if is_fused:
+                    # Redundant physical experts replicate their logical one.
+                    physical_to_logical = (
+                        EplbState.build_initial_global_physical_to_logical_map(
+                            len(loaded_experts),
+                            self.moe_config.num_experts
+                            - self.moe_config.num_logical_experts,
+                        )
+                    )
+                    loaded_experts = [loaded_experts[i] for i in physical_to_logical]
                 for expert_id, loaded_expert in enumerate(loaded_experts, start=start):
                     success = param.weight_loader(
                         param=param,
@@ -1194,14 +1251,14 @@ class RoutedExperts(PluggableLayer):
             ckpt_up_proj_name: Name of up projection in checkpoint
             num_experts: Number of logical (non-redundant) experts
             num_redundant_experts: Number of redundant experts
-            lora_base_layer_prefix: LoRA ``base_layer.`` prefix for the
-                ``weight_name`` (checkpoint) side
-            lora_base_layer_prefix_on_param_name: same, for the ``param_name``
-                side. Independent because ``get_expert_mapping`` resolves
-                ``param_name`` via ``getattr`` against this layer's bare
-                ``w13_weight``/``w2_weight`` (no prefix), while
-                ``make_expert_params_mapping`` indexes the model-wide
-                ``params_dict`` (prefix included).
+            lora_base_layer_prefix: LoRA `base_layer.` prefix for the
+                `weight_name` (checkpoint) side
+            lora_base_layer_prefix_on_param_name: same, for the `param_name`
+                side. Independent because `get_expert_mapping` resolves
+                `param_name` via `getattr` against this layer's bare
+                `w13_weight`/`w2_weight` (no prefix), while
+                `make_expert_params_mapping` indexes the model-wide
+                `params_dict` (prefix included).
             include_fused: Prepend the fused pre-fused-checkpoint entries
             is_gated: Whether w13 holds gate and up (gated activation) or a
                 single up projection. Selects the fused checkpoint layout.
@@ -1434,6 +1491,7 @@ class RoutedExperts(PluggableLayer):
         x: torch.Tensor,
         router_logits: torch.Tensor | None = None,
         input_ids: torch.Tensor | None = None,
+        x_scale: torch.Tensor | None = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         """Execute routed experts using the quantization method's apply function.
 
@@ -1446,12 +1504,15 @@ class RoutedExperts(PluggableLayer):
             x: Input tensor after any transforms
             router_logits: Router logits (for monolithic kernels)
             input_ids: input ids for DeepSeek V4
+            x_scale: Scales of `x` when the caller already quantized it (needs
+                `quant_method.accepts_quantized_input`)
 
         Returns:
             Finalized routed states or a deferred-finalize output.
 
         """
         assert self.quant_method.is_monolithic
+        extra = {} if x_scale is None else {"x_scale": x_scale}
 
         # Monolithic kernels handle routing internally
         return self.quant_method.apply_monolithic(
@@ -1459,6 +1520,34 @@ class RoutedExperts(PluggableLayer):
             x=x,
             router_logits=router_logits,
             input_ids=input_ids,
+            **extra,
+        )
+
+    @property
+    def supports_precomputed_routing(self) -> bool:
+        """Whether a monolithic kernel can take vLLM's routing instead."""
+        moe_kernel = getattr(self.quant_method, "moe_kernel", None)
+        return moe_kernel is not None and moe_kernel.supports_precomputed_routing()
+
+    def forward_monolithic_routed(
+        self,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor | UnfinalizedMoEOutput:
+        """Run a monolithic kernel on vLLM's routing, where padding rows are -1
+        and activate no expert, which the kernel's own routing cannot do."""
+        moe_kernel = self.quant_method.moe_kernel
+        assert moe_kernel is not None and moe_kernel.supports_precomputed_routing()
+        return moe_kernel.apply_monolithic_routed(
+            x,
+            self.w13_weight,
+            self.w2_weight,
+            topk_weights,
+            topk_ids,
+            activation=self.activation,
+            global_num_experts=self.global_num_experts,
+            routing_sink=self.routing_sink,
         )
 
     def forward(

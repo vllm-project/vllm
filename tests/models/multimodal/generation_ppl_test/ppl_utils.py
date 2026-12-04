@@ -25,6 +25,7 @@ def vqa_ppl_test(
     mm_processor_kwargs=None,
     vllm_extra_kwargs=None,
     tol=PPL_TOL,
+    answer_as_string=False,
 ):
     dataset = load_dataset("lmms-lab-encoder/llava-bench-in-the-wild", split="train")
 
@@ -55,7 +56,12 @@ def vqa_ppl_test(
                     {"type": "text", "text": question},
                 ],
             },
-            {"role": "assistant", "content": answer},
+            {
+                "role": "assistant",
+                "content": answer
+                if answer_as_string
+                else [{"type": "text", "text": answer}],
+            },
         ]
 
         prompt = processor.apply_chat_template(conversation, add_generation_prompt=True)
@@ -121,6 +127,7 @@ def vqa_ppl_test(
         with hf_runner(
             model_info.name,
             dtype=ci_envs.VLLM_CI_HF_DTYPE or model_info.hf_dtype,
+            trust_remote_code=model_info.trust_remote_code,
             auto_cls=AutoModelForImageTextToText,
         ) as hf_model:
             nll_sum = torch.tensor(0.0, dtype=torch.float32, device="cpu")
