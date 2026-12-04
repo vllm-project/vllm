@@ -579,8 +579,6 @@ class _Fp8OnlineMoEBase(OnlineMoEMethodBase):
     experts_cls: "type[mk.FusedMoEExperts] | None"
     weight_scale_name: str
     weight_block_size: list[int] | None
-    per_act_token_quant: bool = False
-    per_out_ch_quant: bool = False
 
     def __init__(
         self,
@@ -876,8 +874,6 @@ class Fp8PtpcOnlineMoEMethod(_Fp8OnlineMoEBase):
     Activations are quantized dynamically per token at runtime.
     """
 
-    per_act_token_quant: bool = True
-    per_out_ch_quant: bool = True
     activation_quant_key: "QuantKey | None" = kFp8DynamicTokenSym
 
     def __init__(
@@ -896,7 +892,7 @@ class Fp8PtpcOnlineMoEMethod(_Fp8OnlineMoEBase):
             allow_vllm_cutlass=True,
         )
         # Reject backends whose make_fp8_moe_quant_config branch silently
-        # drops per_act_token_quant / per_out_ch_quant or collapses scales:
+        # drops the per-output-channel weight scales the config carries:
         # MARLIN / CPU route through fp8_w8a16_moe_quant_config, CPU_W8A8
         # ignores both flags, and FLASHINFER_* fold scales into a per-tensor
         # alpha (oracle/fp8.py).
