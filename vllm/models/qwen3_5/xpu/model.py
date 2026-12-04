@@ -117,8 +117,8 @@ from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 
-from .ag_gemm import get_ag_gemm
-from .gemm_rs import get_gemm_rs
+from .ops.ag_gemm import get_ag_gemm
+from .ops.gemm_rs import get_gemm_rs
 from .specialized_decode.hooks import initialize_specialized_decode
 
 if TYPE_CHECKING:
