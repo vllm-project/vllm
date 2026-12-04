@@ -13,13 +13,15 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use std::{assert_matches, fmt, fs};
+use std::{assert_matches, fmt, fs, io::Read};
 
 use axum::body::{Body, to_bytes};
+use axum::http::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, VARY};
 use axum::http::{Request, StatusCode};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
+use flate2::read::GzDecoder;
 use itertools::Itertools as _;
 use rmpv::Value;
 use serde_json::json;
@@ -9935,6 +9937,69 @@ async fn metrics_route_defaults_to_prometheus_text() {
         "application/openmetrics-text; version=1.0.0; charset=utf-8"
     );
     assert!(body.contains("# TYPE http_requests counter\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn metrics_gzip_when_requested() {
+    let (mut app, _engine_task) = test_app().await;
+
+    let response = app
+        .call(
+            Request::builder()
+                .method("GET")
+                .uri("/metrics")
+                .header(ACCEPT, "application/openmetrics-text; version=1.0.0")
+                .header(ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[CONTENT_ENCODING], "gzip");
+    assert!(
+        response
+            .headers()
+            .get(VARY)
+            .expect("vary header")
+            .to_str()
+            .unwrap()
+            .contains("accept-encoding")
+    );
+
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    let mut decoded = String::new();
+    GzDecoder::new(&body[..])
+        .read_to_string(&mut decoded)
+        .expect("decode gzip body");
+    assert!(decoded.contains("# EOF"), "decoded metrics: {decoded}");
+    assert!(decoded.contains("vllm:"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn metrics_identity_without_accept_encoding() {
+    let (mut app, _engine_task) = test_app().await;
+
+    let response = app
+        .call(
+            Request::builder()
+                .method("GET")
+                .uri("/metrics")
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers().get(CONTENT_ENCODING).is_none());
+
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    let decoded = std::str::from_utf8(&body).expect("plain text metrics");
+    assert!(decoded.contains("# TYPE vllm:prompt_tokens_total counter\n"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
