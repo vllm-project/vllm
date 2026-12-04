@@ -224,7 +224,7 @@ class Qwen3_5GatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         return super()._output_projection(core_attn_out, z)
 
 
-class Qwen3_5MLP(Qwen3NextMLP):
+class Qwen3_5NextMLP(Qwen3NextMLP):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.ag_gemm = get_ag_gemm(self.gate_up_proj)
@@ -297,7 +297,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 reduce_results=not self.use_fused_allreduce_norm,
             )
         elif config.model_type == "qwen3_5_text":
-            self.mlp = Qwen3_5MLP(
+            self.mlp = Qwen3_5NextMLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
                 hidden_act=config.hidden_act,
