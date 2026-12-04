@@ -530,7 +530,10 @@ def test_pipeline_stages_size_cpu_chunks_alike(stage_layers: tuple[int, int]):
     )
     stage_configs = [_make_pp_stage_kv_cache_config(n) for n in stage_layers]
     stages = tuple(
-        KVCacheStage(bytes_per_block=cfg.kv_cache_tensors[0].size // cfg.num_blocks)
+        KVCacheStage(
+            bytes_per_block=cfg.kv_cache_tensors[0].size // cfg.num_blocks,
+            kv_cache_groups=tuple(cfg.kv_cache_groups),
+        )
         for cfg in stage_configs
     )
     for cfg in stage_configs:
