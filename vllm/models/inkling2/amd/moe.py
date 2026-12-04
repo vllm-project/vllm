@@ -8,7 +8,6 @@ rank returns the full all-reduced bf16 output. Checkpoint names under
 layout.
 """
 
-import os
 from typing import Literal
 
 import torch
@@ -36,7 +35,7 @@ QuantFormat = Literal["nvfp4", "mxfp8"]
 # than quantizing the activations as the checkpoint's hf_quant_config.json
 # declares (what NVIDIA Blackwell runs), which VLLM_INKLING2_ROCM_ACT_QUANT=1
 # selects.
-_A16 = os.environ.get("VLLM_INKLING2_ROCM_ACT_QUANT", "0") != "1"
+_A16 = not envs.VLLM_INKLING2_ROCM_ACT_QUANT
 
 
 class Inkling2Gate(nn.Module):

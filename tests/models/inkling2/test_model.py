@@ -100,7 +100,9 @@ def _mxfp8_quant_config(num_layers: int) -> dict[str, Any]:
 def _write_model(path, config: dict[str, Any]) -> str:
     (path / "config.json").write_text(json.dumps(config))
     if _is_rocm:
-        # ROCm runs MXFP8 experts only.
+        # NVFP4 dummy weights have zero denominators that cause NaN in the
+        # outer-scale computation; use MXFP8 for E2E tests. NVFP4 kernel
+        # correctness is covered by test_moe.py.
         num_layers = config["text_config"]["num_hidden_layers"]
         (path / "hf_quant_config.json").write_text(
             json.dumps(_mxfp8_quant_config(num_layers))

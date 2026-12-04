@@ -237,6 +237,9 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: bool = False
     VLLM_KIMI_K3_GEMM_AR: bool = True
     VLLM_ENABLE_GEMM_RS: bool = False
+    # Inkling2 on ROCm: quantize activations to NVFP4 (W4A4) instead of using
+    # bf16 activations with quantized weights (W4A16, the default).
+    VLLM_INKLING2_ROCM_ACT_QUANT: bool = False
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = True
     VLLM_USE_FLASHINFER_MOE_INT4: bool = False
     VLLM_USE_LOCALITY_DOMAINS: bool = False
@@ -1820,6 +1823,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # attention/shared-expert projections, DeepSeek-V4.1 ``wo_b``). All TP
     # ranks must belong to one NVLink domain.
     "VLLM_ENABLE_GEMM_RS": lambda: bool(int(os.getenv("VLLM_ENABLE_GEMM_RS", "0"))),
+    # Inkling2 on ROCm: quantize activations (W4A4 / W8A8) instead of bf16 (W4A16 / W8A16).
+    "VLLM_INKLING2_ROCM_ACT_QUANT": lambda: bool(
+        int(os.getenv("VLLM_INKLING2_ROCM_ACT_QUANT", "0"))
+    ),
     # Allow use of FlashInfer FP8 block-scale GEMM for linear layers.
     # This uses TensorRT-LLM kernels and requires SM90+ (Hopper).
     "VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER": lambda: bool(

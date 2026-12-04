@@ -790,8 +790,12 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     `thinkingmachines/Inkling-2-Small` run on CUDA only. It is validated at
     `--tensor-parallel-size 4` on MI355X and `--tensor-parallel-size 8` on MI300X, with
     DSpark speculative decoding enabled by the same `--speculative-config` as on CUDA.
-    LoRA, `--enable-return-routed-experts` and Inkling 2 Mini
-    (`Inkling2LoopForConditionalGeneration`) are not supported on ROCm.
+    LoRA and `--enable-return-routed-experts` are not supported on ROCm.
+    Inkling 2 Mini (`Inkling2LoopForConditionalGeneration`) runs on RDNA4
+    (gfx1200/gfx1201, e.g. AMD Radeon AI PRO R9700). By default the routed
+    experts use bf16 activations with NVFP4/MXFP8 weights (W4A16/W8A16); set
+    `VLLM_INKLING2_ROCM_ACT_QUANT=1` to quantize activations to NVFP4/MXFP8
+    (W4A4/W8A8), matching the NVIDIA Blackwell path.
 
 !!! note
     For `InternVLChatModel`, only InternVL2.5 with Qwen2.5 text backbone (`OpenGVLab/InternVL2.5-1B` etc.), InternVL3 and InternVL3.5 have video inputs support currently.
