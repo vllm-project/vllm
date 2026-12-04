@@ -377,7 +377,7 @@ class PyNcclCommunicator:
                 cudaStream_t(stream.cuda_stream),
             )
             split_offset += split_size
-        self.nccl.ncclGroupEnd()
+        self.nccl.ncclGroupEnd(self._comm_for(stream))
 
     def reduce_scatter(
         self,
@@ -442,7 +442,7 @@ class PyNcclCommunicator:
                 cudaStream_t(stream.cuda_stream),
             )
             split_offset += split_size
-        self.nccl.ncclGroupEnd()
+        self.nccl.ncclGroupEnd(self._comm_for(stream))
 
     def reduce(
         self,
@@ -502,7 +502,7 @@ class PyNcclCommunicator:
                 split_offset += split_size
         elif sizes[self.rank] > 0:
             self.recv(output_tensor, root, stream)
-        self.nccl.ncclGroupEnd()
+        self.nccl.ncclGroupEnd(self._comm_for(stream))
 
     def all_to_all_single(
         self,
@@ -556,7 +556,7 @@ class PyNcclCommunicator:
                 )
             send_ptr += send_rows * row_bytes
             recv_ptr += recv_rows * row_bytes
-        self.nccl.ncclGroupEnd()
+        self.nccl.ncclGroupEnd(self._comm_for(stream))
 
     def send(self, tensor: torch.Tensor, dst: int, stream=None):
         if self.disabled:
@@ -641,8 +641,10 @@ class PyNcclCommunicator:
     def group_start(self):
         self.nccl.ncclGroupStart()
 
-    def group_end(self):
-        self.nccl.ncclGroupEnd()
+    def group_end(self, stream=None):
+        if stream is None:
+            stream = current_stream()
+        self.nccl.ncclGroupEnd(self._comm_for(stream))
 
     def register_comm_window(self, tensor: torch.Tensor):
         return self.nccl.ncclCommWindowRegister(
@@ -695,4 +697,4 @@ class PyNcclCommunicator:
             elif op.op is torch.distributed.irecv:
                 self.recv(op.tensor, op.group_peer, stream)
 
-        self.group_end()
+        self.group_end(stream)

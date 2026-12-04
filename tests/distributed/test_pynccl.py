@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import ctypes
 import os
 
 import multiprocess as mp
@@ -12,6 +13,9 @@ import torch.distributed
 import vllm.envs as envs
 from tests.utils import ensure_current_vllm_config
 from vllm.distributed.communication_op import tensor_model_parallel_all_reduce  # noqa
+from vllm.distributed.device_communicators import (
+    pynccl_wrapper as pynccl_wrapper_module,
+)
 from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 from vllm.distributed.device_communicators.pynccl_wrapper import NCCLLibrary
 from vllm.distributed.parallel_state import (
@@ -26,7 +30,7 @@ from vllm.utils.system_utils import update_environment_variables
 mp.set_start_method("spawn", force=True)
 
 
-def distributed_run(fn, world_size):
+def distributed_run(fn, world_size, extra_env=None):
     number_of_processes = world_size
     processes: list[mp.Process] = []
     for i in range(number_of_processes):
@@ -37,6 +41,7 @@ def distributed_run(fn, world_size):
         env["LOCAL_WORLD_SIZE"] = str(number_of_processes)
         env["MASTER_ADDR"] = "localhost"
         env["MASTER_PORT"] = "12345"
+        env.update(extra_env or {})
         p = mp.Process(target=fn, args=(env,))
         processes.append(p)
         p.start()
@@ -285,11 +290,12 @@ def all_to_all_single_worker_fn():
     torch.testing.assert_close(recv, expected + 1000, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("blocking", ["1", "0"])
 @pytest.mark.skipif(
     torch.accelerator.device_count() < 2, reason="Need at least 2 GPUs to run the test."
 )
-def test_pynccl_all_to_all_single():
-    distributed_run(all_to_all_single_worker_fn, 2)
+def test_pynccl_all_to_all_single(blocking):
+    distributed_run(all_to_all_single_worker_fn, 2, {"NCCL_COMM_BLOCKING": blocking})
 
 
 @worker_fn_wrapper
@@ -526,6 +532,133 @@ def test_nccl_error_includes_last_error():
     # string is only "invalid argument". The reason is in ncclGetLastError().
     with pytest.raises(RuntimeError, match="out argument is NULL"):
         lib.NCCL_CHECK(lib._funcs["ncclGetUniqueId"](None))
+
+
+class _AsyncStatus:
+    def __init__(self, *states):
+        self._states = iter(states)
+        self.comms = []
+
+    def __call__(self, comm):
+        self.comms.append(comm)
+        return next(self._states)
+
+
+def test_async_completion_polls_until_success():
+    """NcclInProgress from a nonblocking call is expected, not fatal."""
+    comm = object()
+    status = _AsyncStatus(7, 7, 0)
+
+    assert pynccl_wrapper_module._wait_for_async_completion(comm, 7, status) == 0
+    assert status.comms == [comm, comm, comm]
+
+
+def test_async_completion_skips_poll_on_success():
+    status = _AsyncStatus()
+
+    assert pynccl_wrapper_module._wait_for_async_completion(object(), 0, status) == 0
+    assert status.comms == []
+
+
+def test_async_completion_yields_before_sleeping():
+    clock = [0.0]
+    sleeps = []
+    status = _AsyncStatus(7, 7, 0)
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    assert (
+        pynccl_wrapper_module._wait_for_async_completion(
+            object(),
+            7,
+            status,
+            timeout_s=1,
+            clock=lambda: clock[0],
+            sleep=sleep,
+        )
+        == 0
+    )
+    assert sleeps == [0, 0]
+
+
+def test_async_completion_sleeps_after_spin_limit():
+    clock = [0.0]
+    sleeps = []
+    spin_limit = pynccl_wrapper_module._NCCL_POLL_SPIN_LIMIT
+    status = _AsyncStatus(*([7] * (spin_limit + 1)), 0)
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    assert (
+        pynccl_wrapper_module._wait_for_async_completion(
+            object(),
+            7,
+            status,
+            timeout_s=1,
+            clock=lambda: clock[0],
+            sleep=sleep,
+        )
+        == 0
+    )
+    assert sleeps == [0] * spin_limit + [pynccl_wrapper_module._NCCL_POLL_INTERVAL_S]
+
+
+def test_async_completion_times_out():
+    status = _AsyncStatus(7, 0)
+
+    with pytest.raises(RuntimeError, match="did not complete"):
+        pynccl_wrapper_module._wait_for_async_completion(
+            object(), 7, status, timeout_s=0
+        )
+
+
+@pytest.mark.parametrize("value", ["1.5", "0", "nan", "inf", "-1", "invalid"])
+def test_nccl_timeout_env_validation(monkeypatch, value):
+    monkeypatch.setenv("TORCH_NCCL_NONBLOCKING_TIMEOUT", value)
+    pynccl_wrapper_module._nccl_nonblocking_timeout_s.cache_clear()
+    try:
+        timeout = pynccl_wrapper_module._nccl_nonblocking_timeout_s()
+    finally:
+        pynccl_wrapper_module._nccl_nonblocking_timeout_s.cache_clear()
+    if value == "1.5":
+        assert timeout == 1.5
+    else:
+        assert timeout == pynccl_wrapper_module._NCCL_NONBLOCKING_TIMEOUT_S
+
+
+def test_init_completion_rejects_missing_async_symbol():
+    with pytest.raises(RuntimeError, match="ncclCommGetAsyncError"):
+        pynccl_wrapper_module._wait_for_init_completion(ctypes.c_void_p(42), 7, None)
+
+
+def test_nccl_comm_init_rejects_null_handle_with_success():
+    with pytest.raises(RuntimeError, match="no handle"):
+        pynccl_wrapper_module._wait_for_init_completion(
+            ctypes.c_void_p(None), 0, _AsyncStatus()
+        )
+
+
+@pytest.mark.parametrize("init_result", [0, 7])
+def test_nccl_comm_init_rank_waits_for_nonblocking_completion(init_result):
+    """NCCL and RCCL expose different legacy init return values."""
+    comm = ctypes.c_void_p(42)
+    status = _AsyncStatus(7, 0)
+
+    assert (
+        pynccl_wrapper_module._wait_for_init_completion(comm, init_result, status) == 0
+    )
+    assert status.comms == [comm, comm]
+
+
+def test_nccl_comm_init_rank_surfaces_terminal_async_error():
+    comm = ctypes.c_void_p(42)
+    status = _AsyncStatus(7, 4)
+
+    assert pynccl_wrapper_module._wait_for_init_completion(comm, 0, status) == 4
 
 
 def test_pynccl_suspend_resume_idempotent():
