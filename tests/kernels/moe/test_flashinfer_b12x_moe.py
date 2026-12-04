@@ -31,6 +31,7 @@ from flashinfer.fp4_quantization import fp4_quantize
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from tests.kernels.moe.utils import make_dummy_moe_config
 from tests.kernels.utils import torch_moe
+from tests.utils import large_gpu_mark
 from vllm.config import (
     ModelConfig,
     ParallelConfig,
@@ -420,6 +421,7 @@ def test_flashinfer_b12x_fc2_input_scale_stays_one(
     assert torch.equal(fc2_input_scale, torch.ones_like(fc2_input_scale))
 
 
+@large_gpu_mark(min_gb=40)
 def test_flashinfer_b12x_serves_static_nvfp4_checkpoint(
     vllm_runner, monkeypatch
 ) -> None:
