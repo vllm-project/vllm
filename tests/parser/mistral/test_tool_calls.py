@@ -2262,23 +2262,35 @@ def test_adjust_request_json_schema_with_tools_auto_grammar(
     assert "content? fcalls" not in grammar
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Pre-existing failure introduced while cpu-params-env-tokenizers-parser "
-        "was disabled (#63609): #65744 normalized ChatCompletionRequest("
-        "tools=None, tool_choice=None) to tool_choice='none', causing "
-        "MistralParser.adjust_request to emit a no-tools grammar via "
-        "mistral-common instead of None; tracked for follow-up"
-    ),
-)
-def test_adjust_request_text_auto_no_grammar(
+def test_adjust_request_text_no_tools_generates_no_tools_grammar(
     mistral_tool_parser: MistralToolParser,
 ) -> None:
-    """Text response with no tools and auto tool_choice needs no grammar, so
-    the engine must not treat the request as parser-constrained."""
+    """A text request with no tools normalizes tool_choice to 'none' (#65744),
+    so MistralParser emits a content-only (no-tools) grammar to prevent
+    special-token leakage."""
     request = _make_request(tools=None, tool_choice=None)
+    assert request.tool_choice == "none"
+
     result = mistral_tool_parser.adjust_request(request)
+    assert isinstance(result, ChatCompletionRequest)
+    assert result.structured_outputs is not None
+    assert isinstance(result.structured_outputs.grammar, str)
+    assert "body: content\n" in result.structured_outputs.grammar
+    assert "body: fcalls\n" not in result.structured_outputs.grammar
+    assert "content? fcalls" not in result.structured_outputs.grammar
+    assert result._grammar_from_parser is True
+
+
+def test_adjust_request_no_grammar_leaves_structured_outputs_none(
+    mistral_tool_parser: MistralToolParser,
+) -> None:
+    """When mistral-common returns no grammar, adjust_request must leave
+    structured_outputs unset and _grammar_from_parser False."""
+    request = _make_request(tools=None, tool_choice=None)
+    factory = mistral_tool_parser.model_tokenizer.grammar_factory
+    with patch.object(factory, "get_grammar_for_chat_request", return_value=None):
+        result = mistral_tool_parser.adjust_request(request)
+
     assert isinstance(result, ChatCompletionRequest)
     assert result.structured_outputs is None
     assert result._grammar_from_parser is False

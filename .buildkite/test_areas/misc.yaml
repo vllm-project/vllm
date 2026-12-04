@@ -700,6 +700,7 @@ steps:
   - image-build-cpu
   timeout_in_minutes: 35
   source_file_dependencies:
+  - vllm/__init__.py
   - vllm/assets/
   - vllm/config/
   - vllm/device_allocator/
@@ -893,7 +894,9 @@ steps:
   - .buildkite/scripts/check-hybrid-test-deps.py
   - tools/build_hybrid_test_wheels.sh
   - requirements/build/hybrid-test-deps.txt
+  - requirements/test/cmake.txt
   - requirements/test/cuda.txt
+  - docker/Dockerfile.cpu
   - docker/Dockerfile.rocm
   - docker/Dockerfile.rocm_gfx1250
   - tests/tool_parsers
