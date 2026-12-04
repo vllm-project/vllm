@@ -290,7 +290,7 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `num_redundant_experts` | Additional experts needed to make the total divisible by EP size; computed when unset | `auto` |
 | `draft_num_redundant_experts` | Redundant expert count for a speculative MoE draft; inherits a valid target count for matching routed expert counts, otherwise computed when unset. Invalid explicit values fail validation with a suggested minimum when possible. Ignored without a speculative MoE draft. | `auto` |
 | `use_async` | Use non-blocking EPLB with policy computation in a persistent CPU subprocess per worker | `true` |
-| `policy` | The policy type for expert parallel load balancing | `"default"` |
+| `policy` | The policy type for expert parallel load balancing: `"default"`, or `"node_spread"`, which spreads each expert's replicas over nodes for use with `replica_locality: "node"` | `"default"` |
 | `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
 | `replica_locality` | How the router picks among an expert's redundant replicas: `"none"` hashes over all of them, `"rank"` prefers a replica on the token's own GPU, `"node"` prefers one on the token's own node. Ignored with the `allgather_reducescatter` and `naive` all2all backends and with elastic EP | `"none"` |
 

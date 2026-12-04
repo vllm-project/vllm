@@ -44,7 +44,7 @@ def get_min_num_redundant_experts(num_logical_experts: int, ep_size: int) -> int
 ExpertPlacementStrategy = Literal["linear", "round_robin"]
 DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
 DataParallelBackend = Literal["ray", "mp"]
-EPLBPolicyOption = Literal["default"]
+EPLBPolicyOption = Literal["default", "node_spread"]
 EPLBReplicaLocality = Literal["none", "rank", "node"]
 DCPCommBackend = Literal["ag_rs", "a2a"]
 DBOSchedule = Literal["dispatch-combine-overlap", "all-reduce-overlap"]
@@ -239,7 +239,8 @@ class EPLBConfig:
     - "none": hash each token over all replicas (default)
     - "rank": prefer replicas on the token's own GPU when there is one
     - "node": prefer replicas on the token's own node when there is one, so
-      dispatch uses NVLink instead of the inter-node network
+      dispatch uses NVLink instead of the inter-node network; use it with
+      policy "node_spread", so that hot experts have a replica on every node
     Only affects all2all backends that dispatch tokens to experts; it is
     ignored with "allgather_reducescatter", "naive" and elastic EP."""
 
