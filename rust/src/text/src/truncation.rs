@@ -19,7 +19,8 @@ pub enum TruncationSide {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PromptTruncationLimit {
     /// Retain `max_model_len - 1` tokens, holding one token of context back
-    /// so generation always has room for at least one output token.
+    /// so generation always has room for at least one output token. Pooling
+    /// produces no output tokens and retains `max_model_len`.
     ///
     /// Python's `TokenizeParams.max_truncation_tokens`; `max_tokens` is an
     /// upper bound that is clamped after tokenization, not a reservation.
@@ -49,8 +50,31 @@ impl PromptTruncation {
     }
 
     pub(crate) fn apply(self, prompt_token_ids: &mut Vec<u32>, max_model_len: u32) -> Result<()> {
+        self.apply_with_input_budget(
+            prompt_token_ids,
+            max_model_len,
+            max_model_len.saturating_sub(1),
+        )
+    }
+
+    /// Like [`Self::apply`], for pooling requests, which keep the full
+    /// `max_model_len` as their input budget.
+    pub(crate) fn apply_for_pooling(
+        self,
+        prompt_token_ids: &mut Vec<u32>,
+        max_model_len: u32,
+    ) -> Result<()> {
+        self.apply_with_input_budget(prompt_token_ids, max_model_len, max_model_len)
+    }
+
+    fn apply_with_input_budget(
+        self,
+        prompt_token_ids: &mut Vec<u32>,
+        max_model_len: u32,
+        input_budget: u32,
+    ) -> Result<()> {
         let max_input_tokens = match self.limit {
-            PromptTruncationLimit::InputBudget => max_model_len.saturating_sub(1),
+            PromptTruncationLimit::InputBudget => input_budget,
             PromptTruncationLimit::Fixed(limit) => {
                 if limit > u64::from(max_model_len) {
                     return Err(Error::TruncatePromptTokensExceedsMaxModelLen {

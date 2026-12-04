@@ -5934,6 +5934,7 @@ dependencies = [
  "auto_enums",
  "axum",
  "base64 0.22.1",
+ "bytemuck",
  "bytes",
  "clap",
  "easy-ext",
@@ -6017,6 +6018,7 @@ dependencies = [
  "hf-hub",
  "itertools 0.14.0",
  "reqwest 0.12.28",
+ "rmp-serde",
  "serde",
  "serde_json",
  "serde_with",
@@ -6031,6 +6033,7 @@ dependencies = [
  "vllm-llm",
  "vllm-metrics",
  "vllm-tokenizer",
+ "zeromq",
 ]
 
 [[package]]

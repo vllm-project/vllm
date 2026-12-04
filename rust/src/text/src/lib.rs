@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! Shared text-generation support used by chat and future raw completions.
+//! Shared text-generation and embedding support used by northbound frontends.
 //!
 //! This crate intentionally stays below chat semantics:
 //! prompt text handling, tokenizer/model loading, incremental detokenization,
-//! and the thin generate-facing backend interface live here.
+//! embedding preparation, and the thin model-facing backend interface live
+//! here.
 
 use std::mem::take;
 use std::num::NonZeroU32;
@@ -15,6 +16,7 @@ pub use backend::{
     DefaultMaxTokens, DynTextBackend, GenerationConfigMode, SamplingHints, SamplingLimits,
     TextBackend,
 };
+pub use embedding::{EmbeddingError, EmbeddingOutput, EmbeddingParams, EmbeddingRequest};
 pub use error::{Error, ErrorKind, LogprobsError, Result, SamplingParamsError, TokenIdsError};
 use futures::Stream;
 pub use lower::{
@@ -35,6 +37,7 @@ use vllm_metrics::{METRICS, RenderRequestType};
 use vllm_tokenizer::DynTokenizer;
 
 pub mod backend;
+mod embedding;
 mod error;
 mod lower;
 pub mod output;
@@ -108,19 +111,31 @@ impl TextRequestProcessor {
         self.max_model_len
     }
 
+    fn sampling_limits(&self) -> SamplingLimits {
+        SamplingLimits {
+            max_model_len: self.max_model_len,
+            max_logprobs: self.max_logprobs,
+            model_vocab_size: self.backend.model_vocab_size(),
+            tokenizer_vocab_size: self.backend.tokenizer_vocab_size(),
+        }
+    }
+
+    fn tokenize_prompt(&self, prompt: Prompt, add_special_tokens: bool) -> Result<Vec<u32>> {
+        Ok(match prompt {
+            Prompt::Text(text) => self.backend.tokenizer().encode(&text, add_special_tokens)?,
+            // Pre-tokenized prompts are the main completions-side escape hatch that lets benchmark
+            // and infra workloads bypass chat rendering and tokenizer overhead entirely.
+            Prompt::TokenIds(token_ids) => token_ids,
+        })
+    }
+
     fn prepare_prompt_tokens(
         &self,
         prompt: Prompt,
         add_special_tokens: bool,
         prompt_truncation: Option<PromptTruncation>,
     ) -> Result<Vec<u32>> {
-        let tokenizer = self.backend.tokenizer();
-        let mut prompt_token_ids = match prompt {
-            Prompt::Text(text) => tokenizer.encode(&text, add_special_tokens)?,
-            // Pre-tokenized prompts are the main completions-side escape hatch that lets benchmark
-            // and infra workloads bypass chat rendering and tokenizer overhead entirely.
-            Prompt::TokenIds(token_ids) => token_ids,
-        };
+        let mut prompt_token_ids = self.tokenize_prompt(prompt, add_special_tokens)?;
         if let Some(prompt_truncation) = prompt_truncation {
             prompt_truncation.apply(&mut prompt_token_ids, self.max_model_len)?;
         }
@@ -177,12 +192,7 @@ impl TextRequestProcessor {
         )?;
         let tokenizer = self.backend.tokenizer();
         let sampling_hints = self.backend.sampling_hints()?;
-        let sampling_limits = SamplingLimits {
-            max_model_len: self.max_model_len,
-            max_logprobs: self.max_logprobs,
-            model_vocab_size: self.backend.model_vocab_size(),
-            tokenizer_vocab_size: self.backend.tokenizer_vocab_size(),
-        };
+        let sampling_limits = self.sampling_limits();
 
         lower_text_request(
             request,
@@ -197,10 +207,10 @@ impl TextRequestProcessor {
 
 /// Raw text facade above an [`Llm`].
 ///
-/// This layer stays below chat semantics: prompt text or prompt token IDs flow
-/// in, decoded text deltas and terminal metadata flow out.
+/// This layer stays below chat semantics. Generation returns decoded text
+/// events; embedding returns one rank-1 vector per prompt.
 pub struct TextLlm {
-    /// Generate-only client owned by this text facade.
+    /// Token-level generation and pooling client owned by this text facade.
     llm: Box<dyn Llm>,
     /// Shared engine-free request preparation.
     processor: TextRequestProcessor,
