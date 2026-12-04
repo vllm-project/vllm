@@ -18,15 +18,15 @@ WIDTHS = [1, 16]
 STAGE_TOL = 1e-2
 
 
-def _on_gfx950() -> bool:
+def _on_cdna4() -> bool:
     if not current_platform.is_rocm() or torch.accelerator.device_count() < 1:
         return False
-    from vllm.platforms.rocm import on_gfx950
+    from vllm.platforms.rocm import get_cdna_version
 
-    return on_gfx950()
+    return get_cdna_version() == 4
 
 
-pytestmark = pytest.mark.skipif(not _on_gfx950(), reason="the kernels run on gfx950")
+pytestmark = pytest.mark.skipif(not _on_cdna4(), reason="the kernels run on gfx950")
 
 
 def rel(a, b):
