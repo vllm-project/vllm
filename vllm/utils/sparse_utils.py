@@ -33,6 +33,38 @@ from vllm.utils.mem_constants import MiB_bytes
 
 _SPARSE_LOAD_LOCK = threading.Lock()
 
+
+class TensorDecodeBudget:
+    """Reserve decoded bytes across tensors belonging to one request."""
+
+    def __init__(self) -> None:
+        self._reserved_bytes = 0
+        self._lock = threading.Lock()
+
+    def reserve(self, dense_bytes: int, *, parameter: str) -> None:
+        max_bytes = envs.VLLM_MAX_EMBED_DECODE_BYTES
+        if max_bytes <= 0:
+            return
+        with self._lock:
+            total_bytes = self._reserved_bytes + dense_bytes
+            if total_bytes > max_bytes:
+                raise VLLMValidationError(
+                    f"`{parameter}` parts would allocate {total_bytes} bytes "
+                    f"({total_bytes / MiB_bytes:.0f} MiB) once densified, "
+                    f"exceeding the {max_bytes} byte request limit. Set "
+                    "VLLM_MAX_EMBED_DECODE_BYTES to increase this limit.",
+                    parameter=parameter,
+                    value=total_bytes,
+                )
+            self._reserved_bytes = total_bytes
+
+    def release(self, bytes_to_release: int) -> None:
+        if bytes_to_release <= 0:
+            return
+        with self._lock:
+            self._reserved_bytes -= bytes_to_release
+            assert self._reserved_bytes >= 0
+
 # How much of torch's own reason is repeated back to the caller. The reason is
 # built from bytes the caller sent, so it is bounded rather than echoed whole.
 _MAX_EMBED_ERROR_REASON_CHARS: Final = 200
@@ -59,7 +91,7 @@ def check_sparse_tensor_invariants_threadsafe():
 _ZIP_LOCAL_FILE_HEADER = b"PK\x03\x04"
 
 
-def check_torch_archive_size(payload: bytes, *, parameter: str) -> None:
+def check_torch_archive_size(payload: bytes, *, parameter: str) -> int:
     """Bound the bytes `torch.load` inflates from a client-supplied payload.
 
     `torch.save` writes a zip archive, and `torch.load` reads each tensor
@@ -72,7 +104,7 @@ def check_torch_archive_size(payload: bytes, *, parameter: str) -> None:
     """
     max_bytes = envs.VLLM_MAX_EMBED_DECODE_BYTES
     if max_bytes <= 0 or payload[:4] != _ZIP_LOCAL_FILE_HEADER:
-        return
+        return 0
 
     try:
         with zipfile.ZipFile(BytesIO(payload)) as archive:
@@ -92,12 +124,14 @@ def check_torch_archive_size(payload: bytes, *, parameter: str) -> None:
             parameter=parameter,
             value=inflated_bytes,
         )
+    return inflated_bytes
 
 
 def load_torch_payload(
     payload: bytes,
     *,
     parameter: str,
+    budget: TensorDecodeBudget | None = None,
 ) -> torch.Tensor:
     """Safely deserialize a tensor from client-supplied bytes.
 
@@ -109,6 +143,7 @@ def load_torch_payload(
     Args:
         payload: Bytes supplied by the client.
         parameter: Request parameter used in validation errors.
+        budget: Optional request-level decoded-byte budget.
 
     Returns:
         The deserialized dense tensor.
@@ -119,28 +154,39 @@ def load_torch_payload(
         torch.OutOfMemoryError: If deserialization exhausts device memory.
 
     """
-    check_torch_archive_size(payload, parameter=parameter)
+    archive_bytes = check_torch_archive_size(payload, parameter=parameter)
+    if budget is not None:
+        budget.reserve(archive_bytes, parameter=parameter)
 
-    with check_sparse_tensor_invariants_threadsafe():
-        try:
-            tensor = torch.load(
-                BytesIO(payload),
-                weights_only=True,
-                map_location=torch.device("cpu"),
-            )
-        except (torch.OutOfMemoryError, MemoryError):
-            raise
-        except Exception as exc:
-            raise VLLMValidationError(
-                f"`{parameter}` could not be deserialized as a torch tensor: "
-                f"{_truncated_reason(exc)}",
-                parameter=parameter,
-            ) from exc
+    try:
+        with check_sparse_tensor_invariants_threadsafe():
+            try:
+                tensor = torch.load(
+                    BytesIO(payload),
+                    weights_only=True,
+                    map_location=torch.device("cpu"),
+                )
+            except (torch.OutOfMemoryError, MemoryError):
+                raise
+            except Exception as exc:
+                raise VLLMValidationError(
+                    f"`{parameter}` could not be deserialized as a torch tensor: "
+                    f"{_truncated_reason(exc)}",
+                    parameter=parameter,
+                ) from exc
 
-        return safe_to_dense(tensor, parameter=parameter)
+            return safe_to_dense(tensor, parameter=parameter, budget=budget)
+    finally:
+        if budget is not None:
+            budget.release(archive_bytes)
 
 
-def safe_to_dense(tensor: object, *, parameter: str) -> torch.Tensor:
+def safe_to_dense(
+    tensor: object,
+    *,
+    parameter: str,
+    budget: TensorDecodeBudget | None = None,
+) -> torch.Tensor:
     """Densify a client-supplied embedding tensor within a memory budget.
 
     `torch.load(..., weights_only=True)` prevents arbitrary code execution but
@@ -164,7 +210,9 @@ def safe_to_dense(tensor: object, *, parameter: str) -> torch.Tensor:
     max_bytes = envs.VLLM_MAX_EMBED_DECODE_BYTES
     if max_bytes > 0:
         dense_bytes = tensor.numel() * tensor.element_size()
-        if dense_bytes > max_bytes:
+        if budget is not None:
+            budget.reserve(dense_bytes, parameter=parameter)
+        elif dense_bytes > max_bytes:
             raise VLLMValidationError(
                 f"`{parameter}` declares shape {tuple(tensor.shape)}, which "
                 f"would allocate {dense_bytes} bytes "
