@@ -67,14 +67,14 @@ def nvfp4_marlin_process_scales(
             permuted for the Marlin kernel layout.
         scale_factor: Optional power-of-2 rescaling factor. If None, the
             factor is computed automatically so that every non-zero scale
-            satisfies ``scale * 2^7 >= 2`` (i.e., the MSB of the S0E5M3
+            satisfies `scale * 2^7 >= 2` (i.e., the MSB of the S0E5M3
             representation is always 1). When provided (e.g., for MoE
             layers where all experts must share the same factor), the
             given value is used directly. The caller is responsible for
-            dividing ``global_scale`` by the returned ``scale_factor`` to
+            dividing `global_scale` by the returned `scale_factor` to
             preserve numerical correctness.
         a_dtype: dtype of the activations the scales will be used with. None
-            keeps the dtype of ``marlin_scales``.
+            keeps the dtype of `marlin_scales`.
 
     Returns:
         A tuple of (processed_scales, scale_factor).
@@ -518,21 +518,21 @@ def prepare_moe_mxfp4_layer_for_marlin(
     """
     group_size = 32  # MXFP4 block size
 
-    # Derive dimensions from actual weight shapes to handle rounded/padded
-    # sizes correctly (e.g., Mxfp4MoEMethod rounds up hidden_dim).
-    # w13 shape: (E, 2*N, K//2)
+    # Derive dimensions from actual weight shapes to handle both gated (2*N)
+    # and non-gated (1*N, e.g. ReLU^2) activations as well as rounded/padded
+    # sizes (e.g., Mxfp4MoEMethod rounds up hidden_dim).
     e = w13.shape[0]
-    n = w13.shape[1] // 2  # intermediate_size_per_partition
-    k = w13.shape[2] * 2  # hidden_size
+    w13_n, w13_k = w13.shape[1], w13.shape[2] * 2
+    w2_n, w2_k = w2.shape[1], w2.shape[2] * 2
 
     param_dtype = layer.params_dtype
 
     # WEIGHT: Repack weights to marlin format
     def repack_weight(weight: torch.Tensor, name: str) -> torch.Tensor:
         if "w13" in name:
-            size_n, size_k = n * 2, k
+            size_n, size_k = w13_n, w13_k
         else:
-            size_n, size_k = k, n
+            size_n, size_k = w2_n, w2_k
 
         assert weight.shape == (e, size_n, size_k // 2)
 
@@ -548,9 +548,9 @@ def prepare_moe_mxfp4_layer_for_marlin(
 
         tensor_list = []
         if "w13" in name:
-            size_n, size_k = n * 2, k
+            size_n, size_k = w13_n, w13_k
         else:
-            size_n, size_k = k, n
+            size_n, size_k = w2_n, w2_k
 
         for i in range(e):
             scale = scales[i].T

@@ -6,7 +6,6 @@ from fastapi.responses import Response, StreamingResponse
 
 from vllm.entrypoints.serve.utils.api_utils import create_json_response
 from vllm.exceptions import VLLMValidationError
-from vllm.logger import init_logger
 from vllm.outputs import PoolingRequestOutput
 from vllm.tasks import SupportedTask
 from vllm.utils.serial_utils import EmbedDType, Endianness
@@ -14,7 +13,7 @@ from vllm.utils.serial_utils import EmbedDType, Endianness
 from ..base.io_processor import PoolingIOProcessor
 from ..base.serving import PoolingBaseServing
 from ..factories import init_pooling_io_processors
-from ..typing import AnyPoolingRequest, PoolingServeContext
+from ..types import AnyPoolingRequest, PoolingServeContext
 from ..utils import (
     BytesEncodingFormat,
     JsonEncodingFormat,
@@ -28,8 +27,6 @@ from .protocol import (
     PoolingResponse,
     PoolingResponseData,
 )
-
-logger = init_logger(__name__)
 
 
 class ServingPooling(PoolingBaseServing):

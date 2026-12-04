@@ -3,7 +3,7 @@
 
 import inspect
 import os
-from collections.abc import Callable, Hashable, Iterator
+from collections.abc import Callable, Generator, Hashable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from itertools import accumulate
@@ -39,7 +39,7 @@ _workspace_lane: ContextVar[int] = ContextVar("vllm_workspace_lane", default=0)
 
 
 @contextmanager
-def use_workspace_lane(lane: int) -> Iterator[None]:
+def use_workspace_lane(lane: int) -> Generator[None]:
     """Select an independent workspace owner for this execution context."""
     if lane < 0:
         raise ValueError(f"Workspace lane must be non-negative, got {lane}.")
@@ -53,7 +53,7 @@ def use_workspace_lane(lane: int) -> Iterator[None]:
 class WorkspaceManager:
     """Manager for workspace allocation.
 
-    Manages shared scratch and keyed persistent resources per ``(ubatch, lane)``.
+    Manages shared scratch and keyed persistent resources per `(ubatch, lane)`.
     Can be locked to prevent growth or new resources during execution.
     """
 
@@ -136,12 +136,15 @@ class WorkspaceManager:
                 f"Workspace lane {lane} is not configured; manager has "
                 f"{self._num_lanes} lane(s)."
             )
-        return dbo_current_ubatch_id() * self._num_lanes + lane
+        # One set of workspaces shared by every microbatch (TP-only DBO) or one
+        # per microbatch.
+        ubatch = dbo_current_ubatch_id() if self._num_ubatches > 1 else 0
+        return ubatch * self._num_lanes + lane
 
     def get_persistent_resource(self, key: Hashable, factory: Callable[[], T]) -> T:
-        """Return the resource cached for ``key`` in the current ubatch and lane.
+        """Return the resource cached for `key` in the current ubatch and lane.
 
-        The first request calls ``factory`` and stores its result for the lifetime
+        The first request calls `factory` and stores its result for the lifetime
         of this manager. Later requests return the same object without calling
         the factory again. Each ubatch/lane pair has a separate cache. Once the
         manager is locked, requesting a key missing from that cache raises an
@@ -187,6 +190,16 @@ class WorkspaceManager:
             )
         return workspace
 
+    def reserve_ubatch_workspaces(self, *, lane: int) -> None:
+        """Grow a lane's peer microbatch slots to microbatch 0's current size.
+
+        Take a one-time snapshot of scratch capacity after profiling and before
+        memory accounting and graph capture. Later growth stays slot-local.
+        """
+        required_bytes = self._workspace_size_bytes(self._current_workspaces[lane])
+        for ubatch in range(1, self._num_ubatches):
+            self._ensure_workspace_size(required_bytes, ubatch * self._num_lanes + lane)
+
     def get_simultaneous(
         self, *shapes_and_dtypes: tuple[tuple[int, ...], torch.dtype]
     ) -> list[torch.Tensor]:
@@ -224,11 +237,11 @@ class WorkspaceManager:
     ) -> tuple[torch.Tensor, bool]:
         """Get a scratch view at the end of the workspace that can outlive requests.
 
-        ``get_simultaneous`` hands out views from the start of the workspace, so
+        `get_simultaneous` hands out views from the start of the workspace, so
         requests smaller than the workspace leave its end alone. This view spans
         the last bytes of the workspace, and the returned flag says whether they
-        still hold what the previous ``get_retained`` left there: that call used
-        the same key and size, no ``get_simultaneous`` request since reached into
+        still hold what the previous `get_retained` left there: that call used
+        the same key and size, no `get_simultaneous` request since reached into
         the span, and the workspace was not reallocated in between. What the
         bytes mean is the caller's to track; only the latest key is remembered.
 
@@ -250,17 +263,21 @@ class WorkspaceManager:
         view = current_workspace[start : start + num_bytes].view(dtype).reshape(shape)
         return view, intact
 
-    def _ensure_workspace_size(self, required_bytes: int) -> torch.Tensor:
+    def _ensure_workspace_size(
+        self, required_bytes: int, workspace_id: int | None = None
+    ) -> torch.Tensor:
         """Ensure workspace is allocated and large enough, return current workspace.
 
         Args:
             required_bytes: The number of bytes required.
+            workspace_id: Slot to reserve, or the current execution slot.
 
         Returns:
             The current workspace tensor.
 
         """
-        workspace_id = self._get_workspace_id()
+        if workspace_id is None:
+            workspace_id = self._get_workspace_id()
         current_workspace = self._current_workspaces[workspace_id]
         current_size = self._workspace_size_bytes(current_workspace)
 

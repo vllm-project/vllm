@@ -9,7 +9,6 @@ from compressed_tensors.quantization import (
     QuantizationArgs,
 )
 
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
     SharedExperts,
@@ -44,8 +43,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8StaticGroupScale,
 )
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
-
-logger = init_logger(__name__)
 
 
 class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
@@ -139,9 +136,9 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
         """Return N-first buffer shape for the given weight/scale/zp tensor.
 
         All CT MoE weights are allocated in the checkpoint's native N-first
-        layout ``[E, N, K_packed]``. Backend-specific transposition (e.g. to
+        layout `[E, N, K_packed]`. Backend-specific transposition (e.g. to
         Marlin's K-first layout) is deferred to
-        ``convert_to_wna16_moe_kernel_format``.
+        `convert_to_wna16_moe_kernel_format`.
         """
         w13_num_shards = 2 if self.moe.is_act_and_mul else 1
         w13_n = w13_num_shards * intermediate_size_per_partition
@@ -365,11 +362,7 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
             backend=self.wna16_backend,
             routing_tables=layer._expert_routing_tables(),
         )
-
-        if self.wna16_backend == WNA16MoEBackend.ZEN_CPU:
-            # Monolithic experts route inside apply(), so like the unquantized
-            # CPU path they need the router config that only the layer carries.
-            self.moe_kernel.fused_experts.process_weights_after_loading(layer)
+        self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         from vllm.model_executor.layers.fused_moe.experts.cpu_moe import (

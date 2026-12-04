@@ -6,24 +6,23 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from transformers import PreTrainedConfig
 
 from vllm.model_executor.layers.mamba.abstract import MambaBase
-from vllm.model_executor.layers.mamba.linear.minimax_linear_attn import (
-    MiniMaxText01LinearAttention,
+from vllm.model_executor.layers.mamba.linear.bailing_linear_attn import (
+    BailingMoELinearAttention,
 )
-from vllm.model_executor.layers.mamba.mamba_mixer import MambaMixer
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
 from vllm.model_executor.layers.mamba.short_conv import ShortConv
 from vllm.model_executor.models.falcon_h1 import FalconH1ForCausalLM
 from vllm.model_executor.models.granitemoehybrid import GraniteMoeHybridForCausalLM
 from vllm.model_executor.models.zamba2 import Zamba2ForCausalLM
-from vllm.v1.attention.backends.linear_attn import LinearAttentionBackend
-from vllm.v1.attention.backends.mamba1_attn import Mamba1AttentionBackend
+from vllm.v1.attention.backends.linear_attn import BailingLinearAttentionBackend
 from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionBackend
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionBackend
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
 
 @pytest.mark.parametrize(("use_replayssm", "expected_blocks"), [(False, 3), (True, 0)])
@@ -36,23 +35,23 @@ def test_replayssm_does_not_reserve_speculative_state_blocks(
         mamba_type=MambaAttentionBackendEnum.MAMBA2,
         is_kv_cache_tp_replicated=False,
         use_flashinfer_replayssm=False,
-        state_alignment=1,
     )
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(
             mamba_block_size=1,
             mamba_page_size_padded=None,
-            mamba_cache_mode="none",
+            enable_prefix_caching=False,
             use_replayssm=use_replayssm,
         ),
         num_speculative_tokens=3,
     )
 
-    spec = MambaBase.get_kv_cache_spec(layer, vllm_config)
+    layer_config = MambaBase.get_kv_cache_config(layer, vllm_config)
 
-    assert spec is not None
-    assert isinstance(spec, MambaSpec)
-    assert spec.num_speculative_blocks == expected_blocks
+    assert layer_config is not None
+    manager_config = layer_config.manager_config
+    assert isinstance(manager_config.params, MambaManager.Params)
+    assert manager_config.params.num_speculative_blocks == expected_blocks
 
 
 @pytest.mark.parametrize(
@@ -98,21 +97,6 @@ def test_mamba2_config_state_shape_includes_speculative_tokens(model_cls):
     "layer_class, init_kwargs, expected_backend, expected_mamba_type",
     [
         (
-            MambaMixer,
-            dict(
-                hidden_size=128,
-                ssm_state_size=16,
-                conv_kernel_size=4,
-                intermediate_size=256,
-                time_step_rank=8,
-                use_conv_bias=True,
-                use_bias=False,
-                use_rms_norm=True,
-            ),
-            Mamba1AttentionBackend,
-            MambaAttentionBackendEnum.MAMBA1,
-        ),
-        (
             MambaMixer2,
             dict(
                 hidden_size=128,
@@ -129,18 +113,20 @@ def test_mamba2_config_state_shape_includes_speculative_tokens(model_cls):
             MambaAttentionBackendEnum.MAMBA2,
         ),
         (
-            MiniMaxText01LinearAttention,
+            BailingMoELinearAttention,
             dict(
-                config=SimpleNamespace(
+                config=PreTrainedConfig(
                     hidden_size=256,
                     num_attention_heads=8,
                     head_dim=32,
                     num_hidden_layers=12,
-                    block=64,
+                    max_position_embeddings=2048,
+                    use_bias=False,
+                    use_qkv_bias=False,
                 ),
                 prefix="layers.0.self_attn",
             ),
-            LinearAttentionBackend,
+            BailingLinearAttentionBackend,
             MambaAttentionBackendEnum.LINEAR,
         ),
         (
@@ -164,7 +150,7 @@ def test_mamba_layers_get_attn_backend(
     expected_mamba_type,
 ):
     """Test that Mamba-like layers return the correct attention backend."""
-    if layer_class is MiniMaxText01LinearAttention:
+    if layer_class is BailingMoELinearAttention:
         init_kwargs["vllm_config"] = default_vllm_config
     layer = layer_class(**init_kwargs)
 
@@ -176,11 +162,10 @@ def test_mamba_layers_get_attn_backend(
 @pytest.mark.parametrize(
     "layer_class,expected_backend,expected_mamba_type",
     [
-        (MambaMixer, Mamba1AttentionBackend, MambaAttentionBackendEnum.MAMBA1),
         (MambaMixer2, Mamba2AttentionBackend, MambaAttentionBackendEnum.MAMBA2),
         (
-            MiniMaxText01LinearAttention,
-            LinearAttentionBackend,
+            BailingMoELinearAttention,
+            BailingLinearAttentionBackend,
             MambaAttentionBackendEnum.LINEAR,
         ),
         (ShortConv, ShortConvAttentionBackend, MambaAttentionBackendEnum.SHORT_CONV),
