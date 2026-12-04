@@ -369,17 +369,18 @@ TIMEOUT_TICKS = 2 * 100_000_000  # 2 s at 100 MHz
 
 
 @traced
-def _spin_bounded(load_all, pending, health, region_id, index, tag, v0=None):
+def _spin_bounded(load_all, pending, health, region_id, index, tag, v0=None, sleep=1):
     """Re-load until `pending` clears or TIMEOUT_TICKS pass; on a timeout the
     CTA's first record goes to `health` (word 0 = sticky FAILED, words
     8 + 8 bid .. = record) and later waits of this launch exit at once.
-    `v0`: words already loaded (mb_issue), checked before the first re-load."""
+    `v0`: words already loaded (mb_issue), checked before the first re-load. `sleep`:
+    s_sleep between re-loads."""
     t0 = memrealtime()
     v = load_all() if v0 is None else v0
     late = fx.Int32(0)
     failed = ld_i32(health, 0, CM_DEV)
     while pending(v) & (late == 0) & (failed == 0):
-        rocdl.s_sleep(1)
+        rocdl.s_sleep(sleep)
         v = load_all()
         late = (memrealtime() - t0 > TIMEOUT_TICKS).select(fx.Int32(1), fx.Int32(0))
     if late != 0:
@@ -460,7 +461,9 @@ def mb_issue(specs, oks=None, cm=CM_DEV):
     return _mb_load(specs, oks, cm)
 
 
-def mb_poll(tag, health, specs, region_id=0, batch=16, oks=None, cm=CM_DEV, pre=None):
+def mb_poll(
+    tag, health, specs, region_id=0, batch=16, oks=None, cm=CM_DEV, pre=None, sleep=1
+):
     """[(base, pair index, npairs in {1, 2})] -> value words, all re-loaded
     together until every tag matches (one round trip after the last lands).
     `oks` (optional, one traced bool a spec): a false spec is not loaded (an
@@ -472,9 +475,9 @@ def mb_poll(tag, health, specs, region_id=0, batch=16, oks=None, cm=CM_DEV, pre=
         assert pre is None
         o1 = None if oks is None else oks[:batch]
         o2 = None if oks is None else oks[batch:]
-        return mb_poll(tag, health, specs[:batch], region_id, batch, o1, cm) + mb_poll(
-            tag, health, specs[batch:], region_id, batch, o2, cm
-        )
+        return mb_poll(
+            tag, health, specs[:batch], region_id, batch, o1, cm, sleep=sleep
+        ) + mb_poll(tag, health, specs[batch:], region_id, batch, o2, cm, sleep=sleep)
 
     def pending(v):
         bad = None
@@ -496,6 +499,7 @@ def mb_poll(tag, health, specs, region_id=0, batch=16, oks=None, cm=CM_DEV, pre=
         specs[0][1],
         tag,
         pre,
+        sleep,
     )
     outs, e = [], 0
     for _, _, n in specs:
