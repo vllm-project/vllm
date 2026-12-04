@@ -115,6 +115,7 @@ from vllm.v1.worker.gpu.async_utils import (
 from vllm.v1.worker.gpu.attn_utils import (
     FastPrefillHelper,
     build_slot_mappings_by_layer,
+    check_spec_tree_support,
     get_kv_cache_layer_configs,
     init_attn_backend,
     init_kv_cache,
@@ -137,6 +138,7 @@ from vllm.v1.worker.gpu.eplb_utils import EPLBController, step_eplb_after
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
     InputBuffers,
+    SpecTreeInputs,
     combine_sampled_and_draft_tokens,
     expand_idx_mapping,
     post_update,
@@ -364,6 +366,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # model_state exists (num_new_sampled_tokens_per_step from ModelState).
         self.sampler: Sampler | None = None
         self.rejection_sampler: RejectionSampler | None = None
+        self.spec_tree: SpecTreeInputs | None = None
         self.batch_sharder: BatchSharder | None = None
         self.prompt_logprobs_worker: PromptLogprobsWorker | None = None
         self.structured_outputs_worker: StructuredOutputsWorker | None = None
@@ -458,6 +461,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             load_dummy_weights,
                         )
                     self.speculator.free_unused_weights(self.model)
+                    if self.speculator.spec_tree_parents is not None:
+                        self.spec_tree = SpecTreeInputs(
+                            self.speculator.spec_tree_parents, self.input_buffers
+                        )
         time_after_load = time.perf_counter()
 
         self.model_memory_usage = m.consumed_memory
@@ -560,7 +567,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.vllm_config._check_supports_watermarking(custom_sampler=True)
                 self.sampler, self.rejection_sampler = custom
             elif self.speculative_config is not None:
-                self.rejection_sampler = RejectionSampler(
+                assert self.speculator is not None
+                self.rejection_sampler = self.speculator.custom_rejection_sampler(
+                    self.sampler
+                ) or RejectionSampler(
                     self.sampler,
                     self.speculative_config,
                     self.device,
@@ -839,6 +849,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.cudagraph_manager, self.max_num_tokens
             )
         check_attention_cp_compatibility(self.vllm_config, target_attn_layer_names)
+        if self.spec_tree is not None:
+            check_spec_tree_support(
+                self.attn_groups, target_attn_layer_names, self.vllm_config
+            )
         if isinstance(self.speculator, DraftModelSpeculator):
             # HACK(woosuk)
             self.speculator.set_attn(
@@ -2046,6 +2060,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         self.max_model_len,
                         input_block_tables=block_tables,
                     )
+
+        if self.spec_tree is not None:
+            self.spec_tree.apply(input_batch, dummy_run)
 
         if self.dcp_size > 1 and not (dummy_run and skip_attn_for_dummy_run):
             input_buffers = self.input_buffers

@@ -237,3 +237,48 @@ def test_prepare_dcp_local_seq_lens_matches_reference(
         )
         assert batch.dcp_local_seq_lens is not None
         assert torch.equal(batch.dcp_local_seq_lens.cpu(), expected.to(torch.int32))
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="triton kernel")
+def test_spec_tree_inputs_move_positions_to_depth():
+    """Verify rows sit at their tree depth; rows past the verify, bad parents,
+    prefills, padded rows and dummy batches (as CUDA graphs capture them) stay
+    a chain."""
+    from types import SimpleNamespace
+
+    from vllm.v1.worker.gpu.input_batch import SpecTreeInputs
+
+    device = torch.device(DEVICE)
+    parents_by_req = torch.full((4, 4), -7, dtype=torch.int32, device=device)
+    parents_by_req[2] = torch.tensor([-1, 0, 0, 1])
+    parents_by_req[0] = torch.tensor([-1, 0, 5, 1])
+    buffers = InputBuffers(max_num_reqs=4, max_num_tokens=16, device=device)
+    tree = SpecTreeInputs(parents_by_req, buffers)
+    # Request state 2 verifies 4 rows, then a 5-token prefill chunk (1 logit),
+    # then request state 0 verifies 4 rows; one padded row.
+    positions = torch.tensor(
+        [10, 11, 12, 13, 0, 1, 2, 3, 4, 20, 21, 22, 23], device=device
+    )
+    batch = SimpleNamespace(
+        num_reqs=3,
+        num_reqs_after_padding=4,
+        num_draft_tokens=6,
+        positions=positions,
+        idx_mapping=torch.tensor([2, 1, 0, 0], device=device),
+        query_start_loc=torch.tensor([0, 4, 9, 13, 13], device=device),
+        cu_num_logits=torch.tensor([0, 4, 5, 9, 9], device=device),
+        spec_tree_parents=None,
+    )
+    tree.apply(batch, dummy=False)
+    assert positions.tolist() == [10, 11, 11, 12, 0, 1, 2, 3, 4, 20, 21, 22, 22]
+    assert batch.spec_tree_parents.tolist() == [
+        [-1, 0, 0, 1],
+        [-1, 0, 1, 2],
+        [-1, 0, 1, 1],
+        [-1, 0, 1, 2],
+    ]
+    tree.apply(batch, dummy=True)
+    assert batch.spec_tree_parents.tolist() == [[-1, 0, 1, 2]] * 4
+    dummy = InputBatch.make_dummy(3, 12, buffers)
+    assert dummy.spec_tree_parents is not None
+    assert dummy.spec_tree_parents.tolist() == [[-1, 0, 1, 2]] * 3

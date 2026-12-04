@@ -148,6 +148,24 @@ A preempted request's slot is freed without a hook, and the request is added
 again when it resumes, so keep such state per slot and reset it in
 `add_request`.
 
+A speculator can draft trees instead of chains by setting
+`spec_tree_parents`: an int32 tensor of shape
+`[max_num_reqs, num_speculative_tokens + 1]` that holds, for the request in
+each request-state slot, the parent of each verify row (`-1` at the root).
+Write it in `propose` alongside the draft tokens. The model runner then:
+
+- moves each verify row's position to its depth in the tree (KV slots stay a
+  chain's);
+- passes the parents, in batch order, to the attention backends as
+  `CommonAttentionMetadata.spec_tree_parents`;
+- refuses to start unless every target attention backend, recurrent ones
+  included, sets `supports_spec_tree_verify`.
+
+The speculator verifies its trees by returning a rejection sampler from
+`custom_rejection_sampler`, which reports each request's accepted path as a
+chain. Before its next draft, it must move the accepted path's KV and
+recurrent state into chain order, for example in `prepare_propose`.
+
 ## `--speculative-config` schema
 
 Use `--speculative-config` to pass speculative decoding settings as a JSON

@@ -1553,3 +1553,34 @@ def test_drafter_uses_the_kernel_block_size_the_cache_was_allocated_with(
         drafter, None, kv_cache_config, None, None, target_groups, kernel_block_sizes
     )
     assert built == {"draft": 128}
+
+
+def test_spec_tree_check_fails_closed_on_target_backends_only():
+    """A tree speculator needs every target layer's backend to verify trees;
+    a draft layer sharing a group with no target layer does not count."""
+    from vllm.v1.worker.gpu.attn_utils import check_spec_tree_support
+
+    def group(name: str, supports: bool, layers: list[str]):
+        backend = SimpleNamespace(
+            get_name=lambda: name, supports_spec_tree_verify=supports
+        )
+        return SimpleNamespace(backend=backend, layer_names=layers)
+
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            use_ubatching=False, prefill_context_parallel_size=1
+        )
+    )
+    tree_group = group("TREE", True, ["target.0"])
+    check_spec_tree_support(
+        [[tree_group], [group("CHAIN", False, ["draft.0"])]], {"target.0"}, config
+    )
+    with pytest.raises(ValueError, match="CHAIN"):
+        check_spec_tree_support(
+            [[tree_group, group("CHAIN", False, ["target.1", "draft.0"])]],
+            {"target.0", "target.1"},
+            config,
+        )
+    config.parallel_config.use_ubatching = True
+    with pytest.raises(ValueError, match="microbatching"):
+        check_spec_tree_support([[tree_group]], {"target.0"}, config)
