@@ -49,12 +49,6 @@ def sp_all_gather(x: torch.Tensor) -> torch.Tensor:
 _FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK = 1024
 
 
-def _is_current_stream_capturing() -> bool:
-    if current_platform.is_xpu():
-        return torch.xpu.is_current_stream_capturing()
-    return torch.cuda.is_current_stream_capturing()
-
-
 @lru_cache
 def _has_fused_all_gather_matmul() -> bool:
     try:
@@ -75,7 +69,7 @@ def can_sp_all_gather_matmul(
         x.shape[0] >= min_tokens
         and x.dtype == weight.dtype == torch.bfloat16
         and weight.ndim == 2
-        and not _is_current_stream_capturing()
+        and not current_platform.is_current_stream_capturing()
         and _has_fused_all_gather_matmul()
     )
 
