@@ -126,7 +126,7 @@ def test_without_spec_decoding(
 
 @single_gpu_only
 @large_gpu_mark(min_gb=16)
-@pytest.mark.parametrize("config_group", ["standard", "chunked_async"])
+@pytest.mark.parametrize("config_group", ["standard", "async_chunked_and_deep"])
 def test_with_eagle3_spec_decoding(
     config_group: str,
     sample_json_schema,
@@ -175,7 +175,7 @@ def test_with_eagle3_spec_decoding(
             (True, "uni", True, spec_config, False),
             (True, "uni", True, spec_config_short, False),
         ],
-        "chunked_async": [
+        "async_chunked_and_deep": [
             (False, "mp", True, spec_config_short, True),
             (True, "mp", True, spec_config, True),
             (True, "uni", True, spec_config_short, True),
