@@ -27,8 +27,8 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-    # TODO: create another `optional` test group for slow tests
-    - pytest -v -s -m 'not slow_test' tests/v1/spec_decode
+    # test_acceptance_length.py requires >=40GB VRAM and runs in acceptance-length-test-large-models on H100.
+    - pytest -v -s -m 'not slow_test' tests/v1/spec_decode --ignore=tests/v1/spec_decode/test_acceptance_length.py
   mirror:
     amd:
       label: ":amd: (MI300 DPX) V1 Spec Decode"
@@ -43,6 +43,9 @@ steps:
       - vllm/models/hy_v4/amd/attention.py
       - vllm/models/hy_v4/amd/dfly.py
       - vllm/models/hy_v4/amd/dfly_speculator.py
+      commands:
+      - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+      - pytest -v -s -m 'not slow_test' tests/v1/spec_decode
 
 - label: ":nvidia: (H200 MIG 35GB) Spec Decode Eagle 1: DeepSeek + Qwen"
   key: spec-decode-eagle-1-deepseek-qwen

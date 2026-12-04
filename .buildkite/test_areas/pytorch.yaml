@@ -307,15 +307,3 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
   - bash tests/standalone_tests/pytorch_nightly_dependency.sh
-  mirror:
-    amd:
-      automatic_shard: true
-      label: ":amd: (MI300 DPX) PyTorch Nightly Dependency Override Check"
-      dind: false
-      device: mi300_dpx
-      timeout_in_minutes: 30
-      depends_on:
-      - image-build-amd
-      source_file_dependencies:
-      - requirements/test/nightly-torch.txt
-      - vllm/platforms/rocm.py

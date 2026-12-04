@@ -2,11 +2,11 @@ group: Miscellaneous
 depends_on: 
   - image-build
 steps:
-- label: ":nvidia: (H200 MIG 18GB) V1 Sample"
+- label: ":nvidia: (H200 MIG 35GB) V1 Sample"
   key: v1-sample
   automatic_shard: true
   timeout_in_minutes: 45
-  device: h200_18gb
+  device: h200_35gb
   source_file_dependencies: &v1-sample-logits-deps
     - vllm/config/
     - vllm/distributed/
@@ -28,7 +28,8 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-    - pytest -v -s tests/v1/sample
+    # test_topk_topp_sampler.py runs in samplers-test on L4 (>16 SMs for FlashInfer).
+    - pytest -v -s tests/v1/sample --ignore=tests/v1/sample/test_topk_topp_sampler.py
   mirror:
     amd:
       label: ":amd: (MI355 DPX) V1 Sample"
@@ -38,6 +39,9 @@ steps:
       timeout_in_minutes: 70
       depends_on:
       - image-build-amd
+      commands:
+      - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+      - pytest -v -s tests/v1/sample
 
 - label: ":nvidia: (H200 MIG 18GB) V1 Logits + Oracle"
   key: v1-logits-oracle
@@ -1133,21 +1137,20 @@ steps:
       - VLLM_TEST_MODEL=allenai/OLMoE-1B-7B-0924 VLLM_TEST_SERVER_ARGS="--data-parallel-size 4 --enable-expert-parallel --max-model-len 4096" pytest -v -s tests/v1/determinism/test_online_batch_invariance.py
       - VLLM_TEST_MODEL=ibm-granite/granite-3.0-1b-a400m-base VLLM_TEST_SERVER_ARGS="--data-parallel-size 4 --enable-expert-parallel --max-model-len 4096" pytest -v -s tests/v1/determinism/test_online_batch_invariance.py
 
-- label: ":nvidia: (H200 MIG 35GB) [Nightly] Acceptance Length (Large Models)"
-  device: h200_35gb
+- label: ":nvidia: (H100) [Nightly] Acceptance Length"
+  device: h100
   key: acceptance-length-test-large-models
   automatic_shard: true
-  timeout_in_minutes: 20
-  gpu: h100
+  timeout_in_minutes: 45
   optional: true
-  num_gpus: 1
+  num_devices: 1
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/v1/spec_decode/
   - tests/v1/spec_decode/test_acceptance_length.py
   commands:
     - export VLLM_ALLOW_INSECURE_SERIALIZATION=1
-    - pytest -v -s tests/v1/spec_decode/test_acceptance_length.py -m slow_test
+    - pytest -v -s tests/v1/spec_decode/test_acceptance_length.py
   mirror:
     amd:
       automatic_shard: true
@@ -1162,3 +1165,6 @@ steps:
       - vllm/v1/spec_decode/
       - tests/v1/spec_decode/test_acceptance_length.py
       - vllm/platforms/rocm.py
+      commands:
+      - export VLLM_ALLOW_INSECURE_SERIALIZATION=1
+      - pytest -v -s tests/v1/spec_decode/test_acceptance_length.py -m slow_test

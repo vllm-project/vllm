@@ -200,12 +200,10 @@ steps:
       - vllm/v1/worker/
       - tests/compile/test_wrapper.py
       - tests/entrypoints/llm/test_collective_rpc.py
-      - tests/distributed/test_pp_transport.py
       - vllm/platforms/rocm.py
       commands:
       - pytest -v -s tests/entrypoints/llm/test_collective_rpc.py
       - pytest -v -s tests/compile/test_wrapper.py
-      - pytest -v -s tests/distributed/test_pp_transport.py
 
 - label: ":nvidia: (L4) Distributed Torchrun + Shutdown"
   key: distributed-torchrun-shutdown-tests-2-gpus
@@ -415,16 +413,12 @@ steps:
   - "!vllm/distributed/kv_transfer/"
   - tests/distributed/test_pynccl
   - tests/distributed/test_events
-  - tests/distributed/test_symm_mem_allreduce.py
   - tests/distributed/test_multiproc_executor.py
-  - tests/distributed/test_pp_transport.py
   commands:
   # https://github.com/NVIDIA/nccl/issues/1838
   - export NCCL_CUMEM_HOST_ENABLE=0
   - pytest -v -s tests/distributed/test_pynccl.py
-  - pytest -v -s tests/distributed/test_pp_transport.py
   - pytest -v -s tests/distributed/test_events.py
-  - pytest -v -s tests/distributed/test_symm_mem_allreduce.py
   # test multi-node TP with multiproc executor (simulated on single node)
   - pytest -v -s tests/distributed/test_multiproc_executor.py::test_multiproc_executor_multi_node
   mirror:
@@ -442,15 +436,37 @@ steps:
       source_file_dependencies:
       - vllm/distributed/
       - tests/distributed/test_pynccl
+      - tests/distributed/test_pp_transport.py
       - tests/distributed/test_events
       - tests/distributed/test_symm_mem_allreduce.py
       - tests/distributed/test_multiproc_executor.py
       - vllm/platforms/rocm.py
       commands:
       - pytest -v -s tests/distributed/test_pynccl.py
+      - pytest -v -s tests/distributed/test_pp_transport.py
       - pytest -v -s tests/distributed/test_events.py
       - pytest -v -s tests/distributed/test_symm_mem_allreduce.py
       - pytest -v -s tests/distributed/test_multiproc_executor.py::test_multiproc_executor_multi_node
+
+# Copy-engine PP transport and symmetric-memory allreduce require NVLink GPUs
+# and skip on L4.
+- label: ":nvidia: (H100) [Nightly] Distributed NVLink Comm"
+  key: distributed-nvlink-comm-4xh100
+  automatic_shard: true
+  optional: true
+  timeout_in_minutes: 20
+  working_dir: "/vllm-workspace/"
+  device: h100
+  num_devices: 4
+  source_file_dependencies:
+  - vllm/distributed/
+  - "!vllm/distributed/kv_transfer/"
+  - tests/distributed/test_pp_transport.py
+  - tests/distributed/test_symm_mem_allreduce.py
+  commands:
+  - export NCCL_CUMEM_HOST_ENABLE=0
+  - pytest -v -s tests/distributed/test_pp_transport.py
+  - pytest -v -s tests/distributed/test_symm_mem_allreduce.py
 
 - label: ":nvidia: (H100) [Nightly] Distributed DP + EP"
   key: distributed-tests-8xh100
