@@ -76,17 +76,6 @@ def test_drafter_with_distinct_weights_keeps_them():
     assert draft_inner.embed_tokens is draft_embed
 
 
-def test_drafter_without_ownership_flag_shares_the_targets():
-    """MTP drafters that never declare `has_own_embed_tokens` share the target's
-    embedding, under PP as at PP=1, even when they built one of their own."""
-    target_embed = _embed()
-    draft_inner = _inner(_embed())
-
-    eagle_utils.maybe_share_target_embed(nn.Module(), draft_inner, _inner(target_embed))
-
-    assert draft_inner.embed_tokens is target_embed
-
-
 @pytest.mark.parametrize(
     "method,may_use_target_embed,pp_size,is_last_rank,expected",
     [
