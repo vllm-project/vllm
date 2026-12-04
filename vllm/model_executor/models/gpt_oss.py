@@ -34,6 +34,8 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.online.mxfp4 import Mxfp4OnlineMoEMethod
+from vllm.model_executor.layers.quantization.online.nvfp4 import Nvfp4OnlineMoEMethod
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_BLOCK_SIZE
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.utils import rocm_unquantized_gemm
@@ -326,7 +328,6 @@ class GptOssRoutedExperts(RoutedExperts):
             self.quant_method.__class__.__name__
             not in (
                 "CompressedTensorsW4A4Nvfp4MoEMethod",
-                "Nvfp4OnlineMoEMethod",
                 "CompressedTensorsWNA16MoEMethod",
             )
         )
@@ -520,17 +521,10 @@ class GptOssModel(nn.Module, EagleModelMixin):
                 "gpt-oss does not support online expert quantization with "
                 "VLLM_RELOAD_MODE=direct"
             )
-        from vllm.model_executor.layers.quantization.online.mxfp4 import (
-            Mxfp4OnlineMoEMethod,
-        )
-        from vllm.model_executor.layers.quantization.online.nvfp4 import (
-            Nvfp4OnlineMoEMethod,
-        )
-
         # measured: perplexity 29 (MXFP4) and 145 (NVFP4) vs 2.6 in BF16
         fp4 = (Mxfp4OnlineMoEMethod, Nvfp4OnlineMoEMethod)
         if any(
-            isinstance(m, GptOssRoutedExperts) and isinstance(m.quant_method, fp4)
+            isinstance(m, GptOssRoutedExperts) and type(m.quant_method) in fp4
             for m in self.modules()
         ):
             raise NotImplementedError(

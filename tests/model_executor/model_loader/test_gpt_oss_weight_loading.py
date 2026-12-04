@@ -116,7 +116,7 @@ def test_streamed_nvfp4_expert_layout() -> None:
         "w13_weight",
         (2, 4, 2),
         tp_rank=1,
-        quant_method_name="Nvfp4OnlineMoEMethod",
+        quant_method_name="CompressedTensorsW4A4Nvfp4MoEMethod",
         dtype=torch.uint8,
     )
     loaded_weight = torch.arange(16, dtype=torch.uint8).reshape(8, 2)
