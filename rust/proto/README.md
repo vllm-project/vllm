@@ -20,7 +20,9 @@ form, and responses set both. Options with a fixed set of keys get a typed
 message instead.
 
 `Control.GetServerInfo` reports the engine's configured KV-transfer capability
-as `kv_transfer_role`: producer, consumer, both, or none.
+as `kv_transfer_role`: producer, consumer, both, none, or mixed across local
+data-parallel engines. An older server that omits the field decodes as
+unspecified rather than none.
 
 ## Rust crate
 

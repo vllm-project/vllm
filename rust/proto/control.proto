@@ -57,15 +57,19 @@ message ServerInfo {
   string proto_version = 12;
   // Full-attention block size in tokens after initialization; absent if unavailable.
   optional uint64 effective_attention_block_size = 14;
-  // KV-transfer capabilities derived from the configured connector role.
+  // Server-wide KV-transfer capability. MIXED means the local DP engines do
+  // not all report the same role.
   KvTransferRole kv_transfer_role = 15;
 }
 
 enum KvTransferRole {
-  KV_TRANSFER_ROLE_NONE = 0;
-  KV_TRANSFER_ROLE_PRODUCER = 1;
-  KV_TRANSFER_ROLE_CONSUMER = 2;
-  KV_TRANSFER_ROLE_BOTH = 3;
+  // Also observed when an older server omits this field.
+  KV_TRANSFER_ROLE_UNSPECIFIED = 0;
+  KV_TRANSFER_ROLE_NONE = 1;
+  KV_TRANSFER_ROLE_PRODUCER = 2;
+  KV_TRANSFER_ROLE_CONSUMER = 3;
+  KV_TRANSFER_ROLE_BOTH = 4;
+  KV_TRANSFER_ROLE_MIXED = 5;
 }
 
 message RlCapabilities {
