@@ -2415,25 +2415,12 @@ def build(key: Build):
 
     @traced
     def front_er(
-        own_peer,
-        bias_v,
-        w13,
-        w13s,
-        w_pren,
-        scratch,
-        tag,
-        health,
-        rank,
-        tid,
-        lane,
-        wave,
-        rt,
-        bid,
-        rep=None,
+        own_peer, bias_v, w_pren, scratch, tag, health, rank, tid, lane, wave, rt, bid
     ):
         """front2 at 16 rows with the routing on ER_NR CTAs: router ri routes tokens
         8 ri .. 8 ri + 7 (one a wave) and publishes their rid / rw; every CTA then waits for
-        the h_raw flags and issues its h_raw loads before it polls the table."""
+        the h_raw flags and issues its h_raw loads before it polls the table. The first
+        gate_up loads go out after the h norm (the caller)."""
         isr = (bid >= ER_CTA) & (bid < ER_CTA + ER_NR)
         lgs_r = route_poll(own_peer, tag, health, lane, wave, ok=isr)
         if isr:
@@ -2455,11 +2442,7 @@ def build(key: Build):
         t0 = bid * nu
         t1 = t0 + nu
         last = t1 - 1
-        q = [
-            gu_loads(w13, w13s, rt, t0 + d, lane, wave, (t0 + d) < t1, rep)
-            for d in range(PF_GU)
-        ]
-        return q, hv, wv, t0, t1, last
+        return None, hv, wv, t0, t1, last
 
     # The kernel and its launcher. tl (a timeline buffer) and w13r .. eptab (expert replicas) are
     # part of the launch signature the decoder passes; this build does not read them. The fp32
@@ -2627,25 +2610,43 @@ def build(key: Build):
             sa.red.ptr,
             tok,
         )
-        q, hv, wv, t0, t1, last = (front_er if ER else front2)(
-            own_peer,
-            bias_v,
-            w13,
-            w13s,
-            w_pren,
-            scratch,
-            tag,
-            health,
-            rank,
-            tid,
-            lane,
-            wave,
-            rt,
-            bid,
-            rep13,
-        )
+        if const_expr(ER):
+            q, hv, wv, t0, t1, last = front_er(
+                own_peer,
+                bias_v,
+                w_pren,
+                scratch,
+                tag,
+                health,
+                rank,
+                tid,
+                lane,
+                wave,
+                rt,
+                bid,
+            )
+        else:
+            q, hv, wv, t0, t1, last = front2(
+                own_peer,
+                bias_v,
+                w13,
+                w13s,
+                w_pren,
+                scratch,
+                tag,
+                health,
+                rank,
+                tid,
+                lane,
+                wave,
+                rt,
+                bid,
+                rep13,
+            )
         load_h_norm(hv, wv, tid, lane, wave, sc_.h.ptr, tok)
         gu_ld = lambda t: gu_loads(w13, w13s, rt, t, lane, wave, t < t1, rep13)
+        if const_expr(ER):
+            q = [gu_ld(t0 + d) for d in range(PF_GU)]
         gu_c = lambda ops, t, i: gu_compute(
             ops, t, i, scratch, tag, rt, tid, lane, wave, sc_.h.ptr, sc_.red.ptr
         )
