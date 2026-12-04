@@ -47,7 +47,6 @@ def _sample(fused: bool, temps: torch.Tensor, base: torch.Tensor, seed: int):
     s.sample_pos = torch.arange(REQS * N_SPEC, device="cuda") + 1000
     ids = torch.randint(0, VOCAB, (REQS * N_SPEC,), generator=g, device="cuda")
     s.input_buffers = SimpleNamespace(input_ids=ids)
-    s.num_draft_steps = N_SPEC
     s._anchor_idx = torch.arange(REQS, device="cuda") * N_SPEC
     s.draft_tokens = torch.zeros(REQS, N_SPEC, dtype=torch.int64, device="cuda")
     hidden = torch.empty(REQS * N_SPEC, 1, device="cuda")
