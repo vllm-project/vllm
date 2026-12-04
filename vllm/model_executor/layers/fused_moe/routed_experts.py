@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import torch
 
+from vllm.config import get_current_vllm_config_or_none
+from vllm.config.parallel import EPLBMode
 from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
@@ -1269,9 +1271,14 @@ class RoutedExperts(PluggableLayer):
         # - `expert_id` is the physical expert id
         # - `weight_name` contains the weight name of the logical expert
         # So that we should map the expert id to logical in `weight_name`
+        eplb_mode: EPLBMode = "periodic"
+        if num_redundant_experts > 0:
+            vllm_config = get_current_vllm_config_or_none()
+            if vllm_config is not None:
+                eplb_mode = vllm_config.parallel_config.eplb_config.mode
         physical_to_logical_map = (
             EplbState.build_initial_global_physical_to_logical_map(
-                num_experts, num_redundant_experts
+                num_experts, num_redundant_experts, eplb_mode
             )
         )
 
