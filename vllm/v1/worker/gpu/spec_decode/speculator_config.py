@@ -63,8 +63,8 @@ class SpeculatorConfig:
     one_token_draft_decodes: ClassVar[bool] = False
 
     supports_watermarking: ClassVar[bool] = False
-    # Its speculator drafts trees (`BaseSpeculator.spec_tree_parents`), whose
-    # verification returns no logprobs, so requests may not ask for them.
+    # Its speculator drafts trees (`BaseSpeculator.spec_tree_parents`). The
+    # input processor rejects requests that tree verification can't serve.
     drafts_trees: ClassVar[bool] = False
     # Prefill context parallelism.
     supports_pcp: ClassVar[bool] = False
