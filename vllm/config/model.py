@@ -2847,7 +2847,7 @@ def _get_and_verify_max_len(
     # If none of the keys were found in the config, use a default and
     # log a warning.
     if derived_max_model_len == float("inf"):
-        if max_model_len is not None:
+        if max_model_len is not None and max_model_len != -1:
             # If max_model_len is specified, we use it.
             return max_model_len
 
