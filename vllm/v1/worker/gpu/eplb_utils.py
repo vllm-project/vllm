@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn as nn
 
-from vllm.config import ModelConfig
+from vllm.config import CUDAGraphMode, ModelConfig
 from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import (
@@ -204,10 +204,24 @@ class EPLBController:
         model_config: ModelConfig,
         num_unpadded_tokens: int,
         ubatch_slices: list | None = None,
+        *,
+        num_tokens_across_dp: torch.Tensor | None = None,
+        cudagraph_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> None:
         if self.state is None or not self.parallel_config.enable_eplb:
             return
-        self.state.prepare_forward(model_config, num_unpadded_tokens, ubatch_slices)
+        self.state.prepare_forward(
+            model_config,
+            num_unpadded_tokens,
+            ubatch_slices,
+            num_tokens_across_dp=num_tokens_across_dp,
+            cudagraph_mode=cudagraph_mode,
+        )
+
+    def quiesce(self) -> None:
+        """Wait for in-flight EPLB work before a device sync or cache free."""
+        if self.state is not None:
+            self.state.quiesce()
 
     def setup_from_mapping(
         self,

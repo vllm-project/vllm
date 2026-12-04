@@ -1125,6 +1125,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             else:
                 self._dummy_pooler_run(hidden_states)
 
+        self.eplb.quiesce()
         torch.accelerator.synchronize()
         del hidden_states, sample_hidden_states
         self.reset_encoder_cache()
@@ -1185,6 +1186,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         start_time = time.perf_counter()
         with freeze_gc_for_cudagraph_capture():
+            self.eplb.quiesce()
             torch.accelerator.empty_cache()
             start_free_gpu_memory = torch.accelerator.get_memory_info()[0]
 
@@ -2168,7 +2170,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Update the EPLB meta.
         ubatch_slices = ubatch_state.slices if ubatch_state is not None else None
         self.eplb.prepare_forward(
-            self.model_config, input_batch.num_tokens, ubatch_slices
+            self.model_config,
+            input_batch.num_tokens,
+            ubatch_slices,
+            num_tokens_across_dp=(
+                None if dp_sync_state is None else dp_sync_state.num_tokens_across_dp
+            ),
+            cudagraph_mode=batch_desc.cg_mode,
         )
 
         self.step_timing.record_batch(
