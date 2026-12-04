@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+model_name: "openai/gpt-oss-20b"
+# The R9700 has 32 GiB of dedicated VRAM. At the 0.6 that gpt-oss-20b-sm120.yaml
+# uses for DGX Spark's unified memory, the weights and activations leave less KV
+# cache than one request at the model's max length needs, and the server exits
+# at startup.
+server_args: "--gpu-memory-utilization 0.9"
+metric_threshold: 0.568
+reasoning_effort: "low"

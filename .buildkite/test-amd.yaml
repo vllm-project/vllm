@@ -6424,7 +6424,7 @@ steps:
   - vllm/platforms/rocm.py
   - tests/evals/gpt_oss/
   commands:
-  - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-spark.txt
+  - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-gfx1201.txt
 
 - label: ":amd: (R9700) GPQA Eval (GPT-OSS) (AITER)"
   timeout_in_minutes: 90
@@ -6445,4 +6445,4 @@ steps:
   - vllm/platforms/rocm.py
   - tests/evals/gpt_oss/
   commands:
-  - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-spark.txt
+  - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-gfx1201.txt
