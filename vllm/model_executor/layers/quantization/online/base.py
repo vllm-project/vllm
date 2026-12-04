@@ -14,7 +14,6 @@ from vllm.config.quantization import (
     QuantizationConfigArgs,
     QuantSpec,
 )
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
 )
@@ -47,6 +46,7 @@ from vllm.model_executor.layers.quantization.online.fp8 import (
 )
 from vllm.model_executor.layers.quantization.online.int4 import (
     Int4PerGroup32AsymLMHeadMethod,
+    Int4PerGroup32OnlineMoEMethod,
 )
 from vllm.model_executor.layers.quantization.online.int8 import (
     Int8OnlineMoEMethod,
@@ -96,8 +96,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
-logger = init_logger(__name__)
-
 
 class OnlineQuantizationSource(StrEnum):
     """Supported online quantization configuration sources."""
@@ -129,6 +127,7 @@ _ONLINE_MOE_METHODS: dict[QuantKey, type] = {
     kMxfp8Static: Mxfp8OnlineMoEMethod,
     kMxfp4Static: Mxfp4OnlineMoEMethod,
     kInt8StaticChannelSym: Int8OnlineMoEMethod,
+    kInt4Static32: Int4PerGroup32OnlineMoEMethod,
     kNvfp4Static: Nvfp4OnlineMoEMethod,
     kLutBStatic: LutBOnlineMoEMethod,
 }
@@ -309,9 +308,6 @@ class OnlineQuantizationConfig(QuantizationConfig):
 
         """
         if spec is None or spec.weight is None:
-            return None
-        # Load-time gfx942 requant, not online conversion. Mxfp4MoEMethod owns it.
-        if spec.weight == kInt4Static32:
             return None
         cls = table.get(spec.weight)
         if cls is None:
