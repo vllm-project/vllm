@@ -240,7 +240,7 @@ class MuseSparkDecodeMoE:
                 " with the unpooler's FP8 input" if quant else "",
             )
             if quant:
-                return unpooler(fp8_dense.fp8_input(q, q_scale, normed.dtype))[0]
+                return fp8_dense.linear_fp8_input(unpooler, q, q_scale, normed.dtype)
             return unpooler(out)[0]
         out = native_routes_moe(
             normed,
