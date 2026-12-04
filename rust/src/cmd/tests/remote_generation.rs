@@ -6,13 +6,13 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
 use reqwest::Client;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 use vllm_engine_core_client::EngineId;
 use vllm_engine_core_client::protocol::encode_msgpack;
 use vllm_engine_core_client::protocol::output::{
-    EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+    EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs, StopReason,
 };
 use vllm_engine_core_client::test_utils::{
     decode_add_request, decode_prompt_token_ids, setup_mock_engine_with_init,
@@ -57,6 +57,42 @@ async fn wait_for_server(child: &mut Child, socket: &Path) -> Result<Client> {
 
 #[tokio::test]
 async fn remote_completion_uses_worker_default_for_frontend_alias() -> Result<()> {
+    let completion = remote_completion(
+        [vec![17], vec![31, 42]],
+        EngineCoreFinishReason::Length,
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(completion["choices"][0]["token_ids"], json!([17, 31, 42]));
+    assert_eq!(completion["choices"][0]["finish_reason"], "length");
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_completion_forwards_repetition_detection_and_finish_reason() -> Result<()> {
+    let completion = remote_completion(
+        [vec![31], vec![31]],
+        EngineCoreFinishReason::Repetition,
+        Some(StopReason::Text("repetition_detected".into())),
+        Some(json!({"max_pattern_size": 3, "min_pattern_size": 1, "min_count": 2})),
+    )
+    .await?;
+    assert_eq!(completion["choices"][0]["token_ids"], json!([31, 31]));
+    assert_eq!(completion["choices"][0]["finish_reason"], "repetition");
+    assert_eq!(
+        completion["choices"][0]["stop_reason"],
+        "repetition_detected"
+    );
+    Ok(())
+}
+
+async fn remote_completion(
+    [first_chunk, last_chunk]: [Vec<u32>; 2],
+    finish_reason: EngineCoreFinishReason,
+    stop_reason: Option<StopReason>,
+    repetition_detection: Option<Value>,
+) -> Result<Value> {
     let dir = tempfile::tempdir()?;
     let model = dir.path();
     std::fs::write(
@@ -88,10 +124,11 @@ async fn remote_completion_uses_worker_default_for_frontend_alias() -> Result<()
             &grpc_port.to_string(),
         ],
     )?;
+    let expected_detection = repetition_detection.clone();
     let (stop_engine, engine) = spawn_mock_engine_task(
         format!("tcp://127.0.0.1:{handshake_port}"),
         EngineId::from_engine_index(0),
-        |dealer, push| {
+        move |dealer, push| {
             Box::pin(async move {
                 let request = decode_add_request(&dealer.recv().await.unwrap().into_vec());
                 assert_eq!(decode_prompt_token_ids(&request).unwrap(), [21, 43]);
@@ -100,18 +137,25 @@ async fn remote_completion_uses_worker_default_for_frontend_alias() -> Result<()
                 assert_eq!(sampling.max_tokens, 3);
                 assert_eq!(sampling.presence_penalty, 0.0);
                 assert_eq!(sampling.frequency_penalty, 0.0);
+                assert_eq!(
+                    sampling.repetition_detection.map(|params| json!(params)),
+                    expected_detection
+                );
                 let outputs: EngineCoreOutputs = RequestBatchOutputs {
                     outputs: [
-                        (vec![17], None),
-                        (vec![31, 42], Some(EngineCoreFinishReason::Length)),
+                        (first_chunk, None, None),
+                        (last_chunk, Some(finish_reason), stop_reason),
                     ]
                     .into_iter()
-                    .map(|(new_token_ids, finish_reason)| EngineCoreOutput {
-                        request_id: request.request_id.clone(),
-                        new_token_ids,
-                        finish_reason,
-                        ..Default::default()
-                    })
+                    .map(
+                        |(new_token_ids, finish_reason, stop_reason)| EngineCoreOutput {
+                            request_id: request.request_id.clone(),
+                            new_token_ids,
+                            finish_reason,
+                            stop_reason,
+                            ..Default::default()
+                        },
+                    )
                     .collect(),
                     ..Default::default()
                 }
@@ -134,18 +178,22 @@ async fn remote_completion_uses_worker_default_for_frontend_alias() -> Result<()
         ],
     )?;
     let client = wait_for_server(&mut frontend, &frontend_socket).await?;
+    let mut body = json!({
+        "model": "chat",
+        "prompt": [21, 43],
+        "max_tokens": 4,
+        "seed": 9_007_199_254_740_993_i64,
+        "presence_penalty": 0,
+        "frequency_penalty": 0,
+        "return_token_ids": true
+    });
+    if let Some(detection) = repetition_detection {
+        body["repetition_detection"] = detection;
+    }
     let response = client
         .post("http://localhost/v1/completions")
         .timeout(Duration::from_secs(10))
-        .json(&json!({
-            "model": "chat",
-            "prompt": [21, 43],
-            "max_tokens": 4,
-            "seed": 9_007_199_254_740_993_i64,
-            "presence_penalty": 0,
-            "frequency_penalty": 0,
-            "return_token_ids": true
-        }))
+        .json(&body)
         .send()
         .await?;
     let status = response.status();
@@ -155,14 +203,12 @@ async fn remote_completion_uses_worker_default_for_frontend_alias() -> Result<()
         completion["choices"][0]["prompt_token_ids"],
         json!([21, 43])
     );
-    assert_eq!(completion["choices"][0]["token_ids"], json!([17, 31, 42]));
-    assert_eq!(completion["choices"][0]["finish_reason"], "length");
 
     frontend.kill().await?;
     worker.kill().await?;
     drop(stop_engine);
     engine.await?;
-    Ok(())
+    Ok(completion)
 }
 
 /// A remote engine is told to publish KV events to the frontend only when gRPC,
