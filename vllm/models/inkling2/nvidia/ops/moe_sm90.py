@@ -31,21 +31,12 @@ if TYPE_CHECKING:
 _DEFAULT_BLOCK_M = 64
 
 # SM86 expert GEMMs at few rows. Humming's heuristic tiles N by 256 with one
-# CTA per SM: at one token (4 local experts of one row each) that is 4 x 9
-# tiles for 68 SMs, so half the SMs stream no weights. Up to
-# `_SM86_NARROW_MAX_ROWS` expected rows, N tiles of 64 with 4 CTAs per SM
-# spread the same weights over all SMs. At one token a TP2 rank holds k of
-# the token's 8 experts, the other rank 8 - k, and the all-reduce after the
-# experts waits for the larger side (5-8 experts in 71% of one-user MoE
-# layers on Inkling 2 Mini): 272 CTAs hold the 36 tiles per expert of up to
-# 7 experts in one wave. Keyed by the heuristic's `(block_k, warp_k)`, which
-# these keep (and so the k reduction order and the outputs):
-# `(block_k, warp_k, stages, CTAs per SM)`. The heuristic's 2-4 token config
-# (block_k = warp_k = 32, 2 CTAs per SM) has no entry: 64-wide tiles at 3
-# tokens end in a partial wave and were slower. It keeps its 256-wide tiles
-# but runs 4 CTAs per SM (`_SM86_MORE_CTAS`, same tile shapes and so the same
-# outputs): with 2 a rank holding 13-17 of 2-4 tokens' experts needs more
-# than one wave.
+# CTA per SM, so at one token about half of an RTX 3080's 68 SMs stream no
+# weights. Up to `_SM86_NARROW_MAX_ROWS` expected rows, use N tiles of 64 at
+# 4 CTAs per SM, keyed by the heuristic's `(block_k, warp_k)`, which is kept
+# (same k reduction order, same outputs): `(block_k, warp_k, stages, CTAs
+# per SM)`. The 2-4 token config (32, 32) keeps its 256-wide tiles, where
+# 64-wide ones were slower, and only gets 4 CTAs per SM instead of 2.
 _SM86_NARROW_MAX_ROWS = 64
 _SM86_NARROW_TILES = {
     (64, 32): (64, 32, 3, 4),
