@@ -39,7 +39,7 @@ class Qwen3DenseSpecializedDecode:
         self._warned = False
         self._steps = 0
         self._pending_output_check = False
-        self._short_prefix_request = False
+        self._stock_decode_request = False
 
     def _check_lib_shape(self) -> None:
         shape = backend.shape()
@@ -174,9 +174,11 @@ class Qwen3DenseSpecializedDecode:
         metadata = get_forward_context().attn_metadata
         layer_name = self.owner.model.layers[0].self_attn.attn.layer_name
         layer_metadata = layer_attn_metadata(metadata, layer_name)
-        if getattr(layer_metadata, "num_prefills", 0):
-            self._short_prefix_request = False
-        if self._short_prefix_request:
+        num_prefills = getattr(layer_metadata, "num_prefills", 0)
+        num_decodes = getattr(layer_metadata, "num_decodes", 0)
+        if num_prefills:
+            self._stock_decode_request = False
+        if self._stock_decode_request:
             return None
         decision = decide_step(
             input_ids=input_ids,
@@ -187,8 +189,8 @@ class Qwen3DenseSpecializedDecode:
             layer_name=layer_name,
         )
         if not decision.use_specialized:
-            if decision.reason.startswith("seq_len="):
-                self._short_prefix_request = True
+            if num_decodes == 1 and num_prefills == 0:
+                self._stock_decode_request = True
             return None
         if not self._setup():
             return None

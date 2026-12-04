@@ -53,7 +53,9 @@ bind.
 - monokernel enabled but deployment unsupported:
     - explicit initialization error
 - monokernel enabled, deployment supported, step unsupported:
-    - stock execution for that step
+    - stock execution for that decode request
+    - once a decode request falls back on stock, the remaining decode steps of
+      that request stay on stock until the next prefill resets the path
 - native setup failure after specialized routing:
     - explicit error
 

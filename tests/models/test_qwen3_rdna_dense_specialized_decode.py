@@ -721,7 +721,7 @@ def _executor_stub(off_reason: str):
     executor._warned = False
     executor._steps = 0
     executor._pending_output_check = False
-    executor._short_prefix_request = False
+    executor._stock_decode_request = False
     executor._setup = lambda: False  # type: ignore[method-assign]
     return executor
 
@@ -772,13 +772,13 @@ def test_maybe_forward_raises_on_native_setup_failure(monkeypatch):
         )
 
 
-def test_maybe_forward_keeps_short_prefix_request_on_stock(monkeypatch):
+def test_maybe_forward_keeps_stock_decode_request_on_stock(monkeypatch):
     executor = _executor_stub("ok")
     executor._setup = lambda: True  # type: ignore[method-assign]
     executor._handle = 1
     executor._out = torch.zeros((1, 2048), dtype=torch.bfloat16)
 
-    metadata = SimpleNamespace(num_prefills=0)
+    metadata = SimpleNamespace(num_prefills=0, num_decodes=1)
     monkeypatch.setattr(
         "vllm.model_executor.models.qwen3_amd.specialized_decode.executor.get_forward_context",
         lambda: SimpleNamespace(attn_metadata=metadata),
@@ -804,23 +804,25 @@ def test_maybe_forward_keeps_short_prefix_request_on_stock(monkeypatch):
         positions=torch.zeros((1,), dtype=torch.int64),
     )
     assert first is None
-    assert executor._short_prefix_request is True
+    assert executor._stock_decode_request is True
 
     second = executor.maybe_forward(
         input_ids=torch.zeros((1,), dtype=torch.int32),
         positions=torch.zeros((1,), dtype=torch.int64),
     )
     assert second is None
-    assert executor._short_prefix_request is True
+    assert executor._stock_decode_request is True
 
+    metadata.num_decodes = 0
     metadata.num_prefills = 1
     third = executor.maybe_forward(
         input_ids=torch.zeros((1,), dtype=torch.int32),
         positions=torch.zeros((1,), dtype=torch.int64),
     )
     assert third is None
-    assert executor._short_prefix_request is False
+    assert executor._stock_decode_request is False
 
+    metadata.num_decodes = 1
     metadata.num_prefills = 0
     fourth = executor.maybe_forward(
         input_ids=torch.zeros((1,), dtype=torch.int32),
