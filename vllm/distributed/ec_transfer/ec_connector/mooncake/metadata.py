@@ -13,6 +13,9 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
     TensorSpec,
 )
+from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import (
+    StoreLoadSpec,
+)
 
 
 @dataclass(slots=True)
@@ -50,6 +53,9 @@ class ECMooncakeConnectorMetadata(ECConnectorMetadata):
     pushes: list[ECMooncakePushSpec] = field(default_factory=list)
     freed: list[str] | None = None
     store_candidates: dict[str, TensorSpec] = field(default_factory=dict)
+    store_lookup_hints: dict[str, bool] = field(default_factory=dict)
+    store_loads: dict[str, StoreLoadSpec] = field(default_factory=dict)
+    store_load_releases: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -63,6 +69,8 @@ class ECMooncakeWorkerMetadata(ECConnectorWorkerMetadata):
     reclaimed: set[str] = field(default_factory=set)
     pending_saves: bool = False
     failed_saves: set[str] = field(default_factory=set)
+    store_read_results: dict[str, bool] = field(default_factory=dict)
+    store_copy_done: set[str] = field(default_factory=set)
 
     def aggregate(self, other: ECConnectorWorkerMetadata) -> ECMooncakeWorkerMetadata:
         assert isinstance(other, ECMooncakeWorkerMetadata)
@@ -76,4 +84,10 @@ class ECMooncakeWorkerMetadata(ECConnectorWorkerMetadata):
             reclaimed=self.reclaimed | other.reclaimed,
             pending_saves=self.pending_saves or other.pending_saves,
             failed_saves=self.failed_saves | other.failed_saves,
+            store_read_results={
+                token: hit and other.store_read_results[token]
+                for token, hit in self.store_read_results.items()
+                if token in other.store_read_results
+            },
+            store_copy_done=self.store_copy_done & other.store_copy_done,
         )

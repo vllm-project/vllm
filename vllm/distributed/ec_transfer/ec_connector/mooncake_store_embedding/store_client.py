@@ -12,7 +12,8 @@ import ctypes
 import struct
 import threading
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any
 
@@ -23,6 +24,7 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data imp
 )
 from vllm.distributed.mooncake_store import MooncakeStoreConfig, setup_mooncake_store
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_ip
 
 logger = init_logger(__name__)
@@ -36,6 +38,7 @@ _UNSAFE_CLIENTS: list[Any] = []
 # Values from Mooncake v0.3.12 / v0.3.12.post1 types.h (ErrorCode).
 # Python exposes integer returns, not this enum.
 class _MooncakeErrorCode(IntEnum):
+    BUFFER_OVERFLOW = -10
     NO_AVAILABLE_HANDLE = -200
     INVALID_PARAMS = -600
     INVALID_REPLICA = -702
@@ -63,7 +66,16 @@ _SAFE_IO_REJECTIONS = frozenset(
 )
 # Batch GET validates capacity/replicas before I/O and checks leases afterwards.
 # PUT rejects tenant quotas before allocating replicas or submitting transfers.
-_SAFE_GET_REJECTIONS = _SAFE_IO_REJECTIONS | {
+# An SSD owner RPC can time out after native work was submitted. Treat RPC
+# failures conservatively for all reads, independently of local offload setup.
+_SAFE_GET_REJECTIONS = (
+    _SAFE_IO_REJECTIONS
+    - {
+        _MooncakeErrorCode.RPC_FAIL,
+        _MooncakeErrorCode.RPC_TIMEOUT,
+    }
+) | {
+    _MooncakeErrorCode.BUFFER_OVERFLOW,
     _MooncakeErrorCode.INVALID_PARAMS,
     _MooncakeErrorCode.INVALID_REPLICA,
     _MooncakeErrorCode.LEASE_EXPIRED,
@@ -74,6 +86,8 @@ _SAFE_PUT_REJECTIONS = _SAFE_IO_REJECTIONS | {_MooncakeErrorCode.TENANT_QUOTA_EX
 _MOONCAKE_TENSOR_OBJECT_MAGIC = 0x4D4F4F4E
 # Magic, dtype, token count, hidden dimension. Format versioning is in the key.
 _MOONCAKE_TENSOR_HEADER = struct.Struct("<IIQQ")
+
+
 _MOONCAKE_DTYPE_TO_TORCH_DTYPE = {
     0: "torch.float32",
     11: "torch.float16",
@@ -86,6 +100,8 @@ _TORCH_DTYPE_TO_MOONCAKE_DTYPE = {
 
 def create_mooncake_embedding_store_client(
     read_buffer_bytes: int = 128 * 1024**2,
+    *,
+    preferred_segment: str | None = None,
 ) -> MooncakeEmbeddingStoreClient:
     try:
         from mooncake.store import (  # type: ignore
@@ -101,27 +117,56 @@ def create_mooncake_embedding_store_client(
     from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import rdma_utils
 
     config = MooncakeStoreConfig.load_from_config()
-    if config.enable_offload:
-        raise ValueError(
-            "cross_encoder_cache supports a RAM Store; disable enable_offload"
-        )
-    store = MooncakeDistributedStore()
+    segment = rdma_utils.get_configured_preferred_segment(
+        {"preferred_segment": preferred_segment}
+    )
+    replicate_config = ReplicateConfig()
+    replicate_config.data_type = ObjectDataType.TENSOR
+    if segment is not None:
+        replicate_config.preferred_segment = segment
+    client = MooncakeEmbeddingStoreClient(
+        store=MooncakeDistributedStore(),
+        replicate_config=replicate_config,
+        read_buffer_bytes=read_buffer_bytes,
+    )
+    store = client.store
     local_ip = get_ip()
     local_hostname = rdma_utils.get_requester_local_hostname(local_ip)
     setup_mooncake_store(store, config, local_hostname)
 
     logger.info(
         "Initialized embedding Mooncake store mode=%s global_segment_size=%d "
-        "local_buffer_size=%d",
+        "local_buffer_size=%d enable_offload=%s "
+        "preferred_segment=%s",
         config.mode,
         config.global_segment_size,
         config.local_buffer_size,
+        config.enable_offload,
+        segment,
     )
-    replicate_config = ReplicateConfig()
-    replicate_config.data_type = ObjectDataType.TENSOR
-    return MooncakeEmbeddingStoreClient(
-        store, replicate_config=replicate_config, read_buffer_bytes=read_buffer_bytes
+    return client
+
+
+def create_mooncake_embedding_lookup_client() -> MooncakeEmbeddingStoreClient:
+    """Create a CPU-only query client without storage or transfer buffers."""
+    from mooncake.store import MooncakeDistributedStore  # type: ignore
+
+    config = MooncakeStoreConfig.load_from_config()
+    store = MooncakeDistributedStore()
+    ret = store.setup(
+        get_ip(),
+        config.metadata_server,
+        0,
+        0,
+        "tcp",
+        "",
+        config.master_server_address,
+        tenant_id=config.tenant_id,
     )
+    if ret != 0:
+        store.close()
+        raise EmbeddingStoreOperationError("Initialize Mooncake lookup client failed")
+    return MooncakeEmbeddingStoreClient(store, read_buffer_bytes=0)
 
 
 class EmbeddingStoreError(RuntimeError):
@@ -130,6 +175,15 @@ class EmbeddingStoreError(RuntimeError):
 
 class EmbeddingStoreOperationError(EmbeddingStoreError):
     """A rejected or completed operation that permits normal Encoder fallback."""
+
+
+@dataclass
+class EmbeddingStoreCopy:
+    """Retain a target and its copy stream until the CPU source is reusable."""
+
+    tensor: torch.Tensor
+    ready: torch.Event | None = None
+    stream: torch.Stream | None = None
 
 
 def _batch_get_completed_safely(results: Any, capacities: list[int]) -> bool:
@@ -289,9 +343,8 @@ class MooncakeEmbeddingStoreClient:
             loaded.update(self._load_chunk(chunk, device))
         return loaded
 
-    def _load_chunk(
-        self, expected: dict[str, TensorSpec], device: torch.device
-    ) -> dict[str, torch.Tensor]:
+    def prepare_read_buffer(self, device: torch.device) -> torch.Tensor:
+        """Allocate/register the receive slab before starting background readers."""
         self._check_healthy()
         if self._read_buffer is None:
             buffer = torch.empty(
@@ -306,7 +359,91 @@ class MooncakeEmbeddingStoreClient:
                     f"Failed to register embedding read buffer: {ret}"
                 )
             self._read_buffer = buffer
-        buffer = self._read_buffer
+        return self._read_buffer
+
+    def read_tensor_into_buffer(self, key: str, spec: TensorSpec, offset: int) -> bool:
+        """Read and validate an owned CPU range without allocating a GPU target."""
+        size = _MOONCAKE_TENSOR_HEADER.size + spec.nbytes
+        if (
+            self._read_buffer is None
+            or not 0 <= offset <= self._read_buffer_bytes - size
+        ):
+            raise ValueError("Store receive range is outside the registered slab")
+        return bool(
+            self._read_chunk({key: spec}, self._read_buffer[offset : offset + size])
+        )
+
+    def copy_tensor_from_buffer(
+        self,
+        key: str,
+        spec: TensorSpec,
+        offset: int,
+        device: torch.device,
+    ) -> EmbeddingStoreCopy:
+        """Submit H2D; the caller publishes the tensor after event completion."""
+        self._check_healthy()
+        assert self._read_buffer is not None
+        compute = (
+            torch.accelerator.current_stream(device) if device.type == "cuda" else None
+        )
+        stream = torch.Stream(device=device) if compute is not None else None
+        # Allocate on the writing stream: a recycled allocation may still have
+        # older work queued on its allocation stream.
+        with current_platform.stream(stream) if stream is not None else nullcontext():
+            tensor = torch.empty(
+                spec.shape,
+                dtype=getattr(torch, spec.dtype.removeprefix("torch.")),
+                device=device,
+            )
+        copy = EmbeddingStoreCopy(tensor, stream=stream)
+        source = self._read_buffer[
+            offset + _MOONCAKE_TENSOR_HEADER.size : offset
+            + _MOONCAKE_TENSOR_HEADER.size
+            + spec.nbytes
+        ]
+        if device.type != "cuda":
+            tensor.view(torch.uint8).view(-1).copy_(source)
+            return copy
+        assert stream is not None and compute is not None
+        copy.ready = torch.Event()
+        try:
+            with current_platform.stream(stream):
+                tensor.record_stream(compute)
+                tensor.view(torch.uint8).view(-1).copy_(source, non_blocking=True)
+                copy.ready.record(stream)
+        except BaseException as error:
+            self._poison([self._read_buffer, copy])
+            raise EmbeddingStoreError(
+                "Embedding copy completion is unconfirmed; retaining buffers"
+            ) from error
+        return copy
+
+    def copy_completed(self, copy: EmbeddingStoreCopy, *, wait: bool = False) -> bool:
+        """Confirm completion before releasing the receive range or shutting down."""
+        self._check_healthy()
+        try:
+            if copy.ready is None:
+                return True
+            if wait:
+                copy.ready.synchronize()
+                return True
+            return copy.ready.query()
+        except BaseException as error:
+            self._poison([self._read_buffer, copy])
+            raise EmbeddingStoreError(
+                "Embedding copy completion is unconfirmed; retaining buffers"
+            ) from error
+
+    def _load_chunk(
+        self, expected: dict[str, TensorSpec], device: torch.device
+    ) -> dict[str, torch.Tensor]:
+        buffer = self.prepare_read_buffer(device)
+        return self._copy_chunk(self._read_chunk(expected, buffer), buffer, device)
+
+    def _read_chunk(
+        self, expected: dict[str, TensorSpec], buffer: torch.Tensor
+    ) -> list[tuple[str, TensorSpec, int]]:
+        self._check_healthy()
         base = buffer.data_ptr()
         sizes = [
             _MOONCAKE_TENSOR_HEADER.size + spec.nbytes for spec in expected.values()
@@ -350,6 +487,14 @@ class MooncakeEmbeddingStoreClient:
                 logger.warning("Store GET skipped for %s: %s", key, error)
                 continue
             valid.append((key, spec, offset + _MOONCAKE_TENSOR_HEADER.size))
+        return valid
+
+    def _copy_chunk(
+        self,
+        valid: list[tuple[str, TensorSpec, int]],
+        buffer: torch.Tensor,
+        device: torch.device,
+    ) -> dict[str, torch.Tensor]:
         if not valid:
             return {}
         # Allocate every destination before submitting any asynchronous copy.

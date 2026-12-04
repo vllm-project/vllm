@@ -1798,12 +1798,6 @@ class MooncakeStoreWorker:
             store_config.tenant_id,
         )
         if store_config.mode == "embedded":
-            if store_config.enable_offload and preferred_segment is None:
-                logger.warning(
-                    "enable_offload is set in embedded mode without "
-                    "preferred_segment; SSD tier will only see puts that "
-                    "happen to land on the owner segment."
-                )
             if preferred_segment is not None:
                 logger.warning(
                     "preferred_segment=%s with mode=embedded: rank-"

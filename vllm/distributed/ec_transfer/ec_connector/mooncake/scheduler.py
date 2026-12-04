@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 import time
 from collections import OrderedDict
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
@@ -47,6 +48,12 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.transfer import (
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
     TensorSpec,
+    build_embedding_namespace,
+    make_embedding_key,
+)
+from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import (
+    EncoderCacheAllocator,
+    StoreLoadScheduler,
 )
 from vllm.distributed.ec_transfer.ec_connector.utils import (
     PlaceholderMetadataResolver,
@@ -55,6 +62,13 @@ from vllm.distributed.ec_transfer.ec_connector.utils import (
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import ECConnectorOutput
+
+from ..mooncake_store_embedding.loading import StoreLookupPrefetcher
+from ..mooncake_store_embedding.store_client import (
+    EmbeddingStoreOperationError,
+    MooncakeEmbeddingStoreClient,
+    create_mooncake_embedding_lookup_client,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -81,6 +95,19 @@ class ECMooncakeScheduler:
 
         self._store_candidates: list[tuple[str, str, TensorSpec]] = []
         self._cross_encoder_cache = config.cross_encoder_cache
+        self._store_loading: StoreLoadScheduler | None = None
+        self._encoder_cache_allocator: Callable[..., Any] | None = None
+        self._encoder_cache_query: Callable[[Any, int], int | None] = (
+            lambda request, index: None
+        )
+        if config.cross_encoder_cache and config.is_producer:
+            self._store_loading = StoreLoadScheduler(
+                config.store_read_buffer_bytes,
+                config.store_max_pending_items,
+            )
+        self._lookup_prefetch = config.store_lookup_prefetch and config.is_producer
+        self._lookup_sequence = 0
+        self._lookup_requests: dict[str, str] = {}
         self._is_producer = config.is_producer
         self._is_consumer = config.is_consumer
         self._control_addr = config.control_addr
@@ -88,6 +115,16 @@ class ECMooncakeScheduler:
         self._vllm_config = vllm_config
         self._model_config = vllm_config.model_config
         self._control_client = ControlClient(config.control_timeout_ms)
+        self._lookup_prefetcher: StoreLookupPrefetcher | None = None
+        self._lookup_client: MooncakeEmbeddingStoreClient | None = None
+        if self._lookup_prefetch:
+            self._lookup_namespace = build_embedding_namespace(vllm_config)
+            self._lookup_client = create_mooncake_embedding_lookup_client()
+            self._lookup_prefetcher = StoreLookupPrefetcher(
+                self._lookup_store,
+                max_items=config.store_max_pending_items,
+                ttl_s=config.store_lookup_prefetch_ttl_s,
+            )
         self._control_executor = ThreadPoolExecutor(
             max_workers=_CONTROL_WORKERS,
             thread_name_prefix="ec-mooncake-control",
@@ -364,6 +401,32 @@ class ECMooncakeScheduler:
                 return str(item["transfer_id"])
         return None
 
+    def _lookup_store(self, expected: Mapping[str, TensorSpec]) -> dict[str, bool]:
+        try:
+            assert self._lookup_client is not None
+            keys = list(expected)
+            hits = self._lookup_client.batch_exists(
+                [make_embedding_key(self._lookup_namespace, key) for key in keys]
+            )
+            return dict(zip(keys, hits, strict=True))
+        except Exception as error:
+            raise EmbeddingStoreOperationError("Store lookup failed") from error
+
+    def on_new_request(self, request: Any) -> None:
+        if not self._lookup_prefetch or request.request_id in self._lookup_requests:
+            return
+        expected = {
+            feature.identifier: self._encoder_output_spec(request, index)
+            for index, feature in enumerate(request.mm_features or [])
+            if feature.modality == "image"
+        }
+        if expected:
+            tag = f"{self._lookup_sequence}:{request.request_id}"
+            self._lookup_sequence += 1
+            self._lookup_requests[request.request_id] = tag
+            assert self._lookup_prefetcher is not None
+            self._lookup_prefetcher.submit(tag, expected)
+
     def ensure_cache_available(self, request: Any, num_computed_tokens: int) -> bool:
         if self._is_producer:
             for index, feature in enumerate(request.mm_features):
@@ -372,6 +435,37 @@ class ECMooncakeScheduler:
                     > num_computed_tokens
                 ):
                     self._prepare_push_spec(request, index)
+        if self._store_loading is not None:
+            expected = {
+                feature.identifier: self._encoder_output_spec(request, index)
+                for index, feature in enumerate(request.mm_features)
+                if feature.modality == "image"
+                and feature.mm_position.offset + feature.mm_position.length
+                > num_computed_tokens
+                and (
+                    self._store_loading.pending(feature.identifier)
+                    or self._encoder_cache_query(request, index)
+                    != request.get_num_encoder_embeds(index)
+                )
+            }
+            indices = {
+                feature.identifier: index
+                for index, feature in enumerate(request.mm_features)
+            }
+
+            def reserve(
+                identifiers: set[str],
+            ) -> dict[str, Callable[[bool], None]] | None:
+                if self._encoder_cache_allocator is None:
+                    return None
+                return self._encoder_cache_allocator(
+                    request,
+                    [indices[key] for key in identifiers],
+                    num_computed_tokens,
+                )
+
+            if not self._store_loading.ensure(request.request_id, expected, reserve):
+                return False
         if not self._is_consumer:
             return True
 
@@ -414,6 +508,12 @@ class ECMooncakeScheduler:
                 self._note_awaiting_push(mm_hash, waiting_id, request.request_id, now)
                 all_ready = False
         return all_ready
+
+    def bind_encoder_cache_query(self, query: Callable[[Any, int], int | None]) -> None:
+        self._encoder_cache_query = query
+
+    def bind_encoder_cache_allocator(self, manager: Any, compute_budget: int) -> None:
+        self._encoder_cache_allocator = EncoderCacheAllocator(manager, compute_budget)
 
     def _prepare_push_spec(self, request: Any, index: int) -> None:
         params = getattr(request, "ec_transfer_params", None) or {}
@@ -493,11 +593,36 @@ class ECMooncakeScheduler:
             freed=scheduler_output.free_encoder_mm_hashes
         )
         preempted = scheduler_output.preempted_req_ids or set()
+        lookup_consumers: dict[str, set[str]] = {}
+        for request_id, identifier, _ in self._store_candidates:
+            if request_id not in preempted:
+                tag = self._lookup_requests.get(request_id)
+                if tag is not None:
+                    lookup_consumers.setdefault(tag, set()).add(identifier)
         meta.store_candidates = {
             identifier: output
             for request_id, identifier, output in self._store_candidates
             if request_id not in preempted
         }
+        if self._store_loading is not None:
+            (meta.store_loads, meta.store_load_releases) = (
+                self._store_loading.metadata()
+            )
+            for spec in meta.store_loads.values():
+                tag = self._lookup_requests.get(spec.request_id)
+                if tag is not None:
+                    lookup_consumers.setdefault(tag, set()).add(spec.identifier)
+        if self._lookup_prefetcher is not None:
+            outputs = dict(meta.store_candidates)
+            outputs.update(
+                (spec.identifier, spec.output) for spec in meta.store_loads.values()
+            )
+            for tag, identifiers in lookup_consumers.items():
+                hints = self._lookup_prefetcher.take(
+                    tag, {key: outputs[key] for key in identifiers}, wait=False
+                )
+                if hints is not None:
+                    meta.store_lookup_hints.update(hints)
         self._store_candidates.clear()
         for push_spec in self._pushes_to_prepare.values():
             meta.pushes.append(push_spec)
@@ -513,6 +638,12 @@ class ECMooncakeScheduler:
         meta = connector_output.ec_connector_worker_meta
         if not isinstance(meta, ECMooncakeWorkerMetadata):
             return
+        if self._store_loading is not None:
+            self._local_cache.update(
+                self._store_loading.complete(
+                    meta.store_read_results, meta.store_copy_done
+                )
+            )
         for mm_hash in meta.loaded:
             self._transfers.complete_load(mm_hash)
         for mm_hash in meta.failed_loads:
@@ -523,9 +654,16 @@ class ECMooncakeScheduler:
         self._failed_saves.update(meta.failed_saves)
 
     def has_pending_push_work(self) -> bool:
-        return self._scheduler_pending_work
+        return self._scheduler_pending_work or (
+            self._store_loading is not None and self._store_loading.has_pending()
+        )
 
     def request_finished(self, request: Any) -> tuple[bool, dict[str, Any] | None]:
+        if self._store_loading is not None:
+            self._store_loading.request_finished(request.request_id)
+        tag = self._lookup_requests.pop(request.request_id, None)
+        if tag is not None and self._lookup_prefetcher is not None:
+            self._lookup_prefetcher.cancel(tag)
         if self._is_consumer and getattr(request, "ec_transfer_params", None):
             for index in range(len(request.mm_features)):
                 transfer_id = self._request_transfer_id(request, index)
@@ -566,9 +704,15 @@ class ECMooncakeScheduler:
         records are expired so a later request cannot treat a consumed
         `transfer_id` as a cache hit. Unconsumed AVAILABLE
         reservations remain Load-able. This does not make in-flight
-        reset concurrency-safe.
+        reset concurrency-safe. Store loading requires the caller to pause
+        dispatch and drain worker I/O before resetting scheduling state.
         """
         self._local_cache.clear()
+        if self._lookup_prefetcher is not None:
+            self._lookup_prefetcher.reset()
+        if self._store_loading is not None:
+            self._store_loading.reset()
+        self._lookup_requests.clear()
         self._transfers.invalidate_local(time.monotonic())
         self._scheduler_pending_work = False
         self._pushes_to_prepare.clear()
@@ -578,6 +722,11 @@ class ECMooncakeScheduler:
         self._event_ready_shards.clear()
 
     def close(self) -> None:
+        if self._lookup_prefetcher is not None:
+            self._lookup_prefetcher.shutdown()
+        if self._lookup_client is not None:
+            self._lookup_client.close()
+            self._lookup_client = None
         self._control_executor.shutdown(wait=True, cancel_futures=True)
         self._control_client.close()
         self._event_inbox.close()

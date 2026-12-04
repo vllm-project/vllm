@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from vllm.distributed.ec_transfer.ec_connector.base import (
@@ -88,6 +89,10 @@ class ECMooncakeConnector(ECConnectorBase):
         assert self._scheduler is not None
         return self._scheduler.has_cache_item(identifier)
 
+    def on_new_request(self, request: Request) -> None:
+        assert self._scheduler is not None
+        self._scheduler.on_new_request(request)
+
     def ensure_cache_available(
         self, request: Request, num_computed_tokens: int
     ) -> bool:
@@ -97,6 +102,16 @@ class ECMooncakeConnector(ECConnectorBase):
     def update_state_after_alloc(self, request: Request, index: int) -> None:
         assert self._scheduler is not None
         self._scheduler.update_state_after_alloc(request, index)
+
+    def bind_encoder_cache_query(
+        self, query: Callable[[Request, int], int | None]
+    ) -> None:
+        assert self._scheduler is not None
+        self._scheduler.bind_encoder_cache_query(query)
+
+    def bind_encoder_cache_allocator(self, manager: Any, compute_budget: int) -> None:
+        assert self._scheduler is not None
+        self._scheduler.bind_encoder_cache_allocator(manager, compute_budget)
 
     def update_state_after_free(self, request: Request, index: int) -> None:
         assert self._scheduler is not None
