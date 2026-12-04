@@ -22,6 +22,7 @@ from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
     ROCMAiterMLASparseBackend,
 )
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+from vllm.v1.worker.ubatching import dbo_ubatch_rows
 
 
 class DeepseekV32ROCmIndexerCache(DeepseekV32IndexerCache):
@@ -253,7 +254,7 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
             indexer_k_norm_bias,
             indexer_k_norm_eps,
             indexer_k_rope_cos_sin_cache,
-            self.topk_indices_buffer,
+            dbo_ubatch_rows(self.topk_indices_buffer),
             slot_mapping=mla_slot,
             indexer_k_cache=indexer_k_cache,
             indexer_cache_shuffled=indexer_cache_shuffled,

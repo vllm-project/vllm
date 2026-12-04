@@ -44,6 +44,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SparseCacheRole,
 )
+from vllm.v1.worker.ubatching import dbo_ubatch_rows
 
 
 class MistralIndexerCache(nn.Module, AttentionLayerBase):
@@ -265,7 +266,11 @@ class MistralIndexer(nn.Module):
                 softmax_scale,
                 head_scale,
                 is_neox=False,
-                topk_indices=self.topk_indices_buffer if self.fuse_k_cache else None,
+                topk_indices=(
+                    dbo_ubatch_rows(self.topk_indices_buffer)
+                    if self.fuse_k_cache
+                    else None
+                ),
             )
             return self.indexer_op(hidden_states, q_fp8, k, weights)
 

@@ -898,8 +898,6 @@ class SharedTopkIndicesBuffer:
 
     _indexer: object | None = None
     _topk_indices_buffer: torch.Tensor | None = None
-    # Under DBO, resolve to the calling microbatch's rows of the buffer.
-    _ubatch_topk_rows: bool = False
 
     def init_topk_indices_buffer(
         self,
@@ -916,9 +914,8 @@ class SharedTopkIndicesBuffer:
             if self._indexer is not None
             else self._topk_indices_buffer
         )
-        if buffer is not None and self._ubatch_topk_rows:
-            return dbo_ubatch_rows(buffer)
-        return buffer
+        # Under DBO, each microbatch reads and writes its own rows.
+        return None if buffer is None else dbo_ubatch_rows(buffer)
 
     @topk_indices_buffer.setter
     def topk_indices_buffer(self, buffer: torch.Tensor | None) -> None:
@@ -984,7 +981,6 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         if index_group_builder is None and self.topk_indices_buffer is not None:
             index_group_builder = SparseMLAIndexGroupBuilder(self.topk_indices_buffer)
         if index_group_builder is not None:
-            self._ubatch_topk_rows = index_group_builder.ubatch_rows
             vllm_config = get_current_vllm_config()
             self.index_group, self.index_group_index = (
                 index_group_builder.register_layer(

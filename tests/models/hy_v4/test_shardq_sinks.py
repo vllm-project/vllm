@@ -86,7 +86,7 @@ def _rocm_sink_check(layer, rank, world, device):
         paged_kv_indptr=torch.tensor([0, *live_counts]).cumsum(0).int(),
         paged_kv_indices=torch.zeros(num_tokens * topk.shape[1], dtype=torch.int32),
         attn_out_dtype=torch.bfloat16,
-        remapped_buf=None,
+        remapped_buf=-1,
         remapped_epoch=-1,
     )
     full_q = torch.randn(num_tokens, num_heads, 576, device=device, generator=gen)

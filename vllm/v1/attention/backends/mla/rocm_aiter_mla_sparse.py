@@ -634,8 +634,9 @@ class ROCMAiterMLASparseMetadata(SparseMLACommonMetadata):
     # Per-token page ids, cached on first use by the DCP score-only path.
     _dcp_token_pages: torch.Tensor | None = None
 
-    # Source buffer and index_epoch of paged_kv_indices; -1 before any remap.
-    remapped_buf: object = None
+    # Source buffer address and index_epoch of paged_kv_indices; -1 before any
+    # remap. An address, as each microbatch reads a fresh view of its rows.
+    remapped_buf: int = -1
     remapped_epoch: int = -1
 
     # Persistent MLA metadata (only populated when persistent mode is enabled,
@@ -1605,13 +1606,13 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
 
         # Indexer layers may rewrite their buffer, so always remap. Non-indexer
         # layers have their own KV cache group: remap once per indexer write.
+        assert self.topk_indices_buffer is not None
         if (
             self.owns_indexer
             or attn_metadata.remapped_epoch != self.index_epoch
-            or attn_metadata.remapped_buf is not self.topk_indices_buffer
+            or attn_metadata.remapped_buf != self.topk_indices_buffer.data_ptr()
         ):
             # Get topk indices
-            assert self.topk_indices_buffer is not None
             topk_start = attn_metadata.topk_start
             topk_indices = fit_kpool_indices_to_aiter(
                 self.topk_indices_buffer[topk_start : topk_start + num_actual_toks],
@@ -1628,7 +1629,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 BLOCK_STRIDE_ROWS=block_stride_rows,
                 NUM_TOPK_TOKENS=attn_metadata.topk_tokens,
             )
-            attn_metadata.remapped_buf = self.topk_indices_buffer
+            attn_metadata.remapped_buf = self.topk_indices_buffer.data_ptr()
             attn_metadata.remapped_epoch = self.index_epoch
 
         if fp8_ds_mla_cache:

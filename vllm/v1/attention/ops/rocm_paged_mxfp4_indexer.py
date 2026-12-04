@@ -41,6 +41,7 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     exchange_shardq_topk,
     reserve_shardq_exchange,
 )
+from vllm.v1.worker.ubatching import dbo_ubatch_rows
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -877,6 +878,9 @@ def rocm_mxfp4_sparse_attn_indexer(
     fp32 `weights` with the softmax and head scales folded in, and
     `kv_cache` pages in `rocm_paged_mxfp4_cache_layout` order for H heads.
     """
+    topk_indices_buffer = dbo_ubatch_rows(topk_indices_buffer)
+    if candidate_blocks is not None:
+        candidate_blocks = dbo_ubatch_rows(candidate_blocks)
     if not isinstance(get_forward_context().attn_metadata, dict):
         reserve_rocm_mxfp4_indexer_workspace(
             hidden_states,
@@ -933,6 +937,8 @@ def rocm_mxfp4_sparse_mqa_indexer(
 ) -> torch.Tensor:
     """Candidate consumer: score only the source's pool where the builder's
     length gate says it pays, else the dense walk masked to the pool."""
+    topk_indices_buffer = dbo_ubatch_rows(topk_indices_buffer)
+    candidate_blocks = dbo_ubatch_rows(candidate_blocks)
     if not isinstance(get_forward_context().attn_metadata, dict):
         reserve_rocm_mxfp4_indexer_workspace(
             hidden_states,

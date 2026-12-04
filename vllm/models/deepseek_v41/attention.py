@@ -59,6 +59,9 @@ from vllm.config.cache import CacheDType
 from vllm.distributed import get_pcp_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention.sparse_mla_attention import (
+    SharedTopkIndicesBuffer,
+)
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -95,6 +98,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     get_kv_quant_mode,
 )
+from vllm.v1.worker.ubatching import dbo_ubatch_rows
 
 logger = init_logger(__name__)
 
@@ -268,7 +272,7 @@ def _resolve_dsv4_kv_cache_dtype(
     return kv_cache_dtype, torch.bfloat16
 
 
-class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
+class DeepseekV4Attention(nn.Module, AttentionLayerBase, SharedTopkIndicesBuffer, ABC):
     """DeepseekV4 MLA attention layer.
 
     The platform-specific sparse-MLA forward (`forward_mqa` /
@@ -1697,7 +1701,7 @@ class DeepseekV4Indexer(nn.Module):
                 )
                 if num_tokens > 0:
                     fill_short_context_topk_indices[(num_tokens,)](
-                        self.topk_indices_buffer,
+                        dbo_ubatch_rows(self.topk_indices_buffer),
                         positions,
                         TOP_K=self.topk_tokens,
                         COMPRESS_RATIO=self.compress_ratio,

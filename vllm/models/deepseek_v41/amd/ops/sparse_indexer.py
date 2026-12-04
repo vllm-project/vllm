@@ -29,6 +29,7 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     rocm_aiter_sparse_attn_indexer,
     rocm_fp8_paged_mqa_logits,
 )
+from vllm.v1.worker.ubatching import dbo_ubatch_rows
 
 
 class Gfx942SparseAttnIndexer(SparseAttnIndexer):
@@ -168,6 +169,10 @@ def _decode_step(
     decode rows whose K cache the model already wrote, with the gfx942
     launches of topk.py in front of vLLM's ops."""
     from vllm._aiter_ops import rocm_aiter_ops
+
+    topk_indices_buffer = dbo_ubatch_rows(topk_indices_buffer)
+    if candidate_blocks is not None:
+        candidate_blocks = dbo_ubatch_rows(candidate_blocks)
 
     decode = meta.decode
     assert decode is not None

@@ -199,7 +199,6 @@ class DeepseekV32Model(torch.nn.Module):
         index_group_builder = SparseMLAIndexGroupBuilder(
             self.topk_indices_buffer,
             get_sparse_mla_index_group_max_rows(vllm_config),
-            ubatch_rows=True,
         )
 
         if get_pp_group().is_first_rank:

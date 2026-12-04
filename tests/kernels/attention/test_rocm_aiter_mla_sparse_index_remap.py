@@ -369,7 +369,7 @@ def _make_metadata():
         block_size=1,
         topk_tokens=TOPK_TOKENS,
         topk_start=0,
-        remapped_buf=None,
+        remapped_buf=-1,
         remapped_epoch=-1,
     )
 
@@ -507,7 +507,7 @@ def test_forward_mqa_remaps_once_per_metadata(monkeypatch):
     assert out is attn_out
     assert lse is None
     assert len(remap_calls) == 1
-    assert metadata.remapped_buf is buffer
+    assert metadata.remapped_buf == buffer.data_ptr()
 
     _run_forward(second, metadata)
     assert len(remap_calls) == 1
@@ -530,13 +530,13 @@ def test_forward_mqa_remaps_for_each_metadata(monkeypatch):
     indexer_metadata = _make_metadata()
     _run_forward(indexer_layer, indexer_metadata)
     assert len(remap_calls) == 1
-    assert indexer_metadata.remapped_buf is buffer
+    assert indexer_metadata.remapped_buf == buffer.data_ptr()
 
     # A distinct metadata instance carries its own, still-unwritten indices.
     skip_metadata = _make_metadata()
     _run_forward(skip_layer, skip_metadata)
     assert len(remap_calls) == 2
-    assert skip_metadata.remapped_buf is buffer
+    assert skip_metadata.remapped_buf == buffer.data_ptr()
 
 
 def test_forward_mqa_remaps_after_a_later_indexer_write(monkeypatch):
@@ -602,11 +602,11 @@ def test_forward_mqa_remaps_when_buffer_differs(monkeypatch):
     remap_calls: list[tuple] = []
     _patch_forward_deps(monkeypatch, layer, remap_calls)
     metadata = _make_metadata()
-    metadata.remapped_buf = remapped_buffer
+    metadata.remapped_buf = remapped_buffer.data_ptr()
 
     _run_forward(layer, metadata)
     assert len(remap_calls) == 1
-    assert metadata.remapped_buf is other_buffer
+    assert metadata.remapped_buf == other_buffer.data_ptr()
 
 
 def test_forward_mqa_indexer_layer_always_remaps(monkeypatch):
@@ -618,7 +618,7 @@ def test_forward_mqa_indexer_layer_always_remaps(monkeypatch):
     remap_calls: list[tuple] = []
     _patch_forward_deps(monkeypatch, impl, remap_calls)
     metadata = _make_metadata()
-    metadata.remapped_buf = buffer
+    metadata.remapped_buf = buffer.data_ptr()
     metadata.remapped_epoch = impl.index_epoch
 
     _run_forward(impl, metadata)
