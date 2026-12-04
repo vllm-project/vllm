@@ -301,6 +301,7 @@ def _rel_attention_kernel(
             split,
             num_splits,
         )
+        fast_iters = 0
         if WINDOW == 0:
             # Interior blocks (dist >= E) need neither causal mask nor bias.
             n_safe_hi = tl.maximum(tl.minimum(pos_lo + 1, seqlen_k), 0) // BLOCK_N
@@ -328,41 +329,23 @@ def _rel_attention_kernel(
                 SINGLE_PAGE,
                 False,
             )
-            m_i, l_i, acc = _sm8x_kv_loop(
-                *ctx,
-                rel_row,
-                pos,
-                fast_iters,
-                num_iters,
-                m_i,
-                l_i,
-                acc,
-                D,
-                E,
-                PAGE,
-                WINDOW,
-                BLOCK_N,
-                SINGLE_PAGE,
-                True,
-            )
-        else:
-            m_i, l_i, acc = _sm8x_kv_loop(
-                *ctx,
-                rel_row,
-                pos,
-                0,
-                num_iters,
-                m_i,
-                l_i,
-                acc,
-                D,
-                E,
-                PAGE,
-                WINDOW,
-                BLOCK_N,
-                SINGLE_PAGE,
-                True,
-            )
+        m_i, l_i, acc = _sm8x_kv_loop(
+            *ctx,
+            rel_row,
+            pos,
+            fast_iters,
+            num_iters,
+            m_i,
+            l_i,
+            acc,
+            D,
+            E,
+            PAGE,
+            WINDOW,
+            BLOCK_N,
+            SINGLE_PAGE,
+            True,
+        )
     else:
         for i in range(num_iters):
             n = n_lo + split + i * num_splits
