@@ -159,6 +159,52 @@ Also worth keeping: **the engine needs a real-generation gate, not `health=200`*
 — at 00:06Z the nightly answered `/health` 200 in 4.7 ms and the host watchdog
 posted its `RESTAURE` while the model was emitting garbage.
 
+## Upstream check on the degeneration (2026-12-04 00:3xZ)
+
+The REST bucket was back (core 2 572/5 000), so the upstream search for a duplicate
+ran before any report. The closest match is **vllm#71026** — *"Qwen3.8-27B (qwen3_5,
+hybrid GDN) greedy decode emits constant repeated garbage on sm120; MTP acceptance
+stays at 0 %"* — same architecture family, same first token (`duct`), same
+prefill-correct / decode-corrupt signature. **Read in full (body + 4 comments); it was
+closed on 2026-12-02 as "a corrupted local checkpoint shard, not a vLLM bug"** (one of
+18 shards differed from ModelScope; `mlp.down_proj.weight` of layer 21 carried NaN/Inf;
+the same garbage reproduced with plain `transformers.generate()`).
+
+Our case is **distinct**: the same files on disk serve correctly on v0.34.0 (`391` on
+the six paths, coherent answers), so a corrupt checkpoint is excluded — the fault
+appears only with the nightly's load path (compressed-tensors 0.17.0 → 0.20.1,
+transformers 5.22.2 → 5.24.1). No other issue matches (searched: `Qwen3.8` × 80 issues,
+degenerate/repeat × nightly, sm120/sm89 × GDN × AWQ).
+
+**No upstream issue is opened yet**: the cause is not established, and a report that
+says "nightly breaks AWQ" without separating it from our flags would be a claim above
+what was measured. The isolation window of "Plan (revised) §2" comes first; the report
+follows it if the minimal-flag window still degenerates.
+
+## Tapis nb_coder — the belt was alive but empty (2026-12-04 00:3xZ)
+
+The conveyor `conveyor-20261203-reprise` had been running all night (scheduler log
+1 943 events, `live/scheduler.jsonl` written every 30 s) and **had produced 5 PRs**
+(`verdict: pr-created`, #29788, #29790, #29795, #29797, #29798, between 01:37Z and
+07:57Z). The 9 failures are `failure_class: run`, `rc=1`, `elapsed_s≈30` — a run-level
+crash in 30 s, not a quality verdict.
+
+It was idle only because **the queue was drained** (14 grains, `pending 0, active 0`),
+and the gate was not the blocker: at 00:30Z the Swift capacity gate read **green**
+(running 2, KV 54.9 %, host commit 72.54 %). The 00:30:14Z `gate-red` was transient
+(right after the rollback's re-prefill rush).
+
+Feeding it: the vivier is `nb_coder_reserve.py` (live, read-only) — `pool_a` = leaves
+that are open, undelivered and unheld. Rebuilt at 00:35Z: **pool_a = 3**
+(#29181, #29058, #29982), pool_b = 32, 30 lots. The first build failed with a
+**transient 403** (secondary limit — `core` still had 2 572); the retry passed.
+
+The 3 leaves were verified with the pinned `nb_coder_leaf_check` and appended to the
+watched queue (`queue-reloaded digest 586d128d3b57 grains 17` at 00:36:49Z). The
+reservation rule (CoursIA c0201) is applied per line: `#29181` is authored by
+`coursia-lane-po-2028[bot]` → `claim_late: true`; `#29058` and `#29982` are ours
+(`jsboige`) → claimed at launch. Backup of the queue kept beside it.
+
 ## Plan (revised)
 
 1. The image bump does not proceed on this nightly. `main` keeps the overlay
