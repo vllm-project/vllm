@@ -410,6 +410,30 @@ readinessProbe:
 
 Set `timeoutSeconds` above the `timeout_s` query parameter (20 s by default); the Kubernetes default of 1 s can be shorter than an idle GPU probe. Don't use `/health_generate` for the liveness probe: it returns 503 while the engine sleeps, so the container would be restarted during a weight sync.
 
+### Recovering a stalled replica
+
+Readiness failures remove the pod from normal Service traffic. A pod whose `/health` still returns 200 can remain running in that state. To inspect one unready replica, set `POD_NAME` to its name in both terminals and run the following commands in the pod's namespace:
+
+```bash
+kubectl port-forward "pod/$POD_NAME" 18000:8000
+```
+
+```bash
+curl -i --max-time 30 'http://127.0.0.1:18000/health_generate?timeout_s=20'
+```
+
+A `503` with `"reason": "probe_timeout"` means an engine rank missed the probe deadline. Repeat the check and look for request progress in the replica's logs or metrics. For example, check whether `vllm:generation_tokens_total` has stopped increasing while the replica has requests in flight. A long prefill can also exceed the probe deadline, so choose an observation window based on how long healthy requests take to start producing tokens. A `sleeping` response can be expected during a weight sync.
+
+If the replica repeatedly times out and generation remains stuck beyond that window, collect its logs and replace the affected pod. For a Deployment-managed replica, Kubernetes creates a replacement and routes Service traffic to it once it passes readiness:
+
+```bash
+kubectl logs "pod/$POD_NAME"
+kubectl delete "pod/$POD_NAME"
+kubectl get pods -l app.kubernetes.io/name=vllm --watch
+```
+
+An external supervisor can use the same rule for automated recovery. Require consecutive `probe_timeout` responses and a sustained lack of generation progress, and restart one affected replica at a time. Keep `/health` as the Kubernetes liveness probe.
+
 ## Serving with gRPC
 
 vLLM can serve models over gRPC instead of HTTP by passing the `--grpc` flag. This requires the optional gRPC dependencies:
