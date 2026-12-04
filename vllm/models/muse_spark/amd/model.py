@@ -264,7 +264,7 @@ class MuseSparkMoE(nn.Module):
 
         pc = vllm_config.parallel_config
         column_shard = (
-            get_cdna_version() >= 4
+            get_cdna_version() == 4
             and self.tp_size > 1
             and not self.is_sequence_parallel
             and pc.data_parallel_size == 1
