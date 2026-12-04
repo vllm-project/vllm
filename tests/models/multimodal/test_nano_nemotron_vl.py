@@ -1184,7 +1184,7 @@ def test_vision_tower_loads_fp8_weights(default_vllm_config, dist_init):
         ),
         torch.bfloat16,
     )
-    tensors = {}
+    tensors: dict[str, torch.Tensor] = {}
     for name, shape in shapes.items():
         tensors |= _fp8_tensors(f"{block}.{name}", shape)
     model.load_weights(list(tensors.items()))
