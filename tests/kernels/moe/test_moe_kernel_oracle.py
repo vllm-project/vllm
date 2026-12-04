@@ -868,6 +868,70 @@ def test_activation_override_is_resolved_by_every_oracle(oracle_class, backend):
             select_unquantized_moe_backend(make_dummy_moe_config())
 
 
+def test_mxfp4_self_quantizing_backend_honours_the_request(monkeypatch):
+    """HUMMING and EMULATION quantize to the requested activation themselves, so
+    a `moe.activation` request is not a fallback for them. They are probed with
+    that request, not with the key their variant would otherwise name."""
+
+    class SelfQuantizingExperts:
+        @staticmethod
+        def is_supported_config(*args, **kwargs):
+            return True, None
+
+        @staticmethod
+        def executed_activation_key(weight_key, activation_key):
+            return activation_key
+
+    monkeypatch.setattr(
+        mxfp4_oracle,
+        "_get_priority_backends_for_gpt_oss",
+        lambda: [Mxfp4MoeBackend.HUMMING],
+    )
+    monkeypatch.setattr(
+        mxfp4_oracle, "backend_to_kernel_cls", lambda backend: [SelfQuantizingExperts]
+    )
+    config = make_dummy_moe_config(hidden_dim=256, intermediate_size=256)
+
+    with layer_target_spec_scope(QuantSpec(activation=kFp8DynamicTokenSym)):
+        backend, experts_cls = mxfp4_oracle.select_mxfp4_moe_backend(
+            config, activation_key=kMxfp4Dynamic
+        )
+
+    assert backend is Mxfp4MoeBackend.HUMMING
+    assert experts_cls is SelfQuantizingExperts
+
+
+def test_deepseek_v4_mxfp4_selection_resolves_the_activation_request(monkeypatch):
+    """The DeepSeek V4 oracle resolves its QAT key against the override, so an
+    MXFP8 variant is selected rather than rejected as an unhonourable request."""
+
+    class Mxfp8Experts:
+        @staticmethod
+        def is_supported_config(*args, **kwargs):
+            return True, None
+
+        @staticmethod
+        def executed_activation_key(weight_key, activation_key):
+            return kFp8Dynamic128Sym
+
+    monkeypatch.setattr(
+        mxfp4_oracle, "backend_to_kernel_cls", lambda backend: [Mxfp8Experts]
+    )
+    monkeypatch.setattr(
+        mxfp4_oracle,
+        "_get_priority_backends",
+        lambda: [Mxfp4MoeBackend.AITER_MXFP4_FP8],
+    )
+    config = make_dummy_moe_config(hidden_dim=256, intermediate_size=256)
+    config.qat_activation_key = kFp8Dynamic128Sym
+
+    with layer_target_spec_scope(QuantSpec(activation=kFp8Dynamic128Sym)):
+        backend, experts_cls = mxfp4_oracle.select_deepseek_v4_mxfp4_moe_backend(config)
+
+    assert backend is Mxfp4MoeBackend.AITER_MXFP4_FP8
+    assert experts_cls is Mxfp8Experts
+
+
 @pytest.mark.parametrize(
     ("strict", "expected"),
     [(False, NvFp4MoeBackend.MARLIN), (True, NvFp4MoeBackend.EMULATION)],

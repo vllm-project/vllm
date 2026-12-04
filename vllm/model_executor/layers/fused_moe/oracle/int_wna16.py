@@ -428,7 +428,6 @@ def select_wna16_moe_backend(
     runner_backend = config.moe_backend
     if runner_backend != "auto":
         requested_backend = map_wna16_backend(runner_backend)
-        activation_key = _backend_activation_key(requested_backend)
         reason = _backend_incompatibility_reason(
             requested_backend,
             config,
@@ -437,22 +436,12 @@ def select_wna16_moe_backend(
             may_have_bias,
             allow_tile_padding,
         )
-        if (
-            reason is None
-            and activation_key is not None
-            and requested_activation_key not in (None, activation_key)
-        ):
-            reason = (
-                f"it runs activation={activation_key}, not the requested "
-                f"activation={requested_activation_key}"
-            )
-        if reason is None:
-            reason = oracle.check_activation_fallback(
-                requested_backend, requested_activation_key
-            )
         if reason is not None:
             raise ValueError(oracle.make_log_unsupported(requested_backend, reason))
-        return oracle.return_or_raise(requested_backend, activation_key=activation_key)
+        return oracle.return_or_raise(
+            requested_backend,
+            activation_key=_backend_activation_key(requested_backend),
+        )
 
     # Select kernels in order of backend, those running the requested
     # activation first.
@@ -476,10 +465,6 @@ def select_wna16_moe_backend(
             backend, activation_key=_backend_activation_key(backend)
         )
         if kernel_cls is None:
-            continue
-        reason = oracle.check_activation_fallback(backend, requested_activation_key)
-        if reason is not None:
-            logger.debug_once(oracle.make_log_unsupported(backend, reason))
             continue
         logger.debug_once(oracle.make_log_backend(backend))
         return backend, kernel_cls

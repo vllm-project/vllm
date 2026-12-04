@@ -381,39 +381,36 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
     def check_activation_fallback(
         self,
         backend: BackendT,
-        activation_key: "QuantKey | None",
-        executed: "QuantKey | None" = _UNSET,
+        requested_activation_key: "QuantKey | None",
+        executed_activation_key: "QuantKey | None",
     ) -> str | None:
-        """Why running `activation_key` on `backend` is not acceptable, or None.
+        """Why running `requested_activation_key` on `backend` is not acceptable.
 
         An activation the user requested is never traded for another one: that is
         an error. A fallback for a key a checkpoint or the model declares is
         allowed, but `VLLM_STRICT_QUANT_SCHEME` forbids it, and it warns once
-        otherwise. `executed` is the key `backend` actually runs, when the caller
-        already knows it (kernels report it, backend variants name it).
+        otherwise. `executed_activation_key` is what the probed kernel reports it
+        runs, which is what `try_backend` passes.
         """
+        if executed_activation_key == requested_activation_key:
+            return None
+        label = f"{self.name} MoE backend '{backend.value}'"
+        if moe_activation_override()[1]:
+            runs = (
+                "unquantized"
+                if executed_activation_key is None
+                else str(executed_activation_key)
+            )
+            return (
+                f"{label} cannot honour the requested "
+                f"activation={requested_activation_key}: it runs {runs} activations"
+            )
         from vllm.model_executor.layers.quantization.utils.quant_utils import (
             check_activation_quant_fallback,
         )
 
-        if executed is _UNSET:
-            executed = (
-                activation_key
-                if self.applies_requested_activation(backend, activation_key)
-                else self.backend_activation_key(backend)
-            )
-        if executed == activation_key:
-            return None
-        _, override_set = moe_activation_override()
-        if override_set:
-            runs = "unquantized" if executed is None else str(executed)
-            return (
-                f"{self.name} MoE backend '{backend.value}' cannot honour the "
-                f"requested activation={activation_key}: it runs {runs} "
-                "activations"
-            )
         return check_activation_quant_fallback(
-            f"{self.name} MoE backend '{backend.value}'", activation_key, executed
+            label, requested_activation_key, executed_activation_key
         )
 
     def try_backend(
@@ -438,7 +435,7 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
 
         """
         rejected: list[Rejection] = []
-        act_quant_key = (
+        probe_activation_key = (
             self.activation_key if activation_key is _UNSET else activation_key
         )
         if kernel_classes is None:
@@ -448,17 +445,19 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
                 kernel_cls,
                 self.moe_config,
                 self.weight_key,
-                act_quant_key,
+                probe_activation_key,
                 self.moe_config.activation_format,
             )
             if supported:
-                # A kernel may run another activation than the one it was probed
-                # with: reject it here, so every oracle honours the request the
-                # same way without a per-integration check.
+                # The single place deciding whether this backend may run instead
+                # of the requested activation: kernels report what they execute,
+                # which is not what a per-backend variant was probed with.
                 reason = self.check_activation_fallback(
                     backend,
-                    act_quant_key,
-                    kernel_cls.executed_activation_key(self.weight_key, act_quant_key),
+                    self.activation_key,
+                    kernel_cls.executed_activation_key(
+                        self.weight_key, probe_activation_key
+                    ),
                 )
                 if reason is None:
                     return kernel_cls, rejected

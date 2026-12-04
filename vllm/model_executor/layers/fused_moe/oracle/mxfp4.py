@@ -714,22 +714,18 @@ def select_mxfp4_moe_backend(
         for requested_backend in requested_backends:
             act_key = (
                 requested_activation_key
-                if requested_backend == Mxfp4MoeBackend.EMULATION
+                if requested_backend
+                in (Mxfp4MoeBackend.EMULATION, Mxfp4MoeBackend.HUMMING)
                 else _backend_activation_key(requested_backend)
             )
             try:
-                selected = oracle.return_or_raise(
+                return oracle.return_or_raise(
                     requested_backend,
                     kernel_classes=_requested_kernel_cls(requested_backend, config),
                     activation_key=act_key,
                 )
             except ValueError as e:
                 last_error = e
-            else:
-                oracle.check_activation_fallback(
-                    requested_backend, requested_activation_key
-                )
-                return selected
         assert last_error is not None
         raise last_error
 
@@ -743,13 +739,12 @@ def select_mxfp4_moe_backend(
         # EMULATION takes the requested key, other backends use their own
         act_key = (
             requested_activation_key
-            if backend == Mxfp4MoeBackend.EMULATION
+            if backend in (Mxfp4MoeBackend.EMULATION, Mxfp4MoeBackend.HUMMING)
             else _backend_activation_key(backend)
         )
         kernel_cls, rejected = oracle.try_backend(backend, activation_key=act_key)
         if kernel_cls is not None:
             logger.debug_once(oracle.make_log_backend(backend))
-            oracle.check_activation_fallback(backend, requested_activation_key)
             return backend, kernel_cls
         unsupported_reasons.extend((backend, reason) for _, reason in rejected)
 
@@ -790,24 +785,31 @@ def select_deepseek_v4_mxfp4_moe_backend(
         return source
 
     activation_format = config.activation_format
-    oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, None)
+    # The activation this model runs: its QAT key, replaced by a
+    # `quantization_config.moe.activation` request.
+    requested_activation_key = resolve_moe_activation_key(
+        config.qat_activation_key, is_default=True
+    )
+    oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, requested_activation_key)
 
     # Honor explicit moe_backend (e.g. "marlin", "triton_unfused") before
     # falling back to the auto priority list.
     runner_backend = config.moe_backend
     if runner_backend != "auto":
         if runner_backend == "b12x":
-            requested_backends = _get_requested_backends(oracle, runner_backend, None)
+            requested_backends = _get_requested_backends(
+                oracle, runner_backend, requested_activation_key
+            )
         else:
             # Try every variant of the alias in priority order. Narrowing to
             # the BF16 variant would drop SM100+ W4A8 variants on devices where
             # the BF16 variant is gated to SM90.
             requested_backends = map_mxfp4_backend(runner_backend)
-            if config.qat_activation_key is not None:
+            if requested_activation_key is not None:
                 # Prefer the variants running the activations the experts
-                # were trained against.
+                # were trained against, or the ones the user requested.
                 requested_backends = oracle.filter_by_activation(
-                    requested_backends, config.qat_activation_key
+                    requested_backends, requested_activation_key
                 )
         if activation_format.is_batched:
             requested_backends = [
