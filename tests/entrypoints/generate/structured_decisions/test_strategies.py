@@ -196,10 +196,20 @@ def qwen():
     return tokenizer, prompt_ids
 
 
-def test_decisions_state_initializes(qwen):
+@pytest.mark.parametrize(
+    "architecture,task,strategy_cls",
+    [
+        ("Qwen3ForCausalLM", "generate", NextTokenStrategy),
+        ("D3ForSequenceClassification", "classify", D3Strategy),
+    ],
+)
+def test_decisions_state_initializes(qwen, architecture, task, strategy_cls):
     tokenizer, _ = qwen
+    model_config = model(architecture)
+    model_config.hf_config = SimpleNamespace(decision_config={"codes": ["A", "B"]})
+    model_config.max_model_len = 1024
     engine = SimpleNamespace(
-        model_config=model("Qwen3ForCausalLM"), renderer=None, input_processor=None
+        model_config=model_config, renderer=None, input_processor=None
     )
     state = State()
     state.online_renderer = SimpleNamespace(
@@ -210,9 +220,9 @@ def test_decisions_state_initializes(qwen):
     )
     args = Namespace(chat_template_content_format="auto")
 
-    strategy = init_decisions_state(engine, state, args, None, None, {}, ("generate",))
+    strategy = init_decisions_state(engine, state, args, None, None, {}, (task,))
 
-    assert isinstance(strategy, NextTokenStrategy)
+    assert isinstance(strategy, strategy_cls)
     assert isinstance(state.openai_serving_decisions, OpenAIServingDecisions)
 
 
@@ -938,11 +948,6 @@ async def test_d3_takes_more_options_than_letters(d3):
 
 @pytest.mark.asyncio
 async def test_decisions_serving_unlabeled_choices_exceed_label_limit(d3):
-    """Exercise the serving layer directly with an unlabeled read strategy.
-
-    D3's classify task is not exposed at `/v1/decisions` by HTTP initialization.
-    This fixture bypasses that initialization to test the serving option limit.
-    """
     serving, engine, tokenizer = d3
     create = OpenAIServingDecisions(serving.models, serving.strategy).create_decisions
     choices = [{"value": f"option {i}"} for i in range(40)]
@@ -956,12 +961,78 @@ async def test_decisions_serving_unlabeled_choices_exceed_label_limit(d3):
     assert not isinstance(response, ErrorResponse), response
     text = tokenizer.decode(engine.encode.call_args.args[0]["prompt_token_ids"])
     # The decisions adapter names each option by its value's JSON text.
-    assert '\nZ: "option 25": \nAA: "option 26": \n' in text
-    assert '\nAN: "option 39": \n\n' in text
+    assert '\nZ: "option 25"\nAA: "option 26"\n' in text
+    assert '\nAN: "option 39"\n\n' in text
     (answer,) = response.answers
     assert isinstance(answer, ChoiceAnswer)
     assert len(answer.probabilities) == 40
     assert math.fsum(p.probability for p in answer.probabilities) == pytest.approx(1)
+
+
+@pytest.mark.asyncio
+async def test_d3_answers_openai_decisions(d3):
+    """D3 answers every Decisions question type with its own codes' readout."""
+    serving, engine, tokenizer = d3
+    create = OpenAIServingDecisions(serving.models, serving.strategy).create_decisions
+    response = await create(
+        DecisionRequest(
+            model=D3_REQUEST["model"],
+            input=D3_REQUEST["state"],
+            questions=[
+                {
+                    "type": "choice",
+                    "instructions": "Which team?",
+                    "choices": [
+                        {"value": "billing", "description": "payments"},
+                        {"value": "shipping"},
+                        {"value": "x"},
+                    ],
+                },
+                {"type": "predicate", "instructions": "Is it urgent?"},
+                {
+                    "type": "score",
+                    "instructions": "",
+                    "levels": [{"label": s} for s in ("calm", "annoyed", "furious")],
+                },
+            ],
+        )
+    )
+    assert not isinstance(response, ErrorResponse), response
+    engine.check_admission.assert_called_once_with(3)
+    texts = [
+        tokenizer.decode(call.args[0]["prompt_token_ids"])
+        for call in engine.encode.call_args_list
+    ]
+    assert 'Options:\nA: "billing": payments\nB: "shipping"\nC: "x"\n\n' in texts[0]
+    assert "Options:\nA: No / false\nB: Yes / true\n\n" in texts[1]
+    assert "Options:\nA: calm\nB: annoyed\nC: furious\n\n" in texts[2]
+    choice, predicate, score = response.model_dump()["answers"]
+    assert choice["choice"] == "shipping"
+    assert [p["probability"] for p in choice["probabilities"]] == pytest.approx(
+        [0.2, 0.5, 0.3]
+    )
+    assert predicate["probability"] == pytest.approx(0.75)
+    assert score["score"] == pytest.approx(1.2)
+    assert response.usage.output_tokens == 0
+
+
+@pytest.mark.asyncio
+async def test_d3_rejects_duplicate_score_levels(d3):
+    """D3 writes score levels by name only, so equal names are ambiguous."""
+    serving, engine, _ = d3
+    create = OpenAIServingDecisions(serving.models, serving.strategy).create_decisions
+    levels = [{"label": "Priority", "description": d} for d in ("low", "high")]
+    response = await create(
+        DecisionRequest(
+            model=D3_REQUEST["model"],
+            input="x",
+            questions=[{"type": "score", "instructions": "x", "levels": levels}],
+        )
+    )
+    assert isinstance(response, ErrorResponse)
+    assert response.error.code == 400
+    assert "distinct names" in response.error.message
+    engine.encode.assert_not_called()
 
 
 @pytest.mark.asyncio

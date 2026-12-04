@@ -278,13 +278,16 @@ authenticate callers.
 This MVP uses the same label-reading backend as
 [structured decisions](structured_decisions_models.md). It supports generation
 architectures with a registered read strategy, including Qwen, DiffusionGemma,
-and Liquid d1; unsupported models return 501. Each question reads a model's
-label tokens. Usage reports the actual prompt and output tokens across these
-reads, including prefix-cache counters.
+and Liquid d1, and the `classify` [Decision 3.0](#decision-30) models.
+Joint schema models (Clef) and other unsupported models return 501. Each
+question reads a model's label tokens. Usage reports the actual prompt and
+output tokens across these reads, including prefix-cache counters.
 
 Probabilities are normalized over the supplied options. `confidence` is the
 winning label's probability over the full vocabulary; it is not calibrated
-to OpenAI's models. Thinking is disabled for these reads.
+to OpenAI's models. Decision 3.0 reads only its options' codes, so its
+`confidence` is the winning option's probability and `output_tokens` is 0.
+Thinking is disabled for these reads.
 
 Image inputs, other message roles, tools, streaming, and per-question refusal
 scoring are outside this MVP. Unsupported request fields and input types are
@@ -378,6 +381,10 @@ vllm serve vllm-sr/d3
   once and shared by every question of the request.
 - `/classify` and `/pooling` return the raw logits of all 255 codes; only the
   first codes, one per option, belong to a question.
+- `/v1/decisions` reads the same prompts, text only. A choice option is
+  written as its value's JSON text, followed by `: description` when one is
+  given. A score level is written as its label only; its description is not
+  shown to the model, and duplicate labels return 400. `joint` returns 400.
 
 ### Liquid d1
 

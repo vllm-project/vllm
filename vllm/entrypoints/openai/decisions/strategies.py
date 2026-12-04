@@ -1282,7 +1282,13 @@ class D3Strategy(ReadStrategy):
                     f"question {q.id!r}: a score has 2 to {self.MAX_SCORE_LEVELS} "
                     "non-empty levels"
                 )
-            return [o.name for o in q.options], list(range(len(q.options)))
+            names = [o.name for o in q.options]
+            # Levels are written by name only, so a repeated name is ambiguous.
+            if len(set(names)) != len(names):
+                raise StructuredDecisionError(
+                    f"question {q.id!r}: score levels must have distinct names"
+                )
+            return names, list(range(len(names)))
         raise StructuredDecisionError(
             f"question {q.id!r}: this model does not answer {q.type.name!r} questions"
         )

@@ -45,7 +45,8 @@ def init_decisions_state(
         logger.warning("/v1/systemone and /v1/decisions are off: %s", e)
         return None
 
-    if strategy.task == "generate":
+    # Joint schema (token_classify) reads are not mapped to Decisions yet.
+    if strategy.task in ("generate", "classify"):
         state.openai_serving_decisions = OpenAIServingDecisions(
             state.openai_serving_models,
             strategy,
