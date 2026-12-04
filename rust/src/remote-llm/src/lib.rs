@@ -218,6 +218,12 @@ async fn generate_outputs_from_proto(
     if first.outputs.is_some() || prompt.token_ids.len() != prompt.num_prompt_tokens as usize {
         return Err(remote_error("invalid prompt frame"));
     }
+    // Every output repeats the prompt frame's counts, which consumers merge by
+    // keeping the largest, so one that stops reading early (e.g. on a
+    // stop-string match) still gets them. Workers without these counts report
+    // the cached count on the terminal frame only.
+    let (prompt_cached_tokens, prompt_cache_creation_tokens) =
+        (prompt.num_cached_tokens, prompt.num_cache_creation_tokens);
     let mut prompt = Some(Box::new(GeneratePromptInfo {
         prompt_token_ids: prompt.token_ids.into(),
         prompt_logprobs: None,
@@ -255,9 +261,12 @@ async fn generate_outputs_from_proto(
             logprobs: None,
             finish_reason,
             prompt_cache_usage: PromptCacheUsage {
-                cached_token_count: terminal.and_then(|f| f.num_cached_tokens).unwrap_or_default()
+                cached_token_count: terminal
+                    .and_then(|f| f.num_cached_tokens)
+                    .or(prompt_cached_tokens)
+                    .unwrap_or_default() as usize,
+                cache_creation_token_count: prompt_cache_creation_tokens.unwrap_or_default()
                     as usize,
-                ..Default::default()
             },
             kv_transfer_params: None,
             ec_transfer_params: None,
@@ -307,6 +316,8 @@ fn status_to_llm_error(status: Status) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use vllm_llm::GenerateOutputStreamExt as _;
+
     use super::*;
 
     fn terminal_frames(num_output_tokens: u32) -> [Result<pb::GenerateResponse>; 2] {
@@ -398,6 +409,25 @@ mod tests {
         assert!(first.prompt_info.is_some());
         let last = output.try_next().await.unwrap().unwrap();
         assert!(last.prompt_info.is_none());
+    }
+
+    /// A worker without the prompt-frame counts reports the cached count on
+    /// the terminal frame only.
+    #[tokio::test]
+    async fn cached_tokens_fall_back_to_the_terminal_frame() {
+        let [prompt, terminal] = terminal_frames(1);
+        let mut terminal = terminal.unwrap();
+        let finish = terminal.outputs.as_mut().and_then(|out| out.finish_info.as_mut());
+        finish.unwrap().num_cached_tokens = Some(3);
+        let frames = futures::stream::iter([prompt, Ok(terminal)]);
+        let output = generate_outputs_from_proto("test".into(), frames).collect_output().await;
+        assert_eq!(
+            output.unwrap().usage.prompt_cache_usage,
+            PromptCacheUsage {
+                cached_token_count: 3,
+                cache_creation_token_count: 0,
+            }
+        );
     }
 
     #[tokio::test]
