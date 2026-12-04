@@ -16,6 +16,7 @@ from ..utils import (
     BytesEncodingFormat,
     JsonEncodingFormat,
     build_pooling_bytes_streaming_response,
+    encode_pooling_output_base64,
     encode_pooling_output_float,
     encode_pooling_output_float_or_ndarray,
     get_pooling_output_encoder,
@@ -24,6 +25,7 @@ from ..utils import (
 from .io_processor import EmbedIOProcessor
 from .protocol import (
     CohereBilledUnits,
+    CohereEmbedByTypeEmbeddings,
     CohereEmbedRequest,
     CohereEmbedResponse,
     CohereMeta,
@@ -179,10 +181,6 @@ class ServingEmbedding(PoolingServing):
         request = ctx.request
         assert isinstance(request, CohereEmbedRequest)
 
-        all_floats = [
-            cast(list[float], encode_pooling_output_float(out))
-            for out in ctx.final_res_batch
-        ]
         total_tokens = get_pooling_usage(ctx.final_res_batch).prompt_tokens
 
         has_image_input = request.images is not None or any(
@@ -194,7 +192,19 @@ class ServingEmbedding(PoolingServing):
         texts_echo = request.texts
 
         embedding_types = request.embedding_types or ["float"]
-        embeddings_obj = build_typed_embeddings(all_floats, embedding_types)
+        if embedding_types == ["base64"]:
+            embeddings_obj = CohereEmbedByTypeEmbeddings(
+                base64=[
+                    encode_pooling_output_base64(out, "float32", "little")
+                    for out in ctx.final_res_batch
+                ]
+            )
+        else:
+            all_floats = [
+                cast(list[float], encode_pooling_output_float(out))
+                for out in ctx.final_res_batch
+            ]
+            embeddings_obj = build_typed_embeddings(all_floats, embedding_types)
 
         input_tokens = total_tokens - image_tokens
         response = CohereEmbedResponse(
