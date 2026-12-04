@@ -55,6 +55,19 @@ __device__ __forceinline__ void bulk_copy_g2s(uint32_t dst_smem,
       : "memory");
 }
 
+// bulk_copy_g2s that marks the lines it reads evict_first in L2
+__device__ __forceinline__ void bulk_copy_g2s_evict_first(uint32_t dst_smem,
+                                                          const void* src,
+                                                          uint32_t bytes,
+                                                          uint32_t bar) {
+  asm volatile(
+      "{\n.reg .b64 p;\ncreatepolicy.fractional.L2::evict_first.b64 p, 1.0;\n"
+      "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::"
+      "cache_hint [%0], [%1], %2, [%3], p;\n}\n" ::"r"(dst_smem),
+      "l"(src), "r"(bytes), "r"(bar)
+      : "memory");
+}
+
 __device__ __forceinline__ void bulk_copy_s2g(void* dst, uint32_t src_smem,
                                               uint32_t bytes) {
   asm volatile(
@@ -183,17 +196,6 @@ __device__ __forceinline__ void mma_m16n8k8_tf32(float (&d)[4],
                                                  uint32_t b0, uint32_t b1) {
   asm volatile(
       "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, "
-      "{%4,%5,%6,%7}, {%8,%9}, "
-      "{%0,%1,%2,%3};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-
-__device__ __forceinline__ void mma_m16n8k16_f16(float (&d)[4],
-                                                 const uint32_t (&a)[4],
-                                                 uint32_t b0, uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, "
       "{%4,%5,%6,%7}, {%8,%9}, "
       "{%0,%1,%2,%3};\n"
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])

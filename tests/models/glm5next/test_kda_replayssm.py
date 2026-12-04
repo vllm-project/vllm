@@ -155,15 +155,16 @@ class _Case:
         self.c = torch.where(flush, acc, self.c + acc)
         self.acc_prev = acc
 
-    def effective_state(self):
-        s = self.state[self.slot.long()].clone()
-        u, k, g = (ring[self.ring_slot.long()].float() for ring in self.rings)
+    def effective_state(self, s=None, c=None):
+        s = self.state[self.slot.long()].clone() if s is None else s
+        c = self.c if c is None else c
+        u, k, g = (ring[self.ring_slot.long()].to(s.dtype) for ring in self.rings)
         n = torch.arange(self.n, device="cuda")
-        for j in range(int(self.c.max())):
+        for j in range(int(c.max())):
             row = (self.r0 + j) % R
             u_j, k_j, g_j = (x[n, :, row] for x in (u, k, g))
             step = s * g_j.exp()[:, :, None] + u_j[..., None] * k_j[:, :, None]
-            s = torch.where((self.c > j).view(-1, 1, 1, 1), step, s)
+            s = torch.where((c > j).view(-1, 1, 1, 1), step, s)
         return s
 
 
@@ -204,6 +205,23 @@ def test_kda_replayssm_matches_per_token_state(t, heads, n):
     records = (case.r0[0] + torch.arange(int(case.c[0]), device="cuda")) % R
     keys = case.rings[1][int(case.ring_slot[0]), :, records]
     assert (keys != keys.bfloat16().float()).any(), "keys stored at bf16 precision"
+
+
+@requires_replayssm_gpu
+@pytest.mark.parametrize("t", [6, 9])
+def test_kda_replayssm_checkpoint_matches_fp64_fold(t):
+    g = torch.Generator(device="cuda").manual_seed(t)
+    case = _Case(4, t, 16, g)
+    expected = case.state[case.slot.long()].double()
+    for _ in range(128):
+        q, acc, qsl, proj = case.draw()
+        case.replayssm(qsl, proj)
+        # a flushing step folds the ring's c records into the checkpoint
+        flushed = torch.where(case.c + q > L, case.c, 0)
+        expected = case.effective_state(expected, flushed)
+        case.advance(q, acc)
+    actual = case.state[case.slot.long()].double()
+    assert (actual - expected).norm() / expected.norm() < 1e-5
 
 
 @pytest.fixture
