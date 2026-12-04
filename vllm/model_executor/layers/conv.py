@@ -9,7 +9,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from vllm import envs
 from vllm.model_executor.custom_op import CustomOp
+from vllm.model_executor.determinism.batch_invariant import linear_batch_invariant
 
 
 class ConvLayerBase(CustomOp):
@@ -170,11 +172,11 @@ class Conv3dLayer(ConvLayerBase):
         T, H, W = T // K1, H // K2, W // K3
         x = x.unfold(2, K1, K1).unfold(3, K2, K2).unfold(4, K3, K3)
         x = x.permute(0, 2, 3, 4, 1, 5, 6, 7).reshape(-1, self.input_size)
-        x = F.linear(
-            x,
-            self.weight.view(self.out_channels, self.input_size),
-            self.bias,
-        )
+        weight = self.weight.view(self.out_channels, self.input_size)
+        if envs.VLLM_BATCH_INVARIANT and x.is_cuda and self.dilation == (1, 1, 1):
+            x = linear_batch_invariant(x, weight, self.bias)
+        else:
+            x = F.linear(x, weight, self.bias)
         x = x.view(B, T, H, W, self.out_channels).permute(0, 4, 1, 2, 3)
         return x
 
