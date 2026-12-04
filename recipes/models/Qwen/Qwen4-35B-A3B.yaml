@@ -144,10 +144,10 @@ strategy_overrides:
           - "--enable-expert-parallel"
       dgx_spark_gb10:
         extra_args:
-          # The image's NVFP4 QSA kernels cover SM120, not GB10's SM121.
+          # NVFP4 K/V cache is not supported on SM121.
           - "--kv-cache-dtype"
           - "fp8"
-          # GB10 shares its memory with the CPU; leave the rest to the host.
+          # Unified memory; leave room for the host.
           - "--gpu-memory-utilization"
           - "0.75"
 
@@ -179,23 +179,13 @@ hardware_overrides:
       VLLM_ROCM_USE_AITER: "1"
 
 troubleshooting:
-  - title: "QSA NVFP4 on SM12x requires cake_qsa_nvfp4 kernel sources"
-    when: { hardware: [dgx_spark_gb10] }
-    body: |
-      `--kv-cache-dtype nvfp4` fails at startup on DGX Spark: the NVFP4 QSA
-      kernels in `vllm/vllm-openai:qwen4` cover SM120 but not GB10's SM121.
-      The script the message names is not in the image. Serve with
-      `--kv-cache-dtype fp8`.
   - title: "engine input registration timed out after 600s"
     when: { hardware: [dgx_spark_gb10] }
     body: |
-      On DGX Spark, a start made while the page cache still holds the
-      checkpoint, as it does right after the download, can take longer than
-      the 600 s default ready timeout: three such starts took 233 s, 449 s
-      and 739 s to become ready, against 169 s to 175 s with the cache
-      dropped. Raise the limit with `VLLM_ENGINE_READY_TIMEOUT_S=1800`, or
-      flush the buffer cache first as NVIDIA's
-      [DGX Spark known issues](https://docs.nvidia.com/dgx/dgx-spark/known-issues.html)
+      On DGX Spark, the first start after downloading the checkpoint can take
+      longer than the 600 s ready timeout. Set
+      `VLLM_ENGINE_READY_TIMEOUT_S=1800`, or flush the page cache first as
+      NVIDIA's [DGX Spark known issues](https://docs.nvidia.com/dgx/dgx-spark/known-issues.html)
       page describes.
 
 guide: |
@@ -245,13 +235,9 @@ guide: |
     to skip the vision encoder for text-only workloads.
   - **Startup speed:** on NVIDIA, `--disable-flashinfer-autotune` speeds up
     startup; remove it for the best prefill speed.
-  - **DGX Spark (GB10):** verified with the FP8 checkpoint at TP1 with MTP.
-    The K/V cache is FP8, because the image's NVFP4 QSA kernels cover SM120
-    but not GB10's SM121. GPU and CPU share the 128 GB, so
-    `--gpu-memory-utilization 0.75` caps vLLM at 91 GiB and leaves the rest
-    to the host; `--max-model-len auto` then chose about 690,000 tokens.
-    The BF16 checkpoint's 113.7 GB of weights and table leave no room for a
-    KV cache there.
+  - **DGX Spark (GB10):** NVFP4 K/V cache is not supported on SM121; the
+    command uses FP8 instead. GPU and CPU share memory, so
+    `--gpu-memory-utilization 0.75` leaves room for the host.
   - **MI350X / MI355X:** both checkpoints serve the routed experts as MXFP4. The
     default command serves the BF16 checkpoint with `--quantization mxfp4`,
     which quantizes them at load; its `--quantization-config` keeps attention
