@@ -538,7 +538,7 @@ Supported models:
 * `Qwen/Qwen4-35B-A3B`
 * `Qwen/Qwen4-35B-A3B-FP8`
 
-Qwen4 uses the Qwen3-Coder XML format. Pair it with `--reasoning-parser qwen4`.
+Qwen4 uses the Qwen3-Coder XML format. Pair it with `--reasoning-parser qwen4`. The tokenizer loads natively (`tiktoken.model`), so no `--trust-remote-code` is needed on the Python frontend.
 
 Flags: `--enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4`
 
