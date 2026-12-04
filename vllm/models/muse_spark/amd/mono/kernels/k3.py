@@ -419,9 +419,7 @@ def task_ring(load, compute, q, task, it, end, unr, *args):
 
 
 REGION_IDS.update({"orr": 24, "mrr": 25, "ssa4p": 26})
-REGION_IDS.update(
-    {"op": 13, "xf": 16, "xnf": 17, "qx": 18, "qkv": 19, "ssa4": 20, "ssg4": 21}
-)
+REGION_IDS.update({"op": 13, "xf": 16, "xnf": 17, "qx": 18, "qkv": 19, "ssg4": 21})
 
 
 @dataclass(frozen=True, slots=True)
@@ -470,9 +468,8 @@ def scratch_layout(S, world=W):
             # QKV's folded inputs (bf16 plain): P = w_in a and Q = w_in b z (stage G)
             ("xn", S * HID * 2),
             ("xnf", BLOCKS * 8),
-            # AB: 4 partials [t][CTA][4], then (r1, r2)[t]
-            ("ssa4", (4 * S * BLOCKS + 2 * S) * 8),
-            ("ssg4", (4 * S * BLOCKS + 2 * S) * 8),  # G
+            # G: 4 norm partials [t][CTA][4], then (r1, r2)[t]
+            ("ssg4", (4 * S * BLOCKS + 2 * S) * 8),
             # qkvg K-eighth partials [group][src][tile row][t]
             ("qx", 32 * 8 * NQT * 16 * S * 8),
             # q / k / v rows (tagged bf16 pairs)
@@ -1645,8 +1642,6 @@ def build(key: Build):
         eps2,
         bid,
         red,
-        pbase=None,
-        pcm=CM_DEV,
         part=0,
     ):
         """One round for two norms of a token. Every CTA put 4 partials of token t at
@@ -1657,8 +1652,6 @@ def build(key: Build):
         part 1 / 2: only the reduction / only the read of (r1, r2) (the G -> QKV fold
         runs QKV's MFMAs in between)."""
         rbase = scratch + fx.Int64(lay[region][0])
-        # stage AB: the partials come from the own peer buffer (the block owners)
-        prb = rbase if pbase is None else pbase
         if const_expr(part != 2):  # the reducer CTAs' round
             tred = bid >= BLOCKS - S
             if tred:
@@ -1669,9 +1662,8 @@ def build(key: Build):
                     got = mb_poll(
                         tag,
                         health,
-                        [(prb, (t * BLOCKS + tid // 2) * 4 + 2 * (tid % 2), 2)],
+                        [(rbase, (t * BLOCKS + tid // 2) * 4 + 2 * (tid % 2), 2)],
                         REGION_IDS[region],
-                        cm=pcm,
                     )
                     va = got[0][0].bitcast(fx.Float32)
                     vb = got[0][1].bitcast(fx.Float32)
@@ -1923,6 +1915,29 @@ def build(key: Build):
             )
 
     # ------------------------------------------------------------ stage AB: attention boundary
+    # Stage AB's norms with 64 partial-sum producers a token and no reducer CTA: CTA b
+    # holds column block gcb = 8 (b / 32) + b % 8 (128 columns) of the S / 4 tokens of
+    # group gg = (b % 32) / 8 (thread pp = tid % 64, token row tid / 64), so a token's 4
+    # partial sums come from 64 CTAs and every consumer computes (r1, r2) itself. The same
+    # CTA sets cover a rank's columns as before (owners and xf unchanged).
+    NTG = S // 4  # tokens a group
+    NBLK = HID // 128  # producers a token
+
+    def nmap(bid, tid):
+        gcb = 8 * (bid // 32) + bid % 8
+        gg = (bid % 32) // 8
+        pp = tid % 64
+        tt = fx.min(NTG * gg + tid // 64, S - 1)
+        return gcb, pp, tt, tid < 64 * NTG, gcb * 128 + 2 * pp
+
+    def nsums(q):
+        """Lane sums of the 4 partials (one producer a lane) -> (r1, r2), identical on
+        every CTA."""
+        t = [readlane(butterfly(v, (32, 16, 8, 4, 2, 1)), 0) for v in q]
+        r1 = hw_rsq(t[0] * fx.Float32(1.0 / HID) + fx.Float32(POST_EPS))
+        qq = t[1] + fx.Float32(2.0) * r1 * t[2] + r1 * r1 * t[3]
+        return r1, hw_rsq(qq * fx.Float32(1.0 / HID) + fx.Float32(PRE_EPS))
+
     @traced
     def stage_ab(
         peer,
@@ -1936,31 +1951,28 @@ def build(key: Build):
         tid,
         bid,
         lane,
-        rsl,
         pl=None,
         rank=None,
     ):
-        """CTA b's hidden columns 32b ..: the W o_proj partials in rank order (fp32 -> bf16,
-        the all-reduce output), post_attn_norm (weightless, 1e-8), gated residual on the
-        fp32 stream, pre_feedforward_layernorm -> ffn_in (local, + flag) and the mid stream."""
+        """CTA b's cells (nmap): the W o_proj partials in rank order (fp32 -> bf16, the
+        all-reduce output), post_attn_norm (weightless, 1e-8), gated residual on the fp32
+        stream, pre_feedforward_layernorm -> ffn_in (local, + flag) and the mid stream.
+        The block owner pushes orr and the cell's 4 norm partial sums to every rank; every
+        CTA polls its token's orr pair and the token's 64 producers' sums in one poll."""
         tid = fresh(tid)  # no cross-stage CSE of tid-derived offsets (S=16 spills)
         par = tag_par(tag)
-        pp = tid % 16
-        tt = fx.min(tid // 16, S - 1)
-        live = tid < 16 * S
-        c = bid * 32 + 2 * pp
+        gcb, pp, tt, live, c = nmap(bid, tid)
         st = ld_vec(stream_pre, tt * HID + c, 2)
         al = ld_vec(alpha_a, c, 2)
         be = ld_vec(beta_a, c, 2)
         wf = ld_i32(w_pffn, c // 2)
-        o0 = fx.Float32(0.0)
-        o1 = fx.Float32(0.0)
+        pbase = fx.Int64(play["ssa4p"][0])
         # the block owner: W partials in rank order -> bf16 -> every rank
         if live & ((bid // CPRX) == rank):
             specs = [
                 (
                     peer + fx.Int64(play["op"][0]),
-                    ((par * W + src) * S + tt) * (HID // 2) + bid * 16 + pp,
+                    ((par * W + src) * S + tt) * (HID // 2) + c // 2,
                     1,
                 )
                 for src in range(W)
@@ -1978,75 +1990,62 @@ def build(key: Build):
             pa1 = al[1].bitcast(fx.Float32) * st[1].bitcast(fx.Float32)
             pb0 = be[0].bitcast(fx.Float32) * oo0
             pb1 = be[1].bitcast(fx.Float32) * oo1
-            p1 = butterfly(oo0 * oo0 + oo1 * oo1, (1, 2, 4, 8))
-            p2 = butterfly(pa0 * pa0 + pa1 * pa1, (1, 2, 4, 8))
-            p3 = butterfly(pa0 * pb0 + pa1 * pb1, (1, 2, 4, 8))
-            p4 = butterfly(pb0 * pb0 + pb1 * pb1, (1, 2, 4, 8))
+            BF6 = (1, 2, 4, 8, 16, 32)
+            p1 = butterfly(oo0 * oo0 + oo1 * oo1, BF6)
+            p2 = butterfly(pa0 * pa0 + pa1 * pa1, BF6)
+            p3 = butterfly(pa0 * pb0 + pa1 * pb1, BF6)
+            p4 = butterfly(pb0 * pb0 + pb1 * pb1, BF6)
             if pp == 0:
-                i0 = ((par * S + tt) * BLOCKS + bid) * 4
+                i0 = ((par * S + tt) * NBLK + gcb) * 4
                 for pb in pl:
-                    base = pb + fx.Int64(play["ssa4p"][0])
-                    bo.buffer_store(
-                        fx.Vector.from_elements(
-                            [p1.bitcast(fx.Int32), tag, p2.bitcast(fx.Int32), tag],
-                            fx.Int32,
-                        ),
-                        rsrc(base),
-                        i0 * 2,
-                        cache_modifier=CM_SYS,
-                    )
-                    bo.buffer_store(
-                        fx.Vector.from_elements(
-                            [p3.bitcast(fx.Int32), tag, p4.bitcast(fx.Int32), tag],
-                            fx.Int32,
-                        ),
-                        rsrc(base),
-                        (i0 + 2) * 2,
-                        cache_modifier=CM_SYS,
-                    )
+                    for h_, (u, v) in enumerate(((p1, p2), (p3, p4))):
+                        bo.buffer_store(
+                            fx.Vector.from_elements(
+                                [u.bitcast(fx.Int32), tag, v.bitcast(fx.Int32), tag],
+                                fx.Int32,
+                            ),
+                            rsrc(pb + pbase),
+                            (i0 + 2 * h_) * 2,
+                            cache_modifier=CM_SYS,
+                        )
             for pb in pl:
                 mb_put_sys(
                     tag,
                     pb + fx.Int64(play["orr"][0]),
-                    (par * S + tt) * (HID // 2) + bid * 16 + pp,
+                    (par * S + tt) * (HID // 2) + c // 2,
                     wr,
                 )
+        o0 = fx.Float32(0.0)
+        o1 = fx.Float32(0.0)
+        qv = [fx.Float32(0.0) for _ in range(4)]
         if live:
+            i0 = ((par * S + tt) * NBLK + lane) * 4
             got = mb_poll(
                 tag,
                 health,
                 [
                     (
                         peer + fx.Int64(play["orr"][0]),
-                        (par * S + tt) * (HID // 2) + bid * 16 + pp,
+                        (par * S + tt) * (HID // 2) + c // 2,
                         1,
-                    )
+                    ),
+                    (peer + pbase, i0, 2),
+                    (peer + pbase, i0 + 2, 2),
                 ],
-                REGION_IDS["orr"],
+                REGION_IDS["ssa4p"],
                 cm=CM_SYS,
             )
             o0 = bf_lo(got[0][0])
             o1 = bf_hi(got[0][0])
+            qv = [
+                got[1][0].bitcast(fx.Float32),
+                got[1][1].bitcast(fx.Float32),
+                got[2][0].bitcast(fx.Float32),
+                got[2][1].bitcast(fx.Float32),
+            ]
+        r1, r2 = nsums(qv)
         a0 = al[0].bitcast(fx.Float32) * st[0].bitcast(fx.Float32)
         a1 = al[1].bitcast(fx.Float32) * st[1].bitcast(fx.Float32)
-        tok_rstd2(
-            scratch,
-            "ssa4",
-            tag,
-            health,
-            tid,
-            lane,
-            rsl,
-            POST_EPS,
-            PRE_EPS,
-            bid,
-            rsl + 2 * S,
-            pbase=peer
-            + fx.Int64(play["ssa4p"][0])
-            + fx.Int64(par * S * BLOCKS * 4 * 8),
-            pcm=CM_SYS,
-        )
-        r1 = fx.ptr_load(rsl + tt)
         n0 = bf16_round(o0 * r1)
         n1 = bf16_round(o1 * r1)
         s0 = a0 + be[0].bitcast(fx.Float32) * n0
@@ -2060,8 +2059,6 @@ def build(key: Build):
                 tt * HID + c,
                 cache_modifier=CM_DEV,
             )
-        r2 = fx.ptr_load(rsl + (S + tt))
-        if live:
             bo.buffer_store(
                 bf16_pair((s0 * r2) * bf_lo(wf), (s1 * r2) * bf_hi(wf)),
                 rsrc(scratch + fx.Int64(lay["xin"][0])),
@@ -2506,7 +2503,6 @@ def build(key: Build):
             tid,
             bid,
             lane,
-            rl.rs.ptr,
             pl,
             rank,
         )
