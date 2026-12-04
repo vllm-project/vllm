@@ -9,7 +9,7 @@ use crate::output::json::save_point_result;
 struct RunMetrics {
     request_throughput: f64,
     input_sequence_throughput: Option<f64>,
-    output_throughput: f64,
+    output_throughput: Option<f64>,
     total_token_throughput: f64,
     mean_ttft_ms: Option<f64>,
     median_ttft_ms: Option<f64>,
@@ -20,7 +20,7 @@ struct RunMetrics {
     mean_itl_ms: Option<f64>,
     mean_e2el_ms: Option<f64>,
     p99_e2el_ms: Option<f64>,
-    max_output_tokens_per_s: f64,
+    max_output_tokens_per_s: Option<f64>,
     completed: f64,
     failed: f64,
     duration: f64,
@@ -41,7 +41,7 @@ impl RunMetrics {
         Self {
             request_throughput: get(json, "request_throughput"),
             input_sequence_throughput: get_opt(json, "input_sequence_throughput"),
-            output_throughput: get(json, "output_throughput"),
+            output_throughput: get_opt(json, "output_throughput"),
             total_token_throughput: get(json, "total_token_throughput"),
             mean_ttft_ms: get_opt(json, "mean_ttft_ms"),
             median_ttft_ms: get_opt(json, "median_ttft_ms"),
@@ -52,7 +52,7 @@ impl RunMetrics {
             mean_itl_ms: get_opt(json, "mean_itl_ms"),
             mean_e2el_ms: get_opt(json, "mean_e2el_ms"),
             p99_e2el_ms: get_opt(json, "p99_e2el_ms"),
-            max_output_tokens_per_s: get(json, "max_output_tokens_per_s"),
+            max_output_tokens_per_s: get_opt(json, "max_output_tokens_per_s"),
             completed: get(json, "completed"),
             failed: get(json, "failed"),
             duration: get(json, "duration"),
@@ -211,8 +211,9 @@ fn print_multi_run_summary(runs: &[RunMetrics]) {
 
 /// Rows of the multi-run summary table. Latency metrics only exist in the
 /// result JSON when they were measured (`--percentile-metrics`, the chosen
-/// `--metric-percentiles`, pooling backends), so a row is shown only when every
-/// run has it, the same rule `compare` uses, instead of printing zeros.
+/// `--metric-percentiles`), and pooling results have no output token metrics,
+/// so an optional row is shown only when every run has it, the same rule
+/// `compare` uses, instead of printing zeros.
 fn summary_stats(runs: &[RunMetrics]) -> Vec<MetricStats> {
     type OptMetric = fn(&RunMetrics) -> Option<f64>;
 
@@ -233,13 +234,15 @@ fn summary_stats(runs: &[RunMetrics]) -> Vec<MetricStats> {
     push_if_all(&mut stats, "Input throughput (inputs/s)", runs, |r| {
         r.input_sequence_throughput
     });
-    stats.extend([
-        compute_stats("Output throughput (tok/s)", runs, |r| r.output_throughput),
-        compute_stats("Total token throughput (tok/s)", runs, |r| {
-            r.total_token_throughput
-        }),
-        compute_stats("Peak output tokens/s", runs, |r| r.max_output_tokens_per_s),
-    ]);
+    push_if_all(&mut stats, "Output throughput (tok/s)", runs, |r| {
+        r.output_throughput
+    });
+    stats.push(compute_stats("Total token throughput (tok/s)", runs, |r| {
+        r.total_token_throughput
+    }));
+    push_if_all(&mut stats, "Peak output tokens/s", runs, |r| {
+        r.max_output_tokens_per_s
+    });
     let latency: [(&'static str, OptMetric); 9] = [
         ("Mean TTFT (ms)", |r| r.mean_ttft_ms),
         ("Median TTFT (ms)", |r| r.median_ttft_ms),
@@ -346,7 +349,7 @@ mod tests {
         RunMetrics {
             request_throughput: 0.0,
             input_sequence_throughput: None,
-            output_throughput: 0.0,
+            output_throughput: None,
             total_token_throughput: 0.0,
             mean_ttft_ms: None,
             median_ttft_ms: None,
@@ -357,7 +360,7 @@ mod tests {
             mean_itl_ms: None,
             mean_e2el_ms: None,
             p99_e2el_ms: None,
-            max_output_tokens_per_s: 0.0,
+            max_output_tokens_per_s: None,
             completed: 0.0,
             failed: 0.0,
             duration: 0.0,
@@ -440,5 +443,29 @@ mod tests {
         let labels = labels(&summary_stats(&runs));
         assert!(!labels.contains(&"Mean E2EL (ms)"));
         assert!(labels.contains(&"Completed requests"));
+    }
+
+    #[test]
+    fn summary_skips_output_metrics_for_pooling() {
+        // Pooling results only have total throughput and E2EL.
+        let json = serde_json::json!({
+            "request_throughput": 4.0,
+            "total_token_throughput": 128.0,
+            "mean_e2el_ms": 25.0,
+            "p99_e2el_ms": 30.0,
+            "completed": 20,
+        });
+        let runs = vec![RunMetrics::from_json(&json), RunMetrics::from_json(&json)];
+        let labels = labels(&summary_stats(&runs));
+
+        assert!(labels.contains(&"Total token throughput (tok/s)"));
+        assert!(labels.contains(&"Mean E2EL (ms)"));
+        for hidden in [
+            "Output throughput (tok/s)",
+            "Peak output tokens/s",
+            "Mean TTFT (ms)",
+        ] {
+            assert!(!labels.contains(&hidden), "{hidden} should not be shown");
+        }
     }
 }
