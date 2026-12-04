@@ -15,6 +15,7 @@ from vllm.config.parallel import ParallelConfig
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
+from vllm.model_executor.layers.hierarchical_lm_head import HierarchicalLMHead
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -29,13 +30,20 @@ from vllm.model_executor.model_loader.weight_utils import (
 )
 from vllm.model_executor.models.utils import (
     WeightsMapper,
+    _merge_multimodal_embeddings,
     get_draft_quant_config,
     make_empty_intermediate_tensors_factory,
     maybe_prefix,
 )
 from vllm.sequence import IntermediateTensors
 
-from .interfaces import SupportsPP, SupportsQuant
+from .interfaces import (
+    MultiModalEmbeddings,
+    SupportsMultiModalEmbeddings,
+    SupportsPP,
+    SupportsQuant,
+    _require_is_multimodal,
+)
 from .nemotron_h import (
     NemotronHAttentionDecoderLayer,
     NemotronHMoEDecoderLayer,
@@ -327,8 +335,14 @@ class NemotronHMultiTokenPredictor(nn.Module):
         return hidden_states
 
 
-class NemotronHMTP(nn.Module, SupportsPP, SupportsQuant):
-    """NemotronH MTP model."""
+class NemotronHMTP(nn.Module, SupportsPP, SupportsQuant, SupportsMultiModalEmbeddings):
+    """NemotronH MTP model.
+
+    The draft block is trained on the target decoder's input stream. On a
+    multimodal checkpoint the placeholder positions therefore carry the
+    target's image or audio embeddings, not the text embedding of the
+    placeholder token.
+    """
 
     has_own_embed_tokens = False
     has_own_lm_head = False
@@ -371,6 +385,19 @@ class NemotronHMTP(nn.Module, SupportsPP, SupportsQuant):
 
         self.lm_head: ParallelLMHead | None = None
 
+        self.masked_embedding = HierarchicalLMHead.from_config(
+            config,
+            hidden_size=config.hidden_size,
+            vocab_size=config.vocab_size,
+        )
+        if self.masked_embedding is not None:
+            if speculative_config.draft_lm_head_quantization is not None:
+                raise ValueError(
+                    "The hierarchical head requires floating-point vocabulary weights"
+                )
+            if vllm_config.parallel_config.tensor_parallel_size != 1:
+                raise ValueError("Hierarchical Nemotron head requires TP=1")
+
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
 
         self.make_empty_intermediate_tensors = (
@@ -385,6 +412,22 @@ class NemotronHMTP(nn.Module, SupportsPP, SupportsQuant):
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.get_input_embeddings(input_ids)
+
+    def embed_input_ids(
+        self,
+        input_ids: torch.Tensor,
+        multimodal_embeddings: MultiModalEmbeddings | None = None,
+        *,
+        is_multimodal: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        inputs_embeds = self.get_input_embeddings(input_ids)
+        if multimodal_embeddings is None or len(multimodal_embeddings) == 0:
+            return inputs_embeds
+        return _merge_multimodal_embeddings(
+            inputs_embeds,
+            multimodal_embeddings,
+            _require_is_multimodal(is_multimodal),
+        )
 
     def forward(
         self,
@@ -414,14 +457,28 @@ class NemotronHMTP(nn.Module, SupportsPP, SupportsQuant):
         assert self.lm_head is not None, (
             "lm_head not initialized - must be shared from target model"
         )
+        if self.masked_embedding is not None:
+            return self.masked_embedding(hidden_states, self.lm_head.weight)
         return self.logits_processor(self.lm_head, hidden_states)
 
+    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        assert self.lm_head is not None
+        if self.masked_embedding is not None:
+            return self.masked_embedding.get_top_tokens(
+                hidden_states, self.lm_head.weight
+            )
+        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
+
     def is_unused_checkpoint_weight(self, name: str) -> bool:
-        """Only MTP weights are loaded: the embedding and LM head are the
-        target's, shared after loading, so a target refit also updates the
-        drafter."""
+        """Load MTP and router weights; embeddings and head are target-shared."""
         name = name.removeprefix("language_model.")
-        return not name.startswith("mtp.")
+        return not (
+            name.startswith("mtp.")
+            or (
+                self.masked_embedding is not None
+                and name.startswith("masked_embedding.")
+            )
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load MTP weights with proper name remapping."""
@@ -448,12 +505,19 @@ class NemotronHMTP(nn.Module, SupportsPP, SupportsQuant):
 
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
+        router_weights = []
 
         for name, loaded_weight in weights:
             # MTP weights are nested in "language_model."
             # in Multimodal Nemotron-H checkpoints.
             name = name.removeprefix("language_model.")
             if self.is_unused_checkpoint_weight(name):
+                continue
+            if name.startswith("masked_embedding."):
+                assert self.masked_embedding is not None
+                router_weights.append(
+                    (name.removeprefix("masked_embedding."), loaded_weight)
+                )
                 continue
             # Skip rotary embeddings (computed, not loaded)
             if "rotary_emb.inv_freq" in name:
@@ -541,4 +605,9 @@ class NemotronHMTP(nn.Module, SupportsPP, SupportsQuant):
             weight_loader(param, loaded_weight)
             loaded_params.add(name)
 
+        if self.masked_embedding is not None:
+            loaded_params.update(
+                "masked_embedding." + name
+                for name in self.masked_embedding.load_weights(router_weights)
+            )
         return loaded_params
