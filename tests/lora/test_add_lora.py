@@ -14,6 +14,7 @@ from vllm.lora.request import LoRARequest
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.utils.async_utils import merge_async_iterators
+from vllm.v1.engine.async_llm import AsyncLLM
 
 MODEL_PATH = "zai-org/chatglm3-6b"
 LORA_RANK = 64
@@ -90,6 +91,8 @@ async def test_add_lora(chatglm3_lora_files):
     cold_run_requests = lora_requests[part_size * 2 :]
 
     async with build_async_engine_client_from_engine_args(engine_args) as llm:
+        assert isinstance(llm, AsyncLLM)
+
         # Dummy run - So any 1-time functionality like triton kernel compilation
         # is complete here.
         await requests_processing_time(llm, dummy_run_requests)
