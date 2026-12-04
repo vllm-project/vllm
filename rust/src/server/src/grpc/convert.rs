@@ -191,12 +191,8 @@ fn build_sampling_params(
 
     // DecodingParameters
     if let Some(d) = decoding {
-        if d.presence_penalty != 0.0 {
-            params.presence_penalty = Some(d.presence_penalty);
-        }
-        if d.frequency_penalty != 0.0 {
-            params.frequency_penalty = Some(d.frequency_penalty);
-        }
+        params.presence_penalty = d.presence_penalty;
+        params.frequency_penalty = d.frequency_penalty;
         if d.repetition_penalty != 0.0 {
             params.repetition_penalty = Some(d.repetition_penalty);
         }
@@ -783,6 +779,46 @@ mod tests {
             resolved.push(prepared.text_request.decode_options.skip_special_tokens);
         }
         assert_eq!(resolved, [Some(false), Some(true)]);
+    }
+
+    /// A penalty sent as zero is the caller's value, and one left out takes the
+    /// generation-config default; the wire tells the two apart.
+    #[test]
+    fn grpc_zero_penalty_overrides_the_default_only_for_the_field_sent() {
+        let request = pb::GenerateRequest {
+            decoding: Some(pb::DecodingParameters {
+                presence_penalty: Some(0.0),
+                ..Default::default()
+            }),
+            ..base_request()
+        };
+        let decoded = pb::GenerateRequest::decode(request.encode_to_vec().as_slice()).unwrap();
+        let text = to_text_request(decoded, false, &served()).unwrap();
+        let params = vllm_text::lower_text_request(
+            text,
+            vec![1],
+            SamplingHints {
+                default_presence_penalty: Some(1.5),
+                default_frequency_penalty: Some(0.5),
+                ..Default::default()
+            },
+            SamplingLimits {
+                max_model_len: 256,
+                max_logprobs: 20,
+                model_vocab_size: 512,
+                tokenizer_vocab_size: 512,
+            },
+            StructuredOutputBackend::Xgrammar,
+            &TestTokenizer::new(),
+        )
+        .unwrap()
+        .generate_request
+        .sampling_params;
+
+        assert_eq!(
+            (params.presence_penalty, params.frequency_penalty),
+            (0.0, 0.5)
+        );
     }
 
     /// Clients built before `decoding.structured_output` still set the legacy
