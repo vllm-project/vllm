@@ -88,6 +88,9 @@ async def init_app_state(
     )
     await state.openai_serving_models.init_static_loras()
 
+    # Entrypoints in this app share this renderer instance.
+    # Set shared chat template defaults here once at startup.
+    # If an entrypoint needs different defaults, override them separately.
     engine_client.renderer.set_chat_template_config(
         ChatTemplateConfig(
             chat_template=resolved_chat_template,

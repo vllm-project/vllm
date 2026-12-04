@@ -63,6 +63,9 @@ async def init_render_app_state(
         args.reasoning_parser or vllm_config.structured_outputs_config.reasoning_parser
     )
 
+    # Entrypoints in this app share this renderer instance.
+    # Set shared chat template defaults here once at startup.
+    # If an entrypoint needs different defaults, override them separately.
     renderer.set_chat_template_config(
         ChatTemplateConfig(
             chat_template=resolved_chat_template,
