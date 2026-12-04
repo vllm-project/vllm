@@ -38,6 +38,7 @@ if current_platform.is_rocm():
         _ON_GFX942,
         _ON_GFX950,
         _ON_GFX1151,
+        _ON_GFX1250,
         _ON_RDNA,
         get_cdna_version,
     )
@@ -45,6 +46,7 @@ else:
     _ON_GFX942 = False
     _ON_GFX950 = False
     _ON_GFX1151 = False
+    _ON_GFX1250 = False
     _ON_RDNA = False
 
     def get_cdna_version() -> int:
@@ -899,18 +901,24 @@ def rocm_fp8_paged_mqa_logits(
         aiter_paged_mqa_logits_module = paged_mqa_logits_module()
 
     if aiter_paged_mqa_logits_module is not None:
-        if _USE_FUSED_PAGED_MQA_LOGITS:
+        # gfx1250 needs a preshuffled indexer K cache when block_size > 1;
+        # C4A (DeepSeek-V4) is row-major, so it never takes this path.
+        if _USE_FUSED_PAGED_MQA_LOGITS or (
+            _ON_GFX1250 and not _indexer_k_is_c4a_block_flat(compress_ratio)
+        ):
             batch_size, next_n, heads, _ = q_fp8.shape
             out_logits = _decode_logits_workspace(batch_size * next_n, max_model_len)
             preshuffle = indexer_k_cache_is_shuffled(block_size) and not _ON_RDNA
-            if next_n > 1 and dcp_world_size > 1:
+            # gfx1250 stays on Gluon: aiter.paged_mqa_logits is not validated
+            # there.
+            if _ON_GFX1250 or (next_n > 1 and dcp_world_size > 1):
                 # Both kernels bound MTP row j by the last per-row length, and
                 # top-k reads each row's own length. DCP localizes those per
                 # rank, so two rows can share one length and top-k reads one
                 # column past the bound. Gluon writes -inf there; FlyDSL
                 # leaves it stale, so keep Gluon until AITER fills it.
                 logger.info_once(
-                    "Using AITER Gluon paged-MQA logits from %s for MTP with DCP.",
+                    "Using AITER Gluon paged-MQA logits from %s.",
                     aiter_paged_mqa_logits_module.__name__,
                 )
                 aiter_paged_mqa_logits_module.deepgemm_fp8_paged_mqa_logits(
