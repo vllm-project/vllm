@@ -356,6 +356,8 @@ class ModelRunnerOutput:
     # Iterations whose GPU timing has completed; see IterationTimer.
     iteration_records: list[SchedulerIterationDetails] = field(default_factory=list)
 
+    ple_consumed_result_ids: set[str] = field(default_factory=set)
+
     @staticmethod
     def with_kv_conn_output_only(
         kv_connector_output: KVConnectorOutput | None,

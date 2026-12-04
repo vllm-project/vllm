@@ -2307,6 +2307,10 @@ class ModelConfig:
         return self._model_info.has_noops
 
     @property
+    def has_ple_model_adapter(self) -> bool:
+        return self._model_info.has_ple_model_adapter
+
+    @property
     def supports_kv_cache_grouping(self) -> bool:
         return self._model_info.supports_kv_cache_grouping
 

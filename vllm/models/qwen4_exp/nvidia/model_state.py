@@ -42,6 +42,8 @@ class Qwen4ExpModelState(MambaHybridModelState):
         if self.ngram_context_len <= 0:
             raise ValueError("N-gram embedding requires context length >= 1.")
         self.ngram_eos_token_id = int(config.eos_token_id)
+        engram = vllm_config.engram_config
+        self.uses_staged_ple = engram is not None and engram.prefill_ple_enabled
         # PLE runs inside captured regions, so these buffers keep a fixed shape
         # and address as the active request count changes between replays.
         self.ngram_context = torch.full(
@@ -105,19 +107,23 @@ class Qwen4ExpModelState(MambaHybridModelState):
         if not self.uses_ngram_embedding:
             return model_inputs
 
-        num_reqs_padded = input_batch.num_reqs_after_padding
         query_start_loc = self.ple_query_start_loc
-        query_start_loc[: num_reqs_padded + 1].copy_(input_batch.query_start_loc)
-        # Represent unused capacity as trailing zero-length requests.
-        query_start_loc[num_reqs_padded + 1 :].copy_(input_batch.query_start_loc[-1])
-        ngram_context = self._prepare_ngram_context(input_batch, req_states)
-        if self.host_staged_modules:
-            stage_host_rows(
-                self.host_staged_modules,
-                input_batch.input_ids,
-                query_start_loc,
-                ngram_context,
-            )
+        if self.uses_staged_ple:
+            # Staged rows bypass GPU hashing. Forward still takes both buffers.
+            ngram_context = self.ngram_context
+        else:
+            num_offsets = input_batch.num_reqs_after_padding + 1
+            query_start_loc[:num_offsets].copy_(input_batch.query_start_loc)
+            # Represent unused capacity as trailing zero-length requests.
+            query_start_loc[num_offsets:].copy_(input_batch.query_start_loc[-1])
+            ngram_context = self._prepare_ngram_context(input_batch, req_states)
+            if self.host_staged_modules:
+                stage_host_rows(
+                    self.host_staged_modules,
+                    input_batch.input_ids,
+                    query_start_loc,
+                    ngram_context,
+                )
         model_inputs.update(
             query_start_loc=query_start_loc,
             ngram_context=ngram_context,

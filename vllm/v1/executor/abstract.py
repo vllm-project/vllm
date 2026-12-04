@@ -26,10 +26,12 @@ from vllm.v1.engine import ReconfigureDistributedRequest
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 from vllm.v1.metrics.stats import SchedulerIterationDetails
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
+from vllm.v1.ple.output import PLEOutputAggregator
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBase
+    from vllm.v1.ple.connector import PLEConnector
 
 logger = init_logger(__name__)
 
@@ -120,6 +122,7 @@ class Executor(ABC):
         self.device_config = vllm_config.device_config
         self.speculative_config = vllm_config.speculative_config
         self.observability_config = vllm_config.observability_config
+        self.ple_output_aggregator: PLEOutputAggregator | None = None
         self._init_executor()
         self.sleeping_tags: set[str] = set()
         self.kv_output_aggregator: KVOutputAggregator | None = None
@@ -382,6 +385,21 @@ class Executor(ABC):
     def shutdown(self) -> None:
         """Shutdown the executor."""
         self.collective_rpc("shutdown")
+
+    def initialize_ple_readers(self, connector: "PLEConnector") -> None:
+        # Even a partial initialization can leave a worker using the pool.
+        self.ple_output_aggregator = PLEOutputAggregator(
+            self.parallel_config.world_size
+        )
+        try:
+            self.collective_rpc(
+                "initialize_ple_reader", args=(connector.reader_config,)
+            )
+        except BaseException:
+            # Other ranks may have already mapped and registered the pool.
+            self.shutdown()
+            connector.close(consumers_stopped=True)
+            raise
 
     def init_kv_output_aggregator(self, connector: "KVConnectorBase") -> None:
         """Init KVOutputAggregator."""

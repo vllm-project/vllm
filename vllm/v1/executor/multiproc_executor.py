@@ -77,6 +77,7 @@ from vllm.v1.outputs import (
     KVConnectorOutput,
     ModelRunnerOutput,
 )
+from vllm.v1.ple.output import PLEOutputAggregator
 from vllm.v1.worker.worker_base import WorkerWrapperBase
 
 logger = init_logger(__name__)
@@ -445,6 +446,7 @@ class MultiprocExecutor(Executor):
             timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS,
             kv_output_aggregator=self.kv_output_aggregator,
             ec_output_aggregator=self.ec_output_aggregator,
+            ple_output_aggregator=self.ple_output_aggregator,
         )
 
     def sample_tokens(  # type: ignore[override]
@@ -458,6 +460,7 @@ class MultiprocExecutor(Executor):
             timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS,
             kv_output_aggregator=self.kv_output_aggregator,
             ec_output_aggregator=self.ec_output_aggregator,
+            ple_output_aggregator=self.ple_output_aggregator,
         )
 
     def execute_dummy_batch(self) -> list[SchedulerIterationDetails] | None:
@@ -485,6 +488,7 @@ class MultiprocExecutor(Executor):
         unique_reply_rank: int | None = None,
         kv_output_aggregator: KVOutputAggregator | None = None,
         ec_output_aggregator: ECOutputAggregator | None = None,
+        ple_output_aggregator: PLEOutputAggregator | None = None,
     ) -> Any:
         """Returns single result if unique_reply_rank and/or an output
         aggregator is provided, otherwise list."""
@@ -497,7 +501,11 @@ class MultiprocExecutor(Executor):
         deadline = None if timeout is None else time.monotonic() + timeout
         kwargs = kwargs or {}
 
-        aggregators = [a for a in (kv_output_aggregator, ec_output_aggregator) if a]
+        aggregators = [
+            a
+            for a in (kv_output_aggregator, ec_output_aggregator, ple_output_aggregator)
+            if a
+        ]
         aggregate: Callable[[Any], Any]
         if aggregators:
             output_rank = None
@@ -509,6 +517,7 @@ class MultiprocExecutor(Executor):
                 result = outputs[rank]
                 for a in aggregators:
                     result = a.aggregate(outputs, output_rank=rank)
+                    outputs[rank] = result
                 return result
 
             aggregate = _aggregate
@@ -681,7 +690,18 @@ class MultiprocExecutor(Executor):
                 mq.shutdown()
             self.response_mqs = []
 
+        if self.ple_output_aggregator is not None:
+            self._wait_for_ple_consumers()
         logger.debug_once("[shutdown] Executor: complete")
+
+    def _wait_for_ple_consumers(self) -> None:
+        # Another thread can already be shutting down, or SIGKILL can still
+        # be in flight. Hold the provider's pool until each reader has exited.
+        deadline = time.monotonic() + envs.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS
+        for worker in self.workers:
+            worker.proc.join(timeout=max(0.0, deadline - time.monotonic()))
+            if worker.proc.is_alive():
+                raise TimeoutError("PLE worker still holds the shared pool")
 
     def check_health(self) -> None:
         self.collective_rpc("check_health", timeout=10)
