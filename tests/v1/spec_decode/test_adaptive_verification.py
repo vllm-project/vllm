@@ -521,3 +521,249 @@ def test_draft_budget_kernel_admits_exact_budget_on_ties():
     survival = torch.empty(num_reqs * num_steps, dtype=torch.int32, device="cuda")
     assign_draft_token_budget(confidence_probs, idx_mapping, capacities, 800, survival)
     assert capacities.tolist() == [3] * 266 + [2] + [0] * 33
+
+
+def test_uva_writeback_skips_copy_stream_and_preserves_resets(monkeypatch):
+    """UVA mode writes confidences and admitted drafts on the main stream."""
+
+    class FakeEvent:
+        def __init__(self, blocking: bool = True, device=None):
+            self.recorded_streams: list[object] = []
+            self.sync_calls = 0
+
+        def record(self, stream_obj=None):
+            self.recorded_streams.append(stream_obj)
+
+        def synchronize(self):
+            self.sync_calls += 1
+
+    class FakeUvaBuffer:
+        def __init__(self, size, dtype):
+            self.cpu = torch.zeros(size, dtype=dtype, device="cpu")
+            self.np = self.cpu.numpy()
+            self._uva = self.cpu
+
+        def uva(self, n=None):
+            return self._uva[:n] if n is not None else self._uva
+
+    fake_stream = object()
+    monkeypatch.setattr(adaptive_module, "is_uva_available", lambda: True)
+    monkeypatch.setattr(
+        adaptive_module,
+        "current_platform",
+        SimpleNamespace(is_cuda_alike=lambda: True),
+    )
+    monkeypatch.setattr(adaptive_module, "UvaBuffer", FakeUvaBuffer)
+    monkeypatch.setattr(adaptive_module.torch, "Event", FakeEvent)
+    monkeypatch.setattr(
+        adaptive_module.torch.accelerator,
+        "current_stream",
+        lambda _dev: fake_stream,
+    )
+    monkeypatch.setattr(
+        adaptive_module,
+        "new_d2h_stream",
+        lambda _dev: pytest.fail("D2H copy stream must not be created under UVA"),
+    )
+    monkeypatch.setattr(
+        adaptive_module,
+        "async_tensor_h2d",
+        lambda arr, out: out.copy_(torch.from_numpy(arr)),
+    )
+    monkeypatch.setattr(
+        adaptive_module,
+        "assign_draft_token_budget",
+        lambda probs, idx_mapping, capacities, budget, survival: capacities.copy_(
+            global_topk_budget(probs, idx_mapping, capacities, budget)
+        ),
+    )
+
+    # Use a fake non-CPU device object whose `.type` is "cuda" while keeping
+    # actual tensor allocations on CPU via a minimal req_states stub.
+    orig_empty = torch.empty
+
+    def cpu_empty(*args, **kwargs):
+        kwargs["device"] = "cpu"
+        return orig_empty(*args, **kwargs)
+
+    monkeypatch.setattr(adaptive_module.torch, "empty", cpu_empty)
+    monkeypatch.setattr(
+        adaptive_module.torch,
+        "device",
+        lambda dev: SimpleNamespace(type="cuda") if dev == "fake_cuda" else dev,
+    )
+
+    req_states = SimpleNamespace(
+        num_speculative_steps=2,
+        device="fake_cuda",
+        max_num_reqs=4,
+    )
+    query_start_loc = orig_empty(5, dtype=torch.int32)
+    manager = AdaptiveVerificationManager(
+        req_states,
+        query_start_loc,
+        num_bonus_tokens=1,
+        max_total_logits=16,
+        copy_admitted_drafts_to_host=True,
+        max_concurrent_batches=2,
+    )
+
+    assert manager._use_uva is True
+    assert manager._copy_stream is None
+    assert all(isinstance(slot, FakeUvaBuffer) for slot in manager._stale_confidences)
+    assert isinstance(manager._admitted_drafts_uva, FakeUvaBuffer)
+
+    # Step 1: record confidences for slots [0, 2]; slot 0 becomes write_idx.
+    probs_step1 = torch.tensor([[0.2, 0.3], [0.8, 0.9]], dtype=torch.float32)
+    batch = SimpleNamespace(num_reqs=2, idx_mapping=torch.tensor([0, 2]))
+    manager.record_confidences(probs_step1, batch)
+    assert manager._copy_events[0].recorded_streams == [fake_stream]
+    np.testing.assert_allclose(manager._stale_confidences[0].np[0], [0.2, 0.3])
+    np.testing.assert_allclose(manager._stale_confidences[0].np[2], [0.8, 0.9])
+
+    # Add a new request on slot 0 while slot 0 is in flight; next rotation resets it.
+    manager.add_request(0)
+    probs_step2 = torch.tensor([[0.4, 0.5], [0.6, 0.7]], dtype=torch.float32)
+    manager.record_confidences(probs_step2, batch)
+    assert manager._stale_idx == 0
+    np.testing.assert_allclose(manager._stale_confidences[0].np[0], [1.0, 1.0])
+    np.testing.assert_allclose(manager._stale_confidences[0].np[2], [0.8, 0.9])
+
+    # Admitted drafts copy over UVA on the main stream when the budget binds.
+    manager._batch_budget = (
+        {"r0": 2, "r2": 2},
+        {"r0": 1, "r2": 1},
+        2,
+    )
+    _, _, draft_budget, admitted = manager.reallocate_drafts(
+        ["r0", "r2"], torch.tensor([0, 2])
+    )
+    assert draft_budget == 2
+    assert admitted is not None
+    assert manager._admitted_drafts_event.recorded_streams == [fake_stream]
+    assert admitted.wait().tolist() == [0, 2]
+
+
+def test_non_uva_fallback_uses_copy_stream(monkeypatch):
+    """Platforms without UVA keep the CpuGpuBuffer + D2H copy stream path."""
+
+    class FakeStream:
+        def __init__(self):
+            self.waited: list[object] = []
+
+        def wait_stream(self, other):
+            self.waited.append(other)
+
+    class FakeEvent:
+        def __init__(self, blocking: bool = True, device=None):
+            self.record_calls = 0
+
+        def record(self, stream_obj=None):
+            self.record_calls += 1
+
+        def synchronize(self):
+            pass
+
+    class FakeCpuGpuBuffer:
+        def __init__(self, *size, dtype, device):
+            self.cpu = torch.zeros(size, dtype=dtype, device="cpu")
+            self.gpu = torch.zeros(size, dtype=dtype, device="cpu")
+            self.np = self.cpu.numpy()
+            self.copy_to_cpu_calls = 0
+
+        def copy_to_cpu(self):
+            self.copy_to_cpu_calls += 1
+            self.cpu.copy_(self.gpu)
+
+    fake_d2h_stream = FakeStream()
+    monkeypatch.setattr(adaptive_module, "is_uva_available", lambda: False)
+    monkeypatch.setattr(adaptive_module, "new_d2h_stream", lambda _dev: fake_d2h_stream)
+    monkeypatch.setattr(adaptive_module, "CpuGpuBuffer", FakeCpuGpuBuffer)
+    monkeypatch.setattr(adaptive_module, "stream", lambda *_args: nullcontext())
+    monkeypatch.setattr(adaptive_module.torch, "Event", FakeEvent)
+    monkeypatch.setattr(
+        adaptive_module.torch.accelerator,
+        "current_stream",
+        lambda _dev: object(),
+    )
+
+    req_states = SimpleNamespace(
+        num_speculative_steps=2,
+        device=torch.device("cpu"),
+        max_num_reqs=4,
+    )
+    manager = AdaptiveVerificationManager(
+        req_states,
+        torch.empty(5, dtype=torch.int32),
+        num_bonus_tokens=1,
+        max_total_logits=16,
+        copy_admitted_drafts_to_host=False,
+        max_concurrent_batches=2,
+    )
+    assert manager._use_uva is False
+    assert manager._copy_stream is fake_d2h_stream
+    probs = torch.tensor([[0.3, 0.7]], dtype=torch.float32)
+    batch = SimpleNamespace(num_reqs=1, idx_mapping=torch.tensor([1]))
+    manager.record_confidences(probs, batch)
+    assert len(fake_d2h_stream.waited) == 1
+    assert manager._stale_confidences[0].copy_to_cpu_calls == 1
+    np.testing.assert_allclose(manager._stale_confidences[0].np[1], [0.3, 0.7])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_uva_writeback_cuda_end_to_end():
+    """End-to-end GPU test of UVA confidence & admitted-draft writeback."""
+    from vllm.utils.platform_utils import is_uva_available
+
+    if not is_uva_available():
+        pytest.skip("UVA is not available on this GPU")
+
+    device = torch.device("cuda")
+    req_states = SimpleNamespace(
+        num_speculative_steps=3,
+        device=device,
+        max_num_reqs=8,
+    )
+    manager = AdaptiveVerificationManager(
+        req_states,
+        torch.zeros(9, dtype=torch.int32, device=device),
+        num_bonus_tokens=1,
+        max_total_logits=32,
+        copy_admitted_drafts_to_host=True,
+        max_concurrent_batches=2,
+    )
+    assert manager._use_uva is True
+    assert manager._copy_stream is None
+
+    idx_mapping = torch.tensor([1, 5], dtype=torch.int64, device=device)
+    probs1 = torch.tensor(
+        [[0.9, 0.8, 0.7], [0.2, 0.1, 0.05]], dtype=torch.float32, device=device
+    )
+    manager.record_confidences(probs1, SimpleNamespace(num_reqs=2, idx_mapping=idx_mapping))
+    # Rotate once more so slot 0 becomes the readable stale slot.
+    probs2 = torch.tensor(
+        [[0.4, 0.4, 0.4], [0.6, 0.6, 0.6]], dtype=torch.float32, device=device
+    )
+    manager.record_confidences(probs2, SimpleNamespace(num_reqs=2, idx_mapping=idx_mapping))
+    np.testing.assert_allclose(
+        manager._stale_confidences[manager._stale_idx].np[1], [0.9, 0.8, 0.7]
+    )
+    np.testing.assert_allclose(
+        manager._stale_confidences[manager._stale_idx].np[5], [0.2, 0.1, 0.05]
+    )
+
+    manager._batch_budget = (
+        {"r1": 3, "r5": 3},
+        {"r1": 1, "r5": 1},
+        3,
+    )
+    _, _, budget, admitted = manager.reallocate_drafts(["r1", "r5"], idx_mapping)
+    assert budget == 3
+    assert admitted is not None
+    expected = global_topk_budget(
+        manager._confidence_probs,
+        idx_mapping,
+        torch.tensor([3, 3], dtype=torch.int32, device=device),
+        3,
+    )
+    assert admitted.wait().tolist() == expected.tolist()

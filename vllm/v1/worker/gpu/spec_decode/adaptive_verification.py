@@ -13,8 +13,10 @@ import vllm.envs as envs
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.utils import CpuGpuBuffer
@@ -23,6 +25,7 @@ from vllm.v1.worker.gpu.attn_utils import (
     get_query_lens_mismatch_unsupported_backend,
     get_varlen_cudagraph_unsupported_backend,
 )
+from vllm.v1.worker.gpu.buffer_utils import UvaBuffer
 
 logger = init_logger(__name__)
 _PROFILE_REPLAYS = 5
@@ -237,7 +240,12 @@ class AdaptiveVerificationManager:
         self.req_states = req_states
         self.num_speculative_steps = req_states.num_speculative_steps
         device = req_states.device
-        self._copy_stream = new_d2h_stream(device)
+        self._use_uva = (
+            torch.device(device).type != "cpu"
+            and is_uva_available()
+            and current_platform.is_cuda_alike()
+        )
+        self._copy_stream = None if self._use_uva else new_d2h_stream(device)
 
         self.num_bonus_tokens = num_bonus_tokens
         # Rejection sampling verifies logits in one contiguous chunk; the
@@ -268,24 +276,41 @@ class AdaptiveVerificationManager:
         # Batch-sharded sampling sizes its all-to-all from host counts, so it
         # needs the admitted split on the host.
         self._copy_admitted_drafts_to_host = copy_admitted_drafts_to_host
+        self._admitted_drafts_uva: UvaBuffer | None = None
         if copy_admitted_drafts_to_host:
-            self._admitted_drafts_cpu = torch.empty(
-                max_num_reqs, dtype=torch.int32, pin_memory=True
-            )
+            if self._use_uva:
+                self._admitted_drafts_uva = UvaBuffer(max_num_reqs, dtype=torch.int32)
+                self._admitted_drafts_cpu = self._admitted_drafts_uva.cpu
+            else:
+                self._admitted_drafts_cpu = torch.empty(
+                    max_num_reqs, dtype=torch.int32, pin_memory=True
+                )
             self._admitted_drafts_event = torch.Event(blocking=True, device=device)
 
-        # A ring of D2H slots, one per in-flight step, preserves stale inputs for
-        # budget selection; budgets read the oldest, so its copy rarely blocks.
+        # A ring of host-visible slots, one per in-flight step, preserves stale
+        # inputs for budget selection; budgets read the oldest, so its copy
+        # rarely blocks. With UVA the GPU writes directly to pinned host memory
+        # on the main stream without an intermediate GPU copy or D2H stream.
         num_slots = max(2, max_concurrent_batches)
-        self._stale_confidences = [
-            CpuGpuBuffer(
-                max_num_reqs,
-                self.num_speculative_steps,
-                dtype=torch.float32,
-                device=device,
-            )
-            for _ in range(num_slots)
-        ]
+        self._stale_confidences: list[UvaBuffer | CpuGpuBuffer]
+        if self._use_uva:
+            self._stale_confidences = [
+                UvaBuffer(
+                    (max_num_reqs, self.num_speculative_steps),
+                    dtype=torch.float32,
+                )
+                for _ in range(num_slots)
+            ]
+        else:
+            self._stale_confidences = [
+                CpuGpuBuffer(
+                    max_num_reqs,
+                    self.num_speculative_steps,
+                    dtype=torch.float32,
+                    device=device,
+                )
+                for _ in range(num_slots)
+            ]
         self._copy_events = [
             torch.Event(blocking=True, device=device) for _ in range(num_slots)
         ]
@@ -396,13 +421,17 @@ class AdaptiveVerificationManager:
 
         self._confidence_probs[input_batch.idx_mapping] = confidence_probs[:num_reqs]
         write_slot = self._stale_confidences[write_idx]
-        write_slot.gpu.copy_(self._confidence_probs)
-
         current_stream = torch.accelerator.current_stream(self.req_states.device)
-        self._copy_stream.wait_stream(current_stream)
-        with stream(self._copy_stream, current_stream):
-            write_slot.copy_to_cpu()
-            self._copy_events[write_idx].record()
+        if isinstance(write_slot, UvaBuffer):
+            write_slot.uva().copy_(self._confidence_probs)
+            self._copy_events[write_idx].record(current_stream)
+        else:
+            assert self._copy_stream is not None
+            write_slot.gpu.copy_(self._confidence_probs)
+            self._copy_stream.wait_stream(current_stream)
+            with stream(self._copy_stream, current_stream):
+                write_slot.copy_to_cpu()
+                self._copy_events[write_idx].record()
 
     def get_num_tokens(
         self,
@@ -579,10 +608,15 @@ class AdaptiveVerificationManager:
         ):
             admitted_cpu = self._admitted_drafts_cpu[:num_reqs]
             current_stream = torch.accelerator.current_stream(self.req_states.device)
-            self._copy_stream.wait_stream(current_stream)
-            with stream(self._copy_stream, current_stream):
-                admitted_cpu.copy_(capacities, non_blocking=True)
-                self._admitted_drafts_event.record()
+            if self._admitted_drafts_uva is not None:
+                self._admitted_drafts_uva.uva(num_reqs).copy_(capacities)
+                self._admitted_drafts_event.record(current_stream)
+            else:
+                assert self._copy_stream is not None
+                self._copy_stream.wait_stream(current_stream)
+                with stream(self._copy_stream, current_stream):
+                    admitted_cpu.copy_(capacities, non_blocking=True)
+                    self._admitted_drafts_event.record()
             admitted_drafts = AdmittedDraftCounts(
                 admitted_cpu, self._admitted_drafts_event
             )
