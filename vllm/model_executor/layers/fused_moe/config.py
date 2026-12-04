@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum
-from typing import TYPE_CHECKING, Union
+from typing import TYPE_CHECKING, Any, Self, Union
 
 import torch
 
@@ -1147,6 +1147,38 @@ class FusedMoEQuantConfig:
         assert quant_config.per_out_ch_quant == per_out_ch_quant
         assert quant_config.block_shape == block_shape
         return quant_config
+
+    @classmethod
+    def from_group_shapes(
+        cls,
+        *,
+        quant_dtype: torch.dtype | str | None,
+        weight_dtype: torch.dtype | str | None,
+        activation_group_shape: GroupShape | None,
+        weight_group_shape: GroupShape | None,
+        w1_scale: torch.Tensor | None = None,
+        w2_scale: torch.Tensor | None = None,
+        g1_alphas: torch.Tensor | None = None,
+        g2_alphas: torch.Tensor | None = None,
+        w1_zp: torch.Tensor | None = None,
+        w2_zp: torch.Tensor | None = None,
+        w1_bias: torch.Tensor | None = None,
+        w2_bias: torch.Tensor | None = None,
+        **config_fields: Any,
+    ) -> Self:
+        """Build a config with independent activation and weight group shapes."""
+        activation = FusedMoEQuantDesc(quant_dtype, activation_group_shape)
+        return cls(
+            _a1=activation,
+            _a2=activation,
+            _w1=FusedMoEQuantDesc(
+                weight_dtype, weight_group_shape, w1_scale, g1_alphas, w1_zp, w1_bias
+            ),
+            _w2=FusedMoEQuantDesc(
+                weight_dtype, weight_group_shape, w2_scale, g2_alphas, w2_zp, w2_bias
+            ),
+            **config_fields,
+        )
 
 
 def fp8_w8a8_moe_quant_config(
