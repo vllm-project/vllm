@@ -9,7 +9,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from vllm import PoolingParams
 from vllm.entrypoints.pooling.base.protocol import (
+    ChatRequestOptionsMixin,
     EmbeddingTokenizeParamsMixin,
     FixedMaxLenTokenizeParamsMixin,
     PoolingBasicRequestMixin,
@@ -236,6 +238,138 @@ class TestOfflineBuildTokParams:
             "add_special_tokens": flag,
             "max_length": 16,
         }
+
+
+class TestOnlineBuildChatParams:
+    def test_defaults_apply_false_flags(self):
+        params = ChatRequestOptionsMixin().build_chat_params("default_tpl", "string")
+        assert params.chat_template == "default_tpl"
+        assert params.chat_template_content_format == "string"
+        assert params.chat_template_kwargs == {
+            "add_generation_prompt": False,
+            "continue_final_message": False,
+        }
+
+    @pytest.mark.parametrize("continue_final_message", [False, True])
+    def test_request_fields_override_template_kwargs(self, continue_final_message):
+        request = ChatRequestOptionsMixin(
+            chat_template="request_tpl",
+            continue_final_message=continue_final_message,
+            chat_template_kwargs={
+                "add_generation_prompt": True,
+                "continue_final_message": not continue_final_message,
+                "custom_arg": "value",
+            },
+        )
+        params = request.build_chat_params("default_tpl", "openai")
+        assert params.chat_template == "request_tpl"
+        assert params.chat_template_content_format == "openai"
+        assert params.chat_template_kwargs == {
+            "add_generation_prompt": False,
+            "continue_final_message": continue_final_message,
+            "custom_arg": "value",
+        }
+
+    def test_conflicting_request_fields_raise(self):
+        with pytest.raises(VLLMValidationError, match="Cannot set both"):
+            ChatRequestOptionsMixin(
+                add_generation_prompt=True,
+                continue_final_message=True,
+            )
+
+
+class TestOfflineBuildChatParams:
+    @pytest.mark.parametrize(
+        "context_kwargs", [None, {}, {"load_audio_from_video": True}]
+    )
+    def test_mm_processor_kwargs_are_forwarded(self, context_kwargs):
+        pooling_kwargs = {"load_audio_from_video": False}
+        ctx = _make_offline_context(mm_processor_kwargs=context_kwargs)
+        params = ctx.build_chat_params(
+            PoolingParams(extra_kwargs={"mm_processor_kwargs": pooling_kwargs}),
+            None,
+            None,
+            tokenize=False,
+        )
+        assert params.mm_processor_kwargs == (
+            pooling_kwargs if context_kwargs is None else context_kwargs
+        )
+
+    def test_defaults_apply_false_flags_and_preserve_auto_format(self):
+        ctx = _make_offline_context()
+        params = ctx.build_chat_params(
+            PoolingParams(), "default_tpl", None, tokenize=False
+        )
+        assert params.chat_template == "default_tpl"
+        assert params.chat_template_content_format == "auto"
+        assert params.chat_template_kwargs == {
+            "add_generation_prompt": False,
+            "continue_final_message": False,
+            "tokenize": False,
+        }
+
+    def test_template_kwargs_precedence(self):
+        ctx = _make_offline_context(
+            chat_template_kwargs={
+                "from_context": "context",
+                "continue_final_message": True,
+                "tokenize": False,
+            },
+            continue_final_message=False,
+        )
+        params = ctx.build_chat_params(
+            PoolingParams(
+                extra_kwargs={
+                    "chat_template_kwargs": {
+                        "from_pooling": "pooling",
+                        "from_context": "pooling",
+                    }
+                }
+            ),
+            None,
+            {
+                "add_generation_prompt": True,
+                "from_defaults": "default",
+                "from_pooling": "default",
+                "from_context": "default",
+            },
+            tokenize=True,
+        )
+        assert params.chat_template_kwargs == {
+            "add_generation_prompt": True,
+            "continue_final_message": False,
+            "from_defaults": "default",
+            "from_pooling": "pooling",
+            "from_context": "context",
+            "tokenize": True,
+        }
+
+    def test_explicit_template_and_content_format(self):
+        ctx = _make_offline_context(
+            chat_template="ctx_tpl",
+            chat_template_content_format="openai",
+        )
+        params = ctx.build_chat_params(
+            PoolingParams(), "default_tpl", None, tokenize=False
+        )
+        assert params.chat_template == "ctx_tpl"
+        assert params.chat_template_content_format == "openai"
+
+    @pytest.mark.parametrize("continue_in_template_kwargs", [False, True])
+    def test_conflicting_flags_raise(self, continue_in_template_kwargs):
+        ctx = _make_offline_context(
+            add_generation_prompt=True,
+            continue_final_message=None if continue_in_template_kwargs else True,
+        )
+        extra_kwargs = (
+            {"chat_template_kwargs": {"continue_final_message": True}}
+            if continue_in_template_kwargs
+            else None
+        )
+        with pytest.raises(VLLMValidationError, match="Cannot set both"):
+            ctx.build_chat_params(
+                PoolingParams(extra_kwargs=extra_kwargs), None, None, tokenize=False
+            )
 
 
 # =============================================================================

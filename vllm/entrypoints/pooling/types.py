@@ -22,7 +22,7 @@ from vllm.exceptions import VLLMValidationError
 from vllm.inputs import DataPrompt, EngineInput
 from vllm.lora.request import LoRARequest
 from vllm.outputs import LateChunkingMetadata
-from vllm.renderers import ChatParams, TokenizeParams
+from vllm.renderers import ChatParams, TokenizeParams, merge_kwargs
 from vllm.renderers.chat_utils.types import (
     ChatCompletionMessageParam,
     ChatTemplateContentFormatOption,
@@ -188,6 +188,64 @@ class OfflineInputsContext:
             return default_tok_params
         return default_tok_params.with_kwargs(**tok_kwargs)
 
+    def build_chat_template_kwargs(
+        self,
+        params: PoolingParams,
+        chat_template_kwargs: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        template_kwargs = merge_kwargs(
+            dict(add_generation_prompt=False, continue_final_message=False),
+            chat_template_kwargs,
+        )
+        template_kwargs = merge_kwargs(
+            template_kwargs, (params.extra_kwargs or {}).get("chat_template_kwargs")
+        )
+        template_kwargs = merge_kwargs(template_kwargs, self.chat_template_kwargs)
+        template_kwargs = merge_kwargs(
+            template_kwargs,
+            dict(
+                add_generation_prompt=self.add_generation_prompt,
+                continue_final_message=self.continue_final_message,
+            ),
+        )
+        if template_kwargs.get("add_generation_prompt") and template_kwargs.get(
+            "continue_final_message"
+        ):
+            raise VLLMValidationError(
+                "Cannot set both `continue_final_message` and "
+                "`add_generation_prompt` to True."
+            )
+        return template_kwargs
+
+    def build_chat_params(
+        self,
+        params: PoolingParams,
+        default_chat_template: str | None,
+        default_template_kwargs: dict[str, Any] | None,
+        *,
+        tokenize: bool,
+    ) -> ChatParams:
+        return ChatParams(
+            chat_template=(
+                default_chat_template
+                if self.chat_template is None
+                else self.chat_template
+            ),
+            chat_template_content_format=self.chat_template_content_format,
+            chat_template_kwargs=(
+                self.build_chat_template_kwargs(params, default_template_kwargs)
+                | {"tokenize": tokenize}
+            ),
+            mm_processor_kwargs=self._resolve_mm_processor_kwargs(params.extra_kwargs),
+        )
+
+    def _resolve_mm_processor_kwargs(
+        self, extra_kwargs: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        if self.mm_processor_kwargs is not None:
+            return self.mm_processor_kwargs
+        return (extra_kwargs or {}).get("mm_processor_kwargs")
+
     def build_prompt_extras(
         self,
         params: PoolingParams | None,
@@ -195,11 +253,7 @@ class OfflineInputsContext:
         prompt_extras: dict[str, Any] = dict(
             params.extra_kwargs if params and params.extra_kwargs else {}
         )
-        merged = {
-            k: v
-            for k in ("cache_salt", "mm_processor_kwargs")
-            if (v := prompt_extras.get(k)) is not None
-        }
+        merged = {}
 
         req_media_io_kwargs = (
             self.media_io_kwargs
@@ -207,14 +261,18 @@ class OfflineInputsContext:
             else prompt_extras.get("media_io_kwargs")
         )
 
-        if self.cache_salt is not None:
-            merged["cache_salt"] = self.cache_salt
+        cache_salt = self.cache_salt
+        if cache_salt is None:
+            cache_salt = prompt_extras.get("cache_salt")
+        if cache_salt is not None:
+            merged["cache_salt"] = cache_salt
 
         if req_media_io_kwargs is not None:
             merged["media_io_kwargs"] = req_media_io_kwargs
 
-        if self.mm_processor_kwargs is not None:
-            merged["mm_processor_kwargs"] = self.mm_processor_kwargs
+        mm_processor_kwargs = self._resolve_mm_processor_kwargs(prompt_extras)
+        if mm_processor_kwargs is not None:
+            merged["mm_processor_kwargs"] = mm_processor_kwargs
 
         # Validate the final resolved `cache_salt` (from context or `extra_kwargs`)
         # before passing `prompt_extras` downstream.
@@ -250,7 +308,7 @@ class OfflineInputsContext:
 
 @dataclass(slots=True)
 class OfflineEncodeInputsContext(OfflineInputsContext):
-    prompts: PromptType | Sequence[PromptType]
+    prompts: PoolingInput | Sequence[PoolingInput]
     pooling_params: PoolingParams | Sequence[PoolingParams] | None
 
 
