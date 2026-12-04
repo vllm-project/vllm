@@ -578,6 +578,34 @@ témoin des appels **sans** en-tête, comptés comme adoption par défaut.
 Limites vendues d'avance : un appelant qui ne pose ni sonde ni nom reste
 `anonymous` dans le compteur — seule sa ligne de journal le distingue, par
 son User-Agent. L'attribution n'est pas une authentification.
+
+#### Ce que le compteur ne dit pas — les deux limites de l'instrument (03/12)
+
+**1. La ligne `?`.** `by_type["?"]` compte les corps de tâche **sans champ
+`type`** : le compteur les incrémente quand même
+(`_bump_usage(body.get("type", "?"))`), avant la validation du contrat — un
+appel qui ne dit pas ce qu'il demande est donc compté, mais pas classé. Deux
+appels de ce genre sont enregistrés (0 ok, 26/11 00:04Z).
+
+**Décision du 03/12 (#625, point 3) : la limite est documentée, pas
+instrumentée.** Ces deux appels ne sont **pas attribuables rétroactivement** :
+aucun journal par appel n'existait avant le 26/11, et le journal d'accès
+(`caller=`, `kind=`, `ua=`) est né *de* cet incident. Un journal par appel
+complet (fichier JSONL + rotation + purgeur) ajouterait un mécanisme à un
+service qui dépense déjà des jetons hub, pour une question à laquelle les
+compteurs agrégés répondent (volume, ok, type, étage, appelant). Conséquence
+assumée : un futur `?` est attribuable **au moment où il arrive**, par sa ligne
+de journal — pas après coup si la ligne a été perdue. Ne pas rouvrir l'enquête
+sur les deux appels du 26/11.
+
+**2. Un compteur endommagé n'est pas un compteur à zéro.** `GET /v1/usage`
+sert `readable: true|false`. `false` = le fichier existe mais est illisible
+(écriture refusée, l'historique n'est pas écrasé) ; les totaux affichés sont
+alors un **plancher**, pas une mesure. Mesuré le 03/12 sur une tête sans ce
+drapeau : un `usage.json` tronqué à `tasks_total: 7` était servi
+`tasks_total: 0` — un lecteur de vigie aurait rapporté « adoption perdue »
+sur un fichier intact. Lire `readable` avant de conclure.
+
 ## 6e. Raccordement d'un proxy — ce qu'un hub doit déclarer (mesures du 28/11)
 
 Le service est branché sur le hub claudish (po-2025) : l'entrée
