@@ -121,8 +121,16 @@ vllm serve <model> --quantization-config.moe.activation mxfp8
 `quantization_config` lets you select an activation format independently of
 the weight format. For online quantization, it can be used to override the
 default activation quantization of MXFP4 layers. Online MXFP8 MoE layers accept
-only `"activation": "mxfp8"`, their default; other online weight formats reject
-an activation override.
+only `"activation": "mxfp8"`, their default.
+
+Every MoE oracle applies the key when it selects a backend, for online
+quantization and pre-quantized models alike, so which overrides are supported
+depends on the weight format and on the kernels available for the platform. The
+selected backend either computes the requested activation, or the override is
+rejected; a key the checkpoint itself declares may instead fall back to 16-bit
+activations with a warning, which `VLLM_STRICT_QUANT_SCHEME=1` turns into an
+error. A requested key must be dynamic: static activation scales are calibrated
+per checkpoint, so they cannot be requested.
 
 For example, to enable MXFP4 MoE weights along MXFP8 activations:
 
@@ -131,9 +139,9 @@ vllm serve Qwen/Qwen3.5-35B-A3B --quantization online \
     --quantization-config '{"moe":{"weight":"mxfp4","activation":"mxfp8"}}'
 ```
 
-For pre-quantized models, the supported activation overrides are specific to each
-weight quantization type; today this is for example available for MXFP4
-MoE checkpoints where you can opt into e.g. FP8 activations:
+For pre-quantized models, the supported activation overrides likewise depend on
+the weight quantization type; this is for example available for MXFP4 MoE
+checkpoints where you can opt into e.g. FP8 activations:
 
 ```bash
 vllm serve openai/gpt-oss-20b --quantization-config.moe.activation mxfp8

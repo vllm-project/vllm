@@ -72,7 +72,7 @@ class Fp8BlockExpertsAsMxfp4FusedMoE(Mxfp4OnlineMoEMethod):
         self.fp8_block_size = list(self.fp8_method.weight_block_size)
         if act == "a16w4" and moe_config.moe_backend == "auto":
             moe_config.moe_backend = "aiter_triton_mxfp4_bf16"
-        super().__init__(moe=moe_config)
+        super().__init__(moe=moe_config, activation_quant_key=self.activation_quant_key)
         self.w13_precision_config = None
         self.w2_precision_config = None
         self.quant_config = quant_config
