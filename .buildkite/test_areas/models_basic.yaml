@@ -634,6 +634,7 @@ steps:
       "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_float64_two_sided[2]"
       "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_no_compile_after_warmup[2]"
       "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_race_stress[2]"
+    - pytest -v -s tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe.py -k dep2_server
 
 - label: ":nvidia: (4xB200) Qwen4 Mega MoE DEP4"
   key: qwen4-mega-moe-dep4-4xb200

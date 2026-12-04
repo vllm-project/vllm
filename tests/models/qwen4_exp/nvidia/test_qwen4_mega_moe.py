@@ -7,6 +7,9 @@ backend that refuses deployments outside the Qwen3.8-Flash-Next routed-expert
 geometry on 2, 4 or 8 EP ranks, and that `--moe-backend auto` selects for a
 Qwen4Exp target on DEP2/4/8 (data and expert parallel, TP = PP = 1) only.
 
+The 2-GPU test serves a dummy-weight checkpoint of that geometry with
+`vllm serve` on DEP2 and checks that `auto` runs it on the megakernel.
+
 The 4-GPU tests build two ModelOpt NVFP4 MoE layers on DEP4, load random
 experts through the layer's weight loader and the NVFP4 oracle, and compare
 their outputs with the single-GPU FlashInfer CuTeDSL MoE (the
@@ -38,6 +41,7 @@ from tests.models.qwen4_exp.nvidia.qwen4_mega_moe_utils import (
     mega_moe_of,
     route,
 )
+from tests.utils import RemoteOpenAIServer
 from vllm.config import (
     KernelConfig,
     LoadConfig,
@@ -283,7 +287,8 @@ _GEOMETRY = dict(
     num_hidden_layers=2,
     num_attention_heads=2,
     num_key_value_heads=1,
-    head_dim=8,
+    # Below one warp of KV elements per token, reshape_and_cache_flash spins.
+    head_dim=32,
     dtype="bfloat16",
 )
 
@@ -299,6 +304,7 @@ def qwen4_checkpoint(tmp_path_factory) -> str:
         linear_num_value_heads=2,
         linear_key_head_dim=8,
         linear_value_head_dim=8,
+        output_gate_type="sigmoid",
         eos_token_id=1,
         hc_count=2,
         hc_lowrank=4,
@@ -520,6 +526,45 @@ def _resolved(
         kernel_config=KernelConfig(moe_backend=moe_backend),
         speculative_config=speculative_config,
     )
+
+
+@requires_sm100
+def test_dep2_server_serves_on_auto_selected_megakernel(qwen4_checkpoint, capfd):
+    """`vllm serve` on DEP2 without `--moe-backend` runs the routed experts on
+    the megakernel and completes a batch of token-id prompts."""
+    if torch.accelerator.device_count() < 2:
+        pytest.skip("Need at least 2 GPUs")
+    max_tokens = 8
+    server_args = [
+        "--load-format",
+        "dummy",
+        "--skip-tokenizer-init",
+        "--language-model-only",
+        "--data-parallel-size",
+        "2",
+        "--enable-expert-parallel",
+        "--max-model-len",
+        "64",
+        "--max-num-seqs",
+        "4",
+        "--kv-cache-memory-bytes",
+        str(64 << 20),
+        "--compilation-config",
+        '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}',
+    ]
+    with RemoteOpenAIServer(qwen4_checkpoint, server_args) as server:
+        completion = server.get_client().completions.create(
+            model=qwen4_checkpoint,
+            prompt=[[2, 3, 4], [5, 6], [7, 8, 9, 10], [11]],
+            max_tokens=max_tokens,
+            temperature=0.0,
+            extra_body={"ignore_eos": True, "return_token_ids": True},
+        )
+    assert [len(choice.token_ids) for choice in completion.choices] == [max_tokens] * 4
+    log = capfd.readouterr().out
+    assert "moe_backend='auto': using qwen4_mega_moe on DEP2." in log
+    # The model's table of selected backends: both MoE layers.
+    assert re.search(r"moe\s+\|\s+2\s+\|\s+Qwen4MegaMoEExperts ", log)
 
 
 @requires_sm100
