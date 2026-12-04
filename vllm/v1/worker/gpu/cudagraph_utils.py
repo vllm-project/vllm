@@ -55,6 +55,7 @@ from vllm.v1.worker.gpu.input_batch import (
     set_dummy_context,
 )
 from vllm.v1.worker.gpu.model_states.interface import ModelState
+from vllm.v1.worker.gpu.pp_utils import intermediate_tensor_inputs
 from vllm.v1.worker.ubatch_utils import check_ubatch_thresholds, get_num_ubatches
 from vllm.v1.worker.utils import AttentionGroup, clear_layer_kv_caches
 
@@ -781,7 +782,9 @@ class ModelCudaGraphManager(CudaGraphManager):
                     model_inputs["input_ids"] = None
                 model_inputs["inputs_embeds"] = None
                 assert intermediate_tensors is not None
-                model_inputs["intermediate_tensors"] = intermediate_tensors[:num_tokens]
+                model_inputs["intermediate_tensors"] = intermediate_tensor_inputs(
+                    intermediate_tensors, num_tokens, self.tp_size
+                )
 
             if desc.num_ubatches > 1:
                 # Prepare and park threads before capture; finish runs inside it.

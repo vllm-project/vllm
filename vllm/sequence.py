@@ -6,8 +6,6 @@ from dataclasses import dataclass
 
 import torch
 
-from vllm.utils.math_utils import cdiv
-
 
 # cannot use msgspec.Struct here because Dynamo does not support it
 @dataclass
@@ -39,18 +37,8 @@ class IntermediateTensors:
         if isinstance(key, str):
             return self.tensors[key]
         elif isinstance(key, slice):
-            if not self.sequence_parallel:
-                return self.__class__({k: v[key] for k, v in self.tensors.items()})
-            from vllm.distributed import get_tensor_model_parallel_world_size
-
-            assert key.start is None and key.step is None
-            sp_key = slice(cdiv(key.stop, get_tensor_model_parallel_world_size()))
-            return IntermediateTensors(
-                {
-                    k: v[sp_key if k in self.sequence_parallel else key]
-                    for k, v in self.tensors.items()
-                },
-                self.sequence_parallel,
+            return self.__class__(
+                {k: v[key] for k, v in self.tensors.items()}, self.sequence_parallel
             )
 
     def __setitem__(self, key: str, value: torch.Tensor):

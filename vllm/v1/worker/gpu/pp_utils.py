@@ -20,6 +20,21 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 PP_POSITIONS_KEY = "pp_positions"
 
 
+def intermediate_tensor_inputs(
+    tensors: IntermediateTensors, num_tokens: int, tp_size: int
+) -> IntermediateTensors:
+    """Views of a stage's receive buffers for a batch padded to `num_tokens`:
+    `cdiv(num_tokens, tp_size)` rows of the sequence-parallel tensors."""
+    sp_rows = cdiv(num_tokens, tp_size)
+    return IntermediateTensors(
+        {
+            k: v[: sp_rows if k in tensors.sequence_parallel else num_tokens]
+            for k, v in tensors.items()
+        },
+        tensors.sequence_parallel,
+    )
+
+
 @dataclass(slots=True)
 class PendingRecv:
     """Per-step slot data for a deferred postprocess on the main stream."""

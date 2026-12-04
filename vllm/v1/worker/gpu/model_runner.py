@@ -156,7 +156,7 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
 from vllm.v1.worker.gpu.model_states import init_model_state
 from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
-from vllm.v1.worker.gpu.pp_utils import PPHandler
+from vllm.v1.worker.gpu.pp_utils import PPHandler, intermediate_tensor_inputs
 from vllm.v1.worker.gpu.sample.batch_shard import (
     BatchSharder,
     all_to_all_vocab_shards,
@@ -971,7 +971,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         intermediate_tensors = None
         if not self.is_first_pp_rank:
             assert self.intermediate_tensors is not None
-            intermediate_tensors = self.intermediate_tensors[:num_tokens]
+            intermediate_tensors = intermediate_tensor_inputs(
+                self.intermediate_tensors,
+                num_tokens,
+                self.parallel_config.tensor_parallel_size,
+            )
 
         if num_active_loras is None:
             num_active_loras = (
@@ -2146,8 +2150,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.pp_handler.receive_positions(
                     intermediate_tensors, model_inputs["positions"], num_tokens
                 )
-            n = input_batch.num_tokens_after_padding
-            model_inputs["intermediate_tensors"] = self.intermediate_tensors[:n]
+            model_inputs["intermediate_tensors"] = intermediate_tensor_inputs(
+                self.intermediate_tensors,
+                input_batch.num_tokens_after_padding,
+                self.parallel_config.tensor_parallel_size,
+            )
             del intermediate_tensors
 
         # Update the EPLB meta.

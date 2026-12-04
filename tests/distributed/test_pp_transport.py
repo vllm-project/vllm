@@ -5,7 +5,8 @@ gfx950) carries every step's tensors intact through a PP chain (one per TP
 rank), with varying sizes and stages that take turns lagging behind, and every
 rank makes the same transport choice when one rank cannot set it up. A
 receiving stage that pads the batch differently re-splits each TP rank's
-sequence-parallel rows.
+sequence-parallel rows, and both transports carry sequence-parallel and whole
+tensors side by side.
 
 Every scenario runs on one shared set of Ray workers (one per GPU): a worker
 keeps its vLLM import and CUDA context across scenarios and only
@@ -214,13 +215,14 @@ class PPTransportWorker:
         """Each TP rank ends up with its rows of this stage's padded batch in
         the persistent sequence-parallel tensor, whatever size the previous
         stage padded to and also when the transport received in place; a
-        whole tensor keeps its first rows."""
+        whole tensor keeps its first rows. The model's input views take those
+        rows."""
         if self.rank >= pp_size * tp_size:
             return
         self._init(pp_size, port, tp_size)
         # Imported here, as the actor's other vLLM modules.
         from vllm.utils.math_utils import cdiv
-        from vllm.v1.worker.gpu.pp_utils import PPHandler
+        from vllm.v1.worker.gpu.pp_utils import PPHandler, intermediate_tensor_inputs
 
         try:
             tp_rank = get_tp_group().rank_in_group
@@ -263,6 +265,68 @@ class PPTransportWorker:
                 assert torch.equal(got, want.float()), case
                 got = persistent["positions"][:num_tokens, 0]
                 assert torch.equal(got, batch[:num_tokens, 0]), case
+                inputs = intermediate_tensor_inputs(persistent, padded, tp_size)
+                assert inputs["hidden_states"].shape[0] == rows, case
+                assert inputs["positions"].shape[0] == padded, case
+        finally:
+            self._teardown()
+
+    def run_mixed_layout(
+        self, pp_size: int, port: int, tp_size: int, transport: str
+    ) -> None:
+        """A sequence-parallel and a whole tensor in every step: each TP
+        rank's rows of the first reach the same rank of the next stage, and
+        the second arrives whole on every rank (NCCL splits it across TP
+        ranks when its size allows)."""
+        if self.rank >= pp_size * tp_size:
+            return
+        pp_group = self._init(pp_size, port, tp_size)
+        # Imported here, as the actor's other vLLM modules.
+        from vllm.utils.math_utils import cdiv
+
+        try:
+            tp_rank = get_tp_group().rank_in_group
+            persistent = None
+            if not pp_group.is_first_rank:
+                persistent = IntermediateTensors(
+                    {
+                        "hidden_states": torch.zeros(
+                            cdiv(MAX_ROWS, tp_size),
+                            WIDTH,
+                            dtype=torch.bfloat16,
+                            device="cuda",
+                        ),
+                        "positions": torch.zeros(
+                            MAX_ROWS, 3, dtype=torch.int64, device="cuda"
+                        ),
+                    },
+                    frozenset({"hidden_states"}),
+                )
+            if transport == "nccl":
+                chain = NcclTransport(pp_group, persistent)
+            else:
+                chain = CopyEngineTransport(_config(tp_size), pp_group, persistent)
+            for step in range(STEPS):
+                rows = _rows(step)
+                # Small integers, exact in bf16, different on each TP rank.
+                shard = torch.full(
+                    (cdiv(rows, tp_size), WIDTH),
+                    120 * tp_rank + step % 100,
+                    dtype=torch.bfloat16,
+                    device="cuda",
+                )
+                positions = torch.arange(rows * 3, device="cuda").view(rows, 3) + step
+                if pp_group.is_first_rank:
+                    chain.wait_sends()
+                    chain.send(
+                        {"hidden_states": shard, "positions": positions}, pp_group
+                    )
+                    continue
+                received = chain.recv(pp_group).tensors
+                assert torch.equal(received["hidden_states"], shard), step
+                assert torch.equal(received["positions"], positions), step
+            torch.accelerator.synchronize()
+            torch.distributed.barrier(group=pp_group.cpu_group)
         finally:
             self._teardown()
 
@@ -406,3 +470,15 @@ def test_copy_engine_fabric_pp4():
 @_multi_gpu(num_gpus=2)
 def test_copy_received_resplits_sequence_parallel_rows():
     _run_scenario("run_copy_received", 1, tp_size=2, copy_engines=False)
+
+
+@_multi_gpu(num_gpus=4)
+@pytest.mark.parametrize("transport", ["nccl", "copy_engine"])
+def test_mixed_layout_tp2_pp2(transport: str):
+    _run_scenario(
+        "run_mixed_layout",
+        2,
+        tp_size=2,
+        copy_engines=transport == "copy_engine",
+        transport=transport,
+    )
