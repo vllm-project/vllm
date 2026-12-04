@@ -17,6 +17,7 @@ from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, triton
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.kv_offload.base import (
     BlockIDsLoadStoreSpec,
@@ -28,6 +29,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     TransferResult,
 )
+from vllm.v1.kv_offload.cpu.globaltimer import record_globaltimer
 from vllm.v1.kv_offload.cpu.host_register import host_register, host_unregister
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.swap_blocks_triton import (
@@ -89,6 +91,8 @@ class Transfer:
     batch_dst: torch.Tensor
     batch_sizes: torch.Tensor
     failed: bool = False
+    # [start, end] %globaltimer (ns), only under NVIDIA CC
+    timestamps: torch.Tensor | None = None
 
 
 def compute_sub_block_ptrs(
@@ -381,6 +385,14 @@ class SingleDirectionOffloadingHandler:
         self._stream_pool: list[torch.cuda.Stream] = []
         # list of CUDA events available for re-use
         self._event_pool: list[torch.Event] = []
+        # CUDA event timing is unreliable under NVIDIA CC; use %globaltimer
+        self._use_globaltimer = (
+            HAS_TRITON
+            and current_platform.is_cuda()
+            and current_platform.is_confidential_compute()
+        )
+        # list of [start, end] timestamp buffers available for re-use
+        self._timestamp_pool: list[torch.Tensor] = []
         # list of pinned descriptor buffer sets available for re-use
         self._buffer_pool: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
 
@@ -629,6 +641,13 @@ class SingleDirectionOffloadingHandler:
             if self._event_pool
             else torch.Event(enable_timing=True)
         )
+        timestamps = None
+        if self._use_globaltimer:
+            timestamps = (
+                self._timestamp_pool.pop()
+                if self._timestamp_pool
+                else torch.empty(2, dtype=torch.int64, device="cuda")
+            )
 
         # Stores must wait for the model to finish writing the KV they read.
         # Loads must wait for pending writes (including zeroing) to their
@@ -652,6 +671,7 @@ class SingleDirectionOffloadingHandler:
         try:
             with current_platform.stream(stream):
                 start_event.record(stream)
+                timestamps = self._record_timestamp(timestamps, 0)
                 if op_idx > 0:
                     self._swap_blocks_batch(
                         src,
@@ -659,6 +679,8 @@ class SingleDirectionOffloadingHandler:
                         sizes,
                         is_src_access_order_any=is_src_access_order_any,
                     )
+                # Before end_event, so a completed end_event implies the stamp.
+                timestamps = self._record_timestamp(timestamps, 1)
                 end_event.record(stream)
         except RuntimeError:
             _clear_pending_device_error()
@@ -695,11 +717,30 @@ class SingleDirectionOffloadingHandler:
                 batch_src=batch_src,
                 batch_dst=batch_dst,
                 batch_sizes=batch_sizes,
+                timestamps=timestamps,
             )
         )
 
         # success
         return True
+
+    def _record_timestamp(
+        self, timestamps: torch.Tensor | None, index: int
+    ) -> torch.Tensor | None:
+        """Stamp %globaltimer into timestamps[index]; None if it can't."""
+        if timestamps is None:
+            return None
+        try:
+            record_globaltimer(timestamps[index : index + 1])
+        except Exception:
+            logger.warning(
+                "KV offload: %globaltimer transfer timing is unavailable; "
+                "transfer times will not be reported.",
+                exc_info=True,
+            )
+            self._use_globaltimer = False
+            return None
+        return timestamps
 
     def get_finished(self) -> list[TransferResult]:
         results: list[TransferResult] = []
@@ -708,12 +749,6 @@ class SingleDirectionOffloadingHandler:
             try:
                 if not transfer.end_event.query():
                     break
-                transfer_time = (
-                    None
-                    if transfer.failed
-                    # elapsed_time is in milliseconds
-                    else transfer.start_event.elapsed_time(transfer.end_event) * 1e-3
-                )
             except RuntimeError:
                 logger.exception(
                     "KV offload %s transfer failed for job %d while polling "
@@ -732,6 +767,24 @@ class SingleDirectionOffloadingHandler:
                 results.append(TransferResult(job_id=transfer.job_id, success=False))
                 continue
 
+            # The transfer time only feeds metrics; never fail a transfer on it.
+            transfer_time = None
+            try:
+                if transfer.timestamps is not None:
+                    # The transfer's stream is idle now, so this sync waits
+                    # only for the 16-byte copy (under CC, a D2H copy waits
+                    # for all earlier work on its stream).
+                    with current_platform.stream(transfer.stream), gpu_sync_allowed():
+                        start_ns, end_ns = transfer.timestamps.tolist()
+                    transfer_time = (end_ns - start_ns) * 1e-9
+                else:
+                    # elapsed_time is in milliseconds
+                    transfer_time = (
+                        transfer.start_event.elapsed_time(transfer.end_event) * 1e-3
+                    )
+            except RuntimeError:
+                logger.debug("KV offload transfer timing unavailable", exc_info=True)
+
             results.append(
                 TransferResult(
                     job_id=transfer.job_id,
@@ -743,6 +796,8 @@ class SingleDirectionOffloadingHandler:
             self._stream_pool.append(transfer.stream)
             self._event_pool.append(transfer.end_event)
             self._event_pool.append(transfer.start_event)
+            if transfer.timestamps is not None:
+                self._timestamp_pool.append(transfer.timestamps)
             self._buffer_pool.append(
                 (transfer.batch_src, transfer.batch_dst, transfer.batch_sizes)
             )
@@ -782,6 +837,7 @@ class SingleDirectionOffloadingHandler:
         self._transfer_events.clear()
         self._stream_pool.clear()
         self._event_pool.clear()
+        self._timestamp_pool.clear()
         self._buffer_pool.clear()
         self.cpu_tensors.clear()
         if sync_error is not None:
