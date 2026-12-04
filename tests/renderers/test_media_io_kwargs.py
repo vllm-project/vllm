@@ -91,7 +91,13 @@ class _StubRenderer(BaseRenderer):
         return prompt
 
     async def process_for_engine_async(
-        self, prompt, arrival_time, *, skip_mm_cache=False, tok_params=None
+        self,
+        prompt,
+        arrival_time,
+        *,
+        skip_mm_cache=False,
+        mm_metadata_only=False,
+        tok_params=None,
     ):
         self._eng_prompts.append(prompt)
         return prompt

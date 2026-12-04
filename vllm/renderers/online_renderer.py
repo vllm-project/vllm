@@ -252,6 +252,7 @@ class OnlineRenderer:
         request: ChatCompletionRequest,
         *,
         skip_mm_cache: bool = False,
+        mm_metadata_only: bool = False,
         tok_params: TokenizeParams | None = None,
     ) -> tuple[list[ConversationMessage], list[EngineInput]] | ErrorResponse:
         """Core preprocessing logic for chat requests (no model/engine check).
@@ -333,6 +334,7 @@ class OnlineRenderer:
                 tool_dicts=tool_dicts,
                 parser=self.parser,
                 skip_mm_cache=skip_mm_cache,
+                mm_metadata_only=mm_metadata_only,
                 tok_params=tok_params,
             )
         else:
@@ -360,6 +362,7 @@ class OnlineRenderer:
         previous_response_outputs: list[ResponseOutputItem] | None = None,
         tool_server: "ToolServer | None" = None,
         skip_mm_cache: bool = False,
+        mm_metadata_only: bool = False,
     ) -> ResponsesRenderResult | ErrorResponse:
         """Render a Responses request using only explicitly supplied history."""
         template_error = self.validate_chat_template(
@@ -426,6 +429,7 @@ class OnlineRenderer:
             tool_dicts=tool_dicts,
             parser=self.parser,
             skip_mm_cache=skip_mm_cache,
+            mm_metadata_only=mm_metadata_only,
         )
         return self._responses_render_result(messages, engine_inputs)
 
@@ -859,6 +863,7 @@ class OnlineRenderer:
         parser: type[Parser] | None = None,
         *,
         skip_mm_cache: bool = False,
+        mm_metadata_only: bool = False,
         tok_params: TokenizeParams | None = None,
     ) -> tuple[list[ConversationMessage], list[EngineInput]]:
         """Copied from GenerateBaseServing._preprocess_chat."""
@@ -917,6 +922,7 @@ class OnlineRenderer:
                     if (v := getattr(request, k, None)) is not None
                 },
                 skip_mm_cache=skip_mm_cache,
+                mm_metadata_only=mm_metadata_only,
             )
 
         # tool parsing is done only if a tool_parser has been set and if

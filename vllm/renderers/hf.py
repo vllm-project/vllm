@@ -1499,12 +1499,13 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         prompt: TokensPrompt,
         *,
         skip_mm_cache: bool = False,
+        mm_metadata_only: bool = False,
     ) -> TokensInput | MultiModalInput:
         """Async equivalent of `_process_tokens`."""
         prompt_embeds_info = cast(dict, prompt).pop("_prompt_embeds", None)
         if prompt_embeds_info is None:
             return await super()._process_tokens_async(
-                prompt, skip_mm_cache=skip_mm_cache
+                prompt, skip_mm_cache=skip_mm_cache, mm_metadata_only=mm_metadata_only
             )
 
         tensors, placeholder_token_id = prompt_embeds_info
@@ -1513,7 +1514,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             list(prompt["prompt_token_ids"]), mm_updates
         )
         engine_input = await super()._process_tokens_async(
-            prompt, skip_mm_cache=skip_mm_cache
+            prompt, skip_mm_cache=skip_mm_cache, mm_metadata_only=mm_metadata_only
         )
         self._apply_prompt_embeds_to_engine_input(
             cast(MultiModalInput, engine_input),
