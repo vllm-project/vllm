@@ -2,8 +2,9 @@ name: Trivy Container CVE Scan
 
 on:
   schedule:
-    # Daily at 09:30 UTC (>2h buffer after nightly CUDA image push ~07:21 UTC)
-    - cron: '30 9 * * *'
+    # Daily at 14:00 UTC so CUDA (~07:21 UTC), CPU, and ROCm (~13:15 UTC)
+    # nightly images are all same-day fresh
+    - cron: '0 14 * * *'
   workflow_dispatch:
     inputs:
       image_ref:
@@ -15,6 +16,13 @@ on:
         required: false
         type: string
         default: ''
+      upload_sarif:
+        description: >-
+          Upload SARIF to GitHub Security tab (off by default for one-off scans
+          so alerts do not stay orphaned)
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -122,10 +130,20 @@ jobs:
           exit-code: '0'
           timeout: '20m0s'
           cache: 'true'
+          cache-dir: ${{ github.workspace }}/.cache/trivy
+
+      - name: Prune Trivy layer scan cache before cache save
+        if: ${{ always() }}
+        env:
+          TRIVY_CACHE_DIR: ${{ github.workspace }}/.cache/trivy
+        run: rm -rf "${TRIVY_CACHE_DIR}/fanal"
 
       - name: Upload Trivy SARIF results to GitHub Security
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        if: ${{ always() && hashFiles('trivy-results.sarif') != '' }}
+        if: >-
+          ${{ always()
+              && (github.event_name == 'schedule' || inputs.upload_sarif == true)
+              && hashFiles('trivy-results.sarif') != '' }}
         with:
           sarif_file: 'trivy-results.sarif'
           category: ${{ matrix.category }}
@@ -137,6 +155,7 @@ jobs:
           IMAGE_REF: ${{ matrix.image }}
           SARIF_FILE: trivy-results.sarif
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          SARIF_UPLOADED: ${{ github.event_name == 'schedule' || inputs.upload_sarif == true }}
         run: |
           python3 - <<'PY'
           import json
@@ -207,9 +226,15 @@ jobs:
               f"- **Findings:** {total} "
               f"(CRITICAL: {sev_counts.get('CRITICAL', 0)}, HIGH: {sev_counts.get('HIGH', 0)})"
           )
-          lines.append(
-              f"- **GitHub Security Alerts:** {repo_url}/security/code-scanning"
-          )
+          if os.environ.get("SARIF_UPLOADED", "").lower() == "true":
+              lines.append(
+                  f"- **GitHub Security Alerts:** {repo_url}/security/code-scanning"
+              )
+          else:
+              lines.append(
+                  "- **GitHub Security Alerts:** SARIF upload skipped "
+                  "(manual run with `upload_sarif=false`)"
+              )
 
           if findings:
               sev_rank = {"CRITICAL": 0, "HIGH": 1}
