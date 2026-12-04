@@ -102,6 +102,7 @@ pub async fn chat_completions(
     // Like Python, report reasoning-token details only when a reasoning parser
     // is configured to count them.
     let count_reasoning_tokens = state.chat.reasoning_parser_name().is_some();
+    let parses_output = count_reasoning_tokens || state.chat.tool_call_parser_name().is_some();
     let chat_streams = match prepared.beam_search {
         // The search finishes before the response starts, so a stream sends
         // each beam whole, as Python's does.
@@ -152,6 +153,7 @@ pub async fn chat_completions(
                 state.system_fingerprint.clone(),
                 api_server_options,
                 count_reasoning_tokens,
+                parses_output,
                 prepared.options.clone(),
             )
         }))
@@ -213,6 +215,7 @@ async fn collect_chat_completion(
         ..
     }: ApiServerOptions,
     count_reasoning_tokens: bool,
+    parses_output: bool,
     ResponseOptions {
         // Ignored: non-streaming responses always include usage.
         include_usage: _,
@@ -323,16 +326,11 @@ async fn collect_chat_completion(
     }
 
     let text = message.text();
-    // Like Python, an empty reply is null only when a reasoning parser ran or
-    // tool calls were parsed out of it, and never when a tool call is forced.
+    // An empty reply is null when the server parses output, as with Python's
+    // engine-based parsers, and "" when it doesn't or a tool call is forced.
     let content = match &echo {
         Some(prefix) => Some(format!("{prefix}{text}")),
-        None if text.is_empty()
-            && !forces_tool_calls
-            && (count_reasoning_tokens || saw_tool_calls) =>
-        {
-            None
-        }
+        None if text.is_empty() && parses_output && !forces_tool_calls => None,
         None => Some(text),
     };
     if log_outputs.logs_complete() {

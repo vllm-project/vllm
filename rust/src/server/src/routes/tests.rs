@@ -12239,8 +12239,9 @@ async fn non_stream_chat_empty_content_matches_python() {
     }]);
     let named = json!({"type": "function", "function": {"name": "get_weather"}});
     let empty_reply = || vec![(vec![], Some(EngineCoreFinishReason::Stop))];
-    // `test-model` resolves no parsers; `Qwen/Qwen3-0.6B` resolves the Qwen3
-    // reasoning and tool parsers.
+    // `test-model` resolves no parsers, `meta-llama/Llama-3.1-8B-Instruct` only
+    // the llama3_json tool parser, and `Qwen/Qwen3-0.6B` the Qwen3 reasoning
+    // and tool parsers.
     let cases = [
         (
             "empty reply, no parser",
@@ -12248,6 +12249,13 @@ async fn non_stream_chat_empty_content_matches_python() {
             empty_reply(),
             json!({}),
             json!(""),
+        ),
+        (
+            "empty reply, tool parser",
+            "meta-llama/Llama-3.1-8B-Instruct",
+            empty_reply(),
+            json!({"tools": tools}),
+            json!(null),
         ),
         (
             "empty reply, reasoning parser",
