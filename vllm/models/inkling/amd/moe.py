@@ -111,12 +111,6 @@ def _inkling_gate_select_kernel(
     if HAS_BIAS:
         bias = tl.load(bias_ptr + offs, mask=mask_r, other=0.0).to(tl.float32)
         sel = tl.where(mask_r, sel + bias, float("-inf"))
-    # Every argmax comparison with a NaN is false, so NaN scores (from
-    # non-finite activations) can make argmax return a non-routed lane: an
-    # id >= R, past the end of the expert map. Rank NaN below every finite
-    # score but above the -inf non-routed lanes; the ids then stay distinct
-    # and in [0, R).
-    sel = tl.where(sel == sel, sel, -1e30)
 
     scale = route_scale
     if HAS_GSCALE:
