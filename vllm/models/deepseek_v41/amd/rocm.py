@@ -727,6 +727,8 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
 
     backend_cls = DeepseekV41ROCMAiterMLASparseBackend
     swa_backend_cls = DeepseekV41ROCMAiterSparseSWABackend
+    # amd_kernels routes of this layer (akr_attn), set in __init__
+    akr: Any = None
 
     @classmethod
     def _wo_a_quant_config(
@@ -813,7 +815,6 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         if self.compressor is None and self.indexer is None:
             # Dense layers have nothing to overlap; keep the base serial path.
             self.aux_stream_list = None
-        # amd_kernels routes of this layer (akr_attn, akr_indexer, akr_mla),
         # bound at load; None while all of them are off
         self.akr = akr_attn.create(self)
 

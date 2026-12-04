@@ -444,7 +444,8 @@ def mlp(vllm_config):
 def test_shared_expert_matches_stock(mlp, m):
     """The mhc_ffn epilogue's input (gate_up + clamped SiLU-mul as MXFP8, here
     through the stock down) vs the stock chain."""
-    x = torch.randn(m, H, device="cuda", dtype=torch.bfloat16) * 0.5
+    gen = torch.Generator(device="cuda").manual_seed(m)
+    x = torch.randn(m, H, device="cuda", dtype=torch.bfloat16, generator=gen) * 0.5
     ref = mlp(x)
     qx = _codes(x)
     for x_quant in (None, qx):

@@ -5,9 +5,11 @@
 CPU only: these guard the decisions that must agree across ranks or across
 the target and draft models, not the kernels."""
 
+import sys
 import types
 
 import pytest
+import torch
 
 from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.config.kernel import AmdKernelsConfig
@@ -17,6 +19,7 @@ from vllm.models.deepseek_v41.amd import (
     akr_mhc,
     akr_moe,
     akr_routes,
+    akr_sample,
     akr_warmup,
 )
 from vllm.models.deepseek_v41.amd.akr_routes import ROUTES
@@ -48,6 +51,23 @@ def test_warmup_switch_stays_out_of_compile_hash():
     on, off = AmdKernelsConfig(), AmdKernelsConfig(prefill_warmup=False)
     assert on.compile_factors() == off.compile_factors()
     assert on.compile_factors() != AmdKernelsConfig(indexer_max_ctx=4).compile_factors()
+
+
+def test_off_routes_need_no_amd_kernels(monkeypatch):
+    """Without the package every route is off, and the per-step entry points
+    the model always calls return before importing it."""
+    monkeypatch.setitem(sys.modules, "amd_kernels", None)
+    amd_kernels_routes.available.cache_clear()
+    ROUTES.reset()
+    with set_current_vllm_config(VllmConfig()):
+        assert ROUTES.routes() == frozenset()
+    logits = torch.zeros(1, 6, 8)
+    assert (
+        akr_sample.markov_chain(None, None, logits, None, None, None, None, logits)
+        is None
+    )
+    ROUTES.reset()
+    amd_kernels_routes.available.cache_clear()
 
 
 def test_prerequisites():

@@ -250,6 +250,9 @@ def _use_sequence_parallel(vllm_config: VllmConfig) -> bool:
 
 
 class DeepseekV4DecoderLayer(nn.Module):
+    # amd_kernels mHC routes of this layer (akr_mhc), set in __init__
+    akr_mhc: "akr_mhc.AkrMhc | None" = None
+
     def __init__(
         self,
         vllm_config,
@@ -384,8 +387,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                 "mhc_seam: aiter mhc_fused_post_pre_delayed from %d tokens",
                 MHC_SEAM_MIN_TOKENS,
             )
-        # amd_kernels routes `mhc_seam`, `mhc_wo_b`, `mhc_ffn` (akr_mhc), bound
-        # at load; None while all of them are off
+        # bound at load; None while all of them are off
         self.akr_mhc = akr_mhc.create(self, vllm_config)
         # Decode steps of an eligible layer may run as the mono decode layer.
         self.mono = MonoDecodeLayer.create(self, vllm_config)
@@ -700,7 +702,10 @@ class DeepseekV4DecoderLayer(nn.Module):
                     aux=step.chain_aux,
                 )
                 return carry, residual, post_mix, res_mix, ffn_pre
-        x = self.ffn(x, input_ids, x_quant=ffn_quant)
+        if ffn_quant is None:
+            x = self.ffn(x, input_ids)
+        else:
+            x = self.ffn(x, input_ids, x_quant=ffn_quant)
         if mhc_overlap is not None:
             mhc_overlap.join()
         return x, residual, post_mix, res_mix, ffn_pre
@@ -750,6 +755,9 @@ class DeepseekV4DecoderLayer(nn.Module):
 
 class DeepseekV4Model(nn.Module, EagleModelMixin):
     _mono_link_key: tuple[int, ...] | None = None
+    # amd_kernels mHC tail (set at load) and its per-step aux request
+    akr_tail_ready = False
+    akr_tail_aux = False
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -916,9 +924,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             self.norm = PPMissingLayer()
 
         self.mhc_post = MHCPostOp()
-        # amd_kernels mHC tail (set at load) and its per-step aux request
-        self.akr_tail_ready = False
-        self.akr_tail_aux = False
 
         spec_config = vllm_config.speculative_config
         if get_pp_group().is_last_rank and needs_mtp_hidden_buffer(spec_config):
@@ -1186,9 +1191,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         for idx in layer_ids:
             ran_layers = True
             layer = self.layers[idx]
-            if layer.akr_mhc is not None:
+            mhc = getattr(layer, "akr_mhc", None)
+            if mhc is not None:
                 nxt = idx + 1
-                layer.akr_mhc.plan_step(
+                mhc.plan_step(
                     want_aux=idx in akr_aux_layers,
                     next_layer=(
                         self.layers[nxt]

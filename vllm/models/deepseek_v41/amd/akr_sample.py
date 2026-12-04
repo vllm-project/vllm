@@ -55,10 +55,10 @@ def markov_chain(
     """All Markov steps for `base_logits` `[n, steps, V]`; the drafts land in
     `out_tokens`. Returns an empty tensor (no confidence head) when done, or
     None, having done nothing, for the speculator's loop."""
-    from amd_kernels.sampling import markov_chain, markov_chain_blocker
-
     if prev_indices is None or not ROUTES.on("markov"):
         return None
+    from amd_kernels.sampling import markov_chain, markov_chain_blocker
+
     if not covered("markov", unsupported_reason(spec, model, base_logits)):
         return None
     head = model.model.markov_head

@@ -979,6 +979,8 @@ class DeepseekV4MoE(nn.Module):
                 image_sentinel_lo=self.image_sentinel_lo,
             )
         topk_weights, topk_ids = topk
+        if x_quant is None:
+            return self.experts(hidden_states, topk_weights, topk_ids)
         return self.experts(hidden_states, topk_weights, topk_ids, x_quant)
 
 
