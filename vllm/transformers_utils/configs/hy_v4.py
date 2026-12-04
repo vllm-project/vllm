@@ -29,7 +29,7 @@ class HYV4Config(PreTrainedConfig):
         mlp_layer_types: Per-layer MLP kind, `"dense"` or `"sparse"`. Defaults
             to one dense layer followed by sparse MoE layers.
         layer_types: Per-layer attention kind, e.g. `"full_attention"` or
-            `"deepseek_sparse_attention"`.
+            `"indexed_attention"`.
         indexer_types: Per-layer DSA indexer kind, `"full"` or `"shared"`. A
             shared layer reuses the most recent full indexer in the same
             forward request.
@@ -149,14 +149,12 @@ class HYV4Config(PreTrainedConfig):
                 for layer_idx in range(self.num_hidden_layers)
             ]
         # `PreTrainedConfig` validates `layer_types` against a fixed allow-list
-        # in which "deepseek_sparse_attention" is the only accepted spelling of
-        # a DSA layer. The model treats "sparse_attention" and "sparse" as
-        # equivalent, so fold them in before the base class validates.
+        # in which "indexed_attention" is the spelling of a DSA layer. The model
+        # treats "sparse_attention" and "sparse" as equivalent, so fold them in
+        # before the base class validates.
         if self.layer_types is not None:
             self.layer_types = [
-                "deepseek_sparse_attention"
-                if lt in ("sparse_attention", "sparse")
-                else lt
+                "indexed_attention" if lt in ("sparse_attention", "sparse") else lt
                 for lt in self.layer_types
             ]
 
