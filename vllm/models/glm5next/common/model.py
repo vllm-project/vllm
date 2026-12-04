@@ -470,17 +470,15 @@ class Glm5NextMoE(nn.Module):
 
 
 def _replicated_mixer_kinds() -> frozenset[str]:
-    """Mixer kinds kept whole on every TP rank, from VLLM_GLM5NEXT_REPLICATE_MIXER."""
-    value = envs.VLLM_GLM5NEXT_REPLICATE_MIXER
+    """Mixer kinds kept whole on every TP rank, from VLLM_KNAPSACK_GLM5NEXT_MIXER."""
+    value = envs.VLLM_KNAPSACK_GLM5NEXT_MIXER
     if value in ("", "0", "false", "off"):
         return frozenset()
     if value in ("1", "true", "all"):
         return frozenset(("kda", "mla"))
     kinds = frozenset(k.strip() for k in value.split(","))
     if not kinds <= {"kda", "mla"}:
-        raise ValueError(
-            f"VLLM_GLM5NEXT_REPLICATE_MIXER={value!r}: use all, mla or kda"
-        )
+        raise ValueError(f"VLLM_KNAPSACK_GLM5NEXT_MIXER={value!r}: use all, mla or kda")
     return kinds
 
 
@@ -525,7 +523,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 require_deterministic_sparse_topk,
             )
 
-            require_deterministic_sparse_topk("VLLM_GLM5NEXT_REPLICATE_MIXER")
+            require_deterministic_sparse_topk("VLLM_KNAPSACK_GLM5NEXT_MIXER")
         pc = get_current_vllm_config().parallel_config
         if replicate and (
             self.is_sequence_parallel
@@ -535,7 +533,7 @@ class Glm5NextDecoderLayer(nn.Module):
         ):
             # These turn the TP-synced autotune off: replicated mixers would drift.
             raise NotImplementedError(
-                "VLLM_GLM5NEXT_REPLICATE_MIXER is not supported with expert "
+                "VLLM_KNAPSACK_GLM5NEXT_MIXER is not supported with expert "
                 "parallelism, sequence-parallel MoE or context parallelism."
             )
 

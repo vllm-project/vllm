@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""GLM-5.x-Next mixers kept whole on every TP rank (VLLM_GLM5NEXT_REPLICATE_MIXER).
+"""GLM-5.x-Next mixers kept whole on every TP rank (VLLM_KNAPSACK_GLM5NEXT_MIXER).
 
 A replicated mixer holds all heads, the full weights and the full recurrent state
 on each rank, and its output projection is complete, so it must never all-reduce.
@@ -41,13 +41,13 @@ PROJ = HEADS * HEAD_DIM
     ],
 )
 def test_replicated_mixer_kinds(monkeypatch, value: str, kinds: set[str]):
-    monkeypatch.setenv("VLLM_GLM5NEXT_REPLICATE_MIXER", value)
+    monkeypatch.setenv("VLLM_KNAPSACK_GLM5NEXT_MIXER", value)
     assert glm_model._replicated_mixer_kinds() == kinds
 
 
 @pytest.mark.parametrize("value", ["attention", "kda,moe"])
 def test_replicated_mixer_kinds_rejects_unknown(monkeypatch, value: str):
-    monkeypatch.setenv("VLLM_GLM5NEXT_REPLICATE_MIXER", value)
+    monkeypatch.setenv("VLLM_KNAPSACK_GLM5NEXT_MIXER", value)
     with pytest.raises(ValueError, match="use all, mla or kda"):
         glm_model._replicated_mixer_kinds()
 
@@ -79,7 +79,7 @@ class _Mixer(nn.Module):
 
 def _decoder_layers(monkeypatch, value: str) -> list[glm_model.Glm5NextDecoderLayer]:
     _fake_tensor_parallel_world(monkeypatch)
-    monkeypatch.setenv("VLLM_GLM5NEXT_REPLICATE_MIXER", value)
+    monkeypatch.setenv("VLLM_KNAPSACK_GLM5NEXT_MIXER", value)
     monkeypatch.setattr(glm_model, "Glm5NextLinearAttention", _Mixer)
     monkeypatch.setattr(glm_model, "Glm5NextMLAAttention", _Mixer)
     config = Glm5NextTextConfig(
@@ -129,7 +129,7 @@ def test_decoder_layer_builds_replicated_mixers(
     assert (kda_layer.layer_kind, mla_layer.layer_kind) == ("kda", "mla")
     assert (kda_layer.self_attn.replicate, mla_layer.self_attn.replicate) == (kda, mla)
     assert len(installs) == kda + mla
-    assert topk_reasons == (["VLLM_GLM5NEXT_REPLICATE_MIXER"] if mla else [])
+    assert topk_reasons == (["VLLM_KNAPSACK_GLM5NEXT_MIXER"] if mla else [])
 
 
 @pytest.mark.parametrize(
@@ -163,7 +163,7 @@ def test_replicated_mixer_refuses_ep_sp_and_cp(
             use_sequence_parallel_moe=parallel.get("use_sequence_parallel_moe", False)
         ),
     )
-    monkeypatch.setenv("VLLM_GLM5NEXT_REPLICATE_MIXER", "kda")
+    monkeypatch.setenv("VLLM_KNAPSACK_GLM5NEXT_MIXER", "kda")
     config = Glm5NextTextConfig(
         hidden_size=HIDDEN,
         num_hidden_layers=1,
@@ -256,5 +256,5 @@ def test_replicated_kda_state_shape_from_config(monkeypatch):
     )
     shape = glm_model.Glm5NextForCausalLM.get_mamba_state_shape_from_config
     for value, heads in (("mla", HEADS // TP_SIZE), ("kda", HEADS)):
-        monkeypatch.setenv("VLLM_GLM5NEXT_REPLICATE_MIXER", value)
+        monkeypatch.setenv("VLLM_KNAPSACK_GLM5NEXT_MIXER", value)
         assert shape(vllm_config)[1] == (heads, HEAD_DIM, HEAD_DIM)
