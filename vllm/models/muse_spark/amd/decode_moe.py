@@ -210,17 +210,17 @@ class MuseSparkDecodeMoE:
         if shard is None and self.fuses_allreduce:
             fused = fused_allreduce.get()
         if fused is not None and fused.applies(normed.shape[0]):
-            quant_config = routed.quant_method.moe_kernel.fused_experts.quant_config
-            routes = _native_routes_experts(
+            # With replicas, the finalize masks with the step's local index.
+            routes, local_index = local_routes(
                 normed,
                 topk_ids,
                 routed.w13_weight,
                 routed.w2_weight,
-                quant_config.w1_scale,
-                quant_config.w2_scale,
+                routed.quant_method.moe_kernel.fused_experts.quant_config,
                 expert_mask,
                 local_index,
                 kernels,
+                moe.expert_replicas,
             )
             # An unpooler kernel that takes per-token FP8 rows gets them from the
             # fused kernel instead of quantizing the bf16 sum itself.
