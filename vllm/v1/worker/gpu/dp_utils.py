@@ -44,6 +44,14 @@ class DPSyncState:
     # Whether every rank's scheduler found that none of its requests can use this
     # step's drafts, so all ranks skip drafting together.
     skip_drafts: bool = False
+    # Per-rank target lm_head logit row counts (0 for idle DP ranks). None when
+    # DP-sharded target lm_head is disabled for this step.
+    num_logits_across_dp: torch.Tensor | None = None
+    # Max logit row count across DP ranks (> 0 triggers DP-sharded target lm_head).
+    max_logits_per_rank: int = 0
+    # True iff every active DP rank's batch is purely greedy (temp == 0, no
+    # logprobs, no structured outputs) and max_logits_per_rank > 0.
+    all_greedy: bool = False
 
 
 def sync_cudagraph_and_dp_padding(
@@ -60,13 +68,15 @@ def sync_cudagraph_and_dp_padding(
     allow_ubatching: bool = False,
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
+    num_logits: int = 0,
+    is_all_greedy: bool = False,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Coordinates the batch descriptor and DP padding across all ranks.
 
     Returns (synced_batch_desc, sync). `sync` is None when no rank has work.
     """
     assert dp_size > 1, "DP size must be greater than 1"
-    tensor = torch.zeros(7, dp_size, dtype=torch.int32, device="cpu")
+    tensor = torch.zeros(9, dp_size, dtype=torch.int32, device="cpu")
     tensor[0][dp_rank] = num_tokens
     tensor[1][dp_rank] = desired_batch_desc.cg_mode.value
     tensor[2][dp_rank] = uniform_token_count or 0  # (0 means None)
@@ -74,7 +84,10 @@ def sync_cudagraph_and_dp_padding(
     tensor[4][dp_rank] = int(allow_ubatching)
     tensor[5][dp_rank] = num_reqs
     tensor[6][dp_rank] = int(allow_skip_drafts)
-    if should_skip_dp_coordination():
+    tensor[7][dp_rank] = num_logits
+    tensor[8][dp_rank] = int(is_all_greedy)
+    skip_dp_coord = should_skip_dp_coordination()
+    if skip_dp_coord:
         tensor[:] = tensor[:, dp_rank, None].clone()
     else:
         get_dp_group().cpu_all_reduce_(tensor)
@@ -82,6 +95,7 @@ def sync_cudagraph_and_dp_padding(
     # Full width, dead slots included: returned in DPSyncState, whose
     # consumers index it by original dp_rank.
     num_tokens_across_dp_full = tensor[0]
+    has_dead_dp_ranks = False
 
     if parallel_config is not None and parallel_config.enable_fault_tolerance:
         # Per-step barrier over the TP cpu group: a faulted sibling stops
@@ -91,6 +105,7 @@ def sync_cudagraph_and_dp_padding(
             dist.barrier(group=get_tp_group().cpu_group)
 
         if dead_dp_ranks := get_dp_group().dead_dp_ranks:
+            has_dead_dp_ranks = True
             # Drop the failed ranks' columns so the min / all(==1) agreements
             # below only see ranks that are still running.
             tensor = tensor[:, [r for r in range(dp_size) if r not in dead_dp_ranks]]
@@ -105,6 +120,27 @@ def sync_cudagraph_and_dp_padding(
     num_reqs_across_dp = tensor[5]
     allow_skip_drafts_across_dp = tensor[6]
     skip_drafts = bool(torch.all(allow_skip_drafts_across_dp == 1))
+    num_logits_across_dp = tensor[7]
+    all_greedy_across_dp = tensor[8]
+
+    # Negative sentinel (-1) from any rank, dead DP ranks, or skipped DP
+    # coordination disables DP-sharded target lm_head across all ranks.
+    if (
+        skip_dp_coord
+        or has_dead_dp_ranks
+        or bool(torch.any(num_logits_across_dp < 0).item())
+    ):
+        max_logits_per_rank = 0
+        synced_num_logits_across_dp: torch.Tensor | None = None
+        synced_all_greedy = False
+    else:
+        max_logits_per_rank = int(num_logits_across_dp.max().item())
+        synced_num_logits_across_dp = (
+            num_logits_across_dp if max_logits_per_rank > 0 else None
+        )
+        synced_all_greedy = bool(
+            max_logits_per_rank > 0 and torch.all(all_greedy_across_dp == 1).item()
+        )
 
     # If ranks disagree on the uniform token count, or its 0 (means None) set to None
     synced_uniform_token_count: int | None = int(uniform_token_counts_across_dp[0])
@@ -176,6 +212,9 @@ def sync_cudagraph_and_dp_padding(
                 eager=ubatch_desc.cg_mode == CUDAGraphMode.NONE,
                 num_reqs=int(num_reqs_across_dp.max()),
                 skip_drafts=skip_drafts,
+                num_logits_across_dp=synced_num_logits_across_dp,
+                max_logits_per_rank=max_logits_per_rank,
+                all_greedy=synced_all_greedy,
             )
 
     synced_cg_mode = CUDAGraphMode(int(cg_mode_across_dp.min()))
@@ -196,6 +235,9 @@ def sync_cudagraph_and_dp_padding(
                 eager=True,
                 num_reqs=int(num_reqs_across_dp.max()),
                 skip_drafts=skip_drafts,
+                num_logits_across_dp=synced_num_logits_across_dp,
+                max_logits_per_rank=max_logits_per_rank,
+                all_greedy=synced_all_greedy,
             ),
         )
 
@@ -226,6 +268,9 @@ def sync_cudagraph_and_dp_padding(
         eager=False,
         num_reqs=int(num_reqs_across_dp.max()),
         skip_drafts=skip_drafts,
+        num_logits_across_dp=synced_num_logits_across_dp,
+        max_logits_per_rank=max_logits_per_rank,
+        all_greedy=synced_all_greedy,
     )
 
 
@@ -244,6 +289,8 @@ def dispatch_cg_and_sync_dp(
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
     dp_sync_state: DPSyncState | None = None,
+    num_logits: int = 0,
+    is_all_greedy: bool = False,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
 
@@ -284,6 +331,11 @@ def dispatch_cg_and_sync_dp(
             same `uniform_token_count`; `num_reqs` may differ, as neither
             depends on it. Passing a sync from a different batch is a caller
             error and trips an assert.
+        num_logits: Number of target `lm_head` logit rows on this DP rank (`0`
+            for idle ranks, `-1` to disable DP-sharded target `lm_head` across
+            all ranks for this step).
+        is_all_greedy: Whether all active requests on this DP rank are purely
+            greedy (zero temperature, no logprobs, no structured outputs).
 
     Returns:
         (batch_desc, sync), where `sync` is this batch's agreement for a later
@@ -366,4 +418,6 @@ def dispatch_cg_and_sync_dp(
         allow_ubatching=allow_ubatching,
         uniform_decode=uniform_decode,
         allow_skip_drafts=allow_skip_drafts,
+        num_logits=num_logits,
+        is_all_greedy=is_all_greedy,
     )

@@ -54,6 +54,7 @@ from vllm.distributed.parallel_state import (
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     initialize_mamba_ssu_backend,
 )
@@ -156,6 +157,7 @@ from vllm.v1.worker.gpu.lora_utils import (
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
 from vllm.v1.worker.gpu.model_states import init_model_state
+from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
 from vllm.v1.worker.gpu.pp_utils import PPHandler
 from vllm.v1.worker.gpu.sample.batch_shard import (
@@ -168,6 +170,7 @@ from vllm.v1.worker.gpu.sample.logits_processor import build_custom_logits_proce
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
 from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
 from vllm.v1.worker.gpu.shutdown import free_before_shutdown
 from vllm.v1.worker.gpu.spec_decode import init_speculator
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
@@ -362,6 +365,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.sampler: Sampler | None = None
         self.rejection_sampler: RejectionSampler | None = None
         self.batch_sharder: BatchSharder | None = None
+        self._supports_dp_sharded_target_lm_head: bool = False
         self.prompt_logprobs_worker: PromptLogprobsWorker | None = None
         self.structured_outputs_worker: StructuredOutputsWorker | None = None
         self.cudagraph_manager: ModelCudaGraphManager | None = None
@@ -575,6 +579,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 vocab_size=self.vocab_size,
                 device=self.device,
                 mask_stride=self.decode_query_len,
+            )
+
+        self._supports_dp_sharded_target_lm_head = (
+            self._check_dp_sharded_target_lm_head()
+        )
+        if self._supports_dp_sharded_target_lm_head:
+            logger.info(
+                "Using DP-sharded target LM head with AllToAll logits "
+                "(dp_size=%d, vocab_size=%d).",
+                self.dp_size,
+                self.vocab_size,
             )
 
         if self.is_pooling_model and self.is_last_pp_rank:
@@ -1013,6 +1028,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.execute_model_state = None
 
         self.step_timing.forward_end()
+
+        # Participate in DP-sharded target lm_head collective when any active
+        # DP rank has logits to compute, so idle ranks never deadlock.
+        if self._uses_dp_sharded_target_lm_head(dp_sync_state):
+            assert hidden_states is not None
+            assert dp_sync_state is not None
+            self._compute_logits_dp_sharded(hidden_states[:0], dp_sync_state)
 
         # dummy run the eagle speculator's propose to ensure DP/EP sync.
         if self.speculator is not None:
@@ -1735,11 +1757,58 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         return block_tables, slot_mappings
 
+    def _check_dp_sharded_target_lm_head(self) -> bool:
+        if (
+            self.dp_size <= 1
+            or self.parallel_config.tensor_parallel_size != 1
+            or not self.is_last_pp_rank
+            or self.is_pooling_model
+            or self.batch_sharder is not None
+            or self.lora_config is not None
+            or not envs.VLLM_DP_SHARD_TARGET_LM_HEAD
+            or type(self.model_state).compute_sample_logits
+            is not ModelState.compute_sample_logits
+        ):
+            return False
+        lm_head = getattr(self.model, "lm_head", None)
+        logits_processor = getattr(self.model, "logits_processor", None)
+        if (
+            lm_head is None
+            or logits_processor is None
+            or not isinstance(logits_processor, LogitsProcessor)
+        ):
+            return False
+        return logits_processor.can_use_dp_sharded_logits(lm_head)
+
+    def _uses_dp_sharded_target_lm_head(
+        self, dp_sync_state: DPSyncState | None
+    ) -> bool:
+        """Whether this step runs DP-sharded target lm_head across all DP ranks."""
+        return (
+            self._supports_dp_sharded_target_lm_head
+            and dp_sync_state is not None
+            and dp_sync_state.max_logits_per_rank > 0
+            and dp_sync_state.num_logits_across_dp is not None
+        )
+
+    def _compute_logits_dp_sharded(
+        self,
+        sample_hidden_states: torch.Tensor,
+        dp_sync_state: DPSyncState,
+    ) -> torch.Tensor:
+        assert dp_sync_state.num_logits_across_dp is not None
+        return self.model.logits_processor.compute_logits_dp_sharded(
+            self.model.lm_head,
+            sample_hidden_states,
+            num_logits_per_rank=dp_sync_state.num_logits_across_dp,
+        )
+
     def sample(
         self,
         hidden_states: torch.Tensor,
         input_batch: InputBatch,
         grammar_output: GrammarOutput | None,
+        dp_sync_state: DPSyncState | None = None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
         shard_metadata = None
         global_input_batch = input_batch
@@ -1762,7 +1831,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             logits = logits[:, : self.vocab_size]
         else:
             sample_hidden_states = hidden_states[input_batch.logits_indices]
-            logits = self.model_state.compute_sample_logits(sample_hidden_states)
+            if self._uses_dp_sharded_target_lm_head(dp_sync_state):
+                assert dp_sync_state is not None
+                logits = self._compute_logits_dp_sharded(
+                    sample_hidden_states, dp_sync_state
+                )
+            else:
+                logits = self.model_state.compute_sample_logits(sample_hidden_states)
 
         if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
@@ -1929,6 +2004,55 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        num_logits_for_dp_sync = 0
+        is_all_greedy_for_dp_sync = True
+        if self._supports_dp_sharded_target_lm_head and not is_profile:
+            if dummy_run:
+                num_logits_for_dp_sync = 0
+                is_all_greedy_for_dp_sync = True
+            else:
+                assert batch_req_state is not None
+                draft_tokens = scheduler_output.scheduled_spec_decode_tokens
+                if self.adaptive_verification is not None and draft_tokens:
+                    # Adaptive verification may reallocate draft counts in
+                    # prepare_inputs; disable DP-sharded target lm_head for
+                    # this step across all ranks via negative sentinel.
+                    num_logits_for_dp_sync = -1
+                    is_all_greedy_for_dp_sync = False
+                else:
+                    if (
+                        not draft_tokens
+                        and self.model_state.num_new_sampled_tokens_per_step == 1
+                    ):
+                        num_logits_for_dp_sync = len(batch_req_state.req_ids)
+                    else:
+                        total_draft = (
+                            int(batch_req_state.num_draft_tokens_np.sum())
+                            if batch_req_state.num_draft_tokens_np is not None
+                            else 0
+                        )
+                        num_logits_for_dp_sync = (
+                            len(batch_req_state.req_ids)
+                            * self.model_state.num_new_sampled_tokens_per_step
+                            + total_draft
+                        )
+                    is_all_greedy_for_dp_sync = (
+                        self.sampler is not None
+                        and not scheduler_output.has_structured_output_requests
+                        and bool(
+                            np.all(
+                                self.sampler.sampling_states.temperature.np[
+                                    batch_req_state.idx_mapping_np
+                                ]
+                                == 0.0
+                            )
+                        )
+                        and self.sampler.sampling_states.max_num_logprobs(
+                            batch_req_state.idx_mapping_np
+                        )
+                        == NO_LOGPROBS
+                    )
+
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -1945,6 +2069,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            num_logits=num_logits_for_dp_sync,
+            is_all_greedy=is_all_greedy_for_dp_sync,
         )
 
         if batch_desc.num_tokens == 0:
@@ -2336,7 +2462,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         sampler_output, num_sampled, num_rejected = self.sample(
-            hidden_states, input_batch, grammar_output
+            hidden_states, input_batch, grammar_output, dp_sync_state=dp_sync_state
         )
 
         if self.pp_handler is not None:

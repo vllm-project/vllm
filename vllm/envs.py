@@ -201,6 +201,7 @@ if TYPE_CHECKING:
     VLLM_DP_MASTER_IP: str = "127.0.0.1"
     VLLM_DP_MASTER_PORT: int = 0
     VLLM_RANDOMIZE_DP_DUMMY_INPUTS: bool = False
+    VLLM_DP_SHARD_TARGET_LM_HEAD: bool = True
     VLLM_RAY_DP_PACK_STRATEGY: Literal["strict", "fill", "span"] = "strict"
     VLLM_RAY_DP_PLACEMENT_NODE_IPS: str = ""
     VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY: str = ""
@@ -1643,6 +1644,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_RANDOMIZE_DP_DUMMY_INPUTS": lambda: (
         os.environ.get("VLLM_RANDOMIZE_DP_DUMMY_INPUTS", "0") == "1"
     ),
+    # Shard the target and DFlash/DFlash2 lm_head vocab projection across DP
+    # ranks via AllGather(hidden_states) -> local 1/DP GEMM -> AllToAll(logits)
+    # or packed-int64 Top-1/Top-K reduction when dp_size > 1 and tp_size == 1.
+    # Set to "0" to disable.
+    "VLLM_DP_SHARD_TARGET_LM_HEAD": lambda: (
+        os.environ.get("VLLM_DP_SHARD_TARGET_LM_HEAD", "1") == "1"
+    ),
     # Strategy to pack the data parallel ranks for Ray.
     # Available options:
     # - "fill":
@@ -2595,6 +2603,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_DP_MASTER_PORT",
         "VLLM_NIXL_SIDE_CHANNEL_HOST",
         "VLLM_RANDOMIZE_DP_DUMMY_INPUTS",
+        "VLLM_DP_SHARD_TARGET_LM_HEAD",
         "VLLM_MODEL_REDIRECT_PATH",
         "VLLM_HOST_IP",
         "VLLM_RAY_BUNDLE_INDICES",

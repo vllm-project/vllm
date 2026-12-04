@@ -279,6 +279,7 @@ class DraftModelSpeculator(BaseSpeculator):
 
         self.supports_mm_inputs = False
         self.pcp_manager: PCPManager | None = None
+        self._supports_dp_sharded_top_tokens = False
         # Whether every draft attention builder can refresh its decode metadata
         # in place, so the refresh can be recorded in the draft CUDA graph.
         self.supports_decode_metadata_update = False
@@ -307,6 +308,19 @@ class DraftModelSpeculator(BaseSpeculator):
 
         self.model = self.load_draft_model(target_model, target_attn_layer_names)
         self._validate_local_argmax_reduction()
+        self._supports_dp_sharded_top_tokens = (
+            self.dp_size > 1
+            and self.draft_logits is None
+            and not self.use_local_argmax_reduction
+            and not self.use_acceptance_estimator
+            and hasattr(self.model, "can_use_dp_sharded_top_tokens")
+            and bool(self.model.can_use_dp_sharded_top_tokens())
+        )
+        if self._supports_dp_sharded_top_tokens:
+            logger.info(
+                "Using DP-sharded vocab argmax for greedy draft LM head (dp_size=%d).",
+                self.dp_size,
+            )
         if self.use_draft_logits:
             self._init_draft_logits(target_model)
 
@@ -618,9 +632,17 @@ class DraftModelSpeculator(BaseSpeculator):
         draft_logits: DraftLogitsCache | None,
         spec_step_idx: int = 0,
         num_steps: int = 1,
+        dp_uniform_batch: bool = False,
     ) -> torch.Tensor:
         if draft_logits is None and self.use_local_argmax_reduction:
             return self.get_draft_top_tokens(hidden_states, spec_step_idx)
+        if (
+            draft_logits is None
+            and dp_uniform_batch
+            and self._supports_dp_sharded_top_tokens
+            and self.acceptance_estimator is None
+        ):
+            return self.model.get_top_tokens_dp_sharded(hidden_states)
 
         logits = self.compute_draft_logits(hidden_states, spec_step_idx)
         if draft_logits is not None and self.draft_watermarker is not None:

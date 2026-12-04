@@ -564,10 +564,22 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             soft_cap=softcap if softcap > 0 else None,
         )
 
+    def can_use_dp_sharded_candidates(self) -> bool:
+        return self.candidate_logits_processor.can_use_dp_sharded_top_k_tokens(
+            self.lm_head, self.model.candidate_selector.top_k
+        )
+
     def compute_candidates(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return self.candidate_logits_processor.get_top_k_tokens(
+            self.lm_head, hidden_states, self.model.candidate_selector.top_k
+        )
+
+    def compute_candidates_dp_sharded(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.candidate_logits_processor.get_top_k_tokens_dp_sharded(
             self.lm_head, hidden_states, self.model.candidate_selector.top_k
         )
 

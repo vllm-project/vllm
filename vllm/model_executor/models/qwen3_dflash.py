@@ -961,6 +961,20 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         logits_new[:, targets] = logits
         return logits_new
 
+    def can_use_dp_sharded_top_tokens(self) -> bool:
+        return (
+            self.draft_id_to_target_id is None
+            and self.logits_processor.can_use_dp_sharded_top_tokens(self.lm_head)
+        )
+
+    def get_top_tokens_dp_sharded(
+        self,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.logits_processor.get_top_tokens_dp_sharded(
+            self.lm_head, hidden_states
+        )
+
     def precompute_and_store_context_kv(
         self,
         context_states: torch.Tensor,

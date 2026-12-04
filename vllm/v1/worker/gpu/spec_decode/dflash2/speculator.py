@@ -7,6 +7,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
@@ -14,6 +15,8 @@ from vllm.v1.worker.gpu.spec_decode.draft_logits import (
     DraftLogitsCache,
     draft_logits_row,
 )
+
+logger = init_logger(__name__)
 
 
 @triton.jit
@@ -204,6 +207,23 @@ class DFlash2Speculator(DFlashSpeculator):
         self.candidate_sampler = CandidateSampler(
             self.max_num_reqs, self.num_speculative_steps, self.top_k, device
         )
+        self._supports_dp_sharded_candidates = False
+
+    def load_model(self, target_model: torch.nn.Module) -> None:
+        super().load_model(target_model)
+        self._supports_dp_sharded_candidates = (
+            self.dp_size > 1
+            and hasattr(self.model, "can_use_dp_sharded_candidates")
+            and bool(self.model.can_use_dp_sharded_candidates())
+        )
+        if self._supports_dp_sharded_candidates:
+            logger.info(
+                "Using DP-sharded vocab top-k for %s candidate LM head "
+                "(dp_size=%d, top_k=%d).",
+                self._speculator_name,
+                self.dp_size,
+                self.top_k,
+            )
 
     def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
         # fp32 so the walk and the rejection that checks it read the same
@@ -227,7 +247,11 @@ class DFlash2Speculator(DFlashSpeculator):
             num_tokens_across_dp,
             cudagraph_runtime_mode,
         )
-        candidate_ids, scores = self._prepare_candidates(model_output, num_reqs)
+        candidate_ids, scores = self._prepare_candidates(
+            model_output,
+            num_reqs,
+            dp_uniform_batch=cudagraph_runtime_mode == CUDAGraphMode.FULL,
+        )
         self.candidate_sampler.sample(
             candidate_ids,
             scores,
@@ -248,14 +272,24 @@ class DFlash2Speculator(DFlashSpeculator):
                 self.sample_col[:num_sample],
             )
 
-    def _prepare_candidates(self, model_output, num_reqs):
+    def _prepare_candidates(
+        self,
+        model_output: torch.Tensor,
+        num_reqs: int,
+        *,
+        dp_uniform_batch: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         num_sample = num_reqs * self.num_speculative_steps
         hidden_states = model_output[self.sample_indices[:num_sample]].view(
             num_reqs, self.num_speculative_steps, -1
         )
-        candidate_ids, unary_logits = self.model.compute_candidates(
-            hidden_states.flatten(0, 1)
-        )
+        flat_hs = hidden_states.flatten(0, 1)
+        if dp_uniform_batch and getattr(self, "_supports_dp_sharded_candidates", False):
+            candidate_ids, unary_logits = self.model.compute_candidates_dp_sharded(
+                flat_hs
+            )
+        else:
+            candidate_ids, unary_logits = self.model.compute_candidates(flat_hs)
         candidate_ids = candidate_ids.view(
             num_reqs, self.num_speculative_steps, self.top_k
         )
