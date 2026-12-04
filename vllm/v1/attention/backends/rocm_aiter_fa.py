@@ -1019,14 +1019,15 @@ class AiterFlashAttentionMetadataBuilder(
                 cu_seq_lens_cpu[:, -1].max().item() if num_chunks > 0 else 0
             )
 
-            range_idx = torch.arange(max_cum_tokens, dtype=torch.int32, device="cpu")[
-                None, None, :
-            ]
-            idx_to_batch_tensor = range_idx == cu_seq_lens_cpu[:, 1:][:, :, None]
-            idx_to_batch_tensor = idx_to_batch_tensor.sum(
-                dim=1
-            )  # [num_chunks, max_cum_tokens]
-            token_to_batch_tensor = torch.cumsum(idx_to_batch_tensor, dim=1)
+            # A token's row is the number of rows that end at or before it.
+            positions = torch.arange(
+                max_cum_tokens, dtype=torch.int32, device="cpu"
+            ).expand(num_chunks, -1)
+            token_to_batch_tensor = torch.searchsorted(
+                cu_seq_lens_cpu[:, 1:].contiguous(),
+                positions.contiguous(),
+                right=True,
+            )
 
             chunk_context_metadata = AiterChunkContextMetadata(
                 workspace=self.extend_workspace,
