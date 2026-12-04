@@ -1,0 +1,213 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Ergo's MoE block on XPU (`ErgoMoE`: sigmoid + bias top-8 routing with
+renormalized, scaled weights, ReLU² experts, each route RMS-normalized with
+its expert's scale by the experts' `post_gemm2_hook`, and the shared expert)
+against an fp32 torch reference, for both XPU experts kernels: `XPUExperts`
+(the default; its hook runs through the vllm-xpu-kernels `output_hook`) and
+`TritonExperts` (`moe_backend="triton"`), and for MXFP4 experts
+(`XPUExpertsMxFp4`, whose GEMM1 input is rounded to MXFP8 as in training)."""
+
+import pytest
+import torch
+
+from tests.models.ergo.xpu.utils import (
+    DEVICE,
+    HIDDEN,
+    TINY_CONFIG,
+    ref_moe,
+    requires_xpu,
+    write_config,
+)
+from vllm.config import KernelConfig, ModelConfig, VllmConfig, set_current_vllm_config
+from vllm.platforms import current_platform
+
+pytestmark = requires_xpu
+
+TOP_K, SHARED = 8, 1024
+
+
+def _route(tokens: int, num_experts: int, gen: torch.Generator) -> torch.Tensor:
+    return torch.stack(
+        [
+            torch.randperm(num_experts, generator=gen, device="cpu")[:TOP_K]
+            for _ in range(tokens)
+        ]
+    )
+
+
+def _inputs(gate_kernel: torch.Tensor, ids: torch.Tensor, gen: torch.Generator):
+    """Tokens whose router logits are about `c in [2, 4]` for their chosen
+    experts and about 0 elsewhere, so the top-8 set is unambiguous under the
+    router bias (sigmoid margin >= 0.38 against a bias spread of about 0.2)."""
+    g = gate_kernel.float().t()
+    dirs = g / g.pow(2).sum(-1, keepdim=True)
+    coef = 2.0 + 2.0 * torch.rand(ids.shape, generator=gen, dtype=torch.float32)
+    x = torch.einsum("tk,tkh->th", coef, dirs[ids])
+    x += 0.01 * torch.randn(x.shape, generator=gen, dtype=torch.float32)
+    return x.bfloat16()
+
+
+# e2m1 code -> value; the low nibble holds the even element.
+_E2M1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])
+
+
+def _mxfp4(num_experts, rows, cols, exponent, gen):
+    """Random `[E, rows, cols / 2]` packed e2m1 codes and `[E, rows, cols / 32]`
+    e8m0 block scales around `2^exponent` (checkpoint layout `[E, out, in]`),
+    and their fp32 values transposed to the reference's `[E, in, out]`."""
+    codes = torch.randint(0, 16, (num_experts, rows, cols), generator=gen)
+    scales = torch.randint(-1, 2, (num_experts, rows, cols // 32), generator=gen)
+    scales = (scales + 127 + exponent).to(torch.uint8)
+    values = _E2M1[codes] * torch.exp2(scales.float() - 127).repeat_interleave(32, -1)
+    packed = (codes[..., 0::2] | codes[..., 1::2] << 4).to(torch.uint8)
+    return packed, scales, values.transpose(1, 2)
+
+
+def _weights(num_experts, inter, gen):
+    """Checkpoint-layout tensors of one MoE layer (`Amazon-FMR/Ergo-bf16`)."""
+
+    def rnd(*shape, std=1.0):
+        return torch.randn(shape, generator=gen) * std
+
+    return {
+        "gate_kernel": rnd(HIDDEN, num_experts, std=HIDDEN**-0.5).bfloat16(),
+        "router_bias": rnd(num_experts, std=0.03),
+        "up_proj": rnd(num_experts, HIDDEN, inter, std=HIDDEN**-0.5).bfloat16(),
+        "down_proj": rnd(num_experts, inter, HIDDEN, std=inter**-0.5).bfloat16(),
+        "expert_output_norm.scale": 1 + rnd(num_experts, HIDDEN, std=0.1),
+        "shared_up_proj": rnd(HIDDEN, SHARED, std=HIDDEN**-0.5).bfloat16(),
+        "shared_down_proj": rnd(SHARED, HIDDEN, std=SHARED**-0.5).bfloat16(),
+        "shared_expert_output_norm.scale": 1 + rnd(HIDDEN, std=0.1),
+    }
+
+
+@pytest.mark.parametrize(
+    "moe_backend,quant", [("auto", None), ("triton", None), ("auto", "mxfp4")]
+)
+@pytest.mark.parametrize("num_experts,inter", [(256, 512), (64, 1024)])
+@pytest.mark.parametrize("tokens", [1, 200])
+def test_moe_block_matches_torch(
+    tmp_path, moe_backend, quant, num_experts, inter, tokens
+):
+    from vllm.distributed import (
+        cleanup_dist_env_and_memory,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
+    from vllm.model_executor.layers.fused_moe.experts.xpu_moe import (
+        XPUExperts,
+        XPUExpertsMxFp4,
+    )
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        mxfp8_e4m3_quant_dequant,
+    )
+    from vllm.models.ergo.xpu.moe import ErgoMoE
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
+
+    cfg = dict(
+        TINY_CONFIG,
+        hidden_size=HIDDEN,
+        num_experts=num_experts,
+        num_experts_per_tok=TOP_K,
+        moe_intermediate_size=inter,
+        shared_intermediate_size=SHARED,
+    )
+    if quant:
+        cfg["quantization_config"] = {"quant_method": quant}
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=write_config(tmp_path, cfg),
+            skip_tokenizer_init=True,
+            dtype=torch.bfloat16,
+            max_model_len=512,
+        ),
+        kernel_config=KernelConfig(moe_backend=moe_backend),
+    )
+    gen = torch.Generator().manual_seed(num_experts * 1000 + tokens)
+    w = _weights(num_experts, inter, gen)
+    experts = [("up_proj", w["up_proj"]), ("down_proj", w["down_proj"])]
+    if quant:
+        up, up_scale, w["up_proj"] = _mxfp4(num_experts, inter, HIDDEN, -8, gen)
+        down, down_scale, w["down_proj"] = _mxfp4(num_experts, HIDDEN, inter, -6, gen)
+        experts = [
+            ("up_proj", up),
+            ("up_proj_scale", up_scale),
+            ("down_proj", down),
+            ("down_proj_scale", down_scale),
+        ]
+    f = "layers.1.feed_forward."
+    ref_w = {f + k: v for k, v in w.items()}
+    try:
+        with set_current_vllm_config(config), set_default_torch_dtype(torch.bfloat16):
+            init_distributed_environment(
+                world_size=1,
+                rank=0,
+                local_rank=0,
+                backend=current_platform.dist_backend,
+                distributed_init_method=f"file://{tmp_path / 'distributed'}",
+            )
+            initialize_model_parallel(1, 1)
+            init_workspace_manager(torch.device(DEVICE))
+            with torch.device(DEVICE):
+                block = ErgoMoE(
+                    config, config.model_config.hf_config, prefix="model.layers.1"
+                )
+                # Names after `ErgoForCausalLM`'s mapper and `[in, out]`
+                # transposes, as `ErgoMoE.load_weights` receives them.
+                block.load_weights(
+                    [
+                        ("gate.weight", w["gate_kernel"].t()),
+                        ("router_bias", w["router_bias"]),
+                        *experts,
+                        (
+                            "experts.routed_experts.expert_output_norm_scale",
+                            w["expert_output_norm.scale"],
+                        ),
+                        ("shared_up_proj.weight", w["shared_up_proj"].t()),
+                        ("shared_down_proj.weight", w["shared_down_proj"].t()),
+                        (
+                            "shared_expert_output_norm.scale",
+                            w["shared_expert_output_norm.scale"],
+                        ),
+                    ]
+                )
+                for layer in block.modules():
+                    method = getattr(layer, "quant_method", None)
+                    if method is not None:
+                        method.process_weights_after_loading(layer)
+                block.process_weights_after_loading()
+                kernel = block.experts.routed_experts.quant_method.moe_kernel
+                assert kernel is not None
+                expected = {
+                    ("auto", None): XPUExperts,
+                    ("triton", None): TritonExperts,
+                    ("auto", "mxfp4"): XPUExpertsMxFp4,
+                }[moe_backend, quant]
+                assert isinstance(kernel.fused_experts, expected)
+                assert kernel.fused_experts.post_gemm2_hook is not None
+            ids = _route(tokens, num_experts, gen)
+            x = _inputs(w["gate_kernel"], ids, gen)
+            with set_forward_context(None, config), torch.inference_mode():
+                routed, shared = block(x.to(DEVICE))
+            # The shared expert and the router see `x`; MXFP4 experts see its
+            # MXFP8 values.
+            x8 = mxfp8_e4m3_quant_dequant(x.to(DEVICE)).cpu() if quant else x
+            ref_routed, ref_shared, ref_ids = ref_moe(
+                x.float(), ref_w, f, cfg, expert_x=x8.float()
+            )
+            assert (ref_ids.sort(-1).values == ids.sort(-1).values).all()
+            for name, out, ref in (
+                ("routed", routed, ref_routed),
+                ("shared", shared, ref_shared),
+            ):
+                err = (out.float().cpu() - ref).norm() / ref.norm()
+                # bf16 roundings (activations, routes, output) in fp32
+                # accumulation: a few 2^-9 relative.
+                assert err < 1e-2, f"{name} rel-L2 {err:.2e}"
+    finally:
+        reset_workspace_manager()
+        cleanup_dist_env_and_memory()
