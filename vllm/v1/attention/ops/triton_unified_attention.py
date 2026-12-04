@@ -1315,6 +1315,7 @@ def unified_attention(
     # Prefill-shaped head_size 256/512 batches (diffusion-gemma canvas, gemma-4
     # global & sliding layers) are under-tiled by the decode defaults.
     is_xpu = current_platform.is_xpu()
+    is_sm100 = current_platform.is_device_capability_family(100)
     tuned_large_head = False
     if current_platform.is_cuda() and not is_batch_invariant:
         gemma_cfg = _select_gemma_cuda_prefill_config(
@@ -1336,6 +1337,8 @@ def unified_attention(
             launch_num_stages = gemma_cfg.num_stages
             tuned_prefill_tile = gemma_cfg.tile_size_prefill
             tuned_large_head = True
+    # SM120 uses the 4-warp BLOCK_M=32 launch for full attention over a quantized
+    # KV cache; shorter queries and unquantized caches can be slower with it.
     if (
         not tuned_large_head
         and head_size == 256
@@ -1345,13 +1348,19 @@ def unified_attention(
         and num_queries_per_kv <= 16
         and (
             (is_xpu and max_seqlen_q > MAX_3D_QUERY_LEN)
-            or current_platform.is_device_capability_family(100)
+            or is_sm100
+            or (
+                current_platform.is_device_capability(120)
+                and kv_quant_mode != KVQuantMode.NONE
+                and max_seqlen_q >= 512
+                and window_size[0] < 0
+            )
         )
     ):
         BLOCK_M = 32
-        launch_num_warps = 4 if is_xpu else 8
+        launch_num_warps = 8 if is_sm100 else 4
         launch_num_stages = 2
-        if not is_xpu:
+        if is_sm100:
             tuned_prefill_tile = 128
         tuned_large_head = True
 
