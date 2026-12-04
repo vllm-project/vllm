@@ -4,15 +4,25 @@
 
 `amd_kernels` (https://github.com/Inferact/amd-kernels) holds FlyDSL kernels for
 ROCm gfx950. A route replaces one stock kernel, or a chain of them, with an
-`amd_kernels` op. A model declares its routes once:
+`amd_kernels` op. A model declares its routes once, binds each route's op at
+load where `ROUTES.on(route)`, and branches on it explicitly where it would run
+the stock kernel, e.g. (DeepSeek-V4.1, `vllm/models/deepseek_v41/amd/`):
 
-    ROUTES = AmdKernelsRoutes("dsv41", ("wo_a", "wo_b"), needs={"wo_b": ("wo_a",)})
+    ROUTES = AmdKernelsRoutes("deepseek_v41", (..., "wq_b"), needs=...)
+    # at load
+    if ROUTES.on("wq_b"):
+        layer.akr_wq_b = prepare_mxfp8_linear(...)  # or the reason, logged
+    # in forward
+    gemm = layer.akr_wq_b  # amd_kernels route `wq_b` (gemm.mxfp8_linear)
+    if gemm is not None and covered(gemm.op, gemm.blocker(x)):
+        return gemm(x)
+    return stock_wq_b(x)
 
-and asks `ROUTES.on("wo_a")` where it would call the op. Whether the op serves a
-given call (shapes, dtypes, the row counts where it beats the stock path) is the
-library's answer (`<op>_blocker`, `prepare_<op>`); a route only holds vLLM's
-side: the user's switches, the platform, and prerequisites between routes.
-Everything is off unless the package imports on ROCm gfx950.
+Whether the op serves a given call (shapes, dtypes, the row counts where it
+beats the stock path) is the library's answer (`<op>_blocker`, `prepare_<op>`);
+a route only holds vLLM's side: the user's switches, the platform, and
+prerequisites between routes. Everything is off unless the package imports on
+ROCm gfx950.
 """
 
 import functools

@@ -315,6 +315,19 @@ class AmdKernelsConfig:
     is disabled is off too. Names of routes no loaded model declares are
     ignored with a warning."""
 
+    indexer_max_ctx: int = 0
+    """DeepSeek-V4.1 `indexer` route: the longest row (compressed entries) the
+    kernel is sized for. 0 derives it from `max_model_len` and each layer's
+    compress ratio; a layer whose bound exceeds the kernel's limit stays on the
+    stock indexer."""
+
+    prefill_warmup: bool = True
+    """DeepSeek-V4.1: before CUDA graph capture, run every linear layer at each
+    AITER tuned-GEMM token bucket above the captured sizes plus a few
+    prefill-sized dummy steps, so that the kernel variants only prefill steps
+    select are built at startup instead of stalling every DP rank while
+    serving."""
+
     @field_validator("disabled_routes", mode="before")
     @classmethod
     def _split_disabled_routes(cls, value: Any) -> Any:
@@ -325,7 +338,7 @@ class AmdKernelsConfig:
     def compile_factors(self) -> CompileFactors:
         """The routes decide which kernels the compiled graphs call, and so does
         the installed `amd_kernels` revision."""
-        factors = get_compile_factors(self, {"disabled_routes"})
+        factors = get_compile_factors(self, {"disabled_routes", "prefill_warmup"})
         factors["disabled_routes"] = sorted(set(self.disabled_routes))
         factors["amd_kernels"] = _amd_kernels_version() if self.enabled else None
         return factors
