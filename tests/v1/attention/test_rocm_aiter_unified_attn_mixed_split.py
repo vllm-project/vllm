@@ -35,6 +35,14 @@ def _common(q_lens):
         ([1, 1, 1, 300], 1, True, (3, 3, 1)),
         ([6, 6, 1, 6, 2048], 6, True, (4, 19, 6)),
         ([6, 6, 7], 6, True, (2, 12, 6)),  # one past the threshold: a prefill
+        ([6, 7], 6, True, (1, 6, 6)),
+        # a prefill first: no decode rows, one call
+        ([2048, 6, 6, 6], 6, True, (0, 0, 0)),
+        # decode rows after the first prefill go with the prefill call
+        ([6, 6, 300, 6, 1], 6, True, (2, 12, 6)),
+        # short extends (2-5 new tokens) and a fresh 4-token prompt are decodes
+        ([6, 6, 3, 5, 2, 4096], 6, True, (5, 22, 6)),
+        ([6, 6, 4, 900], 6, True, (3, 16, 6)),
         ([6, 6, 6], 6, True, (0, 0, 0)),  # decode-only: one call
         ([500, 300], 6, True, (0, 0, 0)),  # prefill-only: one call
         ([1, 1, 1, 300], 1, False, (0, 0, 0)),  # not gfx942 / head < 512
