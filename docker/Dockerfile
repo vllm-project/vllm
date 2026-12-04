@@ -893,6 +893,7 @@ ENV VLLM_CUDA_COMPATIBILITY_PATH=/usr/local/cuda/compat
 ARG PYTORCH_CUDA_INDEX_BASE_URL
 COPY requirements/common.txt /tmp/common.txt
 COPY requirements/cuda.txt /tmp/requirements-cuda.txt
+COPY requirements/cuda.lock.txt /tmp/requirements-cuda.lock.txt
 RUN --mount=type=cache,target=/opt/uv/cache \
     --mount=type=bind,source=requirements/rubin-prerelease.txt,target=/tmp/vllm-requirements/rubin-prerelease.txt,ro \
     if [ "${INSTALL_RUBIN_PRERELEASE}" = "true" ] && \
@@ -914,6 +915,16 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         && uv pip install --system \
             --prerelease=allow --index-strategy unsafe-first-match \
             -r /tmp/vllm-requirements/rubin-prerelease.txt; \
+    elif [ "$TARGETPLATFORM" != "linux/arm64" ] \
+        && [ "$(echo $CUDA_VERSION | cut -d. -f1,2)" = "13.2" ] \
+        && [ "${PYTHON_VERSION}" = "3.14" ] \
+        && [ "${PYTORCH_NIGHTLY:-0}" != "1" ] \
+        && [ "${PYTORCH_CUDA_INDEX_BASE_URL}" = "https://download.pytorch.org/whl" ] \
+        && ( [ -z "${NCCL_VERSION}" ] || grep -qx "nvidia-nccl-cu13==${NCCL_VERSION} \\\\" /tmp/requirements-cuda.lock.txt ); then \
+        # The NCCL UV_OVERRIDE would enter --require-hashes as an unhashed requirement;
+        # requirements/cuda.lock.txt already pins nvidia-nccl-cu13 via cuda.overrides.
+        env -u UV_OVERRIDE uv pip install --system --require-hashes --no-deps \
+            -r /tmp/requirements-cuda.lock.txt; \
     else \
         uv pip install --system \
             -r /tmp/requirements-cuda.txt \
@@ -921,7 +932,7 @@ RUN --mount=type=cache,target=/opt/uv/cache \
             --extra-index-url https://pypi.org/simple \
             --index-strategy unsafe-first-match; \
     fi && \
-    rm /tmp/requirements-cuda.txt /tmp/common.txt
+    rm -f /tmp/requirements-cuda.txt /tmp/requirements-cuda.lock.txt /tmp/common.txt
 
 # Install FlashInfer's precompiled kernels for all GPU architectures (the default).
 # `vllm download-kernels` wraps this command but vLLM is only installed in later
