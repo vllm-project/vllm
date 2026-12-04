@@ -592,6 +592,20 @@ impl RoundtripCase {
         }
     }
 
+    /// Ergo control-token turns (native token-id renderer + unified parser).
+    fn ergo() -> Self {
+        Self {
+            model_id: "Amazon-FMR/Ergo",
+            assistant_stop_suffix: "<ctrl100>",
+            tool_call_parser: ParserSelection::Auto,
+            reasoning_parser: ParserSelection::Auto,
+            thinking_behavior: ThinkingBehavior::Toggleable { default: true },
+            json_style: JsonStyle::Compact,
+            sort_json_keys: false,
+            with_schema: ToolCallMixVariant::WITH_SCHEMA,
+        }
+    }
+
     /// Mistral v11+ `[TOOL_CALLS]name[ARGS]{...}` tool calls with
     /// `[THINK]`/`[/THINK]` reasoning (tekken v15).
     fn mistral_large4() -> Self {
@@ -663,6 +677,7 @@ roundtrip_tests! {
     muse_glimmer => [reasoning_and_content], // Glimmer drops content on tool-call turns in history
     gpt_oss => [tool_call_mix], // Harmony strips reasoning in history if there's no tool call
     inkling => [reasoning_and_content, tool_call_mix],
+    ergo => [reasoning_and_content, tool_call_mix],
     mistral_large4 => [reasoning_and_content, tool_call_mix],
 }
 
