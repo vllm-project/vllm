@@ -570,7 +570,7 @@ class M2NWeightTransferEngine(
             mesh,
             placements,
             error,
-            [i for i, dst in enumerate(destinations) if dst.kind != "direct"],
+            [i for i, dst in enumerate(destinations) if dst.kind == "fallback"],
         )
         self._plan = plan
         self._parameter_destinations = destinations
@@ -640,8 +640,9 @@ class M2NWeightTransferEngine(
         indices = [index for _, index in requested]
         processed = 0
         transfer_started = False
-        pending: dict[int, tuple[torch.Tensor, torch.cuda.Event]] = {}
-        # Every worker issues in the same order across route communicators.
+        fallbacks: dict[int, tuple[torch.Tensor, torch.cuda.Event]] = {}
+        # Every worker issues in the same order across route communicators;
+        # only fallbacks wait for their transfer, in manifest order.
         order = m2n_issue_order(self._routes, self._ordered, indices)
         consume = iter(sorted(self._ordered.intersection(indices)))
         next_consume = next(consume, None)
@@ -675,31 +676,25 @@ class M2NWeightTransferEngine(
                     )
                     for slices, tensor in destination.copies:
                         tensor.copy_(buffer[slices].reshape(tensor.shape))
-                    if destination.kind != "fallback":
-                        for target in destination.loaded:
-                            mark_loaded(self.model, target)
-                    if destination.kind != "direct":
+                    if destination.kind == "fallback":
                         event = torch.cuda.Event()
                         event.record(stream)
-                        pending[index] = (buffer, event)
-                if destination.kind == "direct":
-                    processed += 1
+                        fallbacks[index] = (buffer, event)
+                    else:
+                        for target in destination.loaded:
+                            mark_loaded(self.model, target)
+                        processed += 1
                 issued.add(index)
                 while next_consume is not None and next_consume in issued:
-                    entry = pending.pop(next_consume, None)
-                    if entry is not None:
-                        buffer, event = entry
+                    if next_consume in fallbacks:
+                        buffer, event = fallbacks.pop(next_consume)
                         event.synchronize()
-                        if (
-                            self._parameter_destinations[next_consume].kind
-                            == "fallback"
-                        ):
-                            buffer.record_stream(caller_stream)
-                            yield self._metas[next_consume].name, buffer
+                        buffer.record_stream(caller_stream)
+                        yield self._metas[next_consume].name, buffer
                         processed += 1
                     next_consume = next(consume, None)
             for stream in self._route_streams.values():
-                stream.synchronize()
+                caller_stream.wait_stream(stream)
 
         received_weights = reshard_requested_weights()
         try:
