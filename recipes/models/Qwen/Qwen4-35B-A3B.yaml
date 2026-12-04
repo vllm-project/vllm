@@ -22,6 +22,7 @@ meta:
     h200: verified
     h100: supported
     rtx_pro_6000: supported
+    dgx_spark_gb10: verified
     mi350x: verified
     mi355x: verified
     m890: verified
@@ -89,7 +90,7 @@ variants:
     model_id: "Qwen/Qwen4-35B-A3B-FP8"
     precision: fp8
     vram_minimum_gb: 48
-    supported_hardware: [h100, h200, b200, gb200, b300, gb300, rtx_pro_6000, mi350x, mi355x, m890]
+    supported_hardware: [h100, h200, b200, gb200, b300, gb300, rtx_pro_6000, dgx_spark_gb10, mi350x, mi355x, m890]
     precision_hardware: {}
     description: "Official FP8 checkpoint: 39.7 GB model and 20.5 GB N-gram table; the MI350X / MI355X command adds --quantization-config '{\"moe\":\"mxfp4\"}' to re-quantize the routed experts to MXFP4 at load"
     hardware_overrides:
@@ -141,6 +142,14 @@ strategy_overrides:
       810e:
         extra_args:
           - "--enable-expert-parallel"
+      dgx_spark_gb10:
+        extra_args:
+          # The image's NVFP4 QSA kernels cover SM120, not GB10's SM121.
+          - "--kv-cache-dtype"
+          - "fp8"
+          # GB10 shares its memory with the CPU; leave the rest to the host.
+          - "--gpu-memory-utilization"
+          - "0.75"
 
 hardware_overrides:
   hopper:
@@ -168,6 +177,24 @@ hardware_overrides:
       - "--monokernel"
     extra_env:
       VLLM_ROCM_USE_AITER: "1"
+
+troubleshooting:
+  - title: "QSA NVFP4 on SM12x requires cake_qsa_nvfp4 kernel sources"
+    when: { hardware: [dgx_spark_gb10] }
+    body: |
+      `--kv-cache-dtype nvfp4` fails at startup on DGX Spark: the NVFP4 QSA
+      kernels in `vllm/vllm-openai:qwen4` cover SM120 but not GB10's SM121.
+      The script the message names is not in the image. Serve with
+      `--kv-cache-dtype fp8`.
+  - title: "engine input registration timed out after 600s"
+    when: { hardware: [dgx_spark_gb10] }
+    body: |
+      On DGX Spark, a start made while the page cache holds the checkpoint,
+      as it does right after the download, stalls under memory pressure.
+      Three such starts took 233 s, 449 s and 739 s to become ready, against
+      169 s to 175 s after `sync; echo 1 > /proc/sys/vm/drop_caches`. Drop
+      the page cache before starting, or raise the limit with
+      `VLLM_ENGINE_READY_TIMEOUT_S=1800`.
 
 guide: |
   ## Overview
@@ -197,7 +224,8 @@ guide: |
 
   - **Hardware:** one NVIDIA GPU, such as H200 or datacenter Blackwell (B200,
     B300, GB200, GB300), one AMD MI350X or MI355X, one Zhenwu M890 PPU, or two Zhenwu
-    810E PPUs (TP2 with expert parallelism); H100 fits the FP8 checkpoint.
+    810E PPUs (TP2 with expert parallelism); H100 and DGX Spark (GB10) fit
+    the FP8 checkpoint.
     GPU-resident weights take 39.7 GB (FP8) or 72.7 GB (BF16).
   - **Host memory:** 20.5 GB (FP8) or 41 GB (BF16) for the N-gram table, which
     is offloaded to host RAM by default, plus runtime headroom.
@@ -215,6 +243,13 @@ guide: |
     to skip the vision encoder for text-only workloads.
   - **Startup speed:** on NVIDIA, `--disable-flashinfer-autotune` speeds up
     startup; remove it for the best prefill speed.
+  - **DGX Spark (GB10):** verified with the FP8 checkpoint at TP1 with MTP.
+    The K/V cache is FP8, because the image's NVFP4 QSA kernels cover SM120
+    but not GB10's SM121. GPU and CPU share the 128 GB, so
+    `--gpu-memory-utilization 0.75` caps vLLM at 91 GiB and leaves the rest
+    to the host; `--max-model-len auto` then chose about 690,000 tokens.
+    The BF16 checkpoint's 113.7 GB of weights and table leave no room for a
+    KV cache there.
   - **MI350X / MI355X:** both checkpoints serve the routed experts as MXFP4. The
     default command serves the BF16 checkpoint with `--quantization mxfp4`,
     which quantizes them at load; its `--quantization-config` keeps attention
