@@ -131,3 +131,55 @@ def test_draft_tokens_handler_uva_async_stress_no_torn_reads():
 
     assert len(handler._uva_slots) == 3
     assert handler.copy_stream is None
+
+
+def test_draft_tokens_handler_isolates_returned_lists_from_scheduler_mutation():
+    """In-place scheduler mutations on returned draft lists must not corrupt
+    retained drafts before or after UVA slot recycling."""
+    device = torch.device("cuda")
+    handler = DraftTokensHandler(device, num_uva_slots=2)
+
+    b1 = _make_batch(["paused", "active"], structured=True)
+    t1 = torch.tensor([[10, 11, 12], [20, 21, 22]], dtype=torch.int64, device=device)
+    handler.set_draft_tokens(b1, t1)
+
+    # First read while backed by the UVA slot: mutate returned lists in place.
+    out1 = handler.get_draft_tokens()
+    assert out1 is not None
+    for toks in out1.draft_token_ids:
+        del toks[1:]
+        toks.append(-1)
+
+    # Wrap around the 2-slot ring so "paused" is detached into a cached list.
+    for step in range(2, 5):
+        b = _make_batch(["active"], structured=True)
+        t = torch.tensor([[step, step + 1, step + 2]], dtype=torch.int64, device=device)
+        handler.set_draft_tokens(b, t)
+
+    # Mutate the detached cached list returned for "paused" in place.
+    out2 = handler.get_draft_tokens()
+    assert out2 is not None
+    got2 = dict(zip(out2.req_ids, out2.draft_token_ids, strict=True))
+    assert got2["paused"] == [10, 11, 12]
+    del got2["paused"][1:]
+    got2["paused"].append(-1)
+
+    # Subsequent read must still return the original untouched draft tokens.
+    out3 = handler.get_draft_tokens()
+    assert out3 is not None
+    got3 = dict(zip(out3.req_ids, out3.draft_token_ids, strict=True))
+    assert got3["paused"] == [10, 11, 12]
+
+    # Empty-width structured batch must also isolate its returned list.
+    b_empty = _make_batch(["empty"], structured=True)
+    t_empty = torch.empty((1, 0), dtype=torch.int64, device=device)
+    handler.set_draft_tokens(b_empty, t_empty)
+    out4 = handler.get_draft_tokens()
+    assert out4 is not None
+    got4 = dict(zip(out4.req_ids, out4.draft_token_ids, strict=True))
+    assert got4["empty"] == []
+    got4["empty"].append(999)
+    out5 = handler.get_draft_tokens()
+    assert out5 is not None
+    got5 = dict(zip(out5.req_ids, out5.draft_token_ids, strict=True))
+    assert got5["empty"] == []

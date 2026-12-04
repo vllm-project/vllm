@@ -73,8 +73,8 @@ class DraftTokensHandler:
 
         # Latest drafts per live request: a row view into an async-copied
         # pinned array with its copy's event (synced in get_draft_tokens), a
-        # materialized list once consumed or detached from a recycled slot, or
-        # just the draft width when the scheduler doesn't need the token ids.
+        # materialized list once detached from a recycled slot, or just the
+        # draft width when the scheduler doesn't need the token ids.
         self._draft_tokens_by_req: dict[
             str, tuple[np.ndarray, _PendingCopy] | list[int] | int
         ] = {}
@@ -194,14 +194,15 @@ class DraftTokensHandler:
                 # Construct placeholders from draft token width.
                 draft_token_ids.append([-1] * drafts)
             elif isinstance(drafts, list):
-                draft_token_ids.append(drafts)
+                # Return a fresh copy so in-place scheduler mutations (e.g.
+                # truncation or padding under single-process execution) cannot
+                # corrupt retained drafts.
+                draft_token_ids.append(drafts.copy())
             else:
                 ids, copy = drafts
                 copy.wait()
-                # Cache materialized list so this request no longer pins a UVA slot.
-                ids_list = ids.tolist()
-                drafts_by_req[req_id] = ids_list
-                draft_token_ids.append(ids_list)
+                # Convert numpy view to a fresh list.
+                draft_token_ids.append(ids.tolist())
 
         return DraftTokenIds(out_req_ids, draft_token_ids)
 
