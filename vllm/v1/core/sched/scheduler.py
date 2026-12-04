@@ -766,9 +766,7 @@ class Scheduler(SchedulerInterface):
 
         # Encoder-related.
         scheduled_encoder_inputs: dict[str, list[int]] = {}
-        pending_encoder_loads: set[str] = set()
         running_encoder_evictions: dict[str, list[tuple[str, int]]] = {}
-        unused_encoder_evictions: dict[str, int] = {}
         num_scheduled_encoder_inputs = 0
         encoder_compute_budget = self.max_num_encoder_input_tokens
         # Spec decode-related.
@@ -874,21 +872,20 @@ class Scheduler(SchedulerInterface):
             evictions: list[tuple[str, int]] = []
             new_encoder_compute_budget = encoder_compute_budget
             if request.has_encoder_inputs:
-                with self.encoder_cache_manager.plan_evictions() as evictions:
-                    (
-                        encoder_inputs_to_schedule,
-                        num_new_tokens,
-                        new_encoder_compute_budget,
-                        external_load_encoder_input,
-                        duplicate_encoder_inputs,
-                    ) = self._try_schedule_encoder_inputs(
-                        request,
-                        request.num_computed_tokens,
-                        num_new_tokens,
-                        encoder_compute_budget,
-                        shift_computed_tokens=self.num_prefill_lookahead,
-                        pending_evictions=evictions,
-                    )
+                (
+                    encoder_inputs_to_schedule,
+                    num_new_tokens,
+                    new_encoder_compute_budget,
+                    external_load_encoder_input,
+                    duplicate_encoder_inputs,
+                    evictions,
+                ) = self._plan_encoder_inputs(
+                    request,
+                    request.num_computed_tokens,
+                    num_new_tokens,
+                    encoder_compute_budget,
+                    shift_computed_tokens=self.num_prefill_lookahead,
+                )
 
             # Multi-module MTP: avoid ending a prefill chunk within
             # num_prefill_lookahead of the prefill end.
@@ -970,12 +967,13 @@ class Scheduler(SchedulerInterface):
 
                         if preempted_req in scheduled_running_reqs:
                             preempted_req_id = preempted_req.request_id
-                            self._cancel_preempted_encoder_loads(
-                                preempted_req, pending_encoder_loads
-                            )
-                            unused_encoder_evictions.update(
-                                running_encoder_evictions.pop(preempted_req_id, ())
-                            )
+                            if (
+                                self.ec_connector is not None
+                                and not self.is_encoder_decoder
+                            ):
+                                self.encoder_cache_manager.rollback_pending_loads(
+                                    preempted_req, self.ec_connector.cancel_pending_load
+                                )
                             scheduled_running_reqs.remove(preempted_req)
                             restored = num_scheduled_tokens.pop(preempted_req_id)
                             token_budget += restored
@@ -1067,13 +1065,8 @@ class Scheduler(SchedulerInterface):
                     duplicate_encoder_inputs,
                     evictions,
                 )
-                if self.policy == SchedulingPolicy.PRIORITY:
-                    pending_encoder_loads.update(
-                        request.mm_features[i].identifier
-                        for i in external_load_encoder_input
-                    )
-                    if evictions:
-                        running_encoder_evictions[request_id] = evictions
+                if self.policy == SchedulingPolicy.PRIORITY and evictions:
+                    running_encoder_evictions[request_id] = evictions
 
         # Record the LoRAs of all running requests, including those not
         # scheduled in this step, which can join a later batch.
@@ -1463,21 +1456,20 @@ class Scheduler(SchedulerInterface):
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
-                        with self.encoder_cache_manager.plan_evictions() as evictions:
-                            (
-                                encoder_inputs_to_schedule,
-                                num_new_tokens,
-                                new_encoder_compute_budget,
-                                external_load_encoder_input,
-                                duplicate_encoder_inputs,
-                            ) = self._try_schedule_encoder_inputs(
-                                request,
-                                num_computed_tokens,
-                                num_new_tokens,
-                                encoder_compute_budget,
-                                shift_computed_tokens=self.num_prefill_lookahead,
-                                pending_evictions=evictions,
-                            )
+                        (
+                            encoder_inputs_to_schedule,
+                            num_new_tokens,
+                            new_encoder_compute_budget,
+                            external_load_encoder_input,
+                            duplicate_encoder_inputs,
+                            evictions,
+                        ) = self._plan_encoder_inputs(
+                            request,
+                            num_computed_tokens,
+                            num_new_tokens,
+                            encoder_compute_budget,
+                            shift_computed_tokens=self.num_prefill_lookahead,
+                        )
 
                     # Multi-module MTP: avoid ending a prefill chunk within
                     # num_prefill_lookahead of the prefill end.
@@ -1723,7 +1715,15 @@ class Scheduler(SchedulerInterface):
                 _, num_waiting = self.get_request_counts()
                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
 
-        self.encoder_cache_manager.restore_unused_evictions(unused_encoder_evictions)
+        self.encoder_cache_manager.restore_unused_evictions(
+            {
+                mm_hash: size
+                for request in preempted_reqs
+                for mm_hash, size in running_encoder_evictions.get(
+                    request.request_id, ()
+                )
+            }
+        )
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
@@ -2193,27 +2193,24 @@ class Scheduler(SchedulerInterface):
         for input_id in duplicate_input_ids:
             self.encoder_cache_manager.check_and_update_cache(request, input_id)
 
-    def _cancel_preempted_encoder_loads(
-        self, request: Request, pending_loads: set[str]
-    ) -> None:
-        if not pending_loads or self.ec_connector is None or self.is_encoder_decoder:
-            return
-        cache = self.encoder_cache_manager
-        cancelled = []
-        for input_id in cache.get_cached_input_ids(request):
-            mm_hash = request.mm_features[input_id].identifier
-            if (
-                mm_hash in pending_loads
-                and not cache.has_other_references(request, mm_hash)
-                and self.ec_connector.cancel_pending_load(mm_hash)
-            ):
-                pending_loads.remove(mm_hash)
-                cancelled.append(input_id)
-        if cancelled:
-            rolled_back = cache.try_rollback_allocations(
-                request, cancelled, invalidate=False
+    def _plan_encoder_inputs(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        num_new_tokens: int,
+        encoder_compute_budget: int,
+        shift_computed_tokens: int,
+    ) -> tuple[list[int], int, int, list[int], list[int], list[tuple[str, int]]]:
+        with self.encoder_cache_manager.plan_evictions() as evictions:
+            inputs = self._try_schedule_encoder_inputs(
+                request,
+                num_computed_tokens,
+                num_new_tokens,
+                encoder_compute_budget,
+                shift_computed_tokens=shift_computed_tokens,
+                pending_evictions=evictions,
             )
-            assert rolled_back
+        return (*inputs, evictions)
 
     def _try_schedule_encoder_inputs(
         self,
