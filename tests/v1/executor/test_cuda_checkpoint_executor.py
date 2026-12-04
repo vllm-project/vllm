@@ -12,8 +12,10 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.executor.cuda_checkpoint_executor import CUDACheckpointExecutor
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
 
 
 @pytest.fixture
@@ -22,6 +24,7 @@ def executor():
     obj = CUDACheckpointExecutor.__new__(CUDACheckpointExecutor)
     obj._checkpoint_lock = threading.RLock()
     obj._checkpoint_active = False
+    obj._deferred_cleanups = []
     obj._use_nccl_suspend = False
     obj._checkpoint_flashinfer = False
     obj.is_failed = False
@@ -133,6 +136,30 @@ def test_checkpointed_worker_rejects_cuda_rpc_without_blocking_wake(executor):
     with pytest.raises(RuntimeError, match="checkpointed"):
         obj.collective_rpc("profile")
     obj.wake_up()
+
+
+def test_finished_request_cleanup_is_deferred_until_after_wake(executor):
+    obj, calls = executor
+    obj.output_rank = 0
+    obj.kv_output_aggregator = obj.ec_output_aggregator = None
+    obj.sleep()
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.finished_req_ids.add("cancelled-request")
+
+    result = obj.execute_model(scheduler_output, non_block=True)
+
+    assert result.result() is EMPTY_MODEL_RUNNER_OUTPUT
+
+    def rpc(self, method, args=(), **kwargs):
+        calls.append((method, args[0].finished_req_ids))
+
+    with patch.object(MultiprocExecutor, "collective_rpc", rpc):
+        obj.wake_up()
+    assert calls[-2:] == [
+        ("wake", None),
+        ("execute_model", {"cancelled-request"}),
+    ]
+    assert not obj._deferred_cleanups
 
 
 def test_monitor_shutdown_waits_for_inflight_checkpoint(executor):
