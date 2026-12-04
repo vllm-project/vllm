@@ -43,7 +43,7 @@ def _topk_ids(
         :num_tokens
     ].to(dtype)
     if num_padding and num_tokens:
-        ids[-min(num_padding, num_tokens) :] = -1
+        ids[: min(num_padding, num_tokens)] = -1
     return ids
 
 
@@ -136,23 +136,36 @@ def test_pclb_supported_matches_instantiations():
 
 @pytest.mark.parametrize("num_experts", NUM_EXPERTS)
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
-@pytest.mark.parametrize("num_tokens", [0, 1, 1000])
-def test_route_home(num_experts, dtype, num_tokens):
+@pytest.mark.parametrize("top_k", [6, 8])
+@pytest.mark.parametrize("num_tokens", [0, 1, 3, 1000])
+def test_route_home(num_experts, dtype, top_k, num_tokens):
     topo = PclbTopology(EP_SIZE, num_experts, 1, 2)
     home_map = torch.tensor(topo.home_slot_map(), dtype=torch.int32, device=DEVICE)
-    ids = _topk_ids(num_tokens, 8, num_experts, seed=1, dtype=dtype, num_padding=7)
+    ids = _topk_ids(
+        num_tokens,
+        top_k,
+        num_experts,
+        seed=1,
+        dtype=dtype,
+        num_padding=min(7, max(num_tokens - 1, 0)),
+    )
     routed = ids.to(DEVICE)
-    ops.route_home(routed, home_map)
+    torch.ops._moe_C.pclb_route_home.default(routed, home_map)
     assert torch.equal(routed.cpu(), _home_expected(ids, topo))
+    if num_tokens >= 3:
+        sub = ids.to(DEVICE)[1:]
+        torch.ops._moe_C.pclb_route_home.default(sub, home_map)
+        assert torch.equal(sub.cpu(), _home_expected(ids[1:], topo))
 
 
 @pytest.mark.parametrize("k_slots", REPLICA_SLOTS)
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("top_k", [6, 8])
 @pytest.mark.parametrize("mtile", [True, False])
-def test_route_tp(k_slots, dtype, mtile):
+def test_route_tp(k_slots, dtype, top_k, mtile):
     num_experts = 256
     topo = PclbTopology(EP_SIZE, num_experts, 1, k_slots)
-    ids = _topk_ids(4096, 8, num_experts, seed=7, dtype=dtype, num_padding=9)
+    ids = _topk_ids(4097, top_k, num_experts, seed=7, dtype=dtype, num_padding=9)
     hist = _hist(ids, num_experts)
     cur_all = _hot_cur_all(hist, k_slots)
     home_slots = torch.tensor(topo.home_slot_map(), dtype=torch.int64)
@@ -160,7 +173,9 @@ def test_route_tp(k_slots, dtype, mtile):
 
     def run(cur: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         routed, cnt, ws = ids.to(DEVICE), base_cnt.to(DEVICE), _workspace(num_experts)
-        ops.route_tp(routed, cur.to(DEVICE), cnt, ws, 128 if mtile else 16, mtile)
+        torch.ops._moe_C.pclb_route_tp.default(
+            routed, cur.to(DEVICE), cnt, ws, 128 if mtile else 16, mtile
+        )
         return routed.cpu(), cnt.cpu(), ws.cpu()
 
     r1, c1, w1 = run(cur_all)
@@ -177,6 +192,7 @@ def test_route_tp(k_slots, dtype, mtile):
     r_idle, c_idle, w_idle = run(idle)
     _assert_valid_routing(r_idle, ids, idle, topo)
     _assert_workspace_clean(w_idle, num_experts)
+    assert not w_idle[: EP_SIZE * k_slots].any()
     assert torch.equal(c_idle, expected_cnt)
     assert _peak_rank_load(r_idle, topo, True) == _peak_rank_load(ids, topo, False)
 
@@ -184,12 +200,10 @@ def test_route_tp(k_slots, dtype, mtile):
 class _FakeBoards:
     def __init__(self, num_layers: int, num_experts: int, k_slots: int) -> None:
         self.layout = board_layout(num_layers, num_experts, k_slots)
-        self.num_layers, self.num_experts, self.k_slots = (
-            num_layers,
-            num_experts,
-            k_slots,
-        )
-        # Keep each rank's board 16-byte aligned for vectorized uint4 peer loads.
+        self.num_layers = num_layers
+        self.num_experts = num_experts
+        self.k_slots = k_slots
+        # Keep each rank's board 16-byte aligned for vectorized peer loads.
         stride_words = (self.layout.num_words + 3) & ~3
         self.words = torch.zeros(
             (EP_SIZE, stride_words), dtype=torch.int32, device=DEVICE
@@ -233,7 +247,7 @@ def test_route_dp(k_slots, num_experts, dtype):
     topo = PclbTopology(EP_SIZE, num_experts, num_layers, k_slots)
     per_rank_ids = [
         _topk_ids(
-            0 if r == 2 else 1024,
+            0 if r == 2 else 1025,
             6,
             num_experts,
             seed=20 + r,
@@ -246,6 +260,7 @@ def test_route_dp(k_slots, num_experts, dtype):
     global_hist = torch.stack(hists).sum(0)
     cur_all = _hot_cur_all(global_hist, k_slots)
     home_slots = torch.tensor(topo.home_slot_map(), dtype=torch.int64)
+    route_dp = torch.ops._moe_C.pclb_route_dp.default
 
     routed_all: list[torch.Tensor] = []
     for me in range(EP_SIZE):
@@ -257,7 +272,7 @@ def test_route_dp(k_slots, num_experts, dtype):
         ids_dev = per_rank_ids[me].to(DEVICE)
         cnt = torch.zeros(topo.num_physical, dtype=torch.int32, device=DEVICE)
         ws = _workspace(num_experts)
-        ops.route_dp(
+        route_dp(
             ids_dev,
             boards.ptrs,
             cnt,
@@ -280,13 +295,12 @@ def test_route_dp(k_slots, num_experts, dtype):
         torch.cat(per_rank_ids), topo, False
     )
 
-    # Peer timeout falls back to home routing.
     boards = _FakeBoards(num_layers, num_experts, k_slots)
     boards.publish_dir(layer, epoch, cur_all)
     ids_dev = per_rank_ids[0].to(DEVICE)
     cnt = torch.zeros(topo.num_physical, dtype=torch.int32, device=DEVICE)
     ws = _workspace(num_experts)
-    ops.route_dp(
+    route_dp(
         ids_dev, boards.ptrs, cnt, ws, 0, layer, num_layers, epoch, epoch, 16, 32, 10
     )
     assert torch.equal(ids_dev.cpu(), _home_expected(per_rank_ids[0], topo))
@@ -316,10 +330,10 @@ def test_plan_and_pull(k_slots, mode, num_experts):
     own_cur = cur_all[:, rank * k_slots : (rank + 1) * k_slots].clone()
     plan = torch.zeros((num_layers, 8), dtype=torch.int32, device=DEVICE)
     stats = torch.zeros(8, dtype=torch.int32, device=DEVICE)
-    scratch = torch.zeros(num_layers, dtype=torch.int32, device=DEVICE)
     own_dir = torch.zeros((2, num_layers, k_slots), dtype=torch.int64, device=DEVICE)
 
     slot_sizes = [1024, 60]
+    g = torch.Generator(device=DEVICE).manual_seed(42)
     slabs = [
         torch.randint(
             0,
@@ -327,6 +341,7 @@ def test_plan_and_pull(k_slots, mode, num_experts):
             (num_layers, EP_SIZE, topo.physical_slots_per_rank, sz),
             dtype=torch.uint8,
             device=DEVICE,
+            generator=g,
         )
         for sz in slot_sizes
     ]
@@ -355,14 +370,13 @@ def test_plan_and_pull(k_slots, mode, num_experts):
     inactive_before = cur_all[active:].clone()
 
     tp = mode == "tp"
-    ops.plan_and_pull(
+    torch.ops._moe_C.pclb_plan_and_pull.default(
         cnt,
         ema,
         own_cur,
         cur_all,
         plan,
         stats,
-        scratch,
         own_dir,
         mirror_ptrs,
         dst_ptrs,
@@ -381,7 +395,6 @@ def test_plan_and_pull(k_slots, mode, num_experts):
 
     assert not cnt[:active, home_slots].any()
     assert torch.equal(cur_all[active:], inactive_before)
-    assert not scratch[:active].any()
     cur_cpu, own_cpu, dir_cpu = cur_all.cpu(), own_cur.cpu(), own_dir.cpu()
     moved_any = False
     for ly in range(active):
@@ -414,7 +427,7 @@ def test_cuda_graph_safety(k_slots, dtype):
 
     def run_home() -> None:
         out_ids.copy_(static_ids)
-        ops.route_home(out_ids, home_map)
+        torch.ops._moe_C.pclb_route_home.default(out_ids, home_map)
 
     run_home()
     graph = torch.cuda.CUDAGraph()
@@ -432,13 +445,43 @@ def test_cuda_graph_safety(k_slots, dtype):
     cnt = torch.zeros(topo.num_physical, dtype=torch.int32, device=DEVICE)
     ws = _workspace(num_experts)
     boards = _FakeBoards(1, num_experts, k_slots)
+    dummy_ptrs = torch.zeros((1, EP_SIZE, 1), dtype=torch.int64, device=DEVICE)
+    dummy_dst = torch.zeros((1, k_slots, 1), dtype=torch.int64, device=DEVICE)
+    dummy_nb = torch.tensor([64], dtype=torch.int64, device=DEVICE)
     calls: list[Callable[[], None]] = [
-        lambda: ops.route_tp(static_ids, cur_all, cnt, ws, 128, True),
-        lambda: ops.route_dp(
+        lambda: torch.ops._moe_C.pclb_route_tp.default(
+            static_ids, cur_all, cnt, ws, 128, True
+        ),
+        lambda: torch.ops._moe_C.pclb_route_dp.default(
             static_ids, boards.ptrs, cnt, ws, 0, 0, 1, 1, 1, 16, 32, 200_000
+        ),
+        lambda: torch.ops._moe_C.pclb_plan_and_pull.default(
+            cnt.unsqueeze(0),
+            torch.zeros((1, num_experts), dtype=torch.float32, device=DEVICE),
+            cur_all[:k_slots].unsqueeze(0).clone(),
+            cur_all.unsqueeze(0).clone(),
+            torch.zeros((1, 8), dtype=torch.int32, device=DEVICE),
+            torch.zeros(8, dtype=torch.int32, device=DEVICE),
+            torch.zeros((2, 1, k_slots), dtype=torch.int64, device=DEVICE),
+            dummy_ptrs,
+            dummy_dst,
+            dummy_nb,
+            0,
+            1,
+            1,
+            128,
+            True,
+            True,
+            32,
+            0,
+            0,
+            0.8,
         ),
     ]
     for fn in calls:
         g = torch.cuda.CUDAGraph()
-        with pytest.raises(RuntimeError), torch.cuda.graph(g):
+        with (
+            pytest.raises(RuntimeError, match="cannot be captured in a CUDA graph"),
+            torch.cuda.graph(g),
+        ):
             fn()

@@ -196,14 +196,14 @@ def test_deep_gemm_mega_moe_pclb_maps_ids_after_capture(monkeypatch):
     )
     experts.eplb_state.pclb = PclbHandle()
     captured: list[tuple[int, torch.Tensor]] = []
+
+    def capture(layer_id: int, ids: torch.Tensor) -> None:
+        events.append("capture")
+        captured.append((layer_id, ids))
+
     bind_routed_experts_capturer(
         SimpleNamespace(modules=lambda: [experts]),
-        SimpleNamespace(
-            capture=lambda layer_id, ids: (
-                events.append("capture"),
-                captured.append((layer_id, ids)),
-            )
-        ),
+        SimpleNamespace(capture=capture),
     )
     experts(torch.zeros(2, 128, dtype=torch.bfloat16), torch.ones(2, 2), topk_ids)
     assert captured == [(3, topk_ids)]
@@ -271,6 +271,7 @@ def test_deep_gemm_mega_moe_weight_loader_uses_ep_expert_ownership():
     assert torch.count_nonzero(experts.w13_weight[1]) == 0
 
 
+@requires_sm90_mega_moe_on_sm90
 @pytest.mark.parametrize(
     ("eplb_mode", "expected"),
     [("periodic", [6, 7, 0, 1, 2, 3]), ("pclb", [4, 5, 6, 7, 4, 5])],
@@ -289,7 +290,7 @@ def test_deep_gemm_mega_moe_weight_loader_follows_eplb_layout(eplb_mode, expecte
     for eid in range(8):
         loaded = experts.weight_loader(
             experts.w2_weight,
-            torch.full((128, 64), eid + 1, dtype=torch.uint8),
+            torch.full((128, 64), (eid + 1) * 0x11, dtype=torch.uint8),
             "experts.w2_weight",
             shard_id="w2",
             expert_id=eid,
@@ -297,7 +298,7 @@ def test_deep_gemm_mega_moe_weight_loader_follows_eplb_layout(eplb_mode, expecte
         )
         assert bool(loaded) == (eid in expected)
     assert [
-        int(experts.w2_weight[s].view(torch.uint8).max()) - 1 for s in range(6)
+        int(experts.w2_weight[s].view(torch.uint8).max()) // 0x11 - 1 for s in range(6)
     ] == expected
 
 
