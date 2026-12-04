@@ -36,6 +36,10 @@ _REASONING_PARSERS_TO_REGISTER = {
         "deepseek_v41_engine_reasoning_parser",
         "DeepSeekV41ParserReasoningAdapter",
     ),
+    "ergo": (
+        "ergo_engine_reasoning_parser",
+        "ErgoParserReasoningAdapter",
+    ),
     "poolside_v1": (
         "poolside_v1_reasoning_parser",
         "PoolsideV1ReasoningParser",
