@@ -34,6 +34,13 @@ def test_platform_import_does_not_init_cuda():
         pytest.fail(f"Platform import initialized CUDA:\n{result.stderr}")
 
 
+def test_pdl_support_query_does_not_init_cuda():
+    """Test that is_arch_support_pdl() reads the capability without CUDA."""
+    result = run_script("check_pdl_support_no_cuda_init.py")
+    if result.returncode != 0:
+        pytest.fail(f"is_arch_support_pdl() initialized CUDA:\n{result.stderr}")
+
+
 def test_device_count_respects_env_after_platform_import():
     """Test that device_count respects CUDA_VISIBLE_DEVICES after import."""
     result = run_script("check_device_count_respects_env.py")
