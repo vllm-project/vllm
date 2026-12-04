@@ -1893,6 +1893,28 @@ def test_throttle_capacity_bound_guard_admits():
     assert "b" in output.num_scheduled_tokens
 
 
+@pytest.mark.parametrize("live_decode", [False, True])
+def test_throttle_ignores_requests_needing_no_more_steps(live_decode: bool):
+    """With async scheduling, a prompt-only request (max_tokens=1, as on the
+    prefill side of P/D disaggregation) stays in `running` until the output of
+    its last step is processed. It has no decode left to protect, so it must not
+    make a throttled step defer prefill; a live decode still does."""
+    scheduler = create_scheduler(async_scheduling=True)
+    done, new = create_requests(num_requests=2, max_tokens=1, req_ids=["done", "new"])
+    scheduler.add_request(done)
+    if live_decode:
+        (decode,) = create_requests(num_requests=1, max_tokens=8, req_ids=["dec"])
+        scheduler.add_request(decode)
+    # Prefill `done` (and `dec`); their sampled tokens are still in flight.
+    scheduler.schedule()
+    assert done in scheduler.running and not done.is_prefill_chunk
+
+    scheduler.add_request(new)
+    output = scheduler.schedule(throttle_prefills=True)
+    deferred = "new" not in output.num_scheduled_tokens
+    assert deferred == live_decode
+
+
 def test_same_step_duplicate_encoder_input_stays_cached():
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",
