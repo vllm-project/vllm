@@ -839,6 +839,7 @@ async fn mm_items_exceeding_encoder_cache_rejected_before_submission() {
                         is_embed: None,
                     },
                     mm_hash: None,
+                    is_metadata_only: false,
                 })
                 .collect(),
         );
