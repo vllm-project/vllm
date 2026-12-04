@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import dataclasses
 import mmap
 from collections import deque
 from contextlib import nullcontext
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call
 
@@ -35,7 +37,7 @@ from vllm.utils.mem_utils import MemorySnapshot
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.hisparse.backend import CUDAHiSparseBackend, HiSparseBackend
-from vllm.v1.hisparse.runtime import HiSparseCacheHandle
+from vllm.v1.hisparse.runtime import HiSparseCacheHandle, HiSparseForwardState
 from vllm.v1.hisparse.types import SparseKVPageTransfer, SparseKVRowMirror
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -135,12 +137,25 @@ def _make_hisparse_worker() -> HiSparseConnectorWorker:
     return worker
 
 
+_FORWARD_FIELDS = {field.name for field in dataclasses.fields(HiSparseForwardState)}
+
+
 def _as_cache_handles(*handles: SimpleNamespace) -> list[HiSparseCacheHandle]:
     """Hand the worker SimpleNamespace stand-ins for its cache handles.
 
     Each stand-in carries only the HiSparseCacheHandle fields its test's code
     path reads, so reading any other field still raises AttributeError.
+    Per-forward fields move into the stand-in's `forward` state.
     """
+    for handle in handles:
+        fields = {
+            name: vars(handle).pop(name)
+            for name in _FORWARD_FIELDS & vars(handle).keys()
+        }
+        handle.forward = HiSparseForwardState(**fields)
+        handle.clear_forward_state = partial(
+            setattr, handle, "forward", HiSparseForwardState()
+        )
     return [*handles]  # type: ignore[list-item]  # SimpleNamespace stand-ins
 
 
@@ -262,8 +277,7 @@ def test_hisparse_submits_layer_mirror_at_replayed_attention_boundary(
 ):
     """Piecewise replay must pipeline DMA; FULL replay uses the batch fallback."""
     handle = object.__new__(hisparse_runtime_module.HiSparseCacheHandle)
-    handle.dummy_batch = False
-    handle.decode_batch = False
+    handle._forward = hisparse_runtime_module._UBatchLocal(HiSparseForwardState)
     handle.submit_layer_mirror = MagicMock()
     monkeypatch.setattr(
         hisparse_runtime_module,
@@ -944,7 +958,7 @@ def test_hisparse_finish_forward_mirrors_all_layers_once(monkeypatch):
     ]
     worker = _make_hisparse_worker()
     worker.is_host_writer = True
-    worker.cache_handles = handles
+    worker.cache_handles = _as_cache_handles(*handles)
     worker._set_row_mirrors((SparseKVRowMirror((0, 0), 7, 3),))
     worker._dma_submitted = False
     worker._per_layer_mirrored = set()
@@ -992,7 +1006,7 @@ def test_hisparse_finish_forward_does_not_repeat_per_layer_mirrors(monkeypatch):
     ]
     worker = _make_hisparse_worker()
     worker.is_host_writer = True
-    worker.cache_handles = handles
+    worker.cache_handles = _as_cache_handles(*handles)
     worker._set_row_mirrors((SparseKVRowMirror((0, 0), 7, 2),))
     worker._per_layer_mirrored = {0, 1}
     worker._submitted_mirror_layers = {0, 1}
@@ -1012,7 +1026,7 @@ def test_hisparse_skips_layer_mirrors_outside_a_step(monkeypatch):
     monkeypatch.setattr(
         worker,
         "cache_handles",
-        [SimpleNamespace(host_mirror_required=True)],
+        _as_cache_handles(SimpleNamespace(host_mirror_required=True)),
         raising=False,
     )
     enqueue_row_dma = MagicMock()
@@ -1047,7 +1061,7 @@ def test_hisparse_prefill_mirrors_source_groups_and_flushes_partial_group(
     ]
     worker = _make_hisparse_worker()
     worker.is_host_writer = True
-    worker.cache_handles = handles
+    worker.cache_handles = _as_cache_handles(*handles)
     worker._set_row_mirrors((SparseKVRowMirror((0, 0, 0), 7, 2),))
     worker._per_layer_mirrored = set()
     worker._in_step = True
@@ -1089,7 +1103,7 @@ def test_hisparse_finish_forward_rejects_partial_per_layer_mirror(monkeypatch):
     ]
     worker = _make_hisparse_worker()
     worker.is_host_writer = True
-    worker.cache_handles = handles
+    worker.cache_handles = _as_cache_handles(*handles)
     worker._set_row_mirrors((SparseKVRowMirror((0, 0), 7, 2),))
     worker._per_layer_mirrored = {0}
     worker._submitted_mirror_layers = set()
@@ -1354,7 +1368,7 @@ def test_hisparse_empty_step_does_not_replay_stale_host_mirror(monkeypatch):
     worker.finish_forward()
 
     enqueue_host_mirror.assert_called_once_with(worker._forward_ready_event)
-    assert handle.num_actual_tokens == 0
+    assert handle.forward.num_actual_tokens == 0
     torch.testing.assert_close(handle.mirror_slot_mapping, torch.tensor([4, 5]))
 
 
@@ -1395,7 +1409,7 @@ def test_hisparse_layer_mirror_only_inside_connector_step(monkeypatch):
         ),
         None,
     )
-    handle.host_mirror_required = True
+    handle.forward = HiSparseForwardState(host_mirror_required=True)
     worker._enqueue_layer_mirror(0)
     enqueue_row_dma.assert_called_once_with(
         (0,), ready_event=worker._layer_ready_events[0]
@@ -1403,7 +1417,7 @@ def test_hisparse_layer_mirror_only_inside_connector_step(monkeypatch):
     worker.finish_forward()
 
     enqueue_row_dma.reset_mock()
-    handle.host_mirror_required = True
+    handle.forward = HiSparseForwardState(host_mirror_required=True)
     worker._enqueue_layer_mirror(0)
     worker._enqueue_layer_mirror(0)
     enqueue_row_dma.assert_not_called()

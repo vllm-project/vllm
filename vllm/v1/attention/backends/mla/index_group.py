@@ -237,7 +237,7 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         req_id_per_token = attn_metadata.req_id_per_token[:num_tokens]
         if num_tokens > cache.runtime.max_swap_rows or (
             cache.all_context_pages_resident
-            and cache.num_decode_tokens < cache.num_actual_tokens
+            and cache.forward.num_decode_tokens < cache.forward.num_actual_tokens
         ):
             # Prefill-sized batches do not fit the decode residency workspace.
             # Non-resident prefills are staged before reaching this path.

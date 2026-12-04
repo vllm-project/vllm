@@ -918,7 +918,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         k_scale: torch.Tensor,
     ) -> None:
         cache = self.hisparse_cache
-        if slot_mapping is None or (cache is not None and cache.dummy_batch):
+        if slot_mapping is None or (cache is not None and cache.forward.dummy_batch):
             return
         if self.use_pcp and in_piecewise_cudagraph():
             kv_c_normed, k_pe, slot_mapping = self._gather_pcp_cache_inputs(

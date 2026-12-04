@@ -246,7 +246,7 @@ def test_full_graph_step_prepares_host_mirror_outside_model(
 
     worker._enqueue_host_mirror()
 
-    assert handle.decode_batch
+    assert handle.forward.decode_batch
     assert isinstance(worker._enqueue_row_dma, MagicMock)
     worker._enqueue_row_dma.assert_called_once_with((0,), ready_event=None)
     assert isinstance(worker._invalidate_written_slots, MagicMock)
@@ -300,7 +300,11 @@ def test_microbatches_keep_their_own_forward_state(monkeypatch: pytest.MonkeyPat
     assert handle.write_target(4, 4)[1].tolist() == [13]
     # The step thread keeps the whole step's state.
     monkeypatch.delitem(ubatching._THREAD_ID_TO_CONTEXT, threading.get_ident())
-    assert handle.num_actual_tokens == 0
+    assert handle.forward.num_actual_tokens == 0
+    # Clearing from the step thread drops every microbatch's state.
+    handle.clear_forward_state()
+    run_as(1)
+    assert handle.forward.num_actual_tokens == 0
 
 
 class _FakeEvent:

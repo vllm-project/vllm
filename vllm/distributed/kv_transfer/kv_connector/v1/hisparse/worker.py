@@ -494,11 +494,7 @@ class HiSparseConnectorWorker:
         self._per_layer_mirrored.clear()
         self._submitted_mirror_layers.clear()
         for handle in self.cache_handles:
-            handle.decode_batch = False
-            handle.host_mirror_required = False
-            handle.num_actual_tokens = 0
-            handle.num_decode_tokens = 0
-            handle.req_id_per_token = None
+            handle.clear_forward_state()
 
     def prepare_forward(
         self, attn_metadata: Mapping[str, Any] | list[Mapping[str, Any]] | None
@@ -750,7 +746,7 @@ class HiSparseConnectorWorker:
 
     def _enqueue_layer_mirror(self, layer_index: int) -> None:
         handle = self.cache_handles[layer_index]
-        if not self._in_step or not handle.host_mirror_required:
+        if not self._in_step or not handle.forward.host_mirror_required:
             return
         if layer_index in self._per_layer_mirrored:
             raise RuntimeError(f"HiSparse layer {layer_index} mirrored twice.")
@@ -914,18 +910,19 @@ class HiSparseConnectorWorker:
         active = [
             (index, handle)
             for index, handle in enumerate(self.cache_handles)
-            if handle.num_actual_tokens != 0
+            if handle.forward.num_actual_tokens != 0
         ]
         if not active:
             return
 
         def mirror_key(handle: HiSparseCacheHandle) -> tuple:
             slots = handle.mirror_slot_mapping
+            forward = handle.forward
             return (
-                handle.num_actual_tokens,
-                handle.num_decode_tokens,
-                handle.decode_batch,
-                handle.host_mirror_required,
+                forward.num_actual_tokens,
+                forward.num_decode_tokens,
+                forward.decode_batch,
+                forward.host_mirror_required,
                 handle.runtime.eager_host_mirror,
                 None if slots is None else slots.data_ptr(),
             )
@@ -936,12 +933,13 @@ class HiSparseConnectorWorker:
                 f"HiSparse cache layers disagree on mirror metadata: {list(keys)}."
             )
         cache = active[0][1]
-        if not cache.host_mirror_required:
+        forward = cache.forward
+        if not forward.host_mirror_required:
             return
         dst_slots = cache.mirror_slot_mapping
         if dst_slots is None:
             raise RuntimeError("HiSparse host mirror has no source slot mapping.")
-        num_rows = min(cache.num_actual_tokens, dst_slots.numel())
+        num_rows = min(forward.num_actual_tokens, dst_slots.numel())
         if num_rows == 0:
             return
         if self.is_host_writer:
@@ -963,11 +961,11 @@ class HiSparseConnectorWorker:
             if pending_layers:
                 self._enqueue_row_dma(pending_layers, ready_event=ready_event)
                 self._submitted_mirror_layers.update(pending_layers)
-        assert cache.req_id_per_token is not None
+        assert forward.req_id_per_token is not None
         self._invalidate_written_slots(
             [handle.runtime for _, handle in active if handle.runtime.is_group_leader],
             dst_slots[:num_rows],
-            cache.req_id_per_token[:num_rows],
+            forward.req_id_per_token[:num_rows],
         )
 
     def _finish_mirror_phase(self, ready_event: torch.Event | None = None) -> None:
