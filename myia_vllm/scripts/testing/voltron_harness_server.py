@@ -24,6 +24,13 @@ persistée sur disque) ; GET /v1/jobs/<id> pour suivre. Reprise : au boot, un
 job 'running' dont le thread est mort voit ses tâches restantes RELANCÉES
 (la charge est persistée) ; les jobs pré-reprise deviennent 'orphaned'.
 
+Lot SYNCHRONE (03/12) : POST /v1/tasks {"type":..., <contrat partagé>,
+"items":[<data 1>, ...]} → UNE tâche gatée PAR élément, réponse dans l'ordre,
+`failed` = indices en échec, `len(results) == len(items)` toujours. Répond à
+l'aléa mesuré le 03/12 (#624) : un `data` multi-lignes passé à /v1/task rend
+UN objet — `ok=true` ne prouvait que la présence des clés, pas la couverture.
+Au-delà de 32 éléments (ou sans attente client) : /v1/jobs.
+
 Façade OpenAI (26/11) : GET /v1/models + POST /v1/chat/completions — pour les
 clients qui ne savent qu'appeler un modèle (SDK OpenAI, proxys, présets
 sk-agent). UNE tâche par appel : l'objet JSON de /v1/task dans le contenu du
@@ -164,9 +171,12 @@ CALLER_MAX_LEN = 40       # longueur de la clé AVANT le condensat de troncature
 _CALLER_KEEP = re.compile(r"[A-Za-z0-9.-]")
 _UA_RE = re.compile(r"[^\x20-\x7e]")
 # Routes d'EXÉCUTION : les seules dont le journal d'accès porte l'appelant
-_EXEC_ROUTES = {"/v1/task", "/v1/jobs", "/v1/chat/completions"}
+_EXEC_ROUTES = {"/v1/task", "/v1/tasks", "/v1/jobs", "/v1/chat/completions"}
 JOB_CONCURRENCY = 6     # moteur mesuré N=64 (3 673 t/s) ; 6 laisse la place
                          # aux appels /v1/task directs et borne la charge hub
+MAX_BATCH_ITEMS = 32    # lot SYNCHRONE /v1/tasks : 32 éléments / 6 en vol
+                         # ≈ 6 vagues ; au-delà le client HTTP risque son
+                         # propre timeout → /v1/jobs (pas de borne client)
 MAX_REPAIR_ROUNDS = 2
 # Coupure d'engine TRANSITOIRE (moteur tué, VM WSL recyclée, boot en cours) :
 # on attend le moteur et on REJOUE la tâche au lieu de la livrer en échec.
@@ -879,17 +889,43 @@ def _run_task_resilient(t, wait_s, job, retries, ctx=""):
     return res
 
 
-def _run_sync(t, ctx):
+def _run_sync(t, ctx, job=None):
     """Appel synchrone (/v1/task, façade chat) : le rejeu sur coupure
     transitoire d'engine, et une exception inattendue devient un résultat
     d'erreur — même règle qu'en job (_run_tasks.one). Sans cette garde, une
     tâche malformée (extract avec `data` numérique) fermait la connexion sans
-    réponse."""
+    réponse. `job` partagé : le lot /v1/tasks pose `engine_outage` une seule
+    fois pour toutes ses vagues au lieu d'attendre 120 s par élément."""
     try:
-        return _run_task_resilient(t, ENGINE_WAIT_SYNC_S, {}, ENGINE_RETRIES_SYNC, ctx=ctx)
+        return _run_task_resilient(t, ENGINE_WAIT_SYNC_S, job if job is not None else {},
+                                   ENGINE_RETRIES_SYNC, ctx=ctx)
     except Exception as exc:
         return {"ok": False, "stage": "error", "answer": "", "transient": False,
                 "detail": f"exécution tâche: {exc!r}", "turns": 0, "dt_s": 0.0}
+
+
+def _run_batch(t, items, ctx=""):
+    """Lot synchrone (/v1/tasks) : UNE tâche gatée par élément de `items`, même
+    contrat pour tous, `data` = l'élément. Les résultats sont rendus dans
+    l'ordre des éléments et `len(results) == len(items)` TOUJOURS — aucun
+    élément ne peut se perdre en silence (aléa mesuré 03/12 06:01Z, #624).
+    Concurrence = celle des jobs (mesurée sur ce moteur)."""
+    job = {}  # partagé : une coupure d'engine ne se paie qu'une fois
+    t0 = time.time()
+
+    def one(i_item):
+        i, item = i_item
+        res = dict(_run_sync({**t, "data": item}, f"{ctx}élément {i}: ", job))
+        res["item"] = i
+        return res
+
+    with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(len(items), JOB_CONCURRENCY)) as ex:
+        results = list(ex.map(one, enumerate(items)))
+    failed = [r["item"] for r in results if not r.get("ok")]
+    return {"ok": not failed, "stage": "batch", "n": len(items),
+            "results": results, "failed": failed,
+            "dt_s": round(time.time() - t0, 3)}
 
 
 def _run_tasks(job_id, idx_tasks, count_usage=True,
@@ -1283,7 +1319,13 @@ CAPABILITIES = {
              "mini (hub, si VOLTRON_DUO_MODEL) → C coordinateur swift-1.5-27b (hub) ; "
              "chaque sortie re-gatée par le contrat de l'appelant",
     "endpoints": {
-        "POST /v1/task": {"type": "extract|classify|numbers|diff", "...": "voir types"},
+        "POST /v1/task": {"type": "extract|classify|numbers|diff", "...": "voir types",
+                          "_": "UN texte → UN objet (un data multi-éléments rend un seul "
+                               "objet) — pour N textes : /v1/tasks ou /v1/jobs"},
+        "POST /v1/tasks": {"type": "<contrat partagé, sans data>", "items": ["<texte 1>", "..."],
+                           "_": "lot SYNCHRONE ≤32 éléments : une tâche gatée PAR élément, "
+                                "résultats dans l'ordre, `failed` = indices en échec ; "
+                                "400 avant toute exécution si le lot est invalide"},
         "POST /v1/jobs": {"tasks": ["<task>..."], "name": "optionnel"},
         "GET /v1/jobs/<id>": "statut + résultats (persistés, REPRIS au restart serveur — "
                              "les tâches restantes d'un job interrompu sont relancées au boot)",
@@ -1379,6 +1421,38 @@ _RESULT_SCHEMA = {
                                      "re-POSTer la tâche plus tard."},
     },
 }
+# Lot SYNCHRONE (/v1/tasks, 03/12) : le contrat partagé une fois, un texte par
+# élément. `data` n'y figure pas — il EST l'élément.
+_TASKS_SCHEMA = {
+    "type": "object",
+    "required": ["type", "items"],
+    "properties": {
+        **{k: v for k, v in _TASK_SCHEMA["properties"].items() if k != "data"},
+        "items": {"type": "array", "minItems": 1, "maxItems": MAX_BATCH_ITEMS,
+                  "items": {"type": "string", "minLength": 1,
+                            "maxLength": MAX_DATA_CHARS},
+                  "description": "Un texte source PAR élément : une tâche gatée "
+                                 "par élément, dans l'ordre. `data` de /v1/task "
+                                 "devient cet élément."},
+    },
+}
+_BATCH_SCHEMA = {
+    "type": "object",
+    "required": ["ok", "stage", "n", "results", "failed", "dt_s"],
+    "properties": {
+        "ok": {"type": "boolean", "description": "Aucun élément en échec."},
+        "stage": {"const": "batch"},
+        "n": {"type": "integer", "description": "Nombre d'éléments reçus."},
+        "results": {"type": "array", "description": "Un résultat PAR élément, "
+                                                    "dans l'ordre ; `item` = son indice.",
+                    "items": {"allOf": [_RESULT_SCHEMA, {
+                        "type": "object", "required": ["item"],
+                        "properties": {"item": {"type": "integer"}}}]}},
+        "failed": {"type": "array", "items": {"type": "integer"},
+                   "description": "Indices en échec — vide si ok=true."},
+        "dt_s": {"type": "number"},
+    },
+}
 
 # Façade OpenAI : la réponse chat est de forme OpenAI, son `content` reste le
 # JSON du résultat du service (ou la carte d'emploi).
@@ -1448,12 +1522,28 @@ OPENAPI = {
                        "avec preuve citée, rédiger un rapport de nombres fidèle, ou comparer "
                        "deux configs JSON",
             "description": "0,3 à 30 s. `stage` dit qui a fini la tâche (a : modèle local ; "
-                           "b : second lecteur mini ; c : coordinateur 27B).",
+                           "b : second lecteur mini ; c : coordinateur 27B). UN texte source "
+                           "→ UN objet : un `data` qui contient plusieurs éléments rend un "
+                           "seul objet. Pour N textes : `/v1/tasks` (synchrone) ou `/v1/jobs`.",
             "requestBody": {"required": True,
                             "content": {"application/json": {"schema": _TASK_SCHEMA}}},
             "responses": {"200": {"description": "Toujours 200 — lire `ok`.",
                                   "content": {"application/json": {
                                       "schema": _RESULT_SCHEMA}}}},
+        }},
+        "/v1/tasks": {"post": {
+            "parameters": _ATTR_HEADERS,
+            "summary": "Lot synchrone : une tâche gatée PAR élément de `items`, dans l'ordre",
+            "description": "Même contrat pour tous les éléments, `data` = l'élément. "
+                           "Réponse 200 avec un résultat par élément et `failed` explicite ; "
+                           "`len(results) == n` toujours. 400 avant toute exécution si le lot "
+                           "ou le contrat partagé est invalide. Au-delà de 32 éléments : "
+                           "`/v1/jobs`.",
+            "requestBody": {"required": True,
+                            "content": {"application/json": {"schema": _TASKS_SCHEMA}}},
+            "responses": {"200": {"description": "Un résultat par élément.",
+                                  "content": {"application/json": {
+                                      "schema": _BATCH_SCHEMA}}}},
         }},
         "/v1/jobs": {"post": {
             "parameters": _ATTR_HEADERS,
@@ -1856,6 +1946,12 @@ class Handler(BaseHTTPRequestHandler):
             # objet fermait la connexion sans réponse
             self._send(400, {"error": "objet JSON attendu (la tâche)"})
         elif self.path == "/v1/task":
+            if "items" in body:
+                # un lot posté sur la route unitaire serait lu comme UNE tâche
+                # sans `data` : refus explicite plutôt qu'un objet vide
+                self._send(400, {"error": "'items' = un lot : POST /v1/tasks "
+                                          "(une tâche par élément)"})
+                return
             probe = self.headers.get("X-Voltron-Probe") == "1"
             who = caller_id(self.headers)
             # coupure transitoire d'engine : UNE attente courte + rejeu
@@ -1863,6 +1959,8 @@ class Handler(BaseHTTPRequestHandler):
             if not probe:  # trafic de test du siège : hors compteur d'adoption
                 _bump_usage(body.get("type", "?"), res.get("ok"), stage=res.get("stage"), caller=who)
             self._send(200, res)
+        elif self.path == "/v1/tasks":
+            self._tasks_batch(body)
         elif self.path == "/v1/chat/completions":
             self._chat_completions(body)
         elif self.path == "/v1/jobs":
@@ -1889,6 +1987,37 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {"job_id": jid, "total": len(tasks)})
         else:
             self._send(404, {"error": "route inconnue"})
+
+    def _tasks_batch(self, body):
+        """Lot synchrone /v1/tasks (03/12). Validation AVANT toute exécution :
+        un lot invalide ne lance rien et ne compte rien (400 + le motif). Le
+        compteur d'adoption compte l'ÉLÉMENT — même unité que /v1/task — sous
+        le nom de l'appelant ; une sonde (X-Voltron-Probe) reste hors compteur."""
+        items = body.get("items")
+        shared = {k: v for k, v in body.items() if k != "items"}
+        if not isinstance(items, list) or not items:
+            err = "'items' = liste non vide requise"
+        elif len(items) > MAX_BATCH_ITEMS:
+            err = f"lot de {len(items)} éléments > {MAX_BATCH_ITEMS} — /v1/jobs au-delà"
+        elif not all(isinstance(x, str) and x for x in items):
+            err = "chaque élément de 'items' = chaîne non vide"
+        elif any(len(x) > MAX_DATA_CHARS for x in items):
+            err = f"un élément de 'items' dépasse {MAX_DATA_CHARS} caractères"
+        elif shared.get("type") == "diff":
+            err = "diff ne lit pas `data` : un lot d'éléments n'a pas d'objet — /v1/task"
+        else:
+            built = build_contract({**shared, "data": items[0]})
+            err = built[1] if built[0] is None else ""
+        if err:
+            self._send(400, {"error": err})
+            return
+        res = _run_batch(shared, items, "lot /v1/tasks: ")
+        if self.headers.get("X-Voltron-Probe") != "1":
+            who = caller_id(self.headers)
+            for r in res["results"]:
+                _bump_usage(shared.get("type", "?"), r.get("ok"),
+                            stage=r.get("stage"), caller=who)
+        self._send(200, res)
 
     def do_OPTIONS(self):
         # Pré-vol d'un chargeur de tools (mesuré 23/11 08:44Z : OPTIONS /v1/task
