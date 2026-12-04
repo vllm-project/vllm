@@ -969,7 +969,7 @@ _MH_NEG = -1.0e30
 # KV tile and its LDS stage: latent 2 x [_MH_TILE][256 B], rope
 # [_MH_TILE][128 B], scales [_MH_TILE][16 B] (one 1 KB DMA job).
 _MH_TILE = 32
-_MH_NS16 = _MH_TILE // 16  # QK subtiles a tile
+_MH_NS16 = _MH_TILE // 16  # QK sub-tiles a tile
 _MH_ROPE_OFF = _MH_TILE * 512
 _MH_SC_OFF = _MH_ROPE_OFF + _MH_TILE * 128
 _MH_STAGE = _MH_SC_OFF + 1024
