@@ -193,7 +193,9 @@ def megakernel_host(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """A vLLM config without DBO/EPLB/weight transfer, on a supported device."""
     config = SimpleNamespace(
         weight_transfer_config=None,
-        parallel_config=SimpleNamespace(enable_dbo=False, enable_eplb=False),
+        parallel_config=SimpleNamespace(
+            enable_dbo=False, enable_eplb=False, enable_elastic_ep=False
+        ),
     )
     monkeypatch.setattr(fi_ep, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(
@@ -274,16 +276,22 @@ def test_sm107_admits_cutedsl_and_refuses_deep_gemm(monkeypatch, megakernel_host
     assert _is_supported(deep_gemm, kMxfp4Static, None) == (True, "")
 
 
-def test_sm107_refuses_eplb(monkeypatch, megakernel_host):
-    megakernel_host.parallel_config.enable_eplb = True
+def test_sm107_eplb_requires_fixed_ep(monkeypatch, megakernel_host):
+    parallel_config = megakernel_host.parallel_config
+    parallel_config.enable_eplb = True
     moe = _megakernel_moe(FLASHINFER_MOE_EP_CUTEDSL)
 
     monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 7))
-    _, reason = _is_supported(moe, kNvfp4Static, kNvfp4Dynamic)
-    assert reason.endswith("EPLB on SM107")
-    _, reason = _is_supported(moe, kMxfp4Static, None)
-    assert reason.endswith("EPLB on SM107")
+    assert _is_supported(moe, kNvfp4Static, kNvfp4Dynamic) == (True, "")
+    assert _is_supported(moe, kMxfp4Static, None) == (True, "")
 
+    parallel_config.enable_elastic_ep = True
+    supported, reason = _is_supported(moe, kNvfp4Static, kNvfp4Dynamic)
+    assert not supported and reason.endswith("Elastic EP on SM107")
+    supported, reason = _is_supported(moe, kMxfp4Static, None)
+    assert not supported and reason.endswith("Elastic EP on SM107")
+
+    parallel_config.enable_elastic_ep = False
     monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 0))
     assert _is_supported(moe, kNvfp4Static, kNvfp4Dynamic) == (True, "")
 
