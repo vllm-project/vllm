@@ -25,6 +25,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     CircularBufferManager,
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -168,9 +169,18 @@ def _bucket_layers(
 def _pool_bytes_per_block(
     vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroup]
 ) -> int:
-    """Bytes consumed by one block in the worker's shared device KV cache pool."""
+    """Bytes consumed by one block in the worker's shared KV cache pool, mirroring
+    the divisor used by `get_kv_cache_config_from_groups` to convert
+    `available_memory` into `num_blocks`. Used to compute the effective KV cache
+    capacity once `num_gpu_blocks_override` is applied. Groups with a private
+    pool (`pool_id`) are excluded.
+    """
     return _get_kv_cache_bytes_per_block(
-        [group for group in kv_cache_groups if not group.host_resident],
+        [
+            group
+            for group in kv_cache_groups
+            if not group.host_resident and not group.pool_id
+        ],
         vllm_config.cache_config.get_resolved_kv_cache_layout(),
     )
 
@@ -187,7 +197,10 @@ def _pool_bytes_per_block_from_builder(
     value through `KVCacheConfigBuilder._get_pool_bytes_per_block`. HiSparse
     keeps the pure computation, since probing its placement would check the host
     pool against `max_model_len` before auto-fit shortens it.
+    `num_gpu_blocks_override` is suppressed so it cannot inflate the probe.
+    Groups with a private pool (`pool_id`) are excluded.
     """
+    kv_cache_groups = [group for group in kv_cache_groups if not group.pool_id]
     if not kv_cache_groups:
         return 0
     if vllm_config.attention_config.hisparse_config is not None:
@@ -545,6 +558,11 @@ def get_kv_cache_config_from_groups(
             ),
         )
 
+    if any(group.pool_id for group in kv_cache_groups):
+        return _get_multi_pool_kv_cache_config(
+            vllm_config, kv_cache_groups, available_memory
+        )
+
     if vllm_config.attention_config.hisparse_config is not None:
         host_budget = get_hisparse_host_pool_bytes(vllm_config)
         return get_hisparse_kv_cache_config(
@@ -554,10 +572,36 @@ def get_kv_cache_config_from_groups(
     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
     validate_kv_cache_layout(layout, kv_cache_groups)
     bytes_per_block = _get_kv_cache_bytes_per_block(kv_cache_groups, layout)
-    interleaved_block_stride = bytes_per_block if layout.is_block_outermost else None
-    size = bytes_per_block * num_blocks
 
-    # Groups alias from byte 0. Spec regions are laid out differently:
+    num_blocks = available_memory // bytes_per_block
+    num_blocks = may_override_num_blocks(vllm_config, num_blocks)
+
+    return KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=_place_kv_cache_tensors(
+            kv_cache_groups, layout, num_blocks, bytes_per_block
+        ),
+        kv_cache_groups=kv_cache_groups,
+        prefix_cache_retention_interval=(
+            vllm_config.cache_config.prefix_cache_retention_interval
+        ),
+    )
+
+
+def _place_kv_cache_tensors(
+    kv_cache_groups: list[KVCacheGroup],
+    layout: KVCacheLayout,
+    num_blocks: int,
+    bytes_per_block: int,
+    base_offset: int = 0,
+    pool_id: int = 0,
+) -> list[KVCacheTensor]:
+    """Place the groups of one block pool starting at byte `base_offset`."""
+    interleaved_block_stride = bytes_per_block if layout.is_block_outermost else None
+    size = base_offset + bytes_per_block * num_blocks
+
+    # Groups alias from the pool's first byte. Spec regions are laid out
+    # differently:
     #
     # block-outer (the same packing repeats for every block):
     # group 0: | blk 0 [ A | B  | pad ] | blk 1 [ A | B  | pad ] | ...
@@ -590,21 +634,168 @@ def get_kv_cache_config_from_groups(
                     layers=layer_names,
                     layer_stride=layer_stride,
                     block_stride=block_stride,
-                    offset=byte_offset,
+                    offset=base_offset + byte_offset,
+                    pool_id=pool_id,
                 )
             )
             # Block-outer layers share each block; layer-outer ones own regions.
             byte_offset += len(layer_names) * (
                 spec.page_size_bytes if layout.is_block_outermost else layer_stride
             )
+    return kv_cache_tensors
 
-    return KVCacheConfig(
-        num_blocks=num_blocks,
+
+def _private_pool_groups(
+    kv_cache_groups: list[KVCacheGroup],
+) -> dict[int, list[KVCacheGroup]]:
+    pools: defaultdict[int, list[KVCacheGroup]] = defaultdict(list)
+    for group in kv_cache_groups:
+        if group.pool_id:
+            pools[group.pool_id].append(group)
+    return dict(sorted(pools.items()))
+
+
+def _private_pool_num_blocks(
+    vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroup]
+) -> int:
+    """Blocks of a private pool (the drafter's, under --draft-kv-pool): what
+    its requests can hold at once, room for prefix-cached blocks, and the null
+    block.
+
+    A request holds one tail outside prefill. A prefill chunk in flight backs
+    one more, at most as long as the chunk, so a request reaches its cap only
+    while long chunks are in flight, and the chunks of all in-flight steps
+    total at most `max_concurrent_batches * max_num_batched_tokens` tokens. Per
+    group, the pool holds:
+    - one tail for each of `max_num_seqs` running requests;
+    - the tails of in-flight chunks: that token budget, plus a block of
+      rounding at each end of each chunk;
+    - one request's cap less its tail, since admission checks a request
+      against its cap;
+    never more than every running request at its cap. On top come
+    `max_num_inflight_kv_loads` async loads at their cap, which hold blocks
+    outside `max_num_seqs`, and `draft_kv_pool_cache_fraction` of the running
+    requests' tails for prefix-cached blocks.
+
+    Sized from specs alone, so every worker, and the scheduler, agrees on it
+    whether or not it holds the pool's layers.
+    """
+    cache_config = vllm_config.cache_config
+    scheduler_config = vllm_config.scheduler_config
+    max_seqs = scheduler_config.max_num_seqs
+    max_loads = scheduler_config.max_num_inflight_kv_loads or 0
+    max_steps = vllm_config.max_concurrent_batches
+    num_blocks = 1
+    for group in kv_cache_groups:
+        assert group.manager_cls is DFlashSlidingWindowManager
+        cap = group.max_allocated_blocks_per_request(vllm_config)
+        tail = min(
+            DFlashSlidingWindowManager.tail_blocks(
+                group.manager_config, group.block_size
+            ),
+            cap,
+        )
+        in_flight = max_steps * (
+            cdiv(scheduler_config.max_num_batched_tokens, group.block_size)
+            + 2 * max_seqs
+        )
+        running = min(max_seqs * tail + in_flight + cap - tail, max_seqs * cap)
+        cached = math.ceil(max_seqs * tail * cache_config.draft_kv_pool_cache_fraction)
+        num_blocks += running + max_loads * cap + cached
+    return num_blocks
+
+
+def _private_pool_bytes(
+    vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroup]
+) -> int:
+    """Bytes of the private pools whose layers this worker holds."""
+    pools = [
+        groups
+        for groups in _private_pool_groups(kv_cache_groups).values()
+        if any(group.layer_names for group in groups)
+    ]
+    if not pools:
+        return 0
+    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    return sum(
+        _get_kv_cache_bytes_per_block(groups, layout)
+        * _private_pool_num_blocks(vllm_config, groups)
+        for groups in pools
+    )
+
+
+def _get_multi_pool_kv_cache_config(
+    vllm_config: VllmConfig,
+    kv_cache_groups: list[KVCacheGroup],
+    available_memory: int,
+    private_pool_num_blocks: int | None = None,
+) -> KVCacheConfig:
+    """Lay out the shared pool in `available_memory`, then each private pool
+    after it, in the same backing allocation. Under the extensible KV cache,
+    which grows the shared pool's allocation after warmup, each private pool
+    gets its own allocation instead (`KVCacheConfig.separate_pool_backings`).
+    `private_pool_num_blocks` overrides each private pool's planned size (e.g.
+    a minimal profiling cache)."""
+    shared_groups = [group for group in kv_cache_groups if not group.pool_id]
+    assert all(group.pool_id for group in kv_cache_groups[len(shared_groups) :]), (
+        "Groups of private KV pools must follow the shared pool's groups."
+    )
+    config = get_kv_cache_config_from_groups(
+        vllm_config, shared_groups, available_memory
+    )
+    separate_backings = bool(vllm_config.cache_config.enable_extensible_kv_cache)
+    shared_size = config.kv_cache_tensors[0].size if config.kv_cache_tensors else 0
+    offset = 0 if separate_backings else shared_size
+
+    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    pool_num_blocks: dict[int, int] = {}
+    pool_tensors: list[KVCacheTensor] = []
+    for pool_id, groups in _private_pool_groups(kv_cache_groups).items():
+        num_blocks = private_pool_num_blocks or _private_pool_num_blocks(
+            vllm_config, groups
+        )
+        pool_num_blocks[pool_id] = num_blocks
+        if not any(group.layer_names for group in groups):
+            continue
+        if separate_backings:
+            offset = 0
+        validate_kv_cache_layout(layout, groups)
+        bytes_per_block = _get_kv_cache_bytes_per_block(groups, layout)
+        pool_tensors += _place_kv_cache_tensors(
+            groups, layout, num_blocks, bytes_per_block, offset, pool_id
+        )
+        if private_pool_num_blocks is None:
+            shared_blocks = (
+                bytes_per_block
+                * num_blocks
+                // _pool_bytes_per_block(vllm_config, shared_groups)
+            )
+            logger.info_once(
+                "KV cache pool %d: %d blocks of %.2f MiB (%s GiB) for %d layers. "
+                "It takes the memory of %d shared pool blocks (%d tokens).",
+                pool_id,
+                num_blocks,
+                bytes_per_block / 2**20,
+                format_gib(bytes_per_block * num_blocks),
+                sum(len(group.layer_names) for group in groups),
+                shared_blocks,
+                shared_blocks * shared_groups[0].block_size,
+            )
+        offset += bytes_per_block * num_blocks
+
+    if separate_backings:
+        kv_cache_tensors = [*config.kv_cache_tensors, *pool_tensors]
+    else:
+        kv_cache_tensors = [
+            replace(tensor, size=offset)
+            for tensor in [*config.kv_cache_tensors, *pool_tensors]
+        ]
+    return replace(
+        config,
         kv_cache_tensors=kv_cache_tensors,
         kv_cache_groups=kv_cache_groups,
-        prefix_cache_retention_interval=(
-            vllm_config.cache_config.prefix_cache_retention_interval
-        ),
+        pool_num_blocks=pool_num_blocks,
+        separate_pool_backings=separate_backings,
     )
 
 
@@ -1096,7 +1287,11 @@ def _max_memory_usage_bytes_from_groups(
     Each group independently claims blocks from the shared pool, so a request consumes
     the sum of the per-group block counts, i.e. `bytes_per_block * total_blocks`.
     """
-    kv_cache_groups = [group for group in kv_cache_groups if not group.host_resident]
+    kv_cache_groups = [
+        group
+        for group in kv_cache_groups
+        if not group.host_resident and not group.pool_id
+    ]
     if not kv_cache_groups:
         return 0
 
@@ -1399,6 +1594,12 @@ def get_kv_cache_configs(
         _project_kv_cache_groups_to_worker(global_kv_cache_groups, worker_spec)
         for worker_spec in layer_configs
     ]
+    # Private pools (--draft-kv-pool) are sized up front; everything below
+    # plans the shared pool in the memory they leave.
+    available_memory = [
+        avail_mem - _private_pool_bytes(vllm_config, groups)
+        for groups, avail_mem in zip(projected_groups_per_worker, available_memory)
+    ]
 
     # If `num_gpu_blocks_override` is set, the cache size that will actually
     # be allocated is decoupled from the profiled `available_memory`. Reflect
@@ -1497,33 +1698,105 @@ def get_kv_cache_configs(
     return kv_cache_configs
 
 
-def resolve_mamba_block_size(
-    vllm_config: VllmConfig,
-    layer_configs: list[dict[str, KVCacheLayerConfig]],
-) -> int | None:
-    """Mamba block size for every worker's prefix-caching Mamba specs, or None if
-    the workers already agree.
+DRAFT_KV_POOL_ID = 1
 
-    Each worker sizes its Mamba blocks from the attention layers it holds, which
-    a pipeline stage may lack, but the scheduler aligns every Mamba group to one
-    size. The result is the largest size that every attention block size of the
-    model is a multiple of.
-    """
-    if not vllm_config.cache_config.enable_prefix_caching:
-        return None
-    configs = [lc for worker in layer_configs for lc in worker.values()]
-    mamba_sizes = {
-        lc.spec.block_size for lc in configs if isinstance(lc.spec, MambaSpec)
-    }
-    if len(mamba_sizes) <= 1:
-        return None
-    return math.gcd(
-        *(
-            lc.spec.block_size
-            for lc in configs
-            if not isinstance(lc.spec, MambaSpec)
-            and lc.manager_cls.prefix_cacheable(lc.manager_config)
+
+def _pop_draft_kv_pool_layers(
+    vllm_config: VllmConfig,
+    layer_configs: dict[str, KVCacheLayerConfig],
+    builder: KVCacheConfigBuilder,
+) -> dict[str, KVCacheLayerConfig]:
+    """Move the drafter's `DFlashSlidingWindowManager` layers out of
+    `layer_configs` for `--draft-kv-pool`, which groups them on their own in a
+    private pool."""
+    if not vllm_config.cache_config.draft_kv_pool:
+        return {}
+    spec_config = vllm_config.speculative_config
+    if spec_config is None or spec_config.method not in ("dflash", "dspark"):
+        raise ValueError("--draft-kv-pool needs a DFlash or DSpark drafter.")
+    if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
+        raise ValueError(
+            "--draft-kv-pool needs the hybrid KV cache manager; drop "
+            "--disable-hybrid-kv-cache-manager."
         )
+    if vllm_config.attention_config.hisparse_config is not None:
+        raise NotImplementedError("--draft-kv-pool does not support HiSparse.")
+    if (
+        type(builder).get_kv_cache_config_from_groups
+        is not DefaultKVCacheConfigBuilder.get_kv_cache_config_from_groups
+    ):
+        raise NotImplementedError(
+            "--draft-kv-pool needs the default KV cache placement."
+        )
+    kv_transfer_config = vllm_config.kv_transfer_config
+    if (
+        kv_transfer_config is not None
+        and kv_transfer_config.kv_connector != "NixlConnector"
+    ):
+        raise NotImplementedError(
+            "--draft-kv-pool supports NixlConnector as its only KV connector."
+        )
+    if (
+        kv_transfer_config is not None
+        and kv_transfer_config.is_kv_consumer
+        and vllm_config.scheduler_config.max_num_inflight_kv_loads is None
+    ):
+        raise ValueError(
+            "--draft-kv-pool with a KV consumer needs --max-num-inflight-kv-loads: "
+            "the pool holds that many async loads beyond max_num_seqs."
+        )
+
+    draft_layers = {
+        name: layer_config
+        for name, layer_config in layer_configs.items()
+        if layer_config.manager_cls is DFlashSlidingWindowManager
+    }
+    if not draft_layers or len(draft_layers) == len(layer_configs):
+        raise ValueError(
+            "--draft-kv-pool needs sliding-window drafter layers next to target layers."
+        )
+    if not can_share_block_table(draft_layers):
+        raise ValueError("The drafter's sliding-window layers must be uniform.")
+    for name in draft_layers:
+        del layer_configs[name]
+    return draft_layers
+
+
+def get_profiling_kv_cache_config(
+    builder: KVCacheConfigBuilder,
+    vllm_config: VllmConfig,
+    layer_configs: dict[str, KVCacheLayerConfig],
+    num_blocks: int,
+) -> KVCacheConfig:
+    """A minimal KV cache config for one worker's layers, with `num_blocks`
+    blocks in every device pool, grouped as `get_global_kv_cache_groups`
+    groups them: under --draft-kv-pool, the drafter's sliding-window layers sit
+    in their own pool, as they do in the served cache. Used to profile CUDA
+    graph memory before the real KV cache is planned."""
+    layer_configs = dict(layer_configs)
+    draft_layers: dict[str, KVCacheLayerConfig] = {}
+    # A PP stage without the drafter's layers has no pool.
+    if vllm_config.cache_config.draft_kv_pool and any(
+        config.manager_cls is DFlashSlidingWindowManager
+        for config in layer_configs.values()
+    ):
+        draft_layers = _pop_draft_kv_pool_layers(vllm_config, layer_configs, builder)
+    kv_cache_groups = get_kv_cache_groups_from_builder(
+        builder, vllm_config, layer_configs
+    )
+    if not draft_layers:
+        return builder.get_kv_cache_config_from_groups(
+            vllm_config, kv_cache_groups, num_blocks=num_blocks
+        )
+    kv_cache_groups.append(
+        KVCacheGroup.from_layers(draft_layers, pool_id=DRAFT_KV_POOL_ID)
+    )
+    # _pop_draft_kv_pool_layers refused custom placements: the default applies.
+    return _get_multi_pool_kv_cache_config(
+        vllm_config,
+        kv_cache_groups,
+        num_blocks * _pool_bytes_per_block(vllm_config, kv_cache_groups),
+        private_pool_num_blocks=num_blocks,
     )
 
 
@@ -1560,11 +1833,30 @@ def get_global_kv_cache_groups(
                     extra_retained_tokens=extra_retained_tokens
                 ),
             )
+    draft_pool_layers = _pop_draft_kv_pool_layers(
+        vllm_config, merged_layer_configs, builder
+    )
 
     # Get global KV cache groups. This also handles spec unification for
     # hybrid models when disable_hybrid_kv_cache_manager is enabled.
     # After this call, merged_layer_configs may be modified in-place.
-    return get_kv_cache_groups_from_builder(builder, vllm_config, merged_layer_configs)
+    global_kv_cache_groups = get_kv_cache_groups_from_builder(
+        builder, vllm_config, merged_layer_configs
+    )
+    if draft_pool_layers:
+        global_kv_cache_groups.append(
+            KVCacheGroup.from_layers(draft_pool_layers, pool_id=DRAFT_KV_POOL_ID)
+        )
+        merged_layer_configs.update(draft_pool_layers)
+    spec_config = vllm_config.speculative_config
+    if spec_config is not None and spec_config.use_eagle_block_drop():
+        draft_layer_names = {
+            name for name, config in merged_layer_configs.items() if config.is_draft
+        }
+        for group in global_kv_cache_groups:
+            group.is_eagle_group = not draft_layer_names.isdisjoint(group.layer_names)
+        _warn_if_unannotated_eagle_mamba(spec_config, global_kv_cache_groups)
+    return global_kv_cache_groups
 
 
 class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
@@ -1624,9 +1916,11 @@ def shrink_kv_cache_configs(
     builder = get_kv_cache_config_builder(vllm_config)
     for kv_cache_config in kv_cache_configs:
         assert num_blocks <= kv_cache_config.num_blocks
+        # Host-resident tensors and private pools with their own allocation
+        # keep their size.
         kv_cache_config.kv_cache_tensors = [
             tensor
-            if tensor.host_resident
+            if tensor.host_resident or kv_cache_config.backing_of(tensor)
             else replace(
                 tensor, size=num_blocks * tensor.size // kv_cache_config.num_blocks
             )
