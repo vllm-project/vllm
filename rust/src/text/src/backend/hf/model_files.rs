@@ -5,16 +5,14 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hf_hub::api::tokio::{Api, ApiBuilder, ApiRepo};
-use hf_hub::{Cache, Repo, RepoType};
+use hf_hub::{HFError, HFRepository, RepoTypeModel, split_id};
 use serde::Serialize;
 use thiserror_ext::AsReport as _;
 
 use super::HfOverrides;
 use super::config::{HfTokenizerConfig, load_tokenizer_config};
+use super::hub::hub_client;
 use crate::error::{Error, Result};
-
-const HF_TOKEN_ENV: &str = "HF_TOKEN";
 
 /// The tokenizer source selected for a model.
 #[derive(Debug, Clone)]
@@ -241,7 +239,8 @@ enum SourceFiles {
     /// A Hub repo with its listed files.
     Remote {
         model_id: String,
-        repo: ApiRepo,
+        repo: HFRepository<RepoTypeModel>,
+        revision: String,
         siblings: BTreeSet<String>,
     },
 }
@@ -258,42 +257,37 @@ impl SourceFiles {
         if Path::new(model_id).is_dir() {
             return Ok(Self::Dir(PathBuf::from(model_id)));
         }
-        let repo = Repo::with_revision(
-            model_id.to_string(),
-            RepoType::Model,
-            source.revision.as_deref().unwrap_or("main").to_string(),
-        );
-        // TODO: Let hf-hub read HF_HUB_CACHE after upgrading to 1.0.
-        let cache = std::env::var_os("HF_HUB_CACHE")
-            .map(|path| Cache::new(path.into()))
-            .unwrap_or_else(Cache::from_env);
-        if let Some(snapshot) = cached_snapshot_dir(&cache, &repo).map(Self::Dir)
+        let revision = source.revision.as_deref().unwrap_or("main");
+        let client = hub_client(hf_token).map_err(|source| Error::HuggingFaceHubClient {
+            source: Box::new(source),
+        })?;
+        let (owner, name) = split_id(model_id);
+        let repo = client.model(owner, name);
+        if let Some(snapshot) = cached_snapshot_dir(&repo, model_id, revision).await?.map(Self::Dir)
             && snapshot.contains(required).await?
         {
             return Ok(snapshot);
         }
         if is_hf_hub_offline() {
             return Err(Error::Tokenizer(format!(
-                "model '{model_id}' at revision '{}' has no {required} in cache '{}' \
+                "model '{model_id}' at revision '{revision}' has no {required} in cache '{}' \
                  and HF_HUB_OFFLINE is enabled",
-                repo.revision(),
-                cache.path().display(),
+                client.cache_dir().display(),
             )));
         }
 
-        let api = build_api(&cache, hf_token)
-            .map_err(|error| Error::Tokenizer(error.to_report_string()))?;
-        let repo = api.repo(repo);
-        let info = repo.info().await.map_err(|error| {
-            Error::Tokenizer(format!(
-                "failed to fetch model '{model_id}': {}",
-                error.as_report()
-            ))
+        let info = repo.info().revision(revision).send().await.map_err(|source| {
+            Error::HuggingFaceHubModel {
+                model_id: model_id.to_string(),
+                source: Box::new(source),
+            }
         })?;
-        let siblings = info.siblings.into_iter().map(|sibling| sibling.rfilename).collect();
+        let siblings =
+            info.siblings.into_iter().flatten().map(|sibling| sibling.rfilename).collect();
         Ok(Self::Remote {
             model_id: model_id.to_string(),
             repo,
+            revision: revision.to_string(),
             siblings,
         })
     }
@@ -305,9 +299,10 @@ impl SourceFiles {
             Self::Remote {
                 model_id,
                 repo,
+                revision,
                 siblings,
             } => match siblings.contains(filename) {
-                true => download_known_file(repo, model_id, filename).await.map(Some),
+                true => download_known_file(repo, revision, model_id, filename).await.map(Some),
                 false => Ok(None),
             },
         }
@@ -340,9 +335,12 @@ impl SourceFiles {
             Self::Remote {
                 model_id,
                 repo,
+                revision,
                 siblings,
             } => match find_tiktoken_sibling(siblings) {
-                Some(filename) => download_known_file(repo, model_id, filename).await.map(Some),
+                Some(filename) => {
+                    download_known_file(repo, revision, model_id, filename).await.map(Some)
+                }
                 None => Ok(None),
             },
         }
@@ -380,28 +378,33 @@ impl SourceFiles {
             Self::Remote {
                 model_id,
                 repo,
+                revision,
                 siblings,
             } => match remote_chat_template_name(siblings) {
-                Some(filename) => download_known_file(repo, model_id, filename).await.map(Some),
+                Some(filename) => {
+                    download_known_file(repo, revision, model_id, filename).await.map(Some)
+                }
                 None => Ok(None),
             },
         }
     }
 }
 
-/// Locate the cached snapshot directory of `repo` at its revision.
-fn cached_snapshot_dir(cache: &Cache, repo: &Repo) -> Option<PathBuf> {
-    let cache_repo = cache.repo(repo.clone());
-    // hf-hub 0.5 looks up refs even for commit SHAs; Python caches have no such ref.
-    let commit = if repo.revision().len() == 40
-        && repo.revision().bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        repo.revision().to_string()
-    } else {
-        let ref_path = cache.path().join(repo.folder_name()).join("refs").join(repo.revision());
-        std::fs::read_to_string(ref_path).ok()?
-    };
-    Some(cache_repo.pointer_path(&commit)).filter(|dir| dir.is_dir())
+/// Locate the cached snapshot directory of `repo` at `revision`.
+async fn cached_snapshot_dir(
+    repo: &HFRepository<RepoTypeModel>,
+    model_id: &str,
+    revision: &str,
+) -> Result<Option<PathBuf>> {
+    match repo.snapshot_download().revision(revision).local_files_only(true).send().await {
+        Ok(dir) => Ok(Some(dir)),
+        Err(HFError::LocalEntryNotFound { .. }) => Ok(None),
+        Err(source) => Err(Error::HuggingFaceHubCache {
+            model_id: model_id.to_string(),
+            revision: revision.to_string(),
+            source: Box::new(source),
+        }),
+    }
 }
 
 /// Choose the tokenizer for a `tokenizer.json` or tiktoken file.
@@ -429,13 +432,22 @@ fn resolve_tokenizer_source(
     TokenizerSource::HuggingFace(tokenizer_path)
 }
 
-async fn download_known_file(repo: &ApiRepo, model_id: &str, filename: &str) -> Result<PathBuf> {
-    repo.get(filename).await.map_err(|error| {
-        Error::Tokenizer(format!(
-            "failed to download '{filename}' for model '{model_id}': {}",
-            error.as_report()
-        ))
-    })
+async fn download_known_file(
+    repo: &HFRepository<RepoTypeModel>,
+    revision: &str,
+    model_id: &str,
+    filename: &str,
+) -> Result<PathBuf> {
+    repo.download_file()
+        .filename(filename)
+        .revision(revision)
+        .send()
+        .await
+        .map_err(|source| Error::HuggingFaceHubFile {
+            filename: filename.to_string(),
+            model_id: model_id.to_string(),
+            source: Box::new(source),
+        })
 }
 
 fn is_hf_hub_offline() -> bool {
@@ -445,21 +457,6 @@ fn is_hf_hub_offline() -> bool {
             "1" | "ON" | "YES" | "TRUE"
         )
     })
-}
-
-/// Like `huggingface_hub`, an explicit token wins over `HF_TOKEN`, which wins
-/// over the stored login token that `ApiBuilder::from_env` reads.
-fn build_api(cache: &Cache, hf_token: Option<&HfToken>) -> anyhow::Result<Api> {
-    let mut builder =
-        ApiBuilder::from_env().with_cache_dir(cache.path().clone()).with_progress(true);
-    let token = match hf_token {
-        Some(HfToken(token)) => Some(token.clone()),
-        None => std::env::var(HF_TOKEN_ENV).ok().filter(|token| !token.is_empty()),
-    };
-    if let Some(token) = token {
-        builder = builder.with_token(Some(token));
-    }
-    Ok(builder.build()?)
 }
 
 fn local_file_if_exists(dir: &Path, filename: &str) -> Option<PathBuf> {
@@ -785,31 +782,34 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cached_snapshot_dir_respects_branch_tag_and_commit_revisions() {
+    #[tokio::test]
+    async fn cached_snapshot_dir_respects_branch_tag_and_commit_revisions() {
         let dir = tempdir().unwrap();
-        let cache = hf_hub::Cache::new(dir.path().to_path_buf());
-        let model = "test/model";
+        let repo_dir = dir.path().join("models--test--model");
         let main_sha = "a".repeat(40);
         let pinned_sha = "b".repeat(40);
         for (revision, sha) in [("main", &main_sha), ("release/v1", &pinned_sha)] {
-            let repo =
-                hf_hub::Repo::with_revision(model.into(), hf_hub::RepoType::Model, revision.into());
-            cache.repo(repo.clone()).create_ref(sha).unwrap();
-            let snapshot = dir.path().join(repo.folder_name()).join("snapshots").join(sha);
-            fs::create_dir_all(&snapshot).unwrap();
+            let ref_path = repo_dir.join("refs").join(revision);
+            fs::create_dir_all(ref_path.parent().unwrap()).unwrap();
+            fs::write(ref_path, sha).unwrap();
+            fs::create_dir_all(repo_dir.join("snapshots").join(sha)).unwrap();
         }
+        let repo = hf_hub::HFClient::builder()
+            .cache_dir(dir.path())
+            .build()
+            .unwrap()
+            .model("test", "model");
         for (revision, expected_sha) in [
             ("main", Some(&main_sha)),
             ("release/v1", Some(&pinned_sha)),
             (pinned_sha.as_str(), Some(&pinned_sha)),
             ("missing", None),
         ] {
-            let repo =
-                hf_hub::Repo::with_revision(model.into(), hf_hub::RepoType::Model, revision.into());
-            let expected = expected_sha
-                .map(|sha| dir.path().join(repo.folder_name()).join("snapshots").join(sha));
-            assert_eq!(super::cached_snapshot_dir(&cache, &repo), expected);
+            let expected = expected_sha.map(|sha| repo_dir.join("snapshots").join(sha));
+            assert_eq!(
+                super::cached_snapshot_dir(&repo, "test/model", revision).await.unwrap(),
+                expected
+            );
         }
     }
 

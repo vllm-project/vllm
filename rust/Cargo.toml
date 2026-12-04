@@ -51,7 +51,7 @@ fastokens = { version = "0.3.6", default-features = false }
 futures = "0.3.31"
 half = { version = "2.7.1", features = ["bytemuck"] }
 hex = "0.4.3"
-hf-hub = { version = "0.5.0", default-features = false, features = ["tokio"] }
+hf-hub = { git = "https://github.com/huggingface/hf-hub", rev = "b416bc6e26ef39ff574c82df428ba898eaa044a6", default-features = false, features = ["native-tls"] }
 hmac = "0.12"
 http-body = "1.0.1"
 hyper = { version = "1.10.1", features = ["http1", "server"] }

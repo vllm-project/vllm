@@ -108,11 +108,7 @@ pub async fn download_hf_dataset(
         reqwest::Client::builder().timeout(std::time::Duration::from_secs(120));
 
     // Match hf-hub's auth for shard downloads: HF_TOKEN env var, then the hub token file
-    let token = std::env::var("HF_TOKEN")
-        .ok()
-        .filter(|t| !t.is_empty())
-        .or_else(|| hf_hub::Cache::from_env().token());
-    if let Some(token) = token {
+    if let Some(token) = vllm_text::backend::hf::hub_token() {
         let mut headers = reqwest::header::HeaderMap::new();
         let header_value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|e| BenchError::Config(format!("Invalid HF token: {e}")))?;

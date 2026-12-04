@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+mod common;
+
 use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
-use hf_hub::api::tokio::ApiBuilder;
 use tokio::runtime::Runtime;
 use vllm_tokenizer::{HuggingFaceTokenizer, Tokenizer};
 
@@ -60,12 +61,10 @@ impl BenchFixture {
 
 fn tokenizer_json() -> std::path::PathBuf {
     Runtime::new().expect("build tokio runtime").block_on(async {
-        ApiBuilder::from_env()
-            .with_progress(false)
-            .build()
-            .expect("build hf-hub api")
-            .model(MODEL_ID.to_string())
-            .get("tokenizer.json")
+        common::hub_model(MODEL_ID)
+            .download_file()
+            .filename("tokenizer.json")
+            .send()
             .await
             .expect("fetch tokenizer.json from hf-hub")
     })

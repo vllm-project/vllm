@@ -19,6 +19,34 @@ pub enum Error {
         "this request needs a tokenizer, which is not loaded when `--skip-tokenizer-init` is set"
     )]
     TokenizerUnavailable,
+    #[error("failed to create Hugging Face Hub client")]
+    HuggingFaceHubClient {
+        #[source]
+        source: Box<hf_hub::HFError>,
+    },
+    #[error("failed to fetch model `{model_id}` from Hugging Face Hub")]
+    HuggingFaceHubModel {
+        model_id: String,
+        #[source]
+        source: Box<hf_hub::HFError>,
+    },
+    #[error(
+        "failed to look up model `{model_id}` at revision `{revision}` in the Hugging Face Hub \
+         cache"
+    )]
+    HuggingFaceHubCache {
+        model_id: String,
+        revision: String,
+        #[source]
+        source: Box<hf_hub::HFError>,
+    },
+    #[error("failed to download `{filename}` for model `{model_id}` from Hugging Face Hub")]
+    HuggingFaceHubFile {
+        filename: String,
+        model_id: String,
+        #[source]
+        source: Box<hf_hub::HFError>,
+    },
     #[error("text request `{request_id}` must contain at least one prompt token ID")]
     EmptyPromptTokenIds { request_id: String },
     #[error("text request `{request_id}` stop strings cannot be empty")]
@@ -149,9 +177,12 @@ impl Error {
             Self::TokenizerUnavailable
             | Self::MinTokensExceedsMaxTokens { .. }
             | Self::GreedyParallelSampling { .. } => ErrorKind::invalid_request(),
-            Self::Tokenizer(_) | Self::StreamClosedBeforeTerminalOutput { .. } => {
-                ErrorKind::Internal
-            }
+            Self::Tokenizer(_)
+            | Self::HuggingFaceHubClient { .. }
+            | Self::HuggingFaceHubModel { .. }
+            | Self::HuggingFaceHubCache { .. }
+            | Self::HuggingFaceHubFile { .. }
+            | Self::StreamClosedBeforeTerminalOutput { .. } => ErrorKind::Internal,
             Self::Llm(error) => match error {
                 // An empty tokenized prompt detected later, at request prepare
                 // time, surfaces through the transparent Llm wrapper.
