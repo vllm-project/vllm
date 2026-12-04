@@ -1802,6 +1802,37 @@ def test_activation_only_override_applies_to_checkpoint_method(
     assert keys == [kMxfp8Dynamic, None if targets else kMxfp8Dynamic]
 
 
+def test_layer_target_spec_scope_reapplies_from_the_layer(default_vllm_config) -> None:
+    """A layer's `targets` spec can be re-applied from the layer itself.
+
+    The weight-loading paths re-enter the scope this way, so a checkpoint method
+    reads the override where it uses it instead of capturing it when built.
+    """
+    from vllm.config.quantization import (
+        QuantSpec,
+        layer_target_spec_scope,
+        set_layer_target_spec,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.base import (
+        resolve_moe_activation_key,
+    )
+
+    spec = QuantSpec(weight=None, activation="mxfp8")
+    layer = _TestRoutedExperts()
+    set_layer_target_spec(layer, spec)
+
+    # Nothing to read outside the scope: no method captures the override.
+    assert resolve_moe_activation_key(None) is None
+    with layer_target_spec_scope(layer):
+        assert resolve_moe_activation_key(None) is kMxfp8Dynamic
+    # A spec behaves exactly as before.
+    with layer_target_spec_scope(spec):
+        assert resolve_moe_activation_key(None) is kMxfp8Dynamic
+    # A layer resolved without a `targets` spec keeps the checkpoint's key.
+    with layer_target_spec_scope(_TestRoutedExperts()):
+        assert resolve_moe_activation_key(None) is None
+
+
 def test_online_overlay_requires_normalized_quantization_config(tmp_path) -> None:
     """The loader rejects a raw config dict instead of silently ignoring it."""
     _write_minimal_llama_config(tmp_path)
