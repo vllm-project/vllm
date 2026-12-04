@@ -652,7 +652,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Enable batch-invariant mode: deterministic results regardless of
     # batch composition. Requires NVIDIA GPU with compute capability >= 9.0.
     "VLLM_BATCH_INVARIANT": lambda: bool(int(os.getenv("VLLM_BATCH_INVARIANT", "0"))),
-    # Use the fixed BF16 reduction tree for eligible row-parallel linears.
+    # Use the fixed FP32 reduction tree for eligible BF16 row-parallel linears.
     "VLLM_TP_INVARIANT": lambda: bool(int(os.getenv("VLLM_TP_INVARIANT", "0"))),
     "VLLM_REPLICATE_EMBED": lambda: (
         os.getenv("VLLM_REPLICATE_EMBED", "0").strip().lower() in ("1", "true")
