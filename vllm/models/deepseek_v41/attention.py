@@ -57,6 +57,11 @@ from vllm.config import (
 )
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_pcp_group, get_tensor_model_parallel_world_size
+from vllm.distributed.kv_transfer import (
+    get_kv_transfer_group,
+    has_kv_transfer_group,
+    is_v1_kv_transfer_group,
+)
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
@@ -1115,6 +1120,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         positions: torch.Tensor,
         out: torch.Tensor,
     ) -> None:
+        self._wait_for_kv_layer_load()
         if self.indexer is not None and index_q is not None:
             assert index_weights is not None
             q_quant = (index_q, index_q_scale) if index_q_scale is not None else index_q
@@ -1128,6 +1134,19 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # MLA attention writes into the pre-allocated `out` buffer
         # ([num_tokens, padded_heads, head_dim]).
         self.forward_mqa(q, kv, positions, out)
+
+    def _wait_for_kv_layer_load(self) -> None:
+        """Wait for a KV connector's layer-wise load of the caches this layer
+        reads: its sliding window, and the compressed KV and index K its
+        kv-source layer owns."""
+        if not has_kv_transfer_group() or not is_v1_kv_transfer_group():
+            return
+        connector = get_kv_transfer_group()
+        if not connector.has_connector_metadata():
+            return
+        connector.wait_for_layer_load(self.swa_cache_layer.prefix)
+        if self.compressed_cache_prefix is not None:
+            connector.wait_for_layer_load(self.compressed_cache_prefix)
 
     def _fused_qnorm_rope_kv_insert(
         self,
