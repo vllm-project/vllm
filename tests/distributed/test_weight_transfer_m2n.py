@@ -7,6 +7,7 @@ validation, and the vLLM-owned source contract. The transfer itself needs the
 M2N runtime and multiple GPUs, so it is exercised separately.
 """
 
+import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
@@ -15,7 +16,7 @@ from functools import cached_property, partial
 from math import prod
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 import pybase64 as base64
 import pytest
@@ -1073,6 +1074,9 @@ class TestTrainerSourceContract:
             sender._send.side_effect = RuntimeError("transfer failed")
         elif failure == "peer":
             engines[1]._send.side_effect = RuntimeError("peer failed after sending")
+            # Workers stay blocked on the failed route.
+            released = threading.Event()
+            sender.client.update_weights.side_effect = lambda _: released.wait(20)
         else:
             sender.client.finish_weight_update.side_effect = (
                 [RuntimeError("finish failed"), None]
@@ -1096,112 +1100,18 @@ class TestTrainerSourceContract:
                 else:
                     with pytest.raises(RuntimeError, match=f"{failure} failed"):
                         future.result(timeout=10)
-        expected_rounds = (
-            0 if failure == "init" else (2 if failure.startswith("finish") else 1)
-        )
-        assert [engine._round_id for engine in engines] == [expected_rounds] * trainers
+        if failure == "peer":
+            released.set()
         assert all(
             bool(engine._routes) == (failure not in ("peer", "transfer"))
             for engine in engines
         )
         if failure == "peer":
-            sender.client.finish_weight_update.assert_called_once_with()
+            sender.client.finish_weight_update.assert_not_called()
         expected_sends = (
             2 if failure.startswith("finish") else int(failure not in ("init", "start"))
         )
         assert all(engine._send.call_count == expected_sends for engine in engines)
-
-    @pytest.mark.parametrize("finish_fails", [False, True])
-    def test_sender_rejects_invalid_round_outcome_acknowledgement(self, finish_fails):
-        source = _StaticSource([self._meta()], [])
-        sender = self._engine(source, trainers=2)
-        sender.is_sender = True
-        sender._metadata_group = Mock()
-        sender._metadata_group.recv_obj.side_effect = [
-            {
-                "phase": "round_dispatch_consumed",
-                "round_id": 0,
-                "rank": 1,
-                "error": None,
-            },
-            {"phase": "round_send", "round_id": 0, "rank": 1, "error": None},
-            {"phase": "wrong"},
-        ]
-        sender._num_trainer_ranks = 2
-        sender._send = Mock()
-        sender.client = Mock()
-        if finish_fails:
-            sender.client.finish_weight_update.side_effect = RuntimeError(
-                "finish failed"
-            )
-
-        match = "finish failed" if finish_fails else "invalid round_outcome_consumed"
-        with pytest.raises(RuntimeError, match=match):
-            sender.send_weights()
-        sender.client.start_weight_update.assert_called_once_with()
-        assert sender._routes == ()
-
-    def test_non_sender_consumes_outcome_then_aborts_after_local_failure(self):
-        source = _StaticSource([self._meta()], [])
-        receiver = self._engine(source, rank=1, trainers=2)
-        receiver._send = Mock(side_effect=ValueError("local send failed"))
-        receiver._metadata_group = Mock()
-        receiver._metadata_group.recv_obj.side_effect = [
-            {
-                "phase": "round_dispatch",
-                "round_id": 0,
-                "ok": True,
-                "error": None,
-                "requires_reinit": False,
-                "retry_update": False,
-            },
-            {
-                "phase": "round_outcome",
-                "round_id": 0,
-                "ok": False,
-                "error": "RuntimeError: first round failed",
-                "requires_reinit": True,
-                "retry_update": False,
-            },
-        ]
-
-        with pytest.raises(ValueError, match="local send failed"):
-            receiver.send_weights()
-        with pytest.raises(RuntimeError, match="not initialized"):
-            receiver.send_weights()
-
-        assert receiver._send.call_count == 1
-        assert receiver._metadata_group.recv_obj.call_count == 2
-        assert receiver._metadata_group.send_obj.call_args_list == [
-            call(
-                {
-                    "phase": "round_dispatch_consumed",
-                    "round_id": 0,
-                    "rank": 1,
-                    "error": None,
-                },
-                0,
-            ),
-            call(
-                {
-                    "phase": "round_send",
-                    "round_id": 0,
-                    "rank": 1,
-                    "error": "ValueError: local send failed",
-                },
-                0,
-            ),
-            call(
-                {
-                    "phase": "round_outcome_consumed",
-                    "round_id": 0,
-                    "rank": 1,
-                    "error": None,
-                },
-                0,
-            ),
-        ]
-        assert receiver._routes == () and receiver._handle is None
 
     @pytest.mark.parametrize(
         ("case", "match"),

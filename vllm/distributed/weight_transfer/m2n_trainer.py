@@ -14,7 +14,6 @@ in every caller.
 """
 
 import socket
-from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
@@ -64,8 +63,6 @@ if TYPE_CHECKING:
     from vllm.distributed.utils import StatelessProcessGroup
 
 logger = init_logger(__name__)
-
-_FINISH_RETRY_LIMIT = 1
 
 __all__ = ["M2NTrainerInitInfo", "M2NTrainerWeightTransferEngine"]
 
@@ -231,7 +228,6 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         self._route_communicators: dict[int, Any] = {}
         self._route_streams: dict[int, torch.cuda.Stream] = {}
         self._trainer_rank = rank
-        self._round_id = 0
         self.group: Any = None
         self._m2n: Any = None
         self._handle: Any = None
@@ -458,29 +454,21 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
     ) -> None:
         """Require every trainer to observe rank zero's worker-init result."""
         self._metadata_group = metadata_group
-        if self.is_sender:
-            if init_future is None:
-                raise RuntimeError("trainer rank zero is missing its worker-init RPC")
-            failure: BaseException | None = None
-            try:
-                init_future.result()
-            except BaseException as exc:
-                failure = exc
-            self._publish_round_control(
-                "trainer_init_outcome",
-                failure,
-                requires_reinit=failure is not None,
-                retry_update=False,
-            )
-            if failure is not None:
-                raise failure
+        if not self.is_sender:
+            error, _, _ = self._receive_outcome()
+            if error is not None:
+                raise RuntimeError(
+                    "nccl_m2n worker initialization failed on trainer rank zero: "
+                    + error
+                )
             return
-
-        error, _, _ = self._receive_round_control("trainer_init_outcome")
-        if error is not None:
-            raise RuntimeError(
-                "nccl_m2n worker initialization failed on trainer rank zero: " + error
-            )
+        assert init_future is not None
+        try:
+            init_future.result()
+        except BaseException as exc:
+            self._publish_outcome(exc, requires_reinit=True)
+            raise
+        self._publish_outcome(None)
 
     def _worker_init_info(self, init_info: M2NTrainerInitInfo) -> dict[str, Any]:
         """Handshake payload: rendezvous, both meshes, and the transfer plan."""
@@ -534,309 +522,134 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         self._source_digest = source_plan_digest(self._wire_params)
 
     def send_weights(self) -> None:
-        """Drive one update, replaying it once after a reset finish failure."""
+        """Drive one update, replaying it once after a finish failure."""
         participates = any(
             self._trainer_rank in route.source_ranks for route in self._routes
         )
         if not self._routes or (participates and self._handle is None):
             raise RuntimeError("nccl_m2n trainer engine is not initialized")
-
-        for attempt in range(_FINISH_RETRY_LIMIT + 1):
-            if not self._send_weight_round(retry_finish=attempt < _FINISH_RETRY_LIMIT):
-                return
-        raise AssertionError("unreachable nccl_m2n finish retry state")
+        if self._send_weight_round(retry_finish=True):
+            self._send_weight_round(retry_finish=False)
 
     def _send_weight_round(self, *, retry_finish: bool) -> bool:
         """Run one complete update attempt; return whether to replay it."""
         if not self.is_sender:
-            failure: BaseException | None = None
-            retry_update = False
-            try:
-                error, requires_reinit = self._receive_round_dispatch()
-            except BaseException as exc:
-                failure = exc
-                self._abort_data_plane()
-            else:
-                if requires_reinit:
-                    self._abort_data_plane()
+            return self._follow_weight_round()
+        peers = range(1, self._num_trainer_ranks)
+        dispatched = transferred = False
+        reported: set[int] = set()
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="m2n-sync")
+        try:
+            self.client.start_weight_update()
+            update = executor.submit(
+                self.client.update_weights, {"names": [m.name for m in self._metas]}
+            )
+            # Surface an immediate worker-side rejection before trainers send.
+            if update.done():
+                update.result()
+            dispatched = True
+            self._publish(None)
+            self._send()
+            # Learn about other trainers' failures before waiting on workers,
+            # which a failed route can block.
+            for rank in peers:
+                error = self._recv(rank)
+                reported.add(rank)
                 if error is not None:
-                    failure = RuntimeError(
-                        "nccl_m2n worker update was not dispatched: " + error
-                    )
-            if failure is None:
+                    raise RuntimeError(f"trainer rank {rank} failed to send: {error}")
+            update.result()
+            transferred = True
+            self.client.finish_weight_update()
+        except BaseException as exc:
+            requires_reinit = dispatched and not transferred
+            retry = transferred and retry_finish
+            if requires_reinit:
+                self._abort_data_plane()
+            try:
+                if not dispatched:
+                    self._publish(exc)
+                else:
+                    # Consume pending send results so the next round stays aligned.
+                    for rank in set(peers) - reported:
+                        self._recv(rank)
+                self._publish_outcome(exc, requires_reinit, retry)
+            except BaseException:
+                self._abort_data_plane()
+                retry = False
+                logger.exception("failed to publish nccl_m2n round failure")
+            if retry:
+                return True
+            raise
+        else:
+            self._publish_outcome(None)
+            return False
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+    def _follow_weight_round(self) -> bool:
+        """Non-sender side of `_send_weight_round`."""
+        failure: BaseException | None = None
+        try:
+            dispatch_error = self._recv(0)
+            if dispatch_error is None:
                 try:
                     self._send()
                 except BaseException as exc:
                     failure = exc
-                try:
-                    self._send_round_reply(
-                        "round_send",
-                        None
-                        if failure is None
-                        else f"{type(failure).__name__}: {failure}",
-                    )
-                except BaseException as exc:
-                    self._abort_data_plane()
-                    if failure is None:
-                        failure = exc
-            try:
-                error, requires_reinit, retry_update = self._receive_round_outcome()
-            except BaseException as exc:
-                self._abort_data_plane()
-                if failure is None:
-                    failure = exc
-                else:
-                    logger.exception(
-                        "failed to consume nccl_m2n round outcome after local failure"
-                    )
-            else:
-                if requires_reinit:
-                    self._abort_data_plane()
-                if error is not None and failure is None and not retry_update:
-                    failure = RuntimeError(
-                        "nccl_m2n worker update failed on trainer rank zero: " + error
-                    )
-            finally:
-                self._round_id += 1
-            if failure is not None:
-                raise failure
-            return retry_update
-
-        executor: ThreadPoolExecutor | None = None
-        dispatch_attempted = False
-        transfer_completed = False
-        try:
-            self.client.start_weight_update()
-            executor = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="m2n-weight-sync"
-            )
-            update = executor.submit(
-                self.client.update_weights,
-                {"names": [m.name for m in self._metas]},
-            )
-            # Surface an immediate worker-side rejection before trainers
-            # enter the collective sequence.
-            if update.done():
-                update.result()
-            dispatch_attempted = True
-            self._publish_round_dispatch(None)
-            self._send()
-            update.result()
-            try:
-                self._check_trainer_send_results()
-            except BaseException:
-                # Workers received the full manifest and still have an open reload.
-                try:
-                    self.client.finish_weight_update()
-                except BaseException:
-                    logger.exception("failed to finish nccl_m2n after trainer error")
-                raise
-            transfer_completed = True
-            self.client.finish_weight_update()
+                self._send_obj(
+                    None if failure is None else f"{type(failure).__name__}: {failure}"
+                )
+            error, requires_reinit, retry = self._receive_outcome()
         except BaseException as exc:
-            requires_reinit = dispatch_attempted and not transfer_completed
-            retry_update = transfer_completed and retry_finish
-            if requires_reinit:
-                self._abort_data_plane()
-            if not dispatch_attempted:
-                try:
-                    dispatch_attempted = True
-                    self._publish_round_dispatch(exc, requires_reinit=False)
-                except BaseException:
-                    self._abort_data_plane()
-                    requires_reinit = True
-                    logger.exception(
-                        "failed to publish nccl_m2n round dispatch failure"
-                    )
-            try:
-                self._publish_round_outcome(
-                    exc,
-                    requires_reinit=requires_reinit,
-                    retry_update=retry_update,
-                )
-            except BaseException:
-                self._abort_data_plane()
-                retry_update = False
-                logger.exception("failed to publish nccl_m2n round failure")
-            if retry_update:
-                return True
-            raise
-        else:
-            try:
-                self._publish_round_outcome(None)
-            except BaseException:
-                self._abort_data_plane()
+            self._abort_data_plane()
+            if failure is None:
                 raise
-            return False
-        finally:
-            if executor is not None:
-                executor.shutdown(wait=False, cancel_futures=True)
-            self._round_id += 1
+            raise failure from exc
+        if requires_reinit:
+            self._abort_data_plane()
+        if failure is not None:
+            raise failure
+        if error is not None and not retry:
+            raise RuntimeError(f"nccl_m2n update failed on trainer rank zero: {error}")
+        return retry
 
-    def _publish_round_dispatch(
-        self,
-        failure: BaseException | None,
-        *,
-        requires_reinit: bool = False,
-    ) -> None:
-        """Release non-senders only after rank zero dispatched worker receive."""
-        self._publish_round_control(
-            "round_dispatch",
-            failure,
-            requires_reinit=requires_reinit,
-            retry_update=False,
-        )
-
-    def _receive_round_dispatch(self) -> tuple[str | None, bool]:
-        """Wait for rank zero before entering any source-side M2N collective."""
-        error, requires_reinit, retry_update = self._receive_round_control(
-            "round_dispatch"
-        )
-        assert not retry_update
-        return error, requires_reinit
-
-    def _publish_round_outcome(
-        self,
-        failure: BaseException | None,
-        *,
-        requires_reinit: bool = False,
-        retry_update: bool = False,
-    ) -> None:
-        """Tell non-sender trainer ranks whether worker finalization passed."""
-        self._publish_round_control(
-            "round_outcome",
-            failure,
-            requires_reinit=requires_reinit,
-            retry_update=retry_update,
-        )
-
-    def _publish_round_control(
-        self,
-        phase: str,
-        failure: BaseException | None,
-        *,
-        requires_reinit: bool,
-        retry_update: bool,
-    ) -> None:
-        """Publish one fixed-count trainer-only control message and await ACKs."""
-        if self._num_trainer_ranks <= 1:
-            return
-        if self._metadata_group is None:
-            raise RuntimeError("nccl_m2n metadata group is unavailable")
-        envelope = {
-            "phase": phase,
-            "round_id": self._round_id,
-            "ok": failure is None,
-            "error": (
-                None if failure is None else f"{type(failure).__name__}: {failure}"
-            ),
-            "requires_reinit": requires_reinit,
-            "retry_update": retry_update,
-        }
-        for rank in range(1, self._num_trainer_ranks):
-            self._metadata_group.send_obj(envelope, rank)
-        for rank in range(1, self._num_trainer_ranks):
-            reply = self._metadata_group.recv_obj(rank)
-            if (
-                phase == "round_outcome"
-                and isinstance(reply, Mapping)
-                and reply.get("phase") == "round_send"
-            ):
-                # A failed round may publish its outcome before reading send results.
-                self._round_reply_error(reply, "round_send", rank)
-                reply = self._metadata_group.recv_obj(rank)
-            error = self._round_reply_error(reply, f"{phase}_consumed", rank)
-            if error is not None:
-                raise RuntimeError(f"trainer rank {rank} rejected {phase}: {error}")
-
-    def _check_trainer_send_results(self) -> None:
-        if self._num_trainer_ranks <= 1:
-            return
+    def _publish(self, message: Any) -> None:
+        """Send one rank-zero message to every other trainer."""
+        if isinstance(message, BaseException):
+            message = f"{type(message).__name__}: {message}"
         assert self._metadata_group is not None
         for rank in range(1, self._num_trainer_ranks):
-            reply = self._metadata_group.recv_obj(rank)
-            error = self._round_reply_error(reply, "round_send", rank)
-            if error is not None:
-                raise RuntimeError(
-                    f"trainer rank {rank} failed to send weights: {error}"
-                )
+            self._metadata_group.send_obj(message, rank)
 
-    def _round_reply_error(self, reply: Any, phase: str, rank: int) -> str | None:
-        if (
-            not isinstance(reply, Mapping)
-            or set(reply) != {"phase", "round_id", "rank", "error"}
-            or reply["phase"] != phase
-            or reply["round_id"] != self._round_id
-            or reply["rank"] != rank
-            or (
-                reply["error"] is not None
-                and (not isinstance(reply["error"], str) or not reply["error"])
-            )
-        ):
-            raise RuntimeError(f"trainer rank {rank} sent an invalid {phase} reply")
-        return reply["error"]
+    def _publish_outcome(
+        self,
+        failure: BaseException | None,
+        requires_reinit: bool = False,
+        retry: bool = False,
+    ) -> None:
+        """Publish a round or init outcome and wait until every trainer read it,
+        which keeps rank zero's TCPStore alive."""
+        if self._num_trainer_ranks <= 1:
+            return
+        error = None if failure is None else f"{type(failure).__name__}: {failure}"
+        self._publish((error, requires_reinit, retry))
+        for rank in range(1, self._num_trainer_ranks):
+            if self._recv(rank) != "outcome_ack":
+                raise RuntimeError(f"trainer rank {rank} sent an invalid outcome ack")
 
-    def _send_round_reply(self, phase: str, error: str | None) -> None:
+    def _receive_outcome(self) -> tuple[str | None, bool, bool]:
+        """Receive and acknowledge rank zero's `(error, requires_reinit, retry)`."""
+        outcome = self._recv(0)
+        self._send_obj("outcome_ack")
+        return outcome
+
+    def _send_obj(self, message: Any) -> None:
         assert self._metadata_group is not None
-        self._metadata_group.send_obj(
-            {
-                "phase": phase,
-                "round_id": self._round_id,
-                "rank": self._trainer_rank,
-                "error": error,
-            },
-            0,
-        )
+        self._metadata_group.send_obj(message, 0)
 
-    def _receive_round_outcome(self) -> tuple[str | None, bool, bool]:
-        """Wait until trainer rank zero observed every worker's finish RPC."""
-        return self._receive_round_control("round_outcome")
-
-    def _receive_round_control(self, phase: str) -> tuple[str | None, bool, bool]:
-        """Receive and acknowledge one rank-zero control message for this round."""
-        if self._metadata_group is None:
-            raise RuntimeError("nccl_m2n metadata group is unavailable")
-        message = self._metadata_group.recv_obj(0)
-        validation_error: str | None = None
-        remote_error: str | None = None
-        requires_reinit = False
-        retry_update = False
-        try:
-            expected_fields = {
-                "phase",
-                "round_id",
-                "ok",
-                "error",
-                "requires_reinit",
-                "retry_update",
-            }
-            if not isinstance(message, Mapping) or set(message) != expected_fields:
-                raise RuntimeError(f"trainer rank zero sent an invalid {phase}")
-            if message["phase"] != phase or message["round_id"] != self._round_id:
-                raise RuntimeError(f"trainer rank zero sent an out-of-order {phase}")
-            ok = message["ok"]
-            remote_error = message["error"]
-            requires_reinit = message["requires_reinit"]
-            retry_update = message["retry_update"]
-            if not isinstance(ok, bool) or ok != (remote_error is None):
-                raise RuntimeError(f"trainer rank zero sent an invalid {phase}")
-            if not isinstance(requires_reinit, bool) or (ok and requires_reinit):
-                raise RuntimeError(f"trainer rank zero sent an invalid {phase}")
-            if (
-                not isinstance(retry_update, bool)
-                or (ok and retry_update)
-                or (requires_reinit and retry_update)
-                or (phase != "round_outcome" and retry_update)
-            ):
-                raise RuntimeError(f"trainer rank zero sent an invalid {phase}")
-            if not ok and (not isinstance(remote_error, str) or not remote_error):
-                raise RuntimeError(f"trainer rank zero sent an invalid {phase} error")
-        except RuntimeError as exc:
-            validation_error = str(exc)
-        self._send_round_reply(f"{phase}_consumed", validation_error)
-        if validation_error is not None:
-            raise RuntimeError(validation_error)
-        return remote_error, requires_reinit, retry_update
+    def _recv(self, rank: int) -> Any:
+        assert self._metadata_group is not None
+        return self._metadata_group.recv_obj(rank)
 
     def _agree_destination_plan(self) -> list[Placements | None]:
         """Join the workers' first-update placement and complete-plan agreement."""
