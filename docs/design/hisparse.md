@@ -35,6 +35,8 @@ private per-rank backing or one shared physical allocation. QSA stores full K/V
 heads in private per-rank pools, with each rank writing its own shard. Its
 logical capacity counts each unique K/V head once; heads replicated when TP
 exceeds the K/V head count still consume physical memory in each rank's pool.
+A source whose single K/V head is replicated across all ranks (Nemotron Shortcut)
+uses one shared allocation, like MLA, written by one rank.
 Padding also contributes to physical allocation, not logical capacity. Physical
 host memory consumption is therefore topology- and implementation-dependent. The
 realized capacity may be slightly smaller because the budget is rounded down
@@ -70,6 +72,35 @@ The current HiSparse configuration also rejects DCP.
 QSA P/D with HiSparse requires a separate NIXL integration for mixed host/GPU
 cache registration and transfer-group mapping across P and D. It is not yet
 supported by this implementation.
+
+## Nemotron Shortcut models
+
+For Nemotron Shortcut models, `HiSparseConnector` offloads the main K/V cache of
+the SDSA layers. Compressed indexer keys and GDP recurrent state stay in their
+normal GPU cache groups.
+
+```bash
+vllm serve NEMOTRON_SHORTCUT_MODEL \
+  --tensor-parallel-size 4 \
+  --kv-cache-dtype fp8 \
+  --enable-prefix-caching \
+  --attention-config '{"hisparse_config":{"device_buffer_size":4096}}' \
+  --kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":320}}'
+```
+
+- The KV cache dtype can be FP8, BF16 or NVFP4. With NVFP4 a token's K and V are
+  one 288-byte row (data and block scales) that HiSparse moves like any other row;
+  the GDP state groups then hold 6 layers (not as many as there are SDSA layers),
+  which keeps the attention block at 704 tokens instead of 1152. NVFP4 uses
+  FlashInfer's NVFP4 K/V write and gather functions.
+- The K/V head is replicated across tensor-parallel ranks, so the host pool is
+  one shared allocation per replica in `/dev/shm`. Size `/dev/shm` for
+  `host_pool_gib` plus headroom.
+- Prefill over context that is only in the host pool stages it into GPU pages
+  first.
+- P/D disaggregation and native KV offloading (`--kv-offloading-size`) are not
+  supported with HiSparse for these models. Speculative decoding (MTP) has not
+  been tested.
 
 ## Ownership
 

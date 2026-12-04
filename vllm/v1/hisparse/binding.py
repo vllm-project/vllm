@@ -67,13 +67,28 @@ def resolve_hisparse_specs(
         raise ValueError("HiSparse requires one scheduler block size.")
     backends = [attn_layers[name].get_attn_backend() for name in sparse_layers]
     specs = [lc.spec for lc in sparse_layers.values()]
+    manager_block_size = block_sizes.pop()
     try:
-        block_size = select_common_block_size(block_sizes.pop(), backends, specs)
+        kernel_block_size = select_common_block_size(
+            manager_block_size, backends, specs
+        )
     except ValueError as error:
         raise ValueError(
             "HiSparse requires a GPU block size supported by every sparse "
             f"attention and indexer backend: {error}"
         ) from error
+    # A hybrid model's manager block is sized for its state layers, and the
+    # kernel block size divides it (e.g. 64-token pages in a 640-token block).
+    # Keep the manager block, so resident and hot pages fill their pool blocks;
+    # the cores address pages inside it. Other models use the kernel block size.
+    has_state_layers = any(
+        isinstance(lc.spec, MambaSpec) for lc in layer_configs.values()
+    )
+    block_size = (
+        manager_block_size
+        if has_state_layers and manager_block_size % kernel_block_size == 0
+        else kernel_block_size
+    )
     indexer_specs = {
         name: lc.spec
         for name, lc in sparse_layers.items()
@@ -84,6 +99,7 @@ def resolve_hisparse_specs(
         block_size,
         [attn_layers[name].get_attn_backend() for name in indexer_specs],
         list(indexer_specs.values()),
+        split_manager_block=has_state_layers,
     )
     sparse_layers = {
         name: replace(
@@ -104,8 +120,13 @@ def _largest_exact_kernel_block_size(
     block_size: int,
     backends: list[type["AttentionBackend"]],
     specs: list[MLAAttentionSpec],
+    split_manager_block: bool = False,
 ) -> int:
-    """Largest exact kernel page all backends accept, as a multiple of block_size."""
+    """Largest exact kernel page all backends accept, as a multiple of block_size.
+
+    With `split_manager_block`, when no kernel page is a multiple (a packed block
+    larger than every kernel page), the largest one that divides block_size: the
+    scheduler block stays block_size, and the indexer's blocks split it evenly."""
     sizes: set[int] | None = None
     for backend, spec in zip(backends, specs, strict=True):
         exact = {
@@ -114,9 +135,11 @@ def _largest_exact_kernel_block_size(
             if isinstance(size, int)
         }
         sizes = exact if sizes is None else sizes & exact
-    return max(
-        (size for size in sizes or () if size % block_size == 0), default=block_size
-    )
+    sizes = sizes or set()
+    multiples = [size for size in sizes if size % block_size == 0]
+    if multiples or not split_manager_block:
+        return max(multiples, default=block_size)
+    return max((size for size in sizes if block_size % size == 0), default=block_size)
 
 
 def fit_mamba_blocks_to_attention(

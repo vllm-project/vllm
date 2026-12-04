@@ -679,6 +679,8 @@ steps:
   num_devices: 2
   source_file_dependencies:
   - vllm/models/nemotron_shortcut/
+  - vllm/v1/hisparse/
+  - csrc/hisparse_kernels.cu
   - tests/models/nemotron_shortcut/
   working_dir: "/vllm-workspace/"
   commands:

@@ -32,6 +32,7 @@ from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot
+from vllm.v1.attention.backends.mla.cpu_mla import CPUMLABackend
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.hisparse.backend import CUDAHiSparseBackend, HiSparseBackend
@@ -41,11 +42,13 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayout,
     MambaSpec,
+    MLAAttentionSpec,
 )
 from vllm.v1.worker.replayssm_utils import (
     assign_replayssm_decode_planners,
 )
 from vllm.v1.worker.utils import (
+    AttentionGroup,
     allocate_kv_cache,
     bind_kv_cache,
     bind_kv_cache_to_layers,
@@ -362,6 +365,47 @@ def test_hisparse_host_events_come_from_node_leader(monkeypatch):
 
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize(
+    ("max_tp_shards", "expect_shared"), [(1, True), (4, False), (None, False)]
+)
+def test_hisparse_layout_shares_host_pool_for_tp_replicated_sources(
+    monkeypatch, max_tp_shards, expect_shared
+):
+    """A non-MLA source shares the pool only when it is replicated across TP."""
+    import vllm.v1.hisparse.layout as hisparse_layout_module
+
+    monkeypatch.setattr(
+        hisparse_layout_module, "use_shared_hisparse_host_pool", lambda config: True
+    )
+    page = 4 * mmap.PAGESIZE
+    spec = SimpleNamespace(
+        max_tp_shards=max_tp_shards,
+        num_states=1,
+        state_content_size_bytes=page,
+    )
+    group = SimpleNamespace(
+        host_resident=True,
+        kv_cache_specs={"layer": spec},
+        page_size_bytes=page,
+        block_size=64,
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=128, get_total_num_kv_heads=lambda: 1
+        )
+    )
+
+    layout = hisparse_layout_module.create_hisparse_layout(
+        config, [group], host_budget=100 * page
+    )
+
+    assert layout.shared_host_pool is expect_shared
+    assert layout.host_num_blocks == 100
+
+
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
     "tp_rank, local_world_size, leader_rank, populate_shard",
     [(1, 2, 0, (1, 2)), (5, 4, 4, (1, 4))],
 )
@@ -576,6 +620,32 @@ def test_copy_cpu_kv_cache_logical_blocks_ignores_storage_padding():
     torch.testing.assert_close(cache[4:6], torch.full_like(cache[4:6], 11))
     assert (backing[0] == -1).all()
     assert (backing[9] == -1).all()
+
+
+@pytest.mark.parametrize(
+    ("page_size_padded", "expected_rows"),
+    # 32-byte rows: a page of whole rows, and a padded page of 5.5 rows.
+    [(192, 6), (176, 5)],
+)
+def test_manager_block_view_spans_whole_rows_of_the_page(
+    page_size_padded, expected_rows
+):
+    spec = MLAAttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float32,
+        tokens_per_state=4,
+        page_size_padded=page_size_padded,
+    )
+    row_bytes = spec.num_heads * spec.state_content_size_bytes
+    group = AttentionGroup(CPUMLABackend, ["cache"], spec, 0, kernel_block_size=4)
+    group.kernel_block_stride = 3
+    kernel_view = torch.zeros(12, 1, 4, 8)
+    view = group.map_kv_cache_to_manager_blocks(kernel_view, 4)
+    assert view.shape == (4, 1, expected_rows, 8)
+    # Rows never extend past the page (the last block's end).
+    assert expected_rows * row_bytes <= spec.page_size_bytes
 
 
 def test_bind_kv_cache_keeps_scheduler_block_views_for_runner():
