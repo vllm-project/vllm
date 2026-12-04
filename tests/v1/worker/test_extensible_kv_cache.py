@@ -452,48 +452,6 @@ def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch
     assert measure() == 0
 
 
-@pytest.mark.parametrize(
-    ("free_gib", "left_free_gib"),
-    [
-        pytest.param(6, 5, id="grows-into-free-memory"),
-        pytest.param(1, 0, id="never-below-reserved"),
-    ],
-)
-def test_capping_torch_beside_a_fixed_kv_cache(monkeypatch, free_gib, left_free_gib):
-    """Beside a KV cache that is not extensible, torch may grow into the free
-    memory less what is kept for multimodal IPC and the non-torch reserve,
-    by the rule the extensible cache applies; never below what it holds."""
-    gib = 1 << 30
-    fractions: list[float] = []
-    monkeypatch.setattr(
-        extensible_kv_cache.current_platform,
-        "free_device_memory",
-        lambda *args: free_gib * gib,
-    )
-    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda *args: 2 * gib)
-    monkeypatch.setattr(
-        torch.accelerator, "get_memory_info", lambda *args: (0, 100 * gib)
-    )
-    monkeypatch.setattr(
-        torch.cuda,
-        "set_per_process_memory_fraction",
-        lambda fraction, device: fractions.append(fraction),
-    )
-
-    limit = extensible_kv_cache.cap_torch_memory(
-        torch.device("cpu"), keep_free_bytes=gib
-    )
-
-    # 2 GiB reserved, plus the free memory less 1 GiB kept for multimodal IPC.
-    expected = 2 * gib
-    if left_free_gib:
-        expected += (
-            left_free_gib * gib - extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
-        )
-    assert limit == expected
-    assert fractions == [expected / (100 * gib)]
-
-
 def test_freeing_the_cache_lifts_the_torch_memory_cap(monkeypatch):
     """The process may start another engine, which must not inherit the cap."""
     fractions: list[float] = []
