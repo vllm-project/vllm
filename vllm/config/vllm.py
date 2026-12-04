@@ -3527,13 +3527,6 @@ class VllmConfig:
         if not spec_config or not spec_config.enable_adaptive_verification:
             return
 
-        if self.lora_config is not None:
-            # The per-token LoRA mapping is built from CPU placeholder boundaries,
-            # while the trimmed batch's true boundaries are decided on the GPU.
-            raise ValueError(
-                "Adaptive verification is not currently compatible with LoRA"
-            )
-
         if not self.compilation_config.cudagraph_mode.has_full_cudagraphs():
             raise ValueError(
                 "Adaptive verification requires full CUDA graphs. Use cudagraph "

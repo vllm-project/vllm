@@ -1989,6 +1989,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     np.diff(input_batch.cu_num_logits_np),
                 )
                 self._set_active_loras(*lora_inputs)
+                if (
+                    self.adaptive_verification is not None
+                    and scheduler_output.scheduled_spec_decode_tokens
+                ):
+                    # Draft reallocation set the request boundaries on the GPU.
+                    self.lora_manager.update_request_boundaries(
+                        self.lora_state.lora_ids[input_batch.idx_mapping_np].tolist(),
+                        input_batch.query_start_loc,
+                        input_batch.num_tokens,
+                        input_batch.cu_num_logits,
+                        input_batch.logits_indices.shape[0],
+                    )
         else:
             # No actual tokens to run. A dummy run for DP or memory profiling.
             # DP padding can exceed max_model_len; split so each dummy request

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TypeVar
 
 import torch
@@ -51,7 +51,7 @@ from vllm.model_executor.models.utils import PPMissingLayer
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.utils.cache import LRUCache
-from vllm.utils.torch_utils import PIN_MEMORY
+from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 
 logger = init_logger(__name__)
 
@@ -1480,6 +1480,44 @@ class LoRAModelManager:
             self._set_adapter_mapping(mapping)
             self._last_mapping = mapping
             self._last_slot_layout = slot_layout
+
+    def update_request_boundaries(
+        self,
+        req_lora_ids: Sequence[int],
+        query_start_loc: torch.Tensor,
+        num_tokens: int,
+        cu_num_logits: torch.Tensor,
+        num_logits: int,
+    ) -> None:
+        """Re-expand the language-model LoRA mapping set by
+        `set_adapter_mapping` over request boundaries decided on the device."""
+        if not any(lora_id > 0 for lora_id in req_lora_ids):
+            return
+        lora_id_to_index = {
+            lora_id: index
+            for index, lora_id in enumerate(self.lora_index_to_id)
+            if lora_id is not None
+        }
+        req_lora_indices = async_tensor_h2d(
+            [lora_id_to_index[i] if i > 0 else -1 for i in req_lora_ids],
+            dtype=torch.long,
+            device=self.device,
+        )
+        lm_prefix = (
+            self.mm_mapping.language_model[0]
+            if self.supports_mm
+            else DEFAULT_LANGUAGE_WRAPPER_KEY
+        )
+        self.punica_wrapper_mapping[lm_prefix].update_request_boundaries(
+            req_lora_indices,
+            query_start_loc,
+            num_tokens,
+            cu_num_logits,
+            num_logits,
+            self.vocab_size,
+        )
+        # The device mapping no longer matches the host-side mapping.
+        self._last_mapping = None
 
     def remove_adapter(self, adapter_id: int) -> bool:
         self.deactivate_adapter(adapter_id)
