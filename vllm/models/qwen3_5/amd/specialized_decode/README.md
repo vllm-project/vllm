@@ -27,7 +27,8 @@ width that holds it (vLLM's graph padding).
 ## Supported
 
 - TP8 on dedicated, unpartitioned GPUs (256 CUs, one CTA per CU), FULL CUDA
-  graphs for decode (PIECEWISE steps run vLLM's forward);
+  graphs for decode (the AMD Qwen3.5 model's default `FULL_AND_PIECEWISE`
+  with breakable graphs; PIECEWISE steps run vLLM's forward);
 - pure decode of 1-64 rows (graph padding rows are inert: their GDN state
   slot is the null block);
 - the checkpoint's shapes (`layout.py`, `SHAPES`); GDN projections
@@ -45,23 +46,36 @@ Default-deny, in three stages, each reporting every reason in one error
 (`runtime/__init__.py`, `runtime/guards.py`): the config (TP other than 8,
 PP, DP, EP, EPLB, MoE sequence parallelism, LoRA, KV connectors,
 routed-expert capture, speculative decoding, sleep mode, CPU weight offload,
-weight updates, GDN prefix caching, other GDN cache dtypes, an unfused shared
-expert, `STOCK_TORCH_COMPILE`, other model shapes, no capture size in 1-64, a
-platform other than unpartitioned gfx950); the loaded model (every layer's
+weight updates, GDN prefix caching, other GDN cache dtypes, ReplaySSM, an
+unfused shared expert, `STOCK_TORCH_COMPILE`, other model shapes, layer scales,
+a scaled GDN beta, no capture size in 1-64, a platform other than unpartitioned
+gfx950); the loaded model (every layer's
 modules, quantization methods, weight layouts and shapes); the GDN caches at
 every bind. The TP ranks agree on every stage.
 
 ## Numerics
 
-The stock path's rounding points are kept: bf16 residual and norm outputs,
-bf16 router logits, bf16 GDN projection outputs and core output. MXFP4
-activations follow the stock kernel each replaces: AITER's
-`per_1x32_f4_quant` rule (`ceil_pow2(amax / 6)`) for the ASM FP4 GEMM and
-the MoE (input and intermediate), the Triton GEMM's floor rule for a
+No precision changes: the weights are the checkpoint's (or the online
+quantization the deployment asks for) and every activation format is the
+stock path's. The kernels round where vLLM's unfused decode rounds: bf16
+residual and norm outputs, bf16 router logits, bf16 GDN projection, conv and
+core outputs. MXFP4 activations follow the stock kernel each replaces:
+AITER's `per_1x32_f4_quant` rule (`ceil_pow2(amax / 6)`) for the ASM FP4 GEMM
+and the MoE (input and intermediate), the Triton GEMM's floor rule for a
 row-major MXFP4 projection (`wide/stages/mx.py`). A Hadamard projection
 rotates its input per 32-block in the fast transform's order before the
-quantization. The TP all-reduces are exact bf16 sums in rank order, as
-stock's custom all-reduce at these sizes.
+quantization. The TP all-reduces are bf16 sums in rank order.
+
+Where vLLM's ROCm decode differs from that, by one bf16 rounding:
+
+| step | vLLM (`vllm/models/qwen3_5/amd/model.py`) | the kernels |
+| --- | --- | --- |
+| residual add + norm after an all-reduce | AITER's fused all-reduce + Gemma RMSNorm normalizes the fp32 sum of the reduced bf16 rows and the residual | normalize the bf16 residual, as the unfused all-reduce + norm |
+| GDN beta | AITER's fused GDN decode rounds `sigmoid(b)` to bf16 | fp32 |
+| MoE accumulation | `fused_moe`'s tile order | the kernels' own order (fp32) |
+
+`tests/models/qwen3_5/amd/specialized_decode/` holds each stage's error to the
+exact float64 result to at most `STOCK_ERR_RATIO` times the stock path's.
 
 ## Failure
 
@@ -93,7 +107,12 @@ model is built) builds every wide launch with per-phase clock stamps
 
 ## Tests
 
-`tests/models/qwen3_5/amd_specialized_decode/` checks the launches at TP8
-against a float64 reference with the stock rounding points (`test_layer.py`:
-the wide widths; `test_split.py`: the split widths, and the GDN launch's
-MXFP4 rows bit-exact against AITER's quantization on one GPU).
+`tests/models/qwen3_5/amd/specialized_decode/`, against float64 references
+(`reference.py`, on the shared formats of
+`tests/models/common/specialized_decode/reference.py`): `test_layer.py` (the
+wide widths) and `test_split.py` (the split widths) at TP8, two-sided (the
+kernels' error to the exact result at most `STOCK_ERR_RATIO` times the stock
+path's, AITER's `fused_moe` the MoE's stock side) and localized per stage
+against the stock rounding points; `test_quant.py` the GDN launch's MXFP4
+rows bit-exact against AITER's quantizers on one GPU; `test_config.py` the
+widths the kernels are built for and the config refusals, on the CPU.

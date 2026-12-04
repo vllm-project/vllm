@@ -8,11 +8,21 @@ launches on synthetic per-rank weights, a GDN layer that is the step's first
 attention layer (o_proj and the MLP half) and a GDN layer closing with the
 final norm, each launch's reference fed the kernels' previous outputs.
 
-Tolerances are relative Frobenius errors. The MoE is checked on the kernels'
-own MXFP4 input rows (`x4`): the references' inputs differ from the kernels'
-in a few bf16 ulps, which flip MXFP4 codes; routes are compared as top-k sets
-within a tie margin (`reference.route`), as such inputs flip near-tied
-experts."""
+Two-sided (#68016): each layer's residual update and the next layer's norm
+input are compared with the exact float64 result of the same inputs
+(`reference`, `exact=True`: dequantized weights, activations unquantized,
+nothing rounded in between), and the kernels' error to it must be at most
+`STOCK_ERR_RATIO` times the stock path's. The stock side runs the layer's
+GDN or attention half as the float64 reference with the stock path's bf16
+rounding points and AITER's activation quantizers, then AITER's `fused_moe`
+itself. The GDN states are held to the same ratio.
+
+The same stock-rounding reference localizes every stage (`STAGE_TOL`,
+relative Frobenius errors). The MoE is localized on the kernels' own MXFP4
+input rows (`x4`): the references' inputs differ from the kernels' in a few
+bf16 ulps, which flip MXFP4 codes; routes are compared as top-k sets within
+a tie margin (`reference.route`), as such inputs flip near-tied experts, and
+every reference routes with the kernels' picks where they are within it."""
 
 import os
 import time
@@ -23,10 +33,20 @@ import torch
 from vllm.platforms import current_platform
 
 TP = 8
-WIDTHS = [17, 32, 64]
+# layout.SPLIT_MAX + 1, the capture sizes 32 and 64 (layout.MAX_TOKENS), and
+# their neighbours 33 and 63
+WIDTHS = [17, 32, 33, 63, 64]
 # GDN projection formats: "mxfp4t" the MXFP4 weights unshuffled (AITER's
 # Triton GEMM layout)
 VARIANTS = ["bf16", "mxfp4", "mxfp4t", "h32"]
+
+# The kernels' relative Frobenius error to the exact float64 result, at most
+# this many times the stock path's on the same inputs.
+STOCK_ERR_RATIO = 1.1
+# Localization: relative Frobenius error to the stock-rounding reference ...
+STAGE_TOL = 1e-2
+# ... of the MoE's MXFP4 input rows, whose codes flip with an ulp of input
+MX_INPUT_TOL = 2e-2
 
 
 def _on_8_gfx950() -> bool:
@@ -45,6 +65,15 @@ pytestmark = pytest.mark.skipif(
 def rel(a, b):
     a, b = a.double(), b.double()
     return float((a - b).norm() / b.norm().clamp_min(1e-30))
+
+
+def err_ratio(kernel, stock, exact) -> float:
+    """The kernel's error to `exact` over the stock path's (0 when both are
+    exact)."""
+    err, err_stock = rel(kernel, exact), rel(stock, exact)
+    if err_stock == 0:
+        return 0.0 if err == 0 else float("inf")
+    return err / err_stock
 
 
 def _worker(rank, rows, variant, port, out_q):
@@ -217,14 +246,73 @@ def _worker(rank, rows, variant, port, out_q):
         if int(health[FAILED]) != 0:
             raise RuntimeError(f"rank {rank}: an in-kernel wait gave up")
 
-    def allsum(part):
-        """Every rank's bf16 partial, summed in rank order -> bf16."""
+    def allsum(part, exact=False):
+        """Every rank's partial summed in rank order in float64, rounded to
+        bf16 unless `exact`."""
         parts = [torch.empty_like(part.cpu()) for _ in range(TP)]
         dist.all_gather(parts, part.cpu().contiguous())
         tot = parts[0].double()
         for p in parts[1:]:
             tot = tot + p.double()
-        return R.bf(tot).to(dev)
+        return (tot if exact else R.bf(tot)).to(dev)
+
+    def kernel_picks():
+        route = scratch[lay["route"][0] :].view(torch.int32)
+        return route[: S * L.SLOTS].view(S, L.SLOTS)[:, : L.TOPK]
+
+    def check_gdn_states(tag, conv_k, ssm_k, x, x_exact, gr, conv_in, ssm_in):
+        """The GDN states: localized against the stock-rounding reference,
+        two-sided against the exact one. Returns the two out_proj outputs
+        (stock, exact)."""
+        args = (gr, st_idx, conv_in, ssm_in, eps, (fmt, fmt), shuffled)
+        _, _, sconv, sssm, _, s_out = R.gdn(x, *args)
+        _, _, econv, essm, _, e_out = R.gdn(x_exact, *args, exact=True)
+        for name, k, stock, ex in (
+            ("conv state", conv_k, sconv, econv),
+            ("ssm state", ssm_k, sssm, essm),
+        ):
+            note(f"{tag} {name}", rel(k, stock), STAGE_TOL)
+            note(
+                f"{tag} {name} err / stock err",
+                err_ratio(k, stock, ex),
+                STOCK_ERR_RATIO,
+            )
+        return s_out, e_out
+
+    def check_layer(tag, res_in, half, n_post, n_next, i, kres, kx):
+        """The layer's residual update and the next norm's input against the
+        exact layer (`half` = the GDN / attention half's partial, (stock,
+        exact)), at most `STOCK_ERR_RATIO` times the stock layer's error:
+        that half, then AITER's fused_moe."""
+        m = moes[i]
+        picks = kernel_picks()
+        wts = (m["r13"], m["r13s"], m["r2"], m["r2s"])
+        mid_s = R.bf(res_in + allsum(half[0]))
+        xn_s = R.gemma_norm(mid_s, n_post, eps)
+        ids, ws, _ = R.route(xn_s, m["w_gate"], L.EXPERTS, L.TOPK, prefer=picks)
+        moe_s = R.fused_moe_stock(xn_s, ids, ws, m["w13"], m["w13s"], m["w2"], m["w2s"])
+        out_s = R.bf(mid_s + allsum(moe_s))
+        mid_e = res_in + allsum(half[1], exact=True)
+        xn_e = R.gemma_norm(mid_e, n_post, eps, exact=True)
+        ids, ws, _ = R.route(
+            xn_e, m["w_gate"], L.EXPERTS, L.TOPK, prefer=picks, exact=True
+        )
+        moe_e = R.expert_sum(xn_e, ids, ws, *wts, L.RI, rip, True)
+        out_e = mid_e + allsum(moe_e, exact=True)
+        note(
+            f"{tag} layer update err / stock err",
+            err_ratio(kres.double() - res_in, out_s - res_in, out_e - res_in),
+            STOCK_ERR_RATIO,
+        )
+        note(
+            f"{tag} next norm input err / stock err",
+            err_ratio(
+                kx,
+                R.gemma_norm(out_s, n_next, eps),
+                R.gemma_norm(out_e, n_next, eps, exact=True),
+            ),
+            STOCK_ERR_RATIO,
+        )
 
     # the first layer's reference rows come from the embedding, not the
     # kernel's x: a rare row a bf16 ulp apart under the Hadamard rotation moves
@@ -245,7 +333,7 @@ def _worker(rank, rows, variant, port, out_q):
             note(
                 f"{tag} moe input (MXFP4)",
                 rel(kxd, R.quant_act(xn)),
-                2e-2 * (1 + slack.get(tag, 0)),
+                MX_INPUT_TOL * (1 + slack.get(tag, 0)),
             )
         y, ids, ws = R.moe(
             xn,
@@ -265,12 +353,12 @@ def _worker(rank, rows, variant, port, out_q):
             note(
                 f"{tag} moe y",
                 rel(sview("y", L.HIDDEN, torch.float32), y),
-                1e-2 * (1 + slack.get(tag, 0)),
+                STAGE_TOL * (1 + slack.get(tag, 0)),
             )
         same = sum(set(kr[r].tolist()) == set(ids[r].tolist()) for r in range(S))
-        note(f"{tag} routes", 1 - same / S, slack.get(tag, 0) / S)
+        note(f"{tag} rows routed differently", S - same, slack.get(tag, 0))
         kws = route.view(torch.float32)[S * L.SLOTS : 2 * S * L.SLOTS]
-        note(f"{tag} route weights", rel(kws.view(S, L.SLOTS), ws), 1e-2)
+        note(f"{tag} route weights", rel(kws.view(S, L.SLOTS), ws), STAGE_TOL)
         res2 = R.bf(res + allsum(R.bf(y)))
         return res2, R.gemma_norm(res2, n_next, eps)
 
@@ -310,18 +398,16 @@ def _worker(rank, rows, variant, port, out_q):
         * torch.rsqrt((z0 * z0).mean(-1, keepdim=True) + eps)
         * (1 + norms[0].float())
     )
-    _, _, rconv, rssm, _, outp = R.gdn(
-        x0, g0r, st_idx, convs[0], ssms[0], eps, (fmt, fmt), shuffled
-    )
-    note("L0 conv state", rel(conv0, rconv), 1e-2)
-    note("L0 ssm state", rel(ssm0, rssm), 1e-2)
-    res1 = R.bf(emb.double() + allsum(outp))
+    x0_exact = R.gemma_norm(emb, norms[0], eps, exact=True)
+    half = check_gdn_states("L0", conv0, ssm0, x0, x0_exact, g0r, convs[0], ssms[0])
+    res1 = R.bf(emb.double() + allsum(half[0]))
     res2, x2 = mlp_ref(res1, R.gemma_norm(res1, norms[1], eps), 0, norms[2], "L0", True)
     kres, kx = sview("res", L.HIDDEN).clone(), sview("x", L.HIDDEN).clone()
-    note("L0 residual", rel(kres, res2), 1e-2 * (1 + slack["L0"]))
-    note("L0 x", rel(kx, x2), 1e-2 * (1 + slack["L0"]))
+    note("L0 residual", rel(kres, res2), STAGE_TOL * (1 + slack["L0"]))
+    note("L0 x", rel(kx, x2), STAGE_TOL * (1 + slack["L0"]))
+    check_layer("L0", emb.double(), half, norms[1], norms[2], 0, kres, kx)
     tail = R.bf(kx.double() @ w_qkv.double().T)
-    note("L0 next qkv_proj", rel(sview("qkv_out", L.QKV), tail), 1e-2)
+    note("L0 next qkv_proj", rel(sview("qkv_out", L.QKV), tail), STAGE_TOL)
 
     # attention layer 1: o_proj and the MLP half; the next layer is GDN
     k1 = K.LayerBuild(kind="attn", tokens=S, tp=TP, next_q4=q4)
@@ -330,13 +416,19 @@ def _worker(rank, rows, variant, port, out_q):
         args(1, 1, n_post=norms[3], n_next=norms[4], w_out=w_o, attn=attn, gate=gate),
     )
     core1 = R.bf(attn.double() * R.bf(torch.sigmoid(gate.double())))
-    res3 = R.bf(kres.double() + allsum(R.bf(core1 @ w_o.double().T)))
+    half = (
+        R.bf(core1 @ w_o.double().T),
+        (attn.double() * torch.sigmoid(gate.double())) @ w_o.double().T,
+    )
+    res_in = kres.double()
+    res3 = R.bf(res_in + allsum(half[0]))
     res4, x4 = mlp_ref(
         res3, R.gemma_norm(res3, norms[3], eps), 1, norms[4], "L1", q4 == "none"
     )
     kres, kx = sview("res", L.HIDDEN).clone(), sview("x", L.HIDDEN).clone()
-    note("L1 residual", rel(kres, res4), 1e-2)
-    note("L1 x", rel(kx, x4), 1e-2)
+    note("L1 residual", rel(kres, res4), STAGE_TOL)
+    note("L1 x", rel(kx, x4), STAGE_TOL)
+    check_layer("L1", res_in, half, norms[3], norms[4], 1, kres, kx)
 
     # GDN layer 2, closing with the final norm
     k2 = K.LayerBuild(
@@ -352,15 +444,15 @@ def _worker(rank, rows, variant, port, out_q):
     launch(
         k2, args(2, 2, n_post=norms[5], n_next=norms[6], **gdn_args(g2k, conv2, ssm2))
     )
-    _, _, rconv, rssm, _, outp = R.gdn(
-        kx.double(), g2r, st_idx, convs[1], ssms[1], eps, (fmt, fmt), shuffled
-    )
-    note("L2 conv state", rel(conv2, rconv), 1e-2)
-    note("L2 ssm state", rel(ssm2, rssm), 1e-2)
-    res5 = R.bf(kres.double() + allsum(outp))
+    x2k = kx.double()
+    half = check_gdn_states("L2", conv2, ssm2, x2k, x2k, g2r, convs[1], ssms[1])
+    res_in = kres.double()
+    res5 = R.bf(res_in + allsum(half[0]))
     res6, x6 = mlp_ref(res5, R.gemma_norm(res5, norms[5], eps), 2, norms[6], "L2", True)
-    note("L2 residual", rel(sview("res", L.HIDDEN), res6), 1e-2)
-    note("L2 x (final norm)", rel(sview("x", L.HIDDEN), x6), 1e-2)
+    kres, kx = sview("res", L.HIDDEN).clone(), sview("x", L.HIDDEN).clone()
+    note("L2 residual", rel(kres, res6), STAGE_TOL)
+    note("L2 x (final norm)", rel(kx, x6), STAGE_TOL)
+    check_layer("L2", res_in, half, norms[5], norms[6], 2, kres, kx)
     out_q.put((rank, log, time.time() - t0))
     dist.barrier()
     peers.close()
