@@ -1921,6 +1921,23 @@ def test_parallel_group_sizes_override_model_wide_sizes():
     assert config.prefill_context_parallel_size == 1
     assert config.world_size == 4
 
+    # The vocabulary can also span the PCP and then the DP ranks.
+    config = _parallel_config(
+        tensor_parallel_size=2,
+        prefill_context_parallel_size=2,
+        data_parallel_size=2,
+        tensor_parallel_group_sizes={"embed_tokens": 8, "lm_head": 4},
+    )
+    assert config.for_group(ParallelGroup.EMBED_TOKENS).tensor_parallel_size == 8
+    assert config.for_group(ParallelGroup.LM_HEAD).tensor_parallel_size == 4
+    with pytest.raises(ValueError, match=r"tp.lm_head=8 must be one of \[2, 4\]"):
+        _parallel_config(
+            tensor_parallel_size=2,
+            prefill_context_parallel_size=2,
+            data_parallel_size=2,
+            tensor_parallel_group_sizes={"lm_head": 8},
+        )
+
 
 def test_parallel_group_paths():
     """A group's path names its parent, and its last component names it on
@@ -1935,7 +1952,8 @@ def test_parallel_group_paths():
     ("sizes", "error"),
     [
         ({"tensor_parallel_group_sizes": {"q_proj": 3}}, "tp.q_proj=3"),
-        ({"tensor_parallel_group_sizes": {"attention": 1}}, "tp.attention:"),
+        ({"tensor_parallel_group_sizes": {"attention": 1}}, "tp.attention=1"),
+        ({"tensor_parallel_group_sizes": {"embed_tokens": 8}}, "tp.embed_tokens=8"),
         (
             {
                 "decode_context_parallel_size": 2,

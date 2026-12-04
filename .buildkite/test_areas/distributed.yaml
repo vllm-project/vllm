@@ -344,6 +344,9 @@ steps:
   - tests/v1/engine/test_engine_core_client.py
   - tests/distributed/test_utils
   - tests/distributed/test_engram_dp_shard.py
+  - tests/distributed/test_vocab_parallel_groups.py
+  - vllm/model_executor/layers/vocab_parallel_embedding.py
+  - vllm/model_executor/layers/logits_processor.py
   - vllm/config/engram.py
   - vllm/models/deepseek_v41/
   commands:
@@ -358,6 +361,7 @@ steps:
   - pytest -v -s tests/v1/engine/test_engine_core_client.py::test_kv_cache_events_dp
   - pytest -v -s tests/distributed/test_utils.py
   - pytest -v -s tests/distributed/test_engram_dp_shard.py
+  - pytest -v -s tests/distributed/test_vocab_parallel_groups.py
   mirror:
     amd:
       # Run on PRs even when the L4 step is optional (nightly only).
@@ -376,6 +380,9 @@ steps:
       - tests/v1/engine/test_engine_core_client.py
       - tests/distributed/test_utils
       - tests/distributed/test_engram_dp_shard.py
+      - tests/distributed/test_vocab_parallel_groups.py
+      - vllm/model_executor/layers/vocab_parallel_embedding.py
+      - vllm/model_executor/layers/logits_processor.py
       - vllm/config/engram.py
       - vllm/models/deepseek_v41/
       - vllm/platforms/rocm.py
@@ -390,6 +397,7 @@ steps:
       - pytest -v -s tests/v1/engine/test_engine_core_client.py::test_kv_cache_events_dp
       - pytest -v -s tests/distributed/test_utils.py
       - pytest -v -s tests/distributed/test_engram_dp_shard.py
+      - pytest -v -s tests/distributed/test_vocab_parallel_groups.py
 
 - label: ":nvidia: (L4) [Nightly] Distributed Compile + Comm"
   key: distributed-compile-comm-4-gpus

@@ -32,6 +32,7 @@ class _FakeLmHead:
         self.quant_method = object() if quantized else UnquantizedEmbeddingMethod()
         self.shard_indices = shard_indices
         self.tp_size = 1
+        self.parallel_group = None
 
 
 def _fake_lm_head(

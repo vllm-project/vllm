@@ -10,13 +10,17 @@ from torch.nn.parameter import Parameter
 
 import vllm.envs as envs
 from vllm import _custom_ops as ops
+from vllm.config import ParallelGroup, get_current_vllm_config
 from vllm.distributed import (
     GroupCoordinator,
     divide,
+    get_pcp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     tensor_model_parallel_all_reduce,
 )
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.determinism.batch_invariant import (
     linear_batch_invariant,
@@ -36,6 +40,7 @@ from vllm.model_executor.layers.utils import (
 from vllm.model_executor.parameter import BasevLLMParameter
 from vllm.model_executor.utils import copy_weight_, set_weight_attrs
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import direct_register_custom_op
 
 DEFAULT_VOCAB_PADDING_SIZE = 64
 
@@ -272,6 +277,20 @@ class VocabParallelEmbedding(PluggableLayer):
         parallel_group: GroupCoordinator | None = None,
     ):
         super().__init__()
+
+        # The ranks that hold other tokens but share the vocabulary, if any.
+        self.token_group: GroupCoordinator | None = None
+        group = prefix.rpartition(".")[2]
+        if (
+            parallel_group is None
+            and not disable_tp
+            and group in (ParallelGroup.EMBED_TOKENS, ParallelGroup.LM_HEAD)
+            and get_tp_group(ParallelGroup(group)) is not get_tp_group()
+        ):
+            parallel_group = get_tp_group(ParallelGroup(group))
+            self.token_group = get_pcp_group(ParallelGroup(group))
+            compilation_config = get_current_vllm_config().compilation_config
+            compilation_config.static_forward_context[prefix] = self
 
         # Keep the input dimensions.
         self.disable_tp = disable_tp
@@ -544,9 +563,27 @@ class VocabParallelEmbedding(PluggableLayer):
 
     def forward(self, input_):
         """Look up IDs, optionally reducing contributions from vocabulary shards."""
+        if self.token_group is not None:
+            output = input_.new_empty(
+                (*input_.shape, self.embedding_dim), dtype=self.params_dtype
+            )
+            torch.ops.vllm.embed_across_ranks(input_, output, self.prefix)
+            return output
         if self.tp_size == 1:
             return self.quant_method.embedding(self, input_.long())
 
+        output_parallel, output_dtype = self.embed_shard(input_)
+        if self.reduce_results:
+            output_parallel = (
+                self.parallel_group.all_reduce(output_parallel)
+                if self.parallel_group is not None
+                else tensor_model_parallel_all_reduce(output_parallel)
+            )
+        return output_parallel.view(output_dtype)
+
+    def embed_shard(self, input_: torch.Tensor) -> tuple[torch.Tensor, torch.dtype]:
+        """This rank's vocabulary shard's contributions to the embeddings of
+        `input_`, which sum across the shards, and their dtype."""
         if self.use_fused_embedding:
             output_parallel = ops.vocab_parallel_embedding(
                 input_ if input_.ndim == 1 else input_.reshape(-1),
@@ -578,13 +615,7 @@ class VocabParallelEmbedding(PluggableLayer):
             output_parallel = output_parallel.view(torch.int8)
         if not self.use_fused_embedding:
             output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
-        if self.reduce_results:
-            output_parallel = (
-                self.parallel_group.all_reduce(output_parallel)
-                if self.parallel_group is not None
-                else tensor_model_parallel_all_reduce(output_parallel)
-            )
-        return output_parallel.view(output_dtype)
+        return output_parallel, output_dtype
 
     def extra_repr(self) -> str:
         s = f"num_embeddings={self.num_embeddings}"
@@ -594,6 +625,34 @@ class VocabParallelEmbedding(PluggableLayer):
         s += f", num_embeddings_padded={self.num_embeddings_padded}"
         s += f", tp_size={self.tp_size}"
         return s
+
+
+def embed_across_ranks(
+    input_: torch.Tensor, output: torch.Tensor, layer_name: str
+) -> None:
+    """Embed `input_` with a vocabulary also sharded over the ranks that hold
+    other tokens: gather their IDs, look them all up and reduce-scatter back."""
+    forward_context = get_forward_context()
+    layer: VocabParallelEmbedding = forward_context.no_compile_layers[layer_name]
+    assert layer.token_group is not None
+    ids = input_.flatten()
+    num_tokens = ids.shape[0]
+    if forward_context.dp_metadata is not None:
+        # Outside CUDA graphs, DP ranks can run different token counts.
+        max_tokens = int(forward_context.dp_metadata.num_tokens_across_dp_cpu.max())
+        ids = F.pad(ids, (0, max_tokens - num_tokens))
+    ids = layer.token_group.all_gather(ids, dim=0)
+    output_parallel, output_dtype = layer.embed_shard(ids)
+    output_parallel = layer.token_group.reduce_scatter(output_parallel, dim=0)
+    output_parallel = output_parallel[:num_tokens]
+    if layer.reduce_results:
+        output_parallel = tensor_model_parallel_all_reduce(output_parallel)
+    output.copy_(output_parallel.view(output_dtype).view(output.shape))
+
+
+direct_register_custom_op(
+    op_name="embed_across_ranks", op_func=embed_across_ranks, mutates_args=["output"]
+)
 
 
 # --8<-- [start:parallel_lm_head]

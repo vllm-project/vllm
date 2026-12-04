@@ -50,6 +50,8 @@ class ParallelGroup(enum.StrEnum):
     Q_PROJ = "q_proj"
     ATTENTION = "attention"
     INDEXER = "attention.indexer"
+    EMBED_TOKENS = "embed_tokens"
+    LM_HEAD = "lm_head"
 
     @classmethod
     def _missing_(cls, value: object) -> "ParallelGroup | None":
@@ -276,8 +278,9 @@ class ParallelConfig:
     tensor_parallel_size: int = Field(default=1, ge=1)
     """Number of tensor parallel groups."""
     tensor_parallel_group_sizes: ParallelGroupSizes = Field(default_factory=dict)
-    """TP size of a parallelism group's layers (`-tp.<group>`). Only `q_proj`
-    takes one."""
+    """TP size of a parallelism group's layers (`-tp.<group>`): `q_proj`'s
+    within the TP ranks, `embed_tokens`' and `lm_head`'s across the PCP and
+    then (`embed_tokens` only) the DP ranks too."""
     prefill_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that split prefill sequence computation. PCP expands
     the process world size but does not increase the KV-cache shard count."""
@@ -792,13 +795,16 @@ class ParallelConfig:
         tp = self.tensor_parallel_size
         pcp = self.prefill_context_parallel_size
         dcp = self.decode_context_parallel_size
-        q_proj_tp = self.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
-        if q_proj_tp not in (tp, tp / dcp):
-            raise ValueError(
-                f"tp.q_proj={q_proj_tp} must be tp_size or tp_size / dcp_size."
-            )
-        for group in self.tensor_parallel_group_sizes.keys() - {ParallelGroup.Q_PROJ}:
-            raise ValueError(f"tp.{group}: only q_proj takes a TP size.")
+        dp = self.data_parallel_size
+        allowed_tp_sizes = {
+            ParallelGroup.Q_PROJ: {tp, tp // dcp},
+            ParallelGroup.EMBED_TOKENS: {tp, tp * pcp, tp * pcp * dp},
+            ParallelGroup.LM_HEAD: {tp, tp * pcp},
+        }
+        for group, size in self.tensor_parallel_group_sizes.items():
+            allowed = allowed_tp_sizes.get(group, {tp})
+            if size not in allowed:
+                raise ValueError(f"tp.{group}={size} must be one of {sorted(allowed)}.")
         for group, qp in self.prefill_context_parallel_group_sizes.items():
             if qp == 1:
                 continue

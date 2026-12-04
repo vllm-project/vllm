@@ -362,7 +362,10 @@ def test_draft_logits_lm_head(head_dtype):
         _gather_logits=lambda x: x,
     )
     head = types.SimpleNamespace(
-        weight=w, quant_method=UnquantizedEmbeddingMethod(), tp_size=1
+        weight=w,
+        quant_method=UnquantizedEmbeddingMethod(),
+        tp_size=1,
+        parallel_group=None,
     )
 
     def compute_logits(h):

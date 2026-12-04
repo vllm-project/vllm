@@ -2269,9 +2269,8 @@ def initialize_model_parallel(
         group_name="tp",
     )
     tp_ranks = local_all_ranks if enable_elastic_ep else all_ranks
-    # Only the query projection shards over a TP group of its own.
     for group, size in parallel_config.tensor_parallel_group_sizes.items():
-        if size != tensor_model_parallel_size:
+        if size < tensor_model_parallel_size:
             # Adjacent ranks hold the same shard, so each can form a DCP group.
             ranks = tp_ranks.reshape(-1, size, tensor_model_parallel_size // size)
             _TP_BY_PARALLEL_GROUP[group] = init_model_parallel_group(
@@ -2279,6 +2278,24 @@ def initialize_model_parallel(
                 get_world_group().local_rank,
                 backend,
                 group_name=f"tp.{group}",
+            )
+        elif size > tensor_model_parallel_size:
+            # The vocabulary also spans the PCP and then the DP ranks, among
+            # which the tokens of each TP rank are split.
+            ranks = all_ranks.transpose(1, 2)  # ExternalDP x PP x DP x PCP x TP
+            _TP_BY_PARALLEL_GROUP[group] = init_model_parallel_group(
+                ranks.reshape(-1, size).tolist(),
+                get_world_group().local_rank,
+                backend,
+                group_name=f"tp.{group}",
+            )
+            _PCP_BY_PARALLEL_GROUP[group] = init_model_parallel_group(
+                ranks.movedim(-1, 2)
+                .reshape(-1, size // tensor_model_parallel_size)
+                .tolist(),
+                get_world_group().local_rank,
+                backend,
+                group_name=f"pcp.{group}",
             )
     for group, size in parallel_config.prefill_context_parallel_group_sizes.items():
         if size == tensor_model_parallel_size:

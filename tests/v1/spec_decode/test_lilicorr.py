@@ -237,6 +237,7 @@ def test_candidates_use_global_partition_and_exclude_padding(monkeypatch, tp_siz
         )
         lm_head = SimpleNamespace(
             tp_size=tp_size,
+            parallel_group=None,
             shard_indices=SimpleNamespace(
                 num_org_vocab_padding=1, org_vocab_start_index=rank * 3
             ),
