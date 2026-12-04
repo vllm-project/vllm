@@ -4,7 +4,6 @@
 
 import pytest
 import torch
-from packaging import version
 
 from tests.utils import set_random_seed
 from tests.v1.attention.utils import (
@@ -24,28 +23,20 @@ from vllm.v1.attention.backends.flex_attention import (
 
 from ..models.utils import check_embeddings_close, check_logprobs_close
 
-TORCH_VERSION = version.parse(torch.__version__)
-MINIMUM_TORCH_VERSION = version.parse("2.7.0")
-DIRECT_BUILD_VERSION = version.parse("2.9.dev0")
-
 
 @pytest.mark.parametrize(
-    ("supports_small_blocks", "uses_paged_kv", "expected"),
+    ("uses_paged_kv", "expected"),
     [
-        (True, True, (16, 16)),
-        (True, False, (128, 128)),
-        (False, True, (128, 128)),
-        (False, False, (128, 128)),
+        (True, (16, 16)),
+        (False, (128, 128)),
     ],
 )
 def test_flex_attention_default_block_sizes(
-    supports_small_blocks: bool,
     uses_paged_kv: bool,
     expected: tuple[int, int],
 ):
     block_sizes = FlexAttentionMetadataBuilder._get_block_sizes(
         AttentionConfig(),
-        supports_small_blocks=supports_small_blocks,
         cache_block_size=16,
         uses_paged_kv=uses_paged_kv,
     )
@@ -58,16 +49,35 @@ def test_flex_attention_explicit_block_sizes_override_encoder_defaults():
             flex_attn_q_block_size=64,
             flex_attn_kv_block_size=32,
         ),
-        supports_small_blocks=True,
         cache_block_size=16,
         uses_paged_kv=False,
     )
     assert block_sizes == (64, 32)
 
 
+@pytest.mark.parametrize("cache_block_size", [576, 1024])
+def test_flex_attention_hybrid_block_size_gets_bounded_kernel_tile(
+    cache_block_size: int,
+):
+    """Hybrid models align the KV block to large multiples of 16, which the
+    kernel must cover with a bounded power-of-2 tile to fit in shared memory."""
+    from vllm.v1.attention.backends.flex_attention import get_kernel_options
+
+    q_block_size, kv_block_size = FlexAttentionMetadataBuilder._get_block_sizes(
+        AttentionConfig(),
+        cache_block_size=cache_block_size,
+        uses_paged_kv=True,
+    )
+    assert kv_block_size == cache_block_size
+
+    query = torch.empty(0, dtype=torch.bfloat16)
+    block_n = get_kernel_options(query, q_block_size, kv_block_size, True)["BLOCK_N"]
+    assert block_n == 64
+
+
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or TORCH_VERSION < MINIMUM_TORCH_VERSION,
-    reason="CUDA not available or PyTorch version < 2.7",
+    not torch.cuda.is_available(),
+    reason="CUDA not available",
 )
 def test_flex_attention_full_cudagraphs(vllm_runner):
     """Test the numerics for flex attention full cudagraphs support."""
@@ -123,8 +133,8 @@ def windowed_causal_mask_mod(b, h, q_idx, kv_idx):
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or TORCH_VERSION < MINIMUM_TORCH_VERSION,
-    reason="CUDA not available or PyTorch version < 2.7",
+    not torch.cuda.is_available(),
+    reason="CUDA not available",
 )
 def test_flex_attention_custom_mask_full_cudagraphs(vllm_runner, monkeypatch):
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
@@ -185,8 +195,8 @@ def test_flex_attention_custom_mask_full_cudagraphs(vllm_runner, monkeypatch):
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or TORCH_VERSION < MINIMUM_TORCH_VERSION,
-    reason="CUDA not available or PyTorch version < 2.7",
+    not torch.cuda.is_available(),
+    reason="CUDA not available",
 )
 def test_flex_attention_vs_default_backend(vllm_runner):
     """Test that FlexAttention produces the same outputs as the default backend.
@@ -241,8 +251,41 @@ def test_flex_attention_vs_default_backend(vllm_runner):
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or TORCH_VERSION < MINIMUM_TORCH_VERSION,
-    reason="CUDA not available or PyTorch version < 2.7",
+    not torch.cuda.is_available(),
+    reason="CUDA not available",
+)
+def test_flex_attention_hybrid_vs_default_backend(vllm_runner):
+    """Hybrid models align the KV block size to a non-power-of-2 multiple of
+    16, which FlexAttention must run and match the default backend on."""
+    prompts = [
+        "Hello, my name is",
+        "The president of the United States is",
+        "The capital of France is",
+    ]
+    outputs = []
+    for backend_kwargs in (
+        {"attention_config": {"backend": "FLEX_ATTENTION"}},
+        {"gpu_memory_utilization": 0.85},
+    ):
+        with vllm_runner(
+            "tiiuae/Falcon-H1-0.5B-Base",
+            runner="generate",
+            enable_chunked_prefill=True,
+            **backend_kwargs,
+        ) as llm:
+            outputs.append(llm.generate_greedy_logprobs(prompts, 24, 5))
+
+    check_logprobs_close(
+        outputs_0_lst=outputs[0],
+        outputs_1_lst=outputs[1],
+        name_0="flex",
+        name_1="default",
+    )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="CUDA not available",
 )
 def test_encoder_flex_attention_vs_default_backend(vllm_runner):
     """Test that FlexAttention produces the same outputs as the default backend.
@@ -292,8 +335,8 @@ def test_encoder_flex_attention_vs_default_backend(vllm_runner):
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or TORCH_VERSION < DIRECT_BUILD_VERSION,
-    reason="CUDA not available or PyTorch version < 2.7",
+    not torch.cuda.is_available(),
+    reason="CUDA not available",
 )
 def test_block_mask_direct_vs_slow_path():
     """Test that direct path block mask is a superset of slow path.
@@ -362,8 +405,8 @@ def test_block_mask_direct_vs_slow_path():
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or TORCH_VERSION < DIRECT_BUILD_VERSION,
-    reason="CUDA not available or PyTorch version < 2.9",
+    not torch.cuda.is_available(),
+    reason="CUDA not available",
 )
 @pytest.mark.parametrize("direct_build", [True, False])
 @torch.inference_mode()
@@ -476,8 +519,8 @@ def test_physical_to_logical_mapping_handles_reused_blocks():
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or TORCH_VERSION < DIRECT_BUILD_VERSION,
-    reason="CUDA not available or PyTorch version < 2.9",
+    not torch.cuda.is_available(),
+    reason="CUDA not available",
 )
 def test_block_sparsity_hint_prunes_blocks():
     """Test that BlockSparsityHint prunes KV blocks from the direct build path.

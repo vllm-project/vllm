@@ -13,11 +13,39 @@ from tblib import pickling_support
 # This should be run before any custom exception subclasses are defined.
 pickling_support.install()
 
+import os
+
+
+def _cgroup_v2_cpu_quota() -> int | None:
+    try:
+        with open("/sys/fs/cgroup/cpu.max") as f:
+            quota, period = f.read().split()
+    except (OSError, ValueError):
+        return None
+    return None if quota == "max" else max(1, int(quota) // int(period))
+
+
+# torch sizes its CPU thread pool from OMP_NUM_THREADS on first use, otherwise
+# from the physical core count, which ignores the container's CPU quota and
+# gets parallel CPU ops throttled. Size it before torch loads and for this
+# process only: torch.set_num_threads() here breaks tests that fork, and a
+# leftover OMP_NUM_THREADS would override how vLLM sizes its own workers.
+_cpu_quota = _cgroup_v2_cpu_quota()
+if (
+    "OMP_NUM_THREADS" not in os.environ
+    and _cpu_quota is not None
+    and _cpu_quota < len(os.sched_getaffinity(0))
+):
+    os.environ["OMP_NUM_THREADS"] = str(_cpu_quota)
+    import torch
+
+    torch.get_num_threads()
+    del os.environ["OMP_NUM_THREADS"]
+
 import http.server
 import json
 import math
 import mimetypes
-import os
 import socket
 import tempfile
 import threading
@@ -63,13 +91,17 @@ from vllm.logger import init_logger
 from vllm.logprobs import Logprob
 from vllm.multimodal.media import MediaWithBytes
 from vllm.multimodal.utils import fetch_image
-from vllm.outputs import RequestOutput
+from vllm.outputs import EmbeddingOutput, RequestOutput
 from vllm.platforms import current_platform
 from vllm.sampling_params import BeamSearchParams
 from vllm.transformers_utils.repo_utils import with_retry
 from vllm.transformers_utils.utils import maybe_model_redirect
 from vllm.utils.collection_utils import is_list_of
-from vllm.utils.torch_utils import set_default_torch_num_threads
+from vllm.utils.torch_utils import (
+    _cgroup_cpu_limit,
+    available_cpu_count,
+    set_default_torch_num_threads,
+)
 
 from torch._inductor.utils import fresh_cache
 
@@ -325,10 +357,45 @@ def narrow_dummy_fp8_weights(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 
 
+@pytest.fixture(scope="session", autouse=True)
+def release_dynamo_tracked_fakes():
+    """Clear ShapeEnv.tracked_fakes once Dynamo has built a frame's guards.
+
+    The tracked FakeTensors and their ShapeEnv form a cycle through C++ SymInts
+    that gc cannot collect. torch only clears the list for registered backends
+    (https://github.com/pytorch/pytorch/pull/193015, torch >= 2.15), not for
+    the callable backends the tests compile with.
+    """
+    from torch._dynamo import convert_frame
+
+    original = convert_frame.clear_compile_context_weakrefs
+
+    def clear_compile_context_weakrefs(tracer_output, compiler_fn):
+        original(tracer_output, compiler_fn)
+        output_graph = tracer_output and tracer_output.output_graph_for_cleanup
+        if output_graph is not None and not output_graph.export:
+            output_graph.tracked_fakes.clear()
+
+    convert_frame.clear_compile_context_weakrefs = clear_compile_context_weakrefs
+    yield
+    convert_frame.clear_compile_context_weakrefs = original
+
+
 @pytest.fixture(autouse=True)
 def dynamo_reset():
     yield
     torch._dynamo.reset()
+
+    # These caches are unbounded or keyed by pattern and ShapeEnv objects, so in
+    # a process that compiles once per test they grow until every full
+    # gc.collect() takes seconds.
+    from torch._inductor.pattern_matcher import PatternPrettyPrinter
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+    PatternPrettyPrinter.run.cache_clear()
+    for attr in vars(ShapeEnv).values():
+        if hasattr(attr, "cache_clear"):
+            attr.cache_clear()
 
 
 @pytest.fixture
@@ -397,7 +464,7 @@ class HfRunner:
         *,
         revision: str | None = None,
         model_kwargs: dict[str, Any] | None = None,
-        trust_remote_code: bool = True,
+        trust_remote_code: bool = False,
         is_sentence_transformer: bool = False,
         is_cross_encoder: bool = False,
         skip_tokenizer_init: bool = False,
@@ -435,7 +502,7 @@ class HfRunner:
         *,
         revision: str | None = None,
         model_kwargs: dict[str, Any] | None = None,
-        trust_remote_code: bool = True,
+        trust_remote_code: bool = False,
         is_sentence_transformer: bool = False,
         is_cross_encoder: bool = False,
         skip_tokenizer_init: bool = False,
@@ -982,7 +1049,6 @@ class VllmRunner:
     The default value of some arguments have been modified from
     {class}`~vllm.LLM` as follows:
 
-    - `trust_remote_code`: Set to `True` instead of `False` for convenience.
     - `seed`: Set to `0` instead of `None` for test reproducibility.
     - `max_model_len`: Set to `1024` instead of `None` to reduce memory usage.
     - `block_size`: To reduce memory usage, set default to `64` if on XPU
@@ -1001,7 +1067,7 @@ class VllmRunner:
         convert: ConvertOption = "auto",
         tokenizer_name: str | None = None,
         tokenizer_mode: str = "auto",
-        trust_remote_code: bool = True,
+        trust_remote_code: bool = False,
         seed: int = 0,
         max_model_len: int | None = 1024,
         dtype: str = "auto",
@@ -1157,9 +1223,10 @@ class VllmRunner:
         for req_output in req_outputs:
             prompt_str = req_output.prompt
             prompt_ids = req_output.prompt_token_ids
+            assert prompt_ids is not None
             req_sample_output_ids: list[list[int]] = []
             req_sample_output_strs: list[str] = []
-            req_logprobs = []
+            req_logprobs: list[dict[int, Logprob] | None] = []
             if req_output.prompt_logprobs:
                 req_logprobs.extend(req_output.prompt_logprobs)
             for sample in req_output.outputs:
@@ -1341,7 +1408,10 @@ class VllmRunner:
         returned_outputs = []
         for output in outputs:
             token_ids = [x.tokens for x in output.sequences]
-            texts = [x.text for x in output.sequences]
+            texts: list[str] = []
+            for x in output.sequences:
+                assert x.text is not None
+                texts.append(x.text)
             returned_outputs.append((token_ids, texts))
         return returned_outputs
 
@@ -1361,7 +1431,11 @@ class VllmRunner:
         inputs = self.get_inputs(prompts, images=images, videos=videos, audios=audios)
 
         req_outputs = self.llm.embed(inputs, *args, **kwargs)
-        return [req_output.outputs.embedding for req_output in req_outputs]
+        embeddings: list[list[float]] = []
+        for req_output in req_outputs:
+            assert isinstance(req_output.outputs, EmbeddingOutput)
+            embeddings.append(req_output.outputs.embedding)
+        return embeddings
 
     def token_embed(self, prompts: list[str]) -> list[list[float]]:
         req_outputs = self.llm.encode(prompts, pooling_task="token_embed")
@@ -1655,6 +1729,13 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if "optional" in item.keywords:
             item.add_marker(skip_optional)
+
+
+def pytest_report_header(config):
+    return (
+        f"CPUs: cpu_count {os.cpu_count()}, usable {available_cpu_count()}, "
+        f"cgroup quota {_cgroup_cpu_limit()}, torch threads {torch.get_num_threads()}"
+    )
 
 
 @pytest.fixture(scope="session")
@@ -1970,3 +2051,43 @@ def fake_vllm_ir(monkeypatch):
     yield
 
     del test_lib
+
+
+@pytest.fixture
+def gpu_model_runner_for_requests(dist_init, tmp_path):
+    """A real MRv2 runner with small request buffers, without loading weights."""
+    from transformers import OPTConfig
+
+    from vllm.config import ModelConfig, SchedulerConfig, VllmConfig
+    from vllm.v1.worker.gpu.block_table import BlockTables
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+    OPTConfig(
+        architectures=["OPTForCausalLM"],
+        hidden_size=32,
+        ffn_dim=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        vocab_size=32000,
+    ).save_pretrained(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(model=str(tmp_path), max_model_len=1024),
+        scheduler_config=SchedulerConfig(
+            is_encoder_decoder=False,
+            max_num_seqs=10,
+            max_num_batched_tokens=64,
+            max_model_len=1024,
+        ),
+    )
+    device = torch.device(current_platform.device_type)
+    runner = GPUModelRunner(config, device)
+    runner.model_state = DefaultModelState(config, nn.Module(), None, device)
+    runner.block_tables = BlockTables(
+        block_sizes=[16],
+        max_num_reqs=10,
+        max_num_batched_tokens=64,
+        max_num_blocks_per_group=[64],
+        device=device,
+    )
+    return runner
