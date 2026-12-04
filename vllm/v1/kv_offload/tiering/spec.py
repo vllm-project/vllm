@@ -610,7 +610,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 kv_bytes_per_chunk=self.kv_bytes_per_chunk,
                 cpu_page_size=self.cpu_page_size_per_worker,
                 barrier=_shared_region_barrier,
-                unlink_owner=False,
+                unlink_owner=self._worker_owns_region(),
                 num_segments=REGION_SEGMENTS,
                 populate_shard=(
                     (self.worker_rank, world_size) if self.replicated_layout else None
@@ -629,6 +629,13 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             if worker_mmap is not None:
                 worker_mmap.abort_startup_cleanup()
             raise
+
+    def _worker_owns_region(self) -> bool:
+        parallel = self.config.parallel
+        if parallel.per_rank_engine or self.secondary_tier_configs:
+            return False
+        # The first worker on each headless MP node unlinks after the barrier.
+        return parallel.rank > 0 and parallel.rank % parallel.local_world_size == 0
 
     def _validate_canonical_refs(self, kv_caches: CanonicalKVCaches) -> None:
         """Require a mapping on every ref and record layer portability.
