@@ -99,9 +99,9 @@ def override_envs_for_eplb(
     is_data_parallel = parallel_config.data_parallel_size > 1
     is_eplb_enabled = parallel_config.enable_eplb
     is_mega_moe = moe_backend == "deep_gemm_mega_moe"
-    is_nccl_based_eplb_communicator = parallel_config.eplb_config.communicator in (
-        "torch_nccl",
-        "pynccl",
+    # PCLB moves expert weights without the EPLB communicator.
+    is_nccl_based_eplb_communicator = parallel_config.eplb_config.mode != "pclb" and (
+        parallel_config.eplb_config.communicator in ("torch_nccl", "pynccl")
     )
 
     # Override NCCL_MAX_CTAS to avoid hangs when EPLB's NCCL weight exchange
