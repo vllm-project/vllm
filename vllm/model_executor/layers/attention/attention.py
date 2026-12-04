@@ -46,6 +46,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import get_attn_backend
 from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     SlidingWindowManager,
 )
@@ -414,6 +415,15 @@ class Attention(nn.Module, AttentionLayerBase):
                 or self.attn_backend.get_name() == "TRITON_MLA"
             )
         ):
+            if (
+                vllm_config.model_config is not None
+                and vllm_config.model_config.is_hybrid
+            ):
+                raise ValueError(
+                    "Prefix caching with batch invariance is not supported for "
+                    "FLASHINFER/TRITON_MLA in hybrid Mamba models; pass "
+                    "--no-enable-prefix-caching."
+                )
             logger.warning_once(
                 "Disabling prefix caching for FLASHINFER/TRITON_MLA "
                 "with batch invariance, as it is not yet supported.",
@@ -676,7 +686,13 @@ class Attention(nn.Module, AttentionLayerBase):
             # B/token MLA target: 1728 vs 1536 gives LCM 13824). Backends that
             # cannot run the primary block start from their smallest block and
             # ``unify`` scales it up by an integer ratio.
-            shared_page = vllm_config.cache_config.skip_page_size_padded
+            # ``skip_page_size_padded`` is sized from the target model alone;
+            # draft layers reconcile with target pages in ``unify`` instead.
+            shared_page = (
+                None
+                if self.is_draft_layer
+                else vllm_config.cache_config.skip_page_size_padded
+            )
             # The backend owns its packing
             kv_cache_spec = self.attn_backend.customize_spec(
                 AttentionSpec(
@@ -709,8 +725,24 @@ class Attention(nn.Module, AttentionLayerBase):
                 head_size_v=self.head_size_v,
                 dtype=self.kv_cache_torch_dtype,
                 kv_quant_mode=quant_mode,
-                page_size_padded=shared_page,
+                page_size_padded=(
+                    None if shared_page == sw_block_size * sw_per_token else shared_page
+                ),
             )
+            spec_config = vllm_config.speculative_config
+            if (
+                self.is_draft_layer
+                and spec_config is not None
+                and spec_config.speculator_config.projects_context_kv
+            ):
+                # The DFlash context-KV writer skips null block-table entries.
+                return DFlashSlidingWindowManager.layer_config(
+                    spec,
+                    sliding_window=self.sliding_window,
+                    num_speculative_tokens=vllm_config.num_speculative_tokens,
+                    max_in_flight_steps=vllm_config.max_concurrent_batches,
+                    num_lookahead_tokens=vllm_config.num_lookahead_tokens,
+                )
             return SlidingWindowManager.layer_config(
                 spec, sliding_window=self.sliding_window
             )
