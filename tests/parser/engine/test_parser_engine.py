@@ -2443,6 +2443,10 @@ def test_kimi_null_properties_keep_arguments(mock_request):
     [
         ('"null"', None),
         ('"NULL" ', None),
+        ('"nu\\u006cl"', None),
+        ('"\\u004eULL"', None),
+        ('"\\u006eope"', "nope"),
+        ('"\\nnull"', "\nnull"),
         ('"nul"', "nul"),
         ('"nullable"', "nullable"),
         ('"hello"', "hello"),
@@ -2500,3 +2504,46 @@ def test_kimi_values_the_schema_cannot_change_stream_incrementally(
     results = simulate_tool_streaming(_kimi_parser(tools), mock_request, partial)
 
     assert collect_tool_arguments(results) == '{"data":' + opening + '"long long text'
+
+
+@pytest.mark.parametrize("raw_value", ['"nu\\u0063l', '"nu\\u006c', '"nu\\u00'])
+def test_kimi_truncated_nullable_string_with_escape_keeps_text(raw_value, mock_request):
+    tools = [
+        ChatCompletionToolsParam(
+            type="function",
+            function={
+                "name": "run",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"note": {"type": ["string", "null"]}},
+                },
+            },
+        )
+    ]
+    raw_args = '{"note":' + raw_value
+    chunks = _kimi_chunks(raw_args, 1)
+
+    results = simulate_tool_streaming(_kimi_parser(tools), mock_request, chunks)
+
+    assert collect_tool_arguments(results) == raw_args
+
+
+def test_kimi_escaped_quote_after_null_streams_before_the_value_closes(mock_request):
+    tools = [
+        ChatCompletionToolsParam(
+            type="function",
+            function={
+                "name": "run",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"note": {"type": ["string", "null"]}},
+                },
+            },
+        )
+    ]
+    raw_args = '{"note":"null\\u0022 and more'
+    chunks = _kimi_chunks(raw_args, 1)[:-2]
+
+    results = simulate_tool_streaming(_kimi_parser(tools), mock_request, chunks)
+
+    assert collect_tool_arguments(results) == raw_args

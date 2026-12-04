@@ -53,6 +53,18 @@ _TOOL_ID_RE = re.compile(r"(?P<id>.+:\d+)")
 
 
 _NULL_STRING = '"null"'
+_UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+_PARTIAL_ESCAPE_RE = re.compile(r"\\(u[0-9a-fA-F]{0,3})?$")
+
+
+def _decode_unless_quote(match: re.Match[str]) -> str:
+    char = chr(int(match[1], 16))
+    return match[0] if char == '"' else char
+
+
+def _lowered_without_unicode_escapes(raw_value: str) -> str:
+    complete = _PARTIAL_ESCAPE_RE.sub("", raw_value)
+    return _UNICODE_ESCAPE_RE.sub(_decode_unless_quote, complete).lower()
 
 
 def _is_utf8_encodable(text: str) -> bool:
@@ -135,7 +147,7 @@ class _ArgTypeRewriter:
         self._held_schema = schema
 
     def _release_unless_null(self) -> str:
-        lowered = "".join(self._pending).lower()
+        lowered = _lowered_without_unicode_escapes("".join(self._pending))
         if not _NULL_STRING.startswith(lowered):
             self._is_nullable_string = False
             return self._take_pending()
