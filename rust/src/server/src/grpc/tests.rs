@@ -80,6 +80,8 @@ use crate::state::AppState;
 use crate::tls;
 use crate::tls_tests::{TestCerts, server_tls};
 
+mod remote_llm;
+
 // ========================================================================================
 // Helpers (mirrors the patterns in routes/tests.rs)
 // ========================================================================================
