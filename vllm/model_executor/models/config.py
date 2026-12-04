@@ -1007,6 +1007,36 @@ class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):
                 )
 
 
+ERGO_STRICT_THINKING = (
+    "vllm.models.ergo.strict_thinking:ErgoStrictThinkingLogitsProcessor"
+)
+
+
+class ErgoForCausalLMConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        # Ergo is served with strict thinking; it reads the Ergo tokenizer.
+        if model_config.skip_tokenizer_init or model_config.tokenizer_mode != "ergo":
+            return
+        processors = list(model_config.logits_processors or [])
+        if ERGO_STRICT_THINKING not in processors:
+            model_config.logits_processors = [*processors, ERGO_STRICT_THINKING]
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        # The per-expert output norm hooks into TRTLLM-Gen on SM100; on other
+        # CUDA GPUs the MXFP4 auto pick (Humming on SM90) has no hook, so use
+        # Marlin.
+        kernel_config = vllm_config.kernel_config
+        if (
+            vllm_config.model_config.quantization == "mxfp4"
+            and kernel_config.moe_backend == "auto"
+            and current_platform.is_cuda()
+            and not current_platform.is_device_capability_family(100)
+        ):
+            kernel_config.moe_backend = "marlin"
+
+
 class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
     """Route MXFP4-checkpointed Kimi-K3 MoE experts to the MXFP4 interface.
 
@@ -1901,6 +1931,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "DeepseekV32ForCausalLM": DeepseekV32ForCausalLM,
     "DiffusionGemmaForBlockDiffusion": DiffusionGemmaModelForBlockDiffusionConfig,  # noqa: E501
     "EmbeddingGemma2Model": EmbeddingGemma2ModelConfig,
+    "ErgoForCausalLM": ErgoForCausalLMConfig,
     "Ernie4_5_VLMoeForConditionalGeneration": Ernie4_5_VLMoeForConditionalGenerationConfig,  # noqa: E501
     "Gemma3TextModel": Gemma3TextModelConfig,
     "Gemma4ForCausalLM": Gemma4Config,
