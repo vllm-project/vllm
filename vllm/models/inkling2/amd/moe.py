@@ -30,12 +30,23 @@ from .ops.nvfp4 import nvfp4_quantize
 
 QuantFormat = Literal["nvfp4", "mxfp8"]
 
-# The experts run on bf16 activations (W4A16 / W8A16) by default: on GPUs
-# without NVFP4/MXFP8 MMA that is as fast, and closer to the bf16 reference
-# than quantizing the activations as the checkpoint's hf_quant_config.json
-# declares (what NVIDIA Blackwell runs), which VLLM_INKLING2_ROCM_ACT_QUANT=1
-# selects.
-_A16 = not envs.VLLM_INKLING2_ROCM_ACT_QUANT
+
+def _bf16_activations(quant_format: QuantFormat) -> bool:
+    """Whether experts of `quant_format` run on bf16 activations (W4A16 /
+    W8A16) rather than quantizing them as the checkpoint's
+    hf_quant_config.json declares (what NVIDIA Blackwell runs).
+
+    On GPUs without the format's MMA, bf16 is as fast and closer to the bf16
+    reference. gfx950's scaled MFMA takes MXFP8 (E8M0 scales per 32 values)
+    but not NVFP4 (E4M3 scales per 16), so only its MXFP8 experts quantize.
+    VLLM_INKLING2_ROCM_ACT_QUANT=1 quantizes every expert, =0 none.
+    """
+    override = envs.VLLM_INKLING2_ROCM_ACT_QUANT
+    if override is not None:
+        return not override
+    from vllm.platforms.rocm import on_gfx950
+
+    return quant_format == "nvfp4" or not on_gfx950()
 
 
 class Inkling2Gate(nn.Module):
@@ -64,7 +75,7 @@ class Inkling2Experts(nn.Module):
     def __init__(self, config, quant_format: QuantFormat = "mxfp8") -> None:
         super().__init__()
         self.nvfp4 = quant_format == "nvfp4"
-        self.a16 = _A16
+        self.a16 = _bf16_activations(quant_format)
         self.ep_rank = get_tensor_model_parallel_rank()
         self.ep_size = get_tensor_model_parallel_world_size()
         assert config.n_routed_experts % self.ep_size == 0

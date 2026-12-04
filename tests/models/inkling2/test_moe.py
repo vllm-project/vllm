@@ -729,8 +729,8 @@ def _random_moe_weights(fmt: str) -> dict[str, torch.Tensor]:
 def _build_moe(
     fmt: str, weights: dict[str, torch.Tensor], a16: bool = False
 ) -> "Inkling2MoE":
-    """The MoE layer; on ROCm with bf16 activations (`a16`, the default
-    there) or the quantized activations of the checkpoint."""
+    """The MoE layer; on ROCm with bf16 activations (`a16`) or the quantized
+    activations of the checkpoint."""
     with torch.device("cuda"):
         moe = moe_module.Inkling2MoE(MOE_CONFIG, fmt)
     if _is_rocm:
