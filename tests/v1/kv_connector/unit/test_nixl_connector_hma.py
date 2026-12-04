@@ -17,7 +17,6 @@ import torch
 from tests.v1.attention.utils import MockMambaBuilder
 from tests.v1.core.utils import uniform_spec
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
-from tests.v1.kv_connector.unit.utils import as_single_stage
 from vllm import LLM, SamplingParams
 from vllm.config import KVTransferConfig, set_current_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
@@ -43,6 +42,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from .utils import (
+    as_single_stage,
     create_request,
     create_vllm_config,
     expand_strided_descs,

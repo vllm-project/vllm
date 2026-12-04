@@ -1295,31 +1295,11 @@ def _auto_fit_max_model_len(
     )
 
 
-def _project_kv_cache_groups_to_worker(
-    global_kv_cache_groups: list[KVCacheGroup],
-    worker_spec: dict[str, KVCacheLayerConfig],
-) -> list[KVCacheGroup]:
-    """Projects global KV cache groups onto a single worker's assigned layers.
-
-    In pipeline parallelism, each worker only owns a subset of layers. This
-    function filters the global groups to include only layers present on the
-    given worker.
-
-    Args:
-        global_kv_cache_groups: The global KV cache groups for the whole model.
-        worker_spec: The KV cache spec of each layer on this worker.
-
-    Returns:
-        The projected KV cache groups containing only this worker's layers.
-
-    """
-    return [group.for_layers(worker_spec) for group in global_kv_cache_groups]
-
-
 def _combine_kv_cache_configs(
     builder: KVCacheConfigBuilder,
     vllm_config: VllmConfig,
     global_kv_cache_groups: list[KVCacheGroup],
+    layer_configs: list[dict[str, KVCacheLayerConfig]],
     kv_cache_configs: list[KVCacheConfig],
 ) -> KVCacheConfig:
     """The scheduler's configuration of the whole model: its groups, and each
@@ -1329,10 +1309,8 @@ def _combine_kv_cache_configs(
     counts = {(c.num_blocks, c.hisparse_host_num_blocks) for c in kv_cache_configs}
     assert len(counts) == 1, counts
     stages: dict[frozenset[str], KVCacheConfig] = {}
-    for config in kv_cache_configs:
-        layers = frozenset(
-            name for group in config.kv_cache_groups for name in group.layer_names
-        )
+    for worker_layers, config in zip(layer_configs, kv_cache_configs, strict=True):
+        layers = frozenset(worker_layers)
         # Workers receive these groups projected onto their stage (`for_workers`).
         assert config.kv_cache_groups == [
             group.for_layers(layers) for group in global_kv_cache_groups
@@ -1413,7 +1391,7 @@ def get_scheduler_kv_cache_config(
     # determine the maximum model length that fits in available GPU memory.
     # We use per-worker projected groups to account for PP sharding.
     projected_groups_per_worker = [
-        _project_kv_cache_groups_to_worker(global_kv_cache_groups, worker_spec)
+        [group.for_layers(worker_spec) for group in global_kv_cache_groups]
         for worker_spec in layer_configs
     ]
 
@@ -1500,7 +1478,7 @@ def get_scheduler_kv_cache_config(
         )
 
     scheduler_kv_cache_config = _combine_kv_cache_configs(
-        builder, vllm_config, global_kv_cache_groups, kv_cache_configs
+        builder, vllm_config, global_kv_cache_groups, layer_configs, kv_cache_configs
     )
     return scheduler_kv_cache_config, [c.kv_cache_tensors for c in kv_cache_configs]
 
@@ -1622,30 +1600,6 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
         return get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
 
 
-def shrink_kv_cache_config(
-    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig, num_blocks: int
-) -> None:
-    """Lower the scheduler's num_blocks in place after measured sizing. Raises
-    if max_model_len no longer fits.
-    """
-    builder = get_kv_cache_config_builder(vllm_config)
-    assert num_blocks <= kv_cache_config.num_blocks
-    for stage in kv_cache_config.pipeline_stages:
-        groups = kv_cache_config.stage_groups(stage)
-        if groups:
-            # The null block is held back by the BlockPool, as in the capacity
-            # check of `get_scheduler_kv_cache_config`.
-            _check_enough_kv_cache_memory(
-                builder,
-                vllm_config,
-                groups,
-                (num_blocks - 1)
-                * _pool_bytes_per_block_from_builder(builder, vllm_config, groups),
-                after_warmup=True,
-            )
-    kv_cache_config.num_blocks = num_blocks
-
-
 def finalize_extensible_kv_cache(
     vllm_config: VllmConfig,
     kv_cache_config: KVCacheConfig,
@@ -1654,7 +1608,8 @@ def finalize_extensible_kv_cache(
     """Settle the KV cache size from the memory workers measured after warmup.
 
     Every rank must agree on one block count, so the minimum becomes the
-    scheduler's num_blocks; the caller commits it on the workers.
+    scheduler's num_blocks; the caller commits it on the workers. Raises if
+    max_model_len no longer fits.
     """
     # No measurements: the elastic-EP scale-up path skips warmup. Elastic EP
     # leaves the extensible KV cache off, so this branch is not reached; it
@@ -1666,25 +1621,24 @@ def finalize_extensible_kv_cache(
     )
     num_blocks = min(block_counts, default=kv_cache_config.num_blocks)
     num_blocks = min(num_blocks, kv_cache_config.num_blocks)
+    builder = get_kv_cache_config_builder(vllm_config)
+    stages = kv_cache_config.pipeline_stages
+    groups_per_stage = [kv_cache_config.stage_groups(stage) for stage in stages]
+    # The null block is held back by the BlockPool, as in the capacity check of
+    # `get_scheduler_kv_cache_config`.
+    available_memory = [(num_blocks - 1) * stage.bytes_per_block for stage in stages]
     if vllm_config.model_config.original_max_model_len == -1:
         # The context length was fitted to the reserved capacity, before CUDA
         # graphs and warmup took their share; fit it again to the measured one.
-        builder = get_kv_cache_config_builder(vllm_config)
-        groups_per_stage = [
-            kv_cache_config.stage_groups(stage)
-            for stage in kv_cache_config.pipeline_stages
-        ]
-        available_memory = [
-            (num_blocks - 1)
-            * _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
-            if groups
-            else 0
-            for groups in groups_per_stage
-        ]
         _auto_fit_max_model_len(
             builder, vllm_config, groups_per_stage, available_memory, after_warmup=True
         )
-    shrink_kv_cache_config(vllm_config, kv_cache_config, num_blocks)
+    for groups, memory in zip(groups_per_stage, available_memory):
+        if groups:
+            _check_enough_kv_cache_memory(
+                builder, vllm_config, groups, memory, after_warmup=True
+            )
+    kv_cache_config.num_blocks = num_blocks
     vllm_config.cache_config.num_gpu_blocks = num_blocks
     if kv_cache_config.kv_cache_groups:
         update_kv_cache_capacity(vllm_config, kv_cache_config)

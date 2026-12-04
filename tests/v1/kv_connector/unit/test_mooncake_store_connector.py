@@ -15,7 +15,6 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     mamba_layer,
 )
 from tests.v1.kv_connector.unit.test_multi_connector import _lookahead_connector_config
-from tests.v1.kv_connector.unit.utils import as_single_stage
 from vllm import SamplingParams
 from vllm.config import KVEventsConfig, set_current_vllm_config
 from vllm.distributed.kv_events import BlockStored
@@ -63,7 +62,12 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
-from .utils import create_scheduler, create_vllm_config, set_mtp_config
+from .utils import (
+    as_single_stage,
+    create_scheduler,
+    create_vllm_config,
+    set_mtp_config,
+)
 
 
 def _make_vllm_config():

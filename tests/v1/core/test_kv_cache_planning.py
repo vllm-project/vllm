@@ -749,37 +749,25 @@ def test_get_kv_cache_configs_pp_sharding(asymmetric_memory):
     ]
 
 
-def test_project_kv_cache_groups_to_worker():
+def test_kv_cache_group_for_layers():
     layer_a = new_kv_cache_layer()
     layer_b = new_kv_cache_layer(num_kv_heads=4)
 
-    global_groups = [
-        new_kv_cache_group(["layer1", "layer2", "layer3"], layer_a),
-    ]
-    worker_spec = {"layer1": layer_a, "layer2": layer_a}
-    projected = kv_cache_planning._project_kv_cache_groups_to_worker(
-        global_groups, worker_spec
-    )
-    assert len(projected) == 1
-    assert projected[0].layer_names == ["layer1", "layer2"]
-    assert uniform_spec(projected[0]) is layer_a.spec
+    group = new_kv_cache_group(["layer1", "layer2", "layer3"], layer_a)
+    projected = group.for_layers({"layer1": layer_a, "layer2": layer_a})
+    assert projected.layer_names == ["layer1", "layer2"]
+    assert uniform_spec(projected) is layer_a.spec
 
-    projected = kv_cache_planning._project_kv_cache_groups_to_worker(
-        global_groups, {"layer4": layer_a}
-    )
-    assert len(projected) == 1
-    assert projected[0].layer_names == []
-    assert projected[0].manager_config == global_groups[0].manager_config
+    projected = group.for_layers({"layer4": layer_a})
+    assert projected.layer_names == []
+    assert projected.manager_config == group.manager_config
 
     mixed_group = KVCacheGroup.from_layers(
         {"layer1": layer_a, "layer2": layer_b, "layer3": layer_a}
     )
-    projected = kv_cache_planning._project_kv_cache_groups_to_worker(
-        [mixed_group], {"layer1": layer_a, "layer3": layer_a}
-    )
-    assert len(projected) == 1
-    assert projected[0].layer_names == ["layer1", "layer3"]
-    assert projected[0].kv_cache_specs == {
+    projected = mixed_group.for_layers({"layer1": layer_a, "layer3": layer_a})
+    assert projected.layer_names == ["layer1", "layer3"]
+    assert projected.kv_cache_specs == {
         "layer1": layer_a.spec,
         "layer3": layer_a.spec,
     }
@@ -857,9 +845,7 @@ def test_kv_cache_config_skips_uniform_group_owned_by_other_pp_stage():
         new_kv_cache_group(["layer1", "layer2"], spec_a),
         new_kv_cache_group(["layer3"], spec_b),
     ]
-    groups = kv_cache_planning._project_kv_cache_groups_to_worker(
-        global_groups, {"layer2": full_layer(spec_a)}
-    )
+    groups = [group.for_layers({"layer2"}) for group in global_groups]
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
         cache_config=SimpleNamespace(
@@ -2518,10 +2504,10 @@ def test_kv_cache_groups_tp_replicas(specs, tp_size, dcp_size, expected):
     assert kv_cache_groups_tp_replicas(groups, tp_size, dcp_size) == expected
 
 
-def test_shrink_kv_cache_config_keeps_tensors_and_checks_fit():
-    """Shrinking to the measured block count lowers `num_blocks`; the stages'
-    placements keep describing the reserved capacity. A count too small for
-    `max_model_len` is rejected."""
+def test_finalize_extensible_kv_cache_rejects_count_short_of_max_model_len():
+    """A measured block count too small for `max_model_len` is rejected."""
+    from vllm.v1.worker.worker_base import CompilationTimes
+
     spec = new_kv_cache_spec()
     vllm_config = VllmConfig(
         model_config=ModelConfig(max_model_len=spec.block_size * 4)
@@ -2533,17 +2519,15 @@ def test_shrink_kv_cache_config_keeps_tensors_and_checks_fit():
             vllm_config, groups, num_blocks=16
         )
     )
-    assert config.num_blocks == 16
-    stages = config.pipeline_stages
-
-    kv_cache_planning.shrink_kv_cache_config(vllm_config, config, 10)
-    assert config.num_blocks == 10
-    assert config.pipeline_stages == stages
 
     # 4 blocks are needed for max_model_len plus the null block.
     with pytest.raises(ValueError, match="max seq len"):
-        kv_cache_planning.shrink_kv_cache_config(vllm_config, config, 4)
-    kv_cache_planning.shrink_kv_cache_config(vllm_config, config, 5)
+        kv_cache_planning.finalize_extensible_kv_cache(
+            vllm_config, config, [CompilationTimes(0.0, 0.0, num_kv_blocks=4)]
+        )
+    kv_cache_planning.finalize_extensible_kv_cache(
+        vllm_config, config, [CompilationTimes(0.0, 0.0, num_kv_blocks=5)]
+    )
     assert config.num_blocks == 5
 
 

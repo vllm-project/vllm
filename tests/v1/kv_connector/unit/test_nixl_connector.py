@@ -29,7 +29,6 @@ from transformers import DeepseekV2Config
 from tests.v1.attention.utils import dense_kv_cache_views
 from tests.v1.core.utils import new_kv_cache_group, uniform_spec
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
-from tests.v1.kv_connector.unit.utils import as_single_stage
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm import LLM
 from vllm.config import (
@@ -97,6 +96,7 @@ from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
 from .utils import (
+    as_single_stage,
     create_model_runner_output,
     create_request,
     create_scheduler,
@@ -811,9 +811,7 @@ class TestNixlHandshake:
 
         # Test worker role in decode server.
         kv_cache_config = make_kv_cache_config(block_size=block_size, num_blocks=10)
-        connector = NixlConnector(
-            vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
-        )
+        connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
         connector.connector_worker = FakeNixlConnectorWorker(
             vllm_config,
             connector.engine_id,
@@ -966,9 +964,7 @@ class TestNixlHandshake:
         # with the minimal single-block registration below (num_descs == 1);
         # _fa_desc_replicated cross-checks the two.
         kv_cache_config = make_kv_cache_config(block_size=block_size, num_blocks=1)
-        connector = NixlConnector(
-            vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
-        )
+        connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
         connector.connector_worker = FakeNixlConnectorWorker(
             vllm_config,
             connector.engine_id,
@@ -5045,7 +5041,7 @@ def test_compatibility_hash_validation(
     )
     kv_cache_config = make_kv_cache_config(block_size=block_size, num_blocks=2)
     decode_connector = NixlConnector(
-        local_vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
+        local_vllm_config, KVConnectorRole.WORKER, kv_cache_config
     )
     decode_worker = decode_connector.connector_worker
     assert decode_worker is not None

@@ -32,7 +32,6 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     make_kv_cache_group_from_specs,
 )
-from tests.v1.kv_connector.unit.utils import as_single_stage
 from vllm.config import ParallelConfig, set_current_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
@@ -77,6 +76,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import RequestStatus
 
 from .utils import (
+    as_single_stage,
     create_model_runner_output,
     create_request,
     create_scheduler,
@@ -1058,10 +1058,7 @@ def _pp_stage_kv_cache_config(
     layers = frozenset(name for tensor in tensors for name in tensor.layers)
     stage = KVCacheStage(
         bytes_per_block=sum(
-            spec.page_size_bytes
-            for group in groups
-            for name, spec in group.kv_cache_specs.items()
-            if name in layers
+            group.for_layers(layers).page_size_bytes for group in groups
         ),
         layers=layers,
     )
@@ -2825,9 +2822,7 @@ def _real_model_worker(engine_id, vllm_config, kv_cache_config, caches):
         ),
         set_current_vllm_config(vllm_config),
     ):
-        worker = NixlConnectorWorker(
-            vllm_config, engine_id, as_single_stage(kv_cache_config)
-        )
+        worker = NixlConnectorWorker(vllm_config, engine_id, kv_cache_config)
         worker.use_mla = use_mla
         worker.register_kv_caches(caches)
     return worker

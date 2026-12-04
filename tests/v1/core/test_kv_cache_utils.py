@@ -22,6 +22,7 @@ from tests.v1.core.utils import (
     new_mamba_layer,
     new_mla_spec,
     sliding_window_layer,
+    uniform_spec,
 )
 from vllm.config import (
     CacheConfig,
@@ -282,7 +283,7 @@ def test_hisparse_packs_hot_layers_up_to_largest_device_page(
     hot_groups = [g for g in groups if issubclass(g.manager_cls, HiSparseHotManager)]
     assert len(hot_groups) == 1
     assert len(hot_groups[0].layer_names) == 2
-    (hot_spec,) = set(hot_groups[0].kv_cache_specs.values())
+    hot_spec = uniform_spec(hot_groups[0])
     assert hot_spec.get_block_stride_alignment() == hot_alignment
     (indexer_group,) = (
         g for g in groups if g.role == KVCacheGroupRole.HISPARSE_INDEXER
@@ -2397,6 +2398,7 @@ def test_mamba_group_requires_block_zeroing():
         get_kv_cache_config_builder(vllm_config),
         vllm_config,
         stage.kv_cache_groups,
+        [{"mamba": mamba_layer(mamba)}],
         [stage],
     )
 

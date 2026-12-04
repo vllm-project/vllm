@@ -488,9 +488,8 @@ def test_offloading_skips_scratch_group():
     ]
     config = _make_vllm_config()
 
-    offloading_config = build_offloading_config(
-        config, as_single_stage(kv_cache_config)
-    )
+    kv_cache_config = as_single_stage(kv_cache_config)
+    offloading_config = build_offloading_config(config, kv_cache_config)
     scheduler_config = SchedulerOffloadConfig.from_spec(
         MockOffloadingSpec(offloading_config), config, kv_cache_config
     )
@@ -519,9 +518,8 @@ def test_hisparse_offloads_only_indexer_group():
     )
     config = _make_vllm_config()
 
-    offloading_config = build_offloading_config(
-        config, as_single_stage(kv_cache_config)
-    )
+    kv_cache_config = as_single_stage(kv_cache_config)
+    offloading_config = build_offloading_config(config, kv_cache_config)
     scheduler_config = SchedulerOffloadConfig.from_spec(
         MockOffloadingSpec(offloading_config), config, kv_cache_config
     )
