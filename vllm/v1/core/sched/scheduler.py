@@ -2605,7 +2605,7 @@ class Scheduler(SchedulerInterface):
             ):
                 logger.error(
                     "Unexpected: grammar rejected tokens %s for request %s. "
-                    "Terminating request.",
+                    "Terminating request. NaN logits are one possible cause.",
                     new_token_ids,
                     req_id,
                 )
