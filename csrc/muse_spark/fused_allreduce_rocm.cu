@@ -26,6 +26,7 @@ namespace {
 using vllm::muse_far::BoundaryArgs;
 using vllm::muse_far::Comm;
 using vllm::muse_far::FinalizeArgs;
+using vllm::muse_far::L2Prefetch;
 using vllm::muse_far::MAX_NR;
 using vllm::muse_far::Mode;
 
@@ -73,6 +74,45 @@ void check_vector(const torch::Tensor& t, at::ScalarType dtype, int64_t n,
               " elements");
 }
 
+// `prefetch`: (tile_rows, splits, n_tiles, workgroups, xcd_major, blocks,
+// delay) of the GEMM that reads `weight` next (see L2Prefetch); no weight: no
+// prefetch.
+L2Prefetch make_prefetch(const std::optional<torch::Tensor>& weight,
+                         const std::vector<int64_t>& prefetch,
+                         const torch::Device& device) {
+  L2Prefetch p{};
+  if (!weight.has_value()) return p;
+  const torch::Tensor& w = *weight;
+  TORCH_CHECK(w.dim() == 2 && w.is_contiguous() && w.device() == device,
+              "the prefetch weight must be a contiguous 2-D tensor on ",
+              device);
+  TORCH_CHECK(prefetch.size() == 7, "prefetch takes 7 parameters");
+  const int64_t row_bytes = w.size(1) * w.element_size();
+  const int64_t tile_rows = prefetch[0], splits = prefetch[1],
+                n_tiles = prefetch[2], workgroups = prefetch[3],
+                xcd_major = prefetch[4], blocks = prefetch[5],
+                delay = prefetch[6];
+  TORCH_CHECK(tile_rows > 0 && splits > 0 && n_tiles > 0 && workgroups > 0 &&
+                  blocks > 0 && blocks % 8 == 0 && delay >= 0,
+              "invalid prefetch parameters");
+  const int64_t split_bytes = (row_bytes + splits - 1) / splits;
+  TORCH_CHECK(row_bytes % 16 == 0 && split_bytes % 16 == 0 &&
+                  row_bytes < (int64_t{1} << 31),
+              "prefetch rows must split into 16-byte chunks");
+  p.w = reinterpret_cast<const uint8_t*>(w.data_ptr());
+  p.row_bytes = static_cast<uint32_t>(row_bytes);
+  p.rows = static_cast<int32_t>(w.size(0));
+  p.tile_rows = static_cast<int32_t>(tile_rows);
+  p.split_bytes = static_cast<uint32_t>(split_bytes);
+  p.splits = static_cast<int32_t>(splits);
+  p.n_tiles = static_cast<int32_t>(n_tiles);
+  p.workgroups = static_cast<int32_t>(workgroups);
+  p.xcd_major = xcd_major != 0;
+  p.blocks = static_cast<int32_t>(blocks);
+  p.delay = static_cast<int32_t>(delay);
+  return p;
+}
+
 template <class T>
 T* data_or_null(const std::optional<torch::Tensor>& t) {
   return t.has_value() ? reinterpret_cast<T*>(t->data_ptr()) : nullptr;
@@ -94,7 +134,9 @@ void muse_fused_allreduce_finalize(
     const std::optional<torch::Tensor>& q,
     const std::optional<torch::Tensor>& q_scale, double eps, double gain,
     const std::vector<int64_t>& inboxes, torch::Tensor& state, int64_t rank,
-    int64_t max_rows, int64_t mode, bool read_all) {
+    int64_t max_rows, int64_t mode, bool read_all,
+    const std::optional<torch::Tensor>& prefetch_weight,
+    const std::vector<int64_t>& prefetch) {
   constexpr int64_t H = 4096, K = 8;
   const int64_t m = topk_ids.size(0);
   TORCH_CHECK(routes.scalar_type() == at::kBFloat16 && routes.is_contiguous() &&
@@ -129,6 +171,7 @@ void muse_fused_allreduce_finalize(
   a.gain = static_cast<float>(gain);
   a.comm = make_comm(inboxes, state, routes.device(), rank, max_rows, m, mode,
                      H, /*fp8_hop=*/mode != Mode::MULTI_BLOCK);
+  a.pf = make_prefetch(prefetch_weight, prefetch, routes.device());
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   if (inboxes.size() == 4)
     vllm::muse_far::launch_finalize<4>(a, read_all, stream);
@@ -145,7 +188,9 @@ void muse_fused_allreduce_boundary(
     torch::Tensor& q, torch::Tensor& q_scale, double post_eps, double pre_eps,
     double post_gain, double pre_gain, bool post_input_scale,
     bool pre_input_scale, const std::vector<int64_t>& inboxes,
-    torch::Tensor& state, int64_t rank, int64_t max_rows, int64_t mode) {
+    torch::Tensor& state, int64_t rank, int64_t max_rows, int64_t mode,
+    const std::optional<torch::Tensor>& prefetch_weight,
+    const std::vector<int64_t>& prefetch) {
   constexpr int64_t H = 8192;
   const int64_t m = partial.size(0);
   TORCH_CHECK(mode != vllm::muse_far::Mode::TWO_HOP_CHUNKED,
@@ -180,6 +225,7 @@ void muse_fused_allreduce_boundary(
   a.pre_input_scale = pre_input_scale;
   a.comm = make_comm(inboxes, state, partial.device(), rank, max_rows, m, mode,
                      H, /*fp8_hop=*/false);
+  a.pf = make_prefetch(prefetch_weight, prefetch, partial.device());
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   if (inboxes.size() == 4)
     vllm::muse_far::launch_boundary<4>(a, stream);

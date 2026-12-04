@@ -291,9 +291,11 @@ def _allreduce_norm_residual_norm_fp8(
     pre_norm: MuseSparkRMSNorm,
     *,
     out_dtype: torch.dtype,
+    next_linear: torch.nn.Module | None = None,
 ):
     """`_norm_residual_norm_fp8` of `x` whose branch is this rank's unreduced
-    partial, all-reduced in the same kernel."""
+    partial, all-reduced in the same kernel, which also prefetches the weight of
+    `next_linear` (the GEMM that takes the FP8 output) where it can."""
     post_norm, connection = x.post_norm, x.connection
     return fused.boundary(
         x.branch,
@@ -309,6 +311,7 @@ def _allreduce_norm_residual_norm_fp8(
         post_input_scale=post_norm.applies_weight_before_norm and post_norm.has_weight,
         pre_input_scale=pre_norm.applies_weight_before_norm and pre_norm.has_weight,
         out_dtype=out_dtype,
+        prefetch=fp8_dense.triton_gemm_weight(next_linear),
     )
 
 
@@ -1477,7 +1480,11 @@ class MuseSparkDecoderLayer(nn.Module):
             )
             if fused is not None:
                 out = _allreduce_norm_residual_norm_fp8(
-                    fused, boundary, self.pre_ffn_norm, out_dtype=self.default_dtype
+                    fused,
+                    boundary,
+                    self.pre_ffn_norm,
+                    out_dtype=self.default_dtype,
+                    next_linear=getattr(self.feed_forward, "pooler", None),
                 )
             else:
                 out = _norm_residual_norm_fp8(
