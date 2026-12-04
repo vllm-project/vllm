@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use vllm_tokenizer::{DecodedText, DynTokenizer};
+use vllm_tokenizer::{DecodedText, DynTokenizer, Tokenizer};
 use winnow::ascii::multispace0 as ws0;
 use winnow::combinator::{alt, delimited, eof, repeat, seq, terminated};
 use winnow::prelude::*;
-use winnow::stream::Partial;
 use winnow::token::{literal, take_until};
+use xgrammar_structural_tag::Model;
+use xgrammar_structural_tag::format::Format;
 
 use super::parameters::ToolSchemas;
-use super::utils::{MarkerScanState, parse_buffered_event, safe_text_len_mul, take_until_marker};
+use super::utils::{
+    Attributed, AttributedExt as _, Marker, MarkerScanState, MarkerToken,
+    parse_buffered_event_attributed, safe_text_len_mul, take_until_marker,
+};
 use super::{JsonStyle, Result, ToolCallDelta, ToolParser, ToolParserError, ToolParserOutput};
+use crate::output_grammar::{self, OutputGrammarContext};
 use crate::tool::{StructuralTagBuilder, Tool};
 
 const TOOL_CALL_START: &str = "<tool_call>";
@@ -26,30 +31,72 @@ const PARAMETER_END: &str = "</parameter>";
 /// the inner `<function=...>` / `<parameter=...>` tags are byte-identical.
 /// Seed-OSS, for example, wraps the same body in
 /// `<seed:tool_call>` / `</seed:tool_call>`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub(crate) struct QwenCoderConfig {
     /// Human-readable parser name used in error messages.
     pub(crate) parser_name: &'static str,
     /// Marker that opens a tool-call block.
     pub(crate) tool_call_start: &'static str,
-    pub(crate) first_tool_call_start: &'static str,
-    pub(crate) next_tool_call_start: &'static str,
+    /// Template framing before the first call's start marker, consumed with it.
+    pub(crate) first_tool_call_framing: &'static str,
+    /// Template framing before each later call's start marker, consumed with it.
+    pub(crate) next_tool_call_framing: &'static str,
     /// Marker that closes a tool-call block.
     pub(crate) tool_call_end: &'static str,
     /// Consume one template-inserted newline at each parameter value boundary.
     pub(crate) trim_parameter_newlines: bool,
+    /// Builder of the model's tool-call grammar. Its declared marker tokens
+    /// include both tool-call wrappers, so the grammar can force the wrapper
+    /// tokens the parser matches.
+    pub(crate) structural_tag_builder: Option<&'static (dyn StructuralTagBuilder + Sync)>,
 }
 
 const QWEN_CODER_CONFIG: QwenCoderConfig = QwenCoderConfig {
     parser_name: "Qwen Coder",
     tool_call_start: TOOL_CALL_START,
-    first_tool_call_start: "\n\n<tool_call>",
-    next_tool_call_start: "\n<tool_call>",
+    first_tool_call_framing: "\n\n",
+    next_tool_call_framing: "\n",
     tool_call_end: TOOL_CALL_END,
     trim_parameter_newlines: true,
+    structural_tag_builder: Some(&Model::Qwen3Coder),
 };
 
-type QwenCoderInput<'i> = Partial<&'i str>;
+type QwenCoderInput<'i> = Attributed<'i, QwenCoderMarkers>;
+
+/// Tool-call wrapper markers resolved against the tokenizer.
+///
+/// A wrapper the tokenizer has as a token is guarded on it; a tokenizer without
+/// the token leaves that wrapper matched by spelling. The inner `<function=` /
+/// `<parameter=` tags are plain text in the vocabulary and always match by
+/// spelling.
+#[derive(Debug)]
+struct QwenCoderMarkers {
+    start: Marker,
+    /// `start` with the framing of the first call.
+    first_start: Marker,
+    /// `start` with the framing of each later call.
+    next_start: Marker,
+    end: Marker,
+}
+
+impl QwenCoderMarkers {
+    /// Resolve the wrapper markers of `config` against `tokenizer`.
+    fn new(config: &QwenCoderConfig, tokenizer: &dyn Tokenizer) -> Self {
+        let marker = |framing: &str, spelling: &str| match tokenizer.token_to_id(spelling) {
+            Some(id) => Marker::text(framing).then_token(&MarkerToken {
+                text: spelling.to_string(),
+                id,
+            }),
+            None => Marker::text(format!("{framing}{spelling}")),
+        };
+        Self {
+            start: marker("", config.tool_call_start),
+            first_start: marker(config.first_tool_call_framing, config.tool_call_start),
+            next_start: marker(config.next_tool_call_framing, config.tool_call_start),
+            end: marker("", config.tool_call_end),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum QwenCoderMode {
@@ -85,29 +132,55 @@ enum QwenCoderEvent {
 ///
 /// Note: parallel calls are represented as repeated
 /// `<tool_call>...</tool_call>` blocks, not as multiple calls inside one tag.
+///
+/// A tool-call wrapper counts only where its dedicated token produced it, so the
+/// format spelled with ordinary tokens (the model quoting it) stays text.
 pub struct Qwen3CoderToolParser {
-    buffer: String,
+    buffer: DecodedText,
     mode: QwenCoderMode,
     emitted_tool_count: usize,
     tool_parameters: ToolSchemas,
     config: QwenCoderConfig,
+    markers: QwenCoderMarkers,
+    /// The tokenizer marks a tool-call wrapper special, so decoding must keep
+    /// special tokens or the wrapper never reaches the parser.
+    preserve_special_tokens: bool,
+    /// The tokenizer has every marker the grammar builder declares as a token,
+    /// so the grammar forces those tokens rather than any spelling of them.
+    token_marker_grammar: bool,
 }
 
 impl Qwen3CoderToolParser {
     /// Create a Qwen Coder tool parser.
-    fn new(tools: &[Tool]) -> Self {
-        Self::with_config(tools, QWEN_CODER_CONFIG)
+    fn new(tools: &[Tool], tokenizer: &dyn Tokenizer) -> Self {
+        Self::with_config(tools, QWEN_CODER_CONFIG, tokenizer)
     }
 
     /// Create a parser for a model that reuses the Qwen Coder grammar with a
     /// different tool-call wrapper (e.g. Seed-OSS).
-    pub(crate) fn with_config(tools: &[Tool], config: QwenCoderConfig) -> Self {
+    pub(crate) fn with_config(
+        tools: &[Tool],
+        config: QwenCoderConfig,
+        tokenizer: &dyn Tokenizer,
+    ) -> Self {
+        let token_marker_grammar = config
+            .structural_tag_builder
+            .and_then(|builder| builder.marker_tokens())
+            .is_some_and(|markers| {
+                markers.iter().all(|marker| tokenizer.token_to_id(marker).is_some())
+            });
         Self {
-            buffer: String::new(),
+            buffer: DecodedText::default(),
             mode: QwenCoderMode::Text,
             emitted_tool_count: 0,
             tool_parameters: ToolSchemas::from_tools(tools),
+            markers: QwenCoderMarkers::new(&config, tokenizer),
+            preserve_special_tokens: [config.tool_call_start, config.tool_call_end]
+                .into_iter()
+                .filter_map(|marker| tokenizer.token_to_id(marker))
+                .any(|id| tokenizer.is_special_id(id)),
             config,
+            token_marker_grammar,
         }
     }
 
@@ -115,7 +188,7 @@ impl Qwen3CoderToolParser {
     fn apply_event(&mut self, event: QwenCoderEvent, output: &mut ToolParserOutput) -> Result<()> {
         match event {
             QwenCoderEvent::Text { len: consumed_len } => {
-                output.push_text(&self.buffer[..consumed_len]);
+                output.push_text(&self.buffer.text[..consumed_len]);
             }
             QwenCoderEvent::ToolCallStart => {
                 self.mode = QwenCoderMode::ToolCall {
@@ -144,31 +217,55 @@ impl Qwen3CoderToolParser {
     fn reset(&mut self) -> String {
         self.mode = QwenCoderMode::Text;
         self.emitted_tool_count = 0;
-        std::mem::take(&mut self.buffer)
+        std::mem::take(&mut self.buffer).text
     }
 }
 
 impl ToolParser for Qwen3CoderToolParser {
-    fn create(tools: &[Tool], _tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>>
+    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>>
     where
         Self: Sized + 'static,
     {
-        Ok(Box::new(Self::new(tools)))
+        Ok(Box::new(Self::new(tools, tokenizer.as_ref())))
+    }
+
+    fn preserve_special_tokens(&self) -> bool {
+        self.preserve_special_tokens
     }
 
     fn structural_tag_builder(&self) -> Option<&dyn StructuralTagBuilder> {
-        Some(xgrammar_structural_tag::Model::Qwen3Coder.builder())
+        self.config
+            .structural_tag_builder
+            .map(|builder| builder as &dyn StructuralTagBuilder)
+    }
+
+    fn build_call_format(
+        &self,
+        ctx: &OutputGrammarContext<'_>,
+    ) -> output_grammar::Result<Option<Format>> {
+        output_grammar::visible_format_from_builder(
+            self.structural_tag_builder(),
+            ctx,
+            self.token_marker_grammar,
+        )
     }
 
     fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
-        self.buffer.push_str(&chunk.text);
+        self.buffer.append(chunk);
         let config = self.config;
 
-        while let Some((event, consumed_len)) = parse_buffered_event(&self.buffer, |input| {
-            parse_next_qwen_coder_event(input, &mut self.mode, config, self.emitted_tool_count > 0)
-        })? {
+        while let Some((event, consumed_len)) =
+            parse_buffered_event_attributed(&self.buffer, &self.markers, |input| {
+                parse_next_qwen_coder_event(
+                    input,
+                    &mut self.mode,
+                    config,
+                    self.emitted_tool_count > 0,
+                )
+            })?
+        {
             self.apply_event(event, output)?;
-            self.buffer.drain(..consumed_len);
+            let _ = self.buffer.drain_prefix(consumed_len);
         }
 
         Ok(())
@@ -176,15 +273,15 @@ impl ToolParser for Qwen3CoderToolParser {
 
     fn finish(&mut self) -> Result<ToolParserOutput> {
         let mut output = ToolParserOutput::default();
-        if !self.buffer.is_empty() {
+        if !self.buffer.text.is_empty() {
             if matches!(self.mode, QwenCoderMode::ToolCall { .. })
-                || self.buffer.starts_with(self.config.tool_call_start)
+                || self.buffer.text.starts_with(self.config.tool_call_start)
             {
                 return Err(ToolParserError::IncompleteToolCall {
                     parser: self.config.parser_name,
                 });
             }
-            output.push_text(&self.buffer);
+            output.push_text(&self.buffer.text);
         }
         let _ = self.reset();
         Ok(output)
@@ -203,7 +300,7 @@ fn parse_next_qwen_coder_event(
     after_tool_call: bool,
 ) -> ModalResult<QwenCoderEvent> {
     match mode {
-        QwenCoderMode::Text => parse_text_event(input, config, after_tool_call),
+        QwenCoderMode::Text => parse_text_event(input, after_tool_call),
         QwenCoderMode::ToolCall { end_marker_scan } => {
             tool_call_event(input, end_marker_scan, config)
         }
@@ -213,19 +310,18 @@ fn parse_next_qwen_coder_event(
 /// Parse a text-mode Qwen Coder event.
 fn parse_text_event(
     input: &mut QwenCoderInput<'_>,
-    config: QwenCoderConfig,
     after_tool_call: bool,
 ) -> ModalResult<QwenCoderEvent> {
+    let markers = input.markers();
     let framed_start = if after_tool_call {
-        config.next_tool_call_start
+        &markers.next_start
     } else {
-        config.first_tool_call_start
+        &markers.first_start
     };
     alt((
-        alt((literal(framed_start), literal(config.tool_call_start)))
-            .value(QwenCoderEvent::ToolCallStart),
+        alt((framed_start, &markers.start)).value(QwenCoderEvent::ToolCallStart),
         |input: &mut QwenCoderInput<'_>| {
-            safe_text_len_mul(input, &[framed_start, config.tool_call_start])
+            safe_text_len_mul(input, &[framed_start, &markers.start])
                 .map(|len| QwenCoderEvent::Text { len })
         },
     ))
@@ -238,10 +334,11 @@ fn tool_call_event(
     end_marker_scan: &mut MarkerScanState,
     config: QwenCoderConfig,
 ) -> ModalResult<QwenCoderEvent> {
+    let markers = input.markers();
     let (body,) = seq!(
         _: ws0,
-        take_until_marker(config.tool_call_end, end_marker_scan),
-        _: literal(config.tool_call_end),
+        take_until_marker(&markers.end, end_marker_scan),
+        _: &markers.end,
     )
     .parse_next(input)?;
 
@@ -308,10 +405,87 @@ mod tests {
     use serde_json::{Value, json};
     use thiserror_ext::AsReport;
 
-    use super::{Qwen3CoderToolParser, Tool, ToolParser};
-    use crate::tool::test_utils::{collect_stream, split_by_chars, test_tools};
-    use crate::tool::tests::assert_tool_framing_preserves_body_whitespace;
-    use crate::tool::{ToolParserOutput, ToolParserTestExt as _};
+    use vllm_tokenizer::Tokenizer as _;
+    use vllm_tokenizer::test_utils::{TestTokenizer, decode_chunks};
+
+    use super::{Qwen3CoderToolParser, TOOL_CALL_END, TOOL_CALL_START, Tool, ToolParser};
+    use crate::tool::test_utils::{
+        collect_attributed_stream, decode_ids, split_by_chars, test_tools,
+    };
+    use crate::tool::tests::assert_tool_framing_preserves_body_whitespace_with;
+    use crate::tool::{Result, ToolParserOutput};
+
+    #[test]
+    fn preserves_special_tokens_only_for_special_wrappers() {
+        let create = |tokenizer: TestTokenizer| {
+            Qwen3CoderToolParser::create(&test_tools(), std::sync::Arc::new(tokenizer)).unwrap()
+        };
+        let special = TestTokenizer::new()
+            .with_special_token(TOOL_CALL_START, 300)
+            .with_special_token(TOOL_CALL_END, 301);
+        assert!(create(special).preserve_special_tokens());
+        assert!(!create(tokenizer()).preserve_special_tokens());
+        assert!(!create(TestTokenizer::new()).preserve_special_tokens());
+    }
+
+    /// The Qwen3 tokenizers have the tool-call wrappers as added tokens.
+    fn tokenizer() -> TestTokenizer {
+        TestTokenizer::new()
+            .with_regular_token(TOOL_CALL_START, 256)
+            .with_regular_token(TOOL_CALL_END, 257)
+    }
+
+    /// Encode with the added tokens, so tool-call wrappers are structural.
+    fn dedicated(text: &str) -> Vec<u32> {
+        tokenizer().encode(text, false).unwrap()
+    }
+
+    /// Encode as ordinary bytes only, so wrapper spellings are text.
+    fn ordinary(text: &str) -> Vec<u32> {
+        tokenizer().encode_ordinary(text).unwrap()
+    }
+
+    /// Run token IDs through the real incremental decoder.
+    fn decode(ids: &[u32]) -> vllm_tokenizer::DecodedText {
+        decode_ids(&tokenizer(), ids)
+    }
+
+    /// Stream the structural encoding of the concatenated `chunks`, split at
+    /// the chunk boundaries, and coalesce the tool-call deltas.
+    fn collect_stream<T: ToolParser + ?Sized>(parser: &mut T, chunks: &[&str]) -> ToolParserOutput {
+        collect_attributed_stream(parser, &tokenizer(), chunks)
+    }
+
+    /// Stream `ids` decoded at once and coalesce the tool-call deltas.
+    fn collect_ids(ids: &[u32]) -> ToolParserOutput {
+        let mut parser = parser();
+        let mut output = ToolParserOutput::default();
+        parser.parse_into(decode(ids), &mut output).unwrap();
+        output.append(parser.finish().unwrap());
+        output.coalesce()
+    }
+
+    fn parser() -> Qwen3CoderToolParser {
+        Qwen3CoderToolParser::new(&test_tools(), &tokenizer())
+    }
+
+    /// `ToolParserTestExt` over structurally encoded input.
+    #[easy_ext::ext(QwenCoderParserTestExt)]
+    impl<T: ToolParser + ?Sized> T {
+        /// Feed one structurally encoded text delta.
+        fn parse_chunk(&mut self, chunk: &str) -> Result<ToolParserOutput> {
+            let mut output = ToolParserOutput::default();
+            self.parse_into(decode(&dedicated(chunk)), &mut output)?;
+            Ok(output)
+        }
+
+        /// Parse complete structurally encoded output.
+        fn parse_complete(&mut self, text: &str) -> Result<ToolParserOutput> {
+            let mut output = self.parse_chunk(text)?;
+            output.append(self.finish()?);
+            Ok(output.coalesce())
+        }
+    }
 
     fn build_tool_call(function_name: &str, params: &[(&str, &str)]) -> String {
         let params = params
@@ -324,14 +498,63 @@ mod tests {
 
     #[test]
     fn qwen_coder_exposes_structural_tag_builder() {
-        let parser = Qwen3CoderToolParser::new(&test_tools());
+        let parser = parser();
 
         assert!(parser.structural_tag_builder().is_some());
     }
 
     #[test]
+    fn family_grammars_force_the_tool_call_tokens_the_tokenizer_has() {
+        use std::sync::Arc;
+
+        use xgrammar_structural_tag::ToolChoice;
+
+        use crate::output_grammar::{OutputGrammarContext, ToolStrictLevel};
+        use crate::tool::{MiMoToolParser, Step5ToolParser};
+
+        type Create = fn(&[Tool], vllm_tokenizer::DynTokenizer) -> Result<Box<dyn ToolParser>>;
+        let tools = test_tools();
+        let ctx = OutputGrammarContext {
+            tools: &tools[..1],
+            tool_choice: &ToolChoice::required(),
+            tool_strict_level: ToolStrictLevel::Auto,
+            parallel_tool_calls: false,
+            answer: None,
+        };
+        let with_think = tokenizer()
+            .with_regular_token("<think>", 258)
+            .with_regular_token("</think>", 259);
+
+        for (name, create) in [
+            ("qwen3_coder", Qwen3CoderToolParser::create as Create),
+            ("mimo", MiMoToolParser::create),
+            ("step5", Step5ToolParser::create),
+        ] {
+            let grammar = |tokenizer: TestTokenizer| {
+                let parser = create(&tools, Arc::new(tokenizer)).unwrap();
+                serde_json::to_value(parser.build_call_format(&ctx).unwrap().unwrap()).unwrap()
+            };
+            let tag = &grammar(with_think.clone())["tags"][0];
+            assert_eq!(
+                tag["begin"],
+                json!({"type": "token", "token": "<tool_call>"}),
+                "{name}"
+            );
+            assert_eq!(
+                tag["end"],
+                json!({"type": "token", "token": "</tool_call>"}),
+                "{name}"
+            );
+            // A token format naming a missing token does not compile, so a
+            // tokenizer without `<think>` / `</think>` keeps the string grammar.
+            let strings = grammar(tokenizer()).to_string();
+            assert!(!strings.contains(r#""type":"token""#), "{name}");
+        }
+    }
+
+    #[test]
     fn qwen_coder_parse_complete_without_tool_call_keeps_text() {
-        let mut parser = Qwen3CoderToolParser::new(&test_tools());
+        let mut parser = parser();
         let output = parser.parse_complete("Hello, world!").unwrap();
 
         assert_eq!(output.normal_text(), "Hello, world!");
@@ -340,7 +563,7 @@ mod tests {
 
     #[test]
     fn qwen_coder_parse_complete_extracts_single_tool_call() {
-        let mut parser = Qwen3CoderToolParser::new(&test_tools());
+        let mut parser = parser();
         let output = parser
             .parse_complete(&build_tool_call(
                 "get_weather",
@@ -362,7 +585,7 @@ mod tests {
 
     #[test]
     fn qwen_coder_parse_complete_preserves_prefix_text() {
-        let mut parser = Qwen3CoderToolParser::new(&test_tools());
+        let mut parser = parser();
         let output = format!(
             "Thinking... {}",
             build_tool_call("get_weather", &[("location", "NYC")])
@@ -375,7 +598,7 @@ mod tests {
 
     #[test]
     fn qwen_coder_parse_complete_converts_schema_types() {
-        let mut parser = Qwen3CoderToolParser::new(&test_tools());
+        let mut parser = parser();
         let output = parser
             .parse_complete(&build_tool_call(
                 "convert",
@@ -404,7 +627,7 @@ mod tests {
 
     #[test]
     fn qwen_coder_parse_complete_extracts_empty_arguments() {
-        let mut parser = Qwen3CoderToolParser::new(&test_tools());
+        let mut parser = parser();
         let output = parser.parse_complete(&build_tool_call("get_weather", &[])).unwrap();
 
         assert_eq!(output.calls().len(), 1);
@@ -417,7 +640,7 @@ mod tests {
 
     #[test]
     fn qwen_coder_parse_complete_handles_upstream_multiline_typed_params() {
-        let mut parser = Qwen3CoderToolParser::new(&test_tools());
+        let mut parser = parser();
         let output = parser
             .parse_complete(
                 "<tool_call>\n\
@@ -451,7 +674,7 @@ mod tests {
 
     #[test]
     fn qwen_coder_parse_complete_handles_nested_json_parameter() {
-        let mut parser = Qwen3CoderToolParser::new(&test_tools());
+        let mut parser = parser();
         let output = parser
             .parse_complete(&build_tool_call(
                 "convert",
@@ -478,7 +701,7 @@ mod tests {
 
     #[test]
     fn qwen_coder_parse_complete_preserves_xml_like_parameter_values() {
-        let mut parser = Qwen3CoderToolParser::new(&test_tools());
+        let mut parser = parser();
         let output = parser
             .parse_complete(&build_tool_call(
                 "process",
@@ -504,7 +727,7 @@ mod tests {
 
     #[test]
     fn qwen_coder_parse_complete_preserves_raw_closing_tag_text_in_parameter_value() {
-        let mut parser = Qwen3CoderToolParser::new(&test_tools());
+        let mut parser = parser();
         let output = parser
             .parse_complete(&build_tool_call(
                 "get_weather",
@@ -530,7 +753,7 @@ mod tests {
 
     #[test]
     fn qwen_coder_parse_complete_does_not_double_encode_anyof_object() {
-        let mut parser = Qwen3CoderToolParser::new(&test_tools());
+        let mut parser = parser();
         let output = parser
             .parse_complete(&build_tool_call(
                 "update_record",
@@ -566,7 +789,7 @@ mod tests {
             strict: None,
             defer_loading: None,
         }];
-        let mut parser = Qwen3CoderToolParser::new(&tools);
+        let mut parser = Qwen3CoderToolParser::new(&tools, &tokenizer());
         let output = parser
             .parse_complete(&build_tool_call(
                 "plan_trip",
@@ -582,7 +805,7 @@ mod tests {
 
     #[test]
     fn qwen_coder_streaming_extracts_single_tool_call() {
-        let mut parser = Qwen3CoderToolParser::new(&test_tools());
+        let mut parser = parser();
         let output = collect_stream(
             &mut parser,
             &[
@@ -605,7 +828,7 @@ mod tests {
 
     #[test]
     fn qwen_coder_streaming_preserves_prefix_text() {
-        let mut parser = Qwen3CoderToolParser::new(&test_tools());
+        let mut parser = parser();
         let output = collect_stream(
             &mut parser,
             &[
@@ -624,7 +847,7 @@ mod tests {
 
     #[test]
     fn qwen_coder_streaming_without_tool_call_emits_text_incrementally() {
-        let mut parser = Qwen3CoderToolParser::new(&test_tools());
+        let mut parser = parser();
         let output = collect_stream(&mut parser, &["Hello, ", "world!"]);
 
         assert_eq!(output.normal_text(), "Hello, world!");
@@ -638,7 +861,7 @@ mod tests {
             build_tool_call("get_weather", &[("location", "SF")]),
             build_tool_call("get_weather", &[("location", "NYC")])
         );
-        let mut parser = Qwen3CoderToolParser::new(&test_tools());
+        let mut parser = parser();
         let output = collect_stream(&mut parser, &[&text]);
 
         assert_eq!(output.calls().len(), 2);
@@ -664,7 +887,7 @@ mod tests {
             build_tool_call("get_weather", &[("city", "Orlando"), ("state", "FL")])
         );
         let chunks = split_by_chars(&text, 5);
-        let mut parser = Qwen3CoderToolParser::new(&test_tools());
+        let mut parser = parser();
         let output = collect_stream(&mut parser, &chunks);
 
         assert_eq!(
@@ -686,7 +909,7 @@ mod tests {
     fn qwen_coder_streaming_handles_start_token_split_across_chunks() {
         let text = build_tool_call("get_weather", &[("location", "SF")]);
         let chunks = split_by_chars(&text, 3);
-        let mut parser = Qwen3CoderToolParser::new(&test_tools());
+        let mut parser = parser();
         let output = collect_stream(&mut parser, &chunks);
 
         assert_eq!(output.calls().len(), 1);
@@ -698,22 +921,27 @@ mod tests {
 
     #[test]
     fn qwen_coder_streaming_handles_end_token_split_across_chunks() {
-        let mut parser = Qwen3CoderToolParser::new(&test_tools());
-        let output = parser
-            .parse_chunk(
+        let mut parser = parser();
+        let [head, tail] = decode_chunks(
+            &tokenizer(),
+            &[
                 "<tool_call>\n\
                  <function=get_weather>\n\
                  <parameter=location>SF</parameter>\n\
                  </function>\n\
                  </tool",
-            )
-            .unwrap();
+                "_call>",
+            ],
+        )
+        .try_into()
+        .unwrap();
+        let mut output = ToolParserOutput::default();
+        parser.parse_into(head, &mut output).unwrap();
 
         assert!(output.normal_text().is_empty());
         assert!(output.calls().is_empty());
 
-        let mut output = output;
-        output.append(parser.parse_chunk("_call>").unwrap());
+        parser.parse_into(tail, &mut output).unwrap();
         output.append(parser.finish().unwrap());
         let output = output.coalesce();
 
@@ -732,20 +960,24 @@ mod tests {
         let text = build_tool_call("get_weather", &[("location", &long_location)]);
         let split_at = text.len() - "_call>".len();
         let (body_with_partial_end, end_suffix) = text.split_at(split_at);
-        let chunks = split_by_chars(body_with_partial_end, 31);
-        let mut parser = Qwen3CoderToolParser::new(&test_tools());
+        let mut chunks = split_by_chars(body_with_partial_end, 31);
+        chunks.push(end_suffix);
+        let mut chunks = decode_chunks(&tokenizer(), &chunks);
+        let end_suffix_chunk = chunks.pop().unwrap();
+        let mut parser = parser();
         let mut output = ToolParserOutput::default();
 
         assert_eq!(end_suffix, "_call>");
 
         for chunk in chunks {
-            let chunk_output = parser.parse_chunk(chunk).unwrap();
+            let mut chunk_output = ToolParserOutput::default();
+            parser.parse_into(chunk, &mut chunk_output).unwrap();
             assert!(chunk_output.normal_text().is_empty());
             assert!(chunk_output.calls().is_empty());
             output.append(chunk_output);
         }
 
-        output.append(parser.parse_chunk(end_suffix).unwrap());
+        parser.parse_into(end_suffix_chunk, &mut output).unwrap();
         output.append(parser.finish().unwrap());
         let output = output.coalesce();
 
@@ -760,7 +992,7 @@ mod tests {
 
     #[test]
     fn qwen_coder_streaming_does_not_emit_incomplete_tool_call() {
-        let mut parser = Qwen3CoderToolParser::new(&test_tools());
+        let mut parser = parser();
         let output = parser
             .parse_chunk("<tool_call>\n<function=get_weather>\n<parameter=location>SF</parameter>")
             .unwrap();
@@ -771,7 +1003,7 @@ mod tests {
 
     #[test]
     fn qwen_coder_finish_fails_incomplete_tool_call() {
-        let mut parser = Qwen3CoderToolParser::new(&test_tools());
+        let mut parser = parser();
         parser
             .parse_chunk("<tool_call>\n<function=get_weather>\n<parameter=location>SF</parameter>")
             .unwrap();
@@ -781,7 +1013,7 @@ mod tests {
 
     #[test]
     fn qwen_coder_malformed_tool_call_fails_fast() {
-        let mut parser = Qwen3CoderToolParser::new(&test_tools());
+        let mut parser = parser();
         let error = parser.parse_chunk("<tool_call>\n<bad>\n</tool_call>").unwrap_err();
 
         expect![[r#"tool parser parsing failed: near "\n<bad>\n</tool_call>": "#]]
@@ -790,7 +1022,7 @@ mod tests {
 
     #[test]
     fn qwen_coder_missing_parameter_end_fails_fast_after_function_end() {
-        let mut parser = Qwen3CoderToolParser::new(&test_tools());
+        let mut parser = parser();
         let error = parser
             .parse_chunk(
                 "<tool_call>\n<function=get_weather>\n<parameter=location>SF</function>\n</tool_call>",
@@ -802,7 +1034,7 @@ mod tests {
 
     #[test]
     fn qwen_coder_parse_function_body_trims_one_wrapping_newline() {
-        let mut parser = Qwen3CoderToolParser::new(&test_tools());
+        let mut parser = parser();
         let output = parser
             .parse_complete(
                 "<tool_call>\n<function=get_weather>\n<parameter=location>\nHangzhou\n</parameter>\n</function>\n</tool_call>",
@@ -816,8 +1048,100 @@ mod tests {
     }
 
     #[test]
+    fn qwen_coder_ordinary_tool_call_spelling_stays_content() {
+        let call = build_tool_call("get_weather", &[("location", "SF")]);
+        let ids = [dedicated("Write\n\n"), ordinary(&call), dedicated(" here.")].concat();
+
+        let output = collect_ids(&ids);
+
+        assert_eq!(output.normal_text(), format!("Write\n\n{call} here."));
+        assert!(output.calls().is_empty());
+    }
+
+    #[test]
+    fn qwen_coder_ordinary_start_in_prose_stays_content() {
+        let text = "Wrap calls in a <tool_call> tag. Done.";
+
+        let output = collect_ids(&ordinary(text));
+
+        assert_eq!(output.normal_text(), text);
+        assert!(output.calls().is_empty());
+    }
+
+    #[test]
+    fn qwen_coder_dedicated_call_after_ordinary_spelling_is_parsed() {
+        let quoted = build_tool_call("get_weather", &[("location", "SF")]);
+        let call = build_tool_call("get_weather", &[("location", "NYC")]);
+        let ids = [ordinary(&quoted), dedicated(&format!(" then{call}"))].concat();
+
+        let output = collect_ids(&ids);
+
+        assert_eq!(output.normal_text(), format!("{quoted} then"));
+        assert_eq!(output.calls().len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&output.calls()[0].arguments).unwrap(),
+            json!({ "location": "NYC" })
+        );
+    }
+
+    #[test]
+    fn qwen_coder_ordinary_end_spelling_inside_parameter_stays_value() {
+        let ids = [
+            dedicated("<tool_call>\n<function=get_weather>\n<parameter=location>"),
+            ordinary("a</tool_call>b"),
+            dedicated("</parameter>\n</function>\n</tool_call>"),
+        ]
+        .concat();
+
+        let output = collect_ids(&ids);
+
+        assert!(output.normal_text().is_empty());
+        assert_eq!(output.calls().len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&output.calls()[0].arguments).unwrap(),
+            json!({ "location": "a</tool_call>b" })
+        );
+    }
+
+    #[test]
+    fn qwen_coder_ordinary_partial_start_streams_without_waiting() {
+        let mut parser = parser();
+        let mut output = ToolParserOutput::default();
+
+        parser.parse_into(decode(&ordinary("Hi <tool_c")), &mut output).unwrap();
+
+        assert_eq!(output.normal_text(), "Hi <tool_c");
+    }
+
+    #[test]
+    fn qwen_coder_without_wrapper_tokens_matches_by_spelling() {
+        let tokenizer = TestTokenizer::new();
+        let mut parser = Qwen3CoderToolParser::new(&test_tools(), &tokenizer);
+        let text = format!(
+            "Hi{}",
+            build_tool_call("get_weather", &[("location", "SF")])
+        );
+        let chunks = decode_chunks(&tokenizer, &split_by_chars(&text, 3));
+
+        let mut output = ToolParserOutput::default();
+        for chunk in chunks {
+            parser.parse_into(chunk, &mut output).unwrap();
+        }
+        output.append(parser.finish().unwrap());
+        let output = output.coalesce();
+
+        assert_eq!(output.normal_text(), "Hi");
+        assert_eq!(output.calls().len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&output.calls()[0].arguments).unwrap(),
+            json!({ "location": "SF" })
+        );
+    }
+
+    #[test]
     fn tool_framing_preserves_body_whitespace_across_chunk_boundaries() {
-        assert_tool_framing_preserves_body_whitespace::<Qwen3CoderToolParser>(
+        assert_tool_framing_preserves_body_whitespace_with::<Qwen3CoderToolParser>(
+            tokenizer(),
             "\n\n",
             "<tool_call>\n<function=get_weather>\n</function>\n</tool_call>",
         );

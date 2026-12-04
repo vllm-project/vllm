@@ -226,7 +226,7 @@ pub trait ToolParser: Send {
         &self,
         ctx: &OutputGrammarContext<'_>,
     ) -> output_grammar::Result<Option<Format>> {
-        output_grammar::visible_format_from_builder(self.structural_tag_builder(), ctx)
+        output_grammar::visible_format_from_builder(self.structural_tag_builder(), ctx, false)
     }
 
     /// Build the visible language with the request's answer constraint
