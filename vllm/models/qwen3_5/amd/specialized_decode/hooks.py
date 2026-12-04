@@ -17,7 +17,7 @@ from vllm.models.qwen3_5.amd.specialized_decode.runtime import (
 )
 
 if TYPE_CHECKING:
-    from vllm.model_executor.models.qwen3_5 import Qwen3_5Model
+    from vllm.models.qwen3_5.amd.model import Qwen3_5Model
     from vllm.models.qwen3_5.amd.specialized_decode.runtime.decode import (
         SpecializedDecode,
         Step,
