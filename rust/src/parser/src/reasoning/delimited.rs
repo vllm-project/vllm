@@ -9,7 +9,7 @@ use winnow::stream::StreamIsPartial;
 use xgrammar_structural_tag::format::Format;
 
 use super::{ReasoningDelta, ReasoningError, Result};
-use crate::utils::{Marker, SpecialToken, attributed_with_markers, safe_text_len_mul};
+use crate::utils::{Marker, MarkerToken, attributed_with_markers, safe_text_len_mul};
 
 /// Build a delimited reasoning parser with fixed text at each boundary.
 pub(crate) struct DelimitedReasoningParserBuilder {
@@ -78,10 +78,10 @@ impl DelimitedReasoningParserBuilder {
         })?;
 
         let delimiter = |token: String, id: u32, before: &str| {
-            let token = SpecialToken { text: token, id };
+            let token = MarkerToken { text: token, id };
             (
-                Marker::special(&token),
-                Marker::text(before).then_special(&token),
+                Marker::token(&token),
+                Marker::text(before).then_token(&token),
             )
         };
         let (start, framed_start) = delimiter(self.start_token, start_token_id, self.before_start);

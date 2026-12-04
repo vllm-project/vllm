@@ -56,12 +56,12 @@ use winnow::error::{ContextError, ErrMode, ModalResult, StrContext};
 use winnow::prelude::*;
 use winnow::token::{literal, rest, take_till, take_while};
 
-use super::{Result, UnifiedParser, UnifiedParserError, UnifiedParserOutput, special_token};
+use super::{Result, UnifiedParser, UnifiedParserError, UnifiedParserOutput, marker_token};
 use crate::output_grammar::{self, BuiltOutputGrammar, OutputGrammarContext};
 use crate::tool::{JsonStyle, OpenToolCall, Tool};
 use crate::unified::parsing_failed;
 use crate::utils::{
-    Attributed, AttributedExt as _, Marker, MarkerScanState, SpecialToken,
+    Attributed, AttributedExt as _, Marker, MarkerScanState, MarkerToken,
     parse_buffered_event_attributed, safe_text_len, safe_text_len_mul, take_until_marker,
 };
 
@@ -90,26 +90,26 @@ const MAX_PREFILL_TAG_TOKENS: usize = 8;
 
 type KimiK3Input<'i> = Attributed<'i, Markers>;
 
-/// The K3 structural special tokens, resolved once from the active tokenizer.
-struct SpecialTokens {
-    open: SpecialToken,
-    close: SpecialToken,
-    sep: SpecialToken,
-    end_of_msg: SpecialToken,
+/// The K3 structural marker tokens, resolved once from the active tokenizer.
+struct MarkerTokens {
+    open: MarkerToken,
+    close: MarkerToken,
+    sep: MarkerToken,
+    end_of_msg: MarkerToken,
 }
 
-impl SpecialTokens {
+impl MarkerTokens {
     fn new(tokenizer: &dyn Tokenizer) -> Result<Self> {
         Ok(Self {
-            open: special_token(tokenizer, OPEN)?,
-            close: special_token(tokenizer, CLOSE)?,
-            sep: special_token(tokenizer, SEP)?,
-            end_of_msg: special_token(tokenizer, END_OF_MSG)?,
+            open: marker_token(tokenizer, OPEN)?,
+            close: marker_token(tokenizer, CLOSE)?,
+            sep: marker_token(tokenizer, SEP)?,
+            end_of_msg: marker_token(tokenizer, END_OF_MSG)?,
         })
     }
 }
 
-/// The K3 channel markers, with their special-token segments guarded by the
+/// The K3 channel markers, with their token segments guarded by the
 /// active tokenizer's IDs.
 ///
 /// One definition serves both the `alt` branches that consume a marker and the
@@ -139,11 +139,9 @@ struct Markers {
 }
 
 impl Markers {
-    fn new(tokens: &SpecialTokens) -> Self {
-        let open =
-            |tag: &str| Marker::special(&tokens.open).then_text(tag).then_special(&tokens.sep);
-        let close =
-            |tag: &str| Marker::special(&tokens.close).then_text(tag).then_special(&tokens.sep);
+    fn new(tokens: &MarkerTokens) -> Self {
+        let open = |tag: &str| Marker::token(&tokens.open).then_text(tag).then_token(&tokens.sep);
+        let close = |tag: &str| Marker::token(&tokens.close).then_text(tag).then_token(&tokens.sep);
 
         Self {
             think_open: open("think"),
@@ -153,14 +151,14 @@ impl Markers {
             tools_open: open("tools"),
             tools_close: close("tools"),
             message_close: close("message"),
-            end_of_msg: Marker::special(&tokens.end_of_msg),
-            call_open: Marker::special(&tokens.open).then_text("call"),
+            end_of_msg: Marker::token(&tokens.end_of_msg),
+            call_open: Marker::token(&tokens.open).then_text("call"),
             call_close: close("call"),
-            argument_open: Marker::special(&tokens.open).then_text("argument"),
+            argument_open: Marker::token(&tokens.open).then_text("argument"),
             argument_close: close("argument"),
-            json_open: Marker::special(&tokens.open).then_text("json"),
+            json_open: Marker::token(&tokens.open).then_text("json"),
             json_close: close("json"),
-            sep: Marker::special(&tokens.sep),
+            sep: Marker::token(&tokens.sep),
         }
     }
 }
@@ -263,21 +261,21 @@ pub struct KimiK3UnifiedParser {
     /// Number of calls emitted in the current response.
     emitted_call_count: usize,
     tokenizer: DynTokenizer,
-    special_tokens: SpecialTokens,
+    marker_tokens: MarkerTokens,
 }
 
 impl KimiK3UnifiedParser {
     /// Create a Kimi K3 parser expecting token-attributed input.
     pub fn new(_tools: &[Tool], tokenizer: DynTokenizer) -> Result<Self> {
-        let special_tokens = SpecialTokens::new(tokenizer.as_ref())?;
+        let marker_tokens = MarkerTokens::new(tokenizer.as_ref())?;
 
         Ok(Self {
             buffer: DecodedText::default(),
             mode: KimiK3Mode::default(),
-            markers: Markers::new(&special_tokens),
+            markers: Markers::new(&marker_tokens),
             emitted_call_count: 0,
             tokenizer,
-            special_tokens,
+            marker_tokens,
         })
     }
 
@@ -291,13 +289,13 @@ impl KimiK3UnifiedParser {
         self.mode = KimiK3Mode::Idle;
 
         let Some(sep_pos) =
-            prompt_token_ids.iter().rposition(|&id| id == self.special_tokens.sep.id)
+            prompt_token_ids.iter().rposition(|&id| id == self.marker_tokens.sep.id)
         else {
             return;
         };
         let Some(open_pos) = prompt_token_ids[..sep_pos]
             .iter()
-            .rposition(|&id| id == self.special_tokens.open.id)
+            .rposition(|&id| id == self.marker_tokens.open.id)
         else {
             return;
         };
@@ -1529,8 +1527,8 @@ mod tests {
 
     #[test]
     fn kimi_k3_markers_spell_the_documented_strings() {
-        let special_tokens = super::SpecialTokens::new(&tokenizer()).unwrap();
-        let markers = super::Markers::new(&special_tokens);
+        let marker_tokens = super::MarkerTokens::new(&tokenizer()).unwrap();
+        let markers = super::Markers::new(&marker_tokens);
 
         assert_eq!(markers.think_open.as_str(), THINK_OPEN);
         assert_eq!(markers.think_close.as_str(), THINK_CLOSE);
