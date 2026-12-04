@@ -344,3 +344,66 @@ Reading it:
 - The plugin has **no test job** (`.github/workflows/` = `pre-commit.yml`, `release.yml`): every conflict
   of §7.1 is invisible upstream, and the CUDA tests need a GPU.
 
+---
+
+## 8. Correctif Qwen4 — cause racine exacte, plan, prérequis (2026-12-04 ~19:3xZ)
+
+### 8.1 Correction d'une affirmation (demande user 15:14Z)
+
+**« SGLang ne peut pas servir Qwen4 » est FAUX tel qu'écrit** et doit se lire : *SGLang n'a pas de
+route GGUF pour Qwen4, et aucune des trois routes qu'il documente (BF16/FP8/NVFP4, cuvée B300 dans
+son cookbook) ne tient sur nos 2×24 Go SM89.* **RAPPORTE** (le cookbook, lien user) : SGLang sert
+Qwen4 en BF16/FP8/NVFP4 ; **VERIFIE** (nos logs, §7.3-7.4) : `--load-format gguf` refuse l'architecture
+(`transformers` GGUF loader ne connaît pas l'archi MoE). Donc l'énoncé correct porte sur **notre
+matériel et notre format**, pas sur une impossibilité générale. Ne plus écrire « SGLang ne peut pas
+servir Qwen4 ».
+
+### 8.2 Les deux échecs vLLM+plugin sur Qwen4 (rappel §7.4, re-vérifiés dans le code plugin)
+
+1. `--kv-cache-dtype nvfp4` → `NotImplementedError: QSA QAT NVFP4 KV cache requires
+   Qwen4MoeForConditionalGeneration`. Le plugin mappe Qwen4 GGUF sur `Qwen4ExpForCausalLM`
+   (`weights_adapter/qwen4.py:36`) dont la QSA n'accepte pas de KV NVFP4. **Non réparable côté
+   plugin** : c'est un choix du modèle (le format KV NVFP4 est réservé à `Qwen4MoeForConditionalGeneration`).
+   La route GGUF doit servir en **KV `auto`/fp8**, pas en NVFP4.
+2. KV dtype auto → `AssertionError: Data container has mixed dtypes: {torch.uint8, torch.bfloat16}`
+   à `quantization/linear.py:262-265` (`_create_padded_weight_param`). **Cause exacte lue dans le code :**
+   la couche `qkv_proj` fusionnée porte 4 shards de storage **hétérogènes** —
+   `[(640,2048) bf16  indexeur=index_qk_proj q512+k128, (8192,1680) uint8 attn_q Q6_K,
+   (512,1680) uint8 attn_k Q6_K, (512,1680) uint8 attn_v Q6_K]`, `tensor_shape=(9856,2048)`.
+   L'assert l.262-265 impose **un seul dtype de storage**. Le chemin par shard existe pourtant déjà :
+   `_create_padded_weight_param` a une branche `mixed_types` (l.277) qui range chaque shard à son
+   offset ; `_fused_mul_mat_gguf` sait traiter `UNQUANTIZED_TYPES` (l.120-121, `x @ weight.T`). Ce qui
+   manque, c'est **le stockage en octets du shard non-quantifié** (voir 8.3).
+
+### 8.3 Plan de correctif (plugin seul, non encore validé au runtime)
+
+Deux points, tous deux dans `quantization/linear.py`, Python pur (extension compilée inchangée) :
+
+- **`_create_padded_weight_param`** : dans la branche `mixed_types`, ne plus supposer un dtype unique.
+  Pour un shard de storage non-`uint8` (l'indexeur BF16), stocker `data.view(torch.uint8)` →
+  `(rows, cols*2)` octets, `packed_row_size` en **octets** (4096), `storage_size += data.numel()*elem`
+  (octets). Le conteneur paddé reste `uint8`. Pour les shards quantifiés, comportement actuel.
+- **forward par shard** (`apply`, l.416-431) : quand `weight_type ∈ UNQUANTIZED_TYPES`, réinterpréter
+  la vue octets vers son dtype réel avant l'op (`uint8 (rows, cols*2).view(torch.bfloat16)` →
+  `(rows, cols)`), via une table `WeightType(F32/F16/BF16) → torch.float32/float16/bfloat16`. L'op
+  prend alors le chemin flottant (BLAS). **Ne PAS toucher** le remap `["q","k","v"]` (l.404) dans ce
+  lot : sa sémantique pour le shard indexeur fusionné doit être confirmée sur l'image (voir 8.4).
+
+### 8.4 Prérequis de validation — ce qui bloque une clôture aujourd'hui
+
+- **L'image `vllm/vllm-openai:qwen4` (digest `sha256:63a160da…`) N'EST PLUS dans le magasin local**
+  (mesuré 04/12 19:3xZ : `docker images | grep qwen4` vide). Le GGUF est là (2 shards
+  `UD-IQ2_XXS` dans `.tmp/gguf/llama-models/`). Booter Qwen4 exige donc de **re-tirer l'image**
+  (~15-20 Go) sur C: qui est à **399 Go libres = 10,7 %** — sous la réserve 12 %. ⇒ **fenêtre à
+  escalader, pas d'office.**
+- **Le code de fusion `qsa.py:935-968` vit dans cette image, pas dans notre fork v0.34.0.** Sans lui,
+  la sémantique du shard indexeur dans le `qkv_proj` fusionné (et donc le remap l.404) ne peut pas être
+  lue : le correctif 8.3 est écrit à l'aveugle sur ce point précis.
+- Cible de validation : un **boot + une complétion de texte vérifiée** (« combien font 17×23 » → 391),
+  pas `health=200` (leçon nightly `3d7020db`). Comparaison perf avec llama.cpp 138,8 tok/s et le
+  tableau §7.5.
+
+⇒ **Statut du correctif Qwen4 : cause racine établie et localisée, plan de patch écrit, NON implémenté
+ni validé** (image absente + C: contraint). Prochaine action = fenêtre annoncée : pull image, patch
+8.3, boot GPU 2, complétion vérifiée, puis banc apparié.
+
