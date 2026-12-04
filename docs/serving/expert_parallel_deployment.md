@@ -291,18 +291,12 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `draft_num_redundant_experts` | Redundant expert count for a speculative MoE draft; inherits a valid target count for matching routed expert counts, otherwise computed when unset. Invalid explicit values fail validation with a suggested minimum when possible. Ignored without a speculative MoE draft. | `auto` |
 | `use_async` | Use non-blocking EPLB with policy computation in a persistent CPU subprocess per worker | `true` |
 | `policy` | The policy type for expert parallel load balancing | `"default"` |
-| `mode` | `"periodic"` rearranges experts every `step_interval` steps from the recorded load; `"pclb"` re-places one or two redundant experts per EP rank on every prefill step, see [PCLB](#predict-and-correct-load-balancing-pclb) | `"periodic"` |
-| `pclb.min_move_tokens` | Smallest per-layer token count the planner, and with data-parallel EP the router, moves to a replica | `128` |
-| `pclb.swap_cost` | Token-equivalent cost of pulling one expert, scaled by the squared cosine similarity of consecutive routing histograms; `null` means 320 with tensor-parallel EP and 256 with data-parallel EP | `null` |
+| `mode` | `"periodic"` rearranges experts every `step_interval` steps; `"pclb"` re-places 1 or 2 redundant experts per EP rank on every prefill step | `"periodic"` |
+| `pclb.min_move_tokens` | Smallest per-layer token count moved to a replica | `128` |
+| `pclb.swap_cost` | Pull cost in forecast tokens (`null`: 320 TP, 256 DP) | `null` |
 | `pclb.swap_cost_floor` | Lower bound of the swap cost | `128` |
-| `pclb.forecast_decay` | Base decay of the per-layer load forecast; `null` means 0.88 with tensor-parallel EP and 0.80 with data-parallel EP | `null` |
-| `pclb.max_balanced_layers` | Balance only the first N MoE layers; `null` balances all | `null` |
-| `pclb.decode_rebalance_interval` | Tensor-parallel EP only: re-place replicas every N decode steps (at most 65536) from the expert counts of those steps, moving whole experts only. 0 routes every decode token to its home expert | `0` |
-| `pclb.decode_max_balanced_layers` | Tensor-parallel EP only: balance only the first N MoE layers during decode; `null` balances all | `null` |
-| `pclb.decode_active_weight` | Tensor-parallel EP only: token-equivalent cost (at most 10000) of reading one active expert's weights in a decode step; larger experts make decode more bound by weight reads. 0 balances tokens only | `0.0` |
-| `pclb.decode_forecast_decay` | Tensor-parallel EP only: decay of the expert-count forecast across decode re-placements | `0.35` |
-| `pclb.decode_swap_cost` | Tensor-parallel EP only: token-equivalent cost of pulling one expert at a decode re-placement, scaled by the squared cosine similarity of consecutive windows' counts and floored at `min(decode_swap_cost, round((2 + 0.04 * w) * N))`, which the first re-placement after prefill steps pays (N: interval, w: active weight); `null` means `max(pclb.swap_cost_floor, round((4 + 0.08 * w) * N))` | `null` |
-| `pclb.decode_min_move_tokens` | Tensor-parallel EP only: smallest per-layer token count moved at a decode re-placement; `null` means the interval | `null` |
+| `pclb.forecast_decay` | Base decay of per-layer forecast (`null`: 0.88 TP, 0.80 DP) | `null` |
+| `pclb.max_balanced_layers` | Balance only the first N MoE layers (`null`: all) | `null` |
 | `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
 
 Async EPLB (`"use_async": true`, the default) runs policy computation in one persistent CPU subprocess per worker to isolate it from the inference worker's Python GIL. The policy and its CPU inputs must be serializable. Load collection, device-to-host copies, and expert migration retain their existing execution paths. The child limits native CPU thread pools to one thread; CPU core contention still depends on the deployment's CPU allocation. A failed or timed-out child reports an async worker error. Policy state is copied at startup and subsequently owned by the child; synchronous EPLB (`"use_async": false`) and profiling calls continue using the original policy instance in the inference worker. The 60-second IPC timeout covers the handshake or a planning request from sending through the complete response. Engine shutdown explicitly stops and reaps the planner. Custom policies holding locks or other process-local resources need [serialization support](../design/plugin_system.md); existing plugins may require adaptation to this default. There is no separate planner-process switch or automatic thread fallback.
@@ -368,77 +362,32 @@ For multi-node deployment, add these EPLB flags to each node's command. We recom
 
 ### Predict-and-correct load balancing (PCLB)
 
-Periodic EPLB balances the load recorded over thousands of steps, so it cannot follow a request mix that shifts from one batch to the next. With `"mode": "pclb"`, every EP rank keeps one or two redundant expert slots, and vLLM re-places their experts on every prefill step:
+With `"mode": "pclb"`, each EP rank keeps 1 or 2 redundant expert slots and re-places them every prefill step:
 
-- **Predict**: after each prefill step, a planner on a side CUDA stream forecasts the next step's load of every MoE layer from the step's exact routing histograms, re-places replicas to relieve the most loaded rank, and pulls the new replicas' weights from their owners over NVLink while the step finishes.
-- **Correct**: before each MoE layer of a prefill step, a router splits the tokens of each replicated expert between its home slot and its replica based on the layer's actual histogram.
+- **Predict**: at the end of each prefill step, an async planner forecasts next-step load per layer, re-places replicas to relieve the busiest rank, and pulls new weights over NVLink.
+- **Correct**: before each balanced MoE layer, a router splits replicated experts' tokens between home and replica slots using the step's exact routing histogram. Decode steps route tokens home via a CUDA-graph-safe lookup.
 
-By default, decode-only steps are not rebalanced and stay capturable in CUDA graphs: every token goes to its home expert. A MoE layer whose experts are exactly `DeepGemmExperts`, `TritonExperts` or `TritonOrDeepGemmExperts`, with tensor-parallel EP or with data-parallel EP over `--all2all-backend allgather_reducescatter` without sequence parallelism, runs these steps without a PCLB kernel: its experts read the logical expert ids through a map of the home experts. The other MoE layers run one small PCLB kernel per decode step: layers with other experts (for example `TritonWNA16Experts`, `DeepGemmFP4Experts`, or FlashInfer or TRT-LLM experts) or other MoE backends (for example `deep_gemm_mega_moe` or an all-to-all dispatcher), layers with fused shared experts, and the layers that decode re-placement balances. At startup, rank 0 logs how many MoE layers take logical ids, and why the others do not, in the line that contains `hand logical expert ids to N of M MoE layers`. With `pclb.decode_rebalance_interval` set (tensor-parallel EP only), decode steps count their experts inside the CUDA graphs, and every that many decode steps vLLM re-places the replicas between two graph replays, moving whole experts only so that no expert's weights are read on two ranks. See [the PCLB design](../design/pclb.md) for the algorithm.
+Requirements: single-node 8-GPU NVLink SM100 (CUDA >= 12.9), `--enable-expert-parallel --enable-eplb`, pure TP=8 (`E=256`) or pure DP=8 (`E∈{256,384}`), `num_redundant_experts ∈ {8, 16}` (default `16`), `--max-num-batched-tokens >= 2048` (TP) or `256` (DP), and `cudagraph_mode` `FULL_DECODE_ONLY` or `NONE`.
 
-Requirements:
-
-- NVIDIA SM100-family GPUs (for example B200), and vLLM built with CUDA 12.9 or newer.
-- `--enable-expert-parallel` and `--enable-eplb`: PCLB is an EPLB mode.
-- The V2 model runner (the default).
-- Expert parallelism over either the tensor-parallel ranks or the data-parallel ranks, not both, with all EP ranks in one NVLink-connected node. The kernels are built for 8 EP ranks, with 256 routed experts for tensor-parallel EP and 256 or 384 for data-parallel EP.
-- One or two redundant experts per EP rank: leave `num_redundant_experts` unset or set it to twice the number of EP ranks for two, or set it to the number of EP ranks for one. One slot per rank leaves more memory for the KV cache and copies fewer weights per step; two balance skewed loads better.
-- `--max-num-batched-tokens` of at least 2048 with tensor-parallel EP, or 256 with data-parallel EP: PCLB balances only steps in which the largest data-parallel rank has at least that many tokens, and warns at startup if the token budget is smaller.
-- A modular MoE kernel that dispatches the tokens itself after they are routed, for example with `--all2all-backend allgather_reducescatter`, and no sequence-parallel MoE.
-- `cudagraph_mode` `FULL_DECODE_ONLY` or `NONE`. Other modes are changed to one of these with a warning. If the attention backend has no full CUDA graph support, the model runner can still lower `FULL_DECODE_ONLY` to `PIECEWISE`; PCLB then balances no step that replays a piecewise graph and logs a warning.
-
-PCLB does not support pipeline parallelism, prefill context parallelism, dual batch overlap, elastic EP, fault tolerance, speculative decoding, LoRA or sleep mode.
-
-Inkling with FP8 weights and tensor-parallel EP:
+Inkling-FP8 (TP=8):
 
 ```bash
 VLLM_MOE_USE_DEEP_GEMM=1 vllm serve thinkingmachines/Inkling \
-    --tensor-parallel-size 8 \
-    --enable-expert-parallel \
-    --enable-eplb \
-    --eplb-config '{"mode":"pclb"}' \
-    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+    --tensor-parallel-size 8 --enable-expert-parallel \
+    --enable-eplb --eplb-config '{"mode":"pclb"}' \
+    --compilation-config '{"mode":0,"cudagraph_mode":"NONE"}'
 ```
 
-Hy-4 with data-parallel EP:
-
-```bash
-vllm serve tencent/Hy4-preview \
-    --data-parallel-size 8 \
-    --enable-expert-parallel \
-    --all2all-backend allgather_reducescatter \
-    --moe-backend deep_gemm \
-    --enable-eplb \
-    --eplb-config '{"mode":"pclb"}'
-```
-
-DeepSeek-V4.1-Flash with data-parallel EP, with smaller moves, a lower swap cost, and only its first 20 MoE layers balanced:
+DeepSeek-V4.1-Flash (DP=8, first 20 MoE layers balanced):
 
 ```bash
 vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
-    --data-parallel-size 8 \
-    --enable-expert-parallel \
+    --data-parallel-size 8 --enable-expert-parallel \
     --moe-backend deep_gemm_mega_moe \
     --enable-eplb \
-    --eplb-config '{"mode":"pclb","pclb":{"min_move_tokens":32,"swap_cost":48,"swap_cost_floor":24,"max_balanced_layers":20}}'
+    --eplb-config '{"mode":"pclb","pclb":{"min_move_tokens":32,"swap_cost":48,"swap_cost_floor":24,"max_balanced_layers":20}}' \
+    --compilation-config '{"mode":0,"cudagraph_mode":"NONE"}'
 ```
-
-The planner's copies overlap the forward pass on a second CUDA stream. Recommended environment:
-
-```bash
-export CUDA_DEVICE_MAX_CONNECTIONS=32
-export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-```
-
-On an instance with a KV connector, such as the prefill instance of a disaggregated deployment, leave out `expandable_segments:True` unless `enable_cumem_allocator` is set: vLLM refuses to start with that combination.
-
-With `"log_balancedness": true`, rank 0 logs the PCLB counters (planned layers, layers that kept their replicas, expert copies) every `log_balancedness_interval` steps.
-
-Limitations:
-
-- An expert has at most one replica. A layer moves at most four replicas per prefill step, at most two of them away from the same rank, and at most eight per decode re-placement, at most four of them away from the same rank.
-- Replicas are placed from the routing of the previous prefill step, so after a sudden shift in the request mix the routers balance one step with replicas chosen for the old mix.
-- At startup PCLB moves the expert weights of the balanced MoE layers into symmetric memory so that peers can read them; the replica slots take the memory of the `num_redundant_experts` (one or two per EP rank), and the move frees the old storage layer by layer.
-- With data-parallel EP, if a peer does not reach a MoE layer of a prefill step within 200 ms, the ranks waiting for it route that layer's tokens to their home experts, and their replica plans for that layer may differ from then on, which costs balance but not correctness.
 
 ## Advanced Configuration
 
