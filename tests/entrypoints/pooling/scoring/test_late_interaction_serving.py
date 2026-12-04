@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+from contextlib import asynccontextmanager
 from threading import Event
 from unittest.mock import AsyncMock, Mock
 
@@ -14,7 +15,10 @@ from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.pooling.scoring import serving as scoring_serving
-from vllm.entrypoints.pooling.scoring.protocol import ScoreQueriesDocumentsRequest
+from vllm.entrypoints.pooling.scoring.protocol import (
+    ScoreQueriesDocumentsRequest,
+    ScoreResponse,
+)
 from vllm.entrypoints.pooling.scoring.serving import ServingScores
 from vllm.entrypoints.pooling.types import PoolingEngineInput, PoolingServeContext
 from vllm.exceptions import GenerationError
@@ -66,12 +70,8 @@ def _query_key(context: PoolingServeContext) -> str:
     return query_key
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("flash", [False, True], ids=["standard", "flash"])
-async def test_scoring_deadline_expires_during_preprocessing(
-    flash: bool, tmp_path, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setenv("VLLM_POOLING_PREPROCESSING_TIMEOUT_S", "2")
+@asynccontextmanager
+async def _blocking_scoring_serving(tmp_path, *, flash: bool):
     loop = asyncio.get_running_loop()
     started, finished = asyncio.Event(), asyncio.Event()
     release = Event()
@@ -82,7 +82,7 @@ async def test_scoring_deadline_expires_during_preprocessing(
                 return super().__call__(text, *args, **kwargs)
             loop.call_soon_threadsafe(started.set)
             try:
-                assert release.wait(timeout=10), "tokenization worker was not released"
+                assert release.wait(timeout=15), "tokenization worker was not released"
                 return super().__call__(text, *args, **kwargs)
             finally:
                 loop.call_soon_threadsafe(finished.set)
@@ -95,6 +95,7 @@ async def test_scoring_deadline_expires_during_preprocessing(
         dtype="float32",
         max_model_len=32,
         pooler_config=PoolerConfig(task="token_embed"),
+        renderer_num_workers=1,
     )
     config = VllmConfig(
         model_config=model_config, device_config=DeviceConfig(device="cpu")
@@ -117,6 +118,28 @@ async def test_scoring_deadline_expires_during_preprocessing(
             request_logger=None,
             chat_template_config=ChatTemplateConfig(),
         )
+        yield serving, engine, started, finished
+    finally:
+        release.set()
+        try:
+            if started.is_set():
+                await asyncio.wait_for(finished.wait(), timeout=5)
+        finally:
+            renderer.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flash", [False, True], ids=["standard", "flash"])
+async def test_scoring_deadline_expires_during_preprocessing(
+    flash: bool, tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("VLLM_POOLING_PREPROCESSING_TIMEOUT_S", "2")
+    async with _blocking_scoring_serving(tmp_path, flash=flash) as (
+        serving,
+        engine,
+        started,
+        finished,
+    ):
         assert serving.enable_flash_late_interaction is flash
         request = ScoreQueriesDocumentsRequest(
             model="model", queries="query", documents="document"
@@ -137,13 +160,61 @@ async def test_scoring_deadline_expires_during_preprocessing(
             assert not finished.is_set()
             engine.encode.assert_not_called()
         finally:
-            release.set()
             handler.cancel()
             await asyncio.gather(handler, return_exceptions=True)
-            if started.is_set():
-                await asyncio.wait_for(finished.wait(), timeout=5)
-    finally:
-        renderer.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_scoring_postprocessing_completes_while_preprocessing_is_busy(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("VLLM_POOLING_PREPROCESSING_TIMEOUT_S", "2")
+    inference_started, inference_complete = asyncio.Event(), asyncio.Event()
+
+    async def encode(*, request_id, **_):
+        inference_started.set()
+        await inference_complete.wait()
+        yield PoolingRequestOutput(
+            request_id=request_id,
+            outputs=PoolingOutput(torch.ones((1, 1))),
+            prompt_token_ids=[0],
+            num_cached_tokens=0,
+            finished=True,
+        )
+
+    async with _blocking_scoring_serving(tmp_path, flash=False) as (
+        serving,
+        engine,
+        started,
+        finished,
+    ):
+        engine.encode.side_effect = encode
+        regular = ScoreQueriesDocumentsRequest(
+            model="model", queries="query", documents="regular"
+        )
+        blocked = ScoreQueriesDocumentsRequest(
+            model="model", queries="query", documents="document"
+        )
+        regular_task = asyncio.create_task(serving(regular))
+        tasks = [regular_task]
+        try:
+            await asyncio.wait_for(inference_started.wait(), timeout=5)
+            blocked_task = asyncio.create_task(serving(blocked))
+            tasks.append(blocked_task)
+            await asyncio.wait_for(started.wait(), timeout=5)
+            with pytest.raises(
+                GenerationError, match="Pooling preprocessing timed out"
+            ):
+                await asyncio.wait_for(blocked_task, timeout=5)
+            inference_complete.set()
+            response = await asyncio.wait_for(regular_task, timeout=5)
+            assert response.status_code == 200
+            assert ScoreResponse.model_validate_json(response.body).data[0].score == 1
+            assert not finished.is_set()
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 @pytest.mark.asyncio
